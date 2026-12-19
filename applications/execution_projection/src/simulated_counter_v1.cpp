@@ -306,7 +306,7 @@ bool SimulatedCounterV1::fence_and_close(CounterCoverageV1 coverage,
       required_source_=std::max(required_source_,cut.last_source);
     }
     const auto result=gateway_ && (gateway_->turn.load()!=MemoryGatewayV1::Turn::Retired ||
-                                   gateway_->conflict)
+                                   gateway_->conflict || gateway_->disputed.load())
         ? State::Open : compare_cut(coverage,query,proof);
     state_.store(result);
     return result==State::Fenced;

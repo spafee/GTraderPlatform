@@ -30,6 +30,7 @@ extern thread_local std::size_t owner_allocations,owner_deallocations;
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Status=InMemoryExecutionStatusV1;
 using Fact=MemoryRouteFactV1;
 using Kind=MemoryRouteKindV1;
@@ -90,8 +91,10 @@ void verify_saved(const std::filesystem::path& path,std::span<const Fact> expect
 
 void drain_after_stall(const std::filesystem::path& path) {
   test::MemoryFixture f;
+  MemoryProtectionV1 policy{20241128,2,0};
+  policy.consume_throttled_quotes=true;
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,2,0});
+      f.strategy,f.reference,policy);
   SimulatedCounterV1 counter(scope,12,3,16);
   assert(counter.fence_and_close({0,0,1,0,account}) && owner.start_empty(counter,99)==MemoryRecoveryV1::Ready);
   std::array<Fact,13> expected{};
@@ -157,7 +160,9 @@ void drain_after_stall(const std::filesystem::path& path) {
     // Eight free slots and four lots of risk remain. Only high water blocks order three.
     assert(owner.throttled() && owner.pending()==2 && owner.protected_slots()==14 &&
            owner.reserved_lots()==8);
-    assert(owner.try_route(f.quote(3),107,refused)==Status::Backpressure && refused==Fact{});
+    assert(owner.try_route(f.quote(3),107,refused)==Status::QuoteSkipped && refused==Fact{});
+    assert(owner.remaining_quote_capacity()==f.strategy.max_sequence-3);
+    assert(owner.pending()==2 && owner.protected_slots()==14 && owner.reserved_lots()==8);
     const auto apply=[&](std::size_t index,Fact fact) {
       expected[index]=fact;
       assert(owner.try_report(scope,fact)==Status::ReportApplied);
@@ -184,12 +189,13 @@ void drain_after_stall(const std::filesystem::path& path) {
   pause.proceed.release();
   pause.wait_for_storage();
   assert(owner.delivered()==10 && owner.pending()==1 && owner.throttled());
-  assert(owner.try_route(f.quote(3),109,refused)==Status::Backpressure);
+  assert(owner.try_route(f.quote(3),109,refused)==Status::Replay && refused==Fact{});
   pause.proceed.release();
   pause.wait_for_storage();
   assert(owner.delivered()==11 && !owner.pending() && !owner.throttled());
-  assert(owner.try_route(f.quote(3),110,expected[11])==Status::HandedOff &&
-         expected[11].plan.plan_id==88);
+  assert(owner.try_route(f.quote(3),110,refused)==Status::Replay && refused==Fact{});
+  assert(owner.try_route(f.quote(4),110,expected[11])==Status::HandedOff &&
+         expected[11].plan.plan_id==88 && expected[11].quote_sequence==4);
   expected[12]=report(expected[11],Kind::Fill,10,4);
   assert(owner.try_report(scope,expected[12])==Status::ReportApplied && owner.throttled());
   pause.proceed.release();
@@ -311,11 +317,16 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   const auto directory=CounterStrategyDirectoryV1::make(multi,3,7,entries,f.slots);
   assert(directory);
   using A=CounterParentAllocationV1;
-  const auto parents=A::make(std::array{A::Parent{101,entries[0],6},A::Parent{202,entries[1],2}},
+  // Same targets and first one-lot execution in two independent fresh
+  // sessions. Only the plan with a single owner of child zero can continue.
+  const std::array targets{A::Parent{101,entries[0],6},A::Parent{202,entries[1],2}};
+  const auto parents=A::make(targets,
+      std::array{A::Child{0,entries[1],{{101,4}}},A::Child{1,entries[0],{{101,2},{202,2}}}});
+  const auto mixed=A::make(targets,
       std::array{A::Child{0,entries[1],{{101,2},{202,2}}},A::Child{1,entries[0],{{101,4}}}});
-  assert(parents && parents->fits(*directory,4));
+  assert(parents && parents->fits(*directory,4) && mixed && mixed->fits(*directory,4));
   const LeasedCounterConfigV1 config{path.string()+".gfe",scope,12,1,
-                                     directory,parents};
+                                     f.strategy,directory,parents};
   const auto anchor=LeasedCounterV1::provision(config);
   assert(anchor);
   assert(initial.fence_and_close({0,0,1,0,account}) &&
@@ -323,6 +334,13 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   assert(!owner.bind_gateway(venue,directory));
   const auto permit=owner.bind_gateway(venue,directory,parents);
   assert(permit);
+  SimulatedCounterV1 blank(scope,12,3,16),other(scope,12,64,512);
+  InMemoryExecutionV1 uncertain(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
+      f.strategy,f.reference,protection);
+  assert(blank.fence_and_close({0,0,1,0,account}) &&
+         uncertain.start_empty(blank,99)==MemoryRecoveryV1::Ready);
+  const auto mixed_permit=uncertain.bind_gateway(other,directory,mixed);
+  assert(mixed_permit);
   // The thread starts, semaphores and joins below order every sample.
   // Capture logical time in memory. Format it only after the last ACK.
   unsigned tick=0,first_received=0,filled=0,second_received=0,cancel_received=0,first_ack=0;
@@ -332,6 +350,9 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   assert(!owner.pending() && !owner.reserved_lots().value());
   assert(owner.try_route(f.quote(1),105,events[0],{1,entries[1]})==Status::HandedOff &&
          events[0].plan.plan_id==86);
+  Fact same{};
+  assert(uncertain.try_route(f.quote(1),105,same,{1,entries[1]})==Status::HandedOff &&
+         same==events[0]);
   const auto first_handoff=++tick;
   Pause pause;
   std::thread storage([&] {
@@ -352,7 +373,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   const auto paused=++tick;
   std::binary_semaphore reports_ready{0},requests_ready{0};
   std::thread gateway([&] {
-    assert(venue.bind_receiver(permit));
+    assert(venue.bind_receiver(permit) && other.bind_receiver(mixed_permit));
     // Establish the receiver's thread identity and TLS before tracing.
     // The first actual dequeue and record still run inside the window.
     assert(!owner.on_owner_thread() && !runtime::HotPathIoScopeV1::active());
@@ -361,39 +382,50 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     // Rotate send permits outside the measured path while sync is paused.
     LeasedCounterV1 end(config,*anchor,64,512);
     std::uint64_t ref{},original{};
+    MemoryDispatchTimeV1 timing{};
     const auto initial_cut=end.cut();
     assert(initial_cut);
-    const auto old=end.activate(*initial_cut,0,42,0);
+    const auto old=end.activate(*initial_cut,0,42,0,100);
     assert(old);
     measured_stage("GTRADER_HOT_BEGIN:gateway_first_receive\n",
                    "GTRADER_HOT_END:gateway_first_receive\n",[&] {
       assert(!owner.delivered() && venue.facts().empty());
-      assert(!venue.try_receive(extra));
-      assert(venue.try_receive(first,&original) && original==100000000001ULL && first==events[0] &&
+      assert(venue.try_receive(106,extra)==Receive::Rejected);
+      assert(venue.try_receive(106,first,&original,&timing)==Receive::Accepted && original==100000000001ULL && first==events[0] &&
              venue.facts().size()==1 && venue.facts().front()==first);
       assert(range.reference(first)==100000000000ULL);
       assert(directory->reference(first,1,entries[1])==100000000001ULL);
       assert(directory->lookup(3,7,100000000001ULL)==entries[1]);
       // A valid number from the wrong routing instance must not take this slot.
-      assert(end.try_command(*old,1,scope,first,100000000000ULL,ref)==CounterDispatchV1::Rejected);
+      assert(end.try_command(*old,1,scope,first,100000000000ULL,ref,timing,107)==CounterDispatchV1::Rejected);
       assert(!ref);
-      assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Applied);
+      assert(end.try_command(*old,1,scope,first,original,ref,timing,107)==CounterDispatchV1::Applied);
       assert(ref==100000000001ULL);
-      assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Replay);
+      assert(end.try_command(*old,1,scope,first,original,ref,timing,107)==CounterDispatchV1::Replay);
       assert(ref==0);
       first_received=++tick;
       events[1]=report(first,Kind::Accepted,2);
       events[2]=report(first,Kind::Fill,3,1);
       assert(venue.record(scope,events[1]) && venue.record(scope,events[2]));
+      assert(other.try_receive(106,extra,&ref)==Receive::Accepted && extra==first && ref==original);
+      assert(other.record(scope,events[1]) && other.record(scope,events[2]));
       assert(end.try_report(scope,events[1])==CounterDispatchV1::Applied);
       assert(end.try_report(scope,events[2])==CounterDispatchV1::Applied);
       filled=++tick;
       assert(venue.position_lots()==1 && venue.reserved_lots()==3 && !owner.delivered());
     });
+    // A second hop inherits the original age budget. Starting a new budget
+    // at dequeue would incorrectly admit this copy of the same decision.
+    FencedCounterV1 delayed(scope,8,2,16);
+    const auto cut=delayed.cut();
+    assert(cut);
+    const auto delayed_permit=delayed.activate(*cut,1,0,100);
+    assert(delayed_permit && delayed.try_command(*delayed_permit,1,scope,first,timing,111)==
+           CounterDispatchV1::Isolated);
     assert(end.revoke(*old));
     const auto next_cut=end.cut();
     assert(next_cut && next_cut->orders==1 && next_cut->facts==3 && next_cut->position==1);
-    const auto next=end.activate(*next_cut,1,43,1);
+    const auto next=end.activate(*next_cut,1,43,1,101);
     assert(next);
     reports_ready.release();
     assert(requests_ready.try_acquire_for(std::chrono::seconds(10)));
@@ -403,26 +435,29 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     measured_stage("GTRADER_HOT_BEGIN:gateway_cancel_receive\n",
                    "GTRADER_HOT_END:gateway_cancel_receive\n",[&] {
       assert(venue.facts().size()==3 && !owner.delivered());
-      assert(venue.try_receive(second,&original) && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
+      assert(venue.try_receive(108,second,&original,&timing)==Receive::Accepted && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
       assert(range.reference(second)==100000000065ULL);
       assert(directory->reference(second,0,entries[0])==100000000002ULL);
       assert(directory->lookup(3,7,100000000002ULL)==entries[0]);
       // An old sender claiming the new epoch must not consume this command.
-      assert(end.try_command(*old,2,scope,second,original,ref)==CounterDispatchV1::Fenced);
+      assert(end.try_command(*old,2,scope,second,original,ref,timing,109)==CounterDispatchV1::Fenced);
       assert(ref==0);
-      assert(end.try_command(*next,2,scope,second,original,ref)==CounterDispatchV1::Applied);
+      assert(end.try_command(*next,2,scope,second,original,ref,timing,109)==CounterDispatchV1::Applied);
       assert(ref==100000000002ULL);
       second_received=++tick;
-      assert(venue.try_receive(cancel,&original) && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
+      assert(venue.try_receive(120,cancel,&original,&timing)==Receive::Accepted && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
              cancel.plan==first.plan && cancel.cancel_request_id==91);
-      assert(end.try_command(*old,2,scope,cancel,original,ref)==CounterDispatchV1::Fenced);
+      assert(end.try_command(*old,2,scope,cancel,original,ref,timing,120)==CounterDispatchV1::Fenced);
       assert(ref==0);
-      assert(end.try_command(*next,2,scope,cancel,original,ref)==CounterDispatchV1::Applied);
+      assert(end.try_command(*next,2,scope,cancel,original,ref,timing,120)==CounterDispatchV1::Applied);
       assert(ref==100000000001ULL);
       cancel_received=++tick;
-      assert(!venue.try_receive(extra,&original) && !original && venue.facts().size()==5);
+      assert(other.try_receive(120,extra,&ref)==Receive::Accepted && extra==cancel && ref==original);
+      assert(other.try_receive(121,extra,&ref)==Receive::Empty);
+      assert(venue.try_receive(121,extra,&original)==Receive::Empty && !original && venue.facts().size()==5);
       events[5]=report(first,Kind::Cancelled,4,3,cancel.cancel_request_id);
       events[6]=report(first,Kind::Fill,5,1);
+      assert(other.record(scope,events[5]) && other.record(scope,events[6]));
       events[7]=report(second,Kind::Accepted,6);
       events[8]=report(second,Kind::Fill,7,4);
       for (std::size_t i=5;i<events.size();++i) {
@@ -458,11 +493,25 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     assert(owner.try_cancel(86,91,refused)==Status::Replay && refused==Fact{});
     assert(owner.try_report(scope,events[2])==Status::Replay);
     assert(owner.pending()==5 && !owner.delivered() && owner.reserved_lots()==7);
+    assert(uncertain.try_report(scope,events[1])==Status::ReportApplied);
+    assert(uncertain.try_report(scope,events[2])==Status::ReportApplied);
+    assert(uncertain.try_report(scope,events[2])==Status::Replay);
+    assert(uncertain.position_lots()==1 && uncertain.reserved_lots()==3 && !uncertain.throttled());
+    assert(uncertain.try_route(f.quote(2),106,refused,{0,entries[0]})==Status::ReconcileRequired &&
+           refused==Fact{} && uncertain.first_anomaly()==events[2]);
+    assert(uncertain.try_cancel(86,91,same)==Status::CancelRequested && same==events[4]);
   });
   requests_ready.release();
   gateway.join();
   for (std::size_t i=5;i<events.size();++i)
     assert(owner.try_report(scope,events[i])==Status::ReportApplied);
+  assert(!owner.first_anomaly());
+  assert(uncertain.try_report(scope,events[5])==Status::ReportApplied);
+  assert(uncertain.try_report(scope,events[6])==Status::ReportApplied);
+  assert(uncertain.try_report(scope,events[6])==Status::Replay);
+  assert(uncertain.first_anomaly()==events[2] && uncertain.position_lots()==2 &&
+         uncertain.reserved_lots()==2 && uncertain.protected_slots()==2 &&
+         uncertain.pending()==6 && !uncertain.delivered() && uncertain.retire_gateway());
   // The owner still protects two cancelled lots against late reports.
   assert(owner.position_lots()==6 && owner.reserved_lots()==2 && owner.protected_slots()==2 &&
          owner.pending()==9 && !owner.delivered() && owner.throttled());

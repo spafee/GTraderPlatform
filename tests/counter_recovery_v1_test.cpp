@@ -61,6 +61,7 @@ void* operator new(std::size_t bytes) {
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Status=InMemoryExecutionStatusV1;
 using Recovery=MemoryRecoveryV1;
 using Mode=MemorySidecarOpenModeV1;
@@ -98,13 +99,15 @@ struct Fixture : test::MemoryFixture {
     control.query_requests={11,12,13,14};
     control.config_version=73;
     control.strategy=strategy;
-    control.old_sender_isolated=control.exclusive=control.zero_opening=control.final_cut=true;
+    control.old_sender_isolated=control.exclusive=control.final_cut=true;
     control.request_count=control.order_count=2;
     control.trade_count=3;
     control.last_quote=4;
     control.quote_barrier=104;
+    control.receiver_barrier_ns=108;
     control.max_lots=12;
-    control.opening_balance=132;
+    control.required_settlement={20241127,17,0};
+    control.opening={control.account,{20241127,17,0},132,true,true};
     control.margin_per_lot=10;
     control.fee_per_lot=1;
     snapshot.account=control.account;
@@ -192,7 +195,7 @@ void compare_recovery_contracts() {
       case Overflow: terms.margin_per_lot=UINT64_MAX; break;
       case Insufficient: terms.opening_balance=809; break;
     }
-    a.opening_balance=terms.opening_balance;
+    a.opening.balance=terms.opening_balance;
     a.margin_per_lot=terms.margin_per_lot;
     a.fee_per_lot=terms.fee_per_fill_lot;
     SimulatedCounterV1 stream(scope,12,2,6,terms);
@@ -210,7 +213,7 @@ void compare_recovery_contracts() {
 
     auto owner=f.session();
     SimulatedCounterV1 venue(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     // A query has no private risk token. It must derive both tokens from
     // the independent issued order sequence, even if query rows are reversed.
@@ -395,7 +398,7 @@ void numbered_queries_recover_slots_and_quote_gaps() {
     }
     auto next=b.session();
     SimulatedCounterV1 venue(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     const auto result=claim.restore(next,q,nullptr,&venue);
     const bool ok=expected==Recovery::Ready;
@@ -537,7 +540,7 @@ struct BatchFixture : StrategyFixture {
     strategy.lots=control.strategy.lots=16;
     for (auto& o:orders) o.lots=16;
     control.max_lots=control.trade_count=32;
-    control.opening_balance=352;
+    control.opening.balance=352;
     control.login.maximum_ref=q.login.maximum_ref=q.orders.front().client.order_ref=
         std::to_string(range.first_ref+130);
     for (auto& o:q.orders) {
@@ -666,7 +669,7 @@ void recover_strategy_fills_after_a_lost_batch_ack() {
 void superseding_grant_cannot_reassign_existing_fills() {
   StrategyFixture foreign;
   auto denied=foreign.session();
-  CounterSendFenceV1 unused(scope,42);
+  CounterSendFenceV1 unused(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 empty(scope,12,64,512);
   CounterRecoveryV1 view(foreign.control,unused);
   assert(view.restore(denied,foreign.snapshot,nullptr,&empty)==Recovery::ScopeMismatch);
@@ -680,7 +683,7 @@ void superseding_grant_cannot_reassign_existing_fills() {
   StrategyFixture a;
   original_login(a);
   auto owner=a.session();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,12,64,512);
   CounterRecoveryV1 first(a.control,sender);
   assert(first.restore(owner,a.snapshot,nullptr,&venue)==Recovery::Ready && owner.retire_gateway());
@@ -789,13 +792,14 @@ void enumerated_queries_require_a_closed_original_session() {
       case Denied: case NoDenial:
         e.cancels.emplace(first,991);
         ++a.request_count;
-        if (change==Denied) a.final_cancel_rejections.emplace(
-            991,CounterCancelRejectionV1{filled.client,filled.order_sys_id});
+        if (change==Denied)
+          a.final_cancel_rejections=CounterAuthorityV1::CancelRejectionBatch{
+              a.account,a.cut,true,{{991,{filled.client,filled.order_sys_id}}}};
         break;
     }
     auto owner=f.session();
     SimulatedCounterV1 venue(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     const auto result=claim.restore(owner,q,nullptr,&venue);
     const auto permit=claim.receiver_permit();
@@ -818,8 +822,8 @@ void enumerated_queries_require_a_closed_original_session() {
     assert(owner.try_route(f.quote(5),109,request)==Status::HandedOff && request.plan.plan_id==90);
     std::thread receiver([&] {
       Fact item{};
-      assert(venue.bind_receiver(permit) && venue.try_receive(item) &&
-             item==request && !venue.try_receive(item));
+      assert(venue.bind_receiver(permit) && venue.try_receive(109,item)==Receive::Accepted &&
+             item==request && venue.try_receive(109,item)==Receive::Empty);
     });
     receiver.join();
     assert(owner.retire_gateway());
@@ -1079,7 +1083,7 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
         if (missing==1) other.control.missing_originals.reset();
         if (missing==2) other.control.old_sender_isolated=false;
         if (missing==3) other.snapshot.ends[0].complete=false;
-        CounterSendFenceV1 sender(scope,42);
+        CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
         SimulatedCounterV1 venue(scope,12,64,512);
         CounterRecoveryV1 blocked(other.control,sender);
         auto fresh=other.session();
@@ -1165,7 +1169,7 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A& a,R&,Q&){a.old_sender_isolated=false;});
   refuses([](A& a,R&,Q&){a.exclusive=false;});
   refuses([](A& a,R&,Q&){a.exclusive_epoch=a.retired_epoch;});
-  refuses([](A& a,R&,Q&){a.zero_opening=false;});
+  refuses([](A& a,R&,Q&){a.opening.flat=false;});
   refuses([](A& a,R&,Q&){a.final_cut=false;});
   refuses([](A& a,R&,Q&){a.last_quote=2;});
   refuses([](A& a,R&,Q&){a.quote_barrier=0;});
@@ -1180,6 +1184,24 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A&,R& r,Q&){r.back().client=r.front().client;});
   refuses([](A&,R&,Q& q){q.account.currency="JPY";});
   refuses([](A&,R&,Q& q){q.account.cash_account="investor";});
+  // A matching query and grant cannot repurpose another settlement's opening.
+  refuses([](A& a,R&,Q& q){a.account.cash_account=q.account.cash_account="different";});
+  refuses([](A& a,R&,Q&){a.opening.account.currency="JPY";});
+  refuses([](A& a,R&,Q&){--a.opening.account.trading_day;});
+  refuses([](A& a,R&,Q&){a.opening.final=false;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.batch=18;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.closed_day=20241126;});
+  refuses([](A& a,R&,Q&){a.required_settlement.batch=a.opening.coverage.batch=0;});
+  refuses([](A& a,R&,Q&){
+    a.required_settlement.closed_day=a.opening.coverage.closed_day=20240230;
+  });
+  refuses([](A& a,R&,Q&){
+    a.required_settlement.closed_day=a.opening.coverage.closed_day=a.account.trading_day;
+  });
+  refuses([](A& a,R&,Q&){a.required_settlement.adjusted_through.reset();});
+  refuses([](A& a,R&,Q&){a.opening.coverage.adjusted_through.reset();});
+  refuses([](A& a,R&,Q&){a.required_settlement.adjusted_through=1;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.adjusted_through=1;});
   refuses([](A&,R&,Q& q){q.ends[0].complete=false;});
   refuses([](A&,R&,Q& q){q.ends[1].request_id=990;});
   refuses([](A&,R&,Q& q){++q.ends[2].cut;});
@@ -1270,12 +1292,12 @@ void zero_cash_and_free_trading_require_explicit_terms() {
     f.snapshot.trades.clear();
     f.snapshot.position=CounterPositionV1{};
     f.snapshot.funds=CounterFundsV1{};
-    f.control.opening_balance=0;
+    f.control.opening.balance=0;
     f.control.fee_per_lot=0;
-    if (missing==1) f.control.opening_balance={};
+    if (missing==1) f.control.opening.balance={};
     if (missing==2) f.control.fee_per_lot={};
     auto owner=f.session();
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     SimulatedCounterV1 venue(scope,12,64,512);
     CounterRecoveryV1 claim(f.control,sender);
     const auto result=claim.restore(owner,f.snapshot,nullptr,&venue);
@@ -1300,7 +1322,7 @@ void empty_queries_cannot_reset_the_quote_or_skip_funds() {
   f.snapshot.trades.clear();
   f.snapshot.position=CounterPositionV1{};
   f.snapshot.funds=CounterFundsV1{43,43,0,0,0,0,0};
-  f.control.opening_balance=43;
+  f.control.opening.balance=43;
   auto next=f.session();
   f.requests.clear();
   CounterRecoveryV1 claim(f.control);
@@ -1375,7 +1397,7 @@ void sealed_cancellation_does_not_block_a_different_live_cancel(SealedConflict f
   f.snapshot.funds=CounterFundsV1{130,77,20,30,0,3,2};
   auto next=f.session();
   SimulatedCounterV1 venue(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(next,f.snapshot,nullptr,&venue)==Recovery::Ready);
   const auto old=claim.known_fill(f.snapshot.account,f.snapshot.trades.back());
@@ -1400,7 +1422,7 @@ void sealed_cancellation_does_not_block_a_different_live_cancel(SealedConflict f
     ready.release();
     assert(resume.try_acquire_for(std::chrono::seconds(5)));
     Fact received{};
-    assert(venue.try_receive(received) && received==cancel);
+    assert(venue.try_receive(0,received)==Receive::Accepted && received==cancel);
     confirm={0,Kind::Cancelled,cancel.plan,3,seq,881,0,991,3};
     assert(venue.record(scope,confirm));
     // The live cancellation is still exposed to genuine late fills.
@@ -1430,7 +1452,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
   Fixture f;
   auto owner=f.session();
   SimulatedCounterV1 venue(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(owner,f.snapshot,nullptr,&venue)==Recovery::Ready);
   const auto count=venue.facts().size();
@@ -1447,7 +1469,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
     // Neither a bad header nor a real confirmation may overtake its request.
     assert(!venue.record(scope,bad) && !venue.record(scope,confirm));
     Fact received{};
-    assert(venue.try_receive(received) && received==cancel);
+    assert(venue.try_receive(0,received)==Receive::Accepted && received==cancel);
     auto other=scope;
     ++other.account_id;
     assert(!venue.record(other,bad));
@@ -1457,7 +1479,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
     assert(venue.facts().size()==count+1 && venue.record(scope,confirm));
     confirmed.release();
     assert(sent.try_acquire_for(std::chrono::seconds(5)));
-    assert(venue.try_receive(received) && received==fresh);
+    assert(venue.try_receive(109,received)==Receive::Accepted && received==fresh);
   });
   assert(bound.try_acquire_for(std::chrono::seconds(5)));
   assert(!venue.record(scope,bad)); // Same account, wrong thread, empty queue.
@@ -1495,7 +1517,7 @@ void consecutive_takeovers_do_not_reuse_a_send_epoch() {
   Fixture a,b;
   auto first=a.session(),second=b.session();
   SimulatedCounterV1 one(scope,12,64,512),two(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(a.control,sender);
   assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
   const auto reject=[&](std::uint64_t previous,std::uint64_t grant) {
@@ -1524,7 +1546,7 @@ void consecutive_takeovers_do_not_reuse_a_send_epoch() {
     assert(!two.bind_receiver(claim.receiver_permit()));
     assert(two.bind_receiver(successor.receiver_permit()));
     Fact observed{};
-    assert(two.try_receive(observed) && observed==sent && !two.try_receive(observed));
+    assert(two.try_receive(109,observed)==Receive::Accepted && observed==sent && two.try_receive(109,observed)==Receive::Empty);
   });
   receiver.join();
   assert(second.retire_gateway());
@@ -1554,6 +1576,48 @@ void deny_successor(Fixture& f,CounterSendFenceV1& sender) {
   assert(venue.facts().empty() && !cold.position_lots() && !cold.reserved_lots());
 }
 
+void settlement_is_final_and_pinned_across_handoffs() {
+  // Settlement has included adjustment 9 in the final opening (122+10).
+  // Neither the first restore nor a second grant may apply it again.
+  auto adjusted=[](Fixture& f) {
+    f.control.required_settlement.adjusted_through=9;
+    f.control.opening.coverage.adjusted_through=9;
+    f.control.opening.balance=122+10;
+  };
+  Fixture f;
+  adjusted(f);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
+  auto first=f.session();
+  SimulatedCounterV1 one(scope,12,64,512);
+  CounterRecoveryV1 claim(f.control,sender);
+  assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
+  const auto verify=[](const CounterAccountCutV1* cut) {
+    assert(cut && cut->funds.balance==127 && cut->funds.available==44 &&
+           cut->funds.commission==5 && cut->cash_only_order_limit==1);
+  };
+  verify(claim.account_cut(f.snapshot.account));
+  assert(first.retire_gateway());
+  for (int change=0;change<3;++change) {
+    Fixture b;
+    advance(b);
+    adjusted(b);
+    auto& a=b.control;
+    if (change==0) a.required_settlement.batch=a.opening.coverage.batch=18;
+    if (change==1) a.required_settlement.adjusted_through=a.opening.coverage.adjusted_through=8;
+    if (change==2) a.required_settlement.adjusted_through=a.opening.coverage.adjusted_through=10;
+    deny_successor(b,sender);
+  }
+  Fixture b;
+  advance(b);
+  adjusted(b);
+  auto next=b.session();
+  SimulatedCounterV1 two(scope,12,64,512);
+  CounterRecoveryV1 successor(b.control,sender);
+  assert(successor.restore(next,b.snapshot,nullptr,&two)==Recovery::Ready);
+  verify(successor.account_cut(b.snapshot.account));
+  assert(next.retire_gateway());
+}
+
 void cover_request(Fixture& f,bool cancel) {
   ++f.control.request_count;
   if (cancel) {
@@ -1579,7 +1643,7 @@ void pending_requests_cannot_hide_independent_disputes() {
   for (bool cancel:{false,true}) for (auto issue:{Case::Total,Case::Proof,Case::Settled,
                                                  Case::Pending,Case::Duplicate,Case::Consistent}) {
     Fixture a,b;
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -1591,7 +1655,7 @@ void pending_requests_cannot_hide_independent_disputes() {
     std::thread receiver([&] {
       Fact out{};
       assert(one.bind_receiver(claim.receiver_permit()));
-      assert(one.try_receive(out) && out==sent);
+      assert(one.try_receive(109,out)==Receive::Accepted && out==sent);
     });
     receiver.join();
     assert(first.retire_gateway());
@@ -1630,7 +1694,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
   // No sidecar or report. The command may have reached the receiver, or
   // both endpoints may already have gone away with a pending delivery.
   for (int mode=0;mode<3;++mode) for (bool cancel:{false,true}) {
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     {
       Fixture a;
       auto first=a.session();
@@ -1644,7 +1708,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
         std::thread receiver([&] {
           Fact out{};
           assert(one.bind_receiver(claim.receiver_permit()));
-          assert(one.try_receive(out) && out==sent);
+          assert(one.try_receive(109,out)==Receive::Accepted && out==sent);
         });
         receiver.join();
       }
@@ -1685,7 +1749,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
     std::thread receiver([&] {
       assert(two.bind_receiver(successor.receiver_permit()));
       Fact out{};
-      assert(!two.try_receive(out));
+      assert(two.try_receive(109,out)==Receive::Empty);
     });
     receiver.join();
   }
@@ -1695,7 +1759,7 @@ void a_silent_quote_also_advances_the_handoff_barrier() {
   Fixture f;
   auto owner=f.session();
   SimulatedCounterV1 one(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(owner,f.snapshot,nullptr,&one)==Recovery::Ready);
   auto quiet=f.quote(5);
@@ -1737,7 +1801,7 @@ void generation_peak(std::size_t count,bool measure) {
     orders[i]={1,902+i,1,10,7,99,8,buy};
     slots[i]={301+i,0,0,902+i,1,802+i,86+i};
   }
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   std::unique_ptr<InMemoryExecutionV1> prior;
   std::unique_ptr<SimulatedCounterV1> prior_venue;
   MemoryReceiverPermitV1 stale;
@@ -1750,7 +1814,7 @@ void generation_peak(std::size_t count,bool measure) {
     auto& q=f.snapshot;
     a.strategy.max_sequence=count+1;
     a.max_lots=20;
-    a.opening_balance=220;
+    a.opening.balance=220;
     a.retired_epoch+=i;
     a.exclusive_epoch+=i;
     a.cut+=i;
@@ -1799,7 +1863,7 @@ void generation_peak(std::size_t count,bool measure) {
       if (prior) assert(!venue->bind_receiver(stale));
       assert(venue->bind_receiver(permit));
       Fact item{};
-      assert(venue->try_receive(item) && item==sent && !venue->try_receive(item));
+      assert(venue->try_receive(104+next,item)==Receive::Accepted && item==sent && venue->try_receive(104+next,item)==Receive::Empty);
       received_us=elapsed_us();
       received.release();
       if (!i) {
@@ -1835,7 +1899,7 @@ void generation_peak(std::size_t count,bool measure) {
 
 void verified_fills_survive_a_failed_endpoint_bind() {
   for (bool previous:{true,false}) {
-    CounterSendFenceV1 sender(scope,previous ? 42 : 43);
+    CounterSendFenceV1 sender(scope,previous ? 42 : 43,CounterSendFenceV1::OriginalIssuer{});
     Fixture a;
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
@@ -1899,7 +1963,7 @@ void replay_dispute_during_binding_stays_with_its_source_until_retry() {
     Fixture f;
     auto first=f.session();
     SimulatedCounterV1 one(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(f.control,sender);
     assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
     assert(first.retire_gateway());
@@ -1953,7 +2017,7 @@ void retain_late_fills_and_external_identity_until_handoff() {
   Fixture f;
   auto first=f.session();
   SimulatedCounterV1 one(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
   const auto old=claim.known_fill(f.control.account,f.snapshot.trades.front());
@@ -2009,7 +2073,9 @@ void retain_late_fills_and_external_identity_until_handoff() {
         b.snapshot.orders.front().order_sys_id="X";
         b.snapshot.trades.front().order_sys_id=b.snapshot.trades.back().order_sys_id="X";
         break;
-      case 4: b.control.account.unit=b.snapshot.account.unit="other"; break;
+      case 4:
+        b.control.opening.account.unit=b.control.account.unit=b.snapshot.account.unit="other";
+        break;
       case 5: b.snapshot.trades[1].trade_id="005"; break;
     }
     deny_successor(b,sender);
@@ -2041,7 +2107,7 @@ void retain_late_fills_and_external_identity_until_handoff() {
 }
 
 void settled_cancellation_and_extended_keys_survive_relogin() {
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   const auto prepare=[](Fixture& f) {
     cover_request(f,true);
     f.snapshot.trades.front().trade_id="0123456789";
@@ -2077,7 +2143,7 @@ void short_ids_cannot_hide_a_change_in_the_issued_trade_rule() {
   for (bool decimal:{false,true}) {
     Fixture a,b,c;
     (decimal ? a : b).control.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -2096,6 +2162,7 @@ void short_ids_cannot_hide_a_change_in_the_issued_trade_rule() {
 }
 
 void previously_verified_local_evidence_cannot_disappear() {
+  std::array<Fact,2> certified{};
   char directory[]="/tmp/gt337-handoff-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory);
@@ -2110,6 +2177,7 @@ void previously_verified_local_evidence_cannot_disappear() {
       for (int i=0;i<2;++i) {
         assert(log.consume_one(owner)==MemorySidecarStepV1::Stored);
         auto row=log.facts().back();
+        certified[i]=row;
         if (i==1) row.event_id=888;
         assert(other.append(row));
       }
@@ -2159,7 +2227,7 @@ void previously_verified_local_evidence_cannot_disappear() {
   for (const auto count:{2u,11u}) {
     Fixture a;
     auto next=a.session();
-    CounterSendFenceV1 guard(scope,42);
+    CounterSendFenceV1 guard(scope,42,CounterSendFenceV1::OriginalIssuer{});
     {
       SimulatedCounterV1 venue(scope,12,64,512);
       const auto slots=venue.facts().data();
@@ -2184,7 +2252,7 @@ void previously_verified_local_evidence_cannot_disappear() {
     writer.join();
   }
   // Even the first failed bind has to remember an observed local prefix.
-  CounterSendFenceV1 retry(scope,42);
+  CounterSendFenceV1 retry(scope,42,CounterSendFenceV1::OriginalIssuer{});
   for (int i=0;i<4;++i) {
     Fixture a;
     auto next=a.session();
@@ -2197,10 +2265,12 @@ void previously_verified_local_evidence_cannot_disappear() {
     assert(bool(attempt.receiver_permit())==(i==3));
     if (i==3) assert(next.retire_gateway());
   }
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   {
     Fixture a;
     a.control.minimum_local_delivery=2;
+    a.control.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+        scope,a.control.account,42,2,certified});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -2225,9 +2295,353 @@ void previously_verified_local_evidence_cannot_disappear() {
   std::filesystem::remove_all(path);
 }
 
+// A retained archive can outlive the trading machine. It is a source
+// of exact original records, never local queue credit or send permission.
+void independent_archive(const std::filesystem::path& path) {
+  using Step=MemorySidecarStepV1;
+  MemorySidecarV1 peer(path/"original",scope,Mode::RecoverExisting);
+  const auto rows=peer.facts();
+  assert(rows.size()==7 && rows.back().event_id==880);
+  using Archive=CounterAuthorityV1::DeliveryArchive;
+  // Observing seven local rows pins their identity. It cannot upgrade
+  // the six independently confirmed rows to seven on a later request.
+  for (const bool failed:{false,true}) {
+    CounterSendFenceV1 sender(scope,43,CounterSendFenceV1::OriginalIssuer{});
+    for (int n=0;n<3;++n) {
+      Fixture f;
+      advance(f);
+      extra_lot(f);
+      auto& a=f.control;
+      a.retired_epoch=failed || n==0 ? 43 : 44;
+      a.exclusive_epoch=a.retired_epoch+1;
+      a.minimum_local_delivery=n==1 ? 7 : 6;
+      if (n==0) a.confirmed_delivery.emplace(Archive{scope,a.account,43,6,rows.first(6)});
+      CounterRecoveryV1 claim(a,sender);
+      auto owner=f.session();
+      SimulatedCounterV1 venue(scope,12,failed && !n ? 1 : 64,512);
+      MemorySidecarV1 local(path/"changed",scope,Mode::RecoverExisting);
+      const auto result=claim.restore(owner,f.snapshot,&local,&venue);
+      if (n==1) assert(result==Recovery::PrefixConflict && !claim.receiver_permit());
+      else if (!n && failed) assert(result==Recovery::Unavailable && !claim.receiver_permit());
+      else assert(result==Recovery::Ready && owner.retire_gateway());
+    }
+  }
+  enum Case { CountOnly,Changed,Self,Short,WrongScope,WrongAccount,WrongEpoch,MissingLocal,
+              FewerCertified,Conflict,Fresh,Partial,Longer,DifferentOriginal,MissingOriginal };
+  for (auto test:{CountOnly,Changed,Self,Short,WrongScope,WrongAccount,WrongEpoch,MissingLocal,
+                  FewerCertified,Conflict,Fresh,Partial,Longer,DifferentOriginal,MissingOriginal}) {
+    Fixture f;
+    advance(f);
+    extra_lot(f);
+    auto& a=f.control;
+    const bool disk=test==CountOnly || test==Changed || test==Self || test==Partial ||
+                    test==FewerCertified || test==Longer;
+    const auto file=path/(test==Partial ? "short" : test==Longer ? "rebuilt" : "changed");
+    const auto delivered=!disk ? 0U : test==Partial ? 6U : 7U;
+    if (disk) a.minimum_local_delivery=delivered;
+    if (test==MissingLocal) a.minimum_local_delivery=1;
+    auto& proof=a.confirmed_delivery.emplace(Archive{scope,a.account,43,7,rows});
+    if (test==CountOnly) a.confirmed_delivery.reset();
+    if (test==Short) proof.facts=rows.first(6);
+    if (test==WrongScope) ++proof.scope.feed_epoch;
+    if (test==WrongAccount) proof.account.cash_account+="x";
+    if (test==WrongEpoch) --proof.retired_epoch;
+    if (test==FewerCertified || test==Longer) {
+      proof.through=6;
+      proof.facts=rows.first(6);
+      if (test==Longer) a.minimum_local_delivery=6;
+    }
+    if (test==Conflict) f.snapshot.trades.back().price_ticks=98;
+    // A replacement issuer with no local disk must pin the actual ordered
+    // originals, including the last confirmed item.
+    CounterControllerCutV1 receipt{scope,a.account,43,a.cut,a.last_quote,a.quote_barrier,
+        a.receiver_barrier_ns,a.issued_strategy_binding,a.issued_parent_binding,
+        std::vector<MemoryRouteFactV1>{rows.begin(),rows.end()},{}};
+    if (test==Longer || test==FewerCertified) receipt.confirmed->pop_back();
+    if (test==DifferentOriginal) ++receipt.confirmed->back().event_id;
+    if (test==MissingOriginal) a.confirmed_delivery.reset();
+    CounterSendFenceV1 fresh(scope,43,CounterSendFenceV1::RebuiltIssuer{std::move(receipt)});
+    CounterRecoveryV1 claim(a,fresh);
+    auto owner=f.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    std::optional<MemorySidecarV1> local;
+    if (disk) local.emplace(file,scope,Mode::RecoverExisting);
+    if (test==Self) proof.facts=local->facts();
+    const auto result=claim.restore(owner,f.snapshot,local ? &*local : nullptr,&venue);
+    local.reset();
+    if (test!=Fresh && test!=Partial && test!=Longer) {
+      assert(result==Recovery::PrefixConflict && !claim.receiver_permit() && !owner.healthy());
+      assert(venue.facts().empty() && !owner.pending() && !claim.account_cut(a.account));
+      continue;
+    }
+    assert(result==Recovery::Ready && claim.receiver_permit());
+    assert(owner.delivered()==delivered && owner.pending()==7-delivered && !owner.queued());
+    assert(venue.facts().size()==7 && venue.facts().back().event_id==880);
+    assert(owner.position_lots()==6 && owner.reserved_lots()==2);
+    assert(claim.replay_fill(owner,a.account,f.snapshot.trades.back())==Status::Replay);
+    assert(owner.retire_gateway());
+    if (test==Longer) continue;
+    // Before the new writer starts, a second takeover must already
+    // require all seven independently confirmed rows, even on a fresh disk.
+    Fixture missing;
+    advance(missing);
+    extra_lot(missing);
+    missing.control.retired_epoch=44;
+    missing.control.exclusive_epoch=45;
+    auto other=missing.session();
+    CounterRecoveryV1 next(missing.control,fresh);
+    SimulatedCounterV1 spare(scope,12,64,512);
+    assert(next.restore(other,missing.snapshot,nullptr,&spare)==Recovery::PrefixConflict);
+    assert(!next.receiver_permit() && !other.healthy());
+    const auto output=test==Fresh ? path/"rebuilt" : file;
+    std::thread writer([&] {
+      MemorySidecarV1 log(output,scope,test==Fresh ? Mode::CreateNew : Mode::RecoverExisting);
+      assert(log.consume_batch(owner,7)==Step::Stored);
+    });
+    writer.join();
+    MemorySidecarV1 checked(output,scope,Mode::RecoverExisting);
+    assert(owner.delivered()==7 && !owner.pending() && std::ranges::equal(rows,checked.facts()));
+  }
+}
+
+// A writer may first join after cold startup, or extend an existing prefix.
+// Independent queries can recover the same economics with a different report
+// order. The same issuer must also preserve the exact acknowledged delivery.
+void live_acks_survive_a_second_takeover(bool partial,bool failed_before_ack) {
+  using Step=MemorySidecarStepV1;
+  char directory[]="/tmp/gt337-live-acks-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
+  const auto attempt=[&](const char* file,Recovery expected) {
+    Fixture b;
+    advance(b);
+    extra_lot(b);
+    auto next=b.session();
+    SimulatedCounterV1 venue(scope,12,expected==Recovery::Unavailable?1:64,512);
+    CounterRecoveryV1 claim(b.control,sender);
+    if (file) {
+      MemorySidecarV1 log(path/file,scope,Mode::RecoverExisting);
+      assert(log.healthy());
+      assert(claim.restore(next,b.snapshot,&log,&venue)==expected);
+    } else assert(claim.restore(next,b.snapshot,nullptr,&venue)==expected);
+    if (expected!=Recovery::Ready) {
+      assert(!claim.receiver_permit() && !next.healthy() && venue.facts().empty());
+      assert(!next.pending() && !claim.account_cut(b.snapshot.account));
+    } else {
+      assert(claim.receiver_permit() && next.delivered()==7 && !next.pending());
+      assert(next.position_lots()==6 && next.reserved_lots()==2);
+      assert(claim.replay_fill(next,b.control.account,b.snapshot.trades.back())==Status::Replay);
+      assert(next.retire_gateway());
+    }
+  };
+  if (partial) {
+    Fixture seed;
+    auto owner=seed.session();
+    CounterRecoveryV1 query(seed.control);
+    assert(query.restore(owner,seed.snapshot)==Recovery::Ready);
+    std::thread writer([&] {
+      MemorySidecarV1 log(path/"original",scope,Mode::CreateNew);
+      assert(log.consume_one(owner)==Step::Stored);
+    });
+    writer.join();
+  }
+  {
+    Fixture a;
+    auto first=a.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    if (partial) {
+      MemorySidecarV1 log(path/"original",scope,Mode::RecoverExisting);
+      assert(claim.restore(first,a.snapshot,&log,&venue)==Recovery::Ready);
+    } else assert(claim.restore(first,a.snapshot,nullptr,&venue)==Recovery::Ready);
+    assert(first.delivered()==(partial?1u:0u) && venue.facts().size()==6);
+    const Fact fill{0,Kind::Fill,venue.orders().back().submit.plan,3,6,880,'x',0,1,99};
+    std::thread receiver([&] {
+      assert(venue.bind_receiver(claim.receiver_permit()) && venue.record(scope,fill));
+    });
+    receiver.join();
+    assert(first.try_report(scope,fill)==Status::ReportApplied);
+    if (failed_before_ack) {
+      // A failed bind leaves the retired writer responsible for its stream.
+      assert(first.retire_gateway());
+      attempt(partial?"original":nullptr,Recovery::Unavailable);
+    }
+    std::thread writer([&] {
+      MemorySidecarV1 log(path/"original",scope,partial?Mode::RecoverExisting:Mode::CreateNew);
+      assert(log.consume_batch(first,7)==Step::Stored);
+      assert(first.delivered()==7 && !first.pending());
+      MemorySidecarV1 shorter(path/"short",scope,Mode::CreateNew);
+      MemorySidecarV1 changed(path/"changed",scope,Mode::CreateNew);
+      for (auto row:log.facts()) {
+        if (row.delivery_sequence<7) assert(shorter.append(row));
+        else {
+          assert(row.event_id==880 && row.execution_id=='x');
+          row.event_id=881;
+        }
+        assert(changed.append(row));
+      }
+      assert(shorter.facts().size()==6 && changed.facts().size()==7);
+    });
+    writer.join();
+    if (!failed_before_ack) assert(first.retire_gateway());
+  }
+  // The old owner, gateway and writer have all gone away. The authority
+  // provides no additional minimum, even on a retry after a failed bind.
+  for (bool retry:{false,true}) {
+    if (retry) attempt("original",Recovery::Unavailable);
+    attempt(nullptr,Recovery::PrefixConflict);
+    attempt("short",Recovery::PrefixConflict);
+    attempt("changed",Recovery::PrefixConflict);
+  }
+  attempt("original",Recovery::Ready);
+  if (!partial && !failed_before_ack) independent_archive(path);
+  std::filesystem::remove_all(path);
+}
+
+// The storage thread can still be in the first data sync when a retired
+// sender is replaced. Its queue stays drainable after the handoff.
+void takeover_does_not_wait_for_unconfirmed_storage() {
+  char directory[]="/tmp/gt337-stalled-handoff-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory)/"facts";
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
+  Fixture a,b;
+  auto first=a.session();
+  SimulatedCounterV1 one(scope,12,64,512);
+  CounterRecoveryV1 claim(a.control,sender);
+  assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
+  struct Stall {
+    std::binary_semaphore reached{0},resume{0};
+    static int sync(void* p,int fd) noexcept {
+      auto& s=*static_cast<Stall*>(p);
+      s.reached.release();
+      assert(s.resume.try_acquire_for(std::chrono::seconds(10)));
+      return ::fsync(fd);
+    }
+  } stall;
+  std::thread writer([&] {
+    MemorySidecarV1 log(path,scope,Mode::CreateNew,{&stall,nullptr,Stall::sync});
+    assert(log.consume_batch(first,6)==MemorySidecarStepV1::Stored);
+    assert(log.facts().size()==6);
+  });
+  assert(stall.reached.try_acquire_for(std::chrono::seconds(10)));
+  assert(!first.delivered() && first.pending()==6 && first.retire_gateway());
+  advance(b);
+  auto next=b.session();
+  SimulatedCounterV1 two(scope,12,64,512);
+  CounterRecoveryV1 successor(b.control,sender);
+  assert(successor.restore(next,b.snapshot,nullptr,&two)==Recovery::Ready);
+  Fact sent{};
+  assert(next.try_route(b.quote(5),109,sent)==Status::HandedOff);
+  std::thread receiver([&] {
+    Fact got{};
+    assert(two.bind_receiver(successor.receiver_permit()));
+    assert(two.try_receive(109,got)==Receive::Accepted && got==sent);
+    assert(two.try_receive(109,got)==Receive::Empty);
+  });
+  receiver.join();
+  assert(!first.delivered() && !next.delivered() && next.pending()==7);
+  stall.resume.release();
+  writer.join();
+  assert(first.delivered()==6 && !first.pending());
+  assert(!next.delivered() && next.pending()==7 && next.retire_gateway());
+
+  // A late acknowledgement belongs to the retired generation alone.
+  Fixture c;
+  advance(c);
+  ++c.control.retired_epoch;
+  ++c.control.exclusive_epoch;
+  ++c.control.cut;
+  for (auto& end:c.snapshot.ends) ++end.cut;
+  cover_request(c,false);
+  auto last=c.session();
+  SimulatedCounterV1 three(scope,12,64,512);
+  CounterRecoveryV1 third(c.control,sender);
+  assert(third.restore(last,c.snapshot,nullptr,&three)==Recovery::Ready);
+  assert(last.position_lots()==5 && last.reserved_lots()==7 && last.retire_gateway());
+  std::filesystem::remove_all(directory);
+}
+
+// One or both live commands reached storage while the receiver was idle.
+// Neither the gateway's six recovered rows nor the order of its plan slots
+// identifies the relative positions of these two confirmed commands.
+void pending_commands_keep_their_delivery_order(bool cancel_first,std::size_t received,
+                                               std::size_t confirmed) {
+  char directory[]="/tmp/gt337-pending-acks-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
+  Fact sent{},cancel{};
+  {
+    Fixture a;
+    auto first=a.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    assert(claim.restore(first,a.snapshot,nullptr,&venue)==Recovery::Ready);
+    if (cancel_first) assert(first.try_cancel(88,991,cancel)==Status::CancelRequested);
+    assert(first.try_route(a.quote(5),109,sent)==Status::HandedOff);
+    if (!cancel_first) assert(first.try_cancel(88,991,cancel)==Status::CancelRequested);
+    std::thread writer([&] {
+      MemorySidecarV1 log(path/"original",scope,Mode::CreateNew);
+      assert(log.consume_batch(first,confirmed)==MemorySidecarStepV1::Stored);
+    });
+    writer.join();
+    assert(first.delivered()==confirmed && first.pending()==8-confirmed && venue.facts().size()==6);
+    if (received) {
+      std::thread receiver([&] {
+        assert(venue.bind_receiver(claim.receiver_permit()));
+        for (std::size_t i=0;i<received;++i) {
+          Fact got{};
+          assert(venue.try_receive(109,got)==SimulatedCounterV1::Receive::Accepted);
+          assert(got==((i==0)==cancel_first ? cancel : sent));
+        }
+      });
+      receiver.join();
+    }
+    assert(first.retire_gateway()==(received==2));
+  }
+  MemorySidecarV1 original(path/"original",scope,Mode::RecoverExisting);
+  const auto facts=original.facts();
+  assert(facts.size()==confirmed && (facts[6].kind==Kind::CancelRequest)==cancel_first);
+  const auto attempt=[&](MemorySidecarV1& file,Recovery expected) {
+    Fixture b;
+    advance(b);
+    cover_request(b,true);
+    cover_request(b,false);
+    b.snapshot.position->frozen_margin=40;
+    b.snapshot.funds=CounterFundsV1{127,33,50,40,0,4,5};
+    auto next=b.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(b.control,sender);
+    assert(claim.restore(next,b.snapshot,&file,&venue)==expected);
+    if (expected==Recovery::Ready) {
+      assert(claim.receiver_permit() && next.delivered()==confirmed && next.pending()==10-confirmed);
+      assert(next.position_lots()==5 && next.reserved_lots()==4 && next.retire_gateway());
+    } else assert(!claim.receiver_permit() && !next.healthy() && venue.facts().empty());
+  };
+  MemorySidecarV1 shorter(path/"short",scope,Mode::CreateNew);
+  MemorySidecarV1 swapped(path/"swapped",scope,Mode::CreateNew);
+  for (const auto& fact:facts.first(6)) assert(shorter.append(fact) && swapped.append(fact));
+  attempt(shorter,Recovery::PrefixConflict);
+  auto seventh=cancel_first ? sent : cancel;
+  seventh.delivery_sequence=7;
+  assert(swapped.append(seventh));
+  if (confirmed==8) {
+    assert(shorter.append(facts[6]));
+    attempt(shorter,Recovery::PrefixConflict);
+    auto eighth=facts[6];
+    eighth.delivery_sequence=8;
+    assert(swapped.append(eighth));
+  }
+  attempt(swapped,Recovery::PrefixConflict);
+  attempt(original,Recovery::Ready);
+  std::filesystem::remove_all(path);
+}
+
 void private_terms_cannot_override_query_authority() {
   Fixture f;
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 wrong(scope,12,64,512,CounterFundingV1{1,100,2});
   auto owner=f.session();
   CounterRecoveryV1 claim(f.control,sender);
@@ -2258,7 +2672,7 @@ void inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch() {
         a->snapshot.funds=CounterFundsV1{132,132,0,0,0,0,0};
       }
     }
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto owner=f.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(f.control,sender);
@@ -2312,8 +2726,8 @@ void fully_filled_after_cancel(Fixture& f) {
   ++f.control.trade_count;
   f.snapshot.position=CounterPositionV1{8,0,0,0,0,0,80,0};
   f.snapshot.funds=CounterFundsV1{124,44,80,0,0,0,8};
-  f.control.final_cancel_rejections.emplace(991,CounterCancelRejectionV1{
-      f.requests.back().client,row.order_sys_id});
+  f.control.final_cancel_rejections=CounterAuthorityV1::CancelRejectionBatch{
+      f.control.account,f.control.cut,true,{{991,{f.requests.back().client,row.order_sys_id}}}};
 }
 
 // Exercise every ordinary allocation in a valid numbered restore, including
@@ -2327,10 +2741,10 @@ void numbered_cancel_and_allocation_failures() {
     auto& a=f.control;
     auto& q=f.snapshot;
     a.numbered->cancels.emplace(numbering().first_ref+130,991);
-    a.final_cancel_rejections.at(991).client=q.orders.front().client;
+    a.final_cancel_rejections->by_request.at(991).client=q.orders.front().client;
     q.trades.back().order_ref=q.orders.front().client.order_ref;
     auto owner=f.session();
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     SimulatedCounterV1 venue(scope,12,64,512);
     CounterRecoveryV1 claim(a,sender);
     RestoreAllocations allocations{0,0,fail_at};
@@ -2357,7 +2771,7 @@ void confirmed_cancel_rejection_preserves_the_request() {
   std::ranges::reverse(f.requests);
   std::ranges::reverse(f.snapshot.trades);
   auto next=f.session();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,12,64,512);
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(next,f.snapshot,nullptr,&venue)==Recovery::Ready);
@@ -2382,8 +2796,8 @@ void confirmed_cancel_rejection_preserves_the_request() {
   std::thread receiver([&] {
     assert(venue.bind_receiver(claim.receiver_permit()));
     Fact item{};
-    assert(venue.try_receive(item) && item==fresh);
-    assert(venue.try_receive(item) && item==out && !venue.try_receive(item));
+    assert(venue.try_receive(109,item)==Receive::Accepted && item==fresh);
+    assert(venue.try_receive(109,item)==Receive::Accepted && item==out && venue.try_receive(109,item)==Receive::Empty);
   });
   receiver.join();
   assert(next.retire_gateway());
@@ -2393,7 +2807,7 @@ void reject_unmatched_cancel_outcomes() {
   for (int change=0;change<11;++change) {
     Fixture f;
     fully_filled_after_cancel(f);
-    auto& rejected=f.control.final_cancel_rejections;
+    auto& rejected=f.control.final_cancel_rejections->by_request;
     switch (change) {
       case 0: rejected.clear(); break;
       case 1: rejected.at(991).client=f.requests.front().client; break; // same ref
@@ -2422,8 +2836,46 @@ void reject_unmatched_cancel_outcomes() {
       case 9: ++f.snapshot.funds->available; break;
       case 10: f.requests.front().cancel_request_id=991; ++f.control.request_count; break;
     }
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     deny_successor(f,sender);
+  }
+}
+
+// Equal balances, request IDs and order keys do not make a denial
+// portable across account boundaries or independent query cuts.
+void cancel_denials_require_independent_coverage() {
+  enum Case { OtherCash,OtherUnit,OtherDay,Stale,Future,Partial,Missing,Reverified };
+  for (auto change:{OtherCash,OtherUnit,OtherDay,Stale,Future,Partial,Missing,Reverified}) {
+    Fixture f;
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    if (change==Reverified) advance(f);
+    fully_filled_after_cancel(f);
+    switch (change) {
+      case OtherCash: a.final_cancel_rejections->account.cash_account="other"; break;
+      case OtherUnit: a.final_cancel_rejections->account.unit="other"; break;
+      case OtherDay: --a.final_cancel_rejections->account.trading_day; break;
+      case Stale: advance(f); break;
+      case Future: ++a.final_cancel_rejections->cut; break;
+      case Partial: a.final_cancel_rejections->complete=false; break;
+      case Missing: a.final_cancel_rejections.reset(); break;
+      case Reverified: break;
+    }
+    auto cold=f.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterSendFenceV1 sender(scope,a.retired_epoch,CounterSendFenceV1::OriginalIssuer{});
+    CounterRecoveryV1 claim(a,sender);
+    const auto result=claim.restore(cold,q,nullptr,&venue);
+    if (change==Reverified) {
+      assert(result==Recovery::Ready && claim.receiver_permit());
+      const auto* cut=claim.account_cut(q.account);
+      assert(cut && cut->cut==92 && cut->funds.available==44 && cut->funds.balance==124);
+      assert(venue.orders().back().cancel_request_id==991 && cold.retire_gateway());
+    } else {
+      assert(result==Recovery::Incomplete && !claim.receiver_permit() && !cold.healthy());
+      assert(!claim.account_cut(q.account) && !claim.known_fill(q.account,q.trades.back()));
+      assert(!cold.pending() && venue.facts().empty());
+    }
   }
 }
 
@@ -2433,7 +2885,7 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
   enum class History { AttemptOnly,Confirmed,NoAttempt };
   for (auto outcome:{History::AttemptOnly,History::Confirmed,History::NoAttempt}) {
     Fixture a;
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -2448,8 +2900,8 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
       assert(one.bind_receiver(claim.receiver_permit()));
       Fact observed{};
       if (outcome!=History::NoAttempt)
-        assert(one.try_receive(observed) && observed==request);
-      assert(!one.try_receive(observed));
+        assert(one.try_receive(0,observed)==Receive::Accepted && observed==request);
+      assert(one.try_receive(0,observed)==Receive::Empty);
       if (outcome==History::Confirmed) {
         confirmation={0,Kind::Cancelled,original.plan,3,sequence++,801,0,991,3};
         assert(one.record(scope,confirmation));
@@ -2483,7 +2935,7 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
         advance(c);
         c.control.retired_epoch=44;
         c.control.exclusive_epoch=45;
-        c.control.final_cancel_rejections.clear();
+        c.control.final_cancel_rejections.reset();
         if (omit_request) {
           c.requests.back().cancel_request_id=0;
           --c.control.request_count;
@@ -2517,9 +2969,11 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
       advance(q);
       fully_filled_after_cancel(q);
       q.control.minimum_local_delivery=prefix;
+      if (prefix) q.control.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+          scope,q.control.account,43,prefix,disk.facts().first(prefix)});
       auto cold=q.session();
       SimulatedCounterV1 venue(scope,12,64,512);
-      CounterSendFenceV1 issuer(scope,43);
+      CounterSendFenceV1 issuer(scope,43,CounterSendFenceV1::OriginalIssuer{});
       CounterRecoveryV1 recovered(q.control,issuer);
       for (std::size_t i=local.facts().size();i<prefix;++i) assert(local.append(disk.facts()[i]));
       const auto status=recovered.restore(cold,q.snapshot,&local,&venue);
@@ -2580,6 +3034,7 @@ int main(int argc,char** argv) {
   insufficient_evidence_never_opens_admission();
   an_unresolved_attempt_cannot_fall_back_to_an_empty_start();
   zero_cash_and_free_trading_require_explicit_terms();
+  settlement_is_final_and_pinned_across_handoffs();
   empty_queries_cannot_reset_the_quote_or_skip_funds();
   a_recovered_account_must_match_the_pinned_currency_and_rules();
   detail_matches_each_open_trade_and_cost();
@@ -2600,11 +3055,18 @@ int main(int argc,char** argv) {
   settled_cancellation_and_extended_keys_survive_relogin();
   short_ids_cannot_hide_a_change_in_the_issued_trade_rule();
   previously_verified_local_evidence_cannot_disappear();
+  takeover_does_not_wait_for_unconfirmed_storage();
+  for (bool cancel_first:{false,true}) for (auto received:{0u,1u,2u})
+    for (auto confirmed:{7u,8u})
+      pending_commands_keep_their_delivery_order(cancel_first,received,confirmed);
+  for (bool partial:{false,true}) for (bool failed:{false,true})
+    live_acks_survive_a_second_takeover(partial,failed);
   private_terms_cannot_override_query_authority();
   inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch();
   confirmed_cancel_rejection_preserves_the_request();
   numbered_cancel_and_allocation_failures();
   reject_unmatched_cancel_outcomes();
+  cancel_denials_require_independent_coverage();
   cancel_outcome_must_match_the_sidecar_and_the_retired_gateway();
   cold_start_only();
 }

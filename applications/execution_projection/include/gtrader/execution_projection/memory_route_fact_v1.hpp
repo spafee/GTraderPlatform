@@ -20,6 +20,19 @@ enum class MemoryRouteKindV1 : std::uint8_t {
   Submit=1,Accepted,Fill,CancelRequest,Cancelled,Rejected
 };
 
+// Volatile admission evidence, never part of a stored fact. All instants
+// belong to the same trusted simulation clock. Forward the original budget
+// unchanged across hops. Cold replay has no authority to mint a new one.
+struct MemoryDispatchTimeV1 {
+  std::uint64_t exchange_ns{},receive_ns{},evaluated_ns{},max_age_ns{};
+  [[nodiscard]] constexpr bool fresh(std::uint64_t now_ns,
+                                      std::uint64_t barrier_ns) const noexcept {
+    return exchange_ns && max_age_ns && exchange_ns>=barrier_ns && receive_ns>barrier_ns &&
+           exchange_ns<=receive_ns && receive_ns<=evaluated_ns && evaluated_ns<=now_ns &&
+           now_ns-exchange_ns<=max_age_ns;
+  }
+};
+
 // A normalized simulation fact. Local requests have no source sequence.
 // Delivery order belongs to the sidecar and never grants send authority.
 struct MemoryRouteFactV1 {

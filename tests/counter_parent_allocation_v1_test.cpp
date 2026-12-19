@@ -7,6 +7,8 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
+#include <array>
+#include <string>
 
 namespace {
 using namespace gtrader;
@@ -221,6 +223,66 @@ void exhaust_small_splits() {
   }
 }
 
+// Pin historical one-lot executions to reach every possible open balance.
+// For each later report, enumerate integer assignments before looking at
+// the live decision. Only uniquely attributed prefixes may keep trading.
+void exhaust_working_fills() {
+  using Lots=std::array<Word,3>;
+  constexpr std::array targets{A::Parent{1,alpha,6},A::Parent{2,beta,6},A::Parent{3,beta,6}};
+  for (Word a=1;a<=3;++a) for (Word b=0;b<=3;++b) for (Word c=0;c<=2;++c) {
+    const Lots issued{a,b,c};
+    const Word total=a+b+c;
+    A::Child run{7,beta,{},2};
+    for (Word i=0;i<issued.size();++i)
+      if (issued[i]) run.shares.push_back({i+1,issued[i]});
+    const auto plan=A::make(targets,std::array{run});
+    assert(plan);
+    const auto check=[&](auto& self,Lots rest,const A::Working& working)->void {
+      const Word left=rest[0]+rest[1]+rest[2];
+      if (!working.empty()) {
+        std::vector<Word> expected;
+        for (Word i=0;i<issued.size();++i) if (issued[i]) expected.push_back(rest[i]);
+        assert(working.size()==1 && working.at(8)==expected);
+      }
+      for (Word n=1;n<=left;++n) {
+        const bool exact=(a*n)%total==0 && (b*n)%total==0 && (c*n)%total==0;
+        Word solutions=0;
+        Lots after{};
+        for (Word x=0;x<=rest[0];++x) for (Word y=0;y<=rest[1];++y) {
+          if (x+y>n || n-x-y>rest[2]) continue;
+          if (exact && (x*total!=a*n || y*total!=b*n)) continue;
+          after={rest[0]-x,rest[1]-y,rest[2]-(n-x-y)};
+          ++solutions;
+        }
+        auto next=working;
+        {
+          runtime::HotPathIoScopeV1 hot;
+          assert(plan->attribute(8,n,next)==(solutions==1));
+        }
+        assert(next.size()==working.size());
+        if (solutions==1) self(self,after,next);
+        else assert(next==working);
+      }
+    };
+    for (Word x=0;x<=a;++x) for (Word y=0;y<=b;++y) for (Word z=0;z<=c;++z) {
+      const Word filled=x+y+z;
+      if (filled==total) continue;
+      const Lots used{x,y,z};
+      std::vector<Trade> trades;
+      std::vector<A::Evidence> pins;
+      for (Word i=0;i<used.size();++i) for (Word j=0;j<used[i];++j) {
+        trades.push_back({"A","8",std::to_string(trades.size()+1),buy,1,99,true});
+        pins.push_back(proof(trades.back(),{{i+1,1}}));
+      }
+      const std::array orders{A::Order{8,beta,total,filled,total-filled,Status::Working,"8","A"}};
+      A::Working working;
+      assert(plan->project(orders,trades,pins,&working));
+      assert(working.empty()==(!filled || run.shares.size()==1));
+      check(check,{a-x,b-y,c-z},working);
+    }
+  }
+}
+
 void integer_boundaries() {
   constexpr Word top=UINT64_MAX;
   constexpr std::array targets{A::Parent{1,alpha,top},A::Parent{2,beta,top}};
@@ -266,5 +328,6 @@ int main() {
   repeated_children();
   unique_residuals();
   exhaust_small_splits();
+  exhaust_working_fills();
   integer_boundaries();
 }

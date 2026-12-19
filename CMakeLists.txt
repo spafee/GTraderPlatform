@@ -119,12 +119,12 @@ endif()
 if(BUILD_TESTING)
   foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
-      counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation
+      counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
     if(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
-    elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery)$")
+    elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery|counter_parent_resume)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_counter_recovery_sim)
     elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
@@ -137,12 +137,17 @@ if(BUILD_TESTING)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
-    if(item MATCHES "^(counter_strategy_directory|compact_quote_history|quote_capacity)$" OR
+    if(item MATCHES "^(counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
        item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
   endforeach()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Only the offline test observes the real witness and data fsync calls.
+    target_compile_definitions(gtrader_memory_sidecar_flow_v1_test PRIVATE GTRADER_TRACE_SIDECAR_SYNC)
+    target_link_options(gtrader_memory_sidecar_flow_v1_test PRIVATE "LINKER:--wrap=fsync")
+  endif()
   add_test(NAME memory_pooled_scale_v1 COMMAND gtrader_memory_scale_v1_test --pooled)
   add_test(NAME memory_bounded_scale_v1 COMMAND gtrader_memory_scale_v1_test --bounded)
   set_tests_properties(memory_bounded_scale_v1 memory_pooled_scale_v1 memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
@@ -159,6 +164,10 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/sidecar_sync_parser_test.py"
+      "$<TARGET_FILE:gtrader_memory_sidecar_flow_v1_test>")
+    set_tests_properties(sidecar_sync_parser PROPERTIES TIMEOUT 30)
     add_test(NAME counter_host_loss_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_host_loss_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")

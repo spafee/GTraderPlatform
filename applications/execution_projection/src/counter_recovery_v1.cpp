@@ -145,13 +145,29 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
       return false;
     if (a.parent_fills && (a.parent_fills->fills.empty() || a.parent_fills->cut!=a.cut ||
         a.parent_fills->parent_binding!=a.issued_parent_binding)) return false;
-  } else if (a.parent_orders!=0 || !a.issued_parent_binding.empty() || a.parent_fills)
+    if (const auto& grant=a.parent_continuation; grant &&
+        (grant->parent_binding!=a.issued_parent_binding || grant->strategy!=a.strategy ||
+         grant->cut!=a.cut || grant->exclusive_epoch!=a.exclusive_epoch ||
+         grant->last_quote!=a.last_quote || grant->quote_barrier!=a.quote_barrier)) return false;
+  } else if (a.parent_orders!=0 || !a.issued_parent_binding.empty() || a.parent_fills ||
+             a.parent_continuation)
     return false;
-  if (!a.opening_balance || !a.fee_per_lot ||
+  if (const auto& batch=a.final_cancel_rejections; batch &&
+      (!batch->complete || batch->account!=k || batch->cut!=a.cut || batch->by_request.empty()))
+    return false;
+  const auto& opening=a.opening;
+  const auto& cut=a.required_settlement;
+  const auto& calendar=a.reference.calendar;
+  if (cut.closed_day>=k.trading_day || cut.closed_day>UINT32_MAX ||
+      !contracts::TradingDayV1{calendar.id,calendar.revision,
+                              static_cast<std::uint32_t>(cut.closed_day)}.valid() ||
+      !cut.batch || !cut.adjusted_through ||
+      !opening.final || !opening.flat || opening.account!=k || opening.coverage!=cut ||
+      !opening.balance || !a.fee_per_lot ||
       a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
       q.login!=a.login || a.login.broker!=k.broker || a.login.trading_day!=k.trading_day ||
       !a.login.front || !a.login.session || !identifier(a.login.maximum_ref,12)) return false;
-  if (!a.old_sender_isolated || !a.exclusive || !a.zero_opening || !a.final_cut ||
+  if (!a.old_sender_isolated || !a.exclusive || !a.final_cut ||
       !a.retired_epoch || a.retired_epoch>=a.exclusive_epoch ||
       !a.cut || !a.config_version || !a.strategy.lots ||
       !a.quote_barrier || a.last_quote>a.strategy.max_sequence ||
@@ -179,7 +195,7 @@ std::optional<Word> budget(const CounterAuthorityV1& a,const CounterSnapshotV1& 
   if (p.long_prior || p.short_prior || p.long_frozen || p.short_frozen ||
       p.long_today!=(buy?fills:0) || p.short_today!=(buy?0:fills) ||
       *a.fee_per_lot>UINT64_MAX-a.margin_per_lot) return {};
-  const auto cash=detail::counter_cash({*a.opening_balance,a.margin_per_lot,*a.fee_per_lot},
+  const auto cash=detail::counter_cash({*a.opening.balance,a.margin_per_lot,*a.fee_per_lot},
                                        fills,working,detail::PendingFees::ReserveWorking);
   if (!cash || p.used_margin!=cash->used || p.frozen_margin!=cash->frozen ||
       f.current_margin!=cash->used || f.frozen_margin!=cash->frozen ||
@@ -260,8 +276,10 @@ struct Projection {
       if (r.cancel_request_id && o.status==State::Filled) {
         // A full fill cannot distinguish a rejected cancel from a successful
         // cancel followed by late executions. Require independent finality.
-        const auto it=a.final_cancel_rejections.find(r.cancel_request_id);
-        if (it==a.final_cancel_rejections.end()) return Result::Incomplete;
+        if (!a.final_cancel_rejections) return Result::Incomplete;
+        const auto& rejected=a.final_cancel_rejections->by_request;
+        const auto it=rejected.find(r.cancel_request_id);
+        if (it==rejected.end()) return Result::Incomplete;
         if (it->second.client!=r.client || it->second.order_sys_id!=o.order_sys_id ||
             o.filled!=o.lots || o.working) return Result::StateMismatch;
         ++denials;
@@ -293,7 +311,8 @@ struct Projection {
       working+=o.working;
     }
     if (commands!=a.request_count || !by_client.empty()) return Result::Incomplete;
-    if (denials!=a.final_cancel_rejections.size()) return Result::StateMismatch;
+    if (a.final_cancel_rejections && denials!=a.final_cancel_rejections->by_request.size())
+      return Result::StateMismatch;
     std::size_t extended=0;
     for (const auto& t:q.trades) {
       const auto id=execution_id(a,t.trade_id);
@@ -421,44 +440,74 @@ struct CounterSendFenceV1::Grant {
   std::shared_ptr<MemoryGatewayV1> link;
   std::shared_ptr<const std::vector<Fact>> unbound;
   std::size_t unbound_count{};
-  Word last_quote,barrier;
+  Word last_quote,barrier,receiver_ns;
   std::shared_ptr<const std::vector<Session::Route>> routes;
   CounterAccountV1 account;
   strategy_sim::StrategyIntentConfigV1 strategy;
   contracts::MarketReferenceV1 reference;
   Word cut,version,maximum,opening,margin,fee;
-  std::optional<std::size_t> verified_prefix;
+  CounterAuthorityV1::SettlementCut settlement;
+  // Pin the identity of every observed row, even on a failed bind.
+  // Only an independent receipt or our own sidecar may attest delivery.
+  std::optional<std::size_t> observed_prefix;
+  Word confirmed_through{};
   std::optional<CounterAuthorityV1::ReceiverRestart> receiver;
   std::vector<Identity> identities;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
+  std::shared_ptr<const CounterParentAllocationV1> parents;
+  std::shared_ptr<const CounterParentAllocationV1::Projection> allocations;
   CounterTradeIdRuleV1 trade_id_rule;
   std::map<std::string,Word> extended;
 
-  Grant(const Projection& model,const Session& session)
+  Grant(const Projection& model,const Session& session,
+        std::shared_ptr<const CounterParentAllocationV1::Projection> splits)
       :last_quote(session.quote_base),barrier(session.quote_barrier),
-       routes(session.routes),account(model.a.account),strategy(model.a.strategy),
+       receiver_ns(model.a.receiver_barrier_ns),routes(session.routes),
+       account(model.a.account),strategy(model.a.strategy),
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
-       maximum(model.a.max_lots),opening(*model.a.opening_balance),
+       maximum(model.a.max_lots),opening(*model.a.opening.balance),
        margin(model.a.margin_per_lot),fee(*model.a.fee_per_lot),
+       settlement(model.a.required_settlement),
        receiver(model.a.receiver_restart),
-       directory(model.a.strategy_directory),trade_id_rule(model.a.trade_id_rule),
+       directory(model.a.strategy_directory),parents(model.a.parent_allocation),
+       allocations(std::move(splits)),trade_id_rule(model.a.trade_id_rule),
        extended(model.a.extended_trade_ids) {
     identities.reserve(model.routes.size());
     for (const auto& r:model.routes)
       identities.push_back({r.row->client,r.row->order_sys_id,r.row->status,r.row->filled});
   }
 
-  bool prefix_matches(const Session& next,bool supplied) const {
-    if (!verified_prefix) return true;
-    if (!supplied || next.prefix_size<*verified_prefix) return false;
-    for (std::size_t i=0;i<*verified_prefix;++i) {
-      const auto& expected=unbound ? (*unbound)[i] : (*link->facts)[i];
-      if (expected!=(*next.prefix)[i]) return false;
+  bool prefix_matches(std::span<const Fact> next,Grant& replacement) const {
+    if (observed_prefix) {
+      if (!replacement.observed_prefix || next.size()<*observed_prefix) return false;
+      const auto& initial=unbound ? *unbound : *link->facts;
+      for (std::size_t i=0;i<*observed_prefix;++i)
+        if (initial[i]!=next[i]) return false;
     }
+    auto& confirmed=replacement.confirmed_through;
+    confirmed=std::max(confirmed,confirmed_through);
+    if (!link) return true;
+    // The retired generation can still drain during a failed bind. At a
+    // successful handoff this load separates its verified batches from
+    // later, independent archival writes. Never wait on a sync in progress.
+    const auto through=link->verified.load(std::memory_order_acquire);
+    if (through>next.size() || through>link->facts->size()) return false;
+    confirmed=std::max(confirmed,through);
+    std::size_t i=unbound ? 0 : observed_prefix.value_or(0);
+    for (;i<through && (*link->facts)[i].event_id;++i)
+      if ((*link->facts)[i]!=next[i]) return false;
+    if (i>=through) return true;
+    // An abruptly lost receiver may never have copied the last commands.
+    // No report can overtake them. Check the original FIFO order as well
+    // as the separately reconciled venue economics and per-route identity.
+    const auto pending=link->requests.pending();
+    if (pending>link->issued || through-i>pending) return false;
+    for (auto j=link->issued-pending;i<through;++j,++i)
+      if (link->commands[j].fact()!=next[i]) return false;
     return true;
   }
 
-  bool covered_by(const Projection& model,const Session& next) const {
+  bool covered_by(const Projection& model,const Session& next,const Grant& replacement) const {
     const auto& a=model.a;
     // The checked ledger remains mandatory even after a failed final bind.
     if (receiver && (!a.receiver_restart ||
@@ -467,8 +516,22 @@ struct CounterSendFenceV1::Grant {
         receiver->previous_term>a.receiver_restart->previous_term)) return false;
     if (trade_id_rule!=a.trade_id_rule || bool(directory)!=bool(a.strategy_directory) ||
         (directory && *directory!=*a.strategy_directory)) return false;
+    // The immutable plan and the verified fills below fix every integral
+    // split. Only indivisible executions need an assignment by trade ID,
+    // including a verified projection whose final receiver failed to bind.
+    if (bool(parents)!=bool(replacement.parents) ||
+        (parents && *parents!=*replacement.parents)) return false;
+    if (allocations) {
+      if (!replacement.allocations) return false;
+      const auto& trades=replacement.allocations->trades;
+      for (const auto& [id,shares]:allocations->trades) {
+        const auto it=trades.find(id);
+        if (it==trades.end() || it->second!=shares) return false;
+      }
+    }
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
-        a.config_version!=version || a.max_lots!=maximum || a.opening_balance!=opening ||
+        a.config_version!=version || a.max_lots!=maximum || a.opening.balance!=opening ||
+        a.required_settlement!=settlement ||
         a.margin_per_lot!=margin || a.fee_per_lot!=fee || a.cut<cut ||
         a.last_quote<last_quote || a.quote_barrier<barrier ||
         identities.size()>model.routes.size()) return false;
@@ -565,7 +628,8 @@ struct SimulatedCounterV1::Staging {
     const auto data=[](SimulatedCounterV1& c) {
       return std::tie(c.orders_,c.storage_,c.facts_,c.events_,c.executions_,c.plans_,
                       c.intents_,c.order_ids_,c.reservations_,c.tokens_,c.quotes_,
-                      c.order_count_,c.fact_count_,c.last_source_,c.position_,c.reserved_,c.gateway_);
+                      c.order_count_,c.fact_count_,c.last_source_,c.position_,c.reserved_,
+                      c.quote_barrier_,c.receiver_ns_,c.gateway_);
     };
     auto left=data(a),right=data(b);
     left.swap(right);
@@ -627,6 +691,9 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
   } attempt{owner.healthy_,owner.session_->running};
   if (authority_.claimed_.test_and_set()) return Result::Claimed;
+  // A handoff must never silently become an independent snapshot. Only
+  // the endpoint path checks the preceding grant and its evolving bounds.
+  if (sender_ && !gateway && !receiver) return Result::Unavailable;
   const auto& a=authority_;
   auto& session=*owner.session_;
   // An issuer-bound endpoint must not carry a second, private fee policy.
@@ -635,21 +702,34 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
       a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;
   if (!covered(a,q)) return Result::Incomplete;
-  if (bool(a.receiver_restart)!=bool(receiver)) return Result::Incomplete;
+  if (bool(a.receiver_restart)!=bool(receiver) ||
+      ((gateway || receiver) && !a.receiver_barrier_ns)) return Result::Incomplete;
   if (receiver) {
     if (gateway || !a.order_count) return Result::Unavailable;
     gateway=receiver->prepare(a);
     if (!gateway) return Result::Unavailable;
   }
-  // A restored split confirms a historical allocation. Resuming the parent
-  // requires live execution state and separate authority outside this adapter.
-  if (a.parent_allocation && gateway) return Result::Unavailable;
+  if (a.parent_allocation && gateway && !a.parent_continuation) return Result::Unavailable;
   session.dense=a.strategy_directory && a.strategy_directory->range().dense;
   if (session.dense && session.undersized_order) return Result::ScopeMismatch;
   session.query_only=!gateway && a.strategy_directory;
-  if (local && !local->healthy()) return Result::PrefixConflict;
-  if (a.minimum_local_delivery && (!local || local->facts().size()<*a.minimum_local_delivery))
+  // The surviving archive and local writer have different progress.
+  // Reconcile their overlap exactly, then replay the longer prefix once.
+  // Only the local file can advance this machine's delivered counter.
+  auto prefix=local ? local->facts() : std::span<const Fact>{};
+  if ((local && !local->healthy()) ||
+      (a.minimum_local_delivery && (!local || prefix.size()<*a.minimum_local_delivery)))
     return Result::PrefixConflict;
+  if (const auto& archive=a.confirmed_delivery) {
+    if (archive->scope!=a.scope || archive->account!=a.account ||
+        archive->retired_epoch!=a.retired_epoch || !archive->through ||
+        archive->through!=archive->facts.size() ||
+        archive->facts.data()==prefix.data()) return Result::PrefixConflict;
+    const auto overlap=std::min(prefix.size(),archive->facts.size());
+    if (!std::ranges::equal(prefix.first(overlap),archive->facts.first(overlap)))
+      return Result::PrefixConflict;
+    if (archive->facts.size()>prefix.size()) prefix=archive->facts;
+  }
   if (a.order_count>owner.slots_.size() || a.trade_count>session.reports.size())
     return Result::Capacity;
   Projection model{a,{},{}};
@@ -659,9 +739,11 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (!allowance) return Result::StateMismatch;
   SimulatedCounterV1::Staging staging(a,gateway,owner.slots_.size());
   auto& counter=staging.book;
-  if (local && !model.prefix(counter,local->facts())) return Result::PrefixConflict;
+  const bool supplied=local || a.confirmed_delivery.has_value();
+  if (supplied && !model.prefix(counter,prefix)) return Result::PrefixConflict;
   if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
   cut_={a.account,a.cut,*q.position,*q.funds,*allowance};
+  Allocation::Working working;
   if (a.strategy_directory) {
     std::vector<Allocation::Order> children;
     if (a.parent_allocation) children.reserve(model.routes.size());
@@ -684,9 +766,12 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
     if (a.parent_allocation) {
       parents_=a.parent_allocation;
-      projection_=a.parent_fills ? parents_->project(children,q.trades,a.parent_fills->fills)
-                                 : parents_->project(children,q.trades);
-      if (!projection_) return Result::StateMismatch;
+      std::span<const Allocation::Evidence> evidence;
+      if (a.parent_fills) evidence=a.parent_fills->fills;
+      auto projection=parents_->project_impl(children,q.trades,evidence,
+                                             gateway ? &working : nullptr,&exact_partials_);
+      if (!projection) return Result::StateMismatch;
+      projection_=std::make_shared<const Allocation::Projection>(std::move(*projection));
     }
   }
   for (const auto& f:counter.facts()) if (f.kind==Kind::Fill) {
@@ -701,13 +786,13 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
         return Result::StateMismatch;
       owner_of_fill=&allocation->second;
     }
-    fills_.emplace(it->second->trade_id,Fill{*it->second,f,owner_of_fill});
+    if (!fills_.emplace(*it->second,Fill{f,owner_of_fill}).second) return Result::StateMismatch;
   }
   session.funded_submissions=std::min<Word>(*allowance,owner.slots_.size());
   session.restore_from_gateway=gateway!=nullptr;
   const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
                             owner.recover(counter,{},a.quote_barrier,a.last_quote);
-  if (result==Result::Ready && !a.final_cancel_rejections.empty()) {
+  if (result==Result::Ready && a.final_cancel_rejections) {
     for (const auto& r:model.routes) {
       if (!r.cancel || r.row->status!=State::Filled) continue;
       if (!owner.close_rejected_cancel(r.submit,r.cancel)) return Result::StateMismatch;
@@ -721,6 +806,18 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
   }
   if (result==Result::Ready && gateway) {
+    if (const auto& mandate=a.parent_continuation) {
+      // Use the actual restored cursor. Sparse numbering also retires
+      // potentially denied candidates. All runs were charged in full at
+      // issue, so disjoint unused slots cannot spend any working lot.
+      if (mandate->first_slot!=owner.next_slot_ || mandate->end_slot<mandate->first_slot ||
+          mandate->end_slot>owner.slots_.size()) return Result::StateMismatch;
+      for (auto i=mandate->first_slot;i<mandate->end_slot;) {
+        const auto* run=parents_->child(i);
+        if (!run) return Result::StateMismatch;
+        i=run->slot+run->count;
+      }
+    }
     // A new login can reconcile historical instances, but may not mint
     // new references in another session's pre-issued interval.
     if (!sender_ || sender_->scope_!=a.scope ||
@@ -740,13 +837,42 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
     std::unique_lock guard(sender_->lock_,std::try_to_lock);
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
+    // The original controller and its local history may both be gone.
+    // Cross-check the independent receipt before granting the first bind.
+    // Keep it through failed final binds, including retries on this cut.
+    if (const auto& rebuild=sender_->rebuild_) {
+      if (!rebuild->retained || !rebuild->retained->confirmed)
+        return Result::Incomplete;
+      const auto& proof=*rebuild->retained;
+      if (proof.scope!=a.scope || proof.account!=a.account ||
+          proof.retired_epoch!=a.retired_epoch || proof.cut!=a.cut ||
+          proof.strategy_binding!=a.issued_strategy_binding ||
+          proof.parent_binding!=a.issued_parent_binding) return Result::ScopeMismatch;
+      if (proof.last_quote!=a.last_quote || proof.quote_barrier!=a.quote_barrier ||
+          proof.receiver_ns!=a.receiver_barrier_ns) return Result::StateMismatch;
+      const auto archive=a.confirmed_delivery ? a.confirmed_delivery->facts : std::span<const Fact>{};
+      if (!std::ranges::equal(*proof.confirmed,archive))
+        return Result::PrefixConflict;
+      if (proof.nonproportional.size()!=(projection_ ? projection_->trades.size() : 0))
+        return Result::Incomplete;
+      for (const auto& [id,split]:proof.nonproportional) {
+        const auto assigned=projection_->trades.find(id);
+        if (split.trade.trade_id!=id || !find_fill(split.trade) ||
+            assigned==projection_->trades.end() || assigned->second!=split.shares)
+          return Result::StateMismatch;
+      }
+    }
     const auto prior=sender_->current_;
-    auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session);
-    if (local) grant->verified_prefix=session.prefix_size;
-    if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
+    auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session,projection_);
+    if (supplied) grant->observed_prefix=prefix.size();
+    if (a.confirmed_delivery) grant->confirmed_through=a.confirmed_delivery->through;
     Handoff handoff(prior ? prior->link.get() : nullptr);
     if (!handoff.close()) return Result::Claimed;
-    if (prior && !prior->covered_by(model,session)) return Result::StateMismatch;
+    // An existing controller can already attest the claimed local rows.
+    // A new one needs the independent originals, not just their count.
+    if ((prior && !prior->prefix_matches(counter.facts().first(prefix.size()),*grant)) ||
+        grant->confirmed_through<a.minimum_local_delivery.value_or(0)) return Result::PrefixConflict;
+    if (prior && !prior->covered_by(model,session,*grant)) return Result::StateMismatch;
     // The issuer fixes which ledger to use. Only a successful acquisition
     // establishes a new minimum term. A failed guess must not advance it.
     if (grant->receiver)
@@ -755,7 +881,16 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     // epoch. A bind failure or allocation failure cannot undo accounting.
     grant->unbound=counter.storage_;
     grant->unbound_count=counter.facts().size();
-    if (prior) grant->link=prior->link;
+    // A failed publication must not lose a clock already verified on
+    // this cut. The retired receiver may also have observed a later tick
+    // without seeing another quote, order or report.
+    if (prior) {
+      grant->link=prior->link;
+      grant->receiver_ns=std::max(grant->receiver_ns,prior->receiver_ns);
+      if (grant->link) grant->receiver_ns=std::max(grant->receiver_ns,
+          grant->link->receiver_ns.load(std::memory_order_acquire));
+    }
+    if (receiver) grant->receiver_ns=std::max(grant->receiver_ns,receiver->observed_receiver_ns_);
     sender_->current_=grant;
     std::vector<Word> references;
     if (a.strategy_directory) {
@@ -767,8 +902,13 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       }
     }
     if (!staging.target) return Result::Unavailable;
-    const auto permit=owner.connect_gateway(counter,true,a.strategy_directory,std::move(references));
+    counter.observe(grant->receiver_ns);
+    const auto permit=owner.connect_gateway(counter,true,a.strategy_directory,std::move(references),parents_);
     if (!permit) return Result::Unavailable;
+    if (a.parent_continuation) {
+      session.gateway->parent_end=a.parent_continuation->end_slot;
+      session.gateway->working_parents=std::move(working);
+    }
     staging.publish();
     if (receiver) {
       auto channel=receiver->recover(a);
@@ -778,6 +918,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
     permit_=permit;
     sender_->last_=a.exclusive_epoch;
+    sender_->rebuild_.reset();
     grant->link=session.gateway;
     handoff.link=nullptr;
     grant->unbound.reset();
@@ -841,11 +982,21 @@ std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations
   return child->shares;
 }
 
+const CounterRecoveryV1::Fill* CounterRecoveryV1::find_fill(const CounterTradeV1& trade) const noexcept {
+  const auto found=fills_.find(trade);
+  return found!=fills_.end() && found->first==trade ? &found->second : nullptr;
+}
+
 std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
   if (!account_cut(account) || !projection_) return {};
-  const auto it=fills_.find(trade.trade_id);
-  if (it==fills_.end() || it->second.trade!=trade) return {};
+  const auto* fill=find_fill(trade);
+  if (!fill || !fill->assignment) return {};
+  const auto* child=parents_->child(fill->assignment->slot);
+  if (!child) return {};
+  if (trade.lots==fill->fact.plan.lots) return child->shares;
+  const auto exact=exact_partials_.find({child->slot,trade.lots});
+  if (exact!=exact_partials_.end()) return exact->second;
   const auto found=projection_->trades.find(trade.trade_id);
   if (found==projection_->trades.end()) return {};
   return found->second;
@@ -863,16 +1014,15 @@ std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
   if (!account_cut(account) || projection_) return {};
-  const auto found=fills_.find(trade.trade_id);
-  if (found==fills_.end() || found->second.trade!=trade || !found->second.assignment) return {};
-  return found->second.assignment->strategy;
+  const auto* fill=find_fill(trade);
+  if (!fill || !fill->assignment) return {};
+  return fill->assignment->strategy;
 }
 
 std::optional<MemoryRouteFactV1> CounterRecoveryV1::known_fill(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
   if (!account_cut(account)) return {};
-  const auto it=fills_.find(trade.trade_id);
-  if (it!=fills_.end() && it->second.trade==trade) return it->second.fact;
+  if (const auto* fill=find_fill(trade)) return fill->fact;
   return {};
 }
 } // namespace gtrader::execution_projection

@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution_projection {
@@ -170,7 +171,7 @@ struct CounterAuthorityV1 {
   CounterLoginV1 login;
   std::uint64_t detail_request{};
   // Explicit cutoff evidence for responsibilities outside this model.
-  // Nonzero parents require a fully bound query-only allocation plan.
+  // Nonzero parents require a fully bound allocation plan.
   std::optional<std::uint64_t> parent_orders,unsettled_adjustments,missing_originals;
   // The authority owns the mapping at the same cut. Never join a separate
   // caller-supplied vector just because the number of rows is the same.
@@ -194,16 +195,51 @@ struct CounterAuthorityV1 {
     std::vector<CounterParentAllocationV1::Evidence> fills;
   };
   std::optional<SplitBatch> parent_fills;
-  // Indexed by the independently recorded cancel request ID.
-  std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
+  // Independent strategy/OMS mandate for this cut and replacement sender.
+  // Only the original child slots in [first_slot,end_slot) are executable.
+  // An empty interval permits protection of working orders only. A plan,
+  // a query result or remaining demand alone never grants dispatch rights.
+  struct ParentContinuation {
+    std::string parent_binding;
+    strategy_sim::StrategyIntentConfigV1 strategy;
+    std::uint64_t cut{},exclusive_epoch{},last_quote{},quote_barrier{},first_slot{},end_slot{};
+  };
+  std::optional<ParentContinuation> parent_continuation;
+  // The issuer re-attests the whole set at each cut, including unchanged
+  // final decisions. Never relabel a prior response at observation time.
+  struct CancelRejectionBatch {
+    CounterAccountV1 account;
+    std::uint64_t cut{};
+    bool complete{};
+    std::map<std::uint64_t,CounterCancelRejectionV1> by_request;
+  };
+  std::optional<CancelRejectionBatch> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
   std::array<std::uint64_t,4> query_requests{};
   // Independent mappings for exactly the 9..20 byte keys not encoded by rule.
   CounterTradeIdRuleV1 trade_id_rule{CounterTradeIdRuleV1::Explicit};
   std::map<std::string,std::uint64_t> extended_trade_ids;
-  bool old_sender_isolated{},exclusive{},zero_opening{},final_cut{};
+  bool old_sender_isolated{},exclusive{},final_cut{};
   std::uint64_t request_count{},order_count{},trade_count{},last_quote{},quote_barrier{};
+  // For dispatch, the independent issuer must supply a nonzero lower
+  // bound on the receiver clock for this account, cut and sender change.
+  // Use the revoked receiver's observation or a trusted time sampled
+  // after isolation in the same clock domain. Never infer it from quotes.
+  std::uint64_t receiver_barrier_ns{};
+  // A known minimum for this machine's journal still requires that file.
+  // A count alone cannot certify its contents when issuing a new permit.
   std::optional<std::uint64_t> minimum_local_delivery;
+  // Independent archive at the handoff. The issuer attests the count
+  // separately from the borrowed, immutable, ordered records. A missing
+  // archive is allowed only when no independent confirmation is claimed.
+  // Never construct this from the candidate local file or the new query.
+  struct DeliveryArchive {
+    MemoryScopeV1 scope;
+    CounterAccountV1 account;
+    std::uint64_t retired_epoch{},through{};
+    std::span<const MemoryRouteFactV1> facts;
+  };
+  std::optional<DeliveryArchive> confirmed_delivery;
   // Independent evidence at this same account cut. The local lease term
   // is separate from the sender epochs and from the report stream epoch.
   // A closed prior stream includes all reports through the query barrier.
@@ -213,11 +249,42 @@ struct CounterAuthorityV1 {
   };
   std::optional<ReceiverRestart> receiver_restart;
   std::uint64_t max_lots{},margin_per_lot{};
-  // Missing settlement terms do not authorize an empty balance or a fee waiver.
-  std::optional<std::uint64_t> opening_balance,fee_per_lot;
+  // The issuer pins the prior settlement and its last included adjustment.
+  // Zero explicitly covers an empty adjustment stream. The settlement
+  // service supplies a final balance, never a delta for trading to apply.
+  struct SettlementCut {
+    std::uint64_t closed_day{},batch{};
+    std::optional<std::uint64_t> adjusted_through;
+    bool operator==(const SettlementCut&) const=default;
+  };
+  SettlementCut required_settlement;
+  struct Opening {
+    CounterAccountV1 account;
+    SettlementCut coverage;
+    std::optional<std::uint64_t> balance;
+    bool final{},flat{};
+  };
+  Opening opening;
+  std::optional<std::uint64_t> fee_per_lot;
 private:
   friend class CounterRecoveryV1;
   std::atomic_flag claimed_{};
+};
+
+// Independent originals for a replacement controller at a closed account
+// cut. No borrowed query rows or local-path pointers may survive here.
+struct CounterControllerCutV1 {
+  MemoryScopeV1 scope;
+  CounterAccountV1 account;
+  std::uint64_t retired_epoch{},cut{},last_quote{},quote_barrier{},receiver_ns{};
+  std::string strategy_binding,parent_binding;
+  // An explicit empty prefix differs from unknown. Pin every original row.
+  std::optional<std::vector<MemoryRouteFactV1>> confirmed;
+  struct Split {
+    CounterTradeV1 trade;
+    std::vector<CounterParentAllocationV1::Share> shares;
+  };
+  std::map<std::string,Split> nonproportional;
 };
 
 // One cold-start authority per simulated scope, held across handoffs.
@@ -231,8 +298,16 @@ class CounterSendFenceV1 {
   std::uint64_t last_;
   std::shared_ptr<Grant> current_;
 public:
-  CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender)
+  // Require an explicit choice. An absent replacement receipt cannot
+  // accidentally select the original issuer's bootstrap policy.
+  struct OriginalIssuer {};
+  struct RebuiltIssuer { std::optional<CounterControllerCutV1> retained; };
+  CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender,OriginalIssuer)
       :scope_(scope),last_(last_sender) {}
+  CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender,RebuiltIssuer source)
+      :scope_(scope),last_(last_sender),rebuild_(std::move(source)) {}
+private:
+  std::optional<RebuiltIssuer> rebuild_;
 };
 
 class CounterRecoveryV1 {
@@ -242,26 +317,37 @@ class CounterRecoveryV1 {
   std::optional<FencedCounterV1::Channel> channel_;
   std::uint64_t owner_id_{};
   using Allocation=CounterParentAllocationV1;
-  std::optional<Allocation::Projection> projection_;
+  std::shared_ptr<const Allocation::Projection> projection_;
   std::shared_ptr<const Allocation> parents_;
+  Allocation::ExactPartials exact_partials_;
   struct Assignment { std::string venue; CounterStrategyInstanceV1 strategy; std::uint64_t slot; };
   std::map<CounterClientKeyV1,Assignment> assignments_;
+  struct ByTradeId {
+    bool operator()(const CounterTradeV1& a,const CounterTradeV1& b) const noexcept {
+      return a.trade_id<b.trade_id;
+    }
+  };
   struct Fill {
-    CounterTradeV1 trade;
     MemoryRouteFactV1 fact;
     const Assignment* assignment{};
   };
   CounterAccountCutV1 cut_;
-  std::map<std::string,Fill> fills_;
+  // Own the unchanged query row once. Identity selects the candidate,
+  // then find_fill checks every field before any replay or allocation.
+  std::map<CounterTradeV1,Fill,ByTradeId> fills_;
+  [[nodiscard]] const Fill* find_fill(const CounterTradeV1&) const noexcept;
   std::atomic<bool> ready_{};
 public:
   explicit CounterRecoveryV1(CounterAuthorityV1& authority) :authority_(authority) {}
-  // Required for binding a new endpoint. A query-only projection never
-  // receives a permit or consumes a sender generation.
+  // This overload requires a new endpoint at restore. For an independent
+  // snapshot use the authority-only overload, which cannot issue a permit
+  // or consume a sender generation.
   CounterRecoveryV1(CounterAuthorityV1& authority,CounterSendFenceV1& sender)
       :authority_(authority),sender_(&sender) {}
   // A missing file is a caller-declared absence of local evidence. An
   // existing but invalid sidecar must be passed through and will fail.
+  // A separately confirmed archive can seed pending work on a fresh disk,
+  // but cannot fulfill a mandatory local minimum or erase a conflict.
   // A leased restart uses the receiver's sole private venue. Never supply
   // a second gateway or omit the receiver when the proof requires it.
   [[nodiscard]] MemoryRecoveryV1 restore(InMemoryExecutionV1& owner,

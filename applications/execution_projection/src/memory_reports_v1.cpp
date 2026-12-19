@@ -30,7 +30,8 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
     :identity(next_session()),scope(identity),strategy(configuration),maximum(max_lots),initial_event(initial),
      backlog(capacity,policy.high_water,policy.low_water),routes(std::make_shared<std::vector<Route>>(slots)),
      reports(slots*(strategy.lots+2)),plan_slots(slots),command_events(slots*2),
-     report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version) {}
+     report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version),
+     consume_throttled_quotes(policy.consume_throttled_quotes) {}
 
 InMemoryExecutionV1::Session::Route* InMemoryExecutionV1::Session::find(Word id) noexcept {
   const auto slot=plan_slots.find({id});
@@ -51,7 +52,7 @@ std::optional<Word> InMemoryExecutionV1::reserved_lots() const noexcept {
   return state_.reserved_lots(scope_);
 }
 
-Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
+Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output,const Fact*& original) noexcept {
   output={};
   if (owner_!=std::this_thread::get_id()) return Status::WrongThread;
   if (!healthy() || !session_ || !session_->running || !id) return Status::Unavailable;
@@ -64,7 +65,7 @@ Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
   if (order.cancel_request_id || !route->credits()) return Status::Unavailable;
   if (s.command_events.find({id})) return Status::Unavailable;
   const auto& p=order.submit.plan;
-  Fact request{0,Kind::CancelRequest,p,order.submit.quote_sequence,0,id,0,id};
+  const auto request=MemoryGatewayV1::Request{&order.submit,id,{}}.fact();
   if (!s.backlog.reserve_protected(1)) {
     s.isolated=true;
     return Status::ReconcileRequired;
@@ -80,6 +81,7 @@ Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
     healthy_.store(false,std::memory_order_release);
     return Status::Faulted;
   }
+  original=&order.submit;
   output=request;
   return Status::CancelRequested;
 }
@@ -197,6 +199,17 @@ Status InMemoryExecutionV1::try_report(const MemoryScopeV1& source,const Fact& f
   if (!s.backlog.publish(f)) {
     healthy_.store(false,std::memory_order_release);
     return Status::Faulted;
+  }
+  // Publication of a gateway report requires an empty request queue.
+  // Until the owner catches up, new offers return Backpressure. Preserve
+  // the fill and the right to cancel even if its split now needs evidence.
+  // A fresh child uses the issued shares. A restored partial child also
+  // carries its verified balances. Both require an unambiguous allocation.
+  if (auto* link=s.gateway.get(); f.kind==Kind::Fill && link && link->parents &&
+      !s.isolated && !link->parents->attribute(
+          f.plan.order_id-link->directory->range().first_order,f.lots,link->working_parents)) {
+    if (!s.first_anomaly) s.first_anomaly=f;
+    s.isolated=true;
   }
   return Status::ReportApplied;
 }

@@ -139,11 +139,15 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window protected_reports.*open(at|at2)?\(.*"/dev/null"' isolated-injected-trace.log
           python3 tools/check_grc2_hot_path_trace.py --binary "$binary" --reports
-      - name: Trace order, cancel and report windows after receiver restart
+      - name: Trace order, cancel and report windows after receiver restart and on direct leases
         if: runner.os == 'Linux'
         run: |
-          python3 tools/check_receiver_restart_v1.py build/gtrader_counter_dense_recovery_v1_test
-          python3 tools/check_receiver_restart_v1.py "$RUNNER_TEMP/memory-delivery/build/gtrader_counter_dense_recovery_v1_test"
+          for dir in build "$RUNNER_TEMP/memory-delivery/build"; do
+            python3 -B tools/check_receiver_restart_v1.py \
+              "$dir/gtrader_counter_dense_recovery_v1_test" \
+              "$dir/gtrader_counter_parent_resume_v1_test" \
+              "$dir/gtrader_leased_counter_v1_test"
+          done
       - name: Trace Trading Application Host poll
         if: runner.os == 'Linux'
         run: |

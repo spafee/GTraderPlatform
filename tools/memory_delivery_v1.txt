@@ -55,6 +55,7 @@ tests/counter_host_loss_v1_test.py
 tests/counter_live_query_v1.hpp
 tests/counter_live_takeover_v1_test.py
 tests/counter_parent_allocation_v1_test.cpp
+tests/counter_parent_resume_v1_test.cpp
 tests/counter_recovery_v1_test.cpp
 tests/counter_strategy_directory_v1_test.cpp
 tests/counter_strategy_takeover_v1_test.py
@@ -78,6 +79,8 @@ tests/memory_sidecar_v1_test.cpp
 tests/memory_thread_io.hpp
 tests/protected_backlog_v1_test.cpp
 tests/quote_capacity_v1_test.cpp
+tests/sidecar_sync_parser_test.py
 tests/simulated_counter_v1_test.cpp
 tests/simulated_epoch_fence_v1_test.cpp
 tests/simulated_receiver_lease_v1_test.cpp
+tools/verify_sidecar_sync_v1.py

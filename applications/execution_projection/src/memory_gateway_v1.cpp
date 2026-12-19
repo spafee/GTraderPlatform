@@ -90,8 +90,9 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
       venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum) return {};
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
                                                slots_.size(),session_->reports.size());
+  link->routes=session_->routes;
   if (directory && directory->range().pooled!=bool(parents)) return {};
-  if (parents && (!directory || claimed || !parents->fits(*directory,session_->strategy.lots)))
+  if (parents && (!directory || !parents->fits(*directory,session_->strategy.lots)))
     return {};
   if (directory) {
     if ((directory->range().dense && session_->undersized_order) ||
@@ -99,6 +100,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
                                     session_->strategy.max_sequence,slots_)) return {};
     if (!claimed) references.resize(slots_.size());
     if (references.size()!=slots_.size()) return {};
+    link->parent_end=claimed ? 0 : slots_.size();
     link->parents=std::move(parents);
     link->directory=std::move(directory);
     link->references=std::move(references);
@@ -121,6 +123,9 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
   } else if (!venue.reserve_blank(slots_.size(),slots_.size()*(session_->strategy.lots+4))) return {};
   link->last_quote=session_->quote_base;
   link->quote_barrier=session_->quote_barrier;
+  // Preserve the floor even if this generation never binds a receiver.
+  link->receiver_ns.store(venue.receiver_ns_,std::memory_order_relaxed);
+  venue.quote_barrier_=session_->quote_barrier;
   session_->dense=link->directory && link->directory->range().dense;
   link->facts=venue.storage_;
   venue.gateway_=link;
@@ -183,13 +188,15 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
   request={};
   if (!on_owner_thread()) return Status::WrongThread;
   if (session_ && session_->query_only) return Status::Unavailable;
+  const Fact* original=nullptr;
   const auto execute=[&] {
-    if (!quote) return cancel(now_or_plan,id,request);
+    if (!quote) return cancel(now_or_plan,id,request,original);
     // Check the next child only for a new trading decision. A quiet or
     // repeated quote must not require a new parent or consume its slot.
     const auto* link=session_ ? session_->gateway.get() : nullptr;
     const bool allowed=!link || !link->parents ||
-        (input && link->parents->allows(next_slot_,input->instance,session_->strategy.lots));
+        (input && next_slot_<link->parent_end &&
+         link->parents->allows(next_slot_,input->instance,session_->strategy.lots));
     return decide(*quote,now_or_plan,&request,allowed);
   };
   if (!session_ || !session_->gateway) return input ? Status::Unavailable : execute();
@@ -211,9 +218,11 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
   Status result=Status::Backpressure;
   if (link.published.load(std::memory_order_acquire)==session_->report_count &&
       link.requests.try_reserve()==Queue::Ok) {
+    // The evaluator can consume a valid observation even when a parent
+    // mandate bars the resulting decision. Never let a later grant reuse it.
+    const auto observed=evaluator_.seen_count();
     result=execute();
-    if (quote && (result==Status::HandedOff || result==Status::NoSignal ||
-                  result==Status::RiskRejected)) {
+    if (quote && evaluator_.seen_count()!=observed) {
       link.last_quote=quote->sequence;
       link.quote_barrier=quote->receive_time_ns;
     }
@@ -234,9 +243,21 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
         return Status::ReconcileRequired;
       }
     }
-    if (send ? (link.requests.emplace_reserved(request)!=Queue::Ok ||
-                link.requests.publish_reserved()!=Queue::Ok)
-             : link.requests.abort_reserved()!=Queue::Ok) {
+    MemoryDispatchTimeV1 timing{};
+    if (send && quote)
+      timing={quote->exchange_time_ns,quote->receive_time_ns,now_or_plan,
+              session_->strategy.max_age_ns};
+    const auto enqueue=[&] {
+      // The owner never reuses a route. Only its immutable submit crosses
+      // threads, never the mutable status, balances or cancel state.
+      if (quote) original=&(*session_->routes)[next_slot_-1].order.submit;
+      if (!original || link.issued>=link.commands.size()) return false;
+      auto& command=link.commands[link.issued++];
+      command={original,request.cancel_request_id,timing};
+      return link.requests.emplace_reserved(&command)==Queue::Ok &&
+             link.requests.publish_reserved()==Queue::Ok;
+    };
+    if (send ? !enqueue() : link.requests.abort_reserved()!=Queue::Ok) {
       link.turn.store(Turn::Lost);
       session_->isolated=true;
       request={};
@@ -260,32 +281,64 @@ SimulatedCounterV1::~SimulatedCounterV1() {
          !gateway_->turn.compare_exchange_weak(turn,Turn::Gone)) {}
 }
 
-bool SimulatedCounterV1::try_receive(Fact& received,std::uint64_t* reference) noexcept {
+SimulatedCounterV1::Receive SimulatedCounterV1::try_receive(std::uint64_t now_ns,Fact& received,
+    std::uint64_t* reference,MemoryDispatchTimeV1* origin) noexcept {
   received={};
   if (reference) *reference=0;
+  if (origin) *origin={};
   runtime::HotPathIoScopeV1 hot;
   auto open=State::Open;
-  if (!state_.compare_exchange_strong(open,State::Busy)) return false;
-  const bool accepted=receive_owned(received,reference);
+  if (!state_.compare_exchange_strong(open,State::Busy))
+    return open==State::Busy ? Receive::Busy : Receive::Rejected;
+  const auto result=receive_owned(now_ns,received,reference,origin,0,false);
   state_.store(State::Open);
-  return accepted;
+  return result;
 }
 
-bool SimulatedCounterV1::receive_owned(Fact& received,std::uint64_t* reference) noexcept {
-  const auto* item=gateway_ && gateway_->on_receiver() && gateway_->sender_alive.load() &&
-                   gateway_->turn.load()!=Turn::Lost ? gateway_->requests.front().value : nullptr;
-  if (!item || bool(gateway_->directory)!=bool(reference)) return false;
+SimulatedCounterV1::Receive SimulatedCounterV1::receive_owned(std::uint64_t now_ns,
+    Fact& received,std::uint64_t* reference,MemoryDispatchTimeV1* origin,
+    std::uint64_t last_quote,bool isolated) noexcept {
+  if (!gateway_ || !gateway_->on_receiver() || !gateway_->sender_alive.load())
+    return Receive::Rejected;
+  const auto phase=gateway_->turn.load();
+  if (phase==Turn::Lost) return Receive::Rejected;
+  // Only drained links can retire. A stale poll must not move the floor
+  // after retirement, including while the next bind is being retried.
+  if (phase==Turn::Retired || phase==Turn::Closed) return Receive::Empty;
+  if (now_ns>receiver_ns_) {
+    observe(now_ns);
+    if (gateway_->query_bound) gateway_->receiver_ns.store(now_ns,std::memory_order_release);
+  }
+  const auto* head=gateway_->requests.front().value;
+  if (!head) return Receive::Empty;
+  const auto* item=*head;
+  if (bool(gateway_->directory)!=bool(reference)) return Receive::Rejected;
   auto& link=*gateway_;
-  const auto request=*item;
+  const auto request=item->fact();
+  const auto timing=item->timing;
+  // A later quote can already have advanced the producer's feed watermark.
+  // Check the immutable time of this offer, never that moving watermark.
+  using Kind=MemoryRouteKindV1;
+  if ((request.kind==Kind::Submit && (isolated || link.disputed.load() ||
+          link.conflict || request.quote_sequence<=last_quote || !fresh(timing,now_ns))) ||
+      (request.kind==Kind::CancelRequest && !plans_.find({request.plan.plan_id}))) {
+    // Retire only the delivery. The owner keeps its evidence and exposure.
+    // Cancels of accepted orders and their reports must be able to follow.
+    link.disputed.store(true);
+    if (link.requests.discard_front()==Queue::Ok) return Receive::Isolated;
+    link.turn.store(Turn::Lost);
+    return Receive::Rejected;
+  }
   const auto slot=reference ? request.plan.order_id-link.directory->range().first_order : 0;
   const bool valid=!reference || (slot<link.references.size() && link.references[slot]);
   const bool accepted=valid && append(request) && link.requests.discard_front()==Queue::Ok;
   if (accepted) {
     received=request;
     if (reference) *reference=link.references[slot];
+    if (origin) *origin=timing;
   }
   else link.turn.store(Turn::Lost);
-  return accepted;
+  return accepted ? Receive::Accepted : Receive::Rejected;
 }
 
 } // namespace gtrader::execution_projection
