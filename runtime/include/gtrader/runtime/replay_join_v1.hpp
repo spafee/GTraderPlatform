@@ -1,0 +1,140 @@
+#pragma once
+
+#include <gtrader/runtime/owner_replay_v1.hpp>
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+namespace gtrader::runtime {
+
+// A logical identity may be delivered repeatedly. The owner generation
+// and one-based local ordinal identify an exact delivery of that event.
+struct ReplayDeliveryV1 {
+  EventIdentityV1 identity{};
+  std::uint64_t generation{},ordinal{};
+  bool operator==(const ReplayDeliveryV1&) const=default;
+};
+
+// Recorded at the join, never reconstructed by sorting clocks or sequences.
+// A nonzero envelope causation_id requires an explicit earlier delivery.
+struct ReplayJoinTurnV1 {
+  std::uint64_t order{};
+  ReplayDeliveryV1 delivery{};
+  std::optional<ReplayDeliveryV1> cause{};
+};
+
+template<class Input,class Observation> struct ReplayPartitionV1 {
+  ReplayScopeV1 requested{};
+  ReplayCutV1 cut{};
+  std::span<const OwnerRecordV1<Input,Observation>> rows{};
+};
+
+struct ReplayJoinDifferenceV1 {
+  std::uint64_t order{},partition{},ordinal{};
+  std::string_view field{};
+  explicit operator bool() const noexcept { return !field.empty(); }
+};
+
+// Offline, one tenant and one pinned generation per partition. The caller
+// supplies the required partition set, independent cuts and trusted join log.
+// This closed interval cannot infer an external cause or a generation handoff.
+// Each owner's clock remains local. Structural errors reject the entire plan
+// before any domain callback. Ordinary output differences stop on that turn.
+template<class Input,class Observation> class ReplayJoinV1 {
+  using U=std::uint64_t;
+  using Partition=ReplayPartitionV1<Input,Observation>;
+  std::map<U,OwnerReplayV1<Input,Observation>> owners_;
+  std::vector<ReplayDeliveryV1> plan_;
+  std::size_t next_{};
+  ReplayJoinDifferenceV1 error_{};
+
+  ReplayJoinDifferenceV1 prepare(std::span<const Partition> partitions,
+                                 std::span<const ReplayJoinTurnV1> turns) {
+    if (partitions.size()<2) return {0,0,0,"partitions"};
+    struct Cursor {
+      const Partition& source;
+      U consumed{};
+    };
+    std::map<U,Cursor> cursors;
+    for (const auto& p:partitions) {
+      const auto key=p.requested.partition;
+      if (p.requested.tenant!=partitions.front().requested.tenant ||
+          !cursors.emplace(key,Cursor{p}).second) return {0,key,0,"partition"};
+      auto& owner=owners_.try_emplace(key,p.requested,p.cut,p.rows).first->second;
+      if (const auto issue=owner.difference()) return {0,key,issue.ordinal,issue.field};
+    }
+
+    // The same child event cannot change its causal parent on redelivery.
+    // Tenant and generation are fixed by the partition set above.
+    std::map<std::tuple<U,U,U>,std::optional<ReplayDeliveryV1>> parents;
+    for (const auto& turn:turns) {
+      const auto& delivery=turn.delivery;
+      const auto& id=delivery.identity;
+      const auto reject=[&](std::string_view field) {
+        return ReplayJoinDifferenceV1{plan_.size()+1,id.partition_key,delivery.ordinal,field};
+      };
+      if (turn.order!=plan_.size()+1) return reject("join_order");
+      const auto found=cursors.find(id.partition_key);
+      if (found==cursors.end()) return reject("partition");
+      auto& cursor=found->second;
+      const auto& p=cursor.source;
+      if (delivery.generation!=p.requested.generation || delivery.ordinal!=cursor.consumed+1 ||
+          cursor.consumed>=p.rows.size()) return reject("delivery");
+      const auto& event=p.rows[cursor.consumed].event;
+      if (identity_of(event)!=id) return reject("identity");
+      if (static_cast<bool>(event.causation_id)!=turn.cause.has_value())
+        return reject("causation_id");
+      if (turn.cause) {
+        const auto& parent=*turn.cause;
+        const auto prior=cursors.find(parent.identity.partition_key);
+        if (prior==cursors.end() || !parent.ordinal || parent.ordinal>prior->second.consumed)
+          return reject("cause_order");
+        const auto& origin=prior->second.source;
+        if (parent.generation!=origin.requested.generation ||
+            parent.identity.event_id!=event.causation_id ||
+            parent.identity!=identity_of(origin.rows[parent.ordinal-1].event))
+          return reject("cause_identity");
+      }
+      const auto key=std::tuple{id.partition_key,id.producer_id,id.event_id};
+      const auto [it,fresh]=parents.emplace(key,turn.cause);
+      if (!fresh && it->second!=turn.cause) return reject("cause_changed");
+      ++cursor.consumed;
+      plan_.push_back(delivery);
+    }
+    for (const auto& [partition,cursor]:cursors) {
+      if (cursor.consumed!=cursor.source.cut.attempted)
+        return {plan_.size()+1,partition,cursor.consumed+1,"join_coverage"};
+    }
+    return {};
+  }
+
+public:
+  ReplayJoinV1(std::span<const Partition> partitions,std::span<const ReplayJoinTurnV1> turns) {
+    error_=prepare(partitions,turns);
+  }
+  ReplayJoinV1(const ReplayJoinV1&)=delete;
+  ReplayJoinV1& operator=(const ReplayJoinV1&)=delete;
+  [[nodiscard]] ReplayJoinDifferenceV1 difference() const noexcept { return error_; }
+  [[nodiscard]] bool complete() const noexcept { return !error_ && next_==plan_.size(); }
+  // A shared isolated domain can route apply/duplicate by envelope.partition_key.
+  template<class Domain> bool step(Domain& domain) {
+    if (error_ || complete()) return false;
+    const auto& d=plan_[next_];
+    error_={next_+1,d.identity.partition_key,d.ordinal,"transition"};
+    auto& owner=owners_.at(d.identity.partition_key);
+    if (!owner.step(domain)) {
+      if (const auto issue=owner.difference()) error_.field=issue.field;
+      return false;
+    }
+    ++next_;
+    error_={};
+    return true;
+  }
+};
+
+} // namespace gtrader::runtime

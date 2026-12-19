@@ -4,6 +4,8 @@
 #include <gtrader/runtime/event_envelope.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <thread>
 #include <type_traits>
@@ -39,6 +41,15 @@ template<class Input,class Observation> struct OwnerRecordV1 {
 };
 
 struct BusinessClockV1 {
+  // Capture once per owner turn. Production timers and simulated timers
+  // use the same clock interface, never a playback speed multiplier.
+  static BusinessClockV1 steady() noexcept {
+    return {nullptr,[](const void*) noexcept {
+      using namespace std::chrono;
+      return static_cast<std::uint64_t>(duration_cast<nanoseconds>(
+          steady_clock::now().time_since_epoch()).count());
+    }};
+  }
   const void* context;
   std::uint64_t (*read)(const void*) noexcept;
   std::uint64_t now_ns() const noexcept { return read(context); }
@@ -51,6 +62,8 @@ template<class Input,class Observation> class OwnerRecorderV1 {
   static_assert(std::is_trivially_copyable_v<Record>);
   BoundedSpscQueueV1<Record> queue_;
   ReplayCutV1 cut_;
+  std::atomic<bool> wrong_owner_{false};
+  static_assert(std::atomic<bool>::is_always_lock_free);
   const std::thread::id owner_=std::this_thread::get_id();
 public:
   OwnerRecorderV1(ReplayScopeV1 scope,std::size_t capacity):queue_(capacity),cut_{scope} {
@@ -58,7 +71,10 @@ public:
   }
   [[nodiscard]] bool record(EventEnvelopeV1 event,std::uint64_t source_ns,
       std::uint64_t owner_ns,Input input,Observation observed) noexcept {
-    if (owner_!=std::this_thread::get_id()) return false;
+    if (owner_!=std::this_thread::get_id()) {
+      wrong_owner_.store(true,std::memory_order_relaxed);
+      return false;
+    }
     if (cut_.attempted==UINT64_MAX) {
       cut_.first_loss=cut_.first_loss ? cut_.first_loss : UINT64_MAX;
       return false;
@@ -70,7 +86,11 @@ public:
     cut_.first_loss=n;
     return false;
   }
-  [[nodiscard]] ReplayCutV1 cut() const noexcept { return cut_; }
+  [[nodiscard]] ReplayCutV1 cut() const noexcept {
+    auto result=cut_;
+    if (wrong_owner_.load(std::memory_order_relaxed)) result.first_loss=1;
+    return result;
+  }
   [[nodiscard]] bool bind_archive() noexcept {
     return queue_.bind_consumer()==QueueStatusV1::Ok;
   }
@@ -96,11 +116,14 @@ template<class Input,class Observation> class OwnerReplayV1 {
   ReplayDifferenceV1 validate(ReplayScopeV1 requested,ReplayCutV1 cut) {
     if (!requested.valid() || requested!=cut.scope) return {1,"scope"};
     if (cut.first_loss) return {cut.first_loss,"loss"};
-    if (!cut.attempted || rows_.size()!=cut.attempted)
-      return {std::min<std::uint64_t>(rows_.size(),cut.attempted)+1,"coverage"};
+    if (!cut.attempted) return {1,"coverage"};
     using Key=std::tuple<std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t>;
     std::map<Key,std::size_t> seen;
+    // Source order may differ from the order of consumption. A given
+    // source slot must still correspond to a single logical identity.
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> source;
     for (std::size_t i=0;i<rows_.size();++i) {
+      if (i>=cut.attempted) return {i+1,"coverage"};
       const auto& r=rows_[i];
       const auto& e=r.event;
       if (r.version!=1) return {i+1,"version"};
@@ -108,7 +131,13 @@ template<class Input,class Observation> class OwnerReplayV1 {
           e.partition_key!=requested.partition) return {i+1,"envelope"};
       if (r.ordinal!=i+1) return {i+1,"ordinal"};
       if (i && r.owner_ns<rows_[i-1].owner_ns) return {i+1,"owner_ns"};
+      if constexpr (requires { r.input.matches_source(e,r.source_ns); }) {
+        if (!r.input.matches_source(e,r.source_ns)) return {i+1,"source"};
+      }
       const auto id=identity_of(e);
+      const auto slot=std::pair{e.producer_id,e.producer_sequence};
+      const auto [origin,inserted]=source.emplace(slot,e.event_id);
+      if (!inserted && origin->second!=e.event_id) return {i+1,"producer_sequence"};
       auto [it,fresh]=seen.emplace(Key{id.tenant_id,id.producer_id,id.partition_key,id.event_id},i);
       if (!fresh) {
         const auto& prior=rows_[it->second];
@@ -119,6 +148,7 @@ template<class Input,class Observation> class OwnerReplayV1 {
       }
       duplicate_.push_back(!fresh);
     }
+    if (rows_.size()<cut.attempted) return {rows_.size()+1,"coverage"};
     return {};
   }
 public:
@@ -138,7 +168,14 @@ public:
     const auto& r=rows_[next_];
     now_=r.owner_ns;
     error_={r.ordinal,"transition"};
-    if (!duplicate_[next_] && !domain.apply(r.event,r.input,clock())) return false;
+    if (duplicate_[next_]) {
+      // A later redelivery can advance time or emit a Replay observation.
+      // Never accept an old observation simply because the event was seen.
+      error_.field="duplicate";
+      if constexpr (requires { domain.duplicate(r.event,r.input,clock()); }) {
+        if (!domain.duplicate(r.event,r.input,clock())) return false;
+      } else return false;
+    } else if (!domain.apply(r.event,r.input,clock())) return false;
     const std::string_view field=domain.compare(r.expected);
     if (!field.empty()) {
       error_.field=field;

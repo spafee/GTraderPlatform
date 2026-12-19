@@ -221,7 +221,13 @@ cannot detect a missing tail. No on-disk format or durability is implied.
 OwnerReplayV1 validates an owned copy against the independent cut before
 dispatch. Owner ordinals govern equal timestamps. Producer sequences cannot
 order different producers. The first delivery per EventIdentityV1 calls
-apply(event,input,clock), repeats only check the observation. Domain input
+apply(event,input,clock). Repeats require duplicate(event,input,clock) and
+verify the new time and observation without posting the fill twice. A missing
+duplicate handler stops at that ordinal. The source timestamp must remain
+unchanged on redelivery. A producer sequence identifies a single event
+within this partition and generation. When supplied, input.matches_source
+checks the source fields before dispatch. Use only value-owned inputs and
+observations with no pointers or borrowed storage. Domain input
 equality must cover all logical payload fields. compare(expected) returns
 an empty string_view on success or a field name with static lifetime.
 The expected output is never dispatched as an input. Use one fresh domain
@@ -242,3 +248,17 @@ c++ -std=c++20 -O3 -pthread -Iinclude tests/owner_record_cost_v1.cpp -o /tmp/own
 
 This version does not verify source completeness upstream of the owner,
 cross-partition joins, snapshot identity or persisted archive integrity.
+
+BusinessClockV1::steady() samples the local monotonic clock in nanoseconds.
+Replay tests use the same interface with recorded times and no wall-clock
+sleeps. replay_timer_v1 exercises a configuration change, two competing
+completion ports and a deadline near the maximum timestamp.
+
+ReplayJoinV1 accepts an independently selected set of owner streams and an
+explicit sequence of join turns. Every turn names a delivery by full event
+identity, generation and local ordinal. A causal edge must point to an earlier
+delivery within the interval. The closed interval supports one generation
+per partition for a single tenant. A missing parent, changed causal edge,
+foreign tenant, repeated turn or incomplete input prevents dispatch. Owner
+clocks remain local. The caller must preserve the original join turns and
+source coverage. A matching terminal state alone cannot prove their order.

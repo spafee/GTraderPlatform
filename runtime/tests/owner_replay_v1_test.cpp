@@ -80,6 +80,10 @@ struct Domain {
     ready=true;
     return loop.tick().completions==1 && !ready;
   }
+  bool duplicate(EventEnvelopeV1,Input,BusinessClockV1 clock) {
+    view.now=clock.now_ns();
+    return true;
+  }
   std::string_view compare(View expected) const {
     if (view.now!=expected.now) return "now";
     if (view.sent!=expected.sent) return "sent";
@@ -152,6 +156,9 @@ void scenario(bool reverse) {
   assert(divergence.difference().ordinal==3 && divergence.difference().field=="reserved");
   assert(!divergence.step(isolated));
   bad=rows;
+  bad.erase(bad.begin()+1);
+  assert(Replay(scope,cut,bad).difference().ordinal==2);
+  bad=rows;
   bad.pop_back();
   assert(Replay(scope,cut,bad).difference().field=="coverage");
   bad=rows;
@@ -162,10 +169,19 @@ void scenario(bool reverse) {
   assert(Replay(scope,cut,bad).difference().field=="owner_ns");
   rows.push_back(rows.back());
   rows.back().ordinal=++cut.attempted;
+  ++rows.back().owner_ns;
+  Replay stale(scope,cut,rows);
+  Domain old;
+  stale.advance(old,100);
+  assert(stale.difference().ordinal==7 && stale.difference().field=="now");
+  rows.back().expected.now=rows.back().owner_ns;
   Replay repeated(scope,cut,rows);
   Domain once;
   repeated.advance(once,100);
   assert(repeated.complete() && once.view.cancelled==4);
+  ++rows.back().event.event_id;
+  assert(Replay(scope,cut,rows).difference().field=="producer_sequence");
+  --rows.back().event.event_id;
   rows.back().input.lots++;
   assert(Replay(scope,cut,rows).difference().field=="identity");
 }
@@ -192,6 +208,14 @@ void concurrent_archive() {
 }
 
 int main() {
+  const auto clock=BusinessClockV1::steady();
+  const auto before=clock.now_ns();
+  assert(clock.now_ns()>=before);
+  Recorder wrong(scope,2);
+  assert(wrong.record({1,1,7,10,1},0,1,{},{}));
+  std::thread other([&]{ assert(!wrong.record({2,1,7,10,2},0,2,{},{})); });
+  other.join();
+  assert(wrong.cut().first_loss==1);
   concurrent_archive();
   scenario(false);
   scenario(true);

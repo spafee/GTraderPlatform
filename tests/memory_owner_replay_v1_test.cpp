@@ -7,6 +7,9 @@
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 
 #include <array>
+#include <cstdlib>
+#include <fcntl.h>
+#include "memory_thread_io.hpp"
 #include <thread>
 
 namespace {
@@ -26,6 +29,22 @@ struct Input {
   Action action{};
   U lots{};
   strategy_sim::NormalizedTopOfBookV1 quote{};
+  Fact report{};
+  U source_ns{};
+  bool matches_source(const EventEnvelopeV1& e,U time) const {
+    if (source_ns!=time || e.correlation_id!=86 || e.causation_id) return false;
+    if (action==Action::Quote)
+      return e.producer_id==quote.source.feed && e.producer_sequence==quote.sequence &&
+             e.event_id==quote.sequence && quote.exchange_time_ns==time && !lots && report==Fact{};
+    if (action==Action::Cancel)
+      return e.producer_id==91 && e.producer_sequence==1 && e.event_id==91 &&
+             !lots && report==Fact{};
+    return e.producer_id==scope.producer_id && e.producer_sequence==report.source_sequence &&
+           e.event_id==report.event_id && lots==report.lots &&
+           ((action==Action::Fill && report.kind==Kind::Fill) ||
+            (action==Action::Accepted && report.kind==Kind::Accepted) ||
+            (action==Action::Cancelled && report.kind==Kind::Cancelled));
+  }
   bool operator==(const Input&) const=default;
 };
 struct State {
@@ -88,18 +107,14 @@ struct Session : test::MemoryFixture {
       state.status=owner.try_cancel(sent.plan.plan_id,event.event_id,state.request);
       if (state.status==Status::CancelRequested) cancel=state.request;
     } else {
-      const auto kind=input.action==Action::Fill ? Kind::Fill :
-                      input.action==Action::Accepted ? Kind::Accepted : Kind::Cancelled;
-      const Fact report{0,kind,sent.plan,sent.quote_sequence,event.producer_sequence,
-          event.event_id,kind==Kind::Fill ? 600+event.producer_sequence : 0,
-          kind==Kind::Cancelled ? cancel.cancel_request_id : 0,input.lots,kind==Kind::Fill ? 99 : 0};
-      state.status=owner.try_report(::scope,report);
-      if (kind==Kind::Cancelled && state.status==Status::ReportApplied) state.cancelled=input.lots;
+      state.status=owner.try_report(::scope,input.report);
+      if (input.action==Action::Cancelled && state.status==Status::ReportApplied)
+        state.cancelled=input.lots;
     }
     assert(owner.position_lots() && owner.reserved_lots());
     state.position=*owner.position_lots();
     state.reserved=*owner.reserved_lots();
-    if (recorder) assert(recorder->record(event,input.action==Action::Quote ? input.quote.exchange_time_ns : now,now,input,state));
+    if (recorder) assert(recorder->record(event,input.source_ns,now,input,state));
   }
   bool apply(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
     event=e;
@@ -107,6 +122,12 @@ struct Session : test::MemoryFixture {
     now=clock.now_ns();
     pending=true;
     return loop.tick().completions==1 && !pending;
+  }
+  bool duplicate(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
+    const auto position=state.position;
+    const auto reserved=state.reserved;
+    return apply(e,i,clock) && state.status==Status::Replay &&
+           state.position==position && state.reserved==reserved && state.request==Fact{};
   }
   std::string_view compare(const State& expected) const {
     if (state.now!=expected.now) return "time";
@@ -122,11 +143,27 @@ struct Session : test::MemoryFixture {
 void exercise(bool cancel_first) {
   Recorder recorder(stream,8);
   Session live(&recorder);
-  auto send=[&](U time,U producer,U sequence,U id,Input input,Status expected) {
+  auto send=[&](U time,U producer,U sequence,U id,Input input,Status expected,U original=0) {
+    input.source_ns=input.action==Action::Quote ? input.quote.exchange_time_ns :
+                    original ? original : time;
+    if (producer==90) {
+      const auto kind=input.action==Action::Fill ? Kind::Fill :
+                      input.action==Action::Accepted ? Kind::Accepted : Kind::Cancelled;
+      input.report={0,kind,live.sent.plan,live.sent.quote_sequence,sequence,id,
+          kind==Kind::Fill ? 600+sequence : 0,
+          kind==Kind::Cancelled ? live.cancel.cancel_request_id : 0,input.lots,kind==Kind::Fill ? 99 : 0};
+    }
     assert(live.apply({id,1,7,producer,sequence,86,0,1},input,
         {&time,[](const void* t) noexcept {return *static_cast<const U*>(t);}}));
     assert(live.state.status==expected);
   };
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH");
+  const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
+  test::memory_window(trace,"GTRADER_HOT_BEGIN:record_delivery\n");
+  if (inject) {
+    const int fd=::open("/dev/null",O_RDONLY);
+    assert(fd>=0 && !::close(fd));
+  }
   send(105,20,1,1,{Action::Quote,0,live.quote(1)},Status::HandedOff);
   assert(live.sent.lots==10 && live.state.reserved==10);
   send(106,90,2,702,{Action::Accepted},Status::ReportApplied);
@@ -139,6 +176,8 @@ void exercise(bool cancel_first) {
   if (!cancel_first) cancel();
   send(109,90,4,704,{Action::Fill,2},Status::ReportApplied);
   send(110,90,5,705,{Action::Cancelled,4},Status::ReportApplied);
+  send(111,90,3,703,{Action::Fill,4},Status::Replay,108);
+  test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
   assert(live.state.position==6 && live.state.cancelled==4 && live.state.reserved==4);
   std::vector<Record> records;
   std::thread archive([&] {
@@ -146,17 +185,32 @@ void exercise(bool cancel_first) {
     while (auto row=recorder.take().value) records.push_back(*row);
   });
   archive.join();
-  assert(records.size()==7 && records[3].expected.position==(cancel_first ? 0 : 4));
+  assert(records.size()==8 && records[3].expected.position==(cancel_first ? 0 : 4));
   for (unsigned speed:{0,1,8}) {
     OwnerReplayV1<Input,State> replay(stream,recorder.cut(),records);
     Session isolated;
+    if (speed==1) test::memory_window(trace,"GTRADER_HOT_BEGIN:replay_delivery\n");
     replay.advance(isolated,1,speed);
     if (!speed) {
       assert(!isolated.sent.lots && replay.warm_to(isolated,4));
       while (replay.step(isolated)) {}
-    } else replay.advance(isolated,5,speed);
+    } else replay.advance(isolated,6,speed);
+    if (speed==1) test::memory_window(trace,"GTRADER_HOT_END:replay_delivery\n");
     assert(replay.complete() && isolated.compare(live.state).empty());
   }
+  auto invalid=records;
+  invalid[1].event.producer_id=777;
+  using Replay=OwnerReplayV1<Input,State>;
+  assert(Replay(stream,recorder.cut(),invalid).difference().field=="source");
+  invalid=records;
+  invalid[0].event.producer_sequence=40;
+  assert(Replay(stream,recorder.cut(),invalid).difference().field=="source");
+  invalid=records;
+  invalid.back().expected=records[6].expected;
+  Replay stale(stream,recorder.cut(),invalid);
+  Session late;
+  stale.advance(late,6);
+  assert(stale.difference().ordinal==8 && stale.difference().field=="time");
   ++records[3].expected.reserved;
   OwnerReplayV1<Input,State> corrupted(stream,recorder.cut(),records);
   Session isolated;
@@ -166,5 +220,5 @@ void exercise(bool cancel_first) {
 }
 int main() {
   exercise(false);
-  exercise(true);
+  if (!std::getenv("GTRADER_TRACE_HOT_PATH")) exercise(true);
 }

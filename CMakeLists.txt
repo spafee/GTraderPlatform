@@ -1707,6 +1707,11 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME cross_journal_recovery_v1
     COMMAND gtrader_cross_journal_recovery_test)
+  if(GTRADER_TEST_OWNER_REPLAY)
+    add_executable(gtrader_position_owner_replay_v1_test tests/position_owner_replay_v1_test.cpp)
+    target_link_libraries(gtrader_position_owner_replay_v1_test PRIVATE gtrader_position_projection)
+    add_test(NAME position_owner_replay_v1 COMMAND gtrader_position_owner_replay_v1_test)
+  endif()
   add_executable(gtrader_position_delta_projection_test
     tests/position_delta_projection_test.cpp)
   target_link_libraries(gtrader_position_delta_projection_test PRIVATE
