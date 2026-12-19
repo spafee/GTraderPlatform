@@ -2040,6 +2040,15 @@ void verify_storage_witness(const std::filesystem::path& directory,
         Gro2VerificationWorkspaceV1 workspace;
         const auto* outer=observe(worker_bytes);
         assert(outer);
+        // A failed inner allocation must leave the outer TLS binding intact.
+        allocations_before_rejection=0;
+        reject_next_allocation=true;
+        try {
+          Gro2VerificationWorkspaceV1 rejected;
+          assert(false);
+        } catch (const std::bad_alloc&) {
+          assert(!reject_next_allocation && observe(worker_bytes)==outer);
+        }
         {
           Gro2VerificationWorkspaceV1 nested;
           assert(observe(worker_bytes)!=outer);
@@ -2103,7 +2112,22 @@ void verify_storage_witness(const std::filesystem::path& directory,
                observed.fields==expected.fields && archive_reads->bytes==length &&
                archive_reads->interrupts==1 && archive_reads->largest_request<=thread_block);
       }
-      check_history(*wal,plan((1-generation)*capacity),length,thread_block);
+      const auto other=plan((1-generation)*capacity);
+      check_history(*wal,other,length,thread_block);
+      {
+        // With the larger buffer each generation fits in a single read.
+        // A damaged tail must still veto delivery from the other generation.
+        Gro2VerificationWorkspaceV1 workspace;
+        archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+        archive_reads->corrupt_offset=length-1;
+        Gro2RecordV1 observed;
+        assert(wal->read_plan(other.fields[0],observed)==Gro2PlanStatusV1::Unavailable &&
+               archive_reads->bytes==length && archive_reads->calls==1);
+        assert(wal->append_unknown_if_ready(other)==Gro2UnknownStatusV1::Unavailable);
+        archive_reads->corrupt_offset.reset();
+        assert(wal->read_plan(other.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+               observed.fields==other.fields);
+      }
       archive_reads.reset();
     }
     const auto empty=store->latest();

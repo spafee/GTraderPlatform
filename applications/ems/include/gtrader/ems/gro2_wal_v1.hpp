@@ -21,6 +21,7 @@ namespace gtrader::ems {
 
 // Bind a private read buffer for the lifetime of one serialized storage
 // worker. Construct and destroy on that worker, outside the trading loop.
+// Nested scopes must be destroyed in reverse construction order.
 // The buffer is scratch only. It never carries proof between observations.
 class Gro2VerificationWorkspaceV1 final {
 public:
