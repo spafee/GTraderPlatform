@@ -8,6 +8,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <type_traits>
 
 namespace gtrader::runtime {
 
@@ -25,6 +26,23 @@ struct ArchiveResultV1 {
   std::optional<ReplaySealV1> seal{};
 };
 
+// Inspect after the worker joins. Positions are one-based owner ordinals,
+// ranges are inclusive. None of these observations authorizes partial replay.
+struct ArchiveDiagnosticV1 {
+  struct Range { std::uint64_t first,last; };
+  // Last successful write + sync, including batches later rejected by the
+  // cold check. A reader cannot attest to writes and leaves this at zero.
+  std::uint64_t confirmed_through{};
+  // First violation identified by the failing check. A failed sync or
+  // whole-file checksum alone cannot identify a particular record.
+  ReplayDifferenceV1 first{};
+  // Only the batch whose commit outcome is unknown. Later records may
+  // still be queued, and the owner need not have stopped yet.
+  std::optional<Range> uncertain{};
+  // Known absent or incomplete suffix from a final cut or independent seal.
+  std::optional<Range> missing{};
+};
+
 namespace detail {
 struct ArchiveRowV1 {
   EventEnvelopeV1 event{};
@@ -34,10 +52,15 @@ struct ArchiveRowV1 {
 enum class ArchivePollV1 { Row,Empty,Finished,Invalid };
 using ArchiveNextV1=std::function<ArchivePollV1(ArchiveRowV1&,ReplayCutV1&)>;
 using ArchiveReadV1=std::function<bool(const ArchiveRowV1&)>;
+// Retain the two symbols referenced by previously compiled SDK templates.
 ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1);
 bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&);
+ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
+    std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&);
+bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
+    std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
 } // namespace detail
 
 // The seal must come from the independent completed run. Never infer the
@@ -45,12 +68,14 @@ bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
 template<class Input,class Observation,class Codec>
 [[nodiscard]] std::optional<std::vector<OwnerRecordV1<Input,Observation>>>
 load_owner_archive_v1(const std::filesystem::path& path,ReplayManifestV1 requested,
-    const ReplaySealV1& seal,Codec codec) noexcept {
+    const ReplaySealV1& seal,Codec&& codec,ArchiveDiagnosticV1& diagnostic) noexcept {
+  using Layout=std::remove_cvref_t<Codec>;
+  diagnostic={};
   if (HotPathIoScopeV1::active() || !requested.valid() || requested!=seal.manifest ||
-      requested.domain!=Codec::domain || requested.schema!=Codec::schema) return {};
+      requested.domain!=Layout::domain || requested.schema!=Layout::schema) return {};
   try {
     std::vector<OwnerRecordV1<Input,Observation>> rows;
-    if (!detail::read_archive_v1(path,seal,Codec::width,[&](const detail::ArchiveRowV1& r) {
+    if (!detail::read_archive_v1(path,seal,Layout::width,[&](const detail::ArchiveRowV1& r) {
       auto& out=rows.emplace_back();
       out.scope=requested.scope;
       out.event=r.event;
@@ -59,11 +84,20 @@ load_owner_archive_v1(const std::filesystem::path& path,ReplayManifestV1 request
       out.owner_ns=r.owner_ns;
       if (!codec.decode(r.payload,out.input,out.expected)) return false;
       return std::ranges::equal(codec.encode(out.input,out.expected),r.payload);
-    })) return {};
+    },diagnostic)) return {};
     OwnerReplayV1<Input,Observation> check(requested.scope,seal.cut,rows);
-    if (check.difference()) return {};
+    diagnostic.first=check.difference();
+    if (diagnostic.first) return {};
     return rows;
   } catch (...) { return {}; }
+}
+
+template<class Input,class Observation,class Codec>
+[[nodiscard]] std::optional<std::vector<OwnerRecordV1<Input,Observation>>>
+load_owner_archive_v1(const std::filesystem::path& path,ReplayManifestV1 requested,
+    const ReplaySealV1& seal,Codec codec) noexcept {
+  ArchiveDiagnosticV1 ignored;
+  return load_owner_archive_v1<Input,Observation>(path,requested,seal,codec,ignored);
 }
 
 // Run on a dedicated worker. The owner release-stores true to stopped
@@ -74,14 +108,17 @@ load_owner_archive_v1(const std::filesystem::path& path,ReplayManifestV1 request
 template<class Input,class Observation,class Codec>
 [[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
     ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
-    const std::atomic<bool>& stopped,Codec codec,JournalCommitIoV1 io={}) noexcept {
+    const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic) noexcept {
+  using Layout=std::remove_cvref_t<Codec>;
   using Poll=detail::ArchivePollV1;
+  diagnostic={};
   if (HotPathIoScopeV1::active() || recorder.on_owner_thread())
     return {ArchiveStatusV1::Forbidden};
-  if (manifest.domain!=Codec::domain || manifest.schema!=Codec::schema ||
+  if (manifest.domain!=Layout::domain || manifest.schema!=Layout::schema ||
       !manifest.valid() || !recorder.bind_archive()) return {};
   try {
-    auto result=detail::write_archive_v1(path,manifest,Codec::width,
+    auto result=detail::write_archive_v1(path,manifest,Layout::width,
         [&](detail::ArchiveRowV1& out,ReplayCutV1& cut) {
           // Observe stop BEFORE checking for empty to include the last publish.
           const bool done=stopped.load(std::memory_order_acquire);
@@ -101,17 +138,33 @@ template<class Input,class Observation,class Codec>
           auto words=codec.encode(r.input,r.expected);
           Input input{};
           Observation expected{};
-          if (words.size()!=Codec::width || !codec.decode(words,input,expected) ||
-              !(input==r.input) || !(expected==r.expected)) return Poll::Invalid;
+          if (words.size()!=Layout::width || !codec.decode(words,input,expected) ||
+              !(input==r.input) || !(expected==r.expected)) {
+            diagnostic.first={r.ordinal,"payload"};
+            return Poll::Invalid;
+          }
           out.payload.assign(words.begin(),words.end());
           return Poll::Row;
-        },io);
+        },io,diagnostic);
     // After quiescence, validate the complete cold stream, including
     // duplicate identities and source slots, before releasing any seal.
+    ArchiveDiagnosticV1 cold;
     if (result.seal && !load_owner_archive_v1<Input,Observation>(
-            path,manifest,*result.seal,codec)) return {};
+            path,manifest,*result.seal,Layout(codec),cold)) {
+      diagnostic.first=cold.first;
+      diagnostic.missing=cold.missing;
+      return {};
+    }
     return result;
   } catch (...) { return {ArchiveStatusV1::Unknown}; }
+}
+
+template<class Input,class Observation,class Codec>
+[[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
+    ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
+    const std::atomic<bool>& stopped,Codec codec,JournalCommitIoV1 io={}) noexcept {
+  ArchiveDiagnosticV1 ignored;
+  return archive_owner_v1(path,manifest,recorder,stopped,codec,io,ignored);
 }
 
 } // namespace gtrader::runtime
