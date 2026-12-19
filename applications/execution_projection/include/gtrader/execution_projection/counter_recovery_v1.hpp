@@ -170,7 +170,7 @@ struct CounterAuthorityV1 {
   CounterLoginV1 login;
   std::uint64_t detail_request{};
   // Explicit cutoff evidence for responsibilities outside this model.
-  // Nonzero parents require a fully bound query-only allocation plan.
+  // Nonzero parents require a fully bound allocation plan.
   std::optional<std::uint64_t> parent_orders,unsettled_adjustments,missing_originals;
   // The authority owns the mapping at the same cut. Never join a separate
   // caller-supplied vector just because the number of rows is the same.
@@ -194,6 +194,16 @@ struct CounterAuthorityV1 {
     std::vector<CounterParentAllocationV1::Evidence> fills;
   };
   std::optional<SplitBatch> parent_fills;
+  // Independent strategy/OMS mandate for this cut and replacement sender.
+  // Only the original child slots in [first_slot,end_slot) are executable.
+  // An empty interval permits protection of working orders only. A plan,
+  // a query result or remaining demand alone never grants dispatch rights.
+  struct ParentContinuation {
+    std::string parent_binding;
+    strategy_sim::StrategyIntentConfigV1 strategy;
+    std::uint64_t cut{},exclusive_epoch{},last_quote{},quote_barrier{},first_slot{},end_slot{};
+  };
+  std::optional<ParentContinuation> parent_continuation;
   // The issuer re-attests the whole set at each cut, including unchanged
   // final decisions. Never relabel a prior response at observation time.
   struct CancelRejectionBatch {
@@ -264,7 +274,7 @@ class CounterRecoveryV1 {
   std::optional<FencedCounterV1::Channel> channel_;
   std::uint64_t owner_id_{};
   using Allocation=CounterParentAllocationV1;
-  std::optional<Allocation::Projection> projection_;
+  std::shared_ptr<const Allocation::Projection> projection_;
   std::shared_ptr<const Allocation> parents_;
   struct Assignment { std::string venue; CounterStrategyInstanceV1 strategy; std::uint64_t slot; };
   std::map<CounterClientKeyV1,Assignment> assignments_;

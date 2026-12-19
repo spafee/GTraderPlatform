@@ -91,7 +91,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
                                                slots_.size(),session_->reports.size());
   if (directory && directory->range().pooled!=bool(parents)) return {};
-  if (parents && (!directory || claimed || !parents->fits(*directory,session_->strategy.lots)))
+  if (parents && (!directory || !parents->fits(*directory,session_->strategy.lots)))
     return {};
   if (directory) {
     if ((directory->range().dense && session_->undersized_order) ||
@@ -99,6 +99,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
                                     session_->strategy.max_sequence,slots_)) return {};
     if (!claimed) references.resize(slots_.size());
     if (references.size()!=slots_.size()) return {};
+    link->parent_end=claimed ? 0 : slots_.size();
     link->parents=std::move(parents);
     link->directory=std::move(directory);
     link->references=std::move(references);
@@ -190,7 +191,8 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
     // repeated quote must not require a new parent or consume its slot.
     const auto* link=session_ ? session_->gateway.get() : nullptr;
     const bool allowed=!link || !link->parents ||
-        (input && link->parents->allows(next_slot_,input->instance,session_->strategy.lots));
+        (input && next_slot_<link->parent_end &&
+         link->parents->allows(next_slot_,input->instance,session_->strategy.lots));
     return decide(*quote,now_or_plan,&request,allowed);
   };
   if (!session_ || !session_->gateway) return input ? Status::Unavailable : execute();
@@ -212,9 +214,11 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
   Status result=Status::Backpressure;
   if (link.published.load(std::memory_order_acquire)==session_->report_count &&
       link.requests.try_reserve()==Queue::Ok) {
+    // The evaluator can consume a valid observation even when a parent
+    // mandate bars the resulting decision. Never let a later grant reuse it.
+    const auto observed=evaluator_.seen_count();
     result=execute();
-    if (quote && (result==Status::HandedOff || result==Status::NoSignal ||
-                  result==Status::RiskRejected || result==Status::QuoteSkipped)) {
+    if (quote && evaluator_.seen_count()!=observed) {
       link.last_quote=quote->sequence;
       link.quote_barrier=quote->receive_time_ns;
     }

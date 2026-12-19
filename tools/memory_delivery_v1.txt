@@ -55,6 +55,7 @@ tests/counter_host_loss_v1_test.py
 tests/counter_live_query_v1.hpp
 tests/counter_live_takeover_v1_test.py
 tests/counter_parent_allocation_v1_test.cpp
+tests/counter_parent_resume_v1_test.cpp
 tests/counter_recovery_v1_test.cpp
 tests/counter_strategy_directory_v1_test.cpp
 tests/counter_strategy_takeover_v1_test.py

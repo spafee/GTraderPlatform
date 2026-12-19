@@ -274,10 +274,13 @@ void exhausted_receipts_still_allow_cancellation() {
 struct Cut : Fixture {
   CounterAuthorityV1 a{};
   CounterSnapshotV1 q{};
+  static CounterAccountV1 account_key() {
+    return {"SIM","investor","unit","EX","F","cash","USD","futures",20241128};
+  }
   explicit Cut(bool enumerate,bool cancelled=false) {
     a.reference=reference;
     a.scope=::scope;
-    a.account={"SIM","investor","unit","EX","F","cash","USD","futures",20241128};
+    a.account=account_key();
     a.login={3,7,20241128,"SIM",std::to_string(second)};
     q.login=a.login;
     a.parent_orders=a.unsettled_adjustments=a.missing_originals=0;
@@ -444,7 +447,17 @@ void restart_denials(const LeasedCounterConfigV1& config,LeasedCounterV1::Anchor
   }
 }
 
-void resume_nonempty_receiver(bool enumerate,bool measure=false) {
+// The two plans agree on every historical child. Only the unsubmitted
+// child's economic owners can distinguish a substituted restart plan.
+auto restart_plan(bool changed=false) {
+  using A=CounterParentAllocationV1;
+  return A::make(std::array{A::Parent{1,alpha.instance,7},A::Parent{2,beta.instance,7}},
+      std::array{A::Child{0,beta.instance,{{1,2},{2,2}}},
+                 A::Child{1,alpha.instance,{{1,1},{2,3}}},
+                 A::Child{2,beta.instance,{{1,changed ? 3U : 2U},{2,changed ? 1U : 2U}}}});
+}
+
+void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=false) {
   const bool trace=measure && std::getenv("GTRADER_TRACE_HOT_PATH");
   const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
   const auto mark=[&](std::string_view s) {
@@ -452,12 +465,55 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   };
   char path[]="/tmp/gtrader-restart-XXXXXX";
   assert(::mkdtemp(path));
+  auto numbers=range;
+  numbers.pooled=pooled;
   const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,4,55,
-                                     Fixture{}.directory()};
+      Directory::make(numbers,3,7,entries,Fixture{}.slots),pooled ? restart_plan() : nullptr};
+  assert(config.directory && (!pooled || config.parents));
+  const auto receipt=pooled ?
+      counter_parent_binding_v1(Cut::account_key(),*config.directory,*config.parents) : "";
+  const auto authorize=[&](Cut& state,bool substitute=false) {
+    if (!pooled) return;
+    auto& a=state.a;
+    a.strategy_directory=config.directory;
+    a.issued_strategy_binding=config.directory->binding();
+    (a.enumerated ? a.enumerated->range : a.numbered->range)=numbers;
+    a.parent_orders=2;
+    a.parent_allocation=restart_plan(substitute);
+    a.issued_parent_binding=substitute ?
+        counter_parent_binding_v1(a.account,*a.strategy_directory,*a.parent_allocation) : receipt;
+    assert(!substitute || a.issued_parent_binding!=receipt);
+    a.parent_continuation.emplace(CounterAuthorityV1::ParentContinuation{
+        a.issued_parent_binding,a.strategy,a.cut,a.exclusive_epoch,a.last_quote,a.quote_barrier,2,3});
+  };
   const auto id=Receiver::provision(config).value();
   const auto start=receiver_exit(config,id);
-  if (!measure) restart_denials(config,id);
+  if (!measure && !pooled) restart_denials(config,id);
+  if (!measure && pooled) {
+    // Neither a replacement authorization nor a replacement receiver can
+    // revise an unsubmitted child's shares. Even replacing both must fail
+    // against the original lease established before the first order.
+    auto altered=config;
+    altered.parents=restart_plan(true);
+    assert(altered.parents && altered.parents->fits(*config.directory,4));
+    const auto initial_size=std::filesystem::file_size(config.path);
+    enum Replacement { AuthorityOnly,ReceiverOnly,Both };
+    for (auto change:{AuthorityOnly,ReceiverOnly,Both}) {
+      Cut other(enumerate);
+      authorize(other,change!=ReceiverOnly);
+      other.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{
+          id.device,id.inode,55,1,52,true});
+      Receiver attempt(change==AuthorityOnly ? config : altered,id,64,512);
+      auto cold=other.owner();
+      CounterSendFenceV1 fence(scope,42);
+      CounterRecoveryV1 rejected(other.a,fence);
+      assert(rejected.restore(cold,other.q,nullptr,nullptr,&attempt)!=Recovery::Ready);
+      assert(!cold.healthy() && !rejected.receiver_permit() && !rejected.recovered_channel());
+      assert(std::filesystem::file_size(config.path)==initial_size);
+    }
+  }
   Cut f(enumerate);
+  authorize(f);
   f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});
   Receiver end(config,id,64,512);
   auto owner=f.owner();
@@ -466,6 +522,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   if (!enumerate) {
     // Correct an overstated lease term without discarding the checked prefix.
     Cut wrong(true);
+    authorize(wrong);
     wrong.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{
         id.device,id.inode,55,2,52,true});
     Receiver attempt(config,id,64,512);
@@ -480,8 +537,22 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   assert(owner.position_lots()==4 && owner.reserved_lots()==4 && owner.pending()==4);
   const auto* live=claim.recovered_channel();
   assert(live && claim.receiver_permit() && !end.cut());
-  assert(claim.strategy_for_order(f.q.account,f.q.orders.front().client,"E2")==alpha.instance);
-  assert(claim.strategy_for_trade(f.q.account,f.q.trades.front())==beta.instance);
+  if (pooled) {
+    using A=CounterParentAllocationV1;
+    assert(!claim.strategy_for_order(f.q.account,f.q.orders.front().client,"E2"));
+    assert(!claim.strategy_for_trade(f.q.account,f.q.trades.front()));
+    assert(std::ranges::equal(claim.allocations_for_trade(f.q.account,f.q.trades.front()),
+                              std::array{A::Share{1,2},A::Share{2,2}}));
+    assert(std::ranges::equal(claim.allocations_for_order(f.q.account,f.q.orders.front().client,"E2"),
+                              std::array{A::Share{1,1},A::Share{2,3}}));
+    const auto* one=claim.parent_state(f.q.account,1);
+    const auto* two=claim.parent_state(f.q.account,2);
+    assert(one && two && one->filled==2 && one->working==1 && one->remaining==4);
+    assert(two->filled==2 && two->working==3 && two->remaining==2);
+  } else {
+    assert(claim.strategy_for_order(f.q.account,f.q.orders.front().client,"E2")==alpha.instance);
+    assert(claim.strategy_for_trade(f.q.account,f.q.trades.front())==beta.instance);
+  }
   assert(claim.replay_fill(owner,f.q.account,f.q.trades.front())==Status::Replay);
   Fact cancel{},none{};
   mark("GTRADER_HOT_BEGIN:restart_order_cancel\n");
@@ -518,6 +589,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   const CounterAuthorityV1::ReceiverRestart second_grant{id.device,id.inode,55,2,53,true};
   if (!measure) {
     Cut competing(true,true);
+    authorize(competing);
     competing.a.receiver_restart=second_grant;
     auto other=competing.owner();
     Receiver blocked(config,id,64,512);
@@ -542,6 +614,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   });
   drain.join();
   Cut next(!enumerate,true);
+  authorize(next);
   next.a.receiver_restart=second_grant;
   next.a.minimum_local_delivery=6;
   auto successor=next.owner();
@@ -555,9 +628,17 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   }
   const auto* active=resume.recovered_channel();
   assert(active && successor.delivered()==6 && !successor.pending());
+  if (pooled) {
+    for (Word parent:{1,2}) {
+      const auto* state=resume.parent_state(next.q.account,parent);
+      assert(state && state->filled==2 && !state->working && state->remaining==5);
+    }
+  }
   Fact sent{};
   mark("GTRADER_HOT_BEGIN:restart_submit\n");
   assert(successor.try_route(next.quote(71),175,sent,beta)==Status::HandedOff);
+  if (pooled)
+    assert(successor.try_route(next.quote(71),175,none,beta)==Status::Replay && none==Fact{});
   mark("GTRADER_HOT_END:restart_submit\n");
   assert(sent==submit(71,2));
   const Fact fill{0,Kind::Fill,sent.plan,71,5,1101,0x4632,0,4,99};
@@ -1113,13 +1194,16 @@ void reject_incomplete_or_changed_cut(bool enumerate) {
 } // namespace
 
 int main(int argc,char** argv) {
-  if (argc==2 && std::string_view(argv[1])=="--restart") {
-    resume_nonempty_receiver(true,true);
+  if (argc==2 && (std::string_view(argv[1])=="--restart" ||
+                  std::string_view(argv[1])=="--parent-restart")) {
+    resume_nonempty_receiver(true,true,std::string_view(argv[1])=="--parent-restart");
     return 0;
   }
   if (argc!=1) return 2;
   resume_nonempty_receiver(true);
   resume_nonempty_receiver(false);
+  resume_nonempty_receiver(true,false,true);
+  resume_nonempty_receiver(false,false,true);
   restart_at_capacity(8);
   for (std::size_t batch=1;batch<=5;++batch) write_across_recovery_cut(false,batch);
   write_across_recovery_cut(true,5);

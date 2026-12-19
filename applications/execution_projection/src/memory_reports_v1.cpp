@@ -199,6 +199,15 @@ Status InMemoryExecutionV1::try_report(const MemoryScopeV1& source,const Fact& f
     healthy_.store(false,std::memory_order_release);
     return Status::Faulted;
   }
+  // Publication of a gateway report requires an empty request queue.
+  // Until the owner catches up, new offers return Backpressure. Preserve
+  // the fill and the right to cancel even if its split now needs evidence.
+  if (auto* link=s.gateway.get(); f.kind==Kind::Fill && link && link->query_bound &&
+      link->parents && !s.isolated && !link->parents->attribute(
+          f.plan.order_id-link->directory->range().first_order,f.lots,link->working_parents)) {
+    if (!s.first_anomaly) s.first_anomaly=f;
+    s.isolated=true;
+  }
   return Status::ReportApplied;
 }
 

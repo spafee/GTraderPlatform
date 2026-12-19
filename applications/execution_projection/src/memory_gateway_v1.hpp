@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/execution_projection/memory_route_fact_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
@@ -12,7 +13,6 @@
 namespace gtrader::execution_projection {
 
 class CounterStrategyDirectoryV1;
-class CounterParentAllocationV1;
 
 // One shared, volatile endpoint. Shared ownership changes only at cold
 // binding and teardown. The two hot paths never copy a shared_ptr.
@@ -34,6 +34,8 @@ struct MemoryGatewayV1 {
   // consumer only reads that immutable slot after acquiring the entry.
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
   std::shared_ptr<const CounterParentAllocationV1> parents;
+  std::uint64_t parent_end{};
+  CounterParentAllocationV1::Working working_parents;
   std::vector<std::uint64_t> references;
   std::atomic<Turn> turn{Turn::Idle};
   // Single writer under Offering. Read only after retirement or shutdown.

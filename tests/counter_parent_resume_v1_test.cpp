@@ -1,0 +1,376 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "in_memory_execution_fixture.hpp"
+#include "memory_thread_io.hpp"
+#include <gtrader/execution_projection/counter_recovery_v1.hpp>
+
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <fcntl.h>
+#include <string_view>
+#include <thread>
+
+namespace gtrader::test {
+extern thread_local bool count_owner_allocations;
+extern thread_local std::size_t owner_allocations,owner_deallocations;
+}
+
+namespace {
+using namespace gtrader;
+using namespace execution_projection;
+using A=CounterParentAllocationV1;
+using Status=InMemoryExecutionStatusV1;
+using Result=MemoryRecoveryV1;
+using State=CounterOrderStatusV1;
+using Fact=MemoryRouteFactV1;
+using Kind=MemoryRouteKindV1;
+using Word=A::Word;
+constexpr auto buy=contracts::Side::Buy;
+constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+constexpr std::array entries{CounterStrategyInstanceV1{11,101,4},CounterStrategyInstanceV1{17,202,9}};
+constexpr CounterStrategyInputV1 alpha{0,entries[0]};
+constexpr Word base=100000000000ULL;
+
+struct Cut : test::MemoryFixture {
+  CounterAuthorityV1 a{};
+  CounterSnapshotV1 q{};
+  explicit Cut(bool dense=true,Word generation=0) {
+    CounterReferenceRangeV1 r{::scope,5,base,64,65,301,902,1,802,86,2,dense,true};
+    a.scope=::scope;
+    a.account={"SIM","investor","unit","EX","F","cash","USD","futures",20241128};
+    a.login={3,7,20241128,"SIM",std::to_string(base+1)};
+    a.strategy=strategy;
+    a.reference=reference;
+    a.max_lots=16;
+    a.config_version=5;
+    a.cut=91+generation;
+    a.retired_epoch=42+generation;
+    a.exclusive_epoch=a.retired_epoch+1;
+    a.old_sender_isolated=a.exclusive=a.final_cut=true;
+    a.last_quote=3;
+    a.quote_barrier=103;
+    a.parent_orders=2;
+    a.unsettled_adjustments=a.missing_originals=0;
+    a.required_settlement={20241127,17,0};
+    a.opening={a.account,a.required_settlement,440,true,true};
+    a.margin_per_lot=10;
+    a.fee_per_lot=1;
+    a.query_requests={11,12,13,14};
+    a.strategy_directory=CounterStrategyDirectoryV1::make(r,3,7,entries,slots);
+    a.issued_strategy_binding=a.strategy_directory->binding();
+    a.enumerated.emplace(CounterEnumerationV1{r,3,7,a.cut,11,12,true,true,true,{}});
+    a.order_count=a.request_count=1;
+    a.trade_count=2;
+    q.login=a.login;
+    q.account=a.account;
+    for (std::size_t i=0;i<4;++i) q.ends[i]={a.query_requests[i],a.cut,true,0};
+    const auto ref=a.login.maximum_ref;
+    q.orders={{{3,7,ref},"E",buy,100,4,2,2,State::Working,true,true}};
+    q.trades={{"E",ref,"F",buy,1,99,true},{"E",ref,"G",buy,1,99,true}};
+    q.position=CounterPositionV1{2,0,0,0,0,0,20,20};
+    q.funds=CounterFundsV1{438,396,20,20,0,2,2};
+    issue();
+  }
+
+  void issue(Word target=8) {
+    a.parent_allocation=A::make(
+        std::array{A::Parent{11,entries[0],target},A::Parent{22,entries[1],8}},
+        std::array{A::Child{0,entries[1],{{11,2},{22,2}}},
+                   A::Child{1,entries[0],{{11,2},{22,2}},3}});
+    a.issued_parent_binding=counter_parent_binding_v1(a.account,*a.strategy_directory,*a.parent_allocation);
+    auto& batch=a.parent_fills.emplace();
+    batch.cut=a.cut;
+    batch.parent_binding=a.issued_parent_binding;
+    for (std::size_t i=0;i<2;++i)
+      batch.fills.push_back({std::make_shared<const CounterTradeV1>(q.trades[i]),{{i ? 22U : 11U,1}}});
+    const Word first=a.strategy_directory->range().dense ? a.order_count : a.last_quote;
+    a.parent_continuation.emplace(CounterAuthorityV1::ParentContinuation{
+        a.issued_parent_binding,a.strategy,a.cut,a.exclusive_epoch,a.last_quote,a.quote_barrier,
+        first,first+1});
+  }
+
+  auto owner() const {
+    return InMemoryExecutionV1(this->scope,a.max_lots,stream,31,initial,orders,slots,32,
+        strategy,reference,MemoryProtectionV1{20241128,0,0,5});
+  }
+};
+
+void fresh_only(bool dense) {
+  Cut f(dense);
+  auto owner=f.owner();
+  CounterSendFenceV1 sender(scope,42);
+  CounterRecoveryV1 recovery(f.a,sender);
+  SimulatedCounterV1 gateway(scope,16,64,512);
+  assert(recovery.restore(owner,f.q,nullptr,&gateway)==Result::Ready);
+  const auto* state=recovery.parent_state(f.q.account,11);
+  assert(state && state->filled==1 && state->working==1 && state->remaining==6);
+  const auto permit=recovery.receiver_permit();
+  Fact none{},sent{};
+  assert(permit && owner.reserved_lots()==2 && !owner.delivered());
+  assert(owner.try_route(f.quote(3),106,none,alpha)==Status::Unavailable && none==Fact{});
+  assert(owner.try_route(f.quote(4),108,sent,alpha)==Status::HandedOff);
+  const auto slot=dense ? 1U : 3U;
+  assert(sent.plan.order_id==902+slot && sent.quote_sequence==4);
+  assert(owner.try_route(f.quote(4),108,none,alpha)==Status::Replay && none==Fact{});
+  std::thread receiver([&] {
+    Word ref{};
+    Fact got{};
+    assert(gateway.bind_receiver(permit));
+    assert(gateway.try_receive(108,got,&ref)==SimulatedCounterV1::Receive::Accepted);
+    assert(got==sent && ref==base+2*(dense ? 3 : 3*64+slot));
+    assert(gateway.try_receive(108,got,&ref)==SimulatedCounterV1::Receive::Empty);
+  });
+  receiver.join();
+  assert(!owner.delivered() && owner.reserved_lots()==6);
+}
+
+void resume_denials() {
+  enum Fault { NoGrant,BadCut,BadEpoch,BadQuote,BadTime,BadBinding,ChangedStrategy,
+               Retired,Skipped,Hole,Overflow,MissingSplit,WrongAmount,Unrelated,Count };
+  for (int i=0;i<Count;++i) {
+    Cut f(i!=Skipped);
+    auto& grant=*f.a.parent_continuation;
+    switch (i) {
+      case NoGrant: f.a.parent_continuation.reset(); break;
+      case BadCut: ++grant.cut; break;
+      case BadEpoch: ++grant.exclusive_epoch; break;
+      case BadQuote: --grant.last_quote; break;
+      case BadTime: --grant.quote_barrier; break;
+      case BadBinding: grant.parent_binding.back()^=1; break;
+      case ChangedStrategy: ++grant.strategy.threshold_ticks; break;
+      case Retired: --grant.first_slot; break;
+      case Skipped: grant.first_slot=1; break;
+      case Hole: grant.end_slot=5; break;
+      case Overflow: grant.end_slot=UINT64_MAX; break;
+      case MissingSplit: f.a.parent_fills.reset(); break;
+      case WrongAmount: ++f.a.parent_fills->fills.front().shares.front().lots; break;
+      case Unrelated: f.a.parent_allocation.reset(); break;
+    }
+    auto owner=f.owner();
+    CounterSendFenceV1 sender(scope,42);
+    CounterRecoveryV1 claim(f.a,sender);
+    SimulatedCounterV1 venue(scope,16,64,512);
+    assert(claim.restore(owner,f.q,nullptr,&venue)!=Result::Ready);
+    assert(!owner.healthy() && !claim.receiver_permit() && !claim.parent_state(f.a.account,11));
+    assert(venue.orders().empty());
+  }
+  Cut f;
+  f.a.parent_continuation.reset();
+  auto owner=f.owner();
+  CounterRecoveryV1 query(f.a);
+  assert(query.restore(owner,f.q)==Result::Ready);
+  Fact none{};
+  assert(query.parent_state(f.a.account,22) && !query.receiver_permit());
+  assert(owner.try_route(f.quote(4),108,none,alpha)==Status::Unavailable);
+  assert(owner.try_cancel(86,991,none)==Status::Unavailable);
+}
+
+// An economically identical snapshot may swap two indivisible fills.
+// Retain the original assignment even if the first endpoint failed to bind.
+void fixed_allocations(bool failed) {
+  CounterSendFenceV1 sender(scope,42);
+  {
+    Cut f;
+    auto owner=f.owner();
+    CounterRecoveryV1 claim(f.a,sender);
+    SimulatedCounterV1 venue(scope,16,64,failed ? 16 : 512);
+    const auto result=claim.restore(owner,f.q,nullptr,&venue);
+    if (failed) assert(result!=Result::Ready && !claim.receiver_permit());
+    else assert(result==Result::Ready && owner.retire_gateway());
+  }
+  for (int change=0;change<3;++change) {
+    Cut next(true,!failed);
+    if (change==0) {
+      auto& splits=next.a.parent_fills->fills;
+      std::swap(splits[0].shares,splits[1].shares);
+    } else if (change==1) next.issue(9);
+    auto owner=next.owner();
+    CounterRecoveryV1 claim(next.a,sender);
+    SimulatedCounterV1 venue(scope,16,64,512);
+    const auto result=claim.restore(owner,next.q,nullptr,&venue);
+    if (change==2) assert(result==Result::Ready && claim.receiver_permit());
+    else assert(result==Result::StateMismatch && !claim.receiver_permit() && !owner.healthy());
+  }
+}
+
+void limited_authority() {
+  Cut f;
+  auto owner=f.owner();
+  CounterSendFenceV1 sender(scope,42);
+  CounterRecoveryV1 recovery(f.a,sender);
+  SimulatedCounterV1 gateway(scope,16,64,512);
+  assert(recovery.restore(owner,f.q,nullptr,&gateway)==Result::Ready);
+  Fact sent{},none{};
+  auto quiet=f.quote(4);
+  quiet.ask_ticks=105;
+  assert(owner.try_route(quiet,108,none,alpha)==Status::NoSignal);
+  assert(owner.try_route(f.quote(5),109,sent,alpha)==Status::HandedOff);
+  assert(owner.try_route(f.quote(6),110,none,alpha)!=Status::HandedOff && none==Fact{});
+  assert(owner.try_cancel(86,991,sent)==Status::CancelRequested);
+  assert(owner.reserved_lots()==6);
+}
+
+// The first two fills either used one lot from each parent, or both
+// from parent 11. The account and the total unfilled quantity are identical.
+void live_fill(bool one_parent,Word lots,bool cancelled,bool trace=false) {
+  const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
+  Cut f;
+  if (one_parent) f.a.parent_fills->fills[1].shares.front().parent_id=11;
+  CounterSendFenceV1 sender(scope,42);
+  auto owner=f.owner();
+  CounterRecoveryV1 claim(f.a,sender);
+  SimulatedCounterV1 venue(scope,16,64,512);
+  assert(claim.restore(owner,f.q,nullptr,&venue)==Result::Ready);
+  const auto first=venue.orders()[0].submit;
+  const Word sequence=venue.facts().back().source_sequence+1;
+  Fact cancel{};
+  if (cancelled) assert(owner.try_cancel(86,991,cancel)==Status::CancelRequested);
+  const Fact ack{0,Kind::Cancelled,first.plan,1,sequence,803,0,991,2};
+  const Fact fill{0,Kind::Fill,first.plan,1,sequence+cancelled,804,'H',0,lots,99};
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(claim.receiver_permit()));
+    if (cancelled) {
+      Fact got{};
+      Word ref{};
+      assert(venue.try_receive(108,got,&ref)==SimulatedCounterV1::Receive::Accepted);
+      assert(got==cancel && ref==base+1 && venue.record(scope,ack));
+    }
+    test::memory_window(trace,"GTRADER_HOT_BEGIN:parent_receive\n");
+    assert(venue.record(scope,fill) && venue.record(scope,fill));
+    test::memory_window(trace,"GTRADER_HOT_END:parent_receive\n");
+  });
+  receiver.join();
+  Fact next{};
+  assert(owner.try_route(f.quote(4),108,next,alpha)==Status::Backpressure);
+  test::memory_window(trace,"GTRADER_HOT_BEGIN:parent_apply\n");
+  test::count_owner_allocations=true;
+  if (inject) {
+    const auto fd=::open("/dev/null",O_RDONLY);
+    assert(fd>=0 && !::close(fd));
+  }
+  if (cancelled) assert(owner.try_report(scope,ack)==Status::ReportApplied);
+  assert(owner.try_report(scope,fill)==Status::ReportApplied);
+  assert(owner.try_report(scope,fill)==Status::Replay && !owner.delivered());
+  const bool unique=one_parent ? lots==1 : lots==2;
+  assert(unique ? !owner.first_anomaly() : owner.first_anomaly()==fill);
+  assert(owner.position_lots()==static_cast<std::int64_t>(2+lots));
+  assert(owner.try_route(f.quote(4),108,next,alpha)==
+         (unique ? Status::HandedOff : Status::ReconcileRequired));
+  if (!unique) {
+    assert(next==Fact{} && owner.reserved_lots()==2-lots);
+    if (!cancelled && lots==1) assert(owner.try_cancel(86,991,next)==Status::CancelRequested);
+  }
+  test::count_owner_allocations=false;
+  test::memory_window(trace,"GTRADER_HOT_END:parent_apply\n");
+  assert(!test::owner_allocations && !test::owner_deallocations);
+}
+
+// Observation and authorization have separate lifetimes. A valid quote
+// seen by a protection-only sender cannot become a new decision later.
+void observed_without_authority(bool wrong_lane) {
+  CounterSendFenceV1 sender(scope,42);
+  Cut f;
+  if (!wrong_lane) f.a.parent_continuation->end_slot=1;
+  auto owner=f.owner();
+  CounterRecoveryV1 claim(f.a,sender);
+  SimulatedCounterV1 venue(scope,16,64,512);
+  assert(claim.restore(owner,f.q,nullptr,&venue)==Result::Ready);
+  Fact none{};
+  const CounterStrategyInputV1 beta{1,entries[1]};
+  assert(owner.try_route(f.quote(4),108,none,wrong_lane ? beta : alpha)==Status::ReconcileRequired);
+  assert(none==Fact{} && owner.retire_gateway());
+  for (int scenario=0;scenario<3;++scenario) {
+    Cut next(true,1);
+    next.a.last_quote=scenario==0 ? 3 : 4;
+    next.a.quote_barrier=scenario==1 ? 103 : 104;
+    next.issue();
+    auto replacement=next.owner();
+    CounterRecoveryV1 takeover(next.a,sender);
+    SimulatedCounterV1 endpoint(scope,16,64,512);
+    const auto result=takeover.restore(replacement,next.q,nullptr,&endpoint);
+    if (scenario!=2) {
+      assert(result==Result::StateMismatch && !takeover.receiver_permit());
+    } else {
+      assert(result==Result::Ready && takeover.receiver_permit());
+      assert(replacement.try_route(next.quote(4),108,none,alpha)==Status::Unavailable);
+      assert(replacement.try_route(next.quote(5),109,none,alpha)==Status::HandedOff);
+    }
+  }
+}
+
+// Once the new fill is assigned by independent evidence at the next
+// complete cut, a fresh generation can protect and continue the same plan.
+void reconcile_new_split() {
+  CounterSendFenceV1 sender(scope,42);
+  Cut f;
+  auto owner=f.owner();
+  CounterRecoveryV1 claim(f.a,sender);
+  SimulatedCounterV1 venue(scope,16,64,512);
+  assert(claim.restore(owner,f.q,nullptr,&venue)==Result::Ready);
+  const auto& first=venue.orders()[0].submit;
+  const auto seq=venue.facts().back().source_sequence+1;
+  const Fact odd{0,Kind::Fill,first.plan,1,seq,804,'H',0,1,99};
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(claim.receiver_permit()) && venue.record(scope,odd));
+  });
+  receiver.join();
+  Fact order{};
+  assert(owner.try_report(scope,odd)==Status::ReportApplied && owner.first_anomaly()==odd);
+  assert(owner.try_route(f.quote(4),108,order,alpha)==Status::ReconcileRequired);
+  assert(owner.retire_gateway());
+  for (bool proved:{false,true}) {
+    Cut next(true,1);
+    next.a.last_quote=4;
+    next.a.quote_barrier=104;
+    next.issue();
+    auto& q=next.q;
+    q.orders[0].filled=3;
+    q.orders[0].working=1;
+    q.trades.push_back({"E",next.a.login.maximum_ref,"H",buy,1,99,true});
+    ++next.a.trade_count;
+    q.position=CounterPositionV1{3,0,0,0,0,0,30,10};
+    q.funds=CounterFundsV1{437,396,30,10,0,1,3};
+    if (proved) next.a.parent_fills->fills.push_back(
+        {std::make_shared<const CounterTradeV1>(q.trades.back()),{{11,1}}});
+    auto replacement=next.owner();
+    CounterRecoveryV1 recovery(next.a,sender);
+    SimulatedCounterV1 endpoint(scope,16,64,512);
+    const auto result=recovery.restore(replacement,q,nullptr,&endpoint);
+    if (!proved) {
+      assert(result==Result::StateMismatch && !recovery.receiver_permit());
+      continue;
+    }
+    assert(result==Result::Ready && recovery.receiver_permit());
+    const auto* state=recovery.parent_state(q.account,11);
+    assert(state && state->filled==2 && !state->working && state->remaining==6);
+    assert(recovery.replay_fill(replacement,q.account,q.trades.back())==Status::Replay);
+    assert(replacement.try_route(next.quote(4),108,order,alpha)==Status::Unavailable);
+    assert(replacement.try_route(next.quote(5),109,order,alpha)==Status::HandedOff);
+    assert(order.plan.order_id==903 && !replacement.delivered());
+  }
+}
+} // namespace
+
+int main(int argc,char** argv) {
+  if (argc==2) {
+    const std::string_view mode=argv[1];
+    if (mode!="--split" && mode!="--ambiguous") return 2;
+    live_fill(mode=="--split",1,mode=="--split",std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr);
+    return 0;
+  }
+  if (argc!=1) return 2;
+  fresh_only(true);
+  fresh_only(false);
+  resume_denials();
+  limited_authority();
+  fixed_allocations(false);
+  fixed_allocations(true);
+  reconcile_new_split();
+  observed_without_authority(false);
+  observed_without_authority(true);
+  for (bool one_parent:{false,true})
+    for (Word lots:{1,2})
+      for (bool cancelled:{false,true}) live_fill(one_parent,lots,cancelled);
+}
