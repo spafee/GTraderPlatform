@@ -62,6 +62,12 @@ if(require_owner_replay)
   endforeach()
 endif()
 
+if(require_journal_comparison)
+  add_executable(journal_consumer ../journal_file_io_v1_test.cpp)
+  target_link_libraries(journal_consumer PRIVATE GTraderRuntime::runtime)
+  add_test(NAME journal_consumer COMMAND journal_consumer)
+endif()
+
 add_executable(runtime_consumer main.cpp)
 target_link_libraries(runtime_consumer PRIVATE GTraderRuntime::runtime)
 add_test(NAME runtime_consumer COMMAND runtime_consumer)

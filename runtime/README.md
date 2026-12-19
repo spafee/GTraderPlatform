@@ -32,6 +32,18 @@ and business ACK. The runtime leaves event meanings and business state to its
 caller. POSIX retirement fencing and the simulated epoch
 fence are internal to the platform build.
 
+For an open descriptor, `journal_compare_range_v1` compares independent
+expected bytes with the requested file range. It fills caller-owned scratch
+space with positional reads, retries interruptions and continues short reads.
+The two spans must be disjoint. A marked hot path, invalid range, incomplete
+read or I/O error returns `Unavailable`. On `Different`, `matched_bytes` is the
+relative offset of the first difference. On `Unavailable` it covers only
+fully compared blocks. Empty input is a no-op on an allowed descriptor.
+Only `Equal` covers the entire requested range. Optional timing covers only
+comparisons and is reported only for `Equal`. The operation leaves the file
+cursor unchanged. The caller must check file size, identity, consistency over
+time and the authority of the expected bytes before publishing any result.
+
 `verified_file_cut_v1` provides a stable regular-file identity and CRC32 cut
 for checkpoint and manifest consumers. It rejects a final-component symlink,
 follows parent-directory symlinks for compatibility with existing consumers,
