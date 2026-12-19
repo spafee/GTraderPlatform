@@ -1,5 +1,6 @@
 """Summarize paired eight-event order flows. Keep worker tail outside owner time."""
 import csv
+import gzip
 import math
 from pathlib import Path
 import sys
@@ -11,7 +12,8 @@ def quantiles(values):
 
 
 def check(path):
-    with path.open(encoding="ascii", newline="") as f:
+    read = gzip.open if path.suffix == ".gz" else open
+    with read(path, "rt", encoding="ascii", newline="") as f:
         rows = [{k: int(v) for k, v in r.items()} for r in csv.DictReader(f)]
     if len(rows) != 1600 or len({r["record_bytes"] for r in rows}) != 1:
         raise ValueError("expected 800 pairs with one record size")
@@ -37,5 +39,7 @@ def check(path):
 
 
 if __name__ == "__main__":
-    for sample in (list(map(Path, sys.argv[1:])) or sorted(Path(__file__).parent.glob("run*.csv"))):
+    base = Path(__file__).parent
+    for sample in (list(map(Path, sys.argv[1:])) or
+                   sorted(base.glob("run*.csv")) + sorted(base.glob("orders*.csv.gz"))):
         check(sample)
