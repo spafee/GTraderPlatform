@@ -1,0 +1,204 @@
+"""Recover on a different sender without waiting for any response from the old host."""
+import argparse
+import contextlib
+import json
+from pathlib import Path
+import signal
+import subprocess
+import threading
+import time
+
+from counter_live_takeover_v1_test import (
+    channels, check, command, expect, expired, process, receive, relay, resume, send, snapshot,
+)
+
+
+@contextlib.contextmanager
+def source(program, kill):
+    if not kill:
+        with process(program, "live") as actor:
+            yield actor
+        return
+    with subprocess.Popen([program, "live"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as actor:
+        try:
+            yield actor
+        finally:
+            if actor.poll() is None:
+                actor.kill()
+
+
+def observe_shutdown(old, guest, evidence):
+    # Separate management observer. Its result is never passed to the
+    # heartbeat detector, broker, standby or any recovery decision.
+    if guest:
+        expect(old, "GUEST_OFF")
+    else:
+        check(old.wait(timeout=10) == -signal.SIGKILL, "sender did not die by SIGKILL")
+    evidence.append(time.monotonic_ns())
+
+
+def run(old_program, new_program, broker, guest, case):
+    loss = case == "loss"
+    blocked = case in ("rollback", "corrupt")
+    control = "host_prefix" if blocked else "no_proof" if case == "no_proof" else "host_" + case
+    result = dict(case=case, fault="guest_off" if guest else "kill" if loss else "partition")
+    with channels(broker, control) as (end, old_pipe, new_pipe), \
+            source(guest or old_program, loss and not guest) as old, \
+            process(new_program, case if blocked else "standby") as new:
+        first = command(old, 1, 902, 1)
+        relay(old_pipe, first)
+        relay(old_pipe, command(old, 3, 903, 2))
+        live = receive(end)
+        check(live == ["LIVE", "4", "4", "T1"], live)
+        # An independent writer sees one actual outbound request. It closes
+        # and re-reads its file before confirming. The second request and
+        # all reports are absent from this durable prefix.
+        send(new, *first)
+        expect(new, "SYNCED", 1, "100000000000")
+        del first
+        send(old, "CONFIRMED", live[-1])
+        expect(old, "LIVE", 4, 104)
+        if case == "partition":
+            # Queue these on the old connection. The broker processes
+            # them only after the replacement has acknowledged its write.
+            resume(old, old_pipe, result)
+
+        for token in (1, 2, 3):
+            expect(new, "PING", token)
+            send(old, "PING", token)
+            pong = receive(old)
+            check(pong == ["PONG", str(token)], pong)
+            if token < 3:
+                send(new, *pong)
+
+        # Time the fault, not the moment the standby notices it. Forward
+        # the final already-received heartbeat. The next one cannot cross.
+        evidence = []
+        start = time.monotonic_ns()
+        if loss:
+            if guest:
+                send(old, "DROP_GUEST")
+            else:
+                old.kill()
+            monitor = threading.Thread(target=observe_shutdown, args=(old, guest, evidence))
+            monitor.start()
+        send(new, *pong)
+        expect(new, "PING", 4)
+        # The test transport drops all further communication with the
+        # old endpoint, including heartbeat probes. Only the standby times out.
+        detected = receive(new)
+        check(detected[0] == "SUSPECT" and int(detected[1]) >= 300, detected)
+        suspect = time.monotonic_ns()
+        check(suspect - start >= 300_000_000, "premature timeout")
+        result.update(detect_us=(suspect - start) // 1000, confirmed_prefix=1)
+        send(end, "REVOKE", 5, 105)
+        proof = receive(end)
+        if case == "no_proof":
+            check(proof == ["NO_PROOF"], proof)
+            send(new, *proof)
+            expect(new, "BLOCKED", "NO_PROOF")
+            send(old, "STOP")
+            expect(old, "STOPPED")
+            result.update(result="NO_PROOF", fresh=None)
+            return result
+        check(proof == ["FROZEN", "42", "43", "5", "105", "204", "2", "1",
+                        "1", "1", "1"], proof)
+        send(new, *proof)
+        send(new, *snapshot(end, "QUERY", 4, 4, 4))
+        if blocked:
+            expect(new, "BLOCKED", "PREFIX")
+            send(end, "SKIP")
+            expect(end, "CLOSED", 4, 4, 4)
+            result.update(result="BLOCKED", fresh=None)
+        else:
+            receipt = receive(new)
+            check(receipt[:3] == ["READY", "4", "4"], receipt)
+            send(end, *receipt)
+            expect(end, "ACTIVE", 43)
+            result.update(grant_us=(time.monotonic_ns() - start) // 1000)
+            send(new, "ACTIVE")
+            relay(new_pipe, command(new, 6, 907, 3))
+            expect(end, "ACCEPTED", 907, "100000000325")
+            result.update(accepted_us=(time.monotonic_ns() - start) // 1000)
+            fill = receive(end)
+            check(fill == ["FILL", "100000000325", "4", "99", "T2"], fill)
+            send(new, *fill)
+            durable = receive(new)
+            check(durable == ["DURABLE", "43", "907", "T2", "6"], durable)
+            result.update(durable_us=(time.monotonic_ns() - start) // 1000)
+            send(end, *durable)
+            if not loss:
+                expect(end, "FENCED", 2)
+            expect(end, "UNIQUE", 43, 907, "T2", 6)
+            elapsed = time.monotonic_ns() - start
+            check(elapsed <= 10_000_000_000, ("RTO exceeded", elapsed))
+            # The same sender, receiver and writer must still be usable.
+            # A fresh protective cancel uses its own ID, never the stale 91.
+            send(new, "PROTECT")
+            relay(new_pipe, command(new, 3, 903, 2, cancel=92))
+            cancelled = receive(end)
+            check(cancelled == ["CANCELLED", "92", "4"], cancelled)
+            send(new, *cancelled)
+            expect(new, "PROTECTED", 92, 4, 8)
+            result.update(protected_us=(time.monotonic_ns() - start) // 1000)
+            send(end, "RETIRE")
+            send(new, "RETIRE")
+            final = receive(end)
+            check(final[:14] == ["CLOSED", "8", "0", "8", "SEALED", "43", "205", "3",
+                                 "2", "1", "1", "1", "CUT", "205"], final)
+            send(new, *final[4:])
+            readback = receive(new)
+            check(readback[0] == "READBACK", readback)
+            send(end, *readback)
+            expect(end, "MATCH")
+            send(new, "MATCH")
+            expect(new, "VERIFIED", "T2", 8)
+            expect(new, "ACK", 8, 0, 8)
+            result.update(result="ACK", rto_ns=elapsed, fresh="100000000325",
+                          recovered=3, new_facts=4, verified=8, stale_rejected=0 if loss else 2,
+                          late_hold=4, final_hold=0)
+        if loss:
+            monitor.join(timeout=5)
+            check(len(evidence) == 1 and start <= evidence[0] <= suspect, evidence)
+            result.update(off_us=(evidence[0] - start) // 1000)
+        else:
+            check(old.poll() is None, "isolated sender exited")
+            send(old, "STOP")
+            expect(old, "STOPPED")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("actor", type=Path)
+    parser.add_argument("broker", type=Path)
+    parser.add_argument("--peer", type=Path)
+    parser.add_argument("--guest", type=Path, help="disposable guest launcher for the first host")
+    parser.add_argument("--peer-guest", type=Path)
+    parser.add_argument("--rounds", type=int, default=1)
+    args = parser.parse_args()
+    if args.rounds < 1 or (args.peer and not (args.guest and args.peer_guest)):
+        parser.error("positive rounds and both guest launchers required for a two-host run")
+    signal.signal(signal.SIGALRM, expired)
+    actors = [(args.actor.resolve(strict=True), args.guest)]
+    if args.peer:
+        actors.append((args.peer.resolve(strict=True), args.peer_guest))
+    for direction, (program, guest) in enumerate(actors):
+        target = actors[-1 - direction][0]
+        for trial in range(args.rounds):
+            cases = ("partition", "loss")
+            if trial == 0:
+                cases += ("rollback", "corrupt", "no_proof")
+            for case in cases:
+                signal.alarm(45)
+                try:
+                    row = run(program, target, args.broker.resolve(strict=True),
+                              guest if case == "loss" else None, case)
+                finally:
+                    signal.alarm(0)
+                print(json.dumps(dict(direction=direction, trial=trial, **row)), flush=True)
+
+
+if __name__ == "__main__":
+    main()

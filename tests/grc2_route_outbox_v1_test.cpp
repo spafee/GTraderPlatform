@@ -5,6 +5,7 @@
 #include <gtrader/execution_projection/grc2_trade_stream_ingress_v1.hpp>
 #include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
 #include <gtrader/execution_projection/owner_causal_execution_loop_v1.hpp>
+#include <gtrader/execution_projection/in_memory_execution_v1.hpp>
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
 #include <gtrader/execution_projection/durable_cancel_verifier_factory_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
@@ -33,6 +34,8 @@
 #undef NDEBUG
 #endif
 #include "durable_risk_trace_window.hpp"
+#include "in_memory_execution_fixture.hpp"
+#include <semaphore>
 #include "trading_host_group_load.hpp"
 
 #include <array>
@@ -210,9 +213,9 @@ void with_in_place_change(const std::filesystem::path& path,
 enum class TraceWindowKind : std::size_t {
   ClassifiedProjection,Grc2Submit,Grc2Completion,
   RouteReady,RouteClaim,RouteBackpressure,ScheduledCausalTick,
-  HostGroupExecution,HostGroupStrategy
+  HostGroupExecution,HostGroupStrategy,MemoryExecution
 };
-constexpr std::array<std::string_view,9> trace_begins{
+constexpr std::array<std::string_view,10> trace_begins{
     "GTRADER_HOT_BEGIN:classified_projection\n",
     "GTRADER_HOT_BEGIN:grc2_submit\n",
     "GTRADER_HOT_BEGIN:grc2_completion\n",
@@ -221,8 +224,9 @@ constexpr std::array<std::string_view,9> trace_begins{
     "GTRADER_HOT_BEGIN:route_backpressure\n",
     "GTRADER_HOT_BEGIN:scheduled_causal_tick\n",
     "GTRADER_HOT_BEGIN:host_group_execution\n",
-    "GTRADER_HOT_BEGIN:host_group_strategy\n"};
-constexpr std::array<std::string_view,9> trace_ends{
+    "GTRADER_HOT_BEGIN:host_group_strategy\n",
+    "GTRADER_HOT_BEGIN:memory_execution\n"};
+constexpr std::array<std::string_view,10> trace_ends{
     "GTRADER_HOT_END:classified_projection\n",
     "GTRADER_HOT_END:grc2_submit\n",
     "GTRADER_HOT_END:grc2_completion\n",
@@ -231,7 +235,8 @@ constexpr std::array<std::string_view,9> trace_ends{
     "GTRADER_HOT_END:route_backpressure\n",
     "GTRADER_HOT_END:scheduled_causal_tick\n",
     "GTRADER_HOT_END:host_group_execution\n",
-    "GTRADER_HOT_END:host_group_strategy\n"};
+    "GTRADER_HOT_END:host_group_strategy\n",
+    "GTRADER_HOT_END:memory_execution\n"};
 class TraceHotWindow {
   bool enabled_{std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr};
   std::size_t index_{};
@@ -304,6 +309,7 @@ enum class WorkerFlow {
 };
 constexpr std::size_t kPersistentWorkerPairCount=12;
 std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
+bool g_compare_memory{};
 std::size_t g_soak_active_segment_frames=1;
 std::size_t g_soak_history_pairs=1;
 std::size_t g_soak_archive_frames=1;
@@ -351,6 +357,93 @@ public:
   }
 };
 
+// Stop a real journal before sync. Its consumer cannot release the
+// first slot until the complete quote-to-fill batch has finished.
+using MemoryResult=execution_projection::InMemoryExecutionResultV1;
+std::vector<MemoryResult> run_memory_stream(const std::filesystem::path& path) {
+  using Status=execution_projection::InMemoryExecutionStatusV1;
+  using Ack=execution::AckLevel;
+  test::MemoryFixture fixture;
+  auto memory=fixture.make();
+  assert(memory.healthy());
+  std::vector<MemoryResult> saved;
+  std::binary_semaphore stalled(0),resume(0);
+  std::thread consumer([&] {
+    assert(memory.bind_consumer() &&
+           memory.try_quote(fixture.quote(1),105)==Status::WrongThread);
+    bool pause=false;
+    execution::ExecutionIngressJournal journal(path,fixture.stream,[&](int) {
+      if (pause) {
+        pause=false;
+        stalled.release();
+        resume.acquire();
+      }
+      return 0;
+    });
+    assert(journal.healthy());
+    pause=true;
+    assert(journal.append_non_economic(fixture.initial).ack==Ack::BusinessApplied);
+    while (const auto* result=memory.front()) {
+      assert(journal.append(result->fill).ack==Ack::BusinessApplied &&
+             journal.last_durable_sequence()==result->source_sequence);
+      saved.push_back(*result);
+      assert(memory.discard_front());
+    }
+  });
+  // Test coordination occurs entirely outside the measured trading path.
+  assert(stalled.try_acquire_for(std::chrono::seconds(10)));
+  owner_allocations=0;
+  count_owner_allocations=true;
+  {
+    const TraceHotWindow trace(TraceWindowKind::MemoryExecution);
+    runtime::HotPathIoScopeV1 hot;
+    fixture.submit_all(memory);
+    assert(memory.try_quote(fixture.quote(fixture.count+1),170)==Status::SlotsExhausted);
+  }
+  count_owner_allocations=false;
+  assert(!owner_allocations && memory.completed_commands()==fixture.count &&
+         memory.pending()==fixture.count);
+  resume.release();
+  consumer.join();
+  assert(memory.healthy() && !memory.pending() && saved.size()==fixture.count);
+  execution::ExecutionIngressJournal recovered(path,fixture.stream,{},
+      execution::IngressOpenMode::RecoverExisting);
+  assert(recovered.healthy() && recovered.last_durable_sequence()==fixture.count+1 &&
+         recovered.ledger().size()==fixture.count);
+  for (const auto& item:saved)
+    assert(recovered.append(item.fill).status==execution::IngressAppendStatus::Replay);
+  assert(recovered.ledger().size()==fixture.count);
+  return saved;
+}
+
+void check_memory_result(const execution_projection::InMemoryExecutionResultV1& m,
+    const execution_projection::CausalSimulationCompletionV1& c,
+    std::uint64_t index,std::uint64_t plan,std::uint64_t source,
+    const trading_sim::PreallocatedRiskOmsV1& state) {
+  assert(m.command_sequence==index+1 && m.source_sequence==source &&
+         m.plan_id==plan && m.event_id==c.event_id && c.fill &&
+         m.business.status==c.business.status && m.business.admission &&
+         c.business.admission && m.business.hold && c.business.hold);
+  const auto& a=*m.business.admission;
+  const auto& b=*c.business.admission;
+  const auto& h=*m.business.hold;
+  const auto& k=*c.business.hold;
+  assert(a.command_id==b.command_id && a.token==b.token &&
+         a.intent.intent_id==b.intent.intent_id && h.order==k.order &&
+         h.revision==k.revision && h.lots==k.lots && h.route==k.route &&
+         m.position_lots==state.position_lots(1,10,99) &&
+         m.reserved_lots==state.reserved_lots({1,10,99}) &&
+         m.executed_lots==state.order_view(1,c.fill->order_id)->executed);
+  const auto& x=m.fill.envelope;
+  const auto& y=c.fill->envelope;
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> left{},right{};
+  assert(runtime::identity_of(x)==runtime::identity_of(y) &&
+         x.producer_sequence==y.producer_sequence && x.schema_version==y.schema_version &&
+         x.correlation_id==y.correlation_id && x.causation_id==y.causation_id &&
+         execution::encode_trade_report_message_v1(m.fill,42,left) &&
+         execution::encode_trade_report_message_v1(*c.fill,42,right) && left==right);
+}
+
 void owner_causal_execution_flow(
     execution_projection::Grc2CommitGateV1& gate,
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
@@ -366,7 +459,8 @@ void owner_causal_execution_flow(
     std::span<const strategy_sim::StrategyQuoteCompletionV1>
         additional_candidates={},
     const std::function<void(std::size_t,std::int64_t,std::int64_t,
-        ems::Gro2ReadMetricsV1,ems::Gro2WriteMetricsV1)>& observe_pair={}) {
+        ems::Gro2ReadMetricsV1,ems::Gro2WriteMetricsV1)>& observe_pair={},
+    std::span<const MemoryResult> memory={}) {
   using namespace execution_projection;
   using Submit=runtime::PartitionSubmitStatusV1;
   using Tick=runtime::EventLoopTickStatusV1;
@@ -475,6 +569,9 @@ void owner_causal_execution_flow(
           {index+1,11+index,*candidate.decision.intent,902+index,1,802+index},
           86+index,index,31,702+index,602+index,4,100});
     }
+    if (!memory.empty())
+      assert(memory.size()==batched_commands.size() && !projection.applied_cut() && !gateway.claim_queue().pending() &&
+             !storage.queue_snapshot().requests && !storage.queue_snapshot().completions);
     const auto workload_started=std::chrono::steady_clock::now();
     const auto workload_epoch_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -506,6 +603,16 @@ void owner_causal_execution_flow(
              projection.applied_cut()->source.prefix.sequence==index+2 &&
              state.position_lots(1,10,99)==4*(index+1) &&
              state.order_view(1,902+index)->executed==4);
+      if (!memory.empty()) {
+        const auto& item=memory[index];
+        assert(item.command.risk_command_id==command.command.risk_command_id &&
+               item.command.oms_command_id==command.command.oms_command_id &&
+               item.command.reservation_id==command.command.reservation_id &&
+               item.plan.plan_id==command.plan_id && item.plan.risk_token==
+                   completion->business.admission->token);
+        check_memory_result(item,*completion,index,command.plan_id,
+            projection.applied_cut()->source.prefix.sequence,state);
+      }
       if (observe_pair) {
         const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now()-workload_started).count();
@@ -4075,7 +4182,7 @@ enum class CandidateMode {
   Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
   RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim,
   PromotedReady,PromotedGroupedRecovery,PromotedActiveCorrection,PromotedIngressTamper,
-  PromotedWrongSession,PromotedCorrectionCapacity,PromotedCorrectionRevoked,
+  PromotedWrongSession,PromotedOverLimit,PromotedCorrectionCapacity,PromotedCorrectionRevoked,
   PromotedCorrectionRouteRevoked,PromotedCorrectionAnchorRevoked,
   PromotedCorrectionWitnessRevoked,CommonReady,
   CommonFenced,LiveDurableFill,LiveInterruptedDurableFill,LiveInterruptedFillIntent,
@@ -4307,12 +4414,15 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool promoted_mode=candidate_mode==CandidateMode::PromotedReady ||
       grouped_recovery || active_correction ||
       candidate_mode==CandidateMode::PromotedIngressTamper ||
-      candidate_mode==CandidateMode::PromotedWrongSession;
+      candidate_mode==CandidateMode::PromotedWrongSession ||
+      candidate_mode==CandidateMode::PromotedOverLimit;
   const bool common_mode=candidate_mode==CandidateMode::CommonReady;
   const bool fenced_mode=candidate_mode==CandidateMode::CommonFenced;
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
+  const auto memory_results=g_compare_memory ?
+      run_memory_stream(dir/"memory-reports.gtw") : std::vector<MemoryResult>{};
   const auto ingress_path=dir/"fills.gtw";
   const auto grc1_path=dir/"old.grc1";
   const auto grc2_path=dir/"new.grc2";
@@ -4456,6 +4566,11 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const auto record_candidate=[&](strategy_sim::StrategyQuoteEventLoopV1& worker,
                                   const strategy_sim::NormalizedTopOfBookV1& top,
                                   std::uint64_t observed_at) {
+    if (g_compare_memory) {
+      assert(top.sequence && top.sequence<=memory_results.size());
+      const auto& observed=memory_results[top.sequence-1];
+      assert(observed.quote==top && observed.evaluation_time_ns==observed_at);
+    }
     std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> payload{};
     const auto message=strategy_sim::encode_quote_message_v1(
         200+top.sequence,top,observed_at,payload);
@@ -4965,7 +5080,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<long long>(ns(claim.completed-claim.dequeued)),
               static_cast<long long>(ns(claim.sync_end-claim.sync_start)));
           std::fflush(stdout);
-        });
+        },memory_results);
     assert(fixture.storage.owner_ready());
     fixture.storage.stop();
     measured_gateway.stop();
@@ -6036,7 +6151,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       const auto fill=gateway_sim::SimulatedGatewayV1::fill(
           routed->plan,stream,2,702,602,31,successive ? 2 : 4,100);
       if (candidate_mode==CandidateMode::PromotedIngressTamper ||
-          candidate_mode==CandidateMode::PromotedWrongSession) {
+          candidate_mode==CandidateMode::PromotedWrongSession ||
+          candidate_mode==CandidateMode::PromotedOverLimit) {
         if (candidate_mode==CandidateMode::PromotedIngressTamper) {
           const auto replacement=dir/"replaced-promotion.gqp";
           assert(std::filesystem::copy_file(config.route->promotion_path,replacement));
@@ -6046,6 +6162,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         auto rejected_fill=*fill;
         if (candidate_mode==CandidateMode::PromotedWrongSession)
           ++rejected_fill.venue_session_id;
+        if (candidate_mode==CandidateMode::PromotedOverLimit) {
+          assert(routed->plan.side==contracts::Side::Buy && routed->plan.limit_price_ticks==100);
+          rejected_fill.price_ticks=101;
+        }
         assert(storage.try_submit_trade(rejected_fill)==Submit::Accepted);
         const auto rejected=wait_for<Completion>([&] { return storage.try_poll(); });
         assert(rejected && rejected->status==Status::Unavailable &&
@@ -6057,6 +6177,16 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         storage.stop();
         gateway.stop();
         assert(!strategy.stop());
+        if (candidate_mode==CandidateMode::PromotedOverLimit) {
+          execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
+              execution::IngressOpenMode::RecoverExisting,source_file);
+          const auto raw=reopened.unclassified_raw_report();
+          assert(raw && raw->price_ticks==101 && raw->execution_id==602 &&
+                 raw->envelope.correlation_id==86 && !reopened.validated_complete_prefix_cut() &&
+                 reopened.recovery_status()==execution::JournalRecoveryStatus::UnclassifiedRaw &&
+                 reopened.ledger().snapshot().empty() && !rejected->ingress->cut &&
+                 rejected->ingress->result.ack==execution::AckLevel::DurableCommitted);
+        }
         std::filesystem::remove_all(dir);
         return;
       }
@@ -7618,6 +7748,9 @@ int main(int argc,char** argv) {
               {},{},true,revoke,RetainedRotation::Unknown);
       }
     }
+    else if (mode=="owner-promoted-over-limit")
+      worker_economic_route_flow(WorkerFlow::Manual,{},
+          CandidateMode::PromotedOverLimit,false,RolloutArtifacts{argv[2],argv[3]});
     else if (mode=="owner-loop-governed-recovery")
       worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},
           CandidateMode::Live,true,RolloutArtifacts{argv[2],argv[3]});
@@ -7691,6 +7824,11 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live,true);
     } else if (scenario=="owner-loop") {
       worker_economic_route_flow(WorkerFlow::OwnerSuccess);
+    } else if (scenario=="owner-loop-memory-sidecar") {
+      g_compare_memory=true;
+      g_persistent_worker_pairs=test::MemoryFixture::count;
+      g_soak_active_segment_frames=128;
+      worker_economic_route_flow(WorkerFlow::OwnerBatched);
     } else if (scenario=="owner-loop-batched") {
       worker_economic_route_flow(WorkerFlow::OwnerBatched);
     } else if (scenario=="owner-loop-hosted") {

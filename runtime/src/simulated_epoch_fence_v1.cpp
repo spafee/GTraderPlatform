@@ -1,6 +1,9 @@
 #include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/simulated_receiver_lease_v1.hpp>
 #include <gtrader/runtime/simulated_receiver_prefix_file_v1.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
@@ -366,7 +369,100 @@ bool opened(File& file,const std::filesystem::path& path) {
   file.fd=::open(path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
   return file.fd>=0 && lock(file);
 }
+
+// Dedicated GFE1 v3 journal. Older readers reject its first frame. Lease
+// recovery never repairs a short tail or creates a missing authority.
+using Anchor=SimulatedLeaseAnchorV1;
+using Path=std::filesystem::path;
+bool lease_input(const Path& path,std::string_view binding) {
+  constexpr auto room=kMaximumFrame-kHeader-kTrailer-18; // device, inode, path length
+  return !HotPathIoScopeV1::active() && !binding.empty() && binding.size()<=room &&
+      path.native().size()<=room-binding.size() && path.native().find('\0')==std::string::npos &&
+      path.is_absolute() && path.has_filename() && path.lexically_normal()==path;
+}
+Bytes lease_header(const Path& path,Anchor id,std::string_view binding) {
+  Bytes payload;
+  put(payload,id.device,8); put(payload,id.inode,8);
+  put(payload,path.native().size(),2);
+  payload.insert(payload.end(),path.native().begin(),path.native().end());
+  payload.insert(payload.end(),binding.begin(),binding.end());
+  return frame(7,payload,3);
+}
+Bytes lease_grant(const Bytes& log,std::size_t offset,std::uint64_t term,
+                  std::uint64_t owner,std::uint64_t quote) {
+  Bytes payload;
+  put(payload,term,8); put(payload,owner,8); put(payload,quote,8);
+  auto previous=offset-kTrailer;
+  put(payload,get(log,previous,4),4); // preceding frame's CRC, including the binding
+  return frame(8,payload,3);
+}
+bool lease_matches(const Bytes& log,const Bytes& header,std::uint64_t expected,
+                   std::uint64_t quote) {
+  constexpr auto width=kHeader+28+kTrailer;
+  if (log.size()<header.size() || !std::equal(header.begin(),header.end(),log.begin()) ||
+      (log.size()-header.size())%width || (log.size()-header.size())/width!=expected)
+    return false;
+  std::uint64_t term=0,last=0;
+  for (auto at=header.size();at<log.size();at+=width) {
+    auto cursor=at+kHeader+8;
+    const auto owner=get(log,cursor,8),current=get(log,cursor,8);
+    // Re-encode to check every byte, including the sequence and both CRCs.
+    const auto grant=lease_grant(log,at,++term,owner,current);
+    if (!owner || current<last || !std::equal(grant.begin(),grant.end(),log.begin()+at))
+      return false;
+    last=current;
+  }
+  return quote>=last;
+}
+bool lease_commit(File& file,const Path& path,Anchor id,Bytes& log,const Bytes& record,
+                  const std::function<int(int)>& hook={}) {
+  const auto sync=[&](int fd) { return hook && hook(fd)!=0 ? -1 : ::fsync(fd); };
+  if (!append(file,path,record,log.size(),id.device,id.inode,sync,{}) ||
+      !sync_parent(path,sync)) return false;
+  log.insert(log.end(),record.begin(),record.end());
+  Bytes actual;
+  return read_all(file.fd,actual) && actual==log &&
+         same_file(file.fd,path,id.device,id.inode);
+}
 } // namespace
+
+std::optional<Anchor> SimulatedReceiverLeaseV1::provision(
+    const Path& path,std::string_view binding) noexcept try {
+  if (!lease_input(path,binding)) return {};
+  File file;
+  file.fd=::open(path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+  struct stat st{};
+  if (file.fd<0 || ::flock(file.fd,LOCK_EX|LOCK_NB)!=0 || ::fstat(file.fd,&st)!=0 ||
+      !st.st_dev || !st.st_ino) return {};
+  const Anchor id{static_cast<std::uint64_t>(st.st_dev),static_cast<std::uint64_t>(st.st_ino)};
+  Bytes empty;
+  if (!lease_commit(file,path,id,empty,lease_header(path,id,binding))) return {};
+  return id;
+} catch (...) { return {}; }
+
+bool SimulatedReceiverLeaseV1::acquire(const Path& path,Anchor id,std::string_view binding,
+    std::uint64_t expected,std::uint64_t owner,std::uint64_t quote,
+    std::function<int(int)> hook) noexcept try {
+  if (descriptor_>=0 || !id.device || !id.inode || !owner || expected==UINT64_MAX ||
+      !lease_input(path,binding)) return false;
+  File file;
+  file.fd=::open(path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  Bytes log;
+  if (file.fd<0 || ::flock(file.fd,LOCK_EX|LOCK_NB)!=0 ||
+      !same_file(file.fd,path,id.device,id.inode) || !read_all(file.fd,log) ||
+      !lease_matches(log,lease_header(path,id,binding),expected,quote) ||
+      !lease_commit(file,path,id,log,lease_grant(log,log.size(),expected+1,owner,quote),hook))
+    return false;
+  descriptor_=std::exchange(file.fd,-1);
+  return true;
+} catch (...) { return false; }
+
+void SimulatedReceiverLeaseV1::release() noexcept {
+  // Never explicitly unlock the open file description shared across fork.
+  if (descriptor_>=0) ::close(std::exchange(descriptor_,-1));
+}
+
+SimulatedReceiverLeaseV1::~SimulatedReceiverLeaseV1() { release(); }
 
 SimulatedEpochFenceV1::SimulatedEpochFenceV1(
     std::filesystem::path path,SimulatedFenceScopeV1 scope,

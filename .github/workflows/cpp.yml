@@ -51,9 +51,18 @@ jobs:
           cmake --build build-runtime-consumer --parallel 2 --target \
             gtrader_strategy_quote_event_loop_v1_test gtrader_owner_durable_boundary_v1_test \
             gtrader_grc2_route_outbox_v1_test gtrader_fenced_ingress_simulation_v1_test \
+            gtrader_memory_gateway_v1_test gtrader_memory_gateway_restart_v1_test \
+            gtrader_memory_reports_stall_v1_test gtrader_memory_inner_index_v1_test \
+            gtrader_memory_sidecar_flow_v1_test \
+            gtrader_memory_index_v1_test gtrader_memory_scale_v1_test gtrader_counter_recovery_v1_test \
             gtrader_simulated_epoch_fence_v1_test gtrader_risk_consumer_checkpoint_test
           ctest --test-dir build-runtime-consumer \
-            -R '^(strategy_quote_event_loop_v1|verified_file_cut_cross_domain_contract_v1|trading_application_host_(cross_domain|early_producer|backpressure|execution_fault|group_.*)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|batched_v1|recovery_v1)|gro2_worker_crash_before_gateway_publish_v1|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
+            -R '^(memory_gateway(_restart)?_v1|memory_reports_stall_v1|memory_(inner_index|index|scale|sidecar_flow)_v1|counter_recovery_v1|strategy_quote_event_loop_v1|verified_file_cut_cross_domain_contract_v1|trading_application_host_(cross_domain|early_producer|backpressure|execution_fault|group_.*)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|batched_v1|recovery_v1)|gro2_worker_crash_before_gateway_publish_v1|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
+      - name: Verify isolated memory and counter recovery consumer
+        run: |
+          python3 -B tools/verify_memory_delivery_v1.py \
+            --sdk "$RUNNER_TEMP/gtrader-runtime-install" \
+            --work "$RUNNER_TEMP/memory-delivery" --config ${{ matrix.build_type }}
       - name: Hot-path trace parser tests
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
@@ -97,6 +106,33 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window scheduled_causal_tick.*open(at|at2)?\(.*"/dev/null"' scheduled-injected-trace.log
           python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --scheduled
+          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --memory --inject > memory-injected-trace.log 2>&1; then
+            cat memory-injected-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window memory_execution.*open(at|at2)?\(.*"/dev/null"' memory-injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --memory
+      - name: Trace protected reports during a stalled sidecar sync
+        if: runner.os == 'Linux'
+        run: |
+          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_reports_stall_v1_test --reports --inject > reports-injected-trace.log 2>&1; then
+            cat reports-injected-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window protected_reports.*open(at|at2)?\(.*"/dev/null"' reports-injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_reports_stall_v1_test --reports
+          binary="$RUNNER_TEMP/memory-delivery/build/gtrader_memory_reports_stall_v1_test"
+          if python3 tools/check_grc2_hot_path_trace.py --binary "$binary" --reports --inject > isolated-injected-trace.log 2>&1; then
+            cat isolated-injected-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window protected_reports.*open(at|at2)?\(.*"/dev/null"' isolated-injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary "$binary" --reports
+      - name: Trace order, cancel and report windows after receiver restart
+        if: runner.os == 'Linux'
+        run: |
+          python3 tools/check_receiver_restart_v1.py build/gtrader_counter_dense_recovery_v1_test
+          python3 tools/check_receiver_restart_v1.py "$RUNNER_TEMP/memory-delivery/build/gtrader_counter_dense_recovery_v1_test"
       - name: Trace Trading Application Host poll
         if: runner.os == 'Linux'
         run: |
