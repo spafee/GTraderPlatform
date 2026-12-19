@@ -20,11 +20,8 @@ bool valid_command(const CausalSimulationCommandV1& command,
       intent.tenant_id==stream.tenant_id && command.plan_id &&
       command.venue_session_id && command.fill_event_id && command.execution_id &&
       command.fill_lots && command.fill_lots<=intent.open_quantity_lots &&
-      command.fill_price_ticks>0 &&
-      ((intent.side==contracts::Side::Buy &&
-        command.fill_price_ticks<=intent.limit_price_ticks) ||
-       (intent.side==contracts::Side::Sell &&
-        command.fill_price_ticks>=intent.limit_price_ticks));
+      contracts::within_positive_limit_v1(
+          intent.side,intent.limit_price_ticks,command.fill_price_ticks);
 }
 bool same_envelope(const runtime::EventEnvelopeV1& candidate,
                    const runtime::EventEnvelopeV1& event) noexcept {
@@ -280,10 +277,8 @@ bool OwnerCausalExecutionLoopV1::accept_recovered_trade(
       report.order_revision!=command.order_revision || report.venue_id!=intent.venue_id ||
       report.instrument_id!=intent.instrument_id || report.side!=intent.side ||
       report.quantity_lots>intent.open_quantity_lots ||
-      (intent.side==contracts::Side::Buy &&
-       report.price_ticks>intent.limit_price_ticks) ||
-      (intent.side==contracts::Side::Sell &&
-       report.price_ticks<intent.limit_price_ticks)) return false;
+      !contracts::within_positive_limit_v1(
+          intent.side,intent.limit_price_ticks,report.price_ticks)) return false;
   const auto cut=projection_.applied_cut();
   if (!cut ||
       std::tie(cut->source.stream.tenant_id,cut->source.stream.producer_id,

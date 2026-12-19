@@ -88,7 +88,8 @@ bool matches_plan(const execution::TradeReportV1& report,
       report.venue_session_id==plan.expected_venue_session_id &&
       report.instrument_id==plan.instrument_id &&
       report.side==plan.side && report.quantity_lots &&
-      report.quantity_lots<=plan.lots && report.price_ticks>0;
+      report.quantity_lots<=plan.lots &&
+      contracts::within_positive_limit_v1(plan.side,plan.limit_price_ticks,report.price_ticks);
 }
 std::uint64_t next_issuer_id() noexcept {
   static std::atomic<std::uint64_t> next{1};

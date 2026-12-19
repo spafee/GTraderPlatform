@@ -24,14 +24,33 @@ def pair(label):
     return f"{marker('BEGIN', label)}\n{marker('END', label)}\n"
 
 
+def window(label, start, end):
+    return (f"{start}.100000 {marker('BEGIN', label)}\n"
+            f"{end}.200000 {marker('END', label)}\n").replace("write(2, ", "write(2<pipe:[42]>, ")
+
+
+REPORTS = window("protected_reports", 100, 100)
+FIRST_RECEIVE = window("gateway_first_receive", 101, 101)
+GATEWAY = window("memory_gateway", 102, 102)
+CANCEL_RECEIVE = window("gateway_cancel_receive", 103, 103)
+OWNER = REPORTS + GATEWAY
+COUNTER = FIRST_RECEIVE + CANCEL_RECEIVE
+FRAME = "MSF1" + "x" * 198
+REPORT_WRITE = f'100.020000 write(5</tmp/test/reports.msf>, "{FRAME}", 202) = 202\n'
+REPORT_SYNC = "100.300000 fsync(5</tmp/test/reports.msf>) = 0\n"
+GATEWAY_WRITE = f'101.020000 write(6</tmp/test/gateway.msf>, "{FRAME}", 202) = 202\n'
+GATEWAY_SYNC = "103.300000 fsync(6</tmp/test/gateway.msf>) = 0\n"
+
+
 class TraceParserTest(unittest.TestCase):
-    def check(self, owner, worker="", expected=WINDOWS, scheduled=False, group_owner=None):
+    def check(self, owner, worker="", expected=WINDOWS, scheduled=False, group_owner=None,
+              reports=False, extra=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "trace.100").write_text(owner)
-            (root / "trace.101").write_text(worker)
+            for tid, trace in enumerate((owner, worker, *extra), 100):
+                (root / f"trace.{tid}").write_text(trace)
             return check_trace_files(sorted(root.glob("trace.*")), expected,
-                                     scheduled=scheduled, group_owner=group_owner)
+                                     scheduled=scheduled, group_owner=group_owner, reports=reports)
 
     def test_worker_storage_is_separate(self):
         self.assertEqual(
@@ -75,6 +94,75 @@ class TraceParserTest(unittest.TestCase):
                 with self.assertRaisesRegex(TraceViolation, "forbidden syscall"):
                     self.check(begin + '100.250000 openat(AT_FDCWD, "/dev/null", O_RDONLY) = 3\n'
                                + end, inside, group_owner=owner)
+
+    def test_two_owner_windows_and_their_independent_gateway_thread(self):
+        storage = REPORT_WRITE + REPORT_SYNC
+        gateway_storage = GATEWAY_WRITE + GATEWAY_SYNC
+        self.assertEqual(self.check(OWNER, storage, reports=True,
+                                    extra=(COUNTER, gateway_storage)), 2)
+        # Per-thread files need not be ordered by role or share a worker.
+        self.assertEqual(self.check(COUNTER, OWNER, reports=True,
+                                    extra=(storage + gateway_storage,)), 2)
+
+    def test_gateway_pairs_are_required_in_order_on_one_distinct_thread(self):
+        storage = REPORT_WRITE + REPORT_SYNC + GATEWAY_WRITE + GATEWAY_SYNC
+        for traces in (
+            (REPORTS,), (OWNER,), (GATEWAY, COUNTER), (OWNER, FIRST_RECEIVE),
+            (OWNER, FIRST_RECEIVE, CANCEL_RECEIVE), (OWNER + COUNTER,),
+            (REPORTS, GATEWAY, COUNTER), (GATEWAY + REPORTS, COUNTER),
+            (OWNER, CANCEL_RECEIVE + FIRST_RECEIVE),
+            (OWNER, COUNTER + CANCEL_RECEIVE),
+            (OWNER, COUNTER.replace("101.", "102.")),
+            (OWNER, COUNTER.replace("103.200000 ", "")),
+            (OWNER.replace("102.100000", "102.300000"), COUNTER),
+        ):
+            with self.subTest(traces=traces), self.assertRaises(TraceViolation):
+                self.check(traces[0], storage, reports=True, extra=traces[1:])
+
+    def test_each_data_file_needs_its_own_matching_write_and_sync(self):
+        for write, sync, other, name in (
+            (REPORT_WRITE, REPORT_SYNC, GATEWAY_WRITE + GATEWAY_SYNC, "reports.msf"),
+            (GATEWAY_WRITE, GATEWAY_SYNC, REPORT_WRITE + REPORT_SYNC, "gateway.msf"),
+        ):
+            fd = write.split("write(")[1].split(",")[0]
+            early_sync = sync.replace(sync[:10], write[:4] + "050000")
+            late_write = write.replace(write[:10], sync[:4] + "250000")
+            for worker in (
+                write, sync, write + sync.replace(fd, "8" + fd[1:]),
+                write + sync.replace("/tmp/test/", "/tmp/other/"),
+                write + sync.replace("= 0", "= -1 EIO"),
+                write + sync.replace("fsync", "fdatasync"),
+                write.replace("MSF1", "MSD1") + sync,
+                write.replace("= 202", "= 2") + sync,
+                write.replace(FRAME, "MSF1").replace("202", "4") + sync,
+                write + f"{write[:4]}060000 close({fd}) = 0\n" + sync,
+                write.replace(".020000", ".150000") + sync,
+                write + sync.replace(".300000", ".150000"),
+                (write + sync).replace(name, name + ".head"),
+                write + early_sync + late_write + sync,
+            ):
+                with self.subTest(worker=worker), self.assertRaisesRegex(TraceViolation, name):
+                    self.check(OWNER, worker, reports=True, extra=(COUNTER, other))
+            for traces in ((OWNER, COUNTER, write, sync),
+                           (write + OWNER + sync, COUNTER),
+                           (OWNER, write + COUNTER + sync)):
+                with self.subTest(traces=traces), self.assertRaisesRegex(TraceViolation, name):
+                    self.check(traces[0], other, reports=True, extra=traces[1:])
+
+    def test_no_traced_calls_in_any_owner_or_gateway_window(self):
+        storage = REPORT_WRITE + REPORT_SYNC + GATEWAY_WRITE + GATEWAY_SYNC
+        for label, tid, stamp in (
+            ("protected_reports", "owner", 100), ("memory_gateway", "owner", 102),
+            ("gateway_first_receive", "gateway", 101), ("gateway_cancel_receive", "gateway", 103),
+        ):
+            for call in ("futex(0x123, FUTEX_WAIT, 0, NULL) = 0",
+                         'openat(AT_FDCWD</tmp>, "/dev/null", O_RDONLY|O_CLOEXEC) = 7</dev/null>'):
+                before = f"{stamp}.200000"
+                injection = f"{stamp}.140000 {call}\n{before}"
+                with self.subTest(label=label, call=call), self.assertRaisesRegex(
+                        TraceViolation, f"forbidden syscall in {tid} window {label}"):
+                    self.check(OWNER.replace(before, injection), storage, reports=True,
+                               extra=(COUNTER.replace(before, injection),))
 
     def test_scheduled_owner_wait_is_rejected(self):
         label = "scheduled_causal_tick"
