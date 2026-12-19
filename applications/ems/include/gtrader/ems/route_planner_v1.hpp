@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/ems/route_plan_v1.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution_flow/source_registry.hpp>
@@ -14,17 +15,6 @@ class DurableSourceManifestV1;
 namespace gtrader::ems {
 class DurableRouteOutboxV1;
 class CrossingGro2RouteOutboxV1;
-
-// Pure simulation plan. No venue send capability or Gateway session state.
-struct RoutePlanV1 {
-  std::uint64_t plan_id{},intent_id{},tenant_id{},account_id{};
-  std::uint64_t order_id{},order_revision{},reservation_id{};
-  std::uint64_t venue_id{},instrument_id{},lots{},risk_token{};
-  contracts::Side side{};
-  std::int64_t limit_price_ticks{};
-  std::uint64_t expected_venue_session_id{};
-  bool operator==(const RoutePlanV1&) const = default;
-};
 
 class RoutePlannerV1 {
   friend class DurableRouteOutboxV1;

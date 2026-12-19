@@ -1,0 +1,61 @@
+#pragma once
+
+#include <gtrader/ems/route_plan_v1.hpp>
+
+#include <cstdint>
+
+namespace gtrader::execution_projection {
+
+struct MemoryScopeV1 {
+  std::uint64_t tenant_id{},account_id{},venue_id{},instrument_id{},
+      venue_session_id{},producer_id{},partition_key{},epoch{},trading_day{},
+      book_id{},feed_id{},feed_partition{},feed_epoch{};
+  bool operator==(const MemoryScopeV1&) const =default;
+};
+
+enum class MemoryRouteKindV1 : std::uint8_t {
+  Submit=1,Accepted,Fill,CancelRequest,Cancelled,Rejected
+};
+
+// A normalized simulation fact. Local requests have no source sequence.
+// Delivery order belongs to the sidecar and never grants send authority.
+struct MemoryRouteFactV1 {
+  std::uint64_t delivery_sequence{};
+  MemoryRouteKindV1 kind{};
+  ems::RoutePlanV1 plan{};
+  std::uint64_t quote_sequence{},source_sequence{},event_id{},execution_id{},
+      cancel_request_id{},lots{};
+  std::int64_t price_ticks{};
+  bool operator==(const MemoryRouteFactV1&) const =default;
+};
+
+// Shape and scope only. The caller must prove provenance, sequence coverage
+// and the business relationship to the outstanding order.
+[[nodiscard]] inline bool valid_memory_route_fact_v1(
+    const MemoryRouteFactV1& f,const MemoryScopeV1& scope,
+    std::uint64_t delivery,std::uint64_t external) noexcept {
+  using Kind=MemoryRouteKindV1;
+  const auto& p=f.plan;
+  if (f.delivery_sequence!=delivery || !f.quote_sequence || !f.event_id ||
+      !p.plan_id || !p.intent_id || !p.order_id || !p.order_revision ||
+      !p.reservation_id || !p.lots || !p.risk_token || p.limit_price_ticks<=0 ||
+      (p.side!=contracts::Side::Buy && p.side!=contracts::Side::Sell) ||
+      p.tenant_id!=scope.tenant_id || p.account_id!=scope.account_id ||
+      p.venue_id!=scope.venue_id || p.instrument_id!=scope.instrument_id ||
+      p.expected_venue_session_id!=scope.venue_session_id ||
+      f.lots>p.lots || (f.kind!=Kind::Fill && (f.execution_id || f.price_ticks)))
+    return false;
+  if (f.kind==Kind::Submit)
+    return !f.source_sequence && !f.cancel_request_id && f.lots==p.lots;
+  if (f.kind==Kind::CancelRequest)
+    return !f.source_sequence && !f.lots && f.cancel_request_id==f.event_id;
+  if (f.source_sequence<2 || f.source_sequence!=external) return false;
+  if (f.kind==Kind::Cancelled) return f.cancel_request_id && f.lots;
+  if (f.cancel_request_id) return false;
+  if (f.kind==Kind::Fill)
+    return f.execution_id && f.lots &&
+        contracts::within_positive_limit_v1(p.side,p.limit_price_ticks,f.price_ticks);
+  return (f.kind==Kind::Accepted || f.kind==Kind::Rejected) && !f.lots;
+}
+
+} // namespace gtrader::execution_projection

@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/execution/ingress_stream_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/execution/fact_ledger.hpp>
@@ -16,13 +17,6 @@
 namespace gtrader::execution {
 
 class DurableCorrectionJournalV2;
-
-struct IngressStreamV1 {
-  std::uint64_t tenant_id{};
-  std::uint64_t producer_id{};
-  std::uint64_t partition_key{};
-  std::uint64_t epoch{};
-};
 
 enum class AckLevel : std::uint8_t {
   TransportAccepted,
