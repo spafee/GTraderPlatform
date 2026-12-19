@@ -1066,6 +1066,9 @@ if(BUILD_TESTING)
   add_test(NAME gro2_loaded_rotation_crash_v1
     COMMAND gtrader_gro2_wal_v1_test loaded-rotation-crash)
   set_tests_properties(gro2_loaded_rotation_crash_v1 PROPERTIES TIMEOUT 120)
+  add_test(NAME gro2_retained_seal_budget_v1
+    COMMAND gtrader_gro2_wal_v1_test retained-seal-budget)
+  set_tests_properties(gro2_retained_seal_budget_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(gtrader_gro2_prefix_cost tools/gro2_prefix_cost.cpp)
   target_link_libraries(gtrader_gro2_prefix_cost PRIVATE gtrader_ems_sim)
   target_compile_definitions(gtrader_gro2_prefix_cost PRIVATE
