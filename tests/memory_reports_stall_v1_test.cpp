@@ -365,7 +365,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     MemoryDispatchTimeV1 timing{};
     const auto initial_cut=end.cut();
     assert(initial_cut);
-    const auto old=end.activate(*initial_cut,0,42,0);
+    const auto old=end.activate(*initial_cut,0,42,0,100);
     assert(old);
     measured_stage("GTRADER_HOT_BEGIN:gateway_first_receive\n",
                    "GTRADER_HOT_END:gateway_first_receive\n",[&] {
@@ -397,13 +397,13 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     FencedCounterV1 delayed(scope,8,2,16);
     const auto cut=delayed.cut();
     assert(cut);
-    const auto delayed_permit=delayed.activate(*cut,1,0);
+    const auto delayed_permit=delayed.activate(*cut,1,0,100);
     assert(delayed_permit && delayed.try_command(*delayed_permit,1,scope,first,timing,111)==
            CounterDispatchV1::Isolated);
     assert(end.revoke(*old));
     const auto next_cut=end.cut();
     assert(next_cut && next_cut->orders==1 && next_cut->facts==3 && next_cut->position==1);
-    const auto next=end.activate(*next_cut,1,43,1);
+    const auto next=end.activate(*next_cut,1,43,1,101);
     assert(next);
     reports_ready.release();
     assert(requests_ready.try_acquire_for(std::chrono::seconds(10)));

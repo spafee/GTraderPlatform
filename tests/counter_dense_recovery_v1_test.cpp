@@ -338,7 +338,7 @@ Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::An
   if (!pid) {
     ::close(control[0]);
     Receiver prior(config,id,64,512);
-    const auto live=prior.activate(prior.cut().value(),0,51,0);
+    const auto live=prior.activate(prior.cut().value(),0,51,0,100);
     Word ref{};
     const auto first_order=submit(1,0),working=submit(4,1);
     const Fixture f;
@@ -473,7 +473,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
     assert(failed.restore(other,wrong.q,nullptr,nullptr,&attempt)!=Recovery::Ready);
     assert(!failed.recovered_channel() && !failed.receiver_permit());
   }
-  assert(!end.activate(end.cut().value(),1,52,70));
+  assert(!end.activate(end.cut().value(),1,52,70,170));
   assert(claim.restore(owner,f.q,nullptr,nullptr,&end)==Recovery::Ready);
   const auto ready=Clock::now();
   assert(owner.position_lots()==4 && owner.reserved_lots()==4 && owner.pending()==4);
@@ -524,13 +524,13 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
     CounterRecoveryV1 loser(competing.a,competing_sender);
     assert(loser.restore(other,competing.q,nullptr,nullptr,&blocked)!=Recovery::Ready);
     assert(!other.healthy() && !loser.receiver_permit() && !loser.recovered_channel());
-    assert(!blocked.activate(blocked.cut().value(),2,53,70));
+    assert(!blocked.activate(blocked.cut().value(),2,53,70,170));
   }
   assert(end.revoke(*live));
   const auto out=end.cut().value();
   assert(out.term==2 && out.last_quote==70 && out.orders==2 && out.facts==6 &&
          out.position==4 && !out.reserved && !out.isolated);
-  assert(!end.activate(out,2,53,70));
+  assert(!end.activate(out,2,53,70,170));
 
   // Persist the recovered prefix only after cancellation. The next handoff
   // must match it and the closed account before making a fresh decision.

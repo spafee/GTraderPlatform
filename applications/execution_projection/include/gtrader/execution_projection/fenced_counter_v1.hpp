@@ -32,7 +32,7 @@ public:
   // A local comparison point, never proof of a complete external query.
   struct Cut {
     const MemoryScopeV1 scope;
-    const Word term,last_quote;
+    const Word term,last_quote,quote_barrier;
     const std::size_t orders,facts;
     const std::int64_t position;
     const Word reserved;
@@ -65,8 +65,9 @@ public:
   [[nodiscard]] bool revoke(const Channel& prior) noexcept;
   [[nodiscard]] std::optional<Cut> cut() noexcept;
   [[nodiscard]] std::optional<History> history() noexcept;
+  // Both coordinates of the authoritative feed cutoff are required.
   [[nodiscard]] std::optional<Channel> activate(const Cut& verified,Word next_term,
-      Word last_quote,Word quote_barrier=0) noexcept;
+      Word last_quote,Word quote_barrier) noexcept;
   // Busy has no effect. A submit without room for all its reports is
   // rejected before admission. Never move a request to a new connection.
   // The trusted adapter supplies the original timing and a current clock

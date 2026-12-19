@@ -46,7 +46,7 @@ constexpr MemoryDispatchTimeV1 quote_time(Word sequence) {
 void dispatch_deadline() {
   const auto reject=[](MemoryDispatchTimeV1 timing,Word now) {
     End end(scope,8,2,16);
-    const auto live=end.activate(end.cut().value(),42,0);
+    const auto live=end.activate(end.cut().value(),42,0,100);
     assert(live && end.try_command(*live,42,scope,one,timing,now)==Result::Isolated);
     assert(end.revoke(*live));
     const auto cut=end.cut().value();
@@ -60,7 +60,7 @@ void dispatch_deadline() {
   reject(quote_time(1),111); // Within the receive budget, past the exchange deadline.
 
   End end(scope,8,2,16);
-  const auto live=end.activate(end.cut().value(),42,0);
+  const auto live=end.activate(end.cut().value(),42,0,100);
   assert(live && end.try_command(*live,42,scope,one,quote_time(1),110)==Result::Applied);
   // Expiry affects new orders only. Even after the receiver isolates, a
   // duplicate cannot add exposure and a working order remains cancellable.
@@ -79,7 +79,7 @@ void dispatch_deadline() {
 void receiver_time_survives_protection_and_replay() {
   for (const bool replay:{false,true}) {
     End end(scope,8,2,16);
-    const auto live=end.activate(end.cut().value(),42,0);
+    const auto live=end.activate(end.cut().value(),42,0,100);
     assert(live && end.try_command(*live,42,scope,one,quote_time(1),106)==Result::Applied);
     if (replay)
       assert(end.try_command(*live,42,scope,one,quote_time(1),120)==Result::Replay);
@@ -92,13 +92,29 @@ void receiver_time_survives_protection_and_replay() {
   }
 }
 
+void handoff_requires_a_verified_feed_cut() {
+  End end(scope,8,2,16);
+  const auto initial=end.cut().value();
+  assert(!end.activate(initial,42,0,0));
+  const auto old=end.activate(initial,42,0,100);
+  assert(old && end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
+  assert(end.revoke(*old));
+  const auto retired=end.cut().value();
+  assert(!end.activate(retired,43,2,0) && !end.activate(retired,43,2,99));
+  const auto next=end.activate(retired,43,2,105);
+  // Sequence 3 is new and still within the age budget but predates the cut.
+  assert(next && end.try_command(*next,43,scope,two,quote_time(3),107)==Result::Isolated);
+  assert(end.try_command(*next,43,scope,cancel,{},0)==Result::Applied);
+  assert(end.revoke(*next) && end.cut()->orders==1);
+}
+
 void stale_sender() {
   End target(scope,8,2,16);
   static_assert(!std::is_copy_constructible_v<End::Channel>);
   const auto initial=target.cut();
-  assert(initial && !target.activate(*initial,0,0));
-  const auto old=target.activate(*initial,42,0);
-  assert(old && !target.cut() && !target.activate(*initial,43,0));
+  assert(initial && !target.activate(*initial,0,0,100));
+  const auto old=target.activate(*initial,42,0,100);
+  assert(old && !target.cut() && !target.activate(*initial,43,0,100));
   assert(target.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(target.try_command(*old,42,scope,one,quote_time(1),105)==Result::Replay);
   assert(target.revoke(*old) && !target.revoke(*old));
@@ -107,18 +123,18 @@ void stale_sender() {
   assert(target.try_command(*old,42,scope,two,quote_time(3),107)==Result::Fenced);
   assert(target.try_command(*old,43,scope,cancel,{},0)==Result::Fenced);
   assert(target.try_report(scope,fill)==Result::Applied);
-  assert(!target.activate(*retired,43,2));
+  assert(!target.activate(*retired,43,2,102));
   const auto current=target.cut();
   assert(current && current->position==1 && current->reserved==3 && current->facts==2);
   assert(target.try_report(scope,fill)==Result::Replay && target.cut()==current);
-  assert(!target.activate(*current,42,2) && !target.activate(*current,43,0));
-  const auto next=target.activate(*current,43,2);
+  assert(!target.activate(*current,42,2,102) && !target.activate(*current,43,0,100));
+  const auto next=target.activate(*current,43,2,105);
   assert(next && !target.revoke(*old));
   assert(target.try_command(*old,43,scope,one,quote_time(1),105)==Result::Fenced);
   assert(target.try_command(*old,43,scope,two,quote_time(3),UINT64_MAX)==Result::Fenced);
   assert(target.try_command(*old,43,scope,cancel,{},0)==Result::Fenced);
   assert(target.try_command(*next,42,scope,two,quote_time(3),107)==Result::Fenced);
-  assert(target.try_command(*next,43,scope,two,quote_time(3),107)==Result::Applied);
+  assert(target.try_command(*next,43,scope,two,{105,106,107,10},107)==Result::Applied);
   assert(target.try_command(*next,43,scope,cancel,{},0)==Result::Applied);
   assert(target.try_command(*next,43,scope,cancel,{},0)==Result::Replay);
   assert(target.revoke(*next));
@@ -130,7 +146,7 @@ void retired_history_keeps_its_prefix() {
   std::optional<End> endpoint;
   auto& end=endpoint.emplace(scope,8,2,16);
   assert(!end.history());
-  const auto old=end.activate(end.cut().value(),42,0);
+  const auto old=end.activate(end.cut().value(),42,0,100);
   assert(old && end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(!end.history() && end.revoke(*old));
   {
@@ -154,7 +170,7 @@ void retired_history_keeps_its_prefix() {
   writer.join();
   if (result==Result::Busy) result=end.try_report(scope,fill);
   assert(result==Result::Applied);
-  assert(!end.activate(before.cut,43,2));
+  assert(!end.activate(before.cut,43,2,102));
   const auto after=end.history().value();
   assert(after.cut==end.cut() && after.cut.facts==2 && after.cut.position==1);
   assert(before.facts().data()==after.facts().data());
@@ -162,7 +178,7 @@ void retired_history_keeps_its_prefix() {
     assert(racing->cut==before.cut || racing->cut==after.cut);
     assert(racing->facts().data()==before.facts().data() && racing->facts().size()==racing->cut.facts);
   }
-  const auto next=end.activate(after.cut,43,2);
+  const auto next=end.activate(after.cut,43,2,102);
   assert(next && !end.history() && end.try_command(*next,43,scope,two,quote_time(3),107)==Result::Applied);
   endpoint.reset();
   assert(before.facts().size()==1 && before.facts()[0]==one);
@@ -176,7 +192,7 @@ void revoke_and_activate_are_exclusive() {
   std::barrier sync(2);
   for (unsigned i=0;i<rounds;++i) {
     End end(scope,8,2,16);
-    const auto old=end.activate(end.cut().value(),42,0);
+    const auto old=end.activate(end.cut().value(),42,0,100);
     assert(old);
     // Only the start is shared. Join before inspecting the result or
     // ending the lifetime of this round's receiver and channel.
@@ -201,10 +217,10 @@ void revoke_and_activate_are_exclusive() {
   std::optional<End::Channel> other;
   std::thread candidate([&] {
     sync.arrive_and_wait();
-    if (auto c=end.activate(cut,42,0)) other.emplace(std::move(*c));
+    if (auto c=end.activate(cut,42,0,100)) other.emplace(std::move(*c));
   });
   sync.arrive_and_wait();
-  const auto local=end.activate(cut,42,0);
+  const auto local=end.activate(cut,42,0,100);
   candidate.join();
   assert(bool(local)!=bool(other));
   assert(end.try_command(local?*local:*other,42,scope,one,quote_time(1),105)==Result::Applied);
@@ -216,12 +232,12 @@ void no_reuse_or_relabel() {
   std::optional<End> endpoint;
   endpoint.emplace(scope,8,2,16);
   const auto start=endpoint->cut().value();
-  auto previous=endpoint->activate(start,42,0);
+  auto previous=endpoint->activate(start,42,0,100);
   assert(previous);
   endpoint.emplace(scope,8,2,16);
-  assert(!endpoint->activate(start,42,0));
+  assert(!endpoint->activate(start,42,0,100));
   const auto next=endpoint->cut().value();
-  auto issued=endpoint->activate(next,42,0);
+  auto issued=endpoint->activate(next,42,0,100);
   assert(issued);
   auto channel=std::move(*issued);
   auto wrong=scope;
@@ -242,9 +258,9 @@ void no_reuse_or_relabel() {
   assert(after.orders==1 && after.facts==1 && !after.isolated);
   {
     runtime::HotPathIoScopeV1 hot;
-    assert(!endpoint->cut() && !endpoint->activate(after,43,2));
+    assert(!endpoint->cut() && !endpoint->activate(after,43,2,102));
   }
-  const auto last=endpoint->activate(after,UINT64_MAX,2);
+  const auto last=endpoint->activate(after,UINT64_MAX,2,102);
   assert(last);
   auto old_book=two;
   old_book.quote_sequence=2;
@@ -254,7 +270,7 @@ void no_reuse_or_relabel() {
   assert(endpoint->try_report(scope,fill)==Result::Applied);
   assert(endpoint->revoke(*last));
   const auto closed=endpoint->cut().value();
-  assert(closed.isolated && closed.facts==3 && !endpoint->activate(closed,1,2));
+  assert(closed.isolated && closed.facts==3 && !endpoint->activate(closed,1,2,102));
 }
 
 void protect_in_flight_reports() {
@@ -262,7 +278,7 @@ void protect_in_flight_reports() {
   // all fit, including when a second submit competes for the same space.
   for (const Word lots:{Word{4},UINT64_MAX}) {
     End small(scope,UINT64_MAX,2,7);
-    const auto channel=small.activate(small.cut().value(),42,0);
+    const auto channel=small.activate(small.cut().value(),42,0,100);
     auto order=one;
     order.lots=order.plan.lots=lots;
     assert(channel && small.try_command(*channel,42,scope,order,quote_time(1),105)==Result::Rejected);
@@ -271,7 +287,7 @@ void protect_in_flight_reports() {
     assert(!cut.facts && !cut.orders && !cut.last_quote && !cut.reserved && !cut.isolated);
   }
   End full(scope,8,2,15);
-  const auto channel=full.activate(full.cut().value(),42,0);
+  const auto channel=full.activate(full.cut().value(),42,0,100);
   assert(channel && full.try_command(*channel,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(full.try_command(*channel,42,scope,two,quote_time(3),107)==Result::Rejected);
   const Fact accepted{0,Kind::Accepted,first,1,2,801};
@@ -297,7 +313,7 @@ void protect_in_flight_reports() {
   const Fact refusal{0,Kind::Rejected,first,1,2,801};
   for (const auto& terminal:{entire,refusal}) {
     End released(scope,8,2,10);
-    const auto fresh=released.activate(released.cut().value(),42,0);
+    const auto fresh=released.activate(released.cut().value(),42,0,100);
     assert(fresh && released.try_command(*fresh,42,scope,one,quote_time(1),105)==Result::Applied);
     assert(released.try_command(*fresh,42,scope,two,quote_time(3),107)==Result::Rejected);
     assert(released.try_report(scope,terminal)==Result::Applied);
@@ -307,7 +323,7 @@ void protect_in_flight_reports() {
 
 void cancellation_finality_at_activation() {
   End end(scope,8,2,12);
-  const auto old=end.activate(end.cut().value(),42,0);
+  const auto old=end.activate(end.cut().value(),42,0,100);
   assert(old && end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(end.try_command(*old,42,scope,cancel,{},0)==Result::Applied);
   const Fact cancelled{0,Kind::Cancelled,first,1,2,802,0,91,4};
@@ -315,8 +331,8 @@ void cancellation_finality_at_activation() {
   assert(end.try_command(*old,42,scope,two,quote_time(3),107)==Result::Rejected && end.revoke(*old));
   const auto frozen=end.cut().value();
   const Fact late{0,Kind::Fill,first,1,3,803,21553,0,1,99};
-  assert(end.try_report(scope,late)==Result::Applied && !end.activate(frozen,43,1));
-  const auto next=end.activate(end.cut().value(),43,1);
+  assert(end.try_report(scope,late)==Result::Applied && !end.activate(frozen,43,1,101));
+  const auto next=end.activate(end.cut().value(),43,1,101);
   assert(next && end.try_report(scope,late)==Result::Replay);
   assert(end.try_report(scope,cancelled)==Result::Replay);
   assert(end.try_command(*next,43,scope,cancel,{},0)==Result::Replay);
@@ -328,16 +344,16 @@ void cancellation_finality_at_activation() {
   assert(end.try_report(scope,valid)==Result::Applied && end.revoke(*next));
   const auto cut=end.cut().value();
   assert(cut.isolated && cut.facts==6 && cut.position==2 && cut.reserved==3);
-  assert(!end.activate(cut,44,3));
+  assert(!end.activate(cut,44,3,103));
 
   // The cancel request crossed the cut, but its confirmation did not.
   // Keep the entire remaining budget, including four late single-lot fills.
   End pending(scope,8,2,8);
-  const auto prior=pending.activate(pending.cut().value(),42,0);
+  const auto prior=pending.activate(pending.cut().value(),42,0,100);
   assert(prior && pending.try_command(*prior,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(pending.try_command(*prior,42,scope,cancel,{},0)==Result::Applied);
   assert(pending.revoke(*prior));
-  const auto current=pending.activate(pending.cut().value(),43,1);
+  const auto current=pending.activate(pending.cut().value(),43,1,101);
   assert(current && pending.try_command(*current,43,scope,cancel,{},0)==Result::Replay);
   const Fact accepted{0,Kind::Accepted,first,1,2,801};
   assert(pending.try_report(scope,accepted)==Result::Applied);
@@ -359,7 +375,7 @@ void reported_conflicts_do_not_release_risk() {
   protect_in_flight_reports();
   cancellation_finality_at_activation();
   End end(scope,8,2,16);
-  const auto old=end.activate(end.cut().value(),42,0);
+  const auto old=end.activate(end.cut().value(),42,0,100);
   assert(old && end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(end.try_report(scope,fill)==Result::Applied);
   auto mismatch=fill;
@@ -375,7 +391,7 @@ void reported_conflicts_do_not_release_risk() {
   assert(end.revoke(*old));
   const auto closed=end.cut();
   assert(closed && closed->orders==1 && closed->position==2 && closed->reserved==2);
-  assert(closed->isolated && !end.history() && !end.activate(*closed,43,2));
+  assert(closed->isolated && !end.history() && !end.activate(*closed,43,2,102));
 }
 
 constexpr CounterReferenceRangeV1 numbers{scope,5,100000000000ULL,64,65,301,902,1,802,86};
@@ -481,7 +497,7 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   const bool changed=mode=="changed",lost=mode=="lost_grant";
   const bool altered=mode=="trade_id" || mode=="exchange" || mode=="price" || mode=="reference";
   End end(scope,8,64,512);
-  const auto old=end.activate(end.cut().value(),42,0);
+  const auto old=end.activate(end.cut().value(),42,0,100);
   assert(old);
   // On the simulation clock both commands left the first hop at 108.
   // At 111 only the first has aged past its original deadline of 110.
@@ -513,7 +529,7 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   assert(std::cin>>tag>>last>>barrier && tag=="REVOKE" && last==5 && barrier==105);
   if (mode=="no_proof") {
     End foreign(scope,8,64,512);
-    auto wrong=foreign.activate(foreign.cut().value(),42,0);
+    auto wrong=foreign.activate(foreign.cut().value(),42,0,100);
     assert(wrong && !end.revoke(*wrong) && !end.history() && !end.cut());
     std::cout<<"NO_PROOF"<<std::endl;
     return;
@@ -649,6 +665,7 @@ int main(int argc,char** argv) {
     assert(argc==1);
     dispatch_deadline();
     receiver_time_survives_protection_and_replay();
+    handoff_requires_a_verified_feed_cut();
     stale_sender();
     retired_history_keeps_its_prefix();
     revoke_and_activate_are_exclusive();

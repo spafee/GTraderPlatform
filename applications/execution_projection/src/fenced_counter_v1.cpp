@@ -50,6 +50,7 @@ bool FencedCounterV1::current(const Channel& channel) const noexcept {
 
 FencedCounterV1::Cut::Cut(const FencedCounterV1& end) noexcept
     :scope(end.venue_.scope_),term(end.term_),last_quote(end.last_quote_),
+     quote_barrier(end.venue_.quote_barrier_),
      orders(end.venue_.order_count_),facts(end.venue_.fact_count_),
      position(end.venue_.position_),reserved(end.venue_.reserved_),
      isolated(end.isolated_),receiver_(end.receiver_) {}
@@ -94,7 +95,7 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
   if (runtime::HotPathIoScopeV1::active()) return {};
   Turn turn(venue_);
   if (!turn || !receiver_ || active_ || isolated_ || next_term<=term_ ||
-      last_quote<last_quote_ || (quote_barrier && quote_barrier<venue_.quote_barrier_) ||
+      last_quote<last_quote_ || !quote_barrier || quote_barrier<venue_.quote_barrier_ ||
       verified!=Cut(*this)) return {};
   // A verified, unchanged cut ends the late-fill window for cancellations
   // already confirmed. Revocation or a failed activation alone cannot.
@@ -103,7 +104,7 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
   window_.through=venue_.last_source_;
   term_=next_term;
   last_quote_=last_quote;
-  if (quote_barrier) venue_.quote_barrier_=quote_barrier;
+  venue_.quote_barrier_=quote_barrier;
   active_=true;
   return Channel(receiver_,term_);
 }

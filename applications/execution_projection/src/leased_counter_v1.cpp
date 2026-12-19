@@ -71,9 +71,9 @@ std::optional<LeasedCounterV1::Cut> LeasedCounterV1::cut() noexcept {
 }
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::activate(const Cut& verified,
-    Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {
+    Word expected,Word owner,Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept {
   if (!control() || expected!=observed_term_ || end_.venue_.gateway_) return {};
-  return grant(verified,expected,owner,last_quote,0,std::move(sync_hook));
+  return grant(verified,expected,owner,last_quote,barrier,std::move(sync_hook));
 }
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut& verified,
@@ -124,6 +124,7 @@ CounterDispatchV1 LeasedCounterV1::try_receive(const Channel& channel,Word term,
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verified,
     Word expected,Word owner,Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept {
   if (verified.isolated || expected<verified.term ||
+      !barrier || barrier<verified.quote_barrier ||
       last_quote<verified.last_quote || last_quote>directory_->range().max_quote ||
       end_.cut()!=verified) return {};
   if (!lease_.acquire(path_,anchor_,binding_,expected,owner,last_quote,std::move(sync_hook)))

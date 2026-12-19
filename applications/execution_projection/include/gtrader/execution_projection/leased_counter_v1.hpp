@@ -34,7 +34,7 @@ public:
   // observed in full. A sync failure cannot establish continuity.
   [[nodiscard]] std::optional<Cut> cut() noexcept;
   [[nodiscard]] std::optional<Channel> activate(const Cut&,Word expected_term,Word owner,
-      Word last_quote,std::function<int(int)> sync_hook={}) noexcept;
+      Word last_quote,Word quote_barrier,std::function<int(int)> sync_hook={}) noexcept;
   // Independent, trusted evidence for this anchor and retired term. The
   // closed cut covers all prior requests, not just current net exposure.
   // The issuer supplies the original directory receipt and the quote
