@@ -103,6 +103,9 @@ public:
     if (wrong_owner_.load(std::memory_order_relaxed)) result.first_loss=1;
     return result;
   }
+  [[nodiscard]] bool on_owner_thread() const noexcept {
+    return owner_==std::this_thread::get_id();
+  }
   [[nodiscard]] bool bind_archive() noexcept {
     return queue_.bind_consumer()==QueueStatusV1::Ok;
   }

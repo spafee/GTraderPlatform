@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -22,7 +21,6 @@
 namespace gtrader::execution_projection {
 namespace {
 using Fact=MemoryRouteFactV1;
-using Kind=MemoryRouteKindV1;
 using Mode=MemorySidecarOpenModeV1;
 using Byte=std::uint8_t;
 using Word=std::uint64_t;
@@ -45,13 +43,7 @@ auto frame(Magic magic,const std::array<Word,Words>& fields) {
 }
 
 auto encode(const Fact& f) {
-  const auto& p=f.plan;
-  return frame<23>(fact_magic,{f.delivery_sequence,static_cast<Word>(f.kind),
-      p.plan_id,p.intent_id,p.tenant_id,p.account_id,p.order_id,p.order_revision,
-      p.reservation_id,p.venue_id,p.instrument_id,p.lots,p.risk_token,
-      static_cast<Word>(p.side),std::bit_cast<Word>(p.limit_price_ticks),
-      p.expected_venue_session_id,f.quote_sequence,f.source_sequence,f.event_id,
-      f.execution_id,f.cancel_request_id,f.lots,std::bit_cast<Word>(f.price_ticks)});
+  return frame(fact_magic,memory_route_words_v1(f));
 }
 
 // A write callback runs on the sole consumer thread. It must not claim or
@@ -71,11 +63,9 @@ constexpr runtime::JournalReplayLayoutV1 layout{fact_magic,8,10,fact_size,
 
 Fact decode(std::span<const Byte> bytes) {
   auto input=bytes.subspan(10);
-  const auto word=[&] { return runtime::detail::take_be<Word>(input); };
-  return {word(),static_cast<Kind>(word()),
-      {word(),word(),word(),word(),word(),word(),word(),word(),word(),word(),
-       word(),static_cast<contracts::Side>(word()),std::bit_cast<std::int64_t>(word()),word()},
-      word(),word(),word(),word(),word(),word(),std::bit_cast<std::int64_t>(word())};
+  MemoryRouteWordsV1 words;
+  for (auto& field:words) field=runtime::detail::take_be<Word>(input);
+  return memory_route_from_words_v1(words);
 }
 
 struct Log {

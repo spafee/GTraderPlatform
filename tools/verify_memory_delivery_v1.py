@@ -68,7 +68,8 @@ def main() -> None:
     if f"build_configuration={args.config}" not in identity.splitlines():
         parser.error("installed Runtime configuration does not match --config")
     if args.with_replay:
-        for name in ("owner_replay_v1.hpp", "fixed_index_v1.hpp", "bounded_spsc_queue_v1.hpp"):
+        for name in ("owner_archive_v1.hpp", "owner_replay_v1.hpp", "replay_snapshot_v1.hpp",
+                     "replay_join_v1.hpp", "fixed_index_v1.hpp", "bounded_spsc_queue_v1.hpp"):
             rel = Path("include/gtrader/runtime") / name
             header = sdk / rel
             if (not header.is_file() or not header.resolve(strict=True).is_relative_to(sdk) or

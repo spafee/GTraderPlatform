@@ -3,7 +3,8 @@
 #endif
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
-#include <gtrader/runtime/owner_replay_v1.hpp>
+#include <gtrader/runtime/owner_archive_v1.hpp>
+#include <bit>
 
 #include <array>
 #include <cassert>
@@ -33,9 +34,24 @@ struct Observation {
   U time{},facts{};
   std::int64_t delta{};
   bool repeated{};
+  bool operator==(const Observation&) const=default;
+};
+
+// Signed lots are encoded as an explicit 64-bit word, never a native struct.
+struct PositionCodec {
+  static constexpr U domain=7,schema=1,width=8;
+  std::array<U,width> encode(Fill f,Observation o) const {
+    return {f.execution_id,f.lots,f.source_ns,f.side==Side::Buy ? 1U : 2U,
+            o.time,o.facts,std::bit_cast<U>(o.delta),o.repeated};
+  }
+  bool decode(std::span<const U> w,Fill& f,Observation& o) const {
+    if (w.size()!=width || !w[0] || !w[1] || (w[3]!=1 && w[3]!=2) || w[7]>1) return false;
+    f={w[0],w[1],w[2],w[3]==1 ? Side::Buy : Side::Sell};
+    o={w[4],w[5],std::bit_cast<std::int64_t>(w[6]),w[7]!=0};
+    return true;
+  }
 };
 using Recorder=OwnerRecorderV1<Fill,Observation>;
-using Record=OwnerRecordV1<Fill,Observation>;
 using Replay=OwnerReplayV1<Fill,Observation>;
 
 struct Scratch {
@@ -119,6 +135,14 @@ public:
 void exercise(bool sell_first) {
   Recorder recorder(scope,3);
   PositionConsumer live(&recorder);
+  Scratch temporary;
+  const auto file=std::filesystem::path{temporary.directory}/"position.goa";
+  constexpr ReplayManifestV1 scenario{scope,7,1,2,3,4,5,0};
+  ArchiveResultV1 result;
+  std::atomic<bool> stopped{};
+  std::thread writer([&] {
+    result=archive_owner_v1(file,scenario,recorder,stopped,PositionCodec{});
+  });
   const EventEnvelopeV1 buy{1,1,7,90,1,80,81,1},sell{1,1,7,91,1,80,81,1};
   const Fill bought{500,4,90,Side::Buy},sold{501,2,89,Side::Sell};
   U now=100;
@@ -131,13 +155,14 @@ void exercise(bool sell_first) {
   assert(live.duplicate(buy,bought,clock));
   assert(live.current.delta==2 && live.current.facts==2 && live.current.repeated);
 
-  std::vector<Record> rows;
-  std::thread reader([&] {
-    assert(recorder.bind_archive());
-    while (auto row=recorder.take().value) rows.push_back(*row);
-  });
-  reader.join();
-  const auto cut=recorder.cut();
+  stopped.store(true,std::memory_order_release);
+  writer.join();
+  assert(result.status==ArchiveStatusV1::Sealed && result.seal);
+  const auto restored=load_owner_archive_v1<Fill,Observation>(
+      file,scenario,*result.seal,PositionCodec{});
+  assert(restored);
+  const auto& rows=*restored;
+  const auto cut=result.seal->cut;
   assert(rows.size()==3 && cut.attempted==3 && !cut.first_loss);
   for (unsigned speed:{0,1,4}) {
     PositionConsumer isolated;
