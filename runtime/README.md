@@ -186,3 +186,44 @@ local authorities need distinct OS identities. The opt-in authenticated TCP
 gate binds one configured source to a shared key; raw TCP remains unbound.
 The sender must keep the connection open through receiver adoption; a peer
 that disconnects before credentials can be verified is rejected.
+
+### Offline owner replay
+
+`owner_replay_v1.hpp` records one tenant, partition and generation. Assign a
+scenario revision to the exact code, initial state, seed, configuration and
+reference data. The caller is responsible for verifying those inputs and for
+supplying an isolated simulation without external send capabilities.
+
+Construct the recorder on the owner before starting the loop. Capture the
+business clock once per delivery. Record the actual input and post-transition
+observation inside the owner callback, including repeated deliveries. A single
+archive consumer binds and takes records independently. A failed publication
+invalidates the suffix beginning at first_loss. Check all return values.
+After stopping the owner, retain its cut separately and drain before checking
+coverage. The queue is volatile. A cut computed from the received row count
+cannot detect a missing tail. No on-disk format or durability is implied.
+
+OwnerReplayV1 validates an owned copy against the independent cut before
+dispatch. Owner ordinals govern equal timestamps. Producer sequences cannot
+order different producers. The first delivery per EventIdentityV1 calls
+apply(event,input,clock), repeats only check the observation. Domain input
+equality must cover all logical payload fields. compare(expected) returns
+an empty string_view on success or a field name with static lifetime.
+The expected output is never dispatched as an input. Use one fresh domain
+per replay and do not retain a clock past its player. advance uses elapsed
+time from the start of playback excluding pauses. Zero pauses, step advances
+one delivery, warm_to replays the prefix from the initial state. Reconstruct
+both objects to seek backwards.
+
+The test exercises both orders of simultaneously ready completion ports,
+a delayed reader, concurrent draining and a first differing reservation.
+The probe measures publication with a stopped reader including clock overhead,
+without archive writing, strategy work or network calls.
+
+```sh
+c++ -std=c++20 -O3 -pthread -Iinclude tests/owner_record_cost_v1.cpp -o /tmp/owner-cost
+/tmp/owner-cost
+```
+
+This version does not verify source completeness upstream of the owner,
+cross-partition joins, snapshot identity or persisted archive integrity.
