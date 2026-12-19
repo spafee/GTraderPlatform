@@ -326,7 +326,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
       std::array{A::Child{0,entries[1],{{101,2},{202,2}}},A::Child{1,entries[0],{{101,4}}}});
   assert(parents && parents->fits(*directory,4) && mixed && mixed->fits(*directory,4));
   const LeasedCounterConfigV1 config{path.string()+".gfe",scope,12,1,
-                                     directory,parents};
+                                     f.strategy,directory,parents};
   const auto anchor=LeasedCounterV1::provision(config);
   assert(anchor);
   assert(initial.fence_and_close({0,0,1,0,account}) &&

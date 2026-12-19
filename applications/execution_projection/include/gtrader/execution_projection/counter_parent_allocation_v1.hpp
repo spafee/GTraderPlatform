@@ -75,11 +75,6 @@ public:
   // A gateway with a fixed order quantity also checks that quantity.
   [[nodiscard]] bool fits(const CounterStrategyDirectoryV1&,
                           std::optional<Word> lots=std::nullopt) const noexcept;
-  // The direct receiver has a directory but no strategy object. All
-  // children must be compatible with the same fixed-size recovery rule.
-  [[nodiscard]] bool fits_fixed_orders(const CounterStrategyDirectoryV1& directory) const noexcept {
-    return fits(directory,children_.front().lots);
-  }
   [[nodiscard]] std::size_t parent_count() const noexcept { return parents_.size(); }
   // Bounded lookup in immutable memory. The returned record describes the
   // entire run. Its slot is the first slot, not necessarily the queried slot.

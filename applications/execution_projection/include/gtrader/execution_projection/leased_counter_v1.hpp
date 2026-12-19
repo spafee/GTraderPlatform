@@ -14,6 +14,9 @@ struct LeasedCounterConfigV1 {
   std::filesystem::path path;
   MemoryScopeV1 scope;
   std::uint64_t max_lots{},deployment_id{};
+  // Same immutable terms as the strategy producing the commands and
+  // the independent authority reconstructing them on restart.
+  strategy_sim::StrategyIntentConfigV1 strategy;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
   std::shared_ptr<const CounterParentAllocationV1> parents{};
 };
@@ -73,6 +76,7 @@ private:
   const Anchor anchor_;
   const Word deployment_id_;
   const std::string binding_;
+  const strategy_sim::StrategyIntentConfigV1 strategy_;
   const std::shared_ptr<const CounterStrategyDirectoryV1> directory_;
   const std::shared_ptr<const CounterParentAllocationV1> parents_;
   std::vector<Word> references_;

@@ -62,6 +62,20 @@ void binding(Config config) {
   invalid=config;
   invalid.deployment_id=0;
   assert(!End::provision(invalid));
+  const auto reject=[&](auto change) {
+    auto bad=config;
+    change(bad.strategy);
+    assert(!End::provision(bad));
+  };
+  reject([](auto& s) { ++s.source.epoch; });
+  reject([](auto& s) { ++s.account; });
+  reject([](auto& s) { ++s.max_sequence; });
+  reject([](auto& s) { s.intent_id_base=UINT64_MAX-s.max_sequence+1; });
+  reject([](auto& s) { s.intent_id_base=0; });
+  reject([](auto& s) { s.lots=0; });
+  reject([](auto& s) { s.max_age_ns=0; });
+  reject([](auto& s) { s.threshold_ticks=-1; });
+  reject([](auto& s) { s.side={}; });
   const auto id=End::provision(config).value();
   const auto deny=[&](const Config& wrong,End::Anchor anchor) {
     End rejected(wrong,anchor,2,16);
@@ -88,6 +102,18 @@ void binding(Config config) {
   invalid=config;
   invalid.directory=directory(4);
   deny(invalid,id);
+  // Same scope, same directory. No change to these fields may reuse
+  // the existing receiver anchor, even for an empty account.
+  const auto replaced=[&](auto change) {
+    auto wrong=config;
+    change(wrong.strategy);
+    deny(wrong,id);
+  };
+  replaced([](auto& s) { ++s.intent_id_base; });
+  replaced([](auto& s) { ++s.lots; });
+  replaced([](auto& s) { ++s.max_age_ns; });
+  replaced([](auto& s) { ++s.threshold_ticks; });
+  replaced([](auto& s) { s.side=contracts::Side::Sell; });
   deny(config,{id.device,id.inode+1});
   End first(config,id,2,16),second(config,id,2,16);
   const auto cut=first.cut().value();
@@ -108,9 +134,36 @@ void binding(Config config) {
   outsider.join();
   assert(!second.activate(second.cut().value(),1,2,0,100));
   assert(first.try_command(*live,1,scope,order,100000000002ULL,ref,first_quote,105)==Result::Rejected && !ref);
+  // Do not learn strategy terms from the first caller. A rejected
+  // request spends neither the reserved slot nor the risk token.
+  const auto refuse=[&](Fact command,MemoryDispatchTimeV1 timing=first_quote) {
+    ref=1;
+    assert(first.try_command(*live,1,scope,command,100000000001ULL,ref,timing,105)==
+           Result::Rejected && !ref);
+  };
+  auto bad=order;
+  ++bad.plan.intent_id;
+  refuse(bad);
+  bad=order;
+  bad.plan.side=contracts::Side::Sell;
+  refuse(bad);
+  bad=order;
+  bad.plan.lots=bad.lots=2;
+  refuse(bad);
+  bad=order;
+  ++bad.plan.limit_price_ticks;
+  refuse(bad);
+  refuse(order,{100,101,105,11});
   assert(first.try_command(*live,1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Applied &&
          ref==100000000001ULL);
   assert(first.try_command(*live,1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Replay && !ref);
+  for (const auto event:{301U,302U,364U}) {
+    const Fact cancel{0,Kind::CancelRequest,plan,1,0,event,0,event};
+    refuse(cancel,{});
+  }
+  const Fact cancel{0,Kind::CancelRequest,plan,1,0,365,0,365};
+  assert(first.try_command(*live,1,scope,cancel,100000000001ULL,ref,{},106)==Result::Applied);
+  assert(first.try_command(*live,1,scope,cancel,100000000001ULL,ref,{},107)==Result::Replay && !ref);
   // Identical internal order cannot be replayed with another instance's ref.
   assert(first.try_command(*live,1,scope,order,100000000000ULL,ref,first_quote,105)==Result::Rejected && !ref);
   assert(first.revoke(*live) && first.cut()->isolated);
@@ -451,6 +504,18 @@ void pooled_partial_report(Config config,bool dense,bool exact) {
   assert(end.try_command(*live,1,scope,order,first,ref,first_quote,106)==Result::Replay && !ref);
   const auto second=submission(2,1,2);
   const auto original=config.directory->reference(second,0,alpha).value();
+  if (exact) {
+    // The number and the parent plan are genuine, but the next order
+    // would no longer match the single strategy used on cold restart.
+    auto changed=second;
+    ++changed.plan.limit_price_ticks;
+    assert(end.try_command(*live,1,scope,changed,original,ref,{101,102,106,10},106)==
+           Result::Rejected && !ref);
+  } else {
+    // A protective cancellation must not consume a future submit event.
+    const Fact collision{0,Kind::CancelRequest,plan,1,0,302,0,302};
+    assert(end.try_command(*live,1,scope,collision,first,ref,{},106)==Result::Rejected && !ref);
+  }
   assert(end.try_command(*live,1,scope,second,original,ref,{101,102,106,10},106)==
          (exact ? Result::Applied : Result::Isolated));
   assert(ref==(exact ? original : 0));
@@ -486,6 +551,8 @@ void pooled_order_and_issuer_continuity(Config config) {
       std::array{A::Child{0,beta,{{1,4}}}});
   assert(config.parents && !End::provision(config));
   config.parents=A::make(parents,std::array{A::Child{r.slots,beta,{{1,2},{2,2}}}});
+  assert(config.parents && !End::provision(config));
+  config.parents=A::make(parents,std::array{A::Child{0,beta,{{1,1},{2,1}}}});
   assert(config.parents && !End::provision(config));
   // Every planned slot must be recoverable under one fixed order size,
   // including a later child that hasn't been submitted yet.
@@ -575,7 +642,7 @@ int main(int argc,char** argv) {
   char dir[]="/tmp/gtrader-leased-counter-XXXXXX";
   assert(::mkdtemp(dir));
   const auto root=std::filesystem::canonical(dir);
-  Config config{root,scope,8,55,directory()};
+  Config config{root,scope,8,55,test::MemoryFixture{}.strategy,directory()};
   if (argc==2) {
     for (bool dense:{false,true}) pooled_partial_report(config,dense,mode=="--raw-split");
     std::filesystem::remove_all(root);
