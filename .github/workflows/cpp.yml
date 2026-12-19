@@ -63,9 +63,12 @@ jobs:
             gtrader_memory_index_v1_test gtrader_memory_scale_v1_test gtrader_counter_recovery_v1_test \
             gtrader_simulated_epoch_fence_v1_test gtrader_risk_consumer_checkpoint_test
           python3 -B tools/check_owner_replay_v1.py build-runtime-consumer --position
-          for test_name in gro2_wal_v1 ingress_classified_prefix_cut_v1; do
-            ctest --test-dir build-runtime-consumer --no-tests=error --output-on-failure -R "^${test_name}$"
-          done
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from tools.check_owner_replay_v1 import check
+          for name in ("gro2_wal_v1", "gro2_retained_seal_budget_v1", "ingress_classified_prefix_cut_v1"):
+              check(Path("build-runtime-consumer"), name)
+          PY
           ctest --test-dir build-runtime-consumer \
             -R '^(memory_gateway(_restart)?_v1|memory_reports_stall_v1|memory_(inner_index|index|scale|sidecar_flow)_v1|counter_recovery_v1|strategy_quote_event_loop_v1|verified_file_cut_cross_domain_contract_v1|trading_application_host_(cross_domain|early_producer|backpressure|execution_fault|group_.*)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|batched_v1|recovery_v1)|gro2_worker_crash_before_gateway_publish_v1|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
       - name: Verify isolated memory and counter recovery consumer

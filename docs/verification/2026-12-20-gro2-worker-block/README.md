@@ -2,7 +2,7 @@
 
 关联 [#337](https://github.com/spafee/GTraderPlatform/issues/337)，2026-12-20。仅离线模拟，使用本地独立见证和两份 packed-varied 历史。此次没有访问真实账户、跨机仲裁或部署服务。
 
-**最新候选 C（`0d00172e`）未达标。** 两轮 300 秒分别按时完成 5,993 和 5,930 对，低于 B 的两次 6,000 对。最低滚动秒为 11 和 8 对，目标为 20 对。三版均保留原始失败记录。A/B 和 C 分时运行。下文分别列出 A/B 对照和 C 的逐轮、逐代复测结果。
+**吞吐对照中的候选 C（`0d00172e`）未达标。** 两轮 300 秒分别按时完成 5,993 和 5,930 对，低于 B 的两次 6,000 对。最低滚动秒为 11 和 8 对，目标为 20 对。三版均保留原始失败记录。A/B 和 C 分时运行。下文分别列出 A/B 对照和 C 的逐轮、逐代复测结果。
 
 ## 核对范围
 
@@ -137,3 +137,49 @@ echo "$rc" > "$run/result"
 将结果按 `{small,full}{1,2}-历史对数-{A,B,C}` 放置。用 `python3 -B extract.py 原始目录 输出目录` 从 30 组独立报告中导出选定的逐对原始列及汇总。用本目录的 `python3 -B compare.py` 从已提交的数值列重新计算 60 场结果，并逐对核对三个版本的读入字节、归档比对字节、切点与见证读取、见证同步、帧写入与同步和轮换代次。脚本复算通过仅表明记录一致。原吞吐门槛以每个试验的按时对数及最低完整滚动秒判断。
 
 `results.csv` 中单对 P50、P99、P99.9、累计归档校验和同步耗时单位为纳秒，内存单位为字节。峰值 RSS 来自试验工具采样。`batch_user_s`、`batch_sys_s` 和 `batch_exit` 为同一次命令的两个时长合计，两行重复列示，只计一次。CPU 时间包含试验驱动和子进程。RSS、CPU、原始 JSONL 的 SHA-256 和二进制摘要来自外部测量，不能从选取的逐对列独立推导。
+
+## 跨过 32 MiB 后的封存段核对
+
+旧行为在新增一代后只要全部封存段放不进剩余镜像空间，就会丢弃所有封存段镜像。现在先按物理前缀的实际分配容量扣减预算，再按回放顺序保留能放下的完整代。每次核对仍读完整文件。已保留的部分逐字节比较，其余部分逐代计算摘要并与封存凭据核对。冷启动预检和恢复回放对所有代计算摘要。未改变业务索引转移、轮换、持久化或授权条件。
+
+32 MiB 仅限前缀和封存参考镜像。一个 404 字节前缀加上 5 个 16,384 帧封存段占 33,096,084 字节。第 6 段另用 6,619,136 字节临时区，此外还有线程工作区、索引和活动文件。相比旧实现已放弃所有封存镜像时，本例多保留 33,095,680 字节。对于上文的 3,987,010 字节前缀和 4,096 帧段宽，标准精确分配下可保留 17 代。300 秒样本只封存两代，不能由以下结果推断滚动吞吐已达标。
+
+### 回归与复算
+
+运行 `ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^gro2_retained_seal_budget_v1$'`。用例使用真实预算和 6 代原始帧，逐一核对每个文件的总读取量及最大请求。旧实现从第 1 段就发起整段读取，新实现前 5 代使用 512 帧工作区，第 6 代整段读取。对第 5、6 代分别在冷开两轮中损坏返回的末字节，并在热读中注入尾部损坏、读取失败、中断和短读。读取另一个封存段的计划时仍要检查全链。失败时不交付计划、不推进活动切点，恢复读取后只可写一次 Unknown。无摘要后端的构建以返回码 77 跳过，不能计作通过。
+
+单机 macOS arm64 Release，离线无见证，使用 512 帧工作区。仅计 `read_plan` 查询最后一代最后一条记录的稳态耗时。每次扫描 39,714,816 字节封存数据，另有前缀和元数据。每场另建文件、回放、预热 8 次，随后计时 100 次，不计建库及预热。两版共 8 场，交替顺序及 800 个原始纳秒数见 [seal-scan.csv](seal-scan.csv)。P95 取从小到大第 380 项。
+
+| GRO2 实现 | 样本数 | 中位数 ms | P95 ms |
+|---|---:|---:|---:|
+| b6b0d446 | 400 | 22.305 | 24.906 |
+| 保留整代镜像 | 400 | 7.956 | 8.407 |
+
+复测时用两份独立 Release 源树，同用本次测试夹具，仅旧版将 `applications/ems/src/gro2_wal_v1.cpp` 替换为 b6b0d446 的实现。在测试副本的 `verify_retained_seal_budget` 中，创建 `Gro2VerificationWorkspaceV1 workspace` 后紧接下列代码。构建 `gtrader_gro2_wal_v1_test`，以参数 `retained-seal-budget` 按旧、新、新、旧、新、旧、旧、新顺序运行。常规回归必须使用未插入计时代码的完整用例。下列片段只计时，不含读取探针和错误注入。
+
+```cpp
+const auto expected=plan(retained,frames-1);
+Gro2RecordV1 result;
+for (int i=0;i<108;++i) {
+  const auto start=std::chrono::steady_clock::now();
+  const auto status=wal.read_plan(expected.fields[0],result);
+  const auto elapsed=std::chrono::steady_clock::now()-start;
+  assert(status==Gro2PlanStatusV1::Ready && result.fields==expected.fields);
+  if (i>=8) std::printf("%lld\n",static_cast<long long>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+}
+return;
+```
+
+```sh
+python3 - <<'PY'
+import csv, statistics
+with open("seal-scan.csv") as stream:
+    rows=list(csv.DictReader(stream))
+assert len(rows)==800
+for version in ("before","after"):
+    ns=sorted(int(r["duration_ns"]) for r in rows if r["version"]==version)
+    assert len(ns)==400 and ns[0]>0
+    print(version,statistics.median(ns)/1e6, ns[379]/1e6)
+PY
+```

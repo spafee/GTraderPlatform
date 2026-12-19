@@ -56,6 +56,7 @@ struct ArchiveReadProbe {
   std::size_t largest_request{};
   std::optional<std::uint64_t> corrupt_offset{};
   const void* largest_buffer{};
+  std::size_t corrupt_after_bytes{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
 struct HistoryMutationProbe {
@@ -191,7 +192,8 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
     probe->bytes+=static_cast<std::size_t>(result);
     ++probe->calls;
     const auto at=static_cast<std::uint64_t>(offset);
-    if (probe->corrupt_offset && *probe->corrupt_offset>=at &&
+    if (probe->corrupt_offset && probe->bytes>probe->corrupt_after_bytes &&
+        *probe->corrupt_offset>=at &&
         *probe->corrupt_offset-at<static_cast<std::uint64_t>(result))
       static_cast<std::uint8_t*>(buffer)[*probe->corrupt_offset-at]^=1;
   }
@@ -3064,6 +3066,119 @@ void verify_frozen_suffix_geometry(const std::filesystem::path& directory,
   assert(active.append_unknown(next.fields[0])==Gro2UnknownStatusV1::SegmentFull);
 }
 
+// Cross the real 32 MiB reference budget with six full generations. The
+// first five still fit next to the prefix. The sixth needs a digest on
+// each scan, including reads for plans that live in an earlier generation.
+void verify_retained_seal_budget(const std::filesystem::path& root,
+                                 const Gro2RecordV1& ready) {
+  constexpr std::size_t frames=16384;
+  constexpr std::size_t length=frames*Gro2FrameV1{}.size();
+  constexpr std::size_t retained=(32U*1024U*1024U-Gro2FrameV1{}.size())/length;
+  static_assert(retained==5);
+  const auto source=root/"source.gro2";
+  const auto retired=[&] {
+    Gro2WalV1 original(source);
+    assert(original.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto prefix=publish_gro2_prefix_checkpoint_v1(root/"prefix.g2p",original);
+    assert(prefix);
+    const auto archive=publish_gro2_segment_archive_v1(root/"archive",128,*prefix,original);
+    assert(archive);
+    const auto split=publish_gro2_split_snapshot_v1(root/"tail.gro2",*archive,original,frames);
+    assert(split);
+    return retire_gro2_writer_v1(*split,original);
+  }();
+  assert(retired);
+  Gro2ContinuationChainV1 chain{*retired,{}};
+  const auto plan=[&](std::size_t generation,std::size_t i) {
+    auto record=ready;
+    const auto sequence=1+generation*frames+i;
+    record.fields[0]+=sequence;
+    record.fields[10]+=sequence;
+    return record;
+  };
+  for (std::size_t generation=0;generation<=retained;++generation) {
+    {
+      Gro2WalV1 empty(chain,Gro2WalOpenModeV1::CreateNew);
+      assert(empty.healthy());
+    }
+    // Seed a complete active file in bulk, then recover and seal via
+    // the ordinary writer so no test-only memory limit is required.
+    const auto path=gro2_continuation_path_v1(source,generation);
+    std::ofstream seed(path,std::ios::binary|std::ios::app);
+    for (std::size_t i=0;i<frames;++i) {
+      const auto frame=encode_gro2(plan(generation,i));
+      assert(frame);
+      seed.write(reinterpret_cast<const char*>(frame->data()),frame->size());
+    }
+    seed.close();
+    assert(seed);
+    Gro2WalV1 full(chain,Gro2WalOpenModeV1::RecoverExisting);
+    const auto receipt=publish_gro2_continuation_cut_store_v1(
+        gro2_manifest_cut_path_v1(root/"generations.g2m",generation),full);
+    assert(receipt && receipt->initial.active.byte_cut==length);
+    Gro2ContinuationCutStoreV1 store(*receipt);
+    const auto seal=seal_gro2_continuation_v1(store,full);
+    assert(seal);
+    chain.sealed.push_back(*seal);
+  }
+  {
+    Gro2WalV1 empty(chain,Gro2WalOpenModeV1::CreateNew);
+    assert(empty.healthy());
+  }
+  const auto observe=[&](std::size_t generation) {
+    struct stat info{};
+    assert(::stat(gro2_continuation_path_v1(source,generation).c_str(),&info)==0);
+    archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+  };
+  // On cold open both sides of the boundary still require the original
+  // receipt digest. A bad read cannot establish a reference image.
+  for (const auto generation:{retained-1,retained}) {
+    for (const auto skip:{std::size_t{0},length}) {
+      observe(generation);
+      archive_reads->corrupt_after_bytes=skip; // preflight, then recovery replay
+      archive_reads->corrupt_offset=length-1;
+      Gro2WalV1 rejected(chain,Gro2WalOpenModeV1::RecoverExisting);
+      assert(!rejected.healthy() && archive_reads->bytes==skip+length);
+      if (skip) assert(rejected.status()==Gro2WalStatusV1::Corrupt);
+      archive_reads.reset();
+    }
+  }
+  Gro2WalV1 wal(chain,Gro2WalOpenModeV1::RecoverExisting);
+  Gro2VerificationWorkspaceV1 workspace;
+  for (std::size_t generation=0;generation<=retained;++generation) {
+    const auto expected=plan(generation==retained ? 0 : retained,frames-1);
+    Gro2RecordV1 observed;
+    observe(generation);
+    assert(wal.read_plan(expected.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+           observed.fields==expected.fields && archive_reads->bytes==length);
+    assert(archive_reads->largest_request==
+           (generation<retained ? 512*Gro2FrameV1{}.size() : length));
+    if (generation>=retained-1) {
+      archive_reads->bytes=0;
+      archive_reads->corrupt_offset=length-1;
+      observed=ready;
+      assert(wal.read_plan(expected.fields[0],observed)==Gro2PlanStatusV1::Unavailable &&
+             observed.fields==ready.fields && archive_reads->bytes==length);
+      assert(wal.append_unknown_if_ready(expected)==Gro2UnknownStatusV1::Unavailable);
+      archive_reads->corrupt_offset.reset();
+      archive_reads->error_offset=length-1;
+      assert(!wal.healthy());
+      archive_reads->error_offset.reset();
+      archive_reads->bytes=0;
+      archive_reads->interrupt_next=true;
+      archive_reads->max_read=65521;
+      assert(wal.read_plan(expected.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+             observed.fields==expected.fields && archive_reads->bytes==length &&
+             archive_reads->interrupts==1);
+    }
+    archive_reads.reset();
+  }
+  const auto cut=wal.capture_continuation_cut();
+  assert(cut && !cut->active.byte_cut);
+  assert(wal.append_unknown_if_ready(plan(0,0))==Gro2UnknownStatusV1::Appended);
+  assert(wal.append_unknown_if_ready(plan(0,0))==Gro2UnknownStatusV1::AlreadyUnknown);
+}
+
 void verify_active_recovery_batches(const std::filesystem::path& directory,
                                     const Gro2RecordV1& ready) {
   const std::array<std::uint8_t,1> probe{1};
@@ -3128,6 +3243,14 @@ int main(int argc,char** argv) {
   for (std::size_t i=0;i<46;++i) ready.fields[i]=i+1;
   ready.fields[11]=1;
   ready.fields[26]=0;
+  if (argc==2 && std::string_view(argv[1])=="retained-seal-budget") {
+    const std::array<std::uint8_t,1> probe{1};
+    std::array<std::uint8_t,32> digest;
+    const bool supported=gtrader::runtime::plugin_sha256_bytes_v1(probe,digest);
+    if (supported) verify_retained_seal_budget(directory,ready);
+    std::filesystem::remove_all(directory);
+    return supported ? 0 : 77;
+  }
   if (argc==2 && std::string_view(argv[1])=="loaded-rotation-crash") {
     verify_loaded_rotation_crash(directory,ready,false);
     const auto packed=std::filesystem::path(directory)/"second";
