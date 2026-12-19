@@ -135,11 +135,13 @@ def exercise(source, target, receiver, case, result):
             result.update(result="NO_PROOF", new_order=None, fresh=None)
             return
         late = case == "late"
-        check(proof == ["FROZEN", "42", "43", "5", "105", "204", "2", str(1 + late),
+        clock = 110 if case in ("later_clock", "changed_clock") else 108
+        check(proof == ["FROZEN", "42", "43", "5", "105", str(clock), "204", "2", str(1 + late),
                         "1", "1", "1"], proof)
         position, held, facts = 4 + late, 4 - late, 4 + late
         query = snapshot(end, "QUERY", position, held, facts)
-        coverage = {"missing": -3, "partial": -2, "unsealed": -1}
+        result.update(receiver_ns=clock)
+        coverage = {"missing": -3, "partial": -2, "unsealed": -1, "missing_clock": 5}
         blocked = case == "cash" or case in coverage
         if case == "before" or blocked:
             resume(old, old_pipe, result)
@@ -147,9 +149,11 @@ def exercise(source, target, receiver, case, result):
 
         # Tamper after the receiver generated the response. Changed trade
         # IDs, prices or matching exchange IDs can preserve every total.
-        altered = case in ("trade_id", "price", "exchange", "reference")
+        altered = case in ("trade_id", "price", "exchange", "reference", "changed_clock")
         if case in coverage:
             proof[coverage[case]] = "0"
+        elif case == "changed_clock":
+            proof[5] = "108"
         elif case == "cash":
             query[-5] = str(int(query[-5]) + 1)
         elif case == "trade_id":
@@ -265,7 +269,8 @@ def main():
             if trial == 0:
                 cases += ("cash", "missing", "changed", "lost_grant",
                           "trade_id", "price", "exchange", "reference",
-                          "partial", "unsealed", "no_proof", "reopen_exchange")
+                          "partial", "unsealed", "no_proof", "reopen_exchange",
+                          "missing_clock", "changed_clock", "later_clock")
             for case in cases:
                 result = dict(direction=direction, case=case, trial=trial)
                 signal.alarm(35)

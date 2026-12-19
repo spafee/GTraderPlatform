@@ -53,7 +53,7 @@ bool FencedCounterV1::current(const Channel& channel) const noexcept {
 FencedCounterV1::Cut::Cut(const FencedCounterV1& end) noexcept
     :scope(end.venue_.scope_),term(end.term_),last_quote(end.last_quote_),
      quote_barrier(std::max(end.venue_.quote_barrier_,end.last_feed_ns_)),
-     orders(end.venue_.order_count_),facts(end.venue_.fact_count_),
+     receiver_ns(end.venue_.receiver_ns_),orders(end.venue_.order_count_),facts(end.venue_.fact_count_),
      position(end.venue_.position_),reserved(end.venue_.reserved_),
      isolated(end.isolated_),receiver_(end.receiver_) {}
 
@@ -93,7 +93,8 @@ std::optional<FencedCounterV1::History> FencedCounterV1::history() noexcept {
 }
 
 std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
-    const Cut& verified,Word next_term,Word last_quote,Word quote_barrier) noexcept {
+    const Cut& verified,Word next_term,Word last_quote,Word quote_barrier,
+    Word receiver_barrier_ns) noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
   Turn turn(venue_);
   if (!turn || !receiver_ || active_ || isolated_ || next_term<=term_ ||
@@ -107,6 +108,7 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
   term_=next_term;
   last_quote_=last_quote;
   venue_.quote_barrier_=quote_barrier;
+  venue_.observe(receiver_barrier_ns);
   active_=true;
   return Channel(receiver_,term_);
 }

@@ -220,7 +220,25 @@ struct CounterAuthorityV1 {
   std::map<std::string,std::uint64_t> extended_trade_ids;
   bool old_sender_isolated{},exclusive{},final_cut{};
   std::uint64_t request_count{},order_count{},trade_count{},last_quote{},quote_barrier{};
+  // For dispatch, the independent issuer must supply a nonzero lower
+  // bound on the receiver clock for this account, cut and sender change.
+  // Use the revoked receiver's observation or a trusted time sampled
+  // after isolation in the same clock domain. Never infer it from quotes.
+  std::uint64_t receiver_barrier_ns{};
+  // A known minimum for this machine's journal still requires that file.
+  // A count alone cannot certify its contents when issuing a new permit.
   std::optional<std::uint64_t> minimum_local_delivery;
+  // Independent archive at the handoff. The issuer attests the count
+  // separately from the borrowed, immutable, ordered records. A missing
+  // archive is allowed only when no independent confirmation is claimed.
+  // Never construct this from the candidate local file or the new query.
+  struct DeliveryArchive {
+    MemoryScopeV1 scope;
+    CounterAccountV1 account;
+    std::uint64_t retired_epoch{},through{};
+    std::span<const MemoryRouteFactV1> facts;
+  };
+  std::optional<DeliveryArchive> confirmed_delivery;
   // Independent evidence at this same account cut. The local lease term
   // is separate from the sender epochs and from the report stream epoch.
   // A closed prior stream includes all reports through the query barrier.
@@ -295,6 +313,8 @@ public:
       :authority_(authority),sender_(&sender) {}
   // A missing file is a caller-declared absence of local evidence. An
   // existing but invalid sidecar must be passed through and will fail.
+  // A separately confirmed archive can seed pending work on a fresh disk,
+  // but cannot fulfill a mandatory local minimum or erase a conflict.
   // A leased restart uses the receiver's sole private venue. Never supply
   // a second gateway or omit the receiver when the proof requires it.
   [[nodiscard]] MemoryRecoveryV1 restore(InMemoryExecutionV1& owner,

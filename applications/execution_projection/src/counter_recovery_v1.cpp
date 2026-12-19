@@ -440,14 +440,17 @@ struct CounterSendFenceV1::Grant {
   std::shared_ptr<MemoryGatewayV1> link;
   std::shared_ptr<const std::vector<Fact>> unbound;
   std::size_t unbound_count{};
-  Word last_quote,barrier;
+  Word last_quote,barrier,receiver_ns;
   std::shared_ptr<const std::vector<Session::Route>> routes;
   CounterAccountV1 account;
   strategy_sim::StrategyIntentConfigV1 strategy;
   contracts::MarketReferenceV1 reference;
   Word cut,version,maximum,opening,margin,fee;
   CounterAuthorityV1::SettlementCut settlement;
-  std::optional<std::size_t> verified_prefix;
+  // Pin the identity of every observed row, even on a failed bind.
+  // Only an independent receipt or our own sidecar may attest delivery.
+  std::optional<std::size_t> observed_prefix;
+  Word confirmed_through{};
   std::optional<CounterAuthorityV1::ReceiverRestart> receiver;
   std::vector<Identity> identities;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
@@ -459,7 +462,8 @@ struct CounterSendFenceV1::Grant {
   Grant(const Projection& model,const Session& session,
         std::shared_ptr<const CounterParentAllocationV1::Projection> splits)
       :last_quote(session.quote_base),barrier(session.quote_barrier),
-       routes(session.routes),account(model.a.account),strategy(model.a.strategy),
+       receiver_ns(model.a.receiver_barrier_ns),routes(session.routes),
+       account(model.a.account),strategy(model.a.strategy),
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
        maximum(model.a.max_lots),opening(*model.a.opening.balance),
        margin(model.a.margin_per_lot),fee(*model.a.fee_per_lot),
@@ -473,22 +477,25 @@ struct CounterSendFenceV1::Grant {
       identities.push_back({r.row->client,r.row->order_sys_id,r.row->status,r.row->filled});
   }
 
-  bool prefix_matches(const Session& next,bool supplied) const {
-    if (verified_prefix) {
-      if (!supplied || next.prefix_size<*verified_prefix) return false;
+  bool prefix_matches(std::span<const Fact> next,Grant& replacement) const {
+    if (observed_prefix) {
+      if (!replacement.observed_prefix || next.size()<*observed_prefix) return false;
       const auto& initial=unbound ? *unbound : *link->facts;
-      for (std::size_t i=0;i<*verified_prefix;++i)
-        if (initial[i]!=(*next.prefix)[i]) return false;
+      for (std::size_t i=0;i<*observed_prefix;++i)
+        if (initial[i]!=next[i]) return false;
     }
+    auto& confirmed=replacement.confirmed_through;
+    confirmed=std::max(confirmed,confirmed_through);
     if (!link) return true;
     // The retired generation can still drain during a failed bind. At a
     // successful handoff this load separates its verified batches from
     // later, independent archival writes. Never wait on a sync in progress.
     const auto through=link->verified.load(std::memory_order_acquire);
-    if (through>next.prefix_size || through>link->facts->size()) return false;
-    std::size_t i=unbound ? 0 : verified_prefix.value_or(0);
+    if (through>next.size() || through>link->facts->size()) return false;
+    confirmed=std::max(confirmed,through);
+    std::size_t i=unbound ? 0 : observed_prefix.value_or(0);
     for (;i<through && (*link->facts)[i].event_id;++i)
-      if ((*link->facts)[i]!=(*next.prefix)[i]) return false;
+      if ((*link->facts)[i]!=next[i]) return false;
     if (i>=through) return true;
     // An abruptly lost receiver may never have copied the last commands.
     // No report can overtake them. Check the original FIFO order as well
@@ -496,7 +503,7 @@ struct CounterSendFenceV1::Grant {
     const auto pending=link->requests.pending();
     if (pending>link->issued || through-i>pending) return false;
     for (auto j=link->issued-pending;i<through;++j,++i)
-      if (link->commands[j].fact()!=(*next.prefix)[i]) return false;
+      if (link->commands[j].fact()!=next[i]) return false;
     return true;
   }
 
@@ -695,7 +702,8 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
       a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;
   if (!covered(a,q)) return Result::Incomplete;
-  if (bool(a.receiver_restart)!=bool(receiver)) return Result::Incomplete;
+  if (bool(a.receiver_restart)!=bool(receiver) ||
+      ((gateway || receiver) && !a.receiver_barrier_ns)) return Result::Incomplete;
   if (receiver) {
     if (gateway || !a.order_count) return Result::Unavailable;
     gateway=receiver->prepare(a);
@@ -705,9 +713,23 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   session.dense=a.strategy_directory && a.strategy_directory->range().dense;
   if (session.dense && session.undersized_order) return Result::ScopeMismatch;
   session.query_only=!gateway && a.strategy_directory;
-  if (local && !local->healthy()) return Result::PrefixConflict;
-  if (a.minimum_local_delivery && (!local || local->facts().size()<*a.minimum_local_delivery))
+  // The surviving archive and local writer have different progress.
+  // Reconcile their overlap exactly, then replay the longer prefix once.
+  // Only the local file can advance this machine's delivered counter.
+  auto prefix=local ? local->facts() : std::span<const Fact>{};
+  if ((local && !local->healthy()) ||
+      (a.minimum_local_delivery && (!local || prefix.size()<*a.minimum_local_delivery)))
     return Result::PrefixConflict;
+  if (const auto& archive=a.confirmed_delivery) {
+    if (archive->scope!=a.scope || archive->account!=a.account ||
+        archive->retired_epoch!=a.retired_epoch || !archive->through ||
+        archive->through!=archive->facts.size() ||
+        archive->facts.data()==prefix.data()) return Result::PrefixConflict;
+    const auto overlap=std::min(prefix.size(),archive->facts.size());
+    if (!std::ranges::equal(prefix.first(overlap),archive->facts.first(overlap)))
+      return Result::PrefixConflict;
+    if (archive->facts.size()>prefix.size()) prefix=archive->facts;
+  }
   if (a.order_count>owner.slots_.size() || a.trade_count>session.reports.size())
     return Result::Capacity;
   Projection model{a,{},{}};
@@ -717,7 +739,8 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (!allowance) return Result::StateMismatch;
   SimulatedCounterV1::Staging staging(a,gateway,owner.slots_.size());
   auto& counter=staging.book;
-  if (local && !model.prefix(counter,local->facts())) return Result::PrefixConflict;
+  const bool supplied=local || a.confirmed_delivery.has_value();
+  if (supplied && !model.prefix(counter,prefix)) return Result::PrefixConflict;
   if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
   cut_={a.account,a.cut,*q.position,*q.funds,*allowance};
   Allocation::Working working;
@@ -815,10 +838,14 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
     const auto prior=sender_->current_;
     auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session,projection_);
-    if (local) grant->verified_prefix=session.prefix_size;
+    if (supplied) grant->observed_prefix=prefix.size();
+    if (a.confirmed_delivery) grant->confirmed_through=a.confirmed_delivery->through;
     Handoff handoff(prior ? prior->link.get() : nullptr);
     if (!handoff.close()) return Result::Claimed;
-    if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
+    // An existing controller can already attest the claimed local rows.
+    // A new one needs the independent originals, not just their count.
+    if ((prior && !prior->prefix_matches(counter.facts().first(prefix.size()),*grant)) ||
+        grant->confirmed_through<a.minimum_local_delivery.value_or(0)) return Result::PrefixConflict;
     if (prior && !prior->covered_by(model,session,*grant)) return Result::StateMismatch;
     // The issuer fixes which ledger to use. Only a successful acquisition
     // establishes a new minimum term. A failed guess must not advance it.
@@ -828,7 +855,16 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     // epoch. A bind failure or allocation failure cannot undo accounting.
     grant->unbound=counter.storage_;
     grant->unbound_count=counter.facts().size();
-    if (prior) grant->link=prior->link;
+    // A failed publication must not lose a clock already verified on
+    // this cut. The retired receiver may also have observed a later tick
+    // without seeing another quote, order or report.
+    if (prior) {
+      grant->link=prior->link;
+      grant->receiver_ns=std::max(grant->receiver_ns,prior->receiver_ns);
+      if (grant->link) grant->receiver_ns=std::max(grant->receiver_ns,
+          grant->link->receiver_ns.load(std::memory_order_acquire));
+    }
+    if (receiver) grant->receiver_ns=std::max(grant->receiver_ns,receiver->observed_receiver_ns_);
     sender_->current_=grant;
     std::vector<Word> references;
     if (a.strategy_directory) {
@@ -840,8 +876,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       }
     }
     if (!staging.target) return Result::Unavailable;
-    if (prior && prior->link)
-      counter.receiver_ns_=std::max(counter.receiver_ns_,prior->link->receiver_ns.load(std::memory_order_acquire));
+    counter.observe(grant->receiver_ns);
     const auto permit=owner.connect_gateway(counter,true,a.strategy_directory,std::move(references),parents_);
     if (!permit) return Result::Unavailable;
     if (a.parent_continuation) {

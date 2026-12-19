@@ -52,6 +52,7 @@ struct Cut : test::MemoryFixture {
     a.old_sender_isolated=a.exclusive=a.final_cut=true;
     a.last_quote=3;
     a.quote_barrier=103;
+    a.receiver_barrier_ns=108;
     a.parent_orders=2;
     a.unsettled_adjustments=a.missing_originals=0;
     a.required_settlement={20241127,17,0};
@@ -128,7 +129,7 @@ void fresh_only(bool dense) {
 }
 
 void resume_denials() {
-  enum Fault { NoGrant,BadCut,BadEpoch,BadQuote,BadTime,BadBinding,ChangedStrategy,
+  enum Fault { NoGrant,BadCut,BadEpoch,BadQuote,BadTime,NoReceiverTime,BadBinding,ChangedStrategy,
                Retired,Skipped,Hole,Overflow,MissingSplit,WrongAmount,Unrelated,Count };
   for (int i=0;i<Count;++i) {
     Cut f(i!=Skipped);
@@ -139,6 +140,7 @@ void resume_denials() {
       case BadEpoch: ++grant.exclusive_epoch; break;
       case BadQuote: --grant.last_quote; break;
       case BadTime: --grant.quote_barrier; break;
+      case NoReceiverTime: f.a.receiver_barrier_ns={}; break;
       case BadBinding: grant.parent_binding.back()^=1; break;
       case ChangedStrategy: ++grant.strategy.threshold_ticks; break;
       case Retired: --grant.first_slot; break;
@@ -312,6 +314,47 @@ void observed_without_authority(bool wrong_lane) {
   }
 }
 
+// No prior sender or receiver survives. The independent receiver floor is
+// 110, while quote 4 was stamped at 103 and is valid through 113 inclusive.
+void cold_receiver_time(Word now,bool retry) {
+  using Receive=SimulatedCounterV1::Receive;
+  CounterSendFenceV1 sender(scope,42);
+  if (retry) {
+    Cut first;
+    first.a.receiver_barrier_ns=110;
+    auto owner=first.owner();
+    CounterRecoveryV1 claim(first.a,sender);
+    SimulatedCounterV1 undersized(scope,16,64,16);
+    assert(claim.restore(owner,first.q,nullptr,&undersized)==Result::Unavailable);
+    assert(!claim.receiver_permit() && !claim.account_cut(first.q.account));
+  }
+  Cut f;
+  // A failed final bind must not let a retry lower a verified clock.
+  f.a.receiver_barrier_ns=retry ? 108 : 110;
+  auto owner=f.owner();
+  CounterRecoveryV1 claim(f.a,sender);
+  SimulatedCounterV1 venue(scope,16,64,512);
+  assert(claim.restore(owner,f.q,nullptr,&venue)==Result::Ready);
+  Fact sent{},cancel{};
+  assert(owner.try_route(f.quote(4),108,sent,alpha)==Status::HandedOff);
+  assert(owner.try_cancel(86,991,cancel)==Status::CancelRequested);
+  const bool valid=now>=110 && now<=113;
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(claim.receiver_permit()));
+    Fact got{};
+    Word ref{};
+    const auto result=venue.try_receive(now,got,&ref);
+    if (valid) assert(result==Receive::Accepted && got==sent && ref==base+6);
+    else assert(result==Receive::Isolated && got==Fact{} && !ref);
+    // A rollback or an expired new order cannot strand an existing order.
+    assert(venue.try_receive(now,got,&ref)==Receive::Accepted && got==cancel && ref==base+1);
+    assert(venue.try_receive(now,got,&ref)==Receive::Empty);
+  });
+  receiver.join();
+  assert(venue.orders().size()==(valid ? 2U : 1U));
+  assert(owner.reserved_lots()==6 && !owner.delivered());
+}
+
 // The feed cut stays at 3/103 throughout. A receiver can know a later
 // time without having submitted any new order or observed another quote.
 void receiver_time_across_handoffs(bool cancel,bool intermediate,Word observed,Word now) {
@@ -454,6 +497,8 @@ int main(int argc,char** argv) {
   reconcile_new_split();
   observed_without_authority(false);
   observed_without_authority(true);
+  for (bool retry:{false,true})
+    for (Word now:{109,110,113,114}) cold_receiver_time(now,retry);
   for (bool cancel:{false,true})
     for (bool intermediate:{false,true}) {
       receiver_time_across_handoffs(cancel,intermediate,200,109);

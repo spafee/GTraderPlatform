@@ -306,10 +306,10 @@ void exercise(const char* self,std::size_t prefix,std::optional<CounterFundingV1
   storage.join();
   std::filesystem::remove_all(directory);
 }
-// Only normalized query rows cross the recovery boundary. The independent
-// preassigned map survives the child. No original plan, risk token, report
-// stream, packet order or sender permit is supplied to the replacement.
-enum class Delay { None,Source,Receiver };
+// The issuer retains the preassigned map. A confirmed prefix additionally
+// requires independent evidence of the first submit. No report stream or
+// sender permit is supplied to the replacement.
+enum class Delay { None,Source,Receiver,ClockRollback };
 void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,bool numbered=false) {
   char directory[]="/tmp/gtrader-query-restart-XXXXXX";
   assert(::mkdtemp(directory));
@@ -330,6 +330,11 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
   authority.last_quote=2;
   authority.quote_barrier=102;
   authority.minimum_local_delivery=prefix;
+  // The first submit is fixed by the pre-issued slot and original key.
+  // It is the only possible local acknowledgement in this fixture.
+  constexpr Fact first{1,Kind::Submit,{86,100,1,10,902,1,802,7,99,4,1,buy,100,31},1,0,301,0,0,4};
+  if (prefix) authority.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+      scope,authority.account,42,1,{&first,1}});
   authority.max_lots=8;
   authority.required_settlement={20241127,17,0};
   authority.opening={authority.account,{20241127,17,0},132,true,true};
@@ -367,6 +372,9 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
     assert(authority.requests.empty() && std::filesystem::exists(path)==bool(prefix));
   } else assert(crash<VisibleOrders>(self,path,prefix,observe,fault));
   // kill + waitpid is the old-sender fence in this process-only simulation.
+  // The final empty poll on the old endpoint was at 110. The trusted
+  // simulator samples the shared clock at the same instant after isolation.
+  authority.receiver_barrier_ns=110;
   authority.old_sender_isolated=authority.exclusive=authority.final_cut=true;
   authority.trade_count=2;
   snapshot.ends={{{11,204,true,0},{12,204,true,0},{13,204,true,0},{14,204,true,0}}};
@@ -423,9 +431,11 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
   assert(owner.try_route(f.quote(sequence),104+sequence,request)==Status::HandedOff);
   assert(request.plan.order_id==901+sequence && owner.delivered()==prefix);
   if (numbered) assert(range.reference(request)==range.first_ref+195);
-  if (delay==Delay::Receiver) {
-    // A successful recovery cannot extend the lifetime of a new decision.
-    const auto late=f.quote(sequence).exchange_time_ns+f.strategy.max_age_ns+1;
+  if (delay==Delay::Receiver || delay==Delay::ClockRollback) {
+    // Both previously accepted first hops (108/109) predate the old
+    // receiver's empty poll. Neither a rollback nor an expired quote is safe.
+    const auto late=delay==Delay::Receiver ?
+        f.quote(sequence).exchange_time_ns+f.strategy.max_age_ns+1 : 105+sequence;
     std::thread receive([&] {
       assert(gateway.bind_receiver(permit));
       Fact item=request;
@@ -456,8 +466,8 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
   std::thread receive([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{};
-    assert(gateway.try_receive(105+sequence,item)==Receive::Accepted && item==request &&
-           gateway.try_receive(106+sequence,item)==Receive::Empty);
+    assert(gateway.try_receive(110,item)==Receive::Accepted && item==request &&
+           gateway.try_receive(111,item)==Receive::Empty);
     assert(gateway.position_lots()==5 && gateway.reserved_lots()==7);
     fill={0,Kind::Fill,request.plan,sequence,5,1004,1005,0,4,99};
     assert(gateway.record(scope,fill));
@@ -565,6 +575,8 @@ int main(int argc,char** argv) {
   ::alarm(30);
   query_restart(argv[0],0,Delay::Source);
   query_restart(argv[0],1,Delay::Receiver);
+  query_restart(argv[0],1,Delay::ClockRollback);
+  query_restart(argv[0],0,Delay::ClockRollback,true);
   protected_source_age_and_replay_boundaries();
   skipped_quote_still_fences_the_next_sender();
   exercise(argv[0],0);

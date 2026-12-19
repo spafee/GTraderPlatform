@@ -45,6 +45,7 @@ Proof empty(End::Anchor id,std::uint64_t term,std::uint64_t last_quote=0) {
   proof.issued_strategy_binding=directory()->binding();
   proof.last_quote=last_quote;
   proof.quote_barrier=100+last_quote;
+  proof.receiver_barrier_ns=105+last_quote;
   proof.old_sender_isolated=proof.final_cut=proof.empty_account=true;
   proof.no_submissions=proof.no_working_orders=proof.no_trades=proof.no_in_flight=true;
   return proof;
@@ -219,6 +220,7 @@ void owner_exit(Config config) {
     deny([](Proof& p) { p.last_quote=9; });
     deny([](Proof& p) { p.last_quote=66; });
     deny([](Proof& p) { p.quote_barrier=0; });
+    deny([](Proof& p) { p.receiver_barrier_ns=0; });
     const auto live=transient.recover_empty(cut,proof,2);
     assert(live && transient.revoke(*live));
     const auto retired=transient.cut().value();
@@ -249,20 +251,34 @@ void local_handoff_quote_barrier(const Config& config) {
   assert(after.isolated && after.quote_barrier==104 && !after.orders && !after.facts);
 }
 
-void empty_recovery_quote_barrier(Config config) {
-  const auto check=[&](const char* name,MemoryDispatchTimeV1 timing,std::uint64_t now,Result expected) {
+void empty_recovery_barriers(Config config) {
+  const auto check=[&](const char* name,MemoryDispatchTimeV1 timing,std::uint64_t now,Result expected,
+                       std::uint64_t observed=105,bool retry=false) {
     auto trial=config;
     trial.path/=name;
     const auto id=End::provision(trial).value();
+    End end(trial,id,2,16);
+    const auto blank=end.cut().value();
+    auto proof=empty(id,1);
+    proof.receiver_barrier_ns=observed;
+    auto invalid=proof;
+    invalid.receiver_barrier_ns=UINT64_MAX;
+    assert(!end.recover_empty(blank,invalid,0));
+    invalid.previous_term=UINT64_MAX;
+    assert(!end.recover_empty(blank,invalid,2));
     {
       End prior(trial,id,2,16);
       const auto old=prior.activate(prior.cut().value(),0,1,0,100);
+      if (retry) {
+        // The lease has not closed yet. A lower attestation on retry
+        // cannot erase the time already observed by the controller.
+        assert(!end.recover_empty(blank,proof,2));
+        proof.receiver_barrier_ns=105;
+      }
       assert(old && prior.revoke(*old));
     }
-    End end(trial,id,2,16);
-    const auto proof=empty(id,1);
     assert(proof.quote_barrier==100 && proof.last_quote==0);
-    const auto live=end.recover_empty(end.cut().value(),proof,2);
+    const auto live=end.recover_empty(blank,proof,2);
     const auto original=trial.directory->range().first_ref+1;
     std::uint64_t ref=original;
     assert(live && end.try_command(*live,2,scope,order,original,ref,timing,now)==expected);
@@ -290,6 +306,13 @@ void empty_recovery_quote_barrier(Config config) {
   check("clock-backward",first_quote,104,Result::Isolated);
   check("expired",first_quote,111,Result::Isolated);
   check("boundary",first_quote,110,Result::Applied);
+  // Both times meet the feed and age checks. Only the receiver clock
+  // distinguishes a backward tick from a fresh order at equality.
+  assert(first_quote.fresh(109,100) && first_quote.fresh(110,100));
+  check("receiver-rollback",first_quote,109,Result::Isolated,110);
+  check("receiver-caught-up",first_quote,110,Result::Applied,110);
+  check("receiver-retry",first_quote,109,Result::Isolated,110,true);
+  check("receiver-retry-caught-up",first_quote,110,Result::Applied,110,true);
 }
 
 void pooled_order_and_issuer_continuity(Config config) {
@@ -407,7 +430,7 @@ int main() {
   config.path=root/"local-barrier";
   local_handoff_quote_barrier(config);
   config.path=root;
-  empty_recovery_quote_barrier(config);
+  empty_recovery_barriers(config);
   config.path=root/"pooled";
   pooled_order_and_issuer_continuity(config);
   config.path=root/"competition";

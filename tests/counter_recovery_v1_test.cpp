@@ -104,6 +104,7 @@ struct Fixture : test::MemoryFixture {
     control.trade_count=3;
     control.last_quote=4;
     control.quote_barrier=104;
+    control.receiver_barrier_ns=108;
     control.max_lots=12;
     control.required_settlement={20241127,17,0};
     control.opening={control.account,{20241127,17,0},132,true,true};
@@ -2161,6 +2162,7 @@ void short_ids_cannot_hide_a_change_in_the_issued_trade_rule() {
 }
 
 void previously_verified_local_evidence_cannot_disappear() {
+  std::array<Fact,2> certified{};
   char directory[]="/tmp/gt337-handoff-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory);
@@ -2175,6 +2177,7 @@ void previously_verified_local_evidence_cannot_disappear() {
       for (int i=0;i<2;++i) {
         assert(log.consume_one(owner)==MemorySidecarStepV1::Stored);
         auto row=log.facts().back();
+        certified[i]=row;
         if (i==1) row.event_id=888;
         assert(other.append(row));
       }
@@ -2266,6 +2269,8 @@ void previously_verified_local_evidence_cannot_disappear() {
   {
     Fixture a;
     a.control.minimum_local_delivery=2;
+    a.control.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+        scope,a.control.account,42,2,certified});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -2288,6 +2293,107 @@ void previously_verified_local_evidence_cannot_disappear() {
     assert(bool(successor.receiver_permit())==!changed);
   }
   std::filesystem::remove_all(path);
+}
+
+// A retained archive can outlive the trading machine. It is a source
+// of exact original records, never local queue credit or send permission.
+void independent_archive(const std::filesystem::path& path) {
+  using Step=MemorySidecarStepV1;
+  MemorySidecarV1 peer(path/"original",scope,Mode::RecoverExisting);
+  const auto rows=peer.facts();
+  assert(rows.size()==7 && rows.back().event_id==880);
+  using Archive=CounterAuthorityV1::DeliveryArchive;
+  // Observing seven local rows pins their identity. It cannot upgrade
+  // the six independently confirmed rows to seven on a later request.
+  for (const bool failed:{false,true}) {
+    CounterSendFenceV1 sender(scope,43);
+    for (int n=0;n<3;++n) {
+      Fixture f;
+      advance(f);
+      extra_lot(f);
+      auto& a=f.control;
+      a.retired_epoch=failed || n==0 ? 43 : 44;
+      a.exclusive_epoch=a.retired_epoch+1;
+      a.minimum_local_delivery=n==1 ? 7 : 6;
+      if (n==0) a.confirmed_delivery.emplace(Archive{scope,a.account,43,6,rows.first(6)});
+      CounterRecoveryV1 claim(a,sender);
+      auto owner=f.session();
+      SimulatedCounterV1 venue(scope,12,failed && !n ? 1 : 64,512);
+      MemorySidecarV1 local(path/"changed",scope,Mode::RecoverExisting);
+      const auto result=claim.restore(owner,f.snapshot,&local,&venue);
+      if (n==1) assert(result==Recovery::PrefixConflict && !claim.receiver_permit());
+      else if (!n && failed) assert(result==Recovery::Unavailable && !claim.receiver_permit());
+      else assert(result==Recovery::Ready && owner.retire_gateway());
+    }
+  }
+  enum Case { CountOnly,Changed,Self,Short,WrongScope,WrongAccount,WrongEpoch,MissingLocal,
+              FewerCertified,Conflict,Fresh,Partial,Longer };
+  for (auto test:{CountOnly,Changed,Self,Short,WrongScope,WrongAccount,WrongEpoch,MissingLocal,
+                  FewerCertified,Conflict,Fresh,Partial,Longer}) {
+    Fixture f;
+    advance(f);
+    extra_lot(f);
+    auto& a=f.control;
+    const bool disk=test==CountOnly || test==Changed || test==Self || test==Partial ||
+                    test==FewerCertified || test==Longer;
+    const auto file=path/(test==Partial ? "short" : test==Longer ? "rebuilt" : "changed");
+    const auto delivered=!disk ? 0U : test==Partial ? 6U : 7U;
+    if (disk) a.minimum_local_delivery=delivered;
+    if (test==MissingLocal) a.minimum_local_delivery=1;
+    auto& proof=a.confirmed_delivery.emplace(Archive{scope,a.account,43,7,rows});
+    if (test==CountOnly) a.confirmed_delivery.reset();
+    if (test==Short) proof.facts=rows.first(6);
+    if (test==WrongScope) ++proof.scope.feed_epoch;
+    if (test==WrongAccount) proof.account.cash_account+="x";
+    if (test==WrongEpoch) --proof.retired_epoch;
+    if (test==FewerCertified || test==Longer) {
+      proof.through=6;
+      proof.facts=rows.first(6);
+      if (test==Longer) a.minimum_local_delivery=6;
+    }
+    if (test==Conflict) f.snapshot.trades.back().price_ticks=98;
+    CounterSendFenceV1 fresh(scope,43);
+    CounterRecoveryV1 claim(a,fresh);
+    auto owner=f.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    std::optional<MemorySidecarV1> local;
+    if (disk) local.emplace(file,scope,Mode::RecoverExisting);
+    if (test==Self) proof.facts=local->facts();
+    const auto result=claim.restore(owner,f.snapshot,local ? &*local : nullptr,&venue);
+    local.reset();
+    if (test!=Fresh && test!=Partial && test!=Longer) {
+      assert(result==Recovery::PrefixConflict && !claim.receiver_permit() && !owner.healthy());
+      assert(venue.facts().empty() && !owner.pending() && !claim.account_cut(a.account));
+      continue;
+    }
+    assert(result==Recovery::Ready && claim.receiver_permit());
+    assert(owner.delivered()==delivered && owner.pending()==7-delivered && !owner.queued());
+    assert(venue.facts().size()==7 && venue.facts().back().event_id==880);
+    assert(owner.position_lots()==6 && owner.reserved_lots()==2);
+    assert(claim.replay_fill(owner,a.account,f.snapshot.trades.back())==Status::Replay);
+    assert(owner.retire_gateway());
+    if (test==Longer) continue;
+    // Before the new writer starts, a second takeover must already
+    // require all seven independently confirmed rows, even on a fresh disk.
+    Fixture missing;
+    advance(missing);
+    extra_lot(missing);
+    missing.control.retired_epoch=44;
+    missing.control.exclusive_epoch=45;
+    auto other=missing.session();
+    CounterRecoveryV1 next(missing.control,fresh);
+    SimulatedCounterV1 spare(scope,12,64,512);
+    assert(next.restore(other,missing.snapshot,nullptr,&spare)==Recovery::PrefixConflict);
+    assert(!next.receiver_permit() && !other.healthy());
+    const auto output=test==Fresh ? path/"rebuilt" : file;
+    std::thread writer([&] {
+      MemorySidecarV1 log(output,scope,test==Fresh ? Mode::CreateNew : Mode::RecoverExisting);
+      assert(log.consume_batch(owner,7)==Step::Stored);
+    });
+    writer.join();
+    MemorySidecarV1 checked(output,scope,Mode::RecoverExisting);
+    assert(owner.delivered()==7 && !owner.pending() && std::ranges::equal(rows,checked.facts()));
+  }
 }
 
 // A writer may first join after cold startup, or extend an existing prefix.
@@ -2381,6 +2487,7 @@ void live_acks_survive_a_second_takeover(bool partial,bool failed_before_ack) {
     attempt("changed",Recovery::PrefixConflict);
   }
   attempt("original",Recovery::Ready);
+  if (!partial && !failed_before_ack) independent_archive(path);
   std::filesystem::remove_all(path);
 }
 
@@ -2854,6 +2961,8 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
       advance(q);
       fully_filled_after_cancel(q);
       q.control.minimum_local_delivery=prefix;
+      if (prefix) q.control.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+          scope,q.control.account,43,prefix,disk.facts().first(prefix)});
       auto cold=q.session();
       SimulatedCounterV1 venue(scope,12,64,512);
       CounterSendFenceV1 issuer(scope,43);

@@ -3,6 +3,7 @@
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <pthread.h>
 
@@ -83,9 +84,10 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut
       verified.orders || verified.facts || verified.position || verified.reserved ||
       !proof.old_sender_isolated || !proof.final_cut || !proof.empty_account ||
       !proof.no_submissions || !proof.no_working_orders || !proof.no_trades ||
-      !proof.no_in_flight || !proof.quote_barrier || !proof.last_quote ||
+      !proof.no_in_flight || !proof.quote_barrier || !proof.last_quote || !proof.receiver_barrier_ns ||
       proof.issued_strategy_binding!=directory_->binding()) return {};
-  return grant(verified,proof.previous_term,owner,*proof.last_quote,proof.quote_barrier,{});
+  return grant(verified,proof.previous_term,owner,*proof.last_quote,proof.quote_barrier,{},
+               proof.receiver_barrier_ns);
 } catch (...) { return {}; }
 
 // Only the receiver's own blank venue may hold a reconciled gateway.
@@ -123,11 +125,15 @@ CounterDispatchV1 LeasedCounterV1::try_receive(const Channel& channel,Word term,
 }
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verified,
-    Word expected,Word owner,Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept {
-  if (verified.isolated || expected<verified.term ||
+    Word expected,Word owner,Word last_quote,Word barrier,std::function<int(int)> sync_hook,
+    Word receiver_barrier_ns) noexcept {
+  if (!owner || expected==UINT64_MAX || verified.isolated || expected<verified.term ||
       !barrier || barrier<verified.quote_barrier || barrier<observed_barrier_ ||
       last_quote<verified.last_quote || last_quote>directory_->range().max_quote ||
       end_.cut()!=verified) return {};
+  // Keep this floor on the controller. Only activate() can publish it to
+  // the venue while holding the same admission turn as dispatch.
+  observed_receiver_ns_=std::max({observed_receiver_ns_,verified.receiver_ns,receiver_barrier_ns});
   if (!lease_.acquire(path_,anchor_,binding_,expected,owner,last_quote,std::move(sync_hook)))
     return {};
   // Reports can advance the cut during sync. Recheck it under the actual
@@ -135,7 +141,7 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verifi
   if (local()) {
     observed_term_=expected+1;
     observed_barrier_=barrier;
-    if (auto next=end_.activate(verified,observed_term_,last_quote,barrier)) return next;
+    if (auto next=end_.activate(verified,observed_term_,last_quote,barrier,observed_receiver_ns_)) return next;
   }
   lease_.release();
   return {};
