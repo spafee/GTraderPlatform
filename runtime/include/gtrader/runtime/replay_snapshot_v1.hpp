@@ -22,8 +22,19 @@ template<class Input,class Observation,class Domain> class ReplaySnapshotSession
   using State=typename Domain::State;
   const ReplayManifestV1 inputs_;
   const State initial_;
+  const bool from_archive_{};
   OwnerReplayV1<Input,Observation> player_;
   std::optional<Domain> domain_;
+
+  void initialize() {
+    if (player_.error_) return;
+    if (!inputs_.valid() || inputs_.experiment) {
+      player_.error_={1,"inputs"};
+      return;
+    }
+    domain_.emplace(inputs_,initial_);
+    if (!(domain_->state()==initial_)) player_.error_={1,"initial"};
+  }
 
   static bool same_record(const Record& a,const Record& b) {
     // The player has already checked version, scope, envelope and ordinal
@@ -44,26 +55,32 @@ public:
   class Snapshot {
     friend class ReplaySnapshotSessionV1;
     ReplayManifestV1 inputs_;
+    bool from_archive_;
     State initial_,state_;
     std::vector<Record> prefix_;
     explicit Snapshot(const ReplaySnapshotSessionV1& session)
-        :inputs_(session.inputs_),initial_(session.initial_),state_(session.domain_->state()),
+        :inputs_(session.inputs_),from_archive_(session.from_archive_),
+         initial_(session.initial_),state_(session.domain_->state()),
          prefix_(session.player_.rows_.begin(),
                  session.player_.rows_.begin()+session.player_.next_) {}
   public:
     [[nodiscard]] std::uint64_t ordinal() const noexcept { return prefix_.size(); }
   };
 
+  // Exact sessions reject a mismatched or experimental archive before
+  // constructing the isolated domain, including when resuming a snapshot.
+  ReplaySnapshotSessionV1(ReplayManifestV1 inputs,State initial,
+                          const ReplaySourceV1<Input,Observation>& source)
+      :inputs_(inputs),initial_(std::move(initial)),from_archive_(true),player_(inputs,source) {
+    initialize();
+  }
+
+  // Low-level rows have no archive provenance. Their snapshots are usable
+  // only with other low-level sessions, even if the prefix is identical.
   ReplaySnapshotSessionV1(ReplayManifestV1 inputs,State initial,ReplayCutV1 cut,
                           std::span<const Record> rows)
       :inputs_(inputs),initial_(std::move(initial)),player_(inputs.scope,cut,rows) {
-    if (player_.error_) return;
-    if (!inputs.valid() || inputs.experiment) {
-      player_.error_={1,"inputs"};
-      return;
-    }
-    domain_.emplace(inputs_,initial_);
-    if (!(domain_->state()==initial_)) player_.error_={1,"initial"};
+    initialize();
   }
 
   [[nodiscard]] std::optional<Snapshot> snapshot() const {
@@ -80,7 +97,8 @@ public:
     if (player_.next_ || !ordinal || ordinal!=saved.ordinal() || ordinal>player_.rows_.size())
       return false;
     player_.error_.field="snapshot_inputs";
-    if (inputs_!=saved.inputs_ || !(initial_==saved.initial_)) return false;
+    if ((from_archive_ && !saved.from_archive_) ||
+        inputs_!=saved.inputs_ || !(initial_==saved.initial_)) return false;
     for (std::size_t i=0;i<saved.prefix_.size();++i) {
       if (!same_record(player_.rows_[i],saved.prefix_[i])) {
         player_.error_={i+1,"snapshot_prefix"};

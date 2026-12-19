@@ -263,6 +263,35 @@ foreign tenant, repeated turn or incomplete input prevents dispatch. Owner
 clocks remain local. The caller must preserve the original join turns and
 source coverage. A matching terminal state alone cannot prove their order.
 
+### Exact replay from a closed archive
+
+Include `replay_source_v1.hpp` and open a `ReplaySourceV1` with the
+independently retained seal. The source keeps the verified records, cut
+and recorded manifest together. Supply a separate manifest resolved from
+the actual simulation inputs when constructing the player.
+
+```cpp
+auto source = ReplaySourceV1<Input, Observation>::load(path, seal, codec);
+if (!source) return false;
+OwnerReplayV1<Input, Observation> player(requested, *source);
+while (player.step(isolated)) {}
+return player.complete();
+```
+
+An experimental recording is readable for inspection. Exact playback
+rejects either experiment flag or any manifest difference at ordinal 1
+before dispatch. Construct a `ReplaySnapshotSessionV1<Input, Observation, Domain>`
+with `(requested, initial, *source)` for the same check before domain
+construction. This session only resumes snapshots
+issued from a verified source. Both sessions still require the application
+to verify initial state, code, configuration, references and seed against
+the stated revisions, and to isolate external effects.
+
+For fault injection, explicitly copy `source->records()` and use the
+low-level cut and row constructors. These constructors and the vector
+returned by `load_owner_archive_v1` do not carry archive provenance.
+Their success alone cannot certify an exact reproduction.
+
 ### Owner archive and snapshots
 
 Call archive_owner_v1 on one background thread with a fresh path. The

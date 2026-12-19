@@ -3,7 +3,7 @@
 #endif
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
-#include <gtrader/runtime/owner_archive_v1.hpp>
+#include <gtrader/runtime/replay_source_v1.hpp>
 #include <bit>
 
 #include <array>
@@ -158,15 +158,14 @@ void exercise(bool sell_first) {
   stopped.store(true,std::memory_order_release);
   writer.join();
   assert(result.status==ArchiveStatusV1::Sealed && result.seal);
-  const auto restored=load_owner_archive_v1<Fill,Observation>(
-      file,scenario,*result.seal,PositionCodec{});
+  const auto restored=ReplaySourceV1<Fill,Observation>::load(file,*result.seal,PositionCodec{});
   assert(restored);
-  const auto& rows=*restored;
+  const auto& rows=restored->records();
   const auto cut=result.seal->cut;
   assert(rows.size()==3 && cut.attempted==3 && !cut.first_loss);
   for (unsigned speed:{0,1,4}) {
     PositionConsumer isolated;
-    Replay player(scope,cut,rows);
+    Replay player(scenario,*restored);
     player.advance(isolated,0,speed);
     if (speed==0) {
       assert(!isolated.current.facts && player.step(isolated));

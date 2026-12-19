@@ -3,7 +3,7 @@
 #endif
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
-#include <gtrader/runtime/owner_archive_v1.hpp>
+#include <gtrader/runtime/replay_source_v1.hpp>
 #include <bit>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 
@@ -259,17 +259,18 @@ void exercise(bool cancel_first,bool reject=false) {
   auto legacy=*result.seal;
   legacy.manifest.schema=1;
   assert((!load_owner_archive_v1<Input,State>(path,legacy.manifest,legacy,MemoryCodec{})));
-  auto restored=load_owner_archive_v1<Input,State>(path,scenario,*result.seal,MemoryCodec{});
+  auto restored=ReplaySourceV1<Input,State>::load(path,*result.seal,MemoryCodec{});
   assert(restored);
   std::filesystem::remove_all(tmp);
-  auto& records=*restored;
+  // Only the fault probes below modify a detached copy.
+  auto records=restored->records();
   assert(!live.owner.order_progress(0) && !live.owner.order_progress(99999));
   std::thread other([&] { assert(!live.owner.order_progress(live.sent.plan.plan_id)); });
   other.join();
   if (reject) {
     assert(records.size()==3 && !records[0].expected.order.rejected);
     Session isolated;
-    OwnerReplayV1<Input,State> check(stream,recorder.cut(),records);
+    OwnerReplayV1<Input,State> check(scenario,*restored);
     check.advance(isolated,2);
     assert(check.complete() && isolated.compare(live.state).empty());
     records[1].expected.order.rejected=false;
@@ -286,7 +287,7 @@ void exercise(bool cancel_first,bool reject=false) {
   assert(records[6].expected.order.filled==6 && records[7].expected.order==records[6].expected.order);
   assert(records[3].expected.position==(cancel_first ? 0 : 4));
   for (unsigned speed:{0,1,8}) {
-    OwnerReplayV1<Input,State> replay(stream,recorder.cut(),records);
+    OwnerReplayV1<Input,State> replay(scenario,*restored);
     Session isolated;
     if (speed==1) test::memory_window(trace,"GTRADER_HOT_BEGIN:replay_delivery\n");
     replay.advance(isolated,1,speed);
