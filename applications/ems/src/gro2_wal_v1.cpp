@@ -364,8 +364,13 @@ void append_archive_integer(std::vector<std::uint8_t>& image,std::uint64_t value
 }
 
 std::vector<std::uint8_t> archive_catalog(const Gro2SegmentArchiveV1& archive) {
-  std::vector<std::uint8_t> image{'G','2','A','1',0,0,0,0};
-  image.reserve(kArchiveHeaderBytes+archive.segments.size()*kArchiveEntryBytes);
+  // G2A2 has one extra word immediately after the magic. Reserve the
+  // complete encoding before writing its first byte, including that word.
+  std::vector<std::uint8_t> image;
+  image.reserve(kArchiveHeaderBytes+(archive.packed_bytes ? 8 : 0)+
+                archive.segments.size()*kArchiveEntryBytes);
+  const std::array<std::uint8_t,8> header{'G','2','A','1',0,0,0,0};
+  for (const auto byte:header) image.push_back(byte);
   if (archive.packed_bytes) {
     image[3]='2';
     append_archive_integer(image,archive.packed_bytes);
@@ -451,36 +456,25 @@ bool read_archive_file(int directory,const char* name,
   },custody);
 }
 
-// Only the immutable, SHA-verified recovery image can be used here. Finish
+// Use only a verified recovery image or the independently encoded catalog. Finish
 // comparing the entire open file before the visitor sees any bytes. A
 // nested source check may reuse the block, never the reference itself.
 bool archive_matches(int fd,std::span<const std::uint8_t> reference,
                      [[maybe_unused]] bool prefix) noexcept {
   if (reference.empty()) return false;
   std::array<std::uint8_t,kVerificationBlockBytes> local;
-  const auto block=verification_block(local);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-  const bool measured=prefix && gro2_read_metrics_enabled.load(std::memory_order_relaxed);
-  std::chrono::steady_clock::duration elapsed{};
+  const bool timing=prefix && gro2_read_metrics_enabled.load(std::memory_order_relaxed);
+#else
+  constexpr bool timing=false;
 #endif
-  for (std::size_t at=0;at<reference.size();) {
-    const auto bytes=block.first(std::min(block.size(),reference.size()-at));
-    if (!runtime::journal_read_exact_v1(fd,at,bytes.data(),bytes.size())) return false;
+  const auto compared=runtime::journal_compare_range_v1(
+      fd,0,reference,verification_block(local),timing);
+  if (compared.status!=runtime::JournalCompareStatusV1::Equal) return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-    const auto start=measured ? std::chrono::steady_clock::now() :
-                                std::chrono::steady_clock::time_point{};
-#endif
-    if (!std::equal(bytes.begin(),bytes.end(),reference.begin()+at)) return false;
-#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-    if (measured) elapsed+=std::chrono::steady_clock::now()-start;
-#endif
-    at+=bytes.size();
-  }
-#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-  if (measured) {
-    gro2_archive_compare_bytes.fetch_add(reference.size(),std::memory_order_relaxed);
-    gro2_archive_compare_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        elapsed).count(),std::memory_order_relaxed);
+  if (timing) {
+    gro2_archive_compare_bytes.fetch_add(compared.matched_bytes,std::memory_order_relaxed);
+    gro2_archive_compare_ns.fetch_add(compared.comparison_time.count(),std::memory_order_relaxed);
   }
 #endif
   return true;
@@ -1694,14 +1688,11 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
       !archive_file_id_matches(before,expected.directory)) return false;
 
   const auto catalog=archive_catalog(expected);
-  std::vector<std::uint8_t> observed_catalog(catalog.size());
-  const auto catalog_matches=[&](std::span<const std::uint8_t> bytes) {
-    return std::equal(bytes.begin(),bytes.end(),catalog.begin());
-  };
   struct stat catalog_snapshot{};
-  if (!read_archive_file(directory.get(),kArchiveCatalogName,expected.catalog,
-                         observed_catalog,catalog_snapshot,catalog_matches,custody))
-    return false;
+  if (!check_archive_file(directory.get(),kArchiveCatalogName,expected.catalog,
+        catalog.size(),catalog_snapshot,[&](int fd) {
+          return archive_matches(fd,catalog,false);
+        },custody)) return false;
 
   const auto length_limit=std::min<std::uint64_t>(segment_bytes,cut);
   std::vector<std::uint8_t> local;

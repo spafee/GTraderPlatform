@@ -56,7 +56,29 @@ A 为主干 `3aeb464d`，B 为改动 `01228ba8`。macOS arm64、Apple Clang 21�
 
 设一次完整检查读取 H 字节，分块大小为 B，完整检查次数为 K。连续读满且没有中断时，单份文件发出 K × ⌈H/B⌉ 次读取。两份文件各有一次比较，按各自大小分别计数。只要任意历史字节都可能在两次检查之间改变，且要在下一次操作时检测到该改变，省略任一字节就无法区分未改动和仅该字节被改动的情况。因此在当前可写文件模型和独立全量核对契约下，读取下界仍是 Ω(KH)。工作区可固定为 O(B)。加大 B 只减少调用次数，不能保证任意历史长度下的固定延迟。
 
-下一项可单独验证的复用点是让 GRO2 和 Ingress 在已有 Journal Commit 与 Verified File Cut 之上共用有界的文件区间比对。调用方提供已打开的描述符、区间和独立的期望字节，Runtime 处理短读、中断和逐块比对，返回完整相等、内容不符或读取不确定。文件身份、前后观察、封存代际、独立见证、故障隔离与授权决定仍归各自业务层。迁移前须在两个调用点分别证明查错位置、失败后禁止提交、重启与回放等价。当前改动只涉及 GRO2 存储线程，尚未将该提案计入跨域复用。
+## 后续改动与双域核对
+
+在上述 A/B 对照之后，Runtime 在 Journal File I/O 中增加 `journal_compare_range_v1`。原始数据对应表中的两次构建，未混入后续改动。新接口复用 `journal_read_exact_v1`，调用方给出已打开的文件、起始偏移、独立的期望字节和固定缓冲区。读不完整和内容不同分别报告。只有整段相等才允许调用方继续。偏移范围和缓冲区重叠在读取前检查，标记的交易热路径禁止调用。对 n 字节使用 B 字节工作区，读满时发起 ⌈n/B⌉ 次读取。首次不符后只在当前块定位字节，无额外文件读取。
+
+- GRO2 的 `archive_matches` 核对恢复后保留的历史前缀、封存段和独立编码的归档目录。目录不再申请第二份等长向量，G2A2 编码在申请空间时包含额外 8 字节。文件身份、锁、前后快照、目录、见证及源文件复读仍由 GRO2 负责。比较耗时只统计完整通过的历史前缀，排除 I/O、目录和封存段。
+- Ingress 的 `matches_wal_image` 在 64 KiB 工作区分别核对旧镜像和可选的新帧。旧前缀可能短于文件全长。保留追加后的三轮核对、两次独立新帧读取、调用前后文件大小及身份核验。超过 8 MiB 或无法保留镜像的原有校验路径未变。
+- 两域的经济事实、提交资格和错误处理仍归各自业务层。该接口不能替代 Journal Commit、Verified File Cut、独立见证或跨机仲裁。两处源码接入不构成整体复用率或吞吐达标的证据。
+
+独立 SDK 安装和解包分别运行 `journal_consumer`。完整平台使用安装 SDK 时在配置阶段编译并链接新接口，全内存单独构建不依赖此接口。下列两项业务测试分别强制发现和执行，覆盖目录短读、中断、末字节错误、跨代损坏、Ingress 两侧边界、同步后读错和重启恢复。
+
+```sh
+out=$(mktemp -d)
+cmake -S runtime -B "$out/runtime" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$out/runtime" -j4
+ctest --test-dir "$out/runtime" --output-on-failure --no-tests=error
+cmake --install "$out/runtime" --prefix "$out/sdk"
+cmake -S . -B "$out/consumer" -DCMAKE_BUILD_TYPE=Release \
+  -DGTRADER_USE_INSTALLED_RUNTIME=ON -DCMAKE_PREFIX_PATH="$out/sdk"
+cmake --build "$out/consumer" -j4 --target gtrader_gro2_wal_v1_test gtrader_ingress_classified_prefix_cut_v1_test
+for t in gro2_wal_v1 ingress_classified_prefix_cut_v1; do
+  ctest --test-dir "$out/consumer" --output-on-failure --no-tests=error -R "^$t$"
+done
+```
 
 ## 复现
 

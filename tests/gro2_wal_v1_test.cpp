@@ -2017,6 +2017,31 @@ void verify_storage_witness(const std::filesystem::path& directory,
     Gro2WalV1 wal(std::move(writer));
     constexpr auto worker_bytes=Gro2VerificationWorkspaceV1::capacity;
     static_assert(worker_bytes==512*Gro2FrameV1{}.size());
+    {
+      // The catalog and replica must use the same worker block. The
+      // expected catalog stays independent even on short/interrupted reads.
+      Gro2VerificationWorkspaceV1 workspace;
+      const auto& archive=binding->snapshot.archive;
+      struct stat info{};
+      assert(::stat((archive.path/"0.gro2").c_str(),&info)==0);
+      archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+      assert(wal.healthy() && archive_reads->largest_request==worker_bytes);
+      const auto* buffer=archive_reads->largest_buffer;
+      assert(::stat((archive.path/"catalog.g2a").c_str(),&info)==0 && info.st_size==136);
+      archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+      archive_reads->max_read=7;
+      archive_reads->interrupt_next=true;
+      assert(wal.healthy() && archive_reads->interrupts==1 &&
+             archive_reads->bytes==136 && archive_reads->largest_buffer==buffer);
+      archive_reads->corrupt_offset=135;
+      Gro2RecordV1 observed;
+      assert(wal.read_plan(record.fields[0],observed)==Gro2PlanStatusV1::Unavailable);
+      archive_reads->corrupt_offset.reset();
+      archive_reads->error_offset=135;
+      assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Unavailable);
+      archive_reads.reset();
+      assert(wal.healthy());
+    }
     for (const auto& path:{source,binding->snapshot.archive.path/"0.gro2"}) {
       struct stat info{};
       assert(::stat(path.c_str(),&info)==0);
