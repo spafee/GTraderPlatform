@@ -1,0 +1,80 @@
+--- compact.cpp
++++ measure.cpp
+@@ -20,7 +20,7 @@
+   if (active) test::owner_allocations=test::owner_deallocations=test::owner_allocated_bytes=0;
+   test::count_owner_allocations=active;
+ }
+-void run(W n,bool compact,int trial) {
++void run(W n,bool decimal,int trial) {
+   const W capacity=n+1;
+   test::MemoryFixture f;
+   f.strategy.max_sequence=capacity+1;
+@@ -56,19 +56,10 @@
+   a.fee_per_lot=1;
+   a.opening_balance=11*n+44;
+   a.login={21,52,20241128,"sim",std::to_string(range.first_ref+(n-1)*(capacity+1))};
+-  count(true);
+-  if (compact) {
+-    a.numbered.emplace().range=range;
+-    a.numbered->sources.push_back({3,7,{}});
+-    a.numbered->sources.front().references.reserve(n);
+-  } else a.requests.reserve(n);
+-  for (W i=0;i<n;++i) {
+-    const W ref=range.first_ref+i*capacity+i;
+-    if (compact) a.numbered->sources.front().references.push_back(ref);
+-    else a.requests.push_back({{3,7,std::to_string(ref)},100000+i,902+i,1,802+i,86+i,i+1,0});
+-  }
+-  count(false);
+-  const auto issuance=test::owner_allocated_bytes;
++  a.numbered.emplace().range=range;
++  a.numbered->sources.push_back({3,7,{}});
++  for (W i=0;i<n;++i)
++    a.numbered->sources.front().references.push_back(range.first_ref+i*capacity+i);
+   CounterSnapshotV1 q;
+   q.login=a.login;
+   q.account=a.account;
+@@ -82,10 +73,20 @@
+     const auto ref=std::to_string(100000000000ULL+(n+2)*i);
+     const auto state=done?CounterOrderStatusV1::Filled:CounterOrderStatusV1::Working;
+     q.orders.push_back({{3,7,ref},venue,side,100,1,done,1-done,state,true,true});
+-    if (done) q.trades.push_back({venue,ref,venue,side,1,99,true});
++    if (done) {
++      const auto id=std::string(16-venue.size(),'0')+venue;
++      q.trades.push_back({venue,ref,id,side,1,99,true});
++    }
+   }
+   std::reverse(q.orders.begin(),q.orders.end());
+   std::reverse(q.trades.begin(),q.trades.end());
++  count(true);
++  if (decimal) a.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
++  else for (W i=0;i<filled;++i)
++    a.extended_trade_ids.emplace(q.trades[i].trade_id,(filled-i)*256);
++  count(false);
++  const auto issuance=test::owner_allocated_bytes;
++  assert(a.extended_trade_ids.size()==(decimal ? 0 : filled));
+   InMemoryExecutionV1 owner(f.scope,capacity,f.stream,31,f.initial,orders,slots,capacity*6,
+       f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5});
+   CounterSendFenceV1 issuer(scope,42);
+@@ -119,16 +120,16 @@
+   });
+   worker.join();
+   assert(owner.retire_gateway());
+-  std::printf("%d,%s,%llu,%zu,%zu,%zu,%zu,%zu,%lld,%llu,%llu\n",trial,compact?"numbered":"full",
+-      static_cast<unsigned long long>(n),sizeof(CounterAuthorityV1),sizeof(CounterRequestV1),
+-      sizeof(CounterIssuedReferencesV1::Source),issuance,restore,
++  std::printf("%d,%s,%llu,%zu,%zu,%zu,%zu,%zu,%lld,%llu,%llu\n",trial,decimal?"decimal":"explicit",
++      static_cast<unsigned long long>(n),sizeof(CounterAuthorityV1),a.extended_trade_ids.size(),
++      q.trades.size(),issuance,restore,
+       static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(end-start).count()),
+       static_cast<unsigned long long>(filled),static_cast<unsigned long long>(working));
+   std::fflush(stdout);
+ }
+ int main() {
+-  std::puts("trial,variant,orders,authority_size,request_size,source_size,issuer_alloc_bytes,restore_alloc_bytes,restore_us,position,working");
+-  for (int trial=1;trial<=3;++trial)
++  std::puts("trial,variant,orders,authority_size,mappings,trades,issuer_alloc_bytes,restore_alloc_bytes,restore_us,position,working");
++  for (int trial=1;trial<=6;++trial)
+     for (W size:{2,64,1024,8192,16384})
+-      for (bool numbered:{trial==2,trial!=2}) run(size,numbered,trial);
++      for (bool decimal:{trial%2==0,trial%2!=0}) run(size,decimal,trial);
+ }

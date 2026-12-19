@@ -278,6 +278,65 @@ int main() {
   verify_route("v9-reservation-on-wrong-order",{.booked_order=902});
   verify_route("ordinary-wrong-order",
                {.authority=SourceAuthority::Ordinary,.booked_order=902});
+  // A V9 verifier can change the named WAL after the initial full scan.
+  // Preserve the raw V3 bytes and remove only V6 during lookup or replay.
+  for (const bool replay:{true,false}) {
+    const auto path=directory/(replay ? "v9-truncate-replay" : "v9-truncate-lookup");
+    std::filesystem::create_directories(path);
+    const auto wal=path/"source.gtw";
+    const IngressStreamV1 stream{1,90,7,42};
+    const TradeReportV1 original{
+        {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
+        contracts::Side::Buy,4,100};
+    std::uintmax_t raw_end{};
+    bool armed=false;
+    const auto verifier=[&](const TradeReportV1&,const IngressReconciliationWitnessV1&) {
+      if (armed) {
+        armed=false;
+        std::filesystem::resize_file(wal,raw_end);
+      }
+      return true;
+    };
+    {
+      ExecutionIngressJournal writer(wal,stream,{},IngressOpenMode::CreateIfMissing,
+          {},[](const TradeReportV1&) { return false; });
+      assert(writer.commit_raw_trade(original).status==IngressAppendStatus::RawDurable);
+    }
+    {
+      ExecutionIngressJournal pending(wal,stream,{},IngressOpenMode::RecoverExisting,
+          {},{},verifier);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+             IngressAppendStatus::ReconciliationCommitted);
+    }
+    {
+      using Classification=RawCorrectionClassificationStatusV1;
+      ExecutionIngressJournal source(wal,stream,{},IngressOpenMode::RecoverExisting,
+          {},{},verifier);
+      DurableCorrectionJournalV2 logical(path/"correction.gtc");
+      assert(source.recovered_via_reconciliation(10));
+      assert(source.commit_raw_correction(reverse).ack==AckLevel::DurableCommitted);
+      raw_end=std::filesystem::file_size(wal);
+      assert(logical.commit(reverse)==CorrectionStatusV2::DurableCommitted);
+      assert(source.classify_raw_correction(reverse,logical)==Classification::Classified);
+      assert(source.validated_classification_cut(reverse) &&
+             std::filesystem::file_size(wal)>raw_end);
+      armed=true;
+      if (replay) {
+        const auto result=source.classify_raw_correction(reverse,logical);
+        assert(!armed && std::filesystem::file_size(wal)==raw_end);
+        assert(result==Classification::EvidenceUnavailable || result==Classification::IoError);
+      } else {
+        const auto proof=source.validated_classification_cut(reverse);
+        assert(!armed && std::filesystem::file_size(wal)==raw_end);
+        assert(!proof);
+      }
+    }
+    ExecutionIngressJournal cold(wal,stream,{},IngressOpenMode::RecoverExisting,
+        {},{},verifier);
+    assert(cold.healthy() && cold.validated_raw_correction_cut(reverse));
+    assert(!cold.validated_classification_cut(reverse) && !cold.validated_complete_prefix_cut());
+  }
   const auto competing_raw_path=directory/"competing-raw.gtw";
   std::filesystem::copy_file(ingress_path,competing_raw_path);
   {

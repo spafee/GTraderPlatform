@@ -449,8 +449,11 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/crossing_hold_handoff_v1.cpp
   applications/ems/src/crossing_pair_evidence.cpp
   applications/ems/src/crossing_gro2_route_outbox_v1.cpp
+  applications/ems/src/gro2_packed_history_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
+  applications/ems/src/gro2_process_store_v1.cpp
+  applications/ems/src/gro2_quorum_head_v1.cpp
   applications/ems/src/durable_grc1_route_outbox_v1.cpp
   applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
@@ -458,6 +461,7 @@ target_include_directories(gtrader_ems_sim PUBLIC
 target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
   gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
+target_link_libraries(gtrader_ems_sim PRIVATE gtrader_fencing_sim)
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_ems_sim PRIVATE
     GTRADER_GRO2_IO_METRICS_TESTING)
@@ -617,7 +621,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_grc2_transition_anchor_v1_test
     tests/grc2_transition_anchor_v1_test.cpp)
   target_link_libraries(gtrader_grc2_transition_anchor_v1_test PRIVATE
-    gtrader_trading_sim)
+    gtrader_trading_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_grc2_transition_anchor_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
@@ -627,7 +631,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_partition_storage_owner_v1_test
     tests/partition_storage_owner_v1_test.cpp)
   target_link_libraries(gtrader_partition_storage_owner_v1_test PRIVATE
-    gtrader_execution_projection_sim)
+    gtrader_execution_projection_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_partition_storage_owner_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
@@ -656,6 +660,12 @@ if(BUILD_TESTING)
     target_compile_options(gtrader_grc2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
   endif()
+  add_test(NAME gro2_packed_archive_corruption_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test packed-archive-corruption)
+  add_test(NAME gro2_large_archive_corruption_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test large-archive-corruption)
+  set_tests_properties(gro2_packed_archive_corruption_v1 gro2_large_archive_corruption_v1
+    PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME grc2_route_outbox_v1
     COMMAND gtrader_grc2_route_outbox_v1_test)
   foreach(transport IN ITEMS unix tcp authenticated-tcp)
@@ -718,6 +728,10 @@ if(BUILD_TESTING)
   add_test(NAME gro2_worker_crash_before_gateway_publish_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-retained-crash-before-gateway)
   set_tests_properties(gro2_worker_crash_before_gateway_publish_v1 PROPERTIES TIMEOUT 30)
+  add_test(NAME gro2_process_witness_before_gateway_publish_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-process-witness-before-gateway)
+  set_tests_properties(gro2_process_witness_before_gateway_publish_v1
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_test(NAME causal_settlement_wrong_session_v1
     COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-wrong-session)
   add_test(NAME causal_settlement_live_qd1_v1
@@ -993,6 +1007,13 @@ if(BUILD_TESTING)
     COMMAND gtrader_crossing_hold_handoff_v1_test)
   add_executable(gtrader_durable_route_outbox_v1_test
     tests/durable_route_outbox_v1_test.cpp)
+  add_executable(gtrader_gro2_packed_history_v1_test tests/gro2_packed_history_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_packed_history_v1_test PRIVATE gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_packed_history_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_packed_history_v1 COMMAND gtrader_gro2_packed_history_v1_test)
   add_executable(gtrader_gro2_frame_v1_test
     tests/gro2_frame_v1_test.cpp)
   target_link_libraries(gtrader_gro2_frame_v1_test PRIVATE gtrader_ems_sim)
@@ -1008,6 +1029,27 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
+  add_executable(gtrader_manual_gro2_quorum_store_v1 tests/manual_gro2_quorum_store_v1.cpp)
+  target_link_libraries(gtrader_manual_gro2_quorum_store_v1 PRIVATE gtrader_ems_sim)
+  add_executable(gtrader_gro2_quorum_head_v1_test tests/gro2_quorum_head_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_quorum_head_v1_test PRIVATE gtrader_ems_sim gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(t gtrader_manual_gro2_quorum_store_v1 gtrader_gro2_quorum_head_v1_test)
+      target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endforeach()
+  endif()
+  add_test(NAME gro2_quorum_head_v1 COMMAND gtrader_gro2_quorum_head_v1_test)
+  set_tests_properties(gro2_quorum_head_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(gtrader_gro2_process_store_v1_test tests/gro2_process_store_v1_test.cpp)
+  target_compile_definitions(gtrader_gro2_process_store_v1_test PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
+  target_link_libraries(gtrader_gro2_process_store_v1_test PRIVATE gtrader_ems_sim ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_process_store_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_process_store_v1 COMMAND gtrader_gro2_process_store_v1_test)
+  set_tests_properties(gro2_process_store_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_test(NAME gro2_loaded_rotation_crash_v1
     COMMAND gtrader_gro2_wal_v1_test loaded-rotation-crash)
   set_tests_properties(gro2_loaded_rotation_crash_v1 PROPERTIES TIMEOUT 120)
@@ -1224,7 +1266,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_durable_quote_decision_v1_test
     tests/durable_quote_decision_v1_test.cpp)
   target_link_libraries(gtrader_durable_quote_decision_v1_test PRIVATE
-    gtrader_strategy_sim)
+    gtrader_strategy_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_durable_quote_decision_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -1234,7 +1276,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_strategy_quote_event_loop_v1_test
     tests/strategy_quote_event_loop_v1_test.cpp)
   target_link_libraries(gtrader_strategy_quote_event_loop_v1_test PRIVATE
-    gtrader_strategy_sim)
+    gtrader_strategy_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_strategy_quote_event_loop_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -1631,7 +1673,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_ingress_classified_prefix_cut_v1_test
     tests/ingress_classified_prefix_cut_v1_test.cpp)
   target_link_libraries(gtrader_ingress_classified_prefix_cut_v1_test PRIVATE
-    gtrader_execution_ingress)
+    gtrader_execution_ingress ${CMAKE_DL_LIBS})
   add_test(NAME ingress_classified_prefix_cut_v1
     COMMAND gtrader_ingress_classified_prefix_cut_v1_test)
   target_link_libraries(gtrader_execution_ingress_journal_test PRIVATE

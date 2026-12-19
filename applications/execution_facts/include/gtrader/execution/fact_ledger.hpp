@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <vector>
 
@@ -44,8 +45,7 @@ enum class AppendStatus : std::uint8_t {
 };
 
 // Process-local immutable fact store for the first execution-ingress slice.
-// O(n) checks intentionally keep the simulation's accepted append to one
-// state insertion rather than maintaining fallible secondary indexes.
+// The event map and both trade indexes advance together under mutex_.
 class ExecutionFactLedger {
   friend class ExecutionIngressJournal;
   using EventKey = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t,
@@ -56,6 +56,8 @@ class ExecutionFactLedger {
 
   mutable std::mutex mutex_;
   std::map<EventKey, TradeReportV1> facts_;
+  std::map<StreamKey, std::uint64_t> highest_sequences_;
+  std::set<ExecutionKey> executions_;
   std::map<EventKey, contracts::ExternalCancelConfirmedV1> cancel_facts_;
 
   [[nodiscard]] static EventKey event_key(
@@ -67,6 +69,8 @@ class ExecutionFactLedger {
   [[nodiscard]] static bool valid(const TradeReportV1& report) noexcept;
   [[nodiscard]] static bool identical(const TradeReportV1& left,
                                      const TradeReportV1& right) noexcept;
+  void clear();
+  [[nodiscard]] bool has_execution(const TradeReportV1& report) const;
   [[nodiscard]] AppendStatus append_internal(const TradeReportV1& report,
                                              bool enforce_contiguity);
   [[nodiscard]] AppendStatus append_cancel_internal(

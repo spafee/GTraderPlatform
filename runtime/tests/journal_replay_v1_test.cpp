@@ -12,6 +12,47 @@
 using namespace gtrader::runtime;
 
 namespace {
+// Independent, bit-at-a-time reference for the stored IEEE checksum.
+std::uint32_t reference_crc32(std::span<const std::uint8_t> bytes) {
+  std::uint32_t crc=0xffffffffU;
+  for (const auto byte:bytes) {
+    crc^=byte;
+    for (int bit=0;bit<8;++bit)
+      crc=(crc>>1U)^((crc&1U) ? 0xedb88320U : 0U);
+  }
+  return ~crc;
+}
+
+void verify_crc32_updates() {
+  assert(journal_crc32_v1({})==0);
+  std::array<std::uint8_t,8200> data{};
+  for (std::size_t i=0;i<data.size();++i)
+    data[i]=static_cast<std::uint8_t>((i*137U)^(i>>3U));
+  for (std::size_t offset=0;offset<8;++offset) {
+    const auto input=std::span(data).subspan(offset);
+    for (std::size_t length=0;length<=31;++length) {
+      const auto bytes=input.first(length);
+      const auto expected=reference_crc32(bytes);
+      assert(journal_crc32_v1(bytes)==expected);
+      for (std::size_t split=0;split<=length;++split) {
+        JournalCrc32V1 crc;
+        crc.update(bytes.first(split));
+        crc.update({});
+        crc.update(bytes.subspan(split));
+        assert(crc.value()==expected);
+      }
+    }
+    JournalCrc32V1 stream;
+    std::size_t previous{};
+    for (const std::size_t end:{396U,404U,4095U,4096U,8193U}) {
+      stream.update(input.subspan(previous,end-previous));
+      previous=end;
+      const auto expected=reference_crc32(input.first(end));
+      assert(stream.value()==expected && journal_crc32_v1(input.first(end))==expected);
+    }
+  }
+}
+
 JournalFrameStatusV1 dialect(std::uint16_t version,std::uint32_t size) noexcept {
   if (version!=1) return JournalFrameStatusV1::UnsupportedVersion;
   return size==20 ? JournalFrameStatusV1::Frame : JournalFrameStatusV1::Corrupt;
@@ -19,6 +60,7 @@ JournalFrameStatusV1 dialect(std::uint16_t version,std::uint32_t size) noexcept 
 }
 
 int main() {
+  verify_crc32_updates();
   constexpr JournalReplayLayoutV1 ingress_like{{'T','E','S','T'},8,12,20,dialect};
   constexpr JournalReplayLayoutV1 oms_like{{'T','E','S','T'},12,12,20,dialect};
   std::array<std::uint8_t,20> record{

@@ -18,14 +18,24 @@
 #include <iterator>
 #include <limits>
 #include <new>
+#include <span>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 #include <poll.h>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 using namespace gtrader::ems;
+
+namespace gtrader::ems::detail {
+extern thread_local std::span<std::uint8_t> gro2_process_block_v1;
+}
 
 namespace {
 // Only armed around one offline seal. Index zero means no injected error.
@@ -36,6 +46,7 @@ struct SealSyncProbe {
 };
 thread_local SealSyncProbe* seal_sync{};
 thread_local bool reject_next_allocation{};
+thread_local std::size_t* largest_cold_allocation{};
 thread_local std::size_t allocations_before_rejection{};
 struct ArchiveReadProbe {
   dev_t device{};
@@ -47,6 +58,8 @@ struct ArchiveReadProbe {
   std::size_t interrupts{};
   std::optional<std::uint64_t> error_offset{};
   std::size_t largest_request{};
+  std::optional<std::uint64_t> corrupt_offset{};
+  const void* largest_buffer{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
 struct HistoryMutationProbe {
@@ -55,9 +68,62 @@ struct HistoryMutationProbe {
   std::size_t remaining_marker_reads;
   int target;
   std::uint8_t byte;
+  off_t offset{16};
 };
 thread_local std::optional<HistoryMutationProbe> change_history;
+#if defined(__linux__)
+thread_local bool fail_watch{};
+#endif
+#if defined(__linux__) && defined(__GLIBC__)
+#if __GLIBC_PREREQ(2,33)
+// Older glibc headers may use an inline __lxstat instead.
+#define GTRADER_TEST_SAME_TICK_LSTAT
+thread_local const struct stat* same_tick{};
+thread_local bool same_tick_observed{};
+#endif
+#endif
 }
+
+#if defined(GTRADER_TEST_SAME_TICK_LSTAT)
+extern "C" int lstat(const char* path,struct stat* info) noexcept {
+  using Stat=int (*)(const char*,struct stat*);
+  static const auto real_lstat=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"lstat");
+    Stat result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  assert(real_lstat);
+  const int result=real_lstat(path,info);
+  if (result==0 && same_tick && change_history && !change_history->remaining_marker_reads &&
+      info->st_dev==same_tick->st_dev && info->st_ino==same_tick->st_ino) {
+    info->st_mtim=same_tick->st_mtim;
+    info->st_ctim=same_tick->st_ctim;
+    same_tick_observed=true;
+  }
+  return result;
+}
+#endif
+
+#if defined(__linux__)
+extern "C" int inotify_add_watch(int fd,const char* path,std::uint32_t mask) noexcept {
+  if (std::exchange(fail_watch,false)) {
+    errno=ENOSPC;
+    return -1;
+  }
+  using Watch=int (*)(int,const char*,std::uint32_t);
+  static const auto add=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"inotify_add_watch");
+    Watch result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  assert(add);
+  return add(fd,path,mask);
+}
+#endif
 
 extern "C" int fsync(int descriptor) {
   using Sync=int (*)(int);
@@ -105,7 +171,10 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   const bool identified=(archive_reads || change_history) && ::fstat(descriptor,&file)==0;
   auto* const probe=identified && archive_reads && file.st_dev==archive_reads->device &&
       file.st_ino==archive_reads->inode ? &*archive_reads : nullptr;
-  if (probe) probe->largest_request=std::max(probe->largest_request,size);
+  if (probe && size>=probe->largest_request) {
+    probe->largest_request=size;
+    probe->largest_buffer=buffer;
+  }
   if (probe && probe->interrupt_next) {
     probe->interrupt_next=false;
     ++probe->interrupts;
@@ -125,15 +194,21 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   if (result>0 && probe) {
     probe->bytes+=static_cast<std::size_t>(result);
     ++probe->calls;
+    const auto at=static_cast<std::uint64_t>(offset);
+    if (probe->corrupt_offset && *probe->corrupt_offset>=at &&
+        *probe->corrupt_offset-at<static_cast<std::uint64_t>(result))
+      static_cast<std::uint8_t*>(buffer)[*probe->corrupt_offset-at]^=1;
   }
   if (result>0 && identified && change_history && file.st_dev==change_history->device &&
       file.st_ino==change_history->inode && change_history->remaining_marker_reads &&
       --change_history->remaining_marker_reads==0)
-    assert(::pwrite(change_history->target,&change_history->byte,1,16)==1);
+    assert(::pwrite(change_history->target,&change_history->byte,1,change_history->offset)==1);
   return result;
 }
 
 void* operator new(std::size_t bytes) {
+  if (largest_cold_allocation)
+    *largest_cold_allocation=std::max(*largest_cold_allocation,bytes);
   if (reject_next_allocation) {
     if (allocations_before_rejection==0) {
       reject_next_allocation=false;
@@ -1393,21 +1468,691 @@ void verify_durable_cut_store(const std::filesystem::path& directory,
   assert(!incomplete.latest() && std::filesystem::file_size(path)==2*record_size+13);
 }
 
+void verify_packed_genesis(const std::filesystem::path& root,Gro2RecordV1 ready) {
+  const auto path=root/"fresh"/"routes.gro2";
+  const auto raw=encode_gro2(ready);
+  std::array<std::uint8_t,32> sha{};
+  assert(raw);
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(*raw,sha)) {
+    assert(!publish_gro2_packed_genesis_v1(path,*raw,sha,4));
+    return;
+  }
+  auto wrong=sha;
+  wrong[0]^=1;
+  assert(!publish_gro2_packed_genesis_v1(path,*raw,wrong,4));
+  assert(!publish_gro2_packed_genesis_v1(path,*raw,sha,0));
+  std::vector<std::uint8_t> duplicate(raw->begin(),raw->end());
+  duplicate.insert(duplicate.end(),raw->begin(),raw->end());
+  assert(gtrader::runtime::plugin_sha256_bytes_v1(duplicate,wrong));
+  assert(!publish_gro2_packed_genesis_v1(path,duplicate,wrong,4));
+  assert(!std::filesystem::exists(path.parent_path()));
+  const auto retired=publish_gro2_packed_genesis_v1(path,*raw,sha,4);
+  assert(retired && !publish_gro2_packed_genesis_v1(path,*raw,sha,4));
+  const auto& snapshot=retired->snapshot;
+  assert(snapshot.archive.source.byte_cut==raw->size());
+  assert(verify_gro2_segment_archive_v1(snapshot.archive));
+  auto forged=snapshot;
+  ++forged.archive.packed_bytes;
+  assert(!recover_gro2_writer_retirement_v1(forged));
+  forged=snapshot;
+  forged.archive.source.sha256[0]^=1;
+  assert(!recover_gro2_writer_retirement_v1(forged));
+  {
+    Gro2WalV1 wal(*retired,Gro2WalOpenModeV1::CreateNew);
+    assert(wal.healthy() && !acquire_gro2_split_writer_v1(*retired));
+    auto changed=ready;
+    ++changed.fields[1];
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
+    assert(wal.append_ready(changed)==Gro2ReadyStatusV1::Conflict);
+    assert(wal.append_unknown_if_ready(changed)==Gro2UnknownStatusV1::Unavailable);
+    const auto copy=snapshot.archive.path/"0.gro2";
+    for (const auto& file:{path,copy}) {
+      struct stat info{};
+      assert(::stat(file.c_str(),&info)==0 && info.st_size>1);
+      archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+      archive_reads->error_offset=info.st_size-1;
+      auto untouched=changed;
+      assert(wal.read_plan(ready.fields[0],untouched)==Gro2PlanStatusV1::Unavailable &&
+             untouched.fields==changed.fields);
+      assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+      archive_reads->bytes=0;
+      assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Unavailable);
+      assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+      archive_reads->bytes=0;
+      assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Unavailable);
+      assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+      archive_reads.reset();
+    }
+    const auto swapped=root/"spare";
+    std::filesystem::rename(copy,swapped);
+    std::filesystem::copy_file(swapped,copy);
+    assert(!wal.healthy());
+    std::filesystem::remove(copy);
+    std::filesystem::rename(swapped,copy);
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    const auto observed=wal.capture_unknown(ready.fields[0]);
+    assert(observed && observed->ready_offset==0 && observed->unknown_offset==raw->size());
+  }
+  Gro2WalV1 reopened(*retired,Gro2WalOpenModeV1::RecoverExisting);
+  assert(reopened.healthy() &&
+      reopened.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
+}
+
+// A durable Unknown that loses its physical authority during retention
+// must not be acknowledged. Restore the old file and prove cold replay
+// still rejects a second Unknown for the same plan.
+void verify_packed_retention_fault(const std::filesystem::path& root,
+                                   const Gro2RecordV1& ready) {
+  const auto frame=encode_gro2(ready);
+  assert(frame);
+  std::array<std::uint8_t,32> digest{};
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(*frame,digest)) return;
+  const auto source=root/"retain-fault"/"routes.gro2";
+  const auto retired=publish_gro2_packed_genesis_v1(source,*frame,digest,4);
+  assert(retired);
+  const auto receipt=[&] {
+    Gro2WalV1 active(*retired,Gro2WalOpenModeV1::CreateNew);
+    return publish_gro2_continuation_cut_store_v1(root/"retain-fault.g2c",active);
+  }();
+  assert(receipt);
+  Gro2ContinuationCutStoreV1 store(*receipt);
+  const auto copy=retired->snapshot.archive.path/"0.gro2";
+  const auto saved=root/"saved-archive";
+  {
+    Gro2WalV1 wal(Gro2ContinuationWriterV1{*retired,receipt->initial,
+        [&](const Gro2ContinuationCutV1& next) {
+          if (!store.retain(next)) return false;
+          if (next.active.byte_cut) std::filesystem::rename(copy,saved);
+          return true;
+        }});
+    assert(wal.healthy());
+    auto stale=ready;
+    ++stale.fields[10];
+    assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+    const auto empty=store.latest();
+    assert(empty && !empty->active.byte_cut);
+    assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::IoError);
+    assert(!wal.healthy() && std::filesystem::exists(saved));
+    std::filesystem::rename(saved,copy);
+    assert(!wal.healthy());
+  }
+  const auto cut=store.latest();
+  assert(cut && cut->active.byte_cut==frame->size());
+  Gro2WalV1 recovered(*retired,*cut);
+  assert(recovered.healthy() &&
+         recovered.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::AlreadyUnknown);
+}
+
+// A witnessed manifest must never reopen as an unwitnessed selector. Keep
+// the independent receipt and the witness outside the packed source tree.
+void verify_storage_witness(const std::filesystem::path& directory,
+                            const Gro2RecordV1& ready) {
+  const auto frame=encode_gro2(ready);
+  assert(frame);
+  std::array<std::uint8_t,32> digest{};
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(*frame,digest)) return;
+  const auto publish=[&](const std::filesystem::path& root,std::size_t capacity=4) {
+    assert(std::filesystem::create_directory(root));
+    const auto source=root/"packed"/"source.gro2";
+    const auto manifest=source.parent_path()/"generations.g2m";
+    const auto witness=root/"independent.g2h";
+    const auto retired=publish_gro2_packed_genesis_v1(source,*frame,digest,capacity,witness);
+    assert(retired);
+    const auto initial=[&] {
+      Gro2WalV1 active(*retired,Gro2WalOpenModeV1::CreateNew);
+      return publish_gro2_continuation_cut_store_v1(
+          gro2_manifest_cut_path_v1(manifest,0),active);
+    }();
+    assert(initial && initial->initial.active.byte_cut==0);
+    assert(!publish_gro2_continuation_manifest_v1(manifest,*retired,*initial));
+    assert(!std::filesystem::exists(manifest));
+    const auto receipt=publish_gro2_continuation_manifest_v1(
+        manifest,*retired,*initial,witness);
+    assert(receipt && receipt->witness && receipt->witness->path==witness &&
+           std::filesystem::file_size(witness)==232);
+    return std::pair{*retired,*receipt};
+  };
+  const auto [retired,receipt]=publish(directory/"witness-rollback");
+  const auto& witness=receipt.witness->path;
+  const auto& initial=receipt.initial;
+  const auto active=gro2_continuation_path_v1(retired.snapshot.source_path,0);
+  const auto empty_store_size=std::filesystem::file_size(initial.path);
+  const auto rejected=[&](const Gro2ContinuationManifestReceiptV1& candidate) {
+    Gro2ContinuationManifestV1 opened(candidate,retired);
+    assert(!opened.latest());
+  };
+  {
+    auto forged=receipt;
+    forged.witness.reset();
+    rejected(forged);
+    forged=receipt;
+    ++forged.witness->file.inode;
+    rejected(forged);
+    // Matching a copied witness to its new inode must not rebind the manifest.
+    forged=receipt;
+    forged.witness->path=directory/"copied.g2h";
+    assert(std::filesystem::copy_file(witness,forged.witness->path));
+    struct stat copy{};
+    assert(::stat(forged.witness->path.c_str(),&copy)==0);
+    forged.witness->file.device=static_cast<std::uint64_t>(copy.st_dev);
+    forged.witness->file.inode=static_cast<std::uint64_t>(copy.st_ino);
+    rejected(forged);
+  }
+  {
+    auto forged=retired;
+    forged.snapshot.witness_path.clear();
+    assert(!recover_gro2_writer_retirement_v1(forged.snapshot));
+    Gro2WalV1 reader(retired,initial.initial);
+    assert(reader.healthy() &&
+           reader.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Unavailable);
+  }
+  {
+    Gro2ContinuationCutStoreV1 store(initial);
+    Gro2WalV1 unbound(Gro2ContinuationWriterV1{retired,initial.initial,
+        [&](const auto& cut) { return store.retain(cut); }});
+    assert(!unbound.healthy() && !std::filesystem::file_size(active));
+  }
+  auto next=ready;
+  ++next.fields[0];
+  ++next.fields[10];
+  std::uintmax_t ready_store_size{};
+  {
+    Gro2ContinuationManifestV1 manifest(receipt,retired);
+    assert(manifest.latest());
+    Gro2ContinuationCutStoreV1 store(initial);
+    const auto first=store.latest();
+    assert(first && manifest.witness_matches(*first));
+    std::size_t retains{};
+    Gro2ContinuationWriterV1 writer{retired,*first,[&](const auto& cut) {
+      ++retains;
+      return store.retain(cut);
+    }};
+    assert(manifest.bind_writer(writer,store));
+    Gro2WalV1 wal(std::move(writer));
+    assert(wal.healthy() && wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Ready);
+    const auto baseline=retains;
+    const auto unchanged=[&] {
+      const auto still_empty=store.latest();
+      assert(still_empty && !still_empty->active.byte_cut && retains==baseline &&
+             !std::filesystem::file_size(active) &&
+             std::filesystem::file_size(initial.path)==empty_store_size);
+    };
+    const auto denied=[&] {
+      assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Unavailable);
+      assert(wal.append_ready(next)==Gro2ReadyStatusV1::Unavailable);
+      assert(!manifest.witness_matches(*first));
+      unchanged();
+    };
+    const auto child=::fork();
+    assert(child>=0);
+    if (!child) {
+      ::_exit(!manifest.latest() && !manifest.witness_matches(*first) &&
+          wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Unavailable ? 0 : 2);
+    }
+    int result{};
+    assert(::waitpid(child,&result,0)==child && WIFEXITED(result) && !WEXITSTATUS(result));
+    unchanged();
+
+    struct stat info{};
+    const int fd=::open(witness.c_str(),O_RDWR|O_CLOEXEC);
+    std::uint8_t saved{};
+    assert(fd>=0 && ::fstat(fd,&info)==0 && info.st_size==232 &&
+           ::pread(fd,&saved,1,16)==1);
+    const auto altered=static_cast<std::uint8_t>(saved^1U);
+    assert(::pwrite(fd,&altered,1,16)==1 && ::fsync(fd)==0);
+    denied();
+    assert(::pwrite(fd,&saved,1,16)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+    assert(manifest.witness_matches(*first) && wal.healthy());
+
+    const auto moved=directory/"moved.g2h";
+    std::filesystem::rename(witness,moved);
+    denied();
+    assert(std::filesystem::copy_file(moved,witness));
+    denied();
+    std::filesystem::rename(moved,witness);
+    assert(manifest.witness_matches(*first) && wal.healthy());
+
+    archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+    archive_reads->error_offset=info.st_size-1;
+    assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Unavailable);
+    assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+    archive_reads.reset();
+    unchanged();
+    assert(manifest.witness_matches(*first) && wal.healthy());
+    assert(wal.append_ready(next)==Gro2ReadyStatusV1::Appended);
+    const auto pending=store.latest();
+    assert(pending && pending->active.byte_cut==frame->size() &&
+           manifest.witness_matches(*pending) && !manifest.witness_matches(*first));
+    ready_store_size=std::filesystem::file_size(initial.path);
+    assert(ready_store_size>empty_store_size);
+    assert(wal.append_unknown_if_ready(next)==Gro2UnknownStatusV1::Appended);
+    const auto committed=store.latest();
+    assert(committed && committed->active.byte_cut==2*frame->size() &&
+           manifest.witness_matches(*committed) && !manifest.witness_matches(*pending));
+  }
+  {
+    Gro2ContinuationManifestV1 manifest(receipt,retired);
+    assert(manifest.latest());
+    Gro2ContinuationCutStoreV1 store(initial);
+    const auto committed=store.latest();
+    assert(committed && manifest.witness_matches(*committed));
+    Gro2ContinuationWriterV1 writer{retired,*committed,
+        [&](const auto& cut) { return store.retain(cut); }};
+    assert(manifest.bind_writer(writer,store));
+    Gro2WalV1 wal(std::move(writer));
+    assert(wal.append_unknown_if_ready(next)==Gro2UnknownStatusV1::AlreadyUnknown &&
+           wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Ready);
+  }
+
+  // Remove exactly the Unknown and its retained cut. Both old prefixes
+  // remain valid on their original inodes. Only the witness is ahead.
+  const auto rewind=[](const std::filesystem::path& path,std::uintmax_t length) {
+    const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+    struct stat before{},after{};
+    assert(fd>=0 && ::fstat(fd,&before)==0 && before.st_size>static_cast<off_t>(length) &&
+           ::ftruncate(fd,static_cast<off_t>(length))==0 && ::fsync(fd)==0 &&
+           ::stat(path.c_str(),&after)==0 && before.st_dev==after.st_dev &&
+           before.st_ino==after.st_ino && after.st_size==static_cast<off_t>(length) &&
+           ::close(fd)==0);
+  };
+  rewind(active,frame->size());
+  rewind(initial.path,ready_store_size);
+  {
+    Gro2ContinuationCutStoreV1 store(initial);
+    const auto prior=store.latest();
+    assert(prior && prior->active.byte_cut==frame->size());
+  }
+  rejected(receipt);
+
+  // A retired writer's proof must not survive a live index transfer.
+  // The successor must retain and verify the independent witness too.
+  const auto [rotation,selector]=publish(directory/"witness-rotation");
+  auto pending=next;
+  ++pending.fields[0];
+  ++pending.fields[10];
+  std::vector<char> old_image;
+  {
+    Gro2ContinuationManifestV1 manifest(selector,rotation);
+    assert(manifest.latest());
+    std::optional<Gro2ContinuationCutStoreV1> store(selector.initial);
+    std::optional<Gro2WalV1> wal;
+    Gro2ContinuationWriterV1 writer{rotation,selector.initial.initial,
+        [&](const auto& cut) { return store->retain(cut); }};
+    assert(manifest.bind_writer(writer,*store));
+    wal.emplace(std::move(writer));
+    assert(wal->append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Appended);
+    assert(wal->append_ready(next)==Gro2ReadyStatusV1::Appended);
+    assert(wal->append_unknown_if_ready(next)==Gro2UnknownStatusV1::Appended);
+    assert(wal->append_ready(pending)==Gro2ReadyStatusV1::Appended);
+    const auto full=store->latest();
+    assert(full && manifest.witness_matches(*full));
+    {
+      std::ifstream file(selector.witness->path,std::ios::binary);
+      old_image.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>{});
+      assert(!old_image.empty());
+    }
+    const auto seal=seal_gro2_continuation_v1(*store,*wal);
+    assert(seal && manifest.recover_rotated_writer(store,wal,{},{},&*seal));
+    const auto empty=store->latest();
+    assert(empty && !empty->active.byte_cut && manifest.witness_matches(*empty) &&
+           !manifest.witness_matches(*full));
+    struct stat info{};
+    assert(::stat(selector.witness->path.c_str(),&info)==0 && info.st_size>0);
+    archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+    archive_reads->error_offset=info.st_size-1;
+    assert(wal->append_unknown_if_ready(pending)==Gro2UnknownStatusV1::Unavailable);
+    assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+    archive_reads.reset();
+    assert(manifest.witness_matches(*empty));
+    assert(wal->append_unknown_if_ready(pending)==Gro2UnknownStatusV1::Appended);
+    const auto advanced=store->latest();
+    assert(advanced && advanced->active.byte_cut==frame->size() &&
+           manifest.witness_matches(*advanced));
+  }
+  {
+    Gro2ContinuationManifestV1 manifest(selector,rotation);
+    const auto selected=manifest.latest();
+    assert(selected && selected->chain.sealed.size()==1);
+    Gro2ContinuationCutStoreV1 store(selected->store);
+    const auto advanced=store.latest();
+    assert(advanced && manifest.witness_matches(*advanced));
+    Gro2WalV1 recovered(selected->chain,*advanced);
+    assert(recovered.plan_status(pending.fields[0])==Gro2PlanStatusV1::Unknown);
+  }
+  {
+    // Replay an intact witness from the previous generation in place.
+    std::ofstream file(selector.witness->path,std::ios::binary|std::ios::trunc);
+    file.write(old_image.data(),static_cast<std::streamsize>(old_image.size()));
+    file.close();
+    assert(file);
+    Gro2ContinuationManifestV1 stale(selector,rotation);
+    assert(!stale.latest());
+  }
+
+  // A successful callback alone cannot authorize publication. Independently
+  // verify the selected store and manifest, and latch ambiguous outcomes.
+  for (int failure=0;failure<6;++failure) {
+    const auto root=directory/("witness-callback-"+std::to_string(failure));
+    const auto [binding,selection]=publish(root);
+    const auto& selected=selection.initial;
+    const auto target=failure==0 ? selection.path :
+        failure==1 ? selected.path : selection.witness->path;
+    const auto moved=root/"replaced";
+    {
+      Gro2ContinuationManifestV1 manifest(selection,binding);
+      Gro2ContinuationCutStoreV1 store(selected);
+      Gro2ContinuationWriterV1 writer{binding,selected.initial,
+          [&](const auto& cut) {
+            if (!store.retain(cut)) return false;
+            if (!cut.active.byte_cut) return true;
+            if (failure==3) return false;
+            if (failure==4) throw std::runtime_error("injected retention failure");
+            if (failure==5) return true;
+            std::filesystem::rename(target,moved);
+            return true;
+          }};
+      assert(manifest.bind_writer(writer,store));
+      Gro2WalV1 wal(std::move(writer));
+      SealSyncProbe sync;
+      if (failure==5) {
+        sync.fail_at=3; // frame, retained cut, independent witness
+        seal_sync=&sync;
+      }
+      assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::IoError);
+      seal_sync=nullptr;
+      if (failure==5) {
+        assert(sync.calls==3 && static_cast<std::uint64_t>(sync.files[2].st_ino)==
+               selection.witness->file.inode);
+      }
+      if (failure<3) std::filesystem::rename(moved,target);
+      assert(!manifest.latest() && !manifest.witness_matches(selected.initial));
+      assert(!wal.healthy() && wal.append_unknown_if_ready(ready)==
+             Gro2UnknownStatusV1::Unavailable);
+    }
+    Gro2ContinuationManifestV1 replay(selection,binding);
+    if (failure!=5) {
+      assert(!replay.latest());
+    } else {
+      // The sync result was uncertain. Only complete cold recovery can
+      // resync the exact image and find the already durable Unknown.
+      const auto state=replay.latest();
+      assert(state);
+      Gro2ContinuationCutStoreV1 store(state->store);
+      const auto latest=store.latest();
+      assert(latest && replay.witness_matches(*latest));
+      Gro2WalV1 audit(state->chain,*latest);
+      assert(audit.plan_status(ready.fields[0])==Gro2PlanStatusV1::Unknown);
+    }
+  }
+
+  // The manifest and store leases must survive for the entire writer.
+  for (bool release_manifest:{false,true}) {
+    const auto [binding,selection]=publish(directory/(release_manifest ?
+        "witness-manifest-lifetime" : "witness-store-lifetime"));
+    std::optional<Gro2ContinuationManifestV1> manifest;
+    manifest.emplace(selection,binding);
+    std::optional<Gro2ContinuationCutStoreV1> store(selection.initial);
+    Gro2ContinuationWriterV1 writer{binding,selection.initial.initial,
+        [&](const auto& cut) { return store && store->retain(cut); }};
+    assert(manifest->bind_writer(writer,*store));
+    Gro2WalV1 wal(std::move(writer));
+    if (release_manifest) manifest.reset();
+    else {
+      store.reset();
+      store.emplace(selection.initial);
+      Gro2ContinuationWriterV1 another{binding,selection.initial.initial,
+          [&](const auto& cut) { return store->retain(cut); }};
+      assert(!manifest->bind_writer(another,*store));
+    }
+    assert(!wal.healthy() && !wal.capture_unknown(ready.fields[0]));
+    assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Unavailable);
+    assert(std::filesystem::file_size(gro2_continuation_path_v1(
+        binding.snapshot.source_path,0))==0);
+  }
+
+  // The external frame sync can destroy the store before the retain callback.
+  {
+    const auto [binding,selection]=publish(directory/"witness-sync-release");
+    Gro2ContinuationManifestV1 manifest(selection,binding);
+    std::optional<Gro2ContinuationCutStoreV1> store(selection.initial);
+    std::size_t calls{};
+    Gro2ContinuationWriterV1 writer{binding,selection.initial.initial,
+        [&](const auto& cut) {
+          ++calls;
+          return store && store->retain(cut);
+        }};
+    assert(manifest.bind_writer(writer,*store));
+    Gro2WalV1 wal(std::move(writer),[&](int fd) {
+      store.reset();
+      return ::fsync(fd);
+    });
+    assert(wal.healthy() && calls==1);
+    assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::IoError &&
+           calls==1 && !wal.healthy() && !manifest.latest());
+  }
+
+  constexpr auto thread_block=64*Gro2FrameV1{}.size();
+  // Damage only the bytes returned by pread. The inode, timestamps and
+  // retained image remain intact, so only a fresh comparison can catch it.
+  const auto check_history=[&](Gro2WalV1& wal,const Gro2RecordV1& record,
+                               std::size_t length,std::size_t block) {
+    assert(length>block+1);
+    auto& probe=*archive_reads;
+    auto sentinel=record;
+    sentinel.kind=Gro2KindV1::Unknown;
+    sentinel.fields[0]=0;
+    auto observed=sentinel;
+    const auto withheld=[&] {
+      probe.bytes=0;
+      assert(wal.read_plan(record.fields[0],observed)==Gro2PlanStatusV1::Unavailable &&
+             observed.kind==sentinel.kind && observed.fields==sentinel.fields);
+    };
+    probe.error_offset=length-1;
+    withheld();
+    assert(probe.bytes==length-1);
+    probe.bytes=0;
+    assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Unavailable &&
+           probe.bytes==length-1);
+    probe.error_offset.reset();
+    for (const auto offset:{block-1,block,length-1}) {
+      probe.corrupt_offset=offset;
+      withheld();
+      assert(probe.bytes>offset);
+    }
+    assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Unavailable);
+    probe.corrupt_offset.reset();
+    probe.bytes=probe.calls=probe.max_read=0;
+    assert(wal.read_plan(record.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+           observed.kind==record.kind && observed.fields==record.fields &&
+           probe.bytes==length && probe.largest_request<=block &&
+           probe.calls==(length+block-1)/block);
+  };
+
+  // Large irregular data forces complete multi-block source and replica reads.
+  {
+    const auto root=directory/"witness-large";
+    assert(std::filesystem::create_directory(root));
+    const auto source=root/"packed"/"source.gro2";
+    const auto marker=root/"independent.g2h";
+    const auto selector=source.parent_path()/"manifest.g2m";
+    std::vector<std::uint8_t> frames;
+    auto record=ready;
+    std::uint64_t random=11;
+    for (std::size_t i=0;i<12000;++i) {
+      record.fields[0]=record.fields[10]=i+1;
+      for (auto field:{1,2,3,4,5,13,14,15,16,17,24,25}) {
+        random^=random<<13;
+        random^=random>>7;
+        random^=random<<17;
+        record.fields[field]=random;
+      }
+      const auto raw=encode_gro2(record);
+      assert(raw);
+      frames.insert(frames.end(),raw->begin(),raw->end());
+    }
+    std::array<std::uint8_t,32> sha{};
+    assert(gtrader::runtime::plugin_sha256_bytes_v1(frames,sha));
+    const auto binding=publish_gro2_packed_genesis_v1(source,frames,sha,4,marker);
+    assert(binding && binding->snapshot.archive.packed_bytes>1024*1024);
+    const auto first=[&] {
+      // A large logical prefix with 12 irregular columns. Neither archive
+      // verification nor cold recovery may allocate the whole decoded image.
+      std::size_t largest{};
+      largest_cold_allocation=&largest;
+      assert(verify_gro2_segment_archive_v1(binding->snapshot.archive));
+      Gro2WalV1 active(*binding,Gro2WalOpenModeV1::CreateNew);
+      largest_cold_allocation=nullptr;
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+      assert(largest>=binding->snapshot.archive.packed_bytes && largest<frames.size());
+#endif
+      assert(active.healthy());
+      return publish_gro2_continuation_cut_store_v1(
+          gro2_manifest_cut_path_v1(selector,0),active);
+    }();
+    assert(first);
+    const auto published=publish_gro2_continuation_manifest_v1(
+        selector,*binding,*first,marker);
+    assert(published);
+    Gro2ContinuationManifestV1 manifest(*published,*binding);
+    Gro2ContinuationCutStoreV1 store(*first);
+    Gro2ContinuationWriterV1 writer{*binding,first->initial,
+        [&](const auto& cut) { return store.retain(cut); }};
+    assert(manifest.bind_writer(writer,store));
+    Gro2WalV1 wal(std::move(writer));
+    // Publishing is complete. The fixture's input is no longer needed and
+    // is independent of both the packed file and the recovered image.
+    const auto workspace=std::span{frames}.first(512*Gro2FrameV1{}.size());
+    for (const auto& path:{source,binding->snapshot.archive.path/"0.gro2"}) {
+      struct stat info{};
+      assert(::stat(path.c_str(),&info)==0);
+      const auto length=static_cast<std::size_t>(info.st_size);
+      archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+      archive_reads->max_read=8191;
+      archive_reads->interrupt_next=true;
+      assert(wal.healthy() && archive_reads->interrupts==1 &&
+             archive_reads->bytes==length && archive_reads->calls>128);
+      assert(archive_reads->largest_request<=thread_block);
+      check_history(wal,record,length,thread_block);
+      // The storage child reuses one block for both files. A bad byte in
+      // either read must still be compared against the independent image.
+      {
+        struct RestoreBlock {
+          std::span<std::uint8_t> prior;
+          ~RestoreBlock() { detail::gro2_process_block_v1=prior; }
+        } restore{std::exchange(detail::gro2_process_block_v1,workspace)};
+        archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+        check_history(wal,record,length,workspace.size());
+        assert(archive_reads->largest_request==workspace.size() &&
+               archive_reads->largest_buffer==workspace.data());
+      }
+      archive_reads.reset();
+      assert(manifest.witness_matches(first->initial) && wal.healthy());
+    }
+    assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Appended &&
+           wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::AlreadyUnknown);
+  }
+
+  // A later seal can veto an already extracted plan in the first seal.
+  // Conversely a plan in the second seal still requires the entire first.
+  {
+    constexpr std::size_t capacity=66;
+    const auto [binding,published]=publish(directory/"witness-blocks",capacity);
+    Gro2ContinuationManifestV1 manifest(published,binding);
+    std::optional<Gro2ContinuationCutStoreV1> store(published.initial);
+    std::optional<Gro2WalV1> wal;
+    Gro2ContinuationWriterV1 writer{binding,published.initial.initial,
+        [&](const auto& cut) { return store->retain(cut); }};
+    assert(manifest.bind_writer(writer,*store));
+    wal.emplace(std::move(writer));
+    const auto plan=[&](std::size_t index) {
+      auto record=ready;
+      record.fields[0]+=index+1;
+      record.fields[10]+=index+1;
+      return record;
+    };
+    for (std::size_t generation=0;generation<2;++generation) {
+      for (std::size_t i=0;i<capacity;++i)
+        assert(wal->append_ready(plan(generation*capacity+i))==Gro2ReadyStatusV1::Appended);
+      const auto seal=seal_gro2_continuation_v1(*store,*wal);
+      assert(seal && manifest.recover_rotated_writer(store,wal,{},{},&*seal));
+    }
+    for (std::size_t generation=0;generation<2;++generation) {
+      const auto path=gro2_continuation_path_v1(binding.snapshot.source_path,generation);
+      struct stat info{};
+      assert(::stat(path.c_str(),&info)==0);
+      constexpr auto length=capacity*Gro2FrameV1{}.size();
+      assert(static_cast<std::size_t>(info.st_size)==length);
+      archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+      archive_reads->max_read=8191;
+      archive_reads->interrupt_next=true;
+      for (std::size_t i=63;i<capacity;++i) {
+        const auto expected=plan(generation*capacity+i);
+        Gro2RecordV1 observed;
+        archive_reads->bytes=0;
+        assert(wal->read_plan(expected.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+               observed.fields==expected.fields && archive_reads->bytes==length &&
+               archive_reads->interrupts==1 && archive_reads->largest_request<=thread_block);
+      }
+      check_history(*wal,plan((1-generation)*capacity),length,thread_block);
+      archive_reads.reset();
+    }
+    const auto empty=store->latest();
+    assert(empty && !empty->active.byte_cut && manifest.witness_matches(*empty));
+    assert(wal->append_unknown_if_ready(plan(0))==Gro2UnknownStatusV1::Appended &&
+           wal->append_unknown_if_ready(plan(0))==Gro2UnknownStatusV1::AlreadyUnknown);
+  }
+
+  // Kill the writer after durable retention but before its callback can
+  // report success. An older witness cannot authorize the later cut.
+  const auto [crash_root,crash_receipt]=publish(directory/"witness-crash");
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    Gro2ContinuationManifestV1 manifest(crash_receipt,crash_root);
+    Gro2ContinuationCutStoreV1 store(crash_receipt.initial);
+    Gro2ContinuationWriterV1 writer{crash_root,crash_receipt.initial.initial,
+        [&](const auto& cut) {
+          if (!store.retain(cut)) return false;
+          if (cut.active.byte_cut) ::kill(::getpid(),SIGKILL);
+          return true;
+        }};
+    if (!manifest.bind_writer(writer,store)) ::_exit(2);
+    Gro2WalV1 wal(std::move(writer));
+    (void)wal.append_unknown_if_ready(ready);
+    ::_exit(3);
+  }
+  int result{};
+  assert(::waitpid(child,&result,0)==child && WIFSIGNALED(result) &&
+         WTERMSIG(result)==SIGKILL);
+  {
+    Gro2ContinuationCutStoreV1 store(crash_receipt.initial);
+    const auto retained=store.latest();
+    assert(retained && retained->active.byte_cut==frame->size());
+  }
+  Gro2ContinuationManifestV1 incomplete(crash_receipt,crash_root);
+  assert(!incomplete.latest());
+}
+
 // Exercise the persistent rotation path across a real process boundary.
 // Keep the last Ready pending when the third full generation is sealed.
 void verify_loaded_rotation_crash(const std::filesystem::path& root,
-                                  Gro2RecordV1 ready) {
+                                  Gro2RecordV1 ready,bool packed) {
   constexpr std::size_t history=4096, capacity=8, rotations=3;
-  const auto source=root/"loaded.gro2";
+  const auto source=packed ? root/"packed"/"loaded.gro2" : root/"loaded.gro2";
   const auto manifest_path=root/"loaded.g2m";
   const auto plan=[&](std::size_t index) {
     auto record=ready;
     record.fields[0]+=index;
     record.fields[10]+=index;
+    if (packed && index==history+1) {
+      // First seen after recovery, then carried across two live rotations.
+      record.version=2;
+      record.fields[46]=31;
+    }
     return record;
   };
   {
-    std::ofstream seed(source,std::ios::binary);
+    std::ofstream seed(root/"loaded.gro2",std::ios::binary);
     for (std::size_t i=0;i<history;++i) {
       const auto item=plan(i);
       Gro2RecordV1 terminal;
@@ -1421,10 +2166,20 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     }
     seed.close();
     assert(seed);
-    const int fd=::open(source.c_str(),O_RDWR|O_CLOEXEC);
+    const int fd=::open((root/"loaded.gro2").c_str(),O_RDWR|O_CLOEXEC);
     assert(fd>=0 && ::fsync(fd)==0 && ::close(fd)==0);
   }
   const auto retired=[&] {
+    if (packed) {
+      std::ifstream file(root/"loaded.gro2",std::ios::binary);
+      std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
+      const auto last=encode_gro2(plan(history));
+      assert(last);
+      bytes.insert(bytes.end(),last->begin(),last->end());
+      std::array<std::uint8_t,32> digest{};
+      assert(gtrader::runtime::plugin_sha256_bytes_v1(bytes,digest));
+      return publish_gro2_packed_genesis_v1(source,bytes,digest,capacity);
+    }
     Gro2WalV1 original(source,Gro2WalOpenModeV1::RecoverExisting);
     assert(original.append_ready(plan(history))==Gro2ReadyStatusV1::Appended);
     const auto prefix=publish_gro2_prefix_checkpoint_v1(root/"loaded.g2p",original);
@@ -1436,6 +2191,25 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     return retire_gro2_writer_v1(*split,original);
   }();
   assert(retired);
+  if (packed) {
+    // Make the receipt and G2A2 catalog agree on a wrong logical digest.
+    // The encoded bytes and their own digest remain valid. Even evidence
+    // from the first block must be withheld after staging all 8193 frames.
+    auto forged=retired->snapshot;
+    forged.archive.source.sha256[0]^=1;
+    struct stat catalog{};
+    assert(::stat((forged.archive.path/"catalog.g2a").c_str(),&catalog)==0);
+    archive_reads=ArchiveReadProbe{catalog.st_dev,catalog.st_ino,0};
+    archive_reads->corrupt_offset=56; // magic, packed size, geometry, IDs, cut and count
+    assert(!verify_gro2_segment_archive_v1(forged.archive));
+    assert(!recover_gro2_split_unknown_v1(forged,plan(0).fields[0]));
+    assert(archive_reads->bytes==2*static_cast<std::size_t>(catalog.st_size));
+    archive_reads.reset();
+    const auto last=recover_gro2_split_unknown_v1(retired->snapshot,plan(history-1).fields[0]);
+    assert(last && last->ready_offset==(2*history-2)*Gro2FrameV1{}.size() &&
+           last->unknown_offset==(2*history-1)*Gro2FrameV1{}.size());
+    assert(!recover_gro2_split_unknown_v1(retired->snapshot,plan(history).fields[0]));
+  }
   const auto initial=[&] {
     Gro2WalV1 active(*retired,Gro2WalOpenModeV1::CreateNew);
     return publish_gro2_continuation_cut_store_v1(
@@ -1453,6 +2227,7 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     wal.emplace(Gro2ContinuationWriterV1{*retired,initial->initial,
         [&](const Gro2ContinuationCutV1& cut) { return store->retain(cut); }});
     std::size_t index=history;
+    assert(wal->has_ready_version(1)==true && wal->has_ready_version(2)==false);
     for (std::size_t generation=0;generation<rotations;++generation) {
       for (std::size_t pair=0;pair<capacity/2;++pair) {
         assert(wal->append_unknown(plan(index).fields[0])==Gro2UnknownStatusV1::Appended);
@@ -1460,15 +2235,53 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
         assert(wal->append_ready(plan(index))==Gro2ReadyStatusV1::Appended);
       }
       assert(wal->append_unknown(plan(index).fields[0])==Gro2UnknownStatusV1::SegmentFull);
-      assert(seal_gro2_continuation_v1(*store,*wal));
-      assert(wal->status()==Gro2WalStatusV1::Retired);
+      const auto seal=seal_gro2_continuation_v1(*store,*wal);
+      assert(seal && wal->status()==Gro2WalStatusV1::Retired);
       if (generation+1==rotations) {
+        if (packed) {
+          // Fail the last source byte after the transfer released the old
+          // leases. No successor may escape, even with a complete index.
+          struct stat info{};
+          assert(::stat(source.c_str(),&info)==0 && info.st_size>0);
+          const auto fail_last_byte=[&](std::size_t next) {
+            assert(next==rotations && !wal && !store);
+            archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+            archive_reads->error_offset=info.st_size-1;
+            return true;
+          };
+          assert(!manifest.recover_rotated_writer(store,wal,{},fail_last_byte,&*seal));
+          assert(!wal && !store && archive_reads &&
+                 archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+          archive_reads.reset();
+          const auto selected=manifest.latest();
+          assert(selected && selected->chain.sealed.size()==generation);
+          assert(!std::filesystem::exists(gro2_continuation_path_v1(source,rotations)));
+        }
         ::kill(::getpid(),SIGKILL);
         ::_exit(2);
       }
-      wal.reset();
-      store.reset();
-      assert(manifest.recover_rotated_writer(store,wal));
+      if (packed) {
+        auto wrong=*seal;
+        wrong.cut.active.sha256.front()^=1;
+        assert(!manifest.recover_rotated_writer(store,wal,{},{},&wrong));
+        assert(store && wal && wal->status()==Gro2WalStatusV1::Retired);
+        assert(manifest.recover_rotated_writer(store,wal,{},{},&*seal));
+        assert(wal->has_ready_version(1)==true && wal->has_ready_version(2)==true);
+        const auto prior=wal->capture_unknown(plan(history-1).fields[0]);
+        assert(prior && prior->unknown_offset==(2*history-1)*Gro2FrameV1{}.size());
+        for (const auto previous:{std::size_t{0},history,index-1}) {
+          assert(wal->append_unknown(plan(previous).fields[0])==
+                 Gro2UnknownStatusV1::AlreadyUnknown);
+          auto conflicting=plan(index+1);
+          conflicting.fields[10]=plan(previous).fields[10];
+          assert(wal->append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
+        }
+        assert(wal->append_ready(plan(index))==Gro2ReadyStatusV1::Replay);
+      } else {
+        wal.reset();
+        store.reset();
+        assert(manifest.recover_rotated_writer(store,wal));
+      }
     }
     ::_exit(3);
   }
@@ -1481,6 +2294,9 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   const auto selected=manifest.latest();
   assert(selected && selected->chain.sealed.size()==rotations);
   constexpr auto last=history+rotations*capacity/2;
+  assert(wal->has_ready_version(1)==true && wal->has_ready_version(2)==packed);
+  assert(wal->has_ready_version(0)==false &&
+         wal->has_ready_version(std::numeric_limits<std::uint16_t>::max())==false);
   for (const auto i:{std::size_t{0},history-1,history,last-1,last}) {
     Gro2RecordV1 observed;
     const auto expected=plan(i);
@@ -1492,15 +2308,21 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   struct stat original{};
   assert(::stat(source.c_str(),&original)==0);
   const auto bytes=static_cast<std::size_t>(original.st_size);
-  assert(bytes==(2*history+1)*Gro2FrameV1{}.size());
+  assert(retired->snapshot.archive.source.byte_cut==(2*history+1)*Gro2FrameV1{}.size());
+  assert(bytes==(packed ? retired->snapshot.archive.packed_bytes :
+                         (2*history+1)*Gro2FrameV1{}.size()));
   archive_reads=ArchiveReadProbe{original.st_dev,original.st_ino,0};
   assert(wal->healthy() && archive_reads->bytes==bytes);
   assert(archive_reads->largest_request<=64*Gro2FrameV1{}.size());
   archive_reads->error_offset=bytes-1;
+  assert(!wal->has_ready_version(1) && !wal->has_ready_version(0));
+  assert(!wal->capture_unknown(plan(0).fields[0]));
   assert(wal->plan_status(id)==Gro2PlanStatusV1::Unavailable &&
          wal->append_unknown(id)==Gro2UnknownStatusV1::Unavailable);
   archive_reads.reset();
   assert(wal->plan_status(id)==Gro2PlanStatusV1::Ready);
+  const auto first=wal->capture_unknown(plan(0).fields[0]);
+  assert(first && first->ready_offset==0 && first->unknown_offset==Gro2FrameV1{}.size());
   // A byte change in generation zero must block the pending claim even
   // though the most recent seal and the active generation are intact.
   const auto oldest=gro2_continuation_path_v1(source,0);
@@ -1513,6 +2335,7 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   assert(::pwrite(fd,&changed,1,0)==1 && ::fsync(fd)==0);
   assert(wal->plan_status(id)==Gro2PlanStatusV1::Unavailable &&
          wal->append_unknown(id)==Gro2UnknownStatusV1::Unavailable);
+  assert(!wal->has_ready_version(1) && !wal->capture_unknown(plan(0).fields[0]));
   const auto rejected=store->latest();
   assert(rejected && rejected->active.byte_cut==0);
   assert(::pwrite(fd,&byte,1,0)==1 && ::fsync(fd)==0 && ::close(fd)==0);
@@ -1690,6 +2513,16 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(archive_reads->bytes==4*frame_bytes);
     archive_reads.reset();
 
+#if defined(__linux__)
+    // Exhausting the watch quota must not silently downgrade to stat alone.
+    auto withheld=expected_unknown;
+    fail_watch=true;
+    assert(next.read_plan(ready.fields[0],withheld)==Gro2PlanStatusV1::Unavailable &&
+           !fail_watch && withheld.kind==expected_unknown.kind &&
+           withheld.fields==expected_unknown.fields);
+    assert(next.capture_unknown(ready.fields[0]));
+#endif
+
     // Change a sealed data file during the outer marker reread. The inner
     // sealed verification has already read and checked this file.
     struct stat outer_marker{};
@@ -1697,9 +2530,30 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     const auto sealed_fd=::open(sealed_path.c_str(),O_RDWR|O_CLOEXEC);
     std::uint8_t saved{};
     assert(sealed_fd>=0 && ::pread(sealed_fd,&saved,1,16)==1);
+    // Ready has been extracted but a later seal changes before return.
+    // No partially checked payload may escape the caller's output parameter.
+    change_history=HistoryMutationProbe{outer_marker.st_dev,outer_marker.st_ino,
+        2,sealed_fd,static_cast<std::uint8_t>(saved^1U)};
+    auto untouched=expected_unknown;
+    assert(next.read_plan(ready.fields[0],untouched)==Gro2PlanStatusV1::Unavailable &&
+           untouched.kind==expected_unknown.kind && untouched.fields==expected_unknown.fields &&
+           change_history->remaining_marker_reads==0);
+    change_history.reset();
+    assert(::pwrite(sealed_fd,&saved,1,16)==1 && next.healthy());
+#if defined(GTRADER_TEST_SAME_TICK_LSTAT)
+    // Reproduce a local pwrite within one filesystem clock tick. Preserve
+    // the real inode, real bytes and all metadata except the two timestamps.
+    assert(::fstat(sealed_fd,&sealed)==0);
+    same_tick_observed=false;
+    same_tick=&sealed;
+#endif
     change_history=HistoryMutationProbe{outer_marker.st_dev,outer_marker.st_ino,
         4,sealed_fd,static_cast<std::uint8_t>(saved^1U)};
     assert(!next.capture_unknown(ready.fields[0]));
+#if defined(GTRADER_TEST_SAME_TICK_LSTAT)
+    assert(same_tick_observed);
+    same_tick=nullptr;
+#endif
     assert(change_history->remaining_marker_reads==0);
     change_history.reset();
     assert(::pwrite(sealed_fd,&saved,1,16)==1 && ::close(sealed_fd)==0 && next.healthy());
@@ -1804,6 +2658,24 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
         [&](const Gro2ContinuationCutV1& cut) { return store.retain(cut); },chain.sealed});
     assert(next.healthy() && next.append_ready(later)==Gro2ReadyStatusV1::AlreadyUnknown);
     assert(next.append_unknown(later.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
+    // The Ready is sealed but its Unknown is still active. Rewrite the
+    // Ready after the last sealed read in the second, post-sync scan.
+    struct stat outer{};
+    assert(::stat((root/"source.gro2.g2w").c_str(),&outer)==0);
+    const int fd=::open(gro2_continuation_path_v1(source,0).c_str(),O_RDWR|O_CLOEXEC);
+    const auto offset=static_cast<off_t>(frame_bytes+16);
+    std::uint8_t saved{};
+    assert(fd>=0 && ::pread(fd,&saved,1,offset)==1);
+    for (const auto reads:{4U,2U}) {
+      change_history=HistoryMutationProbe{outer.st_dev,outer.st_ino,reads,fd,
+          static_cast<std::uint8_t>(saved^1U),offset};
+      if (reads==4) assert(!next.capture_unknown(later.fields[0]));
+      else assert(!next.healthy());
+      assert(!change_history->remaining_marker_reads);
+      change_history.reset();
+      assert(::pwrite(fd,&saved,1,offset)==1 && next.healthy());
+    }
+    assert(::close(fd)==0);
     assert(next.append_ready(newest)==Gro2ReadyStatusV1::Appended);
   }
   {
@@ -2123,6 +2995,9 @@ void verify_frozen_suffix_geometry(const std::filesystem::path& directory,
   assert(cut && cut->logical_base==3*frame_bytes);
   const auto old=active.capture_unknown(ready.fields[0]);
   assert(old && old->ready_offset==0 && old->unknown_offset==frame_bytes);
+  const auto saved=active.ready(frozen_ready.fields[0]);
+  assert(saved && saved->fields==frozen_ready.fields &&
+         active.append_ready(frozen_ready)==Gro2ReadyStatusV1::Replay);
   auto next=frozen_ready;
   ++next.fields[0];
   ++next.fields[10];
@@ -2195,7 +3070,10 @@ int main(int argc,char** argv) {
   ready.fields[11]=1;
   ready.fields[26]=0;
   if (argc==2 && std::string_view(argv[1])=="loaded-rotation-crash") {
-    verify_loaded_rotation_crash(directory,ready);
+    verify_loaded_rotation_crash(directory,ready,false);
+    const auto packed=std::filesystem::path(directory)/"second";
+    assert(std::filesystem::create_directory(packed));
+    verify_loaded_rotation_crash(packed,ready,true);
     std::filesystem::remove_all(directory);
     return 0;
   }
@@ -2411,6 +3289,7 @@ int main(int argc,char** argv) {
         recovered.ready(common.fields[0])->version==
             kGro2CommonPluginProofVersion &&
         recovered.ready(common.fields[0])->fields[47]==common.fields[47] &&
+        recovered.has_ready_version(kGro2CommonPluginProofVersion)==true &&
         recovered.has_ready_version(kGro2PromotedProofVersion)==false);
   }
   const auto corrupt_path=std::filesystem::path(directory)/"corrupt.gro2";
@@ -2447,13 +3326,38 @@ int main(int argc,char** argv) {
     {
       Gro2WalV1 wal(unordered_path);
       assert(wal.append_ready(high)==Gro2ReadyStatusV1::Appended);
-      assert(wal.append_unknown(high.fields[0])==Gro2UnknownStatusV1::Appended);
+      auto stale=high;
+      ++stale.fields[10];
+      assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+      stale=high;
+      ++stale.version;
+      assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+      stale=high;
+      stale.kind=Gro2KindV1::Unknown;
+      assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+      assert(wal.plan_status(high.fields[0])==Gro2PlanStatusV1::Ready);
+      assert(wal.append_unknown_if_ready(high)==Gro2UnknownStatusV1::Appended);
+      assert(wal.append_unknown_if_ready(high)==Gro2UnknownStatusV1::AlreadyUnknown);
       assert(wal.append_ready(low)==Gro2ReadyStatusV1::Appended);
       verify_duplicate_tokens(wal);
     }
-    Gro2WalV1 recovered(unordered_path,Gro2WalOpenModeV1::RecoverExisting);
-    assert(recovered.healthy());
-    verify_duplicate_tokens(recovered);
+    auto middle=ready;
+    middle.fields[0]=low.fields[0]+2;
+    middle.fields[10]=55;
+    auto duplicate_middle=middle;
+    ++duplicate_middle.fields[0];
+    {
+      Gro2WalV1 recovered(unordered_path,Gro2WalOpenModeV1::RecoverExisting);
+      assert(recovered.healthy());
+      assert(recovered.append_ready(middle)==Gro2ReadyStatusV1::Appended);
+      assert(recovered.append_unknown(middle.fields[0])==Gro2UnknownStatusV1::Appended);
+      verify_duplicate_tokens(recovered);
+      assert(recovered.append_ready(duplicate_middle)==Gro2ReadyStatusV1::Conflict);
+    }
+    Gro2WalV1 reopened(unordered_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(reopened.healthy());
+    verify_duplicate_tokens(reopened);
+    assert(reopened.append_ready(duplicate_middle)==Gro2ReadyStatusV1::Conflict);
   }
   for (const bool after_unknown:{false,true}) {
     const auto duplicate_path=std::filesystem::path(directory)/
@@ -2787,6 +3691,9 @@ int main(int argc,char** argv) {
   }
   verify_prefix_checkpoint(directory,ready);
   verify_segment_archive(directory,ready);
+  verify_packed_genesis(directory,ready);
+  verify_packed_retention_fault(directory,ready);
+  verify_storage_witness(directory,ready);
   verify_split_history(directory,ready);
   verify_writer_retirement(directory,ready);
   verify_unreturned_retirement(directory,ready);

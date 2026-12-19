@@ -1,4 +1,5 @@
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -81,6 +82,21 @@ bool same_file(int fd,const std::filesystem::path& path) {
       ::lstat(path.c_str(),&named)==0 &&
       S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
       opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+}
+bool same_revision(const struct stat& before,const struct stat& after) noexcept {
+  if (before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_size!=after.st_size) return false;
+#ifdef __APPLE__
+  return before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
+         before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
+         before.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec &&
+         before.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec;
+#else
+  return before.st_mtim.tv_sec==after.st_mtim.tv_sec &&
+         before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
+         before.st_ctim.tv_sec==after.st_ctim.tv_sec &&
+         before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+#endif
 }
 bool sync_parent(const std::filesystem::path& path) {
   const auto parent=path.has_parent_path() ? path.parent_path()
@@ -429,12 +445,20 @@ bool DurableQuoteDecisionV1::healthy() const noexcept {
   return status_==DecisionJournalStatusV1::Ready && path_identity_matches();
 }
 bool DurableQuoteDecisionV1::bytes_match() const {
-  struct stat info{};
-  Bytes present(bytes_.size());
-  return path_identity_matches() && ::fstat(descriptor_,&info)==0 &&
-      info.st_size==static_cast<off_t>(bytes_.size()) &&
-      read_all(descriptor_,present) && present==bytes_ &&
-      path_identity_matches();
+  struct stat before{},after{};
+  if (!path_identity_matches() || ::fstat(descriptor_,&before)!=0 ||
+      before.st_size!=static_cast<off_t>(bytes_.size())) return false;
+  // Verify all bytes on every call, with scratch independent of the number
+  // of decisions. Detect a concurrent rewrite of an already-read block.
+  std::array<std::uint8_t,64*1024> block;
+  for (std::size_t at=0;at<bytes_.size();) {
+    const auto n=std::min(block.size(),bytes_.size()-at);
+    if (!runtime::journal_read_exact_v1(descriptor_,at,block.data(),n) ||
+        !std::equal(block.data(),block.data()+n,bytes_.data()+at)) return false;
+    at+=n;
+  }
+  return ::fstat(descriptor_,&after)==0 && same_revision(before,after) &&
+         path_identity_matches();
 }
 void DurableQuoteDecisionV1::recover() {
   struct stat info{};
@@ -518,20 +542,25 @@ std::optional<std::uint32_t> DurableQuoteDecisionV1::record_frame_crc(
 }
 std::optional<DurableCandidateReceiptV1>
 DurableQuoteDecisionV1::candidate_receipt(std::size_t index) const {
-  const auto saved=record(index);
-  if (!saved || saved->decision.status!=QuoteDecisionStatusV1::Candidate ||
-      !saved->decision.intent ||
+  // Bracket reference lookup and receipt construction with identity checks.
+  // Finish with a complete byte comparison, even on coarse-grained clocks.
+  struct stat info{},after{};
+  if (!healthy() || index>=records_.size() ||
       index>std::numeric_limits<std::uint64_t>::max()-1 ||
-      index+1>records_.size()) return std::nullopt;
-  struct stat info{};
-  if (::fstat(descriptor_,&info)!=0 || !path_identity_matches())
+      ::fstat(descriptor_,&info)!=0) return std::nullopt;
+  const auto& saved=records_[index].decision;
+  if (saved.status!=QuoteDecisionStatusV1::Candidate || !saved.intent ||
+      !market_reference::DurableMarketReferenceV1::verify_historical(historical_cut_))
     return std::nullopt;
   const auto crc_at=(index+2)*kFrameSize-8;
-  return DurableCandidateReceiptV1{
+  DurableCandidateReceiptV1 receipt{
       path_,static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino),index+1,
       static_cast<std::uint32_t>(get(bytes_,crc_at,4)),
-      historical_cut_,*saved->decision.intent};
+      historical_cut_,*saved.intent};
+  if (!bytes_match() || ::fstat(descriptor_,&after)!=0 || !same_revision(info,after) ||
+      !path_identity_matches()) return std::nullopt;
+  return receipt;
 }
 bool DurableQuoteDecisionV1::verifies_candidate(
     const DurableCandidateReceiptV1& receipt) const {

@@ -1,5 +1,6 @@
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 
+#include <chrono>
 #include <limits>
 
 namespace gtrader::gateway_sim {
@@ -34,6 +35,7 @@ void AsyncSimulatedGatewayV1::run() noexcept {
   ready_.store(bound,std::memory_order_release);
   startup_done_.store(true,std::memory_order_release);
   if (!bound) return;
+  unsigned empty_polls=0;
   while (!stop_requested_.load(std::memory_order_acquire) ||
          claims_.pending()!=0) {
     const auto tail=response_tail_.load(std::memory_order_relaxed);
@@ -60,9 +62,16 @@ void AsyncSimulatedGatewayV1::run() noexcept {
       // A different session's claim remains queued for reconciliation.
       if (stop_requested_.load(std::memory_order_acquire) &&
           claims_.pending()!=0) break;
-      std::this_thread::yield();
+      // Back off only outside the traced pop and only after an idle burst.
+      if (empty_polls<32) {
+        ++empty_polls;
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
       continue;
     }
+    empty_polls=0;
     responses_[tail%responses_.size()]={
         AsyncGatewayResponseStatusV1::HandoffObserved,*claim};
     response_tail_.store(tail+1,std::memory_order_release);

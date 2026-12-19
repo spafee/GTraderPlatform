@@ -1,4 +1,5 @@
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -379,15 +380,15 @@ bool Grc2SourceWitnessV1::durable_state_current() const noexcept {
 bool Grc2SourceWitnessV1::validates_durable_prefix() const noexcept {
   if (!durable_state_current()) return false;
   std::array<std::uint8_t,4096> bytes{};
-  std::uint32_t fingerprint{};
+  runtime::JournalCrc32V1 fingerprint;
   for (std::uint64_t offset=0;offset<byte_cut_;) {
     auto block=std::span(bytes).first(static_cast<std::size_t>(
         std::min<std::uint64_t>(bytes.size(),byte_cut_-offset)));
     if (!read_all(descriptor_,block,offset)) return false;
-    fingerprint=crc(block,block.size(),~fingerprint);
+    fingerprint.update(block);
     offset+=block.size();
   }
-  return fingerprint==prefix_crc_ && durable_state_current();
+  return fingerprint.value()==prefix_crc_ && durable_state_current();
 }
 
 } // namespace gtrader::trading_sim

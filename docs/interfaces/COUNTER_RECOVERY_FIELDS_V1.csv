@@ -1,0 +1,45 @@
+分类,业务数据,平台字段或对象,CTP结构,候选字段,恢复依据与限制,缺失或冲突处理
+柜台恢复,本次登录范围,当前登录上下文,RspUserLogin,TradingDay BrokerID UserID FrontID SessionID MaxOrderRef,校验新连接和编号起点,不得据此证明旧主失权或历史完整
+柜台恢复,投资者与交易范围,外部账户和合约,Order,BrokerID InvestorID InvestUnitID ExchangeID InstrumentID TradingDay,按授权账户和交易日归一化并检查跨日存续,无法归属则隔离该账户
+柜台恢复,客户报单标识,客户委托复合键,Order,FrontID SessionID OrderRef,仅在已核实的客户与原会话内识别,不以单个报单引用跨会话匹配
+柜台恢复,交易所报单标识,场所委托复合键,Order,ExchangeID OrderSysID TradingDay,保留字符串和前导空格并校验账户,未分配时用可信原会话关联否则保持未决
+柜台恢复,原始订单经济条款,原单方向限价数量,Order,Direction OrderPriceType LimitPrice VolumeTotalOriginal CombOffsetFlag CombHedgeFlag,用原单核对价格类型及开平套保,不从当前策略参数反推
+柜台恢复,订单有效性,有效期及成交条件,Order,TimeCondition GTDDate VolumeCondition MinVolume ContingentCondition StopPrice,决定订单是否仍可能有效,不默认当日失效
+柜台恢复,委托和提交状态,柜台状态,Order,OrderStatus OrderSubmitStatus StatusMsg,区分撤单中和已撤及拒绝类型,状态未决保留敞口
+柜台恢复,柜台累计成交和剩余,委托数量核对值,Order,VolumeTraded VolumeTotal,按单核对累计成交与逐笔之和,禁止将累计值重复计入持仓
+柜台恢复,逐笔成交归属,成交与委托的外部关联,Trade,BrokerID InvestorID TradingDay ExchangeID InstrumentID OrderSysID OrderRef InvestUnitID,成交记录无原委托的前置和会话双键,不可仅靠引用或价格数量猜单
+柜台恢复,成交身份,外部成交复合键,Trade,ExchangeID TradingDay TradeID Direction,在账户和场所约定的唯一性范围去重,同键异内容隔离
+柜台恢复,成交经济内容,每笔成交量价及属性,Trade,Direction OffsetFlag HedgeFlag Volume Price TradeType TradeDate TradeTime,按原始交易日和有效合约规则校验,不从持仓差额虚构明细
+柜台恢复,持仓汇总,多空与今昨仓,InvestorPosition,BrokerID InvestorID TradingDay ExchangeID InstrumentID InvestUnitID PosiDirection HedgeFlag PositionDate Position TodayPosition YdPosition,分桶核对并保留柜台定义,不能只看净持仓
+柜台恢复,柜台冻结及成本,外部持仓冻结,InvestorPosition,LongFrozen ShortFrozen FrozenMargin UseMargin PositionCost OpenCost,依柜台口径分项核对,不直接当作平台预占
+柜台恢复,开仓批次及成本,持仓明细,InvestorPositionDetail,ExchangeID InstrumentID Direction HedgeFlag OpenDate TradeID OpenPrice Volume CloseVolume TradingDay,逐批计价或跨日归属需要时核对,缺必要批次则限制相关业务
+柜台恢复,资金分户,资金账户口径,TradingAccount,BrokerID AccountID CurrencyID BizType TradingDay,核对币种和业务类型及账户映射,不可把投资者编号直接视作资金账号
+柜台恢复,资金与保证金,外部资金视图,TradingAccount,Balance Available CurrMargin FrozenMargin FrozenCash FrozenCommission Commission,读取同一核对范围内的权威数值,无可信可用余额时停止相关新增风险
+柜台恢复,查询错误,接口响应,RspInfo,ErrorID ErrorMsg,配合请求编号和末包检查,超时和错误不能按成功空集处理
+可重建,标准化委托键,CounterOrderQueryV1.order_ref,Order,FrontID SessionID OrderRef ExchangeID OrderSysID,用已验证的一一映射解析客户键与场所键,保留原始复合键不直接转整数
+可重建,标准化方向和条款,CounterOrderQueryV1.side limit_price_ticks lots,Order,Direction OrderPriceType LimitPrice VolumeTotalOriginal,仅支持已核实的限价及手数口径,不支持的订单类型转专项核对
+可重建,归一化状态与数量,CounterOrderQueryV1.filled working status,Order,OrderStatus OrderSubmitStatus VolumeTraded VolumeTotal,仅活动单计挂单量且累计须与去重明细相等,未知状态和未决撤单禁止放行
+可重建,成交幂等键,MemoryRouteFactV1.execution_id,Trade,TradeID Direction TradingDay ExchangeID,依场所唯一性规则做无碰撞映射,映射不可逆且有后续引用时独立保存
+可重建,订单和交易投影,CounterOrderV1.filled accepted cancelled rejected,Trade,Volume Price,按已去重回报和已核订单终态重建,不可从当前状态反推每次历史回报
+可重建,交易净持仓,position_lots,InvestorPosition,Position PosiDirection,已核期初加截止点以后的净变动或采用已核柜台截面,不得向期末截面再累加当日全量成交
+可重建,平台数量预占,reserved_lots,Order,VolumeTotal VolumeTraded OrderStatus,本模拟仅汇总已确认存续量且迟到窗口关闭前保留额外敞口,禁止重复扣除柜台已冻结资金
+可重建,内存收据键,RiskOmsCommandV1.risk_command_id oms_command_id,,,保护模式下 Risk 与 OMS 各有独立键空间。紧凑编号 STR2 和 STP2 使用 intent_id（意图基数加原行情序号）。其余布局使用报单事件号 event_id,紧凑编号缺少原行情依据时拒绝重建。同步对照仍需预置
+可重建,风险令牌复核,RoutePlanV1.risk_token,,,只在相同初始状态和已证明顺序下由风控重算并核对,不能把重算令牌当旧授权
+可重建,模拟策略意图,RoutePlanV1.intent_id,,,当前内置规则按固定基数及已核原行情序号生成,不可用当前行情代替原证据
+可重建,队列与投影,protected_slots pending delivered delivery_sequence,,,从已核旁路前缀和存续量重建容量与未交尾部,不足则隔离或限流
+可重建,去重和状态缓存,已处理事件索引与持仓展示缓存,,,从可信身份和处理边界重建,未追齐期间显示不可用
+独立保存,授权范围,MemoryScopeV1.tenant_id account_id venue_id instrument_id book_id,Order,BrokerID InvestorID InvestUnitID,外部编号需要受控租户和账簿映射,禁止把旧单转入当前默认策略
+独立保存,原委托内部归属,order_id order_revision plan_id reservation_id event_id,Order,OrderRef OrderSysID OrderMemo,按原会话保留号段和策略实例版本目录。合并委托保留母单目标及子单分配规则。按同一子单的剩余份额重建唯一分配。不可逆关联和仍有多解的成交另存依据,无法证明时只管理账户风险
+独立保存,委托发送与未决证据,Submit CancelRequest cancel_request_id,InputOrderAction,OrderActionRef OrderRef OrderSysID ActionFlag,点查保留可能外发清单。仅同一截止的完整列举及旧请求结清证明可替代报单清单。撤单尝试和必要结果另存,查无结果不得补发或解冻
+独立保存,回报来源与作用域,venue_session_id producer_id partition_key epoch,Order,FrontID SessionID SequenceNo NotifySequence,认证适配器绑定会话与来源代际,不把原始序号直接当成已提交水位
+独立保存,来源进度与截止点,CounterCoverageV1.orders facts last_source,Trade,SequenceNo BrokerOrderSeq,独立请求回报覆盖与查询范围证明,不能用已取到的行数自证齐全
+独立保存,行情恢复界限,feed_id feed_partition feed_epoch quote_sequence last_quote quote_barrier,,,保留或从可信行情源取得恢复界限和必要的原单关联,旧命令身份不得复用
+独立保存,旧发送端失权与新主许可,唯一外发权及交接代际,,,由实际网关或接入权威隔离并验证,仅新登录或进程存活不足以准入
+独立保存,业务配置与内部额度,风险限额版本及内部调整,,,由独立配置和额度权威保存有效版本及覆盖位置,禁止将可用资金等同策略限额
+独立保存,长期意图与执行进度,客户长期指令与母子单关联,,,独立保存有效期目标与必要策略状态。按已核成交和挂单重建未占用量,不自动重启失去依据的算法
+独立保存,期初与结算交接,期初基线更正链和交付位置,,,由清算结算或独立账本提供有版本的依据,不可按当前持仓反推历史成本和交接结果
+独立保存,无法从查询重放的原始证据,原始拒绝撤改明细与必要审计记录,,,仅在承诺保留或后续业务仍依赖时独立留存,不可用终态伪造历史
+可舍弃,保护模式预制成交编号,InMemoryExecutionSlotV1.fill_event_id execution_id,,,保护模式不再接受预制编号作为成交依据,真实事件号和成交号仍须校验
+可舍弃,未发旧行情决策,已证明未外发的短期策略候选和待发缓存,,,过期作废并以新行情重新决策,曾尝试发送或不确定的请求不在此列
+可舍弃,旧运行时对象,线程标识指针队列下标及旧发送许可,,,新实例重新创建且旧发送许可失效,不能删除未交付的业务记录
+可舍弃,可替换行情和临时计算,已失效行情缓存与无持续承诺的中间变量,,,恢复界限已核实且无审计或策略依赖后丢弃,不得丢掉仍是唯一依据的数据

@@ -1,10 +1,14 @@
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
+#include <new>
+#include <optional>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -28,24 +32,31 @@ std::uint64_t get(const std::array<std::uint8_t,N>& bytes,
   for (unsigned i=0;i<width;++i) value=(value<<8)|bytes[offset+i];
   return value;
 }
-std::uint32_t crc(std::span<const std::uint8_t> bytes) noexcept {
-  std::uint32_t value=0xffffffffU;
-  for (const auto byte:bytes) {
-    value^=byte;
-    for (int bit=0;bit<8;++bit)
-      value=(value>>1U)^((value&1U)?0xedb88320U:0U);
-  }
-  return ~value;
+// The protocol caps a chain at 65536 entries (380 + 52 bytes each).
+// If an allocation fails, the verified prefix stops growing and the suffix
+// continues through the original per-record decoder.
+void remember(std::vector<std::uint8_t>& image,std::uint64_t offset,
+              std::span<const std::uint8_t> bytes) noexcept {
+  if (image.size()!=offset) return;
+  try {
+    image.insert(image.end(),bytes.begin(),bytes.end());
+  } catch (const std::bad_alloc&) {}
 }
-std::uint32_t crc_update(std::uint32_t running,
-                         std::span<const std::uint8_t> bytes) noexcept {
-  for (const auto byte:bytes) {
-    running^=byte;
-    for (int bit=0;bit<8;++bit)
-      running=(running>>1U)^((running&1U)?0xedb88320U:0U);
+
+bool matches_image(int fd,std::uint64_t offset,std::span<const std::uint8_t> image,
+                   runtime::JournalCrc32V1* crc=nullptr) noexcept {
+  std::array<std::uint8_t,64*1024> block;
+  while (!image.empty()) {
+    const auto chunk=image.first(std::min(image.size(),block.size()));
+    if (!runtime::journal_read_exact_v1(fd,offset,block.data(),chunk.size()) ||
+        !std::equal(chunk.begin(),chunk.end(),block.begin())) return false;
+    if (crc) crc->update(std::span(block).first(chunk.size()));
+    offset+=chunk.size();
+    image=image.subspan(chunk.size());
   }
-  return running;
+  return true;
 }
+
 bool same_file(int fd,const std::filesystem::path& path,
                struct stat& opened) noexcept {
   struct stat named{};
@@ -80,14 +91,7 @@ bool sync_parent(const std::filesystem::path& path) noexcept {
 template<std::size_t N>
 bool read_all(int fd,std::array<std::uint8_t,N>& bytes,
               std::uint64_t offset) noexcept {
-  for (std::size_t at=0;at<N;) {
-    const auto count=::pread(fd,bytes.data()+at,N-at,
-                             static_cast<off_t>(offset+at));
-    if (count<0 && errno==EINTR) continue;
-    if (count<=0) return false;
-    at+=static_cast<std::size_t>(count);
-  }
-  return true;
+  return runtime::journal_read_exact_v1(fd,offset,bytes.data(),N);
 }
 template<std::size_t N>
 bool write_all(int fd,const std::array<std::uint8_t,N>& bytes,
@@ -143,7 +147,7 @@ Header header(const Grc2JournalBindingV1& b,Grc2FileIdentityV1 file,
   put(bytes,at,file.device,8);
   put(bytes,at,file.inode,8);
   put(bytes,at,path_hash,8);
-  put(bytes,at,crc(std::span(bytes.data(),228)),4);
+  put(bytes,at,runtime::journal_crc32_v1(std::span(bytes.data(),228)),4);
   put(bytes,at,kMarker,4);
   return bytes;
 }
@@ -158,7 +162,7 @@ Witness witness_frame(const Grc2JournalAckV1& write) noexcept {
   put(bytes,at,write.byte_cut,8);
   put(bytes,at,write.prefix_crc,8);
   put(bytes,at,write.frame_crc,8);
-  put(bytes,at,crc(std::span(bytes.data(),44)),4);
+  put(bytes,at,runtime::journal_crc32_v1(std::span(bytes.data(),44)),4);
   put(bytes,at,kMarker,4);
   return bytes;
 }
@@ -173,9 +177,19 @@ bool valid_witness(const Witness& bytes,
       get(bytes,20,8)==sequence*Grc2FrameV1{}.size() &&
       get(bytes,28,8)<=std::numeric_limits<std::uint32_t>::max() &&
       get(bytes,36,8)<=std::numeric_limits<std::uint32_t>::max() &&
-      get(bytes,44,4)==crc(std::span(bytes.data(),44)) &&
+      get(bytes,44,4)==runtime::journal_crc32_v1(std::span(bytes.data(),44)) &&
       get(bytes,48,4)==kMarker;
 }
+bool matches_binding(const Grc2RecordV1& record,
+                     const Grc2JournalBindingV1& binding) noexcept {
+  auto source=binding.ingress_genesis;
+  source.sequence=record.ingress.sequence;
+  source.byte_size=record.ingress.byte_size;
+  source.prefix_crc32=record.ingress.prefix_crc32;
+  return record.identity==binding.identity && record.predecessor==binding.predecessor &&
+         record.source_authority==binding.source_authority && record.ingress==source;
+}
+
 bool valid_path(const std::filesystem::path& path) {
   return path.is_absolute() && path.lexically_normal()==path &&
       !path.filename().empty();
@@ -251,7 +265,7 @@ Grc2TransitionAnchorV1::Grc2TransitionAnchorV1(
     if (bytes[0]!='G' || bytes[1]!='R' || bytes[2]!='A' ||
         bytes[3]!='2' || get(bytes,4,4)!=bytes.size() ||
         get(bytes,8,2)!=1 || get(bytes,10,2)!=1 ||
-        get(bytes,228,4)!=crc(std::span(bytes.data(),228)) ||
+        get(bytes,228,4)!=runtime::journal_crc32_v1(std::span(bytes.data(),228)) ||
         get(bytes,232,4)!=kMarker) {
       fail(Grc2AnchorStatusV1::Corrupt);
       return;
@@ -279,6 +293,7 @@ Grc2TransitionAnchorV1::Grc2TransitionAnchorV1(
         fail(Grc2AnchorStatusV1::Corrupt);
         return;
       }
+      remember(verified_witnesses_,index*Witness{}.size(),current);
       witness_.sequence=index+1;
       witness_.byte_cut=get(current,20,8);
       witness_.prefix_crc=static_cast<std::uint32_t>(get(current,28,8));
@@ -296,6 +311,7 @@ Grc2TransitionAnchorV1::Grc2TransitionAnchorV1(
       return;
     }
   }
+  recovery_sequence_=witness_.sequence;
   status_=Grc2AnchorStatusV1::Ready;
 }
 
@@ -327,7 +343,7 @@ bool Grc2TransitionAnchorV1::journal_matches(
 bool Grc2TransitionAnchorV1::verify_write(
     const Grc2JournalAckV1& write) const noexcept {
   const auto expected=encode_grc2(write.record);
-  if (!expected || !write.record.sequence ||
+  if (!expected || !write.record.sequence || !matches_binding(write.record,binding_) ||
       write.record.sequence>std::numeric_limits<std::uint64_t>::max()/
           Grc2FrameV1{}.size() ||
       write.byte_cut!=write.record.sequence*Grc2FrameV1{}.size())
@@ -339,21 +355,52 @@ bool Grc2TransitionAnchorV1::verify_write(
       static_cast<std::uint64_t>(before.st_size)>=write.byte_cut &&
       static_cast<std::uint64_t>(before.st_dev)==witness_.file.device &&
       static_cast<std::uint64_t>(before.st_ino)==witness_.file.inode;
-  std::uint32_t running=0xffffffffU;
-  for (std::uint64_t sequence=1;valid &&
+  runtime::JournalCrc32V1 running;
+  // Always decode the target frame and match it to the caller's ACK.
+  const auto retained=std::min<std::uint64_t>(
+      verified_journal_.size(),write.byte_cut-expected->size());
+  // Historical ACKs reach here only after the full witness image and the
+  // individual witness were reread. Its CRC was bound to these journal
+  // bytes by witness_write or verify_chain. Still compare every requested
+  // byte, including the decoded target, before accepting the saved CRC.
+  std::optional<std::uint32_t> known_crc;
+  if (verified_journal_.size()==write.byte_cut) {
+    known_crc=verified_crc_.value();
+  } else if (write.record.sequence<witness_.sequence &&
+             verified_journal_.size()==witness_.byte_cut &&
+             verified_witnesses_.size()==witness_.sequence*Witness{}.size()) {
+    Witness saved{};
+    std::copy_n(verified_witnesses_.data()+(write.record.sequence-1)*saved.size(),
+                saved.size(),saved.begin());
+    known_crc=static_cast<std::uint32_t>(get(saved,28,8));
+  }
+  const bool next_frame=verified_journal_.size()==retained;
+  if (valid && retained)
+    valid=matches_image(fd,0,std::span(verified_journal_).first(retained),
+                        known_crc || next_frame ? nullptr : &running);
+  if (valid && next_frame) running=verified_crc_;
+  for (std::uint64_t sequence=retained/expected->size()+1;valid &&
        sequence<=write.record.sequence;++sequence) {
     Grc2FrameV1 frame{};
     valid=read_all(fd,frame,(sequence-1)*frame.size()) &&
           decode_grc2(frame,binding_.identity,sequence).has_value();
     if (valid) {
-      running=crc_update(running,frame);
+      if (known_crc) {
+        const auto target=std::span(verified_journal_).subspan(retained,frame.size());
+        if (!std::equal(frame.begin(),frame.end(),target.begin())) {
+          valid=false;
+          break;
+        }
+      } else {
+        running.update(frame);
+      }
       if (sequence==write.record.sequence) {
         valid=frame==*expected &&
             get(frame,372,4)==write.frame_crc;
       }
     }
   }
-  valid=valid && ~running==write.prefix_crc &&
+  valid=valid && known_crc.value_or(running.value())==write.prefix_crc &&
       same_file(fd,journal_path_,after) &&
       before.st_size==after.st_size && same_times(before,after) &&
       static_cast<std::uint64_t>(after.st_dev)==witness_.file.device &&
@@ -362,43 +409,106 @@ bool Grc2TransitionAnchorV1::verify_write(
   return valid;
 }
 
+// On reopen, individually valid witness records are not enough. Bind
+// each to its journal frame and running CRC, including older records.
+// When catching up, check the whole recovered input before appending any
+// unwitnessed suffix. A direct reader without catch_up uses the same scan.
+bool Grc2TransitionAnchorV1::verify_chain(
+    std::span<const Grc2JournalAckV1> recovered,
+    std::vector<std::uint8_t>* image) const noexcept {
+  const auto count=image ? recovered.size() : witness_.sequence;
+  if (count<witness_.sequence || count>65536) return false;
+  struct stat before{},after{},journal_before{},journal_after{};
+  Header head{};
+  if (!same_file(descriptor_,path_,before) || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_size)!=byte_cut_ ||
+      !read_all(descriptor_,head,0) ||
+      head!=header(binding_,witness_.file,grc2_path_hash_v1(journal_path_)) ||
+      !matches_image(descriptor_,head.size(),verified_witnesses_)) return false;
+  const int fd=::open(journal_path_.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  bool valid=same_file(fd,journal_path_,journal_before) && journal_before.st_size>=0 &&
+      static_cast<std::uint64_t>(journal_before.st_dev)==witness_.file.device &&
+      static_cast<std::uint64_t>(journal_before.st_ino)==witness_.file.inode &&
+      static_cast<std::uint64_t>(journal_before.st_size)>=count*Grc2FrameV1{}.size() &&
+      matches_image(fd,0,verified_journal_);
+  runtime::JournalCrc32V1 running;
+  auto previous=binding_.ingress_genesis;
+  for (std::size_t i=0;valid && i<count;++i) {
+    Grc2FrameV1 frame{};
+    if (!read_all(fd,frame,i*frame.size())) { valid=false; break; }
+    const auto record=decode_grc2(frame,binding_.identity,i+1);
+    if (!record || !matches_binding(*record,binding_) ||
+        (record->ingress!=previous &&
+         (record->ingress.sequence<=previous.sequence ||
+          record->ingress.byte_size<=previous.byte_size))) {
+      valid=false;
+      break;
+    }
+    previous=record->ingress;
+    running.update(frame);
+    const Grc2JournalAckV1 actual{*record,(i+1)*frame.size(),
+        witness_.file.device,witness_.file.inode,
+        static_cast<std::uint32_t>(get(frame,372,4)),running.value()};
+    if (i<witness_.sequence) {
+      Witness bytes{};
+      valid=read_all(descriptor_,bytes,head.size()+i*bytes.size()) &&
+            bytes==witness_frame(actual);
+      // Bind the retained CRC to the same witness as this replayed frame,
+      // even on a filesystem where a rewrite may not change timestamps.
+      if (valid && image && (i+1)*bytes.size()<=verified_witnesses_.size())
+        valid=std::equal(bytes.begin(),bytes.end(),verified_witnesses_.data()+i*bytes.size());
+      if (i+1==witness_.sequence)
+        valid=valid && actual.byte_cut==witness_.byte_cut &&
+              actual.frame_crc==witness_.frame_crc && actual.prefix_crc==witness_.prefix_crc;
+    }
+    if (valid && image) {
+      const auto& ack=recovered[i];
+      const auto expected=encode_grc2(ack.record);
+      valid=expected && *expected==frame && ack.device==actual.device &&
+            ack.inode==actual.inode && ack.byte_cut==actual.byte_cut &&
+            ack.frame_crc==actual.frame_crc && ack.prefix_crc==actual.prefix_crc;
+      if (valid && i<witness_.sequence) remember(*image,i*frame.size(),frame);
+    }
+  }
+  valid=valid && same_file(fd,journal_path_,journal_after) &&
+        journal_before.st_size==journal_after.st_size && same_times(journal_before,journal_after) &&
+        same_file(descriptor_,path_,after) && before.st_size==after.st_size &&
+        same_times(before,after);
+  ::close(fd);
+  return valid;
+}
+
+bool Grc2TransitionAnchorV1::anchor_matches() const noexcept {
+  if (verified_journal_.size()!=witness_.byte_cut ||
+      Header{}.size()+verified_witnesses_.size()!=byte_cut_) return verify_chain();
+  Header actual{};
+  return file_matches() && read_all(descriptor_,actual,0) &&
+         actual==header(binding_,witness_.file,grc2_path_hash_v1(journal_path_)) &&
+         matches_image(descriptor_,actual.size(),verified_witnesses_);
+}
+
 bool Grc2TransitionAnchorV1::verifies_witnessed_ack(
     const Grc2JournalAckV1& ack) const noexcept {
   if (!healthy() || !ack.record.sequence ||
       ack.record.sequence>witness_.sequence ||
       ack.device!=witness_.file.device ||
       ack.inode!=witness_.file.inode ||
-      ack.record.identity!=binding_.identity ||
-      !(ack.record.predecessor==binding_.predecessor) ||
-      !(ack.record.source_authority==binding_.source_authority) ||
+      !matches_binding(ack.record,binding_) ||
       !file_matches()) return false;
   struct stat before{},after{};
   if (!same_file(descriptor_,path_,before) || before.st_size<0 ||
       static_cast<std::uint64_t>(before.st_size)!=byte_cut_) return false;
-  Header actual_header{};
-  if (!read_all(descriptor_,actual_header,0) ||
-      actual_header!=header(binding_,witness_.file,
-                            grc2_path_hash_v1(journal_path_))) return false;
-  bool bound=false;
-  for (std::uint64_t sequence=1;sequence<=witness_.sequence;++sequence) {
-    Witness bytes{};
-    if (!read_all(descriptor_,bytes,
-                  Header{}.size()+(sequence-1)*Witness{}.size()) ||
-        !valid_witness(bytes,sequence)) return false;
-    if (sequence==ack.record.sequence)
-      bound=get(bytes,20,8)==ack.byte_cut &&
-            get(bytes,28,8)==ack.prefix_crc &&
-            get(bytes,36,8)==ack.frame_crc;
-    if (sequence==witness_.sequence &&
-        (get(bytes,20,8)!=witness_.byte_cut ||
-         get(bytes,28,8)!=witness_.prefix_crc ||
-         get(bytes,36,8)!=witness_.frame_crc)) return false;
-  }
-  return bound && verify_write(ack) &&
+  Witness actual{};
+  return anchor_matches() &&
+      read_all(descriptor_,actual,Header{}.size()+(ack.record.sequence-1)*actual.size()) &&
+      actual==witness_frame(ack) && verify_write(ack) &&
       same_file(descriptor_,path_,after) &&
       before.st_size==after.st_size && same_times(before,after);
 }
 
+// The live caller supplies the causal journal's durable ACK after its
+// monotone ingress check. Opening a journal independently checks each step.
 bool Grc2TransitionAnchorV1::witness_write(
     const Grc2JournalAckV1& write) noexcept {
   if (!healthy() || write.device!=witness_.file.device ||
@@ -408,7 +518,7 @@ bool Grc2TransitionAnchorV1::witness_write(
           Grc2FrameV1{}.size() ||
       write.record.sequence!=witness_.sequence+1 ||
       write.byte_cut!=write.record.sequence*Grc2FrameV1{}.size() ||
-      !file_matches() || !verify_write(write))
+      !anchor_matches() || !verify_write(write))
     return false;
   const auto bytes=witness_frame(write);
   struct stat after{};
@@ -418,23 +528,31 @@ bool Grc2TransitionAnchorV1::witness_write(
                  hooks_.fail_witness_write_after_bytes) ||
       hooks_.fail_witness_data_sync || ::fsync(descriptor_)!=0 ||
       !same_file(descriptor_,path_,after) || after.st_size<0 ||
-      static_cast<std::uint64_t>(after.st_size)!=byte_cut_+bytes.size() ||
-      !verify_write(write)) {
+      static_cast<std::uint64_t>(after.st_size)!=byte_cut_+bytes.size()) {
     fail(Grc2AnchorStatusV1::IoError);
     return false;
+  }
+  remember(verified_witnesses_,byte_cut_-Header{}.size(),bytes);
+  const auto frame=encode_grc2(write.record);
+  if (frame) {
+    const auto before=verified_journal_.size();
+    remember(verified_journal_,write.byte_cut-frame->size(),*frame);
+    if (verified_journal_.size()!=before) verified_crc_.update(*frame);
   }
   byte_cut_+=bytes.size();
   witness_={{write.device,write.inode},write.record.sequence,
             write.byte_cut,write.prefix_crc,write.frame_crc};
+  if (!verifies_witnessed_ack(write)) {
+    fail(Grc2AnchorStatusV1::IoError);
+    return false;
+  }
   return true;
 }
 
 bool Grc2TransitionAnchorV1::catch_up(
     std::span<const Grc2JournalAckV1> recovered) noexcept {
   if (!healthy()) return false;
-  if (!file_matches() || recovered.size()<witness_.sequence ||
-      recovered.size()>std::numeric_limits<std::uint64_t>::max()/
-          Grc2FrameV1{}.size() ||
+  if (!file_matches() || recovered.size()<witness_.sequence || recovered.size()>65536 ||
       !journal_matches(recovered.size()*Grc2FrameV1{}.size(),true)) {
     fail(Grc2AnchorStatusV1::BindingMismatch);
     return false;
@@ -447,26 +565,27 @@ bool Grc2TransitionAnchorV1::catch_up(
     fail(Grc2AnchorStatusV1::IoError);
     return false;
   }
-  if (witness_.sequence) {
-    const auto& bound=recovered[static_cast<std::size_t>(
-        witness_.sequence-1)];
-    if (bound.device!=witness_.file.device ||
-        bound.inode!=witness_.file.inode ||
-        bound.byte_cut!=witness_.byte_cut ||
-        bound.prefix_crc!=witness_.prefix_crc ||
-        bound.frame_crc!=witness_.frame_crc) {
-      fail(Grc2AnchorStatusV1::BindingMismatch);
+  std::vector<std::uint8_t> image;
+  if (!verify_chain(recovered,&image)) {
+    fail(Grc2AnchorStatusV1::BindingMismatch);
+    return false;
+  }
+  verified_journal_.swap(image);
+  verified_crc_={};
+  verified_crc_.update(verified_journal_);
+  for (std::size_t i=static_cast<std::size_t>(witness_.sequence);
+       i<recovered.size();++i) {
+    if (!witness_write(recovered[i])) {
+      if (healthy()) fail(Grc2AnchorStatusV1::BindingMismatch);
       return false;
     }
   }
-  for (std::size_t i=static_cast<std::size_t>(witness_.sequence);
-       i<recovered.size();++i)
-    if (!witness_write(recovered[i])) return false;
   if (!file_matches() ||
       !journal_matches(recovered.size()*Grc2FrameV1{}.size(),true)) {
     fail(Grc2AnchorStatusV1::BindingMismatch);
     return false;
   }
+  recovery_sequence_=witness_.sequence;
   return true;
 }
 

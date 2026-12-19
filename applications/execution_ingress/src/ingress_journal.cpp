@@ -12,12 +12,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
+#include <new>
 #include <set>
+#include <span>
 #include <string>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -27,6 +30,12 @@ namespace {
 using runtime::journal_read_exact_v1;
 using runtime::journal_write_exact_v1;
 using runtime::JournalFrameStatusV1;
+
+// A protected caller may not acquire the publication fence or touch the
+// journal. Denial leaves the writer and any existing pending fact intact.
+constexpr IngressAppendResult denied_on_hot_path{
+    IngressAppendStatus::AdmissionUnavailable,AckLevel::TransportAccepted,
+    AppendStatus::Invalid};
 
 int ingress_commit_sync_v1(void* context,int descriptor) noexcept {
   const auto& before_sync=*
@@ -161,6 +170,49 @@ std::uint32_t checksum(const std::uint8_t* bytes,std::size_t size) noexcept {
 // The framed CRC has a fixed residue for equal-length valid frames.
 // Keep an independent in-memory fingerprint alongside the protocol CRC.
 constexpr std::uint64_t kFingerprintSeed=14695981039346656037ULL;
+constexpr std::size_t kWalImageLimit=8U*1024U*1024U;
+using WalImage=std::optional<std::vector<std::uint8_t>>;
+
+// Allocate before checking an append, so updating the image after its last
+// disk check never calls the allocator. Loss of this optimization is safe
+// because every commit still maintains the independent CRC and fingerprint.
+void prepare_image_space(WalImage& image,std::size_t additional) noexcept {
+  if (!image) return;
+  if (additional>kWalImageLimit-image->size()) {
+    image.reset();
+    return;
+  }
+  const auto required=image->size()+additional;
+  if (required<=image->capacity()) return;
+  try {
+    image->reserve(std::max(required,std::min(kWalImageLimit,2*image->capacity())));
+  } catch (const std::bad_alloc&) {
+    image.reset();
+  }
+}
+
+bool matches_wal_image(int fd,std::span<const std::uint8_t> image,
+                       std::uint64_t file_size,std::span<const std::uint8_t> tail={}) {
+  struct stat info{};
+  const auto same_size=[&] {
+    return ::fstat(fd,&info)==0 && info.st_size>=0 &&
+           static_cast<std::uint64_t>(info.st_size)==file_size;
+  };
+  if (!same_size()) return false;
+  std::array<std::uint8_t,64*1024> bytes;
+  std::uint64_t at=0;
+  for (auto part:{image,tail}) {
+    while (!part.empty()) {
+      const auto count=std::min(bytes.size(),part.size());
+      if (!journal_read_exact_v1(fd,at,bytes.data(),count) ||
+          !std::equal(bytes.data(),bytes.data()+count,part.data())) return false;
+      at+=count;
+      part=part.subspan(count);
+    }
+  }
+  return same_size();
+}
+
 void update_fingerprint(std::uint64_t& fingerprint,const std::uint8_t* bytes,
                         std::size_t size) noexcept {
   for (std::size_t i=0;i<size;++i) {
@@ -176,7 +228,7 @@ std::optional<std::uint32_t> checksum_prefix(int descriptor,
       static_cast<std::uint64_t>(info.st_size)<size) return std::nullopt;
   runtime::JournalCrc32V1 crc;
   if (fingerprint) *fingerprint=kFingerprintSeed;
-  std::array<std::uint8_t,4096> bytes{};
+  std::array<std::uint8_t,64*1024> bytes;
   std::uint64_t at{};
   while (at<size) {
     const auto wanted=static_cast<std::size_t>(
@@ -591,9 +643,32 @@ bool decode(const std::vector<std::uint8_t>& bytes, std::uint16_t version,
           report.quantity_lots == 0 && report.price_ticks == 0);
 }
 
+// Both replay and append reject gaps or duplicate producer sequences.
+// Classification markers can arrive out of order and are not producer events.
+const ExecutionCorrectionV2* correction_at(
+    const std::vector<ExecutionCorrectionV2>& events,std::uint64_t sequence) {
+  const auto found=std::ranges::lower_bound(
+      events,sequence,{},&ExecutionCorrectionV2::producer_sequence);
+  return found!=events.end() && found->producer_sequence==sequence ?
+      &*found : nullptr;
+}
+
+bool matches_correction(const std::vector<ExecutionCorrectionV2>& events,
+                        std::uint64_t sequence,std::uint64_t event_id,
+                        std::uint64_t correction_id) {
+  const auto* event=correction_at(events,sequence);
+  return event && event->source_event_id==event_id &&
+         event->correction_id==correction_id;
+}
+
 bool sync_parent_directory(const std::filesystem::path& path) noexcept {
-  const auto parent = path.has_parent_path() ? path.parent_path()
-                                             : std::filesystem::path(".");
+  std::filesystem::path parent;
+  try {
+    parent=path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+  } catch (const std::bad_alloc&) {
+    errno=ENOMEM;
+    return false;
+  }
   const int descriptor = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (descriptor < 0) return false;
   const bool synced = ::fsync(descriptor) == 0;
@@ -692,6 +767,7 @@ ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
       recovery_admission_(std::move(recovery_admission)),
       reconciliation_verifier_(std::move(reconciliation_verifier)),
       stream_(stream) {
+  if (runtime::HotPathIoScopeV1::active()) return;
   if (stream_.tenant_id == 0 || stream_.producer_id == 0 ||
       stream_.partition_key == 0 || stream_.epoch == 0) {
     fail(JournalRecoveryStatus::CorruptJournal);
@@ -732,6 +808,7 @@ ExecutionIngressJournal::~ExecutionIngressJournal() {
 
 std::optional<IngressUnclassifiedRawCutV1>
 ExecutionIngressJournal::validated_unclassified_raw_cut() const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   if (!pending_ || !pending_->raw_unclassified || !pending_raw_file_ ||
       pending_raw_end_<kV7FrameSize ||
       !observed_wal_cut_ || observed_wal_cut_->size!=pending_raw_end_)
@@ -774,13 +851,9 @@ void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
   if ((!healthy_ && (status==JournalRecoveryStatus::IoError ||
                      status==JournalRecoveryStatus::SourceMismatch)) ||
       (pending_ && pending_->raw_unclassified)) {
-    {
-      std::lock_guard lock(ledger_.mutex_);
-      ledger_.facts_.clear();
-      ledger_.cancel_facts_.clear();
-    }
+    ledger_.clear();
     non_economic_.clear();
-    complete_prefix_offsets_.clear();
+    complete_prefixes_.clear();
     last_classified_sequence_=0;
   }
   healthy_ = false;
@@ -798,16 +871,35 @@ bool ExecutionIngressJournal::wal_cut_matches() const {
       ::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
       static_cast<std::uint64_t>(info.st_size)!=observed_wal_cut_->size)
     return false;
-  std::uint64_t fingerprint{};
-  const auto crc=checksum_prefix(descriptor_,observed_wal_cut_->size,&fingerprint);
-  return crc && *crc==observed_wal_cut_->checksum &&
-         fingerprint==observed_wal_fingerprint_ &&
-         same_file_at_path(descriptor_,path_) &&
-         ::fstat(descriptor_,&after)==0 && info.st_size==after.st_size;
+  if (observed_wal_image_) {
+    if (observed_wal_image_->size()!=observed_wal_cut_->size ||
+        !matches_wal_image(descriptor_,*observed_wal_image_,observed_wal_cut_->size))
+      return false;
+  } else {
+    std::uint64_t fingerprint{};
+    const auto crc=checksum_prefix(descriptor_,observed_wal_cut_->size,&fingerprint);
+    if (!crc || *crc!=observed_wal_cut_->checksum ||
+        fingerprint!=observed_wal_fingerprint_) return false;
+  }
+  if (!same_file_at_path(descriptor_,path_) || ::fstat(descriptor_,&after)!=0 ||
+      info.st_dev!=after.st_dev || info.st_ino!=after.st_ino ||
+      info.st_size!=after.st_size) return false;
+#ifdef __APPLE__
+  return info.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
+         info.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
+         info.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec &&
+         info.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec;
+#else
+  return info.st_mtim.tv_sec==after.st_mtim.tv_sec &&
+         info.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
+         info.st_ctim.tv_sec==after.st_ctim.tv_sec &&
+         info.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+#endif
 }
 
 bool ExecutionIngressJournal::advance_wal_cut(
     const std::vector<std::uint8_t>& expected_frame) {
+  prepare_image_space(observed_wal_image_,expected_frame.size());
   struct stat before{},after{};
   if (!observed_wal_cut_ || descriptor_<0 ||
       !same_file_at_path(descriptor_,path_) ||
@@ -815,35 +907,54 @@ bool ExecutionIngressJournal::advance_wal_cut(
       static_cast<std::uint64_t>(before.st_size)<observed_wal_cut_->size ||
       static_cast<std::uint64_t>(before.st_size)-observed_wal_cut_->size!=
           expected_frame.size()) return false;
-  std::vector<std::uint8_t> written(expected_frame.size());
-  std::uint64_t prior_fingerprint{};
-  const auto prior=checksum_prefix(
-      descriptor_,observed_wal_cut_->size,&prior_fingerprint);
-  if (!prior || *prior!=observed_wal_cut_->checksum ||
-      prior_fingerprint!=observed_wal_fingerprint_ ||
-      !journal_read_exact_v1(descriptor_,observed_wal_cut_->size,
-                  written.data(),written.size()) ||
-      written!=expected_frame) return false;
-  std::uint64_t full_fingerprint{},prior_after_fingerprint{};
-  const auto full=checksum_prefix(
-      descriptor_,static_cast<std::uint64_t>(before.st_size),&full_fingerprint);
-  const auto prior_after=checksum_prefix(
-      descriptor_,observed_wal_cut_->size,&prior_after_fingerprint);
-  auto expected_fingerprint=prior_fingerprint;
-  update_fingerprint(expected_fingerprint,expected_frame.data(),
-                     expected_frame.size());
-  if (!full || !prior_after || *prior_after!=*prior ||
-      full_fingerprint!=expected_fingerprint ||
-      prior_after_fingerprint!=prior_fingerprint ||
-      !journal_read_exact_v1(descriptor_,observed_wal_cut_->size,
-                  written.data(),written.size()) ||
-      written!=expected_frame || !same_file_at_path(descriptor_,path_) ||
+  const auto size=static_cast<std::uint64_t>(before.st_size);
+  const auto prior_size=observed_wal_cut_->size;
+  // The journal layout already bounds every legal frame. Both post-sync
+  // reads must also work when reserving an optional WAL image has failed.
+  std::array<std::uint8_t,kJournalLayout.max_frame_size> written;
+  if (expected_frame.size()>written.size()) return false;
+  const auto frame_matches=[&] {
+    return journal_read_exact_v1(descriptor_,prior_size,written.data(),expected_frame.size()) &&
+           std::equal(expected_frame.begin(),expected_frame.end(),written.begin());
+  };
+  auto expected_fingerprint=observed_wal_fingerprint_;
+  update_fingerprint(expected_fingerprint,expected_frame.data(),expected_frame.size());
+  std::uint32_t full_crc{};
+  auto next_crc=image_crc_;
+  if (observed_wal_image_) {
+    // Keep all three independent disk scans and both direct frame reads.
+    const auto& image=*observed_wal_image_;
+    if (image.size()!=prior_size || !matches_wal_image(descriptor_,image,size) ||
+        !frame_matches() || !matches_wal_image(descriptor_,image,size,expected_frame) ||
+        !matches_wal_image(descriptor_,image,size)) return false;
+    // Replay and each accepted append feed the same bytes to the image
+    // and the CRC. The three comparisons above recheck the entire prefix.
+    if (next_crc.value()!=observed_wal_cut_->checksum) return false;
+    next_crc.update(expected_frame);
+    full_crc=next_crc.value();
+  } else {
+    std::uint64_t prior_fingerprint{},full_fingerprint{},prior_after_fingerprint{};
+    const auto prior=checksum_prefix(descriptor_,prior_size,&prior_fingerprint);
+    if (!prior || *prior!=observed_wal_cut_->checksum ||
+        prior_fingerprint!=observed_wal_fingerprint_ || !frame_matches()) return false;
+    const auto full=checksum_prefix(descriptor_,size,&full_fingerprint);
+    const auto prior_after=checksum_prefix(descriptor_,prior_size,&prior_after_fingerprint);
+    if (!full || !prior_after || *prior_after!=*prior ||
+        full_fingerprint!=expected_fingerprint ||
+        prior_after_fingerprint!=prior_fingerprint) return false;
+    full_crc=*full;
+  }
+  if (!frame_matches() || !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
       before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
       before.st_size!=after.st_size) return false;
-  observed_wal_cut_=RawCorrectionDiskCut{
-      static_cast<std::uint64_t>(after.st_size),*full};
-  observed_wal_fingerprint_=full_fingerprint;
+  observed_wal_cut_=WalBoundary{size,full_crc};
+  observed_wal_fingerprint_=expected_fingerprint;
+  if (observed_wal_image_) {
+    observed_wal_image_->insert(observed_wal_image_->end(),
+                                expected_frame.begin(),expected_frame.end());
+    image_crc_=next_crc;
+  }
   return true;
 }
 
@@ -926,13 +1037,16 @@ bool ExecutionIngressJournal::persist_gap() {
   return sync_parent_directory(gap_path);
 }
 
-bool ExecutionIngressJournal::clear_gap() {
+bool ExecutionIngressJournal::clear_gap() noexcept try {
   auto gap_path = path_;
   gap_path += ".gap";
   if (::unlink(gap_path.c_str()) != 0 && errno != ENOENT) return false;
   if (!sync_parent_directory(gap_path)) return false;
   gap_state_.reset();
   return true;
+} catch (const std::bad_alloc&) {
+  // Removal may already have succeeded. Require recovery before reuse.
+  return false;
 }
 
 bool ExecutionIngressJournal::recover_gap() {
@@ -986,6 +1100,7 @@ ExecutionIngressJournal::observed_raw_corrections(
     IngressReconciliationVerifierV1 reconciliation_verifier,
     std::function<bool(const TradeReportV1&)> recovery_admission,
     const TradeReportV1* required_trade) {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
   if (fd<0) return std::nullopt;
   const auto close_fd=[&] { ::close(fd); };
@@ -1135,12 +1250,7 @@ ExecutionIngressJournal::observed_raw_corrections(
       if (!decode_classification(frame,epoch,sequence,event_id,
               correction_id,logical_cut) || epoch!=stream.epoch ||
           !classifications.insert(sequence).second ||
-          std::none_of(corrections.begin(),corrections.end(),
-              [&](const auto& correction) {
-                return correction.producer_sequence==sequence &&
-                       correction.source_event_id==event_id &&
-                       correction.correction_id==correction_id;
-              })) {
+          !matches_correction(corrections,sequence,event_id,correction_id)) {
         close_fd(); return std::nullopt;
       }
     }
@@ -1186,6 +1296,11 @@ void ExecutionIngressJournal::recover() {
   std::uint64_t cursor = 0;
   runtime::JournalCrc32V1 parsed_crc;
   auto parsed_fingerprint=kFingerprintSeed;
+  WalImage parsed_image;
+  if (file_size<=kWalImageLimit) {
+    parsed_image.emplace();
+    prepare_image_space(parsed_image,static_cast<std::size_t>(file_size));
+  }
   bool truncated_tail = false;
   bool legacy_trade_without_admission=false;
 
@@ -1209,6 +1324,8 @@ void ExecutionIngressJournal::recover() {
     const auto frame_size=static_cast<std::uint32_t>(frame.size());
     parsed_crc.update(frame);
     update_fingerprint(parsed_fingerprint,frame.data(),frame.size());
+    if (parsed_image)
+      parsed_image->insert(parsed_image->end(),frame.begin(),frame.end());
 
     if (pending_ && pending_->raw_unclassified &&
         version!=8 && version!=9) {
@@ -1249,13 +1366,13 @@ void ExecutionIngressJournal::recover() {
         fail(JournalRecoveryStatus::BusinessConflict);
         return;
       }
-      recompute_classified_sequence();
       pending_.reset();
+      recompute_classified_sequence();
       pending_raw_end_=0;
       pending_raw_crc_=0;
       cursor+=frame_size;
       if (last_classified_sequence_==last_durable_sequence_)
-        complete_prefix_offsets_[sequence]=cursor;
+        complete_prefixes_[sequence]={cursor,parsed_crc.value()};
       continue;
     }
     if (version==9) {
@@ -1286,14 +1403,14 @@ void ExecutionIngressJournal::recover() {
       }
       const auto sequence=pending_->report.envelope.producer_sequence;
       recovered_reconciliations_.emplace_back(pending_->report,*witness);
-      recompute_classified_sequence();
       pending_.reset();
+      recompute_classified_sequence();
       pending_raw_end_=0;
       pending_raw_crc_=0;
       pending_raw_file_.reset();
       cursor+=frame_size;
       if (last_classified_sequence_==last_durable_sequence_)
-        complete_prefix_offsets_[sequence]=cursor;
+        complete_prefixes_[sequence]={cursor,parsed_crc.value()};
       continue;
     }
 
@@ -1302,12 +1419,7 @@ void ExecutionIngressJournal::recover() {
       std::array<std::uint64_t,3> logical_cut{};
       if (!decode_classification(frame,record_epoch,sequence,event_id,
               correction_id,logical_cut) || record_epoch!=stream_.epoch ||
-          std::none_of(raw_corrections_.begin(),raw_corrections_.end(),
-              [&](const auto& event) {
-                return event.producer_sequence==sequence &&
-                       event.source_event_id==event_id &&
-                       event.correction_id==correction_id;
-              }) ||
+          !matches_correction(raw_corrections_,sequence,event_id,correction_id) ||
           !classified_correction_cuts_.emplace(sequence,logical_cut).second) {
         fail(JournalRecoveryStatus::CorruptJournal); return;
       }
@@ -1315,7 +1427,7 @@ void ExecutionIngressJournal::recover() {
       recompute_classified_sequence();
       if (last_durable_sequence_!=0 &&
           last_classified_sequence_==last_durable_sequence_)
-        complete_prefix_offsets_[last_durable_sequence_]=cursor;
+        complete_prefixes_[last_durable_sequence_]={cursor,parsed_crc.value()};
       continue;
     }
     if (version==5) {
@@ -1342,7 +1454,7 @@ void ExecutionIngressJournal::recover() {
                                fact.envelope.producer_sequence);
       cursor+=frame_size;
       if (last_classified_sequence_==last_durable_sequence_)
-        complete_prefix_offsets_[last_durable_sequence_]=cursor;
+        complete_prefixes_[last_durable_sequence_]={cursor,parsed_crc.value()};
       continue;
     }
     if (version==3 || version==4) {
@@ -1433,7 +1545,7 @@ void ExecutionIngressJournal::recover() {
     event_sequences_.emplace(report.envelope.event_id, last_durable_sequence_);
     cursor += frame_size;
     if (last_classified_sequence_==last_durable_sequence_)
-      complete_prefix_offsets_[last_durable_sequence_]=cursor;
+      complete_prefixes_[last_durable_sequence_]={cursor,parsed_crc.value()};
   }
 
   if (strict_trade_history_ && legacy_trade_without_admission &&
@@ -1481,8 +1593,10 @@ void ExecutionIngressJournal::recover() {
     fail(JournalRecoveryStatus::CorruptJournal);
     return;
   }
-  observed_wal_cut_=RawCorrectionDiskCut{cursor,parsed_crc.value()};
+  observed_wal_cut_=WalBoundary{cursor,parsed_crc.value()};
   observed_wal_fingerprint_=parsed_fingerprint;
+  observed_wal_image_=std::move(parsed_image);
+  if (observed_wal_image_) image_crc_=parsed_crc;
   if (!wal_cut_matches()) {
     fail(JournalRecoveryStatus::IoError); return;
   }
@@ -1502,6 +1616,7 @@ void ExecutionIngressJournal::recover() {
 }
 
 bool ExecutionIngressJournal::enable_strict_trade_admission() {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy() || !recovery_admission_ || pending_ || gap_state_ ||
       last_classified_sequence_!=last_durable_sequence_ ||
@@ -1557,6 +1672,7 @@ bool ExecutionIngressJournal::validates_source_genesis_cut(
 
 IngressAppendResult ExecutionIngressJournal::append(
     const TradeReportV1& report) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   const auto committed = commit_durable(report);
   if (committed.status != IngressAppendStatus::DurableCommitted) {
@@ -1570,7 +1686,9 @@ IngressAppendResult ExecutionIngressJournal::append(
 }
 
 IngressAppendResult ExecutionIngressJournal::append_cancel_confirmed(
-    const contracts::ExternalCancelConfirmedV1& fact) {
+    const contracts::ExternalCancelConfirmedV1& input) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
+  const auto fact=input;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || descriptor_<0)
     return {IngressAppendStatus::NotHealthy,AckLevel::TransportAccepted,
@@ -1626,11 +1744,18 @@ IngressAppendResult ExecutionIngressJournal::append_cancel_confirmed(
       return {IngressAppendStatus::ExecutionConflict,
               AckLevel::TransportAccepted,AppendStatus::ExecutionConflict};
   const auto frame=encode_cancel(fact,stream_.epoch);
+  // Reserve both indexes before writing. No allocation may separate
+  // publishing the cancellation in the ledger from its complete prefix.
+  decltype(event_sequences_) staged;
+  staged.emplace(fact.envelope.event_id,sequence);
+  decltype(complete_prefixes_) boundary;
+  if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
+      sequence==last_classified_sequence_+1)
+    boundary.try_emplace(sequence);
   if (frame.size()!=kV5FrameSize ||
       !same_file_at_path(descriptor_,path_) ||
       !journal_write_exact_v1(descriptor_,frame.data(),frame.size()) ||
-      (before_sync_ && before_sync_(descriptor_)!=0) ||
-      ::fsync(descriptor_)!=0 ||
+      ingress_commit_sync_v1(&before_sync_,descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_)) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError,AckLevel::TransportAccepted,
@@ -1642,28 +1767,42 @@ IngressAppendResult ExecutionIngressJournal::append_cancel_confirmed(
             AppendStatus::Invalid};
   }
   last_durable_sequence_=sequence;
-  event_sequences_.emplace(fact.envelope.event_id,sequence);
+  if (!event_sequences_.insert(staged.extract(staged.begin())).inserted) {
+    fail(JournalRecoveryStatus::BusinessConflict);
+    return {IngressAppendStatus::IdentityConflict,AckLevel::DurableCommitted,
+            AppendStatus::IdentityConflict};
+  }
   if (gap_state_ && gap_state_->expected_sequence==sequence && !clear_gap()) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
             AppendStatus::Invalid};
   }
-  const auto applied=ledger_.append_cancel_internal(fact);
+  AppendStatus applied;
+  try {
+    applied=ledger_.append_cancel_internal(fact);
+  } catch (const std::bad_alloc&) {
+    // The frame is durable, but this writer cannot apply it on retry.
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
+            AppendStatus::Invalid};
+  }
   if (applied!=AppendStatus::Added) {
     fail(JournalRecoveryStatus::BusinessConflict);
     return {status_for(applied),AckLevel::DurableCommitted,applied};
   }
-  if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
-      sequence==last_classified_sequence_+1)
+  if (!boundary.empty()) {
+    boundary.begin()->second=*observed_wal_cut_;
+    auto inserted=complete_prefixes_.insert(boundary.extract(boundary.begin()));
+    if (!inserted.inserted) inserted.position->second=*observed_wal_cut_;
     last_classified_sequence_=sequence;
-  if (last_classified_sequence_==last_durable_sequence_ && observed_wal_cut_)
-    complete_prefix_offsets_[sequence]=observed_wal_cut_->size;
+  }
   return {IngressAppendStatus::DurableCommitted,AckLevel::BusinessApplied,
           AppendStatus::Added};
 }
 
 IngressAppendResult ExecutionIngressJournal::append_non_economic(
     const runtime::EventEnvelopeV1& envelope) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   TradeReportV1 report{};
   report.envelope = envelope;
@@ -1675,7 +1814,9 @@ IngressAppendResult ExecutionIngressJournal::append_non_economic(
 }
 
 IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
-    const ExecutionCorrectionV2& correction) {
+    const ExecutionCorrectionV2& input) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
+  const auto correction=input;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || descriptor_<0)
     return {IngressAppendStatus::NotHealthy,AckLevel::TransportAccepted,
@@ -1697,11 +1838,7 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
             AppendStatus::Invalid};
   const auto sequence=correction.producer_sequence;
   if (sequence<=last_durable_sequence_) {
-    const auto prior=std::find_if(raw_corrections_.begin(),
-        raw_corrections_.end(),[sequence](const auto& e) {
-          return e.producer_sequence==sequence;
-        });
-    if (prior!=raw_corrections_.end())
+    if (const auto* prior=correction_at(raw_corrections_,sequence))
       return {prior->tie()==correction.tie() ? IngressAppendStatus::Replay :
               IngressAppendStatus::IdentityConflict,
               prior->tie()==correction.tie() ? AckLevel::DurableCommitted :
@@ -1728,11 +1865,22 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
     return {IngressAppendStatus::IdentityConflict,AckLevel::TransportAccepted,
             AppendStatus::IdentityConflict};
   const auto frame=encode_correction(correction);
+  // Stage both map nodes and grow the vector before appending. Publication
+  // after sync must not allocate or consult the caller's object again.
+  decltype(event_sequences_) staged;
+  staged.emplace(correction.source_event_id,sequence);
+  decltype(raw_correction_cuts_) cut;
+  cut.try_emplace(correction.source_key);
+  static_assert(std::is_nothrow_copy_constructible_v<ExecutionCorrectionV2>);
+  if (raw_corrections_.size()==raw_corrections_.capacity()) {
+    const auto size=raw_corrections_.size();
+    raw_corrections_.reserve(std::min(raw_corrections_.max_size(),size*2+1));
+    if (size==raw_corrections_.capacity()) throw std::bad_alloc{};
+  }
   if ((frame.size()!=kV3FrameSize && frame.size()!=kV4FrameSize) ||
       !same_file_at_path(descriptor_,path_) ||
       !journal_write_exact_v1(descriptor_,frame.data(),frame.size()) ||
-      (before_sync_ && before_sync_(descriptor_)!=0) ||
-      ::fsync(descriptor_)!=0 ||
+      ingress_commit_sync_v1(&before_sync_,descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_)) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError,AckLevel::TransportAccepted,
@@ -1744,55 +1892,52 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
             AppendStatus::Invalid};
   }
   last_durable_sequence_=sequence;
-  event_sequences_.emplace(correction.source_event_id,sequence);
+  cut.begin()->second=*observed_wal_cut_;
+  if (!event_sequences_.insert(staged.extract(staged.begin())).inserted ||
+      !raw_correction_cuts_.insert(cut.extract(cut.begin())).inserted) {
+    fail(JournalRecoveryStatus::BusinessConflict);
+    return {IngressAppendStatus::IdentityConflict,AckLevel::DurableCommitted,
+            AppendStatus::IdentityConflict};
+  }
   raw_corrections_.push_back(correction);
   if (gap_state_ && gap_state_->expected_sequence==sequence && !clear_gap()) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
             AppendStatus::Invalid};
   }
-  raw_correction_cuts_[correction.source_key]=*observed_wal_cut_;
   return {IngressAppendStatus::DurableCommitted,AckLevel::DurableCommitted,
           AppendStatus::Invalid};
 }
 
 void ExecutionIngressJournal::recompute_classified_sequence() {
-  std::map<std::uint64_t,bool> ordered;
-  for (const auto& event:raw_corrections_)
-    ordered.emplace(event.producer_sequence,
-                    classified_correction_cuts_.count(
-                        event.producer_sequence)!=0);
-  for (const auto& fact:ledger_.snapshot())
-    ordered.emplace(fact.envelope.producer_sequence,true);
-  for (const auto& fact:ledger_.cancel_snapshot())
-    ordered.emplace(fact.envelope.producer_sequence,true);
-  for (const auto& [sequence,envelope]:non_economic_) {
-    (void)envelope;
-    ordered.emplace(sequence,true);
-  }
-  std::uint64_t classified{},previous{};
-  for (const auto& [sequence,ready]:ordered) {
-    if (!ready || (previous && sequence!=previous+1)) break;
-    classified=sequence;
-    previous=sequence;
-  }
-  last_classified_sequence_=classified;
+  // The unique producer events form one contiguous range, possibly starting
+  // above 1. Only unresolved corrections and a pending last report can hold
+  // the frontier back. No ledger snapshots or per-event nodes are needed.
+  if (event_sequences_.empty()) return;
+  const auto first=last_durable_sequence_-(event_sequences_.size()-1);
+  auto next=std::ranges::upper_bound(raw_corrections_,last_classified_sequence_,
+                                     {},&ExecutionCorrectionV2::producer_sequence);
+  while (next!=raw_corrections_.end() &&
+         classified_correction_cuts_.contains(next->producer_sequence))
+    ++next;
+  const auto through=next==raw_corrections_.end() ?
+      last_durable_sequence_-(pending_ ? 1 : 0) : next->producer_sequence-1;
+  last_classified_sequence_=through<first ? 0 : through;
 }
 
 RawCorrectionClassificationStatusV1
 ExecutionIngressJournal::classify_raw_correction(
-    const ExecutionCorrectionV2& event,
+    const ExecutionCorrectionV2& input,
     const DurableCorrectionJournalV2& logical) {
+  if (runtime::HotPathIoScopeV1::active()) return RawCorrectionClassificationStatusV1::EvidenceUnavailable;
+  const auto event=input;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   using Status=RawCorrectionClassificationStatusV1;
   if (!healthy_ || descriptor_<0 || !path_identity_matches())
     return Status::NotHealthy;
   if (!wal_cut_matches()) return Status::EvidenceUnavailable;
-  const auto raw=std::find_if(raw_corrections_.begin(),raw_corrections_.end(),
-      [&](const auto& candidate) {
-        return candidate.producer_sequence==event.producer_sequence;
-      });
-  if (raw==raw_corrections_.end()) return Status::MissingRaw;
+  const auto* raw=correction_at(raw_corrections_,event.producer_sequence);
+  if (!raw) return Status::MissingRaw;
   if (raw->tie()!=event.tie()) return Status::IdentityConflict;
   const auto raw_cut=validated_raw_correction_cut(event);
   if (!raw_cut) return Status::EvidenceUnavailable;
@@ -1805,7 +1950,10 @@ ExecutionIngressJournal::classify_raw_correction(
     if ((*observed)[0]!=expected[0] || (*observed)[1]!=expected[1] ||
         (*observed)[2]<expected[2])
       return Status::IdentityConflict;
-    return logical.validated_durable_cut(event,expected)
+    // A reconciliation callback may have removed the classification
+    // marker while leaving the entire raw correction prefix intact.
+    return logical.validated_durable_cut(event,expected) &&
+           (recovered_reconciliations_.empty() || wal_cut_matches())
         ? Status::Replay : Status::EvidenceUnavailable;
   }
   const auto logical_cut=logical.validated_durable_cut(event);
@@ -1836,9 +1984,14 @@ ExecutionIngressJournal::classify_raw_correction(
   if (observed_wal_cut_->size!=static_cast<std::uint64_t>(before.st_size) ||
       observed_wal_cut_->checksum!=*prefix_crc)
     return Status::EvidenceUnavailable;
+  // Stage both nodes before the marker can be durable. Subsequent replay
+  // must never find a classification whose visibility was only half applied.
+  decltype(classified_correction_cuts_) staged;
+  staged.emplace(event.producer_sequence,*logical_cut);
+  decltype(complete_prefixes_) boundary;
+  boundary.try_emplace(last_durable_sequence_);
   if (!journal_write_exact_v1(descriptor_,frame.data(),frame.size()) ||
-      (before_sync_ && before_sync_(descriptor_)!=0) ||
-      ::fsync(descriptor_)!=0 ||
+      ingress_commit_sync_v1(&before_sync_,descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
       after.st_dev!=before.st_dev || after.st_ino!=before.st_ino ||
@@ -1847,42 +2000,53 @@ ExecutionIngressJournal::classify_raw_correction(
     fail(JournalRecoveryStatus::IoError);
     return Status::IoError;
   }
-  std::vector<std::uint8_t> written(frame.size());
-  const auto raw_after=validated_raw_correction_cut(event);
-  const auto logical_after=logical.validated_durable_cut(event);
-  const auto prefix_after=checksum_prefix(
-      descriptor_,static_cast<std::uint64_t>(before.st_size));
-  if (!journal_read_exact_v1(descriptor_,static_cast<std::uint64_t>(before.st_size),
-          written.data(),written.size()) || written!=frame ||
-      !raw_after || *raw_after!=*raw_cut || !logical_after ||
-      *logical_after!=*logical_cut || !prefix_after ||
-      *prefix_after!=*prefix_crc || !path_identity_matches()) {
+  try {
+    std::array<std::uint8_t,kV6FrameSize> written;
+    const auto raw_after=validated_raw_correction_cut(event);
+    const auto logical_after=logical.validated_durable_cut(event);
+    const auto prefix_after=checksum_prefix(
+        descriptor_,static_cast<std::uint64_t>(before.st_size));
+    if (!journal_read_exact_v1(descriptor_,static_cast<std::uint64_t>(before.st_size),
+            written.data(),written.size()) ||
+        !std::equal(written.begin(),written.end(),frame.begin()) ||
+        !raw_after || *raw_after!=*raw_cut || !logical_after ||
+        *logical_after!=*logical_cut || !prefix_after ||
+        *prefix_after!=*prefix_crc || !path_identity_matches() ||
+        !advance_wal_cut(frame)) {
+      fail(JournalRecoveryStatus::IoError);
+      return Status::IoError;
+    }
+    if (!classified_correction_cuts_.insert(staged.extract(staged.begin())).inserted) {
+      fail(JournalRecoveryStatus::BusinessConflict);
+      return Status::IdentityConflict;
+    }
+    recompute_classified_sequence();
+  } catch (const std::bad_alloc&) {
+    // Revalidating the logical journal can allocate after the marker sync.
+    // Only cold recovery can safely decide whether to expose this marker.
     fail(JournalRecoveryStatus::IoError);
     return Status::IoError;
   }
-  if (!advance_wal_cut(frame)) {
-    fail(JournalRecoveryStatus::IoError);
-    return Status::IoError;
-  }
-  classified_correction_cuts_.emplace(event.producer_sequence,*logical_cut);
-  recompute_classified_sequence();
   if (last_durable_sequence_!=0 &&
       last_classified_sequence_==last_durable_sequence_ &&
-      observed_wal_cut_)
-    complete_prefix_offsets_[last_durable_sequence_]=observed_wal_cut_->size;
+      observed_wal_cut_) {
+    boundary.begin()->second=*observed_wal_cut_;
+    auto inserted=complete_prefixes_.insert(boundary.extract(boundary.begin()));
+    if (!inserted.inserted) inserted.position->second=*observed_wal_cut_;
+  }
   return Status::Classified;
 }
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_raw_correction_cut(
-    const ExecutionCorrectionV2& event) const {
+    const ExecutionCorrectionV2& input) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  // The input may alias raw_corrections_. A verifier is allowed to append.
+  const auto event=input;
   if (!path_identity_matches() || !reconciliation_authority_matches())
     return std::nullopt;
   const auto found=raw_correction_cuts_.find(event.source_key);
-  if (found==raw_correction_cuts_.end() ||
-      std::none_of(raw_corrections_.begin(),raw_corrections_.end(),
-          [&](const auto& candidate) {
-            return candidate.tie()==event.tie();
-          })) return std::nullopt;
+  const auto* raw=correction_at(raw_corrections_,event.producer_sequence);
+  if (found==raw_correction_cuts_.end() || !raw || raw->tie()!=event.tie()) return std::nullopt;
   const auto current=checksum_prefix(descriptor_,found->second.size);
   if (!current || *current!=found->second.checksum ||
       !path_identity_matches()) return std::nullopt;
@@ -1890,18 +2054,22 @@ ExecutionIngressJournal::validated_raw_correction_cut(
 }
 std::optional<std::array<std::uint64_t,3>>
 ExecutionIngressJournal::validated_classification_cut(
-    const ExecutionCorrectionV2& event) const {
+    const ExecutionCorrectionV2& input) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto event=input;
   const auto found=classified_correction_cuts_.find(event.producer_sequence);
   if (found==classified_correction_cuts_.end() ||
-      !wal_cut_matches() || !validated_raw_correction_cut(event))
+      !wal_cut_matches() || !validated_raw_correction_cut(event) ||
+      (!recovered_reconciliations_.empty() && !wal_cut_matches()))
     return std::nullopt;
   return found->second;
 }
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_correction_visibility_cut(
-    const ExecutionCorrectionV2& event) const {
-  if (runtime::HotPathIoScopeV1::active() ||
-      !validated_classification_cut(event)) return std::nullopt;
+    const ExecutionCorrectionV2& input) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto event=input;
+  if (!validated_classification_cut(event)) return std::nullopt;
   // A classified event may have no complete prefix at its own raw
   // sequence when a marker was committed after later raw events.
   return validated_first_complete_prefix_covering(event.producer_sequence);
@@ -1937,13 +2105,17 @@ bool ExecutionIngressJournal::reconciliation_authority_matches() const {
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_wal_cut() const {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  // External authority callbacks may change storage. Bracket them with
+  // independent scans. With no callbacks a single complete byte comparison
+  // binds both ends of this observation. Keep the original fallback intact.
+  if ((!observed_wal_image_ || recovery_admission_ || !recovered_reconciliations_.empty()) &&
+      (!wal_cut_matches() || !recovery_admission_matches() ||
+       !reconciliation_authority_matches())) return std::nullopt;
   if (!wal_cut_matches()) return std::nullopt;
-  if (!recovery_admission_matches() ||
-      !reconciliation_authority_matches() || !wal_cut_matches())
-    return std::nullopt;
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
 }
 bool ExecutionIngressJournal::validates_recovery_admission() const {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   return healthy() && recovery_admission_matches();
 }
 bool ExecutionIngressJournal::recovery_admission_matches() const {
@@ -1955,7 +2127,7 @@ bool ExecutionIngressJournal::recovery_admission_matches() const {
   return true;
 }
 bool ExecutionIngressJournal::observed_wal_matches_disk() const {
-  return healthy() && wal_cut_matches();
+  return !runtime::HotPathIoScopeV1::active() && healthy() && wal_cut_matches();
 }
 bool ExecutionIngressJournal::observed_wal_matches_disk(
     const std::pair<std::uint64_t,std::uint32_t>& expected_cut) const {
@@ -2010,37 +2182,68 @@ std::optional<std::uint64_t> ExecutionIngressJournal::reconciled_external_reserv
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_complete_prefix_cut() const {
   const auto wal=validated_wal_cut();
-  const auto found=complete_prefix_offsets_.find(last_durable_sequence_);
+  const auto found=complete_prefixes_.find(last_durable_sequence_);
   if (!wal || last_durable_sequence_==0 ||
       last_classified_sequence_!=last_durable_sequence_ ||
-      found==complete_prefix_offsets_.end())
+      found==complete_prefixes_.end())
     return std::nullopt;
-  if (found->second!=wal->first &&
-      (strict_policy_offset_!=found->second || found->second>wal->first ||
-       wal->first-found->second!=kV10FrameSize)) return std::nullopt;
+  const auto& boundary=found->second;
+  if (boundary.size==wal->first) {
+    if (boundary.checksum!=wal->second) return std::nullopt;
+  } else if (strict_policy_offset_!=boundary.size || boundary.size>wal->first ||
+             wal->first-boundary.size!=kV10FrameSize) return std::nullopt;
   return IngressClassifiedPrefixCutV1{
       last_durable_sequence_,wal->first,wal->second};
 }
 std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_head_for_prefix(
+    const IngressClassifiedPrefixCutV1& requested) const {
+  const auto prefix=requested;
+  const auto head=validated_complete_prefix_cut();
+  if (!head || prefix!=requested || head->sequence<prefix.sequence) return std::nullopt;
+  // The complete-cut read just matched every WAL byte and checked its
+  // identity on both sides. The index binds shorter boundaries to that
+  // same image. Keep independent reads across all callbacks.
+  if (healthy_ && observed_wal_image_ && !pending_ && !gap_state_ &&
+      !strict_trade_history_ && !strict_policy_offset_ && raw_corrections_.empty() &&
+      !before_sync_ && !recovery_admission_ && !reconciliation_verifier_ &&
+      recovered_reconciliations_.empty()) {
+    const auto found=complete_prefixes_.find(prefix.sequence);
+    if (found==complete_prefixes_.end() || !prefix.sequence || !prefix.byte_size ||
+        prefix.byte_size>head->byte_size || found->second.size!=prefix.byte_size ||
+        found->second.checksum!=prefix.crc32) return std::nullopt;
+    return head;
+  }
+  return validates_complete_prefix_cut(requested) ? head : std::nullopt;
+}
+std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_first_complete_prefix_covering(
     std::uint64_t sequence) const {
-  if (!sequence || runtime::HotPathIoScopeV1::active()) return std::nullopt;
-  const auto boundary=complete_prefix_offsets_.lower_bound(sequence);
-  if (boundary==complete_prefix_offsets_.end()) return std::nullopt;
+  // The producer stream may start above 1. A later complete boundary
+  // cannot attest to records that predate the first durable sequence.
+  if (runtime::HotPathIoScopeV1::active() || !sequence ||
+      sequence>last_durable_sequence_ ||
+      last_durable_sequence_-sequence>=event_sequences_.size())
+    return std::nullopt;
+  const auto boundary=complete_prefixes_.lower_bound(sequence);
+  if (boundary==complete_prefixes_.end()) return std::nullopt;
   return validated_classified_prefix_cut(boundary->first);
 }
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_classified_prefix_cut(
     std::uint64_t sequence) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   if ((pending_ && pending_->raw_unclassified) ||
-      !sequence || sequence>last_classified_sequence_ ||
-      !wal_cut_matches()) return std::nullopt;
-  const auto found=complete_prefix_offsets_.find(sequence);
-  if (found==complete_prefix_offsets_.end() || !found->second)
-    return std::nullopt;
-  const auto crc=checksum_prefix(descriptor_,found->second);
-  if (!crc) return std::nullopt;
-  const IngressClassifiedPrefixCutV1 cut{sequence,found->second,*crc};
+      !sequence || sequence>last_classified_sequence_) return std::nullopt;
+  const auto found=complete_prefixes_.find(sequence);
+  if (found==complete_prefixes_.end() || !found->second.size) return std::nullopt;
+  const auto boundary=found->second;
+  if (!observed_wal_image_ || recovery_admission_ || !recovered_reconciliations_.empty()) {
+    if (!wal_cut_matches()) return std::nullopt;
+    const auto crc=checksum_prefix(descriptor_,boundary.size);
+    if (!crc || *crc!=boundary.checksum) return std::nullopt;
+  }
+  const IngressClassifiedPrefixCutV1 cut{sequence,boundary.size,boundary.checksum};
   return validates_complete_prefix_cut(cut) ?
       std::optional{cut} : std::nullopt;
 }
@@ -2048,6 +2251,7 @@ std::optional<std::vector<IngressClassifiedPrefixCutV1>>
 ExecutionIngressJournal::validated_classified_prefix_cuts(
     std::uint64_t* bytes_scanned) const {
   if (bytes_scanned) *bytes_scanned=0;
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   struct stat before{},after{};
   if (!healthy_ || (pending_ && pending_->raw_unclassified) ||
       !observed_wal_cut_ || descriptor_<0 ||
@@ -2057,49 +2261,57 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
       static_cast<std::uint64_t>(before.st_size)!=observed_wal_cut_->size)
     return std::nullopt;
   std::vector<IngressClassifiedPrefixCutV1> cuts;
-  cuts.reserve(complete_prefix_offsets_.size());
-  std::array<std::uint8_t,4096> bytes{};
-  std::uint64_t at{};
-  runtime::JournalCrc32V1 running;
-  auto fingerprint=kFingerprintSeed;
-  std::uint64_t prior_offset{};
-  for (const auto& [sequence,offset]:complete_prefix_offsets_) {
-    if (!sequence || sequence>last_classified_sequence_ ||
-        offset<=prior_offset || offset>observed_wal_cut_->size)
-      return std::nullopt;
-    while (at<offset) {
+  cuts.reserve(complete_prefixes_.size());
+  const auto limit=observed_wal_cut_->size;
+  const auto checksum=observed_wal_cut_->checksum;
+  const auto fingerprint=observed_wal_fingerprint_;
+  // Bound the number of reads by file size. Split in memory at each
+  // classification boundary and verify the entire suffix as well.
+  const auto scan=[&] {
+    if (!healthy_ || !observed_wal_cut_ || observed_wal_cut_->size!=limit ||
+        observed_wal_cut_->checksum!=checksum || observed_wal_fingerprint_!=fingerprint ||
+        (observed_wal_image_ && observed_wal_image_->size()!=limit)) return false;
+    cuts.clear();
+    std::array<std::uint8_t,64*1024> bytes;
+    std::uint64_t at{};
+    runtime::JournalCrc32V1 running;
+    auto actual=kFingerprintSeed;
+    auto next=complete_prefixes_.begin();
+    while (at<limit) {
       const auto wanted=static_cast<std::size_t>(
-          std::min<std::uint64_t>(bytes.size(),offset-at));
-      const auto count=::pread(descriptor_,bytes.data(),wanted,
-                               static_cast<off_t>(at));
+          std::min<std::uint64_t>(bytes.size(),limit-at));
+      const auto count=::pread(descriptor_,bytes.data(),wanted,static_cast<off_t>(at));
       if (count<0 && errno==EINTR) continue;
-      if (count<=0) return std::nullopt;
+      if (count<=0) return false;
       const auto read=static_cast<std::size_t>(count);
-      running.update({bytes.data(),read});
-      update_fingerprint(fingerprint,bytes.data(),read);
-      at+=static_cast<std::uint64_t>(count);
-      if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
+      if (bytes_scanned) *bytes_scanned+=read;
+      if (observed_wal_image_ &&
+          !std::equal(bytes.data(),bytes.data()+read,observed_wal_image_->data()+at))
+        return false;
+      update_fingerprint(actual,bytes.data(),read);
+      const auto end=at+read;
+      auto rest=std::span(bytes).first(read);
+      while (next!=complete_prefixes_.end() && next->second.size<=end) {
+        const auto& [sequence,boundary]=*next;
+        if (!sequence || sequence>last_classified_sequence_ || boundary.size<=at) return false;
+        const auto part=static_cast<std::size_t>(boundary.size-at);
+        running.update(rest.first(part));
+        if (running.value()!=boundary.checksum) return false;
+        cuts.push_back({sequence,boundary.size,running.value()});
+        rest=rest.subspan(part);
+        at=boundary.size;
+        ++next;
+      }
+      running.update(rest);
+      at=end;
     }
-    cuts.push_back({sequence,offset,running.value()});
-    prior_offset=offset;
-  }
-  while (at<observed_wal_cut_->size) {
-    const auto wanted=static_cast<std::size_t>(
-        std::min<std::uint64_t>(bytes.size(),observed_wal_cut_->size-at));
-    const auto count=::pread(descriptor_,bytes.data(),wanted,
-                             static_cast<off_t>(at));
-    if (count<0 && errno==EINTR) continue;
-    if (count<=0) return std::nullopt;
-    const auto read=static_cast<std::size_t>(count);
-    running.update({bytes.data(),read});
-    update_fingerprint(fingerprint,bytes.data(),read);
-    at+=static_cast<std::uint64_t>(count);
-    if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
-  }
-  if (running.value()!=observed_wal_cut_->checksum ||
-      fingerprint!=observed_wal_fingerprint_ ||
-      !recovery_admission_matches() ||
-      !reconciliation_authority_matches() ||
+    return next==complete_prefixes_.end() && running.value()==checksum && actual==fingerprint;
+  };
+  // Never publish the pre-callback observation if the authority verifier
+  // was able to run external code. Timestamps can veto, not attest bytes.
+  const bool callbacks=recovery_admission_ || !recovered_reconciliations_.empty();
+  if (!scan() || !recovery_admission_matches() || !reconciliation_authority_matches() ||
+      (callbacks && !scan()) ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
       before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
@@ -2120,18 +2332,47 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
   return cuts;
 }
 bool ExecutionIngressJournal::validates_complete_prefix_cut(
-    const IngressClassifiedPrefixCutV1& cut) const {
-  const auto found=complete_prefix_offsets_.find(cut.sequence);
+    const IngressClassifiedPrefixCutV1& requested) const {
+  if (runtime::HotPathIoScopeV1::active()) return false;
+  // Bind validation to the caller's original cut, even if an authority
+  // callback also has a mutable reference to that request.
+  const auto cut=requested;
+  const auto unchanged=[&] {
+    return requested==cut;
+  };
+  const auto found=complete_prefixes_.find(cut.sequence);
   if ((pending_ && pending_->raw_unclassified) ||
       cut.sequence==0 || cut.byte_size==0 ||
-      found==complete_prefix_offsets_.end() ||
-      (found->second!=cut.byte_size &&
-       (strict_policy_offset_!=found->second || cut.byte_size<found->second ||
-        cut.byte_size-found->second!=kV10FrameSize)) ||
-      !wal_cut_matches())
+      found==complete_prefixes_.end() ||
+      (found->second.size!=cut.byte_size &&
+       (strict_policy_offset_!=found->second.size || cut.byte_size<found->second.size ||
+        cut.byte_size-found->second.size!=kV10FrameSize)))
     return false;
+  // The verified image and its protocol CRC were built from identical
+  // canonical bytes during replay or append. An exact whole-file comparison
+  // proves a full-length cut without an extra scan for its checksum.
+  if (observed_wal_image_ && observed_wal_cut_ && cut.byte_size==observed_wal_cut_->size) {
+    if (cut.crc32!=observed_wal_cut_->checksum) return false;
+    const auto wal=validated_wal_cut();
+    return wal && wal->first==cut.byte_size && wal->second==cut.crc32 && unchanged();
+  }
+  // A complete byte comparison also proves a shorter classified prefix.
+  // The classified CRC comes from that same image. A V10 policy marker
+  // may extend the boundary without advancing its sequence, in which case
+  // the original CRC does not cover the extension. Keep independent scans
+  // across external callbacks and without a complete reference image.
+  if (observed_wal_image_ && observed_wal_cut_ && !recovery_admission_ &&
+      recovered_reconciliations_.empty() &&
+      observed_wal_image_->size()==observed_wal_cut_->size &&
+      cut.byte_size<observed_wal_image_->size()) {
+    const auto crc=found->second.size==cut.byte_size ? found->second.checksum :
+        runtime::journal_crc32_v1(std::span(*observed_wal_image_).first(cut.byte_size));
+    return crc==cut.crc32 &&
+           validated_wal_cut().has_value() && unchanged();
+  }
+  if (!wal_cut_matches()) return false;
   const auto crc=checksum_prefix(descriptor_,cut.byte_size);
-  return crc && *crc==cut.crc32 && validated_wal_cut().has_value();
+  return crc && *crc==cut.crc32 && validated_wal_cut().has_value() && unchanged();
 }
 
 bool ExecutionIngressJournal::can_append_fresh_trade(const TradeReportV1& report) const {
@@ -2142,15 +2383,12 @@ bool ExecutionIngressJournal::can_append_fresh_trade(const TradeReportV1& report
       event.producer_sequence<=last_durable_sequence_ ||
       (last_durable_sequence_ && event.producer_sequence-last_durable_sequence_!=1) ||
       event_sequences_.contains(event.event_id)) return false;
-  const auto execution=ExecutionFactLedger::execution_key(report);
-  std::lock_guard lock(ledger_.mutex_);
-  return std::none_of(ledger_.facts_.begin(),ledger_.facts_.end(),[&](const auto& fact) {
-    return ExecutionFactLedger::execution_key(fact.second)==execution;
-  });
+  return !ledger_.has_execution(report);
 }
 
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (recovery_admission_ || strict_trade_history_)
     return {IngressAppendStatus::AdmissionUnavailable,
@@ -2160,6 +2398,7 @@ IngressAppendResult ExecutionIngressJournal::commit_durable(
 
 IngressAppendResult ExecutionIngressJournal::commit_raw_trade(
     const TradeReportV1& report) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   // An exact, already classified replay neither appends nor advances any
   // cut. Revalidate its source without waiting on another writer's fence.
   if (owner_pid_==::getpid() && recovery_admission_ && !pending_ &&
@@ -2191,6 +2430,7 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_trade(
 
 IngressAppendResult ExecutionIngressJournal::quarantine_trade(
     const TradeReportV1& report) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (report.envelope.producer_sequence<=last_durable_sequence_)
     return {IngressAppendStatus::OutOfOrder,AckLevel::TransportAccepted,
@@ -2235,11 +2475,7 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
 
   const auto sequence = report.envelope.producer_sequence;
   if (sequence <= last_durable_sequence_) {
-    const auto raw=std::find_if(raw_corrections_.begin(),
-        raw_corrections_.end(),[sequence](const auto& correction) {
-          return correction.producer_sequence==sequence;
-        });
-    if (raw!=raw_corrections_.end())
+    if (const auto* raw=correction_at(raw_corrections_,sequence))
       return {raw->source_event_id==report.envelope.event_id ?
                   IngressAppendStatus::IdentityConflict :
                   IngressAppendStatus::OutOfOrder,
@@ -2319,6 +2555,10 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
+  // Reserve the event node before the durable write. A failed allocation
+  // can then be retried without an untracked frame at the end of the WAL.
+  decltype(event_sequences_) staged;
+  staged.emplace(report.envelope.event_id,sequence);
   const runtime::JournalCommitIoV1 commit_io{
       &before_sync_,nullptr,ingress_commit_sync_v1};
   if (runtime::journal_commit_bytes_v1(descriptor_,frame,commit_io)!=
@@ -2338,10 +2578,14 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
             AppendStatus::Invalid};
   }
   last_durable_sequence_ = sequence;
-  event_sequences_.emplace(report.envelope.event_id, sequence);
-  if (gap_state_ && gap_state_->expected_sequence == sequence && !clear_gap()) {
+  if (!event_sequences_.insert(staged.extract(staged.begin())).inserted) {
+    fail(JournalRecoveryStatus::BusinessConflict);
+    return {IngressAppendStatus::IdentityConflict,AckLevel::DurableCommitted,
+            AppendStatus::IdentityConflict};
+  }
+  if (gap_state_ && gap_state_->expected_sequence==sequence && !clear_gap()) {
     fail(JournalRecoveryStatus::IoError);
-    return {IngressAppendStatus::IoError, AckLevel::DurableCommitted,
+    return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
             AppendStatus::Invalid};
   }
   pending_ = record;
@@ -2358,6 +2602,7 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
 }
 
 IngressAppendResult ExecutionIngressJournal::classify_raw_trade() {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || descriptor_<0)
     return {IngressAppendStatus::NotHealthy,AckLevel::TransportAccepted,
@@ -2400,6 +2645,7 @@ IngressAppendResult ExecutionIngressJournal::classify_raw_trade() {
 
 IngressAppendResult ExecutionIngressJournal::reconcile_unclassified_raw(
     const IngressReconciliationWitnessV1& witness) {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   const auto rejected=[] {
     return IngressAppendResult{IngressAppendStatus::AdmissionUnavailable,
@@ -2452,6 +2698,7 @@ IngressAppendResult ExecutionIngressJournal::reconcile_unclassified_raw(
 }
 
 IngressAppendResult ExecutionIngressJournal::apply_committed() {
+  if (runtime::HotPathIoScopeV1::active()) return denied_on_hot_path;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || descriptor_ < 0) {
     return {IngressAppendStatus::NotHealthy,
@@ -2470,7 +2717,18 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
   if (pending_->raw_unclassified)
     return {IngressAppendStatus::AdmissionUnavailable,
             AckLevel::DurableCommitted,AppendStatus::Invalid};
-  if (pending_->economic) {
+  // Allocate the boundary before applying the fact. A failed allocation
+  // must not turn a retry of a durable pending report into a false replay.
+  const auto& envelope=pending_->report.envelope;
+  const auto sequence=envelope.producer_sequence;
+  const bool advance=(last_classified_sequence_==0 && raw_corrections_.empty()) ||
+      sequence==last_classified_sequence_+1;
+  decltype(complete_prefixes_) boundary;
+  if (advance && sequence==last_durable_sequence_ && observed_wal_cut_)
+    boundary.emplace(sequence,*observed_wal_cut_);
+
+  const bool economic=pending_->economic;
+  if (economic) {
     const auto applied = ledger_.append_internal(pending_->report, false);
     if (applied != AppendStatus::Added) {
       quarantined_report_ = pending_->report;
@@ -2490,28 +2748,20 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
       }
       return {status_for(applied), AckLevel::DurableCommitted, applied};
     }
-    const auto sequence=pending_->report.envelope.producer_sequence;
-    if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
-        sequence==last_classified_sequence_+1)
-      last_classified_sequence_=sequence;
-    if (last_classified_sequence_==last_durable_sequence_ &&
-        observed_wal_cut_)
-      complete_prefix_offsets_[sequence]=observed_wal_cut_->size;
-    pending_.reset();
-    return {IngressAppendStatus::BusinessApplied, AckLevel::BusinessApplied,
-            applied};
+  } else {
+    non_economic_.emplace(sequence,envelope);
   }
-  const auto& envelope = pending_->report.envelope;
-  non_economic_.emplace(envelope.producer_sequence, envelope);
-  if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
-      envelope.producer_sequence==last_classified_sequence_+1)
-    last_classified_sequence_=envelope.producer_sequence;
-  if (last_classified_sequence_==last_durable_sequence_ && observed_wal_cut_)
-    complete_prefix_offsets_[envelope.producer_sequence]=
-        observed_wal_cut_->size;
+  // Both maps use the same allocator and integral keys. Transfer the node
+  // without any further allocation once the ledger has accepted the fact.
+  if (!boundary.empty()) {
+    auto inserted=complete_prefixes_.insert(boundary.extract(boundary.begin()));
+    if (!inserted.inserted) inserted.position->second=inserted.node.mapped();
+  }
+  if (advance) last_classified_sequence_=sequence;
   pending_.reset();
-  return {IngressAppendStatus::ClassifiedNonEconomic,
-          AckLevel::BusinessApplied, AppendStatus::Invalid};
+  return {economic ? IngressAppendStatus::BusinessApplied :
+                     IngressAppendStatus::ClassifiedNonEconomic,
+          AckLevel::BusinessApplied, economic ? AppendStatus::Added : AppendStatus::Invalid};
 }
 
 std::uint64_t ExecutionIngressJournal::last_durable_sequence() const noexcept {
@@ -2544,7 +2794,10 @@ ExecutionIngressJournal::observed_classification_tail() const {
     if (!insert(sequence,false)) return std::nullopt;
   }
   std::vector<std::pair<std::uint64_t,bool>> result;
-  std::uint64_t expected=last_classified_sequence_;
+  // A zero watermark denotes no classified events, even for a stream
+  // that begins above one. Require every durable tail event to be present.
+  std::uint64_t expected=last_classified_sequence_ ?
+      last_classified_sequence_ : last_durable_sequence_-event_sequences_.size();
   for (const auto& [sequence,raw]:ordered) {
     if (expected==UINT64_MAX || sequence!=expected+1)
       return std::nullopt;
@@ -2561,6 +2814,7 @@ const ExecutionFactLedger& ExecutionIngressJournal::ledger() const noexcept {
 
 bool ExecutionIngressJournal::healthy() const noexcept { return healthy_; }
 bool ExecutionIngressJournal::path_identity_matches() const noexcept {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   return healthy_ && descriptor_>=0 && same_file_at_path(descriptor_,path_);
 }
 
@@ -2594,6 +2848,7 @@ ExecutionIngressJournal::gap_state() const noexcept {
 
 BackfillStatus ExecutionIngressJournal::next_backfill_request(
     std::uint64_t now_seconds) {
+  if (runtime::HotPathIoScopeV1::active()) return BackfillStatus::IoError;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_) return BackfillStatus::IoError;
   if (!gap_state_) return BackfillStatus::NoGap;
@@ -2636,6 +2891,7 @@ BackfillStatus ExecutionIngressJournal::service_gap(
 RepairStatus ExecutionIngressJournal::prepare_repair_candidate(
     const TradeReportV1& correction,
     const std::filesystem::path& candidate_path) const {
+  if (runtime::HotPathIoScopeV1::active()) return RepairStatus::IoError;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (recovery_status_ != JournalRecoveryStatus::BusinessConflict ||
       !quarantined_report_ || !quarantine_offset_known_) {

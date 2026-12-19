@@ -164,6 +164,8 @@ public:
   [[nodiscard]] const auto& last_completion() const noexcept {
     return last_completion_;
   }
+  // Owner-thread observation during a slow drain. No durable outcome is implied.
+  [[nodiscard]] CausalSimulationStageV1 current_stage() const noexcept { return phase_; }
   // After a fault, identifies the interrupted owner step for the active
   // command or initial source event. The stage describes owner progress.
   // Recovery determines the durable outcome.

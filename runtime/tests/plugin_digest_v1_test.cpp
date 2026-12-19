@@ -2,11 +2,12 @@
 
 #include <array>
 #include <cassert>
+#include <utility>
+#include <vector>
 
 #if defined(__APPLE__) && defined(GTRADER_EXPECT_PLUGIN_SHA256)
 #include <cstdio>
 #include <sys/mman.h>
-#include <vector>
 
 namespace {
 void verify_digest_above_4_gib() {
@@ -52,7 +53,56 @@ void verify_digest_above_4_gib() {
 } // namespace
 #endif
 
+namespace {
+void verify_sha256_prefix() {
+  using namespace gtrader::runtime;
+  constexpr std::array<std::uint8_t,3> abc{'a','b','c'};
+  constexpr std::array<std::uint8_t,32> zero{};
+  std::array<std::uint8_t,32> digest{};
+  Sha256PrefixV1 prefix;
+  digest.fill(0xff);
+  assert(!prefix.size() && !prefix.snapshot(0,digest) && digest==zero);
+#ifdef GTRADER_EXPECT_PLUGIN_SHA256
+  assert(prefix.append({}) && prefix.append(std::span(abc).first(1)));
+  assert(prefix.size()==1);
+  std::array<std::uint8_t,32> expected{};
+  assert(plugin_sha256_bytes_v1(std::span(abc).first(1),expected));
+  assert(prefix.snapshot(1,digest) && digest==expected);
+  assert(!prefix.snapshot(2,digest) && digest==zero);
+  assert(prefix.snapshot(1,digest) && digest==expected);
+  Sha256PrefixV1 live(std::move(prefix));
+  assert(!prefix.size() && !prefix.append(abc) &&
+         !prefix.snapshot(1,digest) && digest==zero);
+  assert(live.append(std::span(abc).subspan(1)) && live.append({}));
+  assert(plugin_sha256_bytes_v1(abc,expected));
+  assert(live.snapshot(3,digest) && digest==expected);
+  assert(!live.snapshot(1,digest) && digest==zero);
+  std::vector<std::uint8_t> frames(4096*404);
+  for (std::size_t i=0;i<frames.size();++i)
+    frames[i]=static_cast<std::uint8_t>(i^(i>>8)^(i>>16));
+  Sha256PrefixV1 segmented;
+  for (std::size_t at=0;at<frames.size();at+=404) {
+    assert(segmented.append(std::span(frames).subspan(at,404)));
+    const auto end=at+404;
+    assert(segmented.size()==end);
+    if (end<=404*32 || end%(404*512)==0) {
+      assert(plugin_sha256_bytes_v1(std::span(frames).first(end),expected));
+      assert(segmented.snapshot(end,digest) && digest==expected);
+    }
+  }
+  Sha256PrefixV1 recovered;
+  assert(recovered.append(frames));
+  assert(recovered.snapshot(frames.size(),digest) && digest==expected);
+#else
+  assert(!prefix.append({}) && !prefix.append(abc) && prefix.size()==0);
+  digest.fill(0xff);
+  assert(!prefix.snapshot(abc.size(),digest) && digest==zero);
+#endif
+}
+} // namespace
+
 int main() {
+  verify_sha256_prefix();
   using namespace gtrader::runtime;
   std::array<std::uint8_t,32> digest{};
   constexpr std::array<std::uint8_t,32> zero{};

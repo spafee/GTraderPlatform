@@ -66,6 +66,8 @@ public:
     return owner_==std::this_thread::get_id() && completed_ && settlement_evidence_
         ? &*settlement_evidence_ : nullptr;
   }
+  // Replayed evidence may identify a late report or a persisted Unknown.
+  // It cannot authorize Ready or a fresh Gateway handoff.
   [[nodiscard]] std::optional<Grc2RoutePermitV1> recovered_route_permit(
       std::uint64_t grc2_sequence) const noexcept {
     if (owner_!=std::this_thread::get_id() || !completed_ || !grc2_sequence ||

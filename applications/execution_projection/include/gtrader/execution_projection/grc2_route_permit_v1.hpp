@@ -16,10 +16,14 @@ class Grc2RoutePermitV1 {
   trading_sim::Grc2JournalAckV1 ack_{};
   risk::AdmissionV1 admission_{};
   oms::ReservationView hold_{};
+  bool recovered_{};
   Grc2RoutePermitV1(trading_sim::Grc2JournalAckV1 ack,
-      risk::AdmissionV1 admission,oms::ReservationView hold) noexcept
-      :ack_(ack),admission_(admission),hold_(hold) {}
+      risk::AdmissionV1 admission,oms::ReservationView hold,
+      bool recovered=false) noexcept
+      :ack_(ack),admission_(admission),hold_(hold),recovered_(recovered) {}
 public:
+  // Replay reconstructs the reservation and identity for reconciliation only.
+  [[nodiscard]] bool recovered() const noexcept { return recovered_; }
   [[nodiscard]] const trading_sim::Grc2JournalAckV1& ack() const noexcept {
     return ack_;
   }

@@ -1,0 +1,62 @@
+{"direction": 0, "case": "no_directory", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "no_receipt", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "wrong_revision", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "wrong_instance", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "damaged_receipt", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "lost_trade", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "mislinked", "trial": 0, "reason": "MISMATCH"}
+{"direction": 0, "case": "no_enumeration", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "partial_orders", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "partial_trades", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "inflight", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 0, "case": "valid", "trial": 0, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 1, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 2, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 3, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 4, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 5, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 6, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 7, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 8, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 9, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 10, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 11, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 12, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 13, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 14, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 15, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 16, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 17, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 18, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 0, "case": "valid", "trial": 19, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "no_directory", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "no_receipt", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "wrong_revision", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "wrong_instance", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "damaged_receipt", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "lost_trade", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "mislinked", "trial": 0, "reason": "MISMATCH"}
+{"direction": 1, "case": "no_enumeration", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "partial_orders", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "partial_trades", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "inflight", "trial": 0, "reason": "INCOMPLETE"}
+{"direction": 1, "case": "valid", "trial": 0, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 1, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 2, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 3, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 4, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 5, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 6, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 7, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 8, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 9, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 10, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 11, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 12, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 13, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 14, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 15, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 16, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 17, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 18, "orders": {"100000000258": [11, 101, 4], "100000000001": [17, 202, 9]}, "trades": {"T4": [11, 101, 4], "T3": [17, 202, 9], "T2": [11, 101, 4], "T1": [17, 202, 9]}, "replayed": 4, "query_only": true}
+{"direction": 1, "case": "valid", "trial": 19, "orders": {"100000000001": [17, 202, 9], "100000000258": [11, 101, 4]}, "trades": {"T1": [17, 202, 9], "T2": [11, 101, 4], "T3": [17, 202, 9], "T4": [11, 101, 4]}, "replayed": 4, "query_only": true}

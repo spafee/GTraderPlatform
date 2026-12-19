@@ -3,6 +3,7 @@
 #include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
+#include <gtrader/ems/gro2_process_store_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
@@ -15,9 +16,22 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <sys/types.h>
 
 namespace gtrader::execution_projection {
+
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+namespace detail {
+// Deterministic fault injection before the next independent check.
+enum class Grc2PlanPauseV1 { Off,Reservation,BeforeFence,Publication,Binding,Resolution,Entered };
+inline std::atomic<Grc2PlanPauseV1> grc2_plan_pause{Grc2PlanPauseV1::Off};
+// Process totals for the single-writer soak. Acquisition includes local
+// path checks, scheduler delay and lock wait. No authority is inferred.
+inline std::atomic<unsigned> grc2_acquiring_fence{};
+inline std::atomic<std::uint64_t> grc2_acquire_ns{};
+}
+#endif
 
 struct Grc2LiveCandidateSourceV1 {
   std::filesystem::path decision_path,reference_path;
@@ -51,6 +65,17 @@ class Grc2RouteOutboxV1 {
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   std::optional<ems::Gro2WalV1> wal_;
+  // A process owns the whole retained writer, including its manifest and
+  // witness. A failed process must never fall back to opening the local WAL.
+  std::unique_ptr<ems::Gro2ProcessStoreV1> process_store_;
+  [[nodiscard]] ems::Gro2PlanStatusV1 read_plan(
+      std::uint64_t plan_id,ems::Gro2RecordV1& record) const;
+  [[nodiscard]] ems::Gro2ReadyStatusV1 append_ready(const ems::Gro2RecordV1& record);
+  [[nodiscard]] ems::Gro2UnknownStatusV1 append_unknown_if_ready(
+      const ems::Gro2RecordV1& record);
+  [[nodiscard]] std::optional<ems::Gro2UnknownEvidenceV1> capture_unknown(
+      std::uint64_t plan_id) const;
+  [[nodiscard]] std::optional<bool> has_ready_version(std::uint16_t version) const;
   // Installed by the storage worker for a manifest-backed continuation.
   std::function<bool()> rotate_for_claim_;
   std::uint64_t recovery_source_sequence_{};
@@ -102,6 +127,22 @@ class Grc2RouteOutboxV1 {
     promotion_recovery_history_.reset();
     common_recovery_history_.reset();
   }
+  // Only the owner may identify its publication guard as a local generation
+  // check. Public callers may supply arbitrary code and always recheck.
+  [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh_impl(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      ems::GatewayClaimQueueV1& gateway_queue,
+      const std::function<bool()>& verify_publication_authority,bool local_owner_guard);
+  // Only the historical decision adapter supports a process-owned writer.
+  Grc2RouteOutboxV1(std::unique_ptr<ems::Gro2ProcessStoreV1> process_store,
+      std::filesystem::path grc2_path,
+      execution::ExecutionIngressJournal& ingress,
+      trading_sim::Grc2TransitionAnchorV1& anchor,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry);
 public:
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
@@ -145,7 +186,8 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept {
-    return candidate_source_active() && wal_ && wal_->healthy();
+    return candidate_source_active() &&
+        (process_store_ ? process_store_->healthy() : wal_ && wal_->healthy());
   }
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
@@ -174,9 +216,15 @@ public:
       ems::GatewayClaimQueueV1& gateway_queue,
       const std::function<bool()>& verify_publication_authority={});
   [[nodiscard]] std::optional<ems::Gro2RecordV1> ready(
-      std::uint64_t plan_id) const { return wal_ ? wal_->ready(plan_id) : std::nullopt; }
+      std::uint64_t plan_id) const {
+    if (process_store_) return process_store_->ready(plan_id);
+    return wal_ ? wal_->ready(plan_id) : std::nullopt;
+  }
   [[nodiscard]] std::optional<bool> unknown(
-      std::uint64_t plan_id) const { return wal_ ? wal_->unknown(plan_id) : std::nullopt; }
+      std::uint64_t plan_id) const {
+    if (process_store_) return process_store_->unknown(plan_id);
+    return wal_ ? wal_->unknown(plan_id) : std::nullopt;
+  }
   // Persisted route binding for background Ingress resolution only. It
   // never authorizes a fresh Gateway claim.
   [[nodiscard]] std::optional<ems::RoutePlanV1>

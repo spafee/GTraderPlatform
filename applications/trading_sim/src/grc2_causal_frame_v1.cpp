@@ -85,9 +85,9 @@ bool valid(const Grc2RecordV1& record) noexcept {
 }
 } // namespace
 
-std::uint64_t grc2_path_hash_v1(const std::filesystem::path& path) {
+std::uint64_t grc2_path_hash_v1(const std::filesystem::path& path) noexcept {
   std::uint64_t hash=14695981039346656037ULL;
-  for (const unsigned char byte:path.string()) {
+  for (const unsigned char byte:path.native()) {
     hash^=byte;
     hash*=1099511628211ULL;
   }
