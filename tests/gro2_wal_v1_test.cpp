@@ -33,10 +33,6 @@
 
 using namespace gtrader::ems;
 
-namespace gtrader::ems::detail {
-extern thread_local std::span<std::uint8_t> gro2_process_block_v1;
-}
-
 namespace {
 // Only armed around one offline seal. Index zero means no injected error.
 struct SealSyncProbe {
@@ -2019,9 +2015,8 @@ void verify_storage_witness(const std::filesystem::path& directory,
         [&](const auto& cut) { return store.retain(cut); }};
     assert(manifest.bind_writer(writer,store));
     Gro2WalV1 wal(std::move(writer));
-    // Publishing is complete. The fixture's input is no longer needed and
-    // is independent of both the packed file and the recovered image.
-    const auto workspace=std::span{frames}.first(512*Gro2FrameV1{}.size());
+    constexpr auto worker_bytes=Gro2VerificationWorkspaceV1::capacity;
+    static_assert(worker_bytes==512*Gro2FrameV1{}.size());
     for (const auto& path:{source,binding->snapshot.archive.path/"0.gro2"}) {
       struct stat info{};
       assert(::stat(path.c_str(),&info)==0);
@@ -2033,18 +2028,33 @@ void verify_storage_witness(const std::filesystem::path& directory,
              archive_reads->bytes==length && archive_reads->calls>128);
       assert(archive_reads->largest_request<=thread_block);
       check_history(wal,record,length,thread_block);
-      // The storage child reuses one block for both files. A bad byte in
-      // either read must still be compared against the independent image.
-      {
-        struct RestoreBlock {
-          std::span<std::uint8_t> prior;
-          ~RestoreBlock() { detail::gro2_process_block_v1=prior; }
-        } restore{std::exchange(detail::gro2_process_block_v1,workspace)};
+      // Both workers use the same scope. Corruption of either file must
+      // still veto the operation, including across a worker block boundary.
+      const auto observe=[&](std::size_t block) {
         archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
-        check_history(wal,record,length,workspace.size());
-        assert(archive_reads->largest_request==workspace.size() &&
-               archive_reads->largest_buffer==workspace.data());
+        assert(wal.healthy() && archive_reads->bytes==length &&
+               archive_reads->largest_request==block);
+        return archive_reads->largest_buffer;
+      };
+      {
+        Gro2VerificationWorkspaceV1 workspace;
+        const auto* outer=observe(worker_bytes);
+        assert(outer);
+        {
+          Gro2VerificationWorkspaceV1 nested;
+          assert(observe(worker_bytes)!=outer);
+        }
+        assert(observe(worker_bytes)==outer);
+        archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+        archive_reads->max_read=8191;
+        archive_reads->interrupt_next=true;
+        assert(wal.healthy() && archive_reads->interrupts==1 &&
+               archive_reads->bytes==length && archive_reads->largest_buffer==outer);
+        check_history(wal,record,length,worker_bytes);
+        assert(archive_reads->largest_request==worker_bytes &&
+               archive_reads->largest_buffer==outer);
       }
+      observe(thread_block);
       archive_reads.reset();
       assert(manifest.witness_matches(first->initial) && wal.healthy());
     }

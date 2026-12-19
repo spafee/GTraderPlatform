@@ -817,6 +817,25 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
             self.assertGreater(trials[1]["gro2_archive_bytes_total"], 0)
             self.assertGreater(trials[1]["gro2_cut_store_bytes_total"], 0)
 
+    def test_local_witness_worker_reads_whole_prefix_in_larger_blocks(self):
+        binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()
+        with tempfile.TemporaryDirectory() as out:
+            trial = gro2_persistent_soak.run_trial(
+                binary, Path(out), 1, 2, .1, 512*1024*1024, "fixture", "test",
+                active_segment_frames=4096, history_pairs=8192,
+                history_format="packed-varied-witness")
+            # With no rotation both pairs must still compare the entire
+            # immutable prefix on each of the 21 verification passes per pair.
+            self.assertEqual(trial["rotations_finished"], 0)
+            self.assertEqual(trial["archive_compare_bytes_total"],
+                             2 * 21 * trial["packed_bytes_per_copy"])
+            self.assertEqual(trial["gro2_successful_durable_syncs_total"], 4)
+            # These counters include the independently reread source and
+            # small witness/cut reads, not the archive replica. The old
+            # 64-frame scratch could never exceed this average request size.
+            self.assertGreater(trial["gro2_pread_bytes_total"],
+                               trial["gro2_pread_calls_total"] * 64 * 404)
+
     def test_packed_and_irregular_archive_round_trip(self):
         binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()
         sizes = []

@@ -29,11 +29,17 @@
 #include <utility>
 
 namespace gtrader::ems {
-namespace detail {
-// Only the single-threaded storage child supplies a larger, fixed workspace.
+namespace {
 // A read consumes its bytes before entering another verifier or callback.
-thread_local std::span<std::uint8_t> gro2_process_block_v1{};
-} // namespace detail
+thread_local std::span<std::uint8_t> worker_block{};
+}
+
+Gro2VerificationWorkspaceV1::Gro2VerificationWorkspaceV1()
+    :bytes_(capacity),previous_(std::exchange(worker_block,std::span{bytes_})) {}
+
+Gro2VerificationWorkspaceV1::~Gro2VerificationWorkspaceV1() {
+  worker_block=previous_;
+}
 
 std::filesystem::path gro2_continuation_path_v1(
     std::filesystem::path source,std::size_t generation) {
@@ -50,8 +56,7 @@ constexpr std::size_t kFrameBytes=Gro2FrameV1{}.size();
 constexpr std::size_t kVerificationBlockBytes=64*kFrameBytes;
 std::span<std::uint8_t> verification_block(
     std::array<std::uint8_t,kVerificationBlockBytes>& local) noexcept {
-  const auto block=detail::gro2_process_block_v1;
-  return block.empty() ? std::span<std::uint8_t>{local} : block;
+  return worker_block.empty() ? std::span<std::uint8_t>{local} : worker_block;
 }
 constexpr std::size_t kReadyRiskTokenField=10;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)

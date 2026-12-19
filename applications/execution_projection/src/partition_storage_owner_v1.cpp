@@ -933,6 +933,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
+    // Match the child process's read granularity for a local witnessed
+    // packed history. The worker owns the scratch across segment rotations.
+    std::optional<ems::Gro2VerificationWorkspaceV1> verification_workspace;
+    if (!process_backend && config_.route && config_.route->continuation) {
+      const auto& snapshot=config_.route->continuation->retirement.snapshot;
+      if (snapshot.archive.packed_bytes && !snapshot.witness_path.empty())
+        verification_workspace.emplace();
+    }
     const bool can_resume=config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
         config_.make_recovered_evidence_verifiers.can_resume_;
     const auto& matches_fill_intent=
