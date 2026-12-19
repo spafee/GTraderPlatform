@@ -51,6 +51,9 @@ def verify(binary, mode, expected, injected_window):
 if __name__ == "__main__":
     for mode in ("--restart", "--parent-restart"):
         verify(sys.argv[1], mode, windows, "restart_receive_cancel")
-    if len(sys.argv) == 3:
+    if len(sys.argv) >= 3:
         for mode in ("--split", "--ambiguous"):
             verify(sys.argv[2], mode, (("parent_receive",), ("parent_apply",)), "parent_apply")
+    if len(sys.argv) == 4:
+        for mode in ("--raw-split", "--raw-ambiguous"):
+            verify(sys.argv[3], mode, (("leased_sparse", "leased_dense"),), "leased_dense")

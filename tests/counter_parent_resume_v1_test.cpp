@@ -5,6 +5,7 @@
 #include "memory_thread_io.hpp"
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdlib>
@@ -126,6 +127,90 @@ void fresh_only(bool dense) {
   });
   receiver.join();
   assert(!owner.delivered() && owner.reserved_lots()==6);
+}
+
+// One full fill aliases the original plan. Two half fills at different
+// prices share the same split without losing their individual identities.
+void shared_exact_allocations(bool full,bool gateway) {
+  for (int change=0;change<4;++change) {
+    Cut f;
+    auto& order=f.q.orders[0];
+    order.filled=4;
+    order.working=0;
+    order.status=State::Filled;
+    f.q.position=CounterPositionV1{4,0,0,0,0,0,40,0};
+    f.q.funds=CounterFundsV1{436,396,40,0,0,0,4};
+    if (full) f.q.trades.resize(1);
+    f.a.trade_count=f.q.trades.size();
+    const Word n=full ? 2 : 1;
+    for (auto& trade:f.q.trades) trade.lots=2*n;
+    f.q.trades.back().price_ticks=98;
+    const auto first=f.q.trades.front(),last=f.q.trades.back();
+    f.q.trades.push_back(first);
+    const std::vector<A::Share> expected{{11,n},{22,n}};
+    auto& evidence=f.a.parent_fills->fills;
+    evidence={{std::make_shared<const CounterTradeV1>(first),expected}};
+    if (change==1) evidence.front().shares={{11,2*n}};
+    auto wrong=first;
+    ++wrong.price_ticks;
+    if (change==2) evidence.front().trade=std::make_shared<const CounterTradeV1>(wrong);
+    if (change==3) f.a.parent_fills.reset();
+    if (!gateway) f.a.parent_continuation.reset();
+    auto owner=f.owner();
+    CounterSendFenceV1 sender(scope,42);
+    SimulatedCounterV1 endpoint(scope,16,64,512);
+    auto claim=gateway ? CounterRecoveryV1(f.a,sender) : CounterRecoveryV1(f.a);
+    const auto status=claim.restore(owner,f.q,nullptr,gateway ? &endpoint : nullptr);
+    if (change==1 || change==2) {
+      assert(status==Result::StateMismatch && !claim.receiver_permit());
+      assert(claim.allocations_for_trade(f.q.account,first).empty());
+      continue;
+    }
+    assert(status==Result::Ready && bool(claim.receiver_permit())==gateway);
+    const auto issued=claim.allocations_for_order(f.q.account,order.client,order.order_sys_id);
+    const auto shares=claim.allocations_for_trade(f.q.account,first);
+    assert(std::ranges::equal(shares,expected));
+    assert(issued.size()==2 && (shares.data()==issued.data())==full);
+    assert(claim.allocations_for_trade(f.q.account,last).data()==shares.data());
+    assert(claim.replay_fill(owner,f.q.account,last)==Status::Replay);
+    f.q.trades.clear();
+    f.a.parent_fills.reset();
+    f.a.parent_allocation.reset();
+    assert(std::ranges::equal(claim.allocations_for_trade(f.q.account,first),expected));
+    assert(claim.allocations_for_trade(f.q.account,wrong).empty());
+    assert(claim.allocations_for_trade(f.q.account,first).data()==shares.data());
+    if (gateway) assert(owner.retire_gateway());
+  }
+}
+
+// A shared proportional result cannot certify a replacement trade. Check
+// both the published and failed-bind paths with no per-fill split stored.
+void exact_cut_continuity(bool failed) {
+  CounterSendFenceV1 sender(scope,42);
+  for (int change=0;change<4;++change) {
+    Cut f(true,change && !failed);
+    f.a.parent_fills.reset();
+    f.a.trade_count=1;
+    f.q.trades.resize(1);
+    auto& trade=f.q.trades.front();
+    trade.lots=2;
+    if (change==1) trade.trade_id="X";
+    if (change==2) --trade.price_ticks;
+    auto owner=f.owner();
+    SimulatedCounterV1 end(scope,16,64,failed && !change ? 16 : 512);
+    CounterRecoveryV1 claim(f.a,sender);
+    const auto result=claim.restore(owner,f.q,nullptr,&end);
+    if (!change && failed) assert(result==Result::Unavailable);
+    else if (change==1 || change==2) assert(result==Result::StateMismatch);
+    else {
+      assert(result==Result::Ready && claim.receiver_permit());
+      assert(std::ranges::equal(claim.allocations_for_trade(f.q.account,trade),
+                                std::array{A::Share{11,1},A::Share{22,1}}));
+      assert(owner.retire_gateway());
+      continue;
+    }
+    assert(!claim.receiver_permit() && !claim.account_cut(f.q.account));
+  }
 }
 
 void resume_denials() {
@@ -490,8 +575,12 @@ int main(int argc,char** argv) {
   if (argc!=1) return 2;
   fresh_only(true);
   fresh_only(false);
+  for (bool full:{false,true})
+    for (bool gateway:{false,true}) shared_exact_allocations(full,gateway);
   resume_denials();
   limited_authority();
+  exact_cut_continuity(false);
+  exact_cut_continuity(true);
   fixed_allocations(false);
   fixed_allocations(true);
   reconcile_new_split();

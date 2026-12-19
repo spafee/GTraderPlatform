@@ -37,7 +37,7 @@ std::string binding(const LeasedCounterConfigV1& config) {
     for (int shift=56;shift>=0;shift-=8) key.push_back(static_cast<char>(field>>shift));
   }
   if (config.directory->range().pooled!=bool(config.parents) ||
-      (config.parents && !config.parents->fits(*config.directory))) return {};
+      (config.parents && !config.parents->fits_fixed_orders(*config.directory))) return {};
   key.append(config.directory->binding());
   if (config.parents) key.append(config.parents->binding());
   return key;
@@ -162,14 +162,14 @@ CounterDispatchV1 LeasedCounterV1::try_command(const Channel& channel,Word term,
   if (!directory_->matches(command,original,parents_.get())) return CounterDispatchV1::Rejected;
   const auto slot=command.plan.order_id-directory_->range().first_order;
   const auto result=end_.dispatch(channel,term,source,command,timing,now_ns,&references_[slot],
-                                  original,directory_->range().dense);
+                                  original,&directory_->range());
   if (result==CounterDispatchV1::Applied) reference=original;
   return result;
 }
 
 CounterDispatchV1 LeasedCounterV1::try_report(const MemoryScopeV1& source,
                                               const MemoryRouteFactV1& report) noexcept {
-  if (!local()) return CounterDispatchV1::Fenced;
-  return end_.try_report(source,report);
+  if (!local() || !directory_) return CounterDispatchV1::Fenced;
+  return end_.report(source,report,parents_.get(),directory_->range().first_order);
 }
 } // namespace gtrader::execution_projection

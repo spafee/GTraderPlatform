@@ -106,6 +106,7 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
   window_.late=0;
   window_.through=venue_.last_source_;
   term_=next_term;
+  sparse_floor_=last_quote;
   last_quote_=last_quote;
   venue_.quote_barrier_=quote_barrier;
   venue_.observe(receiver_barrier_ns);
@@ -130,7 +131,7 @@ Dispatch FencedCounterV1::try_command(const Channel& bound,Word claimed_term,
 
 Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
     const MemoryScopeV1& source,const Fact& command,const MemoryDispatchTimeV1& timing,
-    Word now_ns,Word* recorded,Word reference,bool dense) noexcept {
+    Word now_ns,Word* recorded,Word reference,const CounterReferenceRangeV1* range) noexcept {
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
@@ -154,9 +155,17 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
     isolated_=true;
     return Dispatch::Isolated;
   }
-  if (dense && command.plan.risk_token!=venue_.order_count_+1) {
-    isolated_=true;
-    return Dispatch::Rejected;
+  // The directory checked the encoding. Check the same sequence constraints
+  // as cold replay here, inside the turn and after recognizing duplicates.
+  if (range) {
+    const auto count=venue_.order_count_;
+    const auto order=command.plan.order_id;
+    if (command.plan.risk_token!=count+1 ||
+        (!range->dense && (order-range->first_order<sparse_floor_ ||
+                          (count && order<=venue_.orders_[count-1].submit.plan.order_id)))) {
+      isolated_=true;
+      return Dispatch::Rejected;
+    }
   }
   // Submit, acceptance, cancel request, cancel confirmation, and at most
   // one fill per lot. Subtract first so even an oversized request is safe.
@@ -193,7 +202,12 @@ Dispatch FencedCounterV1::receive(const Channel& channel,Word term,Word now_ns,
   return Dispatch::Applied;
 }
 
-Dispatch FencedCounterV1::try_report(const MemoryScopeV1& source,const Fact& report) noexcept {
+Dispatch FencedCounterV1::try_report(const MemoryScopeV1& source,const Fact& fact) noexcept {
+  return report(source,fact,nullptr,0);
+}
+
+Dispatch FencedCounterV1::report(const MemoryScopeV1& source,const Fact& report,
+    const CounterParentAllocationV1* parents,Word first_order) noexcept {
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
@@ -209,7 +223,13 @@ Dispatch FencedCounterV1::try_report(const MemoryScopeV1& source,const Fact& rep
     isolated_=true;
     return Dispatch::Rejected;
   }
-  return append(report);
+  const auto result=append(report);
+  // Direct leased commands have no owner applying reports. The first
+  // nonintegral fill requires evidence. Account for it before closing new
+  // risk, under the same turn. Replays and protection remain available.
+  if (result==Dispatch::Applied && report.kind==Kind::Fill && parents &&
+      !parents->exact_fill(report.plan.order_id-first_order,report.lots)) isolated_=true;
+  return result;
 }
 
 } // namespace gtrader::execution_projection

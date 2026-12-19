@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution_projection {
@@ -74,6 +75,11 @@ public:
   // A gateway with a fixed order quantity also checks that quantity.
   [[nodiscard]] bool fits(const CounterStrategyDirectoryV1&,
                           std::optional<Word> lots=std::nullopt) const noexcept;
+  // The direct receiver has a directory but no strategy object. All
+  // children must be compatible with the same fixed-size recovery rule.
+  [[nodiscard]] bool fits_fixed_orders(const CounterStrategyDirectoryV1& directory) const noexcept {
+    return fits(directory,children_.front().lots);
+  }
   [[nodiscard]] std::size_t parent_count() const noexcept { return parents_.size(); }
   // Bounded lookup in immutable memory. The returned record describes the
   // entire run. Its slot is the first slot, not necessarily the queried slot.
@@ -94,9 +100,22 @@ public:
   // result stops new risk until a fresh cut supplies the missing evidence.
   [[nodiscard]] bool attribute(Word slot,Word lots,Working&) const noexcept;
 private:
+  friend class CounterRecoveryV1;
+  friend class FencedCounterV1;
+  // During recovery the sealed plan identifies a whole fill. Only exact
+  // partials need a shared result per (first slot of run, fill quantity).
+  using ExactPartials=std::map<std::pair<Word,Word>,std::vector<Share>>;
+  [[nodiscard]] std::optional<Projection> project_impl(std::span<const Order>,
+      std::span<const CounterTradeV1>,std::span<const Evidence>,Working*,ExactPartials*) const;
+  [[nodiscard]] bool exact_fill(Word slot,Word lots) const noexcept;
   struct IssuedChild {
     Child terms;
-    Word lots;
+    Word lots,step; // Smallest positive execution with integral shares.
+    bool exact(Word amount) const noexcept { return amount && amount<=lots && amount%step==0; }
+    Word portion(const Share& share,Word amount) const noexcept {
+      // Only for exact amounts. Divide first so the product fits the share.
+      return (share.lots/(lots/step))*(amount/step);
+    }
     bool operator==(const IssuedChild&) const=default;
   };
   std::vector<Parent> parents_;

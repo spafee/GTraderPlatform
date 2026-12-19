@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include "memory_thread_io.hpp"
 #include <gtrader/execution_projection/leased_counter_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
@@ -9,6 +10,8 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
+#include <string_view>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -315,6 +318,162 @@ void empty_recovery_barriers(Config config) {
   check("receiver-retry-caught-up",first_quote,110,Result::Applied,110,true);
 }
 
+Fact submission(std::uint64_t quote,std::uint64_t slot,std::uint64_t token) {
+  auto f=order;
+  f.quote_sequence=quote;
+  f.event_id+=slot;
+  f.plan.intent_id+=quote-1;
+  f.plan.plan_id+=slot;
+  f.plan.order_id+=slot;
+  f.plan.reservation_id+=slot;
+  f.plan.risk_token=token;
+  return f;
+}
+
+// A skipped local decision can leave a hole in the slot sequence. It
+// cannot skip a successful risk token or move a later slot backwards.
+void sparse_order_sequence(Config config) {
+  const auto run=[&](const char* name,std::uint64_t first_token,std::uint64_t next_slot,
+                     std::uint64_t next_token) {
+    auto trial=config;
+    trial.path/=name;
+    const auto id=End::provision(trial).value();
+    End end(trial,id,2,16);
+    const auto channel=end.activate(end.cut().value(),0,1,0,100);
+    assert(channel);
+    const auto send=[&](const Fact& command,Result expected) {
+      const auto original=trial.directory->reference(command,0,alpha).value();
+      std::uint64_t ref=original;
+      const auto q=command.quote_sequence;
+      assert(end.try_command(*channel,1,scope,command,original,ref,
+                             {99+q,100+q,104+q,10},110)==expected);
+      assert(ref==(expected==Result::Applied ? original : 0));
+    };
+    const auto first=submission(3,1,first_token);
+    const bool valid=first_token==1 && next_slot>1 && next_token==2;
+    if (first_token==1) {
+      send(first,Result::Applied);
+      send(first,Result::Replay);
+      send(submission(5,next_slot,next_token),valid ? Result::Applied : Result::Rejected);
+      send(first,Result::Replay);
+    } else send(first,Result::Rejected);
+    if (!valid) send(submission(6,4,first_token==1 ? 2 : 1),Result::Isolated);
+    assert(end.revoke(*channel));
+    const auto cut=end.cut().value();
+    const auto accepted=valid ? 2U : first_token==1 ? 1U : 0U;
+    assert(cut.isolated==!valid && cut.orders==accepted && cut.facts==accepted &&
+           cut.reserved==4*accepted && cut.last_quote==(valid ? 5U : first_token==1 ? 3U : 0U));
+  };
+  run("sparse-gap",1,3,2);
+  run("sparse-backward",1,0,2);
+  run("sparse-first-token",2,3,2);
+  run("sparse-next-token",1,3,3);
+}
+
+// A replacement cannot know which empty sparse slots the old owner used
+// for local risk refusals. Quiet quotes in its own term consume no slots.
+void empty_handoff_slots(Config config) {
+  const auto run=[&](const char* name,bool dense,std::uint64_t slot,Result expected) {
+    auto trial=config;
+    trial.path/=name;
+    test::MemoryFixture f;
+    auto r=trial.directory->range();
+    r.dense=dense;
+    trial.directory=CounterStrategyDirectoryV1::make(r,3,7,std::array{alpha,beta},f.slots);
+    const auto id=End::provision(trial).value();
+    {
+      End old(trial,id,2,16);
+      const auto live=old.activate(old.cut().value(),0,1,2,102);
+      assert(live && old.revoke(*live));
+    }
+    End end(trial,id,2,16);
+    auto proof=empty(id,1,2);
+    proof.issued_strategy_binding=trial.directory->binding();
+    const auto channel=end.recover_empty(end.cut().value(),proof,2);
+    assert(channel);
+    const auto send=[&](const Fact& command,Result result) {
+      const auto original=trial.directory->reference(command,0,alpha).value();
+      const auto q=command.quote_sequence;
+      std::uint64_t ref=original;
+      assert(end.try_command(*channel,2,scope,command,original,ref,
+                             {99+q,100+q,104+q,10},110)==result);
+      assert(ref==(result==Result::Applied ? original : 0));
+    };
+    const auto first=submission(5,slot,1);
+    send(first,expected);
+    if (expected==Result::Applied) {
+      send(submission(6,slot+1,2),Result::Applied);
+      send(first,Result::Replay);
+    }
+    assert(end.revoke(*channel));
+    const auto cut=end.cut().value();
+    if (expected==Result::Applied)
+      assert(!cut.isolated && cut.last_quote==6 && cut.orders==2 && cut.reserved==8);
+    else assert(cut.isolated && cut.last_quote==2 && !cut.facts && !cut.orders && !cut.reserved);
+  };
+  run("empty-sparse-retired",false,1,Result::Rejected);
+  run("empty-sparse-next",false,2,Result::Applied);
+  run("empty-dense-next",true,0,Result::Applied);
+}
+
+// A raw leased receiver has no in-memory owner to notice an ambiguous
+// allocation. Book the fill once and keep accepting protective messages.
+void pooled_partial_report(Config config,bool dense,bool exact) {
+  using A=CounterParentAllocationV1;
+  test::MemoryFixture f;
+  auto r=config.directory->range();
+  r.pooled=true;
+  r.dense=dense;
+  config.directory=CounterStrategyDirectoryV1::make(r,3,7,std::array{alpha,beta},f.slots);
+  config.parents=A::make(std::array{A::Parent{1,alpha,4},A::Parent{2,beta,4}},
+      std::array{A::Child{0,beta,{{1,2},{2,2}}},A::Child{1,alpha,{{1,2},{2,2}}}});
+  config.path/=dense ? (exact ? "dense-exact" : "dense-odd") :
+                       (exact ? "sparse-exact" : "sparse-odd");
+  const auto id=End::provision(config).value();
+  End end(config,id,2,16);
+  const auto live=end.activate(end.cut().value(),0,1,0,100);
+  const auto first=r.first_ref+1;
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr;
+  const bool inject=trace && dense && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
+  std::uint64_t ref{};
+  test::memory_window(trace,dense ? "GTRADER_HOT_BEGIN:leased_dense\n" :
+                                  "GTRADER_HOT_BEGIN:leased_sparse\n");
+  assert(live && end.try_command(*live,1,scope,order,first,ref,first_quote,105)==Result::Applied &&
+         ref==first);
+  auto partial=fill;
+  partial.lots=exact ? 2 : 1;
+  assert(end.try_report(scope,partial)==Result::Applied);
+  if (inject) {
+    const int fd=::open("/dev/null",O_WRONLY);
+    assert(fd>=0 && !::close(fd));
+  }
+  assert(end.try_report(scope,partial)==Result::Replay);
+  assert(end.try_command(*live,1,scope,order,first,ref,first_quote,106)==Result::Replay && !ref);
+  const auto second=submission(2,1,2);
+  const auto original=config.directory->reference(second,0,alpha).value();
+  assert(end.try_command(*live,1,scope,second,original,ref,{101,102,106,10},106)==
+         (exact ? Result::Applied : Result::Isolated));
+  assert(ref==(exact ? original : 0));
+  if (!exact) {
+    const Fact cancel{0,Kind::CancelRequest,plan,1,0,91,0,91};
+    const Fact ack{0,Kind::Cancelled,plan,1,3,1002,0,91,3};
+    const Fact late{0,Kind::Fill,plan,1,4,1003,21554,0,1,99};
+    assert(end.try_command(*live,1,scope,cancel,first,ref,{},107)==Result::Applied && ref==first);
+    assert(end.try_report(scope,ack)==Result::Applied);
+    assert(end.try_report(scope,late)==Result::Applied);
+    assert(end.try_report(scope,late)==Result::Replay);
+    assert(end.try_command(*live,1,scope,second,original,ref,{101,102,106,10},108)==
+           Result::Isolated && !ref);
+  }
+  test::memory_window(trace,dense ? "GTRADER_HOT_END:leased_dense\n" :
+                                  "GTRADER_HOT_END:leased_sparse\n");
+  assert(end.revoke(*live));
+  const auto cut=end.cut().value();
+  assert(cut.position==2 && cut.isolated==!exact);
+  if (exact) assert(cut.orders==2 && cut.facts==3 && cut.reserved==6 && cut.last_quote==2);
+  else assert(cut.orders==1 && cut.facts==5 && !cut.reserved && cut.last_quote==1);
+}
+
 void pooled_order_and_issuer_continuity(Config config) {
   using A=CounterParentAllocationV1;
   test::MemoryFixture f;
@@ -328,6 +487,11 @@ void pooled_order_and_issuer_continuity(Config config) {
   assert(config.parents && !End::provision(config));
   config.parents=A::make(parents,std::array{A::Child{r.slots,beta,{{1,2},{2,2}}}});
   assert(config.parents && !End::provision(config));
+  // Every planned slot must be recoverable under one fixed order size,
+  // including a later child that hasn't been submitted yet.
+  config.parents=A::make(parents,
+      std::array{A::Child{0,beta,{{1,2},{2,2}}},A::Child{1,alpha,{{1,1},{2,1}}}});
+  assert(config.parents && config.parents->fits(*config.directory) && !End::provision(config));
   config.parents=A::make(parents,
       std::array{A::Child{0,beta,{{1,2},{2,2}}},A::Child{1,alpha,{{1,2},{2,2}}}});
   const auto id=End::provision(config).value();
@@ -339,15 +503,7 @@ void pooled_order_and_issuer_continuity(Config config) {
   End end(config,id,2,16);
   const auto live=end.activate(end.cut().value(),0,1,0,100);
   assert(live);
-  Fact second=order;
-  ++second.quote_sequence;
-  ++second.event_id;
-  auto& p=second.plan;
-  ++p.intent_id;
-  ++p.plan_id;
-  ++p.order_id;
-  ++p.reservation_id;
-  ++p.risk_token;
+  const auto second=submission(2,1,2);
   std::uint64_t ref{};
   // The number alone cannot detect a lost first order. Check rank
   // atomically at the final receiver before allowing the second.
@@ -412,12 +568,20 @@ void competing_processes(Config config) {
 }
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
+  const std::string_view mode=argc==2 ? argv[1] : "";
+  if (argc!=1 && (argc!=2 || (mode!="--raw-split" && mode!="--raw-ambiguous"))) return 2;
   ::alarm(30);
   char dir[]="/tmp/gtrader-leased-counter-XXXXXX";
   assert(::mkdtemp(dir));
   const auto root=std::filesystem::canonical(dir);
-  Config config{root/"binding",scope,8,55,directory()};
+  Config config{root,scope,8,55,directory()};
+  if (argc==2) {
+    for (bool dense:{false,true}) pooled_partial_report(config,dense,mode=="--raw-split");
+    std::filesystem::remove_all(root);
+    return 0;
+  }
+  config.path=root/"binding";
   binding(config);
   config.path=root/"changes";
   cut_changes(config);
@@ -431,6 +595,10 @@ int main() {
   local_handoff_quote_barrier(config);
   config.path=root;
   empty_recovery_barriers(config);
+  sparse_order_sequence(config);
+  empty_handoff_slots(config);
+  for (bool dense:{false,true})
+    for (bool exact:{false,true}) pooled_partial_report(config,dense,exact);
   config.path=root/"pooled";
   pooled_order_and_issuer_continuity(config);
   config.path=root/"competition";

@@ -294,15 +294,23 @@ class CounterRecoveryV1 {
   using Allocation=CounterParentAllocationV1;
   std::shared_ptr<const Allocation::Projection> projection_;
   std::shared_ptr<const Allocation> parents_;
+  Allocation::ExactPartials exact_partials_;
   struct Assignment { std::string venue; CounterStrategyInstanceV1 strategy; std::uint64_t slot; };
   std::map<CounterClientKeyV1,Assignment> assignments_;
+  struct ByTradeId {
+    bool operator()(const CounterTradeV1& a,const CounterTradeV1& b) const noexcept {
+      return a.trade_id<b.trade_id;
+    }
+  };
   struct Fill {
-    CounterTradeV1 trade;
     MemoryRouteFactV1 fact;
     const Assignment* assignment{};
   };
   CounterAccountCutV1 cut_;
-  std::map<std::string,Fill> fills_;
+  // Own the unchanged query row once. Identity selects the candidate,
+  // then find_fill checks every field before any replay or allocation.
+  std::map<CounterTradeV1,Fill,ByTradeId> fills_;
+  [[nodiscard]] const Fill* find_fill(const CounterTradeV1&) const noexcept;
   std::atomic<bool> ready_{};
 public:
   explicit CounterRecoveryV1(CounterAuthorityV1& authority) :authority_(authority) {}

@@ -9,6 +9,9 @@
 
 namespace gtrader::execution_projection {
 
+class CounterParentAllocationV1;
+struct CounterReferenceRangeV1;
+
 enum class CounterDispatchV1 : std::uint8_t { Applied,Replay,Fenced,Busy,Rejected,Isolated };
 
 // Offline, one final receiver per scope. The controller binds a fresh channel
@@ -88,12 +91,17 @@ private:
   // Optional preallocated external reference belongs to this same turn.
   [[nodiscard]] CounterDispatchV1 dispatch(const Channel&,Word,const MemoryScopeV1&,
       const MemoryRouteFactV1&,const MemoryDispatchTimeV1&,Word now_ns,
-      Word* recorded,Word reference,bool dense=false) noexcept;
+      Word* recorded,Word reference,const CounterReferenceRangeV1* range=nullptr) noexcept;
+  [[nodiscard]] CounterDispatchV1 report(const MemoryScopeV1&,const MemoryRouteFactV1&,
+      const CounterParentAllocationV1* parents,Word first_order) noexcept;
   struct Turn;
   SimulatedCounterV1 venue_;
   SimulatedCounterV1::ReportWindow window_;
   const Word receiver_;
   Word term_{},last_quote_{};
+  // Sparse slots retired before this grant. Quiet quotes in the current
+  // term can advance last_quote_ without spending another slot.
+  Word sparse_floor_{};
   // Minimum time for the next grant, never the current queue's cutoff.
   Word last_feed_ns_{};
   bool active_{},isolated_{};

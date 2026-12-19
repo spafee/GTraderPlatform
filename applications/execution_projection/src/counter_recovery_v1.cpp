@@ -516,8 +516,8 @@ struct CounterSendFenceV1::Grant {
         receiver->previous_term>a.receiver_restart->previous_term)) return false;
     if (trade_id_rule!=a.trade_id_rule || bool(directory)!=bool(a.strategy_directory) ||
         (directory && *directory!=*a.strategy_directory)) return false;
-    // Equal totals do not identify the owner of an indivisible execution.
-    // Use the original plan and the exact reconciled split for each trade,
+    // The immutable plan and the verified fills below fix every integral
+    // split. Only indivisible executions need an assignment by trade ID,
     // including a verified projection whose final receiver failed to bind.
     if (bool(parents)!=bool(replacement.parents) ||
         (parents && *parents!=*replacement.parents)) return false;
@@ -768,7 +768,8 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       parents_=a.parent_allocation;
       std::span<const Allocation::Evidence> evidence;
       if (a.parent_fills) evidence=a.parent_fills->fills;
-      auto projection=parents_->project(children,q.trades,evidence,gateway ? &working : nullptr);
+      auto projection=parents_->project_impl(children,q.trades,evidence,
+                                             gateway ? &working : nullptr,&exact_partials_);
       if (!projection) return Result::StateMismatch;
       projection_=std::make_shared<const Allocation::Projection>(std::move(*projection));
     }
@@ -785,7 +786,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
         return Result::StateMismatch;
       owner_of_fill=&allocation->second;
     }
-    fills_.emplace(it->second->trade_id,Fill{*it->second,f,owner_of_fill});
+    if (!fills_.emplace(*it->second,Fill{f,owner_of_fill}).second) return Result::StateMismatch;
   }
   session.funded_submissions=std::min<Word>(*allowance,owner.slots_.size());
   session.restore_from_gateway=gateway!=nullptr;
@@ -955,11 +956,21 @@ std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations
   return child->shares;
 }
 
+const CounterRecoveryV1::Fill* CounterRecoveryV1::find_fill(const CounterTradeV1& trade) const noexcept {
+  const auto found=fills_.find(trade);
+  return found!=fills_.end() && found->first==trade ? &found->second : nullptr;
+}
+
 std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
   if (!account_cut(account) || !projection_) return {};
-  const auto it=fills_.find(trade.trade_id);
-  if (it==fills_.end() || it->second.trade!=trade) return {};
+  const auto* fill=find_fill(trade);
+  if (!fill || !fill->assignment) return {};
+  const auto* child=parents_->child(fill->assignment->slot);
+  if (!child) return {};
+  if (trade.lots==fill->fact.plan.lots) return child->shares;
+  const auto exact=exact_partials_.find({child->slot,trade.lots});
+  if (exact!=exact_partials_.end()) return exact->second;
   const auto found=projection_->trades.find(trade.trade_id);
   if (found==projection_->trades.end()) return {};
   return found->second;
@@ -977,16 +988,15 @@ std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
   if (!account_cut(account) || projection_) return {};
-  const auto found=fills_.find(trade.trade_id);
-  if (found==fills_.end() || found->second.trade!=trade || !found->second.assignment) return {};
-  return found->second.assignment->strategy;
+  const auto* fill=find_fill(trade);
+  if (!fill || !fill->assignment) return {};
+  return fill->assignment->strategy;
 }
 
 std::optional<MemoryRouteFactV1> CounterRecoveryV1::known_fill(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
   if (!account_cut(account)) return {};
-  const auto it=fills_.find(trade.trade_id);
-  if (it!=fills_.end() && it->second.trade==trade) return it->second.fact;
+  if (const auto* fill=find_fill(trade)) return fill->fact;
   return {};
 }
 } // namespace gtrader::execution_projection
