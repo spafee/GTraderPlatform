@@ -145,7 +145,12 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
       return false;
     if (a.parent_fills && (a.parent_fills->fills.empty() || a.parent_fills->cut!=a.cut ||
         a.parent_fills->parent_binding!=a.issued_parent_binding)) return false;
-  } else if (a.parent_orders!=0 || !a.issued_parent_binding.empty() || a.parent_fills)
+    if (const auto& grant=a.parent_continuation; grant &&
+        (grant->parent_binding!=a.issued_parent_binding || grant->strategy!=a.strategy ||
+         grant->cut!=a.cut || grant->exclusive_epoch!=a.exclusive_epoch ||
+         grant->last_quote!=a.last_quote || grant->quote_barrier!=a.quote_barrier)) return false;
+  } else if (a.parent_orders!=0 || !a.issued_parent_binding.empty() || a.parent_fills ||
+             a.parent_continuation)
     return false;
   if (const auto& batch=a.final_cancel_rejections; batch &&
       (!batch->complete || batch->account!=k || batch->cut!=a.cut || batch->by_request.empty()))
@@ -446,10 +451,13 @@ struct CounterSendFenceV1::Grant {
   std::optional<CounterAuthorityV1::ReceiverRestart> receiver;
   std::vector<Identity> identities;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
+  std::shared_ptr<const CounterParentAllocationV1> parents;
+  std::shared_ptr<const CounterParentAllocationV1::Projection> allocations;
   CounterTradeIdRuleV1 trade_id_rule;
   std::map<std::string,Word> extended;
 
-  Grant(const Projection& model,const Session& session)
+  Grant(const Projection& model,const Session& session,
+        std::shared_ptr<const CounterParentAllocationV1::Projection> splits)
       :last_quote(session.quote_base),barrier(session.quote_barrier),
        routes(session.routes),account(model.a.account),strategy(model.a.strategy),
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
@@ -457,7 +465,8 @@ struct CounterSendFenceV1::Grant {
        margin(model.a.margin_per_lot),fee(*model.a.fee_per_lot),
        settlement(model.a.required_settlement),
        receiver(model.a.receiver_restart),
-       directory(model.a.strategy_directory),trade_id_rule(model.a.trade_id_rule),
+       directory(model.a.strategy_directory),parents(model.a.parent_allocation),
+       allocations(std::move(splits)),trade_id_rule(model.a.trade_id_rule),
        extended(model.a.extended_trade_ids) {
     identities.reserve(model.routes.size());
     for (const auto& r:model.routes)
@@ -474,7 +483,7 @@ struct CounterSendFenceV1::Grant {
     return true;
   }
 
-  bool covered_by(const Projection& model,const Session& next) const {
+  bool covered_by(const Projection& model,const Session& next,const Grant& replacement) const {
     const auto& a=model.a;
     // The checked ledger remains mandatory even after a failed final bind.
     if (receiver && (!a.receiver_restart ||
@@ -483,6 +492,19 @@ struct CounterSendFenceV1::Grant {
         receiver->previous_term>a.receiver_restart->previous_term)) return false;
     if (trade_id_rule!=a.trade_id_rule || bool(directory)!=bool(a.strategy_directory) ||
         (directory && *directory!=*a.strategy_directory)) return false;
+    // Equal totals do not identify the owner of an indivisible execution.
+    // Use the original plan and the exact reconciled split for each trade,
+    // including a verified projection whose final receiver failed to bind.
+    if (bool(parents)!=bool(replacement.parents) ||
+        (parents && *parents!=*replacement.parents)) return false;
+    if (allocations) {
+      if (!replacement.allocations) return false;
+      const auto& trades=replacement.allocations->trades;
+      for (const auto& [id,shares]:allocations->trades) {
+        const auto it=trades.find(id);
+        if (it==trades.end() || it->second!=shares) return false;
+      }
+    }
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
         a.config_version!=version || a.max_lots!=maximum || a.opening.balance!=opening ||
         a.required_settlement!=settlement ||
@@ -659,9 +681,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     gateway=receiver->prepare(a);
     if (!gateway) return Result::Unavailable;
   }
-  // A restored split confirms a historical allocation. Resuming the parent
-  // requires live execution state and separate authority outside this adapter.
-  if (a.parent_allocation && gateway) return Result::Unavailable;
+  if (a.parent_allocation && gateway && !a.parent_continuation) return Result::Unavailable;
   session.dense=a.strategy_directory && a.strategy_directory->range().dense;
   if (session.dense && session.undersized_order) return Result::ScopeMismatch;
   session.query_only=!gateway && a.strategy_directory;
@@ -680,6 +700,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (local && !model.prefix(counter,local->facts())) return Result::PrefixConflict;
   if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
   cut_={a.account,a.cut,*q.position,*q.funds,*allowance};
+  Allocation::Working working;
   if (a.strategy_directory) {
     std::vector<Allocation::Order> children;
     if (a.parent_allocation) children.reserve(model.routes.size());
@@ -702,9 +723,11 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
     if (a.parent_allocation) {
       parents_=a.parent_allocation;
-      projection_=a.parent_fills ? parents_->project(children,q.trades,a.parent_fills->fills)
-                                 : parents_->project(children,q.trades);
-      if (!projection_) return Result::StateMismatch;
+      std::span<const Allocation::Evidence> evidence;
+      if (a.parent_fills) evidence=a.parent_fills->fills;
+      auto projection=parents_->project(children,q.trades,evidence,gateway ? &working : nullptr);
+      if (!projection) return Result::StateMismatch;
+      projection_=std::make_shared<const Allocation::Projection>(std::move(*projection));
     }
   }
   for (const auto& f:counter.facts()) if (f.kind==Kind::Fill) {
@@ -739,6 +762,18 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
   }
   if (result==Result::Ready && gateway) {
+    if (const auto& mandate=a.parent_continuation) {
+      // Use the actual restored cursor. Sparse numbering also retires
+      // potentially denied candidates. All runs were charged in full at
+      // issue, so disjoint unused slots cannot spend any working lot.
+      if (mandate->first_slot!=owner.next_slot_ || mandate->end_slot<mandate->first_slot ||
+          mandate->end_slot>owner.slots_.size()) return Result::StateMismatch;
+      for (auto i=mandate->first_slot;i<mandate->end_slot;) {
+        const auto* run=parents_->child(i);
+        if (!run) return Result::StateMismatch;
+        i=run->slot+run->count;
+      }
+    }
     // A new login can reconcile historical instances, but may not mint
     // new references in another session's pre-issued interval.
     if (!sender_ || sender_->scope_!=a.scope ||
@@ -759,12 +794,12 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     std::unique_lock guard(sender_->lock_,std::try_to_lock);
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
     const auto prior=sender_->current_;
-    auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session);
+    auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session,projection_);
     if (local) grant->verified_prefix=session.prefix_size;
     if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
     Handoff handoff(prior ? prior->link.get() : nullptr);
     if (!handoff.close()) return Result::Claimed;
-    if (prior && !prior->covered_by(model,session)) return Result::StateMismatch;
+    if (prior && !prior->covered_by(model,session,*grant)) return Result::StateMismatch;
     // The issuer fixes which ledger to use. Only a successful acquisition
     // establishes a new minimum term. A failed guess must not advance it.
     if (grant->receiver)
@@ -785,8 +820,12 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       }
     }
     if (!staging.target) return Result::Unavailable;
-    const auto permit=owner.connect_gateway(counter,true,a.strategy_directory,std::move(references));
+    const auto permit=owner.connect_gateway(counter,true,a.strategy_directory,std::move(references),parents_);
     if (!permit) return Result::Unavailable;
+    if (a.parent_continuation) {
+      session.gateway->parent_end=a.parent_continuation->end_slot;
+      session.gateway->working_parents=std::move(working);
+    }
     staging.publish();
     if (receiver) {
       auto channel=receiver->recover(a);

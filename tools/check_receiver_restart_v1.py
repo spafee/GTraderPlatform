@@ -1,4 +1,4 @@
-"""Check the owner and both receiver threads of one forced-restart run."""
+"""Check the owner and both receiver threads of ordinary and pooled forced restarts."""
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +14,7 @@ windows = (
 )
 
 
-def check(binary, inject):
+def check(binary, mode, inject, expected):
     env = dict(os.environ, GTRADER_TRACE_HOT_PATH="1")
     env.pop("GTRADER_TRACE_HOT_PATH_INJECT_IO", None)
     if inject:
@@ -23,26 +23,34 @@ def check(binary, inject):
         output = Path(temp) / "trace"
         subprocess.run(
             ["strace", "-ff", "-qq", "-s", "256", "-o", str(output),
-             "-e", "trace=all", binary, "--restart"],
+             "-e", "trace=all", binary, mode],
             env=env, capture_output=True, timeout=30, check=True)
         traces = {p: p.read_text(errors="replace") for p in output.parent.glob("trace.*")}
         marked = {p for p, log in traces.items() if "GTRADER_HOT_" in log}
-        if len(marked) != len(windows):
-            raise TraceViolation("expected exactly three marked threads")
-        for labels in windows:
+        if len(marked) != len(expected):
+            raise TraceViolation("unexpected number of marked threads")
+        for labels in expected:
             (thread,) = [p for p in marked if "GTRADER_HOT_BEGIN:" + labels[0] in traces[p]]
             marked.remove(thread)
             check_trace_files([thread], expected_windows=labels)
 
 
-if __name__ == "__main__":
-    check(sys.argv[1], False)
-    print("PASS: six syscall-free windows on three threads")
+def verify(binary, mode, expected, injected_window):
+    check(binary, mode, False, expected)
+    print("PASS:", mode, sum(map(len, expected)), "syscall-free windows on", len(expected), "threads")
     try:
-        check(sys.argv[1], True)
+        check(binary, mode, True, expected)
     except TraceViolation as error:
-        if "/dev/null" not in str(error) or "restart_receive_cancel" not in str(error):
+        if "/dev/null" not in str(error) or injected_window not in str(error):
             raise
-        print("PASS: negative control detected", error)
+        print("PASS:", mode, "negative control detected", error)
     else:
         sys.exit("injected IO escaped detection")
+
+
+if __name__ == "__main__":
+    for mode in ("--restart", "--parent-restart"):
+        verify(sys.argv[1], mode, windows, "restart_receive_cancel")
+    if len(sys.argv) == 3:
+        for mode in ("--split", "--ambiguous"):
+            verify(sys.argv[2], mode, (("parent_receive",), ("parent_apply",)), "parent_apply")

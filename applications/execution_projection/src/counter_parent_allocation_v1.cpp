@@ -177,9 +177,10 @@ bool Allocation::allows(Word slot,CounterStrategyInstanceV1 route,Word lots) con
 }
 
 std::optional<Allocation::Projection> Allocation::project(std::span<const Order> orders,
-    std::span<const CounterTradeV1> trades,std::span<const Evidence> evidence) const {
+    std::span<const CounterTradeV1> trades,std::span<const Evidence> evidence,Working* working) const {
   if (runtime::HotPathIoScopeV1::active() || evidence.size()>trades.size()) return {};
   Projection result;
+  Working partial;
   for (const auto& p:parents_)
     result.parents.emplace(p.parent_id,State{p,0,0,p.target_lots});
 
@@ -233,6 +234,11 @@ std::optional<Allocation::Projection> Allocation::project(std::span<const Order>
       executions.erase(group);
     }
     if (pending || !resolve(missing,unused,result)) return {};
+    if (working && order.working && order.filled && child.shares.size()>1) {
+      auto& rest=partial[order.slot];
+      rest.reserve(child.shares.size());
+      for (const auto& share:child.shares) rest.push_back(unused.at(share.parent_id));
+    }
     // Every planned lot is counted exactly once. Cancelled and rejected
     // residuals go back to remaining demand, never to a new command.
     for (const auto& s:child.shares) {
@@ -246,7 +252,47 @@ std::optional<Allocation::Projection> Allocation::project(std::span<const Order>
     }
   }
   if (!proofs.empty() || !executions.empty()) return {};
+  if (working) *working=std::move(partial);
   return result;
+}
+
+bool Allocation::attribute(Word slot,Word lots,Working& working) const noexcept {
+  const auto* issued=find(slot);
+  if (!issued || !lots || lots>issued->lots) return false;
+  const auto& shares=issued->terms.shares;
+  if (shares.size()==1) return true;
+  if (lots==issued->lots) return !working.contains(slot);
+  const auto divisor=std::gcd(issued->lots,lots);
+  const auto denominator=issued->lots/divisor;
+  const bool exact=std::ranges::all_of(shares,[&](const Share& share) {
+    return share.lots%denominator==0;
+  });
+  const auto it=working.find(slot);
+  // Children untouched at the cut start in exact proportions. As long
+  // as every later fill is exact, the unfilled balance stays proportional.
+  // The first nonintegral fill has multiple destinations and cannot be guessed.
+  if (it==working.end()) return exact;
+  auto& rest=it->second;
+  if (rest.size()!=shares.size()) return false;
+  if (exact) {
+    const auto debit=[&](std::size_t i) {
+      return (shares[i].lots/denominator)*(lots/divisor);
+    };
+    for (std::size_t i=0;i<rest.size();++i) if (debit(i)>rest[i]) return false;
+    for (std::size_t i=0;i<rest.size();++i) rest[i]-=debit(i);
+    return true;
+  }
+  // With prior nonproportional assignments a single parent may remain,
+  // or this fill may consume all balances. Otherwise evidence is required.
+  Word available=0;
+  std::size_t positive=0;
+  for (auto amount:rest) {
+    available+=amount;
+    positive+=amount!=0;
+  }
+  if (available<lots || (available!=lots && positive!=1)) return false;
+  for (auto& amount:rest) if (amount) amount=available-lots;
+  return true;
 }
 
 } // namespace gtrader::execution_projection

@@ -91,7 +91,8 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut
 // Only the receiver's own blank venue may hold a reconciled gateway.
 // connect_gateway checks the full order and report capacities before use.
 SimulatedCounterV1* LeasedCounterV1::prepare(const CounterAuthorityV1& a) noexcept {
-  if (!control() || observed_term_ || parents_ || !a.receiver_restart || !a.strategy_directory ||
+  if (!control() || observed_term_ || !a.receiver_restart || !a.strategy_directory ||
+      bool(parents_)!=bool(a.parent_allocation) || (parents_ && *parents_!=*a.parent_allocation) ||
       *directory_!=*a.strategy_directory) return nullptr;
   const auto& proof=*a.receiver_restart;
   const auto before=end_.cut();
