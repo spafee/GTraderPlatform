@@ -39,7 +39,8 @@ public:
   // An uncertain write stops this writer. Reopen and reconcile before retry.
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact) noexcept;
   // The first successful binding reserves the queue for this writer for
-  // the session, including when empty. Replacing it requires cold recovery.
+  // the session, including when empty. Destroying the bound writer closes
+  // new risk but preserves in-flight protection until cold recovery.
   [[nodiscard]] MemorySidecarStepV1 consume_one(InMemoryExecutionV1& owner) noexcept;
   // Drain only the published prefix, without waiting to fill a group.
   // Stored means that every selected frame was verified before the first

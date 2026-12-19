@@ -146,6 +146,30 @@ struct ProtectedFixture : test::MemoryFixture {
   }
 };
 
+void a_retired_writer_closes_new_risk(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  SimulatedCounterV1 initial(session_scope,8,1,1);
+  assert(initial.fence_and_close({0,0,1,0,account}));
+  assert(owner.start_empty(initial,99)==Recovery::Ready);
+  std::thread worker([&] {
+    {
+      MemorySidecarV1 first(path,session_scope,Mode::CreateNew);
+      assert(first.consume_one(owner)==Step::Empty && !owner.sidecar_stopped());
+    }
+    assert(owner.sidecar_stopped() && !owner.sidecar_failed());
+    MemorySidecarV1 replacement(path,session_scope,Mode::RecoverExisting);
+    assert(replacement.healthy() && replacement.consume_one(owner)==Step::Unavailable);
+  });
+  worker.join();
+  assert(owner.sidecar_stopped() && !owner.sidecar_failed() && owner.healthy());
+  Fact out=events.front();
+  assert(owner.try_route(f.quote(1),105,out)==Status::SidecarStopped && out==Fact{});
+  assert(owner.remaining_quote_capacity()==f.strategy.max_sequence &&
+         !owner.pending() && !owner.delivered() && !owner.protected_slots() &&
+         owner.reserved_lots()==0 && owner.position_lots()==0 && !owner.order_progress(86));
+}
+
 void an_invalid_idle_writer_cannot_claim_the_only_consumer(const fs::path& directory) {
   ProtectedFixture f;
   for (const auto reason:{"missing","scope","ahead","replaced"}) {
@@ -894,8 +918,8 @@ void idle_failure_blocks_the_first_submit(const fs::path& path) {
   assert(!owner.delivered() && !owner.pending() && !owner.protected_slots());
 }
 
-void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& path,
-                                                             bool drained) {
+void a_closed_sidecar_preserves_gateway_protection(const fs::path& path,
+                                                  Status rejection,bool drained) {
   ProtectedFixture f;
   auto owner=f.session();
   SimulatedCounterV1 initial(session_scope,8,1,1),venue(session_scope,8,64,512);
@@ -903,12 +927,28 @@ void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& pa
   assert(owner.start_empty(initial,99)==Recovery::Ready);
   const auto permit=owner.bind_gateway(venue);
   assert(permit);
-  Fact first{},cancel{},next{};
-  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff);
+  const bool stopped=rejection==Status::SidecarStopped;
+  const bool bind_before_submit=stopped && !drained;
+  std::binary_semaphore bound{0},submitted{0};
   std::thread consumer([&] {
+    if (bind_before_submit) {
+      // Retire the idle binding with a live request still awaiting its first ACK.
+      {
+        MemorySidecarV1 writer(path,session_scope,Mode::CreateNew);
+        assert(writer.consume_one(owner)==Step::Empty);
+        bound.release();
+        assert(submitted.try_acquire_for(std::chrono::seconds(5)));
+        assert(writer.healthy() && !owner.sidecar_stopped() && owner.pending()==1);
+      }
+      MemorySidecarV1 replacement(path,session_scope,Mode::RecoverExisting);
+      assert(replacement.healthy() && replacement.consume_one(owner)==Step::Unavailable);
+      return;
+    }
+    assert(submitted.try_acquire_for(std::chrono::seconds(5)));
     if (drained) {
       MemorySidecarV1 writer(path,session_scope,Mode::CreateNew);
       assert(writer.consume_one(owner)==Step::Stored && writer.consume_one(owner)==Step::Empty);
+      if (stopped) return;
       const auto head=path.string()+".head";
       fs::rename(head,head+".away");
       assert(writer.facts().empty() && owner.sidecar_failed());
@@ -920,11 +960,20 @@ void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& pa
         [](void*,int) noexcept { errno=EIO; return -1; }});
     assert(writer.consume_one(owner)==Step::Failed && !writer.healthy());
   });
+  if (bind_before_submit) assert(bound.try_acquire_for(std::chrono::seconds(5)));
+  Fact first{},cancel{};
+  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff);
+  submitted.release();
   consumer.join();
   const unsigned delivered=drained ? 1 : 0;
-  assert(owner.sidecar_failed() && owner.delivered()==delivered && owner.pending()==1-delivered);
-  assert(owner.try_route(f.quote(2),106,next)==Status::SidecarFault && next==Fact{});
+  assert(owner.sidecar_failed()!=stopped && owner.sidecar_stopped()==stopped);
+  Fact next=first;
+  assert(owner.try_route(f.quote(2),106,next)==rejection && next==Fact{});
+  assert(owner.delivered()==delivered && owner.pending()==1-delivered &&
+         owner.remaining_quote_capacity()==f.strategy.max_sequence-1 &&
+         owner.reserved_lots()==4 && owner.protected_slots()==7 && !owner.order_progress(87));
   assert(owner.try_cancel(86,91,cancel)==Status::CancelRequested);
+  assert(owner.try_cancel(86,91,next)==Status::Replay && next==Fact{});
   Fact cancelled{0,Kind::Cancelled,first.plan,1,2,702,0,91,4};
   Fact late{0,Kind::Fill,first.plan,1,3,703,603,0,1,99};
   std::thread receiver([&] {
@@ -938,9 +987,14 @@ void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& pa
   receiver.join();
   assert(owner.try_report(session_scope,cancelled)==Status::ReportApplied);
   assert(owner.try_report(session_scope,late)==Status::ReportApplied);
+  assert(owner.try_report(session_scope,cancelled)==Status::Replay);
   assert(owner.try_report(session_scope,late)==Status::Replay);
-  assert(owner.reserved_lots()==3 && owner.position_lots()==1 && owner.pending()==4-delivered);
-  assert(owner.sidecar_failed() && owner.delivered()==delivered && owner.retire_gateway());
+  assert(owner.try_route(f.quote(2),108,next)==rejection && next==Fact{});
+  assert(owner.reserved_lots()==3 && owner.position_lots()==1 && owner.protected_slots()==3 &&
+         owner.pending()==4-delivered && owner.delivered()==delivered &&
+         owner.remaining_quote_capacity()==f.strategy.max_sequence-1);
+  assert(owner.sidecar_failed()!=stopped && owner.sidecar_stopped()==stopped &&
+         owner.healthy() && !owner.first_anomaly() && owner.retire_gateway());
 }
 } // namespace
 
@@ -957,6 +1011,7 @@ int main() {
   only_the_same_real_trading_day_can_reopen(dir/"day");
   assert(fs::create_directory(dir/"idle"));
   an_invalid_idle_writer_cannot_claim_the_only_consumer(dir/"idle");
+  a_retired_writer_closes_new_risk(dir/"retired");
   a_bound_writer_cannot_inject_another_prefix(dir/"bound");
   a_nonempty_first_binding_excludes_an_identical_writer(dir/"bound-pending");
   a_stalled_sync_cannot_release_the_queue_head(dir/"blocked");
@@ -971,8 +1026,10 @@ int main() {
   a_forked_copy_cannot_use_the_inherited_writer(dir/"fork");
   replaced_evidence_is_not_exposed(dir/"stale");
   a_failed_store_keeps_the_original_head(dir/"failed-head");
-  a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(dir/"failed-venue",false);
-  a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(dir/"drained-venue",true);
+  a_closed_sidecar_preserves_gateway_protection(dir/"failed-venue",Status::SidecarFault,false);
+  a_closed_sidecar_preserves_gateway_protection(dir/"drained-venue",Status::SidecarFault,true);
+  a_closed_sidecar_preserves_gateway_protection(dir/"stopped-pending",Status::SidecarStopped,false);
+  a_closed_sidecar_preserves_gateway_protection(dir/"stopped-drained",Status::SidecarStopped,true);
   idle_failure_blocks_the_first_submit(dir/"idle-venue");
   missing_or_wrong_scope_cannot_downgrade_to_an_empty_prefix(dir/"empty");
   assert(fs::create_directory(dir/"binding"));
