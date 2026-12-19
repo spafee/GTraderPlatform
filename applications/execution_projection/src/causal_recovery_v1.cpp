@@ -351,7 +351,7 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
         return abort(CausalRecoveryStatusV1::ReplayMismatch);
       if (record.prepared_status==trading_sim::RiskOmsStatusV1::Ready) {
         recovered_permits.emplace_back(Grc2RoutePermitV1(
-            causal[i],*business.admission,*business.hold));
+            causal[i],*business.admission,*business.hold,true));
       } else {
         recovered_permits.emplace_back(std::nullopt);
       }

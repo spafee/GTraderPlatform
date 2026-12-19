@@ -1,0 +1,429 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
+#include <gtrader/execution_projection/leased_counter_v1.hpp>
+#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fcntl.h>
+#include <new>
+#include <semaphore>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+
+namespace gtrader::test {
+extern thread_local bool count_owner_allocations;
+extern thread_local std::size_t owner_allocations,owner_deallocations;
+}
+
+namespace {
+using namespace gtrader;
+using namespace execution_projection;
+using Status=InMemoryExecutionStatusV1;
+using Fact=MemoryRouteFactV1;
+using Kind=MemoryRouteKindV1;
+using Mode=MemorySidecarOpenModeV1;
+using Step=MemorySidecarStepV1;
+constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+
+Fact report(const Fact& order,Kind kind,std::uint64_t sequence,
+            std::uint64_t lots=0,std::uint64_t cancel=0) {
+  return {0,kind,order.plan,order.quote_sequence,sequence,700+sequence,
+          kind==Kind::Fill ? 600+sequence : 0,cancel,lots,kind==Kind::Fill ? 99 : 0};
+}
+
+void verify_probe() {
+  using namespace gtrader::test;
+  constexpr std::align_val_t alignment{64};
+  count_owner_allocations=true;
+  void* volatile scalar=::operator new(16);
+  void* volatile array=::operator new[](16);
+  void* volatile aligned=::operator new(64,alignment);
+  void* volatile aligned_array=::operator new[](64,alignment);
+  ::operator delete(scalar);
+  ::operator delete[](array);
+  ::operator delete(aligned,alignment);
+  ::operator delete[](aligned_array,alignment);
+  count_owner_allocations=false;
+  assert(owner_allocations==4 && owner_deallocations==4);
+}
+
+void marker(std::string_view text) {
+  assert(::write(STDERR_FILENO,text.data(),text.size())==static_cast<ssize_t>(text.size()));
+}
+
+struct Pause {
+  std::binary_semaphore reached{0},proceed{0};
+  std::size_t syncs{};  // Storage thread only until joined.
+  void wait_for_owner() {
+    reached.release();
+    assert(proceed.try_acquire_for(std::chrono::seconds(10)));
+  }
+  void wait_for_storage() {
+    assert(reached.try_acquire_for(std::chrono::seconds(10)));
+  }
+  static int sync(void* context,int fd) noexcept {
+    auto& pause=*static_cast<Pause*>(context);
+    if (!pause.syncs++) pause.wait_for_owner();
+    return ::fsync(fd);
+  }
+};
+
+void drain_after_stall(const std::filesystem::path& path) {
+  test::MemoryFixture f;
+  InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
+      f.strategy,f.reference,MemoryProtectionV1{20241128,2,0});
+  SimulatedCounterV1 counter(scope,12,3,16);
+  assert(counter.fence_and_close({0,0,1,0,account}) && owner.start_empty(counter,99)==MemoryRecoveryV1::Ready);
+  std::array<Fact,13> expected{};
+  auto& first=expected[0];
+  auto& second=expected[1];
+  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff && first.plan.plan_id==86);
+  // A separate simulation has already drained its first order when its
+  // bound consumer detects a missing file. Exercise both owner paths under
+  // the same allocation and syscall probes, with all storage outside.
+  InMemoryExecutionV1 failed(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
+      f.strategy,f.reference,MemoryProtectionV1{20241128});
+  SimulatedCounterV1 empty(scope,12,3,16);
+  Fact sent{};
+  assert(empty.fence_and_close({0,0,1,0,account}) &&
+         failed.start_empty(empty,99)==MemoryRecoveryV1::Ready);
+  assert(failed.try_route(f.quote(1),105,sent)==Status::HandedOff);
+  Pause pause;
+  std::thread storage([&] {
+    {
+      const auto other=path.string()+".idle";
+      MemorySidecarV1 writer(other,scope,Mode::CreateNew);
+      assert(writer.consume_one(failed)==Step::Stored && !failed.pending());
+      std::filesystem::rename(other,other+".old");
+      assert(!writer.healthy() && writer.consume_one(failed)==Step::Failed);
+    }
+    {
+      MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&pause,nullptr,Pause::sync});
+      for (std::size_t i=0;i<expected.size();++i) {
+        assert(writer.consume_one(owner)==Step::Stored);
+        // Stop once just above low water, then again after reaching it.
+        if (i==9 || i==10) pause.wait_for_owner();
+      }
+      assert(writer.consume_one(owner)==Step::Empty && writer.healthy());
+    }
+    MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
+    const auto saved=reopened.facts();
+    assert(reopened.healthy() && saved.size()==expected.size());
+    for (std::size_t i=0;i<saved.size();++i) {
+      auto item=expected[i];
+      item.delivery_sequence=i+1;
+      assert(saved[i]==item);
+    }
+  });
+
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr;
+  const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
+  pause.wait_for_storage();
+  assert(!owner.delivered() && owner.pending()==1 && !owner.throttled());
+  // All rendezvous and file operations stay outside the measured owner path.
+  Fact refused{};
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  if (trace) marker("GTRADER_HOT_BEGIN:protected_reports\n");
+  {
+    runtime::HotPathIoScopeV1 hot;
+    if (inject) {
+      const int fd=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+      assert(fd>=0 && ::close(fd)==0);
+    }
+    assert(failed.try_route(f.quote(2),106,refused)==Status::SidecarFault && refused==Fact{});
+    Fact cancel{};
+    assert(failed.try_cancel(86,91,cancel)==Status::CancelRequested);
+    assert(failed.try_report(scope,report(sent,Kind::Cancelled,2,4,91))==Status::ReportApplied);
+    const auto late=report(sent,Kind::Fill,3,1);
+    assert(failed.try_report(scope,late)==Status::ReportApplied);
+    assert(failed.try_report(scope,late)==Status::Replay);
+    assert(failed.delivered()==1 && failed.pending()==3 && failed.position_lots()==1 &&
+           failed.reserved_lots()==3 && failed.sidecar_failed());
+    assert(owner.try_route(f.quote(2),106,second)==Status::HandedOff && second.plan.plan_id==87);
+    // Eight free slots and four lots of risk remain. Only high water blocks order three.
+    assert(owner.throttled() && owner.pending()==2 && owner.protected_slots()==14 &&
+           owner.reserved_lots()==8);
+    assert(owner.try_route(f.quote(3),107,refused)==Status::Backpressure && refused==Fact{});
+    const auto apply=[&](std::size_t index,Fact fact) {
+      expected[index]=fact;
+      assert(owner.try_report(scope,fact)==Status::ReportApplied);
+    };
+    apply(2,report(first,Kind::Accepted,2));
+    apply(3,report(first,Kind::Fill,3,1));
+    assert(owner.try_report(scope,expected[3])==Status::Replay);
+    assert(owner.try_cancel(86,91,expected[4])==Status::CancelRequested);
+    assert(owner.try_cancel(86,91,refused)==Status::Replay && refused==Fact{});
+    apply(5,report(first,Kind::Cancelled,4,3,91));
+    assert(owner.position_lots()==1 && owner.reserved_lots()==7);
+    for (std::uint64_t i=5;i<=7;++i) apply(i+1,report(first,Kind::Fill,i,1));
+    apply(9,report(second,Kind::Accepted,8));
+    apply(10,report(second,Kind::Fill,9,4));
+    assert(owner.try_report(scope,expected[10])==Status::Replay);
+    assert(owner.try_route(f.quote(1),108,refused)==Status::Replay && refused==Fact{});
+    assert(owner.position_lots()==8 && owner.reserved_lots()==0 &&
+           owner.completed_commands()==2 && !owner.protected_slots() &&
+           !owner.delivered() && owner.pending()==11 && owner.throttled());
+  }
+  if (trace) marker("GTRADER_HOT_END:protected_reports\n");
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  pause.proceed.release();
+  pause.wait_for_storage();
+  assert(owner.delivered()==10 && owner.pending()==1 && owner.throttled());
+  assert(owner.try_route(f.quote(3),109,refused)==Status::Backpressure);
+  pause.proceed.release();
+  pause.wait_for_storage();
+  assert(owner.delivered()==11 && !owner.pending() && !owner.throttled());
+  assert(owner.try_route(f.quote(3),110,expected[11])==Status::HandedOff &&
+         expected[11].plan.plan_id==88);
+  expected[12]=report(expected[11],Kind::Fill,10,4);
+  assert(owner.try_report(scope,expected[12])==Status::ReportApplied && owner.throttled());
+  pause.proceed.release();
+  storage.join();
+  assert(pause.syncs==13 && owner.delivered()==13 && !owner.pending() &&
+         owner.position_lots()==12 && owner.reserved_lots()==0 &&
+         !owner.throttled() && !owner.sidecar_failed() && owner.healthy());
+}
+
+template<class Action>
+void measured_stage(std::string_view begin,std::string_view end,Action action) {
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr;
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  if (trace) marker(begin);
+  {
+    runtime::HotPathIoScopeV1 hot;
+    action();
+  }
+  if (trace) marker(end);
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+}
+
+void gateway_receives_before_first_sync(const std::filesystem::path& path,bool bounded) {
+  test::MemoryFixture f;
+  SimulatedCounterV1 initial(scope,12,3,16),venue(scope,12,64,512);
+  MemoryProtectionV1 protection{20241128,4,0,5};
+  if (bounded) protection.quote_capacity=2;
+  InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
+      f.strategy,f.reference,protection);
+  const CounterReferenceRangeV1 range{scope,5,100000000000ULL,64,65,301,902,1,802,86};
+  assert(range.matches(scope,5,f.strategy.max_sequence,f.slots));
+  auto multi=range;
+  multi.strategy_count=2;
+  multi.dense=true;
+  multi.pooled=true;
+  const std::array entries{CounterStrategyInstanceV1{1,1,5},CounterStrategyInstanceV1{2,2,5}};
+  const auto directory=CounterStrategyDirectoryV1::make(multi,3,7,entries,f.slots);
+  assert(directory);
+  using A=CounterParentAllocationV1;
+  const auto parents=A::make(std::array{A::Parent{101,entries[0],6},A::Parent{202,entries[1],2}},
+      std::array{A::Child{0,entries[1],{{101,2},{202,2}}},A::Child{1,entries[0],{{101,4}}}});
+  assert(parents && parents->fits(*directory,4));
+  const LeasedCounterConfigV1 config{path.string()+".gfe",scope,12,1,
+                                     directory,parents};
+  const auto anchor=LeasedCounterV1::provision(config);
+  assert(anchor);
+  assert(initial.fence_and_close({0,0,1,0,account}) &&
+         owner.start_empty(initial,99)==MemoryRecoveryV1::Ready);
+  assert(!owner.bind_gateway(venue,directory));
+  const auto permit=owner.bind_gateway(venue,directory,parents);
+  assert(permit);
+  // The thread starts, semaphores and joins below order every sample.
+  // Capture logical time in memory. Format it only after the last ACK.
+  unsigned tick=0,first_received=0,filled=0,second_received=0,cancel_received=0,first_ack=0;
+  std::array<Fact,9> events{};
+  assert(owner.try_route(f.quote(1),105,events[0])==Status::Unavailable);
+  assert(owner.try_route(f.quote(1),105,events[0],{1,entries[0]})==Status::Unavailable);
+  assert(!owner.pending() && !owner.reserved_lots().value());
+  assert(owner.try_route(f.quote(1),105,events[0],{1,entries[1]})==Status::HandedOff &&
+         events[0].plan.plan_id==86);
+  const auto first_handoff=++tick;
+  Pause pause;
+  std::thread storage([&] {
+    {
+      MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&pause,nullptr,Pause::sync});
+      for (std::size_t i=0;i<events.size();++i) {
+        assert(writer.consume_one(owner)==Step::Stored);
+        if (!i) first_ack=++tick;
+      }
+      assert(writer.consume_one(owner)==Step::Empty && writer.healthy());
+    }
+    MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
+    const auto saved=reopened.facts();
+    assert(reopened.healthy() && saved.size()==events.size());
+    for (std::size_t i=0;i<events.size();++i) {
+      auto expected=events[i];
+      expected.delivery_sequence=i+1;
+      assert(saved[i]==expected);
+    }
+  });
+
+  // No receiver runs before the first sidecar sync is suspended. Only the
+  // gateway consumes requests, and only its confirmed reports reach the owner.
+  pause.wait_for_storage();
+  const auto paused=++tick;
+  std::binary_semaphore reports_ready{0},requests_ready{0};
+  std::thread gateway([&] {
+    assert(venue.bind_receiver(permit));
+    // Establish the receiver's thread identity and TLS before tracing.
+    // The first actual dequeue and record still run inside the window.
+    assert(!owner.on_owner_thread() && !runtime::HotPathIoScopeV1::active());
+    Fact first{},second{},cancel{},extra{};
+    // Replay the complete command and report stream into the final counter.
+    // Rotate send permits outside the measured path while sync is paused.
+    LeasedCounterV1 end(config,*anchor,64,512);
+    std::uint64_t ref{},original{};
+    const auto initial_cut=end.cut();
+    assert(initial_cut);
+    const auto old=end.activate(*initial_cut,0,42,0);
+    assert(old);
+    measured_stage("GTRADER_HOT_BEGIN:gateway_first_receive\n",
+                   "GTRADER_HOT_END:gateway_first_receive\n",[&] {
+      assert(!owner.delivered() && venue.facts().empty());
+      assert(!venue.try_receive(extra));
+      assert(venue.try_receive(first,&original) && original==100000000001ULL && first==events[0] &&
+             venue.facts().size()==1 && venue.facts().front()==first);
+      assert(range.reference(first)==100000000000ULL);
+      assert(directory->reference(first,1,entries[1])==100000000001ULL);
+      assert(directory->lookup(3,7,100000000001ULL)==entries[1]);
+      // A valid number from the wrong routing instance must not take this slot.
+      assert(end.try_command(*old,1,scope,first,100000000000ULL,ref)==CounterDispatchV1::Rejected);
+      assert(!ref);
+      assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Applied);
+      assert(ref==100000000001ULL);
+      assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Replay);
+      assert(ref==0);
+      first_received=++tick;
+      events[1]=report(first,Kind::Accepted,2);
+      events[2]=report(first,Kind::Fill,3,1);
+      assert(venue.record(scope,events[1]) && venue.record(scope,events[2]));
+      assert(end.try_report(scope,events[1])==CounterDispatchV1::Applied);
+      assert(end.try_report(scope,events[2])==CounterDispatchV1::Applied);
+      filled=++tick;
+      assert(venue.position_lots()==1 && venue.reserved_lots()==3 && !owner.delivered());
+    });
+    assert(end.revoke(*old));
+    const auto next_cut=end.cut();
+    assert(next_cut && next_cut->orders==1 && next_cut->facts==3 && next_cut->position==1);
+    const auto next=end.activate(*next_cut,1,43,1);
+    assert(next);
+    reports_ready.release();
+    assert(requests_ready.try_acquire_for(std::chrono::seconds(10)));
+
+    // Handoff has enqueued both requests. Neither was recorded at the venue
+    // until this thread dequeues it, and replays must enqueue no extra work.
+    measured_stage("GTRADER_HOT_BEGIN:gateway_cancel_receive\n",
+                   "GTRADER_HOT_END:gateway_cancel_receive\n",[&] {
+      assert(venue.facts().size()==3 && !owner.delivered());
+      assert(venue.try_receive(second,&original) && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
+      assert(range.reference(second)==100000000065ULL);
+      assert(directory->reference(second,0,entries[0])==100000000002ULL);
+      assert(directory->lookup(3,7,100000000002ULL)==entries[0]);
+      // An old sender claiming the new epoch must not consume this command.
+      assert(end.try_command(*old,2,scope,second,original,ref)==CounterDispatchV1::Fenced);
+      assert(ref==0);
+      assert(end.try_command(*next,2,scope,second,original,ref)==CounterDispatchV1::Applied);
+      assert(ref==100000000002ULL);
+      second_received=++tick;
+      assert(venue.try_receive(cancel,&original) && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
+             cancel.plan==first.plan && cancel.cancel_request_id==91);
+      assert(end.try_command(*old,2,scope,cancel,original,ref)==CounterDispatchV1::Fenced);
+      assert(ref==0);
+      assert(end.try_command(*next,2,scope,cancel,original,ref)==CounterDispatchV1::Applied);
+      assert(ref==100000000001ULL);
+      cancel_received=++tick;
+      assert(!venue.try_receive(extra,&original) && !original && venue.facts().size()==5);
+      events[5]=report(first,Kind::Cancelled,4,3,cancel.cancel_request_id);
+      events[6]=report(first,Kind::Fill,5,1);
+      events[7]=report(second,Kind::Accepted,6);
+      events[8]=report(second,Kind::Fill,7,4);
+      for (std::size_t i=5;i<events.size();++i) {
+        assert(venue.record(scope,events[i]));
+        assert(end.try_report(scope,events[i])==CounterDispatchV1::Applied);
+        assert(end.try_report(scope,events[i])==CounterDispatchV1::Replay);
+      }
+      assert(venue.facts().size()==events.size() && !owner.delivered());
+      for (std::size_t i=0;i<events.size();++i) assert(venue.facts()[i]==events[i]);
+    });
+    assert(end.revoke(*next));
+    const auto closed=end.cut();
+    assert(closed && closed->orders==2 && closed->facts==9 && closed->position==6 && !closed->reserved);
+  });
+
+  assert(reports_ready.try_acquire_for(std::chrono::seconds(10)));
+  Fact refused{};
+  unsigned second_handoff=0,cancel_handoff=0;
+  measured_stage("GTRADER_HOT_BEGIN:memory_gateway\n",
+                 "GTRADER_HOT_END:memory_gateway\n",[&] {
+    assert(owner.try_report(scope,events[1])==Status::ReportApplied);
+    assert(owner.try_report(scope,events[2])==Status::ReportApplied);
+    assert(owner.position_lots()==1 && owner.reserved_lots()==3 && !owner.throttled());
+    assert(owner.try_route(f.quote(2),106,events[3],{0,entries[0]})==Status::HandedOff &&
+           events[3].plan.plan_id==87 && owner.throttled());
+    assert(range.reference(events[3])==100000000065ULL);
+    second_handoff=++tick;
+    assert(owner.remaining_quote_capacity()==(bounded ? 0U : 63U));
+    assert(owner.try_route(f.quote(3),107,refused,{1,entries[1]})==
+           (bounded ? Status::QuoteCapacity : Status::Backpressure) && refused==Fact{});
+    assert(owner.try_cancel(86,91,events[4])==Status::CancelRequested);
+    cancel_handoff=++tick;
+    assert(owner.try_cancel(86,91,refused)==Status::Replay && refused==Fact{});
+    assert(owner.try_report(scope,events[2])==Status::Replay);
+    assert(owner.pending()==5 && !owner.delivered() && owner.reserved_lots()==7);
+  });
+  requests_ready.release();
+  gateway.join();
+  for (std::size_t i=5;i<events.size();++i)
+    assert(owner.try_report(scope,events[i])==Status::ReportApplied);
+  // The owner still protects two cancelled lots against late reports.
+  assert(owner.position_lots()==6 && owner.reserved_lots()==2 && owner.protected_slots()==2 &&
+         owner.pending()==9 && !owner.delivered() && owner.throttled());
+
+  const auto before_resume=++tick;
+  pause.proceed.release();
+  storage.join();
+  const auto all_acked=++tick;
+  assert(first_handoff<paused && paused<first_received && first_received<filled &&
+         filled<second_handoff && second_handoff<cancel_handoff &&
+         cancel_handoff<second_received && second_received<cancel_received &&
+         cancel_received<before_resume && before_resume<first_ack && first_ack<all_acked);
+  std::printf("gateway logical order: handoff1=%u paused=%u receive1=%u fill1=%u "
+              "handoff2=%u cancel=%u receive2=%u receive_cancel=%u "
+              "resume=%u ack1=%u ack9=%u\n",first_handoff,paused,first_received,filled,
+              second_handoff,cancel_handoff,second_received,cancel_received,before_resume,
+              first_ack,all_acked);
+  assert(pause.syncs==9 && owner.delivered()==9 && !owner.pending() &&
+         !owner.sidecar_failed() && !owner.throttled() && owner.healthy());
+  assert(owner.retire_gateway());
+  constexpr std::array orders{
+      CounterOrderQueryV1{902,contracts::Side::Buy,100,4,2,0,CounterOrderStatusV1::Cancelled},
+      CounterOrderQueryV1{903,contracts::Side::Buy,100,4,4,0,CounterOrderStatusV1::Filled}};
+  assert(venue.fence_and_close({2,9,7,6,account},orders) && venue.position_lots()==6 &&
+         venue.reserved_lots()==0);
+}
+} // namespace
+
+int main() {
+  verify_probe();
+  char directory[]="/tmp/gtrader-reports-XXXXXX";
+  assert(::mkdtemp(directory));
+  drain_after_stall(std::filesystem::path(directory)/"reports.msf");
+  // Keep one marked gateway window per trace. Ordinary runs cover both limits.
+  if (!std::getenv("GTRADER_TRACE_HOT_PATH"))
+    gateway_receives_before_first_sync(std::filesystem::path(directory)/"legacy.msf",false);
+  gateway_receives_before_first_sync(std::filesystem::path(directory)/"gateway.msf",true);
+  std::filesystem::remove_all(directory);
+}

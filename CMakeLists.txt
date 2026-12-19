@@ -6,7 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 find_package(Threads REQUIRED)
-find_package(CURL REQUIRED)
+option(GTRADER_MEMORY_SIM_ONLY
+  "Build only the offline in-memory execution, local receiver and recovery simulations" OFF)
 option(GTRADER_ENABLE_PLUGIN_SHA256 "Enable system SHA-256 for native plugin verification" ON)
 set(GTRADER_PLUGIN_SHA256_AVAILABLE OFF)
 if(GTRADER_ENABLE_PLUGIN_SHA256)
@@ -33,6 +34,147 @@ else()
   add_subdirectory(runtime)
 endif()
 
+# The offline receiver owns its local lease. The remote quorum adapter
+# depends on this layer, never the other way around.
+add_library(gtrader_receiver_fence_sim STATIC
+  runtime/src/simulated_epoch_fence_v1.cpp
+  runtime/src/simulated_receiver_prefix_file_v1.cpp)
+target_include_directories(gtrader_receiver_fence_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
+target_link_libraries(gtrader_receiver_fence_sim PUBLIC GTraderRuntime::runtime Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_receiver_fence_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+# The quote-to-fill target has no dependency on a storage adapter. Keep
+# all callers, including the retained reference path, on the same kernels.
+add_library(gtrader_memory_execution_sim STATIC
+  applications/strategy_sim/src/in_memory_quote_evaluator_v1.cpp
+  applications/strategy_sim/src/quote_message_v1.cpp
+  applications/trading_sim/src/preallocated_risk_oms_v1.cpp
+  applications/gateway_sim/src/simulated_fill_v1.cpp
+  applications/execution_projection/src/in_memory_execution_v1.cpp
+  applications/execution_projection/src/memory_reports_v1.cpp
+  applications/execution_projection/src/memory_gateway_v1.cpp
+  applications/execution_projection/src/counter_strategy_directory_v1.cpp
+  applications/execution_projection/src/counter_parent_allocation_v1.cpp
+  applications/execution_projection/src/fenced_counter_v1.cpp
+  applications/execution_projection/src/simulated_counter_v1.cpp)
+target_link_libraries(gtrader_memory_execution_sim PUBLIC
+  GTraderRuntime::runtime Threads::Threads)
+target_include_directories(gtrader_memory_execution_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
+foreach(domain IN ITEMS execution_projection strategy_sim trading_sim gateway_sim
+    execution_ingress execution_facts ems oms risk)
+  target_include_directories(gtrader_memory_execution_sim PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/applications/${domain}/include")
+endforeach()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_memory_execution_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+# Cold receiver admission is separate from the memory-only execution target.
+add_library(gtrader_leased_counter_sim STATIC
+  applications/execution_projection/src/leased_counter_v1.cpp)
+target_link_libraries(gtrader_leased_counter_sim PUBLIC
+  gtrader_receiver_fence_sim gtrader_memory_execution_sim)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_leased_counter_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_library(gtrader_memory_sidecar_sim STATIC
+  applications/execution_projection/src/memory_sidecar_v1.cpp
+  applications/execution_projection/src/counter_recovery_v1.cpp)
+target_link_libraries(gtrader_memory_sidecar_sim PUBLIC gtrader_memory_execution_sim)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_memory_sidecar_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+if(BUILD_TESTING)
+  foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
+      memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
+      counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation
+      memory_index memory_scale compact_quote_history quote_capacity)
+    add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
+    if(item STREQUAL "leased_counter")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
+    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_gateway_restart|counter_recovery|counter_dense_recovery)$")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
+    else()
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
+    endif()
+    if(item STREQUAL "memory_reports_stall")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    if(item MATCHES "^(counter_strategy_directory|compact_quote_history|quote_capacity)$" OR
+       item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar_flow)$")
+      target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
+    endif()
+    add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
+  endforeach()
+  add_test(NAME memory_pooled_scale_v1 COMMAND gtrader_memory_scale_v1_test --pooled)
+  add_test(NAME memory_bounded_scale_v1 COMMAND gtrader_memory_scale_v1_test --bounded)
+  set_tests_properties(memory_bounded_scale_v1 memory_pooled_scale_v1 memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
+    memory_scale_v1 counter_recovery_v1 memory_sidecar_flow_v1 PROPERTIES TIMEOUT 30)
+  add_executable(gtrader_counter_cold_takeover_v1 tests/counter_cold_takeover_v1.cpp)
+  target_link_libraries(gtrader_counter_cold_takeover_v1 PRIVATE gtrader_memory_sidecar_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_counter_cold_takeover_v1 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  if(GTRADER_MEMORY_SIM_ONLY)
+    # Never report a complete simulation suite after silently omitting takeover.
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+  else()
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+  endif()
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME counter_live_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_live_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")
+    set_tests_properties(counter_live_takeover_v1 PROPERTIES TIMEOUT 60)
+    add_test(NAME counter_cold_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_cold_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
+    add_test(NAME counter_decimal_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_cold_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" --decimal)
+    add_test(NAME counter_strategy_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_strategy_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
+    add_test(NAME counter_allocation_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_allocation_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
+    add_test(NAME counter_dense_allocation_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_allocation_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" --dense)
+    set_tests_properties(counter_cold_takeover_v1 counter_decimal_takeover_v1 counter_strategy_takeover_v1
+      counter_allocation_takeover_v1 counter_dense_allocation_takeover_v1 PROPERTIES TIMEOUT 60)
+  endif()
+  add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
+  target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
+  add_test(NAME in_memory_execution_v1 COMMAND gtrader_in_memory_execution_v1_test)
+  add_test(NAME in_memory_execution_dependencies_v1
+    COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+      "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
+      "-DPROGRAM=$<TARGET_FILE:gtrader_in_memory_execution_v1_test>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/in_memory_execution_dependencies.cmake")
+
+  foreach(item IN ITEMS simulated_receiver_lease simulated_epoch_fence)
+    add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
+    target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_receiver_fence_sim)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endif()
+    add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
+  endforeach()
+endif()
+
+if(GTRADER_MEMORY_SIM_ONLY)
+  return()
+endif()
+
+find_package(CURL REQUIRED)
 add_library(gtrader_contracts INTERFACE)
 target_include_directories(gtrader_contracts INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
@@ -46,16 +188,12 @@ target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
 target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
 add_library(gtrader_fencing_sim STATIC
-  runtime/src/simulated_epoch_fence_v1.cpp
-  runtime/src/simulated_receiver_prefix_file_v1.cpp
   runtime/src/simulated_quorum_fence_v1.cpp
   runtime/src/simulated_quorum_identity_file_v1.cpp
   runtime/src/simulated_etcd_gateway_txn_v1.cpp)
-target_include_directories(gtrader_fencing_sim PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
 target_include_directories(gtrader_fencing_sim PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-target_link_libraries(gtrader_fencing_sim PUBLIC Threads::Threads)
+target_link_libraries(gtrader_fencing_sim PUBLIC gtrader_receiver_fence_sim)
 target_link_libraries(gtrader_fencing_sim PRIVATE CURL::libcurl)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_fencing_sim PRIVATE
@@ -63,9 +201,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_subdirectory(examples/remote_fencing_sim)
 
-target_link_libraries(gtrader_fencing_sim PUBLIC GTraderRuntime::runtime)
 add_library(gtrader_trading_sim STATIC
-  applications/trading_sim/src/preallocated_risk_oms_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_worker_v1.cpp
   applications/trading_sim/src/grc2_causal_frame_v1.cpp
@@ -81,6 +217,7 @@ target_include_directories(gtrader_trading_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include")
 target_link_libraries(gtrader_trading_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_contracts Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_trading_sim PRIVATE
@@ -244,8 +381,11 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/crossing_hold_handoff_v1.cpp
   applications/ems/src/crossing_pair_evidence.cpp
   applications/ems/src/crossing_gro2_route_outbox_v1.cpp
+  applications/ems/src/gro2_packed_history_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
+  applications/ems/src/gro2_process_store_v1.cpp
+  applications/ems/src/gro2_quorum_head_v1.cpp
   applications/ems/src/durable_grc1_route_outbox_v1.cpp
   applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
@@ -253,6 +393,7 @@ target_include_directories(gtrader_ems_sim PUBLIC
 target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
   gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
+target_link_libraries(gtrader_ems_sim PRIVATE gtrader_fencing_sim)
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_ems_sim PRIVATE
     GTRADER_GRO2_IO_METRICS_TESTING)
@@ -270,6 +411,7 @@ add_library(gtrader_gateway_sim STATIC
 target_include_directories(gtrader_gateway_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/gateway_sim/include")
 target_link_libraries(gtrader_gateway_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_ems_sim gtrader_execution_ingress)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_gateway_sim PRIVATE
@@ -290,6 +432,7 @@ add_library(gtrader_execution_projection_sim STATIC
 target_include_directories(gtrader_execution_projection_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_projection/include")
 target_link_libraries(gtrader_execution_projection_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_gateway_sim gtrader_execution_ingress gtrader_execution_flow
   gtrader_trading_sim)
 if(BUILD_TESTING)
@@ -317,7 +460,6 @@ target_link_libraries(gtrader_source_retirement_sim PUBLIC
   gtrader_gateway_sim gtrader_position_projection gtrader_risk_sim)
 add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_intent_v1.cpp
-  applications/strategy_sim/src/quote_message_v1.cpp
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/common_quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/durable_common_plugin_decision_v1.cpp
@@ -329,6 +471,7 @@ add_library(gtrader_strategy_sim STATIC
 target_include_directories(gtrader_strategy_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_contracts gtrader_market_reference
   PRIVATE ${CMAKE_DL_LIBS})
 if(GTRADER_PLUGIN_SHA256_AVAILABLE)
@@ -410,7 +553,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_grc2_transition_anchor_v1_test
     tests/grc2_transition_anchor_v1_test.cpp)
   target_link_libraries(gtrader_grc2_transition_anchor_v1_test PRIVATE
-    gtrader_trading_sim)
+    gtrader_trading_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_grc2_transition_anchor_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
@@ -420,7 +563,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_partition_storage_owner_v1_test
     tests/partition_storage_owner_v1_test.cpp)
   target_link_libraries(gtrader_partition_storage_owner_v1_test PRIVATE
-    gtrader_execution_projection_sim)
+    gtrader_execution_projection_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_partition_storage_owner_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
@@ -449,6 +592,12 @@ if(BUILD_TESTING)
     target_compile_options(gtrader_grc2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
   endif()
+  add_test(NAME gro2_packed_archive_corruption_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test packed-archive-corruption)
+  add_test(NAME gro2_large_archive_corruption_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test large-archive-corruption)
+  set_tests_properties(gro2_packed_archive_corruption_v1 gro2_large_archive_corruption_v1
+    PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME grc2_route_outbox_v1
     COMMAND gtrader_grc2_route_outbox_v1_test)
   foreach(transport IN ITEMS unix tcp authenticated-tcp)
@@ -457,6 +606,8 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME in_memory_execution_comparison_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-memory-sidecar)
   add_test(NAME owner_causal_execution_loop_batched_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-batched)
   add_test(NAME trading_application_host_cross_domain_v1
@@ -509,6 +660,10 @@ if(BUILD_TESTING)
   add_test(NAME gro2_worker_crash_before_gateway_publish_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-retained-crash-before-gateway)
   set_tests_properties(gro2_worker_crash_before_gateway_publish_v1 PROPERTIES TIMEOUT 30)
+  add_test(NAME gro2_process_witness_before_gateway_publish_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-process-witness-before-gateway)
+  set_tests_properties(gro2_process_witness_before_gateway_publish_v1
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_test(NAME causal_settlement_wrong_session_v1
     COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-wrong-session)
   add_test(NAME causal_settlement_live_qd1_v1
@@ -784,6 +939,13 @@ if(BUILD_TESTING)
     COMMAND gtrader_crossing_hold_handoff_v1_test)
   add_executable(gtrader_durable_route_outbox_v1_test
     tests/durable_route_outbox_v1_test.cpp)
+  add_executable(gtrader_gro2_packed_history_v1_test tests/gro2_packed_history_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_packed_history_v1_test PRIVATE gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_packed_history_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_packed_history_v1 COMMAND gtrader_gro2_packed_history_v1_test)
   add_executable(gtrader_gro2_frame_v1_test
     tests/gro2_frame_v1_test.cpp)
   target_link_libraries(gtrader_gro2_frame_v1_test PRIVATE gtrader_ems_sim)
@@ -799,6 +961,27 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
+  add_executable(gtrader_manual_gro2_quorum_store_v1 tests/manual_gro2_quorum_store_v1.cpp)
+  target_link_libraries(gtrader_manual_gro2_quorum_store_v1 PRIVATE gtrader_ems_sim)
+  add_executable(gtrader_gro2_quorum_head_v1_test tests/gro2_quorum_head_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_quorum_head_v1_test PRIVATE gtrader_ems_sim gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(t gtrader_manual_gro2_quorum_store_v1 gtrader_gro2_quorum_head_v1_test)
+      target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endforeach()
+  endif()
+  add_test(NAME gro2_quorum_head_v1 COMMAND gtrader_gro2_quorum_head_v1_test)
+  set_tests_properties(gro2_quorum_head_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(gtrader_gro2_process_store_v1_test tests/gro2_process_store_v1_test.cpp)
+  target_compile_definitions(gtrader_gro2_process_store_v1_test PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
+  target_link_libraries(gtrader_gro2_process_store_v1_test PRIVATE gtrader_ems_sim ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_process_store_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_process_store_v1 COMMAND gtrader_gro2_process_store_v1_test)
+  set_tests_properties(gro2_process_store_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_test(NAME gro2_loaded_rotation_crash_v1
     COMMAND gtrader_gro2_wal_v1_test loaded-rotation-crash)
   set_tests_properties(gro2_loaded_rotation_crash_v1 PROPERTIES TIMEOUT 120)
@@ -1015,7 +1198,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_durable_quote_decision_v1_test
     tests/durable_quote_decision_v1_test.cpp)
   target_link_libraries(gtrader_durable_quote_decision_v1_test PRIVATE
-    gtrader_strategy_sim)
+    gtrader_strategy_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_durable_quote_decision_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -1025,7 +1208,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_strategy_quote_event_loop_v1_test
     tests/strategy_quote_event_loop_v1_test.cpp)
   target_link_libraries(gtrader_strategy_quote_event_loop_v1_test PRIVATE
-    gtrader_strategy_sim)
+    gtrader_strategy_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_strategy_quote_event_loop_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -1333,6 +1516,10 @@ if(BUILD_TESTING)
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ingress-tamper
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_over_limit_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-over-limit
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_promoted_gro2_wrong_session_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-wrong-session
         $<TARGET_FILE:gtrader_quote_plugin_matching>
@@ -1350,6 +1537,7 @@ if(BUILD_TESTING)
   target_include_directories(gtrader_strategy_small_capacity PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
   target_link_libraries(gtrader_strategy_small_capacity PUBLIC
+    gtrader_memory_execution_sim
     gtrader_contracts gtrader_market_reference)
   target_compile_definitions(gtrader_strategy_small_capacity PRIVATE
     GTRADER_GQD_MAX_BYTES=552)
@@ -1417,7 +1605,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_ingress_classified_prefix_cut_v1_test
     tests/ingress_classified_prefix_cut_v1_test.cpp)
   target_link_libraries(gtrader_ingress_classified_prefix_cut_v1_test PRIVATE
-    gtrader_execution_ingress)
+    gtrader_execution_ingress ${CMAKE_DL_LIBS})
   add_test(NAME ingress_classified_prefix_cut_v1
     COMMAND gtrader_ingress_classified_prefix_cut_v1_test)
   target_link_libraries(gtrader_execution_ingress_journal_test PRIVATE
@@ -1692,16 +1880,6 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME commit_gate_v1 COMMAND gtrader_commit_gate_v1_test)
 
-  add_executable(gtrader_simulated_epoch_fence_v1_test
-    tests/simulated_epoch_fence_v1_test.cpp)
-  target_link_libraries(gtrader_simulated_epoch_fence_v1_test PRIVATE
-    gtrader_fencing_sim)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_simulated_epoch_fence_v1_test PRIVATE
-      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-  endif()
-  add_test(NAME simulated_epoch_fence_v1
-    COMMAND gtrader_simulated_epoch_fence_v1_test)
   add_executable(gtrader_simulated_quorum_fence_v1_test
     tests/simulated_quorum_fence_v1_test.cpp)
   target_link_libraries(gtrader_simulated_quorum_fence_v1_test PRIVATE

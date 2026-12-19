@@ -15,6 +15,10 @@
 - Event 是已经发生的业务事实，不因下游消费而改变原始内容。
 - Query/Projection 不是权威写入源，允许按契约约定的延迟和一致性进行查询。
 
+## 柜台查询和恢复
+
+柜台查询值、可重建投影、独立保存的依据和可舍弃的缓存分别处理。见[恢复字段清单](COUNTER_RECOVERY_FIELDS_V1.csv)及[逐单校验和适用边界](../architecture/ADR-0028-COUNTER-QUERY-AND-RECOVERY-FIELDS.md)。委托累计成交只用于核对，不能与逐笔成交相加。账户摘要不能单独授权恢复。
+
 ## 提交确认级别（不可混淆）
 
 TransportAccepted → DurableCommitted → BusinessApplied → VenueAcknowledged → VenueFilled

@@ -61,7 +61,7 @@ struct Grc2RecordV1 {
 using Grc2FrameV1=std::array<std::uint8_t,380>;
 
 [[nodiscard]] std::uint64_t grc2_path_hash_v1(
-    const std::filesystem::path& path);
+    const std::filesystem::path& path) noexcept;
 
 [[nodiscard]] std::optional<Grc2FrameV1> encode_grc2(
     const Grc2RecordV1& record) noexcept;

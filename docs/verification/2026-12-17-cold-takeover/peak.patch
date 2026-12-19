@@ -1,0 +1,43 @@
+--- compact.cpp
++++ peak.cpp
+@@ -9,0 +10,2 @@
++#include <sys/resource.h>
++#include <cstdlib>
+@@ -10,0 +13,11 @@
++static unsigned long long peak() {
++  rusage usage{};
++  assert(::getrusage(RUSAGE_SELF,&usage)==0);
++  assert(usage.ru_maxrss>0);
++#if defined(__APPLE__)
++  return static_cast<unsigned long long>(usage.ru_maxrss);
++#else
++  return static_cast<unsigned long long>(usage.ru_maxrss)*1024;
++#endif
++}
++
+@@ -93,0 +107 @@
++  const auto before=peak();
+@@ -98,0 +113 @@
++  const auto after=peak();
+@@ -122,6 +137,4 @@
+-  std::printf("%d,%s,%llu,%zu,%zu,%zu,%zu,%zu,%lld,%llu,%llu\n",trial,compact?"numbered":"full",
+-      static_cast<unsigned long long>(n),sizeof(CounterAuthorityV1),sizeof(CounterRequestV1),
+-      sizeof(CounterIssuedReferencesV1::Source),issuance,restore,
+-      static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(end-start).count()),
+-      static_cast<unsigned long long>(filled),static_cast<unsigned long long>(working));
+-  std::fflush(stdout);
++  std::printf("%d,%s,%llu,%zu,%zu,%llu,%llu,%llu,%llu\n",trial,compact?"numbered":"full",
++      static_cast<unsigned long long>(n),issuance,restore,
++      static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::microseconds>(end-start).count()),
++      before,after,peak());
+@@ -129,5 +142,5 @@
+-int main() {
+-  std::puts("trial,variant,orders,authority_size,request_size,source_size,issuer_alloc_bytes,restore_alloc_bytes,restore_us,position,working");
+-  for (int trial=1;trial<=3;++trial)
+-    for (W size:{2,64,1024,8192,16384})
+-      for (bool numbered:{trial==2,trial!=2}) run(size,numbered,trial);
++int main(int argc,char** argv) {
++  assert(argc==3);
++  const bool numbered=std::string_view(argv[1])=="numbered";
++  assert(numbered || std::string_view(argv[1])=="full");
++  run(16384,numbered,std::atoi(argv[2]));

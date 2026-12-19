@@ -1,0 +1,5 @@
+series,seconds,low_windows,no_backlog,overlaps_rotation,overlaps_audit,no_backlog_no_maintenance,first_no_backlog_ms,first_prior_pair,prior_finish_ms,twentieth_finish_ms,peak_lag_in_example_ms,at_least_one_quorum_ge50ms
+previous,30,1571,1090,0,1571,0,335,7,334,1340,43,66
+previous,300,23891,3362,373,23891,0,42,1,41,1044,44,7108
+gate,30,1979,1128,0,1979,0,33,1,32,1039,47,0
+gate,300,27044,1802,523,26716,0,83,2,82,1093,43,6007

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <limits>
 #include <memory>
@@ -186,12 +187,10 @@ SourceCutState source_cut_state(
     return journal.validated_complete_prefix_cut() ?
         SourceCutState::Stale:SourceCutState::Unavailable;
   }
-  const auto actual=journal.validated_complete_prefix_cut();
-  if (!actual) return SourceCutState::Unavailable;
-  if (actual->sequence<cut.sequence ||
-      !journal.validates_complete_prefix_cut(
-          {cut.sequence,cut.byte_size,cut.prefix_crc32}))
-    return SourceCutState::Unavailable;
+  const auto original=cut;
+  const auto actual=journal.validated_head_for_prefix(
+      {cut.sequence,cut.byte_size,cut.prefix_crc32});
+  if (!actual || cut!=original) return SourceCutState::Unavailable;
   return actual->sequence==cut.sequence ?
       SourceCutState::Exact:SourceCutState::Stale;
 }
@@ -237,7 +236,9 @@ bool separate_continuation_authority(const PartitionRouteContinuationV1& retaine
     return path!=source_manifest && path!=registry;
   };
   return retained.manifest ? separate(retained.manifest->path) &&
-                             separate(retained.manifest->initial.path) :
+                             separate(retained.manifest->initial.path) &&
+                             (!retained.manifest->witness ||
+                              separate(retained.manifest->witness->path)) :
                              separate(retained.store.path);
 }
 
@@ -270,10 +271,33 @@ bool valid_paths(const PartitionStorageConfigV1& config) {
       if (config.mode!=PartitionStorageOpenModeV1::RecoverExisting ||
           retained->retirement.snapshot.source_path!=config.route->gro2_path)
         return false;
+      const auto& snapshot=retained->retirement.snapshot;
+      const auto& required=snapshot.witness_path;
+      // The pinned receipt and genesis must agree before starting any
+      // worker. A quorum-bound root has no local-only writer, even if
+      // the caller cleared the process option. A witness alone is local.
+      const bool quorum=snapshot.quorum!=ems::Gro2QuorumConfigV1{};
+      const bool pinned=retained->manifest && retained->manifest->quorum_genesis;
+      if (quorum!=pinned || (quorum && (!retained->process_backend ||
+          !snapshot.quorum.cluster_id))) return false;
+      // A process may own a witnessed packed writer only. The live proof
+      // and correction protocols and raw descriptor hooks are local-only.
+      if (retained->process_backend &&
+          (required.empty() || !retained->retirement.snapshot.archive.packed_bytes ||
+           config.route->live_candidate_bytes || config.hooks.route_write ||
+           config.make_recovered_correction_verifier ||
+           config.make_recovered_evidence_verifiers)) return false;
+      if (!required.empty() && (!retained->manifest || !retained->manifest->witness ||
+          retained->manifest->witness->path!=required)) return false;
       if (const auto& manifest=retained->manifest) {
         if (!retained->store.path.empty() || !retained->sealed.empty() ||
+            manifest->initial.path==manifest->path ||
+            (manifest->witness && (manifest->witness->path==manifest->path ||
+                                   manifest->witness->path==manifest->initial.path)) ||
             !valid_route_control_path(config,manifest->path) ||
-            !valid_route_control_path(config,manifest->initial.path)) return false;
+            !valid_route_control_path(config,manifest->initial.path) ||
+            (manifest->witness && !valid_route_control_path(config,manifest->witness->path)))
+          return false;
       } else if (!valid_route_control_path(config,retained->store.path)) {
         return false;
       }
@@ -901,6 +925,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
+    const bool process_backend=config_.route && config_.route->continuation &&
+        config_.route->continuation->process_backend;
+    if (process_backend && !ingress.raw_corrections().empty()) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
     const bool can_resume=config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
         config_.make_recovered_evidence_verifiers.can_resume_;
     const auto& matches_fill_intent=
@@ -982,11 +1014,26 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       };
     }
     const auto cut_store_current=[&] {
-      return (!route_generation_manifest ||
-              (route_generation_manifest->healthy() && route_cut_store)) &&
-             (!route_cut_store || route_cut_store->latest().has_value());
+      // Both local slots are empty for a process-owned writer. Retain the
+      // same publication checks even if the worker or its connection fails.
+      if (process_backend)
+        return route_outbox && route_outbox->process_store_ &&
+            route_outbox->process_store_->retained() &&
+            route_outbox->process_store_->generation()==active_generation;
+      if (!route_cut_store) return !route_generation_manifest;
+      const auto latest=route_cut_store->latest();
+      if (!latest) return false;
+      if (!route_generation_manifest) return true;
+      return config_.route->continuation->manifest->witness ?
+          route_generation_manifest->witness_matches(*latest) :
+          route_generation_manifest->healthy();
     };
     const auto retained_route_current=[&] {
+      // Every successful process Healthy reply already checks the retained
+      // cut after scanning the WAL. Compare the generation of that same reply.
+      if (process_backend)
+        return route_outbox && route_outbox->process_store_ && route_outbox->healthy() &&
+            route_outbox->process_store_->generation()==active_generation;
       return (!route_generation_manifest && !route_cut_store) ||
           (cut_store_current() && route_outbox && route_outbox->healthy());
     };
@@ -1009,10 +1056,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (!latest) return std::nullopt;
       active_cut_path=std::move(selected.store.path);
       active_generation=selected.chain.sealed.size();
-      return ems::Gro2ContinuationWriterV1{
+      ems::Gro2ContinuationWriterV1 writer{
           std::move(selected.chain.retirement),*latest,
           [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); },
           std::move(selected.chain.sealed)};
+      if (route_generation_manifest && config_.route->continuation->manifest->witness &&
+          !route_generation_manifest->bind_writer(writer,*store)) return std::nullopt;
+      return writer;
     };
     if (config_.route) {
       const auto& wiring=*config_.route;
@@ -1131,14 +1181,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     if (config_.route) {
       const auto& wiring=*config_.route;
       std::optional<ems::Gro2ContinuationWriterV1> retained;
-      if (const auto& continuation=wiring.continuation) {
+      const auto unavailable=[&] {
+        start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+      };
+      if (const auto& continuation=wiring.continuation; continuation && !process_backend) {
         auto selected=ems::Gro2ContinuationManifestSelectionV1{
             {continuation->retirement,continuation->sealed},continuation->store};
-        const auto unavailable=[&] {
-          start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
-                              std::memory_order_release);
-          startup_done_.store(true,std::memory_order_release);
-        };
         if (const auto& manifest=continuation->manifest) {
           route_generation_manifest.emplace(*manifest,continuation->retirement);
           const auto previous=route_generation_manifest->latest();
@@ -1164,7 +1214,21 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto wal_mode=config_.mode==PartitionStorageOpenModeV1::CreateNew ?
           ems::Gro2WalOpenModeV1::CreateIfMissing :
           ems::Gro2WalOpenModeV1::RecoverExisting;
-      if (wiring.live_candidate_bytes) {
+      if (process_backend) {
+        const auto& continuation=*wiring.continuation;
+        const auto& manifest=*continuation.manifest;
+        auto store=std::make_unique<ems::Gro2ProcessStoreV1>(continuation.retirement,manifest);
+        active_generation=store->generation();
+        if (!next_retained_paths_valid(active_generation)) {
+          unavailable();
+          return;
+        }
+        active_cut_path=ems::gro2_manifest_cut_path_v1(manifest.path,active_generation);
+        // Only this owner may pair a process writer with its publication fence.
+        route_outbox.reset(new Grc2RouteOutboxV1(
+            std::move(store),config_.grc2_path,ingress,*anchor,
+            *route_reference,*route_decisions,manifest_,registry_));
+      } else if (wiring.live_candidate_bytes) {
         Grc2LiveCandidateSourceV1 candidates{wiring.decision_path,wiring.reference_path,
             wiring.decision_config,wiring.live_candidate_bytes,
             wiring.approved_rollout,wiring.recovered_history,
@@ -1216,9 +1280,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       route_outbox->entered_before_gateway_publish_=config_.hooks.gateway_publication_entered;
       if (!route_outbox->healthy() || !cut_store_current() ||
           !route_outbox->read_recovery_history()) {
-        start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
-                            std::memory_order_release);
-        startup_done_.store(true,std::memory_order_release);
+        unavailable();
         return;
       }
     }
@@ -1493,8 +1555,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           correction_authority_files.push_back(ems::gro2_continuation_path_v1(
               route.gro2_path,active_generation));
           correction_authority_files.push_back(active_cut_path);
-          if (route.continuation->manifest)
+          if (route.continuation->manifest) {
             correction_authority_files.push_back(route.continuation->manifest->path);
+            if (route.continuation->manifest->witness)
+              correction_authority_files.push_back(route.continuation->manifest->witness->path);
+          }
         }
       }
       required_authority_files=correction_authority_files.size();
@@ -1511,15 +1576,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             route.common_approval_paths.begin(),route.common_approval_paths.end());
       }
     }
-    const auto rotate_route_unmeasured=[&] {
-      if (!cut_store_current() || !next_retained_paths_valid(active_generation+1))
-        return false;
+    const auto rotate_local_writer=[&](const std::filesystem::path& next_cut) {
       const auto& route=*config_.route;
-      const auto next_cut=ems::gro2_manifest_cut_path_v1(
-          route.continuation->manifest->path,active_generation+1);
-      struct stat info{};
-      if (::lstat(next_cut.c_str(),&info)==0 || errno!=ENOENT) return false;
-
       // Count the sealing sync in the worker's rotation service time.
       syncing_route_seal=true;
       const auto sealed=ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_);
@@ -1530,11 +1588,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             inflight_kind_.load(std::memory_order_relaxed),
             inflight_id_.load(std::memory_order_relaxed),
             PartitionRouteTimingStageV1::RotationSealFinished);
-      route_outbox->wal_.reset();
-      route_cut_store.reset();
-
+      const bool packed=route.continuation->retirement.snapshot.archive.packed_bytes!=0;
+      if (!packed) {
+        route_outbox->wal_.reset();
+        route_cut_store.reset();
+      }
       if (!route_generation_manifest->recover_rotated_writer(
-              route_cut_store,route_outbox->wal_,route_sync,next_retained_paths_valid)) return false;
+              route_cut_store,route_outbox->wal_,route_sync,next_retained_paths_valid,
+              packed ? &*sealed : nullptr)) return false;
       if (config_.hooks.route_timing)
         config_.hooks.route_timing(config_.hooks.route_timing_context,
             inflight_kind_.load(std::memory_order_relaxed),
@@ -1543,8 +1604,28 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       auto selected=route_generation_manifest->latest();
       if (!selected || selected->chain.sealed.size()!=active_generation+1 ||
           selected->store.path!=next_cut) return false;
-      active_generation=selected->chain.sealed.size();
-      active_cut_path=std::move(selected->store.path);
+      return true;
+    };
+    const auto rotate_route_unmeasured=[&] {
+      if (!cut_store_current() || active_generation==std::numeric_limits<std::size_t>::max() ||
+          !next_retained_paths_valid(active_generation+1)) return false;
+      const auto& route=*config_.route;
+      const auto next_generation=active_generation+1;
+      const auto next_cut=ems::gro2_manifest_cut_path_v1(
+          route.continuation->manifest->path,next_generation);
+      struct stat info{};
+      if (::lstat(next_cut.c_str(),&info)==0 || errno!=ENOENT) return false;
+      if (process_backend) {
+        // One synchronous request includes sealing and writer recovery.
+        // An interrupted seal requires separate recovery before startup.
+        auto& store=*route_outbox->process_store_;
+        if (!store.rotate() || store.generation()!=next_generation ||
+            !next_retained_paths_valid(next_generation)) return false;
+      } else if (!rotate_local_writer(next_cut)) {
+        return false;
+      }
+      active_generation=next_generation;
+      active_cut_path=next_cut;
       if (!retained_route_current()) return false;
       if (active_route_authority_index) {
         const auto index=*active_route_authority_index;
@@ -1566,7 +1647,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           PartitionRouteTimingStageV1::RotationFinished);
       return rotated;
     };
-    if (route_generation_manifest) route_outbox->rotate_for_claim_=rotate_route;
+    const bool can_rotate=process_backend || route_generation_manifest.has_value();
+    if (can_rotate) route_outbox->rotate_for_claim_=rotate_route;
 
     std::vector<struct stat> before_correction_check(correction_authority_files.size());
     std::vector<struct stat> active_route_stamps(correction_authority_files.size());
@@ -1592,7 +1674,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       return (!active_ingress_current || active_ingress_current()) &&
           source_witness.durable_state_current() && retained_route_current();
     };
-    const auto correction_authority_current=[&] {
+    const auto correction_authority_current=[&](bool verify_process_route=false) {
       // A verifier may do I/O outside these journals. Reject any change to
       // authority already checked by the worker before it publishes Ready,
       // an ingress completion, or a gateway claim.
@@ -1621,6 +1703,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!path_matches_stamp(correction_authority_files[i],
                                 before_correction_check[i])) return false;
       }
+      // Process mode excludes corrections and fill verifier callbacks.
+      // At a routed completion the full observation subsumes the cut check.
+      if (verify_process_route)
+        return process_backend && correction_indices.empty() && durable_corrections.empty() &&
+            !verify_fill && retained_route_current();
       return cut_store_current() &&
           ((durable_corrections.empty() && correction_indices.empty()) ||
            !recovered_legacy_route_current_ || recovered_legacy_route_current_());
@@ -1766,14 +1853,34 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                           std::memory_order_release);
       ready_.store(true,std::memory_order_release);
     }
+    // A process-backed enqueue starts with Healthy and a claim starts with
+    // Plan. Publication also starts with Plan under the fence. Each response
+    // checks the retained cut and witness, and advances() forbids a generation
+    // change. Check the expected generation here without a separate Retained
+    // request. No external call may intervene before that fresh observation.
+    const auto before_route_read=[&] {
+      if (!process_backend) return correction_authority_current();
+      return correction_indices.empty() && durable_corrections.empty() &&
+          !apply_correction && !verify_fill && route_outbox && route_outbox->process_store_ &&
+          route_outbox->process_store_->generation()==active_generation;
+    };
     const std::function<bool()> route_publication_authority=
-        correction_indices.empty() && !apply_correction && !route_cut_store ?
+        correction_indices.empty() && !apply_correction && !route_cut_store && !process_backend ?
             std::function<bool()>{} :
         std::function<bool()>{[&] {
-          const bool current=correction_authority_current();
+          const bool current=before_route_read();
           if (!current) faulted_.store(true,std::memory_order_release);
           return current;
         }};
+    // A local owner guard may combine adjacent Plan reads under the
+    // publication fence. G2W4 still requires both separate Healthy calls
+    // before completing Ready and applied ingress.
+    const bool local_quorum_guard=process_backend &&
+        config_.route->continuation->manifest->quorum_genesis &&
+        route_outbox && route_outbox->process_store_ && !route_outbox->live_candidates_ &&
+        correction_authority_files.empty() && !verify_fill && !apply_fill;
+    const bool tiered_completion=local_quorum_guard &&
+        config_.route->continuation->retirement.snapshot.quorum.archive_window_ms;
     const auto refresh_correction_prefixes=[&](
         std::optional<risk::CorrectionJournalPrefixV1> new_prefix) {
       if (durable_corrections.empty()) return true;
@@ -1880,6 +1987,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           verify_fill(*published_fill->trade_) &&
           source_witness.durable_state_current() && retained_route_current();
     };
+    unsigned empty_polls=0;
     while (!stop_requested_.load(std::memory_order_acquire)) {
       auto pending_handoff=ingress_handoff_.load(std::memory_order_acquire);
       if (pending_handoff==IngressHandoff::Published ||
@@ -1908,9 +2016,16 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto head=request_head_.load(std::memory_order_relaxed);
       const auto tail=request_tail_.load(std::memory_order_acquire);
       if (head==tail) {
-        std::this_thread::yield();
+        // Never back off while an ingress handoff is being monitored.
+        if (pending_handoff!=IngressHandoff::Idle || empty_polls<32) {
+          if (empty_polls<32) ++empty_polls;
+          std::this_thread::yield();
+        } else {
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
         continue;
       }
+      empty_polls=0;
       const auto completion_tail=completion_tail_.load(
           std::memory_order_relaxed);
       const auto completion_head=completion_head_.load(
@@ -1920,10 +2035,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         continue;
       }
       const auto request=std::move(requests_[head%requests_.size()]);
-      const auto route_timing=
-          request.kind==PartitionStorageRequestKindV1::RouteReady ||
-          request.kind==PartitionStorageRequestKindV1::RouteClaim
-          ? config_.hooks.route_timing : nullptr;
+      const bool routing=request.kind==PartitionStorageRequestKindV1::RouteReady ||
+          request.kind==PartitionStorageRequestKindV1::RouteClaim;
+      const auto route_timing=routing ? config_.hooks.route_timing : nullptr;
       if (route_timing)
         route_timing(config_.hooks.route_timing_context,request.kind,request.id,
             PartitionRouteTimingStageV1::RequestDequeued);
@@ -1934,7 +2048,10 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       done.kind=request.kind;
       done.request_id=request.id;
       done.authority_generation=request.authority_generation;
-      if (!correction_authority_current()) {
+      // Request-local only. Never carry authority into the next command.
+      bool observed_completion=false;
+      const bool route_read=routing && route_outbox && request.route_permit && config_.route;
+      if (!(route_read ? before_route_read() : correction_authority_current())) {
         done.status=PartitionStorageCompletionStatusV1::Unavailable;
         faulted_.store(true,std::memory_order_release);
       } else if (request.kind==PartitionStorageRequestKindV1::CorrectionIngress) {
@@ -1982,9 +2099,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             done.causal_ack=*write;
           }
         }
-      } else if (request.kind==PartitionStorageRequestKindV1::RouteReady ||
-                 request.kind==PartitionStorageRequestKindV1::RouteClaim) {
-        if (!route_outbox || !request.route_permit || !config_.route) {
+      } else if (routing) {
+        if (!route_read) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
           const auto enqueue=[&] {
@@ -2007,7 +2123,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                     request.live_candidate ? &*request.live_candidate : nullptr);
           };
           auto result=enqueue();
-          if (result==ems::Gro2ReadyStatusV1::SegmentFull && route_generation_manifest)
+          // Appended includes a fresh post-commit quorum read followed by
+          // complete active WAL, cut and witness validation. Replay and
+          // rotation still take the separate completion path.
+          observed_completion=tiered_completion && result==ems::Gro2ReadyStatusV1::Appended;
+          if (result==ems::Gro2ReadyStatusV1::SegmentFull && can_rotate)
             result=rotate_route() ? enqueue() : ems::Gro2ReadyStatusV1::IoError;
           done.status=result==ems::Gro2ReadyStatusV1::Appended ||
                               result==ems::Gro2ReadyStatusV1::Replay ?
@@ -2016,10 +2136,12 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               PartitionStorageCompletionStatusV1::RouteIoError :
               PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else {
-          const auto result=route_outbox->claim_fresh(
+          // For this private process adapter before_route_read checks only
+          // owner state and generation. A callback doing I/O cannot share it.
+          const auto result=route_outbox->claim_fresh_impl(
               request.id,*request.route_permit,request.candidate_index,
               request.expected_session,*config_.route->gateway_queue,
-              route_publication_authority);
+              route_publication_authority,local_quorum_guard);
           done.status=result==ems::Gro2ClaimStatusV1::Claimed ?
               PartitionStorageCompletionStatusV1::RouteClaimed :
               result==ems::Gro2ClaimStatusV1::AlreadyUnknown ?
@@ -2030,6 +2152,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               PartitionStorageCompletionStatusV1::RouteIoError :
               PartitionStorageCompletionStatusV1::RouteUnavailable;
         }
+        // A lost response during a proof recheck must stop this owner, even
+        // when the outbox rejected the claim before publishing the reservation.
+        if (process_backend && done.status==PartitionStorageCompletionStatusV1::RouteUnavailable &&
+            !retained_route_current())
+          done.status=PartitionStorageCompletionStatusV1::RouteIoError;
         if (done.status==PartitionStorageCompletionStatusV1::RouteIoError)
           faulted_.store(true,std::memory_order_release);
       } else {
@@ -2170,6 +2297,12 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           if (resolved.status==ResolveStatusV1::Resolved &&
               resolved.event) {
             done.resolved=*resolved.event;
+            // For a process-owned economic report, the resolver ends in a
+            // fresh Unknown Plan check after external evidence. Matching
+            // the trade and constructing the completion are value-only.
+            observed_completion=tiered_completion && ingress_done.economic &&
+                done.status==PartitionStorageCompletionStatusV1::IngressApplied &&
+                done.resolved->trade_.has_value();
           } else {
             done.status=PartitionStorageCompletionStatusV1::Unavailable;
             faulted_.store(true,std::memory_order_release);
@@ -2179,12 +2312,18 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if ((request.kind==PartitionStorageRequestKindV1::EconomicIngress ||
            request.kind==PartitionStorageRequestKindV1::CorrectionIngress) &&
           done.resolved && config_.hooks.pause_after_ingress_resolution) {
+        // Sample before notifying the injector. It may finish changing
+        // authority and release the pause before our first loop test.
+        if (config_.hooks.pause_after_ingress_resolution->load(std::memory_order_acquire))
+          observed_completion=false;
         if (config_.hooks.ingress_resolution_entered)
           config_.hooks.ingress_resolution_entered->store(
               true,std::memory_order_release);
         while (config_.hooks.pause_after_ingress_resolution->load(
-                   std::memory_order_acquire))
+                   std::memory_order_acquire)) {
+          observed_completion=false;
           std::this_thread::yield();
+        }
       }
       using Completion=PartitionStorageCompletionStatusV1;
       const bool route_observed=done.status==Completion::RouteReady ||
@@ -2192,17 +2331,24 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const bool routed_completion=route_observed ||
           (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
            done.status==Completion::IngressApplied);
+      const auto completion_current=[&] {
+        if (!observed_completion)
+          return correction_authority_current(process_backend && routed_completion);
+        return routed_completion && before_route_read() &&
+            route_outbox->candidate_source_active() &&
+            route_outbox->process_store_->completion_link_current();
+      };
       if ((done.status==Completion::IngressApplied ||
            done.status==Completion::IngressNoEconomic ||
            done.status==Completion::IngressReplay || route_observed) &&
-          (!correction_authority_current() ||
+          (!completion_current() ||
            (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
             done.status==Completion::IngressApplied && verify_fill &&
             (!done.resolved || !done.resolved->trade_ ||
              !verify_fill(*done.resolved->trade_))) ||
            (request.kind==PartitionStorageRequestKindV1::CorrectionIngress &&
             done.status==Completion::IngressApplied && !active_route_current()) ||
-           (routed_completion && !retained_route_current()))) {
+           (routed_completion && !process_backend && !retained_route_current()))) {
         done.status=Completion::Unavailable;
         done.ingress.reset();
         done.resolved.reset();

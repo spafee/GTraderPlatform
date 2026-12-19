@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 
 namespace gtrader::runtime {
 namespace {
@@ -44,7 +45,14 @@ std::size_t receive_bytes(char* data,std::size_t size,std::size_t count,
   return bytes;
 }
 
+struct LoopbackConnection {
+  std::mutex mutex;
+  const pid_t owner{::getpid()};
+  std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> handle{nullptr,curl_easy_cleanup};
+};
+
 std::optional<std::string> post_curl(const EtcdGatewayConfigV1& config,
+                                     LoopbackConnection* connection,
                                      std::string_view path,
                                      std::string_view request) {
   if (!valid_endpoint(config) || request.size()>65536) return std::nullopt;
@@ -54,7 +62,14 @@ std::optional<std::string> post_curl(const EtcdGatewayConfigV1& config,
   std::call_once(initialized,[] { ready=curl_global_init(CURL_GLOBAL_ALL)==CURLE_OK; });
   if (!ready) return std::nullopt;
   using Handle=std::unique_ptr<CURL,decltype(&curl_easy_cleanup)>;
-  Handle handle(curl_easy_init(),curl_easy_cleanup);
+  Handle local(nullptr,curl_easy_cleanup);
+  std::unique_lock<std::mutex> lock;
+  if (connection) {
+    if (connection->owner!=::getpid()) return std::nullopt;
+    lock=std::unique_lock(connection->mutex);
+  }
+  auto& handle=connection ? connection->handle : local;
+  if (!handle) handle.reset(curl_easy_init());
   if (!handle) return std::nullopt;
   const auto url=config.endpoint+std::string(path);
   curl_slist* raw_headers=curl_slist_append(nullptr,"Content-Type: application/json");
@@ -69,6 +84,12 @@ std::optional<std::string> post_curl(const EtcdGatewayConfigV1& config,
     headers.reset(raw_headers);
   }
   std::string response;
+  // Clear all per-request pointers before their owners go away. Reset
+  // preserves the connection cache, never a response or an authority grant.
+  struct Reset {
+    CURL* handle;
+    ~Reset() { curl_easy_reset(handle); }
+  } reset{handle.get()};
   bool okay=true;
   okay &= curl_easy_setopt(handle.get(),CURLOPT_URL,url.c_str())==CURLE_OK;
   okay &= curl_easy_setopt(handle.get(),CURLOPT_HTTPHEADER,headers.get())==CURLE_OK;
@@ -209,10 +230,16 @@ Json compare(const QuorumTxnCompareV1& compare) {
 
 EtcdGatewayTxnTransportV1::EtcdGatewayTxnTransportV1(
     EtcdGatewayConfigV1 config)
-    :post_([config=std::move(config)](std::string_view path,
-                                      std::string_view body) {
-      return post_curl(config,path,body);
-    }) {}
+{
+  std::shared_ptr<LoopbackConnection> connection;
+  if (config.reuse_loopback_connection && config.allow_insecure_loopback &&
+      config.endpoint.starts_with("http://127.0.0.1:"))
+    connection=std::make_shared<LoopbackConnection>();
+  post_=[config=std::move(config),connection=std::move(connection)](
+      std::string_view path,std::string_view body) {
+    return post_curl(config,connection.get(),path,body);
+  };
+}
 
 std::optional<QuorumTxnReplyV1> EtcdGatewayTxnTransportV1::transact(
     const QuorumTxnRequestV1& request) {

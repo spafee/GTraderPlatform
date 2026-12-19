@@ -1,11 +1,13 @@
 #pragma once
 
 #include <gtrader/trading_sim/grc2_causal_journal_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <vector>
 
 namespace gtrader::trading_sim {
 
@@ -35,11 +37,19 @@ class Grc2TransitionAnchorV1 {
   Grc2AnchorHooksV1 hooks_{};
   Grc2AnchorStatusV1 status_{Grc2AnchorStatusV1::InvalidConfig};
   Grc2JournalWitnessV1 witness_{};
-  std::uint64_t byte_cut_{};
+  std::uint64_t byte_cut_{},recovery_sequence_{};
   int descriptor_{-1};
+  // Only the serialized writer extends these references. Every verification
+  // re-reads the complete requested prefix, including already decoded bytes.
+  std::vector<std::uint8_t> verified_journal_,verified_witnesses_;
+  // CRC of exactly verified_journal_. Usable only after a complete byte match.
+  runtime::JournalCrc32V1 verified_crc_;
   bool file_matches() const noexcept;
   bool journal_matches(std::uint64_t minimum_size,bool exact) const noexcept;
   bool verify_write(const Grc2JournalAckV1& write) const noexcept;
+  bool anchor_matches() const noexcept;
+  bool verify_chain(std::span<const Grc2JournalAckV1> recovered={},
+                    std::vector<std::uint8_t>* image=nullptr) const noexcept;
   void fail(Grc2AnchorStatusV1 status) noexcept { status_=status; }
 public:
   Grc2TransitionAnchorV1(std::filesystem::path path,
@@ -59,6 +69,11 @@ public:
   }
   [[nodiscard]] Grc2JournalWitnessV1 witnessed_cut() const noexcept {
     return healthy() ? witness_ : Grc2JournalWitnessV1{};
+  }
+  // The startup prefix includes complete journal frames caught up after
+  // reopening. Normal witness writes and route WAL rotations never advance it.
+  [[nodiscard]] std::uint64_t recovery_sequence() const noexcept {
+    return recovery_sequence_;
   }
   [[nodiscard]] bool verifies_witnessed_ack(
       const Grc2JournalAckV1& ack) const noexcept;

@@ -1,0 +1,78 @@
+#pragma once
+
+#include <gtrader/execution_projection/fenced_counter_v1.hpp>
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
+#include <gtrader/runtime/simulated_receiver_lease_v1.hpp>
+
+#include <string>
+#include <thread>
+
+namespace gtrader::execution_projection {
+
+struct LeasedCounterConfigV1 {
+  std::filesystem::path path;
+  MemoryScopeV1 scope;
+  std::uint64_t max_lots{},deployment_id{};
+  std::shared_ptr<const CounterStrategyDirectoryV1> directory;
+  std::shared_ptr<const CounterParentAllocationV1> parents{};
+};
+
+// Offline local-host authority. A single controller provides independently
+// verified account, quote and strategy coverage before each activation.
+// All command paths in this scope must use the same provisioned anchor.
+class LeasedCounterV1 {
+  using Word=std::uint64_t;
+public:
+  using Anchor=runtime::SimulatedLeaseAnchorV1;
+  using Channel=FencedCounterV1::Channel;
+  using Cut=FencedCounterV1::Cut;
+  [[nodiscard]] static std::optional<Anchor> provision(const LeasedCounterConfigV1&) noexcept;
+  LeasedCounterV1(const LeasedCounterConfigV1&,Anchor,std::size_t orders,std::size_t facts);
+
+  // The constructing thread may continue only from a grant this receiver
+  // observed in full. A sync failure cannot establish continuity.
+  [[nodiscard]] std::optional<Cut> cut() noexcept;
+  [[nodiscard]] std::optional<Channel> activate(const Cut&,Word expected_term,Word owner,
+      Word last_quote,std::function<int(int)> sync_hook={}) noexcept;
+  // Independent, trusted evidence for this anchor and retired term. The
+  // closed cut covers all prior requests, not just current net exposure.
+  // The issuer supplies the original directory receipt and the quote
+  // sequence at its verified feed barrier. Never derive these from the log.
+  struct EmptyRecovery {
+    Anchor anchor;
+    Word deployment_id{},previous_term{},quote_barrier{};
+    std::optional<Word> last_quote; // Explicit zero is distinct from an unknown tail.
+    std::string issued_strategy_binding;
+    bool old_sender_isolated{},final_cut{},empty_account{};
+    bool no_submissions{},no_working_orders{},no_trades{},no_in_flight{};
+  };
+  [[nodiscard]] std::optional<Channel> recover_empty(const Cut&,const EmptyRecovery&,
+                                                      Word owner) noexcept;
+  [[nodiscard]] bool revoke(const Channel&) noexcept;
+  // Only Applied publishes a reference. Cancel must use the same origin.
+  [[nodiscard]] CounterDispatchV1 try_command(const Channel&,Word claimed_term,
+      const MemoryScopeV1&,const MemoryRouteFactV1&,Word original,Word& reference) noexcept;
+  [[nodiscard]] CounterDispatchV1 try_report(const MemoryScopeV1&,
+                                             const MemoryRouteFactV1&) noexcept;
+private:
+  const std::filesystem::path path_;
+  const Anchor anchor_;
+  const Word deployment_id_;
+  const std::string binding_;
+  const std::shared_ptr<const CounterStrategyDirectoryV1> directory_;
+  const std::shared_ptr<const CounterParentAllocationV1> parents_;
+  std::vector<Word> references_;
+  const std::thread::id controller_;
+  const Word generation_;
+  Word observed_term_{};
+  // Stop all callers before destruction. The private receiver is destroyed
+  // before its lease closes, including when the activation response was lost.
+  runtime::SimulatedReceiverLeaseV1 lease_;
+  FencedCounterV1 end_;
+  [[nodiscard]] bool local() const noexcept;
+  [[nodiscard]] bool control() const noexcept;
+  [[nodiscard]] std::optional<Channel> grant(const Cut&,Word expected,Word owner,
+      Word last_quote,std::function<int(int)> sync_hook) noexcept;
+};
+
+} // namespace gtrader::execution_projection

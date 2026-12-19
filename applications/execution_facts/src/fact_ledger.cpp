@@ -50,6 +50,19 @@ bool ExecutionFactLedger::identical(const TradeReportV1& left,
          left.price_ticks == right.price_ticks;
 }
 
+void ExecutionFactLedger::clear() {
+  std::lock_guard lock(mutex_);
+  facts_.clear();
+  highest_sequences_.clear();
+  executions_.clear();
+  cancel_facts_.clear();
+}
+
+bool ExecutionFactLedger::has_execution(const TradeReportV1& report) const {
+  std::lock_guard lock(mutex_);
+  return executions_.contains(execution_key(report));
+}
+
 AppendStatus ExecutionFactLedger::append(const TradeReportV1& report) {
   return append_internal(report, true);
 }
@@ -69,16 +82,8 @@ AppendStatus ExecutionFactLedger::append_internal(const TradeReportV1& report,
   }
 
   const auto stream = stream_key(report.envelope);
-  std::uint64_t highest_sequence = 0;
-  for (const auto& [stored_key, stored_report] : facts_) {
-    (void)stored_key;
-    if (stream_key(stored_report.envelope) == stream) {
-      highest_sequence =
-          highest_sequence < stored_report.envelope.producer_sequence
-              ? stored_report.envelope.producer_sequence
-              : highest_sequence;
-    }
-  }
+  const auto previous = highest_sequences_.find(stream);
+  const auto highest_sequence = previous == highest_sequences_.end() ? 0 : previous->second;
   if (report.envelope.producer_sequence <= highest_sequence) {
     return AppendStatus::OutOfOrder;
   }
@@ -87,15 +92,20 @@ AppendStatus ExecutionFactLedger::append_internal(const TradeReportV1& report,
     return AppendStatus::SequenceGap;
   }
 
-  const auto execution = execution_key(report);
-  for (const auto& [stored_key, stored_report] : facts_) {
-    (void)stored_key;
-    if (execution_key(stored_report) == execution) {
-      return AppendStatus::ExecutionConflict;
-    }
-  }
+  const auto [execution, added] = executions_.insert(execution_key(report));
+  if (!added) return AppendStatus::ExecutionConflict;
 
-  facts_.emplace(key, report);
+  // Advance the stream last. A failed allocation must leave the same
+  // event, execution and sequence available for a retry.
+  auto fact = facts_.end();
+  try {
+    fact = facts_.emplace(key, report).first;
+    highest_sequences_.insert_or_assign(previous, stream, report.envelope.producer_sequence);
+  } catch (...) {
+    if (fact != facts_.end()) facts_.erase(fact);
+    executions_.erase(execution);
+    throw;
+  }
   return AppendStatus::Added;
 }
 

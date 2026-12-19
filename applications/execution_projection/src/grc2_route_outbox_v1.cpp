@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <limits>
 #include <sys/stat.h>
@@ -14,6 +15,19 @@
 
 namespace gtrader::execution_projection {
 namespace {
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+struct ClaimFenceMeasurement {
+  using Clock=std::chrono::steady_clock;
+  Clock::time_point start{Clock::now()};
+  ClaimFenceMeasurement() { ++detail::grc2_acquiring_fence; }
+  ~ClaimFenceMeasurement() {
+    const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start);
+    detail::grc2_acquire_ns.fetch_add(static_cast<std::uint64_t>(ns.count()));
+    --detail::grc2_acquiring_fence;
+  }
+};
+#endif
+
 std::array<std::uint64_t,24> grc2_route_command_fields(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit) noexcept {
   const auto& ack=permit.ack();
@@ -183,8 +197,49 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
      manifest_(manifest),registry_(registry),wal_(std::in_place,std::move(continuation)),
      recovery_source_sequence_(ingress.last_classified_sequence()) {}
 
+Grc2RouteOutboxV1::Grc2RouteOutboxV1(
+    std::unique_ptr<ems::Gro2ProcessStoreV1> process_store,std::filesystem::path grc2_path,
+    execution::ExecutionIngressJournal& ingress,
+    trading_sim::Grc2TransitionAnchorV1& anchor,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry)
+    :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
+     reference_(reference),decisions_(&decisions),manifest_(manifest),
+     registry_(registry),process_store_(std::move(process_store)),
+     recovery_source_sequence_(ingress.last_classified_sequence()) {}
+
+ems::Gro2PlanStatusV1 Grc2RouteOutboxV1::read_plan(
+    std::uint64_t plan_id,ems::Gro2RecordV1& record) const {
+  if (process_store_) return process_store_->read_plan(plan_id,record);
+  return wal_ ? wal_->read_plan(plan_id,record) : ems::Gro2PlanStatusV1::Unavailable;
+}
+
+ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::append_ready(const ems::Gro2RecordV1& record) {
+  if (process_store_) return process_store_->append_ready(record);
+  return wal_ ? wal_->append_ready(record) : ems::Gro2ReadyStatusV1::Unavailable;
+}
+
+ems::Gro2UnknownStatusV1 Grc2RouteOutboxV1::append_unknown_if_ready(
+    const ems::Gro2RecordV1& record) {
+  if (process_store_) return process_store_->append_unknown_if_ready(record);
+  return wal_ ? wal_->append_unknown_if_ready(record) : ems::Gro2UnknownStatusV1::Unavailable;
+}
+
+std::optional<ems::Gro2UnknownEvidenceV1> Grc2RouteOutboxV1::capture_unknown(
+    std::uint64_t plan_id) const {
+  if (process_store_) return process_store_->capture_unknown(plan_id);
+  return wal_ ? wal_->capture_unknown(plan_id) : std::nullopt;
+}
+
+std::optional<bool> Grc2RouteOutboxV1::has_ready_version(std::uint16_t version) const {
+  if (process_store_) return process_store_->has_ready_version(version);
+  return wal_ ? wal_->has_ready_version(version) : std::nullopt;
+}
+
 bool Grc2RouteOutboxV1::read_recovery_history() {
-  if (!wal_) return false;
+  if (!wal_ && !process_store_) return false;
   if (!live_candidates_ || !live_candidates_->recovered_history) return true;
   const auto& source=*live_candidates_;
   const auto& proof=*source.recovered_history;
@@ -197,9 +252,9 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
     return false;
   const bool promotion_configured=!source.promotion_path.empty() ||
       source.promotion_binding || source.promotion_recovered_history;
-  const auto promoted_ready=wal_->has_ready_version(
+  const auto promoted_ready=has_ready_version(
       ems::kGro2PromotedProofVersion);
-  const auto common_ready=wal_->has_ready_version(
+  const auto common_ready=has_ready_version(
       ems::kGro2CommonPluginProofVersion);
   if (!promoted_ready || (*promoted_ready && !promotion_configured))
     return false;
@@ -288,11 +343,10 @@ std::optional<strategy_sim::DurableCandidateReceiptV1>
 Grc2RouteOutboxV1::candidate_receipt(
     std::uint64_t plan_id,std::size_t candidate_index,
     const strategy_sim::TrustedDurableCandidateReceiptV1* proof) const {
-  if (decisions_) {
-    auto receipt=decisions_->candidate_receipt(candidate_index);
-    if (receipt && decisions_->verifies_candidate(*receipt)) return receipt;
-    return std::nullopt;
-  }
+  // A fresh owner receipt already checks the full decision file and
+  // historical reference. Keep independent checks across evidence reads,
+  // queue reservation and publication, and for any caller-supplied proof.
+  if (decisions_) return decisions_->candidate_receipt(candidate_index);
   if (!proof) {
     const auto found=live_proofs_.find(plan_id);
     if (found==live_proofs_.end()) return std::nullopt;
@@ -331,6 +385,10 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
     const strategy_sim::TrustedDurableCandidateReceiptV1* proof,
     const strategy_sim::PromotedRouteEvidenceV1* promoted,
     const strategy_sim::CommonPluginRouteEvidenceV1* common) const {
+  // A live copy from the previous writer also expires at restart. An exact
+  // Unknown retry checks persisted identity without deriving a fresh Ready.
+  if (permit.recovered() || permit.ack().record.sequence<=anchor_.recovery_sequence())
+    return std::nullopt;
   if (promoted && common) return std::nullopt;
   if (decisions_ && decisions_->requires_rollout()) return std::nullopt;
   const auto& ack=permit.ack();
@@ -428,7 +486,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
   if (common) f[47]=common->common_plugin_fingerprint;
   // Both versions retain the fixed 404-byte layout.
   const auto after=ingress_.validated_complete_prefix_cut();
-  if (!ems::encode_gro2(ready) ||
+  if (!ems::valid_gro2_record_v1(ready) ||
       !anchor_.verifies_witnessed_ack(ack) ||
       (!promoted && !common &&
        (decisions_ ? !decisions_->verifies_candidate(*candidate) :
@@ -481,7 +539,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_promoted_ready(
     return Status::Unavailable;
   const auto [entry,inserted]=promoted_proofs_.try_emplace(
       plan_id,PromotedProofPair{promotion,raw});
-  const auto status=wal_->append_ready(*record);
+  const auto status=append_ready(*record);
   if (inserted && (status==Status::Appended || status==Status::Replay))
     live_proof_bytes_+=bytes;
   else if (inserted)
@@ -499,12 +557,12 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_ready(
   const auto record=validated_record(
       plan_id,permit,candidate_index,expected_session,proof);
   if (!record) return Status::Unavailable;
-  if (!proof || live_proofs_.contains(plan_id)) return wal_->append_ready(*record);
+  if (!proof || live_proofs_.contains(plan_id)) return append_ready(*record);
   const auto bytes=proof->prefix_size();
   if (!bytes || bytes>live_candidates_->max_retained_bytes-live_proof_bytes_)
     return Status::Unavailable;
   const auto entry=live_proofs_.emplace(plan_id,*proof).first;
-  const auto status=wal_->append_ready(*record);
+  const auto status=append_ready(*record);
   if (status==Status::Appended || status==Status::Replay)
     live_proof_bytes_+=bytes;
   else
@@ -549,7 +607,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_common_plugin_ready(
     return Status::Unavailable;
   const auto [entry,inserted]=common_proofs_.try_emplace(
       plan_id,CommonProofPair{common,raw});
-  const auto status=wal_->append_ready(*record);
+  const auto status=append_ready(*record);
   if (inserted && (status==Status::Appended || status==Status::Replay))
     live_proof_bytes_+=bytes;
   else if (inserted)
@@ -586,7 +644,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_fenced_common_plugin_ready(
   const auto after=read();
   if (!record || !after || !same_common_evidence(*after,*evidence))
     return Status::Unavailable;
-  return wal_->append_ready(*record);
+  return append_ready(*record);
 }
 
 ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
@@ -594,10 +652,18 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     std::size_t candidate_index,std::uint64_t expected_session,
     ems::GatewayClaimQueueV1& gateway_queue,
     const std::function<bool()>& verify_publication_authority) {
+  return claim_fresh_impl(plan_id,permit,candidate_index,expected_session,
+                          gateway_queue,verify_publication_authority,false);
+}
+
+ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh_impl(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session,
+    ems::GatewayClaimQueueV1& gateway_queue,
+    const std::function<bool()>& verify_publication_authority,bool local_owner_guard) {
   using PlanStatus=ems::Gro2PlanStatusV1;
-  if (!wal_) return ems::Gro2ClaimStatusV1::IoError;
   ems::Gro2RecordV1 first_ready;
-  const auto state=wal_->read_plan(plan_id,first_ready);
+  const auto state=read_plan(plan_id,first_ready);
   if (state==PlanStatus::Unavailable) return ems::Gro2ClaimStatusV1::IoError;
   if (!candidate_source_active()) return ems::Gro2ClaimStatusV1::Unavailable;
   if (state==PlanStatus::Missing) return ems::Gro2ClaimStatusV1::Missing;
@@ -612,12 +678,12 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
         !anchor_.verifies_witnessed_ack(permit.ack()))
       return ems::Gro2ClaimStatusV1::Unavailable;
     ems::Gro2RecordV1 current;
-    if (wal_->read_plan(plan_id,current)!=PlanStatus::Unknown ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown ||
         current.version!=first_ready.version || current.fields!=fields)
       return ems::Gro2ClaimStatusV1::Unavailable;
     return ems::Gro2ClaimStatusV1::AlreadyUnknown;
   }
-  const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state) {
+  const auto evidence_matches=[&](const ems::Gro2RecordV1& persisted) {
     if (persisted.version==ems::kGro2LiveProofVersion && !live_proofs_.contains(plan_id))
       return false;
     std::optional<ems::Gro2RecordV1> expected;
@@ -651,18 +717,26 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
       expected=validated_record(plan_id,permit,candidate_index,
           expected_session);
     }
-    ems::Gro2RecordV1 current;
     return expected && expected->version==persisted.version &&
-        expected->fields==persisted.fields &&
-        wal_->read_plan(plan_id,current)==expected_state &&
-        current.version==persisted.version && current.fields==persisted.fields;
+           expected->fields==persisted.fields;
+  };
+  const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state,
+                               bool* active=nullptr) {
+    if (!evidence_matches(persisted)) return false;
+    ems::Gro2RecordV1 current;
+    const auto observed=active && process_store_ ?
+        process_store_->read_plan_with_location(plan_id,current,*active) : read_plan(plan_id,current);
+    return observed==expected_state && current.version==persisted.version &&
+           current.fields==persisted.fields;
   };
   const auto recheck_ready=[&](PlanStatus expected_state) {
     ems::Gro2RecordV1 current;
-    return wal_->read_plan(plan_id,current)==expected_state &&
+    return read_plan(plan_id,current)==expected_state &&
            matches_ready(current,expected_state);
   };
-  if (!matches_ready(first_ready,PlanStatus::Ready)) return ems::Gro2ClaimStatusV1::Unavailable;
+  bool active_ready{};
+  if (!matches_ready(first_ready,PlanStatus::Ready,&active_ready))
+    return ems::Gro2ClaimStatusV1::Unavailable;
   if (!gateway_queue.active_session_matches(expected_session))
     return ems::Gro2ClaimStatusV1::Unavailable;
   const auto& command=permit.ack().record.command;
@@ -679,19 +753,72 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   if (reserved!=ems::GatewayReserveStatusV1::Reserved)
     return ems::Gro2ClaimStatusV1::Unavailable;
   ScopeExit cancel{[&] { gateway_queue.cancel_reserved(); }};
-  if (!recheck_ready(PlanStatus::Ready)) return ems::Gro2ClaimStatusV1::Unavailable;
-  auto written=wal_->append_unknown(plan_id);
+  // A successful local reservation copies a value into a hidden queue slot.
+  // It invokes no callback, performs no I/O and publishes nothing. For a
+  // fresh active V3 plan the preceding closing read also opens the next
+  // evidence check. Compare-and-append still rereads the full Ready and
+  // checks the current authority before any write.
+  const bool adjacent=active_ready && first_ready.version==3 && decisions_ &&
+      !live_candidates_ && !recovery_history_ && !permit.recovered() &&
+      permit.ack().record.sequence>anchor_.recovery_sequence();
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  using Pause=detail::Grc2PlanPauseV1;
+  if (adjacent && detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Reservation) {
+    detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+    while (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Entered)
+      std::this_thread::yield();
+  }
+#endif
+  const auto commit_unknown=[&](bool share) {
+    ems::Gro2RecordV1 current;
+    if (share) {
+      if (process_store_->completion_link_current() && evidence_matches(first_ready))
+        return append_unknown_if_ready(first_ready);
+      // A rejected cross-check must not mask simultaneous WAL damage.
+      (void)read_plan(plan_id,current);
+      return ems::Gro2UnknownStatusV1::Unavailable;
+    }
+    if (read_plan(plan_id,current)!=PlanStatus::Ready ||
+        current.version!=first_ready.version || current.fields!=first_ready.fields ||
+        !evidence_matches(current)) return ems::Gro2UnknownStatusV1::Unavailable;
+    return append_unknown_if_ready(current);
+  };
+  auto written=commit_unknown(adjacent);
+  const bool close_under_fence=adjacent && local_owner_guard && verify_publication_authority &&
+      written==ems::Gro2UnknownStatusV1::Appended &&
+      !pause_before_gateway_publish_ && !entered_before_gateway_publish_;
   if (written==ems::Gro2UnknownStatusV1::SegmentFull && rotate_for_claim_) {
     if (!rotate_for_claim_()) return ems::Gro2ClaimStatusV1::IoError;
-    if (!gateway_queue.active_session_matches(expected_session) || !recheck_ready(PlanStatus::Ready))
+    if (!gateway_queue.active_session_matches(expected_session))
       return ems::Gro2ClaimStatusV1::Unavailable;
-    written=wal_->append_unknown(plan_id);
+    written=commit_unknown(false); // Rotation changes the selected segment.
   }
   if (written!=ems::Gro2UnknownStatusV1::Appended)
     return written==ems::Gro2UnknownStatusV1::IoError ?
         ems::Gro2ClaimStatusV1::IoError :
         ems::Gro2ClaimStatusV1::Unavailable;
-  if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
+  const auto matches_active_unknown=[&] {
+    bool active{};
+    ems::Gro2RecordV1 current;
+    return process_store_->read_plan(plan_id,current,active)==PlanStatus::Unknown && active &&
+           current.kind==first_ready.kind && current.version==first_ready.version &&
+           current.fields==first_ready.fields;
+  };
+  // The verified append opens the first external evidence check. For an
+  // uninterrupted, local-only guard, defer its closing read until after
+  // acquiring the fence. No pre-lock Plan can authorize publication.
+  if (close_under_fence) {
+    if (!evidence_matches(first_ready)) {
+      (void)matches_active_unknown(); // Do not mask simultaneous WAL damage.
+      return ems::Gro2ClaimStatusV1::Unavailable;
+    }
+  } else if (!matches_ready(first_ready,PlanStatus::Unknown))
+    return ems::Gro2ClaimStatusV1::Unavailable;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  // The test thread already holds the real publication fence.
+  if (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::BeforeFence)
+    detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+#endif
   if (entered_before_gateway_publish_)
     entered_before_gateway_publish_->store(true,std::memory_order_release);
   while (pause_before_gateway_publish_ &&
@@ -701,11 +828,29 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   // and the queue handoff. Resolve corrections before the final route read.
   std::optional<runtime::RetirementPublicationFenceV1> publication;
   if (verify_publication_authority) {
-    publication.emplace(::getpid());
+    {
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+      ClaimFenceMeasurement measurement;
+#endif
+      publication.emplace(::getpid());
+    }
     if (!verify_publication_authority())
       return ems::Gro2ClaimStatusV1::Unavailable;
   }
-  if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
+  if (close_under_fence) {
+    // This independent read also opens the in-fence evidence check.
+    if (!matches_active_unknown()) return ems::Gro2ClaimStatusV1::Unavailable;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    if (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Publication) {
+      detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+      while (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Entered)
+        std::this_thread::yield();
+    }
+#endif
+    const bool verified=evidence_matches(first_ready);
+    if (!matches_active_unknown() || !verified) return ems::Gro2ClaimStatusV1::Unavailable;
+  } else if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
+  if (process_store_ && !process_store_->publication_current()) return ems::Gro2ClaimStatusV1::IoError;
   gateway_queue.publish_reserved();
   return ems::Gro2ClaimStatusV1::Claimed;
 }
@@ -759,7 +904,10 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     return std::nullopt;
   using PlanStatus=ems::Gro2PlanStatusV1;
   ems::Gro2RecordV1 ready;
-  if (!wal_ || wal_->read_plan(plan_id,ready)!=PlanStatus::Unknown) return std::nullopt;
+  bool active_unknown{};
+  const auto state=process_store_ ? process_store_->read_plan(plan_id,ready,active_unknown) :
+                                   read_plan(plan_id,ready);
+  if (state!=PlanStatus::Unknown) return std::nullopt;
   const bool promoted=ready.version==ems::kGro2PromotedProofVersion;
   const bool common=ready.version==ems::kGro2CommonPluginProofVersion;
   if (decisions_ && decisions_->requires_rollout() &&
@@ -800,7 +948,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
             execution_flow::SourceCutMatchMode::Exact))
       return std::nullopt;
     ems::Gro2RecordV1 current;
-    if (wal_->read_plan(plan_id,current)!=PlanStatus::Unknown ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown ||
         current.version!=ready.version || current.fields!=ready.fields)
       return std::nullopt;
     return ems::RoutePlanV1{f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],
@@ -975,10 +1123,29 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
       f[42]!=trading_sim::grc2_path_hash_v1(candidate->path) ||
       f[43]!=trading_sim::grc2_path_hash_v1(reference.path))
     return std::nullopt;
-  if (unknown(plan_id)!=true ||
-      !ingress_.validates_complete_prefix_cut(source.prefix) ||
-      !anchor_.verifies_witnessed_ack(ack))
-    return std::nullopt;
+  // In the private process-backed V3 path there is no callback, write
+  // or handoff between these two full Plan reads. Keep all intervening
+  // source and anchor checks. Only the final matching Unknown may release
+  // this result. Candidate binding and committed resolution run separately.
+  const bool active_report=active_unknown && ready.version==3 && decisions_ &&
+      !live_candidates_ && !evidence && !witnessed_pending_fill && !recovery_history_ &&
+      report_sequence>recovery_source_sequence_ && record->sequence>anchor_.recovery_sequence();
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  using Pause=detail::Grc2PlanPauseV1;
+  if (active_report && detail::grc2_plan_pause.load(std::memory_order_acquire)==
+      (report_sequence>source.prefix.sequence ? Pause::Binding : Pause::Resolution)) {
+    detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+    while (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Entered)
+      std::this_thread::yield();
+  }
+#endif
+  const bool verified=(active_report ? process_store_->completion_link_current() :
+                                       unknown(plan_id)==true) &&
+      ingress_.validates_complete_prefix_cut(source.prefix) &&
+      anchor_.verifies_witnessed_ack(ack);
+  // An active report must still do its closing Plan on a failed cross-check.
+  // Otherwise concurrent WAL damage could escape range quarantine.
+  if (!verified && !active_report) return std::nullopt;
   if (common) {
     const auto after=read_common();
     if (!after || !same_common_evidence(*after,*common_evidence))
@@ -999,20 +1166,28 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     if (!after || !same_promoted_evidence(*after,*promoted_evidence))
       return std::nullopt;
   }
+  // For V3, close the owner decision, current reference and source checks
+  // after the ingress and anchor reads. matches() also compares the registry
+  // bytes with the registered sources, without another capture or fsync.
+  const auto evidence_current=[&] {
+    return (decisions_ ? decisions_->verifies_candidate(*candidate) : ready.version!=3) &&
+        market_reference::DurableMarketReferenceV1::verify_current(reference_) &&
+        (ready.version!=3 || manifest_.matches(registry_));
+  };
   if (evidence) {
     if (!decisions_ && !recovered_candidate && !common)
       return std::nullopt;
-    auto gro2=wal_->capture_unknown(plan_id);
+    auto gro2=capture_unknown(plan_id);
     if (!gro2 || gro2->ready.fields!=f || gro2->ready.version!=ready.version ||
         !ingress_.validates_complete_prefix_cut(source.prefix) ||
-        !anchor_.verifies_witnessed_ack(ack) ||
-        (decisions_ && !decisions_->verifies_candidate(*candidate)) ||
-        !market_reference::DurableMarketReferenceV1::verify_current(reference_))
+        !anchor_.verifies_witnessed_ack(ack) || !evidence_current())
       return std::nullopt;
     evidence->emplace(Grc2SettlementRouteEvidenceV1{ack,std::move(*gro2),*candidate});
   } else {
+    // A rejected receipt must not suppress the final WAL quarantine.
+    const bool verified_route=verified && (ready.version!=3 || evidence_current());
     ems::Gro2RecordV1 current;
-    if (wal_->read_plan(plan_id,current)!=PlanStatus::Unknown ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown || !verified_route ||
         current.version!=ready.version || current.fields!=ready.fields)
       return std::nullopt;
   }

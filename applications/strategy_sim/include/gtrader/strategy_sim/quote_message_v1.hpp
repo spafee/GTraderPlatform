@@ -1,7 +1,7 @@
 #pragma once
 
 #include <gtrader/runtime/message_wire_v1.hpp>
-#include <gtrader/strategy_sim/quote_intent_v1.hpp>
+#include <gtrader/strategy_sim/in_memory_quote_evaluator_v1.hpp>
 
 #include <cstddef>
 #include <cstdint>

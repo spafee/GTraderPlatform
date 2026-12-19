@@ -1,0 +1,30 @@
+{"direction": 0, "trial": 0, "case": "missing", "stopped_us": 11020, "position": 5, "held": 3, "issued": 1, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 0, "trial": 0, "case": "substitution", "stopped_us": 17850, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 0, "trial": 0, "case": "unfenced", "stopped_us": 45652, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 0, "trial": 0, "case": "lost_trade", "stopped_us": 27281, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 0, "trial": 0, "case": "cash", "stopped_us": 30088, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "MISMATCH"}
+{"direction": 0, "trial": 0, "case": "stale", "stopped_us": 13489, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 0, "trial": 0, "case": "pending", "stopped_us": 18248, "position": 2, "held": 6, "issued": 2, "executions": 2, "reason": "INCOMPLETE"}
+{"direction": 0, "trial": 0, "case": "no_denial", "stopped_us": 14807, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 0, "trial": 0, "case": "delayed", "stopped_us": 7928, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "OLD_BOOK"}
+{"direction": 0, "trial": 0, "case": "filled", "stopped_us": 6888, "position": 5, "held": 3, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 40371, "reopened": true, "trade_id": "T4", "ack_us": 53192, "facts": 8, "final": 9}
+{"direction": 0, "trial": 0, "case": "cancelled", "stopped_us": 8612, "position": 2, "held": 3, "issued": 2, "executions": 2, "fresh": "100000000260", "fresh_us": 54916, "reopened": true, "trade_id": "T3", "ack_us": 62637, "facts": 9, "final": 6}
+{"direction": 0, "trial": 0, "case": "denied", "stopped_us": 14619, "position": 5, "held": 3, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 52607, "reopened": true, "trade_id": "T4", "ack_us": 60033, "facts": 9, "final": 9}
+{"direction": 0, "trial": 1, "case": "filled", "stopped_us": 7004, "position": 6, "held": 2, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 51313, "reopened": true, "trade_id": "T4", "ack_us": 60292, "facts": 8, "final": 10}
+{"direction": 0, "trial": 1, "case": "cancelled", "stopped_us": 8492, "position": 3, "held": 2, "issued": 2, "executions": 2, "fresh": "100000000260", "fresh_us": 49903, "reopened": true, "trade_id": "T3", "ack_us": 68015, "facts": 9, "final": 7}
+{"direction": 0, "trial": 1, "case": "denied", "stopped_us": 8922, "position": 6, "held": 2, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 42717, "reopened": true, "trade_id": "T4", "ack_us": 64352, "facts": 9, "final": 10}
+{"direction": 1, "trial": 0, "case": "missing", "stopped_us": 28453, "position": 5, "held": 3, "issued": 1, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 1, "trial": 0, "case": "substitution", "stopped_us": 7981, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 1, "trial": 0, "case": "unfenced", "stopped_us": 10370, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 1, "trial": 0, "case": "lost_trade", "stopped_us": 10452, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 1, "trial": 0, "case": "cash", "stopped_us": 18415, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "MISMATCH"}
+{"direction": 1, "trial": 0, "case": "stale", "stopped_us": 14610, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 1, "trial": 0, "case": "pending", "stopped_us": 11297, "position": 2, "held": 6, "issued": 2, "executions": 2, "reason": "INCOMPLETE"}
+{"direction": 1, "trial": 0, "case": "no_denial", "stopped_us": 9007, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "INCOMPLETE"}
+{"direction": 1, "trial": 0, "case": "delayed", "stopped_us": 14166, "position": 5, "held": 3, "issued": 2, "executions": 3, "reason": "OLD_BOOK"}
+{"direction": 1, "trial": 0, "case": "filled", "stopped_us": 11277, "position": 5, "held": 3, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 103259, "reopened": true, "trade_id": "T4", "ack_us": 118215, "facts": 8, "final": 9}
+{"direction": 1, "trial": 0, "case": "cancelled", "stopped_us": 30134, "position": 2, "held": 3, "issued": 2, "executions": 2, "fresh": "100000000260", "fresh_us": 111009, "reopened": true, "trade_id": "T3", "ack_us": 144995, "facts": 9, "final": 6}
+{"direction": 1, "trial": 0, "case": "denied", "stopped_us": 21172, "position": 5, "held": 3, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 107438, "reopened": true, "trade_id": "T4", "ack_us": 121674, "facts": 9, "final": 9}
+{"direction": 1, "trial": 1, "case": "filled", "stopped_us": 7295, "position": 6, "held": 2, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 87459, "reopened": true, "trade_id": "T4", "ack_us": 100988, "facts": 8, "final": 10}
+{"direction": 1, "trial": 1, "case": "cancelled", "stopped_us": 9247, "position": 3, "held": 2, "issued": 2, "executions": 2, "fresh": "100000000260", "fresh_us": 92630, "reopened": true, "trade_id": "T3", "ack_us": 105854, "facts": 9, "final": 7}
+{"direction": 1, "trial": 1, "case": "denied", "stopped_us": 9025, "position": 6, "held": 2, "issued": 2, "executions": 3, "fresh": "100000000260", "fresh_us": 88047, "reopened": true, "trade_id": "T4", "ack_us": 159486, "facts": 9, "final": 10}

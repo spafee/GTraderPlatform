@@ -267,6 +267,12 @@ int main() {
     assert(!fill_gate.freeze_for_causal());
     assert(fill_state.apply_trade(prepared_fill)==
            TradeApplyStatusV1::Grc1Pending);
+    // Neither a request nor a verified external response may invalidate
+    // the prepared command while the storage acknowledgement is pending.
+    assert(fill_state.begin_external_cancel(1,801,911)==CancelRequestStatusV1::Backpressure);
+    const contracts::ExternalCancelConfirmedV1 concurrent{
+        {43,1,7,70,2,500,911,1},7,31,10,911,10,901,1,801,99,contracts::Side::Buy,4};
+    assert(fill_state.apply_external_cancel_credential(concurrent)==CancelApplyStatusV1::Backpressure);
     assert(fill_state.reserved_lots({1,10,99})==4);
     fill_gate.publish_prepared();
     const auto second_deadline=std::chrono::steady_clock::now()+
@@ -282,7 +288,14 @@ int main() {
     auto claim=fill_gate.try_route_claim(*fill_result.cut);
     assert(claim && !fill_gate.freeze_for_causal());
     claim.reset();
+    auto unused=later;
+    unused.risk_command_id=3;
+    unused.oms_command_id=13;
+    unused.intent.intent_id=102;
+    unused.reservation_id=803;
+    const auto before_freeze=fill_state.prepare(unused);
     const auto predecessor=fill_gate.freeze_for_causal();
+    assert(fill_state.apply(before_freeze).status==RiskOmsStatusV1::StalePrepared);
     assert(predecessor && predecessor->sequence==2 &&
            predecessor->byte_size==376 &&
            predecessor->file.device==fill_result.cut->ack().device &&

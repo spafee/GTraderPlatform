@@ -6,6 +6,8 @@
 #include <iostream>
 #include <thread>
 
+#include "fail_append_allocation.hpp"
+
 using gtrader::contracts::Side;
 using gtrader::execution::AppendStatus;
 using gtrader::execution::ExecutionFactLedger;
@@ -88,6 +90,55 @@ void test_execution_identity_and_sequence_scope() {
   assert(ledger.size() == 6);
 }
 
+void test_stream_progress_and_execution_identity_are_independent() {
+  ExecutionFactLedger ledger;
+  assert(ledger.append(report(1, 10, 500)) == AppendStatus::Added);
+  // Sequence errors precede execution conflicts, without consuming an ID.
+  assert(ledger.append(report(2, 10, 500)) == AppendStatus::OutOfOrder);
+  assert(ledger.append(report(2, 12, 500)) == AppendStatus::SequenceGap);
+
+  auto other = report(1, 1, 500);
+  ++other.envelope.producer_id;
+  ++other.account_id;
+  assert(ledger.append(other) == AppendStatus::ExecutionConflict);
+  other.execution_id = 501;
+  assert(ledger.append(other) == AppendStatus::Added);
+
+  other = report(1, 1, 502);
+  ++other.envelope.partition_key;
+  assert(ledger.append(other) == AppendStatus::Added);
+  auto next = report(2, 11, 500);
+  ++next.venue_id;
+  assert(ledger.append(next) == AppendStatus::Added);
+  assert(ledger.append(report(1, 10, 500)) == AppendStatus::Replay);
+  assert(ledger.size() == 4);
+}
+
+void test_allocation_failure_leaves_append_retryable() {
+  for (bool new_stream : {false, true}) {
+    auto next = report(2, 2, 501);
+    if (new_stream) ++next.envelope.producer_id;
+    // Fail each allocation in turn, including after a partial insertion.
+    for (int i = 0; ; ++i) {
+      ExecutionFactLedger ledger;
+      assert(ledger.append(report()) == AppendStatus::Added);
+      fail_after = i;
+      try {
+        const auto result = ledger.append(next);
+        fail_after = -1;
+        assert(result == AppendStatus::Added && i > 0);
+        break;
+      } catch (const std::bad_alloc&) {
+        fail_after = -1;
+      }
+      assert(ledger.size() == 1 && !ledger.find(gtrader::runtime::identity_of(next.envelope)));
+      assert(ledger.append(report()) == AppendStatus::Replay);
+      assert(ledger.append(next) == AppendStatus::Added);
+      assert(ledger.append(next) == AppendStatus::Replay);
+    }
+  }
+}
+
 void test_invalid_reports_do_not_mutate_ledger() {
   ExecutionFactLedger ledger;
   const auto valid = report();
@@ -142,6 +193,8 @@ void test_concurrent_duplicate_append_is_applied_once() {
 int main() {
   test_append_read_replay_and_identity_conflict();
   test_execution_identity_and_sequence_scope();
+  test_stream_progress_and_execution_identity_are_independent();
+  test_allocation_failure_leaves_append_retryable();
   test_invalid_reports_do_not_mutate_ledger();
   test_concurrent_duplicate_append_is_applied_once();
   std::cout << "execution fact ledger contract tests passed\n";

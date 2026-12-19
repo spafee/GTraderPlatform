@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <unistd.h>
 
+#include "observed_pread.hpp"
+
 namespace {
 using namespace gtrader;
 using strategy_sim::DurableCandidateReceiptV1;
@@ -339,6 +341,20 @@ int main() {
            WEXITSTATUS(child_status)==0);
     const auto receipt=journal.candidate_receipt(0);
     assert(receipt && journal.verifies_candidate(*receipt));
+    struct stat reference_file{};
+    const auto fd=::open(decision_path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(fd>=0 && ::stat(reference_path.c_str(),&reference_file)==0);
+    ObservedRead retouch{reference_file.st_dev,reference_file.st_ino,fd};
+    struct stat decision_file{};
+    assert(::fstat(fd,&decision_file)==0 && decision_file.st_size>0);
+    ObservedRead final_scan{decision_file.st_dev,decision_file.st_ino};
+    retouch.next=&final_scan;
+    observed_read=&retouch;
+    const auto stale=journal.candidate_receipt(0);
+    observed_read=nullptr;
+    assert(retouch.fired && !stale);
+    assert(final_scan.bytes==static_cast<std::size_t>(decision_file.st_size));
+    assert(::close(fd)==0 && journal.verifies_candidate(*receipt));
     historical_proof=journal.trusted_candidate_receipt(0);
     assert(historical_proof && !journal.trusted_candidate_receipt(1));
     assert(!journal.candidate_receipt(1));
@@ -552,6 +568,33 @@ int main() {
         reference_path,
         strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
     assert(replaced.status()==strategy_sim::DecisionJournalStatusV1::Corrupt);
+  }
+  {
+    // Read a candidate from the first block. Any mismatch, including a
+    // partial final block or the boundary inside a frame, denies the proof.
+    auto many=config;
+    many.max_sequence=260;
+    const auto large=dir/"multi-block.gqd";
+    DurableQuoteDecisionV1 journal(large,many,reference_path,
+        strategy_sim::DecisionJournalOpenModeV1::CreateNew,new_cut);
+    for (std::uint64_t i=0;i<many.max_sequence;++i) {
+      auto item=first;
+      item.sequence+=i;
+      item.exchange_time_ns+=i;
+      item.receive_time_ns+=i;
+      assert(journal.evaluate(item,105+i).intent);
+    }
+    const int fd=::open(large.c_str(),O_RDWR);
+    const auto size=static_cast<off_t>(fs::file_size(large));
+    assert(fd>=0 && size>65536 && journal.candidate_receipt(0));
+    for (off_t position:{off_t{0},off_t{65535},off_t{65536},size-1}) {
+      unsigned char byte{};
+      assert(::pread(fd,&byte,1,position)==1);
+      const unsigned char changed=byte^1;
+      assert(::pwrite(fd,&changed,1,position)==1 && !journal.candidate_receipt(0));
+      assert(::pwrite(fd,&byte,1,position)==1 && journal.candidate_receipt(0));
+    }
+    assert(::close(fd)==0);
   }
   const auto tamper_path=dir/"tamper.gqd";
   {

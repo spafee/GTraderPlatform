@@ -18,6 +18,8 @@ struct EtcdGatewayConfigV1 {
   std::string client_key_path;
   long timeout_ms{3000};
   bool allow_insecure_loopback{};
+  // A dedicated serialized offline client may reuse its own loopback connection.
+  bool reuse_loopback_connection{};
 };
 
 // Strict etcd v3 gRPC-gateway codec. The callback sends one POST to the
