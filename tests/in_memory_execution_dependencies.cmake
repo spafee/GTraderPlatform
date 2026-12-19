@@ -1,3 +1,10 @@
+# Unused static libraries can disappear from the final symbol table.
+set(expected "GTraderRuntime::runtime;Threads::Threads")
+if(NOT CORE_LINKS STREQUAL expected OR NOT CORE_INTERFACE STREQUAL expected
+    OR NOT PROGRAM_LINKS STREQUAL "gtrader_memory_execution_sim")
+  message(FATAL_ERROR "Unexpected trading dependencies: ${CORE_LINKS}, ${CORE_INTERFACE}, ${PROGRAM_LINKS}")
+endif()
+
 # The archive includes untaken branches. The tiny executable forces the linker
 # to resolve the quote, risk, gateway, position and queue operations together.
 foreach(file IN ITEMS "${LIBRARY}" "${PROGRAM}")

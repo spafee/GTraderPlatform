@@ -38,7 +38,8 @@ public:
   // while idle, only consume_one or consume_batch may advance the prefix.
   // An uncertain write stops this writer. Reopen and reconcile before retry.
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact) noexcept;
-  // On the storage consumer only. Store and acknowledge the same head.
+  // The first successful binding reserves the queue for this writer for
+  // the session, including when empty. Replacing it requires cold recovery.
   [[nodiscard]] MemorySidecarStepV1 consume_one(InMemoryExecutionV1& owner) noexcept;
   // Drain only the published prefix, without waiting to fill a group.
   // Stored means that every selected frame was verified before the first

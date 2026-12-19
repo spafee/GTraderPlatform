@@ -162,7 +162,7 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
 
 
 def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, memory=False,
-              reports=False, ingress=False):
+              reports=False):
     strace = shutil.which("strace")
     if not strace:
         raise TraceViolation("strace is required; no trace was run")
@@ -185,7 +185,7 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, m
             strace, "-ff", "-qq", "-s", "256", "-o", str(prefix),
             "-e", "trace=all" if reports else
             "trace=%file,%desc,futex,%network,%memory" if memory else
-            "trace=%file,%desc,futex" if scheduled or ingress else "trace=%file,%desc",
+            "trace=%file,%desc,futex" if scheduled else "trace=%file,%desc",
             str(binary),
         ]
         if memory:
@@ -205,7 +205,7 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, m
             raise TraceViolation(
                 f"fixture/strace exited {result.returncode}: {result.stderr[-1000:]}"
             )
-        owner = ("ingress_denied",) if ingress else ("memory_execution",) if memory else EXPECTED_WINDOWS
+        owner = ("memory_execution",) if memory else EXPECTED_WINDOWS
         return check_trace_files(sorted(prefix.parent.glob("trace.*")),
                                  expected_windows=owner,
                                  scheduled=scheduled, group_owner=group_owner, reports=reports)
@@ -218,20 +218,17 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--memory", action="store_true")
     mode.add_argument("--reports", action="store_true")
-    mode.add_argument("--ingress", action="store_true")
     mode.add_argument("--scheduled", action="store_true")
     mode.add_argument("--hosted", action="store_true")
     mode.add_argument("--group-owner", choices=GROUP_WINDOWS)
     args = parser.parse_args()
     try:
         windows = run_trace(args.binary, args.inject, args.scheduled, args.hosted,
-                            args.group_owner, args.memory, args.reports, args.ingress)
+                            args.group_owner, args.memory, args.reports)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"GRC2 hot-path trace failed: {error}", file=sys.stderr)
         return 1
-    if args.ingress:
-        print(f"Ingress hot-path trace passed: {windows} owner window, zero traced file, descriptor or futex calls")
-    elif args.reports:
+    if args.reports:
         print(f"GRC2 hot-path trace passed: {windows} owner windows and 2 gateway windows, "
               "zero traced syscalls inside these windows")
     else:

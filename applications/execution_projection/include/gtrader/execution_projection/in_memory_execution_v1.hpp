@@ -128,6 +128,8 @@ class InMemoryExecutionV1 {
     std::optional<std::size_t> funded_submissions;
     std::size_t report_count{};
     std::atomic<bool> running{};
+    // Accessed only by the permanently bound queue consumer.
+    bool writer_claimed{};
     bool isolated{},fresh{},dense{},query_only{},undersized_order{},restore_from_gateway{};
     std::shared_ptr<MemoryGatewayV1> gateway;
     // The verified prefix is immutable even if the original receiver exits.

@@ -29,6 +29,27 @@ option(GTRADER_USE_INSTALLED_RUNTIME
   "Build the platform against an installed Trading Runtime SDK" OFF)
 if(GTRADER_USE_INSTALLED_RUNTIME)
   find_package(GTraderRuntime 0.1.0 EXACT CONFIG REQUIRED)
+  # Early 0.1.0 previews predate these headers. Never combine an older
+  # installed SDK with in-tree Runtime headers to make the build appear valid.
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES GTraderRuntime::runtime)
+  unset(GTRADER_INSTALLED_MEMORY_API CACHE)
+  check_cxx_source_compiles([=[
+    #include <gtrader/runtime/fixed_index_v1.hpp>
+    #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+    int main() {
+      using namespace gtrader::runtime;
+      const BoundedSpscQueueV1<int> queue(1);
+      FixedIndexV1<1> index(1);
+      return queue.peek(0).value || !index.insert({1},0);
+    }
+  ]=] GTRADER_INSTALLED_MEMORY_API)
+  cmake_pop_check_state()
+  if(NOT GTRADER_INSTALLED_MEMORY_API)
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with FixedIndexV1 and BoundedSpscQueueV1::peek")
+  endif()
 else()
   set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
   add_subdirectory(runtime)
@@ -171,6 +192,9 @@ if(BUILD_TESTING)
     COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
       "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
       "-DPROGRAM=$<TARGET_FILE:gtrader_in_memory_execution_v1_test>"
+      "-DCORE_LINKS=$<TARGET_PROPERTY:gtrader_memory_execution_sim,LINK_LIBRARIES>"
+      "-DCORE_INTERFACE=$<TARGET_PROPERTY:gtrader_memory_execution_sim,INTERFACE_LINK_LIBRARIES>"
+      "-DPROGRAM_LINKS=$<TARGET_PROPERTY:gtrader_in_memory_execution_v1_test,LINK_LIBRARIES>"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/in_memory_execution_dependencies.cmake")
   add_test(NAME memory_sidecar_dependencies_v1
     COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
@@ -191,7 +215,14 @@ if(BUILD_TESTING)
   endforeach()
 endif()
 
-option(GTRADER_TEST_OWNER_REPLAY "Exercise the optional owner replay SDK with memory execution" OFF)
+# Enable the cross-domain test once the source Runtime provides replay.
+# Isolated consumers must explicitly opt in with a compatible installed SDK.
+set(owner_replay_default OFF)
+if(NOT GTRADER_USE_INSTALLED_RUNTIME AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/gtrader/runtime/owner_replay_v1.hpp")
+  set(owner_replay_default ON)
+endif()
+option(GTRADER_TEST_OWNER_REPLAY "Exercise the optional owner replay SDK with memory execution" "${owner_replay_default}")
 if(BUILD_TESTING AND GTRADER_TEST_OWNER_REPLAY)
   add_executable(gtrader_memory_owner_replay_v1_test tests/memory_owner_replay_v1_test.cpp)
   target_link_libraries(gtrader_memory_owner_replay_v1_test PRIVATE gtrader_memory_execution_sim)
@@ -418,7 +449,6 @@ target_include_directories(gtrader_ems_sim PUBLIC
 target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
   gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
-target_link_libraries(gtrader_ems_sim PRIVATE gtrader_fencing_sim)
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_ems_sim PRIVATE
     GTRADER_GRO2_IO_METRICS_TESTING)
@@ -625,6 +655,8 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME in_memory_execution_comparison_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-memory-sidecar)
   add_test(NAME owner_causal_execution_loop_batched_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-batched)
   add_test(NAME trading_application_host_cross_domain_v1
@@ -1499,6 +1531,10 @@ if(BUILD_TESTING)
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_promoted_gro2_ingress_tamper_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ingress-tamper
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_over_limit_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-over-limit
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_promoted_gro2_wrong_session_v1

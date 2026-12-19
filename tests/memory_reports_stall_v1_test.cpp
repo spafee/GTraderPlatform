@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include "memory_thread_io.hpp"
 #include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
 #include <gtrader/execution_projection/leased_counter_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
@@ -57,10 +58,6 @@ void verify_probe() {
   ::operator delete[](aligned_array,alignment);
   count_owner_allocations=false;
   assert(owner_allocations==4 && owner_deallocations==4);
-}
-
-void marker(std::string_view text) {
-  assert(::write(STDERR_FILENO,text.data(),text.size())==static_cast<ssize_t>(text.size()));
 }
 
 struct Pause {
@@ -140,7 +137,7 @@ void drain_after_stall(const std::filesystem::path& path) {
   Fact refused{};
   test::owner_allocations=test::owner_deallocations=0;
   test::count_owner_allocations=true;
-  if (trace) marker("GTRADER_HOT_BEGIN:protected_reports\n");
+  test::memory_window(trace,"GTRADER_HOT_BEGIN:protected_reports\n");
   {
     runtime::HotPathIoScopeV1 hot;
     if (inject) {
@@ -181,7 +178,7 @@ void drain_after_stall(const std::filesystem::path& path) {
            owner.completed_commands()==2 && !owner.protected_slots() &&
            !owner.delivered() && owner.pending()==11 && owner.throttled());
   }
-  if (trace) marker("GTRADER_HOT_END:protected_reports\n");
+  test::memory_window(trace,"GTRADER_HOT_END:protected_reports\n");
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
   pause.proceed.release();
@@ -287,12 +284,12 @@ void measured_stage(std::string_view begin,std::string_view end,Action action) {
   const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr;
   test::owner_allocations=test::owner_deallocations=0;
   test::count_owner_allocations=true;
-  if (trace) marker(begin);
+  test::memory_window(trace,begin);
   {
     runtime::HotPathIoScopeV1 hot;
     action();
   }
-  if (trace) marker(end);
+  test::memory_window(trace,end);
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
 }

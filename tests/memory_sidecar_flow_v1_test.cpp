@@ -117,6 +117,7 @@ void exercise(const std::filesystem::path& path,const char* mode,std::size_t wid
     // Cut batches at the same landmarks for both policies. Mid-sync
     // pauses always affect one record. All other batches use available work.
     std::size_t n=0;
+    test::count_owner_allocations=true;
     while (n<2*count) {
       auto end=2*count;
       if (resuming && !n) end=1;
@@ -137,6 +138,9 @@ void exercise(const std::filesystem::path& path,const char* mode,std::size_t wid
         control.stop();
     }
     drained=Clock::now();
+    test::count_owner_allocations=false;
+    assert(!test::owner_allocations);
+    assert(!test::owner_deallocations);
     assert(writer.healthy() && owner.delivered()==2*count);
   });
   wait(ready);

@@ -106,6 +106,12 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window scheduled_causal_tick.*open(at|at2)?\(.*"/dev/null"' scheduled-injected-trace.log
           python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --scheduled
+          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --memory --inject > memory-injected-trace.log 2>&1; then
+            cat memory-injected-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window memory_execution.*open(at|at2)?\(.*"/dev/null"' memory-injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --memory
       - name: Trace protected reports during a stalled sidecar sync
         if: runner.os == 'Linux'
         run: |

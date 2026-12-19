@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include "memory_thread_io.hpp"
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
@@ -433,7 +434,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   const bool trace=measure && std::getenv("GTRADER_TRACE_HOT_PATH");
   const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
   const auto mark=[&](std::string_view s) {
-    if (trace) assert(::write(STDERR_FILENO,s.data(),s.size())==static_cast<ssize_t>(s.size()));
+    test::memory_window(trace,s);
   };
   char path[]="/tmp/gtrader-restart-XXXXXX";
   assert(::mkdtemp(path));
