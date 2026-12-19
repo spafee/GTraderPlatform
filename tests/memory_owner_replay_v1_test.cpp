@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/runtime/replay_source_v1.hpp>
 #include <bit>
@@ -26,16 +27,19 @@ constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 constexpr ReplayScopeV1 stream{1,7,42,1};
 
-enum class Action { Quote,Accepted,Fill,Cancel,Cancelled,Rejected };
+// Append only. Keep the original schema-2 words and quote identity. The
+// external writer exit is scheduled immediately before the recorded quote.
+enum class Action { Quote,Accepted,Fill,Cancel,Cancelled,Rejected,QuoteAfterWriterExit };
 struct Input {
   Action action{};
   U lots{};
   strategy_sim::NormalizedTopOfBookV1 quote{};
   Fact report{};
   U source_ns{};
+  bool is_quote() const { return action==Action::Quote || action==Action::QuoteAfterWriterExit; }
   bool matches_source(const EventEnvelopeV1& e,U time) const {
     if (source_ns!=time || e.correlation_id!=86 || e.causation_id) return false;
-    if (action==Action::Quote)
+    if (is_quote())
       return e.producer_id==quote.source.feed && e.producer_sequence==quote.sequence &&
              e.event_id==quote.sequence && quote.exchange_time_ns==time && !lots && report==Fact{};
     if (action==Action::Cancel)
@@ -79,8 +83,8 @@ struct MemoryCodec {
     return w;
   }
   bool decode(std::span<const U> w,Input& i,State& s) const {
-    if (w.size()!=width || w[0]>static_cast<U>(Action::Rejected) ||
-        w[14]>UINT32_MAX || w[23]>static_cast<U>(Status::QuoteSkipped) ||
+    if (w.size()!=width || w[0]>static_cast<U>(Action::QuoteAfterWriterExit) ||
+        w[14]>UINT32_MAX || w[23]>static_cast<U>(Status::SidecarStopped) ||
         w[72]>1 || w[73]>1 || w[74]>1) return false;
     using Signed=std::int64_t;
     i.action=static_cast<Action>(w[0]);
@@ -141,10 +145,28 @@ struct Session : test::MemoryFixture {
     s.pending=false;
     return CompletionPollStatusV1::Consumed;
   }
+  // Offline scheduling boundary, outside the owner's event loop. Bind the
+  // real writer while idle or drain the single outstanding submission.
+  void retire_writer() {
+    assert(!HotPathIoScopeV1::active());
+    std::thread storage([&] {
+      char tmp[]="/tmp/gt-retire-XXXXXX";
+      assert(::mkdtemp(tmp));
+      {
+        MemorySidecarV1 writer(std::filesystem::path(tmp)/"orders.msf",::scope,
+                               MemorySidecarOpenModeV1::CreateNew);
+        const auto step=writer.consume_one(owner);
+        assert(step==(sent.lots ? MemorySidecarStepV1::Stored : MemorySidecarStepV1::Empty));
+      }
+      std::filesystem::remove_all(tmp);
+    });
+    storage.join();
+    assert(owner.sidecar_stopped() && !owner.sidecar_failed());
+  }
   void transition() noexcept {
     state.request={};
     state.now=now;
-    if (input.action==Action::Quote) {
+    if (input.is_quote()) {
       state.status=owner.try_route(input.quote,now,state.request);
       if (state.status==Status::HandedOff) sent=state.request;
     } else if (input.action==Action::Cancel) {
@@ -159,11 +181,15 @@ struct Session : test::MemoryFixture {
     state.position=*owner.position_lots();
     state.reserved=*owner.reserved_lots();
     const auto order=owner.order_progress(sent.plan.plan_id);
-    assert(order);
-    state.order=*order;
+    assert(order.has_value()==(sent.plan.plan_id!=0));
+    state.order=order.value_or(MemoryOrderProgressV1{});
     if (recorder) assert(recorder->record(event,input.source_ns,now,input,state));
   }
   bool apply(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
+    if (i.action==Action::QuoteAfterWriterExit) {
+      if (owner.sidecar_stopped() || owner.sidecar_failed()) return false;
+      retire_writer();
+    }
     event=e;
     input=i;
     now=clock.now_ns();
@@ -194,7 +220,7 @@ struct Session : test::MemoryFixture {
 
 void deliver(Session& live,bool cancel_first,bool reject=false) {
   auto send=[&](U time,U producer,U sequence,U id,Input input,Status expected,U original=0) {
-    input.source_ns=input.action==Action::Quote ? input.quote.exchange_time_ns :
+    input.source_ns=input.is_quote() ? input.quote.exchange_time_ns :
                     original ? original : time;
     if (producer==90) {
       const auto kind=input.action==Action::Fill ? Kind::Fill :
@@ -232,27 +258,18 @@ void deliver(Session& live,bool cancel_first,bool reject=false) {
   assert(live.state.position==6 && live.state.cancelled==4 && live.state.reserved==4);
 }
 
-void exercise(bool cancel_first,bool reject=false) {
-  Recorder recorder(stream,8);
-  Session live(&recorder);
+constexpr ReplayManifestV1 scenario{stream,1,MemoryCodec::schema,2,3,4,5,0};
+
+auto record_archive(Recorder& recorder,auto run) {
   char tmp[]="/tmp/gt-owner-XXXXXX";
   assert(::mkdtemp(tmp));
   const auto path=std::filesystem::path(tmp)/"owner.goa";
-  constexpr ReplayManifestV1 scenario{stream,1,MemoryCodec::schema,2,3,4,5,0};
   std::atomic<bool> stopped{};
   ArchiveResultV1 result;
   std::thread archive([&] {
     result=archive_owner_v1(path,scenario,recorder,stopped,MemoryCodec{});
   });
-  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH");
-  const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
-  test::memory_window(trace,"GTRADER_HOT_BEGIN:record_delivery\n");
-  if (inject) {
-    const int fd=::open("/dev/null",O_RDONLY);
-    assert(fd>=0 && !::close(fd));
-  }
-  deliver(live,cancel_first,reject);
-  test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
+  run();
   stopped.store(true,std::memory_order_release);
   archive.join();
   assert(result.status==ArchiveStatusV1::Sealed && result.seal);
@@ -262,6 +279,23 @@ void exercise(bool cancel_first,bool reject=false) {
   auto restored=ReplaySourceV1<Input,State>::load(path,*result.seal,MemoryCodec{});
   assert(restored);
   std::filesystem::remove_all(tmp);
+  return restored;
+}
+
+void exercise(bool cancel_first,bool reject=false) {
+  Recorder recorder(stream,8);
+  Session live(&recorder);
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH");
+  auto restored=record_archive(recorder,[&] {
+    const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
+    test::memory_window(trace,"GTRADER_HOT_BEGIN:record_delivery\n");
+    if (inject) {
+      const int fd=::open("/dev/null",O_RDONLY);
+      assert(fd>=0 && !::close(fd));
+    }
+    deliver(live,cancel_first,reject);
+    test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
+  });
   // Only the fault probes below modify a detached copy.
   auto records=restored->records();
   assert(!live.owner.order_progress(0) && !live.owner.order_progress(99999));
@@ -324,6 +358,44 @@ void exercise(bool cancel_first,bool reject=false) {
   corrupted.advance(isolated,5);
   assert(corrupted.difference().ordinal==4 && corrupted.difference().field=="reservation");
 }
+
+void replay_writer_exit(U stopped_at) {
+  Recorder recorder(stream,2);
+  Session live(&recorder);
+  auto restored=record_archive(recorder,[&] {
+    for (U seq=1;seq<=stopped_at;++seq) {
+      const auto quote=live.quote(seq);
+      const U time=104+seq;
+      const bool stop=seq==stopped_at;
+      const Input input{stop ? Action::QuoteAfterWriterExit : Action::Quote,0,quote,{},
+                        quote.exchange_time_ns};
+      assert(live.apply({seq,1,7,20,seq,86,0,1},input,
+          {&time,[](const void* t) noexcept {return *static_cast<const U*>(t);}}));
+      assert(live.state.status==(stop ? Status::SidecarStopped : Status::HandedOff));
+    }
+  });
+  assert(live.state.request==Fact{} && !live.state.position &&
+         live.state.reserved==(stopped_at==1 ? 0U : 10U));
+  assert(live.owner.remaining_quote_capacity()==live.strategy.max_sequence-(stopped_at-1));
+  assert(live.owner.order_progress(86).has_value()==(stopped_at==2));
+  assert(restored->records().size()==stopped_at);
+  Session isolated;
+  OwnerReplayV1<Input,State> replay(scenario,*restored);
+  replay.advance(isolated,1);
+  assert(replay.complete() && isolated.compare(live.state).empty() && isolated.owner.sidecar_stopped());
+  assert(isolated.owner.remaining_quote_capacity()==live.owner.remaining_quote_capacity());
+  assert(isolated.owner.order_progress(86)==live.owner.order_progress(86));
+  // Keep the recorded observation but omit the external input in a detached
+  // fault probe. The owner must recompute a different decision at this turn.
+  auto rows=restored->records();
+  rows.back().input.action=Action::Quote;
+  Session changed;
+  OwnerReplayV1<Input,State> missing(stream,recorder.cut(),rows);
+  missing.advance(changed,1);
+  assert(!changed.owner.sidecar_stopped() && missing.difference().ordinal==stopped_at &&
+         missing.difference().field=="decision");
+}
+
 // Optional offline measurement. Keep both variants on the same input
 // ports and include the same assertions. Do not time setup or teardown.
 void measure() {
@@ -384,5 +456,7 @@ int main(int argc,char** argv) {
   if (!std::getenv("GTRADER_TRACE_HOT_PATH")) {
     exercise(true);
     exercise(false,true);
+    replay_writer_exit(1);
+    replay_writer_exit(2);
   }
 }

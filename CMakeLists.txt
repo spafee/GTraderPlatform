@@ -234,7 +234,7 @@ endif()
 option(GTRADER_TEST_OWNER_REPLAY "Exercise the optional owner replay SDK with memory execution" "${owner_replay_default}")
 if(BUILD_TESTING AND GTRADER_TEST_OWNER_REPLAY)
   add_executable(gtrader_memory_owner_replay_v1_test tests/memory_owner_replay_v1_test.cpp)
-  target_link_libraries(gtrader_memory_owner_replay_v1_test PRIVATE gtrader_memory_execution_sim)
+  target_link_libraries(gtrader_memory_owner_replay_v1_test PRIVATE gtrader_memory_sidecar_sim)
   add_test(NAME memory_owner_replay_v1 COMMAND gtrader_memory_owner_replay_v1_test)
 endif()
 
