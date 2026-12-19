@@ -600,8 +600,16 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         for line in proc.stdout:
             record_fixture_output(line)
         stderr = proc.stderr.read()
-    if proc.wait() != 0:
-        raise RuntimeError(f"fixture exited {proc.returncode}: {stderr[-4000:]}")
+        if proc.wait() != 0:
+            # Keep the original samples and failure together. Do not count
+            # the diagnostic as a completion or generate a passing report.
+            diagnostic = next((line for line in reversed(stderr.splitlines())
+                               if line.startswith("persistent owner batch failure ")), None)
+            failure = {"type": "fixture_failure", "exit_code": proc.returncode,
+                       "completed_pairs": latest_completed, "expected_pairs": expected_pairs,
+                       "owner_diagnostic": diagnostic}
+            raw.write(json.dumps(failure, sort_keys=True) + "\n")
+            raise RuntimeError(f"fixture exited {proc.returncode}: {stderr[-4000:]}")
     completed = [int(s["completed_pairs"]) for s in samples
                  if s.get("type") == "sample"]
     if not steady_started or completed != list(range(1, expected_pairs + 1)):

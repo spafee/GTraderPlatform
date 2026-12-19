@@ -15,6 +15,35 @@ import gro2_quorum_lab
 
 
 class OfferWindowTest(unittest.TestCase):
+    def test_failed_batch_keeps_partial_progress_and_reason(self):
+        marker = ("persistent owner batch failure reason=deadline index=1 "
+                  "owner_stage=9 completed=0 stopped=0 elapsed_ns=5000000000")
+        child = ("import sys; "
+                 "print('{\"type\":\"steady_start\",\"utc_ms\":100}'); "
+                 "print('{\"type\":\"sample\",\"completed_pairs\":1,\"fixture_bytes\":32}'); "
+                 f"print({marker!r}, file=sys.stderr); "
+                 "print('unrelated diagnostics', file=sys.stderr); sys.exit(7)")
+        popen = subprocess.Popen
+
+        def make_fixture(args, **kwargs):
+            if args[0] == "mock-owner":
+                return popen([sys.executable, "-c", child], **kwargs)
+            return popen(args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(
+                gro2_persistent_soak.subprocess, "Popen", side_effect=make_fixture):
+            with self.assertRaisesRegex(RuntimeError, "fixture exited 7"):
+                gro2_persistent_soak.run_trial(Path("mock-owner"), Path(out), 1, 2,
+                                               0.1, 512 * 1024 * 1024, "test", "test")
+            raw = Path(out) / "persistent-soak-1s-2pps.jsonl"
+            rows = [json.loads(line) for line in raw.read_text().splitlines()]
+            self.assertEqual(rows[-1], {"type": "fixture_failure", "exit_code": 7,
+                                        "completed_pairs": 1, "expected_pairs": 2,
+                                        "owner_diagnostic": marker})
+            self.assertEqual(sum(r["type"] == "sample" for r in rows), 1)
+            self.assertFalse((Path(out) / "persistent-soak-report.json").exists())
+
+
     def test_tiered_distinguishes_pacing_from_capacity(self):
         # Every response arrives before the next offer, yet a 1ms shift
         # can put only 19 finishes inside a paced second.

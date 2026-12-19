@@ -565,27 +565,38 @@ void owner_causal_execution_flow(
       assert(batch.tick().status==Tick::Scheduled);
       assert(batch.try_submit(command.event)==Submit::Accepted);
       batch_schedule.request_stop();
+      const auto waiting_since=std::chrono::steady_clock::now();
+      auto last_tick=Tick::Scheduled;
+      const auto report_failure=[&](const char* reason) {
+        // Do not wait for teardown to recover the owner's original phase.
+        // The queue snapshot alone cannot prove what the worker was doing.
+        const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-waiting_since);
+        const auto queues=storage.queue_snapshot();
+        const auto pending=batch.unresolved_current();
+        std::fprintf(stderr,"persistent owner batch failure reason=%s index=%zu "
+            "event=%llu plan=%llu request_depth=%zu completion_depth=%zu "
+            "owner_stage=%d storage_faulted=%d gate_pending=%d completed=%zu "
+            "stopped=%d tick=%d elapsed_ns=%lld\n",
+            reason,static_cast<std::size_t>(command.plan_id-86),
+            static_cast<unsigned long long>(command.event.event_id),
+            static_cast<unsigned long long>(command.plan_id),queues.requests,queues.completions,
+            pending ? static_cast<int>(pending->stage) : -1,queues.faulted,
+            gate.pending(),static_cast<std::size_t>(batch.completed_commands()),
+            last_tick==Tick::Stopped,static_cast<int>(last_tick),
+            static_cast<long long>(elapsed.count()));
+        std::fflush(stderr);
+      };
       const auto stopped=wait_for<bool>([&]() -> std::optional<bool> {
-        const auto tick=batch_schedule.tick();
-        if (tick.status==Tick::Faulted) {
-          const auto queues=storage.queue_snapshot();
-          // storage.unresolved() is populated only after stop() joins the
-          // worker. Preserve the owner's phase before any teardown instead.
-          const auto pending=batch.unresolved_current();
-          std::fprintf(stderr,"persistent owner fault index=%zu event=%llu plan=%llu "
-              "request_depth=%zu completion_depth=%zu owner_stage=%d "
-              "storage_faulted=%d gate_pending=%d\n",
-              static_cast<std::size_t>(command.plan_id-86),
-              static_cast<unsigned long long>(command.event.event_id),
-              static_cast<unsigned long long>(command.plan_id),
-              queues.requests,queues.completions,pending ? static_cast<int>(pending->stage) : -1,
-              queues.faulted,
-              gate.pending());
-        }
-        assert(tick.status!=Tick::Faulted);
-        if (tick.status==Tick::Stopped) return true;
+        last_tick=batch_schedule.tick().status;
+        if (last_tick==Tick::Faulted) report_failure("fault");
+        assert(last_tick!=Tick::Faulted);
+        if (last_tick==Tick::Stopped) return true;
         return std::nullopt;
       });
+      if (!stopped) report_failure("deadline");
+      else if (batch.completed_commands()!=1 || batch.unresolved_current())
+        report_failure("incomplete_stop");
       assert(stopped && batch.completed_commands()==1 &&
              !batch.unresolved_current());
       return batch.last_completion() ?
