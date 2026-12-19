@@ -116,12 +116,15 @@ class SimulatedCounterV1 {
   runtime::FixedIndexV1<1> executions_,plans_,intents_,order_ids_,reservations_,tokens_,quotes_;
   std::size_t order_count_{},fact_count_{};
   std::uint64_t last_source_{1},reserved_{};
-  // Keep the cold feed cutoff and the last admission separate from the
-  // producer's advancing watermark. All use the same simulation clock.
-  std::uint64_t quote_barrier_{},last_submit_ns_{};
+  // Observe the authorized receiver even on a poll, cancel or replay.
+  // No such call can turn an expired book into a fresh one on rollback.
+  std::uint64_t quote_barrier_{},receiver_ns_{};
+  void observe(std::uint64_t now_ns) noexcept {
+    if (now_ns>receiver_ns_) receiver_ns_=now_ns;
+  }
   [[nodiscard]] bool fresh(const MemoryDispatchTimeV1& timing,
                            std::uint64_t now_ns) const noexcept {
-    return now_ns>=last_submit_ns_ && timing.fresh(now_ns,quote_barrier_);
+    return now_ns>=receiver_ns_ && timing.fresh(now_ns,quote_barrier_);
   }
   std::int64_t position_{};
   // A shorter response cannot erase knowledge of an unseen tail.
@@ -154,8 +157,12 @@ class SimulatedCounterV1 {
     std::uint64_t held{},late{},through{};
     std::vector<std::uint64_t> cancelled_at;
   };
+public:
+  // Isolated consumes one unsafe delivery. Keep polling for protective
+  // cancels. Only Empty establishes that a valid receiver saw no work.
+  enum class Receive { Empty,Accepted,Isolated,Rejected,Busy };
+private:
   // The caller owns State::Busy across both authorization and mutation.
-  enum class Receive { Empty,Accepted,Isolated,Rejected };
   [[nodiscard]] Receive receive_owned(std::uint64_t now_ns,MemoryRouteFactV1&,
       std::uint64_t* reference,MemoryDispatchTimeV1* origin,
       std::uint64_t last_quote,bool isolated) noexcept;
@@ -175,7 +182,7 @@ public:
   // Directory-bound sessions require the original reference output.
   // Pass the receiver's observation time, never the time of enqueue.
   // Forwarding to another endpoint requires the original timing evidence.
-  [[nodiscard]] bool try_receive(std::uint64_t now_ns,MemoryRouteFactV1& received,
+  [[nodiscard]] Receive try_receive(std::uint64_t now_ns,MemoryRouteFactV1& received,
       std::uint64_t* reference=nullptr,MemoryDispatchTimeV1* origin=nullptr) noexcept;
   // In bound mode only the receiver may generate reports via record().
   // Input has no sidecar delivery sequence. An exact repeat is idempotent.

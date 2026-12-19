@@ -131,6 +131,7 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   if (!turn) return turn.refusal();
   if (venue_.gateway_ || !current(bound) || claimed_term!=term_ || source!=venue_.scope_)
     return Dispatch::Fenced;
+  venue_.observe(now_ns);
   if (command.kind==Kind::CancelRequest) {
     if (recorded && *recorded!=reference) return Dispatch::Rejected;
     return append(command);
@@ -159,7 +160,6 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   const auto result=append(command);
   if (result==Dispatch::Applied) {
     last_quote_=command.quote_sequence;
-    venue_.last_submit_ns_=now_ns;
     if (recorded) *recorded=reference;
   }
   return result;

@@ -61,6 +61,7 @@ void* operator new(std::size_t bytes) {
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Status=InMemoryExecutionStatusV1;
 using Recovery=MemoryRecoveryV1;
 using Mode=MemorySidecarOpenModeV1;
@@ -818,8 +819,8 @@ void enumerated_queries_require_a_closed_original_session() {
     assert(owner.try_route(f.quote(5),109,request)==Status::HandedOff && request.plan.plan_id==90);
     std::thread receiver([&] {
       Fact item{};
-      assert(venue.bind_receiver(permit) && venue.try_receive(109,item) &&
-             item==request && !venue.try_receive(109,item));
+      assert(venue.bind_receiver(permit) && venue.try_receive(109,item)==Receive::Accepted &&
+             item==request && venue.try_receive(109,item)==Receive::Empty);
     });
     receiver.join();
     assert(owner.retire_gateway());
@@ -1400,7 +1401,7 @@ void sealed_cancellation_does_not_block_a_different_live_cancel(SealedConflict f
     ready.release();
     assert(resume.try_acquire_for(std::chrono::seconds(5)));
     Fact received{};
-    assert(venue.try_receive(0,received) && received==cancel);
+    assert(venue.try_receive(0,received)==Receive::Accepted && received==cancel);
     confirm={0,Kind::Cancelled,cancel.plan,3,seq,881,0,991,3};
     assert(venue.record(scope,confirm));
     // The live cancellation is still exposed to genuine late fills.
@@ -1447,7 +1448,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
     // Neither a bad header nor a real confirmation may overtake its request.
     assert(!venue.record(scope,bad) && !venue.record(scope,confirm));
     Fact received{};
-    assert(venue.try_receive(0,received) && received==cancel);
+    assert(venue.try_receive(0,received)==Receive::Accepted && received==cancel);
     auto other=scope;
     ++other.account_id;
     assert(!venue.record(other,bad));
@@ -1457,7 +1458,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
     assert(venue.facts().size()==count+1 && venue.record(scope,confirm));
     confirmed.release();
     assert(sent.try_acquire_for(std::chrono::seconds(5)));
-    assert(venue.try_receive(109,received) && received==fresh);
+    assert(venue.try_receive(109,received)==Receive::Accepted && received==fresh);
   });
   assert(bound.try_acquire_for(std::chrono::seconds(5)));
   assert(!venue.record(scope,bad)); // Same account, wrong thread, empty queue.
@@ -1524,7 +1525,7 @@ void consecutive_takeovers_do_not_reuse_a_send_epoch() {
     assert(!two.bind_receiver(claim.receiver_permit()));
     assert(two.bind_receiver(successor.receiver_permit()));
     Fact observed{};
-    assert(two.try_receive(109,observed) && observed==sent && !two.try_receive(109,observed));
+    assert(two.try_receive(109,observed)==Receive::Accepted && observed==sent && two.try_receive(109,observed)==Receive::Empty);
   });
   receiver.join();
   assert(second.retire_gateway());
@@ -1591,7 +1592,7 @@ void pending_requests_cannot_hide_independent_disputes() {
     std::thread receiver([&] {
       Fact out{};
       assert(one.bind_receiver(claim.receiver_permit()));
-      assert(one.try_receive(109,out) && out==sent);
+      assert(one.try_receive(109,out)==Receive::Accepted && out==sent);
     });
     receiver.join();
     assert(first.retire_gateway());
@@ -1644,7 +1645,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
         std::thread receiver([&] {
           Fact out{};
           assert(one.bind_receiver(claim.receiver_permit()));
-          assert(one.try_receive(109,out) && out==sent);
+          assert(one.try_receive(109,out)==Receive::Accepted && out==sent);
         });
         receiver.join();
       }
@@ -1685,7 +1686,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
     std::thread receiver([&] {
       assert(two.bind_receiver(successor.receiver_permit()));
       Fact out{};
-      assert(!two.try_receive(109,out));
+      assert(two.try_receive(109,out)==Receive::Empty);
     });
     receiver.join();
   }
@@ -1799,7 +1800,7 @@ void generation_peak(std::size_t count,bool measure) {
       if (prior) assert(!venue->bind_receiver(stale));
       assert(venue->bind_receiver(permit));
       Fact item{};
-      assert(venue->try_receive(104+next,item) && item==sent && !venue->try_receive(104+next,item));
+      assert(venue->try_receive(104+next,item)==Receive::Accepted && item==sent && venue->try_receive(104+next,item)==Receive::Empty);
       received_us=elapsed_us();
       received.release();
       if (!i) {
@@ -2382,8 +2383,8 @@ void confirmed_cancel_rejection_preserves_the_request() {
   std::thread receiver([&] {
     assert(venue.bind_receiver(claim.receiver_permit()));
     Fact item{};
-    assert(venue.try_receive(109,item) && item==fresh);
-    assert(venue.try_receive(109,item) && item==out && !venue.try_receive(109,item));
+    assert(venue.try_receive(109,item)==Receive::Accepted && item==fresh);
+    assert(venue.try_receive(109,item)==Receive::Accepted && item==out && venue.try_receive(109,item)==Receive::Empty);
   });
   receiver.join();
   assert(next.retire_gateway());
@@ -2448,8 +2449,8 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
       assert(one.bind_receiver(claim.receiver_permit()));
       Fact observed{};
       if (outcome!=History::NoAttempt)
-        assert(one.try_receive(0,observed) && observed==request);
-      assert(!one.try_receive(0,observed));
+        assert(one.try_receive(0,observed)==Receive::Accepted && observed==request);
+      assert(one.try_receive(0,observed)==Receive::Empty);
       if (outcome==History::Confirmed) {
         confirmation={0,Kind::Cancelled,original.plan,3,sequence++,801,0,991,3};
         assert(one.record(scope,confirmation));

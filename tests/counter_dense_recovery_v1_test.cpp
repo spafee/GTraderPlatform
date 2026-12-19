@@ -29,6 +29,7 @@
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Word=std::uint64_t;
 using Entry=CounterStrategyInstanceV1;
 using Directory=CounterStrategyDirectoryV1;
@@ -114,7 +115,7 @@ void private_stream_cannot_strip_directory(bool dense,bool pooled) {
   std::thread receiver([&] {
     Fact got{};
     Word ref{};
-    assert(venue.bind_receiver(permit) && venue.try_receive(105,got,&ref) && ref==first);
+    assert(venue.bind_receiver(permit) && venue.try_receive(105,got,&ref)==Receive::Accepted && ref==first);
     assert(venue.record(scope,ack));
   });
   receiver.join();
@@ -209,13 +210,13 @@ void submit_across_local_rejections(const Fixture& f) {
   std::thread receiver([&] {
     Fact got{};
     Word ref{};
-    assert(venue.bind_receiver(permit) && !venue.try_receive(107,got));
-    assert(venue.try_receive(107,got,&ref) && got==submit(1,0) && ref==first);
+    assert(venue.bind_receiver(permit) && venue.try_receive(107,got)==Receive::Rejected);
+    assert(venue.try_receive(107,got,&ref)==Receive::Accepted && got==submit(1,0) && ref==first);
     assert(venue.record(scope,fill));
     filled.release();
     sent_second.acquire();
-    assert(venue.try_receive(108,got,&ref) && got==submit(4,1) && ref==second);
-    assert(!venue.try_receive(108,got,&ref) && !ref);
+    assert(venue.try_receive(108,got,&ref)==Receive::Accepted && got==submit(4,1) && ref==second);
+    assert(venue.try_receive(108,got,&ref)==Receive::Empty && !ref);
   });
   filled.acquire();
   assert(owner.try_report(scope,fill)==Status::ReportApplied && owner.reserved_lots()==0);
@@ -248,11 +249,11 @@ void exhausted_receipts_still_allow_cancellation() {
     Fact got{};
     Word ref{};
     assert(venue.bind_receiver(permit));
-    assert(venue.try_receive(105,got,&ref) && got==sent && ref==first);
+    assert(venue.try_receive(105,got,&ref)==Receive::Accepted && got==sent && ref==first);
     received.release();
     cancel_ready.acquire();
-    assert(venue.try_receive(169,got,&ref) && got==cancel && ref==first);
-    assert(!venue.try_receive(169,got,&ref) && venue.record(scope,cancelled));
+    assert(venue.try_receive(169,got,&ref)==Receive::Accepted && got==cancel && ref==first);
+    assert(venue.try_receive(169,got,&ref)==Receive::Empty && venue.record(scope,cancelled));
   });
   received.acquire();
   for (Word q=2;q<=range.slots;++q)
@@ -726,7 +727,7 @@ void write_across_recovery_cut(bool fail_sync,std::size_t batch) {
       Fact got{};
       Word ref{};
       assert(venue.bind_receiver(claim.receiver_permit()));
-      assert(venue.try_receive(174,got,&ref) && got==cancel && ref==second);
+      assert(venue.try_receive(174,got,&ref)==Receive::Accepted && got==cancel && ref==second);
       assert(venue.record(scope,ack));
     });
     receiver.join();
@@ -912,7 +913,7 @@ void cancel_and_resume(bool enumerate) {
     Fact got{};
     Word ref{};
     assert(venue.bind_receiver(claim.receiver_permit()));
-    assert(venue.try_receive(174,got,&ref) && got==cancel && ref==second);
+    assert(venue.try_receive(174,got,&ref)==Receive::Accepted && got==cancel && ref==second);
     assert(venue.record(scope,cancelled));
   });
   receiver.join();
@@ -934,8 +935,8 @@ void cancel_and_resume(bool enumerate) {
     Fact got{};
     Word ref{};
     assert(replacement.bind_receiver(regrant.receiver_permit()));
-    assert(replacement.try_receive(175,got,&ref) && got==sent && ref==base+141);
-    assert(!replacement.try_receive(175,got,&ref));
+    assert(replacement.try_receive(175,got,&ref)==Receive::Accepted && got==sent && ref==base+141);
+    assert(replacement.try_receive(175,got,&ref)==Receive::Empty);
   });
   resumed.join();
   assert(successor.retire_gateway());
@@ -964,7 +965,7 @@ void retain_external_rejection(bool enumerate) {
     Fact got{};
     Word ref{};
     assert(venue.bind_receiver(claim.receiver_permit()));
-    assert(venue.try_receive(175,got,&ref) && got==sent && ref==base+141);
+    assert(venue.try_receive(175,got,&ref)==Receive::Accepted && got==sent && ref==base+141);
   });
   receiver.join();
   assert(owner.retire_gateway());
@@ -1017,8 +1018,8 @@ void final_issued_reference() {
     Fact got{};
     Word ref{};
     assert(venue.bind_receiver(claim.receiver_permit()));
-    assert(venue.try_receive(105+ceiling,got,&ref) && got==sent && ref==999999999999ULL);
-    assert(!venue.try_receive(105+ceiling,got,&ref));
+    assert(venue.try_receive(105+ceiling,got,&ref)==Receive::Accepted && got==sent && ref==999999999999ULL);
+    assert(venue.try_receive(105+ceiling,got,&ref)==Receive::Empty);
   });
   receiver.join();
   assert(owner.retire_gateway());

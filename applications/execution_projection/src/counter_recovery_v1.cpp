@@ -566,7 +566,7 @@ struct SimulatedCounterV1::Staging {
       return std::tie(c.orders_,c.storage_,c.facts_,c.events_,c.executions_,c.plans_,
                       c.intents_,c.order_ids_,c.reservations_,c.tokens_,c.quotes_,
                       c.order_count_,c.fact_count_,c.last_source_,c.position_,c.reserved_,
-                      c.quote_barrier_,c.last_submit_ns_,c.gateway_);
+                      c.quote_barrier_,c.receiver_ns_,c.gateway_);
     };
     auto left=data(a),right=data(b);
     left.swap(right);

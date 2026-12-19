@@ -30,6 +30,7 @@ extern thread_local std::size_t owner_allocations,owner_deallocations;
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Status=InMemoryExecutionStatusV1;
 using Fact=MemoryRouteFactV1;
 using Kind=MemoryRouteKindV1;
@@ -369,8 +370,8 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     measured_stage("GTRADER_HOT_BEGIN:gateway_first_receive\n",
                    "GTRADER_HOT_END:gateway_first_receive\n",[&] {
       assert(!owner.delivered() && venue.facts().empty());
-      assert(!venue.try_receive(106,extra));
-      assert(venue.try_receive(106,first,&original,&timing) && original==100000000001ULL && first==events[0] &&
+      assert(venue.try_receive(106,extra)==Receive::Rejected);
+      assert(venue.try_receive(106,first,&original,&timing)==Receive::Accepted && original==100000000001ULL && first==events[0] &&
              venue.facts().size()==1 && venue.facts().front()==first);
       assert(range.reference(first)==100000000000ULL);
       assert(directory->reference(first,1,entries[1])==100000000001ULL);
@@ -412,7 +413,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     measured_stage("GTRADER_HOT_BEGIN:gateway_cancel_receive\n",
                    "GTRADER_HOT_END:gateway_cancel_receive\n",[&] {
       assert(venue.facts().size()==3 && !owner.delivered());
-      assert(venue.try_receive(108,second,&original,&timing) && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
+      assert(venue.try_receive(108,second,&original,&timing)==Receive::Accepted && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
       assert(range.reference(second)==100000000065ULL);
       assert(directory->reference(second,0,entries[0])==100000000002ULL);
       assert(directory->lookup(3,7,100000000002ULL)==entries[0]);
@@ -422,14 +423,14 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
       assert(end.try_command(*next,2,scope,second,original,ref,timing,109)==CounterDispatchV1::Applied);
       assert(ref==100000000002ULL);
       second_received=++tick;
-      assert(venue.try_receive(120,cancel,&original,&timing) && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
+      assert(venue.try_receive(120,cancel,&original,&timing)==Receive::Accepted && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
              cancel.plan==first.plan && cancel.cancel_request_id==91);
       assert(end.try_command(*old,2,scope,cancel,original,ref,timing,120)==CounterDispatchV1::Fenced);
       assert(ref==0);
       assert(end.try_command(*next,2,scope,cancel,original,ref,timing,120)==CounterDispatchV1::Applied);
       assert(ref==100000000001ULL);
       cancel_received=++tick;
-      assert(!venue.try_receive(121,extra,&original) && !original && venue.facts().size()==5);
+      assert(venue.try_receive(121,extra,&original)==Receive::Empty && !original && venue.facts().size()==5);
       events[5]=report(first,Kind::Cancelled,4,3,cancel.cancel_request_id);
       events[6]=report(first,Kind::Fill,5,1);
       events[7]=report(second,Kind::Accepted,6);

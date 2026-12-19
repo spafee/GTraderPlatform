@@ -21,6 +21,7 @@ extern thread_local std::size_t owner_allocations,owner_deallocations,owner_allo
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Word=std::uint64_t;
 using Clock=std::chrono::steady_clock;
 using Fact=MemoryRouteFactV1;
@@ -113,7 +114,7 @@ void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false,
       Fact request{};
       const auto start=Clock::now();
       Word reference{};
-      assert(venue.try_receive(105+quiet+i,request,tail ? &reference : nullptr) && request==order);
+      assert(venue.try_receive(105+quiet+i,request,tail ? &reference : nullptr)==Receive::Accepted && request==order);
       if (tail) assert(reference==base+(quiet+i-1)*roster.size()+source.index &&
                        directory->matches(request,reference,parents.get()));
       trade={0,MemoryRouteKindV1::Fill,request.plan,quiet+i,i+1,50000+i,80000+i,0,lots,99};

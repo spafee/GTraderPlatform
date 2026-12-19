@@ -32,6 +32,7 @@
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Word=std::uint64_t;
 using Fact=MemoryRouteFactV1;
 using Kind=MemoryRouteKindV1;
@@ -151,11 +152,11 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
   std::thread venue([&] {
     Fact none{};
     assert(gateway.bind_receiver(permit));
-    if (installed) assert(!gateway.try_receive(108,none));
+    if (installed) assert(gateway.try_receive(108,none)==Receive::Rejected);
     for (std::size_t i=0;i<count;++i)
-      assert(gateway.try_receive(first_hop,received[i],installed ? &references[i] : nullptr,&times[i]));
+      assert(gateway.try_receive(first_hop,received[i],installed ? &references[i] : nullptr,&times[i])==Receive::Accepted);
     Word extra{};
-    assert(received==sent && !gateway.try_receive(108,none,installed ? &extra : nullptr));
+    assert(received==sent && gateway.try_receive(108,none,installed ? &extra : nullptr)==Receive::Empty);
   });
   venue.join();
   if (mode=="abrupt") {
@@ -270,8 +271,8 @@ void live() {
     const auto receive_pair=[&](Word now,const Fact& a,const Fact& b) {
       Fact one{},two{},extra{};
       MemoryDispatchTimeV1 t1{},t2{};
-      assert(gateway.try_receive(now,one,nullptr,&t1) && one==a);
-      assert(gateway.try_receive(now,two,nullptr,&t2) && two==b && !gateway.try_receive(now,extra));
+      assert(gateway.try_receive(now,one,nullptr,&t1)==Receive::Accepted && one==a);
+      assert(gateway.try_receive(now,two,nullptr,&t2)==Receive::Accepted && two==b && gateway.try_receive(now,extra)==Receive::Empty);
       publish_command(one,range.reference(one).value(),t1,now);
       publish_command(two,range.reference(two.kind==Kind::Submit?two:second).value(),t2,now);
       std::cout.flush();
@@ -722,7 +723,7 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
     assert(owner.try_route(f.quote(5),109,request)==Status::ReconcileRequired && request==Fact{});
     std::thread receiver([&] {
       Fact item{};
-      assert(gateway.bind_receiver(permit) && !gateway.try_receive(109,item));
+      assert(gateway.bind_receiver(permit) && gateway.try_receive(109,item)==Receive::Empty);
     });
     receiver.join();
     assert(owner.pending()==pending && owner.retire_gateway());
@@ -758,8 +759,8 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
     Fact item{},extra{};
     MemoryDispatchTimeV1 timing{};
     const Word first_hop=104+next;
-    assert(gateway.try_receive(first_hop,item,nullptr,&timing) && item==request &&
-           !gateway.try_receive(first_hop,extra));
+    assert(gateway.try_receive(first_hop,item,nullptr,&timing)==Receive::Accepted && item==request &&
+           gateway.try_receive(first_hop,extra)==Receive::Empty);
     if (mode=="successor") publish_command(item,range.reference(item).value(),timing,first_hop);
     else {
       std::cout<<"READY "<<position<<' '<<held<<'\n';
@@ -787,8 +788,8 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
     if (host) {
       protect.acquire();
       constexpr Word cancel_hop=120;
-      assert(gateway.try_receive(cancel_hop,item,nullptr,&timing) && item==cancel &&
-             !gateway.try_receive(cancel_hop,extra));
+      assert(gateway.try_receive(cancel_hop,item,nullptr,&timing)==Receive::Accepted && item==cancel &&
+             gateway.try_receive(cancel_hop,extra)==Receive::Empty);
       const auto& original=gateway.orders()[1].submit;
       assert(item.plan==original.plan && item.cancel_request_id==92);
       protected_ref=range.reference(original).value();

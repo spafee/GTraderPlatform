@@ -27,6 +27,7 @@
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Fact=MemoryRouteFactV1;
 using Orders=std::array<Fact,2>;
 using Kind=MemoryRouteKindV1;
@@ -98,9 +99,9 @@ auto session(const test::MemoryFixture& f) {
     assert(receiver.bind_receiver(permit));
     Orders received{};
     std::uint64_t now=108;
-    for (auto& order:received) assert(receiver.try_receive(now++,order));
+    for (auto& order:received) assert(receiver.try_receive(now++,order)==Receive::Accepted);
     Fact extra{};
-    assert(received==sent && !receiver.try_receive(now,extra));
+    assert(received==sent && receiver.try_receive(now,extra)==Receive::Empty);
     assert(receiver.reserved_lots()==8 && receiver.position_lots()==0);
     // One atomic, same-binary test message after both gateway calls returned.
     // Both observation sources must have reached the parent before the kill.
@@ -408,7 +409,7 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
     std::thread receive([&] {
       assert(gateway.bind_receiver(permit));
       Fact item{};
-      assert(!gateway.try_receive(110,item) && item==Fact{});
+      assert(gateway.try_receive(110,item)==Receive::Empty && item==Fact{});
     });
     receive.join();
     assert(result==Status::ReconcileRequired && request==Fact{});
@@ -428,7 +429,7 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
     std::thread receive([&] {
       assert(gateway.bind_receiver(permit));
       Fact item=request;
-      assert(!gateway.try_receive(late,item) && item==Fact{});
+      assert(gateway.try_receive(late,item)==Receive::Isolated && item==Fact{});
       // Two submitted orders, one working acknowledgement and two fills.
       assert(gateway.orders().size()==2 && gateway.facts().size()==5 &&
              gateway.position_lots()==5 && gateway.reserved_lots()==3);
@@ -455,8 +456,8 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
   std::thread receive([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{};
-    assert(gateway.try_receive(105+sequence,item) && item==request &&
-           !gateway.try_receive(106+sequence,item));
+    assert(gateway.try_receive(105+sequence,item)==Receive::Accepted && item==request &&
+           gateway.try_receive(106+sequence,item)==Receive::Empty);
     assert(gateway.position_lots()==5 && gateway.reserved_lots()==7);
     fill={0,Kind::Fill,request.plan,sequence,5,1004,1005,0,4,99};
     assert(gateway.record(scope,fill));

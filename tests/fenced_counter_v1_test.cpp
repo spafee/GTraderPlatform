@@ -76,6 +76,22 @@ void dispatch_deadline() {
          cut.position==1 && cut.reserved==3);
 }
 
+void receiver_time_survives_protection_and_replay() {
+  for (const bool replay:{false,true}) {
+    End end(scope,8,2,16);
+    const auto live=end.activate(end.cut().value(),42,0);
+    assert(live && end.try_command(*live,42,scope,one,quote_time(1),106)==Result::Applied);
+    if (replay)
+      assert(end.try_command(*live,42,scope,one,quote_time(1),120)==Result::Replay);
+    else
+      assert(end.try_command(*live,42,scope,cancel,{},120)==Result::Applied);
+    assert(end.try_command(*live,42,scope,two,quote_time(3),109)==Result::Isolated);
+    assert(end.try_command(*live,42,scope,cancel,{},0)==(replay ? Result::Applied : Result::Replay));
+    assert(end.try_report(scope,fill)==Result::Applied && end.revoke(*live));
+    assert(end.cut()->orders==1 && end.cut()->facts==3);
+  }
+}
+
 void stale_sender() {
   End target(scope,8,2,16);
   static_assert(!std::is_copy_constructible_v<End::Channel>);
@@ -99,7 +115,7 @@ void stale_sender() {
   const auto next=target.activate(*current,43,2);
   assert(next && !target.revoke(*old));
   assert(target.try_command(*old,43,scope,one,quote_time(1),105)==Result::Fenced);
-  assert(target.try_command(*old,43,scope,two,quote_time(3),107)==Result::Fenced);
+  assert(target.try_command(*old,43,scope,two,quote_time(3),UINT64_MAX)==Result::Fenced);
   assert(target.try_command(*old,43,scope,cancel,{},0)==Result::Fenced);
   assert(target.try_command(*next,42,scope,two,quote_time(3),107)==Result::Fenced);
   assert(target.try_command(*next,43,scope,two,quote_time(3),107)==Result::Applied);
@@ -632,6 +648,7 @@ int main(int argc,char** argv) {
   else {
     assert(argc==1);
     dispatch_deadline();
+    receiver_time_survives_protection_and_replay();
     stale_sender();
     retired_history_keeps_its_prefix();
     revoke_and_activate_are_exclusive();

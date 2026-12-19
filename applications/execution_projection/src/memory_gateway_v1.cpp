@@ -265,24 +265,27 @@ SimulatedCounterV1::~SimulatedCounterV1() {
          !gateway_->turn.compare_exchange_weak(turn,Turn::Gone)) {}
 }
 
-bool SimulatedCounterV1::try_receive(std::uint64_t now_ns,Fact& received,
+SimulatedCounterV1::Receive SimulatedCounterV1::try_receive(std::uint64_t now_ns,Fact& received,
     std::uint64_t* reference,MemoryDispatchTimeV1* origin) noexcept {
   received={};
   if (reference) *reference=0;
   if (origin) *origin={};
   runtime::HotPathIoScopeV1 hot;
   auto open=State::Open;
-  if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  if (!state_.compare_exchange_strong(open,State::Busy))
+    return open==State::Busy ? Receive::Busy : Receive::Rejected;
   const auto result=receive_owned(now_ns,received,reference,origin,0,false);
   state_.store(State::Open);
-  return result==Receive::Accepted;
+  return result;
 }
 
 SimulatedCounterV1::Receive SimulatedCounterV1::receive_owned(std::uint64_t now_ns,
     Fact& received,std::uint64_t* reference,MemoryDispatchTimeV1* origin,
     std::uint64_t last_quote,bool isolated) noexcept {
-  const auto* item=gateway_ && gateway_->on_receiver() && gateway_->sender_alive.load() &&
-                   gateway_->turn.load()!=Turn::Lost ? gateway_->requests.front().value : nullptr;
+  if (!gateway_ || !gateway_->on_receiver() || !gateway_->sender_alive.load() ||
+      gateway_->turn.load()==Turn::Lost) return Receive::Rejected;
+  observe(now_ns);
+  const auto* item=gateway_->requests.front().value;
   if (!item) return Receive::Empty;
   if (bool(gateway_->directory)!=bool(reference)) return Receive::Rejected;
   auto& link=*gateway_;
@@ -305,7 +308,6 @@ SimulatedCounterV1::Receive SimulatedCounterV1::receive_owned(std::uint64_t now_
   const bool valid=!reference || (slot<link.references.size() && link.references[slot]);
   const bool accepted=valid && append(request) && link.requests.discard_front()==Queue::Ok;
   if (accepted) {
-    if (request.kind==Kind::Submit) last_submit_ns_=now_ns;
     received=request;
     if (reference) *reference=link.references[slot];
     if (origin) *origin=timing;
