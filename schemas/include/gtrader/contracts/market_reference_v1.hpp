@@ -7,6 +7,7 @@ namespace gtrader::contracts {
 
 // Logical base-10 value only. No rounding, arithmetic, disk, or wire ABI.
 struct DecimalV1 {
+  bool operator==(const DecimalV1&) const =default;
   std::int64_t coefficient{};
   std::uint8_t scale{};
   [[nodiscard]] constexpr bool valid() const noexcept { return scale<=9; }
@@ -16,6 +17,7 @@ struct DecimalV1 {
 };
 
 struct CurrencyV1 {
+  bool operator==(const CurrencyV1&) const =default;
   std::uint64_t id{},revision{};
   std::string code;
   std::uint8_t minor_units{};
@@ -30,6 +32,7 @@ struct CurrencyV1 {
 };
 
 struct CalendarV1 {
+  bool operator==(const CalendarV1&) const =default;
   std::uint64_t id{},revision{};
   std::string zone_label;
   // Caller-supplied lexical label; IANA registry membership is not checked.
@@ -74,6 +77,7 @@ struct TradingDayV1 {
 };
 
 struct BookV1 {
+  bool operator==(const BookV1&) const =default;
   std::uint64_t tenant_id{},account_id{},book_id{},revision{};
   [[nodiscard]] constexpr bool valid() const noexcept {
     return tenant_id && account_id && book_id && revision;
@@ -81,6 +85,7 @@ struct BookV1 {
 };
 
 struct InstrumentV1 {
+  bool operator==(const InstrumentV1&) const =default;
   std::uint64_t venue_id{},instrument_id{},revision{};
   std::uint64_t quote_currency_id{},calendar_id{};
   DecimalV1 price_tick{},lot_size{},contract_multiplier{};
@@ -93,6 +98,7 @@ struct InstrumentV1 {
 
 // One pinned, coherent in-process reference value for an offline strategy.
 struct MarketReferenceV1 {
+  bool operator==(const MarketReferenceV1&) const =default;
   CurrencyV1 currency;
   CalendarV1 calendar;
   BookV1 book;

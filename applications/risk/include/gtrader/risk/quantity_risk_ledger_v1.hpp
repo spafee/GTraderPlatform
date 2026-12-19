@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/risk/quantity_risk_types_v1.hpp>
 #include <gtrader/contracts/execution_v1.hpp>
 #include <gtrader/contracts/external_cancel_v1.hpp>
 #include <gtrader/execution/correction_v2.hpp>
@@ -15,16 +16,6 @@ namespace gtrader::oms { class DurableReservationLedger; }
 
 namespace gtrader::risk {
 
-struct QuantityRiskScopeV1 {
-  std::uint64_t tenant_id{},account_id{},instrument_id{};
-  auto operator<=>(const QuantityRiskScopeV1&) const = default;
-};
-
-struct AdmissionV1 {
-  std::uint64_t token{};
-  std::uint64_t command_id{};
-  contracts::ExecutionIntentV1 intent{};
-};
 struct BoundRiskAdmissionV1 {
   AdmissionV1 admission{};
   std::uint64_t order_id{},order_revision{},reservation_id{};

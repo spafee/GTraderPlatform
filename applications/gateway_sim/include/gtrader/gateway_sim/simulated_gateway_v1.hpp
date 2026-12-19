@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/gateway_sim/simulated_fill_v1.hpp>
 #include <gtrader/ems/route_planner_v1.hpp>
 #include <gtrader/ems/durable_route_outbox_v1.hpp>
 #include <gtrader/ems/crossing_gro2_route_outbox_v1.hpp>
@@ -18,7 +19,10 @@ public:
       const execution::IngressStreamV1& stream,
       std::uint64_t producer_sequence,std::uint64_t event_id,
       std::uint64_t execution_id,std::uint64_t venue_session_id,
-      std::uint64_t lots,std::int64_t price_ticks);
+      std::uint64_t lots,std::int64_t price_ticks) {
+    return simulated_fill_v1(plan,stream,producer_sequence,event_id,execution_id,
+                             venue_session_id,lots,price_ticks);
+  }
   // Offline Crossing handoff: revalidate the original OMS choice, GRO1
   // Unknown and CRO1 proof immediately before producing a simulated report.
   [[nodiscard]] static std::optional<execution::TradeReportV1> fill_crossing(

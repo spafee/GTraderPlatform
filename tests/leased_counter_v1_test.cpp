@@ -1,0 +1,344 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/leased_counter_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <cassert>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+using namespace gtrader;
+using namespace execution_projection;
+using End=LeasedCounterV1;
+using Config=LeasedCounterConfigV1;
+using Result=CounterDispatchV1;
+using Kind=MemoryRouteKindV1;
+using Fact=MemoryRouteFactV1;
+constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+constexpr ems::RoutePlanV1 plan{86,100,1,10,902,1,802,7,99,4,1,contracts::Side::Buy,100,31};
+constexpr Fact order{0,Kind::Submit,plan,1,0,301,0,0,4};
+constexpr Fact fill{0,Kind::Fill,plan,1,2,1001,21553,0,1,99};
+
+constexpr CounterStrategyInstanceV1 alpha{11,51,3},beta{11,52,3};
+auto directory(std::uint64_t revision=3) {
+  test::MemoryFixture f;
+  CounterReferenceRangeV1 r{scope,5,100000000000ULL,64,65,301,902,1,802,86,2};
+  auto other=beta;
+  other.revision=revision;
+  return CounterStrategyDirectoryV1::make(r,3,7,std::array{alpha,other},f.slots);
+}
+
+using Proof=End::EmptyRecovery;
+Proof empty(End::Anchor id,std::uint64_t term,std::uint64_t last_quote=0) {
+  Proof proof;
+  proof.anchor=id;
+  proof.deployment_id=55;
+  proof.previous_term=term;
+  proof.issued_strategy_binding=directory()->binding();
+  proof.last_quote=last_quote;
+  proof.quote_barrier=100+last_quote;
+  proof.old_sender_isolated=proof.final_cut=proof.empty_account=true;
+  proof.no_submissions=proof.no_working_orders=proof.no_trades=proof.no_in_flight=true;
+  return proof;
+}
+
+void binding(Config config) {
+  std::uint64_t ref{};
+  auto invalid=config;
+  invalid.directory.reset();
+  assert(!End::provision(invalid));
+  invalid=config;
+  invalid.deployment_id=0;
+  assert(!End::provision(invalid));
+  const auto id=End::provision(config).value();
+  const auto deny=[&](const Config& wrong,End::Anchor anchor) {
+    End rejected(wrong,anchor,2,16);
+    const auto cut=rejected.cut();
+    assert(!cut || !rejected.activate(*cut,0,1,0));
+  };
+  for (auto field:{&MemoryScopeV1::tenant_id,&MemoryScopeV1::account_id,
+                   &MemoryScopeV1::venue_id,&MemoryScopeV1::instrument_id,
+                   &MemoryScopeV1::venue_session_id,&MemoryScopeV1::producer_id,
+                   &MemoryScopeV1::partition_key,&MemoryScopeV1::epoch,
+                   &MemoryScopeV1::trading_day,&MemoryScopeV1::book_id,
+                   &MemoryScopeV1::feed_id,&MemoryScopeV1::feed_partition,
+                   &MemoryScopeV1::feed_epoch}) {
+    auto wrong=config;
+    ++(wrong.scope.*field);
+    deny(wrong,id);
+  }
+  invalid=config;
+  ++invalid.max_lots;
+  deny(invalid,id);
+  invalid=config;
+  ++invalid.deployment_id;
+  deny(invalid,id);
+  invalid=config;
+  invalid.directory=directory(4);
+  deny(invalid,id);
+  deny(config,{id.device,id.inode+1});
+  End first(config,id,2,16),second(config,id,2,16);
+  const auto cut=first.cut().value();
+  bool attempted=false;
+  assert(!first.activate(cut,0,1,config.directory->range().max_quote+1,
+                         [&](int) { attempted=true; return 0; }));
+  assert(!attempted && first.cut()==cut);
+  assert(!second.activate(cut,0,1,0));
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!first.activate(cut,0,1,0));
+  }
+  const auto live=first.activate(cut,0,1,0);
+  assert(live && !second.revoke(*live));
+  std::thread outsider([&] {
+    assert(!first.revoke(*live) && !second.cut());
+  });
+  outsider.join();
+  assert(!second.activate(second.cut().value(),1,2,0));
+  assert(first.try_command(*live,1,scope,order,100000000002ULL,ref)==Result::Rejected && !ref);
+  assert(first.try_command(*live,1,scope,order,100000000001ULL,ref)==Result::Applied && ref==100000000001ULL);
+  assert(first.try_command(*live,1,scope,order,100000000001ULL,ref)==Result::Replay && !ref);
+  // Identical internal order cannot be replayed with another instance's ref.
+  assert(first.try_command(*live,1,scope,order,100000000000ULL,ref)==Result::Rejected && !ref);
+  assert(first.revoke(*live) && first.cut()->isolated);
+  assert(!first.activate(first.cut().value(),1,2,0));
+}
+
+void cut_changes(Config config) {
+  std::uint64_t ref{};
+  const auto id=End::provision(config).value();
+  End end(config,id,2,16);
+  const auto old=end.activate(end.cut().value(),0,1,0);
+  assert(old && end.try_command(*old,1,scope,order,100000000001ULL,ref)==Result::Applied && end.revoke(*old));
+  const auto frozen=end.cut().value();
+  bool reported=false;
+  assert(!end.activate(frozen,1,2,1,[&](int) {
+    if (!reported) {
+      std::thread receiver([&] { assert(end.try_report(scope,fill)==Result::Applied); });
+      receiver.join();
+      reported=true;
+    }
+    return 0;
+  }));
+  const auto fresh=end.cut().value();
+  assert(reported && fresh.facts==2 && fresh.position==1 && fresh.term==1);
+  assert(!end.activate(fresh,1,2,1));
+  const auto current=end.activate(fresh,2,3,1);
+  assert(current && end.try_command(*old,3,scope,order,100000000001ULL,ref)==Result::Fenced);
+  assert(end.try_command(*current,3,scope,order,100000000001ULL,ref)==Result::Replay);
+  assert(!end.revoke(*old) && !end.cut());
+  End other(config,id,2,16);
+  assert(!other.activate(other.cut().value(),3,4,1));
+  assert(end.revoke(*current));
+  const auto closed=end.cut().value();
+  assert(!end.activate(closed,3,4,1,[](int) { return -1; }));
+  assert(!end.activate(closed,3,4,1));
+  // An ambiguous sync cannot advance this receiver's observed term.
+  assert(!end.activate(closed,4,5,1));
+  assert(!end.recover_empty(closed,empty(id,4,1),5)); // Local state is not empty.
+}
+
+void lost_order(Config config) {
+  const auto id=End::provision(config).value();
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    End old(config,id,2,16);
+    const auto live=old.activate(old.cut().value(),0,1,0);
+    std::uint64_t ref{};
+    assert(live && old.try_command(*live,1,scope,order,100000000001ULL,ref)==Result::Applied);
+    ::_exit(0); // No revoke or sidecar advance after accepting q1.
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  End fresh(config,id,2,16);
+  const auto cut=fresh.cut().value();
+  assert(!cut.facts && !cut.term && !cut.last_quote);
+  assert(!fresh.activate(cut,1,2,0));
+  assert(!fresh.activate(cut,1,2,1)); // A higher quote cannot reconstruct the order.
+  auto prior=empty(id,1,1);
+  prior.no_submissions=prior.no_working_orders=false;
+  assert(!fresh.recover_empty(cut,prior,2));
+}
+
+void ambiguous_sync(Config config) {
+  const auto id=End::provision(config).value();
+  End end(config,id,2,16);
+  const auto cut=end.cut().value();
+  assert(!end.activate(cut,0,1,0,[](int) { return -1; }));
+  assert(!end.activate(cut,0,1,0) && !end.activate(cut,1,2,0));
+  assert(end.recover_empty(cut,empty(id,1),2)); // Lose this response, not the lease.
+  assert(!end.cut() && !end.activate(cut,2,3,0));
+  End other(config,id,2,16);
+  assert(!other.recover_empty(other.cut().value(),empty(id,2),3));
+}
+
+void owner_exit(Config config) {
+  const auto id=End::provision(config).value();
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    End transient(config,id,2,16);
+    assert(transient.activate(transient.cut().value(),0,1,10));
+    ::_exit(0); // Kernel closes the descriptor without running destructors.
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  {
+    End transient(config,id,2,16);
+    const auto cut=transient.cut().value();
+    assert(!transient.activate(cut,0,2,10) && !transient.activate(cut,1,2,10));
+    const auto proof=empty(id,1,11);
+    const auto deny=[&](auto alter) {
+      auto bad=proof;
+      alter(bad);
+      assert(!transient.recover_empty(cut,bad,2));
+    };
+    for (auto field:{&Proof::old_sender_isolated,&Proof::final_cut,&Proof::empty_account,
+                     &Proof::no_submissions,&Proof::no_working_orders,&Proof::no_trades,
+                     &Proof::no_in_flight}) deny([&](Proof& p) { p.*field=false; });
+    deny([](Proof& p) { ++p.anchor.inode; });
+    deny([](Proof& p) { ++p.deployment_id; });
+    deny([](Proof& p) { p.issued_strategy_binding=directory(4)->binding(); });
+    deny([](Proof& p) { p.previous_term=0; });
+    deny([](Proof& p) { ++p.previous_term; });
+    deny([](Proof& p) { p.last_quote.reset(); });
+    deny([](Proof& p) { p.last_quote=9; });
+    deny([](Proof& p) { p.last_quote=66; });
+    deny([](Proof& p) { p.quote_barrier=0; });
+    const auto live=transient.recover_empty(cut,proof,2);
+    assert(live && transient.revoke(*live));
+    const auto retired=transient.cut().value();
+    assert(retired.term==2 && retired.last_quote==11);
+    assert(!transient.recover_empty(retired,proof,2));
+    assert(transient.activate(retired,2,3,11));
+  }
+  End next(config,id,2,16);
+  assert(next.recover_empty(next.cut().value(),empty(id,3,11),4));
+}
+
+void pooled_order_and_issuer_continuity(Config config) {
+  using A=CounterParentAllocationV1;
+  test::MemoryFixture f;
+  auto r=config.directory->range();
+  r.dense=r.pooled=true;
+  config.directory=CounterStrategyDirectoryV1::make(r,3,7,std::array{alpha,beta},f.slots);
+  assert(config.directory && !End::provision(config));
+  const auto parents=std::array{A::Parent{1,alpha,4},A::Parent{2,beta,4}};
+  config.parents=A::make(std::array{A::Parent{1,{1,999,1},4}},
+      std::array{A::Child{0,beta,{{1,4}}}});
+  assert(config.parents && !End::provision(config));
+  config.parents=A::make(parents,std::array{A::Child{r.slots,beta,{{1,2},{2,2}}}});
+  assert(config.parents && !End::provision(config));
+  config.parents=A::make(parents,
+      std::array{A::Child{0,beta,{{1,2},{2,2}}},A::Child{1,alpha,{{1,2},{2,2}}}});
+  const auto id=End::provision(config).value();
+  auto changed=config;
+  changed.parents=A::make(parents,
+      std::array{A::Child{0,beta,{{1,4}}},A::Child{1,alpha,{{2,4}}}});
+  End wrong(changed,id,2,16);
+  assert(!wrong.activate(wrong.cut().value(),0,1,0));
+  End end(config,id,2,16);
+  const auto live=end.activate(end.cut().value(),0,1,0);
+  assert(live);
+  Fact second=order;
+  ++second.quote_sequence;
+  ++second.event_id;
+  auto& p=second.plan;
+  ++p.intent_id;
+  ++p.plan_id;
+  ++p.order_id;
+  ++p.reservation_id;
+  ++p.risk_token;
+  std::uint64_t ref{};
+  // The number alone cannot detect a lost first order. Check rank
+  // atomically at the final receiver before allowing the second.
+  assert(end.try_command(*live,1,scope,second,r.first_ref+2,ref)==Result::Rejected && !ref);
+  assert(end.try_command(*live,1,scope,order,r.first_ref+1,ref)==Result::Isolated && !ref);
+  assert(end.revoke(*live) && !end.cut()->orders && end.cut()->isolated);
+}
+
+void competing_processes(Config config) {
+  std::uint64_t ref{};
+  const auto id=End::provision(config).value();
+  int start[2]{},reply[2]{};
+  assert(::pipe(start)==0 && ::pipe(reply)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  End end(config,id,2,16);
+  const auto cut=end.cut().value();
+  char won{};
+  if (!child) {
+    assert(::read(start[0],&won,1)==1);
+    const auto live=end.activate(cut,0,2,0);
+    won=bool(live);
+    assert(::write(reply[1],&won,1)==1);
+    if (!live) {
+      assert(::read(start[0],&won,1)==1);
+      assert(end.recover_empty(cut,empty(id,1),2));
+      assert(::write(reply[1],"!",1)==1);
+    }
+    ::pause();
+    ::_exit(2);
+  }
+  assert(::write(start[1],"!",1)==1);
+  const auto mine=end.activate(cut,0,1,0);
+  assert(::read(reply[0],&won,1)==1 && bool(mine)!=bool(won));
+  if (mine) {
+    assert(end.revoke(*mine));
+    assert(::write(start[1],"!",1)==1 && ::read(reply[0],&won,1)==1);
+  }
+  for (int fd:{start[0],start[1],reply[0],reply[1]}) ::close(fd);
+  const auto term=mine ? 2U : 1U;
+  const auto before=end.cut().value();
+  assert(!end.activate(before,term,3,0));
+  assert(!end.recover_empty(before,empty(id,term),3));
+  int status{};
+  assert(::kill(child,SIGKILL)==0 && ::waitpid(child,&status,0)==child &&
+         WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  assert(!end.activate(before,term-1,3,0));
+  assert(!end.activate(before,term,3,0));
+  const auto live=end.recover_empty(before,empty(id,term),3);
+  assert(live);
+  const auto inherited=::fork();
+  assert(inherited>=0);
+  if (!inherited) {
+    assert(end.try_command(*live,term+1,scope,order,100000000001ULL,ref)==Result::Fenced);
+    assert(end.try_report(scope,fill)==Result::Fenced);
+    assert(!end.revoke(*live) && !end.cut());
+    ::_exit(0);
+  }
+  assert(::waitpid(inherited,&status,0)==inherited && WIFEXITED(status) && !WEXITSTATUS(status));
+  assert(end.try_command(*live,term+1,scope,order,100000000001ULL,ref)==Result::Applied);
+  assert(end.revoke(*live));
+}
+} // namespace
+
+int main() {
+  ::alarm(30);
+  char dir[]="/tmp/gtrader-leased-counter-XXXXXX";
+  assert(::mkdtemp(dir));
+  const auto root=std::filesystem::canonical(dir);
+  Config config{root/"binding",scope,8,55,directory()};
+  binding(config);
+  config.path=root/"changes";
+  cut_changes(config);
+  config.path=root/"lost";
+  lost_order(config);
+  config.path=root/"ambiguous";
+  ambiguous_sync(config);
+  config.path=root/"normal";
+  owner_exit(config);
+  config.path=root/"pooled";
+  pooled_order_and_issuer_continuity(config);
+  config.path=root/"competition";
+  competing_processes(config);
+  std::filesystem::remove_all(root);
+}

@@ -1,0 +1,95 @@
+#pragma once
+
+#include <gtrader/execution_projection/simulated_counter_v1.hpp>
+
+#include <memory>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace gtrader::execution_projection {
+
+enum class CounterDispatchV1 : std::uint8_t { Applied,Replay,Fenced,Busy,Rejected,Isolated };
+
+// Offline, one final receiver per scope. The controller binds a fresh channel
+// to one authenticated connection after independent authorization and account
+// reconciliation. Remote input must never select or carry a Channel object.
+// All callers use this same receiver. Its loss requires external recovery.
+class FencedCounterV1 {
+  using Word=std::uint64_t;
+public:
+  class Channel {
+    friend class FencedCounterV1;
+    Word receiver_,term_;
+    Channel(Word receiver,Word term) :receiver_(receiver),term_(term) {}
+  public:
+    Channel(const Channel&)=delete;
+    Channel& operator=(const Channel&)=delete;
+    Channel(Channel&& from) noexcept
+        :receiver_(std::exchange(from.receiver_,0)),term_(from.term_) {}
+  };
+
+  // A local comparison point, never proof of a complete external query.
+  struct Cut {
+    const MemoryScopeV1 scope;
+    const Word term,last_quote;
+    const std::size_t orders,facts;
+    const std::int64_t position;
+    const Word reserved;
+    const bool isolated;
+    bool operator==(const Cut&) const=default;
+  private:
+    friend class FencedCounterV1;
+    const Word receiver_;
+    explicit Cut(const FencedCounterV1& end) noexcept;
+  };
+
+  // One revoked receiver's published prefix. Keep this handle alive while
+  // reading the span. Later reports can invalidate cut for activation but
+  // never change these slots, even if the receiver is subsequently replaced.
+  struct History {
+    const Cut cut;
+    [[nodiscard]] std::span<const MemoryRouteFactV1> facts() const noexcept {
+      return std::span<const MemoryRouteFactV1>(*storage_).first(cut.facts);
+    }
+  private:
+    friend class FencedCounterV1;
+    const std::shared_ptr<const std::vector<MemoryRouteFactV1>> storage_;
+    explicit History(const FencedCounterV1& end) noexcept;
+  };
+
+  FencedCounterV1(MemoryScopeV1 scope,Word max_lots,std::size_t orders,std::size_t facts);
+
+  // Cold control only. A failed revoke does not establish isolation. A
+  // report arriving after cut() invalidates that comparison before activate.
+  [[nodiscard]] bool revoke(const Channel& prior) noexcept;
+  [[nodiscard]] std::optional<Cut> cut() noexcept;
+  [[nodiscard]] std::optional<History> history() noexcept;
+  [[nodiscard]] std::optional<Channel> activate(const Cut& verified,Word next_term,
+                                                 Word last_quote) noexcept;
+  // Busy has no effect. A submit without room for all its reports is
+  // rejected before admission. Never move a request to a new connection.
+  [[nodiscard]] CounterDispatchV1 try_command(const Channel& bound,Word claimed_term,
+      const MemoryScopeV1& source,const MemoryRouteFactV1& command) noexcept;
+  // Independent trusted report input remains live during a handoff.
+  [[nodiscard]] CounterDispatchV1 try_report(const MemoryScopeV1& source,
+                                             const MemoryRouteFactV1& report) noexcept;
+private:
+  friend class LeasedCounterV1;
+  // A restarted lease consumes only the reconciled owner's queue.
+  [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,
+      MemoryRouteFactV1&,Word& reference) noexcept;
+  // Optional preallocated external reference belongs to this same turn.
+  [[nodiscard]] CounterDispatchV1 dispatch(const Channel&,Word,const MemoryScopeV1&,
+      const MemoryRouteFactV1&,Word* recorded,Word reference,bool dense=false) noexcept;
+  struct Turn;
+  SimulatedCounterV1 venue_;
+  SimulatedCounterV1::ReportWindow window_;
+  const Word receiver_;
+  Word term_{},last_quote_{};
+  bool active_{},isolated_{};
+  [[nodiscard]] bool current(const Channel& channel) const noexcept;
+  [[nodiscard]] CounterDispatchV1 append(const MemoryRouteFactV1& fact) noexcept;
+};
+
+} // namespace gtrader::execution_projection
