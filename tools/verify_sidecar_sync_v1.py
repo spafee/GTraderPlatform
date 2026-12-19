@@ -98,7 +98,7 @@ def verify(path):
         pause = 0
         if delay and b.head_end_ns <= m.pause_begin_ns < m.pause_end_ns <= b.data_begin_ns:
             # In a long run, pause on the first batch *after* reaching 24,000.
-            check(b.last == 1024 if tail else b.first > 24000 and by_fact[23999].last == b.first-1,
+            check(b.first == b.last == 1024 if tail else b.first > 24000 and by_fact[23999].last == b.first-1,
                   "injection position")
             pause = m.pause_end_ns-m.pause_begin_ns
             injected += 1
@@ -122,7 +122,7 @@ def verify(path):
         # Discarding a slot may precede publishing the delivered counter by one fact.
         retired = 2*r.accepted-new + r.credits + r.free - m.capacity
         check(ack <= retired <= min(2*r.accepted-new, r.delivered+1) and
-              (retired == len(by_fact) or by_fact[retired].end_ns >= r.start_ns) and
+              (retired == len(by_fact) or by_fact[retired].end_ns >= r.route_end_ns) and
               (not retired or by_fact[retired-1].data_end_ns <= (r.report_begin_ns or r.done_ns)),
               f"capacity at tick {i}")
         if new:

@@ -12,18 +12,24 @@ PROGRAM = sys.argv.pop() if len(sys.argv) == 2 and not sys.argv[1].startswith("-
 
 
 def tail():
-    """One pair per batch. Only the last pair remains outstanding at the final tick."""
+    """One pair per batch except the final fill, which syncs separately."""
     ticks, batches = [], []
     for i in range(1, 513):
         due = (i-1)*125000
         start = due+100
         pause = 100_000_000 if i == 512 else 0
-        data = start+60+pause
-        batches.append(Batch(2*i-1, 2*i, start+30, start+40, start+50, data, data+10, data+20))
-        pending = 2 if pause else 0
+        if pause:
+            batches.append(Batch(1023, 1023, start+20, start+25, start+35,
+                                 start+45, start+55, start+60))
+            data = start+90+pause
+            batches.append(Batch(1024, 1024, start+60, start+70, start+80, data, data+10, data+20))
+        else:
+            data = start+60
+            batches.append(Batch(2*i-1, 2*i, start+30, start+40, start+50, data, data+10, data+20))
+        pending = 1 if pause else 0
         ticks.append(Tick(i, due, start, start+100, i, 2*i-pending, pending, 4, 4094,
                           100 if pending else 0, start+20, start+30, start+75))
-    meta = Meta("tail", 125000, data-pause, data, 4099, 4095, 1024, 512, 1024,
+    meta = Meta("tail", 125000, data-pause, data, 4099, 4095, 1024, len(batches), 1024,
                 324+1024*236, data+20)
     return [Meta._fields, meta, Tick._fields, *ticks, Batch._fields, *batches]
 
@@ -52,19 +58,36 @@ class SyncTest(unittest.TestCase):
     def test_unobserved_tail_is_included_only_in_actual_latency(self):
         result = self.parse(tail())
         self.assertEqual(result["max_age_ns"], 100)
-        self.assertEqual(result["pending_end"], 2)
-        self.assertEqual(result["tail_ns"], 99_999_980)
+        self.assertEqual(result["pending_end"], 1)
+        self.assertEqual(result["tail_ns"], 100_000_010)
         self.assertEqual(result["latency_lower_ns"]["count"], 1024)
-        self.assertEqual(result["latency_lower_ns"]["max"], 100_000_050)
-        self.assertEqual(result["latency_lower_ns"]["total"], 2*100_000_000+512*50-5)
+        self.assertEqual(result["latency_lower_ns"]["max"], 100_000_025)
+        self.assertEqual(result["latency_lower_ns"]["total"], 511*50+35+100_000_025)
         self.assertEqual(result["latency_upper_ns"]["max"], 100_000_080)
-        self.assertEqual(result["latency_upper_ns"]["over_50ms"], 2)
-        self.assertEqual(result["worst_fact"], 1023)
+        self.assertEqual(result["latency_upper_ns"]["over_50ms"], 1)
+        self.assertEqual(result["worst_fact"], 1024)
         self.assertEqual(result["batch_ex_pause_ns"]["max"], 50)
         self.assertEqual(result["head_sync_ns"]["max"], 10)
         self.assertEqual(result["data_sync_ns"]["max"], 10)
         self.assertEqual(result["other_ns"]["max"], 30)
-        self.assertEqual(result["gap_ns"]["count"], 511)
+        self.assertEqual(result["gap_ns"]["count"], 512)
+
+    def test_reject_incorrect_final_group(self):
+        rows = tail()
+        rows[1] = rows[1]._replace(syncs=512)
+        rows[514] = rows[514]._replace(delivered=1022, pending=2)
+        rows[-2:] = [rows[-1]._replace(first=1023)]
+        with self.assertRaises(ValueError):
+            self.parse(rows)
+
+    def test_reject_stale_capacity(self):
+        rows = tail()
+        rows[3] = rows[3]._replace(delivered=1, pending=1, oldest_ns=100)
+        rows[4] = rows[4]._replace(free=4093)
+        # Batch 1 is already retired before the capacity observation on tick 2.
+        rows[516] = rows[516]._replace(end_ns=rows[4].start_ns+1)
+        with self.assertRaises(ValueError):
+            self.parse(rows)
 
     def test_reject_untrustworthy_samples(self):
         rows = tail()
