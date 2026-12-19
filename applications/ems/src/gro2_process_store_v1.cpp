@@ -26,9 +26,6 @@
 #endif
 
 namespace gtrader::ems {
-namespace detail {
-extern thread_local std::span<std::uint8_t> gro2_process_block_v1;
-}
 namespace {
 using Clock=std::chrono::steady_clock;
 using Word=std::uint64_t;
@@ -638,13 +635,7 @@ int run_gro2_storage_child_v1() noexcept {
     Gro2WriterRetirementV1 retirement;
     Gro2ContinuationManifestReceiptV1 receipt;
     if (!decode(boot,retirement,receipt) || !identity(lease,receipt)) return 1;
-    // One 512-frame buffer per worker across archive, active and cut scans.
-    // This changes syscall granularity only. Never reuse data across reads.
-    struct Workspace {
-      std::vector<std::uint8_t> bytes;
-      Workspace():bytes(512*frame_bytes) { detail::gro2_process_block_v1=bytes; }
-      ~Workspace() { detail::gro2_process_block_v1={}; }
-    } workspace;
+    Gro2VerificationWorkspaceV1 workspace;
     const auto path=receipt.path;
     Gro2ContinuationManifestV1 manifest(std::move(receipt),std::move(retirement),lease);
     ::close(lease);

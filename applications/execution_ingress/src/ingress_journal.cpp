@@ -200,17 +200,12 @@ bool matches_wal_image(int fd,std::span<const std::uint8_t> image,
   };
   if (!same_size()) return false;
   std::array<std::uint8_t,64*1024> bytes;
-  std::uint64_t at=0;
-  for (auto part:{image,tail}) {
-    while (!part.empty()) {
-      const auto count=std::min(bytes.size(),part.size());
-      if (!journal_read_exact_v1(fd,at,bytes.data(),count) ||
-          !std::equal(bytes.data(),bytes.data()+count,part.data())) return false;
-      at+=count;
-      part=part.subspan(count);
-    }
-  }
-  return same_size();
+  const auto matches=[&](std::uint64_t offset,std::span<const std::uint8_t> expected) {
+    return runtime::journal_compare_range_v1(fd,offset,expected,bytes).status==
+           runtime::JournalCompareStatusV1::Equal;
+  };
+  // A post-sync prefix check can deliberately omit the just-written tail.
+  return matches(0,image) && matches(image.size(),tail) && same_size();
 }
 
 void update_fingerprint(std::uint64_t& fingerprint,const std::uint8_t* bytes,

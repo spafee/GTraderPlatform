@@ -19,6 +19,22 @@
 
 namespace gtrader::ems {
 
+// Bind a private read buffer for the lifetime of one serialized storage
+// worker. Construct and destroy on that worker, outside the trading loop.
+// Nested scopes must be destroyed in reverse construction order.
+// The buffer is scratch only. It never carries proof between observations.
+class Gro2VerificationWorkspaceV1 final {
+public:
+  static constexpr std::size_t capacity=512*Gro2FrameV1{}.size();
+  Gro2VerificationWorkspaceV1();
+  ~Gro2VerificationWorkspaceV1();
+  Gro2VerificationWorkspaceV1(const Gro2VerificationWorkspaceV1&)=delete;
+  Gro2VerificationWorkspaceV1& operator=(const Gro2VerificationWorkspaceV1&)=delete;
+private:
+  std::vector<std::uint8_t> bytes_;
+  std::span<std::uint8_t> previous_;
+};
+
 namespace detail {
 enum class Gro2QuorumPhaseV1 : std::uint8_t { Observe,Prepare,Commit,Other,Count };
 }
