@@ -88,7 +88,10 @@ void publish(const Fact& order,Word ref) {
 
 void publish(const Fact& order) { publish(order,range.reference(order).value()); }
 
-void publish_command(const Fact& item,Word original) {
+// Carry the gateway's original decision times alongside the normalized fact.
+// The last field is the first hop on the shared virtual clock, never wall time.
+void publish_command(const Fact& item,Word original,const MemoryDispatchTimeV1& timing,
+                     Word first_hop) {
   assert(!runtime::HotPathIoScopeV1::active());
   assert(item.kind==Kind::Submit || item.kind==Kind::CancelRequest);
   const auto& p=item.plan;
@@ -97,7 +100,9 @@ void publish_command(const Fact& item,Word original) {
            <<' '<<p.tenant_id<<' '<<p.account_id<<' '<<p.order_id<<' '<<p.order_revision
            <<' '<<p.reservation_id<<' '<<p.venue_id<<' '<<p.instrument_id<<' '<<p.lots
            <<' '<<p.risk_token<<' '<<static_cast<unsigned>(p.side)<<' '<<p.limit_price_ticks
-           <<' '<<p.expected_venue_session_id<<' '<<original<<'\n';
+           <<' '<<p.expected_venue_session_id<<' '<<original
+           <<" CLOCK "<<timing.exchange_ns<<' '<<timing.receive_ns<<' '<<timing.evaluated_ns
+           <<' '<<timing.max_age_ns<<' '<<first_hop<<'\n';
 }
 
 auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
@@ -141,21 +146,23 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
   assert(owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==count);
   std::array<Fact,3> received{};
   std::array<Word,3> references{};
+  std::array<MemoryDispatchTimeV1,3> times{};
+  constexpr Word first_hop=108;
   std::thread venue([&] {
     Fact none{};
     assert(gateway.bind_receiver(permit));
-    if (installed) assert(!gateway.try_receive(none));
+    if (installed) assert(!gateway.try_receive(108,none));
     for (std::size_t i=0;i<count;++i)
-      assert(gateway.try_receive(received[i],installed ? &references[i] : nullptr));
+      assert(gateway.try_receive(first_hop,received[i],installed ? &references[i] : nullptr,&times[i]));
     Word extra{};
-    assert(received==sent && !gateway.try_receive(none,installed ? &extra : nullptr));
+    assert(received==sent && !gateway.try_receive(108,none,installed ? &extra : nullptr));
   });
   venue.join();
   if (mode=="abrupt") {
     // No last quote, request list, report receipt or sidecar is exported.
     assert(!owner.delivered() && owner.pending()==2);
-    for (const auto& order:{received[0],received[1]})
-      publish_command(order,range.reference(order).value());
+    for (std::size_t i=0;i<count;++i)
+      publish_command(received[i],range.reference(received[i]).value(),times[i],first_hop);
     std::cout.flush();
     for (;;) ::pause();
   }
@@ -260,15 +267,16 @@ void live() {
   std::binary_semaphore recorded{0},resumed{0};
   std::thread venue([&] {
     assert(gateway.bind_receiver(permit));
-    const auto receive_pair=[&](const Fact& a,const Fact& b) {
+    const auto receive_pair=[&](Word now,const Fact& a,const Fact& b) {
       Fact one{},two{},extra{};
-      assert(gateway.try_receive(one) && one==a);
-      assert(gateway.try_receive(two) && two==b && !gateway.try_receive(extra));
-      publish_command(one,range.reference(one).value());
-      publish_command(two,range.reference(two.kind==Kind::Submit?two:second).value());
+      MemoryDispatchTimeV1 t1{},t2{};
+      assert(gateway.try_receive(now,one,nullptr,&t1) && one==a);
+      assert(gateway.try_receive(now,two,nullptr,&t2) && two==b && !gateway.try_receive(now,extra));
+      publish_command(one,range.reference(one).value(),t1,now);
+      publish_command(two,range.reference(two.kind==Kind::Submit?two:second).value(),t2,now);
       std::cout.flush();
     };
-    receive_pair(first,second);
+    receive_pair(108,first,second);
     expect("CONFIRMED");
     std::string id;
     assert(std::cin>>id && id=="T1");
@@ -277,7 +285,7 @@ void live() {
     assert(gateway.record(scope,fill));
     recorded.release();
     resumed.acquire();
-    if (fresh!=Fact{}) receive_pair(fresh,cancel);
+    if (fresh!=Fact{}) receive_pair(109,fresh,cancel);
   });
   recorded.acquire();
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
@@ -714,7 +722,7 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
     assert(owner.try_route(f.quote(5),109,request)==Status::ReconcileRequired && request==Fact{});
     std::thread receiver([&] {
       Fact item{};
-      assert(gateway.bind_receiver(permit) && !gateway.try_receive(item));
+      assert(gateway.bind_receiver(permit) && !gateway.try_receive(109,item));
     });
     receiver.join();
     assert(owner.pending()==pending && owner.retire_gateway());
@@ -748,8 +756,11 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
   std::thread venue([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{},extra{};
-    assert(gateway.try_receive(item) && item==request && !gateway.try_receive(extra));
-    if (mode=="successor") publish_command(item,range.reference(item).value());
+    MemoryDispatchTimeV1 timing{};
+    const Word first_hop=104+next;
+    assert(gateway.try_receive(first_hop,item,nullptr,&timing) && item==request &&
+           !gateway.try_receive(first_hop,extra));
+    if (mode=="successor") publish_command(item,range.reference(item).value(),timing,first_hop);
     else {
       std::cout<<"READY "<<position<<' '<<held<<'\n';
       publish(item);
@@ -775,11 +786,13 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
     filled.release();
     if (host) {
       protect.acquire();
-      assert(gateway.try_receive(item) && item==cancel && !gateway.try_receive(extra));
+      constexpr Word cancel_hop=120;
+      assert(gateway.try_receive(cancel_hop,item,nullptr,&timing) && item==cancel &&
+             !gateway.try_receive(cancel_hop,extra));
       const auto& original=gateway.orders()[1].submit;
       assert(item.plan==original.plan && item.cancel_request_id==92);
       protected_ref=range.reference(original).value();
-      publish_command(item,protected_ref);
+      publish_command(item,protected_ref,timing,cancel_hop);
       std::cout.flush();
       expect("CANCELLED");
       Word id{};

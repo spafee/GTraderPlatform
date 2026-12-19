@@ -361,6 +361,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     // Rotate send permits outside the measured path while sync is paused.
     LeasedCounterV1 end(config,*anchor,64,512);
     std::uint64_t ref{},original{};
+    MemoryDispatchTimeV1 timing{};
     const auto initial_cut=end.cut();
     assert(initial_cut);
     const auto old=end.activate(*initial_cut,0,42,0);
@@ -368,18 +369,18 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     measured_stage("GTRADER_HOT_BEGIN:gateway_first_receive\n",
                    "GTRADER_HOT_END:gateway_first_receive\n",[&] {
       assert(!owner.delivered() && venue.facts().empty());
-      assert(!venue.try_receive(extra));
-      assert(venue.try_receive(first,&original) && original==100000000001ULL && first==events[0] &&
+      assert(!venue.try_receive(106,extra));
+      assert(venue.try_receive(106,first,&original,&timing) && original==100000000001ULL && first==events[0] &&
              venue.facts().size()==1 && venue.facts().front()==first);
       assert(range.reference(first)==100000000000ULL);
       assert(directory->reference(first,1,entries[1])==100000000001ULL);
       assert(directory->lookup(3,7,100000000001ULL)==entries[1]);
       // A valid number from the wrong routing instance must not take this slot.
-      assert(end.try_command(*old,1,scope,first,100000000000ULL,ref)==CounterDispatchV1::Rejected);
+      assert(end.try_command(*old,1,scope,first,100000000000ULL,ref,timing,107)==CounterDispatchV1::Rejected);
       assert(!ref);
-      assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Applied);
+      assert(end.try_command(*old,1,scope,first,original,ref,timing,107)==CounterDispatchV1::Applied);
       assert(ref==100000000001ULL);
-      assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Replay);
+      assert(end.try_command(*old,1,scope,first,original,ref,timing,107)==CounterDispatchV1::Replay);
       assert(ref==0);
       first_received=++tick;
       events[1]=report(first,Kind::Accepted,2);
@@ -390,6 +391,14 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
       filled=++tick;
       assert(venue.position_lots()==1 && venue.reserved_lots()==3 && !owner.delivered());
     });
+    // A second hop inherits the original age budget. Starting a new budget
+    // at dequeue would incorrectly admit this copy of the same decision.
+    FencedCounterV1 delayed(scope,8,2,16);
+    const auto cut=delayed.cut();
+    assert(cut);
+    const auto delayed_permit=delayed.activate(*cut,1,0);
+    assert(delayed_permit && delayed.try_command(*delayed_permit,1,scope,first,timing,111)==
+           CounterDispatchV1::Isolated);
     assert(end.revoke(*old));
     const auto next_cut=end.cut();
     assert(next_cut && next_cut->orders==1 && next_cut->facts==3 && next_cut->position==1);
@@ -403,24 +412,24 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     measured_stage("GTRADER_HOT_BEGIN:gateway_cancel_receive\n",
                    "GTRADER_HOT_END:gateway_cancel_receive\n",[&] {
       assert(venue.facts().size()==3 && !owner.delivered());
-      assert(venue.try_receive(second,&original) && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
+      assert(venue.try_receive(108,second,&original,&timing) && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
       assert(range.reference(second)==100000000065ULL);
       assert(directory->reference(second,0,entries[0])==100000000002ULL);
       assert(directory->lookup(3,7,100000000002ULL)==entries[0]);
       // An old sender claiming the new epoch must not consume this command.
-      assert(end.try_command(*old,2,scope,second,original,ref)==CounterDispatchV1::Fenced);
+      assert(end.try_command(*old,2,scope,second,original,ref,timing,109)==CounterDispatchV1::Fenced);
       assert(ref==0);
-      assert(end.try_command(*next,2,scope,second,original,ref)==CounterDispatchV1::Applied);
+      assert(end.try_command(*next,2,scope,second,original,ref,timing,109)==CounterDispatchV1::Applied);
       assert(ref==100000000002ULL);
       second_received=++tick;
-      assert(venue.try_receive(cancel,&original) && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
+      assert(venue.try_receive(120,cancel,&original,&timing) && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
              cancel.plan==first.plan && cancel.cancel_request_id==91);
-      assert(end.try_command(*old,2,scope,cancel,original,ref)==CounterDispatchV1::Fenced);
+      assert(end.try_command(*old,2,scope,cancel,original,ref,timing,120)==CounterDispatchV1::Fenced);
       assert(ref==0);
-      assert(end.try_command(*next,2,scope,cancel,original,ref)==CounterDispatchV1::Applied);
+      assert(end.try_command(*next,2,scope,cancel,original,ref,timing,120)==CounterDispatchV1::Applied);
       assert(ref==100000000001ULL);
       cancel_received=++tick;
-      assert(!venue.try_receive(extra,&original) && !original && venue.facts().size()==5);
+      assert(!venue.try_receive(121,extra,&original) && !original && venue.facts().size()==5);
       events[5]=report(first,Kind::Cancelled,4,3,cancel.cancel_request_id);
       events[6]=report(first,Kind::Fill,5,1);
       events[7]=report(second,Kind::Accepted,6);

@@ -25,7 +25,11 @@ struct MemoryGatewayV1 {
   std::uint64_t receiver{};
   std::atomic<bool> sender_alive{true};
   const std::thread::id sender{std::this_thread::get_id()};
-  runtime::BoundedSpscQueueV1<MemoryRouteFactV1> requests;
+  struct Request {
+    MemoryRouteFactV1 fact;
+    MemoryDispatchTimeV1 timing;
+  };
+  runtime::BoundedSpscQueueV1<Request> requests;
   // Sender writes the slot once before publishing the queue entry. The
   // consumer only reads that immutable slot after acquiring the entry.
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;

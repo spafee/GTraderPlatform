@@ -104,7 +104,7 @@ void gateway_shares_confirmed_payloads_over_receiver_shutdown() {
     assert(owner.try_route(f.quote(1),105,order)==Status::HandedOff);
     std::thread receiver([&] {
       Fact observed{};
-      assert(venue.bind_receiver(permit) && venue.try_receive(observed) && observed==order);
+      assert(venue.bind_receiver(permit) && venue.try_receive(106,observed) && observed==order);
       trade=fill(observed,2,1001);
       assert(venue.record(scope,trade));
     });

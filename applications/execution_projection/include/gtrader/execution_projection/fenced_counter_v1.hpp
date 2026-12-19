@@ -66,22 +66,26 @@ public:
   [[nodiscard]] std::optional<Cut> cut() noexcept;
   [[nodiscard]] std::optional<History> history() noexcept;
   [[nodiscard]] std::optional<Channel> activate(const Cut& verified,Word next_term,
-                                                 Word last_quote) noexcept;
+      Word last_quote,Word quote_barrier=0) noexcept;
   // Busy has no effect. A submit without room for all its reports is
   // rejected before admission. Never move a request to a new connection.
+  // The trusted adapter supplies the original timing and a current clock
+  // reading on each new submit. Replays and cancels need no new quote.
   [[nodiscard]] CounterDispatchV1 try_command(const Channel& bound,Word claimed_term,
-      const MemoryScopeV1& source,const MemoryRouteFactV1& command) noexcept;
+      const MemoryScopeV1& source,const MemoryRouteFactV1& command,
+      const MemoryDispatchTimeV1& timing,Word now_ns) noexcept;
   // Independent trusted report input remains live during a handoff.
   [[nodiscard]] CounterDispatchV1 try_report(const MemoryScopeV1& source,
                                              const MemoryRouteFactV1& report) noexcept;
 private:
   friend class LeasedCounterV1;
   // A restarted lease consumes only the reconciled owner's queue.
-  [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,
+  [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,Word now_ns,
       MemoryRouteFactV1&,Word& reference) noexcept;
   // Optional preallocated external reference belongs to this same turn.
   [[nodiscard]] CounterDispatchV1 dispatch(const Channel&,Word,const MemoryScopeV1&,
-      const MemoryRouteFactV1&,Word* recorded,Word reference,bool dense=false) noexcept;
+      const MemoryRouteFactV1&,const MemoryDispatchTimeV1&,Word now_ns,
+      Word* recorded,Word reference,bool dense=false) noexcept;
   struct Turn;
   SimulatedCounterV1 venue_;
   SimulatedCounterV1::ReportWindow window_;

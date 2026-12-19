@@ -23,6 +23,7 @@ using Kind=MemoryRouteKindV1;
 using Fact=MemoryRouteFactV1;
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr ems::RoutePlanV1 plan{86,100,1,10,902,1,802,7,99,4,1,contracts::Side::Buy,100,31};
+constexpr MemoryDispatchTimeV1 first_quote{100,101,105,10};
 constexpr Fact order{0,Kind::Submit,plan,1,0,301,0,0,4};
 constexpr Fact fill{0,Kind::Fill,plan,1,2,1001,21553,0,1,99};
 
@@ -102,11 +103,12 @@ void binding(Config config) {
   });
   outsider.join();
   assert(!second.activate(second.cut().value(),1,2,0));
-  assert(first.try_command(*live,1,scope,order,100000000002ULL,ref)==Result::Rejected && !ref);
-  assert(first.try_command(*live,1,scope,order,100000000001ULL,ref)==Result::Applied && ref==100000000001ULL);
-  assert(first.try_command(*live,1,scope,order,100000000001ULL,ref)==Result::Replay && !ref);
+  assert(first.try_command(*live,1,scope,order,100000000002ULL,ref,first_quote,105)==Result::Rejected && !ref);
+  assert(first.try_command(*live,1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Applied &&
+         ref==100000000001ULL);
+  assert(first.try_command(*live,1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Replay && !ref);
   // Identical internal order cannot be replayed with another instance's ref.
-  assert(first.try_command(*live,1,scope,order,100000000000ULL,ref)==Result::Rejected && !ref);
+  assert(first.try_command(*live,1,scope,order,100000000000ULL,ref,first_quote,105)==Result::Rejected && !ref);
   assert(first.revoke(*live) && first.cut()->isolated);
   assert(!first.activate(first.cut().value(),1,2,0));
 }
@@ -116,7 +118,8 @@ void cut_changes(Config config) {
   const auto id=End::provision(config).value();
   End end(config,id,2,16);
   const auto old=end.activate(end.cut().value(),0,1,0);
-  assert(old && end.try_command(*old,1,scope,order,100000000001ULL,ref)==Result::Applied && end.revoke(*old));
+  assert(old && end.try_command(*old,1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Applied &&
+         end.revoke(*old));
   const auto frozen=end.cut().value();
   bool reported=false;
   assert(!end.activate(frozen,1,2,1,[&](int) {
@@ -131,8 +134,8 @@ void cut_changes(Config config) {
   assert(reported && fresh.facts==2 && fresh.position==1 && fresh.term==1);
   assert(!end.activate(fresh,1,2,1));
   const auto current=end.activate(fresh,2,3,1);
-  assert(current && end.try_command(*old,3,scope,order,100000000001ULL,ref)==Result::Fenced);
-  assert(end.try_command(*current,3,scope,order,100000000001ULL,ref)==Result::Replay);
+  assert(current && end.try_command(*old,3,scope,order,100000000001ULL,ref,first_quote,105)==Result::Fenced);
+  assert(end.try_command(*current,3,scope,order,100000000001ULL,ref,first_quote,105)==Result::Replay);
   assert(!end.revoke(*old) && !end.cut());
   End other(config,id,2,16);
   assert(!other.activate(other.cut().value(),3,4,1));
@@ -153,7 +156,7 @@ void lost_order(Config config) {
     End old(config,id,2,16);
     const auto live=old.activate(old.cut().value(),0,1,0);
     std::uint64_t ref{};
-    assert(live && old.try_command(*live,1,scope,order,100000000001ULL,ref)==Result::Applied);
+    assert(live && old.try_command(*live,1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Applied);
     ::_exit(0); // No revoke or sidecar advance after accepting q1.
   }
   int status{};
@@ -224,6 +227,49 @@ void owner_exit(Config config) {
   assert(next.recover_empty(next.cut().value(),empty(id,3,11),4));
 }
 
+void empty_recovery_quote_barrier(Config config) {
+  const auto check=[&](const char* name,MemoryDispatchTimeV1 timing,std::uint64_t now,Result expected) {
+    auto trial=config;
+    trial.path/=name;
+    const auto id=End::provision(trial).value();
+    {
+      End prior(trial,id,2,16);
+      const auto old=prior.activate(prior.cut().value(),0,1,0);
+      assert(old && prior.revoke(*old));
+    }
+    End end(trial,id,2,16);
+    const auto proof=empty(id,1);
+    assert(proof.quote_barrier==100 && proof.last_quote==0);
+    const auto live=end.recover_empty(end.cut().value(),proof,2);
+    const auto original=trial.directory->range().first_ref+1;
+    std::uint64_t ref=original;
+    assert(live && end.try_command(*live,2,scope,order,original,ref,timing,now)==expected);
+    if (expected==Result::Applied) {
+      assert(ref==original);
+      assert(end.try_command(*live,2,scope,order,original,ref,timing,111)==Result::Replay && !ref);
+      const Fact cancel{0,Kind::CancelRequest,plan,1,0,91,0,91};
+      assert(end.try_command(*live,2,scope,cancel,original,ref,{},0)==Result::Applied && ref==original);
+    } else {
+      assert(!ref);
+      assert(end.try_command(*live,2,scope,order,original,ref,{110,111,115,10},115)==
+             Result::Isolated && !ref);
+    }
+    assert(end.revoke(*live));
+    const auto cut=end.cut().value();
+    if (expected==Result::Applied)
+      assert(!cut.isolated && cut.orders==1 && cut.facts==2 && cut.last_quote==1 && cut.reserved==4);
+    else
+      assert(cut.isolated && !cut.orders && !cut.facts && !cut.last_quote && !cut.reserved);
+  };
+  // All trials use the same valid first reference and a new quote sequence.
+  // At the time barrier exchange equality is safe, receive equality is stale.
+  check("old-exchange",{99,101,105,10},105,Result::Isolated);
+  check("old-receive",{100,100,105,10},105,Result::Isolated);
+  check("clock-backward",first_quote,104,Result::Isolated);
+  check("expired",first_quote,111,Result::Isolated);
+  check("boundary",first_quote,110,Result::Applied);
+}
+
 void pooled_order_and_issuer_continuity(Config config) {
   using A=CounterParentAllocationV1;
   test::MemoryFixture f;
@@ -260,8 +306,8 @@ void pooled_order_and_issuer_continuity(Config config) {
   std::uint64_t ref{};
   // The number alone cannot detect a lost first order. Check rank
   // atomically at the final receiver before allowing the second.
-  assert(end.try_command(*live,1,scope,second,r.first_ref+2,ref)==Result::Rejected && !ref);
-  assert(end.try_command(*live,1,scope,order,r.first_ref+1,ref)==Result::Isolated && !ref);
+  assert(end.try_command(*live,1,scope,second,r.first_ref+2,ref,{101,102,106,10},106)==Result::Rejected && !ref);
+  assert(end.try_command(*live,1,scope,order,r.first_ref+1,ref,first_quote,105)==Result::Isolated && !ref);
   assert(end.revoke(*live) && !end.cut()->orders && end.cut()->isolated);
 }
 
@@ -310,13 +356,13 @@ void competing_processes(Config config) {
   const auto inherited=::fork();
   assert(inherited>=0);
   if (!inherited) {
-    assert(end.try_command(*live,term+1,scope,order,100000000001ULL,ref)==Result::Fenced);
+    assert(end.try_command(*live,term+1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Fenced);
     assert(end.try_report(scope,fill)==Result::Fenced);
     assert(!end.revoke(*live) && !end.cut());
     ::_exit(0);
   }
   assert(::waitpid(inherited,&status,0)==inherited && WIFEXITED(status) && !WEXITSTATUS(status));
-  assert(end.try_command(*live,term+1,scope,order,100000000001ULL,ref)==Result::Applied);
+  assert(end.try_command(*live,term+1,scope,order,100000000001ULL,ref,first_quote,105)==Result::Applied);
   assert(end.revoke(*live));
 }
 } // namespace
@@ -336,6 +382,8 @@ int main() {
   ambiguous_sync(config);
   config.path=root/"normal";
   owner_exit(config);
+  config.path=root;
+  empty_recovery_quote_barrier(config);
   config.path=root/"pooled";
   pooled_order_and_issuer_continuity(config);
   config.path=root/"competition";

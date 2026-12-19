@@ -37,6 +37,45 @@ constexpr Fact two{0,Kind::Submit,second,3,0,302,0,0,4};
 constexpr Fact cancel{0,Kind::CancelRequest,first,1,0,91,0,91};
 constexpr Fact fill{0,Kind::Fill,first,1,2,804,21553,0,1,99};
 
+// The offline feed and its quote evaluation use the same virtual clock as
+// MemoryFixture. Transport delay is controlled separately at the receiver.
+constexpr MemoryDispatchTimeV1 quote_time(Word sequence) {
+  return {99+sequence,100+sequence,104+sequence,10};
+}
+
+void dispatch_deadline() {
+  const auto reject=[](MemoryDispatchTimeV1 timing,Word now) {
+    End end(scope,8,2,16);
+    const auto live=end.activate(end.cut().value(),42,0);
+    assert(live && end.try_command(*live,42,scope,one,timing,now)==Result::Isolated);
+    assert(end.revoke(*live));
+    const auto cut=end.cut().value();
+    assert(cut.isolated && !cut.orders && !cut.facts && !cut.last_quote && !cut.reserved);
+  };
+  reject({},0);
+  reject({0,101,105,110},105);
+  reject({102,101,105,10},105);
+  reject({100,106,105,10},105);
+  reject(quote_time(1),104); // Receiver clock behind evaluation.
+  reject(quote_time(1),111); // Within the receive budget, past the exchange deadline.
+
+  End end(scope,8,2,16);
+  const auto live=end.activate(end.cut().value(),42,0);
+  assert(live && end.try_command(*live,42,scope,one,quote_time(1),110)==Result::Applied);
+  // Expiry affects new orders only. Even after the receiver isolates, a
+  // duplicate cannot add exposure and a working order remains cancellable.
+  assert(end.try_command(*live,42,scope,one,quote_time(1),111)==Result::Replay);
+  assert(end.try_command(*live,42,scope,two,quote_time(3),113)==Result::Isolated);
+  assert(end.try_command(*live,42,scope,two,{108,109,113,10},113)==Result::Isolated);
+  assert(end.try_command(*live,42,scope,one,quote_time(1),113)==Result::Replay);
+  assert(end.try_command(*live,42,scope,cancel,{},0)==Result::Applied);
+  assert(end.try_command(*live,42,scope,cancel,{},0)==Result::Replay);
+  assert(end.try_report(scope,fill)==Result::Applied && end.revoke(*live));
+  const auto cut=end.cut().value();
+  assert(cut.isolated && cut.orders==1 && cut.facts==3 && cut.last_quote==1 &&
+         cut.position==1 && cut.reserved==3);
+}
+
 void stale_sender() {
   End target(scope,8,2,16);
   static_assert(!std::is_copy_constructible_v<End::Channel>);
@@ -44,13 +83,13 @@ void stale_sender() {
   assert(initial && !target.activate(*initial,0,0));
   const auto old=target.activate(*initial,42,0);
   assert(old && !target.cut() && !target.activate(*initial,43,0));
-  assert(target.try_command(*old,42,scope,one)==Result::Applied);
-  assert(target.try_command(*old,42,scope,one)==Result::Replay);
+  assert(target.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
+  assert(target.try_command(*old,42,scope,one,quote_time(1),105)==Result::Replay);
   assert(target.revoke(*old) && !target.revoke(*old));
   const auto retired=target.cut();
   assert(retired && retired->facts==1 && retired->reserved==4);
-  assert(target.try_command(*old,42,scope,two)==Result::Fenced);
-  assert(target.try_command(*old,43,scope,cancel)==Result::Fenced);
+  assert(target.try_command(*old,42,scope,two,quote_time(3),107)==Result::Fenced);
+  assert(target.try_command(*old,43,scope,cancel,{},0)==Result::Fenced);
   assert(target.try_report(scope,fill)==Result::Applied);
   assert(!target.activate(*retired,43,2));
   const auto current=target.cut();
@@ -59,13 +98,13 @@ void stale_sender() {
   assert(!target.activate(*current,42,2) && !target.activate(*current,43,0));
   const auto next=target.activate(*current,43,2);
   assert(next && !target.revoke(*old));
-  assert(target.try_command(*old,43,scope,one)==Result::Fenced);
-  assert(target.try_command(*old,43,scope,two)==Result::Fenced);
-  assert(target.try_command(*old,43,scope,cancel)==Result::Fenced);
-  assert(target.try_command(*next,42,scope,two)==Result::Fenced);
-  assert(target.try_command(*next,43,scope,two)==Result::Applied);
-  assert(target.try_command(*next,43,scope,cancel)==Result::Applied);
-  assert(target.try_command(*next,43,scope,cancel)==Result::Replay);
+  assert(target.try_command(*old,43,scope,one,quote_time(1),105)==Result::Fenced);
+  assert(target.try_command(*old,43,scope,two,quote_time(3),107)==Result::Fenced);
+  assert(target.try_command(*old,43,scope,cancel,{},0)==Result::Fenced);
+  assert(target.try_command(*next,42,scope,two,quote_time(3),107)==Result::Fenced);
+  assert(target.try_command(*next,43,scope,two,quote_time(3),107)==Result::Applied);
+  assert(target.try_command(*next,43,scope,cancel,{},0)==Result::Applied);
+  assert(target.try_command(*next,43,scope,cancel,{},0)==Result::Replay);
   assert(target.revoke(*next));
   const auto closed=target.cut();
   assert(closed && closed->orders==2 && closed->facts==4 && closed->reserved==7);
@@ -76,7 +115,7 @@ void retired_history_keeps_its_prefix() {
   auto& end=endpoint.emplace(scope,8,2,16);
   assert(!end.history());
   const auto old=end.activate(end.cut().value(),42,0);
-  assert(old && end.try_command(*old,42,scope,one)==Result::Applied);
+  assert(old && end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(!end.history() && end.revoke(*old));
   {
     runtime::HotPathIoScopeV1 hot;
@@ -108,7 +147,7 @@ void retired_history_keeps_its_prefix() {
     assert(racing->facts().data()==before.facts().data() && racing->facts().size()==racing->cut.facts);
   }
   const auto next=end.activate(after.cut,43,2);
-  assert(next && !end.history() && end.try_command(*next,43,scope,two)==Result::Applied);
+  assert(next && !end.history() && end.try_command(*next,43,scope,two,quote_time(3),107)==Result::Applied);
   endpoint.reset();
   assert(before.facts().size()==1 && before.facts()[0]==one);
   assert(after.facts().size()==2 && after.facts()[0]==one && after.facts()[1]==fill);
@@ -128,7 +167,7 @@ void revoke_and_activate_are_exclusive() {
     Result result{};
     std::thread writer([&] {
       sync.arrive_and_wait();
-      result=end.try_command(*old,42,scope,one);
+      result=end.try_command(*old,42,scope,one,quote_time(1),105);
     });
     sync.arrive_and_wait();
     const bool revoked=end.revoke(*old);
@@ -138,7 +177,7 @@ void revoke_and_activate_are_exclusive() {
     const auto cut=end.cut();
     assert(cut && cut->facts==std::size_t(result==Result::Applied));
     assert(cut->reserved==4*cut->facts);
-    assert(end.try_command(*old,42,scope,one)==Result::Fenced && end.cut()==cut);
+    assert(end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Fenced && end.cut()==cut);
   }
 
   End end(scope,8,2,16);
@@ -152,7 +191,7 @@ void revoke_and_activate_are_exclusive() {
   const auto local=end.activate(cut,42,0);
   candidate.join();
   assert(bool(local)!=bool(other));
-  assert(end.try_command(local?*local:*other,42,scope,one)==Result::Applied);
+  assert(end.try_command(local?*local:*other,42,scope,one,quote_time(1),105)==Result::Applied);
 }
 
 void no_reuse_or_relabel() {
@@ -171,16 +210,16 @@ void no_reuse_or_relabel() {
   auto channel=std::move(*issued);
   auto wrong=scope;
   ++wrong.book_id;
-  assert(endpoint->try_command(*previous,42,scope,one)==Result::Fenced);
-  assert(endpoint->try_command(*issued,42,scope,one)==Result::Fenced);
-  assert(endpoint->try_command(channel,42,wrong,one)==Result::Fenced);
+  assert(endpoint->try_command(*previous,42,scope,one,quote_time(1),105)==Result::Fenced);
+  assert(endpoint->try_command(*issued,42,scope,one,quote_time(1),105)==Result::Fenced);
+  assert(endpoint->try_command(channel,42,wrong,one,quote_time(1),105)==Result::Fenced);
   assert(endpoint->try_report(wrong,fill)==Result::Fenced);
   assert(endpoint->try_report(scope,one)==Result::Rejected);
-  assert(endpoint->try_command(channel,42,scope,fill)==Result::Rejected);
+  assert(endpoint->try_command(channel,42,scope,fill,{},0)==Result::Rejected);
   {
     runtime::HotPathIoScopeV1 hot;
     assert(!endpoint->revoke(channel));
-    assert(endpoint->try_command(channel,42,scope,one)==Result::Applied);
+    assert(endpoint->try_command(channel,42,scope,one,quote_time(1),105)==Result::Applied);
   }
   assert(endpoint->revoke(channel));
   const auto after=endpoint->cut().value();
@@ -193,9 +232,9 @@ void no_reuse_or_relabel() {
   assert(last);
   auto old_book=two;
   old_book.quote_sequence=2;
-  assert(endpoint->try_command(*last,UINT64_MAX,scope,old_book)==Result::Rejected);
-  assert(endpoint->try_command(*last,UINT64_MAX,scope,two)==Result::Isolated);
-  assert(endpoint->try_command(*last,UINT64_MAX,scope,cancel)==Result::Applied);
+  assert(endpoint->try_command(*last,UINT64_MAX,scope,old_book,quote_time(2),106)==Result::Rejected);
+  assert(endpoint->try_command(*last,UINT64_MAX,scope,two,quote_time(3),107)==Result::Isolated);
+  assert(endpoint->try_command(*last,UINT64_MAX,scope,cancel,{},0)==Result::Applied);
   assert(endpoint->try_report(scope,fill)==Result::Applied);
   assert(endpoint->revoke(*last));
   const auto closed=endpoint->cut().value();
@@ -210,29 +249,29 @@ void protect_in_flight_reports() {
     const auto channel=small.activate(small.cut().value(),42,0);
     auto order=one;
     order.lots=order.plan.lots=lots;
-    assert(channel && small.try_command(*channel,42,scope,order)==Result::Rejected);
+    assert(channel && small.try_command(*channel,42,scope,order,quote_time(1),105)==Result::Rejected);
     assert(small.revoke(*channel));
     const auto cut=small.cut().value();
     assert(!cut.facts && !cut.orders && !cut.last_quote && !cut.reserved && !cut.isolated);
   }
   End full(scope,8,2,15);
   const auto channel=full.activate(full.cut().value(),42,0);
-  assert(channel && full.try_command(*channel,42,scope,one)==Result::Applied);
-  assert(full.try_command(*channel,42,scope,two)==Result::Rejected);
+  assert(channel && full.try_command(*channel,42,scope,one,quote_time(1),105)==Result::Applied);
+  assert(full.try_command(*channel,42,scope,two,quote_time(3),107)==Result::Rejected);
   const Fact accepted{0,Kind::Accepted,first,1,2,801};
   const Fact cancelled{0,Kind::Cancelled,first,1,3,802,0,91,4};
   assert(full.try_report(scope,accepted)==Result::Applied);
-  assert(full.try_command(*channel,42,scope,cancel)==Result::Applied);
-  assert(full.try_command(*channel,42,scope,cancel)==Result::Replay);
+  assert(full.try_command(*channel,42,scope,cancel,{},0)==Result::Applied);
+  assert(full.try_command(*channel,42,scope,cancel,{},0)==Result::Replay);
   assert(full.try_report(scope,cancelled)==Result::Applied);
   assert(full.try_report(scope,cancelled)==Result::Replay);
-  assert(full.try_command(*channel,42,scope,two)==Result::Rejected);
+  assert(full.try_command(*channel,42,scope,two,quote_time(3),107)==Result::Rejected);
   for (Word i=0;i<4;++i) {
     const Fact late{0,Kind::Fill,first,1,4+i,810+i,900+i,0,1,99};
     assert(full.try_report(scope,late)==Result::Applied);
     assert(full.try_report(scope,late)==Result::Replay);
   }
-  assert(full.try_command(*channel,42,scope,one)==Result::Replay && full.revoke(*channel));
+  assert(full.try_command(*channel,42,scope,one,quote_time(1),105)==Result::Replay && full.revoke(*channel));
   const auto cut=full.cut().value();
   assert(cut.orders==1 && cut.facts==8 && cut.position==4 && !cut.reserved && !cut.isolated);
 
@@ -243,30 +282,30 @@ void protect_in_flight_reports() {
   for (const auto& terminal:{entire,refusal}) {
     End released(scope,8,2,10);
     const auto fresh=released.activate(released.cut().value(),42,0);
-    assert(fresh && released.try_command(*fresh,42,scope,one)==Result::Applied);
-    assert(released.try_command(*fresh,42,scope,two)==Result::Rejected);
+    assert(fresh && released.try_command(*fresh,42,scope,one,quote_time(1),105)==Result::Applied);
+    assert(released.try_command(*fresh,42,scope,two,quote_time(3),107)==Result::Rejected);
     assert(released.try_report(scope,terminal)==Result::Applied);
-    assert(released.try_command(*fresh,42,scope,two)==Result::Applied);
+    assert(released.try_command(*fresh,42,scope,two,quote_time(3),107)==Result::Applied);
   }
 }
 
 void cancellation_finality_at_activation() {
   End end(scope,8,2,12);
   const auto old=end.activate(end.cut().value(),42,0);
-  assert(old && end.try_command(*old,42,scope,one)==Result::Applied);
-  assert(end.try_command(*old,42,scope,cancel)==Result::Applied);
+  assert(old && end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
+  assert(end.try_command(*old,42,scope,cancel,{},0)==Result::Applied);
   const Fact cancelled{0,Kind::Cancelled,first,1,2,802,0,91,4};
   assert(end.try_report(scope,cancelled)==Result::Applied);
-  assert(end.try_command(*old,42,scope,two)==Result::Rejected && end.revoke(*old));
+  assert(end.try_command(*old,42,scope,two,quote_time(3),107)==Result::Rejected && end.revoke(*old));
   const auto frozen=end.cut().value();
   const Fact late{0,Kind::Fill,first,1,3,803,21553,0,1,99};
   assert(end.try_report(scope,late)==Result::Applied && !end.activate(frozen,43,1));
   const auto next=end.activate(end.cut().value(),43,1);
   assert(next && end.try_report(scope,late)==Result::Replay);
   assert(end.try_report(scope,cancelled)==Result::Replay);
-  assert(end.try_command(*next,43,scope,cancel)==Result::Replay);
+  assert(end.try_command(*next,43,scope,cancel,{},0)==Result::Replay);
   // Only successful activation releases the three remaining late-fill slots.
-  assert(end.try_command(*next,43,scope,two)==Result::Applied);
+  assert(end.try_command(*next,43,scope,two,quote_time(3),107)==Result::Applied);
   const Fact conflict{0,Kind::Fill,first,1,4,804,21554,0,1,99};
   assert(end.try_report(scope,conflict)==Result::Rejected);
   const Fact valid{0,Kind::Fill,second,3,4,805,21555,0,1,99};
@@ -279,11 +318,11 @@ void cancellation_finality_at_activation() {
   // Keep the entire remaining budget, including four late single-lot fills.
   End pending(scope,8,2,8);
   const auto prior=pending.activate(pending.cut().value(),42,0);
-  assert(prior && pending.try_command(*prior,42,scope,one)==Result::Applied);
-  assert(pending.try_command(*prior,42,scope,cancel)==Result::Applied);
+  assert(prior && pending.try_command(*prior,42,scope,one,quote_time(1),105)==Result::Applied);
+  assert(pending.try_command(*prior,42,scope,cancel,{},0)==Result::Applied);
   assert(pending.revoke(*prior));
   const auto current=pending.activate(pending.cut().value(),43,1);
-  assert(current && pending.try_command(*current,43,scope,cancel)==Result::Replay);
+  assert(current && pending.try_command(*current,43,scope,cancel,{},0)==Result::Replay);
   const Fact accepted{0,Kind::Accepted,first,1,2,801};
   assert(pending.try_report(scope,accepted)==Result::Applied);
   auto confirmation=cancelled;
@@ -294,7 +333,7 @@ void cancellation_finality_at_activation() {
     assert(pending.try_report(scope,trade)==Result::Applied);
     assert(pending.try_report(scope,trade)==Result::Replay);
   }
-  assert(pending.try_command(*current,43,scope,cancel)==Result::Replay);
+  assert(pending.try_command(*current,43,scope,cancel,{},0)==Result::Replay);
   assert(pending.revoke(*current));
   const auto filled=pending.cut().value();
   assert(filled.facts==8 && filled.position==4 && !filled.reserved && !filled.isolated);
@@ -305,13 +344,13 @@ void reported_conflicts_do_not_release_risk() {
   cancellation_finality_at_activation();
   End end(scope,8,2,16);
   const auto old=end.activate(end.cut().value(),42,0);
-  assert(old && end.try_command(*old,42,scope,one)==Result::Applied);
+  assert(old && end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
   assert(end.try_report(scope,fill)==Result::Applied);
   auto mismatch=fill;
   ++mismatch.lots;
   assert(end.try_report(scope,mismatch)==Result::Rejected);
-  assert(end.try_command(*old,42,scope,two)==Result::Isolated);
-  assert(end.try_command(*old,42,scope,cancel)==Result::Applied);
+  assert(end.try_command(*old,42,scope,two,quote_time(3),107)==Result::Isolated);
+  assert(end.try_command(*old,42,scope,cancel,{},0)==Result::Applied);
   auto late=fill;
   ++late.source_sequence;
   ++late.event_id;
@@ -328,13 +367,37 @@ constexpr CounterReferenceRangeV1 numbers{scope,5,100000000000ULL,64,65,301,902,
 // Test-only transport. One file descriptor per sender. Neither the command
 // payload nor the sender chooses which channel is passed to the counter.
 struct Input {
+  struct Delivery {
+    Fact fact;
+    MemoryDispatchTimeV1 timing;
+    Word now;
+    Result dispatch(End& end,const End::Channel& bound,Word term) const {
+      return end.try_command(bound,term,scope,fact,timing,now);
+    }
+  };
   std::FILE* stream;
   explicit Input(const char* fd) :stream(::fdopen(std::atoi(fd),"r")) { assert(stream); }
   ~Input() { std::fclose(stream); }
-  Fact read(const Fact* cancelled=nullptr) const {
+  // The fixture schedules the last hop independently. A sender can supply
+  // its original decision, never the receiving clock or a new age budget.
+  Delivery read(Word now,const Fact* cancelled=nullptr) const {
     std::array<char,512> line{};
     assert(std::fgets(line.data(),line.size(),stream));
-    return live_test::parse_command(line.data(),numbers,cancelled);
+    const std::string wire(line.data());
+    const auto split=wire.find(" CLOCK ");
+    assert(split!=std::string::npos && wire.back()=='\n');
+    std::istringstream clock(wire.substr(split+7));
+    MemoryDispatchTimeV1 timing{};
+    Word first_hop{};
+    std::string extra;
+    assert(clock>>timing.exchange_ns>>timing.receive_ns>>timing.evaluated_ns
+                >>timing.max_age_ns>>first_hop);
+    assert(!(clock>>extra) && first_hop && first_hop<=now);
+    if (cancelled)
+      assert(!timing.exchange_ns && !timing.receive_ns && !timing.evaluated_ns && !timing.max_age_ns);
+    else
+      assert(timing.fresh(first_hop,0));
+    return {live_test::parse_command(wire.substr(0,split),numbers,cancelled),timing,now};
   }
 };
 
@@ -404,10 +467,26 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   End end(scope,8,64,512);
   const auto old=end.activate(end.cut().value(),42,0);
   assert(old);
-  const auto a=original.read(),b=original.read();
+  // On the simulation clock both commands left the first hop at 108.
+  // At 111 only the first has aged past its original deadline of 110.
+  const Word arrival=mode=="expired_delivery" ? 111 : 108;
+  const auto first_packet=original.read(arrival),second_packet=original.read(arrival);
+  const auto& a=first_packet.fact;
+  const auto& b=second_packet.fact;
   assert(a==one && b.kind==Kind::Submit && b.quote_sequence==3 && b.plan.order_id==903);
-  assert(end.try_command(*old,42,scope,a)==Result::Applied);
-  assert(end.try_command(*old,42,scope,b)==Result::Applied);
+  if (mode=="expired_delivery") {
+    assert(first_packet.timing.fresh(arrival-1,0) && !first_packet.timing.fresh(arrival,0));
+    assert(second_packet.timing.fresh(arrival,0));
+    assert(first_packet.dispatch(end,*old,42)==Result::Isolated);
+    assert(second_packet.dispatch(end,*old,42)==Result::Isolated);
+    assert(end.revoke(*old));
+    const auto cut=end.cut().value();
+    assert(cut.isolated && !cut.facts && !cut.orders && !cut.reserved && !cut.last_quote);
+    std::cout<<"ISOLATED EXPIRED "<<cut.orders<<' '<<cut.facts<<std::endl;
+    return;
+  }
+  assert(first_packet.dispatch(end,*old,42)==Result::Applied);
+  assert(second_packet.dispatch(end,*old,42)==Result::Applied);
   const Fact initial{0,Kind::Fill,a.plan,1,2,1001,21553,0,4,99};
   const Fact working{0,Kind::Accepted,b.plan,3,3,1002};
   assert(end.try_report(scope,initial)==Result::Applied);
@@ -430,7 +509,7 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   const Fact additional{0,Kind::Fill,b.plan,3,4,1003,21554,0,1,98};
   if (late) {
     assert(end.try_report(scope,additional)==Result::Applied);
-    assert(!end.activate(frozen,43,last));
+    assert(!end.activate(frozen,43,last,barrier));
     assert(end.try_report(scope,additional)==Result::Replay);
   }
   const auto history=end.history().value();
@@ -453,12 +532,14 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   std::cout<<"FROZEN "<<proof.str()<<' '<<coverage(history,204)<<'\n'
            <<"QUERY "<<cut.position<<' '<<cut.reserved<<' '<<cut.facts<<' '<<response<<std::endl;
   const auto refuse_old=[&] {
-    const auto stale=original.read(),withdraw=original.read(&b);
+    const auto submit=original.read(110),cancel_packet=original.read(110,&b);
+    const auto& stale=submit.fact;
+    const auto& withdraw=cancel_packet.fact;
     assert(stale.kind==Kind::Submit && stale.quote_sequence==5 && stale.plan.order_id==904);
     assert(withdraw.kind==Kind::CancelRequest && withdraw.plan==b.plan);
     const Word claim=mode=="before"?42:43;
-    assert(end.try_command(*old,claim,scope,stale)==Result::Fenced);
-    assert(end.try_command(*old,claim,scope,withdraw)==Result::Fenced);
+    assert(submit.dispatch(end,*old,claim)==Result::Fenced);
+    assert(cancel_packet.dispatch(end,*old,claim)==Result::Fenced);
     std::cout<<"FENCED 2"<<std::endl;
   };
   if (mode=="before" || denied) refuse_old();
@@ -469,7 +550,7 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   if (changed) assert(end.try_report(scope,additional)==Result::Applied);
   // The case selects the fault, never the permission. Only exact evidence
   // and the same still-current local cut can release a channel.
-  const auto channel=matched ? end.activate(cut,next,last) : std::nullopt;
+  const auto channel=matched ? end.activate(cut,next,last,barrier) : std::nullopt;
   if (denied || mode=="host_prefix") {
     assert(receipt=="SKIP" && !channel && end.cut()==cut);
   } else if (changed || altered) {
@@ -477,21 +558,22 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
     std::cout<<"REQUERY"<<std::endl;
     refuse_old();
   } else if (lost) {
-    assert(channel && !end.cut() && !end.activate(cut,next,last));
+    assert(channel && !end.cut() && !end.activate(cut,next,last,barrier));
     std::cout<<"UNCONFIRMED"<<std::endl;
     refuse_old();
     assert(end.revoke(*channel));
     const auto retired=end.cut().value();
     assert(retired.term==next && retired.facts==4 && retired.orders==2);
-    assert(!end.activate(retired,next,last) && !end.activate(cut,next+1,last));
+    assert(!end.activate(retired,next,last,barrier) && !end.activate(cut,next+1,last,barrier));
   } else {
-    assert(channel && !end.activate(cut,next,last));
+    assert(channel && !end.activate(cut,next,last,barrier));
     std::cout<<"ACTIVE "<<next<<std::endl;
     if (mode=="queued" || late) refuse_old();
-    const auto current=replacement.read();
+    const auto packet=replacement.read(110);
+    const auto& current=packet.fact;
     assert(current.kind==Kind::Submit && current.quote_sequence==6 && current.plan.order_id==907);
-    assert(end.try_command(*channel,next,scope,current)==Result::Applied);
-    assert(end.try_command(*channel,next,scope,current)==Result::Replay);
+    assert(packet.dispatch(end,*channel,next)==Result::Applied);
+    assert(packet.dispatch(end,*channel,next)==Result::Replay);
     const auto ref=numbers.reference(current).value();
     std::cout<<"ACCEPTED "<<current.plan.order_id<<' '<<ref<<std::endl;
     if (mode=="after" || mode=="reopen_exchange") refuse_old();
@@ -509,15 +591,16 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
                <<' '<<cut.facts+2;
       assert(std::getline(std::cin,receipt) && receipt=="DURABLE "+confirmed.str());
       if (mode=="host_partition") refuse_old();
-      assert(end.try_command(*channel,next,scope,current)==Result::Replay);
+      assert(packet.dispatch(end,*channel,next)==Result::Replay);
       assert(end.try_report(scope,trade)==Result::Replay);
       std::cout<<"UNIQUE "<<confirmed.str()<<std::endl;
       // A new request on the same live connection must still be able to
       // protect a working order from the retired generation.
-      const auto protect=replacement.read(&b);
+      const auto protective=replacement.read(120,&b);
+      const auto& protect=protective.fact;
       assert(protect.plan==b.plan && protect.cancel_request_id==92);
-      assert(end.try_command(*channel,next,scope,protect)==Result::Applied);
-      assert(end.try_command(*channel,next,scope,protect)==Result::Replay);
+      assert(protective.dispatch(end,*channel,next)==Result::Applied);
+      assert(protective.dispatch(end,*channel,next)==Result::Replay);
       const Fact cancelled{0,Kind::Cancelled,b.plan,3,5,1005,0,92,4};
       assert(end.try_report(scope,cancelled)==Result::Applied);
       assert(end.try_report(scope,cancelled)==Result::Replay);
@@ -548,6 +631,7 @@ int main(int argc,char** argv) {
   if (argc==4) receive(argv[1],Input(argv[2]),Input(argv[3]));
   else {
     assert(argc==1);
+    dispatch_deadline();
     stale_sender();
     retired_history_keeps_its_prefix();
     revoke_and_activate_are_exclusive();

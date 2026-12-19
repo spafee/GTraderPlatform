@@ -189,9 +189,9 @@ void in_flight_at_capacity(bool dense) {
     Fact got{};
     Word ref{};
     const auto expected=range.first_ref+(dense ? 1 : range.slots);
-    assert(venue.try_receive(got,&ref) && got==sent && ref==expected);
-    assert(venue.try_receive(got,&ref) && got==cancel && ref==expected);
-    assert(!venue.try_receive(got,&ref) && !ref);
+    assert(venue.try_receive(109,got,&ref) && got==sent && ref==expected);
+    assert(venue.try_receive(110,got,&ref) && got==cancel && ref==expected);
+    assert(!venue.try_receive(111,got,&ref) && !ref);
     for (const auto& report:reports) assert(venue.record(scope,report));
   });
   receiver.join();

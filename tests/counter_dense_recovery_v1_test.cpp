@@ -114,7 +114,7 @@ void private_stream_cannot_strip_directory(bool dense,bool pooled) {
   std::thread receiver([&] {
     Fact got{};
     Word ref{};
-    assert(venue.bind_receiver(permit) && venue.try_receive(got,&ref) && ref==first);
+    assert(venue.bind_receiver(permit) && venue.try_receive(105,got,&ref) && ref==first);
     assert(venue.record(scope,ack));
   });
   receiver.join();
@@ -209,17 +209,19 @@ void submit_across_local_rejections(const Fixture& f) {
   std::thread receiver([&] {
     Fact got{};
     Word ref{};
-    assert(venue.bind_receiver(permit) && !venue.try_receive(got));
-    assert(venue.try_receive(got,&ref) && got==submit(1,0) && ref==first);
+    assert(venue.bind_receiver(permit) && !venue.try_receive(107,got));
+    assert(venue.try_receive(107,got,&ref) && got==submit(1,0) && ref==first);
     assert(venue.record(scope,fill));
     filled.release();
     sent_second.acquire();
-    assert(venue.try_receive(got,&ref) && got==submit(4,1) && ref==second);
-    assert(!venue.try_receive(got,&ref) && !ref);
+    assert(venue.try_receive(108,got,&ref) && got==submit(4,1) && ref==second);
+    assert(!venue.try_receive(108,got,&ref) && !ref);
   });
   filled.acquire();
   assert(owner.try_report(scope,fill)==Status::ReportApplied && owner.reserved_lots()==0);
   assert(owner.try_route(f.quote(4),108,sent,alpha)==Status::HandedOff && sent==submit(4,1));
+  sent_second.release();
+  receiver.join();
   // A verified quote tail larger than the order capacity must not burn
   // every remaining slot on the next handoff.
   for (Word q=5;q<70;++q) {
@@ -228,8 +230,6 @@ void submit_across_local_rejections(const Fixture& f) {
     assert(owner.try_route(quiet,104+q,none,beta)==Status::NoSignal);
   }
   assert(owner.try_route(f.quote(70),174,none,beta)==Status::RiskRejected);
-  sent_second.release();
-  receiver.join();
   assert(owner.pending()==3 && !owner.delivered() && owner.retire_gateway());
   assert(venue.orders().size()==2 && venue.facts().size()==3);
 }
@@ -242,21 +242,26 @@ void exhausted_receipts_still_allow_cancellation() {
   const auto permit=owner.bind_gateway(venue,f.directory());
   Fact sent{},none{},cancel{};
   assert(permit && owner.try_route(f.quote(1),105,sent,beta)==Status::HandedOff);
+  const Fact cancelled{0,Kind::Cancelled,sent.plan,1,2,1100,0,991,4};
+  std::binary_semaphore received{0},cancel_ready{0};
+  std::thread receiver([&] {
+    Fact got{};
+    Word ref{};
+    assert(venue.bind_receiver(permit));
+    assert(venue.try_receive(105,got,&ref) && got==sent && ref==first);
+    received.release();
+    cancel_ready.acquire();
+    assert(venue.try_receive(169,got,&ref) && got==cancel && ref==first);
+    assert(!venue.try_receive(169,got,&ref) && venue.record(scope,cancelled));
+  });
+  received.acquire();
   for (Word q=2;q<=range.slots;++q)
     assert(owner.try_route(f.quote(q),104+q,none,alpha)==Status::RiskRejected && none==Fact{});
   assert(owner.pending()==1 && !owner.completed_commands() && owner.reserved_lots()==4);
   assert(owner.try_route(f.quote(65),169,none,alpha)==Status::SlotsExhausted && none==Fact{});
   assert(owner.try_route(f.quote(64),168,none,alpha)==Status::Replay);
   assert(owner.try_cancel(86,991,cancel)==Status::CancelRequested);
-  const Fact cancelled{0,Kind::Cancelled,sent.plan,1,2,1100,0,991,4};
-  std::thread receiver([&] {
-    Fact got{};
-    Word ref{};
-    assert(venue.bind_receiver(permit));
-    assert(venue.try_receive(got,&ref) && got==sent && ref==first);
-    assert(venue.try_receive(got,&ref) && got==cancel && ref==first);
-    assert(!venue.try_receive(got,&ref) && venue.record(scope,cancelled));
-  });
+  cancel_ready.release();
   receiver.join();
   assert(owner.try_report(scope,cancelled)==Status::ReportApplied);
   assert(owner.try_route(f.quote(65),169,none,alpha)==Status::SlotsExhausted && none==Fact{});
@@ -335,10 +340,17 @@ Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::An
     const auto live=prior.activate(prior.cut().value(),0,51,0);
     Word ref{};
     const auto first_order=submit(1,0),working=submit(4,1);
-    assert(live && prior.try_command(*live,1,scope,first_order,first,ref)==Dispatch::Applied);
+    const Fixture f;
+    const auto timing=[&](const Fact& command) {
+      const auto q=f.quote(command.quote_sequence);
+      return MemoryDispatchTimeV1{q.exchange_time_ns,q.receive_time_ns,104+q.sequence,
+                                  f.strategy.max_age_ns};
+    };
+    assert(live && prior.try_command(*live,1,scope,first_order,first,ref,timing(first_order),105)==
+           Dispatch::Applied);
     assert(prior.try_report(scope,{0,Kind::Fill,first_order.plan,1,2,702,0x4631,0,4,99})==
            Dispatch::Applied);
-    assert(prior.try_command(*live,1,scope,working,second,ref)==Dispatch::Applied);
+    assert(prior.try_command(*live,1,scope,working,second,ref,timing(working),108)==Dispatch::Applied);
     assert(prior.try_report(scope,{0,Kind::Accepted,working.plan,4,3,703})==Dispatch::Applied);
     assert(::write(control[1],"Y",1)==1);
     char stop;
@@ -485,10 +497,10 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
       const int fd=::open("/dev/null",O_WRONLY);
       assert(fd>=0 && !::close(fd));
     }
-    assert(end.try_command(*live,2,scope,cancel,second,ref)==Dispatch::Fenced && !ref);
-    assert(end.try_receive(*live,1,got,ref)==Dispatch::Fenced && got==Fact{} && !ref);
-    assert(end.try_receive(*live,2,got,ref)==Dispatch::Applied && got==cancel && ref==second);
-    assert(end.try_receive(*live,2,got,ref)==Dispatch::Busy && got==Fact{} && !ref);
+    assert(end.try_command(*live,2,scope,cancel,second,ref,{},0)==Dispatch::Fenced && !ref);
+    assert(end.try_receive(*live,1,174,got,ref)==Dispatch::Fenced && got==Fact{} && !ref);
+    assert(end.try_receive(*live,2,174,got,ref)==Dispatch::Applied && got==cancel && ref==second);
+    assert(end.try_receive(*live,2,174,got,ref)==Dispatch::Busy && got==Fact{} && !ref);
     assert(end.try_report(scope,cancelled)==Dispatch::Applied);
     assert(end.try_report(scope,cancelled)==Dispatch::Replay);
     mark("GTRADER_HOT_END:restart_receive_cancel\n");
@@ -552,8 +564,8 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
     Word ref{};
     assert(final.bind_receiver(resume.receiver_permit()));
     mark("GTRADER_HOT_BEGIN:restart_receive_order\n");
-    assert(final.try_receive(*live,3,got,ref)==Dispatch::Fenced && !ref);
-    assert(final.try_receive(*active,3,got,ref)==Dispatch::Applied && got==sent && ref==base+141);
+    assert(final.try_receive(*live,3,175,got,ref)==Dispatch::Fenced && !ref);
+    assert(final.try_receive(*active,3,175,got,ref)==Dispatch::Applied && got==sent && ref==base+141);
     assert(final.try_report(scope,fill)==Dispatch::Applied);
     assert(final.try_report(scope,fill)==Dispatch::Replay);
     mark("GTRADER_HOT_END:restart_receive_order\n");
@@ -650,7 +662,7 @@ void restart_at_capacity(std::size_t capacity) {
     assert(end.bind_receiver(claim.receiver_permit()));
     Fact item{};
     Word ref{};
-    assert(end.try_receive(channel,2,item,ref)==Dispatch::Applied && item==cancel && ref==second);
+    assert(end.try_receive(channel,2,175,item,ref)==Dispatch::Applied && item==cancel && ref==second);
     for (const auto& report:reports) {
       assert(end.try_report(scope,report)==Dispatch::Applied);
       assert(end.try_report(scope,report)==Dispatch::Replay);
@@ -714,7 +726,7 @@ void write_across_recovery_cut(bool fail_sync,std::size_t batch) {
       Fact got{};
       Word ref{};
       assert(venue.bind_receiver(claim.receiver_permit()));
-      assert(venue.try_receive(got,&ref) && got==cancel && ref==second);
+      assert(venue.try_receive(174,got,&ref) && got==cancel && ref==second);
       assert(venue.record(scope,ack));
     });
     receiver.join();
@@ -781,7 +793,9 @@ void protect_two_working_orders(std::size_t capacity) {
   assert(owner.queued()==2 && owner.pending()==6 && owner.protected_slots()==10);
 }
 
-void protect_reports_after_restart(int scenario) {
+enum class RestartFault { ConflictingFill,InvalidReport,Revoked,ExpiredSubmit };
+
+void protect_reports_after_restart(RestartFault scenario) {
   char path[]="/tmp/gtrader-dispute-XXXXXX";
   assert(::mkdtemp(path));
   Cut f(true);
@@ -798,18 +812,23 @@ void protect_reports_after_restart(int scenario) {
   assert(claim.restore(owner,f.q,nullptr,nullptr,&end)==Recovery::Ready);
   const auto& live=*claim.recovered_channel();
   Fact sent{},cancel{};
-  if (scenario==2) {
+  if (scenario==RestartFault::Revoked) {
     // Emergency revoke before voluntary retirement closes the owner's queue.
     assert(end.revoke(live));
     assert(owner.try_route(f.quote(71),175,sent,beta)==Status::Unavailable && sent==Fact{});
     std::filesystem::remove_all(path);
     return;
   }
+  const bool expired=scenario==RestartFault::ExpiredSubmit;
+  const bool has_submit=expired || scenario==RestartFault::ConflictingFill;
+  // Quote 71 was evaluated at 175. Only the final receiver crosses the
+  // exchange-time deadline, by one tick, without a pre-existing dispute.
+  const Word now=expired ? f.quote(71).exchange_time_ns+f.strategy.max_age_ns+1 : 175;
   const Fact fill{0,Kind::Fill,submit(4,1).plan,4,4,1101,0x4632,0,1,99};
   std::binary_semaphore checked{0},queued{0};
   std::thread receiver([&] {
     assert(end.bind_receiver(claim.receiver_permit()));
-    if (scenario==1) {
+    if (scenario==RestartFault::InvalidReport) {
       auto conflict=fill;
       conflict.event_id=701; // reserved initial event
       assert(end.try_report(scope,conflict)==Dispatch::Rejected);
@@ -818,19 +837,21 @@ void protect_reports_after_restart(int scenario) {
     queued.acquire();
     Word ref{};
     Fact got{};
-    if (!scenario) {
-      assert(end.try_receive(live,2,got,ref)==Dispatch::Isolated && got==Fact{} && !ref);
-      assert(end.try_receive(live,2,got,ref)==Dispatch::Isolated && got==Fact{} && !ref);
+    if (has_submit) {
+      assert(end.try_receive(live,2,now,got,ref)==Dispatch::Isolated && got==Fact{} && !ref);
+      assert(end.try_receive(live,2,now,got,ref)==Dispatch::Isolated && got==Fact{} && !ref);
     }
     assert(end.try_report(scope,fill)==Dispatch::Busy);
-    assert(end.try_receive(live,2,got,ref)==Dispatch::Applied && got==cancel && ref==second);
+    assert(end.try_receive(live,2,now,got,ref)==Dispatch::Applied && got==cancel && ref==second);
     assert(end.try_report(scope,fill)==Dispatch::Applied);
   });
   checked.acquire();
-  if (!scenario) {
+  if (has_submit) {
     assert(owner.try_route(f.quote(71),175,sent,beta)==Status::HandedOff);
     Fact undelivered{};
     assert(owner.try_cancel(sent.plan.plan_id,990,undelivered)==Status::CancelRequested);
+  }
+  if (scenario==RestartFault::ConflictingFill) {
     auto changed=f.q.trades.front();
     ++changed.price_ticks;
     assert(claim.replay_fill(owner,f.q.account,changed)==Status::ReconcileRequired);
@@ -841,10 +862,15 @@ void protect_reports_after_restart(int scenario) {
   assert(owner.try_report(scope,fill)==Status::ReportApplied && owner.position_lots()==5);
   // The denied intent and hold stay with the owner. Only the original two
   // orders and the protective cancel reached the final receiver.
-  assert(owner.pending()==(scenario ? 6U : 8U) && owner.reserved_lots()==(scenario ? 3U : 7U));
+  if (expired) {
+    Fact blocked{};
+    assert(owner.try_route(f.quote(72),now,blocked,beta)==Status::ReconcileRequired && blocked==Fact{});
+  }
+  assert(owner.pending()==(has_submit ? 8U : 6U) && owner.reserved_lots()==(has_submit ? 7U : 3U));
   assert(owner.retire_gateway() && end.revoke(live));
   const auto cut=end.cut().value();
   assert(cut.isolated && cut.orders==2 && cut.position==5 && cut.reserved==3 && cut.facts==6);
+  if (expired) assert(cut.last_quote==70);
   std::filesystem::remove_all(path);
 }
 
@@ -886,7 +912,7 @@ void cancel_and_resume(bool enumerate) {
     Fact got{};
     Word ref{};
     assert(venue.bind_receiver(claim.receiver_permit()));
-    assert(venue.try_receive(got,&ref) && got==cancel && ref==second);
+    assert(venue.try_receive(174,got,&ref) && got==cancel && ref==second);
     assert(venue.record(scope,cancelled));
   });
   receiver.join();
@@ -908,8 +934,8 @@ void cancel_and_resume(bool enumerate) {
     Fact got{};
     Word ref{};
     assert(replacement.bind_receiver(regrant.receiver_permit()));
-    assert(replacement.try_receive(got,&ref) && got==sent && ref==base+141);
-    assert(!replacement.try_receive(got,&ref));
+    assert(replacement.try_receive(175,got,&ref) && got==sent && ref==base+141);
+    assert(!replacement.try_receive(175,got,&ref));
   });
   resumed.join();
   assert(successor.retire_gateway());
@@ -938,7 +964,7 @@ void retain_external_rejection(bool enumerate) {
     Fact got{};
     Word ref{};
     assert(venue.bind_receiver(claim.receiver_permit()));
-    assert(venue.try_receive(got,&ref) && got==sent && ref==base+141);
+    assert(venue.try_receive(175,got,&ref) && got==sent && ref==base+141);
   });
   receiver.join();
   assert(owner.retire_gateway());
@@ -991,8 +1017,8 @@ void final_issued_reference() {
     Fact got{};
     Word ref{};
     assert(venue.bind_receiver(claim.receiver_permit()));
-    assert(venue.try_receive(got,&ref) && got==sent && ref==999999999999ULL);
-    assert(!venue.try_receive(got,&ref));
+    assert(venue.try_receive(105+ceiling,got,&ref) && got==sent && ref==999999999999ULL);
+    assert(!venue.try_receive(105+ceiling,got,&ref));
   });
   receiver.join();
   assert(owner.retire_gateway());
@@ -1100,7 +1126,9 @@ int main(int argc,char** argv) {
   restart_at_capacity(9);
   restart_at_capacity(10);
   restart_at_capacity(18); // Enough physical room even for a new order. High water must still win.
-  for (int scenario=0;scenario<3;++scenario) protect_reports_after_restart(scenario);
+  for (auto fault:{RestartFault::ConflictingFill,RestartFault::InvalidReport,
+                   RestartFault::Revoked,RestartFault::ExpiredSubmit})
+    protect_reports_after_restart(fault);
   for (int test=0;test<3;++test) preserve_private_watermarks(test);
   reference_limits_and_layout_identity();
   final_issued_reference();

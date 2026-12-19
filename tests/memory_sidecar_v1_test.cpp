@@ -929,9 +929,9 @@ void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& pa
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     Fact item{};
-    assert(venue.try_receive(item) && item==first);
-    assert(venue.try_receive(item) && item==cancel);
-    assert(!venue.try_receive(item) && item==Fact{});
+    assert(venue.try_receive(106,item) && item==first);
+    assert(venue.try_receive(107,item) && item==cancel);
+    assert(!venue.try_receive(108,item) && item==Fact{});
     assert(venue.record(session_scope,cancelled) && venue.record(session_scope,late));
   });
   receiver.join();

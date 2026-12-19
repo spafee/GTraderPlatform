@@ -38,7 +38,8 @@ public:
   // Independent, trusted evidence for this anchor and retired term. The
   // closed cut covers all prior requests, not just current net exposure.
   // The issuer supplies the original directory receipt and the quote
-  // sequence at its verified feed barrier. Never derive these from the log.
+  // sequence at its verified feed barrier. The issuer must also certify
+  // the cutoff time across processes. The local lease tracks sequence only.
   struct EmptyRecovery {
     Anchor anchor;
     Word deployment_id{},previous_term{},quote_barrier{};
@@ -52,13 +53,14 @@ public:
   [[nodiscard]] bool revoke(const Channel&) noexcept;
   // Only Applied publishes a reference. Cancel must use the same origin.
   [[nodiscard]] CounterDispatchV1 try_command(const Channel&,Word claimed_term,
-      const MemoryScopeV1&,const MemoryRouteFactV1&,Word original,Word& reference) noexcept;
+      const MemoryScopeV1&,const MemoryRouteFactV1&,Word original,Word& reference,
+      const MemoryDispatchTimeV1& timing,Word now_ns) noexcept;
   [[nodiscard]] CounterDispatchV1 try_report(const MemoryScopeV1&,
                                              const MemoryRouteFactV1&) noexcept;
   // Nonempty restart only. Bind the normalized report stream and consume
   // commands on one trusted thread. Raw command submission stays disabled.
   [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;
-  [[nodiscard]] CounterDispatchV1 try_receive(const Channel&,Word claimed_term,
+  [[nodiscard]] CounterDispatchV1 try_receive(const Channel&,Word claimed_term,Word now_ns,
       MemoryRouteFactV1& command,Word& reference) noexcept;
 private:
   friend class CounterRecoveryV1;
@@ -81,7 +83,7 @@ private:
   [[nodiscard]] bool local() const noexcept;
   [[nodiscard]] bool control() const noexcept;
   [[nodiscard]] std::optional<Channel> grant(const Cut&,Word expected,Word owner,
-      Word last_quote,std::function<int(int)> sync_hook) noexcept;
+      Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept;
 };
 
 } // namespace gtrader::execution_projection

@@ -90,7 +90,7 @@ void a_receiver_permit_cannot_move_between_venues_or_threads() {
   std::thread other([&] {
     assert(two.bind_receiver(second));
     Fact out{};
-    assert(!one.bind_receiver(first) && !one.try_receive(out) && out==Fact{});
+    assert(!one.bind_receiver(first) && !one.try_receive(106,out) && out==Fact{});
     assert(!one.record(scope,fill(sent)));
   });
   other.join();
@@ -106,10 +106,10 @@ void no_unacknowledged_request_can_create_a_fill() {
   assert(permit);
   Fact first{},out{};
   assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff);
-  assert(!venue.bind_receiver(permit) && !venue.try_receive(out) && out==Fact{} &&
+  assert(!venue.bind_receiver(permit) && !venue.try_receive(105,out) && out==Fact{} &&
          !owner.retire_gateway());
   std::thread impostor([&] {
-    assert(!venue.bind_receiver({}) && !venue.try_receive(out) && out==Fact{});
+    assert(!venue.bind_receiver({}) && !venue.try_receive(105,out) && out==Fact{});
   });
   impostor.join();
   assert(!venue.record(scope,first) && !venue.record(scope,fill(first)));
@@ -118,7 +118,7 @@ void no_unacknowledged_request_can_create_a_fill() {
   std::thread receive([&]{
     assert(venue.bind_receiver(permit));
     Fact item{};
-    assert(venue.try_receive(item) && item==first);
+    assert(venue.try_receive(106,item) && item==first);
     assert(!venue.record(scope,item) && !venue.record(scope,first));
     assert(venue.record(scope,fill(first)));
   });
@@ -145,14 +145,14 @@ void in_flight_commands_and_reports_preserve_one_history() {
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     Fact item{};
-    assert(venue.try_receive(item) && item==a);
+    assert(venue.try_receive(106,item) && item==a);
     assert(!venue.record(scope,fill(a)) && venue.facts().size()==1);
-    assert(venue.try_receive(item) && item==b);
+    assert(venue.try_receive(107,item) && item==b);
     assert(venue.record(scope,fill(a)) && venue.record(scope,fill(a)));
     recorded.release();
     assert(resume.try_acquire_for(std::chrono::seconds(5)));
-    assert(venue.try_receive(item) && item==next);
-    assert(!venue.try_receive(item) && item==Fact{});
+    assert(venue.try_receive(108,item) && item==next);
+    assert(!venue.try_receive(108,item) && item==Fact{});
   });
   assert(recorded.try_acquire_for(std::chrono::seconds(5)));
   assert(owner.try_route(f.quote(3),107,next)==Status::Backpressure && next==Fact{});
@@ -168,6 +168,106 @@ void in_flight_commands_and_reports_preserve_one_history() {
   assert(owner.retire_gateway());
   assert(owner.try_cancel(87,92,next)==Status::Unavailable && next==Fact{});
   assert(owner.try_route(f.quote(4),108,next)==Status::Unavailable && next==Fact{});
+}
+
+void expiry_preserves_the_hold_and_does_not_block_protective_actions() {
+  // Age checks use subtraction after ordering the instants. Adding a
+  // duration to the exchange time would wrap near the clock limit.
+  static_assert(MemoryDispatchTimeV1{UINT64_MAX-1,UINT64_MAX,UINT64_MAX,10}.fresh(UINT64_MAX,0));
+  static_assert(!MemoryDispatchTimeV1{UINT64_MAX-1,UINT64_MAX,UINT64_MAX,10}.fresh(1,0));
+  static_assert(!MemoryDispatchTimeV1{1,1,1,0}.fresh(1,0));
+  Fixture f;
+  auto owner=f.session();
+  Counter venue(scope,8,64,512);
+  f.start(owner);
+  const auto permit=owner.bind_gateway(venue);
+  assert(permit);
+  Fact live{},expired{},withdraw{},protect{};
+  assert(owner.try_route(f.quote(1),105,live)==Status::HandedOff);
+  assert(owner.try_route(f.quote(2),106,expired)==Status::HandedOff);
+  const auto deadline=f.quote(1).exchange_time_ns+f.strategy.max_age_ns;
+  const auto late=f.quote(2).exchange_time_ns+f.strategy.max_age_ns+1;
+  const Fact cancelled{0,Kind::Cancelled,live.plan,1,2,702,0,92,4};
+  const Fact trade{0,Kind::Fill,live.plan,1,3,703,603,0,1,99};
+  std::binary_semaphore checked{0},cancels{0};
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(permit));
+    Fact item{};
+    assert(venue.try_receive(deadline,item) && item==live);
+    // The second book is just one tick too old at the source. Counting
+    // from local arrival or evaluation instead would wrongly admit it.
+    assert(!venue.try_receive(late,item) && item==Fact{});
+    assert(venue.facts().size()==1 && venue.facts().front()==live &&
+           venue.orders().size()==1 && venue.reserved_lots()==4);
+    checked.release();
+    assert(cancels.try_acquire_for(std::chrono::seconds(5)));
+    // A cancel of the unreceived order precedes the legitimate cancel.
+    // Neither a missing plan nor elapsed time may strand the latter.
+    assert(!venue.try_receive(late+100,item) && item==Fact{});
+    assert(venue.try_receive(late+101,item) && item==protect);
+    assert(venue.facts().size()==2 && venue.facts().back()==protect);
+    assert(venue.record(scope,cancelled) && venue.record(scope,trade));
+  });
+  assert(checked.try_acquire_for(std::chrono::seconds(5)));
+  Fact out=live;
+  assert(owner.try_route(f.quote(3),late,out)==Status::ReconcileRequired && out==Fact{});
+  assert(owner.pending()==2 && !owner.delivered() && owner.reserved_lots()==8 &&
+         owner.protected_slots()==14 && owner.position_lots()==0);
+  assert(owner.try_cancel(expired.plan.plan_id,91,withdraw)==Status::CancelRequested);
+  assert(owner.try_cancel(live.plan.plan_id,92,protect)==Status::CancelRequested);
+  cancels.release();
+  receiver.join();
+  assert(owner.try_report(scope,cancelled)==Status::ReportApplied);
+  assert(owner.try_report(scope,trade)==Status::ReportApplied);
+  assert(owner.try_report(scope,trade)==Status::Replay);
+  assert(owner.pending()==6 && !owner.delivered() && owner.reserved_lots()==7 &&
+         owner.position_lots()==1 && owner.healthy());
+}
+
+void receiver_clock_rollback_also_stops_already_queued_submits() {
+  Fixture f;
+  auto owner=f.session();
+  Counter venue(scope,8,64,512);
+  f.start(owner);
+  const auto permit=owner.bind_gateway(venue);
+  Fact first{},second{};
+  assert(permit && owner.try_route(f.quote(1),105,first)==Status::HandedOff);
+  assert(owner.try_route(f.quote(2),106,second)==Status::HandedOff);
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(permit));
+    Fact item=first;
+    assert(!venue.try_receive(104,item) && item==Fact{});
+    // The clock catches up while both orders would still be fresh.
+    item=second;
+    assert(!venue.try_receive(107,item) && item==Fact{} && venue.facts().empty());
+  });
+  receiver.join();
+  Fact out{};
+  assert(owner.try_route(f.quote(3),108,out)==Status::ReconcileRequired && out==Fact{});
+  assert(owner.reserved_lots()==8 && owner.pending()==2 && !owner.delivered());
+  assert(owner.retire_gateway());
+  assert(!venue.fence_and_close(empty) && !venue.claim_recovery());
+}
+
+void receiver_time_cannot_go_back_between_two_valid_submits() {
+  Fixture f;
+  auto owner=f.session();
+  Counter venue(scope,8,64,512);
+  f.start(owner);
+  const auto permit=owner.bind_gateway(venue);
+  Fact first{},second{};
+  assert(permit && owner.try_route(f.quote(1),105,first)==Status::HandedOff);
+  assert(owner.try_route(f.quote(2),106,second)==Status::HandedOff);
+  std::thread receiver([&] {
+    Fact item{};
+    assert(venue.bind_receiver(permit));
+    assert(venue.try_receive(110,item) && item==first);
+    // Both quotes look fresh taken separately. The receiver clock moved backwards.
+    assert(!venue.try_receive(109,item) && item==Fact{});
+    assert(venue.facts().size()==1 && venue.facts()[0]==first);
+  });
+  receiver.join();
+  assert(owner.pending()==2 && owner.reserved_lots()==8);
 }
 
 void destroyed_receiver_cannot_be_replaced_or_silently_bypassed() {
@@ -197,7 +297,7 @@ void stopping_the_sender_preserves_the_final_counter_report() {
   std::binary_semaphore received{0},stopped{0};
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
-    assert(venue.try_receive(observed) && observed==sent);
+    assert(venue.try_receive(106,observed) && observed==sent);
     received.release();
     assert(stopped.try_acquire_for(std::chrono::seconds(5)));
     assert(venue.record(scope,fill(observed)));
@@ -227,7 +327,7 @@ void a_rejected_report_never_consumes_the_next_source_or_cancel_turn() {
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     Fact observed{};
-    assert(venue.try_receive(observed) && observed==first);
+    assert(venue.try_receive(106,observed) && observed==first);
     Fact bad{0,Kind::Accepted,first.plan,1,2,f.initial.event_id};
     assert(!venue.record(scope,bad) && venue.facts().size()==1);
     bad.event_id=702;
@@ -236,7 +336,7 @@ void a_rejected_report_never_consumes_the_next_source_or_cancel_turn() {
   receiver.join();
   std::thread replacement([&] {
     Fact out{};
-    assert(!venue.bind_receiver(permit) && !venue.try_receive(out));
+    assert(!venue.bind_receiver(permit) && !venue.try_receive(107,out));
   });
   replacement.join();
   const Fact accepted{0,Kind::Accepted,first.plan,1,2,702};
@@ -257,10 +357,10 @@ void losing_the_owner_must_not_release_a_queued_order() {
     receiver=std::thread([&,permit] {
       assert(venue.bind_receiver(permit));
       Fact out{};
-      assert(!venue.try_receive(out));
+      assert(!venue.try_receive(104,out));
       ready.release();
       assert(lost.try_acquire_for(std::chrono::seconds(5)));
-      assert(!venue.try_receive(out) && out==Fact{});
+      assert(!venue.try_receive(106,out) && out==Fact{});
     });
     assert(ready.try_acquire_for(std::chrono::seconds(5)));
     Fact sent{};
@@ -280,5 +380,8 @@ int main() {
   stopping_the_sender_preserves_the_final_counter_report();
   no_unacknowledged_request_can_create_a_fill();
   in_flight_commands_and_reports_preserve_one_history();
+  expiry_preserves_the_hold_and_does_not_block_protective_actions();
+  receiver_clock_rollback_also_stops_already_queued_submits();
+  receiver_time_cannot_go_back_between_two_valid_submits();
   destroyed_receiver_cannot_be_replaced_or_silently_bypassed();
 }

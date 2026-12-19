@@ -116,6 +116,13 @@ class SimulatedCounterV1 {
   runtime::FixedIndexV1<1> executions_,plans_,intents_,order_ids_,reservations_,tokens_,quotes_;
   std::size_t order_count_{},fact_count_{};
   std::uint64_t last_source_{1},reserved_{};
+  // Keep the cold feed cutoff and the last admission separate from the
+  // producer's advancing watermark. All use the same simulation clock.
+  std::uint64_t quote_barrier_{},last_submit_ns_{};
+  [[nodiscard]] bool fresh(const MemoryDispatchTimeV1& timing,
+                           std::uint64_t now_ns) const noexcept {
+    return now_ns>=last_submit_ns_ && timing.fresh(now_ns,quote_barrier_);
+  }
   std::int64_t position_{};
   // A shorter response cannot erase knowledge of an unseen tail.
   std::size_t required_orders_{},required_facts_{};
@@ -148,7 +155,10 @@ class SimulatedCounterV1 {
     std::vector<std::uint64_t> cancelled_at;
   };
   // The caller owns State::Busy across both authorization and mutation.
-  [[nodiscard]] bool receive_owned(MemoryRouteFactV1&,std::uint64_t* reference) noexcept;
+  enum class Receive { Empty,Accepted,Isolated,Rejected };
+  [[nodiscard]] Receive receive_owned(std::uint64_t now_ns,MemoryRouteFactV1&,
+      std::uint64_t* reference,MemoryDispatchTimeV1* origin,
+      std::uint64_t last_quote,bool isolated) noexcept;
   enum class Record { Busy,Rejected,Recorded };
   [[nodiscard]] Record record_owned(const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact,ReportWindow* window=nullptr) noexcept;
@@ -163,8 +173,10 @@ public:
   [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;
   // Sole counter thread only. Never waits for a command or storage.
   // Directory-bound sessions require the original reference output.
-  [[nodiscard]] bool try_receive(MemoryRouteFactV1& received,
-                                 std::uint64_t* reference=nullptr) noexcept;
+  // Pass the receiver's observation time, never the time of enqueue.
+  // Forwarding to another endpoint requires the original timing evidence.
+  [[nodiscard]] bool try_receive(std::uint64_t now_ns,MemoryRouteFactV1& received,
+      std::uint64_t* reference=nullptr,MemoryDispatchTimeV1* origin=nullptr) noexcept;
   // In bound mode only the receiver may generate reports via record().
   // Input has no sidecar delivery sequence. An exact repeat is idempotent.
   [[nodiscard]] bool record(const MemoryScopeV1& source,const MemoryRouteFactV1& fact) noexcept;
