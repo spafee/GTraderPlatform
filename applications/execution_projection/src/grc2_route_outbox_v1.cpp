@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <limits>
 #include <sys/stat.h>
@@ -14,6 +15,19 @@
 
 namespace gtrader::execution_projection {
 namespace {
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+struct ClaimFenceMeasurement {
+  using Clock=std::chrono::steady_clock;
+  Clock::time_point start{Clock::now()};
+  ClaimFenceMeasurement() { ++detail::grc2_acquiring_fence; }
+  ~ClaimFenceMeasurement() {
+    const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start);
+    detail::grc2_acquire_ns.fetch_add(static_cast<std::uint64_t>(ns.count()));
+    --detail::grc2_acquiring_fence;
+  }
+};
+#endif
+
 std::array<std::uint64_t,24> grc2_route_command_fields(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit) noexcept {
   const auto& ack=permit.ack();
@@ -814,7 +828,12 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh_impl(
   // and the queue handoff. Resolve corrections before the final route read.
   std::optional<runtime::RetirementPublicationFenceV1> publication;
   if (verify_publication_authority) {
-    publication.emplace(::getpid());
+    {
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+      ClaimFenceMeasurement measurement;
+#endif
+      publication.emplace(::getpid());
+    }
     if (!verify_publication_authority())
       return ems::Gro2ClaimStatusV1::Unavailable;
   }

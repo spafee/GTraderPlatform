@@ -26,6 +26,10 @@ namespace detail {
 // Deterministic fault injection before the next independent check.
 enum class Grc2PlanPauseV1 { Off,Reservation,BeforeFence,Publication,Binding,Resolution,Entered };
 inline std::atomic<Grc2PlanPauseV1> grc2_plan_pause{Grc2PlanPauseV1::Off};
+// Process totals for the single-writer soak. Acquisition includes local
+// path checks, scheduler delay and lock wait. No authority is inferred.
+inline std::atomic<unsigned> grc2_acquiring_fence{};
+inline std::atomic<std::uint64_t> grc2_acquire_ns{};
 }
 #endif
 

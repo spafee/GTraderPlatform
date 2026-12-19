@@ -376,6 +376,25 @@ def validate_archive_reads(sample: dict, physical: int, *, packed: bool,
         raise RuntimeError("incomplete GRO2 prefix reads")
 
 
+def claim_fence_summary(rows: list[dict]) -> dict | None:
+    """Only the single-writer fixture can attribute a process total to one pair."""
+    field = "claim_fence_acquire_ns"
+    if not any(field in row for row in rows):
+        return None
+    times = []
+    for row in rows:
+        elapsed, service = row.get(field), row.get("claim_service_ns")
+        if (type(elapsed) is not int or type(service) is not int or
+                not 0 <= elapsed <= service):
+            raise ValueError("inconsistent Claim publication fence metrics")
+        times.append(elapsed)
+    peak = max(times)
+    return {"samples": len(times), "acquire_total_ns": sum(times),
+            "acquire_p50_ns": nearest_rank(times, .5),
+            "acquire_p99_ns": nearest_rank(times, .99),
+            "acquire_max_ns": peak, "first_peak_pair": times.index(peak) + 1}
+
+
 def serial_clock_summary(rows: list[dict], rate: int) -> dict | None:
     """Split each planned-to-completion interval in the sequential test driver."""
     keys = ("scheduled_ns", "started_ns", "completed_ns")
@@ -685,6 +704,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
         "serial_driver_clock": serial_clock_summary(route_samples, rate),
+        "claim_publication_fence": claim_fence_summary(route_samples),
         "history_format": history_format,
         "storage_profile": storage_profile(route_samples, history_format),
         "gro2_tiered_enabled": tiered,

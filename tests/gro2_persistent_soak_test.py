@@ -15,6 +15,19 @@ import gro2_quorum_lab
 
 
 class OfferWindowTest(unittest.TestCase):
+    def test_claim_fence_scope_and_missing_old_metrics(self):
+        summary = gro2_persistent_soak.claim_fence_summary
+        field = "claim_fence_acquire_ns"
+        old = {"claim_service_ns": 12}
+        self.assertIsNone(summary([old]))
+        row = {**old, field: 8}
+        self.assertEqual(summary([{**old, field: 0}, row, row]), {
+            "samples": 3, "acquire_total_ns": 16, "acquire_p50_ns": 8,
+            "acquire_p99_ns": 8, "acquire_max_ns": 8, "first_peak_pair": 2})
+        for bad in (old, {field: 1}, *({**old, field: v} for v in (True, -1, 13, 2.5))):
+            with self.assertRaises(ValueError):
+                summary([row, bad])
+
     def test_failed_batch_keeps_partial_progress_and_reason(self):
         marker = ("persistent owner batch failure reason=deadline index=1 "
                   "owner_stage=9 completed=0 stopped=0 elapsed_ns=5000000000")

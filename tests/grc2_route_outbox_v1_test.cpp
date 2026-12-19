@@ -577,14 +577,15 @@ void owner_causal_execution_flow(
         std::fprintf(stderr,"persistent owner batch failure reason=%s index=%zu "
             "event=%llu plan=%llu request_depth=%zu completion_depth=%zu "
             "owner_stage=%d storage_faulted=%d gate_pending=%d completed=%zu "
-            "stopped=%d tick=%d elapsed_ns=%lld\n",
+            "stopped=%d tick=%d elapsed_ns=%lld acquiring_claim_fence=%u\n",
             reason,static_cast<std::size_t>(command.plan_id-86),
             static_cast<unsigned long long>(command.event.event_id),
             static_cast<unsigned long long>(command.plan_id),queues.requests,queues.completions,
             static_cast<int>(stage),queues.faulted,
             gate.pending(),static_cast<std::size_t>(batch.completed_commands()),
             last_tick==Tick::Stopped,static_cast<int>(last_tick),
-            static_cast<long long>(elapsed.count()));
+            static_cast<long long>(elapsed.count()),
+            execution_projection::detail::grc2_acquiring_fence.load());
         std::fflush(stderr);
       };
       const auto stopped=wait_for<bool>([&]() -> std::optional<bool> {
@@ -630,6 +631,7 @@ void owner_causal_execution_flow(
       const auto started=std::chrono::steady_clock::now()-workload_started;
       ems::reset_gro2_read_metrics_v1();
       ems::reset_gro2_write_metrics_v1();
+      execution_projection::detail::grc2_acquire_ns.store(0);
       auto command=batched_commands[index];
       if (index==1) command.command.order_revision=1;
       std::optional<CausalSimulationCompletionV1> completion;
@@ -5678,7 +5680,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"ready_owner_submit_ns\":%lld,\"claim_owner_submit_ns\":%lld,"
               "\"ready_queue_ns\":%lld,\"ready_service_ns\":%lld,"
               "\"ready_fsync_ns\":%lld,\"claim_queue_ns\":%lld,"
-              "\"claim_service_ns\":%lld,\"claim_fsync_ns\":%lld}\n",
+              "\"claim_service_ns\":%lld,\"claim_fsync_ns\":%lld,"
+              "\"claim_fence_acquire_ns\":%llu}\n",
               static_cast<long long>(utc_ms),static_cast<long long>(elapsed),
               static_cast<long long>(timing.scheduled_ns),
               static_cast<long long>(timing.started_ns),
@@ -5751,7 +5754,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<long long>(ns(claim.dequeued-claim.published)),
               static_cast<long long>(ns(claim.completed-claim.dequeued)),
               g_soak_process ? static_cast<long long>(writes.unknown_sync_ns) :
-                  static_cast<long long>(ns(claim.sync_end-claim.sync_start)));
+                  static_cast<long long>(ns(claim.sync_end-claim.sync_start)),
+              static_cast<unsigned long long>(execution_projection::detail::grc2_acquire_ns.load()));
           std::fflush(stdout);
         },memory_results);
     assert(fixture.storage.owner_ready());
