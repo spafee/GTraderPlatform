@@ -479,6 +479,50 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
   std::filesystem::remove_all(directory);
 }
 
+void skipped_quote_still_fences_the_next_sender() {
+  test::MemoryFixture f;
+  SimulatedCounterV1 empty(scope,8,1,1),venue(scope,8,64,512);
+  MemoryProtectionV1 policy{20241128,1,0,5};
+  policy.consume_throttled_quotes=true;
+  InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,24,
+                            f.strategy,f.reference,policy);
+  assert(empty.fence_and_close({0,0,1,0,account}));
+  assert(owner.start_empty(empty,99)==Recovery::Ready);
+  const auto permit=owner.bind_gateway(venue);
+  assert(permit);
+  Fact first{},out{};
+  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff && owner.throttled());
+  const Fact fill{0,Kind::Fill,first.plan,1,2,702,602,0,4,99};
+  std::thread receiver([&] {
+    Fact got{};
+    assert(venue.bind_receiver(permit) && venue.try_receive(106,got)==Receive::Accepted);
+    assert(got==first && venue.record(scope,fill));
+  });
+  receiver.join();
+  // A pending report takes precedence. Only sidecar pressure retires the book.
+  assert(owner.try_route(f.quote(2),106,out)==Status::Backpressure && out==Fact{});
+  assert(owner.try_report(scope,fill)==Status::ReportApplied);
+  assert(owner.try_route(f.quote(2),107,out)==Status::QuoteSkipped && out==Fact{});
+  assert(owner.try_route(f.quote(2),108,out)==Status::Replay && out==Fact{});
+  assert(owner.retire_gateway() && venue.facts().size()==2 && owner.pending()==2);
+  constexpr std::array rows{Query{902,buy,100,4,4,0,State::Filled}};
+  assert(venue.fence_and_close({1,2,2,4,account},rows));
+  // Simulate an empty local prefix. The counter knows only the first order.
+  char dir[]="/tmp/gtrader-skipped-XXXXXX";
+  assert(::mkdtemp(dir));
+  {
+    MemorySidecarV1 log(std::filesystem::path(dir)/"local",scope,Mode::CreateNew);
+    auto next=session(f);
+    assert(log.restore_owner(next,venue,102,1)==Recovery::Incomplete);
+    assert(log.restore_owner(next,venue,101,2)==Recovery::Incomplete);
+    assert(log.restore_owner(next,venue,102,2)==Recovery::Ready);
+    assert(next.position_lots()==4 && next.pending()==2);
+    assert(next.try_route(f.quote(2),108,out)==Status::Unavailable && out==Fact{});
+    assert(next.try_route(f.quote(3),109,out)==Status::HandedOff && out.quote_sequence==3);
+  }
+  std::filesystem::remove_all(dir);
+}
+
 void protected_source_age_and_replay_boundaries() {
   test::MemoryFixture f;
   SimulatedCounterV1 empty(scope,8,1,1);
@@ -522,6 +566,7 @@ int main(int argc,char** argv) {
   query_restart(argv[0],0,Delay::Source);
   query_restart(argv[0],1,Delay::Receiver);
   protected_source_age_and_replay_boundaries();
+  skipped_quote_still_fences_the_next_sender();
   exercise(argv[0],0);
   exercise(argv[0],1);
   exercise(argv[0],0,funding);

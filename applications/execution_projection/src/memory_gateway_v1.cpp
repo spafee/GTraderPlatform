@@ -214,7 +214,7 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
       link.requests.try_reserve()==Queue::Ok) {
     result=execute();
     if (quote && (result==Status::HandedOff || result==Status::NoSignal ||
-                  result==Status::RiskRejected)) {
+                  result==Status::RiskRejected || result==Status::QuoteSkipped)) {
       link.last_quote=quote->sequence;
       link.quote_barrier=quote->receive_time_ns;
     }

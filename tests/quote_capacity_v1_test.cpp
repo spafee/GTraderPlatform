@@ -131,6 +131,38 @@ void backpressure_preserves_last_slot() {
   assert(o.try_route(f.quote(3),108,out)==Status::ReconcileRequired);
 }
 
+void continuous_quotes_under_pressure() {
+  for (int fault=0;fault<4;++fault) {
+    Fixture f;
+    MemoryProtectionV1 policy{20241128,1,0,73,4};
+    policy.consume_throttled_quotes=true;
+    Owner owner(f.scope,4,f.stream,31,f.initial,f.orders,f.slots,16,f.strategy,f.reference,policy);
+    start(owner);
+    Probe probe;
+    Fact sent{},out{};
+    assert(owner.try_route(f.quote(1),105,sent)==Status::HandedOff && owner.throttled());
+    assert(owner.try_route(f.quote(2),106,out)==Status::QuoteSkipped && out==Fact{});
+    assert(owner.try_route(f.quiet(3),107,out)==Status::NoSignal && out==Fact{});
+    assert(owner.remaining_quote_capacity()==1 && owner.pending()==1 &&
+           owner.reserved_lots()==4 && owner.protected_slots()==7);
+    auto next=f.quote(4);
+    if (fault==1) next=f.quote(5);            // real gap
+    if (fault==2) next=f.quiet(2);            // same sequence, different book
+    if (fault==3) ++next.source.feed;
+    if (fault) {
+      assert(owner.try_route(next,109,out)==Status::ReconcileRequired && out==Fact{});
+      assert(owner.try_route(f.quote(4),110,out)==Status::ReconcileRequired);
+    } else {
+      assert(owner.try_route(next,109,out)==Status::QuoteSkipped && out==Fact{});
+      assert(owner.try_route(f.quote(5),110,out)==Status::QuoteCapacity && out==Fact{});
+      assert(owner.try_route(next,120,out)==Status::Replay && out==Fact{});
+    }
+    assert(owner.try_report(scope,{0,Kind::Rejected,sent.plan,1,2,702})==Status::ReportApplied);
+    // Rejection releases report credits. Reconciliation owns the risk release.
+    assert(owner.reserved_lots()==4 && !owner.protected_slots() && owner.pending()==2);
+  }
+}
+
 void other_boundaries_take_precedence() {
   Fixture f;
   auto one=f.session(1,16,1);
@@ -221,6 +253,7 @@ int main() {
   policy_and_access();
   bounded_evaluator();
   backpressure_preserves_last_slot();
+  continuous_quotes_under_pressure();
   other_boundaries_take_precedence();
   in_flight_at_capacity(false);
   in_flight_at_capacity(true);

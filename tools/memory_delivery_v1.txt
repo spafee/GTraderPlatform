@@ -78,6 +78,8 @@ tests/memory_sidecar_v1_test.cpp
 tests/memory_thread_io.hpp
 tests/protected_backlog_v1_test.cpp
 tests/quote_capacity_v1_test.cpp
+tests/sidecar_sync_parser_test.py
 tests/simulated_counter_v1_test.cpp
 tests/simulated_epoch_fence_v1_test.cpp
 tests/simulated_receiver_lease_v1_test.cpp
+tools/verify_sidecar_sync_v1.py
