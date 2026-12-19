@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from check_owner_replay_v1 import check as check_replay
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "tools/memory_delivery_v1.txt"
@@ -19,10 +21,12 @@ EXTRA_TESTS = {
 }
 
 
-def stage(work: Path) -> set[str]:
+def stage(work: Path, with_replay: bool = False) -> set[str]:
     names = MANIFEST.read_text(encoding="utf-8").splitlines()
     if not names or names != sorted(set(names)):
         raise ValueError("expected a nonempty, sorted, unique source list")
+    if with_replay:
+        names.append("tests/memory_owner_replay_v1_test.cpp")
     source = work / "src"
     source.mkdir()
     receipt = []
@@ -52,6 +56,8 @@ def main() -> None:
     parser.add_argument("--work", required=True, type=Path, help="new directory outside the checkout")
     parser.add_argument("--config", choices=("Debug", "Release"), required=True)
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--with-replay", action="store_true",
+                        help="require the matching replay SDK and run the joint consumer")
     args = parser.parse_args()
     sdk = args.sdk.resolve(strict=True)
     configs = list(sdk.glob("lib*/cmake/GTraderRuntime/GTraderRuntimeConfig.cmake"))
@@ -61,14 +67,22 @@ def main() -> None:
     identity = (package / "GTraderRuntimeBuildIdentity.txt").read_text(encoding="utf-8")
     if f"build_configuration={args.config}" not in identity.splitlines():
         parser.error("installed Runtime configuration does not match --config")
+    if args.with_replay:
+        for name in ("owner_replay_v1.hpp", "fixed_index_v1.hpp", "bounded_spsc_queue_v1.hpp"):
+            rel = Path("include/gtrader/runtime") / name
+            header = sdk / rel
+            if (not header.is_file() or not header.resolve(strict=True).is_relative_to(sdk) or
+                    header.read_bytes() != (ROOT / "runtime" / rel).read_bytes()):
+                parser.error(f"missing or mismatched installed Runtime header: {name}")
     work = args.work.resolve()
     if work.is_relative_to(ROOT) or work.exists() or args.jobs < 1:
         parser.error("use a new external directory and a positive job count")
     work.mkdir(parents=True)
-    tests = stage(work)
+    tests = stage(work, args.with_replay)
     build = work / "build"
     subprocess.run([
         "cmake", "-S", work / "src", "-B", build, f"-DCMAKE_BUILD_TYPE={args.config}",
+        "-DGTRADER_TEST_OWNER_REPLAY=" + ("ON" if args.with_replay else "OFF"),
         "-DGTRADER_MEMORY_SIM_ONLY=ON", "-DGTRADER_USE_INSTALLED_RUNTIME=ON",
         f"-DGTraderRuntime_DIR:PATH={package}", "-DCMAKE_DISABLE_FIND_PACKAGE_CURL=TRUE",
         "-DBUILD_TESTING=ON", f"-DPython3_EXECUTABLE={sys.executable}",
@@ -86,6 +100,8 @@ def main() -> None:
         raise RuntimeError(f"disabled tests: {disabled}")
     if actual != tests or len(registered) != len(tests):
         raise RuntimeError(f"unexpected test inventory: missing {tests-actual}, extra {actual-tests}")
+    if args.with_replay:
+        check_replay(build)
     subprocess.run([*ctest, "--output-on-failure"], check=True)
 
 

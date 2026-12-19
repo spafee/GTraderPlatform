@@ -1,4 +1,5 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/verified_file_cut_v1.hpp>
 
 #include <algorithm>
@@ -10,16 +11,6 @@
 
 namespace gtrader::runtime {
 namespace {
-std::uint32_t crc_update(std::uint32_t crc,const std::uint8_t* data,
-                         std::size_t count) {
-  for (std::size_t i=0;i<count;++i) {
-    crc^=data[i];
-    for (int bit=0;bit<8;++bit)
-      crc=(crc>>1)^(0xedb88320U&(0U-(crc&1U)));
-  }
-  return crc;
-}
-
 bool same_file(int fd,const std::filesystem::path& path) {
   struct stat opened{},named{};
   return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
@@ -74,7 +65,7 @@ std::optional<VerifiedFileCutV1> verified_file_cut_v1(
     return std::nullopt;
   }
   std::array<std::uint8_t,8192> block{};
-  std::uint32_t running=0xffffffffU;
+  JournalCrc32V1 crc;
   for (std::uint64_t at=0;at<length;) {
     const auto count=static_cast<std::size_t>(
         std::min<std::uint64_t>(block.size(),length-at));
@@ -89,7 +80,7 @@ std::optional<VerifiedFileCutV1> verified_file_cut_v1(
       }
       done+=static_cast<std::size_t>(n);
     }
-    running=crc_update(running,block.data(),count);
+    crc.update({block.data(),count});
     at+=count;
   }
   struct stat after{};
@@ -97,6 +88,6 @@ std::optional<VerifiedFileCutV1> verified_file_cut_v1(
       same_file(fd,path);
   ::close(fd);
   if (!stable) return std::nullopt;
-  return VerifiedFileCutV1{identity[0],identity[1],length,~running,size};
+  return VerifiedFileCutV1{identity[0],identity[1],length,crc.value(),size};
 }
 }

@@ -63,6 +63,7 @@ execute_process(COMMAND "${CMAKE_COMMAND}"
   -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
   -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
   "-DCMAKE_PREFIX_PATH=${prefix}"
+  -Drequire_owner_replay=ON
   "-Dexpected_package_dir=${prefix}/${package_dir}"
   COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${work}/consumer-build"
