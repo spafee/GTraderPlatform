@@ -124,7 +124,7 @@ CounterDispatchV1 LeasedCounterV1::try_receive(const Channel& channel,Word term,
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verified,
     Word expected,Word owner,Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept {
   if (verified.isolated || expected<verified.term ||
-      !barrier || barrier<verified.quote_barrier ||
+      !barrier || barrier<verified.quote_barrier || barrier<observed_barrier_ ||
       last_quote<verified.last_quote || last_quote>directory_->range().max_quote ||
       end_.cut()!=verified) return {};
   if (!lease_.acquire(path_,anchor_,binding_,expected,owner,last_quote,std::move(sync_hook)))
@@ -133,6 +133,7 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verifi
   // admission turn. Failure consumes the term without publishing a channel.
   if (local()) {
     observed_term_=expected+1;
+    observed_barrier_=barrier;
     if (auto next=end_.activate(verified,observed_term_,last_quote,barrier)) return next;
   }
   lease_.release();

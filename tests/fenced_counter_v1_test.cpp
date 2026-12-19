@@ -101,6 +101,8 @@ void handoff_requires_a_verified_feed_cut() {
   assert(end.revoke(*old));
   const auto retired=end.cut().value();
   assert(!end.activate(retired,43,2,0) && !end.activate(retired,43,2,99));
+  // Even the preceding generation's valid cutoff is now too low.
+  assert(retired.quote_barrier==101 && !end.activate(retired,43,2,100));
   const auto next=end.activate(retired,43,2,105);
   // Sequence 3 is new and still within the age budget but predates the cut.
   assert(next && end.try_command(*next,43,scope,two,quote_time(3),107)==Result::Isolated);

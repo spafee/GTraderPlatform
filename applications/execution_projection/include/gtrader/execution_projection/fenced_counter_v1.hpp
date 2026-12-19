@@ -92,6 +92,8 @@ private:
   SimulatedCounterV1::ReportWindow window_;
   const Word receiver_;
   Word term_{},last_quote_{};
+  // Minimum time for the next grant, never the current queue's cutoff.
+  Word last_feed_ns_{};
   bool active_{},isolated_{};
   [[nodiscard]] bool current(const Channel& channel) const noexcept;
   [[nodiscard]] CounterDispatchV1 append(const MemoryRouteFactV1& fact) noexcept;

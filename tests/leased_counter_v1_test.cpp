@@ -122,7 +122,7 @@ void cut_changes(Config config) {
          end.revoke(*old));
   const auto frozen=end.cut().value();
   bool reported=false;
-  assert(!end.activate(frozen,1,2,1,101,[&](int) {
+  assert(!end.activate(frozen,1,2,1,104,[&](int) {
     if (!reported) {
       std::thread receiver([&] { assert(end.try_report(scope,fill)==Result::Applied); });
       receiver.join();
@@ -132,19 +132,22 @@ void cut_changes(Config config) {
   }));
   const auto fresh=end.cut().value();
   assert(reported && fresh.facts==2 && fresh.position==1 && fresh.term==1);
-  assert(!end.activate(fresh,1,2,1,101));
-  const auto current=end.activate(fresh,2,3,1,101);
+  assert(!end.activate(fresh,1,2,1,104));
+  // The lease consumed a term and a feed cutoff before the report
+  // invalidated the account snapshot. Neither coordinate can roll back.
+  assert(!end.activate(fresh,2,3,1,101));
+  const auto current=end.activate(fresh,2,3,1,104);
   assert(current && end.try_command(*old,3,scope,order,100000000001ULL,ref,first_quote,105)==Result::Fenced);
   assert(end.try_command(*current,3,scope,order,100000000001ULL,ref,first_quote,105)==Result::Replay);
   assert(!end.revoke(*old) && !end.cut());
   End other(config,id,2,16);
-  assert(!other.activate(other.cut().value(),3,4,1,101));
+  assert(!other.activate(other.cut().value(),3,4,1,104));
   assert(end.revoke(*current));
   const auto closed=end.cut().value();
-  assert(!end.activate(closed,3,4,1,101,[](int) { return -1; }));
-  assert(!end.activate(closed,3,4,1,101));
+  assert(!end.activate(closed,3,4,1,104,[](int) { return -1; }));
+  assert(!end.activate(closed,3,4,1,104));
   // An ambiguous sync cannot advance this receiver's observed term.
-  assert(!end.activate(closed,4,5,1,101));
+  assert(!end.activate(closed,4,5,1,104));
   assert(!end.recover_empty(closed,empty(id,4,1),5)); // Local state is not empty.
 }
 

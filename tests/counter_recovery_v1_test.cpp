@@ -1192,6 +1192,9 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A& a,R&,Q&){a.opening.coverage.closed_day=20241126;});
   refuses([](A& a,R&,Q&){a.required_settlement.batch=a.opening.coverage.batch=0;});
   refuses([](A& a,R&,Q&){
+    a.required_settlement.closed_day=a.opening.coverage.closed_day=20240230;
+  });
+  refuses([](A& a,R&,Q&){
     a.required_settlement.closed_day=a.opening.coverage.closed_day=a.account.trading_day;
   });
   refuses([](A& a,R&,Q&){a.required_settlement.adjusted_through.reset();});

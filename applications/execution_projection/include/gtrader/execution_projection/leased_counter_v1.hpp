@@ -75,7 +75,8 @@ private:
   std::vector<Word> references_;
   const std::thread::id controller_;
   const Word generation_;
-  Word observed_term_{};
+  // The acquired term and cutoff survive a failed publication together.
+  Word observed_term_{},observed_barrier_{};
   // Stop all callers before destruction. The private receiver is destroyed
   // before its lease closes, including when the activation response was lost.
   runtime::SimulatedReceiverLeaseV1 lease_;

@@ -2,6 +2,8 @@
 #include <gtrader/execution_projection/fenced_counter_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
+
 namespace gtrader::execution_projection {
 namespace {
 using Kind=MemoryRouteKindV1;
@@ -50,7 +52,7 @@ bool FencedCounterV1::current(const Channel& channel) const noexcept {
 
 FencedCounterV1::Cut::Cut(const FencedCounterV1& end) noexcept
     :scope(end.venue_.scope_),term(end.term_),last_quote(end.last_quote_),
-     quote_barrier(end.venue_.quote_barrier_),
+     quote_barrier(std::max(end.venue_.quote_barrier_,end.last_feed_ns_)),
      orders(end.venue_.order_count_),facts(end.venue_.fact_count_),
      position(end.venue_.position_),reserved(end.venue_.reserved_),
      isolated(end.isolated_),receiver_(end.receiver_) {}
@@ -95,7 +97,7 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
   if (runtime::HotPathIoScopeV1::active()) return {};
   Turn turn(venue_);
   if (!turn || !receiver_ || active_ || isolated_ || next_term<=term_ ||
-      last_quote<last_quote_ || !quote_barrier || quote_barrier<venue_.quote_barrier_ ||
+      last_quote<last_quote_ || !quote_barrier || quote_barrier<verified.quote_barrier ||
       verified!=Cut(*this)) return {};
   // A verified, unchanged cut ends the late-fill window for cancellations
   // already confirmed. Revocation or a failed activation alone cannot.
@@ -161,6 +163,7 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   const auto result=append(command);
   if (result==Dispatch::Applied) {
     last_quote_=command.quote_sequence;
+    last_feed_ns_=std::max(last_feed_ns_,timing.receive_ns);
     if (recorded) *recorded=reference;
   }
   return result;
@@ -174,13 +177,17 @@ Dispatch FencedCounterV1::receive(const Channel& channel,Word term,Word now_ns,
   auto* link=venue_.gateway_.get();
   if (!current(channel) || term!=term_ || !link || !link->on_receiver()) return Dispatch::Fenced;
   using Receive=SimulatedCounterV1::Receive;
-  const auto result=venue_.receive_owned(now_ns,command,&reference,nullptr,last_quote_,isolated_);
+  MemoryDispatchTimeV1 timing{};
+  const auto result=venue_.receive_owned(now_ns,command,&reference,&timing,last_quote_,isolated_);
   if (result==Receive::Empty) return Dispatch::Busy;
   if (result!=Receive::Accepted) {
     isolated_=true;
     return result==Receive::Isolated ? Dispatch::Isolated : Dispatch::Rejected;
   }
-  if (command.kind==Kind::Submit) last_quote_=command.quote_sequence;
+  if (command.kind==Kind::Submit) {
+    last_quote_=command.quote_sequence;
+    last_feed_ns_=std::max(last_feed_ns_,timing.receive_ns);
+  }
   return Dispatch::Applied;
 }
 

@@ -152,7 +152,11 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
     return false;
   const auto& opening=a.opening;
   const auto& cut=a.required_settlement;
-  if (!cut.closed_day || cut.closed_day>=k.trading_day || !cut.batch || !cut.adjusted_through ||
+  const auto& calendar=a.reference.calendar;
+  if (cut.closed_day>=k.trading_day || cut.closed_day>UINT32_MAX ||
+      !contracts::TradingDayV1{calendar.id,calendar.revision,
+                              static_cast<std::uint32_t>(cut.closed_day)}.valid() ||
+      !cut.batch || !cut.adjusted_through ||
       !opening.final || !opening.flat || opening.account!=k || opening.coverage!=cut ||
       !opening.balance || !a.fee_per_lot ||
       a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
