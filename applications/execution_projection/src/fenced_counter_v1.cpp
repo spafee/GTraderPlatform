@@ -138,6 +138,7 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   if (venue_.gateway_ || !current(bound) || claimed_term!=term_ || source!=venue_.scope_)
     return Dispatch::Fenced;
   venue_.observe(now_ns);
+  if (range && !recorded) return Dispatch::Rejected;
   if (command.kind==Kind::CancelRequest) {
     if (recorded && *recorded!=reference) return Dispatch::Rejected;
     return append(command);

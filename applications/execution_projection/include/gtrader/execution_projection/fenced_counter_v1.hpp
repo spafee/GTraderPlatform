@@ -88,7 +88,8 @@ private:
   // A restarted lease consumes only the reconciled owner's queue.
   [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,Word now_ns,
       MemoryRouteFactV1&,Word& reference) noexcept;
-  // Optional preallocated external reference belongs to this same turn.
+  // A leased command supplies a range. Its preallocated slot is null
+  // when the directory or strategy rejected it before this turn.
   [[nodiscard]] CounterDispatchV1 dispatch(const Channel&,Word,const MemoryScopeV1&,
       const MemoryRouteFactV1&,const MemoryDispatchTimeV1&,Word now_ns,
       Word* recorded,Word reference,const CounterReferenceRangeV1* range=nullptr) noexcept;

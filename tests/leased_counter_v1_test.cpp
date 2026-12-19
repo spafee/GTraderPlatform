@@ -383,6 +383,57 @@ Fact submission(std::uint64_t quote,std::uint64_t slot,std::uint64_t token) {
   return f;
 }
 
+// Even a business rejection observes the trusted receiver clock. An older
+// timestamp cannot make a stale decision fresh again, including after handoff.
+void rejected_command_clock(Config config) {
+  const auto first=config.directory->range().first_ref+1;
+  const auto second=submission(2,1,2);
+  const auto next=config.directory->reference(second,0,alpha).value();
+  constexpr MemoryDispatchTimeV1 timing{101,102,106,10};
+  static_assert(timing.fresh(106,101) && !timing.fresh(120,101));
+  const auto run=[&](const char* name,const Fact& bad,std::uint64_t original,bool handoff) {
+    auto trial=config;
+    trial.path/=name;
+    const auto id=End::provision(trial).value();
+    End end(trial,id,2,16);
+    const auto live=end.activate(end.cut().value(),0,1,0,100);
+    std::uint64_t ref{};
+    assert(live && end.try_command(*live,1,scope,order,first,ref,first_quote,105)==Result::Applied);
+    assert(end.try_command(*live,1,scope,bad,original,ref,timing,120)==Result::Rejected && !ref);
+    const auto rollback=[&](const End::Channel& channel,std::uint64_t term) {
+      assert(end.try_command(channel,term,scope,second,next,ref,timing,106)==Result::Isolated && !ref);
+      const Fact cancel{0,Kind::CancelRequest,plan,1,0,91,0,91};
+      assert(end.try_command(channel,term,scope,cancel,first,ref,{},106)==Result::Applied && ref==first);
+      assert(end.revoke(channel));
+    };
+    if (handoff) {
+      assert(end.revoke(*live));
+      const auto cut=end.cut().value();
+      assert(cut.receiver_ns==120 && !cut.isolated && cut.orders==1 && cut.facts==1);
+      const auto current=end.activate(cut,1,2,1,101);
+      assert(current);
+      auto wrong=scope;
+      ++wrong.account_id;
+      assert(end.try_command(*live,2,scope,bad,original,ref,timing,999)==Result::Fenced && !ref);
+      assert(end.try_command(*current,1,scope,bad,original,ref,timing,999)==Result::Fenced && !ref);
+      assert(end.try_command(*current,2,wrong,bad,original,ref,timing,999)==Result::Fenced && !ref);
+      rollback(*current,2);
+    } else rollback(*live,1);
+    const auto cut=end.cut().value();
+    assert(cut.isolated && cut.receiver_ns==120 && cut.last_quote==1 &&
+           cut.orders==1 && cut.facts==2 && cut.reserved==4);
+  };
+  auto bad=second;
+  ++bad.plan.limit_price_ticks;
+  run("rejected-price",bad,next,false);
+  run("invalid-ref",second,0,true);
+  bad=second;
+  bad.plan.order_id=UINT64_MAX;
+  run("invalid-slot",bad,next,true);
+  run("reserved-event",{0,Kind::CancelRequest,plan,1,0,302,0,302},first,true);
+  run("unused-slot",{0,Kind::CancelRequest,second.plan,2,0,92,0,92},next,true);
+}
+
 // A skipped local decision can leave a hole in the slot sequence. It
 // cannot skip a successful risk token or move a later slot backwards.
 void sparse_order_sequence(Config config) {
@@ -662,6 +713,7 @@ int main(int argc,char** argv) {
   local_handoff_quote_barrier(config);
   config.path=root;
   empty_recovery_barriers(config);
+  rejected_command_clock(config);
   sparse_order_sequence(config);
   empty_handoff_slots(config);
   for (bool dense:{false,true})

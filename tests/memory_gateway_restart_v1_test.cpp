@@ -75,14 +75,6 @@ auto session(const test::MemoryFixture& f) {
   if (numbered) assert(range.matches(scope,5,f.strategy.max_sequence,f.slots));
   Orders sent{};
   assert(owner.try_route(f.quote(1),105,sent[0])==Status::HandedOff);
-  std::thread storage([&] {
-    if (numbered && !prefix) return;
-    MemorySidecarV1 writer(path,scope,Mode::CreateNew);
-    assert(writer.healthy());
-    if (prefix) assert(writer.consume_one(owner)==Step::Stored);
-    assert(writer.facts().size()==prefix);
-  });
-  storage.join();
   NumberedObservation observation{};
   if (numbered) {
     auto quiet=f.quote(2);
@@ -94,6 +86,17 @@ auto session(const test::MemoryFixture& f) {
     for (std::size_t i=0;i<sent.size();++i)
       observation.issued[i]=range.reference(sent[i]).value();
   } else assert(owner.try_route(f.quote(2),106,sent[1])==Status::HandedOff);
+  // Hand off both orders without waiting for storage. Before the crash,
+  // let the sidecar save only the chosen prefix of the two in-flight orders.
+  assert(owner.pending()==2 && !owner.delivered());
+  std::thread storage([&] {
+    if (numbered && !prefix) return;
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+    assert(writer.healthy());
+    if (prefix) assert(writer.consume_one(owner)==Step::Stored);
+    assert(writer.facts().size()==prefix);
+  });
+  storage.join();
   assert(owner.reserved_lots()==8 && owner.delivered()==prefix && owner.pending()==2-prefix);
   std::thread venue([&] {
     assert(receiver.bind_receiver(permit));

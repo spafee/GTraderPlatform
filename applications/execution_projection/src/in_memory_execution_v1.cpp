@@ -119,10 +119,17 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   if (!healthy()) return Status::Faulted;
   runtime::HotPathIoScopeV1 hot;
   if (bool(session_)!=bool(request)) return Status::Unavailable;
+  const auto closed_writer=[&]() -> std::optional<Status> {
+    using Writer=ProtectedBacklogV1<MemoryRouteFactV1>::Writer;
+    const auto state=session_->backlog.writer();
+    if (state==Writer::Failed) return Status::SidecarFault;
+    if (state==Writer::Stopped) return Status::SidecarStopped;
+    return {};
+  };
   auto input=quote;
   if (session_) {
     if (!session_->running || session_->isolated) return Status::ReconcileRequired;
-    if (session_->backlog.failed()) return Status::SidecarFault;
+    if (const auto stop=closed_writer()) return *stop;
     if (quote.trading_day.yyyymmdd!=session_->scope.trading_day ||
         quote.sequence<=session_->quote_base ||
         quote.sequence>session_->strategy.max_sequence ||
@@ -161,7 +168,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   if (next) {
     if (session_) {
       if (!session_->backlog.reserve_new(session_->strategy.lots+3)) {
-        if (session_->backlog.failed()) return Status::SidecarFault;
+        if (const auto stop=closed_writer()) return *stop;
         if (!session_->consume_throttled_quotes) return Status::Backpressure;
         // No reservation is held. Validate continuity, freshness and replay
         // identity as usual, but never allocate a command or spend risk.
