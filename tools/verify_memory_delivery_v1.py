@@ -15,7 +15,7 @@ MANIFEST = ROOT / "tools/memory_delivery_v1.txt"
 EXTRA_TESTS = {
     "counter_decimal_takeover_v1", "counter_dense_allocation_takeover_v1",
     "memory_pooled_scale_v1", "memory_bounded_scale_v1",
-    "in_memory_execution_dependencies_v1",
+    "in_memory_execution_dependencies_v1", "memory_sidecar_dependencies_v1",
 }
 
 

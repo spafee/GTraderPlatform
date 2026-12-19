@@ -42,10 +42,15 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
   if (source!=scope_) return false;
   auto expected=State::Open;
   if (!state_.compare_exchange_strong(expected,State::Busy)) return false;
-  bool recorded=false;
-  if (!gateway_) {
-    recorded=append(fact);
-  } else if (gateway_->on_receiver() && (fact.source_sequence ||
+  const bool recorded=record_owned(fact)==Record::Recorded;
+  state_.store(State::Open);
+  return recorded;
+}
+
+SimulatedCounterV1::Record SimulatedCounterV1::record_owned(const Fact& fact) noexcept {
+  if (!gateway_) return append(fact) ? Record::Recorded : Record::Rejected;
+  auto result=Record::Busy;
+  if (gateway_->on_receiver() && (fact.source_sequence ||
              (fact.kind!=Kind::Submit && fact.kind!=Kind::CancelRequest))) {
     // Only the bound receiver may emit reports. Do not let a new report
     // overtake an already offered request in the exact sidecar history.
@@ -62,8 +67,9 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
         const auto previous=last_source_;
         // A bad report header is still evidence of a conflict after recovery.
         // Local command echoes and busy deliveries never enter this section.
-        recorded=fact.event_id!=link.initial_event && fact.source_sequence>=2 &&
+        const bool recorded=fact.event_id!=link.initial_event && fact.source_sequence>=2 &&
                  fact.source_sequence-2<link.report_slots.size() && append(fact);
+        result=recorded ? Record::Recorded : Record::Rejected;
         if (!recorded && link.query_bound && !link.conflict) link.conflict=fact;
         if (recorded && last_source_!=previous) {
           link.report_slots[last_source_-2]=fact_count_-1;
@@ -73,8 +79,7 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
       link.turn.store(active ? Turn::Idle : Turn::Retired);
     }
   }
-  state_.store(State::Open);
-  return recorded;
+  return result;
 }
 
 bool SimulatedCounterV1::append(const Fact& fact,ReportWindow* window) noexcept {

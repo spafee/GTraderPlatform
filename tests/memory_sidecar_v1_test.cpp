@@ -21,6 +21,11 @@
 #include <thread>
 #include <unistd.h>
 
+namespace gtrader::test {
+extern thread_local bool count_owner_allocations,fail_next_allocation;
+extern thread_local std::size_t owner_allocations;
+}
+
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
@@ -431,6 +436,18 @@ void a_changed_middle_frame_never_releases_the_batch(const fs::path& dir) {
   }
 }
 
+// Only measure the consumer call. Startup replay and explicit history reads
+// may allocate on this same thread.
+Step without_new(auto consume) {
+  assert(!test::count_owner_allocations);
+  test::owner_allocations=0;
+  test::count_owner_allocations=true;
+  const auto result=consume();
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations);
+  return result;
+}
+
 void single_and_batch_delivery_share_one_wrapping_queue(const fs::path& path) {
   ProtectedFixture f;
   auto owner=f.session();
@@ -438,6 +455,7 @@ void single_and_batch_delivery_share_one_wrapping_queue(const fs::path& path) {
   std::size_t count=0;
   std::uint64_t source=2;
   const auto publish=[&](std::uint64_t quote) {
+    const auto start=count;
     auto& order=expected[count++];
     if (quote==1) order=f.submit(owner,path);
     else assert(owner.try_route(f.quote(quote),104+quote,order)==Status::HandedOff);
@@ -448,6 +466,7 @@ void single_and_batch_delivery_share_one_wrapping_queue(const fs::path& path) {
       assert(owner.try_report(session_scope,report)==Status::ReportApplied);
       ++source;
     }
+    for (std::size_t i=start;i<count;++i) expected[i].delivery_sequence=i+1;
   };
   publish(1);
   publish(2);
@@ -455,14 +474,20 @@ void single_and_batch_delivery_share_one_wrapping_queue(const fs::path& path) {
   std::thread consumer([&] {
     MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting);
     assert(writer.consume_one(owner)==Step::Stored && owner.delivered()==1);
-    assert(writer.consume_batch(owner,9)==Step::Stored && owner.delivered()==10);
+    const auto one=[&] { return without_new([&] { return writer.consume_one(owner); }); };
+    const auto batch=[&](std::size_t limit) {
+      return without_new([&] { return writer.consume_batch(owner,limit); });
+    };
+    assert(batch(9)==Step::Stored && owner.delivered()==10);
+    assert(std::ranges::equal(writer.facts(),std::span(expected).first(10)));
     drained.release();
     assert(ready.try_acquire_for(std::chrono::seconds(5)));
     // The next eight records occupy physical slots 10..15 and 0..1.
-    assert(writer.consume_batch(owner,8)==Step::Stored && owner.delivered()==18);
-    assert(writer.consume_one(owner)==Step::Stored && owner.delivered()==19);
-    assert(writer.consume_batch(owner,32)==Step::Stored && owner.delivered()==24);
-    assert(writer.consume_one(owner)==Step::Empty && writer.facts().size()==24);
+    assert(batch(8)==Step::Stored && owner.delivered()==18);
+    assert(one()==Step::Stored && owner.delivered()==19);
+    assert(batch(32)==Step::Stored && owner.delivered()==24);
+    assert(one()==Step::Empty && writer.facts().size()==24);
+    assert(std::ranges::equal(writer.facts(),expected));
   });
   assert(drained.try_acquire_for(std::chrono::seconds(5)));
   assert(owner.pending()==2);
@@ -472,7 +497,6 @@ void single_and_batch_delivery_share_one_wrapping_queue(const fs::path& path) {
   ready.release();
   consumer.join();
   assert(!owner.pending() && !owner.sidecar_failed() && owner.position_lots()==16);
-  for (std::size_t i=0;i<expected.size();++i) expected[i].delivery_sequence=i+1;
   MemorySidecarV1 reopened(path,session_scope,Mode::RecoverExisting);
   assert(reopened.healthy() && std::ranges::equal(reopened.facts(),expected));
 }
@@ -556,6 +580,56 @@ void the_first_delivery_checks_the_recovered_prefix(const fs::path& dir) {
     assert(owner.delivered()==(matching ? 2U : 1U) && owner.pending()==(matching ? 0U : 1U) &&
            owner.sidecar_failed()!=matching);
   }
+}
+
+void a_bound_writer_continues_a_nonempty_recovered_prefix(const fs::path& path) {
+  ProtectedFixture f;
+  auto old=f.session(),owner=f.session();
+  const auto order=f.submit(old,path);
+  const Fact accepted{0,Kind::Accepted,order.plan,1,2,702};
+  const Fact fill{0,Kind::Fill,order.plan,1,3,703,603,0,1,99};
+  std::array expected{order,accepted,fill};
+  for (std::size_t i=0;i<expected.size();++i) expected[i].delivery_sequence=i+1;
+  SimulatedCounterV1 counter(session_scope,8,2,16);
+  assert(counter.record(session_scope,order) && counter.record(session_scope,accepted) &&
+         counter.fence_and_close({1,2,2,0,account},working_order));
+  {
+    MemorySidecarV1 cold(path,session_scope,Mode::RecoverExisting);
+    assert(cold.append(expected[0]) && cold.restore_owner(owner,counter,105)==Recovery::Ready);
+    assert(owner.delivered()==1 && owner.pending()==1);
+  }
+  assert(owner.try_report(session_scope,fill)==Status::ReportApplied);
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting);
+    assert(writer.consume_one(owner)==Step::Stored && owner.delivered()==2);
+    assert(std::ranges::equal(writer.facts(),std::span(expected).first(2)));
+    assert(without_new([&] { return writer.consume_one(owner); })==Step::Stored);
+    assert(std::ranges::equal(writer.facts(),expected));
+  });
+  consumer.join();
+  assert(owner.delivered()==3 && !owner.pending() && !owner.sidecar_failed());
+  MemorySidecarV1 reopened(path,session_scope,Mode::RecoverExisting);
+  assert(reopened.healthy() && std::ranges::equal(reopened.facts(),expected));
+}
+
+void failed_inspection_is_not_an_empty_history(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  auto order=f.submit(owner,path);
+  order.delivery_sequence=1;
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting);
+    assert(writer.consume_one(owner)==Step::Stored && writer.healthy());
+    test::fail_next_allocation=true;
+    assert(writer.facts().empty() && !test::fail_next_allocation);
+    assert(!writer.healthy() && writer.facts().empty() && writer.consume_one(owner)==Step::Failed);
+  });
+  consumer.join();
+  Fact refused{};
+  assert(owner.sidecar_failed() && owner.delivered()==1 && !owner.pending());
+  assert(owner.try_route(f.quote(2),106,refused)==Status::SidecarFault && refused==Fact{});
+  MemorySidecarV1 reopened(path,session_scope,Mode::RecoverExisting);
+  assert(reopened.healthy() && reopened.facts().size()==1 && reopened.facts()[0]==order);
 }
 
 void a_running_owner_and_writer_cannot_be_swapped(const fs::path& path) {
@@ -824,6 +898,8 @@ int main() {
   missing_or_wrong_scope_cannot_downgrade_to_an_empty_prefix(dir/"empty");
   assert(fs::create_directory(dir/"binding"));
   the_first_delivery_checks_the_recovered_prefix(dir/"binding");
+  a_bound_writer_continues_a_nonempty_recovered_prefix(dir/"resumed");
+  failed_inspection_is_not_an_empty_history(dir/"inspection");
   a_running_owner_and_writer_cannot_be_swapped(dir/"switch");
   reusing_an_owner_address_does_not_reuse_a_writer(dir/"reuse");
   reusing_an_owner_address_does_not_reuse_a_writer(dir/"reuse-probe",true);

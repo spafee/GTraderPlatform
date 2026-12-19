@@ -61,11 +61,20 @@ std::optional<std::uint64_t> CounterReferenceRangeV1::encode(
 MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& venue,
     std::shared_ptr<const CounterStrategyDirectoryV1> directory,
     std::shared_ptr<const CounterParentAllocationV1> parents) {
-  return connect_gateway(venue,nullptr,std::move(directory),{},std::move(parents));
+  return connect_gateway(venue,false,std::move(directory),{},std::move(parents));
+}
+
+bool SimulatedCounterV1::reserve_blank(std::size_t orders,std::size_t facts) noexcept {
+  auto open=State::Open;
+  if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  if (!gateway_ && !fact_count_ && !required_orders_ && !required_facts_ &&
+      required_source_==1 && orders_.size()>=orders && facts_.size()>=facts) return true;
+  state_.store(State::Open);
+  return false;
 }
 
 MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
-    SimulatedCounterV1& venue,const SimulatedCounterV1* claimed,
+    SimulatedCounterV1& venue,bool claimed,
     std::shared_ptr<const CounterStrategyDirectoryV1> directory,
     std::vector<std::uint64_t> references,
     std::shared_ptr<const CounterParentAllocationV1> parents) {
@@ -75,13 +84,10 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
       evaluator_.seen_count() ||
       (!claimed && (!session_->running || !session_->fresh || next_slot_ ||
                     session_->report_count)) ||
-      (claimed && (session_->running || claimed->state_.load()!=State::Claimed ||
+      (claimed && (session_->running || venue.state_.load()!=State::Claimed ||
           session_->fresh ||
-          claimed->scope_!=session_->scope || !session_->funded_submissions ||
-          claimed->last_source_-1!=session_->report_count)) ||
-      venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum ||
-      venue.orders_.size()<slots_.size() ||
-      venue.facts_.size()<slots_.size()*(session_->strategy.lots+4)) return {};
+          !session_->funded_submissions || venue.last_source_-1!=session_->report_count)) ||
+      venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum) return {};
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
                                                slots_.size(),session_->reports.size());
   if (directory && directory->range().pooled!=bool(parents)) return {};
@@ -100,36 +106,27 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
   if (link->requests.bind_producer()!=Queue::Ok) return {};
   // Complete cold binding before starting the receiver. One venue cannot
   // grant the outbound capability to two owners, even on the same thread.
-  auto open=State::Open;
-  if (!venue.state_.compare_exchange_strong(open,State::Busy)) return {};
-  const bool unused=!venue.gateway_ && !venue.fact_count_ && !venue.required_orders_ &&
-                    !venue.required_facts_ && venue.required_source_==1;
-  if (unused) {
-    if (claimed) {
-      // Initialize the replacement's read model directly. No historic
-      // request enters the outbound queue. Report slots remain immutable.
-      for (const auto& fact:claimed->facts()) {
-        if (!venue.append(fact)) {
-          venue.state_.store(State::Invalid);
-          return {};
-        }
-        if (fact.source_sequence)
-          link->report_slots[fact.source_sequence-2]=venue.fact_count_-1;
-      }
-      link->query_bound=true;
-      link->recovered_facts=venue.fact_count_;
-      link->published.store(session_->report_count,std::memory_order_release);
+  if (claimed) {
+    // Private staged book. All identities and account indexes are already
+    // checked. Only the link's source-sequence lookup remains to be filled.
+    for (std::size_t i=0;i<venue.fact_count_;++i) {
+      const auto seq=venue.facts_[i].source_sequence;
+      if (!seq) continue;
+      if (seq<2 || seq-2>=link->report_slots.size()) return {};
+      link->report_slots[seq-2]=i;
     }
-    // An empty account can already have a nonzero feed/time barrier.
-    link->last_quote=session_->quote_base;
-    link->quote_barrier=session_->quote_barrier;
-    session_->dense=link->directory && link->directory->range().dense;
-    link->facts=venue.storage_;
-    venue.gateway_=link;
-    session_->gateway=std::move(link);
-  }
-  venue.state_.store(State::Open);
-  return MemoryReceiverPermitV1(unused ? session_id() : 0);
+    link->query_bound=true;
+    link->recovered_facts=venue.fact_count_;
+    link->published.store(session_->report_count,std::memory_order_release);
+  } else if (!venue.reserve_blank(slots_.size(),slots_.size()*(session_->strategy.lots+4))) return {};
+  link->last_quote=session_->quote_base;
+  link->quote_barrier=session_->quote_barrier;
+  session_->dense=link->directory && link->directory->range().dense;
+  link->facts=venue.storage_;
+  venue.gateway_=link;
+  session_->gateway=std::move(link);
+  if (!claimed) venue.state_.store(State::Open);
+  return MemoryReceiverPermitV1(session_id());
 }
 
 InMemoryExecutionV1::~InMemoryExecutionV1() {
@@ -207,8 +204,8 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
 
   // Reserve before consuming a quote or changing Risk/OMS. The receiver
   // never waits for this turn. Pending reports must be applied first.
-  if (link.conflict) {
-    if (!session_->first_anomaly) session_->first_anomaly=link.conflict;
+  if (link.conflict || link.disputed.load()) {
+    if (link.conflict && !session_->first_anomaly) session_->first_anomaly=link.conflict;
     session_->isolated=true;
   }
   Status result=Status::Backpressure;
@@ -269,12 +266,15 @@ bool SimulatedCounterV1::try_receive(Fact& received,std::uint64_t* reference) no
   runtime::HotPathIoScopeV1 hot;
   auto open=State::Open;
   if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  const bool accepted=receive_owned(received,reference);
+  state_.store(State::Open);
+  return accepted;
+}
+
+bool SimulatedCounterV1::receive_owned(Fact& received,std::uint64_t* reference) noexcept {
   const auto* item=gateway_ && gateway_->on_receiver() && gateway_->sender_alive.load() &&
                    gateway_->turn.load()!=Turn::Lost ? gateway_->requests.front().value : nullptr;
-  if (!item || bool(gateway_->directory)!=bool(reference)) {
-    state_.store(State::Open);
-    return false;
-  }
+  if (!item || bool(gateway_->directory)!=bool(reference)) return false;
   auto& link=*gateway_;
   const auto request=*item;
   const auto slot=reference ? request.plan.order_id-link.directory->range().first_order : 0;
@@ -285,7 +285,6 @@ bool SimulatedCounterV1::try_receive(Fact& received,std::uint64_t* reference) no
     if (reference) *reference=link.references[slot];
   }
   else link.turn.store(Turn::Lost);
-  state_.store(State::Open);
   return accepted;
 }
 

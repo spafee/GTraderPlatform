@@ -82,11 +82,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_leased_counter_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_library(gtrader_memory_sidecar_sim STATIC
-  applications/execution_projection/src/memory_sidecar_v1.cpp
-  applications/execution_projection/src/counter_recovery_v1.cpp)
+  applications/execution_projection/src/memory_sidecar_v1.cpp)
 target_link_libraries(gtrader_memory_sidecar_sim PUBLIC gtrader_memory_execution_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_sidecar_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+# Only cold takeover needs to reconcile local evidence with receiver authority.
+add_library(gtrader_counter_recovery_sim STATIC
+  applications/execution_projection/src/counter_recovery_v1.cpp)
+target_link_libraries(gtrader_counter_recovery_sim PUBLIC gtrader_memory_sidecar_sim
+  PRIVATE gtrader_leased_counter_sim)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_counter_recovery_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(BUILD_TESTING)
   foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
@@ -96,19 +103,21 @@ if(BUILD_TESTING)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
     if(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
-    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_gateway_restart|counter_recovery|counter_dense_recovery)$")
+    elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery)$")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_counter_recovery_sim)
+    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
     else()
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
     endif()
-    if(item STREQUAL "memory_reports_stall")
+    if(item MATCHES "^(memory_reports_stall|counter_dense_recovery)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
     endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     if(item MATCHES "^(counter_strategy_directory|compact_quote_history|quote_capacity)$" OR
-       item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar_flow)$")
+       item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
@@ -118,7 +127,7 @@ if(BUILD_TESTING)
   set_tests_properties(memory_bounded_scale_v1 memory_pooled_scale_v1 memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
     memory_scale_v1 counter_recovery_v1 memory_sidecar_flow_v1 PROPERTIES TIMEOUT 30)
   add_executable(gtrader_counter_cold_takeover_v1 tests/counter_cold_takeover_v1.cpp)
-  target_link_libraries(gtrader_counter_cold_takeover_v1 PRIVATE gtrader_memory_sidecar_sim)
+  target_link_libraries(gtrader_counter_cold_takeover_v1 PRIVATE gtrader_counter_recovery_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_counter_cold_takeover_v1 PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
@@ -129,6 +138,10 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    add_test(NAME counter_host_loss_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_host_loss_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")
+    set_tests_properties(counter_host_loss_v1 PROPERTIES TIMEOUT 60)
     add_test(NAME counter_live_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_live_takeover_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")
@@ -159,6 +172,14 @@ if(BUILD_TESTING)
       "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
       "-DPROGRAM=$<TARGET_FILE:gtrader_in_memory_execution_v1_test>"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/in_memory_execution_dependencies.cmake")
+  add_test(NAME memory_sidecar_dependencies_v1
+    COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+      "-DLIBRARY=$<TARGET_FILE:gtrader_memory_sidecar_sim>"
+      "-DPROGRAM=$<TARGET_FILE:gtrader_memory_sidecar_flow_v1_test>"
+      "-DWRITER_LINKS=$<TARGET_PROPERTY:gtrader_memory_sidecar_sim,LINK_LIBRARIES>"
+      "-DWRITER_INTERFACE=$<TARGET_PROPERTY:gtrader_memory_sidecar_sim,INTERFACE_LINK_LIBRARIES>"
+      "-DPROGRAM_LINKS=$<TARGET_PROPERTY:gtrader_memory_sidecar_flow_v1_test,LINK_LIBRARIES>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_sidecar_dependencies.cmake")
 
   foreach(item IN ITEMS simulated_receiver_lease simulated_epoch_fence)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)

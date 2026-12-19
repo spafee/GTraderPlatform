@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import time
 
-from counter_cold_takeover_v1_test import Venue, check, expired, receive, send
+from counter_cold_takeover_v1_test import check, expired, receive, send
 
 
 @contextlib.contextmanager
@@ -50,7 +51,8 @@ def command(child, quote, order, token, cancel=0):
     row = receive(child)
     slot = order - 902
     expected = (4 if cancel else 1, quote, cancel or 301 + slot, cancel, 86 + slot,
-                99 + quote, 1, 10, order, 1, 802 + slot, 7, 99, 4, token, 1, 100, 31)
+                99 + quote, 1, 10, order, 1, 802 + slot, 7, 99, 4, token, 1, 100, 31,
+                100000000000 + (quote - 1) * 64 + slot)
     check(row == ["ORDER", *map(str, expected)], (child.args, expected, row))
     return row
 
@@ -58,12 +60,6 @@ def command(child, quote, order, token, cancel=0):
 def relay(pipe, row):
     data = (" ".join(row) + "\n").encode("ascii")
     check(pipe.write(data) == len(data), ("short command", row))
-
-
-def buy(venue, row):
-    quote, order = int(row[2]), int(row[9])
-    ref = 100000000000 + (quote - 1) * 64 + order - 902
-    return venue.buy(("BUY", str(ref), row[14], row[17]))
 
 
 def resume(old, pipe, result):
@@ -77,105 +73,154 @@ def resume(old, pipe, result):
                   old_cancel_request=int(cancel[4]))
 
 
-def exercise(source, target, receiver, case, result):
-    venue = Venue()
-    with channels(receiver, case) as (end, old_pipe, new_pipe), process(source, "live") as old:
-        one = command(old, 1, 902, 1)
-        two = command(old, 3, 903, 2)
-        first, second = buy(venue, one), buy(venue, two)
-        relay(old_pipe, one)
-        relay(old_pipe, two)
-        expect(end, "LIVE", 4, 4)
-        send(old, "CONFIRMED")
-        venue.fill(first, 4, 99)
-        tag, seq, barrier, *issued = receive(old)
-        check((tag, seq, barrier) == ("LIVE", "4", "104") and issued == [first, second], issued)
+def snapshot(end, tag, position, held, facts):
+    # One frozen receiver is the only writer. The relay never maintains
+    # orders, allocates exchange IDs, applies fills or computes a cash balance.
+    row = receive(end)
+    check(row[:4] == [tag, str(position), str(held), str(facts)], row)
+    if tag == "QUERY":
+        check(row[4:6] == ["CUT", "204"], row)
+    else:
+        check(row[4:14] == ["SEALED", "43", "205", "3", str(facts - 4),
+                            "1", "1", "1", "CUT", "205"], row)
+    return row[4:]
 
-        # The independent feed closes generation 42 at q5/105, including
-        # messages buffered before revoke. Retire that quote even when the
-        # old actor only processes its copy after the handoff.
-        seq, barrier = int(seq) + 1, int(barrier) + 1
+
+def exercise(source, target, receiver, case, result):
+    killed = case == "abrupt"
+    mode = "abrupt" if killed else "live"
+    with channels(receiver, case) as (end, old_pipe, new_pipe), process(source, mode) as old:
+        relay(old_pipe, command(old, 1, 902, 1))
+        relay(old_pipe, command(old, 3, 903, 2))
+        live = receive(end)
+        check(live == ["LIVE", "4", "4", "T1"], live)
+        # A fixed independent feed barrier survives total loss of the old
+        # sender. No query, acknowledgement or last quote from it is needed.
+        seq, barrier = 5, 105
         result.update(last_quote=seq, quote_barrier=barrier)
-        if case == "queued":
-            # Place the complete pair in the old pipe before the receiver
-            # freezes. It must still be rejected when read after activation.
-            resume(old, old_pipe, result)
-        send(end, "REVOKE")
-        if case == "late":
-            venue.fill(second, 1, 98)
-        expect(end, "FROZEN", venue.position, venue.frozen)
-        if case in ("before", "cash", "missing"):
+        if killed:
+            start = time.monotonic_ns()
+            send(old, "STOP")
+            expect(old, "REAPED")
+            result.update(reaped_us=(time.monotonic_ns() - start) // 1000)
+        else:
+            send(old, "CONFIRMED", live[-1])
+            expect(old, "LIVE", 4, 104)
+            if case == "queued":
+                resume(old, old_pipe, result)
+            start = time.monotonic_ns()
+        send(end, "REVOKE", seq, barrier)
+        proof = receive(end)
+        if case == "no_proof":
+            check(proof == ["NO_PROOF"], proof)
+            # Neither a query nor a grant goes to a successor.
+            send(old, "STOP")
+            expect(old, "STOPPED")
+            result.update(result="NO_PROOF", new_order=None, fresh=None)
+            return
+        late = case == "late"
+        check(proof == ["FROZEN", "42", "43", "5", "105", "204", "2", str(1 + late),
+                        "1", "1", "1"], proof)
+        position, held, facts = 4 + late, 4 - late, 4 + late
+        query = snapshot(end, "QUERY", position, held, facts)
+        coverage = {"missing": -3, "partial": -2, "unsealed": -1}
+        blocked = case == "cash" or case in coverage
+        if case == "before" or blocked:
             resume(old, old_pipe, result)
             expect(end, "FENCED", 2)
 
-        # Use the issuer's independent list, even if the venue can supply a
-        # complete set of orders and fills for a missing reference.
-        if case == "missing":
-            issued.pop()
-        result.update(issued=len(issued), position=venue.position, held=venue.frozen)
+        # Tamper after the receiver generated the response. Changed trade
+        # IDs, prices or matching exchange IDs can preserve every total.
+        altered = case in ("trade_id", "price", "exchange", "reference")
+        if case in coverage:
+            proof[coverage[case]] = "0"
+        elif case == "cash":
+            query[-5] = str(int(query[-5]) + 1)
+        elif case == "trade_id":
+            query[query.index("T1")] = "X1"
+        elif case == "price":
+            query[query.index("T1") + 2] = "98"
+        elif case == "exchange":
+            query = ["EX9" if value == "EX1" else value for value in query]
+        elif case == "reference":
+            # Another valid number in the same range, different quote.
+            query[query.index("100000000129")] = "100000000193"
+        result.update(issuer_list_rows=0, position=position, held=held)
         with process(target, "successor") as new:
-            send(new, "AUTH", 1, 42, 43, seq, barrier, len(issued), *issued, 0,
-                 len(venue.trades), "NONE")
-            venue.query(new, case)
-            if case in ("cash", "missing"):
+            send(new, *proof)
+            send(new, *query)
+            if blocked:
                 reason = "MISMATCH" if case == "cash" else "INCOMPLETE"
                 expect(new, "BLOCKED", reason)
                 send(end, "SKIP")
-                facts = 4
-                expect(end, "CLOSED", venue.position, venue.frozen, facts)
-                result.update(result=reason, new_order=None, fresh=None)
-            elif case in ("changed", "lost_grant"):
-                expect(new, "READY", venue.position, venue.frozen)
-                send(end, "ACTIVATE")
-                if case == "changed":
-                    expect(end, "REQUERY")
-                    venue.fill(second, 1, 98)
-                    reason, status, facts = "REQUERY", "CUT_CHANGED", 5
-                else:
-                    # Only the test supervisor observes this status. Never
-                    # deliver ACTIVE or a fresh quote to the new actor.
-                    expect(end, "UNCONFIRMED")
-                    reason, status, facts = "UNKNOWN", "NO_GRANT", 4
-                send(new, reason)
-                expect(new, "ISOLATED", status)
-                resume(old, old_pipe, result)
-                expect(end, "FENCED", 2)
-                expect(end, "CLOSED", venue.position, venue.frozen, facts)
+                expect(end, "CLOSED", position, held, facts)
                 result.update(result=reason, new_order=None, fresh=None)
             else:
-                expect(new, "READY", venue.position, venue.frozen)
-                send(end, "ACTIVATE")
-                expect(end, "ACTIVE", 43)
-                if case == "late":
+                receipt = receive(new)
+                check(receipt[:3] == ["READY", str(position), str(held)], receipt)
+                send(end, *receipt)
+                if altered or case in ("changed", "lost_grant"):
+                    if case == "lost_grant":
+                        expect(end, "UNCONFIRMED")
+                        reason, status = "UNKNOWN", "NO_GRANT"
+                    else:
+                        expect(end, "REQUERY")
+                        reason, status = "REQUERY", "CUT_CHANGED"
+                        if case == "changed":
+                            position, held, facts = 5, 3, 5
+                    send(new, reason)
+                    expect(new, "ISOLATED", status)
                     resume(old, old_pipe, result)
-                if case in ("queued", "late"):
                     expect(end, "FENCED", 2)
-                send(new, "ACTIVE")
-                fresh = command(new, 6, 907, 3)
-                relay(new_pipe, fresh)
-                expect(end, "ACCEPTED", 907)
-                ref = buy(venue, fresh)
-                check(ref == "100000000325", ref)
-                if case == "after":
-                    resume(old, old_pipe, result)
-                    expect(end, "FENCED", 2)
-                venue.fill(ref, 4, 99)
-                send(end, "TRADE", venue.trades[-1][2])
-                expect(end, "TRADED", int.from_bytes(venue.trades[-1][2].encode("ascii"), "big"))
-                facts = 7 if case == "late" else 6
-                expect(end, "CLOSED", venue.position, venue.frozen, facts)
-                send(new, "FILL", ref, 4, 99, venue.trades[-1][2])
-                venue.query(new, "complete")
-                identity = venue.trades[-1][2]
-                expect(new, "VERIFIED", identity, facts)
-                result.update(reopened=True, trade_id=identity)
-                expect(new, "ACK", venue.position, venue.frozen, facts)
-                result.update(result="ACK", new_quote=int(fresh[2]), new_order=int(fresh[9]), fresh=ref)
+                    expect(end, "CLOSED", position, held, facts)
+                    result.update(result=reason, new_order=None, fresh=None)
+                else:
+                    expect(end, "ACTIVE", 43)
+                    result.update(grant_us=(time.monotonic_ns() - start) // 1000)
+                    if late:
+                        resume(old, old_pipe, result)
+                    if case == "queued" or late:
+                        expect(end, "FENCED", 2)
+                    send(new, "ACTIVE")
+                    fresh = command(new, 6, 907, 3)
+                    relay(new_pipe, fresh)
+                    ref = "100000000325"
+                    expect(end, "ACCEPTED", 907, ref)
+                    result.update(accepted_us=(time.monotonic_ns() - start) // 1000)
+                    if case in ("after", "reopen_exchange"):
+                        resume(old, old_pipe, result)
+                        expect(end, "FENCED", 2)
+                    fill = receive(end)
+                    check(fill == ["FILL", ref, "4", "99", "T3" if late else "T2"], fill)
+                    send(new, *fill)
+                    position += 4
+                    facts += 2
+                    final = snapshot(end, "CLOSED", position, held, facts)
+                    if case == "reopen_exchange":
+                        final = ["EX9" if value == "EX1" else value for value in final]
+                    send(new, *final)
+                    readback = receive(new)
+                    check(readback[0] == "READBACK", readback)
+                    send(end, *readback)
+                    verdict = receive(end)
+                    check(verdict == ["DIFFERENT" if case == "reopen_exchange" else "MATCH"], verdict)
+                    send(new, *verdict)
+                    result.update(trade_id=fill[-1], new_quote=int(fresh[2]), new_order=int(fresh[9]),
+                                  fresh=ref)
+                    if case == "reopen_exchange":
+                        expect(new, "ISOLATED", "READBACK")
+                        result.update(reopened=False, result="READBACK_MISMATCH")
+                    else:
+                        expect(new, "VERIFIED", fill[-1], facts)
+                        expect(new, "ACK", position, held, facts)
+                        result.update(reopened=True, result="ACK",
+                                      ack_us=(time.monotonic_ns() - start) // 1000)
 
-        check(old.poll() is None, "old sender died before STOP")
-        send(old, "STOP")
-        expect(old, "STOPPED")
-        result.update(fenced=2, final=venue.position, reserved=venue.frozen, facts=facts)
+        if not killed:
+            check(old.poll() is None, "old sender died before STOP")
+            send(old, "STOP")
+            expect(old, "STOPPED")
+        result.update(fenced=0 if killed else 2, final=position, reserved=held, facts=facts)
 
 
 def main():
@@ -195,9 +240,11 @@ def main():
     for direction, source in enumerate(actors):
         target = actors[-1 - direction]
         for trial in range(args.rounds):
-            cases = ("before", "queued", "after", "late")
+            cases = ("abrupt", "before", "queued", "after", "late")
             if trial == 0:
-                cases += ("cash", "missing", "changed", "lost_grant")
+                cases += ("cash", "missing", "changed", "lost_grant",
+                          "trade_id", "price", "exchange", "reference",
+                          "partial", "unsealed", "no_proof", "reopen_exchange")
             for case in cases:
                 result = dict(direction=direction, case=case, trial=trial)
                 signal.alarm(35)

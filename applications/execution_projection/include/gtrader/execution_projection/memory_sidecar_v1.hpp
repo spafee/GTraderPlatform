@@ -51,7 +51,10 @@ public:
   [[nodiscard]] MemoryRecoveryV1 restore_owner(InMemoryExecutionV1& owner,
       SimulatedCounterV1& counter,std::uint64_t barrier,
       std::uint64_t last_quote_sequence=0) noexcept;
-  // A successful append may invalidate this view.
+  // Cold inspection only. After queue consumption, the first explicit call
+  // rereads and verifies the full cut. Failure latches the writer unhealthy.
+  // A successful append may invalidate this view. Use owner.delivered() for
+  // the normal queue progress check, never poll facts() on each batch.
   [[nodiscard]] std::span<const MemoryRouteFactV1> facts() const noexcept;
 };
 

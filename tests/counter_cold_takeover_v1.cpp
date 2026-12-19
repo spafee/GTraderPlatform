@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include "counter_live_query_v1.hpp"
 #include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
@@ -10,12 +11,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <poll.h>
 #include <semaphore>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
@@ -82,7 +88,7 @@ void publish(const Fact& order,Word ref) {
 
 void publish(const Fact& order) { publish(order,range.reference(order).value()); }
 
-void publish_command(const Fact& item) {
+void publish_command(const Fact& item,Word original) {
   assert(!runtime::HotPathIoScopeV1::active());
   assert(item.kind==Kind::Submit || item.kind==Kind::CancelRequest);
   const auto& p=item.plan;
@@ -91,7 +97,7 @@ void publish_command(const Fact& item) {
            <<' '<<p.tenant_id<<' '<<p.account_id<<' '<<p.order_id<<' '<<p.order_revision
            <<' '<<p.reservation_id<<' '<<p.venue_id<<' '<<p.instrument_id<<' '<<p.lots
            <<' '<<p.risk_token<<' '<<static_cast<unsigned>(p.side)<<' '<<p.limit_price_ticks
-           <<' '<<p.expected_venue_session_id<<'\n';
+           <<' '<<p.expected_venue_session_id<<' '<<original<<'\n';
 }
 
 auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
@@ -121,7 +127,7 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
 }
 
 // No consumer or local prefix. Test transport runs outside the owner calls.
-[[noreturn]] void trade(bool cancel,bool gap,
+[[noreturn]] void trade(bool cancel,std::string_view mode,
                         const std::shared_ptr<const CounterStrategyDirectoryV1>& installed,
                         const std::shared_ptr<const Allocation>& plan) {
   ::alarm(20);
@@ -145,6 +151,14 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
     assert(received==sent && !gateway.try_receive(none,installed ? &extra : nullptr));
   });
   venue.join();
+  if (mode=="abrupt") {
+    // No last quote, request list, report receipt or sidecar is exported.
+    assert(!owner.delivered() && owner.pending()==2);
+    for (const auto& order:{received[0],received[1]})
+      publish_command(order,range.reference(order).value());
+    std::cout.flush();
+    for (;;) ::pause();
+  }
   if (installed) {
     // Both buys look alike. Only the original client number crosses the
     // venue boundary with each order. No ISSUE list or private stream.
@@ -169,7 +183,7 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
   // In the gap case the venue has both orders but only the first number
   // has reached the external observer when the trader is terminated.
   std::cout<<"ISSUE "<<sent[2].cancel_request_id<<' '<<range.reference(sent[0]).value();
-  if (!gap) std::cout<<' '<<range.reference(sent[1]).value();
+  if (mode!="gap") std::cout<<' '<<range.reference(sent[1]).value();
   std::cout<<std::endl;
   for (;;) ::pause();
 }
@@ -209,7 +223,7 @@ void supervise(std::string_view mode) {
   }
   const auto pid=::fork();
   assert(pid>=0);
-  if (!pid) trade(cancel,mode=="gap",installed,plan);
+  if (!pid) trade(cancel,mode,installed,plan);
   std::string command;
   std::cin>>command;
   int status{};
@@ -221,6 +235,18 @@ void supervise(std::string_view mode) {
 void expect(std::string_view tag) {
   std::string input;
   assert(std::cin>>input && input==tag);
+}
+
+// Control-plane heartbeats never run in a quote, command or report call.
+std::string live_action() {
+  std::string action;
+  while (std::cin>>action && action=="PING") {
+    Word token{};
+    assert(std::cin>>token && token);
+    std::cout<<"PONG "<<token<<std::endl;
+  }
+  assert(action=="RESUME" || action=="STOP");
+  return action;
 }
 
 // Only the downstream receiver knows the sender has been superseded. The
@@ -238,32 +264,38 @@ void live() {
       Fact one{},two{},extra{};
       assert(gateway.try_receive(one) && one==a);
       assert(gateway.try_receive(two) && two==b && !gateway.try_receive(extra));
-      publish_command(one);
-      publish_command(two);
+      publish_command(one,range.reference(one).value());
+      publish_command(two,range.reference(two.kind==Kind::Submit?two:second).value());
       std::cout.flush();
     };
     receive_pair(first,second);
     expect("CONFIRMED");
-    fill={0,Kind::Fill,first.plan,first.quote_sequence,2,1001,21553,0,4,99};
+    std::string id;
+    assert(std::cin>>id && id=="T1");
+    const Word execution=(Word(id[0])<<8)|Word(id[1]);
+    fill={0,Kind::Fill,first.plan,first.quote_sequence,2,1001,execution,0,4,99};
     assert(gateway.record(scope,fill));
     recorded.release();
     resumed.acquire();
-    receive_pair(fresh,cancel);
+    if (fresh!=Fact{}) receive_pair(fresh,cancel);
   });
   recorded.acquire();
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
   assert(owner.position_lots()==4 && owner.reserved_lots()==4 &&
          !owner.delivered() && owner.pending()==3);
-  std::cout<<"LIVE "<<last.sequence<<' '<<last.receive_time_ns<<' '
-           <<range.reference(first).value()<<' '<<range.reference(second).value()<<std::endl;
-  expect("RESUME");
-  assert(owner.try_route(f.quote(5),109,fresh)==Status::HandedOff);
-  assert(owner.try_cancel(second.plan.plan_id,91,cancel)==Status::CancelRequested);
+  std::cout<<"LIVE "<<last.sequence<<' '<<last.receive_time_ns<<std::endl;
+  const auto action=live_action();
+  if (action=="RESUME") {
+    assert(owner.try_route(f.quote(5),109,fresh)==Status::HandedOff);
+    assert(owner.try_cancel(second.plan.plan_id,91,cancel)==Status::CancelRequested);
+  }
   resumed.release();
   venue.join();
-  assert(owner.healthy() && owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==5);
-  std::cout<<"PENDING"<<std::endl;
-  expect("STOP");
+  if (action=="RESUME") {
+    assert(owner.healthy() && owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==5);
+    std::cout<<"PENDING"<<std::endl;
+    assert(live_action()=="STOP");
+  } else assert(owner.healthy() && owner.reserved_lots()==4 && owner.pending()==3);
   assert(owner.retire_gateway() && !owner.delivered());
   std::cout<<"STOPPED"<<std::endl;
 }
@@ -286,8 +318,24 @@ void setup(CounterAuthorityV1& a,const test::MemoryFixture& f) {
   a.fee_per_lot=1;
 }
 
-void authority(CounterAuthorityV1& a,const test::MemoryFixture& f) {
+bool authority(CounterAuthorityV1& a,const test::MemoryFixture& f,bool successor) {
   setup(a,f);
+  if (successor) {
+    // The single final receiver provides explicit enumeration guarantees.
+    // No submit list survives at the relay. No attempted cancels crossed
+    // the old channel in this fixture.
+    std::string proof;
+    assert(std::cin>>proof);
+    if (proof=="NO_PROOF") return false;
+    assert(proof=="FROZEN");
+    auto& e=a.enumerated.emplace(CounterEnumerationV1{range,3,7,a.cut,11,12,false,false,false,{}});
+    assert(std::cin>>a.retired_epoch>>a.exclusive_epoch>>a.last_quote>>a.quote_barrier
+                   >>e.cut>>a.order_count>>a.trade_count>>e.all_submissions>>e.all_trades
+                   >>e.prior_requests_final && a.order_count==2 && a.trade_count<=2);
+    a.old_sender_isolated=true;
+    a.request_count=a.order_count;
+    return true;
+  }
   expect("AUTH");
   Word issued{},attempt{};
   assert(std::cin>>a.old_sender_isolated>>a.retired_epoch>>a.exclusive_epoch
@@ -307,6 +355,7 @@ void authority(CounterAuthorityV1& a,const test::MemoryFixture& f) {
     assert(std::cin>>id>>rejection.client.order_ref>>rejection.order_sys_id);
     a.final_cancel_rejections.emplace(id,rejection);
   } else assert(outcome=="NONE");
+  return true;
 }
 
 CounterSnapshotV1 query(const CounterAuthorityV1& a) {
@@ -482,6 +531,7 @@ void strategy_restore(const CounterReferenceRangeV1& numbers) {
   assert(!claim.receiver_permit() && !owner.delivered());
   if (result!=Result::Ready) {
     assert((result==Result::Incomplete || result==Result::StateMismatch) && !owner.healthy());
+    assert(!claim.account_cut(q.account));
     assert(!claim.parent_state(q.account,7001) && !claim.parent_state(q.account,7002));
     for (const auto& o:q.orders) {
       assert(!claim.strategy_for_order(q.account,o.client,o.order_sys_id));
@@ -494,6 +544,10 @@ void strategy_restore(const CounterReferenceRangeV1& numbers) {
     std::cout<<"BLOCKED "<<(result==Result::Incomplete?"INCOMPLETE":"MISMATCH")<<std::endl;
     return;
   }
+  const auto* verified=claim.account_cut(q.account);
+  assert(verified && verified->cut==a.cut && verified->funds.available==q.funds->available &&
+         verified->position.used_margin==q.position->used_margin &&
+         verified->funds.frozen_margin==q.position->frozen_margin);
   if (numbers.pooled) return emit_allocation(f,claim,q,owner);
   const auto emit=[](const CounterStrategyInstanceV1& s) {
     std::cout<<' '<<s.strategy<<' '<<s.instance<<' '<<s.revision<<'\n';
@@ -520,11 +574,22 @@ void strategy_restore(const CounterReferenceRangeV1& numbers) {
   std::cout.flush();
 }
 
-// Query the surviving venue again after the successor retires. Use an
-// independently observed command (never the answer) for its issued ref.
-void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
-                   const Fact& request,Word delivered) {
+// Query the surviving venue again after the successor retires. Retain
+// the same coverage contract through reopening, without a fallback.
+std::optional<Word> verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
+                                  const Fact& request,Word delivered,Word protected_ref,Word cancel_id) {
   test::MemoryFixture f;
+  std::optional<CounterEnumerationV1> coverage;
+  if (prior.enumerated) {
+    // Never advance an old certificate by changing its cut locally.
+    expect("SEALED");
+    auto& e=coverage.emplace(CounterEnumerationV1{range,3,7,0,11,12,false,false,false,{}});
+    Word retired{},orders{},trades{};
+    assert(std::cin>>retired>>e.cut>>orders>>trades>>e.all_submissions>>e.all_trades
+                   >>e.prior_requests_final && retired==prior.exclusive_epoch
+                   && orders==prior.order_count+1 && trades==prior.trade_count+1);
+    if (cancel_id) e.cancels.emplace(protected_ref,cancel_id);
+  }
   const auto configure=[&](CounterAuthorityV1& a) {
     setup(a,f);
     a.trade_id_rule=prior.trade_id_rule;
@@ -535,10 +600,14 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
     a.old_sender_isolated=true;
     a.login={22,53,20241128,"sim",std::to_string(ref)};
     a.order_count=prior.order_count+1;
-    a.request_count=prior.request_count+1;
+    a.request_count=prior.request_count+1+bool(cancel_id);
     a.trade_count=prior.trade_count+1;
-    a.numbered=prior.numbered;
-    a.numbered->sources.front().references.push_back(ref);
+    if (coverage) {
+      a.enumerated=coverage;
+    } else {
+      a.numbered=prior.numbered;
+      a.numbered->sources.front().references.push_back(ref);
+    }
     a.final_cancel_rejections=prior.final_cancel_rejections;
     a.last_quote=request.quote_sequence;
     a.quote_barrier=f.quote(a.last_quote).receive_time_ns;
@@ -547,6 +616,14 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
   CounterAuthorityV1 proof;
   configure(proof);
   const auto latest=query(proof);
+  if (coverage) {
+    // The local normalized prefix does not store exchange order IDs.
+    // Require the surviving broker to check the complete second response.
+    std::cout<<"READBACK "<<live_test::response(latest)<<std::endl;
+    std::string verdict;
+    assert(std::cin>>verdict && (verdict=="MATCH" || verdict=="DIFFERENT"));
+    if (verdict!="MATCH") return {};
+  }
   // Same prices, lots and balances, but a different trade identifier.
   // Never match a prefix on the economics alone.
   auto changed=latest;
@@ -571,54 +648,53 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
   assert(replacement.reserved_lots()==latest.position->frozen_margin/proof.margin_per_lot);
   assert(replacement.delivered()==delivered && !replacement.pending());
   std::cout<<"VERIFIED "<<latest.trades.front().trade_id<<' '<<delivered<<std::endl;
+  return replacement.reserved_lots();
 }
 
-void persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway,
-             const CounterAuthorityV1& prior,const Fact& request) {
-  using Mode=MemorySidecarOpenModeV1;
-  char dir[]="/tmp/gtrader-cold-XXXXXX";
-  assert(::mkdtemp(dir));
-  const auto file=std::filesystem::path(dir)/"facts";
-  {
-    MemorySidecarV1 log(file,scope,Mode::CreateNew);
-    while (owner.pending())
-      assert(log.consume_batch(owner,MemorySidecarV1::max_batch)==MemorySidecarStepV1::Stored);
+void verify_storage(MemorySidecarV1& log,const SimulatedCounterV1& gateway,Word delivered) {
+  const auto stored=log.facts();
+  assert(log.healthy() && stored.size()==gateway.facts().size() && stored.size()==delivered);
+  Word index=0;
+  for (auto fact:gateway.facts()) {
+    fact.delivery_sequence=++index;
+    assert(stored[index-1]==fact);
   }
-  {
-    MemorySidecarV1 reopened(file,scope,Mode::RecoverExisting);
-    assert(reopened.healthy() && reopened.facts().size()==gateway.facts().size());
-    Word delivery=0;
-    for (auto fact:gateway.facts()) {
-      fact.delivery_sequence=++delivery;
-      assert(reopened.facts()[delivery-1]==fact);
-    }
-    assert(owner.delivered()==delivery);
-    verify_reopen(reopened,prior,request,delivery);
-  }
-  std::filesystem::remove_all(dir);
 }
 
-void restore(std::string_view mode,bool decimal=false) {
+void restore(std::string_view mode,bool decimal=false,const std::filesystem::path& prefix={}) {
   test::MemoryFixture f;
   CounterAuthorityV1 a;
-  authority(a,f);
+  if (!authority(a,f,mode=="successor")) {
+    std::cout<<"BLOCKED NO_PROOF"<<std::endl;
+    return;
+  }
   if (decimal) a.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
   const auto q=query(a);
   auto owner=session(f);
   SimulatedCounterV1 gateway(scope,8,64,512);
   CounterSendFenceV1 sender(scope,42);
+  const bool host=!prefix.empty();
+  std::optional<MemorySidecarV1> evidence;
+  if (host) {
+    a.minimum_local_delivery=1;
+    evidence.emplace(prefix,scope,MemorySidecarOpenModeV1::RecoverExisting);
+  }
   CounterRecoveryV1 claim(a,sender);
-  const auto result=claim.restore(owner,q,nullptr,&gateway);
+  const auto result=claim.restore(owner,q,host?&*evidence:nullptr,&gateway);
+  evidence.reset();
   const auto permit=claim.receiver_permit();
   Fact request{},fill{};
   if (result!=Result::Ready) {
-    assert(result==Result::Incomplete || result==Result::StateMismatch);
+    assert(result==Result::Incomplete || result==Result::StateMismatch ||
+           (host && result==Result::PrefixConflict));
     assert(!permit && !owner.healthy() && !owner.pending() && gateway.facts().empty());
     assert(owner.try_route(f.quote(5),109,request)==Status::Faulted && request==Fact{});
-    std::cout<<"BLOCKED "<<(result==Result::Incomplete?"INCOMPLETE":"MISMATCH")<<std::endl;
+    std::cout<<"BLOCKED "<<(result==Result::Incomplete?"INCOMPLETE":
+                            result==Result::PrefixConflict?"PREFIX":"MISMATCH")<<std::endl;
     return;
   }
-  assert(permit && !owner.delivered());
+  assert(permit && owner.delivered()==Word(host));
+  if (host) assert(owner.pending()==3 && !owner.queued() && gateway.facts().size()==4);
   for (const auto& t:q.trades) assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
   // The last observation did not generate an order. Neither its sequence
   // nor its timestamp can be inferred from the last order at the venue.
@@ -650,14 +726,15 @@ void restore(std::string_view mode,bool decimal=false) {
   // Finish the control exchange before starting the new quote stream.
   // Never queue a decision while waiting for an external receiver grant.
   if (mode=="successor") {
-    std::cout<<"READY "<<position<<' '<<held<<std::endl;
+    std::cout<<"READY "<<position<<' '<<held<<' '<<a.retired_epoch<<' '<<a.exclusive_epoch
+             <<' '<<a.last_quote<<' '<<a.quote_barrier<<' '<<live_test::response(q)<<std::endl;
     std::string action;
     assert(std::cin>>action);
     if (action=="REQUERY" || action=="UNKNOWN") {
       const auto pending=owner.pending();
       assert(owner.retire_gateway());
       assert(owner.try_route(f.quote(next),109,request)==Status::Unavailable && request==Fact{});
-      assert(owner.pending()==pending && !owner.delivered());
+      assert(owner.pending()==pending && owner.delivered()==Word(host));
       std::cout<<"ISOLATED "<<(action=="REQUERY"?"CUT_CHANGED":"NO_GRANT")<<std::endl;
       return;
     }
@@ -665,11 +742,14 @@ void restore(std::string_view mode,bool decimal=false) {
   }
   assert(owner.try_route(f.quote(next),104+next,request)==Status::HandedOff);
   assert(request.plan.order_id==901+next && request.quote_sequence==next);
+  std::binary_semaphore filled{0},protect{0},finished{0};
+  Fact cancel{},cancelled{};
+  Word protected_ref{};
   std::thread venue([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{},extra{};
     assert(gateway.try_receive(item) && item==request && !gateway.try_receive(extra));
-    if (mode=="successor") publish_command(item);
+    if (mode=="successor") publish_command(item,range.reference(item).value());
     else {
       std::cout<<"READY "<<position<<' '<<held<<'\n';
       publish(item);
@@ -692,15 +772,166 @@ void restore(std::string_view mode,bool decimal=false) {
     for (const auto& fact:gateway.facts()) seq=std::max(seq,fact.source_sequence);
     fill={0,Kind::Fill,item.plan,item.quote_sequence,seq+1,1004,execution,0,lots,price};
     assert(gateway.record(scope,fill));
+    filled.release();
+    if (host) {
+      protect.acquire();
+      assert(gateway.try_receive(item) && item==cancel && !gateway.try_receive(extra));
+      const auto& original=gateway.orders()[1].submit;
+      assert(item.plan==original.plan && item.cancel_request_id==92);
+      protected_ref=range.reference(original).value();
+      publish_command(item,protected_ref);
+      std::cout.flush();
+      expect("CANCELLED");
+      Word id{};
+      assert(std::cin>>id>>lots && id==item.cancel_request_id && lots==item.plan.lots);
+      cancelled={0,Kind::Cancelled,item.plan,item.quote_sequence,fill.source_sequence+1,
+                 1005,0,id,lots};
+      assert(gateway.record(scope,cancelled));
+    }
   });
-  venue.join();
+  filled.acquire();
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
-  assert(owner.try_report(scope,fill)==Status::Replay && owner.retire_gateway());
-  assert(owner.position_lots()==position+4 && owner.reserved_lots()==held && !owner.delivered());
-  std::thread storage([&] { persist(owner,gateway,a,request); });
+  assert(owner.try_report(scope,fill)==Status::Replay);
+  assert(owner.position_lots()==position+4 && owner.reserved_lots()==held &&
+         owner.delivered()==Word(host));
+  if (!host) {
+    venue.join();
+    assert(owner.retire_gateway());
+  }
+  char dir[]="/tmp/gtrader-cold-XXXXXX";
+  if (!host) assert(::mkdtemp(dir));
+  const auto file=host?prefix:std::filesystem::path(dir)/"facts";
+  std::atomic<bool> confirmed{};
+  std::thread storage([&] {
+    using Mode=MemorySidecarOpenModeV1;
+    MemorySidecarV1 log(file,scope,host?Mode::RecoverExisting:Mode::CreateNew);
+    const auto store=[&] {
+      while (owner.pending())
+        assert(log.consume_batch(owner,MemorySidecarV1::max_batch)==MemorySidecarStepV1::Stored);
+    };
+    store();
+    if (!host) return;
+    verify_storage(log,gateway,owner.delivered());
+    // The supervisor can issue PROTECT as soon as the receipt is visible.
+    // Keep the writer off the receiver's iostream, including its flush state.
+    std::ostringstream receipt;
+    receipt<<"DURABLE "<<a.exclusive_epoch<<' '<<request.plan.order_id<<' '
+           <<static_cast<char>(fill.execution_id>>8)<<static_cast<char>(fill.execution_id&255)
+           <<' '<<owner.delivered()<<'\n';
+    const auto bytes=receipt.str();
+    confirmed.store(true);
+    assert(::write(STDOUT_FILENO,bytes.data(),bytes.size())==static_cast<ssize_t>(bytes.size()));
+    finished.acquire();
+    store();
+  });
+  if (host) {
+    // Only the supervisor sequences test inputs. The same original
+    // receiver thread must still service a newly issued protective cancel.
+    expect("PROTECT");
+    assert(confirmed.load() && owner.healthy() && owner.delivered()==6 && !owner.pending());
+    assert(owner.try_cancel(87,92,cancel)==Status::CancelRequested);
+    protect.release();
+    venue.join();
+    assert(owner.try_report(scope,cancelled)==Status::ReportApplied);
+    assert(owner.try_report(scope,cancelled)==Status::Replay);
+    // The venue has no working lots, but the sender still protects every
+    // possible late fill until the independent closing cut is reconciled.
+    assert(owner.reserved_lots()==4 && owner.protected_slots()==4);
+    assert(owner.delivered()==6 && owner.pending()==2);
+    finished.release();
+  }
   storage.join();
-  std::cout<<"ACK "<<owner.position_lots().value()<<' '<<owner.reserved_lots().value()
+  if (host) {
+    assert(owner.delivered()==8 && !owner.pending());
+    std::cout<<"PROTECTED "<<cancel.cancel_request_id<<' '<<owner.reserved_lots().value()
+             <<' '<<owner.delivered()<<std::endl;
+    expect("RETIRE");
+    assert(owner.retire_gateway());
+  }
+  std::optional<Word> reconciled_hold;
+  {
+    MemorySidecarV1 reopened(file,scope,MemorySidecarOpenModeV1::RecoverExisting);
+    verify_storage(reopened,gateway,owner.delivered());
+    reconciled_hold=verify_reopen(reopened,a,request,owner.delivered(),protected_ref,cancel.cancel_request_id);
+  }
+  if (!host) std::filesystem::remove_all(dir);
+  if (!reconciled_hold) {
+    std::cout<<"ISOLATED READBACK"<<std::endl;
+    return;
+  }
+  std::cout<<"ACK "<<owner.position_lots().value()<<' '<<*reconciled_hold
            <<' '<<owner.delivered()<<std::endl;
+}
+
+// Only the standby's clock and the actual challenge responses are visible.
+// A partial reply must not turn a bounded observation into a blocking read.
+void monitor_sender() {
+  using Clock=std::chrono::steady_clock;
+  using namespace std::chrono;
+  for (Word token=1;;++token) {
+    const auto start=Clock::now();
+    const auto deadline=start+milliseconds(300);
+    std::cout<<"PING "<<token<<std::endl;
+    const auto expected="PONG "+std::to_string(token)+"\n";
+    for (const char c:expected) {
+      const auto wait=ceil<milliseconds>(deadline-Clock::now()).count();
+      pollfd pending{STDIN_FILENO,POLLIN,0};
+      if (wait<=0 || ::poll(&pending,1,static_cast<int>(wait))==0) {
+        const auto elapsed=duration_cast<milliseconds>(Clock::now()-start);
+        assert(elapsed.count()>=300);
+        std::cout<<"SUSPECT "<<elapsed.count()<<std::endl;
+        return;
+      }
+      char answer{};
+      assert((pending.revents&POLLIN) && ::read(STDIN_FILENO,&answer,1)==1 && answer==c);
+    }
+  }
+}
+
+// A separate host owns its own journal. Only one acknowledged original
+// crosses this boundary before failure. No per-order issuer list is used.
+void standby(std::string_view mode) {
+  using Mode=MemorySidecarOpenModeV1;
+  char dir[]="/tmp/gtrader-standby-XXXXXX";
+  assert(::mkdtemp(dir));
+  const auto file=std::filesystem::path(dir)/"facts";
+  {
+    std::string line;
+    assert(std::getline(std::cin,line));
+    auto confirmed=live_test::parse_command(line,range);
+    assert(confirmed.kind==Kind::Submit);
+    const auto original=range.reference(confirmed).value();
+    confirmed.delivery_sequence=1;
+    {
+      MemorySidecarV1 writer(file,scope,Mode::CreateNew);
+      assert(writer.append(confirmed));
+    }
+    MemorySidecarV1 reopened(file,scope,Mode::RecoverExisting);
+    assert(reopened.healthy() && reopened.facts().size()==1 && reopened.facts()[0]==confirmed);
+    std::cout<<"SYNCED "<<confirmed.delivery_sequence<<' '<<original<<std::endl;
+  }
+  monitor_sender();
+  if (mode=="rollback") {
+    const auto empty=std::filesystem::path(dir)/"empty";
+    {
+      MemorySidecarV1 prior(empty,scope,Mode::CreateNew);
+      assert(prior.healthy() && prior.facts().empty());
+    }
+    restore("successor",false,empty);
+  } else {
+    if (mode=="corrupt") {
+      std::fstream bytes(file,std::ios::binary|std::ios::in|std::ios::out);
+      bytes.seekg(-1,std::ios::end);
+      const int last=bytes.get();
+      assert(last!=EOF);
+      bytes.seekp(-1,std::ios::end);
+      bytes.put(static_cast<char>(last^1));
+      bytes.close();
+      assert(bytes);
+    }
+    restore("successor",false,file);
+  }
+  std::filesystem::remove_all(dir);
 }
 } // namespace
 
@@ -709,6 +940,7 @@ int main(int argc,char** argv) {
   assert(argc==2);
   const std::string_view mode=argv[1];
   if (mode=="live") live();
+  else if (mode=="standby" || mode=="rollback" || mode=="corrupt") standby(mode);
   else if (mode=="strategy_restore") strategy_restore(strategy_range);
   else if (mode=="allocation_restore") strategy_restore(pooled_range);
   else if (mode=="dense_allocation_restore") strategy_restore(dense_pooled_range);
@@ -716,7 +948,7 @@ int main(int argc,char** argv) {
   else if (mode=="restore_decimal" || mode=="delayed_decimal")
     restore(mode.substr(0,mode.find('_')),true);
   else {
-    assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="strategy_source" ||
+    assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="abrupt" || mode=="strategy_source" ||
            mode=="allocation_source" || mode=="dense_allocation_source");
     supervise(mode);
   }

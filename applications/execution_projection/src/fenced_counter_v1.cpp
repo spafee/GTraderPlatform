@@ -1,3 +1,4 @@
+#include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/fenced_counter_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
@@ -58,6 +59,14 @@ bool FencedCounterV1::revoke(const Channel& prior) noexcept {
   Turn turn(venue_);
   if (!turn || !current(prior)) return false;
   active_=false;
+  // A normal handoff is already retired. Emergency revocation also stops
+  // the producer, including an offer that is still being published.
+  if (auto* link=venue_.gateway_.get()) {
+    using Phase=MemoryGatewayV1::Turn;
+    auto phase=link->turn.load();
+    while ((phase==Phase::Idle || phase==Phase::Offering) &&
+           !link->turn.compare_exchange_weak(phase,Phase::Lost)) {}
+  }
   return true;
 }
 
@@ -66,6 +75,18 @@ std::optional<FencedCounterV1::Cut> FencedCounterV1::cut() noexcept {
   Turn turn(venue_);
   if (!turn || !receiver_ || active_) return {};
   return Cut(*this);
+}
+
+FencedCounterV1::History::History(const FencedCounterV1& end) noexcept
+    :cut(end),storage_(end.venue_.storage_) {}
+
+std::optional<FencedCounterV1::History> FencedCounterV1::history() noexcept {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  Turn turn(venue_);
+  if (!turn || !receiver_ || !term_ || active_ || isolated_ || venue_.gateway_) return {};
+  // Pin the fixed allocation together with the cut. Only the cold caller
+  // traverses its prefix, after releasing the turn to late reports.
+  return History(*this);
 }
 
 std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
@@ -104,7 +125,8 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
-  if (!current(bound) || claimed_term!=term_ || source!=venue_.scope_) return Dispatch::Fenced;
+  if (venue_.gateway_ || !current(bound) || claimed_term!=term_ || source!=venue_.scope_)
+    return Dispatch::Fenced;
   if (command.kind==Kind::CancelRequest) {
     if (recorded && *recorded!=reference) return Dispatch::Rejected;
     return append(command);
@@ -134,12 +156,52 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   return result;
 }
 
+Dispatch FencedCounterV1::receive(const Channel& channel,Word term,Fact& command,
+                                  Word& reference) noexcept {
+  runtime::HotPathIoScopeV1 hot;
+  Turn turn(venue_);
+  if (!turn) return turn.refusal();
+  auto* link=venue_.gateway_.get();
+  if (!current(channel) || term!=term_ || !link || !link->on_receiver()) return Dispatch::Fenced;
+  const auto* item=link->requests.front().value;
+  if (!item) return Dispatch::Busy;
+  if ((item->kind==Kind::Submit &&
+       (isolated_ || link->disputed.load() || link->conflict || item->quote_sequence<=last_quote_)) ||
+      (item->kind==Kind::CancelRequest && !venue_.plans_.find({item->plan.plan_id}))) {
+    // Quarantine only the delivery. Keep the owner's intent and reservation
+    // for reconciliation, and let cancels of existing orders pass next.
+    isolated_=true;
+    link->disputed.store(true);
+    if (link->requests.discard_front()!=runtime::QueueStatusV1::Ok) {
+      link->turn.store(MemoryGatewayV1::Turn::Lost);
+      return Dispatch::Rejected;
+    }
+    return Dispatch::Isolated;
+  }
+  if (!venue_.receive_owned(command,&reference)) {
+    isolated_=true;
+    return Dispatch::Rejected;
+  }
+  if (command.kind==Kind::Submit) last_quote_=command.quote_sequence;
+  return Dispatch::Applied;
+}
+
 Dispatch FencedCounterV1::try_report(const MemoryScopeV1& source,const Fact& report) noexcept {
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
   if (source!=venue_.scope_) return Dispatch::Fenced;
   if (report.kind==Kind::Submit || report.kind==Kind::CancelRequest) return Dispatch::Rejected;
+  if (const auto* link=venue_.gateway_.get()) {
+    if (!active_ || !link->on_receiver()) return Dispatch::Fenced;
+    const auto before=venue_.fact_count_;
+    const auto result=venue_.record_owned(report);
+    if (result==SimulatedCounterV1::Record::Recorded)
+      return venue_.fact_count_==before ? Dispatch::Replay : Dispatch::Applied;
+    if (result==SimulatedCounterV1::Record::Busy) return Dispatch::Busy;
+    isolated_=true;
+    return Dispatch::Rejected;
+  }
   return append(report);
 }
 

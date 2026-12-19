@@ -51,6 +51,8 @@ tests/counter_allocation_takeover_v1_test.py
 tests/counter_cold_takeover_v1.cpp
 tests/counter_cold_takeover_v1_test.py
 tests/counter_dense_recovery_v1_test.cpp
+tests/counter_host_loss_v1_test.py
+tests/counter_live_query_v1.hpp
 tests/counter_live_takeover_v1_test.py
 tests/counter_parent_allocation_v1_test.cpp
 tests/counter_recovery_v1_test.cpp
@@ -70,6 +72,7 @@ tests/memory_inner_index_v1_test.cpp
 tests/memory_reports_stall_v1_test.cpp
 tests/memory_reports_v1_test.cpp
 tests/memory_scale_v1_test.cpp
+tests/memory_sidecar_dependencies.cmake
 tests/memory_sidecar_flow_v1_test.cpp
 tests/memory_sidecar_v1_test.cpp
 tests/protected_backlog_v1_test.cpp

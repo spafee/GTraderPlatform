@@ -280,17 +280,49 @@ bool InMemoryExecutionV1::close_rejected_cancel(const Fact& submit,Word request)
   return true;
 }
 
+namespace {
+bool same_delivery(std::span<const Fact> prefix,std::span<const Fact> source) noexcept {
+  if (prefix.size()>source.size()) return false;
+  for (std::size_t i=0;i<prefix.size();++i) {
+    auto expected=source[i];
+    expected.delivery_sequence=i+1;
+    if (prefix[i]!=expected) return false;
+  }
+  return true;
+}
+}
+
 bool InMemoryExecutionV1::matches_prefix(std::span<const Fact> prefix) const noexcept {
-  return session_ && session_->running && delivered()==session_->prefix.size() &&
-         std::ranges::equal(prefix,session_->prefix);
+  if (!session_ || !session_->running || delivered()!=session_->prefix_size ||
+      prefix.size()!=session_->prefix_size) return false;
+  if (prefix.empty()) return true;
+  if (!session_->prefix) return false;
+  return session_->restore_from_gateway ? same_delivery(prefix,*session_->prefix) :
+                                          std::ranges::equal(prefix,*session_->prefix);
+}
+
+// The writer is bound before inspecting either source. The gateway owns
+// fixed storage even after its receiver exits. Never edit a report in place.
+const Fact* InMemoryExecutionV1::sidecar_front(std::size_t offset,Fact& recovered) noexcept {
+  auto& s=*session_;
+  const auto count=s.backlog.recovered_pending();
+  if (offset>=count) return s.backlog.peek(offset-count);
+  const auto index=s.backlog.delivered()+offset;
+  if (!s.gateway || !s.gateway->facts || index>=s.gateway->recovered_facts ||
+      index>=s.gateway->facts->size()) return nullptr;
+  recovered=(*s.gateway->facts)[index];
+  recovered.delivery_sequence=index+1;
+  return &recovered;
 }
 
 Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
-    std::span<const Fact> prefix,Word barrier,Word last_quote) noexcept {
+    std::shared_ptr<const std::vector<Fact>> verified,Word barrier,Word last_quote) noexcept {
   if (!session_ || !healthy() || session_->running || !barrier ||
       runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id())
     return Recovery::Unavailable;
   auto& s=*session_;
+  const std::span<const Fact> prefix=verified ? std::span<const Fact>(*verified) :
+                                              std::span<const Fact>{};
   if (!counter.fenced()) return Recovery::Incomplete;
   // Private events carry no strategy/parent assignment. A directory-backed
   // source must return through the independent query and allocation checks.
@@ -308,12 +340,7 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
     counter.dispute();
     return Recovery::PrefixConflict;
   };
-  if (counter.disputed() || prefix.size()>all.size()) return conflict();
-  for (std::size_t i=0;i<prefix.size();++i) {
-    auto expected=all[i];
-    expected.delivery_sequence=i+1;
-    if (prefix[i]!=expected) return conflict();
-  }
+  if (counter.disputed() || !same_delivery(prefix,all)) return conflict();
   // This cold instance remains inaccessible throughout reconstruction.
   // Once mutated, any failure permanently retires it.
   const auto reject=[&](Recovery result=Recovery::StateMismatch) {
@@ -363,12 +390,12 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
   // In STR2 every external slot is covered by exactly one proven submit.
   // The quote barrier retires all unseen local receipt identities.
   if (!s.dense) next_slot_=std::min<Word>(slots_.size(),s.quote_base);
-  try {
-    s.prefix.assign(prefix.begin(),prefix.end());
-  } catch (const std::bad_alloc&) {
-    return reject(Recovery::Capacity);
+  if (!prefix.empty()) {
+    if (s.restore_from_gateway) s.prefix=counter.storage_;
+    else s.prefix=std::move(verified);
   }
-  if (!s.backlog.restore(prefix.size(),all.subspan(prefix.size()),credits))
+  s.prefix_size=prefix.size();
+  if (!s.backlog.restore(prefix.size(),all.subspan(prefix.size()),credits,s.restore_from_gateway))
     return reject(Recovery::Capacity);
   if (!counter.claim_recovery()) return reject(Recovery::Claimed);
   s.quote_barrier=barrier;

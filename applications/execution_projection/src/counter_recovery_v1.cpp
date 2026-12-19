@@ -1,6 +1,7 @@
 #include "counter_cash_v1.hpp"
 #include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
+#include <gtrader/execution_projection/leased_counter_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
@@ -8,6 +9,7 @@
 #include <map>
 #include <set>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace gtrader::execution_projection {
@@ -145,7 +147,8 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
         a.parent_fills->parent_binding!=a.issued_parent_binding)) return false;
   } else if (a.parent_orders!=0 || !a.issued_parent_binding.empty() || a.parent_fills)
     return false;
-  if (a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
+  if (!a.opening_balance || !a.fee_per_lot ||
+      a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
       q.login!=a.login || a.login.broker!=k.broker || a.login.trading_day!=k.trading_day ||
       !a.login.front || !a.login.session || !identifier(a.login.maximum_ref,12)) return false;
   if (!a.old_sender_isolated || !a.exclusive || !a.zero_opening || !a.final_cut ||
@@ -175,14 +178,14 @@ std::optional<Word> budget(const CounterAuthorityV1& a,const CounterSnapshotV1& 
   const bool buy=a.strategy.side==contracts::Side::Buy;
   if (p.long_prior || p.short_prior || p.long_frozen || p.short_frozen ||
       p.long_today!=(buy?fills:0) || p.short_today!=(buy?0:fills) ||
-      a.fee_per_lot>UINT64_MAX-a.margin_per_lot) return {};
-  const auto cash=detail::counter_cash({a.opening_balance,a.margin_per_lot,a.fee_per_lot},
+      *a.fee_per_lot>UINT64_MAX-a.margin_per_lot) return {};
+  const auto cash=detail::counter_cash({*a.opening_balance,a.margin_per_lot,*a.fee_per_lot},
                                        fills,working,detail::PendingFees::ReserveWorking);
   if (!cash || p.used_margin!=cash->used || p.frozen_margin!=cash->frozen ||
       f.current_margin!=cash->used || f.frozen_margin!=cash->frozen ||
       f.commission!=cash->commission || f.frozen_commission!=cash->frozen_commission ||
       f.frozen_cash || f.balance!=cash->balance || f.available!=cash->available) return {};
-  return f.available/(a.margin_per_lot+a.fee_per_lot)/a.strategy.lots;
+  return f.available/(a.margin_per_lot+*a.fee_per_lot)/a.strategy.lots;
 }
 
 // The issuer fixes the rule, never the order of the returned query rows.
@@ -425,6 +428,7 @@ struct CounterSendFenceV1::Grant {
   contracts::MarketReferenceV1 reference;
   Word cut,version,maximum,opening,margin,fee;
   std::optional<std::size_t> verified_prefix;
+  std::optional<CounterAuthorityV1::ReceiverRestart> receiver;
   std::vector<Identity> identities;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
   CounterTradeIdRuleV1 trade_id_rule;
@@ -434,8 +438,9 @@ struct CounterSendFenceV1::Grant {
       :last_quote(session.quote_base),barrier(session.quote_barrier),
        routes(session.routes),account(model.a.account),strategy(model.a.strategy),
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
-       maximum(model.a.max_lots),opening(model.a.opening_balance),
-       margin(model.a.margin_per_lot),fee(model.a.fee_per_lot),
+       maximum(model.a.max_lots),opening(*model.a.opening_balance),
+       margin(model.a.margin_per_lot),fee(*model.a.fee_per_lot),
+       receiver(model.a.receiver_restart),
        directory(model.a.strategy_directory),trade_id_rule(model.a.trade_id_rule),
        extended(model.a.extended_trade_ids) {
     identities.reserve(model.routes.size());
@@ -445,17 +450,21 @@ struct CounterSendFenceV1::Grant {
 
   bool prefix_matches(const Session& next,bool supplied) const {
     if (!verified_prefix) return true;
-    if (!supplied || next.prefix.size()<*verified_prefix) return false;
+    if (!supplied || next.prefix_size<*verified_prefix) return false;
     for (std::size_t i=0;i<*verified_prefix;++i) {
-      auto expected=unbound ? (*unbound)[i] : (*link->facts)[i];
-      expected.delivery_sequence=i+1;
-      if (expected!=next.prefix[i]) return false;
+      const auto& expected=unbound ? (*unbound)[i] : (*link->facts)[i];
+      if (expected!=(*next.prefix)[i]) return false;
     }
     return true;
   }
 
   bool covered_by(const Projection& model,const Session& next) const {
     const auto& a=model.a;
+    // The checked ledger remains mandatory even after a failed final bind.
+    if (receiver && (!a.receiver_restart ||
+        receiver->device!=a.receiver_restart->device || receiver->inode!=a.receiver_restart->inode ||
+        receiver->deployment_id!=a.receiver_restart->deployment_id ||
+        receiver->previous_term>a.receiver_restart->previous_term)) return false;
     if (trade_id_rule!=a.trade_id_rule || bool(directory)!=bool(a.strategy_directory) ||
         (directory && *directory!=*a.strategy_directory)) return false;
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
@@ -545,8 +554,63 @@ struct Handoff {
 };
 } // namespace
 
+// A blank endpoint lends its preallocated slots and indexes to the private
+// reconstruction. Its atomic state and all authority remain at the endpoint.
+// Unavailable endpoints still require a complete, independently retained cut.
+struct SimulatedCounterV1::Staging {
+  SimulatedCounterV1* target;
+  SimulatedCounterV1 book;
+
+  static void exchange(SimulatedCounterV1& a,SimulatedCounterV1& b) noexcept {
+    const auto data=[](SimulatedCounterV1& c) {
+      return std::tie(c.orders_,c.storage_,c.facts_,c.events_,c.executions_,c.plans_,
+                      c.intents_,c.order_ids_,c.reservations_,c.tokens_,c.quotes_,
+                      c.order_count_,c.fact_count_,c.last_source_,c.position_,c.reserved_,c.gateway_);
+    };
+    auto left=data(a),right=data(b);
+    left.swap(right);
+  }
+
+  Staging(const CounterAuthorityV1& a,SimulatedCounterV1* endpoint,std::size_t slots)
+      :target(endpoint && endpoint->scope_==a.scope && endpoint->max_lots_==a.max_lots &&
+              endpoint->reserve_blank(slots,slots*(a.strategy.lots+4)) ? endpoint : nullptr),
+       book(target ? SimulatedCounterV1(a.scope,a.max_lots) :
+            SimulatedCounterV1(a.scope,a.max_lots,std::max<std::size_t>(1,a.order_count),
+                               std::max<std::size_t>(1,a.order_count*4+a.trade_count))) {
+    if (target) {
+      exchange(*target,book);
+      book.state_.store(State::Open);
+    }
+  }
+
+  void publish() noexcept {
+    exchange(*target,book);
+    target->state_.store(State::Open);
+    target=nullptr;
+  }
+
+  ~Staging() {
+    if (!target) return;
+    // Never reuse dirty slots. An unpublished but verified grant can still
+    // own them, even after a failed bind. Rebuild only on this cold error path.
+    try {
+      const auto orders=book.orders_.size(),facts=book.facts_.size();
+      {
+        SimulatedCounterV1 discard(book.scope_,book.max_lots_);
+        exchange(discard,book);
+      }
+      SimulatedCounterV1 blank(book.scope_,book.max_lots_,orders,facts);
+      exchange(*target,blank);
+      target->state_.store(State::Open);
+    } catch (const std::bad_alloc&) {
+      target->state_.store(State::Invalid);
+    }
+  }
+};
+
 MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
-    const CounterSnapshotV1& q,MemorySidecarV1* local,SimulatedCounterV1* gateway) noexcept try {
+    const CounterSnapshotV1& q,MemorySidecarV1* local,SimulatedCounterV1* gateway,
+    LeasedCounterV1* receiver) noexcept try {
   if (runtime::HotPathIoScopeV1::active() || !owner.on_owner_thread() ||
       !owner.healthy() || !owner.session_ || owner.session_->running) return Result::Unavailable;
   // Once a cold owner enters reconciliation it must never fall through
@@ -571,6 +635,12 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
       a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;
   if (!covered(a,q)) return Result::Incomplete;
+  if (bool(a.receiver_restart)!=bool(receiver)) return Result::Incomplete;
+  if (receiver) {
+    if (gateway || !a.order_count) return Result::Unavailable;
+    gateway=receiver->prepare(a);
+    if (!gateway) return Result::Unavailable;
+  }
   // A restored split confirms a historical allocation. Resuming the parent
   // requires live execution state and separate authority outside this adapter.
   if (a.parent_allocation && gateway) return Result::Unavailable;
@@ -587,11 +657,11 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (joined!=Result::Ready) return joined;
   const auto allowance=budget(a,q,model.filled,model.working);
   if (!allowance) return Result::StateMismatch;
-  SimulatedCounterV1 counter(a.scope,a.max_lots,std::max<std::size_t>(1,a.order_count),
-      std::max<std::size_t>(1,a.order_count*4+a.trade_count));
+  SimulatedCounterV1::Staging staging(a,gateway,owner.slots_.size());
+  auto& counter=staging.book;
   if (local && !model.prefix(counter,local->facts())) return Result::PrefixConflict;
   if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
-  account_=a.account;
+  cut_={a.account,a.cut,*q.position,*q.funds,*allowance};
   if (a.strategy_directory) {
     std::vector<Allocation::Order> children;
     if (a.parent_allocation) children.reserve(model.routes.size());
@@ -634,6 +704,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     fills_.emplace(it->second->trade_id,Fill{*it->second,f,owner_of_fill});
   }
   session.funded_submissions=std::min<Word>(*allowance,owner.slots_.size());
+  session.restore_from_gateway=gateway!=nullptr;
   const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
                             owner.recover(counter,{},a.quote_barrier,a.last_quote);
   if (result==Result::Ready && !a.final_cancel_rejections.empty()) {
@@ -671,11 +742,15 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
     const auto prior=sender_->current_;
     auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session);
-    if (local) grant->verified_prefix=session.prefix.size();
+    if (local) grant->verified_prefix=session.prefix_size;
     if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
     Handoff handoff(prior ? prior->link.get() : nullptr);
     if (!handoff.close()) return Result::Claimed;
     if (prior && !prior->covered_by(model,session)) return Result::StateMismatch;
+    // The issuer fixes which ledger to use. Only a successful acquisition
+    // establishes a new minimum term. A failed guess must not advance it.
+    if (grant->receiver)
+      grant->receiver->previous_term=prior && prior->receiver ? prior->receiver->previous_term : 0;
     // Commit the verified lower bound first, without consuming the send
     // epoch. A bind failure or allocation failure cannot undo accounting.
     grant->unbound=counter.storage_;
@@ -691,8 +766,17 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
         references[slot]=route.reference;
       }
     }
-    permit_=owner.connect_gateway(*gateway,&counter,a.strategy_directory,std::move(references));
-    if (!permit_) return Result::Unavailable;
+    if (!staging.target) return Result::Unavailable;
+    const auto permit=owner.connect_gateway(counter,true,a.strategy_directory,std::move(references));
+    if (!permit) return Result::Unavailable;
+    staging.publish();
+    if (receiver) {
+      auto channel=receiver->recover(a);
+      if (!channel) return Result::Unavailable;
+      grant->receiver->previous_term=a.receiver_restart->previous_term+1;
+      channel_.emplace(std::move(*channel));
+    }
+    permit_=permit;
     sender_->last_=a.exclusive_epoch;
     grant->link=session.gateway;
     handoff.link=nullptr;
@@ -719,14 +803,29 @@ InMemoryExecutionStatusV1 CounterRecoveryV1::replay_fill(InMemoryExecutionV1& ow
   if (fact) return owner.try_report(owner.session_->scope,*fact);
   // This entry point is only for a purported replay at or below the
   // closed cut. A new execution above the cut uses the live report path.
-  if (owner.session_->gateway) owner.session_->gateway->disputed.store(true);
+  if (auto* link=owner.session_->gateway.get()) {
+    // Only this owner can retire an active sender. Once retired, recording
+    // new evidence must exclude both a final report and a cold handoff.
+    using Turn=MemoryGatewayV1::Turn;
+    auto turn=Turn::Retired;
+    const bool retired=link->turn.compare_exchange_strong(turn,Turn::FinalReport);
+    if (!retired && (turn==Turn::Closed || turn==Turn::FinalReport))
+      return Status::Unavailable;
+    link->disputed.store(true);
+    if (retired) link->turn.store(Turn::Retired);
+  }
   owner.session_->isolated=true;
   return Status::ReconcileRequired;
 }
 
+const CounterAccountCutV1* CounterRecoveryV1::account_cut(
+    const CounterAccountV1& account) const noexcept {
+  return ready_.load() && account==cut_.account ? &cut_ : nullptr;
+}
+
 const CounterParentAllocationV1::State* CounterRecoveryV1::parent_state(
     const CounterAccountV1& account,Word id) const noexcept {
-  if (!ready_.load() || !projection_ || account!=account_) return nullptr;
+  if (!account_cut(account) || !projection_) return nullptr;
   const auto it=projection_->parents.find(id);
   return it==projection_->parents.end() ? nullptr : &it->second;
 }
@@ -734,7 +833,7 @@ const CounterParentAllocationV1::State* CounterRecoveryV1::parent_state(
 std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_order(
     const CounterAccountV1& account,const CounterClientKeyV1& client,
     const std::string& order_sys_id) const noexcept {
-  if (!ready_.load() || !projection_ || account!=account_) return {};
+  if (!account_cut(account) || !projection_) return {};
   const auto it=assignments_.find(client);
   if (it==assignments_.end() || it->second.venue!=order_sys_id) return {};
   const auto* child=parents_->child(it->second.slot);
@@ -744,7 +843,7 @@ std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations
 
 std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
-  if (!ready_.load() || !projection_ || account!=account_) return {};
+  if (!account_cut(account) || !projection_) return {};
   const auto it=fills_.find(trade.trade_id);
   if (it==fills_.end() || it->second.trade!=trade) return {};
   const auto found=projection_->trades.find(trade.trade_id);
@@ -755,7 +854,7 @@ std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
     const CounterAccountV1& account,const CounterClientKeyV1& client,
     const std::string& order_sys_id) const noexcept {
-  if (!ready_.load() || projection_ || account!=account_) return {};
+  if (!account_cut(account) || projection_) return {};
   const auto found=assignments_.find(client);
   if (found==assignments_.end() || found->second.venue!=order_sys_id) return {};
   return found->second.strategy;
@@ -763,7 +862,7 @@ std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
 
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
-  if (!ready_.load() || projection_ || account!=account_) return {};
+  if (!account_cut(account) || projection_) return {};
   const auto found=fills_.find(trade.trade_id);
   if (found==fills_.end() || found->second.trade!=trade || !found->second.assignment) return {};
   return found->second.assignment->strategy;
@@ -771,7 +870,7 @@ std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
 
 std::optional<MemoryRouteFactV1> CounterRecoveryV1::known_fill(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
-  if (!ready_.load() || account!=account_) return {};
+  if (!account_cut(account)) return {};
   const auto it=fills_.find(trade.trade_id);
   if (it!=fills_.end() && it->second.trade==trade) return it->second.fact;
   return {};

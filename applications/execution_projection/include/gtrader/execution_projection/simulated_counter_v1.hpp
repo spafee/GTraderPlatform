@@ -124,6 +124,13 @@ class SimulatedCounterV1 {
   friend class InMemoryExecutionV1;
   friend class CounterRecoveryV1;
   friend class FencedCounterV1;
+  friend class LeasedCounterV1;
+  // Cold construction uses the blank endpoint's own preallocated book.
+  // The endpoint stays Busy until the entire checked book is published.
+  struct Staging;
+  SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t maximum)
+      :scope_(scope),max_lots_(maximum) {}
+  [[nodiscard]] bool reserve_blank(std::size_t orders,std::size_t facts) noexcept;
   void dispute() noexcept {
     auto expected=State::Fenced;
     (void)state_.compare_exchange_strong(expected,State::Disputed);
@@ -140,6 +147,10 @@ class SimulatedCounterV1 {
     std::uint64_t held{},late{},through{};
     std::vector<std::uint64_t> cancelled_at;
   };
+  // The caller owns State::Busy across both authorization and mutation.
+  [[nodiscard]] bool receive_owned(MemoryRouteFactV1&,std::uint64_t* reference) noexcept;
+  enum class Record { Busy,Rejected,Recorded };
+  [[nodiscard]] Record record_owned(const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact,ReportWindow* window=nullptr) noexcept;
   [[nodiscard]] bool apply_report(CounterOrderV1& order,
                                   const MemoryRouteFactV1& fact) noexcept;

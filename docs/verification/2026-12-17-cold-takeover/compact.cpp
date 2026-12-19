@@ -75,7 +75,7 @@ void run(W n,bool compact,int trial) {
   q.ends={{{11,204,true,0},{12,204,true,0},{13,204,true,0},{14,204,true,0}}};
   const W filled=n/2,working=n-filled;
   q.position=CounterPositionV1{filled,0,0,0,0,0,10*filled,10*working};
-  q.funds=CounterFundsV1{a.opening_balance-filled,44,10*filled,10*working,0,working,filled};
+  q.funds=CounterFundsV1{11*n+44-filled,44,10*filled,10*working,0,working,filled};
   for (W i=0;i<n;++i) {
     const W done=i%2;
     const auto venue=std::to_string(1+i);
