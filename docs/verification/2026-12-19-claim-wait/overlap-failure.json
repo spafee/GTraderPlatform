@@ -1,0 +1,7 @@
+{
+  "completed_pairs": 43,
+  "exit_code": -6,
+  "expected_pairs": 300,
+  "owner_diagnostic": "persistent owner batch failure reason=deadline index=43 event=344 plan=129 request_depth=0 completion_depth=0 owner_stage=9 storage_faulted=0 gate_pending=0 completed=0 stopped=0 tick=1 elapsed_ns=5000000125 acquiring_claim_fence=1",
+  "type": "fixture_failure"
+}
