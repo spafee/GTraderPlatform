@@ -215,6 +215,20 @@ if(BUILD_TESTING)
   endforeach()
 endif()
 
+# Enable the cross-domain test once the source Runtime provides replay.
+# Isolated consumers must explicitly opt in with a compatible installed SDK.
+set(owner_replay_default OFF)
+if(NOT GTRADER_USE_INSTALLED_RUNTIME AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/gtrader/runtime/owner_replay_v1.hpp")
+  set(owner_replay_default ON)
+endif()
+option(GTRADER_TEST_OWNER_REPLAY "Exercise the optional owner replay SDK with memory execution" "${owner_replay_default}")
+if(BUILD_TESTING AND GTRADER_TEST_OWNER_REPLAY)
+  add_executable(gtrader_memory_owner_replay_v1_test tests/memory_owner_replay_v1_test.cpp)
+  target_link_libraries(gtrader_memory_owner_replay_v1_test PRIVATE gtrader_memory_execution_sim)
+  add_test(NAME memory_owner_replay_v1 COMMAND gtrader_memory_owner_replay_v1_test)
+endif()
+
 if(GTRADER_MEMORY_SIM_ONLY)
   return()
 endif()
