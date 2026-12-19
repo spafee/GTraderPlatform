@@ -359,6 +359,10 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
       const auto step=writer.consume_batch(owner,limit);
       if (trace) {
         if (step==Step::Stored) {
+          // The diagnostic upper bound is compared to observations on
+          // another core. Order the writer's release stores before reading
+          // the clock. Never add a wait or a fence on the trading thread.
+          std::atomic_thread_fence(std::memory_order_seq_cst);
           observing->end=Clock::now();
           observing->first=pause.prior+1;
           observing->last=owner.delivered();
