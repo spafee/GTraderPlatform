@@ -33,13 +33,27 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
      report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version),
      consume_throttled_quotes(policy.consume_throttled_quotes) {}
 
-InMemoryExecutionV1::Session::Route* InMemoryExecutionV1::Session::find(Word id) noexcept {
+std::optional<std::size_t> InMemoryExecutionV1::Session::route_index(Word id) const noexcept {
   const auto slot=plan_slots.find({id});
-  return slot && (*routes)[*slot].order.submit.plan.plan_id==id ? &(*routes)[*slot] : nullptr;
+  if (!slot || (*routes)[*slot].order.submit.plan.plan_id!=id) return {};
+  return *slot;
+}
+
+InMemoryExecutionV1::Session::Route* InMemoryExecutionV1::Session::find(Word id) noexcept {
+  const auto slot=route_index(id);
+  return slot ? &(*routes)[*slot] : nullptr;
 }
 
 std::size_t InMemoryExecutionV1::Session::Route::credits() const noexcept {
   return final ? 0 : order.credits();
+}
+
+std::optional<MemoryOrderProgressV1> InMemoryExecutionV1::order_progress(Word plan) const noexcept {
+  if (!on_owner_thread() || !healthy() || !session_ || !session_->running || !plan) return {};
+  const auto slot=session_->route_index(plan);
+  if (!slot) return {};
+  const auto& o=(*session_->routes)[*slot].order;
+  return MemoryOrderProgressV1{o.filled,o.cancel_request_id,o.accepted,o.cancelled,o.rejected};
 }
 
 std::optional<std::int64_t> InMemoryExecutionV1::position_lots() const noexcept {

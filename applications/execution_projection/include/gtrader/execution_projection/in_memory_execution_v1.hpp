@@ -30,6 +30,14 @@ enum class InMemoryExecutionStatusV1 : std::uint8_t {
   QuoteCapacity,QuoteSkipped
 };
 
+// Value-only report state at an owner turn. A cancel request remains
+// distinguishable from a confirmed cancellation and from a rejected order.
+struct MemoryOrderProgressV1 {
+  std::uint64_t filled{},cancel_request_id{};
+  bool accepted{},cancelled{},rejected{};
+  bool operator==(const MemoryOrderProgressV1&) const=default;
+};
+
 enum class MemoryRecoveryV1 : std::uint8_t {
   Ready,Unavailable,Incomplete,ScopeMismatch,PrefixConflict,StateMismatch,Capacity,Claimed
 };
@@ -145,6 +153,7 @@ class InMemoryExecutionV1 {
     Session(MemoryScopeV1 scope,strategy_sim::StrategyIntentConfigV1 strategy,
             std::uint64_t maximum,std::uint64_t initial_event,
             std::size_t slots,std::size_t capacity,MemoryProtectionV1 policy);
+    [[nodiscard]] std::optional<std::size_t> route_index(std::uint64_t plan) const noexcept;
     [[nodiscard]] Route* find(std::uint64_t plan) noexcept;
   };
   std::optional<Session> session_;
@@ -257,6 +266,9 @@ public:
       const MemoryScopeV1&,const MemoryRouteFactV1&) noexcept;
   // One deferred report per call, preserving a bounded owner turn.
   [[nodiscard]] InMemoryExecutionStatusV1 try_apply_buffered() noexcept;
+  // A missing plan, unavailable session or foreign thread has no observation.
+  [[nodiscard]] std::optional<MemoryOrderProgressV1> order_progress(
+      std::uint64_t plan) const noexcept;
   [[nodiscard]] std::optional<std::int64_t> position_lots() const noexcept;
   [[nodiscard]] std::optional<std::uint64_t> reserved_lots() const noexcept;
   [[nodiscard]] std::size_t protected_slots() const noexcept {

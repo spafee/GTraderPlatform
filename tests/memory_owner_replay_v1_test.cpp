@@ -26,7 +26,7 @@ constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 constexpr ReplayScopeV1 stream{1,7,42,1};
 
-enum class Action { Quote,Accepted,Fill,Cancel,Cancelled };
+enum class Action { Quote,Accepted,Fill,Cancel,Cancelled,Rejected };
 struct Input {
   Action action{};
   U lots{};
@@ -43,7 +43,8 @@ struct Input {
              !lots && report==Fact{};
     return e.producer_id==scope.producer_id && e.producer_sequence==report.source_sequence &&
            e.event_id==report.event_id && lots==report.lots &&
-           ((action==Action::Fill && report.kind==Kind::Fill) ||
+           ((action==Action::Rejected && report.kind==Kind::Rejected) ||
+            (action==Action::Fill && report.kind==Kind::Fill) ||
             (action==Action::Accepted && report.kind==Kind::Accepted) ||
             (action==Action::Cancelled && report.kind==Kind::Cancelled));
   }
@@ -54,11 +55,12 @@ struct State {
   std::int64_t position{};
   Status status{};
   Fact request{};
+  MemoryOrderProgressV1 order{};
   bool operator==(const State&) const=default;
 };
 
 struct MemoryCodec {
-  static constexpr U domain=1,schema=1,width=70;
+  static constexpr U domain=1,schema=2,width=75;
   std::array<U,width> encode(const Input& i,const State& s) const {
     const auto& q=i.quote;
     std::array<U,width> w{static_cast<U>(i.action),i.lots,i.source_ns,
@@ -69,11 +71,17 @@ struct MemoryCodec {
         s.now,s.reserved,s.cancelled,std::bit_cast<U>(s.position),static_cast<U>(s.status)};
     std::ranges::copy(memory_route_words_v1(i.report),w.begin()+24);
     std::ranges::copy(memory_route_words_v1(s.request),w.begin()+47);
+    w[70]=s.order.filled;
+    w[71]=s.order.cancel_request_id;
+    w[72]=s.order.accepted;
+    w[73]=s.order.cancelled;
+    w[74]=s.order.rejected;
     return w;
   }
   bool decode(std::span<const U> w,Input& i,State& s) const {
-    if (w.size()!=width || w[0]>static_cast<U>(Action::Cancelled) ||
-        w[14]>UINT32_MAX || w[23]>static_cast<U>(Status::QuoteCapacity)) return false;
+    if (w.size()!=width || w[0]>static_cast<U>(Action::Rejected) ||
+        w[14]>UINT32_MAX || w[23]>static_cast<U>(Status::QuoteSkipped) ||
+        w[72]>1 || w[73]>1 || w[74]>1) return false;
     using Signed=std::int64_t;
     i.action=static_cast<Action>(w[0]);
     i.lots=w[1];
@@ -83,7 +91,8 @@ struct MemoryCodec {
              std::bit_cast<Signed>(w[15]),std::bit_cast<Signed>(w[16]),w[17],w[18]};
     i.report=memory_route_from_words_v1(w.subspan<24,23>());
     s={w[19],w[20],w[21],std::bit_cast<Signed>(w[22]),static_cast<Status>(w[23]),
-       memory_route_from_words_v1(w.subspan<47,23>())};
+       memory_route_from_words_v1(w.subspan<47,23>()),
+       {w[70],w[71],w[72]!=0,w[73]!=0,w[74]!=0}};
     return true;
   }
 };
@@ -149,6 +158,9 @@ struct Session : test::MemoryFixture {
     assert(owner.position_lots() && owner.reserved_lots());
     state.position=*owner.position_lots();
     state.reserved=*owner.reserved_lots();
+    const auto order=owner.order_progress(sent.plan.plan_id);
+    assert(order);
+    state.order=*order;
     if (recorder) assert(recorder->record(event,input.source_ns,now,input,state));
   }
   bool apply(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
@@ -168,6 +180,11 @@ struct Session : test::MemoryFixture {
     if (state.now!=expected.now) return "time";
     if (state.status!=expected.status) return "decision";
     if (state.request!=expected.request) return "request";
+    if (state.order.filled!=expected.order.filled) return "order.filled";
+    if (state.order.accepted!=expected.order.accepted) return "order.accepted";
+    if (state.order.cancel_request_id!=expected.order.cancel_request_id) return "order.cancel_request_id";
+    if (state.order.cancelled!=expected.order.cancelled) return "order.cancelled";
+    if (state.order.rejected!=expected.order.rejected) return "order.rejected";
     if (state.reserved!=expected.reserved) return "reservation";
     if (state.position!=expected.position) return "position";
     if (state.cancelled!=expected.cancelled) return "cancelled";
@@ -175,13 +192,14 @@ struct Session : test::MemoryFixture {
   }
 };
 
-void deliver(Session& live,bool cancel_first) {
+void deliver(Session& live,bool cancel_first,bool reject=false) {
   auto send=[&](U time,U producer,U sequence,U id,Input input,Status expected,U original=0) {
     input.source_ns=input.action==Action::Quote ? input.quote.exchange_time_ns :
                     original ? original : time;
     if (producer==90) {
       const auto kind=input.action==Action::Fill ? Kind::Fill :
-                      input.action==Action::Accepted ? Kind::Accepted : Kind::Cancelled;
+                      input.action==Action::Accepted ? Kind::Accepted :
+                      input.action==Action::Rejected ? Kind::Rejected : Kind::Cancelled;
       input.report={0,kind,live.sent.plan,live.sent.quote_sequence,sequence,id,
           kind==Kind::Fill ? 600+sequence : 0,
           kind==Kind::Cancelled ? live.cancel.cancel_request_id : 0,input.lots,kind==Kind::Fill ? 99 : 0};
@@ -192,6 +210,14 @@ void deliver(Session& live,bool cancel_first) {
   };
   send(105,20,1,1,{Action::Quote,0,live.quote(1)},Status::HandedOff);
   assert(live.sent.lots==10 && live.state.reserved==10);
+  if (reject) {
+    send(106,90,2,702,{Action::Rejected},Status::ReportApplied);
+    send(107,90,2,702,{Action::Rejected},Status::Replay,106);
+    assert(live.state.order.rejected && !live.state.order.accepted &&
+           !live.state.order.cancelled && !live.state.order.filled);
+    assert(live.state.position==0 && live.state.reserved==10);
+    return;
+  }
   send(106,90,2,702,{Action::Accepted},Status::ReportApplied);
   auto b=live.quote(2);
   b.ask_ticks=101;
@@ -206,13 +232,13 @@ void deliver(Session& live,bool cancel_first) {
   assert(live.state.position==6 && live.state.cancelled==4 && live.state.reserved==4);
 }
 
-void exercise(bool cancel_first) {
+void exercise(bool cancel_first,bool reject=false) {
   Recorder recorder(stream,8);
   Session live(&recorder);
   char tmp[]="/tmp/gt-owner-XXXXXX";
   assert(::mkdtemp(tmp));
   const auto path=std::filesystem::path(tmp)/"owner.goa";
-  constexpr ReplayManifestV1 scenario{stream,1,1,2,3,4,5,0};
+  constexpr ReplayManifestV1 scenario{stream,1,MemoryCodec::schema,2,3,4,5,0};
   std::atomic<bool> stopped{};
   ArchiveResultV1 result;
   std::thread archive([&] {
@@ -225,16 +251,40 @@ void exercise(bool cancel_first) {
     const int fd=::open("/dev/null",O_RDONLY);
     assert(fd>=0 && !::close(fd));
   }
-  deliver(live,cancel_first);
+  deliver(live,cancel_first,reject);
   test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
   stopped.store(true,std::memory_order_release);
   archive.join();
   assert(result.status==ArchiveStatusV1::Sealed && result.seal);
+  auto legacy=*result.seal;
+  legacy.manifest.schema=1;
+  assert((!load_owner_archive_v1<Input,State>(path,legacy.manifest,legacy,MemoryCodec{})));
   auto restored=load_owner_archive_v1<Input,State>(path,scenario,*result.seal,MemoryCodec{});
   assert(restored);
   std::filesystem::remove_all(tmp);
   auto& records=*restored;
-  assert(records.size()==8 && records[3].expected.position==(cancel_first ? 0 : 4));
+  assert(!live.owner.order_progress(0) && !live.owner.order_progress(99999));
+  std::thread other([&] { assert(!live.owner.order_progress(live.sent.plan.plan_id)); });
+  other.join();
+  if (reject) {
+    assert(records.size()==3 && !records[0].expected.order.rejected);
+    Session isolated;
+    OwnerReplayV1<Input,State> check(stream,recorder.cut(),records);
+    check.advance(isolated,2);
+    assert(check.complete() && isolated.compare(live.state).empty());
+    records[1].expected.order.rejected=false;
+    Session changed;
+    OwnerReplayV1<Input,State> bad(stream,recorder.cut(),records);
+    bad.advance(changed,2);
+    assert(bad.difference().ordinal==2 && bad.difference().field=="order.rejected");
+    return;
+  }
+  assert(records.size()==8 && records[1].expected.order.accepted);
+  assert(records[3].expected.order.cancel_request_id==(cancel_first ? 91U : 0U));
+  assert(records[3].expected.order.filled==(cancel_first ? 0U : 4U));
+  assert(!records[5].expected.order.cancelled && records[6].expected.order.cancelled);
+  assert(records[6].expected.order.filled==6 && records[7].expected.order==records[6].expected.order);
+  assert(records[3].expected.position==(cancel_first ? 0 : 4));
   for (unsigned speed:{0,1,8}) {
     OwnerReplayV1<Input,State> replay(stream,recorder.cut(),records);
     Session isolated;
@@ -260,6 +310,13 @@ void exercise(bool cancel_first) {
   Session late;
   stale.advance(late,6);
   assert(stale.difference().ordinal==8 && stale.difference().field=="time");
+  invalid=records;
+  invalid[3].expected.order.cancel_request_id=cancel_first ? 0 : 91;
+  Replay wrong_order(stream,recorder.cut(),invalid);
+  Session changed;
+  wrong_order.advance(changed,6);
+  assert(wrong_order.difference().ordinal==4 &&
+         wrong_order.difference().field=="order.cancel_request_id");
   ++records[3].expected.reserved;
   OwnerReplayV1<Input,State> corrupted(stream,recorder.cut(),records);
   Session isolated;
@@ -287,7 +344,7 @@ void measure() {
         writer=std::thread([&] {
           assert(recorder.bind_archive());
           ready.store(true);
-          result=archive_owner_v1(file,{stream,1,1,2,3,4,5,0},recorder,stopped,MemoryCodec{});
+          result=archive_owner_v1(file,{stream,1,MemoryCodec::schema,2,3,4,5,0},recorder,stopped,MemoryCodec{});
         });
         while (!ready.load()) std::this_thread::yield();
       }
@@ -323,5 +380,8 @@ int main(int argc,char** argv) {
   }
   assert(argc==1);
   exercise(false);
-  if (!std::getenv("GTRADER_TRACE_HOT_PATH")) exercise(true);
+  if (!std::getenv("GTRADER_TRACE_HOT_PATH")) {
+    exercise(true);
+    exercise(false,true);
+  }
 }
