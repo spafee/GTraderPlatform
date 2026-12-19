@@ -380,7 +380,7 @@ void restart_denials(const LeasedCounterConfigV1& config,LeasedCounterV1::Anchor
   enum Case { NoProof,NoEnd,DoubleGateway,ShortCapacity,ShortOrders,ShortFacts,
               ReportsOpen,WrongDeployment,WrongFile,WrongDevice,
               NoTerm,FutureTerm,NoOwner,OtherDirectory,OtherScope,OtherLimit,OldSender,NotExclusive,
-              WrongPosition,WrongFunds,WrongCut,Count };
+              WrongPosition,WrongFunds,WrongCut,ChangedIntentBase,Count };
   for (int change=NoProof;change<Count;++change) {
     Cut f(true);
     auto cfg=config;
@@ -418,6 +418,12 @@ void restart_denials(const LeasedCounterConfigV1& config,LeasedCounterV1::Anchor
       case WrongPosition: ++f.q.position->long_today; break;
       case WrongFunds: ++f.q.funds->available; break;
       case WrongCut: ++f.q.ends.back().cut; break;
+      case ChangedIntentBase:
+        // Even consistent replacement authority and owner settings cannot
+        // change IDs that are absent from the venue's query responses.
+        ++f.strategy.intent_id_base;
+        f.a.strategy=f.strategy;
+        break;
     }
     // The receiver must fit the recovered cut and the complete future gateway budget.
     const auto facts=change==ShortCapacity ? 9U : change==ShortFacts ? 511U : 512U;
@@ -468,7 +474,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
   assert(::mkdtemp(path));
   auto numbers=range;
   numbers.pooled=pooled;
-  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,4,55,
+  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,4,55,Fixture{}.strategy,
       Directory::make(numbers,3,7,entries,Fixture{}.slots),pooled ? restart_plan() : nullptr};
   assert(config.directory && (!pooled || config.parents));
   const auto receipt=pooled ?
@@ -696,7 +702,7 @@ void restart_at_capacity(std::size_t capacity) {
   assert(::mkdtemp(path));
   Cut f(true);
   f.a.max_lots=8;
-  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,8,55,f.directory()};
+  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,8,55,f.strategy,f.directory()};
   const auto id=Receiver::provision(config).value();
   receiver_exit(config,id);
   f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});
@@ -886,7 +892,7 @@ void protect_reports_after_restart(RestartFault scenario) {
   assert(::mkdtemp(path));
   Cut f(true);
   f.a.max_lots=8;
-  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,8,55,f.directory()};
+  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,8,55,f.strategy,f.directory()};
   const auto id=Receiver::provision(config).value();
   receiver_exit(config,id);
   f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});

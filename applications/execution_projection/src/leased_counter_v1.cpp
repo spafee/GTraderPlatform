@@ -29,15 +29,24 @@ std::string binding(const LeasedCounterConfigV1& config) {
   const auto& s=config.scope;
   if (!config.directory || config.directory->range().scope!=s || s.trading_day>UINT32_MAX ||
       !contracts::TradingDayV1{1,1,static_cast<std::uint32_t>(s.trading_day)}.valid()) return {};
-  std::string key="GLC1";
+  const auto& c=config.strategy;
+  if (c.source!=strategy_sim::QuoteSourceV1{s.tenant_id,s.feed_id,s.feed_partition,s.feed_epoch} ||
+      c.account!=s.account_id || c.book!=s.book_id || c.venue!=s.venue_id ||
+      c.instrument!=s.instrument_id || c.max_sequence!=config.directory->range().max_quote ||
+      (c.side!=contracts::Side::Buy && c.side!=contracts::Side::Sell) || c.threshold_ticks<=0 ||
+      c.max_sequence>UINT64_MAX-c.intent_id_base) return {};
+  // The scope and directory already encode source, account and max sequence.
+  // A previous GLC1 receipt cannot establish the missing strategy terms.
+  std::string key="GLC2";
   for (const Word field:{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
                          s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,
-                         s.feed_partition,s.feed_epoch,config.max_lots,config.deployment_id}) {
+                         s.feed_partition,s.feed_epoch,config.max_lots,config.deployment_id,
+                         Word(c.side),Word(c.threshold_ticks),c.lots,c.intent_id_base,c.max_age_ns}) {
     if (!field) return {};
     for (int shift=56;shift>=0;shift-=8) key.push_back(static_cast<char>(field>>shift));
   }
   if (config.directory->range().pooled!=bool(config.parents) ||
-      (config.parents && !config.parents->fits_fixed_orders(*config.directory))) return {};
+      (config.parents && !config.parents->fits(*config.directory,c.lots))) return {};
   key.append(config.directory->binding());
   if (config.parents) key.append(config.parents->binding());
   return key;
@@ -53,7 +62,8 @@ std::optional<LeasedCounterV1::Anchor> LeasedCounterV1::provision(
 LeasedCounterV1::LeasedCounterV1(const LeasedCounterConfigV1& config,Anchor id,
                                  std::size_t orders,std::size_t facts)
     :path_(config.path),anchor_(id),deployment_id_(config.deployment_id),binding_(binding(config)),
-     directory_(config.directory),parents_(config.parents),references_(directory_ ? directory_->range().slots : 0),
+     strategy_(config.strategy),directory_(config.directory),parents_(config.parents),
+     references_(directory_ ? directory_->range().slots : 0),
      controller_(std::this_thread::get_id()),generation_(local_generation()),
      end_(config.scope,config.max_lots,orders,facts) {}
 
@@ -95,7 +105,7 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut
 SimulatedCounterV1* LeasedCounterV1::prepare(const CounterAuthorityV1& a) noexcept {
   if (!control() || observed_term_ || !a.receiver_restart || !a.strategy_directory ||
       bool(parents_)!=bool(a.parent_allocation) || (parents_ && *parents_!=*a.parent_allocation) ||
-      *directory_!=*a.strategy_directory) return nullptr;
+      strategy_!=a.strategy || *directory_!=*a.strategy_directory) return nullptr;
   const auto& proof=*a.receiver_restart;
   const auto before=end_.cut();
   if (!before || before->isolated || before->term || before->facts ||
@@ -160,9 +170,24 @@ CounterDispatchV1 LeasedCounterV1::try_command(const Channel& channel,Word term,
   reference=0;
   if (!local() || !directory_) return CounterDispatchV1::Fenced;
   if (!directory_->matches(command,original,parents_.get())) return CounterDispatchV1::Rejected;
-  const auto slot=command.plan.order_id-directory_->range().first_order;
+  const auto& range=directory_->range();
+  if (command.kind==MemoryRouteKindV1::Submit) {
+    const auto& p=command.plan;
+    // matches() bounded the sequence. Provisioning checked the entire
+    // intent range for overflow, including the last authorized quote.
+    if (p.intent_id!=strategy_.intent_id_base+command.quote_sequence ||
+        p.side!=strategy_.side || p.limit_price_ticks!=strategy_.threshold_ticks ||
+        p.lots!=strategy_.lots || timing.max_age_ns!=strategy_.max_age_ns)
+      return CounterDispatchV1::Rejected;
+  } else if (command.event_id>=range.first_event &&
+             command.event_id-range.first_event<range.slots) {
+    // The owner reserves the full submit interval before replay. Allow
+    // retry with a valid cancel ID even when new orders are isolated.
+    return CounterDispatchV1::Rejected;
+  }
+  const auto slot=command.plan.order_id-range.first_order;
   const auto result=end_.dispatch(channel,term,source,command,timing,now_ns,&references_[slot],
-                                  original,&directory_->range());
+                                  original,&range);
   if (result==CounterDispatchV1::Applied) reference=original;
   return result;
 }
