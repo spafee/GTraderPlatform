@@ -213,7 +213,7 @@ void compare_recovery_contracts() {
 
     auto owner=f.session();
     SimulatedCounterV1 venue(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     // A query has no private risk token. It must derive both tokens from
     // the independent issued order sequence, even if query rows are reversed.
@@ -398,7 +398,7 @@ void numbered_queries_recover_slots_and_quote_gaps() {
     }
     auto next=b.session();
     SimulatedCounterV1 venue(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     const auto result=claim.restore(next,q,nullptr,&venue);
     const bool ok=expected==Recovery::Ready;
@@ -669,7 +669,7 @@ void recover_strategy_fills_after_a_lost_batch_ack() {
 void superseding_grant_cannot_reassign_existing_fills() {
   StrategyFixture foreign;
   auto denied=foreign.session();
-  CounterSendFenceV1 unused(scope,42);
+  CounterSendFenceV1 unused(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 empty(scope,12,64,512);
   CounterRecoveryV1 view(foreign.control,unused);
   assert(view.restore(denied,foreign.snapshot,nullptr,&empty)==Recovery::ScopeMismatch);
@@ -683,7 +683,7 @@ void superseding_grant_cannot_reassign_existing_fills() {
   StrategyFixture a;
   original_login(a);
   auto owner=a.session();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,12,64,512);
   CounterRecoveryV1 first(a.control,sender);
   assert(first.restore(owner,a.snapshot,nullptr,&venue)==Recovery::Ready && owner.retire_gateway());
@@ -799,7 +799,7 @@ void enumerated_queries_require_a_closed_original_session() {
     }
     auto owner=f.session();
     SimulatedCounterV1 venue(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     const auto result=claim.restore(owner,q,nullptr,&venue);
     const auto permit=claim.receiver_permit();
@@ -1083,7 +1083,7 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
         if (missing==1) other.control.missing_originals.reset();
         if (missing==2) other.control.old_sender_isolated=false;
         if (missing==3) other.snapshot.ends[0].complete=false;
-        CounterSendFenceV1 sender(scope,42);
+        CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
         SimulatedCounterV1 venue(scope,12,64,512);
         CounterRecoveryV1 blocked(other.control,sender);
         auto fresh=other.session();
@@ -1297,7 +1297,7 @@ void zero_cash_and_free_trading_require_explicit_terms() {
     if (missing==1) f.control.opening.balance={};
     if (missing==2) f.control.fee_per_lot={};
     auto owner=f.session();
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     SimulatedCounterV1 venue(scope,12,64,512);
     CounterRecoveryV1 claim(f.control,sender);
     const auto result=claim.restore(owner,f.snapshot,nullptr,&venue);
@@ -1397,7 +1397,7 @@ void sealed_cancellation_does_not_block_a_different_live_cancel(SealedConflict f
   f.snapshot.funds=CounterFundsV1{130,77,20,30,0,3,2};
   auto next=f.session();
   SimulatedCounterV1 venue(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(next,f.snapshot,nullptr,&venue)==Recovery::Ready);
   const auto old=claim.known_fill(f.snapshot.account,f.snapshot.trades.back());
@@ -1452,7 +1452,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
   Fixture f;
   auto owner=f.session();
   SimulatedCounterV1 venue(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(owner,f.snapshot,nullptr,&venue)==Recovery::Ready);
   const auto count=venue.facts().size();
@@ -1517,7 +1517,7 @@ void consecutive_takeovers_do_not_reuse_a_send_epoch() {
   Fixture a,b;
   auto first=a.session(),second=b.session();
   SimulatedCounterV1 one(scope,12,64,512),two(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(a.control,sender);
   assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
   const auto reject=[&](std::uint64_t previous,std::uint64_t grant) {
@@ -1586,7 +1586,7 @@ void settlement_is_final_and_pinned_across_handoffs() {
   };
   Fixture f;
   adjusted(f);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   auto first=f.session();
   SimulatedCounterV1 one(scope,12,64,512);
   CounterRecoveryV1 claim(f.control,sender);
@@ -1643,7 +1643,7 @@ void pending_requests_cannot_hide_independent_disputes() {
   for (bool cancel:{false,true}) for (auto issue:{Case::Total,Case::Proof,Case::Settled,
                                                  Case::Pending,Case::Duplicate,Case::Consistent}) {
     Fixture a,b;
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -1694,7 +1694,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
   // No sidecar or report. The command may have reached the receiver, or
   // both endpoints may already have gone away with a pending delivery.
   for (int mode=0;mode<3;++mode) for (bool cancel:{false,true}) {
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     {
       Fixture a;
       auto first=a.session();
@@ -1759,7 +1759,7 @@ void a_silent_quote_also_advances_the_handoff_barrier() {
   Fixture f;
   auto owner=f.session();
   SimulatedCounterV1 one(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(owner,f.snapshot,nullptr,&one)==Recovery::Ready);
   auto quiet=f.quote(5);
@@ -1801,7 +1801,7 @@ void generation_peak(std::size_t count,bool measure) {
     orders[i]={1,902+i,1,10,7,99,8,buy};
     slots[i]={301+i,0,0,902+i,1,802+i,86+i};
   }
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   std::unique_ptr<InMemoryExecutionV1> prior;
   std::unique_ptr<SimulatedCounterV1> prior_venue;
   MemoryReceiverPermitV1 stale;
@@ -1899,7 +1899,7 @@ void generation_peak(std::size_t count,bool measure) {
 
 void verified_fills_survive_a_failed_endpoint_bind() {
   for (bool previous:{true,false}) {
-    CounterSendFenceV1 sender(scope,previous ? 42 : 43);
+    CounterSendFenceV1 sender(scope,previous ? 42 : 43,CounterSendFenceV1::OriginalIssuer{});
     Fixture a;
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
@@ -1963,7 +1963,7 @@ void replay_dispute_during_binding_stays_with_its_source_until_retry() {
     Fixture f;
     auto first=f.session();
     SimulatedCounterV1 one(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(f.control,sender);
     assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
     assert(first.retire_gateway());
@@ -2017,7 +2017,7 @@ void retain_late_fills_and_external_identity_until_handoff() {
   Fixture f;
   auto first=f.session();
   SimulatedCounterV1 one(scope,12,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
   const auto old=claim.known_fill(f.control.account,f.snapshot.trades.front());
@@ -2107,7 +2107,7 @@ void retain_late_fills_and_external_identity_until_handoff() {
 }
 
 void settled_cancellation_and_extended_keys_survive_relogin() {
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   const auto prepare=[](Fixture& f) {
     cover_request(f,true);
     f.snapshot.trades.front().trade_id="0123456789";
@@ -2143,7 +2143,7 @@ void short_ids_cannot_hide_a_change_in_the_issued_trade_rule() {
   for (bool decimal:{false,true}) {
     Fixture a,b,c;
     (decimal ? a : b).control.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -2227,7 +2227,7 @@ void previously_verified_local_evidence_cannot_disappear() {
   for (const auto count:{2u,11u}) {
     Fixture a;
     auto next=a.session();
-    CounterSendFenceV1 guard(scope,42);
+    CounterSendFenceV1 guard(scope,42,CounterSendFenceV1::OriginalIssuer{});
     {
       SimulatedCounterV1 venue(scope,12,64,512);
       const auto slots=venue.facts().data();
@@ -2252,7 +2252,7 @@ void previously_verified_local_evidence_cannot_disappear() {
     writer.join();
   }
   // Even the first failed bind has to remember an observed local prefix.
-  CounterSendFenceV1 retry(scope,42);
+  CounterSendFenceV1 retry(scope,42,CounterSendFenceV1::OriginalIssuer{});
   for (int i=0;i<4;++i) {
     Fixture a;
     auto next=a.session();
@@ -2265,7 +2265,7 @@ void previously_verified_local_evidence_cannot_disappear() {
     assert(bool(attempt.receiver_permit())==(i==3));
     if (i==3) assert(next.retire_gateway());
   }
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   {
     Fixture a;
     a.control.minimum_local_delivery=2;
@@ -2306,7 +2306,7 @@ void independent_archive(const std::filesystem::path& path) {
   // Observing seven local rows pins their identity. It cannot upgrade
   // the six independently confirmed rows to seven on a later request.
   for (const bool failed:{false,true}) {
-    CounterSendFenceV1 sender(scope,43);
+    CounterSendFenceV1 sender(scope,43,CounterSendFenceV1::OriginalIssuer{});
     for (int n=0;n<3;++n) {
       Fixture f;
       advance(f);
@@ -2327,9 +2327,9 @@ void independent_archive(const std::filesystem::path& path) {
     }
   }
   enum Case { CountOnly,Changed,Self,Short,WrongScope,WrongAccount,WrongEpoch,MissingLocal,
-              FewerCertified,Conflict,Fresh,Partial,Longer };
+              FewerCertified,Conflict,Fresh,Partial,Longer,DifferentOriginal,MissingOriginal };
   for (auto test:{CountOnly,Changed,Self,Short,WrongScope,WrongAccount,WrongEpoch,MissingLocal,
-                  FewerCertified,Conflict,Fresh,Partial,Longer}) {
+                  FewerCertified,Conflict,Fresh,Partial,Longer,DifferentOriginal,MissingOriginal}) {
     Fixture f;
     advance(f);
     extra_lot(f);
@@ -2352,7 +2352,15 @@ void independent_archive(const std::filesystem::path& path) {
       if (test==Longer) a.minimum_local_delivery=6;
     }
     if (test==Conflict) f.snapshot.trades.back().price_ticks=98;
-    CounterSendFenceV1 fresh(scope,43);
+    // A replacement issuer with no local disk must pin the actual ordered
+    // originals, including the last confirmed item.
+    CounterControllerCutV1 receipt{scope,a.account,43,a.cut,a.last_quote,a.quote_barrier,
+        a.receiver_barrier_ns,a.issued_strategy_binding,a.issued_parent_binding,
+        std::vector<MemoryRouteFactV1>{rows.begin(),rows.end()},{}};
+    if (test==Longer || test==FewerCertified) receipt.confirmed->pop_back();
+    if (test==DifferentOriginal) ++receipt.confirmed->back().event_id;
+    if (test==MissingOriginal) a.confirmed_delivery.reset();
+    CounterSendFenceV1 fresh(scope,43,CounterSendFenceV1::RebuiltIssuer{std::move(receipt)});
     CounterRecoveryV1 claim(a,fresh);
     auto owner=f.session();
     SimulatedCounterV1 venue(scope,12,64,512);
@@ -2404,7 +2412,7 @@ void live_acks_survive_a_second_takeover(bool partial,bool failed_before_ack) {
   char directory[]="/tmp/gt337-live-acks-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   const auto attempt=[&](const char* file,Recovery expected) {
     Fixture b;
     advance(b);
@@ -2497,7 +2505,7 @@ void takeover_does_not_wait_for_unconfirmed_storage() {
   char directory[]="/tmp/gt337-stalled-handoff-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   Fixture a,b;
   auto first=a.session();
   SimulatedCounterV1 one(scope,12,64,512);
@@ -2563,7 +2571,7 @@ void pending_commands_keep_their_delivery_order(bool cancel_first,std::size_t re
   char directory[]="/tmp/gt337-pending-acks-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   Fact sent{},cancel{};
   {
     Fixture a;
@@ -2633,7 +2641,7 @@ void pending_commands_keep_their_delivery_order(bool cancel_first,std::size_t re
 
 void private_terms_cannot_override_query_authority() {
   Fixture f;
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 wrong(scope,12,64,512,CounterFundingV1{1,100,2});
   auto owner=f.session();
   CounterRecoveryV1 claim(f.control,sender);
@@ -2664,7 +2672,7 @@ void inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch() {
         a->snapshot.funds=CounterFundsV1{132,132,0,0,0,0,0};
       }
     }
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto owner=f.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(f.control,sender);
@@ -2736,7 +2744,7 @@ void numbered_cancel_and_allocation_failures() {
     a.final_cancel_rejections->by_request.at(991).client=q.orders.front().client;
     q.trades.back().order_ref=q.orders.front().client.order_ref;
     auto owner=f.session();
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     SimulatedCounterV1 venue(scope,12,64,512);
     CounterRecoveryV1 claim(a,sender);
     RestoreAllocations allocations{0,0,fail_at};
@@ -2763,7 +2771,7 @@ void confirmed_cancel_rejection_preserves_the_request() {
   std::ranges::reverse(f.requests);
   std::ranges::reverse(f.snapshot.trades);
   auto next=f.session();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,12,64,512);
   CounterRecoveryV1 claim(f.control,sender);
   assert(claim.restore(next,f.snapshot,nullptr,&venue)==Recovery::Ready);
@@ -2828,7 +2836,7 @@ void reject_unmatched_cancel_outcomes() {
       case 9: ++f.snapshot.funds->available; break;
       case 10: f.requests.front().cancel_request_id=991; ++f.control.request_count; break;
     }
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     deny_successor(f,sender);
   }
 }
@@ -2855,7 +2863,7 @@ void cancel_denials_require_independent_coverage() {
     }
     auto cold=f.session();
     SimulatedCounterV1 venue(scope,12,64,512);
-    CounterSendFenceV1 sender(scope,a.retired_epoch);
+    CounterSendFenceV1 sender(scope,a.retired_epoch,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     const auto result=claim.restore(cold,q,nullptr,&venue);
     if (change==Reverified) {
@@ -2877,7 +2885,7 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
   enum class History { AttemptOnly,Confirmed,NoAttempt };
   for (auto outcome:{History::AttemptOnly,History::Confirmed,History::NoAttempt}) {
     Fixture a;
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     auto first=a.session();
     SimulatedCounterV1 one(scope,12,64,512);
     CounterRecoveryV1 claim(a.control,sender);
@@ -2965,7 +2973,7 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
           scope,q.control.account,43,prefix,disk.facts().first(prefix)});
       auto cold=q.session();
       SimulatedCounterV1 venue(scope,12,64,512);
-      CounterSendFenceV1 issuer(scope,43);
+      CounterSendFenceV1 issuer(scope,43,CounterSendFenceV1::OriginalIssuer{});
       CounterRecoveryV1 recovered(q.control,issuer);
       for (std::size_t i=local.facts().size();i<prefix;++i) assert(local.append(disk.facts()[i]));
       const auto status=recovered.restore(cold,q.snapshot,&local,&venue);
