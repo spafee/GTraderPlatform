@@ -169,7 +169,18 @@ CounterDispatchV1 LeasedCounterV1::try_command(const Channel& channel,Word term,
   runtime::HotPathIoScopeV1 hot;
   reference=0;
   if (!local() || !directory_) return CounterDispatchV1::Fenced;
-  if (!directory_->matches(command,original,parents_.get())) return CounterDispatchV1::Rejected;
+  // Even a business rejection must reach the receiver turn. Only the
+  // current sender for this scope can advance the trusted clock there.
+  auto* slot=matching_reference(command,original,timing);
+  const auto result=end_.dispatch(channel,term,source,command,timing,now_ns,slot,
+                                  original,&directory_->range());
+  if (result==CounterDispatchV1::Applied) reference=original;
+  return result;
+}
+
+LeasedCounterV1::Word* LeasedCounterV1::matching_reference(
+    const MemoryRouteFactV1& command,Word original,const MemoryDispatchTimeV1& timing) noexcept {
+  if (!directory_->matches(command,original,parents_.get())) return nullptr;
   const auto& range=directory_->range();
   if (command.kind==MemoryRouteKindV1::Submit) {
     const auto& p=command.plan;
@@ -178,18 +189,14 @@ CounterDispatchV1 LeasedCounterV1::try_command(const Channel& channel,Word term,
     if (p.intent_id!=strategy_.intent_id_base+command.quote_sequence ||
         p.side!=strategy_.side || p.limit_price_ticks!=strategy_.threshold_ticks ||
         p.lots!=strategy_.lots || timing.max_age_ns!=strategy_.max_age_ns)
-      return CounterDispatchV1::Rejected;
+      return nullptr;
   } else if (command.event_id>=range.first_event &&
              command.event_id-range.first_event<range.slots) {
     // The owner reserves the full submit interval before replay. Allow
     // retry with a valid cancel ID even when new orders are isolated.
-    return CounterDispatchV1::Rejected;
+    return nullptr;
   }
-  const auto slot=command.plan.order_id-range.first_order;
-  const auto result=end_.dispatch(channel,term,source,command,timing,now_ns,&references_[slot],
-                                  original,&range);
-  if (result==CounterDispatchV1::Applied) reference=original;
-  return result;
+  return &references_[command.plan.order_id-range.first_order];
 }
 
 CounterDispatchV1 LeasedCounterV1::try_report(const MemoryScopeV1& source,
