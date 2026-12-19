@@ -288,8 +288,9 @@ class CounterRecoveryV1 {
   std::atomic<bool> ready_{};
 public:
   explicit CounterRecoveryV1(CounterAuthorityV1& authority) :authority_(authority) {}
-  // Required for binding a new endpoint. A query-only projection never
-  // receives a permit or consumes a sender generation.
+  // This overload requires a new endpoint at restore. For an independent
+  // snapshot use the authority-only overload, which cannot issue a permit
+  // or consume a sender generation.
   CounterRecoveryV1(CounterAuthorityV1& authority,CounterSendFenceV1& sender)
       :authority_(authority),sender_(&sender) {}
   // A missing file is a caller-declared absence of local evidence. An

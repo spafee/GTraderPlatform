@@ -90,6 +90,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
       venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum) return {};
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
                                                slots_.size(),session_->reports.size());
+  link->routes=session_->routes;
   if (directory && directory->range().pooled!=bool(parents)) return {};
   if (parents && (!directory || !parents->fits(*directory,session_->strategy.lots)))
     return {};
@@ -122,6 +123,8 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
   } else if (!venue.reserve_blank(slots_.size(),slots_.size()*(session_->strategy.lots+4))) return {};
   link->last_quote=session_->quote_base;
   link->quote_barrier=session_->quote_barrier;
+  // Preserve the floor even if this generation never binds a receiver.
+  link->receiver_ns.store(venue.receiver_ns_,std::memory_order_relaxed);
   venue.quote_barrier_=session_->quote_barrier;
   session_->dense=link->directory && link->directory->range().dense;
   link->facts=venue.storage_;
@@ -185,8 +188,9 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
   request={};
   if (!on_owner_thread()) return Status::WrongThread;
   if (session_ && session_->query_only) return Status::Unavailable;
+  const Fact* original=nullptr;
   const auto execute=[&] {
-    if (!quote) return cancel(now_or_plan,id,request);
+    if (!quote) return cancel(now_or_plan,id,request,original);
     // Check the next child only for a new trading decision. A quiet or
     // repeated quote must not require a new parent or consume its slot.
     const auto* link=session_ ? session_->gateway.get() : nullptr;
@@ -243,9 +247,17 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
     if (send && quote)
       timing={quote->exchange_time_ns,quote->receive_time_ns,now_or_plan,
               session_->strategy.max_age_ns};
-    if (send ? (link.requests.emplace_reserved(request,timing)!=Queue::Ok ||
-                link.requests.publish_reserved()!=Queue::Ok)
-             : link.requests.abort_reserved()!=Queue::Ok) {
+    const auto enqueue=[&] {
+      // The owner never reuses a route. Only its immutable submit crosses
+      // threads, never the mutable status, balances or cancel state.
+      if (quote) original=&(*session_->routes)[next_slot_-1].order.submit;
+      if (!original || link.issued>=link.commands.size()) return false;
+      auto& command=link.commands[link.issued++];
+      command={original,request.cancel_request_id,timing};
+      return link.requests.emplace_reserved(&command)==Queue::Ok &&
+             link.requests.publish_reserved()==Queue::Ok;
+    };
+    if (send ? !enqueue() : link.requests.abort_reserved()!=Queue::Ok) {
       link.turn.store(Turn::Lost);
       session_->isolated=true;
       request={};
@@ -286,14 +298,23 @@ SimulatedCounterV1::Receive SimulatedCounterV1::try_receive(std::uint64_t now_ns
 SimulatedCounterV1::Receive SimulatedCounterV1::receive_owned(std::uint64_t now_ns,
     Fact& received,std::uint64_t* reference,MemoryDispatchTimeV1* origin,
     std::uint64_t last_quote,bool isolated) noexcept {
-  if (!gateway_ || !gateway_->on_receiver() || !gateway_->sender_alive.load() ||
-      gateway_->turn.load()==Turn::Lost) return Receive::Rejected;
-  observe(now_ns);
-  const auto* item=gateway_->requests.front().value;
-  if (!item) return Receive::Empty;
+  if (!gateway_ || !gateway_->on_receiver() || !gateway_->sender_alive.load())
+    return Receive::Rejected;
+  const auto phase=gateway_->turn.load();
+  if (phase==Turn::Lost) return Receive::Rejected;
+  // Only drained links can retire. A stale poll must not move the floor
+  // after retirement, including while the next bind is being retried.
+  if (phase==Turn::Retired || phase==Turn::Closed) return Receive::Empty;
+  if (now_ns>receiver_ns_) {
+    observe(now_ns);
+    if (gateway_->query_bound) gateway_->receiver_ns.store(now_ns,std::memory_order_release);
+  }
+  const auto* head=gateway_->requests.front().value;
+  if (!head) return Receive::Empty;
+  const auto* item=*head;
   if (bool(gateway_->directory)!=bool(reference)) return Receive::Rejected;
   auto& link=*gateway_;
-  const auto request=item->fact;
+  const auto request=item->fact();
   const auto timing=item->timing;
   // A later quote can already have advanced the producer's feed watermark.
   // Check the immutable time of this offer, never that moving watermark.

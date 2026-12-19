@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
+#include <gtrader/execution_projection/in_memory_execution_v1.hpp>
 #include <gtrader/execution_projection/memory_route_fact_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
@@ -25,11 +26,25 @@ struct MemoryGatewayV1 {
   std::uint64_t receiver{};
   std::atomic<bool> sender_alive{true};
   const std::thread::id sender{std::this_thread::get_id()};
+  // An order's original submit is immutable. Retain the slots through
+  // teardown, including requests the receiver did not manage to take.
+  using Route=InMemoryExecutionV1::Session::Route;
+  std::shared_ptr<const std::vector<Route>> routes;
   struct Request {
-    MemoryRouteFactV1 fact;
+    const MemoryRouteFactV1* submit{};
+    std::uint64_t cancel{};
     MemoryDispatchTimeV1 timing;
+    [[nodiscard]] MemoryRouteFactV1 fact() const noexcept {
+      if (!cancel) return *submit;
+      return {0,MemoryRouteKindV1::CancelRequest,submit->plan,submit->quote_sequence,
+              0,cancel,0,cancel};
+    }
   };
-  runtime::BoundedSpscQueueV1<Request> requests;
+  // Each slot can submit and cancel once. Keep the command order even
+  // when its sidecar record reaches storage before the venue receives it.
+  std::vector<Request> commands;
+  std::size_t issued{};
+  runtime::BoundedSpscQueueV1<const Request*> requests;
   // Sender writes the slot once before publishing the queue entry. The
   // consumer only reads that immutable slot after acquiring the entry.
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
@@ -40,11 +55,17 @@ struct MemoryGatewayV1 {
   std::atomic<Turn> turn{Turn::Idle};
   // Single writer under Offering. Read only after retirement or shutdown.
   std::uint64_t last_quote{},quote_barrier{};
+  // Receiver time is independent of the sender's feed cutoff. Empty
+  // polls can overlap retirement, so the cold successor reads an atomic.
+  static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+  std::atomic<std::uint64_t> receiver_ns{};
   // Acquire published before reading either the reference or its payload.
   // No slot is reused within a session.
   std::shared_ptr<const std::vector<MemoryRouteFactV1>> facts;
   std::vector<std::size_t> report_slots;
   std::atomic<std::size_t> published{};
+  // Only the storage worker writes this, once per verified batch.
+  std::atomic<std::uint64_t> verified{};
   // Receiver and owner use their exclusive turn. A rejected post-cut
   // report stays with its source and never occupies a publication slot.
   bool query_bound{};
@@ -54,7 +75,8 @@ struct MemoryGatewayV1 {
 
   MemoryGatewayV1(std::uint64_t session,std::uint64_t initial,
                   std::size_t orders,std::size_t report_count)
-      :identity(session),initial_event(initial),requests(orders*2),report_slots(report_count) {}
+      :identity(session),initial_event(initial),commands(orders*2),requests(orders*2),
+       report_slots(report_count) {}
 
   [[nodiscard]] bool on_receiver() const noexcept {
     return receiver && receiver==local_receiver;

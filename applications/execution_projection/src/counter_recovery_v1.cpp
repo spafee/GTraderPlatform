@@ -474,12 +474,29 @@ struct CounterSendFenceV1::Grant {
   }
 
   bool prefix_matches(const Session& next,bool supplied) const {
-    if (!verified_prefix) return true;
-    if (!supplied || next.prefix_size<*verified_prefix) return false;
-    for (std::size_t i=0;i<*verified_prefix;++i) {
-      const auto& expected=unbound ? (*unbound)[i] : (*link->facts)[i];
-      if (expected!=(*next.prefix)[i]) return false;
+    if (verified_prefix) {
+      if (!supplied || next.prefix_size<*verified_prefix) return false;
+      const auto& initial=unbound ? *unbound : *link->facts;
+      for (std::size_t i=0;i<*verified_prefix;++i)
+        if (initial[i]!=(*next.prefix)[i]) return false;
     }
+    if (!link) return true;
+    // The retired generation can still drain during a failed bind. At a
+    // successful handoff this load separates its verified batches from
+    // later, independent archival writes. Never wait on a sync in progress.
+    const auto through=link->verified.load(std::memory_order_acquire);
+    if (through>next.prefix_size || through>link->facts->size()) return false;
+    std::size_t i=unbound ? 0 : verified_prefix.value_or(0);
+    for (;i<through && (*link->facts)[i].event_id;++i)
+      if ((*link->facts)[i]!=(*next.prefix)[i]) return false;
+    if (i>=through) return true;
+    // An abruptly lost receiver may never have copied the last commands.
+    // No report can overtake them. Check the original FIFO order as well
+    // as the separately reconciled venue economics and per-route identity.
+    const auto pending=link->requests.pending();
+    if (pending>link->issued || through-i>pending) return false;
+    for (auto j=link->issued-pending;i<through;++j,++i)
+      if (link->commands[j].fact()!=(*next.prefix)[i]) return false;
     return true;
   }
 
@@ -667,6 +684,9 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
   } attempt{owner.healthy_,owner.session_->running};
   if (authority_.claimed_.test_and_set()) return Result::Claimed;
+  // A handoff must never silently become an independent snapshot. Only
+  // the endpoint path checks the preceding grant and its evolving bounds.
+  if (sender_ && !gateway && !receiver) return Result::Unavailable;
   const auto& a=authority_;
   auto& session=*owner.session_;
   // An issuer-bound endpoint must not carry a second, private fee policy.
@@ -796,9 +816,9 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     const auto prior=sender_->current_;
     auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session,projection_);
     if (local) grant->verified_prefix=session.prefix_size;
-    if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
     Handoff handoff(prior ? prior->link.get() : nullptr);
     if (!handoff.close()) return Result::Claimed;
+    if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
     if (prior && !prior->covered_by(model,session,*grant)) return Result::StateMismatch;
     // The issuer fixes which ledger to use. Only a successful acquisition
     // establishes a new minimum term. A failed guess must not advance it.
@@ -820,6 +840,8 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       }
     }
     if (!staging.target) return Result::Unavailable;
+    if (prior && prior->link)
+      counter.receiver_ns_=std::max(counter.receiver_ns_,prior->link->receiver_ns.load(std::memory_order_acquire));
     const auto permit=owner.connect_gateway(counter,true,a.strategy_directory,std::move(references),parents_);
     if (!permit) return Result::Unavailable;
     if (a.parent_continuation) {

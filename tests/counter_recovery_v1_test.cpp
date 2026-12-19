@@ -2290,6 +2290,240 @@ void previously_verified_local_evidence_cannot_disappear() {
   std::filesystem::remove_all(path);
 }
 
+// A writer may first join after cold startup, or extend an existing prefix.
+// Independent queries can recover the same economics with a different report
+// order. The same issuer must also preserve the exact acknowledged delivery.
+void live_acks_survive_a_second_takeover(bool partial,bool failed_before_ack) {
+  using Step=MemorySidecarStepV1;
+  char directory[]="/tmp/gt337-live-acks-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory);
+  CounterSendFenceV1 sender(scope,42);
+  const auto attempt=[&](const char* file,Recovery expected) {
+    Fixture b;
+    advance(b);
+    extra_lot(b);
+    auto next=b.session();
+    SimulatedCounterV1 venue(scope,12,expected==Recovery::Unavailable?1:64,512);
+    CounterRecoveryV1 claim(b.control,sender);
+    if (file) {
+      MemorySidecarV1 log(path/file,scope,Mode::RecoverExisting);
+      assert(log.healthy());
+      assert(claim.restore(next,b.snapshot,&log,&venue)==expected);
+    } else assert(claim.restore(next,b.snapshot,nullptr,&venue)==expected);
+    if (expected!=Recovery::Ready) {
+      assert(!claim.receiver_permit() && !next.healthy() && venue.facts().empty());
+      assert(!next.pending() && !claim.account_cut(b.snapshot.account));
+    } else {
+      assert(claim.receiver_permit() && next.delivered()==7 && !next.pending());
+      assert(next.position_lots()==6 && next.reserved_lots()==2);
+      assert(claim.replay_fill(next,b.control.account,b.snapshot.trades.back())==Status::Replay);
+      assert(next.retire_gateway());
+    }
+  };
+  if (partial) {
+    Fixture seed;
+    auto owner=seed.session();
+    CounterRecoveryV1 query(seed.control);
+    assert(query.restore(owner,seed.snapshot)==Recovery::Ready);
+    std::thread writer([&] {
+      MemorySidecarV1 log(path/"original",scope,Mode::CreateNew);
+      assert(log.consume_one(owner)==Step::Stored);
+    });
+    writer.join();
+  }
+  {
+    Fixture a;
+    auto first=a.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    if (partial) {
+      MemorySidecarV1 log(path/"original",scope,Mode::RecoverExisting);
+      assert(claim.restore(first,a.snapshot,&log,&venue)==Recovery::Ready);
+    } else assert(claim.restore(first,a.snapshot,nullptr,&venue)==Recovery::Ready);
+    assert(first.delivered()==(partial?1u:0u) && venue.facts().size()==6);
+    const Fact fill{0,Kind::Fill,venue.orders().back().submit.plan,3,6,880,'x',0,1,99};
+    std::thread receiver([&] {
+      assert(venue.bind_receiver(claim.receiver_permit()) && venue.record(scope,fill));
+    });
+    receiver.join();
+    assert(first.try_report(scope,fill)==Status::ReportApplied);
+    if (failed_before_ack) {
+      // A failed bind leaves the retired writer responsible for its stream.
+      assert(first.retire_gateway());
+      attempt(partial?"original":nullptr,Recovery::Unavailable);
+    }
+    std::thread writer([&] {
+      MemorySidecarV1 log(path/"original",scope,partial?Mode::RecoverExisting:Mode::CreateNew);
+      assert(log.consume_batch(first,7)==Step::Stored);
+      assert(first.delivered()==7 && !first.pending());
+      MemorySidecarV1 shorter(path/"short",scope,Mode::CreateNew);
+      MemorySidecarV1 changed(path/"changed",scope,Mode::CreateNew);
+      for (auto row:log.facts()) {
+        if (row.delivery_sequence<7) assert(shorter.append(row));
+        else {
+          assert(row.event_id==880 && row.execution_id=='x');
+          row.event_id=881;
+        }
+        assert(changed.append(row));
+      }
+      assert(shorter.facts().size()==6 && changed.facts().size()==7);
+    });
+    writer.join();
+    if (!failed_before_ack) assert(first.retire_gateway());
+  }
+  // The old owner, gateway and writer have all gone away. The authority
+  // provides no additional minimum, even on a retry after a failed bind.
+  for (bool retry:{false,true}) {
+    if (retry) attempt("original",Recovery::Unavailable);
+    attempt(nullptr,Recovery::PrefixConflict);
+    attempt("short",Recovery::PrefixConflict);
+    attempt("changed",Recovery::PrefixConflict);
+  }
+  attempt("original",Recovery::Ready);
+  std::filesystem::remove_all(path);
+}
+
+// The storage thread can still be in the first data sync when a retired
+// sender is replaced. Its queue stays drainable after the handoff.
+void takeover_does_not_wait_for_unconfirmed_storage() {
+  char directory[]="/tmp/gt337-stalled-handoff-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory)/"facts";
+  CounterSendFenceV1 sender(scope,42);
+  Fixture a,b;
+  auto first=a.session();
+  SimulatedCounterV1 one(scope,12,64,512);
+  CounterRecoveryV1 claim(a.control,sender);
+  assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
+  struct Stall {
+    std::binary_semaphore reached{0},resume{0};
+    static int sync(void* p,int fd) noexcept {
+      auto& s=*static_cast<Stall*>(p);
+      s.reached.release();
+      assert(s.resume.try_acquire_for(std::chrono::seconds(10)));
+      return ::fsync(fd);
+    }
+  } stall;
+  std::thread writer([&] {
+    MemorySidecarV1 log(path,scope,Mode::CreateNew,{&stall,nullptr,Stall::sync});
+    assert(log.consume_batch(first,6)==MemorySidecarStepV1::Stored);
+    assert(log.facts().size()==6);
+  });
+  assert(stall.reached.try_acquire_for(std::chrono::seconds(10)));
+  assert(!first.delivered() && first.pending()==6 && first.retire_gateway());
+  advance(b);
+  auto next=b.session();
+  SimulatedCounterV1 two(scope,12,64,512);
+  CounterRecoveryV1 successor(b.control,sender);
+  assert(successor.restore(next,b.snapshot,nullptr,&two)==Recovery::Ready);
+  Fact sent{};
+  assert(next.try_route(b.quote(5),109,sent)==Status::HandedOff);
+  std::thread receiver([&] {
+    Fact got{};
+    assert(two.bind_receiver(successor.receiver_permit()));
+    assert(two.try_receive(109,got)==Receive::Accepted && got==sent);
+    assert(two.try_receive(109,got)==Receive::Empty);
+  });
+  receiver.join();
+  assert(!first.delivered() && !next.delivered() && next.pending()==7);
+  stall.resume.release();
+  writer.join();
+  assert(first.delivered()==6 && !first.pending());
+  assert(!next.delivered() && next.pending()==7 && next.retire_gateway());
+
+  // A late acknowledgement belongs to the retired generation alone.
+  Fixture c;
+  advance(c);
+  ++c.control.retired_epoch;
+  ++c.control.exclusive_epoch;
+  ++c.control.cut;
+  for (auto& end:c.snapshot.ends) ++end.cut;
+  cover_request(c,false);
+  auto last=c.session();
+  SimulatedCounterV1 three(scope,12,64,512);
+  CounterRecoveryV1 third(c.control,sender);
+  assert(third.restore(last,c.snapshot,nullptr,&three)==Recovery::Ready);
+  assert(last.position_lots()==5 && last.reserved_lots()==7 && last.retire_gateway());
+  std::filesystem::remove_all(directory);
+}
+
+// One or both live commands reached storage while the receiver was idle.
+// Neither the gateway's six recovered rows nor the order of its plan slots
+// identifies the relative positions of these two confirmed commands.
+void pending_commands_keep_their_delivery_order(bool cancel_first,std::size_t received,
+                                               std::size_t confirmed) {
+  char directory[]="/tmp/gt337-pending-acks-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory);
+  CounterSendFenceV1 sender(scope,42);
+  Fact sent{},cancel{};
+  {
+    Fixture a;
+    auto first=a.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    assert(claim.restore(first,a.snapshot,nullptr,&venue)==Recovery::Ready);
+    if (cancel_first) assert(first.try_cancel(88,991,cancel)==Status::CancelRequested);
+    assert(first.try_route(a.quote(5),109,sent)==Status::HandedOff);
+    if (!cancel_first) assert(first.try_cancel(88,991,cancel)==Status::CancelRequested);
+    std::thread writer([&] {
+      MemorySidecarV1 log(path/"original",scope,Mode::CreateNew);
+      assert(log.consume_batch(first,confirmed)==MemorySidecarStepV1::Stored);
+    });
+    writer.join();
+    assert(first.delivered()==confirmed && first.pending()==8-confirmed && venue.facts().size()==6);
+    if (received) {
+      std::thread receiver([&] {
+        assert(venue.bind_receiver(claim.receiver_permit()));
+        for (std::size_t i=0;i<received;++i) {
+          Fact got{};
+          assert(venue.try_receive(109,got)==SimulatedCounterV1::Receive::Accepted);
+          assert(got==((i==0)==cancel_first ? cancel : sent));
+        }
+      });
+      receiver.join();
+    }
+    assert(first.retire_gateway()==(received==2));
+  }
+  MemorySidecarV1 original(path/"original",scope,Mode::RecoverExisting);
+  const auto facts=original.facts();
+  assert(facts.size()==confirmed && (facts[6].kind==Kind::CancelRequest)==cancel_first);
+  const auto attempt=[&](MemorySidecarV1& file,Recovery expected) {
+    Fixture b;
+    advance(b);
+    cover_request(b,true);
+    cover_request(b,false);
+    b.snapshot.position->frozen_margin=40;
+    b.snapshot.funds=CounterFundsV1{127,33,50,40,0,4,5};
+    auto next=b.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(b.control,sender);
+    assert(claim.restore(next,b.snapshot,&file,&venue)==expected);
+    if (expected==Recovery::Ready) {
+      assert(claim.receiver_permit() && next.delivered()==confirmed && next.pending()==10-confirmed);
+      assert(next.position_lots()==5 && next.reserved_lots()==4 && next.retire_gateway());
+    } else assert(!claim.receiver_permit() && !next.healthy() && venue.facts().empty());
+  };
+  MemorySidecarV1 shorter(path/"short",scope,Mode::CreateNew);
+  MemorySidecarV1 swapped(path/"swapped",scope,Mode::CreateNew);
+  for (const auto& fact:facts.first(6)) assert(shorter.append(fact) && swapped.append(fact));
+  attempt(shorter,Recovery::PrefixConflict);
+  auto seventh=cancel_first ? sent : cancel;
+  seventh.delivery_sequence=7;
+  assert(swapped.append(seventh));
+  if (confirmed==8) {
+    assert(shorter.append(facts[6]));
+    attempt(shorter,Recovery::PrefixConflict);
+    auto eighth=facts[6];
+    eighth.delivery_sequence=8;
+    assert(swapped.append(eighth));
+  }
+  attempt(swapped,Recovery::PrefixConflict);
+  attempt(original,Recovery::Ready);
+  std::filesystem::remove_all(path);
+}
+
 void private_terms_cannot_override_query_authority() {
   Fixture f;
   CounterSendFenceV1 sender(scope,42);
@@ -2704,6 +2938,12 @@ int main(int argc,char** argv) {
   settled_cancellation_and_extended_keys_survive_relogin();
   short_ids_cannot_hide_a_change_in_the_issued_trade_rule();
   previously_verified_local_evidence_cannot_disappear();
+  takeover_does_not_wait_for_unconfirmed_storage();
+  for (bool cancel_first:{false,true}) for (auto received:{0u,1u,2u})
+    for (auto confirmed:{7u,8u})
+      pending_commands_keep_their_delivery_order(cancel_first,received,confirmed);
+  for (bool partial:{false,true}) for (bool failed:{false,true})
+    live_acks_survive_a_second_takeover(partial,failed);
   private_terms_cannot_override_query_authority();
   inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch();
   confirmed_cancel_rejection_preserves_the_request();
