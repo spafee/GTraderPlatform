@@ -302,6 +302,10 @@ struct Interruption {
   std::size_t after{24000};
   std::size_t syncs{},prior{};
   Clock::time_point begin{},end{},drained{};
+  // The test driver brackets its samples using the writer's phase. Odd
+  // means data sync returned, even means all acknowledgements are visible.
+  // Comparing clocks across cores cannot establish this ordering.
+  std::atomic<std::size_t> phase{};
   static int sync(void* context,int fd) noexcept {
     auto& c=*static_cast<Interruption*>(context);
     ++c.syncs;
@@ -312,7 +316,10 @@ struct Interruption {
       c.end=Clock::now();
     }
     const int result=::fsync(fd);
-    if (observing) assert(observing->data.fd==fd);
+    if (observing) {
+      assert(observing->data.fd==fd && result==0);
+      c.phase.store(2*c.syncs-1,std::memory_order_release);
+    }
     return result;
   }
 };
@@ -321,6 +328,7 @@ struct Pulse {
   Ns due{},start{},done{},oldest{};
   std::size_t accepted{},delivered{},pending{},credits{},free{};
   Ns route_end{},report_begin{},report_end{};
+  std::size_t free_before{},free_after{},ack_before{},ack_after{};
 };
 
 // An opt-in capacity measurement. No elapsed-time threshold in unit tests.
@@ -359,10 +367,7 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
       const auto step=writer.consume_batch(owner,limit);
       if (trace) {
         if (step==Step::Stored) {
-          // The diagnostic upper bound is compared to observations on
-          // another core. Order the writer's release stores before reading
-          // the clock. Never add a wait or a fence on the trading thread.
-          std::atomic_thread_fence(std::memory_order_seq_cst);
+          pause.phase.store(2*pause.syncs,std::memory_order_release);
           observing->end=Clock::now();
           observing->first=pause.prior+1;
           observing->last=owner.delivered();
@@ -421,7 +426,9 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
     const auto status=owner.try_route(quote,quote.receive_time_ns+4,order);
     if (trace) p.route_end=elapsed(start,Clock::now());
     p.credits=owner.protected_slots();
+    if (trace) p.free_before=pause.phase.load(std::memory_order_acquire);
     const auto depth=owner.queued();
+    if (trace) p.free_after=pause.phase.load(std::memory_order_acquire);
     assert(depth+p.credits<=capacity);
     p.free=capacity-depth-p.credits;
     if (status==Status::HandedOff) {
@@ -440,7 +447,9 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
     assert(!owner.protected_slots() && owner.completed_commands()==accepted &&
            owner.remaining_quote_capacity()==count-i);
     p.accepted=accepted;
+    if (trace) p.ack_before=pause.phase.load(std::memory_order_acquire);
     p.delivered=owner.delivered();
+    if (trace) p.ack_after=pause.phase.load(std::memory_order_acquire);
     p.done=elapsed(start,Clock::now());
     assert(p.delivered<=2*accepted);
     p.pending=2*accepted-p.delivered;
@@ -450,6 +459,8 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
   offered.store(count+1);
   receiver.join();
   storage.join();
+  const auto joined=Clock::now();
+  assert(!trace || pause.phase.load()==2*pause.syncs);
   assert(!test::owner_allocations && !test::owner_deallocations);
   assert(!pause.milliseconds || pause.begin!=Clock::time_point{});
   assert(owner.retire_gateway() && owner.healthy() && !owner.sidecar_failed() &&
@@ -460,18 +471,22 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
   verify(path,venue,accepted);
   const auto bytes=std::filesystem::file_size(path)+std::filesystem::file_size(path.string()+".head");
   assert(bytes==324+236*2*accepted);
-  std::puts("mode,interval_ns,pause_begin_ns,pause_end_ns,capacity,high,low,syncs,verified_facts,bytes,drained_ns");
-  std::printf("%s,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%llu,%llu\n",mode.data(),interval,
+  std::printf("mode,interval_ns,pause_begin_ns,pause_end_ns,capacity,high,low,syncs,verified_facts,bytes,drained_ns%s\n",
+              trace ? ",joined_ns" : "");
+  std::printf("%s,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%llu,%llu",mode.data(),interval,
       pause.milliseconds ? elapsed(start,pause.begin) : 0,
       pause.milliseconds ? elapsed(start,pause.end) : 0,capacity,high,low,pause.syncs,
       2*accepted,static_cast<Ns>(bytes),elapsed(start,pause.drained));
+  if (trace) std::printf(",%llu",elapsed(start,joined));
+  std::putchar('\n');
   std::printf("tick,due_ns,start_ns,done_ns,accepted,delivered,pending,credits,free,oldest_ns%s\n",
-              trace ? ",route_end_ns,report_begin_ns,report_end_ns" : "");
+              trace ? ",route_end_ns,report_begin_ns,report_end_ns,free_before,free_after,ack_before,ack_after" : "");
   for (std::size_t i=0;i<count;++i) {
     const auto& p=samples[i];
     std::printf("%zu,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%llu",i+1,p.due,p.start,p.done,
         p.accepted,p.delivered,p.pending,p.credits,p.free,p.oldest);
-    if (trace) std::printf(",%llu,%llu,%llu",p.route_end,p.report_begin,p.report_end);
+    if (trace) std::printf(",%llu,%llu,%llu,%zu,%zu,%zu,%zu",p.route_end,p.report_begin,p.report_end,
+                           p.free_before,p.free_after,p.ack_before,p.ack_after);
     std::putchar('\n');
   }
   if (!trace) return;
