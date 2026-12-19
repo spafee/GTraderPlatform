@@ -699,7 +699,7 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
   const auto q=query(a);
   auto owner=session(f);
   SimulatedCounterV1 gateway(scope,8,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   const bool host=!prefix.empty();
   std::optional<MemorySidecarV1> evidence;
   if (host) {

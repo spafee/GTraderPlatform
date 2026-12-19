@@ -389,7 +389,7 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
   snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
   auto owner=session(f);
   SimulatedCounterV1 gateway(scope,8,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(authority,sender);
   MemoryReceiverPermitV1 permit;
   if (numbered && !prefix) {

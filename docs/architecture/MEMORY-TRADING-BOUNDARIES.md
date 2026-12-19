@@ -122,3 +122,11 @@ python3 -B tools/verify_sidecar_sync_v1.py normal.csv stall.csv tail.csv
 这些规则适用于本仓库的固定数量、同账户、同交易日模拟。授权由受信任的独立调用方提供。若控制器也丢失，必须由独立来源保留和证明原授权、不可推导的分摊以及行情截止点。一个柜台的账户合计、同一主机上的文件和单次重启测试都不能代替这些证据。改变母单目标或重新拆分撤余需要另行制定计划，本路径不支持直接替换。
 
 复核使用 `ctest --test-dir build -R 'counter_(parent|dense|allocation)' --output-on-failure`。Linux 构建完成后，用 `python3 -B tools/check_receiver_restart_v1.py build/gtrader_counter_dense_recovery_v1_test build/gtrader_counter_parent_resume_v1_test build/gtrader_leased_counter_v1_test` 同时检查普通和母单重启、直接租约接收、迟到成交与不明确分摊的交易线程，包含故意打开文件的反例。
+
+### 原控制器和本机流水同时丢失
+
+模拟发送权的签发方须明确选择构造方式。原签发方用 `CounterSendFenceV1::OriginalIssuer{}`，保留其既有的跨代检查。新建控制器用 `RebuiltIssuer`，并从独立来源取得同一闭合切面的 `CounterControllerCutV1`。这次调整要求旧调用方显式选择身份。不得用原签发方标签绕过缺失的独立记录。
+
+独立记录按值保留账户与范围、原发送代、切面、原策略和母单计划绑定、最后行情序号、行情截止和接收时钟。每笔不能整比例推导的成交都要保留原始成交及其分摊。已确认交付前缀要保留每一行及顺序，并与独立交付归档逐行核对。明确空前缀可以使用，未知前缀无法取得发送权。即使账户合计不变，调换两笔成交归属、替换等长前缀或改动截止点也会拒绝接管。最后一次网关绑定失败仍保留原记录供重试，首次成功后交给现有跨代检查。
+
+这是冷恢复时的模拟接口。信任调用方正确区分签发方并提供可信原件，本次没有实现异机保管、签发方身份认证或跨机排他。测试中从独立夹具提供原件，新控制器可以在没有本机流水时恢复七条已确认事实，保持本地交付进度为零，后续写入仍需单独确认。

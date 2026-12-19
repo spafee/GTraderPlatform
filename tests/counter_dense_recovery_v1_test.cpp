@@ -428,7 +428,7 @@ void restart_denials(const LeasedCounterConfigV1& config,LeasedCounterV1::Anchor
     // The receiver must fit the recovered cut and the complete future gateway budget.
     const auto facts=change==ShortCapacity ? 9U : change==ShortFacts ? 511U : 512U;
     LeasedCounterV1 end(cfg,id,change==ShortOrders ? 63U : 64U,facts);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(f.a,sender);
     SimulatedCounterV1 gateway(scope,4,64,512);
     auto owner=f.owner();
@@ -512,7 +512,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
           id.device,id.inode,55,1,52,true});
       Receiver attempt(change==AuthorityOnly ? config : altered,id,64,512);
       auto cold=other.owner();
-      CounterSendFenceV1 fence(scope,42);
+      CounterSendFenceV1 fence(scope,42,CounterSendFenceV1::OriginalIssuer{});
       CounterRecoveryV1 rejected(other.a,fence);
       assert(rejected.restore(cold,other.q,nullptr,nullptr,&attempt)!=Recovery::Ready);
       assert(!cold.healthy() && !rejected.receiver_permit() && !rejected.recovered_channel());
@@ -524,7 +524,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
   f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});
   Receiver end(config,id,64,512);
   auto owner=f.owner();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.a,sender);
   if (!enumerate) {
     // Correct an overstated lease term without discarding the checked prefix.
@@ -600,7 +600,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     competing.a.receiver_restart=second_grant;
     auto other=competing.owner();
     Receiver blocked(config,id,64,512);
-    CounterSendFenceV1 competing_sender(scope,43);
+    CounterSendFenceV1 competing_sender(scope,43,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 loser(competing.a,competing_sender);
     assert(loser.restore(other,competing.q,nullptr,nullptr,&blocked)!=Recovery::Ready);
     assert(!other.healthy() && !loser.receiver_permit() && !loser.recovered_channel());
@@ -709,7 +709,7 @@ void restart_at_capacity(std::size_t capacity) {
   Receiver end(config,id,64,512);
   InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,capacity,
       f.strategy,f.reference,MemoryProtectionV1{20241128,4,1,73});
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.a,sender);
   const auto result=claim.restore(owner,f.q,nullptr,nullptr,&end);
   assert(result==Recovery::Ready && owner.throttled() && owner.pending()==4 && !owner.queued() &&
@@ -806,7 +806,7 @@ void write_across_recovery_cut(bool fail_sync,std::size_t batch) {
     f.a.minimum_local_delivery=1;
     f.a.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
         scope,f.a.account,42,1,{&head,1}});
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     SimulatedCounterV1 venue(scope,4,64,512);
     CounterRecoveryV1 claim(f.a,sender);
     assert(claim.restore(owner,f.q,&initial,&venue)==Recovery::Ready);
@@ -868,7 +868,7 @@ void protect_two_working_orders(std::size_t capacity) {
   f.q.funds=CounterFundsV1{176,88,0,80,0,8,0};
   InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,capacity,
       f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,73});
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.a,sender);
   SimulatedCounterV1 venue(scope,8,64,512);
   const auto result=claim.restore(owner,f.q,nullptr,&venue);
@@ -899,7 +899,7 @@ void protect_reports_after_restart(RestartFault scenario) {
   Receiver end(config,id,64,512);
   InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,32,
       f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,73});
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.a,sender);
   assert(claim.restore(owner,f.q,nullptr,nullptr,&end)==Recovery::Ready);
   const auto& live=*claim.recovered_channel();
@@ -989,7 +989,7 @@ void query_only(bool enumerate) {
 void cancel_and_resume(bool enumerate) {
   Cut f(enumerate);
   auto owner=f.owner();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,4,64,512);
   CounterRecoveryV1 claim(f.a,sender);
   assert(claim.restore(owner,f.q,nullptr,&venue)==Recovery::Ready);
@@ -1043,7 +1043,7 @@ void retain_external_rejection(bool enumerate) {
   f.q.position->frozen_margin=0;
   f.q.funds=CounterFundsV1{172,132,40,0,0,0,4};
   auto owner=f.owner();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,4,64,512);
   CounterRecoveryV1 claim(f.a,sender);
   assert(claim.restore(owner,f.q,nullptr,&venue)==Recovery::Ready);
@@ -1088,7 +1088,7 @@ void final_issued_reference() {
   f.q.position->frozen_margin=0;
   f.q.funds=CounterFundsV1{172,132,40,0,0,0,4};
   auto owner=f.owner(8);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,4,64,512);
   CounterRecoveryV1 claim(f.a,sender);
   assert(claim.restore(owner,f.q,nullptr,&venue)==Recovery::Ready);
@@ -1121,7 +1121,7 @@ void final_issued_reference() {
 void change_budget_on_takeover(bool enumerate) {
   Cut f(enumerate);
   auto owner=f.owner(2);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   SimulatedCounterV1 venue(scope,4,64,512);
   CounterRecoveryV1 claim(f.a,sender);
   assert(claim.restore(owner,f.q,nullptr,&venue)==Recovery::Ready);
@@ -1192,7 +1192,7 @@ void reject_incomplete_or_changed_cut(bool enumerate) {
     }
     auto owner=f.owner();
     SimulatedCounterV1 venue(scope,4,64,512);
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(a,sender);
     assert(claim.restore(owner,q,nullptr,&venue)!=Recovery::Ready);
     assert(!owner.healthy() && !claim.receiver_permit() && venue.facts().empty());

@@ -100,10 +100,74 @@ struct Cut : test::MemoryFixture {
   }
 };
 
+// After the controller and journal have both been lost a new query can
+// match every account total while swapping two indivisible fills.
+void lost_controller() {
+  using Proof=CounterControllerCutV1;
+  using Rebuilt=CounterSendFenceV1::RebuiltIssuer;
+  // The independent account service keeps value-owned originals. No
+  // pointer into the retired authority or candidate query survives.
+  Proof originals;
+  {
+    Cut old(true,1);
+    originals={scope,old.a.account,43,92,3,103,108,old.a.issued_strategy_binding,
+               old.a.issued_parent_binding,std::vector<Fact>{},{}};
+    for (const auto& part:old.a.parent_fills->fills)
+      originals.nonproportional.emplace(part.trade->trade_id,Proof::Split{*part.trade,part.shares});
+  }
+  enum Case { Missing,Unknown,Short,Swapped,Price,Clock,Quote,Cutoff,Prefix,Stale,Valid };
+  for (auto fault:{Missing,Unknown,Short,Swapped,Price,Clock,Quote,Cutoff,Prefix,Stale,Valid}) {
+    Rebuilt source{originals};
+    Cut next(true,1);
+    auto& original=*source.retained;
+    auto& splits=next.a.parent_fills->fills;
+    auto expected=Result::StateMismatch;
+    switch (fault) {
+    case Missing: source.retained.reset(); expected=Result::Incomplete; break;
+    case Unknown: original.confirmed.reset(); expected=Result::Incomplete; break;
+    case Short: original.nonproportional.erase("F"); expected=Result::Incomplete; break;
+    case Swapped: std::swap(splits[0].shares,splits[1].shares); break;
+    case Price: ++original.nonproportional.at("G").trade.price_ticks; break;
+    case Clock: ++original.receiver_ns; break;
+    case Quote: ++original.last_quote; break;
+    case Cutoff: ++original.quote_barrier; break;
+    case Prefix: original.confirmed->resize(1); expected=Result::PrefixConflict; break;
+    case Stale: --original.retired_epoch; expected=Result::ScopeMismatch; break;
+    case Valid: expected=Result::Ready; break;
+    }
+    auto owner=next.owner();
+    SimulatedCounterV1 venue(scope,16,64,512);
+    CounterSendFenceV1 issuer(scope,43,std::move(source));
+    CounterRecoveryV1 recovery(next.a,issuer);
+    assert(recovery.restore(owner,next.q,nullptr,&venue)==expected);
+    if (fault==Valid) {
+      assert(recovery.receiver_permit() && owner.position_lots()==2 && owner.reserved_lots()==2);
+      Fact out{};
+      assert(owner.try_route(next.quote(3),106,out,alpha)==Status::Unavailable);
+      assert(owner.try_route(next.quote(4),108,out,alpha)==Status::HandedOff);
+    } else {
+      assert(!owner.healthy() && !recovery.receiver_permit() && venue.facts().empty());
+      assert(!recovery.account_cut(next.q.account));
+    }
+  }
+  // Failure to bind a replacement must not discard the independent cut.
+  CounterSendFenceV1 issuer(scope,43,Rebuilt{originals});
+  for (int i=0;i<3;++i) {
+    Cut retry(true,1);
+    if (i==1) --retry.a.receiver_barrier_ns;
+    auto owner=retry.owner();
+    SimulatedCounterV1 venue(scope,16,64,i==0 ? 16 : 512);
+    CounterRecoveryV1 recovery(retry.a,issuer);
+    const auto result=recovery.restore(owner,retry.q,nullptr,&venue);
+    assert(result==(i==0 ? Result::Unavailable : i==1 ? Result::StateMismatch : Result::Ready));
+    assert(bool(recovery.receiver_permit())==(i==2));
+  }
+}
+
 void fresh_only(bool dense) {
   Cut f(dense);
   auto owner=f.owner();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 recovery(f.a,sender);
   SimulatedCounterV1 gateway(scope,16,64,512);
   assert(recovery.restore(owner,f.q,nullptr,&gateway)==Result::Ready);
@@ -157,7 +221,7 @@ void shared_exact_allocations(bool full,bool gateway) {
     if (change==3) f.a.parent_fills.reset();
     if (!gateway) f.a.parent_continuation.reset();
     auto owner=f.owner();
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     SimulatedCounterV1 endpoint(scope,16,64,512);
     auto claim=gateway ? CounterRecoveryV1(f.a,sender) : CounterRecoveryV1(f.a);
     const auto status=claim.restore(owner,f.q,nullptr,gateway ? &endpoint : nullptr);
@@ -186,7 +250,7 @@ void shared_exact_allocations(bool full,bool gateway) {
 // A shared proportional result cannot certify a replacement trade. Check
 // both the published and failed-bind paths with no per-fill split stored.
 void exact_cut_continuity(bool failed) {
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   for (int change=0;change<4;++change) {
     Cut f(true,change && !failed);
     f.a.parent_fills.reset();
@@ -237,7 +301,7 @@ void resume_denials() {
       case Unrelated: f.a.parent_allocation.reset(); break;
     }
     auto owner=f.owner();
-    CounterSendFenceV1 sender(scope,42);
+    CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
     CounterRecoveryV1 claim(f.a,sender);
     SimulatedCounterV1 venue(scope,16,64,512);
     assert(claim.restore(owner,f.q,nullptr,&venue)!=Result::Ready);
@@ -258,7 +322,7 @@ void resume_denials() {
 // An economically identical snapshot may swap two indivisible fills.
 // Retain the original assignment even if the first endpoint failed to bind.
 void fixed_allocations(bool failed) {
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   {
     Cut f;
     auto owner=f.owner();
@@ -297,7 +361,7 @@ void fixed_allocations(bool failed) {
 void limited_authority() {
   Cut f;
   auto owner=f.owner();
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 recovery(f.a,sender);
   SimulatedCounterV1 gateway(scope,16,64,512);
   assert(recovery.restore(owner,f.q,nullptr,&gateway)==Result::Ready);
@@ -317,7 +381,7 @@ void live_fill(bool one_parent,Word lots,bool cancelled,bool trace=false) {
   const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
   Cut f;
   if (one_parent) f.a.parent_fills->fills[1].shares.front().parent_id=11;
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   auto owner=f.owner();
   CounterRecoveryV1 claim(f.a,sender);
   SimulatedCounterV1 venue(scope,16,64,512);
@@ -369,7 +433,7 @@ void live_fill(bool one_parent,Word lots,bool cancelled,bool trace=false) {
 // Observation and authorization have separate lifetimes. A valid quote
 // seen by a protection-only sender cannot become a new decision later.
 void observed_without_authority(bool wrong_lane) {
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   Cut f;
   if (!wrong_lane) f.a.parent_continuation->end_slot=1;
   auto owner=f.owner();
@@ -403,7 +467,7 @@ void observed_without_authority(bool wrong_lane) {
 // 110, while quote 4 was stamped at 103 and is valid through 113 inclusive.
 void cold_receiver_time(Word now,bool retry) {
   using Receive=SimulatedCounterV1::Receive;
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   if (retry) {
     Cut first;
     first.a.receiver_barrier_ns=110;
@@ -444,7 +508,7 @@ void cold_receiver_time(Word now,bool retry) {
 // time without having submitted any new order or observed another quote.
 void receiver_time_across_handoffs(bool cancel,bool intermediate,Word observed,Word now) {
   using Receive=SimulatedCounterV1::Receive;
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   {
     Cut f;
     auto owner=f.owner();
@@ -515,7 +579,7 @@ void receiver_time_across_handoffs(bool cancel,bool intermediate,Word observed,W
 // Once the new fill is assigned by independent evidence at the next
 // complete cut, a fresh generation can protect and continue the same plan.
 void reconcile_new_split() {
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   Cut f;
   auto owner=f.owner();
   CounterRecoveryV1 claim(f.a,sender);
@@ -573,6 +637,7 @@ int main(int argc,char** argv) {
     return 0;
   }
   if (argc!=1) return 2;
+  lost_controller();
   fresh_only(true);
   fresh_only(false);
   for (bool full:{false,true})

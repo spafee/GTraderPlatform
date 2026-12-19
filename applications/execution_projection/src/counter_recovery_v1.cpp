@@ -837,6 +837,31 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
     std::unique_lock guard(sender_->lock_,std::try_to_lock);
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
+    // The original controller and its local history may both be gone.
+    // Cross-check the independent receipt before granting the first bind.
+    // Keep it through failed final binds, including retries on this cut.
+    if (const auto& rebuild=sender_->rebuild_) {
+      if (!rebuild->retained || !rebuild->retained->confirmed)
+        return Result::Incomplete;
+      const auto& proof=*rebuild->retained;
+      if (proof.scope!=a.scope || proof.account!=a.account ||
+          proof.retired_epoch!=a.retired_epoch || proof.cut!=a.cut ||
+          proof.strategy_binding!=a.issued_strategy_binding ||
+          proof.parent_binding!=a.issued_parent_binding) return Result::ScopeMismatch;
+      if (proof.last_quote!=a.last_quote || proof.quote_barrier!=a.quote_barrier ||
+          proof.receiver_ns!=a.receiver_barrier_ns) return Result::StateMismatch;
+      const auto archive=a.confirmed_delivery ? a.confirmed_delivery->facts : std::span<const Fact>{};
+      if (!std::ranges::equal(*proof.confirmed,archive))
+        return Result::PrefixConflict;
+      if (proof.nonproportional.size()!=(projection_ ? projection_->trades.size() : 0))
+        return Result::Incomplete;
+      for (const auto& [id,split]:proof.nonproportional) {
+        const auto assigned=projection_->trades.find(id);
+        if (split.trade.trade_id!=id || !find_fill(split.trade) ||
+            assigned==projection_->trades.end() || assigned->second!=split.shares)
+          return Result::StateMismatch;
+      }
+    }
     const auto prior=sender_->current_;
     auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session,projection_);
     if (supplied) grant->observed_prefix=prefix.size();
@@ -893,6 +918,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
     permit_=permit;
     sender_->last_=a.exclusive_epoch;
+    sender_->rebuild_.reset();
     grant->link=session.gateway;
     handoff.link=nullptr;
     grant->unbound.reset();

@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution_projection {
@@ -270,6 +271,22 @@ private:
   std::atomic_flag claimed_{};
 };
 
+// Independent originals for a replacement controller at a closed account
+// cut. No borrowed query rows or local-path pointers may survive here.
+struct CounterControllerCutV1 {
+  MemoryScopeV1 scope;
+  CounterAccountV1 account;
+  std::uint64_t retired_epoch{},cut{},last_quote{},quote_barrier{},receiver_ns{};
+  std::string strategy_binding,parent_binding;
+  // An explicit empty prefix differs from unknown. Pin every original row.
+  std::optional<std::vector<MemoryRouteFactV1>> confirmed;
+  struct Split {
+    CounterTradeV1 trade;
+    std::vector<CounterParentAllocationV1::Share> shares;
+  };
+  std::map<std::string,Split> nonproportional;
+};
+
 // One cold-start authority per simulated scope, held across handoffs.
 // Only the independent issuer knows the last outbound grant. The report
 // stream's epoch may remain fixed through multiple sender replacements.
@@ -281,8 +298,16 @@ class CounterSendFenceV1 {
   std::uint64_t last_;
   std::shared_ptr<Grant> current_;
 public:
-  CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender)
+  // Require an explicit choice. An absent replacement receipt cannot
+  // accidentally select the original issuer's bootstrap policy.
+  struct OriginalIssuer {};
+  struct RebuiltIssuer { std::optional<CounterControllerCutV1> retained; };
+  CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender,OriginalIssuer)
       :scope_(scope),last_(last_sender) {}
+  CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender,RebuiltIssuer source)
+      :scope_(scope),last_(last_sender),rebuild_(std::move(source)) {}
+private:
+  std::optional<RebuiltIssuer> rebuild_;
 };
 
 class CounterRecoveryV1 {
