@@ -573,7 +573,7 @@ void owner_causal_execution_flow(
         const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-waiting_since);
         const auto queues=storage.queue_snapshot();
-        const auto pending=batch.unresolved_current();
+        const auto stage=batch.current_stage();
         std::fprintf(stderr,"persistent owner batch failure reason=%s index=%zu "
             "event=%llu plan=%llu request_depth=%zu completion_depth=%zu "
             "owner_stage=%d storage_faulted=%d gate_pending=%d completed=%zu "
@@ -581,7 +581,7 @@ void owner_causal_execution_flow(
             reason,static_cast<std::size_t>(command.plan_id-86),
             static_cast<unsigned long long>(command.event.event_id),
             static_cast<unsigned long long>(command.plan_id),queues.requests,queues.completions,
-            pending ? static_cast<int>(pending->stage) : -1,queues.faulted,
+            static_cast<int>(stage),queues.faulted,
             gate.pending(),static_cast<std::size_t>(batch.completed_commands()),
             last_tick==Tick::Stopped,static_cast<int>(last_tick),
             static_cast<long long>(elapsed.count()));
@@ -599,6 +599,7 @@ void owner_causal_execution_flow(
         report_failure("incomplete_stop");
       assert(stopped && batch.completed_commands()==1 &&
              !batch.unresolved_current());
+      assert(batch.current_stage()==execution_projection::CausalSimulationStageV1::Idle);
       return batch.last_completion() ?
           std::optional{*batch.last_completion()} :
           std::optional<CausalSimulationCompletionV1>{};
