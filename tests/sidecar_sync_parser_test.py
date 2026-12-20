@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from verify_sidecar_sync_v1 import Batch, Meta, Tick, verify
+from verify_sidecar_sync_v1 import Batch, Meta, Tick, admission, verify
 
 PROGRAM = (sys.argv.pop() if __name__ == "__main__" and len(sys.argv) == 2
            and not sys.argv[1].startswith("-") else None)
@@ -57,8 +57,28 @@ class SyncTest(unittest.TestCase):
                 csv.writer(output).writerows(rows)
             return verify(path)
 
+    def test_resume_requires_an_actual_new_order(self):
+        ticks = tail()[3:9]
+        for i, (accepted, pending) in enumerate([(1, 2), (1, 2), (1, 1), (2, 3), (2, 2), (2, 1)]):
+            ticks[i] = ticks[i]._replace(accepted=accepted, pending=pending)
+        self.assertEqual(admission(ticks[:3], 1),
+                         dict(episodes=1, longest_skipped=2, max_resume_ns=None, trailing_skipped=2))
+        self.assertEqual(admission(ticks, 1),
+                         dict(episodes=2, longest_skipped=2, max_resume_ns=250020, trailing_skipped=2))
+        with self.assertRaisesRegex(ValueError, "tick 4"):
+            admission(ticks[:3]+[ticks[3]._replace(accepted=1)], 1)
+
+    def test_reject_skip_after_empty_queue(self):
+        rows = tail()
+        rows[3] = rows[3]._replace(accepted=0, delivered=0, credits=0, free=4099,
+                                   report_begin_ns=0, report_end_ns=0, ack_before=0, ack_after=0)
+        with self.assertRaisesRegex(ValueError, "skip below low water at tick 1"):
+            self.parse(rows)
+
     def test_unobserved_tail_is_included_only_in_actual_latency(self):
         result = self.parse(tail())
+        self.assertEqual(result["admission"], dict(episodes=0, longest_skipped=0,
+                                                  max_resume_ns=None, trailing_skipped=0))
         self.assertEqual(result["max_age_ns"], 100)
         self.assertEqual(result["pending_end"], 1)
         self.assertEqual(result["tail_ns"], 100_000_020)
