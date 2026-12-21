@@ -203,7 +203,8 @@ if(GTRADER_RUNTIME_INSTALL)
   install(FILES README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
   install(FILES tests/consumer/CMakeLists.txt tests/consumer/main.cpp
     DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests/consumer")
-  install(FILES tests/fixed_index_v1_test.cpp DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests")
+  install(FILES tests/fixed_index_v1_test.cpp tests/journal_file_io_v1_test.cpp
+    DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests")
   install(EXPORT GTraderRuntimeTargets
     NAMESPACE GTraderRuntime::
     DESTINATION "${runtime_package_dir}")

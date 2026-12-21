@@ -46,9 +46,22 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       return queue.peek(0).value || !index.insert({1},0);
     }
   ]=] GTRADER_INSTALLED_MEMORY_API)
+  if(NOT GTRADER_MEMORY_SIM_ONLY)
+    unset(GTRADER_INSTALLED_JOURNAL_COMPARE CACHE)
+    check_cxx_source_compiles([=[
+      #include <gtrader/runtime/journal_file_io_v1.hpp>
+      int main() {
+        using namespace gtrader::runtime;
+        return journal_compare_range_v1(-1,0,{},{}).status==JournalCompareStatusV1::Equal;
+      }
+    ]=] GTRADER_INSTALLED_JOURNAL_COMPARE)
+  endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with FixedIndexV1 and BoundedSpscQueueV1::peek")
+  endif()
+  if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
   endif()
 else()
   set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
@@ -1053,6 +1066,9 @@ if(BUILD_TESTING)
   add_test(NAME gro2_loaded_rotation_crash_v1
     COMMAND gtrader_gro2_wal_v1_test loaded-rotation-crash)
   set_tests_properties(gro2_loaded_rotation_crash_v1 PROPERTIES TIMEOUT 120)
+  add_test(NAME gro2_retained_seal_budget_v1
+    COMMAND gtrader_gro2_wal_v1_test retained-seal-budget)
+  set_tests_properties(gro2_retained_seal_budget_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(gtrader_gro2_prefix_cost tools/gro2_prefix_cost.cpp)
   target_link_libraries(gtrader_gro2_prefix_cost PRIVATE gtrader_ems_sim)
   target_compile_definitions(gtrader_gro2_prefix_cost PRIVATE

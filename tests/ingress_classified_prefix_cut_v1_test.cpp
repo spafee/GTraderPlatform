@@ -539,6 +539,24 @@ int main() {
     // the record split between two read buffers, to the replay index.
     for (const auto& cut:*cuts)
       assert(recovered.validated_classified_prefix_cut(cut.sequence)==cut);
+    // Even an early cut requires the retained WAL image to match. Damage
+    // either side of a block boundary and stop at the first differing block.
+    const int fd=::open(longer_wal.c_str(),O_RDWR);
+    assert(fd>=0);
+    for (const auto offset:{off_t{65535},off_t{65536}}) {
+      std::uint8_t saved{};
+      assert(::pread(fd,&saved,1,offset)==1);
+      const auto changed=static_cast<std::uint8_t>(saved^1);
+      assert(::pwrite(fd,&changed,1,offset)==1 && ::fsync(fd)==0);
+      ObservedRead probe{info.st_dev,info.st_ino};
+      observed_read=&probe;
+      assert(!recovered.validated_classified_prefix_cut(cuts->front().sequence));
+      observed_read=nullptr;
+      assert(probe.bytes==(offset==65535 ? 65536U : cuts->back().byte_size));
+      assert(::pwrite(fd,&saved,1,offset)==1 && ::fsync(fd)==0);
+      assert(recovered.validated_classified_prefix_cut(cuts->front().sequence)==cuts->front());
+    }
+    assert(::close(fd)==0);
     for (const auto offset:{off_t{0},off_t{65535},off_t{65536},info.st_size-1}) {
       ObservedRead failure{info.st_dev,info.st_ino,-1,offset};
       observed_read=&failure;
