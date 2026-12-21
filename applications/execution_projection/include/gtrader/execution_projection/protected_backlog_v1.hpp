@@ -45,9 +45,19 @@ template<class T> class ProtectedBacklogV1 {
     const auto done=delivered();
     return done<recovered_through_ ? recovered_through_-done : 0;
   }
-  // Allocate once at startup. A writer may outlive the owner and must never
-  // signal a replacement constructed at the same address.
-  const std::shared_ptr<std::atomic<bool>> failed_{std::make_shared<std::atomic<bool>>(false)};
+  // A writer may outlive its owner. Keep the claim and its terminal state
+  // in the same session-specific signal. Neither terminal state can rebind.
+  enum class Writer : std::uint8_t { Unbound,Bound,Stopped,Failed };
+  static_assert(std::atomic<Writer>::is_always_lock_free);
+  const std::shared_ptr<std::atomic<Writer>> writer_{
+      std::make_shared<std::atomic<Writer>>(Writer::Unbound)};
+  [[nodiscard]] Writer writer() const noexcept {
+    return writer_->load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool closed() const noexcept {
+    const auto state=writer();
+    return state==Writer::Stopped || state==Writer::Failed;
+  }
 
   [[nodiscard]] bool reserve(std::size_t count,bool protection) noexcept {
     // This also checks producer identity and excludes nested reservations.
@@ -56,7 +66,7 @@ template<class T> class ProtectedBacklogV1 {
     const auto room=std::min<std::uint64_t>(capacity_-queue_.pending(),
         last-published_.load(std::memory_order_relaxed));
     if (protection ? (!count || count>held)
-                   : (failed() || throttled() || held>=room || count>=room-held)) {
+                   : (closed() || throttled() || held>=room || count>=room-held)) {
       (void)queue_.abort_reserved();
       return false;
     }
@@ -170,7 +180,7 @@ public:
   }
   [[nodiscard]] bool fail(std::uint64_t sequence) noexcept {
     if (!match_head(sequence,false)) return false;
-    failed_->store(true,std::memory_order_release);
+    writer_->store(Writer::Failed,std::memory_order_release);
     return true;
   }
   // Never count a live slot before its queue tail is published.
@@ -182,7 +192,7 @@ public:
     return delivered_.load(std::memory_order_acquire);
   }
   [[nodiscard]] bool failed() const noexcept {
-    return failed_->load(std::memory_order_acquire);
+    return writer()==Writer::Failed;
   }
   // All unconfirmed records control hysteresis. Promise exhaustion and consumer
   // failure are independent reasons for rejecting new risk.

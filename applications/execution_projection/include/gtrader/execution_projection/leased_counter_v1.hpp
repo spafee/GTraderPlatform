@@ -92,6 +92,8 @@ private:
   FencedCounterV1 end_;
   [[nodiscard]] bool local() const noexcept;
   [[nodiscard]] bool control() const noexcept;
+  [[nodiscard]] Word* matching_reference(const MemoryRouteFactV1&,Word original,
+      const MemoryDispatchTimeV1&) noexcept;
   [[nodiscard]] std::optional<Channel> grant(const Cut&,Word expected,Word owner,
       Word last_quote,Word barrier,std::function<int(int)> sync_hook,
       Word receiver_barrier_ns=0) noexcept;
