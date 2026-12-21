@@ -105,6 +105,21 @@ class SyncTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "resume above low water at tick 2050"):
             self.parse(stalled(2048, early_resume=True))
 
+    def test_resume_cannot_reuse_the_previous_high_water(self):
+        ticks = stalled(2048, early_resume=True)[3:3+2051]
+        for i in (2047, 2048):
+            ticks[i] = ticks[i]._replace(pending=4096)
+        for i in (2049, 2050):
+            ticks[i] = ticks[i]._replace(pending=1026)
+        with self.assertRaisesRegex(ValueError, "high water at tick 2051"):
+            admission(ticks, 1024, 4095)
+
+    def test_fill_while_still_above_low_extends_latch(self):
+        ticks = stalled(2048, early_resume=True)[3:3+2050]
+        ticks[-1] = ticks[-1]._replace(pending=1027)
+        with self.assertRaisesRegex(ValueError, "resume above low water at tick 2050"):
+            admission(ticks, 1024, 4095)
+
     def test_submit_latch_can_precede_fill(self):
         ticks = tail()[3:7]
         for i, (accepted, pending) in enumerate([(1, 2), (2, 3), (2, 2), (3, 4)]):

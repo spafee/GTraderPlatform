@@ -73,7 +73,7 @@ def admission(ticks, low, high):
     """Report observed skips separately from storage ACK and final drain."""
     accepted = pending = episodes = streak = longest = 0
     first_ns = max_resume = None
-    before_order = 0
+    before_order = after_order = 0
     for r in ticks:
         if r.accepted == accepted:
             # This probe completes the preceding fill and releases its credits
@@ -92,11 +92,19 @@ def admission(ticks, low, high):
                 # The latch may have been set by submit alone: discard
                 # can precede ACK publication during the protected fill.
                 # Allow that fill plus the two facts from this new order.
-                extra_fill = int(before_order+1 >= high)
+                # A protected fill above low extends the latch. When it
+                # did not, the post-fill sample includes at most one
+                # unpublished ACK and that one fill above low.
+                extra_fill = int(before_order+1 >= high and after_order <= low+2)
                 check(r.pending <= low+extra_fill+2, f"resume above low water at tick {r.tick}")
                 max_resume = max(max_resume or 0, r.route_end_ns-first_ns)
                 streak = 0
-            before_order = pending
+                # The previous tick can predate the ACKs that allowed
+                # resumption. It is not a valid depth for a new episode.
+                before_order = min(pending, low+extra_fill)
+            else:
+                before_order = pending
+            after_order = r.pending
         accepted, pending = r.accepted, r.pending
     return dict(episodes=episodes, longest_skipped=longest,
                 max_resume_ns=max_resume, trailing_skipped=streak)
