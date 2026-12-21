@@ -69,6 +69,28 @@ def recovery(m, ticks, by_fact):
                               low.delivered-base.delivered))
 
 
+def admission(ticks, low):
+    """Report observed skips separately from storage ACK and final drain."""
+    accepted = pending = episodes = streak = longest = 0
+    first_ns = max_resume = None
+    for r in ticks:
+        if r.accepted == accepted:
+            # This probe completes the preceding fill and releases its credits
+            # before the next quote. Only the consumer can advance in between.
+            check(pending > low, f"skip below low water at tick {r.tick}")
+            if not streak:
+                episodes += 1
+                first_ns = r.start_ns
+            streak += 1
+            longest = max(longest, streak)
+        elif streak:
+            max_resume = max(max_resume or 0, r.route_end_ns-first_ns)
+            streak = 0
+        accepted, pending = r.accepted, r.pending
+    return dict(episodes=episodes, longest_skipped=longest,
+                max_resume_ns=max_resume, trailing_skipped=streak)
+
+
 def verify(path):
     with open(path, newline="", encoding="ascii") as file:
         reader = csv.reader(file, strict=True)
@@ -116,6 +138,7 @@ def verify(path):
     ends = [0]+[b.last for b in batches]
     due = done = ack = phase = 0
     starts, calls = [], []
+    observed_admission = admission(ticks, m.low)
     for i, r in enumerate(ticks, 1):
         if i > 1:
             due += m.interval_ns//10 if m.mode == "burst" and 12001 <= i <= 16000 else m.interval_ns
@@ -161,7 +184,7 @@ def verify(path):
         if r:
             unseen = r.report_end_ns or r.route_end_ns
     return dict(file=str(path), **m._asdict(), attempts=count, rejected=count-len(starts),
-                input=rates(done, len(lower), ack), recovery=recovery(m, ticks, by_fact),
+                admission=observed_admission, input=rates(done, len(lower), ack), recovery=recovery(m, ticks, by_fact),
                 lag_ns=stats(r.start_ns-r.due_ns for r in ticks), pending_end=ticks[-1].pending,
                 max_pending=max(r.pending for r in ticks), min_free=min(r.free for r in ticks),
                 max_age_ns=max(r.oldest_ns for r in ticks), tail_ns=m.joined_ns-done if ticks[-1].pending else 0,
