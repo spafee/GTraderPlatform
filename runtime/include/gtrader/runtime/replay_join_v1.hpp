@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/runtime/owner_replay_v1.hpp>
+#include <gtrader/runtime/replay_source_v1.hpp>
 
 #include <cstdint>
 #include <map>
@@ -114,6 +114,30 @@ template<class Input,class Observation> class ReplayJoinV1 {
   }
 
 public:
+  // Each independently requested manifest pins one closed run. Validate
+  // the entire set before admitting any partition to the ordinary join.
+  ReplayJoinV1(std::span<const ReplayManifestV1> requested,
+               std::span<const ReplaySourceV1<Input,Observation>> sources,
+               std::span<const ReplayJoinTurnV1> turns) {
+    if (requested.size()!=sources.size()) {
+      error_={0,0,0,"partitions"};
+      return;
+    }
+    std::vector<Partition> partitions;
+    partitions.reserve(sources.size());
+    for (std::size_t i=0;i<sources.size();++i) {
+      const auto& source=sources[i];
+      const auto scope=requested[i].scope;
+      if (!source.matches_exact(requested[i])) {
+        error_={0,scope.partition,1,"manifest"};
+        return;
+      }
+      partitions.push_back({scope,source.cut(),source.records()});
+    }
+    error_=prepare(partitions,turns);
+  }
+
+  // Low-level rows permit deliberate experiments without archive provenance.
   ReplayJoinV1(std::span<const Partition> partitions,std::span<const ReplayJoinTurnV1> turns) {
     error_=prepare(partitions,turns);
   }

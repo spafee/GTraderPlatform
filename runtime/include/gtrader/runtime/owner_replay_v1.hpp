@@ -118,6 +118,8 @@ struct ReplayDifferenceV1 {
   explicit operator bool() const noexcept { return !field.empty(); }
 };
 
+template<class Input,class Observation> class ReplaySourceV1;
+
 // Offline only. Own the checked copy so callers cannot mutate the suffix
 // between steps. A step dispatches one delivery, including duplicates.
 template<class Input,class Observation> class OwnerReplayV1 {
@@ -168,6 +170,9 @@ template<class Input,class Observation> class OwnerReplayV1 {
     return {};
   }
 public:
+  // Exact replay of a sealed archive. Include replay_source_v1.hpp.
+  OwnerReplayV1(ReplayManifestV1 requested,const ReplaySourceV1<Input,Observation>& source);
+  // Low-level rows have no archive provenance. The caller owns verification.
   OwnerReplayV1(ReplayScopeV1 requested,ReplayCutV1 cut,std::span<const Record> rows)
       :rows_(rows.begin(),rows.end()) { error_=validate(requested,cut); }
   OwnerReplayV1(const OwnerReplayV1&)=delete;

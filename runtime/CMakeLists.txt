@@ -176,6 +176,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
     include/gtrader/runtime/owner_archive_v1.hpp
+    include/gtrader/runtime/replay_source_v1.hpp
     include/gtrader/runtime/replay_snapshot_v1.hpp
     include/gtrader/runtime/owner_replay_v1.hpp
     include/gtrader/runtime/replay_join_v1.hpp
@@ -194,6 +195,7 @@ if(GTRADER_RUNTIME_INSTALL)
   install(TARGETS gtrader_plugin_helper_v1
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
   install(FILES tests/owner_archive_v1_test.cpp tests/replay_snapshot_v1_test.cpp
+    tests/replay_source_v1_test.cpp
     tests/owner_replay_v1_test.cpp tests/replay_join_v1_test.cpp tests/replay_timer_v1_test.cpp
     DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests")
   install(FILES include/gtrader/runtime/detail/message_byte_order_v1.hpp
@@ -386,6 +388,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              journal_file_io_v1
                              journal_replay_v1
                              owner_archive_v1
+                             replay_source_v1
                              replay_snapshot_v1
                              owner_replay_v1
                              replay_join_v1

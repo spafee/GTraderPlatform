@@ -72,7 +72,8 @@ bool unpack(std::span<const Byte> frame,const ReplayManifestV1& m,ArchiveRowV1& 
 } // namespace
 
 ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
-    std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io) {
+    std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic) {
   if (HotPathIoScopeV1::active()) return {Status::Forbidden};
   if (!width || width>max_words || !m.valid() || path.empty() ||
       path.native().find('\0')!=std::string::npos) return {};
@@ -85,29 +86,50 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
   ReplayCutV1 cut{};
   for (;;) {
     batch.clear();
+    const auto confirmed=count;
     auto result=ArchivePollV1::Empty;
     for (unsigned n=0;n<64;++n) {
       result=next(row,cut);
       if (result!=ArchivePollV1::Row) break;
+      std::string_view violation;
       if (!row.event.valid() || row.event.tenant_id!=m.scope.tenant ||
-          row.event.partition_key!=m.scope.partition || row.payload.size()!=width ||
-          row.ordinal!=count+1 || row.owner_ns<last) return {};
+          row.event.partition_key!=m.scope.partition) violation="envelope";
+      else if (row.payload.size()!=width) violation="payload";
+      else if (row.ordinal!=count+1) violation="ordinal";
+      else if (row.owner_ns<last) violation="owner_ns";
+      if (!violation.empty()) {
+        diagnostic.first={count+1,violation};
+        return {};
+      }
       ++count;
       last=row.owner_ns;
       append(batch,m,row);
     }
     if (result==ArchivePollV1::Invalid) return {};
     if (!batch.empty()) {
-      if (batch.size()>UINT64_MAX-bytes ||
-          journal_commit_bytes_v1(file.fd,batch,io)!=JournalCommitStatusV1::Durable)
+      if (batch.size()>UINT64_MAX-bytes) return {Status::Unknown};
+      const auto commit=journal_commit_bytes_v1(file.fd,batch,io);
+      if (commit!=JournalCommitStatusV1::Durable) {
+        if (commit==JournalCommitStatusV1::Unknown)
+          diagnostic.uncertain=ArchiveDiagnosticV1::Range{confirmed+1,count};
         return {Status::Unknown};
+      }
+      diagnostic.confirmed_through=count;
       crc.update(batch);
       bytes+=batch.size();
     }
     if (result==ArchivePollV1::Finished) break;
     if (batch.empty()) std::this_thread::sleep_for(std::chrono::microseconds{50});
   }
-  if (cut.first_loss || count!=cut.attempted) return {Status::Loss};
+  if (cut.first_loss || count!=cut.attempted) {
+    // Wrong-thread recording also latches first_loss=1. Only report a
+    // missing suffix when the drained prefix agrees with the final cut.
+    if (cut.scope==m.scope && count<cut.attempted && cut.first_loss==count+1) {
+      diagnostic.first={cut.first_loss,"loss"};
+      diagnostic.missing=ArchiveDiagnosticV1::Range{cut.first_loss,cut.attempted};
+    }
+    return {Status::Loss};
+  }
   if (!count || cut.scope!=m.scope) return {};
   const auto verified=verified_file_cut_v1(path);
   if (!verified || !file.matches(*verified) || verified->length!=bytes ||
@@ -117,28 +139,70 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
 }
 
 bool read_archive_v1(const std::filesystem::path& path,const ReplaySealV1& seal,
-    std::size_t width,const ArchiveReadV1& read) {
+    std::size_t width,const ArchiveReadV1& read,ArchiveDiagnosticV1& diagnostic) {
   const auto& cut=seal.cut;
   const auto& file=seal.file;
   if (HotPathIoScopeV1::active() || !width || width>max_words || !cut.attempted ||
       cut.scope!=seal.manifest.scope || cut.first_loss || file.length!=file.file_size)
     return false;
   const auto size=fixed+width*8;
-  if (file.length%size || file.length/size!=cut.attempted ||
-      verified_file_cut_v1(path)!=file) return false;
+  if (file.length%size || file.length/size!=cut.attempted) return false;
+  const auto observed=verified_file_cut_v1(path);
+  if (!observed || observed->device!=file.device || observed->inode!=file.inode ||
+      observed->length>file.length) return false;
+  // With a different checksum or shorter cut, inspect only the physical
+  // frames. Never invoke a domain codec or accept rows from such a file.
+  const bool sealed=*observed==file;
   File input{::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY)};
-  if (!input.matches(file)) return false;
+  if (!input.matches(*observed)) return false;
   JournalCrc32V1 consumed;
   ArchiveRowV1 row;
   row.payload.resize(width);
-  for (U offset=0;offset<file.length;offset+=size) {
-    const auto frame=read_journal_frame_v1(input.fd,offset,file.length,layout);
-    if (frame.status!=Frame::Frame || frame.bytes.size()!=size ||
-        !unpack(frame.bytes,seal.manifest,row) || !read(row)) return false;
+  ReplayDifferenceV1 first;
+  const auto complete=observed->length/size;
+  for (U i=0;i<complete;++i) {
+    const auto frame=read_journal_frame_v1(input.fd,i*size,observed->length,layout);
+    if (frame.status==Frame::IoError) return false;
+    if (frame.status!=Frame::Frame || frame.bytes.size()!=size) {
+      first={i+1,"frame"};
+      break;
+    }
+    if (!unpack(frame.bytes,seal.manifest,row)) {
+      first={i+1,"frame"};
+      break;
+    }
+    // A shorter file may have lost a middle frame. Verify physical
+    // positions before interpreting the remaining length as a suffix.
+    if (row.ordinal!=i+1) {
+      first={i+1,"ordinal"};
+      break;
+    }
+    if (!sealed) continue;
+    if (!read(row)) {
+      first={i+1,"payload"};
+      break;
+    }
     consumed.update(frame.bytes);
   }
-  return consumed.value()==file.crc32 && input.matches(file) &&
-      verified_file_cut_v1(path)==file;
+  if (!input.matches(*observed) || verified_file_cut_v1(path)!=observed) return false;
+  if (!first && complete<cut.attempted) {
+    diagnostic.missing=ArchiveDiagnosticV1::Range{complete+1,cut.attempted};
+    first={complete+1,"coverage"};
+  }
+  diagnostic.first=first;
+  return sealed && !first && consumed.value()==file.crc32;
+}
+
+ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
+    std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io) {
+  ArchiveDiagnosticV1 ignored;
+  return write_archive_v1(path,m,width,next,io,ignored);
+}
+
+bool read_archive_v1(const std::filesystem::path& path,const ReplaySealV1& seal,
+    std::size_t width,const ArchiveReadV1& read) {
+  ArchiveDiagnosticV1 ignored;
+  return read_archive_v1(path,seal,width,read,ignored);
 }
 
 } // namespace gtrader::runtime::detail
