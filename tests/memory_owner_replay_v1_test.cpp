@@ -208,6 +208,9 @@ struct Session : test::MemoryFixture {
       if (owner.sidecar_stopped() || owner.sidecar_failed() || (fail && !sent.lots)) return false;
       retire_writer(fail);
     }
+    return dispatch(e,i,clock);
+  }
+  bool dispatch(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
     event=e;
     input=i;
     now=clock.now_ns();
@@ -216,6 +219,9 @@ struct Session : test::MemoryFixture {
   }
   bool duplicate(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
     if (i.is_writer()) return false;
+    // The legacy combined event retired its writer on first delivery.
+    // Preserve the recorded input, but dispatch only the quote again.
+    if (i.action==Action::QuoteAfterWriterExit && !owner.sidecar_stopped()) return false;
     // A closed writer gates quotes before the quote evaluator can detect
     // redelivery. Report and cancel duplicates still require Replay.
     auto expected=state;
@@ -226,7 +232,7 @@ struct Session : test::MemoryFixture {
     if (i.is_quote() && owner.sidecar_failed()) expected.status=Status::SidecarFault;
     const auto capacity=owner.remaining_quote_capacity();
     const auto pending_before=owner.pending();
-    return apply(e,i,clock) && state==expected &&
+    return dispatch(e,i,clock) && state==expected &&
            owner.remaining_quote_capacity()==capacity && owner.pending()==pending_before;
   }
   std::string_view compare(const State& expected) const {
@@ -391,7 +397,7 @@ void exercise(bool cancel_first,bool reject=false) {
 }
 
 void replay_writer_exit(U stopped_at) {
-  Recorder recorder(stream,3);
+  Recorder recorder(stream,4);
   Session live(&recorder);
   auto restored=record_archive(recorder,[&] {
     for (U seq=1;seq<=stopped_at;++seq) {
@@ -403,6 +409,12 @@ void replay_writer_exit(U stopped_at) {
       assert(live.apply({seq,1,7,20,seq,86,0,1},input,
           {&time,[](const void* t) noexcept {return *static_cast<const U*>(t);}}));
       assert(live.state.status==(stop ? Status::SidecarStopped : Status::HandedOff));
+      if (stop) {
+        // Same legacy event and source time, delivered on a later owner turn.
+        assert(live.duplicate({seq,1,7,20,seq,86,0,1},input,
+            {nullptr,[](const void*) noexcept -> U {return 107;}}));
+        assert(live.state.status==Status::SidecarStopped);
+      }
     }
     if (stopped_at==2) {
       // A prior handoff is redelivered after the writer has gone away.
@@ -413,7 +425,7 @@ void replay_writer_exit(U stopped_at) {
          live.state.reserved==(stopped_at==1 ? 0U : 10U));
   assert(live.owner.remaining_quote_capacity()==live.strategy.max_sequence-(stopped_at-1));
   assert(live.owner.order_progress(86).has_value()==(stopped_at==2));
-  assert(restored->records().size()==stopped_at+(stopped_at==2));
+  assert(restored->records().size()==stopped_at+1+(stopped_at==2));
   Session isolated;
   OwnerReplayV1<Input,State> replay(scenario,*restored);
   replay.advance(isolated,2);
@@ -423,7 +435,7 @@ void replay_writer_exit(U stopped_at) {
   // Keep the recorded observation but omit the external input in a detached
   // fault probe. The owner must recompute a different decision at this turn.
   auto rows=restored->records();
-  rows[stopped_at-1].input.action=Action::Quote;
+  rows[stopped_at-1].input.action=rows[stopped_at].input.action=Action::Quote;
   Session changed;
   OwnerReplayV1<Input,State> missing(stream,recorder.cut(),rows);
   missing.advance(changed,1);
