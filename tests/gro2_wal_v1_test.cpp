@@ -53,6 +53,8 @@ struct ArchiveReadProbe {
   bool interrupt_next{};
   std::size_t interrupts{};
   std::optional<std::uint64_t> error_offset{};
+  // When armed, require sequential whole-source passes. Zero observes only.
+  std::optional<std::size_t> source_fault_pass{};
   std::size_t largest_request{};
   std::optional<std::uint64_t> corrupt_offset{};
   const void* largest_buffer{};
@@ -189,6 +191,13 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   }
   const auto result=read(descriptor,buffer,size,offset);
   if (result>0 && probe) {
+    if (probe->source_fault_pass) {
+      assert(file.st_size>0 && offset>=0);
+      const auto length=static_cast<std::size_t>(file.st_size);
+      assert(static_cast<std::size_t>(offset)==probe->bytes%length);
+      if (offset+result==file.st_size && probe->bytes/length+1==*probe->source_fault_pass)
+        static_cast<std::uint8_t*>(buffer)[result-1]^=1;
+    }
     probe->bytes+=static_cast<std::size_t>(result);
     ++probe->calls;
     const auto at=static_cast<std::uint64_t>(offset);
@@ -1653,6 +1662,65 @@ void verify_storage_witness(const std::filesystem::path& directory,
   auto next=ready;
   ++next.fields[0];
   ++next.fields[10];
+  // Isolate the raw WAL contribution to a witnessed Ready + Claim. Each
+  // trial owns its files: a post-sync failure can leave an unselected tail.
+  for (bool claim:{false,true}) for (unsigned fault=0;fault<=3;++fault) {
+    const auto root=directory/((claim ? "claim-scan-" : "ready-scan-")+std::to_string(fault));
+    const auto [history,selection]=publish(root);
+    Gro2ContinuationManifestV1 manifest(selection,history);
+    assert(manifest.latest());
+    Gro2ContinuationCutStoreV1 store(selection.initial);
+    std::size_t retains{};
+    Gro2ContinuationWriterV1 writer{history,selection.initial.initial,[&](const auto& cut) {
+      ++retains;
+      return store.retain(cut);
+    }};
+    assert(manifest.bind_writer(writer,store));
+    Gro2WalV1 wal(std::move(writer));
+    if (claim) assert(wal.append_ready(next)==Gro2ReadyStatusV1::Appended);
+    const auto before=store.latest();
+    assert(before && manifest.witness_matches(*before));
+    const auto baseline=retains;
+    const auto& source=history.snapshot.source_path;
+    struct stat st{};
+    assert(::stat(source.c_str(),&st)==0 && st.st_size>0);
+    const auto length=static_cast<std::size_t>(st.st_size);
+    archive_reads=ArchiveReadProbe{st.st_dev,st.st_ino,0};
+    archive_reads->source_fault_pass=fault;
+    const auto start=std::chrono::steady_clock::now();
+    if (claim) {
+      const auto result=wal.append_unknown_if_ready(next);
+      assert(result==(!fault ? Gro2UnknownStatusV1::Appended :
+          fault==1 ? Gro2UnknownStatusV1::Unavailable : Gro2UnknownStatusV1::IoError));
+    } else {
+      const auto result=wal.append_ready(next);
+      assert(result==(!fault ? Gro2ReadyStatusV1::Appended :
+          fault==1 ? Gro2ReadyStatusV1::Unavailable : Gro2ReadyStatusV1::IoError));
+    }
+    const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    const auto probe=*archive_reads;
+    archive_reads.reset();
+    const auto after=store.latest();
+    const auto size=std::filesystem::file_size(gro2_continuation_path_v1(source,0));
+    std::fprintf(stderr,"wal-scan op=%s fault=%u visits=%zu calls=%zu bytes=%zu ns=%lld "
+        "before=%llu physical=%llu retained=%llu callbacks=%zu\n",claim ? "claim" : "ready",
+        fault,probe.bytes/length,probe.calls,probe.bytes,static_cast<long long>(ns),
+        static_cast<unsigned long long>(before->active.byte_cut),
+        static_cast<unsigned long long>(size),
+        static_cast<unsigned long long>(after ? after->active.byte_cut : 0),retains-baseline);
+    assert(probe.bytes/length==(fault ? fault : 3) && probe.bytes%length==0);
+    const bool retained=!fault || fault==3;
+    assert(after && retains==baseline+retained &&
+           after->active.byte_cut==before->active.byte_cut+retained*frame->size());
+    assert(size==before->active.byte_cut+(fault!=1)*frame->size());
+    if (fault>=2) {
+      assert(wal.status()==Gro2WalStatusV1::IoError);
+      assert(wal.append_ready(next)==Gro2ReadyStatusV1::Unavailable &&
+             wal.append_unknown_if_ready(next)==Gro2UnknownStatusV1::Unavailable);
+      assert(retains==baseline+retained);
+    }
+  }
   std::uintmax_t ready_store_size{};
   {
     Gro2ContinuationManifestV1 manifest(receipt,retired);
@@ -1789,8 +1857,25 @@ void verify_storage_witness(const std::filesystem::path& directory,
       old_image.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>{});
       assert(!old_image.empty());
     }
-    const auto seal=seal_gro2_continuation_v1(*store,*wal);
-    assert(seal && manifest.recover_rotated_writer(store,wal,{},{},&*seal));
+    struct stat source_info{};
+    assert(::stat(rotation.snapshot.source_path.c_str(),&source_info)==0 && source_info.st_size>0);
+    const auto measure=[&](const char* phase,auto action) {
+      archive_reads=ArchiveReadProbe{source_info.st_dev,source_info.st_ino,0};
+      archive_reads->source_fault_pass=0;
+      const auto start=std::chrono::steady_clock::now();
+      auto result=action();
+      const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now()-start).count();
+      const auto probe=*archive_reads;
+      archive_reads.reset();
+      const auto length=static_cast<std::size_t>(source_info.st_size);
+      assert(result && probe.bytes && probe.bytes%length==0);
+      std::fprintf(stderr,"wal-scan op=%s calls=%zu bytes=%zu source_equivalents=%zu ns=%lld\n",
+          phase,probe.calls,probe.bytes,probe.bytes/length,static_cast<long long>(ns));
+      return result;
+    };
+    const auto seal=measure("seal",[&] { return seal_gro2_continuation_v1(*store,*wal); });
+    assert(measure("recover",[&] { return manifest.recover_rotated_writer(store,wal,{},{},&*seal); }));
     const auto empty=store->latest();
     assert(empty && !empty->active.byte_cut && manifest.witness_matches(*empty) &&
            !manifest.witness_matches(*full));
