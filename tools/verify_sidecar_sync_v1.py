@@ -69,23 +69,34 @@ def recovery(m, ticks, by_fact):
                               low.delivered-base.delivered))
 
 
-def admission(ticks, low):
+def admission(ticks, low, high):
     """Report observed skips separately from storage ACK and final drain."""
     accepted = pending = episodes = streak = longest = 0
     first_ns = max_resume = None
+    before_order = 0
     for r in ticks:
         if r.accepted == accepted:
             # This probe completes the preceding fill and releases its credits
             # before the next quote. Only the consumer can advance in between.
             check(pending > low, f"skip below low water at tick {r.tick}")
             if not streak:
+                # No new publications between attempts. The preceding
+                # submit and fill could add at most two facts before ACKs.
+                check(before_order+2 >= high, f"skip without high water at tick {r.tick}")
                 episodes += 1
                 first_ns = r.start_ns
             streak += 1
             longest = max(longest, streak)
-        elif streak:
-            max_resume = max(max_resume or 0, r.route_end_ns-first_ns)
-            streak = 0
+        else:
+            if streak:
+                # The latch may have been set by submit alone: discard
+                # can precede ACK publication during the protected fill.
+                # Allow that fill plus the two facts from this new order.
+                extra_fill = int(before_order+1 >= high)
+                check(r.pending <= low+extra_fill+2, f"resume above low water at tick {r.tick}")
+                max_resume = max(max_resume or 0, r.route_end_ns-first_ns)
+                streak = 0
+            before_order = pending
         accepted, pending = r.accepted, r.pending
     return dict(episodes=episodes, longest_skipped=longest,
                 max_resume_ns=max_resume, trailing_skipped=streak)
@@ -138,7 +149,7 @@ def verify(path):
     ends = [0]+[b.last for b in batches]
     due = done = ack = phase = 0
     starts, calls = [], []
-    observed_admission = admission(ticks, m.low)
+    observed_admission = admission(ticks, m.low, m.high)
     for i, r in enumerate(ticks, 1):
         if i > 1:
             due += m.interval_ns//10 if m.mode == "burst" and 12001 <= i <= 16000 else m.interval_ns
