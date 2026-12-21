@@ -1,0 +1,10 @@
+130: wal-scan op=ready fault=0 visits=3 calls=3 bytes=1275 ns=12982438 before=0 physical=404 retained=404 callbacks=1
+130: wal-scan op=ready fault=1 visits=1 calls=1 bytes=425 ns=113201 before=0 physical=0 retained=0 callbacks=0
+130: wal-scan op=ready fault=2 visits=2 calls=2 bytes=850 ns=5959674 before=0 physical=404 retained=0 callbacks=0
+130: wal-scan op=ready fault=3 visits=3 calls=3 bytes=1275 ns=6000054 before=0 physical=404 retained=404 callbacks=1
+130: wal-scan op=claim fault=0 visits=3 calls=3 bytes=1275 ns=10985509 before=404 physical=808 retained=808 callbacks=1
+130: wal-scan op=claim fault=1 visits=1 calls=1 bytes=425 ns=1926647 before=404 physical=404 retained=404 callbacks=0
+130: wal-scan op=claim fault=2 visits=2 calls=2 bytes=850 ns=7984023 before=404 physical=808 retained=404 callbacks=0
+130: wal-scan op=claim fault=3 visits=3 calls=3 bytes=1275 ns=10981499 before=404 physical=808 retained=808 callbacks=1
+130: wal-scan op=seal calls=3 bytes=1275 source_equivalents=3 ns=1127420
+130: wal-scan op=recover calls=15 bytes=6375 source_equivalents=15 ns=12074119
