@@ -135,6 +135,49 @@ MANIFEST_PHASES = ("manifest_precheck_ns", "manifest_encode_write_ns",
                    "manifest_fsync_ns", "manifest_postcheck_ns")
 
 
+def read_slopes(samples: list[dict], frames: int) -> dict:
+    """Measure byte deltas without mixing rotation work into steady pairs."""
+    if type(frames) is not int or frames < 1:
+        raise RuntimeError("invalid segment width")
+    width = frames // 2
+    reads, cuts, other, archives = [], [], [], []
+    rotation_pairs = rotation_reads = rotation_archives = 0
+    previous_generation = 0
+    for i, row in enumerate(samples):
+        generation = (2*i+1)//frames
+        total = row["gro2_bytes_read"]
+        cut = row["gro2_cut_store_bytes_read"]
+        archive = row["gro2_archive_bytes_read"]
+        if (row["completed_pairs"] != i+1 or row["rotations_finished"] != generation or
+                any(type(n) is not int or n < 0 for n in (total, cut, archive)) or cut > total):
+            raise RuntimeError(f"invalid read accounting at pair {i+1}")
+        rotating = generation != previous_generation
+        if rotating:
+            rotation_pairs += 1
+            rotation_reads += total
+            rotation_archives += archive
+        # Two frames per pair. Odd widths alternate alignment and can split
+        # a pair, so there is no matching slot in the preceding generation.
+        if frames % 2 == 0 and i % width:
+            if generation:
+                archives.append(archive-samples[i-width]["gro2_archive_bytes_read"])
+            if i % width > 1:
+                previous = samples[i-1]
+                reads.append(total-previous["gro2_bytes_read"])
+                cuts.append(cut-previous["gro2_cut_store_bytes_read"])
+                other.append(reads[-1]-cuts[-1])
+        previous_generation = generation
+
+    def bounds(values):
+        return dict(count=len(values), minimum=min(values, default=None),
+                    maximum=max(values, default=None))
+
+    return dict(archive_per_generation=bounds(archives), read_per_pair=bounds(reads),
+                cut_per_pair=bounds(cuts), non_cut_per_pair=bounds(other),
+                rotation_pairs=rotation_pairs, rotation_read_bytes=rotation_reads,
+                rotation_archive_bytes=rotation_archives, aligned=frames % 2 == 0)
+
+
 def manifest_summary(samples: list[dict]) -> dict:
     previous = 0
     rotating = []
@@ -747,6 +790,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "peak_intercompletion_ms": max([int(route_samples[0]["elapsed_ms"])] + [
             b["elapsed_ms"] - a["elapsed_ms"] for a, b in zip(route_samples, route_samples[1:])]),
         "manifest_publication": manifest_summary(route_samples),
+        "read_slopes": read_slopes(route_samples, frames),
         "layer_latency_ns": {
             key: {label: latency_quantile(key, q)
                   for label, q in (("p50", .5), ("p99", .99), ("p99_9", .999))}
