@@ -133,8 +133,12 @@ if(BUILD_TESTING)
   foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
-      memory_index memory_scale compact_quote_history quote_capacity)
+      memory_index memory_scale compact_quote_history quote_capacity system_config)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
+    if(item STREQUAL "system_config")
+      target_compile_definitions(gtrader_${item}_v1_test PRIVATE
+        GTRADER_SYSTEM_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/system.conf")
+    endif()
     if(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
     elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery|counter_parent_resume)$")

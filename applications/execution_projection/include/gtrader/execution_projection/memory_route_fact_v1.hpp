@@ -3,11 +3,18 @@
 #include <gtrader/ems/route_plan_v1.hpp>
 
 #include <array>
+#include <cstddef>
 #include <bit>
 #include <cstdint>
 #include <span>
 
 namespace gtrader::execution_projection {
+
+// One normal trading day per memory owner. Order identities and the
+// independent upper bound on individual fill events are separate budgets.
+inline constexpr std::size_t default_daily_order_slots_v1=500000;
+inline constexpr std::size_t maximum_daily_order_slots_v1=1000000;
+inline constexpr std::size_t maximum_generation_lots_v1=5000000;
 
 struct MemoryScopeV1 {
   std::uint64_t tenant_id{},account_id{},venue_id{},instrument_id{},
