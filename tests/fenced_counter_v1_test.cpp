@@ -110,6 +110,85 @@ void handoff_requires_a_verified_feed_cut() {
   assert(end.revoke(*next) && end.cut()->orders==1);
 }
 
+// A remote old gateway can still be alive and inside its local deadline.
+// Its connection is permanently wired to old, even if it claims term 43.
+void window_takeover(bool peer) {
+  using Guard=WindowGuardV1;
+  const Guard::Binding fixed{{1,10,7,99,31,90,7,42,20241128,300,20,3,7,0,2}};
+  const auto provision=[&](Word instance,Guard::Binding binding,bool reset=true) {
+    auto g=std::make_shared<Guard>(binding,instance,1000000000);
+    assert(g->apply({binding,instance,g->poll(),instance,instance,instance,reset ? instance : 0,true}));
+    return g;
+  };
+  End end(scope,8,3,24);
+  const auto initial=end.cut().value();
+  if (!peer) {
+    End stopped(scope,8,2,16);
+    auto control=provision(700,fixed,false);
+    auto link=stopped.activate_window(stopped.cut().value(),41,0,100,0,control,902);
+    assert(link && stopped.try_command(*link,41,scope,one,quote_time(1),105)==Result::Applied);
+    control->disconnect();
+    assert(stopped.try_command(*link,41,scope,two,quote_time(3),107)==Result::Fenced);
+    assert(stopped.try_command(*link,41,scope,cancel,{},0)==Result::Applied);
+    assert(stopped.revoke(*link) && stopped.cut()->orders==1 && stopped.cut()->reserved==4);
+  }
+  auto wrong=fixed;
+  ++wrong[8];
+  assert(!end.activate_window(initial,42,0,100,0,provision(701,wrong),902));
+  auto a=provision(701,fixed,false);
+  auto old=end.activate_window(initial,42,0,100,0,a,902);
+  assert(old);
+  auto read=[&](std::string_view type,Word order,Word term) {
+    if (!peer) return;
+    std::string kind;
+    Word id{},claimed{};
+    assert(std::cin>>kind>>id>>claimed);
+    assert(kind==type && id==order && claimed==term);
+  };
+  if (peer) {
+    Word instance{},challenge{};
+    assert(std::cin>>instance>>challenge);
+    assert(instance==701 && challenge==1);
+    for (auto value:fixed) std::cout<<value<<' ';
+    std::cout<<instance<<" 1 701 701 701 0 1"<<std::endl;
+  }
+  read("submit",902,42);
+  assert(end.try_command(*old,42,scope,one,quote_time(1),105)==Result::Applied);
+  auto b=provision(702,fixed);
+  assert(!end.activate_window(initial,43,2,105,0,b,902));
+  assert(end.revoke(*old));
+  const auto stale=end.cut().value();
+  assert(end.try_report(scope,fill)==Result::Applied);
+  assert(!end.activate_window(stale,43,2,105,0,b,902));
+  const auto cut=end.cut().value();
+  assert(cut.orders==1 && cut.facts==2 && cut.position==1 && cut.reserved==3);
+  assert(!end.activate(cut,43,2,105));
+  assert(!end.activate_window(cut,43,2,105,0,a,902));
+  assert(!end.activate_window(cut,43,2,105,0,b,903));
+  assert(!end.activate_window(cut,43,2,105,0,provision(702,fixed,false),902));
+  wrong=fixed;
+  ++wrong[14];
+  assert(!end.activate_window(cut,43,2,105,0,provision(702,wrong),902));
+  auto next=end.activate_window(cut,43,2,105,0,b,902);
+  assert(next && !end.activate_window(cut,44,2,105,0,provision(703,fixed),902));
+  if (peer) std::cout<<"deliver"<<std::endl;
+  read("submit",903,42);
+  assert(end.try_command(*old,42,scope,two,quote_time(3),107)==Result::Fenced);
+  read("cancel",902,43);
+  assert(end.try_command(*old,43,scope,cancel,{},0)==Result::Fenced);
+  auto extra=two;
+  extra.plan.order_id=904;
+  assert(end.try_command(*next,43,scope,extra,{105,106,107,10},107)==Result::Fenced);
+  assert(end.try_command(*next,43,scope,two,{105,106,107,10},107)==Result::Applied);
+  b->disconnect();
+  assert(end.try_command(*next,43,scope,two,{105,106,107,10},107)==Result::Replay);
+  assert(end.try_command(*next,43,scope,cancel,{},0)==Result::Applied);
+  assert(end.revoke(*next));
+  const auto closed=end.cut().value();
+  assert(closed.orders==2 && closed.facts==4 && closed.position==1 && closed.reserved==7);
+  if (peer) std::cout<<"unique 43 2 4"<<std::endl;
+}
+
 void stale_sender() {
   End target(scope,8,2,16);
   static_assert(!std::is_copy_constructible_v<End::Channel>);
@@ -671,13 +750,15 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
 
 int main(int argc,char** argv) {
   ::alarm(30);
-  if (argc==4) receive(argv[1],Input(argv[2]),Input(argv[3]));
+  if (argc==2 && std::string_view(argv[1])=="--window-peer") window_takeover(true);
+  else if (argc==4) receive(argv[1],Input(argv[2]),Input(argv[3]));
   else {
     assert(argc==1);
     dispatch_deadline();
     receiver_time_survives_protection_and_replay();
     handoff_requires_a_verified_feed_cut();
     stale_sender();
+    window_takeover(false);
     retired_history_keeps_its_prefix();
     revoke_and_activate_are_exclusive();
     no_reuse_or_relabel();
