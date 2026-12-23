@@ -774,9 +774,29 @@ if(BUILD_TESTING)
   add_test(NAME gro2_worker_crash_before_gateway_publish_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-retained-crash-before-gateway)
   set_tests_properties(gro2_worker_crash_before_gateway_publish_v1 PROPERTIES TIMEOUT 30)
+  add_test(NAME gro2_tip_crash_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-tip-crash)
+  set_tests_properties(gro2_tip_crash_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  add_test(NAME gro2_readers_crash_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-readers-crash)
+  set_tests_properties(gro2_readers_crash_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_test(NAME gro2_local_storage_fault_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-local-storage-fault)
   set_tests_properties(gro2_local_storage_fault_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  if(APPLE)
+    add_test(NAME gro2_tip_event_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-tip-event)
+    set_tests_properties(gro2_tip_event_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME gro2_readers_event_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-readers-event)
+    set_tests_properties(gro2_readers_event_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME gro2_sealed_event_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-sealed-event)
+    set_tests_properties(gro2_sealed_event_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME gro2_protected_payload_fault_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-protected-fault)
+    set_tests_properties(gro2_protected_payload_fault_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endif()
   add_test(NAME gro2_local_owner_crash_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-local-owner-crash)
   set_tests_properties(gro2_local_owner_crash_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)

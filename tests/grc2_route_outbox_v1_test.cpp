@@ -1,3 +1,4 @@
+#include <gtrader/ems/gro2_sealed_store_v1.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 #include <gtrader/settlement/durable_settlement_inbox_v1.hpp>
 #include <gtrader/execution/trade_report_message_v1.hpp>
@@ -324,6 +325,8 @@ std::size_t g_soak_history_pairs=1;
 std::size_t g_soak_archive_frames=1;
 bool g_local_storage_fault{};
 bool g_local_owner_crash{};
+bool g_tip_soak{},g_storage_phases{},g_parallel_history{};
+bool g_protected_fault{},g_sealed_fault{},g_protected_soak{};
 bool g_packed_history{},g_varied_history{},g_soak_witness{},g_soak_process{};
 std::optional<ems::Gro2QuorumConfigV1> g_soak_quorum;
 std::uint64_t g_soak_rate_pps{};
@@ -4382,8 +4385,9 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
   {
     ems::Gro2WalV1 active(*retired,ems::Gro2WalOpenModeV1::CreateNew);
     assert(active.healthy());
-    initial=ems::publish_gro2_continuation_cut_store_v1(
-        ems::gro2_manifest_cut_path_v1(manifest_path,0),active);
+    const auto publish=g_tip_soak ? ems::publish_gro2_witnessed_tip_v1 :
+                                    ems::publish_gro2_continuation_cut_store_v1;
+    initial=publish(ems::gro2_manifest_cut_path_v1(manifest_path,0),active);
     assert(initial);
   }
   const auto manifest=ems::publish_gro2_continuation_manifest_v1(
@@ -4613,6 +4617,28 @@ void verify_process_witness_before_gateway(
     }
     return bytes;
   };
+#if defined(__APPLE__)
+  if (g_protected_fault) {
+    // The packed source has identical contents but is not the selected replica.
+    const auto& archive=source.archive;
+    const ems::Gro2PrefixCutV1 other{archive.source.device,archive.source.inode,
+        archive.packed_bytes,archive.segments.front().sha256};
+    const auto path=history.start_permit->path.parent_path()/"wrong-origin";
+    const auto wrong=ems::publish_gro2_protected_payload_v1(source.source_path,other,path);
+    assert(wrong);
+    auto copy=config;
+    auto& signal=copy.route->continuation->storage_fault;
+    signal=std::make_shared<RouteStorageFaultV1>(ems::Gro2PayloadWatchV1::bind(*wrong,other));
+    assert(!signal->failed());
+    const auto initial=read_fixture_bytes(history.start_permit->path);
+    ExecutionRecoveryFixture denied(copy,registry,manifest,2);
+    const auto status=denied.storage.start();
+    assert(::chflags(path.c_str(),0)==0);
+    assert(status==PartitionStorageStartStatusV1::SourceUnavailable && signal->failed() &&
+           !denied.storage.owner_ready() && !denied.claims.pending() &&
+           read_fixture_bytes(history.start_permit->path)==initial);
+  }
+#endif
   int crash_pipe[2]{-1,-1};
   if (g_local_owner_crash) {
     // Reject wrong or inaccessible permits before touching the route. Each
@@ -4632,6 +4658,12 @@ void verify_process_witness_before_gateway(
         assert(denied.storage.faulted());
     };
     using Start=PartitionStorageStartStatusV1;
+    if (!history.manifest->initial.witnessed_tip) {
+      reject([](auto& r) { r.parallel_history=true; },Start::InvalidConfig);
+    } else if (history.parallel_history) {
+      reject([](auto& r) { r.manifest->initial.witnessed_tip=false; },Start::InvalidConfig);
+      reject([](auto& r) { r.process_backend=true; },Start::InvalidConfig);
+    }
     reject([](auto& r) { r.start_permit.reset(); },Start::InvalidConfig);
     reject([](auto& r) { r.storage_fault.reset(); },Start::InvalidConfig);
     reject([](auto& r) { ++r.start_permit->serial; },Start::SourceUnavailable);
@@ -4662,6 +4694,10 @@ void verify_process_witness_before_gateway(
       consumed.push_back(1);
       assert(read_fixture_bytes(original.path)==consumed);
       const auto before=snapshot();
+      if (g_tip_soak) {
+        assert(before[2].size()==120 && before[3].size()==120 &&
+               before[2][3]=='2' && before[3][3]=='2');
+      }
       reject([](auto&) {},Start::SourceUnavailable);
       assert(snapshot()==before && read_fixture_bytes(original.path)==consumed);
       // Simulate an independently approved restart at the successor.
@@ -4867,8 +4903,35 @@ void verify_process_witness_before_gateway(
                ::write(crash_pipe[1],&marker,1)==1);
         for (;;) ::pause();
       }
-      history.storage_fault->notify();
-      history.storage_fault->notify();
+      if (g_protected_fault) {
+#if defined(__APPLE__)
+        // An actual file event, with matching final flags and contents.
+        // No manual signal and no damage to the transaction files.
+        const auto path=history.start_permit->path.parent_path()/"prefix";
+        if (g_sealed_fault) {
+          const auto old=ems::gro2_continuation_path_v1(source.source_path,0);
+          const int fd=::open(old.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+          std::uint8_t byte{};
+          assert(fd>=0 && ::pread(fd,&byte,1,0)==1 && ::pwrite(fd,&byte,1,0)==1 &&
+                 ::fsync(fd)==0 && ::close(fd)==0);
+        } else {
+          assert(::chflags(path.c_str(),0)==0 && ::chflags(path.c_str(),UF_IMMUTABLE)==0);
+        }
+        pause_publication.store(false,std::memory_order_release);
+        const auto veto=wait_for<bool>([&]() -> std::optional<bool> {
+          if (history.storage_fault->failed()) return true;
+          if (data.claims.pending() || data.storage.try_poll()) return false;
+          return {};
+        });
+        assert(::chflags(path.c_str(),0)==0);
+        assert(veto && *veto && !data.claims.pending());
+#else
+        assert(false);
+#endif
+      } else {
+        history.storage_fault->notify();
+        history.storage_fault->notify();
+      }
       assert(data.storage.faulted() && !data.storage.owner_ready() &&
              data.storage.try_submit_route_claim(plan,*applied.route_permit,0,session)==
                  Submit::NotReady);
@@ -5007,7 +5070,25 @@ struct RouteRequestTiming {
 struct RouteRotationCounter {
   std::atomic<std::size_t> started{},finished{};
   std::vector<RouteRequestTiming> ready,claim;
-  explicit RouteRotationCounter(std::size_t pairs):ready(pairs),claim(pairs) {}
+  // The serialized fixture sends one command and one fill per pair.
+  // Owner publication precedes dequeue via the request ring. Completed
+  // samples reach the observer via the completion ring in the same order.
+  struct Intervals {
+    std::vector<RouteRequestTiming> samples;
+    std::size_t published{},dequeued{},completed{};
+    explicit Intervals(std::size_t n):samples(g_storage_phases ? n : 0) {}
+    void record(execution_projection::PartitionRouteTimingStageV1 stage) noexcept {
+      using Stage=execution_projection::PartitionRouteTimingStageV1;
+      if (stage==Stage::RequestPublishing)
+        samples.at(published++).published=RouteClock::now();
+      else if (stage==Stage::RequestDequeued)
+        samples.at(dequeued++).dequeued=RouteClock::now();
+      else if (stage==Stage::CompletionPublishing)
+        samples.at(completed++).completed=RouteClock::now();
+    }
+  } command,fill;
+  explicit RouteRotationCounter(std::size_t pairs)
+      :ready(pairs),claim(pairs),command(pairs),fill(pairs) {}
   static void observe(void* context,
       execution_projection::PartitionStorageRequestKindV1 kind,
       std::uint64_t id,
@@ -5022,6 +5103,8 @@ struct RouteRotationCounter {
       self.finished.fetch_add(1,std::memory_order_relaxed);
       return;
     }
+    if (kind==Kind::CausalCommand) return self.command.record(stage);
+    if (kind==Kind::EconomicIngress) return self.fill.record(stage);
     if (id<86 || id-86>=self.ready.size() ||
         (kind!=Kind::RouteReady && kind!=Kind::RouteClaim)) return;
     auto& sample=(kind==Kind::RouteReady ? self.ready : self.claim)[id-86];
@@ -5693,10 +5776,23 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     if (g_soak_process) config.route->continuation->process_backend=true;
     if (g_soak_witness && !g_soak_process) {
       auto& history=*config.route->continuation;
+      history.parallel_history=g_parallel_history;
       history.storage_fault=std::make_shared<execution_projection::RouteStorageFaultV1>();
       const auto& receipt=*history.manifest;
       const auto guard=dir/"supervisor";
       assert(std::filesystem::create_directory(guard));
+      if (g_protected_fault || g_protected_soak) {
+        const auto& archive=history.retirement.snapshot.archive;
+        const auto& copy=archive.segments.at(0);
+        const ems::Gro2PrefixCutV1 physical{copy.file.device,copy.file.inode,
+                                           archive.packed_bytes,copy.sha256};
+        const auto receipt=ems::publish_gro2_protected_payload_v1(
+            archive.path/"0.gro2",physical,guard/"prefix");
+        assert(receipt);
+        history.storage_fault=std::make_shared<execution_projection::RouteStorageFaultV1>(
+            ems::Gro2PayloadWatchV1::bind(*receipt,physical));
+        assert(!history.storage_fault->failed());
+      }
       const auto permit=guard/"start";
       const int fd=::open(permit.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
       std::vector<unsigned char> bytes{'G','2','S','T','A','R','T','1'};
@@ -5721,6 +5817,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       return;
     }
     RouteRotationCounter rotation_counter(g_persistent_worker_pairs);
+    config.hooks.time_all_storage_requests=g_storage_phases;
     config.hooks.route_timing_context=&rotation_counter;
     config.hooks.route_timing=&RouteRotationCounter::observe;
     ExecutionRecoveryFixture fixture(config,registry,*manifest,
@@ -5832,6 +5929,24 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           const auto between=ns(claim.published-ready.completed);
           const auto after_claim=timing.completed_ns-ns(claim.completed-timing.origin);
           assert(before_ready>=0 && between>=0 && after_claim>=0);
+          if (g_storage_phases) {
+            const auto split_interval=[&](const RouteRequestTiming& span,
+                                          std::int64_t start,std::int64_t end) {
+              const auto pub=ns(span.published-timing.origin);
+              const auto pop=ns(span.dequeued-timing.origin);
+              const auto done=ns(span.completed-timing.origin);
+              assert(start<=pub && pub<=pop && pop<=done && done<=end);
+              return std::array<long long,4>{pub-start,pop-pub,done-pop,end-done};
+            };
+            const auto a=split_interval(rotation_counter.command.samples.at(completed-1),
+                timing.started_ns,ns(ready.published-timing.origin));
+            const auto b=split_interval(rotation_counter.fill.samples.at(completed-1),
+                ns(claim.completed-timing.origin),timing.completed_ns);
+            std::fprintf(stdout,
+                "{\"type\":\"storage_intervals\",\"completed_pairs\":%zu,"
+                "\"command\":[%lld,%lld,%lld,%lld],\"fill\":[%lld,%lld,%lld,%lld]}\n",
+                completed,a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3]);
+          }
           std::fprintf(stdout,
               "{\"type\":\"sample\",\"utc_ms\":%lld,\"elapsed_ms\":%lld,"
               "\"scheduled_ns\":%lld,\"started_ns\":%lld,\"completed_ns\":%lld,"
@@ -5997,6 +6112,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(ems::Gro2SoakRecoveryAuditV1::matches(persisted,
         first_seeded_route(g_persistent_worker_pairs),g_soak_history_pairs,
         g_persistent_worker_pairs));
+#if defined(__APPLE__)
+    if (g_protected_soak) {
+      assert(!retained.storage_fault->failed());
+      assert(::chflags((dir/"supervisor"/"prefix").c_str(),0)==0);
+    }
+#endif
     std::filesystem::remove_all(dir);
     return;
   }
@@ -8606,8 +8727,14 @@ int main(int argc,char** argv) {
   const bool tiered_fault=mode=="owner-loop-tiered-fault-before-gateway" || tiered_ingress;
   const bool quorum_fault=mode=="owner-loop-quorum-fault-before-gateway" ||
                           tiered_fault || ingress_fault;
-  g_local_owner_crash=mode=="owner-loop-local-owner-crash";
-  g_local_storage_fault=g_local_owner_crash || mode=="owner-loop-local-storage-fault";
+  g_parallel_history=mode=="owner-loop-readers-crash" || mode=="owner-loop-readers-event";
+  g_tip_soak=g_parallel_history || mode=="owner-loop-tip-crash" || mode=="owner-loop-tip-event";
+  g_local_owner_crash=mode=="owner-loop-local-owner-crash" ||
+      mode=="owner-loop-tip-crash" || mode=="owner-loop-readers-crash";
+  g_sealed_fault=mode=="owner-loop-sealed-event" ||
+      mode=="owner-loop-tip-event" || mode=="owner-loop-readers-event";
+  g_protected_fault=g_sealed_fault || mode=="owner-loop-protected-fault";
+  g_local_storage_fault=g_local_owner_crash || g_protected_fault || mode=="owner-loop-local-storage-fault";
   if (mode=="owner-loop-process-witness-before-gateway" || quorum_fault || g_local_storage_fault) {
     // Each injection requires a fresh quorum namespace with the same policy.
     const auto configure_fault=[&] {
@@ -8691,6 +8818,13 @@ int main(int argc,char** argv) {
       g_soak_archive_frames=128;
       if (argc>=7) {
         const std::string_view frames=argv[6];
+        g_storage_phases=frames=="packed-varied-tip-phases";
+        g_parallel_history=frames=="packed-varied-readers";
+        g_tip_soak=g_parallel_history || g_storage_phases || frames=="packed-varied-tip";
+        g_protected_soak=frames=="packed-varied-protected";
+#if !defined(__APPLE__)
+        if (g_protected_soak) return 77;
+#endif
         const bool tiered=frames=="packed-varied-tiered";
         const bool quorum=frames=="packed-varied-quorum" || tiered;
         if (quorum!=(argc==9)) return 2;
@@ -8700,10 +8834,10 @@ int main(int argc,char** argv) {
         }
         g_soak_process=frames=="packed-varied-process" || quorum;
         if (frames=="packed" || frames=="packed-varied" ||
-            frames=="packed-varied-witness" || g_soak_process) {
+            frames=="packed-varied-witness" || g_protected_soak || g_tip_soak || g_soak_process) {
           g_packed_history=true;
           g_varied_history=frames!="packed";
-          g_soak_witness=frames=="packed-varied-witness" || g_soak_process;
+          g_soak_witness=frames=="packed-varied-witness" || g_protected_soak || g_tip_soak || g_soak_process;
         } else {
           const auto last=frames.data()+frames.size();
           const auto geometry=std::from_chars(frames.data(),last,g_soak_archive_frames);
