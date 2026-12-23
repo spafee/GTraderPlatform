@@ -105,6 +105,8 @@ bool encode(Bootstrap& b,const Gro2WriterRetirementV1& r,
             const Gro2ContinuationManifestReceiptV1& m) {
   const auto& s=r.snapshot;
   const auto& a=s.archive;
+  // Bootstrap carries only G2M1. Never silently drop a pinned G2M2 requirement.
+  if (m.initial.witnessed_tip) return false;
   if (!m.witness || s.witness_path!=m.witness->path || !a.packed_bytes ||
       a.segments.size()!=1 || s.continuation_bytes!=0 ||
       !put(b.source,s.source_path) || !put(b.continuation,s.continuation_path) ||
@@ -486,8 +488,13 @@ struct detail::Gro2StorageWorkerV1 {
       const bool mutation=op==Op::Ready || op==Op::Unknown || op==Op::Rotate;
       if (guarded && !mutation && !manifest.quorum_current()) return false;
       const bool eligible=op==Op::Healthy || op==Op::Plan || op==Op::Ready || op==Op::Unknown;
-      if (window_ms && (!timely() ||
-          !wal->select_archive_check(generation,request.key,eligible))) return false;
+      if (window_ms) {
+        if (!timely()) return false;
+        if (!wal->select_archive_check(generation,request.key,eligible)) {
+          wal->quarantine_archive();
+          return false;
+        }
+      }
       std::optional<Gro2WalV1::ActiveRead> observation;
       if (window_ms && (op==Op::Plan || op==Op::Healthy) && wal->active_read_selected()) {
         observation=wal->active_read_custody(*store,generation);
@@ -504,7 +511,10 @@ struct detail::Gro2StorageWorkerV1 {
         if (!timely()) return false;
         if (op==Op::Rotate) {
           if (!audit(true)) return false;
-        } else if (!wal->select_archive_check(generation,0,false)) return false;
+        } else if (!wal->select_archive_check(generation,0,false)) {
+          wal->quarantine_archive();
+          return false;
+        }
       }
       // Successful appends already observed the new authority and then
       // verified the required bytes in retain_current_cut(). A replay, refusal

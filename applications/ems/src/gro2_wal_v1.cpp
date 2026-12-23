@@ -1,5 +1,7 @@
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include "gro2_packed_history_v1.hpp"
+#include "gro2_history_verifier_v1.hpp"
+#include "gro2_history_reader_v1.hpp"
 #include "gro2_quorum_head_v1.hpp"
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
@@ -18,10 +20,6 @@
 #include <memory>
 #include <span>
 #include <string>
-#if defined(__linux__)
-#include <poll.h>
-#include <sys/inotify.h>
-#endif
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -32,13 +30,20 @@ namespace gtrader::ems {
 namespace {
 // A read consumes its bytes before entering another verifier or callback.
 thread_local std::span<std::uint8_t> worker_block{};
+thread_local detail::Gro2HistoryReaderV1* history_reader{};
 }
 
-Gro2VerificationWorkspaceV1::Gro2VerificationWorkspaceV1()
-    :bytes_(capacity),previous_(std::exchange(worker_block,std::span{bytes_})) {}
+Gro2VerificationWorkspaceV1::Gro2VerificationWorkspaceV1(bool parallel_history)
+    :bytes_(capacity),previous_(worker_block),
+     reader_(parallel_history ? std::make_unique<detail::Gro2HistoryReaderV1>() : nullptr),
+     previous_reader_(history_reader) {
+  worker_block=bytes_;
+  history_reader=reader_.get();
+}
 
 Gro2VerificationWorkspaceV1::~Gro2VerificationWorkspaceV1() {
   worker_block=previous_;
+  history_reader=previous_reader_;
 }
 
 std::filesystem::path gro2_continuation_path_v1(
@@ -112,19 +117,7 @@ bool same_file(int fd,const std::filesystem::path& path) noexcept {
          S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
          opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
 }
-bool same_times(const struct stat& a,const struct stat& b) noexcept {
-#ifdef __APPLE__
-  return a.st_mtimespec.tv_sec==b.st_mtimespec.tv_sec &&
-         a.st_mtimespec.tv_nsec==b.st_mtimespec.tv_nsec &&
-         a.st_ctimespec.tv_sec==b.st_ctimespec.tv_sec &&
-         a.st_ctimespec.tv_nsec==b.st_ctimespec.tv_nsec;
-#else
-  return a.st_mtim.tv_sec==b.st_mtim.tv_sec &&
-         a.st_mtim.tv_nsec==b.st_mtim.tv_nsec &&
-         a.st_ctim.tv_sec==b.st_ctim.tv_sec &&
-         a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
-#endif
-}
+using detail::same_times;
 bool sync_parent(const std::filesystem::path& path) {
   const auto parent=path.has_parent_path() ? path.parent_path()
                                             : std::filesystem::path(".");
@@ -166,9 +159,10 @@ bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes,
 // identity, custody and before/after checks. Never reuse a prior observation.
 bool matches_range(int fd,std::uint64_t offset,std::span<const std::uint8_t> expected,
                    Gro2ReadStatsV1* stats=nullptr,
-                   std::span<const std::uint8_t> pending={}) noexcept {
+                   std::span<const std::uint8_t> pending={},
+                   std::span<std::uint8_t> scratch={}) noexcept {
   std::array<std::uint8_t,kVerificationBlockBytes> local;
-  const auto block=verification_block(local);
+  const auto block=scratch.empty() ? verification_block(local) : scratch;
   // Compare the suffix independently, including when it crosses a block.
   while (!expected.empty() || !pending.empty()) {
     const auto old=std::min(block.size(),expected.size());
@@ -238,62 +232,8 @@ bool same_snapshot(const struct stat& a,const struct stat& b) noexcept {
   return same_identity(a,b) && a.st_size==b.st_size && same_times(a,b);
 }
 
-struct HistoryCustody {
-  struct File {
-    std::filesystem::path path;
-    struct stat snapshot;
-  };
-  std::vector<File> files;
-  std::filesystem::path absent_seal;
-#if defined(__linux__)
-  std::unique_ptr<ScopedDescriptor> changes;
-#endif
-
-  // A local write can leave both timestamps unchanged within a clock tick.
-  // Watch the inode already opened for verification, before its first read.
-  // Only immutable history participates, never the active WAL or cut store.
-  [[nodiscard]] bool watch(int fd) {
-#if defined(__linux__)
-    if (!changes) {
-      changes.reset(new ScopedDescriptor(::inotify_init1(IN_NONBLOCK|IN_CLOEXEC)));
-      if (changes->get()<0) return false;
-    }
-    const auto path="/proc/self/fd/"+std::to_string(fd);
-    return ::inotify_add_watch(changes->get(),path.c_str(),
-        IN_MODIFY|IN_ATTRIB|IN_MOVE_SELF|IN_DELETE_SELF)>=0;
-#else
-    (void)fd;
-    return true;
-#endif
-  }
-
-  // Notifications can only veto a byte-verified observation. Never consume
-  // an event: an overflow, lost watch or poll error also invalidates it.
-  [[nodiscard]] bool no_changes() const noexcept {
-#if defined(__linux__)
-    if (changes) {
-      pollfd check{changes->get(),POLLIN,0};
-      return ::poll(&check,1,0)==0;
-    }
-#endif
-    return true;
-  }
-
-  void record(const std::filesystem::path& path,const struct stat& snapshot) {
-    files.push_back({path,snapshot});
-  }
-
-  [[nodiscard]] bool matches() const noexcept {
-    const bool files_match=std::all_of(files.begin(),files.end(),[](const auto& file) {
-      struct stat named{};
-      return ::lstat(file.path.c_str(),&named)==0 &&
-             same_snapshot(file.snapshot,named) && file.snapshot.st_nlink==named.st_nlink;
-    });
-    struct stat seal{};
-    return files_match && (absent_seal.empty() ||
-        (::lstat(absent_seal.c_str(),&seal)!=0 && errno==ENOENT));
-  }
-};
+using detail::HistoryCustody;
+using detail::Gro2HistoryVerifierV1;
 
 using CheckpointImage=std::array<std::uint8_t,64>;
 
@@ -497,6 +437,29 @@ bool archive_matches(int fd,std::span<const std::uint8_t> reference,
   if (timing) {
     gro2_archive_compare_bytes.fetch_add(compared.matched_bytes,std::memory_order_relaxed);
     gro2_archive_compare_ns.fetch_add(compared.comparison_time.count(),std::memory_order_relaxed);
+  }
+#endif
+  return true;
+}
+
+// Both physical files are compared against the same recovered image.
+// The caller retains the original lease and replica lock through the join.
+bool history_pair_matches(int source,int replica,std::span<const std::uint8_t> expected) {
+  if (!history_reader) return false;
+  const auto compare=[](int fd,std::size_t offset,std::span<const std::uint8_t> part,
+                        std::span<std::uint8_t> scratch) noexcept {
+    return matches_range(fd,offset,part,nullptr,{},scratch);
+  };
+  std::chrono::nanoseconds* measure=nullptr;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  std::chrono::nanoseconds elapsed{};
+  if (gro2_read_metrics_enabled.load(std::memory_order_relaxed)) measure=&elapsed;
+#endif
+  if (!history_reader->pair(source,replica,expected,compare,measure)) return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (measure) {
+    gro2_archive_compare_bytes.fetch_add(expected.size(),std::memory_order_relaxed);
+    gro2_archive_compare_ns.fetch_add(elapsed.count(),std::memory_order_relaxed);
   }
 #endif
   return true;
@@ -855,9 +818,10 @@ bool same_cut(const Gro2ContinuationCutV1& current,
 }
 
 std::optional<ContinuationCutRecord> encode_cut_record(
-    const Gro2ContinuationCutV1& cut) noexcept {
+    const Gro2ContinuationCutV1& cut,bool tip=false) noexcept {
   if (!cut_shape_valid(cut)) return std::nullopt;
   ContinuationCutRecord record{'G','2','C','1'};
+  if (tip) record[3]='2';
   std::size_t offset=8;
   for (const auto value:{cut.activation_marker.device,cut.activation_marker.inode,
                         cut.logical_base,cut.active.device,cut.active.inode,
@@ -873,7 +837,7 @@ std::optional<ContinuationCutRecord> encode_cut_record(
 }
 
 std::optional<Gro2ContinuationCutV1> decode_cut_record(
-    std::span<const std::uint8_t,ContinuationCutRecord{}.size()> record) noexcept {
+    std::span<const std::uint8_t,ContinuationCutRecord{}.size()> record,bool tip=false) noexcept {
   Gro2ContinuationCutV1 cut;
   std::size_t offset=8;
   for (auto* value:{&cut.activation_marker.device,&cut.activation_marker.inode,
@@ -882,7 +846,7 @@ std::optional<Gro2ContinuationCutV1> decode_cut_record(
     for (std::size_t n=0;n<8;++n) *value=(*value<<8)|record[offset++];
   }
   std::copy_n(record.begin()+offset,cut.active.sha256.size(),cut.active.sha256.begin());
-  const auto canonical=encode_cut_record(cut);
+  const auto canonical=encode_cut_record(cut,tip);
   if (!canonical || !std::equal(record.begin(),record.end(),canonical->begin()))
     return std::nullopt;
   return cut;
@@ -917,16 +881,16 @@ bool custodied_file_matches(int fd,const std::filesystem::path& path,
 // The serialized writer has captured this exact cut on a synced descriptor.
 std::optional<Gro2ContinuationCutStoreReceiptV1> publish_verified_continuation_cut_store(
     const std::filesystem::path& path,const Gro2WalV1& wal,
-    const Gro2ContinuationCutV1& cut) {
-  if (!valid_checkpoint_path(path)) return std::nullopt;
-  const auto encoded=encode_cut_record(cut);
+    const Gro2ContinuationCutV1& cut,bool tip=false) {
+  if (!valid_checkpoint_path(path) || (tip && cut.active.byte_cut)) return std::nullopt;
+  const auto encoded=encode_cut_record(cut,tip);
   if (!encoded) return std::nullopt;
   const ScopedDescriptor fd(::open(path.c_str(),
       O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
   struct stat info{};
   if (fd.get()<0 || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
       ::fstat(fd.get(),&info)!=0) return std::nullopt;
-  const Gro2ContinuationCutStoreReceiptV1 receipt{path,archive_file_id(info),cut};
+  const Gro2ContinuationCutStoreReceiptV1 receipt{path,archive_file_id(info),cut,tip};
   if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
       ::fsync(fd.get())!=0 || !sync_parent(path) || !wal.healthy() ||
       !custodied_file_matches(fd.get(),receipt.path,receipt.file,*encoded,true)) return std::nullopt;
@@ -940,6 +904,13 @@ std::optional<Gro2ContinuationCutStoreReceiptV1> publish_gro2_continuation_cut_s
     return std::nullopt;
   const auto cut=wal.capture_continuation_cut();
   return cut ? publish_verified_continuation_cut_store(path,wal,*cut) : std::nullopt;
+}
+
+std::optional<Gro2ContinuationCutStoreReceiptV1> publish_gro2_witnessed_tip_v1(
+    const std::filesystem::path& path,const Gro2WalV1& wal) {
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path)) return std::nullopt;
+  const auto cut=wal.capture_continuation_cut();
+  return cut ? publish_verified_continuation_cut_store(path,wal,*cut,true) : std::nullopt;
 }
 
 Gro2ContinuationCutStoreV1::Gro2ContinuationCutStoreV1(
@@ -959,8 +930,16 @@ Gro2ContinuationCutStoreV1::Gro2ContinuationCutStoreV1(
   const auto initial=encode_cut_record(receipt_.initial);
   if (!initial) return;
   bytes_.resize(static_cast<std::size_t>(size));
-  if (!read_at(fd.get(),0,bytes_) ||
-      !std::equal(initial->begin(),initial->end(),bytes_.begin())) return;
+  if (!read_at(fd.get(),0,bytes_)) return;
+  if (receipt_.witnessed_tip) {
+    if (size!=record_size || receipt_.initial.active.byte_cut) return;
+    const auto head=decode_cut_record(std::span<const std::uint8_t,record_size>(
+        bytes_.data(),record_size),true);
+    if (!head || !same_cut_segment(*head,receipt_.initial)) return;
+    // A decoded head is only a recovery candidate. The witness and the
+    // independently hashed WAL must agree before a writer can use it.
+    latest_=*head;
+  } else if (!std::equal(initial->begin(),initial->end(),bytes_.begin())) return;
   for (std::size_t offset=record_size;offset<bytes_.size();offset+=record_size) {
     const auto cut=decode_cut_record(
         std::span<const std::uint8_t,record_size>(bytes_.data()+offset,record_size));
@@ -982,17 +961,16 @@ Gro2ContinuationCutStoreV1::~Gro2ContinuationCutStoreV1() {
   if (descriptor_>=0) ::close(descriptor_);
 }
 
-bool Gro2ContinuationCutStoreV1::bytes_match(
-    std::span<const std::uint8_t> pending) const noexcept {
-  if (owner_pid_!=::getpid() || runtime::HotPathIoScopeV1::active() || failed_)
-    return false;
+namespace {
+bool verify_cut_bytes(int fd,const Gro2ContinuationCutStoreReceiptV1& receipt,
+    std::span<const std::uint8_t> expected,std::span<const std::uint8_t> pending={}) noexcept {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
   const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
   const auto started=measure ? std::chrono::steady_clock::now() :
                                std::chrono::steady_clock::time_point{};
 #endif
   const bool matches=custodied_file_matches(
-      descriptor_,receipt_.path,receipt_.file,bytes_,true,pending);
+      fd,receipt.path,receipt.file,expected,true,pending);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
   if (measure) {
     const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1004,17 +982,27 @@ bool Gro2ContinuationCutStoreV1::bytes_match(
   return matches;
 }
 
+} // namespace
+
+bool Gro2ContinuationCutStoreV1::bytes_match(
+    std::span<const std::uint8_t> pending) const noexcept {
+  if (owner_pid_!=::getpid() || runtime::HotPathIoScopeV1::active() || failed_)
+    return false;
+  return verify_cut_bytes(descriptor_,receipt_,bytes_,pending);
+}
+
 std::optional<Gro2ContinuationCutV1> Gro2ContinuationCutStoreV1::latest() const noexcept {
   return bytes_match() ? std::optional(latest_) : std::nullopt;
 }
 
 bool Gro2ContinuationCutStoreV1::retain(const Gro2ContinuationCutV1& cut) {
+  if (receipt_.witnessed_tip) return retain_tip(cut);
   return retain_checked(cut,[] { return true; });
 }
 
 template<class Check>
 bool Gro2ContinuationCutStoreV1::retain_checked(const Gro2ContinuationCutV1& cut,Check check) {
-  if (!bytes_match() || !same_cut_segment(latest_,cut)) return false;
+  if (receipt_.witnessed_tip || !bytes_match() || !same_cut_segment(latest_,cut)) return false;
   if (cut.active.byte_cut==latest_.active.byte_cut)
     return cut.active.sha256==latest_.active.sha256;
   if (!next_cut_at(receipt_.initial,latest_,cut,bytes_.size())) return false;
@@ -1185,6 +1173,10 @@ public:
       return !failed_ && verify_selected(cut_);
     return current() && verify_selected(cut_);
   }
+  bool selects_local(const Gro2ContinuationCutStoreV1* store,
+                     const Gro2ContinuationCutV1& expected) const noexcept {
+    return !quorum_ && selected_ && matches(expected) && selected_()==store;
+  }
   bool append_entry(bool active) const noexcept {
     if (!active) return retained();
     // Only the audited G2W5 worker selects an active append. Keep the
@@ -1227,30 +1219,61 @@ public:
   }
 };
 
+// The WAL already contains all frames. The bounded file names its exact
+// durable frontier. Do not publish a new frontier or try an older record
+// after a torn write. The independent witness advances only after readback.
+bool Gro2ContinuationCutStoreV1::retain_tip(const Gro2ContinuationCutV1& cut) {
+  const auto guard=tip_guard_.lock();
+  if (!guard || !guard->selects_local(this,latest_) || !bytes_match() ||
+      !same_cut_segment(latest_,cut)) return false;
+  if (same_cut(latest_,cut)) return true;
+  if (cut.active.byte_cut!=latest_.active.byte_cut+kFrameBytes) return false;
+  const auto encoded=encode_cut_record(cut,true);
+  if (!encoded || encoded->size()!=bytes_.size()) return false;
+  failed_=true;
+  if (::lseek(descriptor_,0,SEEK_SET)!=0 ||
+      !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
+      ::fsync(descriptor_)!=0 || !guard->selects_local(this,latest_) ||
+      !verify_cut_bytes(descriptor_,receipt_,*encoded))
+    return false;
+  std::copy(encoded->begin(),encoded->end(),bytes_.begin());
+  latest_=cut;
+  failed_=false;
+  return true;
+}
+
+namespace {
+// Only expected bytes move between generations. No descriptor, verified
+// observation, audit deadline or business index can be carried here.
+struct HistoryImages {
+  std::vector<std::uint8_t> prefix,seals;
+};
+}
+
 struct Gro2WalV1::ActiveContinuation {
-  Gro2WriterRetirementV1 retirement;
-  // Expected names and bytes derived from the retained receipts. Each
-  // observation still reads and verifies the files through their names.
-  std::vector<SealedGeneration> sealed;
+  // Read-only physical history. It has neither the WAL descriptor, the
+  // cut writer nor any publication or witness advancement capability.
+  struct LocalHistory {
+    Gro2WriterRetirementV1 retirement;
+    std::vector<SealedGeneration> sealed;
+    WriterRetirementImage retirement_image;
+    Gro2HistoryVerifierV1 verifier;
+    // Expected bytes from verified recovery, never proof of continued custody.
+    HistoryImages images{};
+    std::vector<std::uint8_t> scratch{};
+    template<class Replay>
+    [[nodiscard]] bool restore(std::uint64_t base,std::size_t generation,
+                               HistoryImages* prior,const Replay& replay);
+    [[nodiscard]] bool verify(int source,const std::filesystem::path& path,
+        Gro2ArchiveFileIdV1 marker,const ContinuationActivationImage& activation,
+        bool witnessed,bool sealing,HistoricalFrameCapture* historical);
+  } history;
   Gro2SplitWriterLeaseV1 lease;
-  WriterRetirementImage retirement_image;
   Gro2ArchiveFileIdV1 marker;
   Gro2ArchiveFileIdV1 active;
   ContinuationActivationImage activation_image;
   std::uint64_t base;
   std::size_t capacity_bytes;
-  // Populated only by SHA-verified recovery. Never substitutes for disk reads.
-  // verified_seals holds consecutive whole generations starting at zero.
-  std::vector<std::uint8_t> verified_prefix{},verified_seals{};
-  // Full buffers are needed only for segments without a retained image.
-  mutable std::vector<std::uint8_t> scratch{};
-  // Private to this generation and this writer. A rotation transfers the
-  // fully verified identity indexes but never transfers this observation.
-  std::optional<HistoryCustody> audited{};
-  // The serialized G2W4 worker keeps the immutable-file notification queue
-  // for one generation. Paths and stamps are populated anew on every scan.
-  mutable std::optional<HistoryCustody> full_scan{};
-  bool tiered{};
 #ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
   // Expected active bytes only. The next generation starts with a new
   // accumulator even if it acquires the previous writer's business indexes.
@@ -1262,8 +1285,8 @@ struct Gro2WalV1::ActiveContinuation {
 std::array<std::size_t,3> gro2_image_capacities_for_test(const Gro2WalV1& wal) noexcept {
   if (!wal.continuation_) return {};
   const auto& active=*wal.continuation_;
-  return {active.verified_prefix.capacity(),active.verified_seals.capacity(),
-          active.scratch.capacity()};
+  return {active.history.images.prefix.capacity(),active.history.images.seals.capacity(),
+          active.history.scratch.capacity()};
 }
 #endif
 
@@ -1278,7 +1301,7 @@ struct Gro2WalV1::RotationIndex {
   // Private one-use checkpoint. These are expected bytes only. No file
   // observation, lease or authority to publish crosses the handoff.
   std::vector<SealedGeneration> history;
-  std::vector<std::uint8_t> prefix,seals;
+  HistoryImages images;
   std::array<std::uint8_t,32> manifest_tip;
 };
 
@@ -1531,8 +1554,11 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
   std::optional<HistoricalFrameCapture> scan;
   if (continuation_) {
     try {
-      if (!historical && (sealing || !continuation_->tiered)) historical=&scan.emplace();
-      if (!continuation_history_matches(sealing,historical) || before.st_nlink!=1)
+      if (!historical && (sealing || !active_read_selected())) historical=&scan.emplace();
+      auto& active=*continuation_;
+      if (!active.history.verify(active.lease.descriptor_,path_,active.marker,
+              active.activation_image,static_cast<bool>(witness_),sealing,historical) ||
+          before.st_nlink!=1)
         return false;
     } catch (...) {
       return false;
@@ -1543,7 +1569,7 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
          path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after) &&
          (!historical || historical->observation().no_changes()) &&
-         (!continuation_ || !continuation_->audited || archive_audit_unchanged());
+         (!continuation_ || !continuation_->history.verifier.audited() || archive_audit_unchanged());
 }
 std::optional<Gro2PrefixCutV1> Gro2WalV1::capture_prefix_cut() const {
   struct stat before{},after{};
@@ -1707,7 +1733,7 @@ template<class VisitPart,class AfterContent>
 bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
     VisitPart visit,AfterContent after_content,HistoryCustody* custody=nullptr,
     std::span<const std::uint8_t> verified_prefix={},
-    std::span<std::uint8_t> scratch={}) {
+    std::span<std::uint8_t> scratch={},int paired_source=-1) {
   const auto& path=expected.path;
   const auto cut=physical_prefix_size(expected);
   if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
@@ -1732,6 +1758,8 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
   const auto length_limit=std::min<std::uint64_t>(segment_bytes,cut);
   std::vector<std::uint8_t> local;
   if (!verified_prefix.empty() && verified_prefix.size()!=cut) return false;
+  if (paired_source>=0 && (!expected.packed_bytes || expected.segments.size()!=1 ||
+                           verified_prefix.size()!=cut)) return false;
   if (verified_prefix.empty() && scratch.size()<length_limit) {
     local.resize(length_limit);
     scratch=local;
@@ -1747,6 +1775,8 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
       const auto reference=verified_prefix.subspan(cut-remaining,length);
       if (!check_archive_file(directory.get(),name.c_str(),segment.file,length,
             snapshots[index],[&](int fd) {
+              if (paired_source>=0)
+                return history_pair_matches(paired_source,fd,reference) && visit(0,reference);
               return archive_matches(fd,reference,true) && visit(cut-remaining,reference);
             },custody)) return false;
       remaining-=length;
@@ -1800,7 +1830,7 @@ template<class VisitPart,class BeforeRecheck>
 bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
     VisitPart visit,BeforeRecheck before_recheck,HistoryCustody* custody=nullptr,
     std::span<const std::uint8_t> verified_prefix={},
-    std::span<std::uint8_t> scratch={}) {
+    std::span<std::uint8_t> scratch={},int paired_source=-1) {
   const auto& archive=expected.archive;
   const auto& path=expected.continuation_path;
   const auto cut=physical_prefix_size(archive);
@@ -1825,7 +1855,9 @@ bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
           return digest==expected.continuation.sha256 && visit(cut,part);
         },custody) && before_recheck();
   };
-  if (!visit_verified_archive(archive,visit,read_continuation,custody,verified_prefix,scratch) ||
+  if ((paired_source>=0 && size) ||
+      !visit_verified_archive(archive,visit,read_continuation,custody,verified_prefix,scratch,
+                              paired_source) ||
       !archive_entry_matches(directory.get(),name.c_str(),snapshot) ||
       ::lstat(path.c_str(),&named)!=0 || !S_ISREG(named.st_mode) ||
       !same_snapshot(snapshot,named)) return false;
@@ -1855,7 +1887,14 @@ bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source,
   const auto exact_source=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
     return matches_range(source,offset,part) && visit(offset,part);
   };
-  if (!visit_verified_split(snapshot,exact_source,after_content,custody,verified_prefix,scratch) ||
+  // The paired visitor compares both files before exposing bytes. No
+  // separate tail is allowed here. Cold and unpacked scans stay serial.
+  const bool paired=history_reader && !tail && snapshot.archive.packed_bytes &&
+                    verified_prefix.size()==cut;
+  const bool matched=paired ?
+      visit_verified_split(snapshot,visit,after_content,custody,verified_prefix,scratch,source) :
+      visit_verified_split(snapshot,exact_source,after_content,custody,verified_prefix,scratch);
+  if (!matched ||
       !same_file(source,snapshot.source_path) || ::fstat(source,&after)!=0 ||
       !same_snapshot(before,after) || after.st_nlink!=1) return false;
   if (custody) custody->record(snapshot.source_path,after);
@@ -1976,6 +2015,8 @@ bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
       const auto reference=trusted_seals.subspan(index*capacity,capacity);
       if (!check_archive_file(directory.get(),segment.name.c_str(),id,capacity,
             snapshots[index],[&](int fd) {
+              if (history_reader)
+                return history_reader->seal(fd,reference) && visit(base,reference);
               return archive_matches(fd,reference,false) && visit(base,reference);
             },custody)) return false;
     } else if (!read_archive_file(directory.get(),segment.name.c_str(),id,
@@ -2009,7 +2050,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   if (mode!=Gro2WalOpenModeV1::CreateNew &&
       mode!=Gro2WalOpenModeV1::RecoverExisting) return;
   auto lease=Gro2SplitWriterLeaseV1::acquire(retirement,
-      index ? std::span<const std::uint8_t>(index->prefix) : std::span<const std::uint8_t>{});
+      index ? std::span<const std::uint8_t>(index->images.prefix) : std::span<const std::uint8_t>{});
   if (!lease) return;
   const auto& snapshot=retirement.snapshot;
   const auto parent=snapshot.source_path.parent_path();
@@ -2025,7 +2066,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   auto expected=prepare_sealed_history(retirement,*retirement_image,sealed,
       index ? std::move(index->history) : std::vector<SealedGeneration>{});
   const std::span<const std::uint8_t> prior_seals=index ?
-      std::span(index->seals) : std::span<const std::uint8_t>{};
+      std::span(index->images.seals) : std::span<const std::uint8_t>{};
   if (!expected || !visit_verified_sealed(snapshot,expected->generations,
           [](std::uint64_t,std::span<const std::uint8_t>) { return true; },
           nullptr,prior_seals)) return;
@@ -2073,9 +2114,14 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
     if (!retirement_marker_matches(directory.get(),marker_name,parent,marker_id,activation) ||
         ::fsync(marker.get())!=0 || ::fsync(directory.get())!=0) return;
   }
-  continuation_=std::make_unique<ActiveContinuation>(ActiveContinuation{
-      retirement,std::move(expected->generations),std::move(*lease),*retirement_image,
-      marker_id,active_id,activation,base,capacity});
+  using Mode=Gro2HistoryVerifierV1::Mode;
+  const auto mode_for_history=!snapshot.quorum.cluster_id ? Mode::Full :
+      snapshot.quorum.archive_window_ms ? Mode::Patrol : Mode::WatchedFull;
+  // Construct in place. Neither the observation nor its generation can move.
+  continuation_.reset(new ActiveContinuation{
+      {retirement,std::move(expected->generations),*retirement_image,
+       {sealed.size(),mode_for_history}},
+      std::move(*lease),marker_id,active_id,activation,base,capacity});
   descriptor_=file.release();
   recover(cutoff,index);
 }
@@ -2093,20 +2139,19 @@ bool Gro2WalV1::audit_archive(std::uint64_t generation,std::uint64_t& payload,
     std::chrono::steady_clock::time_point deadline) {
   if (!continuation_ || !witness_ || status_!=Gro2WalStatusV1::Ready) return false;
   auto& active=*continuation_;
-  const auto& snapshot=active.retirement.snapshot;
-  active.tiered=false;
-  if (!snapshot.quorum.archive_window_ms || active.sealed.size()!=generation ||
+  const auto& snapshot=active.history.retirement.snapshot;
+  active.history.verifier.full_read();
+  if (!snapshot.quorum.archive_window_ms || active.history.sealed.size()!=generation ||
       !snapshot.archive.packed_bytes || snapshot.continuation_bytes) return false;
   // No valid logical frame has this offset. Reuse the full two-copy and
   // seal-chain verifier and retain its file identities only after all checks.
   HistoricalFrameCapture audit{};
   const auto cut=continuation_cut_image();
   if (!cut || !witness_->matches(*cut) || !verify_bytes(nullptr,false,&audit) ||
-      audit.found || audit.custody.files.empty() || !witness_->matches(*cut) ||
-      (active.audited && !archive_audit_unchanged()) || !audit.custody.no_changes())
+      audit.found || !witness_->matches(*cut) ||
+      !active.history.verifier.renew(generation,deadline,std::move(audit.custody)))
     return false;
   // Only the caller can publish an idle audit fault, under the parent fence.
-  active.audited=std::move(audit.custody);
   witness_->audit_until(deadline);
   payload=2*snapshot.archive.packed_bytes+active.base-snapshot.archive.source.byte_cut;
   return true;
@@ -2116,10 +2161,8 @@ bool Gro2WalV1::select_archive_check(std::uint64_t generation,
     std::uint64_t plan,bool allow_tiered) noexcept {
   if (!continuation_ || !witness_ || status_!=Gro2WalStatusV1::Ready) return false;
   auto& active=*continuation_;
-  active.tiered=false;
-  if (!active.audited || generation!=active.sealed.size() ||
-      !active.retirement.snapshot.quorum.archive_window_ms) return false;
-  if (!allow_tiered) return true;
+  active.history.verifier.full_read();
+  if (!allow_tiered) return active.history.verifier.select(generation,false,active.base,{});
   // The whole plan/token index came from canonical replay or verified live
   // rotation. Only this writer advances it, and a failed advance stops it.
   // Never infer absence from a cache limited to the current segment.
@@ -2128,24 +2171,17 @@ bool Gro2WalV1::select_archive_check(std::uint64_t generation,
       entries_.size()!=ready_risk_tokens_.size()+appended_risk_tokens_.size())
     return false;
   const auto found=entries_.find(plan);
-  active.tiered=found==entries_.end() || found->second.ready_offset>=active.base;
-  return true;
+  const auto offset=found==entries_.end() ? std::nullopt :
+      std::optional<std::uint64_t>(found->second.ready_offset);
+  return active.history.verifier.select(generation,true,active.base,offset);
 }
 
 bool Gro2WalV1::archive_audit_unchanged() const noexcept {
-  if (!continuation_) return false;
-  if (continuation_->retirement.snapshot.quorum.archive_window_ms)
-    return continuation_->audited && continuation_->audited->no_changes();
-#if defined(__linux__)
-  const auto& scan=continuation_->full_scan;
-  return scan && scan->changes && scan->no_changes();
-#else
-  return true;
-#endif
+  return continuation_ && continuation_->history.verifier.unchanged();
 }
 
 bool Gro2WalV1::active_read_selected() const noexcept {
-  return continuation_ && continuation_->tiered;
+  return continuation_ && continuation_->history.verifier.active_only();
 }
 
 bool Gro2WalV1::ActiveRead::matches(const ActiveRead& other) const noexcept {
@@ -2155,8 +2191,8 @@ bool Gro2WalV1::ActiveRead::matches(const ActiveRead& other) const noexcept {
 
 std::optional<Gro2WalV1::ActiveRead> Gro2WalV1::active_read_custody(
     const Gro2ContinuationCutStoreV1& store,std::uint64_t generation) const noexcept {
-  if (!continuation_ || !continuation_->audited || !witness_ ||
-      generation!=continuation_->sealed.size() || status_!=Gro2WalStatusV1::Ready ||
+  if (!continuation_ || !continuation_->history.verifier.audited() || !witness_ ||
+      generation!=continuation_->history.sealed.size() || status_!=Gro2WalStatusV1::Ready ||
       store.failed_ || !store.lifetime_ || store.owner_pid_!=owner_pid_ ||
       !writer_context_current()) return std::nullopt;
   // Keep the separate source lease above. For the active WAL, the common
@@ -2172,13 +2208,14 @@ std::optional<Gro2WalV1::ActiveRead> Gro2WalV1::active_read_custody(
   return stamp;
 }
 
-bool Gro2WalV1::continuation_history_matches(bool sealing,
-    HistoricalFrameCapture* historical) const {
-  const auto& active=*continuation_;
-  const auto& snapshot=active.retirement.snapshot;
+bool Gro2WalV1::ActiveContinuation::LocalHistory::verify(int source,
+    const std::filesystem::path& path,Gro2ArchiveFileIdV1 marker,
+    const ContinuationActivationImage& activation,bool witnessed,bool sealing,
+    HistoricalFrameCapture* historical) {
+  const auto& snapshot=retirement.snapshot;
   const auto parent=snapshot.source_path.parent_path();
   const auto retired_name=retirement_marker(snapshot.source_path.filename());
-  const auto name=path_.filename();
+  const auto name=path.filename();
   const auto active_name=retirement_marker(name);
   const ScopedDescriptor directory(
       ::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
@@ -2186,14 +2223,14 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
   const auto markers_match=[&](HistoryCustody* remember) {
     return (sealing || entry_absent(directory.get(),continuation_seal_path(name))) &&
            retirement_marker_matches(directory.get(),retired_name,parent,
-               active.retirement.marker,active.retirement_image,remember) &&
+               retirement.marker,retirement_image,remember) &&
            retirement_marker_matches(directory.get(),active_name,parent,
-               active.marker,active.activation_image,remember);
+               marker,activation,remember);
   };
   // Active bytes, the live witness and the exact cut are still observed on
   // this request. Stamps here can revoke a prior audit but never establish it.
-  if (active.tiered && !historical && !sealing) {
-    if (!active.audited || !markers_match(nullptr) || !active.audited->matches())
+  if (verifier.active_only() && !historical && !sealing) {
+    if (!markers_match(nullptr) || !verifier.confirm())
       return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     count_lookup(gro2_tiered_checks);
@@ -2209,7 +2246,7 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
       // A retained reference was fully decoded at recovery. A cold visit
       // must validate every logical frame before extracting any one of them.
       if (historical->found || historical->offset%kFrameBytes ||
-          (active.verified_prefix.size()!=snapshot.archive.packed_bytes &&
+          (images.prefix.size()!=snapshot.archive.packed_bytes &&
            !verify_packed_prefix(snapshot.archive,part))) return false;
       const auto frame=detail::extract_verified_history_frame_v1(
           part,snapshot.archive.source.byte_cut,historical->offset/kFrameBytes);
@@ -2226,29 +2263,18 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
     historical->found=true;
     return true;
   };
-#if defined(__linux__)
-  // Re-register the opened inodes before reading even on a warm scan.
-  // Never drain the queue. An intervening rewrite, lost watch or overflow
-  // denies the reply even if the bytes and timestamps now match again.
-  if (historical && witness_ && snapshot.quorum.cluster_id && !snapshot.quorum.archive_window_ms) {
-    if (!active.full_scan) active.full_scan.emplace();
-    historical->continuous=&*active.full_scan;
-    active.full_scan->files.clear();
-    active.full_scan->absent_seal.clear();
-  }
-#endif
+  if (historical && witnessed) historical->continuous=verifier.start_scan();
   auto* const custody=historical ? &historical->observation() : nullptr;
-  if (custody && !sealing) custody->absent_seal=continuation_seal_path(path_);
+  if (custody && !sealing) custody->require_absent(continuation_seal_path(path));
   const auto sealed_history_matches=[&] {
     // All archived payload callbacks have returned before the sealed visit.
-    return visit_verified_sealed(snapshot,active.sealed,capture_part,custody,
-                                 active.verified_seals,active.scratch);
+    return visit_verified_sealed(snapshot,sealed,capture_part,custody,
+                                 images.seals,scratch);
   };
-  const int source=active.lease.descriptor_;
   struct stat before{},after{};
   return ::fstat(source,&before)==0 && markers_match(nullptr) &&
          split_matches_locked_source(snapshot,source,sealed_history_matches,capture_part,custody,
-                                     active.verified_prefix,active.scratch) &&
+                                     images.prefix,scratch) &&
          markers_match(custody) &&
          ::fstat(source,&after)==0 && same_snapshot(before,after);
 }
@@ -2256,7 +2282,7 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
 std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
     const Gro2ContinuationCutStoreV1& store,Gro2WalV1& wal) {
   if (runtime::HotPathIoScopeV1::active() || !wal.segment_full() ||
-      (!wal.continuation_->retirement.snapshot.witness_path.empty() &&
+      (!wal.continuation_->history.retirement.snapshot.witness_path.empty() &&
        (!wal.witness_ || !wal.witness_->retained()))) return std::nullopt;
   const auto cut=wal.capture_continuation_cut();
   if (!cut || (wal.witness_ && !wal.witness_->retained())) return std::nullopt;
@@ -2270,7 +2296,7 @@ std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
   if (directory.get()<0) return std::nullopt;
   const auto& active=*wal.continuation_;
   const auto next=gro2_continuation_path_v1(
-      active.retirement.snapshot.source_path.filename(),active.sealed.size()+1);
+      active.history.retirement.snapshot.source_path.filename(),active.history.sealed.size()+1);
   // Preserve the full writer if the successor names cannot be opened here.
   if (!entry_absent(directory.get(),next) ||
       !entry_absent(directory.get(),retirement_marker(next)) ||
@@ -2334,18 +2360,18 @@ std::optional<Gro2SealedContinuationV1> Gro2ContinuationManifestV1::recover_seal
   // against the archive digest. After fsync and on successor acquisition,
   // compare every byte again against the manifest-bound reference.
   using View=std::span<const std::uint8_t>;
-  const View prefix=reuse ? View(reuse->prefix) : View{};
-  const auto prior=[&]() -> View { return reuse ? View(reuse->seals) : View{}; };
+  const View prefix=reuse ? View(reuse->images.prefix) : View{};
+  const auto prior=[&]() -> View { return reuse ? View(reuse->images.seals) : View{}; };
   const auto width=active_frame_limit(snapshot)*kFrameBytes;
   const auto old=prior().size();
   // Only the contiguous tail may extend the image. Budget for both the
   // existing allocation and its replacement while growing the vector.
   bool extend=false;
   if (reuse && width && old%width==0 && old/width==chain.sealed.size()) {
-    const auto available=kMaxPackedBytes-std::min(kMaxPackedBytes,reuse->prefix.capacity());
-    if (old+width<=available && reuse->seals.capacity()<=available-old-width) {
-      reuse->seals.reserve(old+width);
-      if (reuse->seals.capacity()>available) return std::nullopt;
+    const auto available=kMaxPackedBytes-std::min(kMaxPackedBytes,reuse->images.prefix.capacity());
+    if (old+width<=available && reuse->images.seals.capacity()<=available-old-width) {
+      reuse->images.seals.reserve(old+width);
+      if (reuse->images.seals.capacity()>available) return std::nullopt;
       extend=true;
     }
   }
@@ -2354,7 +2380,7 @@ std::optional<Gro2SealedContinuationV1> Gro2ContinuationManifestV1::recover_seal
   const auto capture=[&](std::uint64_t at,View bytes) {
     if (extend && at==cut->logical_base) {
       if (bytes.size()!=width || prior().size()!=old) return false;
-      reuse->seals.insert(reuse->seals.end(),bytes.begin(),bytes.end());
+      reuse->images.seals.insert(reuse->images.seals.end(),bytes.begin(),bytes.end());
     }
     return true;
   };
@@ -2459,7 +2485,8 @@ bool same_manifest_file(const Gro2ArchiveFileIdV1& a,const Gro2ArchiveFileIdV1& 
 
 bool same_manifest_store(const Gro2ContinuationCutStoreReceiptV1& a,
                          const Gro2ContinuationCutStoreReceiptV1& b) noexcept {
-  return a.path==b.path && same_manifest_file(a.file,b.file) && same_cut(a.initial,b.initial);
+  return a.witnessed_tip==b.witnessed_tip && a.path==b.path &&
+         same_manifest_file(a.file,b.file) && same_cut(a.initial,b.initial);
 }
 
 bool same_manifest_seal(const Gro2SealedContinuationV1& a,
@@ -2473,6 +2500,7 @@ std::optional<ManifestRecord> manifest_record(const ManifestDigest& root,std::si
   const auto cut=encode_cut_record(store.initial);
   if (!cut) return std::nullopt;
   ManifestRecord record{'G','2','M','1'};
+  if (store.witnessed_tip) record[3]='2';
   std::copy(root.begin(),root.end(),record.begin()+8);
   std::copy(prior.begin(),prior.end(),record.begin()+48);
   std::size_t offset=40;
@@ -2509,7 +2537,8 @@ bool manifest_successor_matches(const Gro2ContinuationCutStoreReceiptV1& previou
     const Gro2SealedContinuationV1& seal,const Gro2ContinuationCutStoreReceiptV1& next,
     std::uint64_t capacity) noexcept {
   const auto& cut=seal.cut;
-  return same_cut_segment(previous.initial,cut) && cut.active.byte_cut==capacity &&
+  return next.witnessed_tip==previous.witnessed_tip &&
+         same_cut_segment(previous.initial,cut) && cut.active.byte_cut==capacity &&
          cut.logical_base<=std::numeric_limits<std::uint64_t>::max()-capacity &&
          next.initial.logical_base==cut.logical_base+capacity &&
          next.initial.active.byte_cut==0 &&
@@ -2549,6 +2578,8 @@ std::optional<Gro2ContinuationManifestReceiptV1> publish_gro2_continuation_manif
       !manifest_root_binding(retirement)) return std::nullopt;
   if (witness_path!=retirement.snapshot.witness_path) return std::nullopt;
   const bool witnessed=!witness_path.empty();
+  if (initial.witnessed_tip && (!witnessed || retirement.snapshot.quorum.cluster_id))
+    return std::nullopt;
   if (witnessed && (!retirement.snapshot.archive.packed_bytes ||
       !valid_checkpoint_path(witness_path) ||
       !separate_witness_parent(witness_path,retirement.snapshot.source_path) ||
@@ -2607,6 +2638,7 @@ Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
   if (runtime::HotPathIoScopeV1::active()) return;
   const auto& root=selection_.chain.retirement;
   const auto& config=root.snapshot.quorum;
+  if (receipt_.initial.witnessed_tip && (!receipt_.witness || config.cluster_id)) return;
   // A G2W4 receipt is never usable by an ordinary local writer. The only
   // non-worker opener is a scoped audit which cannot return an active handle.
   if (bool(config.cluster_id)!=bool(receipt_.quorum_genesis) ||
@@ -2644,7 +2676,7 @@ Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
           manifest_word(image.subspan<80,8>()),manifest_word(image.subspan<88,8>())};
       const Gro2ArchiveFileIdV1 seal_identity{
           manifest_word(image.subspan<seal_id,8>()),manifest_word(image.subspan<seal_id+8,8>())};
-      store={gro2_manifest_cut_path_v1(receipt_.path,index),store_identity,*cut};
+      store={gro2_manifest_cut_path_v1(receipt_.path,index),store_identity,*cut,receipt_.initial.witnessed_tip};
       seal=Gro2SealedContinuationV1{*final_cut,seal_identity};
       if (!manifest_successor_matches(selection_.store,*seal,store,capacity)) return;
     }
@@ -2738,6 +2770,7 @@ bool Gro2ContinuationManifestV1::bind_store(const Gro2ContinuationCutStoreV1& st
   const auto latest=store.latest();
   if (!latest || !witness_matches(*latest)) return false;
   if (!store.lifetime_) store.lifetime_=std::make_shared<const int>(0);
+  if (store.receipt_.witnessed_tip) store.tip_guard_=witness_;
   const std::weak_ptr<const int> alive=store.lifetime_;
   // Single serialized owner. Destruction of this manifest first revokes
   // the witness, and the weak token fences reuse of the same store slot.
@@ -2788,7 +2821,7 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
   if (!live_seal && (store || wal)) return false;
   try {
     std::optional<Gro2WalV1::RotationIndex> reuse;
-    std::optional<HistoryCustody> previous_scan;
+    std::optional<detail::HistoryVeto> previous_scan;
     if (live_seal) {
       if (!healthy() || !wal || !store || !wal->segment_full() ||
           wal->status_!=Gro2WalStatusV1::Retired || wal->owner_pid_!=owner_pid_ ||
@@ -2798,24 +2831,24 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
       const auto current=wal->continuation_cut_image();
       const auto retained=store->latest();
       if (!current || !retained || !same_cut(*current,live_seal->cut) ||
-          !same_cut(*retained,*current) || storage_root(active.retirement,receipt_)!=root_binding_ ||
+          !same_cut(*retained,*current) || storage_root(active.history.retirement,receipt_)!=root_binding_ ||
           wal->witness_!=witness_ || (witness_ && !witness_->matches(*current)) ||
-          active.sealed.size()!=prior.size() ||
-          !std::equal(active.sealed.begin(),active.sealed.end(),prior.begin(),
+          active.history.sealed.size()!=prior.size() ||
+          !std::equal(active.history.sealed.begin(),active.history.sealed.end(),prior.begin(),
               [](const auto& generation,const auto& receipt) {
                 return same_manifest_seal(generation.receipt,receipt);
               }) || !wal->bytes_match(nullptr,true)) return false;
-      if (!active.retirement.snapshot.archive.packed_bytes ||
+      if (!active.history.retirement.snapshot.archive.packed_bytes ||
           bytes_.size()<ManifestRecord{}.size()) return false;
       ManifestDigest tip;
       std::copy_n(bytes_.end()-tip.size(),tip.size(),tip.begin());
       reuse.emplace(Gro2WalV1::RotationIndex{*live_seal,std::move(wal->entries_),
           wal->ready_versions_,std::move(wal->ready_risk_tokens_),
-          std::move(wal->appended_risk_tokens_),std::move(active.sealed),
-          std::move(active.verified_prefix),std::move(active.verified_seals),tip});
+          std::move(wal->appended_risk_tokens_),std::move(active.history.sealed),
+          std::move(active.history.images),tip});
       // Old immutable files remain watched until the new writer has
       // independently read and registered them. Never reuse old stamps.
-      previous_scan=std::move(active.full_scan);
+      previous_scan=active.history.verifier.retire();
       wal.reset();
       store.reset();
     }
@@ -2887,10 +2920,10 @@ bool Gro2ContinuationManifestV1::recover_rotation(
   const bool cut_exists=::lstat(cut_path.c_str(),&info)==0;
   if (cut_exists) {
     if (!S_ISREG(info.st_mode)) return false;
-    receipt=Gro2ContinuationCutStoreReceiptV1{cut_path,archive_file_id(info),*cut};
+    receipt=Gro2ContinuationCutStoreReceiptV1{cut_path,archive_file_id(info),*cut,receipt_.initial.witnessed_tip};
   } else {
     if (errno!=ENOENT) return false;
-    receipt=publish_verified_continuation_cut_store(cut_path,wal,*cut);
+    receipt=publish_verified_continuation_cut_store(cut_path,wal,*cut,receipt_.initial.witnessed_tip);
   }
   if (!receipt || !can_advance(*sealed,*receipt)) return false;
   auto& retained=next_store.emplace(*receipt);
@@ -3298,15 +3331,82 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
       entry.ready_offset,*entry.unknown_offset,*ready,*unknown};
 }
 
+// Replay receives verified logical frames only on cold recovery. A private
+// live handoff still reads all physical files and checks both copies.
+template<class Replay>
+bool Gro2WalV1::ActiveContinuation::LocalHistory::restore(
+    std::uint64_t base,std::size_t generation,HistoryImages* prior,const Replay& replay) {
+  const auto& archive=retirement.snapshot.archive;
+  const auto prefix_size=physical_prefix_size(archive);
+  std::vector<std::uint8_t> reference;
+  const auto max_reference=kMaxPackedBytes;
+  if (prior) reference=std::move(prior->prefix);
+  const bool inherited=!reference.empty();
+  if (!inherited && prefix_size<=max_reference) reference.reserve(prefix_size);
+  const auto sealed_base=archive.source.byte_cut+retirement.snapshot.continuation_bytes;
+  const auto sealed_bytes=base-sealed_base;
+  // Spend the remaining image budget on whole generations in replay order.
+  // A new seal must not evict all earlier verified images. The physical
+  // prefix size can differ from the logical offset of the first seal.
+  const auto available=max_reference-std::min(max_reference,reference.capacity());
+  auto keep_bytes=std::min(sealed.size(),available/generation)*generation;
+  std::vector<std::uint8_t> seals;
+  // Once the budget is saturated, retain the existing allocation. On
+  // growth, drop it before reserving a larger one if both would not fit.
+  if (prior && prior->seals.size()==keep_bytes) seals=std::move(prior->seals);
+  if (prior && prior->seals.capacity()>available-keep_bytes)
+    std::vector<std::uint8_t>{}.swap(prior->seals);
+  seals.reserve(keep_bytes);
+  if (seals.capacity()>available) {
+    std::vector<std::uint8_t>{}.swap(seals);
+    keep_bytes=0;
+  }
+  const std::span<const std::uint8_t> prior_seals=
+      prior && seals.empty() ? std::span(prior->seals) : std::span(seals);
+  const auto replay_seal=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
+    if (seals.size()<keep_bytes) {
+      if (offset!=sealed_base+seals.size() || bytes.size()!=generation) return false;
+      seals.insert(seals.end(),bytes.begin(),bytes.end());
+    }
+    return prior || replay(offset,bytes);
+  };
+  const auto replay_split=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
+    if (!inherited && prefix_size<=max_reference && offset<prefix_size) {
+      if (reference.size()!=offset || bytes.size()>prefix_size-offset) return false;
+      reference.insert(reference.end(),bytes.begin(),bytes.end());
+    }
+    if (prior) return true;
+    if (!archive.packed_bytes || offset) return replay(offset,bytes);
+    // Until the complete replay succeeds this constructor cannot publish
+    // an index. A malformed tail or logical digest failure rejects the WAL.
+    return replay_packed_prefix(archive,bytes,replay);
+  };
+  const auto prior_prefix=inherited ? std::span(reference) : std::span<std::uint8_t>{};
+  if (!visit_verified_split(retirement.snapshot,replay_split,[] { return true; },
+                            nullptr,prior_prefix) ||
+      !visit_verified_sealed(retirement.snapshot,sealed,replay_seal,
+                             nullptr,prior_seals) ||
+      seals.size()!=keep_bytes) return false;
+  if (reference.size()==prefix_size && reference.capacity()<=max_reference)
+    images.prefix=std::move(reference);
+  images.seals=std::move(seals);
+  const auto largest=std::max<std::uint64_t>(
+      images.prefix.empty() ?
+          std::min<std::uint64_t>(prefix_size,archive.segment_frames*kFrameBytes) : 0,
+      images.seals.size()==sealed_bytes ? 0 : generation);
+  if (largest<=8U*1024U*1024U) scratch.resize(largest);
+  return true;
+}
+
 void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index) {
   struct stat info{},after{};
   if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
       info.st_size<0) return;
   const auto size=static_cast<std::uint64_t>(info.st_size);
   if (index && (size || cutoff || !continuation_ ||
-                !continuation_->retirement.snapshot.archive.packed_bytes ||
-                continuation_->sealed.empty() ||
-                !same_manifest_seal(index->seal,continuation_->sealed.back().receipt))) {
+                !continuation_->history.retirement.snapshot.archive.packed_bytes ||
+                continuation_->history.sealed.empty() ||
+                !same_manifest_seal(index->seal,continuation_->history.sealed.back().receipt))) {
     status_=Gro2WalStatusV1::Corrupt;
     return;
   }
@@ -3328,70 +3428,11 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
       status_=Gro2WalStatusV1::Corrupt;
       return;
     }
-    const auto& active=*continuation_;
-    const auto& archive=active.retirement.snapshot.archive;
-    const auto prefix_size=physical_prefix_size(archive);
-    std::vector<std::uint8_t> reference;
-    const auto max_reference=kMaxPackedBytes;
-    if (index) reference=std::move(index->prefix);
-    const bool inherited=!reference.empty();
-    if (!inherited && prefix_size<=max_reference) reference.reserve(prefix_size);
-    const auto sealed_base=archive.source.byte_cut+active.retirement.snapshot.continuation_bytes;
-    const auto sealed_bytes=active.base-sealed_base;
-    // Spend the remaining image budget on whole generations in replay order.
-    // A new seal must not evict all earlier verified images. The physical
-    // prefix size can differ from the logical offset of the first seal.
-    const auto available=max_reference-std::min(max_reference,reference.capacity());
-    const auto generation=active.capacity_bytes;
-    auto keep_bytes=std::min(active.sealed.size(),available/generation)*generation;
-    std::vector<std::uint8_t> seals;
-    // Once the budget is saturated, retain the existing allocation. On
-    // growth, drop it before reserving a larger one if both would not fit.
-    if (index && index->seals.size()==keep_bytes) seals=std::move(index->seals);
-    if (index && index->seals.capacity()>available-keep_bytes)
-      std::vector<std::uint8_t>{}.swap(index->seals);
-    seals.reserve(keep_bytes);
-    if (seals.capacity()>available) {
-      std::vector<std::uint8_t>{}.swap(seals);
-      keep_bytes=0;
-    }
-    const std::span<const std::uint8_t> prior_seals=
-        index && seals.empty() ? std::span(index->seals) : std::span(seals);
-    const auto replay_seal=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
-      if (seals.size()<keep_bytes) {
-        if (offset!=sealed_base+seals.size() || bytes.size()!=generation) return false;
-        seals.insert(seals.end(),bytes.begin(),bytes.end());
-      }
-      return index || replay(offset,bytes);
-    };
-    const auto replay_split=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
-      if (!inherited && prefix_size<=max_reference && offset<prefix_size) {
-        if (reference.size()!=offset || bytes.size()>prefix_size-offset) return false;
-        reference.insert(reference.end(),bytes.begin(),bytes.end());
-      }
-      if (index) return true;
-      if (!archive.packed_bytes || offset) return replay(offset,bytes);
-      // Until the complete replay succeeds this constructor cannot publish
-      // an index. A malformed tail or logical digest failure rejects the WAL.
-      return replay_packed_prefix(archive,bytes,replay);
-    };
-    const auto prior_prefix=inherited ? std::span(reference) : std::span<std::uint8_t>{};
-    if (!visit_verified_split(active.retirement.snapshot,replay_split,[] { return true; },
-                              nullptr,prior_prefix) ||
-        !visit_verified_sealed(active.retirement.snapshot,active.sealed,replay_seal,
-                               nullptr,prior_seals) ||
-        seals.size()!=keep_bytes) {
+    if (!continuation_->history.restore(continuation_->base,continuation_->capacity_bytes,
+                                        index ? &index->images : nullptr,replay)) {
       status_=Gro2WalStatusV1::Corrupt;
       return;
     }
-    if (reference.size()==prefix_size && reference.capacity()<=max_reference)
-      continuation_->verified_prefix=std::move(reference);
-    continuation_->verified_seals=std::move(seals);
-    const auto largest=std::max<std::uint64_t>(
-        active.verified_prefix.empty() ?
-            std::min<std::uint64_t>(prefix_size,archive.segment_frames*kFrameBytes) : 0,
-        active.verified_seals.size()==sealed_bytes ? 0 : generation);
-    if (largest<=8U*1024U*1024U) continuation_->scratch.resize(largest);
   }
   std::array<std::uint8_t,kVerificationBlockBytes> block;
   for (std::uint64_t at=0;at<size;) {
@@ -3496,7 +3537,7 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready_impl(
     const Gro2RecordV1& input,ActiveAppend* closing) {
   const auto record=input; // Bind the index to the encoded value across I/O callbacks.
   using Status=Gro2ReadyStatusV1;
-  if (continuation_ && !continuation_->retirement.snapshot.witness_path.empty() &&
+  if (continuation_ && !continuation_->history.retirement.snapshot.witness_path.empty() &&
       (!witness_ || !witness_->append_entry(active_read_selected()))) {
     verification_failed_=true;
     return Status::Unavailable;
@@ -3548,7 +3589,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_if_ready(const Gro2RecordV1& expec
 Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
     std::uint64_t plan_id,const Gro2RecordV1* expected,ActiveAppend* closing) {
   using Status=Gro2UnknownStatusV1;
-  if (continuation_ && !continuation_->retirement.snapshot.witness_path.empty() &&
+  if (continuation_ && !continuation_->history.retirement.snapshot.witness_path.empty() &&
       (!witness_ || !witness_->append_entry(active_read_selected()))) {
     verification_failed_=true;
     return Status::Unavailable;
@@ -3594,8 +3635,8 @@ bool Gro2WalV1::observation_allowed() const noexcept {
   // and generation. Index lookup does no I/O. All successful and missing
   // paths still read the entire cut before and after comparing the active
   // WAL. The worker checks custody again after the final witness read.
-  return !continuation_ || !continuation_->retirement.snapshot.quorum.cluster_id ||
-         (witness_ && (continuation_->tiered || witness_->retained()));
+  return !continuation_ || !continuation_->history.retirement.snapshot.quorum.cluster_id ||
+         (witness_ && (active_read_selected() || witness_->retained()));
 }
 
 Gro2PlanStatusV1 Gro2WalV1::plan_status(std::uint64_t plan_id) const {
@@ -3669,7 +3710,7 @@ std::optional<Gro2UnknownEvidenceV1> Gro2WalV1::capture_unknown(
   if (!unknown || unknown->kind!=Gro2KindV1::Unknown ||
       unknown->version!=ready.version || unknown->fields[0]!=plan_id) return std::nullopt;
   if (continuation_) {
-    const auto& snapshot=continuation_->retirement.snapshot;
+    const auto& snapshot=continuation_->history.retirement.snapshot;
     const auto& source=snapshot.archive.source;
     return Gro2UnknownEvidenceV1{snapshot.source_path,source.device,source.inode,
         ready_offset,unknown_offset,ready,*unknown};

@@ -483,6 +483,9 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/crossing_gro2_route_outbox_v1.cpp
   applications/ems/src/gro2_packed_history_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
+  applications/ems/src/gro2_sealed_store_v1.cpp
+  applications/ems/src/gro2_history_reader_v1.cpp
+  applications/ems/src/gro2_history_verifier_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
   applications/ems/src/gro2_process_store_v1.cpp
   applications/ems/src/gro2_quorum_head_v1.cpp
@@ -1068,10 +1071,9 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME journal_image_compare_v1 COMMAND gtrader_journal_image_compare_v1_test)
   set_tests_properties(journal_image_compare_v1 PROPERTIES TIMEOUT 30)
-  add_executable(gtrader_gro2_history_reader_v1_test tests/gro2_history_reader_v1_test.cpp
-    applications/ems/src/gro2_history_reader_v1.cpp)
+  add_executable(gtrader_gro2_history_reader_v1_test tests/gro2_history_reader_v1_test.cpp)
   target_include_directories(gtrader_gro2_history_reader_v1_test PRIVATE applications/ems/src)
-  target_link_libraries(gtrader_gro2_history_reader_v1_test PRIVATE gtrader_contracts Threads::Threads)
+  target_link_libraries(gtrader_gro2_history_reader_v1_test PRIVATE gtrader_ems_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_gro2_history_reader_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

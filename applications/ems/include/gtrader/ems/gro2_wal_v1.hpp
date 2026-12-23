@@ -23,16 +23,19 @@ namespace gtrader::ems {
 // worker. Construct and destroy on that worker, outside the trading loop.
 // Nested scopes must be destroyed in reverse construction order.
 // The buffer is scratch only. It never carries proof between observations.
+namespace detail { class Gro2HistoryReaderV1; }
 class Gro2VerificationWorkspaceV1 final {
 public:
   static constexpr std::size_t capacity=512*Gro2FrameV1{}.size();
-  Gro2VerificationWorkspaceV1();
+  explicit Gro2VerificationWorkspaceV1(bool parallel_history=false);
   ~Gro2VerificationWorkspaceV1();
   Gro2VerificationWorkspaceV1(const Gro2VerificationWorkspaceV1&)=delete;
   Gro2VerificationWorkspaceV1& operator=(const Gro2VerificationWorkspaceV1&)=delete;
 private:
   std::vector<std::uint8_t> bytes_;
   std::span<std::uint8_t> previous_;
+  std::unique_ptr<detail::Gro2HistoryReaderV1> reader_;
+  detail::Gro2HistoryReaderV1* previous_reader_;
 };
 
 namespace detail {
@@ -290,8 +293,6 @@ class Gro2WalV1 {
       Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff,RotationIndex* index);
   [[nodiscard]] bool matches_continuation_cut(const Gro2ContinuationCutV1& cutoff,
       const Gro2ArchiveFileIdV1& file) const noexcept;
-  [[nodiscard]] bool continuation_history_matches(bool sealing,
-      HistoricalFrameCapture* historical) const;
   [[nodiscard]] std::uint64_t logical_base() const noexcept;
   [[nodiscard]] bool segment_full() const noexcept;
   [[nodiscard]] std::optional<Gro2ContinuationCutV1> continuation_cut_image() const noexcept;
@@ -447,6 +448,9 @@ struct Gro2ContinuationCutStoreReceiptV1 {
   std::filesystem::path path;
   Gro2ArchiveFileIdV1 file{};
   Gro2ContinuationCutV1 initial{};
+  // G2C2 is an opt-in fixed head. Its identity and format must be pinned
+  // by a local witnessed manifest. Never infer the format from file size.
+  bool witnessed_tip{};
 };
 
 // Create a fresh, synced active-cut store from the serialized WAL owner.
@@ -454,12 +458,18 @@ struct Gro2ContinuationCutStoreReceiptV1 {
 publish_gro2_continuation_cut_store_v1(const std::filesystem::path& path,
     const Gro2WalV1& wal);
 
-// Exclusive, process-bound access to the local append-only cut store.
+// Offline fresh genesis only. No conversion or truncation of G2C1 files.
+[[nodiscard]] std::optional<Gro2ContinuationCutStoreReceiptV1>
+publish_gro2_witnessed_tip_v1(const std::filesystem::path&,const Gro2WalV1&);
+
+// Exclusive, process-bound access to the local cut store. Default is append-only.
 // Open, read, and retain on the serialized owner outside the hot path.
 // Supply latest() and retain() to Gro2ContinuationWriterV1. A failed append
 // can leave an incomplete record. Recovery refuses an incomplete store.
 class Gro2ContinuationCutStoreV1 {
   Gro2ContinuationCutStoreReceiptV1 receipt_;
+  mutable std::weak_ptr<Gro2StorageWitnessV1> tip_guard_;
+  bool retain_tip(const Gro2ContinuationCutV1&);
   // The optional witness guards against destruction or replacement of this
   // exact store slot between a retention callback and its closing check.
   mutable std::shared_ptr<const int> lifetime_{};
