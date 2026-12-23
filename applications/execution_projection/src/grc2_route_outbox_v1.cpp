@@ -660,7 +660,8 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh_impl(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
     std::size_t candidate_index,std::uint64_t expected_session,
     ems::GatewayClaimQueueV1& gateway_queue,
-    const std::function<bool()>& verify_publication_authority,bool local_owner_guard) {
+    const std::function<bool()>& verify_publication_authority,bool local_owner_guard,
+    RouteStorageFaultV1* signal) {
   using PlanStatus=ems::Gro2PlanStatusV1;
   ems::Gro2RecordV1 first_ready;
   const auto state=read_plan(plan_id,first_ready);
@@ -851,6 +852,12 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh_impl(
     if (!matches_active_unknown() || !verified) return ems::Gro2ClaimStatusV1::Unavailable;
   } else if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
   if (process_store_ && !process_store_->publication_current()) return ems::Gro2ClaimStatusV1::IoError;
+  // Serialize only the final handoff. No callbacks or file I/O under this lock.
+  std::unique_lock<std::mutex> lock;
+  if (signal) {
+    lock=std::unique_lock(signal->publication_);
+    if (signal->failed()) return ems::Gro2ClaimStatusV1::IoError;
+  }
   gateway_queue.publish_reserved();
   return ems::Gro2ClaimStatusV1::Claimed;
 }

@@ -322,6 +322,8 @@ bool g_compare_memory{};
 std::size_t g_soak_active_segment_frames=1;
 std::size_t g_soak_history_pairs=1;
 std::size_t g_soak_archive_frames=1;
+bool g_local_storage_fault{};
+bool g_local_owner_crash{};
 bool g_packed_history{},g_varied_history{},g_soak_witness{},g_soak_process{};
 std::optional<ems::Gro2QuorumConfigV1> g_soak_quorum;
 std::uint64_t g_soak_rate_pps{};
@@ -4592,7 +4594,8 @@ void verify_process_witness_before_gateway(
   const bool active=reservation || locked || waiting;
   auto& plan_pause=execution_projection::detail::grc2_plan_pause;
   plan_pause.store(waiting ? PlanPause::BeforeFence : g_ingress_pause,std::memory_order_release);
-  assert(history.process_backend && history.manifest && history.manifest->witness &&
+  assert((history.process_backend || g_local_storage_fault) &&
+         history.manifest && history.manifest->witness &&
          source.active_segment_frames==(active ? 4u : 1u));
   assert((history.manifest->quorum_genesis!=0)==g_soak_quorum.has_value());
   if (g_soak_quorum) assert(source.quorum==*g_soak_quorum);
@@ -4610,6 +4613,132 @@ void verify_process_witness_before_gateway(
     }
     return bytes;
   };
+  int crash_pipe[2]{-1,-1};
+  if (g_local_owner_crash) {
+    // Reject wrong or inaccessible permits before touching the route. Each
+    // attempt has a separate in-memory signal, as on a supervisor restart.
+    const auto& original=*history.start_permit;
+    const auto initial=read_fixture_bytes(original.path);
+    assert(initial.size()==48);
+    const auto reject=[&](auto change,PartitionStorageStartStatusV1 expected) {
+      auto copy=config;
+      auto& route=*copy.route->continuation;
+      route.storage_fault=std::make_shared<RouteStorageFaultV1>();
+      change(route);
+      ExecutionRecoveryFixture denied(copy,registry,manifest,2);
+      assert(denied.storage.start()==expected && !denied.storage.owner_ready() &&
+             !denied.claims.pending() && !denied.storage.try_poll());
+      if (expected==PartitionStorageStartStatusV1::SourceUnavailable)
+        assert(denied.storage.faulted());
+    };
+    using Start=PartitionStorageStartStatusV1;
+    reject([](auto& r) { r.start_permit.reset(); },Start::InvalidConfig);
+    reject([](auto& r) { r.storage_fault.reset(); },Start::InvalidConfig);
+    reject([](auto& r) { ++r.start_permit->serial; },Start::SourceUnavailable);
+    reject([](auto& r) { ++r.start_permit->file.inode; },Start::SourceUnavailable);
+    reject([](auto& r) { ++r.manifest->file.inode; },Start::SourceUnavailable);
+    reject([](auto& r) { ++r.manifest->witness->file.inode; },Start::SourceUnavailable);
+    reject([](auto& r) { r.start_permit->path+=".missing"; },Start::SourceUnavailable);
+    const auto alias=original.path.parent_path()/"alias";
+    std::filesystem::create_symlink(original.path,alias);
+    reject([&](auto& r) { r.start_permit->path=alias; },Start::SourceUnavailable);
+    assert(std::filesystem::remove(alias));
+    std::filesystem::create_hard_link(original.path,alias);
+    reject([](auto&) {},Start::SourceUnavailable);
+    assert(std::filesystem::remove(alias));
+    assert(read_fixture_bytes(original.path)==initial);
+
+    reject([](auto& r) { r.start_permit->approved_witness.back()^=1; },
+           Start::SourceUnavailable);
+    assert(read_fixture_bytes(original.path)==initial);
+    assert(::pipe(crash_pipe)==0);
+    const auto child=::fork();
+    assert(child>=0);
+    if (child>0) {
+      assert(::close(crash_pipe[1])==0);
+      kill_at_child_witness(child,crash_pipe[0],73);
+      assert(!history.storage_fault->failed());
+      auto consumed=initial;
+      consumed.push_back(1);
+      assert(read_fixture_bytes(original.path)==consumed);
+      const auto before=snapshot();
+      reject([](auto&) {},Start::SourceUnavailable);
+      assert(snapshot()==before && read_fixture_bytes(original.path)==consumed);
+      // Simulate an independently approved restart at the successor.
+      // Replace only the witness contents in place with an actual prior
+      // generation. Its inode and length are unchanged. Reject before
+      // consuming a fresh permit or touching the transaction journals.
+      auto fresh=original;
+      fresh.path+=".second";
+      ++fresh.serial;
+      auto second=initial;
+      second.back()=18;
+      const int fd=::open(fresh.path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
+      struct stat info{};
+      assert(fd>=0 && ::write(fd,second.data(),second.size())==48 &&
+             ::fsync(fd)==0 && ::fstat(fd,&info)==0 && ::close(fd)==0);
+      fresh.file={static_cast<std::uint64_t>(info.st_dev),info.st_ino};
+      assert(before[0].size()==fresh.approved_witness.size());
+      std::copy(before[0].begin(),before[0].end(),fresh.approved_witness.begin());
+      assert(fresh.approved_witness!=original.approved_witness);
+      const auto restore=[&](const auto& image) {
+        const int out=::open(witness.c_str(),O_WRONLY|O_CLOEXEC);
+        assert(out>=0 && ::pwrite(out,image.data(),image.size(),0)==232 &&
+               ::fsync(out)==0 && ::close(out)==0);
+      };
+      restore(original.approved_witness);
+      const auto rolled=snapshot();
+      reject([&](auto& r) { r.start_permit=fresh; },Start::SourceUnavailable);
+      assert(snapshot()==rolled && read_fixture_bytes(fresh.path)==second);
+      restore(fresh.approved_witness);
+      assert(snapshot()==before);
+      {
+        // Reconcile without admitting a writer through the owner or sending a claim.
+        ems::Gro2ContinuationManifestV1 publication(*history.manifest,history.retirement);
+        const auto selected=publication.latest();
+        assert(selected && selected->chain.sealed.size()==1);
+        ems::Gro2ContinuationCutStoreV1 cuts(selected->store);
+        const auto cut=cuts.latest();
+        assert(cut && publication.witness_matches(*cut));
+        ems::Gro2WalV1 audit(selected->chain,*cut);
+        const auto evidence=audit.capture_unknown(plan);
+        assert(evidence && evidence->ready.fields[46]==session && snapshot()==before);
+      }
+      // Reconciliation approved a new start. Both replays must observe
+      // the same Unknown without enqueueing another Gateway operation.
+      auto restart=config;
+      restart.hooks={};
+      restart.route->continuation->start_permit=fresh;
+      restart.route->continuation->storage_fault=std::make_shared<RouteStorageFaultV1>();
+      ExecutionRecoveryFixture recovered(restart,registry,manifest,2);
+      std::atomic<bool> paused{true};
+      gateway_sim::AsyncSimulatedGatewayV1 gateway(
+          recovered.claims,1,&paused,nullptr,nullptr,session);
+      assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+             gateway.bind_response_owner() &&
+             recovered.recovery.recover()==CausalRecoveryStatusV1::Ready);
+      const auto permit=recovered.recovery.recovered_route_permit(1);
+      assert(permit);
+      for (unsigned i=0;i<2;++i) {
+        assert(recovered.storage.try_submit_route_claim(plan,*permit,0,session)==Submit::Accepted);
+        const auto replay=wait_for<PartitionStorageCompletionV1>(
+            [&] { return recovered.storage.try_poll(); });
+        assert(replay && replay->kind==PartitionStorageRequestKindV1::RouteClaim &&
+               replay->request_id==plan && replay->status==Done::RouteAlreadyUnknown &&
+               recovered.storage.owner_ready() && !recovered.claims.pending() &&
+               !gateway.try_poll() && recovered.state.position_lots(1,10,99)==0 &&
+               recovered.state.reserved_lots({1,10,99})==4 && snapshot()==before);
+      }
+      recovered.storage.stop();
+      gateway.stop();
+      second.push_back(1);
+      assert(!gateway.try_poll() && !recovered.claims.pending() && snapshot()==before &&
+             read_fixture_bytes(fresh.path)==second);
+      reject([&](auto& r) { r.start_permit=fresh; },Start::SourceUnavailable);
+      return;
+    }
+    assert(::close(crash_pipe[0])==0);
+  }
   // Even an installed hook whose flag is currently clear disables sharing.
   std::atomic<bool> pause_publication{g_fence_wait!=FenceWait::PauseOnly},entered{},pause_pop{true};
   config.hooks={};
@@ -4725,6 +4854,34 @@ void verify_process_witness_before_gateway(
       return {};
     }));
     const auto metrics=ems::gro2_read_metrics_v1();
+    if (g_local_storage_fault) {
+      // Unknown is durable in the successor. Simulate an independent
+      // provider notifying a fault without rewriting any covered file.
+      const auto before=snapshot();
+      assert(history.storage_fault && !history.storage_fault->failed());
+      if (g_local_owner_crash) {
+        // Unknown has reached the successor, but no fault handler or
+        // destructor gets a chance to write anything after this point.
+        const std::uint8_t marker=73;
+        assert(!data.claims.pending() && !data.storage.try_poll() &&
+               ::write(crash_pipe[1],&marker,1)==1);
+        for (;;) ::pause();
+      }
+      history.storage_fault->notify();
+      history.storage_fault->notify();
+      assert(data.storage.faulted() && !data.storage.owner_ready() &&
+             data.storage.try_submit_route_claim(plan,*applied.route_permit,0,session)==
+                 Submit::NotReady);
+      pause_publication.store(false,std::memory_order_release);
+      data.storage.stop();
+      gateway.stop();
+      const auto pending=data.storage.unresolved();
+      assert(!data.storage.try_poll() && pending.size()==1 &&
+             pending.front().kind==PartitionStorageRequestKindV1::RouteClaim &&
+             pending.front().request_id==plan && !data.claims.pending() &&
+             !gateway.try_poll() && snapshot()==before);
+      return before;
+    }
     assert(metrics.process_requests && metrics.manifest_commits==1 &&
            metrics.witness_syncs==3 && !data.storage.try_poll() &&
            data.claims.pending()==0 && !gateway.try_poll());
@@ -4756,6 +4913,18 @@ void verify_process_witness_before_gateway(
   }();
 
   config.hooks={};
+  if (g_local_storage_fault) {
+    ExecutionRecoveryFixture blocked(config,registry,manifest,2);
+    assert(blocked.storage.start()==PartitionStorageStartStatusV1::SourceUnavailable &&
+           blocked.storage.faulted() && !blocked.claims.pending() && snapshot()==retained);
+    // Losing the in-memory veto must not reopen the retired route.
+    auto restart=config;
+    restart.route->continuation->storage_fault=std::make_shared<RouteStorageFaultV1>();
+    ExecutionRecoveryFixture replacement(restart,registry,manifest,2);
+    assert(replacement.storage.start()==PartitionStorageStartStatusV1::SourceUnavailable &&
+           replacement.storage.faulted() && !replacement.claims.pending() && snapshot()==retained);
+    return;
+  }
   if (active && g_plan_fault==PlanFault::External) {
     // An isolated external anchor fault denies this claim without revoking storage.
     assert(ems::Gro2ContinuationManifestV1::audit_quorum_v1(*history.manifest,history.retirement));
@@ -5522,6 +5691,28 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     config.route->continuation=create_soak_route_history(
         config.route->gro2_path,g_soak_active_segment_frames);
     if (g_soak_process) config.route->continuation->process_backend=true;
+    if (g_soak_witness && !g_soak_process) {
+      auto& history=*config.route->continuation;
+      history.storage_fault=std::make_shared<execution_projection::RouteStorageFaultV1>();
+      const auto& receipt=*history.manifest;
+      const auto guard=dir/"supervisor";
+      assert(std::filesystem::create_directory(guard));
+      const auto permit=guard/"start";
+      const int fd=::open(permit.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
+      std::vector<unsigned char> bytes{'G','2','S','T','A','R','T','1'};
+      for (auto value:{receipt.file.device,receipt.file.inode,receipt.witness->file.device,
+                       receipt.witness->file.inode,std::uint64_t{17}})
+        for (int i=7;i>=0;--i) bytes.push_back(static_cast<unsigned char>(value>>(i*8)));
+      struct stat info{};
+      assert(fd>=0 && ::write(fd,bytes.data(),bytes.size())==48 && ::fsync(fd)==0 &&
+             ::fstat(fd,&info)==0 && ::close(fd)==0);
+      // Simulated external provisioning only at fixture genesis.
+      const auto approved=read_fixture_bytes(receipt.witness->path);
+      assert(approved.size()==232);
+      history.start_permit=execution_projection::RouteStartPermitV1{permit,
+          {static_cast<std::uint64_t>(info.st_dev),info.st_ino},17};
+      std::copy(approved.begin(),approved.end(),history.start_permit->approved_witness.begin());
+    }
     if (process_fault) {
       const auto verify=fault_before_ingress ? verify_quorum_fault_before_ingress_completion :
                                                verify_process_witness_before_gateway;
@@ -8415,7 +8606,9 @@ int main(int argc,char** argv) {
   const bool tiered_fault=mode=="owner-loop-tiered-fault-before-gateway" || tiered_ingress;
   const bool quorum_fault=mode=="owner-loop-quorum-fault-before-gateway" ||
                           tiered_fault || ingress_fault;
-  if (mode=="owner-loop-process-witness-before-gateway" || quorum_fault) {
+  g_local_owner_crash=mode=="owner-loop-local-owner-crash";
+  g_local_storage_fault=g_local_owner_crash || mode=="owner-loop-local-storage-fault";
+  if (mode=="owner-loop-process-witness-before-gateway" || quorum_fault || g_local_storage_fault) {
     // Each injection requires a fresh quorum namespace with the same policy.
     const auto configure_fault=[&] {
       if (argc!=4) return 2;
@@ -8429,8 +8622,9 @@ int main(int argc,char** argv) {
     } else if (argc!=2) return 2;
     std::array<std::uint8_t,32> digest{};
     if (!runtime::plugin_sha256_bytes_v1(ems::Gro2FrameV1{},digest)) return 77;
-    ems::enable_gro2_storage_host_v1();
-    g_packed_history=g_varied_history=g_soak_witness=g_soak_process=true;
+    if (!g_local_storage_fault) ems::enable_gro2_storage_host_v1();
+    g_packed_history=g_varied_history=g_soak_witness=true;
+    g_soak_process=!g_local_storage_fault;
     g_soak_active_segment_frames=ingress_fault ? 4 : 1;
     worker_economic_route_flow(ingress_fault ? WorkerFlow::OwnerQuorumFaultBeforeIngressCompletion :
                                               WorkerFlow::OwnerProcessFaultBeforeGateway);

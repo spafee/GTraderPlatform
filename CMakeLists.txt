@@ -774,6 +774,12 @@ if(BUILD_TESTING)
   add_test(NAME gro2_worker_crash_before_gateway_publish_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-retained-crash-before-gateway)
   set_tests_properties(gro2_worker_crash_before_gateway_publish_v1 PROPERTIES TIMEOUT 30)
+  add_test(NAME gro2_local_storage_fault_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-local-storage-fault)
+  set_tests_properties(gro2_local_storage_fault_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  add_test(NAME gro2_local_owner_crash_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-local-owner-crash)
+  set_tests_properties(gro2_local_owner_crash_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_test(NAME gro2_process_witness_before_gateway_publish_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-process-witness-before-gateway)
   set_tests_properties(gro2_process_witness_before_gateway_publish_v1
