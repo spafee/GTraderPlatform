@@ -76,6 +76,7 @@ tests/memory_scale_v1_test.cpp
 tests/memory_sidecar_dependencies.cmake
 tests/memory_sidecar_flow_v1_test.cpp
 tests/memory_sidecar_v1_test.cpp
+tests/memory_slot_handoff_v1_test.cpp
 tests/memory_thread_io.hpp
 tests/protected_backlog_v1_test.cpp
 tests/quote_capacity_v1_test.cpp

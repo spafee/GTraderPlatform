@@ -55,6 +55,9 @@ struct MemoryProtectionV1 {
   // Historical storage control only. On pressure consume valid observations
   // without sending a command or retrying the decision after the queue drains.
   bool consume_throttled_quotes{};
+  // Cold gateway handoff only. Reserve a historical prefix in addition to
+  // the live slot budget. Rebuild all old identities before opening admission.
+  std::size_t retained_slots{};
   // Offline comparison with the original storage-gated contract only.
   // Normal sessions reserve the complete generation before admission.
   bool storage_control{};
@@ -130,7 +133,18 @@ class InMemoryExecutionV1 {
     MemoryScopeV1 scope;
     strategy_sim::StrategyIntentConfigV1 strategy;
     std::uint64_t maximum{},initial_event{},quote_barrier{},quote_base{};
-    ProtectedBacklogV1<MemoryRouteFactV1> backlog;
+    // One immutable submit or applied report per delivery. A cancel only
+    // adds its request ID to the original submit. No caller-owned addresses.
+    struct Delivery {
+      const MemoryRouteFactV1* source;
+      std::uint64_t cancel{},delivery_sequence{};
+      Delivery(const MemoryRouteFactV1& fact,std::uint64_t id=0) noexcept
+          :source(&fact),cancel(id) {}
+      Delivery(MemoryRouteFactV1&&,std::uint64_t=0)=delete;
+    };
+    ProtectedBacklogV1<Delivery> backlog;
+    // Non-indexed cold replay publishes references into the fenced source.
+    std::shared_ptr<const std::vector<MemoryRouteFactV1>> recovery_source;
     struct Route {
       CounterOrderV1 order{};
       bool final{};
@@ -145,6 +159,7 @@ class InMemoryExecutionV1 {
     runtime::FixedIndexV1<1> plan_slots,command_events,report_events,executions;
     const std::uint64_t config_version;
     const bool consume_throttled_quotes;
+    const std::size_t retained_slots;
     std::optional<std::size_t> funded_submissions;
     std::size_t report_count{};
     std::atomic<bool> running{};
@@ -208,6 +223,12 @@ public:
   // Replay slots still usable in this generation, bounded by the remaining
   // global quote range. Does not grant permission to send or resume.
   [[nodiscard]] std::optional<std::uint64_t> remaining_quote_capacity() const noexcept;
+  // Physical unconsumed identifiers only. A positive count grants neither
+  // funds, quote capacity, gateway ownership nor admission through backpressure.
+  [[nodiscard]] std::optional<std::size_t> remaining_order_slots() const noexcept {
+    if (!on_owner_thread() || !healthy() || !session_ || !session_->running) return {};
+    return slots_.size()-next_slot_;
+  }
   // Only the constructing thread may evaluate quotes. Backpressure leaves
   // the new quote unseen, so a retry must pass the current evaluation time.
   [[nodiscard]] InMemoryExecutionStatusV1 try_quote(
@@ -290,7 +311,7 @@ public:
   // The bound writer closed without a storage error. Its claim cannot
   // transfer to a new file or worker within this session.
   [[nodiscard]] bool sidecar_stopped() const noexcept {
-    return session_ && session_->backlog.writer()==ProtectedBacklogV1<MemoryRouteFactV1>::Writer::Stopped;
+    return session_ && session_->backlog.writer()==ProtectedBacklogV1<Session::Delivery>::Writer::Stopped;
   }
   [[nodiscard]] bool throttled() const noexcept {
     return session_ && session_->running && session_->backlog.throttled();

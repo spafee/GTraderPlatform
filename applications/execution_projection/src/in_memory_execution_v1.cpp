@@ -7,6 +7,19 @@
 #include <utility>
 
 namespace gtrader::execution_projection {
+namespace {
+// Both regions are bounded independently. The combined capacity is allocated
+// once during cold startup. No active generation may spend its retained prefix.
+constexpr auto generation_lots=maximum_generation_lots_v1;
+bool fits(std::size_t slots,std::uint64_t lots,std::size_t retained) noexcept {
+  return lots && lots<=65536 && retained<slots && retained<=maximum_daily_order_slots_v1 &&
+         slots-retained<=maximum_daily_order_slots_v1 && retained<=generation_lots/lots &&
+         slots-retained<=generation_lots/lots;
+}
+std::size_t replay_lots(const std::optional<MemoryProtectionV1>& policy,std::uint64_t lots) noexcept {
+  return policy && lots && policy->retained_slots<=generation_lots/lots ? policy->retained_slots*lots : 0;
+}
+}
 static_assert(std::atomic<std::size_t>::is_always_lock_free &&
               std::atomic<std::uint64_t>::is_always_lock_free &&
               std::atomic<std::uint32_t>::is_always_lock_free &&
@@ -22,8 +35,11 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
     std::optional<MemoryProtectionV1> protection)
     :scope_(scope),stream_(stream),venue_session_id_(venue_session_id),
      evaluator_(strategy,std::move(reference)),
-     state_(1,orders.size(),slots.size(),slots.size(),slots.size(),1,
-         protection ? (strategy.lots && slots.size()<=65536/strategy.lots ?
+     state_(trading_sim::PreallocatedRiskOmsV1::ReplayCapacity{
+         replay_lots(protection,strategy.lots),protection ? maximum_daily_order_slots_v1 : 65536,
+         protection ? generation_lots : 65536},
+         1,orders.size(),slots.size(),slots.size(),slots.size(),1,
+         protection ? (fits(slots.size(),strategy.lots,protection->retained_slots) ?
              slots.size()*strategy.lots : 0) : slots.size(),1),
      results_(protection ? 1 : queue_capacity) {
   if (!state_.healthy() || !results_.valid() || !venue_session_id || slots.empty() ||
@@ -40,8 +56,9 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
       !state_.preload_limit(scope,max_lots)) return;
   if (protection) {
     if (!contracts::TradingDayV1{1,1,protection->trading_day}.valid() ||
-        !strategy.lots || slots.size()>65536/strategy.lots || queue_capacity<strategy.lots+4) return;
-    // The slot and lot bounds above cap this product. Reserve a submit,
+        !fits(slots.size(),strategy.lots,protection->retained_slots) ||
+        queue_capacity<strategy.lots+4) return;
+    // fits() bounds slots*lots and slots. Each order needs a submit,
     // one cancel request, two status reports and at most lots unit fills.
     if (!protection->storage_control)
       queue_capacity=std::max(queue_capacity,slots.size()*(static_cast<std::size_t>(strategy.lots)+4));
@@ -59,12 +76,19 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
 
   std::set<std::uint64_t> events,risks,oms_commands,reservations,plans,
       fills{initial_source.event_id},executions;
+  // Consecutive windows normally supply strictly increasing IDs. Verify
+  // both sequences before the first insert. A single inversion requires
+  // checking the entire set, including the prefix before the inversion.
+  const bool ordered=protection && std::adjacent_find(slots.begin(),slots.end(),
+      [](const auto& a,const auto& b) {
+        return a.order_id>=b.order_id || a.reservation_id>=b.reservation_id;
+      })==slots.end();
   std::set<std::uint64_t> unique_orders;
   slots_.reserve(slots.size());
   for (auto slot:slots) {
     if (protection) {
       const auto i=state_.order_index_.find({scope.tenant_id,slot.order_id});
-      if (!i || !unique_orders.insert(slot.order_id).second) return;
+      if (!i || (!ordered && !unique_orders.insert(slot.order_id).second)) return;
       const auto& order=state_.orders_[*i].view.order;
       if (order.lots<strategy.lots) session_->undersized_order=true;
       if (order.revision!=slot.order_revision || order.venue!=strategy.venue ||
@@ -72,7 +96,7 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
     }
     if (!slot.event_id || !slot.order_id || !slot.order_revision ||
         !slot.reservation_id || !slot.plan_id ||
-        !reservations.insert(slot.reservation_id).second) return;
+        (!ordered && !reservations.insert(slot.reservation_id).second)) return;
     if (session_) {
       if (!session_->plan_slots.insert({slot.plan_id},slots_.size()) ||
           !session_->command_events.insert({slot.event_id},slots_.size())) return;
@@ -125,7 +149,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   if (bool(session_)!=bool(request)) return Status::Unavailable;
   const auto closed_writer=[&]() -> std::optional<Status> {
     if (session_->backlog.whole_generation_) return {};
-    using Writer=ProtectedBacklogV1<MemoryRouteFactV1>::Writer;
+    using Writer=ProtectedBacklogV1<Session::Delivery>::Writer;
     const auto state=session_->backlog.writer();
     if (state==Writer::Failed) return Status::SidecarFault;
     if (state==Writer::Stopped) return Status::SidecarStopped;
