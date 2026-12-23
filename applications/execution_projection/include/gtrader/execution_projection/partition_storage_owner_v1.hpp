@@ -114,6 +114,9 @@ struct PartitionStorageHooksV1 {
   // Offline route-WAL write injection for deterministic crash recovery tests.
   void* route_write_context{};
   ssize_t (*route_write)(void*,int,const void*,std::size_t) noexcept{};
+  // Also time queue and service boundaries for non-route requests when
+  // the offline sink understands all request kinds. No extra sync hooks.
+  bool time_all_storage_requests{};
 };
 // The offline supervisor pins a fresh permit outside the route directory.
 // One owner start consumes it even on failure. No implicit reissue on restart.
@@ -137,6 +140,8 @@ struct PartitionRouteContinuationV1 {
   bool process_backend{};
   std::shared_ptr<RouteStorageFaultV1> storage_fault{};
   std::optional<RouteStartPermitV1> start_permit{};
+  // Local witnessed G2M2 experiment. All physical reads are mandatory.
+  bool parallel_history{};
 };
 
 struct PartitionRouteWiringV1 {

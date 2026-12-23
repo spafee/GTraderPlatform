@@ -354,6 +354,9 @@ bool valid_paths(const PartitionStorageConfigV1& config) {
       if (!required.empty() && (!retained->manifest || !retained->manifest->witness ||
           retained->manifest->witness->path!=required)) return false;
       const bool local_witness=!required.empty() && !retained->process_backend;
+      if (retained->parallel_history && (!local_witness || !retained->manifest ||
+          !retained->manifest->initial.witnessed_tip || !snapshot.archive.packed_bytes))
+        return false;
       if (local_witness!=retained->start_permit.has_value() ||
           (local_witness && (!retained->storage_fault ||
            !valid_route_control_path(config,retained->start_permit->path)))) return false;
@@ -612,7 +615,7 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
     handoff_pending_=slot.id;
     handoff_kind_=slot.kind;
   }
-  if (route_request && config_.hooks.route_timing)
+  if ((route_request || config_.hooks.time_all_storage_requests) && config_.hooks.route_timing)
     config_.hooks.route_timing(config_.hooks.route_timing_context,slot.kind,slot.id,
         PartitionRouteTimingStageV1::RequestPublishing);
   request_tail_.store(tail+1,std::memory_order_release);
@@ -983,6 +986,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                           std::memory_order_release);
       startup_done_.store(true,std::memory_order_release);
     };
+    if (auto* signal=storage_fault()) {
+      if (!signal->observe()) return reject_start();
+      // A watch is only supported on the local witnessed archive it was
+      // provisioned for. Reject other origins before consuming the permit.
+      if (signal->watch_ && (!guarded || guarded->process_backend ||
+          !signal->watch_->matches_replica(guarded->retirement.snapshot.archive)))
+        return reject_start();
+    }
     if (guarded && !consume_route_permit(*guarded)) return reject_start();
     FdGuard predecessor{::open(config_.grc1_path.c_str(),
         O_RDONLY|O_NOFOLLOW|O_CLOEXEC)};
@@ -1032,7 +1043,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     if (!process_backend && config_.route && config_.route->continuation) {
       const auto& snapshot=config_.route->continuation->retirement.snapshot;
       if (snapshot.archive.packed_bytes && !snapshot.witness_path.empty())
-        verification_workspace.emplace();
+        verification_workspace.emplace(config_.route->continuation->parallel_history);
     }
     const bool can_resume=config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
         config_.make_recovered_evidence_verifiers.can_resume_;
@@ -1168,6 +1179,21 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (!latest) return std::nullopt;
       active_cut_path=std::move(selected.store.path);
       active_generation=selected.chain.sealed.size();
+      if (auto* signal=storage_fault(); signal && signal->watch_) {
+        const auto& snapshot=selected.chain.retirement.snapshot;
+        const auto& archive=snapshot.archive;
+        if (!signal->watch_->matches_replica(archive)) return std::nullopt;
+        const auto& copy=archive.segments.front();
+        const auto& src=archive.source;
+        if (!signal->cover(snapshot.source_path,
+                {src.device,src.inode,archive.packed_bytes,copy.sha256}) ||
+            !signal->cover(archive.path/"0.gro2",
+                {copy.file.device,copy.file.inode,archive.packed_bytes,copy.sha256}))
+          return std::nullopt;
+        for (std::size_t i=0;i<active_generation;++i)
+          if (!signal->cover(ems::gro2_continuation_path_v1(snapshot.source_path,i),
+                             selected.chain.sealed[i].cut.active)) return std::nullopt;
+      }
       ems::Gro2ContinuationWriterV1 writer{
           std::move(selected.chain.retirement),*latest,
           [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); },
@@ -1695,6 +1721,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto sealed=ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_);
       syncing_route_seal=false;
       if (!sealed) return false;
+      if (auto* signal=storage_fault(); signal && signal->watch_ &&
+          !signal->cover(ems::gro2_continuation_path_v1(route.gro2_path,active_generation),
+                         sealed->cut.active)) return false;
       if (config_.hooks.route_timing)
         config_.hooks.route_timing(config_.hooks.route_timing_context,
             inflight_kind_.load(std::memory_order_relaxed),
@@ -1857,6 +1886,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       return;
     }
     if (guarded && !approved_route_witness(*guarded)) return reject_start();
+    if (storage_fault() && !storage_fault()->observe()) return reject_start();
     const auto startup=recovery_required ?
         PartitionStorageStartStatusV1::RecoveryRequired :
         PartitionStorageStartStatusV1::Ready;
@@ -2115,7 +2145,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     unsigned empty_polls=0;
     auto* const signal=storage_fault();
     while (!stop_requested_.load(std::memory_order_acquire)) {
-      if (signal && signal->failed()) return;
+      if (signal && !signal->observe()) return;
       auto pending_handoff=ingress_handoff_.load(std::memory_order_acquire);
       if (pending_handoff==IngressHandoff::Published ||
           pending_handoff==IngressHandoff::RetryRequested) {
@@ -2164,7 +2194,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto request=std::move(requests_[head%requests_.size()]);
       const bool routing=request.kind==PartitionStorageRequestKindV1::RouteReady ||
           request.kind==PartitionStorageRequestKindV1::RouteClaim;
-      const auto route_timing=routing ? config_.hooks.route_timing : nullptr;
+      const auto route_timing=(routing || config_.hooks.time_all_storage_requests) ?
+          config_.hooks.route_timing : nullptr;
       if (route_timing)
         route_timing(config_.hooks.route_timing_context,request.kind,request.id,
             PartitionRouteTimingStageV1::RequestDequeued);
@@ -2508,6 +2539,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (route_timing)
         route_timing(config_.hooks.route_timing_context,request.kind,request.id,
             PartitionRouteTimingStageV1::CompletionPublishing);
+      if (signal && !signal->observe()) return;
       {
         std::unique_lock<std::mutex> lock;
         if (signal) {
