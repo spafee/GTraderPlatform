@@ -4,6 +4,8 @@ Global Trading Platform · 全球统一交易平台
 
 > 项目阶段：架构与原型集成阶段。此仓库尚不代表已具备真实交易或生产部署能力。
 
+[离线测试服务器与内存预检](docs/verification/2026-12-22-slot-handoff/DAILY.md)
+
 ## 建设目标
 
 GTraderPlatform 以 **完整、可运行、可持续演进的全球交易系统** 为最终目标。建设工作分成三条同步推进的主线：
