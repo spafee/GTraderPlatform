@@ -64,7 +64,16 @@ def check_comparison_report(directory, args, url, cluster, code):
                     not 0 <= minimum <= completed <= expected):
                 raise ValueError("endpoint or count mismatch")
             missed |= completed != expected or minimum < 20
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if args.reserved_append and args.durations == [30, 300] and args.rate == 20 and args.history_pairs == 41527:
+            from gro2_persistent_soak import completion_windows, reserved_performance
+            with (directory/"persistent-soak-300s-20pps.jsonl").open() as stream:
+                rows = [r for line in stream if (r := json.loads(line)).get("type") == "sample"]
+            observed = reserved_performance(rows)
+            windows = completion_windows([row["elapsed_ms"] for row in rows], 300)
+            if (trials[1]["reserved_performance"] != observed or
+                    any(trials[1][k] != windows[k] for k in ("completed_in_offer_window", "rolling_min_1s"))):
+                raise ValueError("mismatched G2W6 performance evidence")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError) as exc:
         raise RuntimeError(f"incomplete comparison report: {path}") from exc
     if code != int(missed):
         raise RuntimeError(f"inconsistent comparison report: {path}, exit={code}")
@@ -237,8 +246,8 @@ class Cluster:
             raise RuntimeError("election changed during endpoint comparison")
 
     def soak(self, args, build):
-        original = self.election if args.compare_endpoints else None
-        members = (0,)
+        original = self.election if args.compare_endpoints or args.leader else None
+        members = (self.ids.index(original[0]),) if args.leader else (0,)
         if args.compare_endpoints:
             leader = self.ids.index(original[0])
             follower = next(i for i in range(3) if i != leader)
@@ -255,7 +264,10 @@ class Cluster:
             command = [sys.executable, "-B", str(ROOT/"tools/gro2_persistent_soak.py"),
                        "--binary", str(build/"gtrader_grc2_route_outbox_v1_test"),
                        "--build-type", args.build_type,
-                       "--history-format", "packed-varied-tiered" if args.tiered else "packed-varied-quorum",
+                       "--history-format", ("packed-varied-reserved" if args.reserved_append else
+                                            "packed-varied-quorum-readers" if args.parallel_history else
+                                            "packed-varied-tiered" if args.tiered else
+                                            "packed-varied-quorum-tip" if args.fixed_tip else "packed-varied-quorum"),
                        "--history-pairs", str(args.history_pairs),
                        "--active-segment-frames", "4096", "--rate", str(args.rate),
                        "--durations", *map(str,args.durations),
@@ -264,9 +276,9 @@ class Cluster:
                        "--output-dir", str(output)]
             # Keep the same working tree for source and dirty-diff metadata.
             result = subprocess.run(command, cwd=ROOT, env=self.env, check=False)
-            self.health(retry=not args.compare_endpoints)
+            self.health(retry=original is None)
             self.observe_endpoint("end", member, output, original, result.returncode)
-            if not args.compare_endpoints:
+            if original is None:
                 return result.returncode
             check_comparison_report(output, args, url, self.cluster, result.returncode)
             exit_code = max(exit_code, result.returncode)
@@ -277,13 +289,31 @@ class Cluster:
         if args.soak:
             return self.soak(args, build)
         port = self.clients[0].rsplit(":", 1)[1]
+        if args.refresh_admission:
+            output = self.root / "reserved-refresh.log"
+            with output.open("x") as trace:
+                subprocess.run([sys.executable, "-B", ROOT / "tests/gro2_refresh_admission_v1_test.py",
+                                build / "gtrader_cumulative_baseline_format_v2_test",
+                                build / "gtrader_grc2_route_outbox_v1_test", port, str(self.cluster)],
+                               cwd=self.root, env=self.env, stdout=trace, check=True, timeout=300)
+            self.health()
+            log("probe_passed", scenario="reserved-refresh", path=str(output))
+            return 0
         self.check_outage(build)
         for binary, scenario in [
                 ("gtrader_gro2_quorum_head_v1_test", "--delayed-loopback"),
+                ("gtrader_gro2_quorum_head_v1_test", "--reserve-write"),
+                ("gtrader_gro2_quorum_head_v1_test", "--reserve-recover"),
                 ("gtrader_gro2_process_store_v1_test", "--quorum-faults"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-fault-before-gateway"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-tip-fault-before-gateway"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-readers-fault-before-gateway"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-reserved-fault-before-gateway"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-tiered-fault-before-gateway"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-fault-before-ingress-completion"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-tip-fault-before-ingress-completion"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-readers-fault-before-ingress-completion"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-reserved-fault-before-ingress-completion"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-tiered-fault-before-ingress-completion")]:
             subprocess.run([str(build/binary), scenario, port, str(self.cluster)],
                            cwd=self.root, env=self.env, check=True, timeout=120)
@@ -297,18 +327,38 @@ def parse_args(argv=None):
     parser.add_argument("--etcd-dir", type=Path, required=True, help="directory with etcd and etcdctl")
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True, help="new private directory")
-    parser.add_argument("--soak", action="store_true", help="run two gated trials instead of fault tests")
-    parser.add_argument("--compare-endpoints", action="store_true",
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--soak", action="store_true", help="run two gated trials instead of fault tests")
+    action.add_argument("--refresh-admission", action="store_true",
+                        help="exercise G2W6 against a concurrent offline cumulative baseline refresh")
+    endpoint = parser.add_mutually_exclusive_group()
+    endpoint.add_argument("--leader", action="store_true",
+                          help="run --soak against the elected leader and reject term changes")
+    endpoint.add_argument("--compare-endpoints", action="store_true",
                         help="diagnose --soak on one cluster in leader, follower, follower, leader order")
-    parser.add_argument("--tiered", action="store_true",
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--reserved-append", action="store_true",
+                        help="fresh G2W6 reservations with parallel full verification")
+    policy.add_argument("--parallel-history", action="store_true",
+                        help="fresh G2M2 with full G2W4 checks and parallel history readers")
+    policy.add_argument("--fixed-tip", action="store_true", help="fresh G2M2 with full G2W4 checks")
+    policy.add_argument("--tiered", action="store_true",
                         help="opt into a fresh G2W5 namespace with periodic archive audits during --soak")
     parser.add_argument("--history-pairs", type=int, default=41527)
     parser.add_argument("--rate", type=int, default=20)
     parser.add_argument("--durations", nargs=2, type=int, default=[30, 300])
     parser.add_argument("--build-type", default="Release")
     args = parser.parse_args(argv)
+    if args.reserved_append and not args.soak:
+        parser.error("--reserved-append requires --soak")
+    if args.parallel_history and not args.soak:
+        parser.error("--parallel-history requires --soak")
+    if args.fixed_tip and not args.soak:
+        parser.error("--fixed-tip requires --soak")
     if args.tiered and not args.soak:
         parser.error("--tiered requires --soak")
+    if args.leader and not args.soak:
+        parser.error("--leader requires --soak")
     if args.compare_endpoints and not args.soak:
         parser.error("--compare-endpoints requires --soak")
     return args

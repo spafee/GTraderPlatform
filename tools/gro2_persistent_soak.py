@@ -17,7 +17,8 @@ import time
 
 
 MAX_SOAK_PAIRS = 20_000
-QUORUM_FORMATS = ("packed-varied-quorum", "packed-varied-tiered")
+QUORUM_FORMATS = ("packed-varied-quorum", "packed-varied-quorum-tip",
+                  "packed-varied-quorum-readers", "packed-varied-reserved", "packed-varied-tiered")
 HISTORY_FORMATS = ("frames", "packed", "packed-varied", "packed-varied-witness",
                    "packed-varied-process", *QUORUM_FORMATS)
 TIERED_KEYS = ("gro2_tiered_checks", "gro2_audit_runs", "gro2_audit_payload_bytes")
@@ -178,15 +179,36 @@ def read_slopes(samples: list[dict], frames: int) -> dict:
                 rotation_archive_bytes=rotation_archives, aligned=frames % 2 == 0)
 
 
+ROTATION_PHASES = tuple("gro2_rotate_" + phase + "_ns" for phase in
+                        ("seal", "release", "recover", "stage", "commit", "bind", "confirm"))
+
+
 def manifest_summary(samples: list[dict]) -> dict:
     previous = 0
     rotating = []
+    worker_rotations = []
+    # Historical traces omit the entire group. Never accept a partial trace.
+    timed = any(key in row for row in samples for key in ROTATION_PHASES)
     for sample in samples:
         commits = sample.get("manifest_commits")
         rotations = sample["rotations_finished"]
         if type(commits) is not int or commits < 0 or commits != rotations - previous:
             raise RuntimeError("manifest commits mismatch completed rotations")
         previous = rotations
+        if timed:
+            service = sample.get("gro2_process_service_ns")
+            if type(service) is not int or service < 0:
+                raise RuntimeError("invalid storage service duration")
+            phases = {key: sample.get(key) for key in ROTATION_PHASES}
+            if any(type(ns) is not int or ns < 0 or bool(ns) != bool(service and commits)
+                   for ns in phases.values()):
+                raise RuntimeError("invalid storage rotation phase")
+            measured = sum(phases.values())
+            if measured > service:
+                raise RuntimeError("rotation phases exceed storage service duration")
+            if measured:
+                worker_rotations.append({"rotations_finished": rotations, "commits": commits,
+                                         "measured_ns": measured, **phases})
         for field in MANIFEST_PHASES:
             value = sample.get(field)
             if type(value) is not int or value < 0 or (not commits and value):
@@ -195,6 +217,8 @@ def manifest_summary(samples: list[dict]) -> dict:
             rotating.append(sample)
     result = {"commits": previous, "rotating_pairs": len(rotating),
               "scope": "per rotating pair; checks include nested archive and cut verification"}
+    if timed:
+        result["worker_rotations"] = worker_rotations
     for field in MANIFEST_PHASES:
         values = [s[field] for s in rotating]
         result[field] = {"total": sum(values), **{
@@ -212,7 +236,7 @@ def positive_uint64(value: str) -> int:
 def quorum_arguments(history_format: str, port: int | None, cluster_id: int | None) -> list[str]:
     if history_format not in QUORUM_FORMATS:
         if port is not None or cluster_id is not None:
-            raise ValueError("quorum options require packed-varied-quorum or packed-varied-tiered")
+            raise ValueError("quorum options require a quorum history format")
         return []
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError(f"{history_format} requires --quorum-port in 1..65535")
@@ -358,7 +382,7 @@ def process_timing_summary(samples: list[dict], process: bool, quorum: bool) -> 
     }
 
 
-def validate_witness(sample: dict, enabled: bool, rotations: int) -> None:
+def validate_witness(sample: dict, enabled: bool, rotations: int, *, reserved: bool = False) -> None:
     # Older non-witness fixtures have no witness counters. Reject partial sets.
     if not enabled and not any(key in sample for key in WITNESS_KEYS):
         return
@@ -371,12 +395,13 @@ def validate_witness(sample: dict, enabled: bool, rotations: int) -> None:
             raise RuntimeError("unexpected GRO2 witness activity")
         return
     total = sample.get("gro2_bytes_read")
-    if (not checks or read < 232 * checks or type(total) is not int or read > total or
-            syncs != 2 + rotations):
+    if (not checks or read < (264 if reserved else 232) * checks or type(total) is not int or read > total or
+            syncs != (4 if reserved else 2) + rotations):
         raise RuntimeError("GRO2 witness verification or sync mismatch")
 
 
-def validate_history_layers(sample: dict, minimum_bytes: int = 1) -> None:
+def validate_history_layers(sample: dict, minimum_bytes: int = 1, *,
+                            parallel_history: bool = False) -> None:
     for key in LAYER_KEYS:
         value = sample.get(key)
         if type(value) is not int or value < 0:
@@ -386,12 +411,16 @@ def validate_history_layers(sample: dict, minimum_bytes: int = 1) -> None:
     if bool(compared) != bool(elapsed) or (
             not sample["gro2_archive_hash_ns"] and compared < minimum_bytes):
         raise RuntimeError("incomplete archive comparison evidence")
-    if elapsed + sample["gro2_archive_hash_ns"] > sample["gro2_archive_validation_ns"]:
-        raise RuntimeError("hash exceeds inclusive archive time")
+    # Comparison sums per-lane intervals, including descheduling. Hashing
+    # runs separately. Only the two explicit parallel formats lend the
+    # replica to all four lanes of Gro2HistoryReaderV1.
+    available = sample["gro2_archive_validation_ns"] - sample["gro2_archive_hash_ns"]
+    if elapsed > (4 if parallel_history else 1) * available:
+        raise RuntimeError("archive comparison or hashing exceeds available time")
 
 
 def validate_archive_reads(sample: dict, physical: int, *, packed: bool,
-                           tiered: bool, rotations: int) -> None:
+                           tiered: bool, rotations: int, parallel_history: bool = False) -> None:
     # Earlier non-tiered fixtures omitted all three counters.
     if tiered or any(key in sample for key in TIERED_KEYS):
         counters = [sample.get(key) for key in TIERED_KEYS]
@@ -410,7 +439,7 @@ def validate_archive_reads(sample: dict, physical: int, *, packed: bool,
         if type(historical) is not int or historical < 0:
             raise RuntimeError("missing or invalid GRO2 historical dependency count")
         full = bool(rotations or historical)
-    validate_history_layers(sample, physical if full else 0)
+    validate_history_layers(sample, physical if full else 0, parallel_history=parallel_history)
     compared = sample["gro2_archive_compare_bytes"]
     if not full and (compared or sample["gro2_archive_hash_ns"]):
         raise RuntimeError("unexpected archive payload scan during an active-only operation")
@@ -468,6 +497,76 @@ def serial_clock_summary(rows: list[dict], rate: int) -> dict | None:
                       p50_ns=nearest_rank(values, 0.5), p99_ns=nearest_rank(values, 0.99))
            for name, values in parts.items()},
     }
+
+
+def reserved_performance(rows: list[dict]) -> dict:
+    """ADR 0031 observed costs for a complete maximum-history G2W6 long run."""
+    if len(rows) != 6000 or not serial_clock_summary(rows, 20):
+        raise RuntimeError("missing G2W6 long run or serial clock")
+    span = 2048  # Two frames per pair, 4096 frames per generation.
+    fields = ("gro2_process_read_bytes", "gro2_archive_bytes_read")
+    for i, row in enumerate(rows):
+        gen, slot = divmod(i, span)
+        rotate = int(gen > 0 and slot == 0)
+        expected = dict(active_segment_frames=4096, packed_history_bytes=3987010,
+                        gro2_frame_bytes=404, rotations_started=gen, rotations_finished=gen,
+                        manifest_commits=rotate, gro2_tiered_checks=0, unresolved=0,
+                        gro2_archive_compare_bytes=(42 if rotate else 17)*3987010)
+        if slot:
+            expected.update(gro2_process_requests=16, gro2_quorum_transactions=20)
+        if (any(type(row.get(k)) is not int or row[k] != v for k, v in expected.items())
+                or any(type(row.get(k)) is not int or row[k] <= 0
+                       for k in (*fields, "gro2_bytes_read"))
+                or row[fields[0]] != row[fields[1]] + row["gro2_bytes_read"]
+                or row["completed_ns"] <= row["started_ns"]):
+            raise RuntimeError(f"inconsistent G2W6 coverage at pair {i+1}")
+
+    # Match equal active offsets, excluding genesis and both rotation pairs.
+    # Keep the process total and archive component separate so one cannot
+    # mask growth in the other. Three generations cannot prove asymptotics.
+    growth = {}
+    for field in fields:
+        bands = []
+        for start in (span, 2*span):
+            deltas = [rows[i][field] - rows[i-span][field]
+                      for i in range(start+1, min(len(rows), start+span))]
+            bands.append(dict(samples=len(deltas), minimum=min(deltas), maximum=max(deltas)))
+        extrema = [b[k] for b in bands for k in ("minimum", "maximum")]
+        finding = ("constant_positive_step" if min(extrema) == max(extrema) > 0 else
+                   "no_increase_observed" if max(extrema) <= 0 else "inconclusive")
+        growth[field] = dict(finding=finding, adjacent_generation_deltas=bands)
+
+    # Use the entire second rotating pair, not just its seven worker phases.
+    second = rows[2*span]
+    duration = second["completed_ns"] - second["started_ns"]
+    failures = [field for field in fields if growth[field]["finding"] != "no_increase_observed"]
+    if duration >= 50_000_000:
+        failures.append("second_rotation_pair_ns")
+    return dict(second_rotation_pair=second["completed_pairs"], second_rotation_pair_ns=duration,
+                read_growth=growth, failures=failures,
+                scope="Observed G2W6 pairs only. Does not certify bounded reads or independent storage.")
+
+
+def reserved_pacing(rows: list[dict]) -> dict:
+    # At exactly 20 offers/s, a rolling shortfall measures a change in
+    # outstanding work. It cannot estimate saturated service capacity.
+    interval = 50_000_000
+    delays = [r["completed_ns"] - r["scheduled_ns"] for r in rows]
+    window = completion_windows([r["elapsed_ms"] for r in rows], 300)
+    start = window["rolling_min_1s_start_ms"] * 1_000_000
+
+    def pending(edge):
+        return sum(r["scheduled_ns"] < edge <= r["completed_ns"] for r in rows)
+
+    return dict(response_over_50ms=sum(d > interval for d in delays),
+                  processing_over_50ms=sum(r["completed_ns"] - r["started_ns"] > interval for r in rows),
+                  worst_start_ms=start // 1_000_000, worst_completed=window["rolling_min_1s"],
+                  pending_before=pending(start), pending_after=pending(start + 1_000_000_000))
+
+
+def standard_reserved_geometry(history_format, history_pairs, frames, rate):
+    return (history_format == "packed-varied-reserved" and history_pairs == MAX_PACKED_HISTORY_PAIRS
+            and frames == 4096 and rate == 20)
 
 
 def offer_window_counts(elapsed_ms: list[int], duration: int) -> list[int]:
@@ -716,8 +815,10 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         validate_process_metrics(sample, process_backend)
         validate_quorum_metrics(sample, quorum)
         rotations = expected_rotations - previous_rotations
-        validate_witness(sample, witness, rotations)
-        validate_archive_reads(sample, physical, packed=packed, tiered=tiered, rotations=rotations)
+        validate_witness(sample, witness, rotations, reserved=history_format == "packed-varied-reserved")
+        validate_archive_reads(
+            sample, physical, packed=packed, tiered=tiered, rotations=rotations,
+            parallel_history=history_format in ("packed-varied-quorum-readers", "packed-varied-reserved"))
         previous_rotations = expected_rotations
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
         if history_pairs is not None and (
@@ -899,6 +1000,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "temporary_storage_cap_bytes": storage_cap,
         "process_rss_is_sampled_not_guaranteed_peak": True,
     }
+    if duration == 300 and standard_reserved_geometry(history_format, history_pairs, frames, rate):
+        report["reserved_performance"] = reserved_performance(route_samples)
+        report["reserved_pacing"] = reserved_pacing(route_samples)
     return report
 
 
@@ -1065,6 +1169,12 @@ def main() -> int:
                            encoding="utf-8")
     print(report_path)
     missed = False
+    if (args.require_on_time and args.require_rolling_pps == 20 and args.durations == [30, 300]
+            and standard_reserved_geometry(args.history_format, args.history_pairs,
+                                           args.active_segment_frames, args.rate)):
+        # Keep architectural evidence separate from the existing pacing exit code.
+        for field in reports[1]["reserved_performance"]["failures"]:
+            print(f"G2W6 performance requirement not demonstrated: {field}", file=sys.stderr)
     for duration, report in zip(args.durations, reports):
         completed = report["completed_in_offer_window"]
         expected = duration * args.rate

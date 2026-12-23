@@ -17,6 +17,114 @@ import gro2_persistent_soak
 import gro2_quorum_lab
 
 
+class ReservedPerformanceTest(unittest.TestCase):
+    def test_rolling_deficit_with_all_responses_inside_budget(self):
+        rows = self.samples()
+        for i, row in enumerate(rows):
+            row["completed_ns"] = row["scheduled_ns"] + (11 if i == 20 else 10)*1_000_000
+            row["elapsed_ms"] = row["completed_ns"] // 1_000_000
+        result = gro2_persistent_soak.reserved_pacing(rows)
+        self.assertEqual(result, dict(response_over_50ms=0, processing_over_50ms=0,
+                                      worst_start_ms=11, worst_completed=19,
+                                      pending_before=0, pending_after=1))
+
+    @staticmethod
+    def samples(step=0, second=49_999_999):
+        # Synthetic counters exercise the classifier, not storage acceptance.
+        result = []
+        for i in range(6000):
+            gen, slot = divmod(i, 2048)
+            rotation = int(gen > 0 and not slot)
+            start = i * 50_000_000
+            finish = start + (second if i == 4096 else 49_999_999)
+            archive = 200_000_000 + gen*step + 1000*rotation
+            wal = 200_000_000 + slot*1000
+            result.append(dict(type="sample", completed_pairs=i+1, elapsed_ms=finish//1_000_000,
+                               scheduled_ns=start, started_ns=start, completed_ns=finish,
+                               active_segment_frames=4096, packed_history_bytes=3987010,
+                               gro2_frame_bytes=404, rotations_started=gen, rotations_finished=gen,
+                               manifest_commits=rotation, gro2_tiered_checks=0, unresolved=0,
+                               gro2_process_requests=16, gro2_quorum_transactions=20,
+                               gro2_archive_compare_bytes=(42 if rotation else 17)*3987010,
+                               gro2_process_read_bytes=archive+wal, gro2_archive_bytes_read=archive,
+                               gro2_bytes_read=wal))
+        return result
+
+    def test_same_position_growth_and_strict_rotation_boundary(self):
+        check = gro2_persistent_soak.reserved_performance
+        flat = check(self.samples())
+        self.assertEqual(flat["failures"], [])
+        self.assertEqual(flat["second_rotation_pair"], 4097)
+        self.assertEqual(check(self.samples(second=50_000_000))["failures"],
+                         ["second_rotation_pair_ns"])
+        rows = self.samples(step=28171632)
+        report = check(rows)
+        self.assertEqual(report["failures"], ["gro2_process_read_bytes", "gro2_archive_bytes_read"])
+        for cost in report["read_growth"].values():
+            self.assertEqual(cost["finding"], "constant_positive_step")
+            self.assertEqual(cost["adjacent_generation_deltas"],
+                             [dict(samples=n, minimum=28171632, maximum=28171632)
+                              for n in (2047, 1903)])
+        # An offsetting change in the WAL must not hide archive growth.
+        for row in rows:
+            change = row["rotations_finished"] * 28171632
+            row["gro2_bytes_read"] -= change
+            row["gro2_process_read_bytes"] -= change
+        self.assertEqual(check(rows)["failures"], ["gro2_archive_bytes_read"])
+        rows[-1]["gro2_archive_bytes_read"] += 1
+        rows[-1]["gro2_bytes_read"] -= 1
+        self.assertEqual(check(rows)["read_growth"]["gro2_archive_bytes_read"]["finding"],
+                         "inconclusive")
+
+    def test_invalid_evidence(self):
+        rows = self.samples()
+        check = gro2_persistent_soak.reserved_performance
+        with self.assertRaises(RuntimeError):
+            check(rows[:-1])
+        for i, key in [(0, "started_ns"), (4096, "manifest_commits"),
+                       (4097, "gro2_process_read_bytes"), (5999, "gro2_process_requests"),
+                       (2, "gro2_archive_compare_bytes"), (2048, "rotations_finished")]:
+            with self.subTest(i=i, key=key), self.assertRaises(RuntimeError):
+                check(rows[:i] + [dict(rows[i], **{key: False})] + rows[i+1:])
+
+    def test_lab_replays_standard_profile_even_if_throughput_passes(self):
+        rows = self.samples(step=123)
+        with tempfile.TemporaryDirectory() as out:
+            root = Path(out)
+            args = gro2_quorum_lab.parse_args(["--soak", "--leader", "--reserved-append",
+                "--build", out, "--etcd-dir", out, "--output-dir", out])
+            argv = ["soak", "--binary", sys.executable, "--output-dir", out,
+                    "--durations", "30", "300", "--rate", "20", "--history-pairs", "41527",
+                    "--active-segment-frames", "4096", "--history-format", "packed-varied-reserved",
+                    "--quorum-cluster-id", "17", "--quorum-port", "1234",
+                    "--require-on-time", "--require-rolling-pps", "20"]
+            reports = [dict(duration_seconds=d, offered_rate_pairs_per_second=20,
+                            completed_in_offer_window=20*d, rolling_min_1s=20,
+                            gro2_quorum_endpoint="127.0.0.1:1234", gro2_quorum_cluster_id="17",
+                            rss_first_half_median_bytes=None, rss_second_half_median_bytes=None,
+                            route_service_trend="inconclusive") for d in (30, 300)]
+            reports[1]["reserved_performance"] = gro2_persistent_soak.reserved_performance(rows)
+            with (mock.patch.object(sys, "argv", argv),
+                  mock.patch.object(gro2_persistent_soak, "run_trial", side_effect=reports),
+                  mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
+                  mock.patch("sys.stdout", new_callable=io.StringIO),
+                  mock.patch("sys.stderr", new_callable=io.StringIO) as errors):
+                self.assertEqual(gro2_persistent_soak.main(), 0)
+                self.assertIn("gro2_process_read_bytes", errors.getvalue())
+            path = root/"persistent-soak-300s-20pps.jsonl"
+            path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+            params = (root, args, "http://127.0.0.1:1234", 17)
+            gro2_quorum_lab.check_comparison_report(*params, 0)
+            with self.assertRaisesRegex(RuntimeError, "inconsistent comparison"):
+                gro2_quorum_lab.check_comparison_report(*params, 1)
+            summary = root/"persistent-soak-report.json"
+            report = json.loads(summary.read_text())
+            report["trials"][1]["reserved_performance"]["failures"] = []
+            summary.write_text(json.dumps(report))
+            with self.assertRaisesRegex(RuntimeError, "incomplete comparison"):
+                gro2_quorum_lab.check_comparison_report(*params, 0)
+
+
 class OfferWindowTest(unittest.TestCase):
     def test_read_slopes_separate_rotation_and_compare_matching_slots(self):
         # A partial second generation ends at slot three. No delta may use
@@ -414,6 +522,36 @@ class OfferWindowTest(unittest.TestCase):
                 "owner-loop-soak", "1", "1", "1", "41527", "packed-varied-quorum", "1",
                 str(2**64 - 1)])
 
+    def test_reserved_refresh_experiment_is_separate_from_performance_gate(self):
+        argv = ["--etcd-dir", ".", "--build", ".", "--output-dir", ".", "--refresh-admission"]
+        self.assertTrue(gro2_quorum_lab.parse_args(argv).refresh_admission)
+        for extra in (["--soak"], ["--tiered"], ["--reserved-append"]):
+            with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                gro2_quorum_lab.parse_args(argv + extra)
+
+    def test_leader_soak_pins_term_and_requires_a_complete_report(self):
+        with tempfile.TemporaryDirectory() as out:
+            argv = ["--etcd-dir", out, "--build", out, "--output-dir", out, "--leader"]
+            for extra in ([], ["--soak", "--compare-endpoints"]):
+                with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                    gro2_quorum_lab.parse_args(argv + extra)
+            args = gro2_quorum_lab.parse_args(argv + ["--soak", "--reserved-append"])
+            cluster = gro2_quorum_lab.Cluster.__new__(gro2_quorum_lab.Cluster)
+            cluster.clients = [f"http://127.0.0.1:{port}" for port in (1234, 2345, 3456)]
+            cluster.cluster, cluster.ids, cluster.election = 17, [12, 13, 14], (14, 8)
+            cluster.root, cluster.env, cluster.health = Path(out), {}, mock.Mock()
+            with (mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=1)) as run,
+                  mock.patch("sys.stdout", new_callable=io.StringIO)):
+                with self.assertRaisesRegex(RuntimeError, "incomplete comparison"):
+                    cluster.run(args)
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("--quorum-port")+1], "3456")
+                self.assertIn("--require-on-time", command)
+                self.assertEqual(command[command.index("--require-rolling-pps")+1], "20")
+                cluster.health.side_effect = lambda **kwargs: setattr(cluster, "election", (14, 9))
+                with self.assertRaisesRegex(RuntimeError, "election changed"):
+                    cluster.run(args)
+
     def test_tiered_quorum_soak_is_explicit_and_keeps_the_same_gate(self):
         with tempfile.TemporaryDirectory() as out:
             argv = ["--etcd-dir", out, "--build", out, "--output-dir", out]
@@ -425,7 +563,16 @@ class OfferWindowTest(unittest.TestCase):
             cluster.clients = ["http://127.0.0.1:1234", "http://127.0.0.1:2345", "http://127.0.0.1:3456"]
             cluster.cluster, cluster.ids, cluster.election = 17, [12, 13, 14], (13, 8)
             cluster.root, cluster.env, cluster.health = Path(out), {}, mock.Mock()
-            for extra, expected in (([], "packed-varied-quorum"), (["--tiered"], "packed-varied-tiered")):
+            with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                gro2_quorum_lab.parse_args(argv + ["--soak", "--fixed-tip", "--tiered"])
+            with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                gro2_quorum_lab.parse_args(argv + ["--soak", "--parallel-history", "--tiered"])
+            with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                gro2_quorum_lab.parse_args(argv + ["--soak", "--reserved-append", "--tiered"])
+            for extra, expected in ((["--reserved-append"], "packed-varied-reserved"),
+                                    (["--parallel-history"], "packed-varied-quorum-readers"),
+                                    (["--fixed-tip"], "packed-varied-quorum-tip"),
+                                    ([], "packed-varied-quorum"), (["--tiered"], "packed-varied-tiered")):
                 args = gro2_quorum_lab.parse_args(argv + ["--soak", *extra])
                 with (mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=1)) as run,
                       mock.patch("sys.stdout", new_callable=io.StringIO) as stdout):
@@ -532,10 +679,17 @@ class QuorumEndpointTest(unittest.TestCase):
             self.cluster.health()
             self.assertEqual(self.cluster.run(args), 0)
         self.assertEqual([call.args[0][1:] for call in run.call_args_list],
-                         [[probe, "1111", "17"] for probe in ("--delayed-loopback", "--quorum-faults",
+                         [[probe, "1111", "17"] for probe in ("--delayed-loopback", "--reserve-write",
+                             "--reserve-recover", "--quorum-faults",
                              "owner-loop-quorum-fault-before-gateway",
+                             "owner-loop-quorum-tip-fault-before-gateway",
+                             "owner-loop-quorum-readers-fault-before-gateway",
+                             "owner-loop-reserved-fault-before-gateway",
                              "owner-loop-tiered-fault-before-gateway",
                              "owner-loop-quorum-fault-before-ingress-completion",
+                             "owner-loop-quorum-tip-fault-before-ingress-completion",
+                             "owner-loop-quorum-readers-fault-before-ingress-completion",
+                             "owner-loop-reserved-fault-before-ingress-completion",
                              "owner-loop-tiered-fault-before-ingress-completion")])
         self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
 
@@ -762,6 +916,13 @@ class HistoryLayersTest(unittest.TestCase):
         sample = dict(gro2_witness_checks=2, gro2_witness_bytes_read=464,
                       gro2_witness_syncs=2, gro2_bytes_read=1000)
         check(sample, True, 0)
+        reserved = dict(sample, gro2_witness_bytes_read=528, gro2_witness_syncs=4)
+        check(reserved, True, 0, reserved=True)
+        check(dict(reserved, gro2_witness_syncs=5), True, 1, reserved=True)
+        for bad in (sample, dict(reserved, gro2_witness_bytes_read=527),
+                    dict(reserved, gro2_witness_syncs=3)):
+            with self.assertRaises(RuntimeError):
+                check(bad, True, 0, reserved=True)
         check(dict(sample, gro2_witness_syncs=3), True, 1)
         check(dict(sample, gro2_witness_syncs=4), True, 2)
         check({}, False, 0)
@@ -781,6 +942,25 @@ class HistoryLayersTest(unittest.TestCase):
             check(sample, False, 0)
 
 
+    def test_worker_rotation_phases_are_disjoint_and_complete(self):
+        fields = ["gro2_rotate_" + step + "_ns" for step in
+                  ("seal", "release", "recover", "stage", "commit", "bind", "confirm")]
+        idle = dict.fromkeys((*fields, *gro2_persistent_soak.MANIFEST_PHASES), 0)
+        idle.update(manifest_commits=0, rotations_finished=0, gro2_process_service_ns=25)
+        busy = dict(idle, manifest_commits=1, rotations_finished=1, **dict.fromkeys(fields, 3))
+        summary = gro2_persistent_soak.manifest_summary
+        report = summary([idle, busy])["worker_rotations"]
+        self.assertEqual(len(report), 1)
+        self.assertEqual(report[0]["measured_ns"], 21)
+        self.assertEqual(report[0]["rotations_finished"], 1)
+        incomplete = busy.copy()
+        del incomplete[fields[-1]]
+        for bad in (dict(busy, gro2_process_service_ns=20), incomplete,
+                    dict(busy, gro2_rotate_seal_ns=True), dict(busy, gro2_rotate_bind_ns=0),
+                    dict(idle, gro2_rotate_stage_ns=1)):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                summary([idle, bad])
+
     def test_manifest_timing_counts_rotations_not_idle_pairs(self):
         idle = dict.fromkeys(gro2_persistent_soak.MANIFEST_PHASES, 0)
         idle.update(manifest_commits=0, rotations_finished=0)
@@ -795,6 +975,20 @@ class HistoryLayersTest(unittest.TestCase):
                     dict(busy, manifest_postcheck_ns=-1)):
             with self.assertRaises(RuntimeError):
                 summary([bad])
+
+    def test_parallel_archive_time_is_summed_but_hash_is_serial(self):
+        sample = dict.fromkeys(gro2_persistent_soak.LAYER_KEYS, 1)
+        sample.update(gro2_archive_validation_ns=11, gro2_archive_hash_ns=3,
+                      gro2_archive_compare_ns=32)
+        validate = gro2_persistent_soak.validate_history_layers
+        with self.assertRaises(RuntimeError):
+            validate(sample)
+        validate(sample, parallel_history=True)
+        for bad in (dict(sample, gro2_archive_compare_ns=33),
+                    dict(sample, gro2_archive_hash_ns=12, gro2_archive_compare_ns=0,
+                         gro2_archive_compare_bytes=0)):
+            with self.assertRaises(RuntimeError):
+                validate(bad, parallel_history=True)
 
     def test_required_layers_and_nested_hash(self):
         sample = dict.fromkeys(gro2_persistent_soak.LAYER_KEYS, 1)
