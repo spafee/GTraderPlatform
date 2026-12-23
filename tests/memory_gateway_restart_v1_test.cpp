@@ -58,16 +58,18 @@ constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 
 constexpr CounterReferenceRangeV1 range{scope,5,100000000000ULL,64,65,301,902,1,802,86};
 
-auto session(const test::MemoryFixture& f) {
-  return InMemoryExecutionV1(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,24,
-                             f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5});
+auto session(const test::MemoryFixture& f,std::size_t slots=test::MemoryFixture::count,std::size_t retained=0) {
+  return InMemoryExecutionV1(f.scope,8,f.stream,31,f.initial,f.orders,std::span(f.slots).first(slots),24,
+                             f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5,{},false,retained});
 }
 
 [[noreturn]] void trader(const char* path,std::size_t prefix,int channel,bool query_only,bool numbered) {
   ::alarm(15);
   test::MemoryFixture f;
   SimulatedCounterV1 empty(scope,8,64,512),receiver(scope,8,64,512);
-  auto owner=session(f);
+  // The query-only issuer has exactly two slots. Its successor must retain
+  // both mappings and have a distinct unused slot for the next command.
+  auto owner=session(f,query_only ? 2 : f.count);
   assert(empty.fence_and_close({0,0,1,0,account}));
   assert(owner.start_empty(empty,99)==Recovery::Ready);
   const auto permit=owner.bind_gateway(receiver);
@@ -86,6 +88,12 @@ auto session(const test::MemoryFixture& f) {
     for (std::size_t i=0;i<sent.size();++i)
       observation.issued[i]=range.reference(sent[i]).value();
   } else assert(owner.try_route(f.quote(2),106,sent[1])==Status::HandedOff);
+  if (query_only) {
+    Fact extra=sent[1];
+    assert(owner.try_route(f.quote(3),107,extra)==Status::SlotsExhausted && extra==Fact{});
+    assert(owner.try_route(f.quote(2),107,extra)==Status::Replay && extra==Fact{});
+    assert(owner.remaining_quote_capacity()==f.strategy.max_sequence-2);
+  }
   // Hand off both orders without waiting for storage. Before the crash,
   // let the sidecar save only the chosen prefix of the two in-flight orders.
   assert(owner.pending()==2 && !owner.delivered());
@@ -313,7 +321,7 @@ void exercise(const char* self,std::size_t prefix,std::optional<CounterFundingV1
 // requires independent evidence of the first submit. No report stream or
 // sender permit is supplied to the replacement.
 enum class Delay { None,Source,Receiver,ClockRollback };
-void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,bool numbered=false) {
+void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,bool numbered=false,bool rollover=false) {
   char directory[]="/tmp/gtrader-query-restart-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
@@ -390,7 +398,7 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
                    {"EX1",snapshot.orders[0].client.order_ref,"A",buy,4,99,true}};
   snapshot.position=CounterPositionV1{5,0,0,0,0,0,50,30};
   snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
-  auto owner=session(f);
+  auto owner=session(f,rollover ? 3 : f.count,rollover ? 2 : 0);
   SimulatedCounterV1 gateway(scope,8,64,512);
   CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(authority,sender);
@@ -466,29 +474,49 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
     std::filesystem::remove_all(directory);
     return;
   }
+  Fact cancel{},late{};
+  if (rollover) {
+    assert(!numbered && owner.try_cancel(87,991,cancel)==Status::CancelRequested);
+    Fact duplicate{};
+    assert(owner.try_cancel(87,991,duplicate)==Status::Replay && duplicate==Fact{});
+  }
   std::thread receive([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{};
-    assert(gateway.try_receive(110,item)==Receive::Accepted && item==request &&
-           gateway.try_receive(111,item)==Receive::Empty);
+    assert(gateway.try_receive(110,item)==Receive::Accepted && item==request);
+    if (rollover) assert(gateway.try_receive(111,item)==Receive::Accepted && item==cancel);
+    assert(gateway.try_receive(112,item)==Receive::Empty);
     assert(gateway.position_lots()==5 && gateway.reserved_lots()==7);
     fill={0,Kind::Fill,request.plan,sequence,5,1004,1005,0,4,99};
     assert(gateway.record(scope,fill));
+    if (rollover) {
+      late={0,Kind::Fill,cancel.plan,2,6,1006,1007,0,3,99};
+      assert(gateway.record(scope,late));
+    }
   });
   receive.join();
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
   assert(owner.try_report(scope,fill)==Status::Replay && owner.position_lots()==9);
-  assert(owner.retire_gateway() && owner.reserved_lots()==3);
+  if (rollover) {
+    assert(owner.try_report(scope,late)==Status::ReportApplied);
+    assert(owner.try_report(scope,late)==Status::Replay);
+    assert(owner.position_lots()==12 && owner.reserved_lots()==0);
+    Fact blocked{};
+    assert(owner.try_route(f.quote(4),110,blocked)==Status::SlotsExhausted && blocked==Fact{});
+  }
+  const std::size_t expected=rollover ? 9 : 7;
+  assert(owner.retire_gateway() && owner.reserved_lots()==(rollover ? 0 : 3));
   std::thread storage([&] {
     MemorySidecarV1 log(path,scope,numbered && !prefix ? Mode::CreateNew : Mode::RecoverExisting);
     while (owner.pending()) assert(log.consume_one(owner)==Step::Stored);
-    assert(log.facts().size()==7 && log.facts().back().execution_id==1005);
+    assert(log.facts().size()==expected && log.facts().back().execution_id==(rollover ? 1007 : 1005));
   });
   storage.join();
   const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-fault);
-  assert(owner.delivered()==7 && gateway.facts().size()==7);
-  std::printf("%s restart prefix=%zu fault_to_local_ack_us=%lld position=9 held=3\n",
-              numbered?"numbered":"process",prefix,static_cast<long long>(elapsed.count()));
+  assert(owner.delivered()==expected && gateway.facts().size()==expected);
+  std::printf("%s restart prefix=%zu fault_to_local_ack_us=%lld position=%d held=%d\n",
+              rollover?"rollover":numbered?"numbered":"process",prefix,
+              static_cast<long long>(elapsed.count()),rollover?12:9,rollover?0:3);
   std::filesystem::remove_all(directory);
 }
 
@@ -588,6 +616,7 @@ int main(int argc,char** argv) {
   exercise(argv[0],1,funding);
   query_restart(argv[0],0);
   query_restart(argv[0],1);
+  query_restart(argv[0],1,Delay::None,false,true);
   query_restart(argv[0],0,Delay::None,true);
   query_restart(argv[0],1,Delay::None,true);
 }
