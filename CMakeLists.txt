@@ -130,11 +130,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_counter_recovery_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(BUILD_TESTING)
-  foreach(item IN ITEMS memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
+  foreach(item IN ITEMS memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity system_config)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
+    if(item STREQUAL "memory_generation")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_receiver_fence_sim)
+    endif()
     if(item STREQUAL "system_config")
       target_compile_definitions(gtrader_${item}_v1_test PRIVATE
         GTRADER_SYSTEM_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/system.conf")
@@ -143,7 +146,7 @@ if(BUILD_TESTING)
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
     elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery|counter_parent_resume)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_counter_recovery_sim)
-    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_order_carry)$")
+    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_generation|memory_order_carry)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
     else()
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
