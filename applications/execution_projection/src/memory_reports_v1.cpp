@@ -32,7 +32,8 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
      routes(std::make_shared<std::vector<Route>>(slots)),
      reports(slots*(strategy.lots+2)),plan_slots(slots),command_events(slots*2),
      report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version),
-     consume_throttled_quotes(policy.consume_throttled_quotes),retained_slots(policy.retained_slots) {}
+     consume_throttled_quotes(policy.consume_throttled_quotes),
+     terminal_cancels(policy.terminal_cancels && !policy.storage_control),retained_slots(policy.retained_slots) {}
 
 std::optional<std::size_t> InMemoryExecutionV1::Session::route_index(Word id) const noexcept {
   const auto slot=plan_slots.find({id});
@@ -266,6 +267,27 @@ bool InMemoryExecutionV1::replay_submit(const Fact& f) noexcept {
       state_.apply(prepared).status!=trading_sim::RiskOmsStatusV1::Applied) return false;
   (*s.routes)[next_slot_++].order.submit=f;
   s.quote_base=f.quote_sequence;
+  return true;
+}
+
+bool InMemoryExecutionV1::release_sealed_cancel(Word plan) noexcept {
+  if (!on_owner_thread() || !healthy() || !session_ || !session_->running ||
+      session_->isolated || !session_->gateway || !session_->backlog.whole_generation_) return false;
+  auto& s=*session_;
+  const auto& link=*s.gateway;
+  const auto index=s.route_index(plan);
+  if (!index || *index>=link.final_cancels.size() || link.query_bound || link.directory ||
+      link.disputed.load()) return false;
+  const auto& seal=link.final_cancels[*index];
+  const auto through=seal.through.load(std::memory_order_acquire);
+  if (!through || through>s.report_count+1 || seal.plan!=plan) return false;
+  auto& route=(*s.routes)[*index];
+  const auto remaining=route.credits();
+  if (route.final || !route.order.cancelled || !remaining ||
+      remaining>s.backlog.credits() || !reconcile_terminal(route)) return false;
+  // Sole producer, outside a report publication. No storage queue entry
+  // or cumulative order grant is manufactured by releasing a risk hold.
+  s.backlog.credits_.fetch_sub(remaining,std::memory_order_release);
   return true;
 }
 

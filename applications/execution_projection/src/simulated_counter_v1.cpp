@@ -38,11 +38,20 @@ SimulatedCounterV1::SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lot
 }
 
 bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) noexcept {
+  return try_record(source,fact)==Record::Recorded;
+}
+
+SimulatedCounterV1::Record SimulatedCounterV1::try_record(
+    const MemoryScopeV1& source,const Fact& fact) noexcept {
   runtime::HotPathIoScopeV1 hot;
-  if (source!=scope_) return false;
+  if (source!=scope_) return Record::Rejected;
   auto expected=State::Open;
-  if (!state_.compare_exchange_strong(expected,State::Busy)) return false;
-  const bool recorded=record_owned(fact)==Record::Recorded;
+  if (!state_.compare_exchange_strong(expected,State::Busy))
+    return expected==State::Busy ? Record::Busy : Record::Rejected;
+  const auto recorded=gateway_ && (!gateway_->on_receiver() ||
+      (!fact.source_sequence && (fact.kind==MemoryRouteKindV1::Submit ||
+                                 fact.kind==MemoryRouteKindV1::CancelRequest)))
+      ? Record::Rejected : record_owned(fact);
   state_.store(State::Open);
   return recorded;
 }
@@ -70,7 +79,10 @@ SimulatedCounterV1::Record SimulatedCounterV1::record_owned(const Fact& fact) no
         const bool recorded=fact.event_id!=link.initial_event && fact.source_sequence>=2 &&
                  fact.source_sequence-2<link.report_slots.size() && append(fact);
         result=recorded ? Record::Recorded : Record::Rejected;
-        if (!recorded && link.query_bound && !link.conflict) link.conflict=fact;
+        if (!recorded && (link.query_bound || !link.final_cancels.empty()) && !link.conflict) {
+          link.conflict=fact;
+          if (!link.final_cancels.empty()) link.disputed.store(true);
+        }
         if (recorded && last_source_!=previous) {
           link.report_slots[last_source_-2]=fact_count_-1;
           link.published.store(last_source_-1,std::memory_order_release);
@@ -79,6 +91,31 @@ SimulatedCounterV1::Record SimulatedCounterV1::record_owned(const Fact& fact) no
       link.turn.store(active ? Turn::Idle : Turn::Retired);
     }
   }
+  return result;
+}
+
+bool SimulatedCounterV1::seal_cancel(const MemoryScopeV1& scope,const CounterOrderQueryV1& row,
+    std::uint64_t cancel_request,std::uint64_t through) noexcept {
+  if (!gateway_ || !gateway_->on_receiver() || gateway_->query_bound || gateway_->directory ||
+      scope!=scope_ || !cancel_request || !through || gateway_->disputed.load()) return false;
+  auto open=State::Open;
+  if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  const auto seal=[&] {
+    const auto index=order_ids_.find({row.order_ref});
+    if (!index || *index>=gateway_->final_cancels.size() || last_source_!=through) return false;
+    const auto& order=orders_[*index];
+    const auto& p=order.submit.plan;
+    if (!order.cancelled || order.cancel_request_id!=cancel_request ||
+        row!=CounterOrderQueryV1{p.order_id,p.side,p.limit_price_ticks,p.lots,
+                                  order.filled,0,CounterOrderStatusV1::Cancelled}) return false;
+    auto& slot=gateway_->final_cancels[*index];
+    if (slot.through.load()) return false;
+    slot.plan=p.plan_id;
+    slot.through.store(through,std::memory_order_release);
+    return true;
+  };
+  const bool result=seal();
+  state_.store(State::Open);
   return result;
 }
 
@@ -116,6 +153,10 @@ bool SimulatedCounterV1::append(const Fact& fact,ReportWindow* window) noexcept 
     // Exact replays already returned above. Only a confirmation at or below
     // the activated cut is final, regardless of when the cancel was sent.
     if (window && order.cancelled && window->cancelled_at[*i]<=window->through) return false;
+    // A contradictory post-finality execution must never spend another
+    // order's reservation. Exact replays already returned above.
+    if (gateway_ && order.cancelled && *i<gateway_->final_cancels.size() &&
+        gateway_->final_cancels[*i].through.load(std::memory_order_acquire)) return false;
     const auto before=window ? order.credits() : 0;
     if (!apply_report(order,fact)) return false;
     if (window) {
