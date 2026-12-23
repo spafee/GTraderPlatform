@@ -1,3 +1,4 @@
+#include <gtrader/runtime/journal_image_compare_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 
@@ -450,13 +451,7 @@ bool DurableQuoteDecisionV1::bytes_match() const {
       before.st_size!=static_cast<off_t>(bytes_.size())) return false;
   // Verify all bytes on every call, with scratch independent of the number
   // of decisions. Detect a concurrent rewrite of an already-read block.
-  std::array<std::uint8_t,64*1024> block;
-  for (std::size_t at=0;at<bytes_.size();) {
-    const auto n=std::min(block.size(),bytes_.size()-at);
-    if (!runtime::journal_read_exact_v1(descriptor_,at,block.data(),n) ||
-        !std::equal(block.data(),block.data()+n,bytes_.data()+at)) return false;
-    at+=n;
-  }
+  if (!runtime::ParallelJournalImagesV1::matches(descriptor_,0,bytes_)) return false;
   return ::fstat(descriptor_,&after)==0 && same_revision(before,after) &&
          path_identity_matches();
 }

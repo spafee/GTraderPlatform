@@ -1,3 +1,4 @@
+#include <gtrader/runtime/journal_image_compare_v1.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
@@ -199,13 +200,9 @@ bool matches_wal_image(int fd,std::span<const std::uint8_t> image,
            static_cast<std::uint64_t>(info.st_size)==file_size;
   };
   if (!same_size()) return false;
-  std::array<std::uint8_t,64*1024> bytes;
-  const auto matches=[&](std::uint64_t offset,std::span<const std::uint8_t> expected) {
-    return runtime::journal_compare_range_v1(fd,offset,expected,bytes).status==
-           runtime::JournalCompareStatusV1::Equal;
-  };
   // A post-sync prefix check can deliberately omit the just-written tail.
-  return matches(0,image) && matches(image.size(),tail) && same_size();
+  return runtime::ParallelJournalImagesV1::matches(fd,0,image) &&
+         runtime::ParallelJournalImagesV1::matches(fd,image.size(),tail) && same_size();
 }
 
 void update_fingerprint(std::uint64_t& fingerprint,const std::uint8_t* bytes,

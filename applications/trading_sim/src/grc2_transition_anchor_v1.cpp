@@ -1,3 +1,4 @@
+#include <gtrader/runtime/journal_image_compare_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
@@ -45,12 +46,13 @@ void remember(std::vector<std::uint8_t>& image,std::uint64_t offset,
 
 bool matches_image(int fd,std::uint64_t offset,std::span<const std::uint8_t> image,
                    runtime::JournalCrc32V1* crc=nullptr) noexcept {
+  if (!crc) return runtime::ParallelJournalImagesV1::matches(fd,offset,image);
   std::array<std::uint8_t,64*1024> block;
   while (!image.empty()) {
     const auto chunk=image.first(std::min(image.size(),block.size()));
     if (!runtime::journal_read_exact_v1(fd,offset,block.data(),chunk.size()) ||
         !std::equal(chunk.begin(),chunk.end(),block.begin())) return false;
-    if (crc) crc->update(std::span(block).first(chunk.size()));
+    crc->update(std::span(block).first(chunk.size()));
     offset+=chunk.size();
     image=image.subspan(chunk.size());
   }
