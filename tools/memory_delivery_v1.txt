@@ -65,8 +65,8 @@ tests/counter_parent_resume_v1_test.cpp
 tests/counter_recovery_v1_test.cpp
 tests/counter_strategy_directory_v1_test.cpp
 tests/counter_strategy_takeover_v1_test.py
-tests/daily_soak_guard_test.py
 tests/counter_trade_id_v1_test.cpp
+tests/daily_soak_guard_test.py
 tests/fenced_counter_v1_test.cpp
 tests/grc2_owner_allocation_probe.cpp
 tests/in_memory_execution_dependencies.cmake
