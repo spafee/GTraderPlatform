@@ -557,7 +557,7 @@ std::optional<WriterRetirementImage> writer_retirement_image(
   }
   const auto& quorum=snapshot.quorum;
   if (quorum!=Gro2QuorumConfigV1{}) {
-    if (snapshot.witness_path.empty() || !detail::Gro2QuorumHeadV1::valid(quorum))
+    if (snapshot.witness_path.empty() || quorum.reserved_append || !detail::Gro2QuorumHeadV1::valid(quorum))
       return std::nullopt;
     binding.insert(binding.end(),{'G','2','Q','1'});
     append_archive_integer(binding,quorum.cluster_id);
@@ -3019,7 +3019,7 @@ std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
     const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames,
     const std::filesystem::path& witness_path,Gro2QuorumConfigV1 quorum) {
   if (quorum!=Gro2QuorumConfigV1{} &&
-      (witness_path.empty() || !detail::Gro2QuorumHeadV1::valid(quorum))) return std::nullopt;
+      (witness_path.empty() || quorum.reserved_append || !detail::Gro2QuorumHeadV1::valid(quorum))) return std::nullopt;
   if ((!witness_path.empty() && !valid_checkpoint_path(witness_path)) ||
       runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(source) ||
       !active_frames || active_frames>kMaxSegmentFrames ||

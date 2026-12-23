@@ -71,6 +71,14 @@ std::string namespace_key(const Digest& nonce) {
   }
   return key;
 }
+std::unique_ptr<Head::Transport> loopback_transport(Word port) {
+  runtime::EtcdGatewayConfigV1 gateway{};
+  gateway.endpoint="http://127.0.0.1:"+std::to_string(port);
+  gateway.allow_insecure_loopback=true;
+  gateway.reuse_loopback_connection=true;
+  gateway.timeout_ms=1000;
+  return std::make_unique<runtime::EtcdGatewayTxnTransportV1>(std::move(gateway));
+}
 } // namespace
 
 Gro2QuorumHeadV1::Gro2QuorumHeadV1(const Gro2QuorumConfigV1& config,
@@ -81,19 +89,13 @@ Gro2QuorumHeadV1::Gro2QuorumHeadV1(const Gro2QuorumConfigV1& config,
 
 bool Gro2QuorumHeadV1::valid(const Gro2QuorumConfigV1& config) noexcept {
   return config.cluster_id && config.port && config.port<=65535 && config.nonce!=Digest{} &&
-      (!config.archive_window_ms || config.archive_window_ms==5000);
+      (!config.archive_window_ms || (!config.reserved_append && config.archive_window_ms==5000));
 }
 
 std::unique_ptr<Gro2QuorumHeadV1> Gro2QuorumHeadV1::loopback(
     const Gro2QuorumConfigV1& config,const Digest& root) {
-  if (!valid(config)) return {};
-  runtime::EtcdGatewayConfigV1 gateway{};
-  gateway.endpoint="http://127.0.0.1:"+std::to_string(config.port);
-  gateway.allow_insecure_loopback=true;
-  gateway.reuse_loopback_connection=true;
-  gateway.timeout_ms=1000;
-  return std::make_unique<Gro2QuorumHeadV1>(config,root,
-      std::make_unique<runtime::EtcdGatewayTxnTransportV1>(std::move(gateway)));
+  if (!valid(config) || config.reserved_append) return {};
+  return std::make_unique<Gro2QuorumHeadV1>(config,root,loopback_transport(config.port));
 }
 
 bool Gro2QuorumHeadV1::check() const noexcept {
@@ -202,7 +204,7 @@ bool Gro2QuorumHeadV1::replace(std::string value) {
   // A delayed patrol notice can commit after open's Get without changing
   // the head. Check it atomically with the token grant. Unlike /fault,
   // /review does not revoke an already accepted handoff.
-  if (!writer_ && config_.archive_window_ms)
+  if (!writer_ && (config_.archive_window_ms || config_.reserved_append))
     request.compares.push_back({Target::Version,key_+"/review",0,{}});
   const auto reply=transact(request,writer_ ? Phase::Prepare : Phase::Other);
   if (!reply) return false;
@@ -214,9 +216,11 @@ bool Gro2QuorumHeadV1::replace(std::string value) {
 
 bool Gro2QuorumHeadV1::current() noexcept try {
   if (!check() || !creation_ || pending_) return false;
-  if (config_.archive_window_ms) {
+  if (config_.archive_window_ms || config_.reserved_append) {
     // Read the head and veto at one fresh linearizable revision. The NUL
-    // makes /fault inclusive. /op/ and the reopen-only /review sort later.
+    // makes /fault inclusive. /op/, /reservation/ and the reopen-only /review
+    // sort later. G2W6 reads the entire state including the receipt digest.
+    // This read never grants a write, releases a lock or advances a head.
     // Reject extra keys as well as partial, stale or cross-cluster replies.
     valid_=false;
     ++transactions_;
@@ -301,7 +305,7 @@ bool Gro2QuorumHeadV1::commit(Change change,const Image& previous,const Image& n
 } catch (...) { valid_=false; return false; }
 
 void Gro2QuorumHeadV1::block_reopen() noexcept {
-  if (!check() || !config_.archive_window_ms || !writer_) return;
+  if (!check() || !(config_.archive_window_ms || config_.reserved_append) || !writer_) return;
   try {
     (void)transact({{{Target::CreateRevision,key_,creation_,{}}},
         {{Kind::Put,key_+"/review","G2A1"+bytes(root_)}},{{Kind::Get,key_,{}}}});
@@ -341,4 +345,133 @@ bool Gro2QuorumHeadV1::fault(Word creation) noexcept try {
   valid_=false;
   return reply.has_value();
 } catch (...) { valid_=false; return false; }
+
+std::unique_ptr<Gro2ReservedAppendV1> Gro2ReservedAppendV1::loopback(
+    const Gro2QuorumConfigV1& config,const Digest& root) {
+  if (!Head::valid(config) || !config.reserved_append) return {};
+  return std::make_unique<Gro2ReservedAppendV1>(config,root,loopback_transport(config.port));
+}
+
+Gro2ReservedAppendV1::Gro2ReservedAppendV1(const Gro2QuorumConfigV1& config,
+    const Digest& root,std::unique_ptr<Head::Transport> transport)
+    :head_(config,root,std::move(transport)) {
+  head_.key_="/gtrader/offline/gro2/reserved/v1/"+head_.key_.substr(head_.key_.rfind('/')+1);
+  if (config.archive_window_ms) head_.valid_=false;
+}
+
+bool Gro2ReservedAppendV1::open(Word creation,const Image& expected,
+    const Digest& receipt,bool writer) noexcept try {
+  auto& h=head_;
+  if (!h.check() || h.transactions_ || !creation || !bound(expected,h.root_))
+    return reject();
+  const auto reply=h.transact({{{Target::CreateRevision,h.key_,creation,{}},
+      {Target::Version,h.key_+"/fault",0,{}},{Target::Version,h.key_+"/review",0,{}}},
+      {{Kind::Get,h.key_,{}}},{{Kind::Get,h.key_,{}}}});
+  if (!reply) return reject();
+  const auto& record=*reply->results[0].record;
+  h.state_=record.value;
+  if (record.create_revision!=creation || !h.matches(expected)) return reject();
+  if (word(expected,128)) {
+    Digest digest{};
+    if (receipt==Digest{} || h.state_.size()!=idle_size+digest.size() ||
+        !runtime::plugin_sha256_bytes_v1(receipt,digest) ||
+        h.state_.compare(idle_size,digest.size(),bytes(digest))!=0) return reject();
+  } else if (receipt!=Digest{} || h.state_.size()!=idle_size) return reject();
+  h.creation_=creation;
+  h.version_=record.version;
+  h.modified_=record.mod_revision;
+  if (writer) {
+    Digest token{};
+    if (::getentropy(token.data(),token.size())!=0 || token==Digest{} ||
+        h.state_.compare(token_offset,token.size(),bytes(token))==0) return reject();
+    auto grant=h.state_;
+    grant.replace(token_offset,token.size(),bytes(token));
+    if (!h.replace(std::move(grant))) return reject();
+    h.writer_=true;
+  }
+  stage_=Stage::Idle;
+  return true;
+} catch (...) { return reject(); }
+
+bool Gro2ReservedAppendV1::reserve(const Image& previous,std::span<const std::uint8_t> proposed,
+    const Image& next) noexcept try {
+  if (!head_.check() || !head_.writer_ || stage_!=Stage::Idle ||
+      proposed.size()<frame_size || proposed.size()>16384*frame_size ||
+      proposed.size()!=word(next,128)) return reject();
+  Digest digest{};
+  const auto prefix=proposed.first(proposed.size()-frame_size);
+  if ((!prefix.empty() && (!runtime::plugin_sha256_bytes_v1(prefix,digest) ||
+       !std::equal(digest.begin(),digest.end(),previous.begin()+136))) ||
+      !runtime::plugin_sha256_bytes_v1(proposed,digest) ||
+      !std::equal(digest.begin(),digest.end(),next.begin()+136)) return reject();
+  return reserve_bound(previous,proposed.last(frame_size),next);
+} catch (...) { return reject(); }
+
+bool Gro2ReservedAppendV1::reserve_bound(const Image& previous,
+    std::span<const std::uint8_t> frame,const Image& next) noexcept try {
+  auto& h=head_;
+  if (!h.check() || !h.writer_ || stage_!=Stage::Idle || h.version_>=INT64_MAX ||
+      !h.matches(previous) || !bound(next,h.root_) ||
+      !transition(Head::Change::Append,previous,next) || frame.size()!=frame_size ||
+      !decode_gro2(frame)) return reject();
+  Digest digest{};
+  if (::getentropy(receipt_.data(),receipt_.size())!=0 || receipt_==Digest{} ||
+      !runtime::plugin_sha256_bytes_v1(receipt_,digest)) return reject();
+  const auto entry=h.key_+"/reservation/"+std::to_string(h.version_+1);
+  auto updated=h.state_.substr(0,idle_size);
+  std::memcpy(updated.data()+4,next.data(),next.size());
+  updated+=bytes(digest);
+  // A reservation is evidence of an attempt, never a completed operation.
+  // Both the immutable attempt and its head contain only the receipt digest.
+  const auto reply=h.transact({{{Target::CreateRevision,h.key_,h.creation_,{}},
+      {Target::Version,h.key_,h.version_,{}},{Target::Value,h.key_,0,h.state_},
+      {Target::Version,h.key_+"/fault",0,{}},{Target::Version,entry,0,{}}},
+      {{Kind::Put,entry,h.state_+bytes(frame)+updated},
+       {Kind::Put,h.key_,updated}},{{Kind::Get,h.key_,{}}}},Head::Phase::Prepare);
+  if (!reply) return reject();
+  ++h.version_;
+  h.modified_=reply->revision;
+  h.state_=std::move(updated);
+  stage_=Stage::Reserved;
+  return true;
+} catch (...) { return reject(); }
+
+std::optional<Gro2ReservedAppendV1::Digest>
+Gro2ReservedAppendV1::release(const Image& durable) noexcept {
+  if (stage_!=Stage::Reserved || !head_.matches(durable) || !head_.current()) {
+    reject();
+    return std::nullopt;
+  }
+  stage_=Stage::Released;
+  return receipt_;
+}
+
+bool Gro2ReservedAppendV1::confirm(const Digest& readback) noexcept {
+  if (stage_!=Stage::Released || readback!=receipt_ || !head_.current()) return reject();
+  receipt_={};
+  stage_=Stage::Idle;
+  return true;
+}
+
+bool Gro2ReservedAppendV1::prepare_rotation(const Image& previous) noexcept try {
+  auto& h=head_;
+  if (!h.check() || !h.writer_ || stage_!=Stage::Idle || !h.matches(previous) ||
+      !word(previous,128) || h.state_.size()!=idle_size+Digest{}.size()) return reject();
+  // Retain the previous receipt binding in the intent. This extra byte
+  // prevents an opener from treating the intent as a reserved append.
+  if (!h.replace(h.state_+static_cast<char>(Head::Change::Rotate))) return reject();
+  h.pending_=true;
+  h.change_=Head::Change::Rotate;
+  stage_=Stage::Rotating;
+  return true;
+} catch (...) { return reject(); }
+
+bool Gro2ReservedAppendV1::commit_rotation(const Image& previous,const Image& next) noexcept {
+  // The ordinary two-phase commit installs the exact empty successor.
+  // Its first reservation must issue an entirely new receipt.
+  if (stage_!=Stage::Rotating || !head_.commit(Head::Change::Rotate,previous,next) ||
+      !head_.current()) return reject();
+  stage_=Stage::Idle;
+  return true;
+}
 } // namespace gtrader::ems::detail
