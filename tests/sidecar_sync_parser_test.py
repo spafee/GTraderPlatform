@@ -36,6 +36,31 @@ def tail():
     return [Meta._fields, meta, Tick._fields, *ticks, Batch._fields, *batches]
 
 
+def stalled(orders, early_resume=False):
+    """ACK the first 32 facts just after the last fill, then stall until drain."""
+    ticks, batches = [], []
+    for i in range(1, 48001):
+        new = i <= orders or (early_resume and i == orders+2)
+        accepted = min(i, orders) + int(early_resume and i >= orders+2)
+        due = (i-1)*125000
+        phase = 2 if i > orders else 0
+        delivered = 32 if i >= orders else 0
+        pending = 2*accepted-delivered
+        free = 4099-2*accepted-3*new+16*phase
+        ticks.append(Tick(i, due, due, due+100, accepted, delivered, pending, 4*new,
+                          free, due+100-delivered//2*125000, due+20,
+                          due+30 if new else 0, due+40 if new else 0,
+                          phase, phase, 2 if delivered else 0, 2 if delivered else 0))
+    facts = 2*accepted
+    for first in range(1, facts+1, 32):
+        start = (orders-1)*125000+50 if first == 1 else 6_000_000_000+first
+        batches.append(Batch(first, min(first+31, facts), *(start+i for i in range(6))))
+    end = batches[-1].end_ns
+    meta = Meta("normal", 125000, 0, 0, 4099, 4095, 1024, len(batches), facts,
+                324+facts*236, end, end+10)
+    return [Meta._fields, meta, Tick._fields, *ticks, Batch._fields, *batches]
+
+
 class SyncTest(unittest.TestCase):
     @unittest.skipUnless(PROGRAM and sys.platform.startswith("linux"), "Linux sync probe")
     def test_real_final_batch(self):
@@ -61,12 +86,48 @@ class SyncTest(unittest.TestCase):
         ticks = tail()[3:9]
         for i, (accepted, pending) in enumerate([(1, 2), (1, 2), (1, 1), (2, 3), (2, 2), (2, 1)]):
             ticks[i] = ticks[i]._replace(accepted=accepted, pending=pending)
-        self.assertEqual(admission(ticks[:3], 1),
+        self.assertEqual(admission(ticks[:3], 1, 2),
                          dict(episodes=1, longest_skipped=2, max_resume_ns=None, trailing_skipped=2))
-        self.assertEqual(admission(ticks, 1),
+        self.assertEqual(admission(ticks, 1, 2),
                          dict(episodes=2, longest_skipped=2, max_resume_ns=250020, trailing_skipped=2))
         with self.assertRaisesRegex(ValueError, "tick 4"):
-            admission(ticks[:3]+[ticks[3]._replace(accepted=1)], 1)
+            admission(ticks[:3]+[ticks[3]._replace(accepted=1)], 1, 2)
+
+    def test_skip_needs_a_possible_high_water_crossing(self):
+        with self.assertRaisesRegex(ValueError, "high water at tick 2048"):
+            self.parse(stalled(2047))
+        # 4096 at publication, then 4064 at sampling. The latch is valid.
+        result = self.parse(stalled(2048))
+        self.assertLess(result["max_pending"], 4095)
+        self.assertEqual(result["admission"]["trailing_skipped"], 48000-2048)
+
+    def test_resume_requires_possible_low_water(self):
+        with self.assertRaisesRegex(ValueError, "resume above low water at tick 2050"):
+            self.parse(stalled(2048, early_resume=True))
+
+    def test_resume_cannot_reuse_the_previous_high_water(self):
+        ticks = stalled(2048, early_resume=True)[3:3+2051]
+        for i in (2047, 2048):
+            ticks[i] = ticks[i]._replace(pending=4096)
+        for i in (2049, 2050):
+            ticks[i] = ticks[i]._replace(pending=1026)
+        with self.assertRaisesRegex(ValueError, "high water at tick 2051"):
+            admission(ticks, 1024, 4095)
+
+    def test_fill_while_still_above_low_extends_latch(self):
+        ticks = stalled(2048, early_resume=True)[3:3+2050]
+        ticks[-1] = ticks[-1]._replace(pending=1027)
+        with self.assertRaisesRegex(ValueError, "resume above low water at tick 2050"):
+            admission(ticks, 1024, 4095)
+
+    def test_submit_latch_can_precede_fill(self):
+        ticks = tail()[3:7]
+        for i, (accepted, pending) in enumerate([(1, 2), (2, 3), (2, 2), (3, 4)]):
+            ticks[i] = ticks[i]._replace(accepted=accepted, pending=pending)
+        # At high=3 the submit can latch. At high=4 only the fill can.
+        self.assertEqual(admission(ticks, 1, 3)["episodes"], 1)
+        with self.assertRaisesRegex(ValueError, "resume above low water at tick 4"):
+            admission(ticks, 1, 4)
 
     def test_reject_skip_after_empty_queue(self):
         rows = tail()
