@@ -14,6 +14,7 @@ applications/execution_projection/include/gtrader/execution_projection/memory_si
 applications/execution_projection/include/gtrader/execution_projection/order_carry_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/protected_backlog_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/simulated_counter_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/system_config_v1.hpp
 applications/execution_projection/src/counter_cash_v1.hpp
 applications/execution_projection/src/counter_parent_allocation_v1.cpp
 applications/execution_projection/src/counter_recovery_v1.cpp
@@ -36,6 +37,7 @@ applications/strategy_sim/src/in_memory_quote_evaluator_v1.cpp
 applications/strategy_sim/src/quote_message_v1.cpp
 applications/trading_sim/include/gtrader/trading_sim/preallocated_risk_oms_v1.hpp
 applications/trading_sim/src/preallocated_risk_oms_v1.cpp
+config/system.conf
 runtime/internal/include/gtrader/runtime/simulated_durable_receiver_authority_v1.hpp
 runtime/internal/include/gtrader/runtime/simulated_epoch_fence_v1.hpp
 runtime/internal/include/gtrader/runtime/simulated_receiver_authority_v1.hpp
@@ -86,4 +88,5 @@ tests/sidecar_sync_parser_test.py
 tests/simulated_counter_v1_test.cpp
 tests/simulated_epoch_fence_v1_test.cpp
 tests/simulated_receiver_lease_v1_test.cpp
+tests/system_config_v1_test.cpp
 tools/verify_sidecar_sync_v1.py
