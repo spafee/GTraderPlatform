@@ -44,6 +44,13 @@ struct MemoryGatewayV1 {
   };
   // Each slot can submit and cancel once. Keep the command order even
   // when its sidecar record reaches storage before the venue receives it.
+  // One write per private order. Publish through last, after the
+  // receiver has irrevocably closed this order to new executions.
+  struct FinalCancel {
+    std::uint64_t plan{};
+    std::atomic<std::uint64_t> through{};
+  };
+  std::vector<FinalCancel> final_cancels;
   std::vector<Request> commands;
   std::size_t issued{};
   runtime::BoundedSpscQueueV1<const Request*> requests;
@@ -76,8 +83,9 @@ struct MemoryGatewayV1 {
   std::optional<MemoryRouteFactV1> conflict;
 
   MemoryGatewayV1(std::uint64_t session,std::uint64_t initial,
-                  std::size_t orders,std::size_t report_count)
-      :identity(session),initial_event(initial),commands(orders*2),requests(orders*2),
+                  std::size_t orders,std::size_t report_count,bool terminal_cancels)
+      :identity(session),initial_event(initial),final_cancels(terminal_cancels ? orders : 0),
+       commands(orders*2),requests(orders*2),
        report_slots(report_count) {}
 
   [[nodiscard]] bool on_receiver() const noexcept {

@@ -148,7 +148,7 @@ void in_flight_commands_and_reports_preserve_one_history() {
     assert(venue.bind_receiver(permit));
     Fact item{};
     assert(venue.try_receive(106,item)==Receive::Accepted && item==a);
-    assert(!venue.record(scope,fill(a)) && venue.facts().size()==1);
+    assert(venue.try_record(scope,fill(a))==Counter::Record::Busy && venue.facts().size()==1);
     assert(venue.try_receive(107,item)==Receive::Accepted && item==b);
     assert(venue.record(scope,fill(a)) && venue.record(scope,fill(a)));
     recorded.release();
@@ -171,6 +171,66 @@ void in_flight_commands_and_reports_preserve_one_history() {
   assert(owner.retire_gateway());
   assert(owner.try_cancel(87,92,next)==Status::Unavailable && next==Fact{});
   assert(owner.try_route(f.quote(4),108,next)==Status::Unavailable && next==Fact{});
+}
+
+void cancel_finality_preserves_late_fills_and_rejects_contradictions(bool enabled) {
+  Fixture f;
+  MemoryProtectionV1 policy{20241128,0,0,5};
+  policy.terminal_cancels=enabled;
+  Owner owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,24,f.strategy,f.reference,policy);
+  Counter venue(scope,8,64,512);
+  f.start(owner);
+  const auto permit=owner.bind_gateway(venue);
+  Fact order{},withdraw{};
+  assert(permit && owner.try_route(f.quote(1),105,order)==Status::HandedOff);
+  assert(owner.try_cancel(order.plan.plan_id,991,withdraw)==Status::CancelRequested);
+  const Fact cancelled{0,Kind::Cancelled,order.plan,1,2,702,0,991,4};
+  const Fact late{0,Kind::Fill,order.plan,1,3,703,603,0,1,99};
+  const Fact extra{0,Kind::Fill,order.plan,1,4,704,604,0,1,99};
+  const CounterOrderQueryV1 query{902,contracts::Side::Buy,100,4,1,0,CounterOrderStatusV1::Cancelled};
+  std::binary_semaphore sealed{0},resume{0};
+  std::thread receiver([&] {
+    Fact received{};
+    assert(venue.bind_receiver(permit));
+    assert(venue.try_receive(106,received)==Receive::Accepted && received==order);
+    assert(venue.try_receive(107,received)==Receive::Accepted && received==withdraw);
+    assert(venue.record(scope,cancelled) && venue.record(scope,late));
+    auto wrong=scope;
+    ++wrong.epoch;
+    auto changed=query;
+    changed.filled=0;
+    assert(!venue.seal_cancel(wrong,query,991,3));
+    assert(!venue.seal_cancel(scope,changed,991,3));
+    assert(!venue.seal_cancel(scope,query,992,3));
+    assert(!venue.seal_cancel(scope,query,991,2));
+    assert(!venue.seal_cancel(scope,query,991,4));
+    assert(venue.seal_cancel(scope,query,991,3)==enabled);
+    assert(!venue.seal_cancel(scope,query,991,3));
+    sealed.release();
+    resume.acquire();
+    assert(venue.record(scope,late));
+    assert(venue.record(scope,extra)==!enabled);
+  });
+  sealed.acquire();
+  assert(owner.try_apply_gateway_report()==Status::ReportApplied);
+  assert(!owner.release_sealed_cancel(86) && owner.reserved_lots()==4);
+  assert(owner.try_apply_gateway_report()==Status::ReportApplied);
+  assert(owner.position_lots()==1 && owner.reserved_lots()==3 && owner.protected_slots()==3);
+  assert(!owner.release_sealed_cancel(87));
+  assert(owner.release_sealed_cancel(86)==enabled);
+  assert(!owner.release_sealed_cancel(86) && owner.try_report(scope,late)==Status::Replay);
+  assert(owner.reserved_lots()==(enabled ? 0 : 3) && owner.protected_slots()==(enabled ? 0 : 3));
+  assert(owner.pending()==4 && owner.delivered()==0 && owner.remaining_order_slots()==63);
+  resume.release();
+  receiver.join();
+  if (enabled) {
+    Fact blocked{};
+    assert(owner.try_route(f.quote(2),108,blocked)==Status::ReconcileRequired && blocked==Fact{});
+    assert(owner.position_lots()==1 && owner.reserved_lots()==0 && venue.facts().size()==4);
+  } else {
+    assert(owner.try_apply_gateway_report()==Status::ReportApplied);
+    assert(owner.position_lots()==2 && owner.reserved_lots()==2);
+  }
 }
 
 void delayed_retry_cannot_rewind_quote_age() {
@@ -430,6 +490,8 @@ int main() {
   stopping_the_sender_preserves_the_final_counter_report();
   no_unacknowledged_request_can_create_a_fill();
   in_flight_commands_and_reports_preserve_one_history();
+  cancel_finality_preserves_late_fills_and_rejects_contradictions(false);
+  cancel_finality_preserves_late_fills_and_rejects_contradictions(true);
   delayed_retry_cannot_rewind_quote_age();
   expiry_preserves_the_hold_and_does_not_block_protective_actions();
   receiver_clock_rollback_also_stops_already_queued_submits();

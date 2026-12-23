@@ -63,6 +63,9 @@ struct MemoryProtectionV1 {
   // Offline comparison with the original storage-gated contract only.
   // Normal sessions reserve the complete generation before admission.
   bool storage_control{};
+  // Offline private receiver only. Ordinary cancel confirmations never
+  // imply finality. Enable only for a counter that seals residuals.
+  bool terminal_cancels{};
   [[nodiscard]] MemoryProtectionV1 as_storage_control() const noexcept {
     auto result=*this;
     result.storage_control=true;
@@ -162,7 +165,7 @@ class InMemoryExecutionV1 {
     // Receipts and cancellations are indexed only after admission.
     runtime::FixedIndexV1<1> plan_slots,command_events,report_events,executions;
     const std::uint64_t config_version;
-    const bool consume_throttled_quotes;
+    const bool consume_throttled_quotes,terminal_cancels;
     const std::size_t retained_slots;
     std::optional<std::size_t> funded_submissions;
     // Cumulative daily authority. Even a cancellation cannot replenish it.
@@ -280,6 +283,9 @@ private:
       std::shared_ptr<const std::vector<MemoryRouteFactV1>> verified,std::uint64_t quote_barrier_ns,
       std::uint64_t last_quote_sequence) noexcept;
 public:
+  // Release only the terminal residual sealed by the bound receiver.
+  // False leaves risk unchanged (including a repeat or missing evidence).
+  [[nodiscard]] bool release_sealed_cancel(std::uint64_t plan) noexcept;
   // Cold, exclusive binding of an unused owner and a distinct empty venue.
   // Once bound, commands are published automatically. Output is observational.
   [[nodiscard]] MemoryReceiverPermitV1 bind_gateway(SimulatedCounterV1& venue,

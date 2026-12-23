@@ -89,7 +89,8 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
           !session_->funded_submissions || venue.last_source_-1!=session_->report_count)) ||
       venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum) return {};
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
-                                               slots_.size(),session_->reports.size());
+                                               slots_.size(),session_->reports.size(),
+                                               session_->terminal_cancels && !claimed && !directory);
   link->routes=session_->routes;
   link->carry_block=session_->carry_block;
   link->remote_guard=session_->remote_guard;

@@ -160,13 +160,13 @@ class SimulatedCounterV1 {
 public:
   // Isolated consumes one unsafe delivery. Keep polling for protective
   // cancels. Only Empty establishes that a valid receiver saw no work.
+  enum class Record { Busy,Rejected,Recorded };
   enum class Receive { Empty,Accepted,Isolated,Rejected,Busy };
 private:
   // The caller owns State::Busy across both authorization and mutation.
   [[nodiscard]] Receive receive_owned(std::uint64_t now_ns,MemoryRouteFactV1&,
       std::uint64_t* reference,MemoryDispatchTimeV1* origin,
       std::uint64_t last_quote,bool isolated) noexcept;
-  enum class Record { Busy,Rejected,Recorded };
   [[nodiscard]] Record record_owned(const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact,ReportWindow* window=nullptr) noexcept;
   [[nodiscard]] bool apply_report(CounterOrderV1& order,
@@ -184,6 +184,14 @@ public:
   // Forwarding to another endpoint requires the original timing evidence.
   [[nodiscard]] Receive try_receive(std::uint64_t now_ns,MemoryRouteFactV1& received,
       std::uint64_t* reference=nullptr,MemoryDispatchTimeV1* origin=nullptr) noexcept;
+  // Retry only Busy, retaining the original report until all preceding
+  // commands have been received. Rejected requires reconciliation.
+  [[nodiscard]] Record try_record(const MemoryScopeV1&,const MemoryRouteFactV1&) noexcept;
+  // Private, fresh simulation only. The receiver must have independent
+  // terminal evidence excluding further fills, not just a cancel ACK.
+  // The exact cumulative query and source cut are bound to this session.
+  [[nodiscard]] bool seal_cancel(const MemoryScopeV1&,const CounterOrderQueryV1&,
+      std::uint64_t cancel_request,std::uint64_t through) noexcept;
   // In bound mode only the receiver may generate reports via record().
   // Input has no sidecar delivery sequence. An exact repeat is idempotent.
   [[nodiscard]] bool record(const MemoryScopeV1& source,const MemoryRouteFactV1& fact) noexcept;
