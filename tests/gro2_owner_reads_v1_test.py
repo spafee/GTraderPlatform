@@ -16,7 +16,7 @@ def check_samples(rows, frames, prefix):
                         active_segment_frames=frames, packed_history_bytes=prefix,
                         gro2_tiered_checks=0, unresolved=0, gro2_write_measurement_errors=0,
                         gro2_durable_syncs=2, gro2_witness_syncs=2+int(rotating),
-                        gro2_archive_compare_bytes=(39 if rotating else 21)*prefix)
+                        gro2_archive_compare_bytes=(42 if rotating else 21)*prefix)
         intervals = ('before_ready_ns', 'ready_queue_ns', 'ready_service_ns',
                      'ready_to_claim_ns', 'claim_queue_ns', 'claim_service_ns', 'after_claim_ns')
         spans = [row.get(key) for key in intervals]
