@@ -86,3 +86,32 @@ if __name__ == '__main__':
                                timeout=60, check=True)
         check_samples([r for r in map(json.loads, trial.stdout.splitlines())
                        if r['type'] == 'sample'], frames, 24994, tip=True, parallel=True)
+    if sys.platform == 'darwin':
+        for mode in ('packed-varied-monitor', 'packed-varied-lease', 'packed-varied-seal-monitor'):
+            trial = subprocess.run([exe, 'owner-loop-soak', '1', '20', '8', '256',
+                                    mode], text=True, stdout=subprocess.PIPE,
+                                   timeout=60, check=True)
+            check_samples([r for r in map(json.loads, trial.stdout.splitlines())
+                           if r['type'] == 'sample'], 8, 24994, tip=True,
+                          parallel=True)
+    mode = 'packed-varied-lease-trace' if sys.platform == 'darwin' else 'packed-varied-readers-trace'
+    trial = subprocess.run([exe, 'owner-loop-soak', '1', '20', '8', '256', mode],
+                           text=True, stdout=subprocess.PIPE, timeout=60, check=True)
+    data = list(map(json.loads, trial.stdout.splitlines()))
+    pairs = [r for r in data if r['type'] == 'sample']
+    trace = [r for r in data if r['type'] == 'storage_trace']
+    check_samples(pairs, 8, 24994, tip=True, parallel=True)
+    if len(trace) != len(pairs):
+        raise ValueError(('trace length',len(trace)))
+    for row, entry in zip(pairs,trace):
+        if row['completed_pairs'] != entry['completed_pairs']:
+            raise ValueError(entry)
+        spans = [entry[k] for k in ('command','ready','claim','fill')]
+        for wall, cpu, archive, validation in spans:
+            if min(wall,cpu,archive,validation)<0 or not wall or validation>wall:
+                raise ValueError(entry)
+        if (sum(s[2] for s in spans)+entry['outside_bytes'] != row['gro2_archive_bytes_read']
+                or entry['outside_bytes'] < 0 or spans[1][0] != row['ready_service_ns']
+                or spans[2][0] != row['claim_service_ns']
+                or sum(s[3] for s in spans) > row['gro2_archive_validation_ns']):
+            raise ValueError((row,entry))
