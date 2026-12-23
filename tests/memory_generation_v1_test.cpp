@@ -1196,6 +1196,9 @@ static_assert(soak_offset(5000)==1250000000 && soak_offset(10000)==4320000000000
               soak_offset(199999)<86400000000000ULL && soak_offset(200000)==86400000000000ULL);
 
 enum class Feedback { Inline, Worker, Dynamic };
+// The no-argument suite exercises ordering and accounting under real thread
+// interleavings. Only explicit workloads measure freshness against wall time.
+enum class QuoteClock { Measured, Scheduled };
 
 // A temporary burst can expand the window. A prolonged feedback gap
 // freezes growth. Existing holds are released only by actual reports.
@@ -1210,7 +1213,9 @@ static_assert(next_window(2,2,1)==4 && next_window(16,16,1)==16 &&
 // retains busy reports and first drains commands already in history.
 void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     MemoryReceiverPermitV1 permit,const test::MemoryFixture& f,const MemoryScopeV1& scope,
-    Word first_fill,Word limit,Word n,Word interval,Word depth,bool stall,Run run,Feedback feedback) {
+    Word first_fill,Word limit,Word n,Word interval,Word depth,bool stall,Run run,Feedback feedback,
+    QuoteClock clock) {
+  const bool scheduled=clock==QuoteClock::Scheduled;
   using Counter=SimulatedCounterV1;
   assert(n && depth && interval);
   const auto slots=owner.remaining_order_slots().value();
@@ -1290,11 +1295,11 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
       const auto available=issued.load(std::memory_order_acquire);
       if (taken<available) {
         Fact request{};
-        assert(venue.try_receive(now(),request)==Counter::Receive::Accepted &&
+        assert(venue.try_receive(scheduled ? rows[taken].quote.exchange_time_ns : now(),request)==Counter::Receive::Accepted &&
                request==commands[taken]);
         received[taken]=now();
         if (cancel(taken)) {
-          assert(venue.try_receive(now(),request)==Counter::Receive::Accepted &&
+          assert(venue.try_receive(scheduled ? rows[taken].quote.exchange_time_ns : now(),request)==Counter::Receive::Accepted &&
                  request.kind==Kind::CancelRequest && request.plan==commands[taken].plan &&
                  request.cancel_request_id==cancel_id(taken));
         }
@@ -1347,7 +1352,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
       rows[j].quote=f.quote(j+1);
       rows[j].published=now();
       rows[j].quote.exchange_time_ns=due;
-      rows[j].quote.receive_time_ns=rows[j].published;
+      rows[j].quote.receive_time_ns=scheduled ? due : rows[j].published;
       ready.store(j+1,std::memory_order_release);
       notify();
     }
@@ -1441,7 +1446,8 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     if (queued && routed-applied<window) {
       const auto j=routed;
       const auto begin=now();
-      const auto result=owner.try_route(rows[j].quote,begin,commands[j]);
+      const auto evaluated=scheduled ? rows[j].quote.exchange_time_ns : begin;
+      const auto result=owner.try_route(rows[j].quote,evaluated,commands[j]);
       if (result==Status::Backpressure) {
         ++retries;
         offer_done();
@@ -1487,6 +1493,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   const auto u=[](Word v){return static_cast<unsigned long long>(v);};
   rusage usage{};
   assert(!::getrusage(RUSAGE_SELF,&usage));
+  if (scheduled) std::fputs("functional_only=1 ",stderr);
   std::fprintf(stderr,"slots=%llu orders=%llu rss=%ld depth=%llu high=%llu retries=%llu busy=%llu failure=%llu",
                u(slots),u(n),usage.ru_maxrss,
                u(depth),u(high),u(retries),u(busy),u(failure));
@@ -1540,7 +1547,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
 
 // Separate from the one-lot issuer fixture. Require full query agreement
 // for each order instead of weakening the original day-end verifier.
-void mixed_window(Word n,Feedback feedback,Word depth=16,Run run=Run::Mixed) {
+void mixed_window(Word n,Feedback feedback,Word depth,Run run,QuoteClock clock=QuoteClock::Measured) {
   assert(n && n%4==0);
   test::MemoryFixture f;
   f.strategy.lots=2;
@@ -1568,7 +1575,7 @@ void mixed_window(Word n,Feedback feedback,Word depth=16,Run run=Run::Mixed) {
     assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
     const auto permit=owner.bind_gateway(venue);
     assert(permit);
-    pipeline_day(owner,venue,permit,f,scope,3000000,2*n,n,250000,depth,true,run,feedback);
+    pipeline_day(owner,venue,permit,f,scope,3000000,2*n,n,250000,depth,true,run,feedback,clock);
     query.reserve(n);
     for (Word i=0;i<n;++i) {
       const Word filled=i%4<2 ? 2 : i%4==2 ? 1 : 0;
@@ -1591,7 +1598,7 @@ void mixed_window(Word n,Feedback feedback,Word depth=16,Run run=Run::Mixed) {
 }
 
 void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,Run run=Run::Normal,Word depth=0,
-                 Feedback feedback=Feedback::Inline) {
+                 Feedback feedback=Feedback::Inline,QuoteClock clock=QuoteClock::Measured) {
   const Word capacity=config.daily_order_slots,daily=capacity;
   assert(n<=capacity && (!overflow || n==daily));
   char ordinary[]="/tmp/gt-daily-XXXXXX";
@@ -1639,7 +1646,7 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,
     assert(permit && owner.remaining_order_slots()==capacity && owner.storage_capacity()>=5*capacity);
     if (depth) {
       pipeline_day(owner,venue,permit,f,scope,p.first_fill,p.limit,n,interval,depth,
-                   run==Run::Stall,run,feedback);
+                   run==Run::Stall,run,feedback,clock);
       return;
     }
     Fact order{},reply{};
@@ -2163,12 +2170,12 @@ int main(int argc,char** argv) {
     trading_day({64},64,250000,false,Run::Feed);
     trading_day({64},64,250000,false,Run::Early);
     trading_day({64},64,250000,false,Run::Drain);
-    trading_day({64},64,250000,false,Run::Stall,8);
-    trading_day({64},64,250000,false,Run::Stall,16,Feedback::Dynamic);
-    mixed_window(64,Feedback::Worker);
-    mixed_window(64,Feedback::Dynamic);
-    mixed_window(256,Feedback::Worker,32,Run::Overload);
-    mixed_window(260,Feedback::Worker,32,Run::Sealed);
+    trading_day({64},64,250000,false,Run::Stall,8,Feedback::Inline,QuoteClock::Scheduled);
+    trading_day({64},64,250000,false,Run::Stall,16,Feedback::Dynamic,QuoteClock::Scheduled);
+    mixed_window(64,Feedback::Worker,16,Run::Mixed,QuoteClock::Scheduled);
+    mixed_window(64,Feedback::Dynamic,16,Run::Mixed,QuoteClock::Scheduled);
+    mixed_window(256,Feedback::Worker,32,Run::Overload,QuoteClock::Scheduled);
+    mixed_window(260,Feedback::Worker,32,Run::Sealed,QuoteClock::Scheduled);
 #ifdef __APPLE__
     trading_day({64},64,0,false,Run::Dispatch);
     trading_day({64},64,250000,false,Run::Deadline);
