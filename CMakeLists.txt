@@ -753,6 +753,12 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-revoked-handoff)
   add_test(NAME owner_causal_execution_loop_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-recovery)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME gro2_owner_reads_v1 COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/gro2_owner_reads_v1_test.py"
+      "$<TARGET_FILE:gtrader_grc2_route_outbox_v1_test>")
+    set_tests_properties(gro2_owner_reads_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+  endif()
   add_test(NAME gro2_worker_auto_rotation_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-auto-rotation)
   add_test(NAME gro2_worker_crash_before_gateway_publish_v1
