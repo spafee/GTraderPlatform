@@ -228,8 +228,8 @@ void* operator new(std::size_t bytes) {
   throw std::bad_alloc();
 }
 
-void operator delete(void* memory) noexcept { std::free(memory); }
-void operator delete(void* memory,std::size_t) noexcept { std::free(memory); }
+[[gnu::noinline]] void operator delete(void* memory) noexcept { std::free(memory); }
+[[gnu::noinline]] void operator delete(void* memory,std::size_t) noexcept { ::operator delete(memory); }
 
 namespace {
 void verify_prefix_checkpoint(const std::filesystem::path& directory,
