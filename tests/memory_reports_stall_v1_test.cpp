@@ -89,9 +89,50 @@ void verify_saved(const std::filesystem::path& path,std::span<const Fact> expect
   }
 }
 
+// Fill every reserved slot without even constructing a storage consumer.
+void zero_ack_generation(const std::filesystem::path& path) {
+  test::MemoryFixture f;
+  constexpr auto count=test::MemoryFixture::count;
+  InMemoryExecutionV1 owner(f.scope,4*count,f.stream,31,f.initial,f.orders,f.slots,8,
+      f.strategy,f.reference,MemoryProtectionV1{20241128,1,0});
+  SimulatedCounterV1 empty(scope,4*count,1,1);
+  assert(empty.fence_and_close({0,0,1,0,account}));
+  assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
+  std::array<Fact,8*count> expected{};
+  assert(owner.storage_capacity()==expected.size());
+  std::uint64_t seq=1;
+  for (std::size_t i=0;i<count;++i) {
+    auto* row=expected.data()+8*i;
+    assert(owner.try_route(f.quote(i+1),105+i,row[0])==Status::HandedOff);
+    const auto apply=[&](int index,Fact item) {
+      assert(owner.try_report(scope,item)==Status::ReportApplied);
+      row[index]=item;
+    };
+    apply(1,report(row[0],Kind::Accepted,++seq));
+    assert(owner.try_cancel(row[0].plan.plan_id,10000+i,row[2])==Status::CancelRequested);
+    apply(3,report(row[0],Kind::Cancelled,++seq,4,10000+i));
+    for (int k=4;k<8;++k) apply(k,report(row[0],Kind::Fill,++seq,1));
+    assert(!owner.delivered() && !owner.throttled() && owner.pending()==8*(i+1));
+    assert(owner.reserved_lots()==0 && owner.position_lots()==static_cast<std::int64_t>(4*(i+1)));
+  }
+  Fact extra{};
+  assert(owner.try_route(f.quote(count+1),105+count,extra)==Status::SlotsExhausted);
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+    while (owner.pending()) assert(writer.consume_batch(owner,32)==Step::Stored);
+  });
+  consumer.join();
+  MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
+  assert(reopened.healthy() && reopened.facts().size()==expected.size());
+  for (std::size_t i=0;i<expected.size();++i) {
+    expected[i].delivery_sequence=i+1;
+    assert(reopened.facts()[i]==expected[i]);
+  }
+}
+
 void drain_after_stall(const std::filesystem::path& path) {
   test::MemoryFixture f;
-  MemoryProtectionV1 policy{20241128,2,0};
+  MemoryProtectionV1 policy=MemoryProtectionV1{20241128,2,0}.as_storage_control();
   policy.consume_throttled_quotes=true;
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
       f.strategy,f.reference,policy);
@@ -109,7 +150,7 @@ void drain_after_stall(const std::filesystem::path& path) {
   assert(unused.fence_and_close({0,0,1,0,account}) &&
          stopped.start_empty(unused,99)==MemoryRecoveryV1::Ready);
   InMemoryExecutionV1 failed(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
-      f.strategy,f.reference,MemoryProtectionV1{20241128});
+      f.strategy,f.reference,MemoryProtectionV1{20241128}.as_storage_control());
   SimulatedCounterV1 empty(scope,12,3,16);
   Fact sent{};
   assert(empty.fence_and_close({0,0,1,0,account}) &&
@@ -222,7 +263,7 @@ void late_fill_moves_batch_resume_boundary(const std::filesystem::path& path) {
   // Two four-lot orders can spend every slot on submits, accepts,
   // cancellation requests, confirmations and single-lot late fills.
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,16,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,4,1});
+      f.strategy,f.reference,MemoryProtectionV1{20241128,4,1}.as_storage_control());
   SimulatedCounterV1 empty(scope,12,3,16);
   assert(empty.fence_and_close({0,0,1,0,account}) &&
          owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
@@ -315,7 +356,7 @@ void measured_stage(std::string_view begin,std::string_view end,Action action) {
 void gateway_receives_before_first_sync(const std::filesystem::path& path,bool bounded) {
   test::MemoryFixture f;
   SimulatedCounterV1 initial(scope,12,3,16),venue(scope,12,64,512);
-  MemoryProtectionV1 protection{20241128,4,0,5};
+  MemoryProtectionV1 protection=MemoryProtectionV1{20241128,4,0,5}.as_storage_control();
   if (bounded) protection.quote_capacity=2;
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
       f.strategy,f.reference,protection);
@@ -559,6 +600,7 @@ int main() {
   drain_after_stall(std::filesystem::path(directory)/"reports.msf");
   // Keep one marked gateway window per trace. Ordinary runs cover both limits.
   if (!std::getenv("GTRADER_TRACE_HOT_PATH")) {
+    zero_ack_generation(std::filesystem::path(directory)/"zero.msf");
     late_fill_moves_batch_resume_boundary(std::filesystem::path(directory)/"batch.msf");
     gateway_receives_before_first_sync(std::filesystem::path(directory)/"legacy.msf",false);
   }

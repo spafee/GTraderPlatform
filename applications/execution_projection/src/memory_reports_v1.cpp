@@ -28,7 +28,8 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
     strategy_sim::StrategyIntentConfigV1 configuration,Word max_lots,Word initial,
     std::size_t slots,std::size_t capacity,MemoryProtectionV1 policy)
     :identity(next_session()),scope(identity),strategy(configuration),maximum(max_lots),initial_event(initial),
-     backlog(capacity,policy.high_water,policy.low_water),routes(std::make_shared<std::vector<Route>>(slots)),
+     backlog(capacity,policy.high_water,policy.low_water,!policy.storage_control),
+     routes(std::make_shared<std::vector<Route>>(slots)),
      reports(slots*(strategy.lots+2)),plan_slots(slots),command_events(slots*2),
      report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version),
      consume_throttled_quotes(policy.consume_throttled_quotes) {}

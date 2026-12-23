@@ -81,6 +81,7 @@ InMemoryExecutionV1 make_owner(test::MemoryFixture& f,std::size_t count,
     slots[i]={301+i,0,0,902+i,1,802+i,86+i};
   }
   MemoryProtectionV1 policy{20241128,high,low};
+  policy.storage_control=true;  // Legacy watermarks benchmark.
   policy.consume_throttled_quotes=continuous;
   return InMemoryExecutionV1(f.scope,count,f.stream,31,f.initial,orders,slots,capacity,
       f.strategy,f.reference,policy);
