@@ -605,6 +605,391 @@ void rotate(Word count,bool measure) {
   assert(!end.issue() && !end.close_working(done,late,root/"0"));
   std::filesystem::remove_all(root);
 }
+// The writer has no admission channel. Keep the limit tests in its process
+// and consume the result only after the last order of the day.
+pid_t limited_writer(const Path& file,MemoryScopeV1 scope,Fact first,int& result) {
+  int channel[2];
+  assert(!::pipe(channel));
+  const auto pid=::fork();
+  assert(pid>=0);
+  if (pid) {
+    ::close(channel[1]);
+    result=channel[0];
+    return pid;
+  }
+  ::close(channel[0]);
+  ::alarm(12);
+  assert(::signal(SIGXFSZ,SIG_IGN)!=SIG_ERR);
+  assert(::signal(SIGXCPU,SIG_DFL)!=SIG_ERR);
+  const auto cap=[](int resource,rlim_t value) {
+    rlimit limit{value,value},actual{};
+    assert(!::setrlimit(resource,&limit) && !::getrlimit(resource,&actual));
+    assert(actual.rlim_cur==value && actual.rlim_max==value);
+    rlimit raised{value+1,value+1};
+    assert(::setrlimit(resource,&raised)!=0);
+  };
+  MemorySidecarV1 out(file,scope,Mode::CreateNew);
+  assert(out.healthy());
+  const auto bytes=std::filesystem::file_size(file);
+  cap(RLIMIT_FSIZE,bytes);
+  first.delivery_sequence=1;
+  assert(!out.append(first) && !out.healthy() && std::filesystem::file_size(file)==bytes);
+  cap(RLIMIT_NOFILE,64);
+  int fd;
+  do {fd=::open("/dev/null",O_RDONLY);} while (fd>=0);
+  assert(errno==EMFILE);
+  cap(RLIMIT_CPU,1);
+  Word message=now();
+  transfer(channel[1],&message,sizeof message,true);
+  // Simulate a worker that spins after the write error.
+  volatile Word spinning=0;
+  for (;;) spinning=spinning+1;
+}
+
+// Cold experiment, not a gateway permit. Three fixed independent logs guard
+// one pre-reserved account window. No missing member is ever re-created.
+// Only two NEW effects in this invocation may return a grant. Neither
+// uncertain writes nor a majority discovered during replay are a grant.
+void witness_failures() {
+  using Fence=runtime::SimulatedEpochFenceV1;
+  using Mode=runtime::SimulatedFenceOpenV1;
+  using Submit=runtime::SimulatedFenceSubmitV1;
+  const runtime::SimulatedFenceScopeV1 scope{1,90,7};
+  char dir[]="/tmp/gt-witness-XXXXXX";
+  assert(::mkdtemp(dir));
+  const Path root(dir);
+  const std::array<Path,3> paths{root/"one",root/"two",root/"three"};
+  for (const auto& path:paths) {
+    Fence node(path,scope,Mode::CreateNewStrict);
+    assert(node.healthy());
+  }
+  // The policy and membership are fixed by a surviving coordinator.
+  // Competing managers cannot choose different operation IDs for a window.
+  const auto vote=[&](Word slot,Word manager,unsigned mask) {
+    unsigned fresh=0;
+    for (unsigned i=0;i<paths.size();++i) {
+      if (!(mask & (1U<<i))) continue;
+      Fence node(paths[i],scope,Mode::RecoverExistingStrict);
+      const auto cut=node.exact_snapshot();
+      if (!cut) continue;
+      auto grant=node.compare_and_grant(cut->term,manager);
+      auto token=std::get_if<runtime::SimulatedFenceTokenV1>(&grant);
+      if (token && node.submit(*token,slot,"account=10 quantity=4000 manager="+
+          std::to_string(manager))==Submit::Applied) ++fresh;
+    }
+    return fresh>=2;
+  };
+  // Two independent processes contend for the same logical slot. A split
+  // vote may strand capacity, but it must never produce two grants.
+  for (Word slot=5;slot<21;++slot) {
+    int go[2];
+    assert(!::pipe(go));
+    const auto pid=::fork();
+    assert(pid>=0);
+    if (!pid) {
+      ::close(go[1]);
+      Word start{};
+      transfer(go[0],&start,sizeof start,false);
+      ::_exit(vote(slot,61,7) ? 1 : 0);
+    }
+    ::close(go[0]);
+    transfer(go[1],&slot,sizeof slot,true);
+    ::close(go[1]);
+    const bool won=vote(slot,62,7);
+    int status{};
+    assert(::waitpid(pid,&status,0)==pid && WIFEXITED(status));
+    assert(WEXITSTATUS(status)+int(won)<=1);
+    if (won || WEXITSTATUS(status)) assert(!vote(slot,63,7));
+  }
+  // With one inaccessible member the original manager dies after commit,
+  // before returning any evidence. A different pair must not grant again.
+  std::filesystem::rename(paths[2],root/"away");
+  interrupt_manager([&] { assert(vote(1,11,7)); });
+  std::filesystem::rename(root/"away",paths[2]);
+  std::filesystem::rename(paths[0],root/"away");
+  assert(!vote(1,12,7));
+  std::filesystem::rename(root/"away",paths[0]);
+  assert(!vote(1,11,7));
+  // A lost minority reservation cannot count as a new vote on retry.
+  assert(!vote(2,21,1) && !vote(2,21,3) && !vote(2,22,7));
+  // A corrupt member stays unavailable. No solo grants or stale retries.
+  std::filesystem::resize_file(paths[1],1);
+  assert(!vote(3,31,3) && !vote(3,32,6));
+  assert(vote(4,41,7) && !vote(4,41,7) && !vote(4,42,7));
+  assert(std::filesystem::file_size(paths[1])==1);
+  std::filesystem::remove_all(root);
+}
+
+Word thread_cpu() {
+  timespec t{};
+  assert(!::clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t));
+  return Word(t.tv_sec)*1000000000+t.tv_nsec;
+}
+
+// Measure an absolute schedule. A late predecessor contributes backlog,
+// not additional service time. Defer all trace output until the day ends.
+struct Latency {
+  Word peak{},sum{},count{};
+  void add(Word ns) {
+    peak=std::max(peak,ns);
+    sum+=ns;
+    ++count;
+  }
+  void show(const char* name) const {
+    std::printf("phase=%s count=%llu sum_ns=%llu peak_ns=%llu\n",name,
+        (unsigned long long)count,(unsigned long long)sum,(unsigned long long)peak);
+  }
+};
+struct DelayChain {
+  Word begin{},end{},late{},boundary{},schedule{},route{},gateway{},apply{};
+  Word outgoing{},work{},incoming{},owner_cpu{},receiver_cpu{};
+  void show() const {
+    std::printf("outgoing_ns=%llu receiver_work_ns=%llu incoming_ns=%llu owner_cpu_ns=%llu receiver_cpu_ns=%llu\n",
+        (unsigned long long)outgoing,(unsigned long long)work,(unsigned long long)incoming,
+        (unsigned long long)owner_cpu,(unsigned long long)receiver_cpu);
+    std::printf("start_tick=%llu end_tick=%llu late_ns=%llu boundary_ns=%llu schedule_ns=%llu route_ns=%llu gateway_ns=%llu apply_ns=%llu\n",
+        (unsigned long long)begin,(unsigned long long)end,(unsigned long long)late,
+        (unsigned long long)boundary,(unsigned long long)schedule,(unsigned long long)route,
+        (unsigned long long)gateway,(unsigned long long)apply);
+  }
+};
+struct DayTrace {
+  Latency issue,setup,close,rotate,dispose,schedule,route,receiver,apply,backlog,first;
+  void show() const {
+    issue.show("grant_restart");
+    setup.show("owner_setup");
+    close.show("settle");
+    rotate.show("rotate");
+    dispose.show("destroy");
+    schedule.show("schedule");
+    route.show("route");
+    receiver.show("gateway_roundtrip");
+    apply.show("apply");
+    backlog.show("prior_lag");
+    first.show("first_order");
+  }
+};
+
+// Single account, no archive writer. One outstanding order survives every
+// manager restart and segment rotation until a separate late execution.
+void offline_day(Word n,Word generations,Word interval,bool limit_writer=false,bool spin=false) {
+  pid_t worker=-1;
+  int result=-1;
+  char dir[]="/tmp/gt-noarchive-XXXXXX";
+  assert(::mkdtemp(dir));
+  const Path root(dir),log=root/"issuer";
+  const Word total=n*generations;
+  const Supervisor::Policy p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      total,n,11*total,10,1,86,100,902,802,301,1000000,100,99};
+  constexpr auto source=Issuer::Evidence::FencedCounter;
+  Issuer initial(log,p,Open::Bootstrap,0,1,nullptr,source);
+  assert(initial.ready() && !Issuer(log,p,Open::Takeover,1,2).ready());
+  std::optional<Issuer::Checkpoint> checkpoint;
+  const auto anchor=[&]() {return checkpoint ? &*checkpoint : nullptr;};
+  std::vector<Word> delay;
+  delay.reserve(total);
+  std::vector<Fact> held;
+  Word revision=1,previous=0,gap=0,inside=0;
+  DayTrace trace;
+  DelayChain chain{},worst{};
+  Word released=0;
+  const auto start=now();
+  for (Word g=0;g<generations;++g) {
+    const auto begin=now();
+    if (released) trace.dispose.add(begin-released);
+    const Word base=g*n;
+    auto scope=p.scope;
+    scope.epoch+=g;
+    scope.feed_epoch+=g;
+    const Window w{scope,base,n};
+    Issuer stale(log,p,Open::Takeover,revision,3,anchor(),source);
+    assert(stale.ready() && stale.available()==11*(total-base));
+    int pipefd[2];
+    assert(!::pipe(pipefd));
+    interrupt_manager([&] {
+      Issuer next(log,p,Open::Takeover,revision,4,anchor(),source);
+      auto grant=next.issue();
+      assert(grant && *grant==w && !next.issue());
+      transfer(pipefd[1],&*grant,sizeof(Window),true);
+    });
+    ::close(pipefd[1]);
+    Window actual{};
+    transfer(pipefd[0],&actual,sizeof actual,false);
+    ::close(pipefd[0]);
+    assert(actual==w && !stale.issue() && !stale.ready());
+    Issuer recovered(log,p,Open::Takeover,++revision,5,anchor(),source);
+    assert(recovered.ready() && !recovered.issue() && !recovered.checkpoint());
+    assert(recovered.available()==11*(total-base-n) && recovered.reserved()==Word(g!=0));
+    const auto granted=now();
+    trace.issue.add(granted-begin);
+    const bool hold=!g;
+    const CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,scope.epoch};
+    SimulatedCounterV1 empty(scope,n,1,1),gateway(scope,n,n,n*5);
+    assert(empty.fence_and_close({0,0,1,0,account}));
+    test::MemoryFixture f;
+    auto owner=window_owner(actual,f);
+    assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
+    auto permit=owner.bind_gateway(gateway);
+    assert(permit);
+    std::binary_semaphore sent{0},received{0};
+    Fact order{},report{};
+    Word accepted_at{},completed_at{},cpu{};
+    std::thread receiver([&] {
+      assert(gateway.bind_receiver(permit));
+      for (Word i=1;i<=n;++i) {
+        sent.acquire();
+        accepted_at=now();
+        const auto busy=thread_cpu();
+        Fact item{};
+        assert(gateway.try_receive(105+i,item)==SimulatedCounterV1::Receive::Accepted && item==order);
+        report=hold && i==n ? Fact{0,Kind::Accepted,item.plan,i,i+1,999999+total+base+i}
+                            : Fact{0,Kind::Fill,item.plan,i,i+1,999999+base+i,base+i,0,1,99};
+        assert(gateway.record(scope,report));
+        cpu=thread_cpu()-busy;
+        completed_at=now();
+        received.release();
+      }
+    });
+    trace.setup.add(now()-granted);
+    for (Word i=1;i<=n;++i) {
+      const auto due=start+(base+i-1)*interval;
+      const auto ready=now();
+      if (interval && ready<due) std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due)));
+      const auto wake=now();
+      const auto active=thread_cpu();
+      assert(owner.try_route(f.quote(i),104+i,order)==Status::HandedOff);
+      const auto routed=now();
+      sent.release();
+      if (spin) {
+        // A bounded poll can avoid putting the sender to sleep for a very
+        // short response. The receiver still sleeps between offers.
+        while (!received.try_acquire()) {
+          if (now()-routed>=12000) { received.acquire(); break; }
+        }
+      } else received.acquire();
+      const auto returned=now();
+      assert(owner.try_report(scope,report)==Status::ReportApplied);
+      const auto end=now();
+      assert(wake>=due);
+      // Follow an uninterrupted backlog back to its first late wakeup.
+      // Account for the gap from the previous completion, including a cut.
+      if (previous<=due) chain={base+i};
+      const auto last=std::max(due,previous);
+      if (ready>last) chain.boundary+=ready-last;
+      chain.schedule+=wake-std::max(ready,due);
+      chain.route+=routed-wake;
+      chain.gateway+=returned-routed;
+      chain.outgoing+=accepted_at-routed;
+      chain.work+=completed_at-accepted_at;
+      chain.incoming+=returned-completed_at;
+      chain.owner_cpu+=thread_cpu()-active;
+      chain.receiver_cpu+=cpu;
+      assert(chain.gateway==chain.outgoing+chain.work+chain.incoming);
+      chain.apply+=end-returned;
+      chain.end=base+i;
+      chain.late=end-due;
+      assert(chain.boundary+chain.schedule+chain.route+chain.gateway+chain.apply==
+             chain.late+(chain.end-chain.begin)*interval);
+      if (chain.late>worst.late) worst=chain;
+      if (i==1) trace.first.add(end-due);
+      else trace.backlog.add(ready>due ? ready-due : 0);
+      trace.schedule.add(wake-std::max(ready,due));
+      trace.route.add(routed-wake);
+      trace.receiver.add(returned-routed);
+      trace.apply.add(end-returned);
+      if (i>1) inside=std::max(inside,end-previous);
+      else if (previous) gap=std::max(gap,end-previous);
+      previous=end;
+      delay.push_back(end-due);
+    }
+    receiver.join();
+    assert(owner.retire_gateway() && !owner.delivered() && owner.pending()==2*n &&
+           !owner.throttled() && owner.reserved_lots()==Word(hold));
+    Cut c{w,base+n-1,11*(total-base-n),1,true,true};
+    assert(!recovered.reconcile(c,hold,gateway));
+    std::vector<CounterOrderQueryV1> query;
+    for (Word i=0;i<n;++i) {
+      const bool pending=hold && i+1==n;
+      query.push_back({902+base+i,buy,100,1,Word(!pending),Word(pending),
+          pending ? CounterOrderStatusV1::Working : CounterOrderStatusV1::Filled});
+    }
+    assert(gateway.fence_and_close({n,2*n,n+1,static_cast<std::int64_t>(n-hold),account},query));
+    if (hold) {
+      held.assign(gateway.facts().begin(),gateway.facts().end());
+      if (limit_writer) worker=limited_writer(root/"capped",scope,held.front(),result);
+    }
+    auto bad=c;
+    bad.isolated=false;
+    assert(!recovered.reconcile(bad,hold,gateway));
+    assert(!recovered.reconcile(c,!hold,gateway));
+    assert(!recovered.reconcile(c,hold,{},root/"absent"));
+    assert(recovered.reconcile(c,hold,gateway) && !gateway.claim_recovery());
+    assert(!recovered.reconcile(c,hold,gateway) && recovered.reserved()==1);
+    ++revision;
+    const auto sealed=now();
+    trace.close.add(sealed-previous);
+    if ((g+1)%5==0) {
+      auto next=recovered.checkpoint();
+      assert(next && next->working==std::vector<Word>{0} && recovered.retire(*next));
+      checkpoint=next;
+      Issuer rotated(log,p,Open::Continue,0,6,anchor(),source);
+      assert(rotated.ready() && rotated.reserved()==1);
+      revision=1;
+      trace.rotate.add(now()-sealed);
+    }
+    released=now();
+  }
+  Issuer end(log,p,Open::Takeover,revision,7,anchor(),source);
+  assert(end.ready() && !end.issue() && end.position()==total-1 && end.reserved()==1);
+  const Cut done{{p.scope,0,n},total,0,0,true,true};
+  // The independently retained original query is required for late fills.
+  // No current window can silently become its replacement.
+  const auto last=held.back();
+  held.push_back({0,Kind::Fill,last.plan,n,n+2,999999+n,n,0,1,99});
+  std::vector<CounterOrderQueryV1> filled;
+  for (Word i=0;i<n;++i) filled.push_back({902+i,buy,100,1,1,0,CounterOrderStatusV1::Filled});
+  for (int fault=0;fault<4;++fault) {
+    SimulatedCounterV1 late(p.scope,n,n,5*n);
+    for (auto fact:held) {
+      if (!fault && fact.kind==Kind::Accepted) ++fact.event_id;
+      assert(late.record(p.scope,fact));
+    }
+    assert(late.fence_and_close({n,2*n+1,n+2,static_cast<std::int64_t>(n),
+        {1,10,7,99,20241128,31,90,7,42}},filled));
+    if (fault==1) assert(late.claim_recovery());
+    if (fault==2) {
+      auto disputed=filled;
+      ++disputed.back().lots;
+      assert(!late.fence_and_close({n,2*n+1,n+2,static_cast<std::int64_t>(n),
+          {1,10,7,99,20241128,31,90,7,42}},disputed));
+    }
+    assert(end.close_working(done,late)==(fault==3) && !end.close_working(done,late));
+    if (fault!=3) assert(end.reserved()==1 && end.revision()==revision);
+  }
+  Issuer final(log,p,Open::Takeover,revision+1,8,anchor(),source);
+  assert(final.ready() && !final.issue() && final.position()==total && !final.available() &&
+         !final.reserved() && !std::filesystem::exists(root/"absent"));
+  if (limit_writer) {
+    Word hit{};
+    transfer(result,&hit,sizeof hit,false);
+    ::close(result);
+    int status{};
+    assert(::waitpid(worker,&status,0)==worker && WIFSIGNALED(status));
+    std::printf("writer_signal=%d limit_at_ns=%llu last_order_ns=%llu\n",
+        WTERMSIG(status),(unsigned long long)(hit-start),(unsigned long long)(previous-start));
+    assert(WTERMSIG(status)==SIGXCPU || WTERMSIG(status)==SIGKILL);
+    assert(hit<previous);
+  }
+  trace.show();
+  worst.show();
+  std::ranges::sort(delay);
+  std::printf("orders=%llu generations=%llu elapsed_ns=%llu handoff_gap_ns=%llu inside_gap_ns=%llu p99_delay_ns=%llu max_delay_ns=%llu\n",
+      (unsigned long long)total,(unsigned long long)generations,(unsigned long long)(previous-start),
+      (unsigned long long)gap,(unsigned long long)inside,
+      (unsigned long long)delay[total*99/100],(unsigned long long)delay.back());
+  std::filesystem::remove_all(root);
+}
+
 constexpr Word soak_offset(Word index) {
   constexpr Word period=4320000000000ULL,step=250000,burst=5000*step;
   const auto slot=index%10000;
@@ -808,7 +1193,18 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,
 }
 }
 int main(int argc,char** argv) {
-  if (argc!=1) {
+  ::alarm(240);
+  if (argc==2 && std::string_view(argv[1])=="--offline-day") offline_day(4000,50,250000);
+  else if (argc==2 && std::string_view(argv[1])=="--offline-poll") offline_day(4000,50,250000,false,true);
+  else if (argc==2 && std::string_view(argv[1])=="--offline-limits") offline_day(4000,50,250000,true);
+  else if (argc==2 && std::string_view(argv[1])=="--limits-smoke") offline_day(400,25,250000,true);
+  else if (argc==2 && std::string_view(argv[1])=="--offline-fast") offline_day(4000,50,0);
+  else if (argc==2 && std::string_view(argv[1])=="--checkpoint") {
+    for (Word n:{8,64,256,512}) rotate(n,true);
+  } else if (argc==2 && std::string_view(argv[1])=="--managers") managers(30,true);
+  else if (argc==2 && std::string_view(argv[1])=="--paced") run(8192,21,true);
+  else if (argc==2 && std::string_view(argv[1])=="--full") run(8192,21,false,true);
+  else if (argc!=1) {
     if (argc!=3 || std::string_view(argv[1])!="--daily-soak") return 2;
     const auto config=SystemConfigV1::load(argv[2]);
     if (!config || config->daily_order_slots<200000) return 2;
@@ -816,6 +1212,7 @@ int main(int argc,char** argv) {
     trading_day(*config,200000,250000,false,true);
     return 0;
   }
+  if (argc!=1) return 0;
   ::alarm(90);
   Supervisor::Policy p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
       40,8,88,10,1,86,100,902,802,301,1000000,100,99};
@@ -837,6 +1234,8 @@ int main(int argc,char** argv) {
   delivered_windows();
   working_limit();
   rotate(4,false);
+  offline_day(8,6,0);
+  witness_failures();
   trading_day({64},0,0);
   trading_day({64},37,0);
   trading_day({64},64,0);
