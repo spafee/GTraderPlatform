@@ -6,6 +6,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <gtrader/runtime/journal_read_team_v1.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
@@ -34,7 +35,11 @@ thread_local detail::Gro2HistoryReaderV1* history_reader{};
 }
 
 Gro2VerificationWorkspaceV1::Gro2VerificationWorkspaceV1(bool parallel_history)
-    :bytes_(capacity),previous_(worker_block),
+    :Gro2VerificationWorkspaceV1(parallel_history,ActiveReads::Serial) {}
+
+Gro2VerificationWorkspaceV1::Gro2VerificationWorkspaceV1(bool parallel_history,ActiveReads active)
+    :bytes_(capacity*(parallel_history && active==ActiveReads::Parallel ?
+                     runtime::JournalReadTeamV1::lanes : 1)),previous_(worker_block),
      reader_(parallel_history ? std::make_unique<detail::Gro2HistoryReaderV1>() : nullptr),
      previous_reader_(history_reader) {
   worker_block=bytes_;
@@ -61,7 +66,8 @@ constexpr std::size_t kFrameBytes=Gro2FrameV1{}.size();
 constexpr std::size_t kVerificationBlockBytes=64*kFrameBytes;
 std::span<std::uint8_t> verification_block(
     std::array<std::uint8_t,kVerificationBlockBytes>& local) noexcept {
-  return worker_block.empty() ? std::span<std::uint8_t>{local} : worker_block;
+  return worker_block.empty() ? std::span<std::uint8_t>{local} :
+      worker_block.first(Gro2VerificationWorkspaceV1::capacity);
 }
 constexpr std::size_t kReadyRiskTokenField=10;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
@@ -179,6 +185,49 @@ bool matches_range(int fd,std::uint64_t offset,std::span<const std::uint8_t> exp
     pending=pending.subspan(extra);
   }
   return true;
+}
+
+// A single complete active image, including the frame awaiting retention.
+// The caller holds the descriptor and performs all before/after checks.
+// Each lane sees only its read buffer and this immutable comparison input.
+bool active_matches(int fd,std::span<const std::uint8_t> image,
+                    std::span<const std::uint8_t> pending,Gro2ReadStatsV1& stats) noexcept {
+  static constexpr auto width=Gro2VerificationWorkspaceV1::capacity;
+  constexpr auto lanes=runtime::JournalReadTeamV1::lanes;
+  const auto length=image.size()+pending.size();
+  if (!history_reader || worker_block.size()==width || length<lanes*width)
+    return matches_range(fd,0,image,&stats,pending);
+  if (worker_block.size()!=lanes*width || pending.size()>kFrameBytes ||
+      image.size()%kFrameBytes || runtime::HotPathIoScopeV1::active()) return false;
+  struct Batch {
+    int fd;
+    std::span<const std::uint8_t> image,pending;
+    std::span<std::uint8_t> buffers;
+    std::size_t count;
+    std::atomic<std::size_t> next{};
+    std::array<Gro2ReadStatsV1,lanes> stats{};
+    std::array<bool,lanes> matched{};
+  } batch{fd,image,pending,worker_block,1+(length-1)/width};
+  if (!history_reader->read_team().run(&batch,[](void* context,std::size_t lane) noexcept {
+        auto& b=*static_cast<Batch*>(context);
+        const auto buffer=b.buffers.subspan(lane*width,width);
+        for (;;) {
+          const auto ticket=b.next.fetch_add(1,std::memory_order_relaxed);
+          if (ticket>=b.count) break;
+          const auto offset=ticket*width;
+          const auto part=b.image.subspan(offset,std::min(width,b.image.size()-offset));
+          const auto tail=ticket+1==b.count ? b.pending : b.pending.first(0);
+          if (!matches_range(b.fd,offset,part,&b.stats[lane],tail,buffer)) return;
+        }
+        b.matched[lane]=true;
+      })) return false;
+  // Account for all completed and partial reads even if one lane failed.
+  for (const auto& lane:batch.stats) {
+    stats.pread_calls+=lane.pread_calls;
+    stats.bytes_read+=lane.bytes_read;
+    stats.complete_frames_read+=lane.complete_frames_read;
+  }
+  return std::all_of(batch.matched.begin(),batch.matched.end(),[](bool ok){ return ok; });
 }
 
 struct Gro2CommitContextV1 {
@@ -1692,9 +1741,10 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
     return false;
   // The cached encoding is only the expected side. Every scan reads and
   // compares all old bytes, including the final partial block.
-  if (!matches_range(descriptor_,0,journal_bytes_,&read_stats_,
-                     appended ? std::span<const std::uint8_t>(*appended) :
-                                std::span<const std::uint8_t>{})) return false;
+  const auto pending=appended ? std::span<const std::uint8_t>(*appended) :
+                                std::span<const std::uint8_t>{};
+  if (continuation_ ? !active_matches(descriptor_,journal_bytes_,pending,read_stats_) :
+                      !matches_range(descriptor_,0,journal_bytes_,&read_stats_,pending)) return false;
   // Full checks without a requested frame need the same protection. In
   // particular, an active Unknown can refer to a Ready in a sealed segment.
   // Tiered active operations keep the existing patrol without a new scan.
@@ -2528,31 +2578,27 @@ std::optional<Gro2SealedContinuationV1> Gro2ContinuationManifestV1::recover_seal
   const auto old=prior().size();
   // Only the contiguous tail may extend the image. Budget for both the
   // existing allocation and its replacement while growing the vector.
-  bool extend=false;
+  std::span<std::uint8_t> tail;
   if (reuse && width && old%width==0 && old/width==chain.sealed.size()) {
     const auto available=kMaxPackedBytes-std::min(kMaxPackedBytes,reuse->images.prefix.capacity());
     if (old+width<=available && reuse->images.seals.capacity()<=available-old-width) {
-      reuse->images.seals.reserve(old+width);
-      if (reuse->images.seals.capacity()>available) return std::nullopt;
-      extend=true;
+      auto& seals=reuse->images.seals;
+      seals.reserve(old+width);
+      if (seals.capacity()>available) return std::nullopt;
+      seals.resize(old+width);
+      tail=std::span(seals).subspan(old);
     }
   }
-  // visit_verified_sealed hashes every unretained segment before invoking
-  // its visitor. No new bytes become trusted on a failed handoff.
-  const auto capture=[&](std::uint64_t at,View bytes) {
-    if (extend && at==cut->logical_base) {
-      if (bytes.size()!=width || prior().size()!=old) return false;
-      reuse->images.seals.insert(reuse->images.seals.end(),bytes.begin(),bytes.end());
-    }
-    return true;
-  };
+  // Only the original prefix is trusted on the first pass. The last file
+  // is read and hashed directly into disjoint scratch in this one-shot
+  // handoff. A failed pass discards the entire handoff before staging.
   const auto accept=[](std::uint64_t,View) { return true; };
+  if (!visit_verified_sealed(snapshot,expected->generations,accept,nullptr,
+                             prior().first(old),tail)) return std::nullopt;
   const auto after_sync=[&] {
     return visit_verified_sealed(snapshot,expected->generations,accept,nullptr,prior());
   };
-  if (!visit_verified_sealed(snapshot,expected->generations,capture,nullptr,prior()) ||
-      (extend && prior().size()!=old+width) ||
-      ::fsync(marker.get())!=0 || ::fsync(directory.get())!=0 ||
+  if (::fsync(marker.get())!=0 || ::fsync(directory.get())!=0 ||
       !split_matches_locked_source(snapshot,lease->descriptor_,after_sync,accept,nullptr,prefix) ||
       !retirement_marker_matches(directory.get(),retirement_marker(snapshot.source_path.filename()),
                                  parent,retirement.marker,*image)) return std::nullopt;

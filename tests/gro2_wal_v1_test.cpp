@@ -66,6 +66,12 @@ thread_local std::optional<ArchiveReadProbe> archive_reads;
 // All reader lanes must see this one-shot fault. The handoff joins them
 // before the test releases the borrowed stat record.
 std::atomic<const struct stat*> initial_lease_fault{};
+struct ActiveReadFault {
+  struct stat file;
+  off_t offset;
+  bool mismatch{};
+};
+std::atomic<const ActiveReadFault*> active_fault{};
 struct HistoryMutationProbe {
   dev_t device;
   ino_t inode;
@@ -173,7 +179,24 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   }
   struct stat file{};
   const auto* lease=initial_lease_fault.load();
-  const bool identified=(lease || archive_reads || change_history) && ::fstat(descriptor,&file)==0;
+  const auto* active=active_fault.load();
+  const bool identified=(lease || active || archive_reads || change_history) && ::fstat(descriptor,&file)==0;
+  if (active && identified && active->file.st_dev==file.st_dev &&
+      active->file.st_ino==file.st_ino && offset>=0 && offset<=active->offset &&
+      static_cast<std::uint64_t>(active->offset-offset)<size) {
+    if (active->mismatch) {
+      const auto n=read(descriptor,buffer,size,offset);
+      assert(n>active->offset-offset && active_fault.exchange(nullptr)==active);
+      static_cast<std::uint8_t*>(buffer)[active->offset-offset]^=1;
+      return n;
+    }
+    if (offset==active->offset) {
+      assert(active_fault.exchange(nullptr)==active);
+      errno=EIO;
+      return -1;
+    }
+    size=static_cast<std::size_t>(active->offset-offset);
+  }
   if (lease && identified && file.st_dev==lease->st_dev && file.st_ino==lease->st_ino &&
       offset==0 && initial_lease_fault.exchange(nullptr)) {
     assert(size>0 && size<static_cast<std::size_t>(file.st_size));
@@ -2376,8 +2399,9 @@ void verify_storage_witness(const std::filesystem::path& directory,
   // Damage only a returned byte in each pass. The disk and timestamps stay
   // correct, so a stale observation would incorrectly authorize a successor.
   // The locked source participates in three rounds. Replay uses the replica.
-  for (const auto target:{0U,1U,2U,3U}) for (const auto pass:{1U,2U,3U,4U}) {
-    if (target==3 && pass==4) continue;
+  for (const auto target:{0U,1U,2U,3U}) for (const auto pass:{0U,1U,2U,3U,4U}) {
+    // Pass zero interrupts the new seal read, then fails its final byte.
+    if ((!pass && target!=1) || (target==3 && pass==4)) continue;
     const auto [binding,published]=publish(directory/("handoff-tail-"+std::to_string(target)+"-"+std::to_string(pass)),2);
     Gro2ContinuationManifestV1 manifest(published,binding);
     std::optional<Gro2ContinuationCutStoreV1> store(published.initial);
@@ -2410,11 +2434,18 @@ void verify_storage_witness(const std::filesystem::path& directory,
         struct stat old{};
         assert(::stat(path.c_str(),&old)==0);
         archive_reads=ArchiveReadProbe{old.st_dev,old.st_ino,0};
-        archive_reads->source_fault_pass=pass;
+        if (pass) archive_reads->source_fault_pass=pass;
+        else {
+          archive_reads->interrupt_next=true;
+          archive_reads->max_read=101;
+          archive_reads->error_offset=length-1;
+        }
         return true;
       };
       assert(!manifest.recover_rotated_writer(store,wal,{},inject,&*seal));
-      assert(!wal && !store && archive_reads && archive_reads->bytes==pass*length);
+      assert(!wal && !store && archive_reads);
+      if (pass) assert(archive_reads->bytes==pass*length);
+      else assert(archive_reads->interrupts==1 && archive_reads->bytes==length-1);
       archive_reads.reset();
       const auto selected=manifest.latest();
       assert(selected && selected->chain.sealed.size()==1 && manifest.witness_matches(seal->cut));
@@ -3426,6 +3457,99 @@ void verify_frozen_suffix_geometry(const std::filesystem::path& directory,
   assert(active.append_unknown(next.fields[0])==Gro2UnknownStatusV1::SegmentFull);
 }
 
+void verify_active_reads(const std::filesystem::path& root,const Gro2RecordV1& ready) {
+  using ActiveReads=Gro2VerificationWorkspaceV1::ActiveReads;
+  constexpr std::size_t frame=Gro2FrameV1{}.size();
+  const auto source=root/"source.gro2";
+  const auto retired=[&] {
+    Gro2WalV1 original(source);
+    assert(original.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto prefix=publish_gro2_prefix_checkpoint_v1(root/"prefix.g2p",original);
+    assert(prefix);
+    const auto archive=publish_gro2_segment_archive_v1(root/"archive",128,*prefix,original);
+    assert(archive);
+    const auto split=publish_gro2_split_snapshot_v1(root/"tail.gro2",*archive,original,4096);
+    assert(split);
+    return retire_gro2_writer_v1(*split,original);
+  }();
+  assert(retired);
+  {
+    Gro2WalV1 empty(*retired,Gro2WalOpenModeV1::CreateNew);
+    assert(empty.healthy());
+  }
+  const auto path=gro2_continuation_path_v1(source,0);
+  const auto plan=[&](std::size_t i) {
+    auto next=ready;
+    next.fields[0]+=i;
+    next.fields[10]+=i;
+    return next;
+  };
+  std::size_t seeded=0;
+  for (std::size_t n:{2047U,2048U,2049U,4096U}) {
+    std::ofstream seed(path,std::ios::binary|std::ios::app);
+    while (seeded<n) {
+      const auto encoded=encode_gro2(plan(++seeded));
+      assert(encoded);
+      seed.write(reinterpret_cast<const char*>(encoded->data()),frame);
+    }
+    seed.close();
+    assert(seed);
+    {
+      Gro2WalV1 wal(*retired,Gro2WalOpenModeV1::RecoverExisting);
+      assert(wal.healthy());
+      for (bool parallel:{false,true,true,false}) {
+        Gro2VerificationWorkspaceV1 workspace(true,parallel ? ActiveReads::Parallel : ActiveReads::Serial);
+        const auto before=wal.read_stats();
+        constexpr std::size_t rounds=500;
+        const auto start=std::chrono::steady_clock::now();
+        for (std::size_t i=0;i<rounds;++i) assert(wal.healthy());
+        const auto elapsed=std::chrono::steady_clock::now()-start;
+        const auto after=wal.read_stats();
+        assert(after.pread_calls-before.pread_calls==rounds*((n+511)/512) &&
+               after.complete_frames_read-before.complete_frames_read==rounds*n &&
+               after.bytes_read-before.bytes_read==rounds*n*frame);
+        std::printf("active %zu %d %.3f\n",n,int(parallel),
+                    std::chrono::duration<double,std::micro>(elapsed).count()/rounds);
+      }
+      if (n==2047 || n==2048) {
+        Gro2VerificationWorkspaceV1 workspace(true,ActiveReads::Parallel);
+        if (n==2047) {
+          assert(wal.append_ready(plan(++seeded))==Gro2ReadyStatusV1::Appended && wal.healthy());
+        } else {
+          // Only the just-synced extra frame can consume this error.
+          ActiveReadFault fault{{},static_cast<off_t>((n+1)*frame-1)};
+          assert(::stat(path.c_str(),&fault.file)==0);
+          active_fault.store(&fault);
+          assert(wal.append_ready(plan(++seeded))!=Gro2ReadyStatusV1::Appended &&
+                 !active_fault.load() && wal.verification_failed() && !wal.healthy());
+        }
+      }
+    }
+    if (n==4096) {
+      Gro2VerificationWorkspaceV1 workspace(true,ActiveReads::Parallel);
+      for (std::size_t block=0;block<8;++block) {
+        Gro2WalV1 wal(*retired,Gro2WalOpenModeV1::RecoverExisting);
+        assert(wal.healthy());
+        const auto partial=block%2 ? frame+3 : 0;
+        ActiveReadFault fault{{},static_cast<off_t>(block*512*frame+partial)};
+        assert(::stat(path.c_str(),&fault.file)==0);
+        active_fault.store(&fault);
+        const auto before=wal.read_stats();
+        assert(!wal.healthy() && !active_fault.load() && wal.verification_failed());
+        const auto after=wal.read_stats();
+        assert(after.pread_calls-before.pread_calls==8+(partial ? 1u : 0u) &&
+               after.bytes_read-before.bytes_read==7*512*frame+partial &&
+               after.complete_frames_read-before.complete_frames_read==7*512+partial/frame);
+      }
+      Gro2WalV1 wal(*retired,Gro2WalOpenModeV1::RecoverExisting);
+      ActiveReadFault changed{{},static_cast<off_t>(n*frame-1),true};
+      assert(::stat(path.c_str(),&changed.file)==0);
+      active_fault.store(&changed);
+      assert(!wal.healthy() && !active_fault.load() && wal.verification_failed());
+    }
+  }
+}
+
 // Cross the real 32 MiB reference budget with six full generations. The
 // first five still fit next to the prefix. The sixth needs a digest on
 // each scan, including reads for plans that live in an earlier generation.
@@ -3791,6 +3915,14 @@ int main(int argc,char** argv) {
     if (supported) verify_witnessed_budget(directory,ready,
         std::string_view(argv[1])=="witness-budget" ? 18 : 128);
 #endif
+    std::filesystem::remove_all(directory);
+    return supported ? 0 : 77;
+  }
+  if (argc==2 && std::string_view(argv[1])=="active-reads") {
+    const std::array<std::uint8_t,1> probe{1};
+    std::array<std::uint8_t,32> digest;
+    const bool supported=gtrader::runtime::plugin_sha256_bytes_v1(probe,digest);
+    if (supported) verify_active_reads(directory,ready);
     std::filesystem::remove_all(directory);
     return supported ? 0 : 77;
   }
