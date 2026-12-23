@@ -25,7 +25,7 @@ Word local_generation() {
 
 // Fixed-width, big-endian fields followed by the complete variable-length
 // mapping. No hash, struct padding or C-string truncation selects a scope.
-std::string binding(const LeasedCounterConfigV1& config) {
+std::string binding(const LeasedCounterConfigV1& config,bool portable=false) {
   const auto& s=config.scope;
   if (!config.directory || config.directory->range().scope!=s || s.trading_day>UINT32_MAX ||
       !contracts::TradingDayV1{1,1,static_cast<std::uint32_t>(s.trading_day)}.valid()) return {};
@@ -37,10 +37,22 @@ std::string binding(const LeasedCounterConfigV1& config) {
       c.max_sequence>UINT64_MAX-c.intent_id_base) return {};
   // The scope and directory already encode source, account and max sequence.
   // A previous GLC1 receipt cannot establish the missing strategy terms.
-  std::string key="GLC2";
+  if (bool(config.witness_id)!=bool(config.confirm)) return {};
+  if (config.retired_host_term && (!config.witness_id || config.retired_host_term==UINT64_MAX))
+    return {};
+  if (!portable && config.retired_host_term &&
+      (config.original_terms.empty() || config.original_terms!=binding(config,true))) return {};
+  if (!config.deployment_id) return {};
+  std::string key=portable ? "GTM1" : config.retired_host_term ? "GLC4" :
+                  config.witness_id ? "GLC3" : "GLC2";
+  if (!portable && config.retired_host_term)
+    for (int shift=56;shift>=0;shift-=8)
+      key.push_back(static_cast<char>(config.retired_host_term>>shift));
+  if (config.witness_id)
+    for (int shift=56;shift>=0;shift-=8) key.push_back(static_cast<char>(config.witness_id>>shift));
   for (const Word field:{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
                          s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,
-                         s.feed_partition,s.feed_epoch,config.max_lots,config.deployment_id,
+                         s.feed_partition,s.feed_epoch,config.max_lots,portable ? Word{1} : config.deployment_id,
                          Word(c.side),Word(c.threshold_ticks),c.lots,c.intent_id_base,c.max_age_ns}) {
     if (!field) return {};
     for (int shift=56;shift>=0;shift-=8) key.push_back(static_cast<char>(field>>shift));
@@ -53,6 +65,11 @@ std::string binding(const LeasedCounterConfigV1& config) {
 }
 } // namespace
 
+std::string LeasedCounterV1::migration_terms(const LeasedCounterConfigV1& config) {
+  if (!config.witness_id || runtime::HotPathIoScopeV1::active()) return {};
+  return binding(config,true);
+}
+
 std::optional<LeasedCounterV1::Anchor> LeasedCounterV1::provision(
     const LeasedCounterConfigV1& config) noexcept try {
   if (runtime::HotPathIoScopeV1::active()) return {};
@@ -62,6 +79,8 @@ std::optional<LeasedCounterV1::Anchor> LeasedCounterV1::provision(
 LeasedCounterV1::LeasedCounterV1(const LeasedCounterConfigV1& config,Anchor id,
                                  std::size_t orders,std::size_t facts)
     :path_(config.path),anchor_(id),deployment_id_(config.deployment_id),binding_(binding(config)),
+     witness_id_(config.witness_id),retired_host_term_(config.retired_host_term),
+     confirm_(config.confirm),
      strategy_(config.strategy),directory_(config.directory),parents_(config.parents),
      references_(directory_ ? directory_->range().slots : 0),
      controller_(std::this_thread::get_id()),generation_(local_generation()),
@@ -144,8 +163,25 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verifi
   // Keep this floor on the controller. Only activate() can publish it to
   // the venue while holding the same admission turn as dispatch.
   observed_receiver_ns_=std::max({observed_receiver_ns_,verified.receiver_ns,receiver_barrier_ns});
-  if (!lease_.acquire(path_,anchor_,binding_,expected,owner,last_quote,std::move(sync_hook)))
+  // A fresh replacement starts its local log at zero but never resets
+  // the externally visible term, including on subsequent restarts.
+  if (expected<retired_host_term_ ||
+      !lease_.acquire(path_,anchor_,binding_,expected-retired_host_term_,owner,last_quote,
+                      std::move(sync_hook)))
     return {};
+  // Serialize with the local lease. A lost reply consumes the local term,
+  // never publishes a channel and cannot fall back to a different witness.
+  if (witness_id_) {
+    bool confirmed=false;
+    try {
+      confirmed=confirm_({witness_id_,anchor_.device,anchor_.inode,deployment_id_,
+                          expected+1,owner,last_quote,barrier,observed_receiver_ns_});
+    } catch (...) { confirmed=false; }
+    if (!confirmed) {
+      lease_.release();
+      return {};
+    }
+  }
   // Reports can advance the cut during sync. Recheck it under the actual
   // admission turn. Failure consumes the term without publishing a channel.
   if (local()) {
