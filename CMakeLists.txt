@@ -639,6 +639,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  # Compile-check only. No probe workload or host configuration in CI.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_test(NAME offline_wake_observer_syntax COMMAND "${CMAKE_CXX_COMPILER}"
+      -std=c++20 -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tools/offline_wake_observer.cpp")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      foreach(probe IN ITEMS cpu_share kernel_pacing mirror_pacer mirror_sink scheduler sink_pressure)
+        add_test(NAME offline_${probe}_syntax COMMAND "${CMAKE_CXX_COMPILER}"
+          -x c -std=gnu99 -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tools/offline_${probe}.c")
+      endforeach()
+    endif()
+  endif()
   add_executable(gtrader_grc2_causal_frame_v1_test
     tests/grc2_causal_frame_v1_test.cpp)
   target_link_libraries(gtrader_grc2_causal_frame_v1_test PRIVATE
