@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/execution_projection/route_storage_fault_v1.hpp>
+
 #include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
@@ -133,7 +135,8 @@ class Grc2RouteOutboxV1 {
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
       ems::GatewayClaimQueueV1& gateway_queue,
-      const std::function<bool()>& verify_publication_authority,bool local_owner_guard);
+      const std::function<bool()>& verify_publication_authority,bool local_owner_guard,
+      RouteStorageFaultV1* signal=nullptr);
   // Only the historical decision adapter supports a process-owned writer.
   Grc2RouteOutboxV1(std::unique_ptr<ems::Gro2ProcessStoreV1> process_store,
       std::filesystem::path grc2_path,

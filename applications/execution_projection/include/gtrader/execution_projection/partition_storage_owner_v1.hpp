@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/execution_projection/route_storage_fault_v1.hpp>
+
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
@@ -17,6 +19,7 @@
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -112,6 +115,16 @@ struct PartitionStorageHooksV1 {
   void* route_write_context{};
   ssize_t (*route_write)(void*,int,const void*,std::size_t) noexcept{};
 };
+// The offline supervisor pins a fresh permit outside the route directory.
+// One owner start consumes it even on failure. No implicit reissue on restart.
+struct RouteStartPermitV1 {
+  std::filesystem::path path;
+  ems::Gro2ArchiveFileIdV1 file{};
+  std::uint64_t serial{};
+  // Independently approved G2H1 bytes, never learned from the recovering route.
+  std::array<std::uint8_t,232> approved_witness{};
+};
+
 // Use the original retirement with either an explicit cut store and sealed
 // chain or an independently retained manifest receipt.
 struct PartitionRouteContinuationV1 {
@@ -122,6 +135,8 @@ struct PartitionRouteContinuationV1 {
   // Offline, witnessed packed history with historical decisions only. The
   // process reports aggregate rotation timing, without per-frame sync hooks.
   bool process_backend{};
+  std::shared_ptr<RouteStorageFaultV1> storage_fault{};
+  std::optional<RouteStartPermitV1> start_permit{};
 };
 
 struct PartitionRouteWiringV1 {
@@ -286,6 +301,10 @@ class AsyncPartitionStorageOwnerV1 {
       recovered_correction_resolved_;
   std::vector<trading_sim::Grc2JournalAckV1> recovered_grc2_;
   std::vector<PartitionStorageUnresolvedV1> unresolved_;
+  RouteStorageFaultV1* storage_fault() const noexcept {
+    return config_.route && config_.route->continuation ?
+        config_.route->continuation->storage_fault.get() : nullptr;
+  }
   alignas(64) std::atomic<std::uint64_t> request_head_{},request_tail_{};
   alignas(64) std::atomic<std::uint64_t> completion_head_{},completion_tail_{};
   std::atomic<std::uint64_t> inflight_id_{};
@@ -468,7 +487,8 @@ public:
             static_cast<std::size_t>(completions),faulted()};
   }
   [[nodiscard]] bool faulted() const noexcept {
-    return faulted_.load(std::memory_order_acquire);
+    const auto* signal=storage_fault();
+    return faulted_.load(std::memory_order_acquire) || (signal && signal->failed());
   }
   [[nodiscard]] bool stopping() const noexcept {
     return stop_requested_.load(std::memory_order_acquire);
