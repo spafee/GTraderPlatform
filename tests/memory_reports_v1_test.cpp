@@ -164,12 +164,17 @@ void missing_or_conflicting_reports_isolate_new_risk() {
   }
 }
 void invalid_order_binding_is_rejected_before_any_route() {
-  for (int i=0;i<4;++i) {
+  Fixture reordered;
+  std::swap(reordered.slots.front(),reordered.slots.back());
+  assert(reordered.session().healthy());
+  for (int i=0;i<6;++i) {
     Fixture f;
     if (i==0) ++f.slots[1].order_revision;
     if (i==1) ++f.orders[1].venue;
     if (i==2) f.orders[1].side=contracts::Side::Sell;
     if (i==3) f.slots[1].order_id=7000;
+    if (i==4) f.slots.back().order_id=f.slots.front().order_id;
+    if (i==5) f.slots.back().reservation_id=f.slots.front().reservation_id;
     auto owner=f.session();
     assert(!owner.healthy());
   }
