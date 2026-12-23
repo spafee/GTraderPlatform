@@ -11,6 +11,7 @@ applications/execution_projection/include/gtrader/execution_projection/in_memory
 applications/execution_projection/include/gtrader/execution_projection/leased_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_route_fact_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_sidecar_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/order_carry_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/protected_backlog_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/simulated_counter_v1.hpp
 applications/execution_projection/src/counter_cash_v1.hpp
@@ -70,6 +71,7 @@ tests/memory_gateway_restart_v1_test.cpp
 tests/memory_gateway_v1_test.cpp
 tests/memory_index_v1_test.cpp
 tests/memory_inner_index_v1_test.cpp
+tests/memory_order_carry_v1_test.cpp
 tests/memory_reports_stall_v1_test.cpp
 tests/memory_reports_v1_test.cpp
 tests/memory_scale_v1_test.cpp
