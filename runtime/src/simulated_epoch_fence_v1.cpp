@@ -316,7 +316,7 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
 bool load(File& file,const std::filesystem::path& path,
           SimulatedFenceScopeV1 scope,std::uint64_t expected_device,
           std::uint64_t expected_inode,const std::function<int(int)>& sync,
-          State& state,bool confirm_recovered_state=false) {
+          State& state,bool confirm_recovered_state,bool strict_tail) {
   if (!same_file(file.fd,path,expected_device,expected_inode)) return false;
   Bytes bytes;
   if (!read_all(file.fd,bytes)) return false;
@@ -343,6 +343,7 @@ bool load(File& file,const std::filesystem::path& path,
       (expected_inode && state.inode!=expected_inode) ||
       !same_file(file.fd,path,state.device,state.inode)) return false;
   const bool repair_tail=at<bytes.size();
+  if (repair_tail && strict_tail) return false;
   if (repair_tail && ::ftruncate(file.fd,static_cast<off_t>(at))!=0) return false;
   if ((repair_tail || confirm_recovered_state) &&
       ((sync ? sync(file.fd) : ::fsync(file.fd))!=0 ||
@@ -470,12 +471,15 @@ SimulatedEpochFenceV1::SimulatedEpochFenceV1(
     std::function<ssize_t(int,const void*,std::size_t,off_t)> write_hook)
     :path_(std::move(path)),scope_(scope),sync_(std::move(sync_hook)),
      write_(std::move(write_hook)),owner_pid_(::getpid()),
-     confirm_recovered_state_(mode==SimulatedFenceOpenV1::RecoverExistingDurably) {
+     confirm_recovered_state_(mode==SimulatedFenceOpenV1::RecoverExistingDurably ||
+                              mode==SimulatedFenceOpenV1::RecoverExistingStrict),
+     strict_tail_(mode==SimulatedFenceOpenV1::CreateNewStrict ||
+                  mode==SimulatedFenceOpenV1::RecoverExistingStrict) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
       !scope_.tenant_id || !scope_.producer_id || !scope_.partition_key)
     return;
   File file;
-  if (mode==SimulatedFenceOpenV1::CreateNew) {
+  if (mode==SimulatedFenceOpenV1::CreateNew || mode==SimulatedFenceOpenV1::CreateNewStrict) {
     file.fd=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|
                    O_CLOEXEC,S_IRUSR|S_IWUSR);
     if (file.fd<0 || !lock(file)) return;
@@ -491,7 +495,7 @@ SimulatedEpochFenceV1::SimulatedEpochFenceV1(
   } else {
     if (!opened(file,path_)) return;
     State state;
-    if (!load(file,path_,scope_,0,0,sync_,state)) return;
+    if (!load(file,path_,scope_,0,0,sync_,state,false,strict_tail_)) return;
     device_=state.device; inode_=state.inode;
   }
   healthy_=true;
@@ -510,7 +514,7 @@ bool SimulatedEpochFenceV1::bind_source(
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return false;
   }
   if (state.binding) return *state.binding==source &&
@@ -551,7 +555,7 @@ SimulatedWriterGrantResultV1 SimulatedEpochFenceV1::compare_and_grant_writer(
   State state;
   if (!opened(file,path_) ||
       !load(file,path_,scope_,device_,inode_,sync_,state,
-            confirm_recovered_state_)) {
+            confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return Failure::Unavailable;
   }
   if (state.binding) return Failure::Unavailable;
@@ -577,7 +581,7 @@ SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::grant_impl(
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return Failure::Unavailable;
   }
   if (expected_term && *expected_term!=state.term) return Failure::TermMismatch;
@@ -609,7 +613,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
   if (token.scope!=scope_ || token.term!=state.term ||
@@ -640,7 +644,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_dual(
   State state;
   if (!opened(file,path_) ||
       !load(file,path_,scope_,device_,inode_,sync_,state,
-            confirm_recovered_state_)) {
+            confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
   if (state.binding) return SimulatedFenceSubmitV1::Unavailable;
@@ -673,7 +677,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_durable(
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
   if (!state.binding || *state.binding!=expected_source ||
@@ -710,7 +714,7 @@ std::optional<SimulatedFenceSnapshotV1> SimulatedEpochFenceV1::snapshot() {
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return std::nullopt;
   }
   return SimulatedFenceSnapshotV1{state.term,state.owner,
@@ -726,7 +730,7 @@ SimulatedEpochFenceV1::exact_snapshot() {
   State state;
   if (!opened(file,path_) ||
       !load(file,path_,scope_,device_,inode_,sync_,state,
-            confirm_recovered_state_)) {
+            confirm_recovered_state_,strict_tail_)) {
     healthy_=false; return std::nullopt;
   }
   return SimulatedFenceExactSnapshotV1{scope_,state.term,state.owner,

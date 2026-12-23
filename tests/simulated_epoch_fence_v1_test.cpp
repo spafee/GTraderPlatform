@@ -391,7 +391,7 @@ void failed_sync_closes_concurrent_calls_on_same_object() {
 void torn_tail_and_complete_corruption() {
   const auto path=new_path();
   const SimulatedFenceScopeV1 scope{7,8,9};
-  SimulatedEpochFenceV1 first(path,scope,SimulatedFenceOpenV1::CreateNew);
+  SimulatedEpochFenceV1 first(path,scope,SimulatedFenceOpenV1::CreateNewStrict);
   assert(first.grant(21));
   const auto size=std::filesystem::file_size(path);
   int fd=::open(path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC);
@@ -399,6 +399,13 @@ void torn_tail_and_complete_corruption() {
   assert(::write(fd,"GFE1",4)==4);
   assert(::fsync(fd)==0);
   ::close(fd);
+  // An ambiguous term change cannot be discarded by the issuer, even
+  // through a handle that was healthy before the partial write.
+  SimulatedEpochFenceV1 strict(path,scope,SimulatedFenceOpenV1::RecoverExistingStrict);
+  assert(!strict.healthy() && !strict.grant(22));
+  assert(!first.grant(22) && !first.healthy());
+  assert(std::filesystem::file_size(path)==size+4);
+  // The legacy mode still repairs this same torn tail.
   SimulatedEpochFenceV1 recovered(path,scope,
                                   SimulatedFenceOpenV1::RecoverExisting);
   assert(recovered.healthy() && std::filesystem::file_size(path)==size);

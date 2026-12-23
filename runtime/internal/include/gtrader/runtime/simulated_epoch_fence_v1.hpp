@@ -56,7 +56,10 @@ struct SimulatedFenceSourceBindingV1 {
 enum class SimulatedFenceOpenV1 {
   CreateNew,RecoverExisting,
   // Synchronize the recovered log and its directory before using the state.
-  RecoverExistingDurably
+  RecoverExistingDurably,
+  // The generation issuer cannot discard even a partial term change.
+  // Leave ambiguous evidence intact and refuse all access.
+  CreateNewStrict,RecoverExistingStrict
 };
 enum class SimulatedFenceGrantFailureV1 { TermMismatch,Unavailable };
 using SimulatedFenceGrantResultV1 =
@@ -74,7 +77,7 @@ class SimulatedEpochFenceV1 {
   std::function<ssize_t(int,const void*,std::size_t,off_t)> write_;
   std::uint64_t device_{},inode_{};
   pid_t owner_pid_{};
-  const bool confirm_recovered_state_;
+  const bool confirm_recovered_state_,strict_tail_;
   std::mutex operation_mutex_;
   std::atomic<bool> healthy_{false};
 
