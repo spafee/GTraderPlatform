@@ -155,7 +155,20 @@ CumulativeMaterializedBaselineV2::publish_refresh(
     const RetirementHistoryInputsV1& history,
     const RetirementReadinessInputsV1& current,
     CumulativePublicationHooksV2 hooks) {
+  if (hooks.refresh_admission)
+    *hooks.refresh_admission=BaselineRefreshAdmissionV2::Unavailable;
+  // Serialize refresh callers as before. Never wait for trading while
+  // holding the publication fence. Defer before creating even the anchor.
   runtime::RetirementPublicationFenceV1 publication_guard;
+  using Window=runtime::BaselineRefreshWindowV1;
+  const Window window(Window::Use::Refresh);
+  if (!window.acquired()) {
+    if (hooks.refresh_admission)
+      *hooks.refresh_admission=BaselineRefreshAdmissionV2::TradingActive;
+    return std::nullopt;
+  }
+  if (hooks.refresh_admission)
+    *hooks.refresh_admission=BaselineRefreshAdmissionV2::Admitted;
   std::optional<DurableCurrentLineageAnchorV1> fresh_anchor;
   if (anchor.manifest_path()!=current.manifest.path()) {
     if (!valid_path(paths.anchor) || paths.anchor==anchor.path() ||

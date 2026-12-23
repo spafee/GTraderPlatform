@@ -79,15 +79,7 @@ void close_registered(int descriptor) {
   ::close(descriptor);
   ::pthread_mutex_unlock(&descriptors_mutex);
 }
-} // namespace
-
-RetirementPublicationFenceV1::RetirementPublicationFenceV1(pid_t owner_pid)
-    :owner_pid_(::getpid()) {
-  if (owner_pid!=owner_pid_)
-    throw std::runtime_error("durable writer inherited across fork");
-  reset_after_fork();
-  if (held.depth) { ++held.depth; return; }
-  const auto path=lock_path();
+int open_registered(const std::string& path) {
   ::pthread_mutex_lock(&descriptors_mutex);
   const int descriptor=::open(path.c_str(),
       O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,S_IRUSR|S_IWUSR);
@@ -102,6 +94,44 @@ RetirementPublicationFenceV1::RetirementPublicationFenceV1(pid_t owner_pid)
   }
   active_descriptors[active_count++]=descriptor;
   ::pthread_mutex_unlock(&descriptors_mutex);
+  return descriptor;
+}
+} // namespace
+
+BaselineRefreshWindowV1::BaselineRefreshWindowV1(Use use) {
+  const auto path=lock_path()+".refresh";
+  const int fd=open_registered(path);
+  const int mode=use==Use::Trading ? LOCK_SH : LOCK_EX;
+  int result;
+  do {
+    result=::flock(fd,mode|LOCK_NB);
+  } while (result!=0 && errno==EINTR);
+  if (result!=0) {
+    const int error=errno;
+    close_registered(fd);
+    if (error==EWOULDBLOCK || error==EAGAIN) return;
+    throw std::runtime_error("baseline scheduling lock failed");
+  }
+  struct stat info{};
+  if (!same_lock_file(fd,path) || ::fstat(fd,&info)!=0 || info.st_nlink!=1 || info.st_size!=0) {
+    close_registered(fd);
+    throw std::runtime_error("baseline scheduling file changed");
+  }
+  descriptor_=fd;
+}
+
+BaselineRefreshWindowV1::~BaselineRefreshWindowV1() {
+  if (acquired()) close_registered(descriptor_);
+}
+
+RetirementPublicationFenceV1::RetirementPublicationFenceV1(pid_t owner_pid)
+    :owner_pid_(::getpid()) {
+  if (owner_pid!=owner_pid_)
+    throw std::runtime_error("durable writer inherited across fork");
+  reset_after_fork();
+  if (held.depth) { ++held.depth; return; }
+  const auto path=lock_path();
+  const int descriptor=open_registered(path);
   while (::flock(descriptor,LOCK_EX)!=0) {
     if (errno==EINTR) continue;
     close_registered(descriptor);
