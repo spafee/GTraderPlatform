@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
@@ -34,7 +35,7 @@ std::atomic<const char*> first_forbidden{nullptr};
 std::atomic<const char*> second_forbidden{nullptr};
 std::atomic<const char*> third_forbidden{nullptr};
 std::atomic<unsigned> forbidden_opens{0};
-bool trace_owner_window_only{};
+bool trace_owner_window_only{},test_admission{};
 }
 
 extern "C" int open(const char* path,int flags,...) {
@@ -1348,11 +1349,33 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
                            dir/"missing-anchor.ghb2"},refreshed_reference,
               *retired,*third_anchor,*transition,history,current));
       assert(!fs::exists(dir/"missing-anchor.gha"));
+      if (test_admission) {
+        std::puts("prepared");
+        std::fflush(stdout);
+        assert(std::getchar()=='A');
+        source_retirement::BaselineRefreshAdmissionV2 admission{};
+        source_retirement::CumulativePublicationHooksV2 pending;
+        pending.refresh_admission=&admission;
+        const auto denied=source_retirement::CumulativeMaterializedBaselineV2::publish_refresh(
+            {dir/"rebased.gha",dir/"rebased.ghb",dir/"rebased.ghb2",
+             dir/"rebased.gtm5"},refreshed_reference,*retired,*third_anchor,*transition,
+            history,current,pending);
+        assert(!denied && admission==source_retirement::BaselineRefreshAdmissionV2::TradingActive);
+        for (const auto* name:{"rebased.gha","rebased.ghb","rebased.ghb2","rebased.gtm5"})
+          assert(!fs::exists(dir/name));
+        std::puts("deferred");
+        std::fflush(stdout);
+        assert(std::getchar()=='R');
+      }
+      source_retirement::BaselineRefreshAdmissionV2 admission{};
+      source_retirement::CumulativePublicationHooksV2 retry;
+      retry.refresh_admission=&admission;
       const auto rebased=source_retirement::
           CumulativeMaterializedBaselineV2::publish_refresh(
               {dir/"rebased.gha",dir/"rebased.ghb",dir/"rebased.ghb2",
                dir/"rebased.gtm5"},refreshed_reference,*retired,
-              *third_anchor,*transition,history,current);
+              *third_anchor,*transition,history,current,retry);
+      assert(admission==source_retirement::BaselineRefreshAdmissionV2::Admitted);
       assert(rebased && fs::exists(dir/"rebased.gtm5") &&
              rebased->retired_sources().size()==3);
       const auto fresh_anchor=source_retirement::
@@ -1480,6 +1503,11 @@ int main(int argc,char** argv) {
   }
   if (argc==2 && std::string(argv[1])=="--late-replacement") {
     run_case(4,true,true);
+    return 0;
+  }
+  if (argc==2 && std::string(argv[1])=="--admission") {
+    test_admission=true;
+    run_case(4,true);
     return 0;
   }
   if (argc==2 && std::string(argv[1])=="--v9") {

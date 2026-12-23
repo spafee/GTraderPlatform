@@ -15,10 +15,13 @@ struct CumulativePublicationPathsV2 {
   // GTM5 anchor's manifest. The coordinator publishes a fresh anchor here.
   std::filesystem::path anchor;
 };
+enum class BaselineRefreshAdmissionV2 { Unavailable, TradingActive, Admitted };
 struct CumulativePublicationHooksV2 {
   std::function<int(int)> archive_before_sync;
   std::function<int(int)> baseline_before_sync;
   std::function<int(int)> cumulative_before_sync;
+  // Refresh only. Admitted does not imply successful publication.
+  BaselineRefreshAdmissionV2* refresh_admission{};
 };
 
 // Coordinates an origin-derived GHA1/GHB1 pair and its GHB2 endorsement

@@ -955,6 +955,13 @@ if(BUILD_TESTING)
     tests/cumulative_baseline_format_v2_test.cpp)
   target_link_libraries(gtrader_cumulative_baseline_format_v2_test PRIVATE
     gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
+  add_executable(gtrader_baseline_refresh_window_v1_test
+    tests/baseline_refresh_window_v1_test.cpp)
+  target_link_libraries(gtrader_baseline_refresh_window_v1_test PRIVATE gtrader_runtime_fence)
+  add_test(NAME baseline_refresh_window_v1 COMMAND gtrader_baseline_refresh_window_v1_test)
+  # These tests deliberately request conflicting windows for this OS user.
+  # Keep unrelated baseline fixtures outside the pair of coordinated processes.
+  set_tests_properties(baseline_refresh_window_v1 PROPERTIES RUN_SERIAL TRUE TIMEOUT 30)
   add_test(NAME cumulative_baseline_format_v2
     COMMAND gtrader_cumulative_baseline_format_v2_test)
   add_test(NAME cumulative_baseline_v9_reservation

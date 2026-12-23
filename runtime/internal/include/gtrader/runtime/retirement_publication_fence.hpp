@@ -23,4 +23,20 @@ public:
       const RetirementPublicationFenceV1&)=delete;
 };
 
+// Scheduling only. This never authorizes publication or replaces the
+// exclusive retirement fence. Contention is reported without waiting.
+class BaselineRefreshWindowV1 final {
+  pid_t pid_{::getpid()};
+  int descriptor_{-1};
+public:
+  enum class Use { Trading, Refresh };
+  explicit BaselineRefreshWindowV1(Use);
+  ~BaselineRefreshWindowV1();
+  BaselineRefreshWindowV1(const BaselineRefreshWindowV1&)=delete;
+  BaselineRefreshWindowV1& operator=(const BaselineRefreshWindowV1&)=delete;
+  [[nodiscard]] bool acquired() const noexcept {
+    return descriptor_>=0 && pid_==::getpid();
+  }
+};
+
 } // namespace gtrader::runtime
