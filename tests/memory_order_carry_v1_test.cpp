@@ -2,6 +2,11 @@
 #undef NDEBUG
 #endif
 #include <gtrader/execution_projection/order_carry_v1.hpp>
+#include <gtrader/execution_projection/generation_issuer_v1.hpp>
+#include "in_memory_execution_fixture.hpp"
+#include <semaphore>
+#include <thread>
+#include <iostream>
 #include <cassert>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -28,7 +33,9 @@ Correction replace() {
 }
 }
 
-int main() {
+int main(int argc,char** argv) {
+  const bool peer=argc==2 && std::string_view(argv[1])=="--peer";
+  assert(argc==1 || peer);
   char directory[]="/tmp/gt-order-carry-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
@@ -146,6 +153,275 @@ int main() {
   const auto book=Carry::overnight(close,tomorrow,{9,6,75},next);
   assert(book && book->orders.size()==2 && book->orders[0].origin==origin &&
          book->orders[1].cut==partial);
+  // Gross limit 19, carried position 9, frozen 6. Exactly four new
+  // orders can be granted, even though 75 cash would fund six.
+  using Issuer=GenerationIssuerV1;
+  auto fresh=scope;
+  fresh.trading_day=tomorrow.yyyymmdd;
+  ++fresh.venue_session_id;
+  fresh.epoch+=2;
+  ++fresh.feed_epoch;
+  Issuer::Policy gross{fresh,19,0,500,10,1,86,100,902,802,301,3000000,100,99};
+  const auto opening=Issuer::overnight_policy(gross,{64},17,close,*book);
+  assert(opening && opening->policy.limit==4 && opening->policy.cash==75 &&
+         opening->book.orders.size()==2 && opening->policy.slots==64);
+  assert(!Issuer::overnight_policy(opening->policy,{64},17,close,*book));
+  assert(!Issuer::overnight_policy(gross,{64},0,close,*book));
+  for (int i=0;i<4;++i) {
+    auto bad=gross;
+    if (!i) bad.limit=15;
+    if (i==1) ++bad.scope.account_id;
+    if (i==2) bad.scope.venue_session_id=scope.venue_session_id;
+    if (i==3) ++bad.scope.trading_day;
+    assert(!Issuer::overnight_policy(bad,{64},17,close,*book));
+  }
+  auto restricted=gross;
+  restricted.cash=22;
+  auto small=Issuer::overnight_policy(restricted,{64},17,close,*book);
+  assert(small && small->policy.cash==22);
+  const auto log=path.parent_path()/"next-day";
+  constexpr auto daily=Issuer::Evidence::TradingDay;
+  Issuer manager(log,opening->policy,Issuer::Open::Bootstrap,0,1,nullptr,daily);
+  const auto grant=manager.issue();
+  assert(grant && grant->count==4 && manager.available()==31);
+  auto other_cut=Issuer::overnight_policy(gross,{64},18,close,*book);
+  assert(other_cut && !Issuer(log,other_cut->policy,Issuer::Open::Takeover,2,2,nullptr,daily).ready());
+  Issuer recovered(log,opening->policy,Issuer::Open::Takeover,2,3,nullptr,daily);
+  assert(recovered.ready() && !recovered.issue() && recovered.outstanding()==grant &&
+         recovered.available()==31);
+  SimulatedCounterV1 empty(fresh,4,1,1);
+  assert(empty.fence_and_close({0,0,1,0,{1,10,7,99,20241129,32,90,7,44}}));
+  assert(recovered.finish_day({{fresh,0,0},0,75,0,true,true},false,empty));
+  auto end=recovered.day_end();
+  assert(end && end->available==75 && end->position==0 && end->opening.position==9 &&
+         end->opening.reserved==6 && end->opening.cut_id==17);
+  Issuer replay(log,opening->policy,Issuer::Open::Takeover,3,4,nullptr,daily);
+  assert(replay.ready() && replay.day_end()==end && !replay.issue());
+  // A cancel ACK is still exposed until independent finality. A late fill
+  // converts one held lot into a position without releasing a cent.
+  auto budget=gross;
+  budget.limit=24;
+  const Carry::DayBook pending{tomorrow,close.balance,close.orders};
+  auto initial=Issuer::overnight_policy(budget,{64},30,close,pending);
+  assert(initial && initial->policy.limit==4 && initial->policy.cash==20);
+  auto late_fill=*d;
+  late_fill.cut.cancel_final=false;
+  late_fill.cut.remaining_risk=3;
+  late_fill.cut.charge=110;
+  const Carry::DayBook late_book{tomorrow,{11,9,20},{late_fill,second}};
+  const Carry::DayBook cancelled{tomorrow,{11,6,53},{*d,second}};
+  const Carry::DayBook reversed_book{tomorrow,{7,6,97},{*final,second}};
+  const auto change_log=path.parent_path()/"adjustments";
+  Issuer adjust(change_log,initial->policy,Issuer::Open::Bootstrap,0,1,nullptr,daily);
+  assert(adjust.adjust_carry(30,31,pending,late_book) && adjust.available()==20 &&
+         adjust.opening().position==11 && adjust.opening().reserved==9);
+  assert(!adjust.adjust_carry(30,31,pending,late_book));
+  auto invalid=cancelled;
+  invalid.balance.available+=33;
+  assert(!adjust.adjust_carry(31,32,late_book,invalid) && adjust.revision()==2);
+  assert(adjust.adjust_carry(31,32,late_book,cancelled) && adjust.available()==53);
+  Issuer takeover(change_log,initial->policy,Issuer::Open::Takeover,3,2,nullptr,daily);
+  assert(takeover.ready() && takeover.opening().cut_id==32 && takeover.available()==53);
+  auto held=takeover.issue();
+  assert(held && held->count==4 && takeover.available()==9);
+  // Correcting a historical execution upwards cannot silently consume
+  // collateral already protecting this grant.
+  auto deficit=*book;
+  deficit.orders[0].revisions.front().replacement->quantity_lots=6;
+  deficit.orders[0].cut.filled=9;
+  deficit.orders[0].cut.charge=99;
+  deficit.orders[0].cut.notional_ticks=885;
+  deficit.balance={13,6,31};
+  assert(Carry::revise(cancelled,deficit));
+  const auto risk_log=path.parent_path()/"deficit";
+  auto risk_policy=Issuer::overnight_policy(budget,{64},32,close,cancelled);
+  assert(risk_policy);
+  Issuer risk(risk_log,risk_policy->policy,Issuer::Open::Bootstrap,0,1,nullptr,daily);
+  assert(risk.issue()==held && !risk.adjust_carry(32,33,cancelled,deficit));
+  assert(risk.requires_fence() && !risk.ready() && !risk.available() && risk.revision()==3);
+  Issuer stopped(risk_log,risk_policy->policy,Issuer::Open::Takeover,3,2,nullptr,daily);
+  assert(stopped.requires_fence() && !stopped.ready() && !stopped.issue() &&
+         !stopped.overflow() && !stopped.available() && !stopped.outstanding() &&
+         !stopped.adjust_carry(32,34,cancelled,*book));
+  // 0: a delayed fill drains before recovery. 1: queued submit is
+  // isolated at the receiver. 2: emergency cancellation remains available.
+  // 3: remote stop alone fences a queued submit without a local deficit.
+  for (int scenario=0;scenario<4;++scenario) {
+    using Status=InMemoryExecutionStatusV1;
+    using Receive=SimulatedCounterV1::Receive;
+    auto journal=path.parent_path()/("live-"+std::to_string(scenario));
+    Issuer creator(journal,risk_policy->policy,Issuer::Open::Bootstrap,0,1,nullptr,daily);
+    test::MemoryFixture fixture;
+    auto owner=creator.prepare_day(fixture.initial,fixture.reference,65,10,5);
+    assert(owner);
+    const unsigned instance_id=peer && !scenario ? 701 : 700;
+    auto guard=creator.bind_window_guard(*owner,instance_id,1000000000);
+    assert(!creator.observe_window(702,1));
+    // Even a matching challenge cannot authorize a different session,
+    // grant, generation, or rollback of the accepted manager term.
+    for (unsigned k=0;k<6;++k) {
+      WindowGuardV1 probe(Issuer::binding(*held),instance_id,1000000000);
+      auto valid=creator.observe_window(instance_id,probe.poll());
+      assert(valid && probe.apply(*valid));
+      auto next=*valid;
+      next.challenge=probe.poll();
+      if (k==0) ++next.binding[4];
+      if (k==1) ++next.binding[14];
+      if (k==2) ++next.incarnation;
+      if (k==3) --next.term;
+      if (k==4) --next.revision;
+      if (k==5) --next.challenge;
+      assert(!probe.apply(next) && !probe.permits());
+    }
+    assert(guard && !guard->permits() && !creator.bind_window_guard(*owner,701,1));
+    auto exchange=[&](const Issuer& issuer) {
+      if (!peer || scenario) return;
+      std::uint64_t instance{},challenge{};
+      assert(std::cin>>instance>>challenge);
+      assert(instance==701);
+      const auto o=issuer.observe_window(instance,challenge);
+      assert(o);
+      for (auto v:o->binding) std::cout<<v<<' ';
+      std::cout<<o->incarnation<<' '<<o->challenge<<' '<<o->term<<' '<<o->revision
+               <<' '<<o->cut<<' '<<o->recovery<<' '<<o->allowed<<std::endl;
+    };
+    auto update=[&](const Issuer& issuer) {
+      auto observation=issuer.observe_window(instance_id,guard->poll());
+      assert(observation);
+      return guard->apply(*observation);
+    };
+    auto quote=[&](unsigned i) {
+      auto q=fixture.quote(i);
+      q.source.epoch=fresh.feed_epoch;
+      q.trading_day=tomorrow;
+      return q;
+    };
+    const CounterQueryScopeV1 account{1,10,7,99,20241129,32,90,7,44};
+    SimulatedCounterV1 start(fresh,4,1,1),venue(fresh,4,64,320);
+    assert(start.fence_and_close({0,0,1,0,account}));
+    assert(owner->start_empty(start,99)==MemoryRecoveryV1::Ready);
+    auto permit=owner->bind_gateway(venue);
+    assert(permit);
+    Fact sent{},out{},report{};
+    assert(owner->try_route(quote(1),105,sent)==Status::ReconcileRequired);
+    exchange(creator);
+    exchange(creator);
+    assert(update(creator) && guard->permits());
+    assert(owner->try_route(quote(1),105,sent)==Status::HandedOff);
+    std::binary_semaphore bound{0},go{0};
+    std::thread receiver([&] {
+      assert(venue.bind_receiver(permit));
+      Fact item{};
+      if (scenario!=1 && scenario!=3) assert(venue.try_receive(106,item)==Receive::Accepted && item==sent);
+      bound.release();
+      go.acquire();
+      if (scenario==1 || scenario==3) {
+        assert(venue.try_receive(107,item)==Receive::Isolated && item==Fact{});
+      } else if (scenario==2) {
+        assert(venue.try_receive(107,item)==Receive::Accepted && item==out);
+        report={0,Kind::Cancelled,sent.plan,1,2,704,0,950,1};
+        assert(venue.record(fresh,report));
+      } else {
+        report={0,Kind::Fill,sent.plan,1,2,3000000,1,0,1,99};
+        assert(venue.record(fresh,report));
+      }
+    });
+    bound.acquire();
+    if (scenario==3) {
+      guard->disconnect();
+      assert(creator.ready() && !update(creator));
+      go.release();
+      receiver.join();
+      assert(venue.facts().empty() && owner->reserved_lots()==1);
+      continue;
+    }
+    Issuer changed(journal,risk_policy->policy,Issuer::Open::Takeover,2,2,nullptr,daily);
+    assert(!creator.ready() && !creator.adjust_carry(32,33,cancelled,deficit));
+    assert(!changed.requires_fence());
+    assert(!changed.adjust_carry(32,33,cancelled,deficit) && changed.requires_fence());
+    assert(owner->try_route(quote(2),106,out)==Status::ReconcileRequired && out==Fact{});
+    assert(!creator.observe_window(instance_id,1));
+    exchange(changed);
+    assert(!update(changed) && !guard->permits());
+    if (scenario==2)
+      assert(owner->try_cancel(sent.plan.plan_id,950,out)==Status::CancelRequested);
+    go.release();
+    receiver.join();
+    Issuer blocked(journal,risk_policy->policy,Issuer::Open::Takeover,3,3,nullptr,daily);
+    assert(blocked.requires_fence() && !blocked.issue());
+    auto repaired=reversed_book;
+    repaired.orders[0].revisions.front()=deficit.orders[0].revisions.front();
+    assert(Carry::revise(deficit,repaired));
+    SimulatedCounterV1 blank(fresh,4,1,1);
+    assert(blank.fence_and_close({0,0,1,0,account}));
+    assert(!blocked.recover_carry(33,34,deficit,repaired,*owner,blank));
+    if (scenario==1) {
+      assert(venue.facts().empty() && owner->reserved_lots()==1);
+      continue;
+    }
+    assert(owner->try_report(fresh,report)==Status::ReportApplied);
+    assert(owner->try_route(quote(2),106,out)==Status::ReconcileRequired);
+    if (scenario==2) continue;
+    SimulatedCounterV1 proof(fresh,4,1,5);
+    assert(proof.record(fresh,sent) && proof.record(fresh,report));
+    const std::array filled{CounterOrderQueryV1{902,buy,100,1,1,0,CounterOrderStatusV1::Filled}};
+    assert(proof.fence_and_close({1,2,2,1,account},filled));
+    assert(!changed.recover_carry(33,34,deficit,repaired,*owner,proof));
+    assert(!blocked.recover_carry(32,34,deficit,repaired,*owner,proof));
+    assert(!blocked.recover_carry(33,34,deficit,*book,*owner,proof));
+    assert(!blocked.recover_carry(33,34,deficit,deficit,*owner,proof) && proof.fenced());
+    assert(blocked.recover_carry(33,34,deficit,repaired,*owner,proof));
+    assert(!blocked.requires_fence() && blocked.outstanding()==held && !blocked.issue());
+    assert(!blocked.recover_carry(33,34,deficit,repaired,*owner,proof));
+    Issuer restored(journal,risk_policy->policy,Issuer::Open::Takeover,4,4,nullptr,daily);
+    assert(owner->try_route(quote(2),106,out)==Status::ReconcileRequired);
+    exchange(restored);
+    assert(update(restored) && guard->permits());
+    guard->disconnect();
+    assert(!update(restored));
+    SimulatedCounterV1 again(fresh,4,1,5);
+    assert(again.record(fresh,sent) && again.record(fresh,report));
+    assert(again.fence_and_close({1,2,2,1,account},filled));
+    assert(restored.recover_carry(34,35,repaired,repaired,*owner,again));
+    Issuer renewed(journal,risk_policy->policy,Issuer::Open::Takeover,5,5,nullptr,daily);
+    assert(update(renewed));
+    assert(renewed.ready() && renewed.outstanding()==held && renewed.available()==53 &&
+           !renewed.issue() && !renewed.overflow());
+    assert(owner->try_route(quote(2),106,out)==Status::HandedOff &&
+           out.plan.order_id==sent.plan.order_id+1);
+  }
+  assert(takeover.adjust_carry(32,33,cancelled,*book) && takeover.available()==31);
+  assert(takeover.adjust_carry(33,34,*book,reversed_book) && takeover.available()==53);
+  assert(!takeover.adjust_carry(34,35,reversed_book,*book));
+  assert(!takeover.adjust_carry(33,34,*book,reversed_book));
+  Issuer resumed(change_log,initial->policy,Issuer::Open::Takeover,6,3,nullptr,daily);
+  assert(resumed.ready() && resumed.opening().cut_id==34 && resumed.outstanding()==held &&
+         resumed.available()==53 && !resumed.issue() && !resumed.overflow());
+  SimulatedCounterV1 unused(fresh,4,1,1);
+  assert(unused.fence_and_close({0,0,1,0,{1,10,7,99,20241129,32,90,7,44}}));
+  assert(resumed.finish_day({{fresh,0,0},0,97,0,true,true},false,unused));
+  auto sealed=resumed.day_end();
+  assert(sealed && sealed->opening.position==7 && sealed->opening.reserved==6 &&
+         sealed->available==97 && !resumed.adjust_carry(34,35,reversed_book,reversed_book));
+  Issuer reread(change_log,initial->policy,Issuer::Open::Takeover,7,4,nullptr,daily);
+  assert(reread.day_end()==sealed && !reread.issue());
+  // The acceptance event reserved before a release must retain its ID
+  // across a change of the next grant's financial ceiling.
+  Issuer active(path.parent_path()/"active",risk_policy->policy,
+                Issuer::Open::Bootstrap,0,1,nullptr,daily);
+  assert(active.issue()==held && active.adjust_carry(32,33,cancelled,*book));
+  auto one=plan;
+  one.lots=1;
+  one.expected_venue_session_id=fresh.venue_session_id;
+  SimulatedCounterV1 live(fresh,4,1,5);
+  assert(live.record(fresh,{0,Kind::Submit,one,1,0,301,0,0,1}));
+  assert(live.record(fresh,{0,Kind::Accepted,one,1,2,budget.first_fill+budget.limit}));
+  const std::array open_order{CounterOrderQueryV1{902,buy,100,1,0,1,CounterOrderStatusV1::Working}};
+  assert(live.fence_and_close({1,2,2,0,{1,10,7,99,20241129,32,90,7,44}},open_order));
+  assert(active.finish_day({{fresh,0,1},0,64,1,true,true},true,live));
+  const auto result=active.day_end();
+  assert(result && result->working.size()==1 && result->opening.reserved==6 &&
+         result->opening.position==9 && result->available==64);
   const std::array later{*final,second};
   auto rolled=Carry::overnight(*book,monday,{7,6,97},later);
   assert(rolled && rolled->orders[0].cut==reversed && rolled->orders[1].cut==partial);

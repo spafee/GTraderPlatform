@@ -17,6 +17,7 @@ applications/execution_projection/include/gtrader/execution_projection/order_car
 applications/execution_projection/include/gtrader/execution_projection/protected_backlog_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/simulated_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/system_config_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/window_guard_v1.hpp
 applications/execution_projection/src/counter_cash_v1.hpp
 applications/execution_projection/src/counter_parent_allocation_v1.cpp
 applications/execution_projection/src/counter_recovery_v1.cpp

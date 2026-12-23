@@ -34,13 +34,23 @@ public:
     Word limit,slots,cash,margin,commission;
     Word first_plan,first_intent,first_order,first_reservation,first_submit,first_fill;
     std::int64_t limit_ticks,fill_ticks;
+    // Cold coordinator identity for a reconciled overnight opening. The
+    // window model tracks only incremental positions inside the new day.
+    struct Opening {
+      Word cut_id{},previous_day{},position{},reserved{},available{},cash_cap{},gross_limit{};
+      bool operator==(const Opening&) const=default;
+    };
+    Opening opening{};
+    // Late adjustments must not move the already reserved event ID range.
+    Word event_span() const {return opening.cut_id ? opening.gross_limit : limit;}
   };
 private:
   const pid_t issuer_=::getpid();
-  const Policy policy_;
+  Policy policy_;
   const Word cost_;
   MemoryScopeV1 scope_;
-  const Word limit_,size_;
+  Word limit_;
+  const Word size_;
   Word position_{},available_;
   bool issued_{};
 public:
@@ -74,31 +84,44 @@ private:
   // may still be working. All preceding pairs must be complete.
   enum class Stream { Archive,Counter,Late };
   bool check(const Cut& c,std::span<const Fact> rows,bool working,
-             Stream stream=Stream::Archive) const {
+             Stream stream=Stream::Archive,bool interleaved=false) const {
     const bool archive=stream==Stream::Archive,late=stream==Stream::Late;
     const auto length=2*size_+late-(archive && working);
     if (::getpid()!=issuer_ || !issued_ || !c.isolated || !c.final || c.reserved!=Word(working) ||
         c.window!=Window{scope_,position_,size_} || rows.size()!=length ||
         c.position!=position_+size_-working || c.available!=available_-cost_*size_) return false;
+    // Daily private facts may interleave the two ordered streams. Each
+    // submit must precede its report. Exact length and per-row equality
+    // still cover every fact, including acceptance before a late fill.
+    if (interleaved && archive) return false;
+    Word submit=0,report=0;
     for (Word i=0;i<size_;++i) {
+      if (interleaved) {
+        while (submit<length && rows[submit].kind!=Kind::Submit) ++submit;
+        while (report<length && rows[report].kind==Kind::Submit) ++report;
+        if (submit>=report || report>=length) return false;
+      } else {
+        submit=2*i;
+        report=submit+1;
+      }
       const auto k=position_+i;
       const auto& p=policy_;
       const ems::RoutePlanV1 plan{p.first_plan+k,p.first_intent+k,scope_.tenant_id,
           scope_.account_id,p.first_order+k,1,p.first_reservation+k,scope_.venue_id,
           scope_.instrument_id,1,i+1,contracts::Side::Buy,p.limit_ticks,scope_.venue_session_id};
-      if (rows[2*i]!=Fact{archive ? 2*i+1 : 0,Kind::Submit,plan,i+1,0,p.first_submit+k,0,0,1})
+      if (rows[submit++]!=Fact{archive ? 2*i+1 : 0,Kind::Submit,plan,i+1,0,p.first_submit+k,0,0,1})
         return false;
       if (i+1==size_ && (working || late)) {
         if (archive) continue;
         // The private stream must include positive acceptance. Reserve a
         // disjoint event range so the later fill retains its original ID.
-        if (p.first_fill>UINT64_MAX-p.limit || p.first_fill+p.limit>UINT64_MAX-k ||
-            rows[2*i+1]!=Fact{0,Kind::Accepted,plan,i+1,i+2,p.first_fill+p.limit+k})
+        if (p.first_fill>UINT64_MAX-p.event_span() || p.first_fill+p.event_span()>UINT64_MAX-k ||
+            rows[report++]!=Fact{0,Kind::Accepted,plan,i+1,i+2,p.first_fill+p.event_span()+k})
           return false;
         if (working) continue;
       }
       const bool delayed=late && i+1==size_;
-      if (rows[2*i+1+delayed]!=Fact{archive ? 2*i+2 : 0,Kind::Fill,plan,i+1,
+      if (report>=length || rows[report++]!=Fact{archive ? 2*i+2 : 0,Kind::Fill,plan,i+1,
           i+2+delayed,p.first_fill+k,k+1,0,1,p.fill_ticks}) return false;
     }
     return true;
