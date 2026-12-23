@@ -708,7 +708,7 @@ void restart_at_capacity(std::size_t capacity) {
   f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});
   Receiver end(config,id,64,512);
   InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,capacity,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,4,1,73});
+      f.strategy,f.reference,MemoryProtectionV1{20241128,4,1,73}.as_storage_control());
   CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.a,sender);
   const auto result=claim.restore(owner,f.q,nullptr,nullptr,&end);
@@ -867,7 +867,7 @@ void protect_two_working_orders(std::size_t capacity) {
   f.q.position=CounterPositionV1{0,0,0,0,0,0,0,80};
   f.q.funds=CounterFundsV1{176,88,0,80,0,8,0};
   InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,capacity,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,73});
+      f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,73}.as_storage_control());
   CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(f.a,sender);
   SimulatedCounterV1 venue(scope,8,64,512);

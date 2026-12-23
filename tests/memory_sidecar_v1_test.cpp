@@ -133,7 +133,7 @@ constexpr std::array working_order{
 struct ProtectedFixture : test::MemoryFixture {
   auto session() const {
     return InMemoryExecutionV1(scope,8,stream,31,initial,orders,slots,16,strategy,reference,
-                              MemoryProtectionV1{20241128});
+                              MemoryProtectionV1{20241128}.as_storage_control());
   }
   Fact submit(InMemoryExecutionV1& owner,const fs::path& path) const {
     SimulatedCounterV1 empty(session_scope,8,2,16);
@@ -771,7 +771,7 @@ void reusing_an_owner_address_does_not_reuse_a_writer(const fs::path& path,bool 
   std::optional<InMemoryExecutionV1> slot;
   const auto reset=[&] {
     slot.emplace(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,16,f.strategy,
-                 f.reference,MemoryProtectionV1{20241128});
+                 f.reference,MemoryProtectionV1{20241128}.as_storage_control());
   };
   reset();
   auto order=f.submit(*slot,path);

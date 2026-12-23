@@ -37,7 +37,7 @@ using Owner=InMemoryExecutionV1;
 struct Fixture : test::MemoryFixture {
   auto session(std::size_t capacity=16,std::size_t high=0,std::size_t low=0) const {
     return Owner(this->scope,8,stream,31,initial,orders,slots,capacity,strategy,reference,
-                 MemoryProtectionV1{20241128,high,low});
+                 MemoryProtectionV1{20241128,high,low}.as_storage_control());
   }
   void start(Owner& o) const {
     SimulatedCounterV1 initial_counter(::scope,8,2,16);

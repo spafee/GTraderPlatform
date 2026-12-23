@@ -43,7 +43,7 @@ struct Fixture : test::MemoryFixture {
   auto session(std::optional<std::size_t> capacity={},std::size_t backlog=16,
                std::size_t slot_count=count) const {
     return Owner(this->scope,4,stream,31,initial,orders,std::span(slots).first(slot_count),
-                 backlog,strategy,reference,MemoryProtectionV1{20241128,0,0,73,capacity});
+                 backlog,strategy,reference,MemoryProtectionV1{20241128,0,0,73,capacity}.as_storage_control());
   }
   auto quiet(Word q) const {
     auto book=quote(q);
@@ -134,7 +134,7 @@ void backpressure_preserves_last_slot() {
 void continuous_quotes_under_pressure() {
   for (int fault=0;fault<4;++fault) {
     Fixture f;
-    MemoryProtectionV1 policy{20241128,1,0,73,4};
+    MemoryProtectionV1 policy=MemoryProtectionV1{20241128,1,0,73,4}.as_storage_control();
     policy.consume_throttled_quotes=true;
     Owner owner(f.scope,4,f.stream,31,f.initial,f.orders,f.slots,16,f.strategy,f.reference,policy);
     start(owner);

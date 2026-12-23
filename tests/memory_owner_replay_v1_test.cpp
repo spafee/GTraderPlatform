@@ -130,7 +130,7 @@ struct Session : test::MemoryFixture {
     strategy.lots=10;
     for (auto& order:orders) order.lots=10;
     return InMemoryExecutionV1(scope,10,stream,31,initial,orders,slots,32,
-                               strategy,reference,MemoryProtectionV1{20241128});
+                               strategy,reference,MemoryProtectionV1{20241128}.as_storage_control());
   }
   explicit Session(Recorder* sink=nullptr)
       :owner(create_owner()),recorder(sink),

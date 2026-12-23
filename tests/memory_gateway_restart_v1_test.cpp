@@ -495,7 +495,7 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
 void skipped_quote_still_fences_the_next_sender() {
   test::MemoryFixture f;
   SimulatedCounterV1 empty(scope,8,1,1),venue(scope,8,64,512);
-  MemoryProtectionV1 policy{20241128,1,0,5};
+  MemoryProtectionV1 policy=MemoryProtectionV1{20241128,1,0,5}.as_storage_control();
   policy.consume_throttled_quotes=true;
   InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,24,
                             f.strategy,f.reference,policy);

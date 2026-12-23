@@ -32,6 +32,7 @@ template<class T> class ProtectedBacklogV1 {
   const std::size_t capacity_,high_,low_;
   runtime::BoundedSpscQueueV1<T> queue_;
   std::atomic<Startup> startup_{Startup::Fresh};
+  const bool whole_generation_;
   std::size_t reserved_credits_{};  // Producer only, after a queue reservation.
   std::atomic<std::size_t> credits_{};
   std::atomic<std::uint64_t> published_{},resume_after_{},delivered_{};
@@ -63,10 +64,13 @@ template<class T> class ProtectedBacklogV1 {
     // This also checks producer identity and excludes nested reservations.
     if (queue_.try_reserve()!=Status::Ok) return false;
     const auto held=credits();
-    const auto room=std::min<std::uint64_t>(capacity_-queue_.pending(),
-        last-published_.load(std::memory_order_relaxed));
+    const auto published=published_.load(std::memory_order_relaxed);
+    // Charge even delivered facts to the generation. ACKs cannot replenish
+    // its trading budget and missing ACKs cannot reduce it.
+    const auto room=whole_generation_ ? capacity_-std::min<std::uint64_t>(published,capacity_)
+                                      : std::min<std::uint64_t>(capacity_-queue_.pending(),last-published);
     if (protection ? (!count || count>held)
-                   : (closed() || throttled() || held>=room || count>=room-held)) {
+                   : ((!whole_generation_ && (closed() || throttled())) || held>=room || count>=room-held)) {
       (void)queue_.abort_reserved();
       return false;
     }
@@ -78,10 +82,11 @@ template<class T> class ProtectedBacklogV1 {
 public:
   // Zero high and low select capacity and capacity-1. These thresholds
   // include unconfirmed recovered facts even when stored outside the queue.
-  explicit ProtectedBacklogV1(std::size_t capacity,std::size_t high=0,std::size_t low=0)
+  explicit ProtectedBacklogV1(std::size_t capacity,std::size_t high=0,std::size_t low=0,
+                              bool whole_generation=false)
       :capacity_(capacity),high_(high ? high : capacity),
        low_(!high && !low && capacity ? capacity-1 : low),
-       queue_(high_<=capacity && low_<high_ ? capacity : 0) {}
+       queue_(high_<=capacity && low_<high_ ? capacity : 0),whole_generation_(whole_generation) {}
 
   [[nodiscard]] bool valid() const noexcept { return queue_.valid(); }
   [[nodiscard]] bool bind_producer() noexcept {
@@ -105,6 +110,8 @@ private:
   [[nodiscard]] bool restore(std::uint64_t delivered,std::span<const T> suffix,
                              std::size_t credits,bool indexed) noexcept {
     static_assert(std::is_nothrow_copy_constructible_v<T>);
+    if (whole_generation_ && (delivered>capacity_ || suffix.size()>capacity_-delivered ||
+        credits>capacity_-delivered-suffix.size())) return false;
     if (credits>capacity_ || (!indexed && suffix.size()>capacity_-credits) ||
         (indexed && suffix.size()>std::numeric_limits<std::size_t>::max()-capacity_) ||
         suffix.size()>last-delivered || credits>last-delivered-suffix.size() ||
@@ -125,7 +132,7 @@ private:
     delivered_.store(delivered,std::memory_order_release);
     credits_.store(credits,std::memory_order_release);
     published_.store(sequence,std::memory_order_release);
-    if (suffix.size()>=high_) resume_after_.store(sequence-low_,std::memory_order_release);
+    if (!whole_generation_ && suffix.size()>=high_) resume_after_.store(sequence-low_,std::memory_order_release);
     startup_.store(Startup::Running,std::memory_order_release);
     return true;
   }
@@ -139,8 +146,7 @@ private:
   }
 
 public:
-  // Admission is the boundary for a consumer failure. Already admitted work
-  // can finish, and outstanding protective actions can still be reserved.
+  // Only the historical comparison gates new orders on consumer health.
   [[nodiscard]] bool reserve_new(std::size_t future_credits) noexcept {
     return reserve(future_credits,false);
   }
@@ -159,10 +165,12 @@ public:
     if (queue_.emplace_reserved(std::move(item))!=Status::Ok) return false;
     // The producer owns a written slot. Only it can publish or abort. Make
     // the budget visible before the tail release exposes the record.
-    const auto depth=pending();
-    const auto acked=previous-depth;
-    if (depth+1>=high_ || acked<resume_after_.load(std::memory_order_relaxed))
-      resume_after_.store(previous+1-low_,std::memory_order_release);
+    if (!whole_generation_) {
+      const auto depth=pending();
+      const auto acked=previous-depth;
+      if (depth+1>=high_ || acked<resume_after_.load(std::memory_order_relaxed))
+        resume_after_.store(previous+1-low_,std::memory_order_release);
+    }
     credits_.store(reserved_credits_,std::memory_order_release);
     published_.store(previous+1,std::memory_order_release);
     return queue_.publish_reserved()==Status::Ok;
@@ -194,10 +202,9 @@ public:
   [[nodiscard]] bool failed() const noexcept {
     return writer()==Writer::Failed;
   }
-  // All unconfirmed records control hysteresis. Promise exhaustion and consumer
-  // failure are independent reasons for rejecting new risk.
+  // Only the historical comparison applies acknowledgement hysteresis.
   [[nodiscard]] bool throttled() const noexcept {
-    return delivered()<resume_after_.load(std::memory_order_acquire);
+    return !whole_generation_ && delivered()<resume_after_.load(std::memory_order_acquire);
   }
 };
 

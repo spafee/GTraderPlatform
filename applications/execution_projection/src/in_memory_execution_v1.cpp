@@ -41,6 +41,10 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
   if (protection) {
     if (!contracts::TradingDayV1{1,1,protection->trading_day}.valid() ||
         !strategy.lots || slots.size()>65536/strategy.lots || queue_capacity<strategy.lots+4) return;
+    // The slot and lot bounds above cap this product. Reserve a submit,
+    // one cancel request, two status reports and at most lots unit fills.
+    if (!protection->storage_control)
+      queue_capacity=std::max(queue_capacity,slots.size()*(static_cast<std::size_t>(strategy.lots)+4));
     session_.emplace(MemoryScopeV1{scope.tenant_id,scope.account_id,strategy.venue,
         scope.instrument_id,venue_session_id,stream.producer_id,stream.partition_key,
         stream.epoch,protection->trading_day,strategy.book,strategy.source.feed,
@@ -120,6 +124,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   runtime::HotPathIoScopeV1 hot;
   if (bool(session_)!=bool(request)) return Status::Unavailable;
   const auto closed_writer=[&]() -> std::optional<Status> {
+    if (session_->backlog.whole_generation_) return {};
     using Writer=ProtectedBacklogV1<MemoryRouteFactV1>::Writer;
     const auto state=session_->backlog.writer();
     if (state==Writer::Failed) return Status::SidecarFault;
@@ -168,6 +173,12 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   if (next) {
     if (session_) {
       if (!session_->backlog.reserve_new(session_->strategy.lots+3)) {
+        // An impossible reservation is an internal invariant failure. Never
+        // skip market data or reinterpret a fault as storage throttling.
+        if (session_->backlog.whole_generation_) {
+          healthy_.store(false,std::memory_order_release);
+          return Status::Faulted;
+        }
         if (const auto stop=closed_writer()) return *stop;
         if (!session_->consume_throttled_quotes) return Status::Backpressure;
         // No reservation is held. Validate continuity, freshness and replay

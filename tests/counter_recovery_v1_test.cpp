@@ -121,9 +121,9 @@ struct Fixture : test::MemoryFixture {
     snapshot.position=CounterPositionV1{5,0,0,0,0,0,50,30};
     snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
   }
-  auto session(std::size_t capacity=32) const {
+  auto session(std::size_t capacity=32,MemoryProtectionV1 policy={20241128,0,0,73}) const {
     return InMemoryExecutionV1(this->scope,12,stream,31,initial,orders,slots,capacity,
-                               strategy,reference,MemoryProtectionV1{20241128,0,0,73});
+                               strategy,reference,policy);
   }
 };
 
@@ -2999,7 +2999,7 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
 
 void cold_start_only() {
   Fixture f;
-  auto next=f.session(8);
+  auto next=f.session(8,MemoryProtectionV1{20241128,0,0,73}.as_storage_control());
   CounterRecoveryV1 claim(f.control);
   {
     runtime::HotPathIoScopeV1 hot;

@@ -52,9 +52,17 @@ struct MemoryProtectionV1 {
   // Cold resource budget for this owner. Omit to preallocate the original
   // full range. A smaller value requires a verified handoff before reuse.
   std::optional<std::size_t> quote_capacity{};
-  // On sidecar pressure a continuous feed consumes valid observations
+  // Historical storage control only. On pressure consume valid observations
   // without sending a command or retrying the decision after the queue drains.
   bool consume_throttled_quotes{};
+  // Offline comparison with the original storage-gated contract only.
+  // Normal sessions reserve the complete generation before admission.
+  bool storage_control{};
+  [[nodiscard]] MemoryProtectionV1 as_storage_control() const noexcept {
+    auto result=*this;
+    result.storage_control=true;
+    return result;
+  }
 };
 
 // Preassigned identifiers only. The next strategy candidate consumes one
@@ -249,7 +257,7 @@ public:
   [[nodiscard]] bool retire_gateway() noexcept;
   // Protected sessions return only fresh requests. On a non-success result
   // the caller's output is cleared, including replay and capacity refusal.
-  // QuoteSkipped retires this observation permanently. Backpressure leaves
+  // Only the historical comparison can skip a quote. Backpressure leaves
   // it unseen, e.g. while waiting for an outstanding report to be applied.
   [[nodiscard]] InMemoryExecutionStatusV1 try_route(
       const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1& request) noexcept;
@@ -271,6 +279,10 @@ public:
   [[nodiscard]] std::optional<std::uint64_t> reserved_lots() const noexcept;
   [[nodiscard]] std::size_t protected_slots() const noexcept {
     return session_ && session_->running ? session_->backlog.credits() : 0;
+  }
+  // Storage diagnostics never gate a normal session.
+  [[nodiscard]] std::size_t storage_capacity() const noexcept {
+    return session_ ? session_->backlog.capacity_ : 0;
   }
   [[nodiscard]] bool sidecar_failed() const noexcept {
     return session_ && session_->backlog.failed();
