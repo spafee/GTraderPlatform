@@ -21,6 +21,20 @@ def rates(ns, orders, confirmed):
                 arrival_bytes_per_s=2*orders*236e9/ns, confirmed_bytes_per_s=confirmed*236e9/ns)
 
 
+def burst_delivery(rows):
+    """Measure only the planned burst cohort inside its original half-open window."""
+    cohort = rows[12000:16000]
+    step = cohort[1].due_ns - cohort[0].due_ns
+    end = cohort[-1].due_ns + step
+    started = sum(r.start_ns < end for r in cohort)
+    finished = sum(r.done_ns < end for r in cohort)
+    accepted = (cohort[finished-1].accepted if finished else rows[11999].accepted) - rows[11999].accepted
+    return dict(window_ns=end-cohort[0].due_ns, planned=len(cohort), started=started,
+                finished=finished, accepted_finished=accepted,
+                not_started=len(cohort)-started, in_progress=started-finished,
+                last_finish_after_window_ns=max(0, cohort[-1].done_ns-end))
+
+
 def recovery(m, rows):
     if m.mode == 'normal':
         return None
@@ -55,7 +69,7 @@ def recovery(m, rows):
                               low.delivered-base.delivered))
 
 
-def verify(path):
+def verify(path, *, interval_ns=125000, attempts=48000, pressure=False):
     with open(path, newline='') as f:
         reader = csv.reader(f)
         assert tuple(next(reader)) == Meta._fields
@@ -63,7 +77,12 @@ def verify(path):
         m = Meta(values[0], *map(int, values[1:]))
         assert tuple(next(reader)) == Tick._fields
         rows = [Tick(*map(int, row)) for row in reader]
-    assert len(rows) == 48000 and m.interval_ns == 125000
+    assert len(rows) == attempts and m.interval_ns == interval_ns
+    if pressure:
+        assert m.mode in ("normal", "pause", "overload")
+        assert m.high in (4095, 12287, 24575) and m.capacity in (m.high + 4, 5*attempts) and m.low == 1024
+    if m.capacity > m.high + 4:
+        assert m.verified_facts == 2*attempts
     assert 0 <= m.low < m.high <= m.capacity
     assert m.bytes == 324 + 236*m.verified_facts and 0 < m.syncs <= m.verified_facts <= 32*m.syncs
     if m.mode in ('pause','overload'):
@@ -95,14 +114,30 @@ def verify(path):
         done, ack = r.done_ns, r.delivered
     assert m.verified_facts == 2*len(accepted) and m.drained_ns >= accepted[-1]
     lag = sorted(r.start_ns-r.due_ns for r in rows)
-    return dict(file=path, **m._asdict(), attempts=len(rows), rejected=len(rows)-len(accepted),
+    result = dict(file=str(path), **m._asdict(), attempts=len(rows), rejected=len(rows)-len(accepted),
                 first_refused_ns=rejected, first_resumed_ns=resumed,
                 reentry_ns=resumed-rejected if resumed is not None else None,
                 lag_p99_ns=lag[-1-len(lag)//100], lag_max_ns=lag[-1],
                 max_pending=max(r.pending for r in rows), max_age_ns=max(r.oldest_ns for r in rows),
                 min_free=min(r.free for r in rows), pending_end=rows[-1].pending,
                 tail_ns=max(0,m.drained_ns-done), input=rates(done,len(accepted),ack),
-                recovery=recovery(m,rows))
+                recovery=recovery(m,rows),
+                planned_burst=burst_delivery(rows) if m.mode == "burst" else None)
+
+    if pressure:
+        end = len(rows)*interval_ns
+        finished = sum(r.done_ns < end for r in rows)
+        accepted_end = rows[finished-1].accepted if finished else 0
+        # Exclude fast refusals from service latency. Do include them in the
+        # offered load, and account separately for driver spill past the end.
+        service = sorted(r.done_ns-r.start_ns for r in rows if r.credits)
+        result.update(started=sum(r.start_ns < end for r in rows), finished=finished,
+                      accepted_end=accepted_end, refused_end=finished-accepted_end,
+                      accepted_per_s=accepted_end*1e9/end,
+                      service_p99_ns=service[(len(service)*99+99)//100-1],
+                      mean_batch=m.verified_facts/m.syncs,
+                      end_pending_sample=rows[finished-1].pending if finished else None)
+    return result
 
 
 if __name__ == '__main__':

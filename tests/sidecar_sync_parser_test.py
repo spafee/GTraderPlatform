@@ -68,6 +68,14 @@ class SyncTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tick 4"):
             admission(ticks[:3]+[ticks[3]._replace(accepted=1)], 1)
 
+    def test_whole_generation_requires_all_facts(self):
+        from verify_sidecar_sync_v1 import valid_capacity
+        meta = tail()[1]._replace(mode="normal", capacity=240000, verified_facts=96000)
+        self.assertTrue(valid_capacity(meta, 48000))
+        self.assertFalse(valid_capacity(meta._replace(verified_facts=95998), 48000))
+        self.assertFalse(valid_capacity(meta._replace(capacity=239999), 48000))
+        self.assertFalse(valid_capacity(tail()[1]._replace(capacity=2560), 512))
+
     def test_reject_skip_after_empty_queue(self):
         rows = tail()
         rows[3] = rows[3]._replace(accepted=0, delivered=0, credits=0, free=4099,

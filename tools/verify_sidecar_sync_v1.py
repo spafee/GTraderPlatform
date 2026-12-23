@@ -91,6 +91,13 @@ def admission(ticks, low):
                 max_resume_ns=max_resume, trailing_skipped=streak)
 
 
+def valid_capacity(m, count):
+    # Historical traces may contain skips. The full generation must contain
+    # one submit and one fill for every scheduled input, even after a stall.
+    return (m.capacity == m.high+4 or
+            (m.capacity == 5*count > m.high+4 and m.verified_facts == 2*count))
+
+
 def verify(path):
     with open(path, newline="", encoding="ascii") as file:
         reader = csv.reader(file, strict=True)
@@ -98,7 +105,8 @@ def verify(path):
         m = read(reader, Meta)
         tail = m.mode == "tail"
         count = 512 if tail else 48000
-        check(m.mode in PAUSE_MS and m.low == 1024 and m.capacity == m.high+4 and
+        check(m.mode in PAUSE_MS and m.low == 1024 and
+              valid_capacity(m, count) and
               m.high in (4095, 12287, 24575) and m.interval_ns in (80000, 100000, 125000) and
               (not tail or (m.high, m.interval_ns) == (4095, 125000)), "configuration")
         delay = PAUSE_MS[m.mode]*1_000_000
