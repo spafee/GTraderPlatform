@@ -135,7 +135,7 @@ if(BUILD_TESTING)
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity system_config)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
-    if(item STREQUAL "memory_generation")
+    if(item STREQUAL "memory_generation" OR item STREQUAL "memory_order_carry")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_receiver_fence_sim)
     endif()
     if(item STREQUAL "system_config")

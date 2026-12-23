@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/execution_projection/window_guard_v1.hpp>
+
 #include <gtrader/ems/route_plan_v1.hpp>
 #include <gtrader/execution_projection/protected_backlog_v1.hpp>
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
@@ -163,6 +165,8 @@ class InMemoryExecutionV1 {
     std::optional<std::size_t> funded_submissions;
     // Cumulative daily authority. Even a cancellation cannot replenish it.
     std::uint64_t daily_grant{UINT64_MAX};
+    std::shared_ptr<std::atomic<bool>> carry_block;
+    std::shared_ptr<WindowGuardV1> remote_guard;
     std::size_t report_count{};
     std::atomic<bool> running{};
     bool isolated{},fresh{},dense{},query_only{},undersized_order{},restore_from_gateway{};
@@ -255,6 +259,8 @@ public:
 private:
   friend class MemorySidecarV1;
   friend class GenerationIssuerV1;
+  [[nodiscard]] bool reserve_carry_reopen(SimulatedCounterV1&) noexcept;
+  void release_carry_reopen(bool enabled) noexcept;
   friend struct MemoryGatewayV1;
   friend class CounterRecoveryV1;
   friend class CounterSendFenceV1;

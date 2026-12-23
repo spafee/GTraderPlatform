@@ -157,7 +157,10 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   };
   auto input=quote;
   if (session_) {
-    if (!session_->running || session_->isolated) return Status::ReconcileRequired;
+    if (!session_->running || session_->isolated ||
+        (session_->remote_guard && !session_->remote_guard->permits()) ||
+        (session_->carry_block && session_->carry_block->load(std::memory_order_acquire)))
+      return Status::ReconcileRequired;
     if (const auto stop=closed_writer()) return *stop;
     if (quote.trading_day.yyyymmdd!=session_->scope.trading_day ||
         quote.sequence<=session_->quote_base ||

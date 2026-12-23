@@ -25,6 +25,8 @@ struct MemoryGatewayV1 {
   inline static thread_local std::uint64_t local_receiver{};
   std::uint64_t receiver{};
   std::atomic<bool> sender_alive{true};
+  std::shared_ptr<std::atomic<bool>> carry_block;
+  std::shared_ptr<WindowGuardV1> remote_guard;
   const std::thread::id sender{std::this_thread::get_id()};
   // An order's original submit is immutable. Retain the slots through
   // teardown, including requests the receiver did not manage to take.

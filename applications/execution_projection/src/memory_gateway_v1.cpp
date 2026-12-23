@@ -91,6 +91,8 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
                                                slots_.size(),session_->reports.size());
   link->routes=session_->routes;
+  link->carry_block=session_->carry_block;
+  link->remote_guard=session_->remote_guard;
   if (directory && directory->range().pooled!=bool(parents)) return {};
   if (parents && (!directory || !parents->fits(*directory,session_->strategy.lots)))
     return {};
@@ -154,6 +156,36 @@ bool SimulatedCounterV1::bind_receiver(MemoryReceiverPermitV1 permit) noexcept {
   }
   state_.store(State::Open);
   return bound;
+}
+
+// Cold recovery takes an exclusive turn. Do not clear an unrelated
+// dispute, replay an abandoned request or resume over an unapplied report.
+bool InMemoryExecutionV1::reserve_carry_reopen(SimulatedCounterV1& proof) noexcept {
+  if (!on_owner_thread() || !healthy() || !session_ || !session_->running ||
+      session_->isolated || !session_->gateway || !session_->carry_block ||
+      !session_->carry_block->load() || !proof.fenced() || proof.scope()!=session_->scope ||
+      proof.max_lots()!=session_->maximum || proof.reserved_lots()!=reserved_lots() ||
+      proof.position_lots()!=position_lots()) return false;
+  auto& link=*session_->gateway;
+  auto idle=Turn::Idle;
+  if (!link.turn.compare_exchange_strong(idle,Turn::Offering)) return false;
+  const auto count=link.issued+session_->report_count;
+  if (link.disputed.load() || link.conflict || link.requests.pending() ||
+      link.published.load()!=session_->report_count || !link.facts ||
+      count>link.facts->size() || proof.facts().size()!=count ||
+      !std::equal(proof.facts().begin(),proof.facts().end(),link.facts->begin()) ||
+      !proof.claim_recovery()) {
+    release_carry_reopen(false);
+    return false;
+  }
+  return true;
+}
+
+void InMemoryExecutionV1::release_carry_reopen(bool enabled) noexcept {
+  auto& link=*session_->gateway;
+  if (enabled) link.carry_block->store(false,std::memory_order_release);
+  auto held=Turn::Offering;
+  if (!link.turn.compare_exchange_strong(held,Turn::Idle)) link.carry_block->store(true);
 }
 
 bool InMemoryExecutionV1::retire_gateway() noexcept {
@@ -320,6 +352,8 @@ SimulatedCounterV1::Receive SimulatedCounterV1::receive_owned(std::uint64_t now_
   // Check the immutable time of this offer, never that moving watermark.
   using Kind=MemoryRouteKindV1;
   if ((request.kind==Kind::Submit && (isolated || link.disputed.load() ||
+          (link.remote_guard && !link.remote_guard->permits()) ||
+          (link.carry_block && link.carry_block->load(std::memory_order_acquire)) ||
           link.conflict || request.quote_sequence<=last_quote || !fresh(timing,now_ns))) ||
       (request.kind==Kind::CancelRequest && !plans_.find({request.plan.plan_id}))) {
     // Retire only the delivery. The owner keeps its evidence and exposure.
