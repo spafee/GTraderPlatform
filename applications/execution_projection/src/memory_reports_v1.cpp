@@ -157,6 +157,17 @@ bool InMemoryExecutionV1::apply_report(Session::Route& route,const Fact& f) noex
   return true;
 }
 
+Status InMemoryExecutionV1::try_apply_gateway_report() noexcept {
+  if (!on_owner_thread()) return Status::WrongThread;
+  if (!session_ || !session_->running || !session_->gateway || !healthy())
+    return Status::Unavailable;
+  const auto& gateway=*session_->gateway;
+  const auto index=session_->report_count;
+  // Both the slot and its fact are immutable after release publication.
+  if (index>=gateway.published.load(std::memory_order_acquire)) return Status::Unavailable;
+  return try_report(session_->scope,(*gateway.facts)[gateway.report_slots[index]]);
+}
+
 Status InMemoryExecutionV1::try_apply_buffered() noexcept {
   if (!on_owner_thread()) return Status::WrongThread;
   if (!session_ || !session_->running || !healthy()) return Status::Unavailable;

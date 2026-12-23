@@ -160,7 +160,8 @@ void in_flight_commands_and_reports_preserve_one_history() {
   assert(owner.try_route(f.quote(3),107,next)==Status::Backpressure && next==Fact{});
   assert(owner.try_cancel(86,91,next)==Status::Backpressure && next==Fact{});
   assert(owner.pending()==2 && owner.reserved_lots()==8);
-  assert(owner.try_report(scope,fill(a))==Status::ReportApplied);
+  assert(owner.try_apply_gateway_report()==Status::ReportApplied);
+  assert(owner.try_apply_gateway_report()==Status::Unavailable);
   assert(owner.try_report(scope,fill(a))==Status::Replay);
   assert(owner.try_route(f.quote(3),107,next)==Status::HandedOff && next.plan.plan_id==88);
   assert(!owner.retire_gateway());
@@ -170,6 +171,29 @@ void in_flight_commands_and_reports_preserve_one_history() {
   assert(owner.retire_gateway());
   assert(owner.try_cancel(87,92,next)==Status::Unavailable && next==Fact{});
   assert(owner.try_route(f.quote(4),108,next)==Status::Unavailable && next==Fact{});
+}
+
+void delayed_retry_cannot_rewind_quote_age() {
+  Fixture f;
+  auto owner=f.session();
+  Counter venue(scope,8,64,512);
+  f.start(owner);
+  const auto permit=owner.bind_gateway(venue);
+  Fact order{},out{};
+  assert(permit && owner.try_route(f.quote(1),105,order)==Status::HandedOff);
+  std::thread receiver([&] {
+    Fact item{};
+    assert(venue.bind_receiver(permit) && venue.try_receive(106,item)==Receive::Accepted);
+    assert(venue.record(scope,fill(item)));
+  });
+  receiver.join();
+  const auto next=f.quote(2);
+  const auto late=next.exchange_time_ns+f.strategy.max_age_ns+1;
+  assert(owner.try_route(next,late,out)==Status::Backpressure && out==Fact{});
+  assert(owner.try_apply_gateway_report()==Status::ReportApplied);
+  assert(owner.try_route(next,late-1,out)==Status::ReconcileRequired && out==Fact{});
+  assert(owner.try_route(next,late,out)==Status::ReconcileRequired && out==Fact{});
+  assert(owner.reserved_lots()==0 && owner.position_lots()==4 && venue.orders().size()==1);
 }
 
 void expiry_preserves_the_hold_and_does_not_block_protective_actions() {
@@ -406,6 +430,7 @@ int main() {
   stopping_the_sender_preserves_the_final_counter_report();
   no_unacknowledged_request_can_create_a_fill();
   in_flight_commands_and_reports_preserve_one_history();
+  delayed_retry_cannot_rewind_quote_age();
   expiry_preserves_the_hold_and_does_not_block_protective_actions();
   receiver_clock_rollback_also_stops_already_queued_submits();
   receiver_time_cannot_go_back_between_two_valid_submits();
