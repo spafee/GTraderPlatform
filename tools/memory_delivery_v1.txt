@@ -7,8 +7,10 @@ applications/execution_projection/include/gtrader/execution_projection/counter_p
 applications/execution_projection/include/gtrader/execution_projection/counter_recovery_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_strategy_directory_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/fenced_counter_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/generation_issuer_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/in_memory_execution_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/leased_counter_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/memory_generation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_route_fact_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_sidecar_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/order_carry_v1.hpp
@@ -71,6 +73,7 @@ tests/in_memory_execution_v1_test.cpp
 tests/leased_counter_v1_test.cpp
 tests/memory_gateway_restart_v1_test.cpp
 tests/memory_gateway_v1_test.cpp
+tests/memory_generation_v1_test.cpp
 tests/memory_index_v1_test.cpp
 tests/memory_inner_index_v1_test.cpp
 tests/memory_order_carry_v1_test.cpp

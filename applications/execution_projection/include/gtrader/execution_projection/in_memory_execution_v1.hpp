@@ -161,6 +161,8 @@ class InMemoryExecutionV1 {
     const bool consume_throttled_quotes;
     const std::size_t retained_slots;
     std::optional<std::size_t> funded_submissions;
+    // Cumulative daily authority. Even a cancellation cannot replenish it.
+    std::uint64_t daily_grant{UINT64_MAX};
     std::size_t report_count{};
     std::atomic<bool> running{};
     bool isolated{},fresh{},dense{},query_only{},undersized_order{},restore_from_gateway{};
@@ -252,6 +254,7 @@ public:
   }
 private:
   friend class MemorySidecarV1;
+  friend class GenerationIssuerV1;
   friend struct MemoryGatewayV1;
   friend class CounterRecoveryV1;
   friend class CounterSendFenceV1;

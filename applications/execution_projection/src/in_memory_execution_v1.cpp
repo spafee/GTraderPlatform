@@ -236,7 +236,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   // The broker's available balance already excludes current holds. A
   // final-cut recovery can budget only whole, fixed-size future commands.
   // Never add back a cancellation or a fill without a fresh funds cut.
-  if (session_ && session_->funded_submissions==0) {
+  if (session_ && (session_->funded_submissions==0 || next_slot_>=session_->daily_grant)) {
     if (!abort()) return fail();
     if (!dense) ++next_slot_;
     return Status::RiskRejected;
