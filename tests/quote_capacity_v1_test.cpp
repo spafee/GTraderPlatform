@@ -179,6 +179,30 @@ void other_boundaries_take_precedence() {
   assert(gap.try_route(f.quote(2),106,out)==Status::ReconcileRequired);
 }
 
+void cancel_after_slot_exhaustion() {
+  Fixture f;
+  auto owner=f.session(4,16,1);
+  start(owner);
+  Probe probe;
+  Fact sent{},out{};
+  assert(owner.try_route(f.quote(1),105,sent)==Status::HandedOff);
+  assert(owner.try_route(f.quote(2),106,out)==Status::SlotsExhausted && out==Fact{});
+  assert(owner.remaining_quote_capacity()==3 && owner.reserved_lots()==4);
+  assert(owner.try_cancel(86,91,out)==Status::CancelRequested);
+  assert(owner.try_cancel(86,91,out)==Status::Replay && out==Fact{});
+  for (const auto& report:std::array{
+      Fact{0,Kind::Accepted,sent.plan,1,2,702},
+      Fact{0,Kind::Fill,sent.plan,1,3,703,603,0,1,99},
+      Fact{0,Kind::Cancelled,sent.plan,1,4,704,0,91,3},
+      Fact{0,Kind::Fill,sent.plan,1,5,705,605,0,3,99}}) {
+    assert(owner.try_report(scope,report)==Status::ReportApplied);
+    assert(owner.try_report(scope,report)==Status::Replay);
+  }
+  assert(owner.position_lots()==4 && owner.reserved_lots()==0 && !owner.protected_slots());
+  assert(owner.try_route(f.quote(2),108,out)==Status::SlotsExhausted && out==Fact{});
+  assert(owner.remaining_quote_capacity()==3 && owner.pending()==6 && owner.healthy());
+}
+
 void in_flight_at_capacity(bool dense) {
   Fixture f;
   auto o=f.session(3);
@@ -255,6 +279,7 @@ int main() {
   backpressure_preserves_last_slot();
   continuous_quotes_under_pressure();
   other_boundaries_take_precedence();
+  cancel_after_slot_exhaustion();
   in_flight_at_capacity(false);
   in_flight_at_capacity(true);
 }

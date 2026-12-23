@@ -107,7 +107,8 @@ public:
     return restore(delivered,suffix,credits,false);
   }
 private:
-  [[nodiscard]] bool restore(std::uint64_t delivered,std::span<const T> suffix,
+  template<class Source>
+  [[nodiscard]] bool restore(std::uint64_t delivered,std::span<const Source> suffix,
                              std::size_t credits,bool indexed) noexcept {
     static_assert(std::is_nothrow_copy_constructible_v<T>);
     if (whole_generation_ && (delivered>capacity_ || suffix.size()>capacity_-delivered ||
@@ -124,7 +125,8 @@ private:
       sequence+=suffix.size();
       recovered_through_=sequence;
     } else {
-      for (auto record:suffix) {
+      for (const auto& source:suffix) {
+        T record(source);
         record.delivery_sequence=++sequence;
         if (queue_.try_emplace(std::move(record))!=Status::Ok) return false;
       }

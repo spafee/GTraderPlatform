@@ -143,7 +143,7 @@ struct MemorySidecarV1::Impl {
   const pid_t process{::getpid()};
   // The retained signal uniquely identifies this binding without keeping
   // either the owner or the queue alive.
-  using Writer=ProtectedBacklogV1<Fact>::Writer;
+  using Writer=ProtectedBacklogV1<InMemoryExecutionV1::Session::Delivery>::Writer;
   std::shared_ptr<std::atomic<Writer>> binding_state;
   ~Impl() {
     // Publish before closing the files. A prior failure stays a failure,

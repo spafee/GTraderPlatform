@@ -32,7 +32,7 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
      routes(std::make_shared<std::vector<Route>>(slots)),
      reports(slots*(strategy.lots+2)),plan_slots(slots),command_events(slots*2),
      report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version),
-     consume_throttled_quotes(policy.consume_throttled_quotes) {}
+     consume_throttled_quotes(policy.consume_throttled_quotes),retained_slots(policy.retained_slots) {}
 
 std::optional<std::size_t> InMemoryExecutionV1::Session::route_index(Word id) const noexcept {
   const auto slot=plan_slots.find({id});
@@ -92,7 +92,7 @@ Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output,const Fact*& o
     return Status::ReconcileRequired;
   }
   order.cancel_request_id=id;
-  if (!s.command_events.insert({id},s.report_count) || !s.backlog.publish(request)) {
+  if (!s.command_events.insert({id},s.report_count) || !s.backlog.publish({order.submit,id})) {
     healthy_.store(false,std::memory_order_release);
     return Status::Faulted;
   }
@@ -211,7 +211,7 @@ Status InMemoryExecutionV1::try_report(const MemoryScopeV1& source,const Fact& f
     (void)s.backlog.abort();
     return isolate();
   }
-  if (!s.backlog.publish(f)) {
+  if (!s.backlog.publish(entry)) {
     healthy_.store(false,std::memory_order_release);
     return Status::Faulted;
   }
@@ -334,7 +334,13 @@ bool InMemoryExecutionV1::matches_prefix(std::span<const Fact> prefix) const noe
 const Fact* InMemoryExecutionV1::sidecar_front(std::size_t offset,Fact& recovered) noexcept {
   auto& s=*session_;
   const auto count=s.backlog.recovered_pending();
-  if (offset>=count) return s.backlog.peek(offset-count);
+  if (offset>=count) {
+    const auto* delivery=s.backlog.peek(offset-count);
+    if (!delivery) return nullptr;
+    recovered=MemoryGatewayV1::Request{delivery->source,delivery->cancel,{}}.fact();
+    recovered.delivery_sequence=delivery->delivery_sequence;
+    return &recovered;
+  }
   const auto index=s.backlog.delivered()+offset;
   if (!s.gateway || !s.gateway->facts || index>=s.gateway->recovered_facts ||
       index>=s.gateway->facts->size()) return nullptr;
@@ -351,6 +357,9 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
   auto& s=*session_;
   const std::span<const Fact> prefix=verified ? std::span<const Fact>(*verified) :
                                               std::span<const Fact>{};
+  // Never authorize the extra allocation through empty startup or local replay.
+  if (s.retained_slots && (!s.restore_from_gateway || !s.funded_submissions ||
+      counter.orders().size()<s.retained_slots)) return Recovery::Incomplete;
   if (!counter.fenced()) return Recovery::Incomplete;
   // Private events carry no strategy/parent assignment. A directory-backed
   // source must return through the independent query and allocation checks.
@@ -418,11 +427,13 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
   // In STR2 every external slot is covered by exactly one proven submit.
   // The quote barrier retires all unseen local receipt identities.
   if (!s.dense) next_slot_=std::min<Word>(slots_.size(),s.quote_base);
+  if (next_slot_<s.retained_slots) return reject(Recovery::Incomplete);
   if (!prefix.empty()) {
     if (s.restore_from_gateway) s.prefix=counter.storage_;
     else s.prefix=std::move(verified);
   }
   s.prefix_size=prefix.size();
+  if (!s.restore_from_gateway && prefix.size()<all.size()) s.recovery_source=counter.storage_;
   if (!s.backlog.restore(prefix.size(),all.subspan(prefix.size()),credits,s.restore_from_gateway))
     return reject(Recovery::Capacity);
   if (!counter.claim_recovery()) return reject(Recovery::Claimed);

@@ -208,6 +208,15 @@ class PreallocatedRiskOmsV1 {
       const RiskOmsCommandV1& command) const noexcept;
   [[nodiscard]] std::optional<RiskOmsResultV1> original_result_for(
       const RiskOmsCommandV1& command) const noexcept;
+  // Only the protected memory owner may reserve a second, replay-only
+  // generation. Public Risk/OMS and durable users keep the original limit.
+  struct ReplayCapacity {
+    std::size_t lots,orders=65536,executions=65536;
+  };
+  PreallocatedRiskOmsV1(ReplayCapacity replay,std::size_t limit_capacity,
+      std::size_t order_capacity,std::size_t admission_capacity,
+      std::size_t hold_capacity,std::size_t receipt_capacity,
+      std::uint64_t first_token,std::size_t execution_capacity,std::size_t position_capacity);
 public:
   PreallocatedRiskOmsV1(std::size_t limit_capacity,
       std::size_t order_capacity,std::size_t admission_capacity,

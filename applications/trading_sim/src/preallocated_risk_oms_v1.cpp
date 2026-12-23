@@ -17,8 +17,8 @@ std::uint64_t next_instance() noexcept {
   return 0;
 }
 
-bool capacity_ok(std::size_t capacity) noexcept {
-  return capacity>=1 && capacity<=65536;
+bool capacity_ok(std::size_t capacity,std::size_t replay=0,std::size_t live=65536) noexcept {
+  return replay<=SIZE_MAX-live && capacity>=1 && capacity<=live+replay;
 }
 runtime::FixedIndexV1<3>::Key scope_key(risk::QuantityRiskScopeV1 scope) noexcept {
   return {scope.tenant_id,scope.account_id,scope.instrument_id};
@@ -103,14 +103,22 @@ PreallocatedRiskOmsV1::PreallocatedRiskOmsV1(
     std::size_t admission_capacity,std::size_t hold_capacity,
     std::size_t receipt_capacity,std::uint64_t first_token,
     std::size_t execution_capacity,std::size_t position_capacity)
+    :PreallocatedRiskOmsV1(ReplayCapacity{0},limit_capacity,order_capacity,admission_capacity,
+        hold_capacity,receipt_capacity,first_token,execution_capacity,position_capacity) {}
+
+PreallocatedRiskOmsV1::PreallocatedRiskOmsV1(
+    ReplayCapacity replay,std::size_t limit_capacity,std::size_t order_capacity,
+    std::size_t admission_capacity,std::size_t hold_capacity,
+    std::size_t receipt_capacity,std::uint64_t first_token,
+    std::size_t execution_capacity,std::size_t position_capacity)
     :admission_capacity_(admission_capacity),instance_(next_instance()),
      next_token_(first_token),first_token_(first_token),
      valid_(instance_ && first_token && capacity_ok(limit_capacity) &&
-            capacity_ok(order_capacity) &&
-            capacity_ok(admission_capacity) && capacity_ok(hold_capacity) &&
-            capacity_ok(receipt_capacity) &&
+            capacity_ok(order_capacity,replay.lots,replay.orders) &&
+            capacity_ok(admission_capacity,replay.lots,replay.orders) && capacity_ok(hold_capacity,replay.lots,replay.orders) &&
+            capacity_ok(receipt_capacity,replay.lots,replay.orders) &&
             ((!execution_capacity && !position_capacity) ||
-             (capacity_ok(execution_capacity) &&
+             (capacity_ok(execution_capacity,replay.lots,replay.executions) &&
               capacity_ok(position_capacity)))) {
   if (!valid_) return;
   limits_.resize(limit_capacity);
