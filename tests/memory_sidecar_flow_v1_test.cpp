@@ -6,7 +6,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <csignal>
+#include <sys/wait.h>
+#include <type_traits>
 #include <charconv>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -81,7 +88,7 @@ InMemoryExecutionV1 make_owner(test::MemoryFixture& f,std::size_t count,
     slots[i]={301+i,0,0,902+i,1,802+i,86+i};
   }
   MemoryProtectionV1 policy{20241128,high,low};
-  policy.storage_control=true;  // Legacy watermarks benchmark.
+  policy.storage_control=!continuous;
   policy.consume_throttled_quotes=continuous;
   return InMemoryExecutionV1(f.scope,count,f.stream,31,f.initial,orders,slots,capacity,
       f.strategy,f.reference,policy);
@@ -298,6 +305,9 @@ extern "C" int __wrap_fsync(int fd) {
 
 // Inject a single interruption on the storage thread before the data sync.
 // The schedule on the independent driver never waits for a storage phase.
+struct Interval {
+  Clock::time_point begin{},sync{},returned{},end{};
+};
 struct Interruption {
   unsigned milliseconds{};
   std::size_t after{24000};
@@ -307,6 +317,7 @@ struct Interruption {
   // means data sync returned, even means all acknowledgements are visible.
   // Comparing clocks across cores cannot establish this ordering.
   std::atomic<std::size_t> phase{};
+  Interval* timing{};
   static int sync(void* context,int fd) noexcept {
     auto& c=*static_cast<Interruption*>(context);
     ++c.syncs;
@@ -316,7 +327,9 @@ struct Interruption {
       std::this_thread::sleep_for(std::chrono::milliseconds(c.milliseconds));
       c.end=Clock::now();
     }
+    if (c.timing) c.timing->sync=Clock::now();
     const int result=::fsync(fd);
+    if (c.timing) c.timing->returned=Clock::now();
     if (observing) {
       assert(observing->data.fd==fd && result==0);
       c.phase.store(2*c.syncs-1,std::memory_order_release);
@@ -332,40 +345,63 @@ struct Pulse {
   std::size_t free_before{},free_after{},ack_before{},ack_after{};
 };
 
+constexpr std::size_t missing_tail=1024;
+enum class Schedule { Immediate, Default, Utility };
 // An opt-in capacity measurement. No elapsed-time threshold in unit tests.
 void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
-           std::size_t high,Ns interval) {
+           std::size_t high,Ns interval,bool extended,bool pressure,int crash_fd=-1,Schedule schedule=Schedule::Immediate) {
   const bool tail=mode=="tail";
-  const std::size_t count=tail ? 512 : 48000,low=1024,capacity=high+4;
+  const std::size_t count=tail ? 512 : extended ? 65536 : 48000,low=1024;
   Interruption pause{mode=="second" ? 1000U : mode=="overload" ? 600U :
                      mode=="pause" || tail ? 100U : 0U,tail ? 2*count-1 : 24000};
   test::MemoryFixture f;
-  auto owner=make_owner(f,count,capacity,high,low,true);
+  auto owner=make_owner(f,count,high+4,high,low,true);
+  const auto capacity=owner.storage_capacity();
+  assert(capacity==std::max<std::size_t>(high+4,5*count));
   SimulatedCounterV1 empty(scope,count,1,1),venue(scope,count,count,count*5);
   assert(empty.fence_and_close({0,0,1,0,account}));
   assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
   const auto permit=owner.bind_gateway(venue);
   assert(permit);
   std::vector<Pulse> samples(count);
+  std::counting_semaphore<2> release{0};
   // One scratch slot for empty polls after the final acknowledgement.
   std::vector<Batch> batches(trace ? 2*count+1 : 0);
+  std::vector<Interval> timings(schedule!=Schedule::Immediate ? 2*count+1 : 0);
   std::vector<Ns> starts(count);
   std::binary_semaphore ready{0},bound{0};
   std::atomic<bool> finished{};
   std::thread storage([&] {
+#ifdef __APPLE__
+    if (schedule==Schedule::Utility) {
+      assert(::pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0)==0);
+      assert(::qos_class_self()==QOS_CLASS_UTILITY);
+    }
+#endif
     MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&pause,nullptr,Interruption::sync});
     assert(writer.healthy() && writer.consume_one(owner)==Step::Empty);
     ready.release();
+    if (schedule!=Schedule::Immediate) release.acquire();
     test::count_owner_allocations=true;
     while (!finished.load() || owner.pending()) {
       // In the short control, put the last fact in a batch of its own.
       auto limit=MemorySidecarV1::max_batch;
+      if (crash_fd>=0) {
+        const auto stop=2*count-missing_tail;
+        if (pause.prior==stop) for (;;) ::pause();
+        limit=std::min(limit,stop-pause.prior);
+      }
       if (tail && pause.prior<pause.after) limit=std::min(limit,pause.after-pause.prior);
       if (trace) {
         observing=&batches[pause.syncs];
         observing->begin=Clock::now();
       }
+      if (!timings.empty()) {
+        pause.timing=&timings[pause.syncs];
+        pause.timing->begin=Clock::now();
+      }
       const auto step=writer.consume_batch(owner,limit);
+      if (pause.timing && step==Step::Stored) pause.timing->end=Clock::now();
       if (trace) {
         if (step==Step::Stored) {
           pause.phase.store(2*pause.syncs,std::memory_order_release);
@@ -395,6 +431,7 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     bound.release();
+    if (schedule!=Schedule::Immediate) release.acquire();
     test::count_owner_allocations=true;
     for (std::size_t i=1;;++i) {
       while (offered.load()<i) {}
@@ -411,6 +448,12 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
   wait(ready);
   wait(bound);
   std::size_t accepted=0;
+  if (schedule!=Schedule::Immediate) {
+    std::fputs("ready\n",stderr);
+    std::fflush(stderr);
+    assert(std::getchar()=='G');
+    release.release(2);
+  }
   const auto start=Clock::now();
   Ns due=0;
   for (std::size_t i=0;i<count;++i) {
@@ -418,7 +461,7 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
     if (i) due+=mode=="burst" && i>=12000 && i<16000 ? interval/10 : interval;
     p.due=due;
     std::this_thread::sleep_until(start+std::chrono::nanoseconds(due));
-    // Every pulse has its own sequence even while new risk is throttled.
+    // Every pulse must be admitted even when the writer is stalled.
     auto quote=f.quote(i+1);
     quote.exchange_time_ns=100+10*i;
     quote.receive_time_ns=quote.exchange_time_ns+1;
@@ -432,18 +475,15 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
     if (trace) p.free_after=pause.phase.load(std::memory_order_acquire);
     assert(depth+p.credits<=capacity);
     p.free=capacity-depth-p.credits;
-    if (status==Status::HandedOff) {
-      assert(p.credits==4 && order.quote_sequence==i+1 && order.plan.order_id==902+accepted);
-      starts[accepted++]=p.start;
-      receive_ns=quote.receive_time_ns+5;
-      offered.store(accepted);
-      while (reported.load()!=accepted) {}
-      if (trace) p.report_begin=elapsed(start,Clock::now());
-      assert(owner.try_report(scope,fill)==Status::ReportApplied);
-      if (trace) p.report_end=elapsed(start,Clock::now());
-    } else {
-      assert(status==Status::QuoteSkipped && order==Fact{} && !p.credits);
-    }
+    assert(status==Status::HandedOff && !owner.throttled());
+    assert(p.credits==4 && order.quote_sequence==i+1 && order.plan.order_id==902+accepted);
+    starts[accepted++]=p.start;
+    receive_ns=quote.receive_time_ns+5;
+    offered.store(accepted);
+    while (reported.load()!=accepted) {}
+    if (trace) p.report_begin=elapsed(start,Clock::now());
+    assert(owner.try_report(scope,fill)==Status::ReportApplied);
+    if (trace) p.report_end=elapsed(start,Clock::now());
     test::count_owner_allocations=false;
     assert(!owner.protected_slots() && owner.completed_commands()==accepted &&
            owner.remaining_quote_capacity()==count-i);
@@ -459,6 +499,28 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
   finished.store(true);
   offered.store(count+1);
   receiver.join();
+  if (crash_fd>=0) {
+    assert(accepted==count && venue.facts().size()==2*count);
+    std::fprintf(stderr,"slot_load start_ns=%llu last_ns=%llu pending=%zu\n",
+                 elapsed(Clock::time_point{},start),samples.back().done,owner.pending());
+    auto next=f.quote(count+1);
+    next.exchange_time_ns=100+10*count;
+    next.receive_time_ns=next.exchange_time_ns+1;
+    assert(owner.try_route(next,next.receive_time_ns+4,order)==Status::SlotsExhausted && order==Fact{});
+    while (owner.delivered()<2*count-missing_tail) std::this_thread::yield();
+    assert(owner.pending()==missing_tail && owner.position_lots()==static_cast<std::int64_t>(count));
+    static_assert(std::is_trivially_copyable_v<Fact>);
+    auto* data=reinterpret_cast<const char*>(venue.facts().data());
+    auto left=venue.facts().size_bytes();
+    while (left) {
+      const auto n=::write(crash_fd,data,left);
+      if (n<0 && errno==EINTR) continue;
+      assert(n>0);
+      data+=n;
+      left-=n;
+    }
+    for (;;) ::pause();
+  }
   storage.join();
   const auto joined=Clock::now();
   assert(!trace || pause.phase.load()==2*pause.syncs);
@@ -469,7 +531,47 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
          owner.delivered()==2*accepted && pause.prior==2*accepted && pause.syncs &&
          owner.position_lots()==static_cast<std::int64_t>(accepted) &&
          venue.position_lots()==owner.position_lots());
+  const auto reopen_start=Clock::now();
   verify(path,venue,accepted);
+  if (pressure) {
+    std::fprintf(stderr,"reopen_and_compare_ns=%llu\n",elapsed(reopen_start,Clock::now()));
+    std::fprintf(stderr,"pressure_start_ns=%llu\n",elapsed(Clock::time_point{},start));
+  }
+  if (!timings.empty()) {
+    // Attribute samples by observed wall clock only. Pre-sync includes
+    // witness writes, verification and any scheduling delay within the call.
+    Ns max_pre=0,max_sync=0,max_post=0,max_gap=0,slow_pre=0,slow_sync=0,slow_post=0;
+    for (std::size_t i=0;i<pause.syncs;++i) {
+      const auto& b=timings[i];
+      assert(b.begin<=b.sync && b.sync<=b.returned && b.returned<=b.end);
+      const auto pre=elapsed(b.begin,b.sync),sync=elapsed(b.sync,b.returned),
+                 post=elapsed(b.returned,b.end);
+      max_pre=std::max(max_pre,pre);
+      max_sync=std::max(max_sync,sync);
+      max_post=std::max(max_post,post);
+      if (pre>=2000000) slow_pre+=pre;
+      if (sync>=2000000) slow_sync+=sync;
+      if (post>=2000000) slow_post+=post;
+      if (i) max_gap=std::max(max_gap,elapsed(timings[i-1].end,b.begin));
+    }
+    std::size_t i=0;
+    Ns pre=0,sync=0,post=0,gap=0,max_lag=0;
+    for (const auto& p:samples) {
+      if (p.start>p.due) max_lag=std::max(max_lag,p.start-p.due);
+      if (p.credits) continue;
+      const auto at=start+std::chrono::nanoseconds(p.start);
+      while (i<pause.syncs && timings[i].end<=at) ++i;
+      if (i==pause.syncs || at<timings[i].begin) ++gap;
+      else if (at<timings[i].sync) ++pre;
+      else if (at<timings[i].returned) ++sync;
+      else ++post;
+    }
+    assert(pre+sync+post+gap==count-accepted);
+    std::fprintf(stderr,"max_pre=%llu\nmax_sync=%llu\nmax_post=%llu\nmax_gap=%llu\n"
+        "slow_pre=%llu\nslow_sync=%llu\nslow_post=%llu\nmax_lag=%llu\n"
+        "reject_pre=%llu\nreject_sync=%llu\nreject_post=%llu\nreject_gap=%llu\n",
+        max_pre,max_sync,max_post,max_gap,slow_pre,slow_sync,slow_post,max_lag,pre,sync,post,gap);
+  }
   const auto bytes=std::filesystem::file_size(path)+std::filesystem::file_size(path.string()+".head");
   assert(bytes==324+236*2*accepted);
   std::printf("mode,interval_ns,pause_begin_ns,pause_end_ns,capacity,high,low,syncs,verified_facts,bytes,drained_ns%s\n",
@@ -500,6 +602,93 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
         elapsed(start,b.data.begin),elapsed(start,b.data.end),elapsed(start,b.end));
   }
 }
+// Same-binary offline control. The parent keeps a separate copy of the
+// simulated venue stream before killing the sender. No production authority.
+void slot_crash(const std::filesystem::path& path) {
+  // Isolate slot exhaustion from backlog rejection, even if the host
+  // suspends the writer for the entire offer window.
+  constexpr std::size_t count=65536,high=2*count;
+  int channel[2]{};
+  assert(::pipe(channel)==0);
+  const auto pid=::fork();
+  assert(pid>=0);
+  if (!pid) {
+    ::close(channel[0]);
+    ::alarm(60);
+    paced(path,"normal",false,high,20000,true,false,channel[1]);
+    ::_exit(1);
+  }
+  ::close(channel[1]);
+  std::vector<Fact> history(2*count);
+  auto* bytes=reinterpret_cast<char*>(history.data());
+  std::size_t left=history.size()*sizeof(Fact);
+  while (left) {
+    const auto n=::read(channel[0],bytes,left);
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) break;
+    bytes+=n;
+    left-=n;
+  }
+  ::close(channel[0]);
+  const auto start=Clock::now();
+  const int killed=::kill(pid,SIGKILL);
+  int status{};
+  pid_t reaped{};
+  do { reaped=::waitpid(pid,&status,0); } while (reaped<0 && errno==EINTR);
+  assert(reaped==pid);
+  assert(!left && !killed && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  const auto stopped=Clock::now();
+  test::MemoryFixture f;
+  auto next=make_owner(f,count,high+4,high,1024,true);
+  SimulatedCounterV1 evidence(scope,count,count,2*count);
+  std::vector<CounterOrderQueryV1> rows;
+  rows.reserve(count);
+  for (std::size_t i=0;i<count;++i) {
+    assert(evidence.record(scope,history[2*i]));
+    assert(evidence.record(scope,history[2*i+1]));
+    rows.push_back({902+i,contracts::Side::Buy,100,1,1,0,CounterOrderStatusV1::Filled});
+  }
+  constexpr auto barrier=101+10*(count-1);
+  const auto reopened=[&] {
+    MemorySidecarV1 store(path,scope,Mode::RecoverExisting);
+    assert(store.healthy() && store.facts().size()==2*count-missing_tail);
+    assert(store.restore_owner(next,evidence,barrier,count)==MemoryRecoveryV1::Incomplete);
+    const CounterCoverageV1 cut{count,2*count,count+1,count,account};
+    assert(!evidence.fence_and_close(cut,std::span(rows).first(count-1)));
+    assert(evidence.fence_and_close(cut,rows));
+    const auto ready=Clock::now();
+    assert(store.restore_owner(next,evidence,barrier,count)==MemoryRecoveryV1::Ready);
+    return ready;
+  }();
+  assert(next.position_lots()==count && next.reserved_lots()==0 &&
+         next.pending()==missing_tail && next.delivered()==2*count-missing_tail);
+  assert(next.try_report(scope,history.back())==Status::Replay && next.position_lots()==count);
+  auto quote=f.quote(count+1);
+  quote.exchange_time_ns=barrier+1;
+  quote.receive_time_ns=barrier+2;
+  Fact extra{};
+  assert(next.try_route(quote,barrier+4,extra)==Status::SlotsExhausted && extra==Fact{});
+  const auto rebuilt=Clock::now();
+  std::binary_semaphore drained{0},checked{0};
+  std::thread writer([&] {
+    MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+    while (next.pending()) assert(log.consume_batch(next,MemorySidecarV1::max_batch)==Step::Stored);
+    assert(log.healthy());
+    // Keep the writer alive until the owner checks the exhausted slot again.
+    drained.release();
+    wait(checked);
+  });
+  wait(drained);
+  assert(next.delivered()==2*count && !next.pending() && !next.throttled());
+  assert(next.try_route(quote,barrier+4,extra)==Status::SlotsExhausted && extra==Fact{});
+  checked.release();
+  writer.join();
+  const auto caught_up=Clock::now();
+  verify(path,evidence,count);
+  std::printf("fault_ns=%llu slots=%zu tail=%zu stopped_ns=%llu evidence_ns=%llu rebuilt_ns=%llu caught_up_ns=%llu verified_ns=%llu\n",
+              elapsed(Clock::time_point{},start),count,missing_tail,elapsed(start,stopped),elapsed(start,reopened),
+              elapsed(start,rebuilt),elapsed(start,caught_up),elapsed(start,Clock::now()));
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -507,9 +696,22 @@ int main(int argc,char** argv) {
   bool trace=false;
   std::size_t high=4095;
   Ns interval=125000;
+  Schedule schedule=Schedule::Immediate;
+  if (argc==5 && std::string_view(argv[1])=="--steady") schedule=Schedule::Default;
+#ifdef __APPLE__
+  if (argc==5 && std::string_view(argv[1])=="--steady-utility") schedule=Schedule::Utility;
+#endif
+  const bool extended=schedule!=Schedule::Immediate ||
+      (argc==5 && std::string_view(argv[1])=="--pressure-long");
+  const bool pressure=extended || (argc==5 && std::string_view(argv[1])=="--pressure");
+  if (pressure) {
+    const std::string_view scenario=argv[2];
+    if (scenario!="normal" && (extended || (scenario!="pause" && scenario!="overload"))) return 2;
+  }
 #ifdef GTRADER_TRACE_SIDECAR_SYNC
   trace=argc==5 && std::string_view(argv[1])=="--sync-trace";
-  if (trace) {
+#endif
+  if (pressure || trace) {
     const auto number=[](std::string_view value,auto& out) {
       const auto end=value.data()+value.size();
       const auto [p,err]=std::from_chars(value.data(),end,out);
@@ -517,20 +719,25 @@ int main(int argc,char** argv) {
     };
     if (!number(argv[3],high) || !number(argv[4],interval) ||
         (high!=4095 && high!=12287 && high!=24575) ||
-        (interval!=80000 && interval!=100000 && interval!=125000) ||
+        (pressure ? (interval<2000 || interval>125000 ||
+                     (std::string_view(argv[2])!="normal" && interval<20000))
+                  : (interval!=80000 && interval!=100000 && interval!=125000)) ||
         (std::string_view(argv[2])=="tail" && (high!=4095 || interval!=125000))) return 2;
   }
-#endif
-  const bool stream=trace || (argc==3 && std::string_view(argv[1])=="--paced");
-  if (!benchmark && !stream && argc!=1) return 2;
+  const bool stream=pressure || trace || (argc==3 && std::string_view(argv[1])=="--paced");
+  const bool crash=argc==2 && std::string_view(argv[1])=="--slot-crash";
+  if (!crash && !benchmark && !stream && argc!=1) return 2;
   char directory[]="/tmp/gtrader-sidecar-flow-XXXXXX";
   assert(::mkdtemp(directory));
   bool ran=false;
-  if (stream) {
+  if (crash) {
+    slot_crash(std::filesystem::path(directory)/"fault");
+    ran=true;
+  } else if (stream) {
     for (auto mode:{"normal","pause","overload","burst","second","tail"}) {
       if (std::string_view(argv[2])!=mode) continue;
       if (!trace && (std::string_view(mode)=="tail" || std::string_view(mode)=="second")) continue;
-      paced(std::filesystem::path(directory)/mode,mode,trace,high,interval);
+      paced(std::filesystem::path(directory)/mode,mode,trace,high,interval,extended,pressure,-1,schedule);
       ran=true;
     }
   } else for (auto mode:{"normal","paused","resuming"}) {
