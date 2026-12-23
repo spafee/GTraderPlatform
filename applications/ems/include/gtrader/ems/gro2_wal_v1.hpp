@@ -23,7 +23,7 @@ namespace gtrader::ems {
 // worker. Construct and destroy on that worker, outside the trading loop.
 // Nested scopes must be destroyed in reverse construction order.
 // The buffer is scratch only. It never carries proof between observations.
-namespace detail { class Gro2HistoryReaderV1; }
+namespace detail { class Gro2HistoryReaderV1; class HistoryVeto; }
 class Gro2VerificationWorkspaceV1 final {
 public:
   static constexpr std::size_t capacity=512*Gro2FrameV1{}.size();
@@ -42,6 +42,11 @@ namespace detail {
 enum class Gro2QuorumPhaseV1 : std::uint8_t { Observe,Prepare,Commit,Other,Count };
 }
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+enum class Gro2RotationPhaseV1 : std::size_t {
+  Seal,Release,Recover,Stage,Commit,Bind,Confirm,Count
+};
+void begin_gro2_rotation_timing_v1() noexcept;
+void finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1 phase) noexcept;
 struct Gro2QuorumTimingV1 {
   std::uint64_t calls{},ns{};
 };
@@ -63,6 +68,9 @@ struct Gro2ReadMetricsV1 {
   // Disjoint subdivisions of quorum_ns, including readback after commit.
   std::array<Gro2QuorumTimingV1,static_cast<std::size_t>(
       detail::Gro2QuorumPhaseV1::Count)> quorum_phases{};
+  // Disjoint elapsed times within a worker's Rotate RPC, including any
+  // nested archive and quorum work. Never add them to those other timers.
+  std::array<std::uint64_t,static_cast<std::size_t>(Gro2RotationPhaseV1::Count)> rotation_ns{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
@@ -70,6 +78,13 @@ struct Gro2WriteMetricsV1 {
   std::uint64_t ready_sync_ns{},unknown_sync_ns{};
 };
 void account_gro2_quorum_transport_v1(detail::Gro2QuorumPhaseV1 phase,std::uint64_t elapsed) noexcept;
+// Storage-worker boundaries only. Unlike gro2_read_metrics_v1, this
+// observation leaves the enclosing sample enabled.
+struct Gro2ArchiveProgressV1 {
+  std::uint64_t archive_bytes_returned{},archive_validation_ns{};
+  std::uint64_t requests{},service_ns{},observe_ns{},prepare_ns{},commit_ns{},observations{};
+};
+[[nodiscard]] Gro2ArchiveProgressV1 gro2_archive_progress_v1() noexcept;
 void reset_gro2_read_metrics_v1() noexcept;
 [[nodiscard]] Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept;
 void reset_gro2_write_metrics_v1() noexcept;
@@ -234,7 +249,7 @@ class Gro2SplitWriterLeaseV1 {
   friend class Gro2WalV1;
   friend class Gro2ContinuationManifestV1;
   static std::optional<Gro2SplitWriterLeaseV1> acquire(
-      const Gro2WriterRetirementV1&,std::span<const std::uint8_t>);
+      const Gro2WriterRetirementV1&,std::span<const std::uint8_t>,bool rehash=false);
   friend std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
       const Gro2WriterRetirementV1&);
   friend std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
@@ -370,6 +385,7 @@ class Gro2WalV1 {
   [[nodiscard]] bool active_read_selected() const noexcept;
   [[nodiscard]] std::optional<ActiveRead> active_read_custody(
       const Gro2ContinuationCutStoreV1& store,std::uint64_t generation) const noexcept;
+  [[nodiscard]] int archive_notification_fd() const noexcept;
   void block_archive_reopen() noexcept;
   void quarantine_archive() noexcept;
   friend class Gro2ContinuationManifestV1;
@@ -449,7 +465,7 @@ struct Gro2ContinuationCutStoreReceiptV1 {
   Gro2ArchiveFileIdV1 file{};
   Gro2ContinuationCutV1 initial{};
   // G2C2 is an opt-in fixed head. Its identity and format must be pinned
-  // by a local witnessed manifest. Never infer the format from file size.
+  // by a witnessed manifest. Never infer the format from file size.
   bool witnessed_tip{};
 };
 
@@ -557,10 +573,17 @@ class Gro2ContinuationManifestV1 {
   [[nodiscard]] bool bind_store(const Gro2ContinuationCutStoreV1& store) const;
   [[nodiscard]] bool can_advance(const Gro2SealedContinuationV1& sealed,
       const Gro2ContinuationCutStoreReceiptV1& next) const;
+  // Only prepares an empty WAL and cut under the caller's leases. Cannot
+  // select the new generation or advance the witness.
+  [[nodiscard]] std::optional<Gro2ContinuationManifestSelectionV1> stage_successor(
+      const Gro2SealedContinuationV1& sealed,
+      std::optional<Gro2ContinuationCutStoreV1>& next_store,
+      std::optional<Gro2WalV1>& next_wal,Gro2WalV1::RotationIndex* reuse) const;
   // The caller holds both cut-store leases and has verified the seal and successor WAL.
   [[nodiscard]] bool commit_successor(Gro2ContinuationManifestSelectionV1 updated,
       const Gro2ContinuationCutStoreV1& previous_store,
-      const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal);
+      const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal,
+      const detail::HistoryVeto* veto=nullptr);
   friend std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
       const Gro2ContinuationChainV1&,const Gro2ContinuationCutStoreV1&);
   static std::optional<Gro2SealedContinuationV1> recover_seal(

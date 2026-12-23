@@ -150,21 +150,33 @@ extern "C" ssize_t pread(int fd,void* bytes,std::size_t count,off_t offset) {
   if (storage_child && count && offset>=0 && ::fstat(fd,&info)==0 &&
       info.st_size>0 && offset<info.st_size) {
     const auto remaining=static_cast<std::uint64_t>(info.st_size-offset);
+    if (offset==232 && count==32 && info.st_size==264 &&
+        ::unlink(fault_marker(::getpid(),info,"receipt-read").data())==0) {
+      errno=EIO;
+      return -1;
+    }
+    // Only a non-final lane can consume this fault on a one-frame prefix
+    // or two-frame seal. A serial fallback reads the entire fixture.
+    if (!offset && count<remaining &&
+        ::unlink(fault_marker(::getpid(),info,"first-lane").data())==0) {
+      errno=EIO;
+      return -1;
+    }
     if (count>=remaining) {
       // Single-request probes in the storage child. A stamp-only change
       // leaves every byte intact, and the next cold opener must still see
       // the veto. Read the witness twice after the first cut / active read:
       // the second one opens the final manifest check before replying.
-      static int retouch=-1;
-      static unsigned witness_reads{};
-      static bool after_wal{};
+      static thread_local int retouch=-1;
+      static thread_local unsigned witness_reads{};
+      static thread_local bool after_wal{};
       const auto worker=::getpid();
       // Only the old cut read AFTER the entire synced WAL has been read
       // may consume these markers. A bad returned byte leaves every stamp
       // unchanged. The disk variant damages the file itself.
-      static bool read_synced_wal{};
+      static thread_local bool read_synced_wal{};
       if (fd==synced_wal) read_synced_wal=true;
-      static int old_cut=-1;
+      static thread_local int old_cut=-1;
       if (read_synced_wal && ::unlink(fault_marker(worker,info,"cut-select").data())==0)
         old_cut=fd;
       if (old_cut>=0 && ::unlink(fault_marker(worker,info,"overwrite").data())==0) {
@@ -259,16 +271,37 @@ extern "C" int fsync(int fd) {
   errno=prior;
   const int result=sync_file(fd);
   const int saved=errno;
-#if defined(__linux__)
+  if (storage_child && result==0 && info.st_size==264 && ::lseek(fd,0,SEEK_CUR)==264) {
+    if (::unlink(fault_marker(::getpid(),info,"receipt-synced").data())==0) ::_exit(84);
+    if (::unlink(fault_marker(::getpid(),info,"receipt-error").data())==0) {
+      errno=EIO;
+      return -1;
+    }
+  }
+#if defined(__linux__) || defined(__APPLE__)
   // The old writer has been destroyed. The successor has just created
   // its own WAL and has not yet been bound to the witness.
-  if (storage_child && result==0 && S_ISDIR(info.st_mode) &&
-      ::faccessat(fd,ems::gro2_continuation_path_v1("routes.gro2",2).c_str(),F_OK,0)==0 &&
-      ::unlink(fault_marker(::getpid(),info,"handoff").data())==0) {
-    const int old=::openat(fd,ems::gro2_continuation_path_v1("routes.gro2",0).c_str(),
-                           O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+  static int prior_segment=-1;
+  const auto rewrite=[](int old) {
     std::uint8_t byte{};
     assert(old>=0 && ::read(old,&byte,1)==1 && ::pwrite(old,&byte,1,0)==1 && ::close(old)==0);
+  };
+  if (storage_child && result==0 && S_ISDIR(info.st_mode) &&
+      ::faccessat(fd,ems::gro2_continuation_path_v1("routes.gro2",2).c_str(),F_OK,0)==0) {
+    const auto open_prior=[&] {
+      return ::openat(fd,ems::gro2_continuation_path_v1("routes.gro2",0).c_str(),
+                      O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+    };
+    if (::unlink(fault_marker(::getpid(),info,"handoff").data())==0) rewrite(open_prior());
+    if (::unlink(fault_marker(::getpid(),info,"hold-prior").data())==0) {
+      prior_segment=open_prior();
+      assert(prior_segment>=0);
+    }
+  }
+  if (storage_child && result==0 && prior_segment>=0 &&
+      ::unlink(fault_marker(::getpid(),info,"manifest-synced").data())==0) {
+    rewrite(prior_segment);
+    prior_segment=-1;
   }
 #endif
   if (storage_child && result==0 &&
@@ -311,7 +344,7 @@ struct Fixture {
   }
 };
 
-Fixture publish(const fs::path& root,ems::Gro2QuorumConfigV1 config={}) {
+Fixture publish(const fs::path& root,ems::Gro2QuorumConfigV1 config={},bool tip=false) {
   assert(fs::create_directory(root));
   const auto source=root/"packed"/"routes.gro2";
   const auto manifest=source.parent_path()/"manifest.g2m";
@@ -323,7 +356,9 @@ Fixture publish(const fs::path& root,ems::Gro2QuorumConfigV1 config={}) {
   assert(retirement);
   const auto initial=[&] {
     ems::Gro2WalV1 active(*retirement,ems::Gro2WalOpenModeV1::CreateNew);
-    return ems::publish_gro2_continuation_cut_store_v1(
+    const auto create=tip ? ems::publish_gro2_witnessed_tip_v1 :
+                            ems::publish_gro2_continuation_cut_store_v1;
+    return create(
         ems::gro2_manifest_cut_path_v1(manifest,0),active);
   }();
   assert(initial);
@@ -378,7 +413,15 @@ void verify_rotation(const Fixture& f) {
            scoped==guarded && store->completion_link_current()==guarded);
     assert(store->append_ready(next)==Ready::Replay);
     assert(store->append_unknown_if_ready(next)==Unknown::SegmentFull);
+    ems::reset_gro2_read_metrics_v1();
     assert(store->rotate() && store->generation()==generation+1);
+    const auto rotation=ems::gro2_read_metrics_v1();
+    std::uint64_t elapsed{};
+    for (const auto ns:rotation.rotation_ns) {
+      assert(ns>0 && ns<=rotation.process_service_ns-elapsed);
+      elapsed+=ns;
+    }
+    assert(rotation.process_requests==1 && rotation.manifest_commits==1);
     assert(store->healthy() && store->retained() && store->process_id()==worker);
     // Both the original token and one transferred across a live rotation
     // must block a new plan. Only the plan lookup may report a negative.
@@ -389,6 +432,7 @@ void verify_rotation(const Fixture& f) {
       assert(store->append_ready(reused)==Ready::Conflict);
     }
     const auto conflicts=ems::gro2_read_metrics_v1();
+    for (const auto ns:conflicts.rotation_ns) assert(ns==0);
     assert(conflicts.plan_misses==2 && !conflicts.token_misses &&
            !conflicts.historical_ready_reads && !conflicts.active_ready_reads);
     const auto saved=store->ready(next.fields[0]);
@@ -1021,7 +1065,210 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
   }
 }
 
+void verify_quorum_tip(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  using Manifest=ems::Gro2ContinuationManifestV1;
+  ems::Gro2QuorumConfigV1 config{cluster,port,{}};
+  assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
+  const auto f=publish(root/"tip",config,true);
+  auto legacy=f.receipt;
+  legacy.initial.witnessed_tip=false;
+  assert(!Manifest::audit_quorum_v1(legacy,f.retirement));
+  verify_rotation(f);
+  const auto tip=ems::gro2_manifest_cut_path_v1(f.receipt.path,2);
+  for (unsigned i=0;i<=2;++i)
+    assert(fs::file_size(ems::gro2_manifest_cut_path_v1(f.receipt.path,i))==120);
+  const auto witness=f.receipt.witness->path;
+  assert(fs::copy_file(tip,root/"old-tip") && fs::copy_file(witness,root/"old-head"));
+  {
+    Store store(f.retirement,f.receipt);
+    assert(store.healthy() && store.append_unknown_if_ready(plan(3))==Unknown::Appended);
+  }
+  assert(fs::file_size(tip)==120 && Manifest::audit_quorum_v1(f.receipt,f.retirement));
+  {
+    Store cold(f.retirement,f.receipt);
+    assert(cold.healthy() && cold.unknown(3)==true);
+  }
+  // Restore a coherent older generation-2 frontier in place. The manifest,
+  // sealed history and all file identities remain unchanged.
+  fs::resize_file(f.active(2),0);
+  for (const auto& path:{tip,witness}) {
+    struct stat before{},after{};
+    assert(::stat(path.c_str(),&before)==0);
+    const auto old=root/(path==tip ? "old-tip" : "old-head");
+    const int fd=::open(path.c_str(),O_WRONLY|O_NOFOLLOW);
+    const int src=::open(old.c_str(),O_RDONLY|O_NOFOLLOW);
+    std::array<char,232> bytes{};
+    assert(fd>=0 && src>=0 && before.st_size==(path==tip ? 120 : 232) &&
+           ::read(src,bytes.data(),bytes.size())==before.st_size &&
+           ::write(fd,bytes.data(),before.st_size)==before.st_size &&
+           ::fsync(fd)==0 && ::close(src)==0 && ::close(fd)==0 &&
+           ::stat(path.c_str(),&after)==0 && after.st_ino==before.st_ino);
+  }
+  assert(!Manifest::audit_quorum_v1(f.receipt,f.retirement));
+  Store blocked(f.retirement,f.receipt);
+  assert(!blocked.healthy() && !blocked.retained());
+}
+
+void verify_quorum_readers(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  for (const std::string_view test:{"source","copy","sealed"}) {
+    ems::Gro2QuorumConfigV1 config{cluster,port,{}};
+    assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
+    const auto f=publish(root/("readers-"+std::string(test)),config,true);
+    {
+      Store worker(f.retirement,f.receipt,true);
+      assert(worker.healthy() && worker.append_unknown_if_ready(plan(1))==Unknown::Appended &&
+             worker.append_ready(plan(2))==Ready::Appended && worker.rotate());
+      auto target=f.active(0);
+      if (test=="source") target=f.retirement.snapshot.source_path;
+      if (test=="copy") target=f.retirement.snapshot.archive.path/"0.gro2";
+      Fault fault(worker.process_id(),target,"first-lane");
+      assert(!worker.healthy() && fault.consumed() && !worker.retained());
+    }
+    // Changing execution policy on restart cannot escape the fault.
+    Store serial(f.retirement,f.receipt);
+    assert(!serial.healthy() && !ems::Gro2ContinuationManifestV1::audit_quorum_v1(
+        f.receipt,f.retirement));
+  }
+}
+
+void verify_reserved_worker(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  using Manifest=ems::Gro2ContinuationManifestV1;
+  for (const std::string_view phase:{"drop-reply","receipt-synced","receipt-error","receipt-read",
+                                    "old-proof","old-local","late-pread","clean"}) {
+    ems::Gro2QuorumConfigV1 config{cluster,port,{}};
+    config.reserved_append=true;
+    assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
+    const auto f=publish(root/("reserved-"+std::string(phase)),config,true);
+    const auto witness=f.receipt.witness->path;
+    assert(fs::file_size(witness)==264);
+    {
+      auto wrong=f.retirement;
+      wrong.snapshot.quorum.reserved_append=false;
+      assert(!Manifest::audit_quorum_v1(f.receipt,wrong));
+      Store unsupported(f.retirement,f.receipt,false);
+      assert(!unsupported.healthy());
+    }
+    {
+      Store writer(f.retirement,f.receipt,true);
+      assert(writer.healthy() && writer.append_unknown_if_ready(plan(1))==Unknown::Appended &&
+             writer.append_ready(plan(2))==Ready::Appended && writer.rotate() &&
+             writer.generation()==1 && writer.append_unknown_if_ready(plan(2))==Unknown::Appended);
+    }
+    const auto cut=ems::gro2_manifest_cut_path_v1(f.receipt.path,1);
+    const auto old=f.receipt.path.parent_path();
+    assert(fs::copy_file(witness,old/"saved-head") && fs::copy_file(cut,old/"saved-cut"));
+    {
+      Store writer(f.retirement,f.receipt,true);
+      assert(writer.healthy() && writer.unknown(2)==true);
+      if (phase=="old-proof" || phase=="old-local" || phase=="clean") {
+        assert(writer.append_ready(plan(3))==Ready::Appended);
+      } else {
+        const bool late=phase=="late-pread";
+        Fault fault(writer.process_id(),late ? f.active(0) : witness,phase.data(),
+                    late ? witness : fs::path{});
+        assert(writer.append_ready(plan(3))==Ready::IoError && !writer.healthy());
+      }
+    }
+    if (phase=="old-local" || phase=="old-proof") {
+      const auto restore=[](const fs::path& src,const fs::path& dst,off_t offset) {
+        const int from=::open(src.c_str(),O_RDONLY|O_NOFOLLOW);
+        const int to=::open(dst.c_str(),O_RDWR|O_NOFOLLOW);
+        struct stat info{};
+        assert(from>=0 && to>=0 && ::fstat(from,&info)==0 && info.st_size>offset);
+        std::array<char,264> data{};
+        const auto n=info.st_size-offset;
+        assert(n<=264 && ::pread(from,data.data(),n,offset)==n &&
+               ::pwrite(to,data.data(),n,offset)==n && ::fsync(to)==0 &&
+               ::close(to)==0 && ::close(from)==0);
+      };
+      if (phase=="old-local") {
+        fs::resize_file(f.active(1),frame_size);
+        restore(old/"saved-cut",cut,0);
+      }
+      restore(old/"saved-head",witness,phase=="old-local" ? 0 : 232);
+    }
+    const bool complete=phase=="receipt-synced" || phase=="clean";
+    assert(Manifest::audit_quorum_v1(f.receipt,f.retirement).has_value()==complete);
+    Store cold(f.retirement,f.receipt,true);
+    assert(cold.healthy()==complete);
+    if (complete) {
+      assert(cold.unknown(3)==false && cold.rotate() && cold.generation()==2 &&
+             cold.append_unknown_if_ready(plan(3))==Unknown::Appended && cold.healthy());
+    } else assert(!cold.retained());
+  }
+}
+
+void verify_idle_notice(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  for (const std::string_view which:{"source","copy","oldest","latest","marker","interrupted",
+                                     "handoff","manifest-synced"}) {
+    ems::Gro2QuorumConfigV1 config{cluster,port,{}};
+    config.reserved_append=true;
+    assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
+    const auto f=publish(root/("idle-notice-"+std::string(which)),config,true);
+    {
+      Store writer(f.retirement,f.receipt,true);
+      assert(writer.healthy() && writer.append_unknown_if_ready(plan(1))==Unknown::Appended);
+      assert(writer.append_ready(plan(2))==Ready::Appended && writer.rotate());
+      assert(writer.append_unknown_if_ready(plan(2))==Unknown::Appended);
+      assert(writer.append_ready(plan(3))==Ready::Appended);
+      if (which=="handoff" || which=="manifest-synced") {
+        const auto contents=[](const fs::path& file) {
+          std::ifstream input(file,std::ios::binary);
+          assert(input);
+          return std::string(std::istreambuf_iterator<char>(input),{});
+        };
+        const auto before=contents(f.receipt.path);
+        const auto witness=contents(f.receipt.witness->path);
+        const auto dir=f.active(0).parent_path();
+        if (which=="handoff") {
+          Fault fault(writer.process_id(),dir,"handoff");
+          assert(!writer.rotate() && fault.consumed());
+          assert(contents(f.receipt.path)==before);
+        } else {
+          Fault fault(writer.process_id(),f.receipt.path,"manifest-synced",dir,"hold-prior");
+          assert(!writer.rotate() && fault.consumed());
+          assert(contents(f.receipt.path).size()>before.size());
+        }
+        assert(contents(f.receipt.witness->path)==witness);
+      } else {
+        assert(writer.rotate() && writer.append_unknown_if_ready(plan(3))==Unknown::Appended);
+        auto path=f.active(0);
+        if (which=="source") path=f.retirement.snapshot.source_path;
+        if (which=="copy") path=f.retirement.snapshot.archive.path/"0.gro2";
+        if (which=="latest") path=f.active(1);
+        if (which=="marker") path+=".g2r";
+        std::optional<gtrader::runtime::RetirementPublicationFenceV1> publication;
+        if (which=="interrupted") publication.emplace();
+        assert(writer.healthy() && writer.publication_current());
+        // No RPC after this write. A byte comparison on restart alone cannot
+        // distinguish the event from an untouched, healthy history.
+        if (which=="source" || which=="copy" || which=="marker") {
+          const struct timespec stamp[2]{{0,UTIME_OMIT},{1,0}};
+          assert(::utimensat(AT_FDCWD,path.c_str(),stamp,AT_SYMLINK_NOFOLLOW)==0);
+        } else {
+          const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+          std::uint8_t byte{};
+          assert(fd>=0 && ::pread(fd,&byte,1,0)==1 && ::pwrite(fd,&byte,1,0)==1 &&
+                 ::fsync(fd)==0 && ::close(fd)==0);
+        }
+        const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(4);
+        while (writer.publication_current() && std::chrono::steady_clock::now()<end)
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(!writer.publication_current() && !writer.completion_link_current());
+        if (publication) assert(::kill(writer.process_id(),SIGKILL)==0);
+      }
+    }
+    assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(f.receipt,f.retirement));
+    Store cold(f.retirement,f.receipt,true);
+    assert(!cold.healthy() && !cold.retained());
+  }
+}
+
 void verify_quorum_errors(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  verify_idle_notice(root,port,cluster);
+  verify_reserved_worker(root,port,cluster);
+  verify_quorum_readers(root,port,cluster);
+  verify_quorum_tip(root,port,cluster);
   verify_tiered_history(root,port,cluster);
   {
     ems::Gro2QuorumConfigV1 config{cluster,port,{}};
@@ -1030,11 +1277,12 @@ void verify_quorum_errors(const fs::path& root,std::uint64_t port,std::uint64_t 
     verify_rotation(f);
     verify_worker_death(f);
   }
+  for (const bool tip:{false,true})
   for (const std::string_view test:{"source","copy","oldest","seal","prepared",
                                     "late-ready","late-unknown"}) {
     ems::Gro2QuorumConfigV1 config{cluster,port,{}};
     assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
-    const auto f=publish(root/test,config);
+    const auto f=publish(root/((tip ? "tip-" : "")+std::string(test)),config,tip);
     verify_rotation(f);
     const bool late=test=="late-ready" || test=="late-unknown";
     {
@@ -1091,6 +1339,18 @@ int main(int argc,char** argv) {
   }
   assert(argc==1);
   const auto fixture=publish(root/"rotations");
+  {
+    // A local process cannot select quorum-only G2M2. Dropping the
+    // caller's requirement would admit this otherwise valid G2M1 fixture.
+    auto wrong=fixture.receipt;
+    wrong.initial.witnessed_tip=true;
+    Store refused(fixture.retirement,wrong);
+    assert(!refused.healthy() && !refused.retained());
+  }
+  {
+    Store unsupported(fixture.retirement,fixture.receipt,true);
+    assert(!unsupported.healthy() && !unsupported.retained());
+  }
   verify_rotation(fixture);
   verify_faults(fixture);
   verify_worker_death(fixture);

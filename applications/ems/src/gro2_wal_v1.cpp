@@ -87,6 +87,9 @@ std::atomic<std::uint64_t> gro2_bytes_written{};
 std::atomic<std::uint64_t> gro2_durable_syncs{};
 std::atomic<std::uint64_t> gro2_file_growth_bytes{};
 std::atomic<std::uint64_t> gro2_write_measurement_errors{};
+std::array<std::atomic<std::uint64_t>,static_cast<std::size_t>(
+    Gro2RotationPhaseV1::Count)> gro2_rotation_ns{};
+thread_local std::optional<std::chrono::steady_clock::time_point> rotation_start;
 std::atomic<std::uint64_t> gro2_process_roundtrip_ns{};
 std::atomic<std::uint64_t> gro2_process_service_ns{};
 std::atomic<std::uint64_t> gro2_quorum_ns{};
@@ -542,12 +545,13 @@ std::optional<WriterRetirementImage> writer_retirement_image(
   }
   const auto& quorum=snapshot.quorum;
   if (quorum!=Gro2QuorumConfigV1{}) {
-    if (snapshot.witness_path.empty() || quorum.reserved_append || !detail::Gro2QuorumHeadV1::valid(quorum))
+    if (snapshot.witness_path.empty() || !detail::Gro2QuorumHeadV1::valid(quorum))
       return std::nullopt;
     binding.insert(binding.end(),{'G','2','Q','1'});
     append_archive_integer(binding,quorum.cluster_id);
     append_archive_integer(binding,quorum.port);
     binding.insert(binding.end(),quorum.nonce.begin(),quorum.nonce.end());
+    if (quorum.reserved_append) binding.insert(binding.end(),{'G','2','W','6'});
     if (quorum.archive_window_ms) {
       binding.insert(binding.end(),{'G','2','W','5'});
       append_archive_integer(binding,quorum.archive_window_ms);
@@ -555,7 +559,7 @@ std::optional<WriterRetirementImage> writer_retirement_image(
   }
   std::array<std::uint8_t,32> hash;
   if (!runtime::plugin_sha256_bytes_v1(binding,hash)) return std::nullopt;
-  const auto version=quorum.archive_window_ms ? '5' : quorum.cluster_id ? '4' :
+  const auto version=quorum.reserved_append ? '6' : quorum.archive_window_ms ? '5' : quorum.cluster_id ? '4' :
       !snapshot.witness_path.empty() ? '3' : (explicit_limit ? '2' : '1');
   WriterRetirementImage image{'G','2','W',static_cast<std::uint8_t>(version)};
   std::copy(hash.begin(),hash.end(),image.begin()+8);
@@ -598,6 +602,19 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
 } // namespace
 
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+void begin_gro2_rotation_timing_v1() noexcept {
+  rotation_start=std::chrono::steady_clock::now();
+}
+
+void finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1 phase) noexcept {
+  if (!rotation_start) return; // Standalone recovery has no Rotate RPC.
+  const auto now=std::chrono::steady_clock::now();
+  const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(now-*rotation_start);
+  gro2_rotation_ns[static_cast<std::size_t>(phase)].fetch_add(ns.count(),std::memory_order_relaxed);
+  if (phase==Gro2RotationPhaseV1::Confirm) rotation_start.reset();
+  else rotation_start=now;
+}
+
 void account_gro2_quorum_transport_v1(detail::Gro2QuorumPhaseV1 phase,
                                        std::uint64_t elapsed) noexcept {
   if (gro2_read_metrics_enabled.load(std::memory_order_relaxed)) {
@@ -608,6 +625,18 @@ void account_gro2_quorum_transport_v1(detail::Gro2QuorumPhaseV1 phase,
       gro2_quorum_phases[i].ns.fetch_add(elapsed,std::memory_order_relaxed);
     }
   }
+}
+
+Gro2ArchiveProgressV1 gro2_archive_progress_v1() noexcept {
+  constexpr auto order=std::memory_order_relaxed;
+  using Phase=detail::Gro2QuorumPhaseV1;
+  const auto phase=[](Phase value) -> const QuorumTiming& {
+    return gro2_quorum_phases[static_cast<std::size_t>(value)];
+  };
+  return {gro2_archive_bytes_returned.load(order),gro2_archive_validation_ns.load(order),
+          gro2_process_requests.load(order),gro2_process_service_ns.load(order),
+          phase(Phase::Observe).ns.load(order),phase(Phase::Prepare).ns.load(order),
+          phase(Phase::Commit).ns.load(order),phase(Phase::Observe).calls.load(order)};
 }
 
 void reset_gro2_read_metrics_v1() noexcept {
@@ -624,6 +653,8 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_witness_checks.store(0,std::memory_order_relaxed);
   gro2_witness_bytes.store(0,std::memory_order_relaxed);
   gro2_witness_syncs.store(0,std::memory_order_relaxed);
+  rotation_start.reset();
+  for (auto& ns:gro2_rotation_ns) ns.store(0,std::memory_order_relaxed);
   gro2_manifest_commits.store(0,std::memory_order_relaxed);
   gro2_manifest_precheck_ns.store(0,std::memory_order_relaxed);
   gro2_manifest_encode_write_ns.store(0,std::memory_order_relaxed);
@@ -685,6 +716,8 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
           gro2_tiered_checks.load(std::memory_order_relaxed),
           gro2_audit_runs.load(std::memory_order_relaxed),
           gro2_audit_payload_bytes.load(std::memory_order_relaxed)};
+  for (std::size_t i=0;i<gro2_rotation_ns.size();++i)
+    result.rotation_ns[i]=gro2_rotation_ns[i].load(std::memory_order_relaxed);
   for (std::size_t i=0;i<gro2_quorum_phases.size();++i)
     result.quorum_phases[i]={gro2_quorum_phases[i].calls.load(std::memory_order_relaxed),
                             gro2_quorum_phases[i].ns.load(std::memory_order_relaxed)};
@@ -729,6 +762,8 @@ void account_gro2_process_io_v1(const Gro2ReadMetricsV1& reads,
     gro2_cut_store_verify_ns.fetch_add(reads.cut_store_verify_ns,order);
     gro2_archive_compare_bytes.fetch_add(reads.archive_compare_bytes,order);
     gro2_archive_compare_ns.fetch_add(reads.archive_compare_ns,order);
+    for (std::size_t i=0;i<gro2_rotation_ns.size();++i)
+      gro2_rotation_ns[i].fetch_add(reads.rotation_ns[i],order);
     gro2_manifest_commits.fetch_add(reads.manifest_commits,order);
     gro2_manifest_precheck_ns.fetch_add(reads.manifest_precheck_ns,order);
     gro2_manifest_encode_write_ns.fetch_add(reads.manifest_encode_write_ns,order);
@@ -1035,6 +1070,14 @@ class Gro2StorageWitnessV1 {
   using Digest=std::array<std::uint8_t,32>;
   using Image=std::array<std::uint8_t,232>;
   Gro2StorageWitnessReceiptV1 receipt_;
+  using Reserved=detail::Gro2ReservedAppendV1;
+  std::unique_ptr<Reserved> reservation_;
+  const bool reserved_;
+  Digest proof_{};
+  std::optional<Image> predecessor_;
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+  std::optional<runtime::Sha256PrefixV1> projected_;
+#endif
   Digest root_{},tip_{};
   Gro2ContinuationCutV1 cut_;
   std::uint64_t generation_{};
@@ -1077,30 +1120,99 @@ class Gro2StorageWitnessV1 {
   }
 
   bool verify(const Image& expected) const noexcept {
-    const bool match=custodied_file_matches(file_.get(),receipt_.path,receipt_.file,expected);
+    const auto suffix=reserved_ ? std::span<const std::uint8_t>(proof_) :
+                                  std::span<const std::uint8_t>{};
+    const bool match=custodied_file_matches(file_.get(),receipt_.path,receipt_.file,expected,
+                                            false,suffix);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     if (match && gro2_read_metrics_enabled.load(std::memory_order_relaxed)) {
       gro2_witness_checks.fetch_add(1,std::memory_order_relaxed);
-      gro2_witness_bytes.fetch_add(expected.size(),std::memory_order_relaxed);
+      gro2_witness_bytes.fetch_add(expected.size()+suffix.size(),std::memory_order_relaxed);
     }
 #endif
     return match;
   }
 
+  // This accumulator predicts a candidate only. The WAL maintains its own
+  // digest after syncing and comparing the frame. A mismatch poisons both.
+  bool reserve_frame(std::span<const std::uint8_t> prefix,
+                     std::span<const std::uint8_t> frame) noexcept try {
+    if (!reservation_ || predecessor_ || prefix.size()!=cut_.active.byte_cut ||
+        frame.size()!=kFrameBytes || prefix.size()>=kMaxSegmentFrames*kFrameBytes) return false;
+    auto next=cut_;
+    next.active.byte_cut+=frame.size();
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+    if (!projected_) {
+      projected_.emplace();
+      if (!prefix.empty() && !projected_->append(prefix)) return false;
+    }
+    Digest prior{};
+    if (projected_->size()!=prefix.size() ||
+        (!prefix.empty() && !projected_->snapshot(prefix.size(),prior)) ||
+        prior!=cut_.active.sha256 || !projected_->append(frame) ||
+        !projected_->snapshot(next.active.byte_cut,next.active.sha256)) return false;
+    const auto expected=image(tip_,generation_,next);
+    if (!expected || !reservation_->reserve_bound(bytes_,frame,*expected)) return false;
+#else
+    std::vector<std::uint8_t> proposed(prefix.begin(),prefix.end());
+    proposed.insert(proposed.end(),frame.begin(),frame.end());
+    if (!runtime::plugin_sha256_bytes_v1(proposed,next.active.sha256)) return false;
+    const auto expected=image(tip_,generation_,next);
+    if (!expected || !reservation_->reserve(bytes_,proposed,*expected)) return false;
+#endif
+    predecessor_=bytes_;
+    return true;
+  } catch (...) { return false; }
+
   bool replace(const Digest& tip,std::uint64_t generation,
                const Gro2ContinuationCutV1& cut) noexcept {
     const auto next=image(tip,generation,cut);
     if (!next || !current()) return false;
+    const bool rotating=generation!=generation_;
+    if (reserved_ && (!reservation_ || (rotating ? predecessor_.has_value() :
+        (!predecessor_ || *predecessor_!=bytes_)))) return false;
     // Latch uncertainty before the first byte can reach the witness.
     failed_=true;
+    if (reserved_ && rotating) proof_={};
     if (::lseek(file_.get(),0,SEEK_SET)!=0 ||
         !runtime::journal_write_exact_v1(file_.get(),next->data(),next->size()) ||
+        (reserved_ && rotating && !runtime::journal_write_exact_v1(
+             file_.get(),proof_.data(),proof_.size())) ||
         ::fsync(file_.get())!=0 || !verify(*next)) return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     if (gro2_read_metrics_enabled.load(std::memory_order_relaxed))
       gro2_witness_syncs.fetch_add(1,std::memory_order_relaxed);
 #endif
-    if (quorum_) {
+    if (reserved_) {
+      if (rotating) {
+        if (!reservation_->commit_rotation(bytes_,*next)) return false;
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+        projected_.reset();
+#endif
+      } else {
+        // Release only after WAL, selected cut and witness are durable.
+        // A prior receipt left on disk cannot satisfy the new reservation.
+        const auto ticket=reservation_->release(*next);
+        if (!ticket || !verify(*next)) return false;
+        proof_=*ticket;
+        Digest observed{};
+        if (::lseek(file_.get(),next->size(),SEEK_SET)!=static_cast<off_t>(next->size()) ||
+            !runtime::journal_write_exact_v1(file_.get(),proof_.data(),proof_.size()) ||
+            ::fsync(file_.get())!=0 || !read_at(file_.get(),next->size(),observed) ||
+            observed!=proof_ || !verify(*next)) {
+          // Even a reported sync failure may have written the complete
+          // receipt. Veto a subsequent clean-looking reopen at the authority.
+          quarantine();
+          return false;
+        }
+        if (!reservation_->confirm(observed)) return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+        if (gro2_read_metrics_enabled.load(std::memory_order_relaxed))
+          gro2_witness_syncs.fetch_add(1,std::memory_order_relaxed);
+#endif
+        predecessor_.reset();
+      }
+    } else if (quorum_) {
       const auto change=generation==generation_ ? Head::Change::Append : Head::Change::Rotate;
       if (!can_advance() || !quorum_->commit(change,bytes_,*next)) return false;
       // Read back an append before retain_current_cut's final full scan.
@@ -1119,13 +1231,16 @@ public:
   // reconstruct an expected head from a witness read or repair it on open.
   Gro2StorageWitnessV1(const Gro2StorageWitnessReceiptV1& receipt,
       const Digest& root,const Digest& tip,std::uint64_t generation,
-      const Gro2ContinuationCutV1& cut,ScopedDescriptor& file,bool create)
-      :receipt_(receipt),root_(root),tip_(tip),cut_(cut),generation_(generation),
+      const Gro2ContinuationCutV1& cut,ScopedDescriptor& file,bool create,bool reserved)
+      :receipt_(receipt),reserved_(reserved),root_(root),tip_(tip),cut_(cut),generation_(generation),
        file_(file.release()) {
     const auto initial=image(tip,generation,cut);
     if (!initial || file_.get()<0) return;
+    // The suffix is an untrusted candidate until open checks its commitment.
+    if (reserved_ && !create && !read_at(file_.get(),initial->size(),proof_)) return;
     if (create && (!runtime::journal_write_exact_v1(
            file_.get(),initial->data(),initial->size()) ||
+         (reserved_ && !runtime::journal_write_exact_v1(file_.get(),proof_.data(),proof_.size())) ||
          ::fsync(file_.get())!=0 || !sync_parent(receipt_.path))) return;
     if (!verify(*initial) || (!create && (::fsync(file_.get())!=0 || !verify(*initial))))
       return;
@@ -1134,30 +1249,54 @@ public:
   }
 
   std::uint64_t provision(const Gro2QuorumConfigV1& config) {
+    if (reserved_) {
+      auto head=Reserved::loopback(config,root_);
+      return head && current() ? head->create(bytes_) : 0;
+    }
     auto head=Head::loopback(config,root_);
     return head && current() ? head->create(bytes_) : 0;
   }
   bool attach(const Gro2QuorumConfigV1& config,std::uint64_t creation,bool writer) {
+    if (reserved_) {
+      reservation_=Reserved::loopback(config,root_);
+      return reservation_ && current() && reservation_->open(creation,bytes_,proof_,writer) && current();
+    }
     quorum_=Head::loopback(config,root_);
     return quorum_ && current() && quorum_->open(creation,bytes_,writer) && current();
   }
-  bool quorum_current() const noexcept { return quorum_ && quorum_->current(); }
+  bool quorum_current() const noexcept {
+    return reserved_ ? reservation_ && reservation_->current() : quorum_ && quorum_->current();
+  }
   std::uint64_t transactions() const noexcept {
+    if (reservation_) return reservation_->transactions();
     return quorum_ ? quorum_->transactions() : 0;
   }
   void audit_until(std::chrono::steady_clock::time_point deadline) noexcept {
     archive_deadline_=deadline;
   }
-  bool prepare(Head::Change action,std::span<const std::uint8_t> frame) noexcept {
+  bool prepare(Head::Change action,std::span<const std::uint8_t> frame,
+               std::span<const std::uint8_t> prefix={}) noexcept {
+    if (reserved_) {
+      if (reservation_ && current() && (action==Head::Change::Append ?
+          reserve_frame(prefix,frame) : frame.empty() && reservation_->prepare_rotation(bytes_)))
+        return true;
+      failed_=true;
+      return false;
+    }
     if (!quorum_) return true;
     if (current() && can_advance() && quorum_->prepare(action,frame) && can_advance()) return true;
     failed_=true;
     return false;
   }
   void block_reopen() noexcept {
+    if (reservation_) reservation_->block_reopen();
     if (quorum_) quorum_->block_reopen();
   }
   void quarantine() noexcept {
+    if (reservation_) {
+      failed_=true;
+      reservation_->quarantine();
+    }
     if (quorum_) {
       failed_=true;
       quorum_->quarantine();
@@ -1173,9 +1312,14 @@ public:
       return !failed_ && verify_selected(cut_);
     return current() && verify_selected(cut_);
   }
-  bool selects_local(const Gro2ContinuationCutStoreV1* store,
-                     const Gro2ContinuationCutV1& expected) const noexcept {
-    return !quorum_ && selected_ && matches(expected) && selected_()==store;
+  bool selects_tip(const Gro2ContinuationCutStoreV1* store,
+                     const Gro2ContinuationCutV1& expected,bool advancing) const noexcept {
+    // The serialized writer must hold the acknowledged intent for this
+    // predecessor. Commit still compares the remote revision after readback.
+    if (advancing && reserved_ && (!reservation_ || !predecessor_ || *predecessor_!=bytes_ ||
+        !reservation_->pending_append())) return false;
+    return (!advancing || !quorum_ || quorum_->prepared_append(bytes_)) &&
+           selected_ && matches(expected) && selected_()==store;
   }
   bool append_entry(bool active) const noexcept {
     if (!active) return retained();
@@ -1224,7 +1368,8 @@ public:
 // after a torn write. The independent witness advances only after readback.
 bool Gro2ContinuationCutStoreV1::retain_tip(const Gro2ContinuationCutV1& cut) {
   const auto guard=tip_guard_.lock();
-  if (!guard || !guard->selects_local(this,latest_) || !bytes_match() ||
+  const bool advancing=!same_cut(latest_,cut);
+  if (!guard || !guard->selects_tip(this,latest_,advancing) || !bytes_match() ||
       !same_cut_segment(latest_,cut)) return false;
   if (same_cut(latest_,cut)) return true;
   if (cut.active.byte_cut!=latest_.active.byte_cut+kFrameBytes) return false;
@@ -1233,7 +1378,7 @@ bool Gro2ContinuationCutStoreV1::retain_tip(const Gro2ContinuationCutV1& cut) {
   failed_=true;
   if (::lseek(descriptor_,0,SEEK_SET)!=0 ||
       !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
-      ::fsync(descriptor_)!=0 || !guard->selects_local(this,latest_) ||
+      ::fsync(descriptor_)!=0 || !guard->selects_tip(this,latest_,true) ||
       !verify_cut_bytes(descriptor_,receipt_,*encoded))
     return false;
   std::copy(encoded->begin(),encoded->end(),bytes_.begin());
@@ -1262,7 +1407,7 @@ struct Gro2WalV1::ActiveContinuation {
     HistoryImages images{};
     std::vector<std::uint8_t> scratch{};
     template<class Replay>
-    [[nodiscard]] bool restore(std::uint64_t base,std::size_t generation,
+    [[nodiscard]] bool restore(int source,std::uint64_t base,std::size_t generation,
                                HistoryImages* prior,const Replay& replay);
     [[nodiscard]] bool verify(int source,const std::filesystem::path& path,
         Gro2ArchiveFileIdV1 marker,const ContinuationActivationImage& activation,
@@ -1303,6 +1448,8 @@ struct Gro2WalV1::RotationIndex {
   std::vector<SealedGeneration> history;
   HistoryImages images;
   std::array<std::uint8_t,32> manifest_tip;
+  // The retired queue can only veto this particular live transfer.
+  std::optional<detail::HistoryVeto> veto;
 };
 
 struct Gro2WalV1::HistoricalFrameCapture {
@@ -1729,6 +1876,27 @@ bool verify_packed_prefix(const Gro2SegmentArchiveV1& archive,
       [](std::size_t,std::span<const std::uint8_t>) { return true; });
 }
 
+bool archive_digest_matches(const Gro2ArchiveSegmentV1& segment,
+                            std::span<const std::uint8_t> bytes) noexcept {
+  std::array<std::uint8_t,32> digest;
+  bool hashed{};
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
+  const auto hash_start=measure ? std::chrono::steady_clock::now() :
+                                 std::chrono::steady_clock::time_point{};
+#endif
+  hashed=runtime::plugin_sha256_bytes_v1(bytes,digest);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (measure) {
+    const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-hash_start).count();
+    if (elapsed>0) gro2_archive_hash_ns.fetch_add(
+        static_cast<std::uint64_t>(elapsed),std::memory_order_relaxed);
+  }
+#endif
+  return hashed && digest==segment.sha256;
+}
+
 template<class VisitPart,class AfterContent>
 bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
     VisitPart visit,AfterContent after_content,HistoryCustody* custody=nullptr,
@@ -1783,24 +1951,7 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
       continue;
     }
     const auto segment_matches=[&](std::span<const std::uint8_t> bytes) {
-      std::array<std::uint8_t,32> digest;
-      bool hashed{};
-#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-      const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
-      const auto hash_start=measure ? std::chrono::steady_clock::now() :
-                                     std::chrono::steady_clock::time_point{};
-#endif
-      hashed=runtime::plugin_sha256_bytes_v1(bytes,digest);
-#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-      if (measure) {
-        const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now()-hash_start).count();
-        if (elapsed>0) gro2_archive_hash_ns.fetch_add(
-            static_cast<std::uint64_t>(elapsed),std::memory_order_relaxed);
-      }
-#endif
-      return hashed &&
-             digest==segment.sha256 && visit(cut-remaining,bytes);
+      return archive_digest_matches(segment,bytes) && visit(cut-remaining,bytes);
     };
     if (!read_archive_file(directory.get(),name.c_str(),segment.file,
                            scratch.first(length),snapshots[index],
@@ -2116,6 +2267,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   }
   using Mode=Gro2HistoryVerifierV1::Mode;
   const auto mode_for_history=!snapshot.quorum.cluster_id ? Mode::Full :
+      snapshot.quorum.reserved_append ? Mode::NotifiedFull :
       snapshot.quorum.archive_window_ms ? Mode::Patrol : Mode::WatchedFull;
   // Construct in place. Neither the observation nor its generation can move.
   continuation_.reset(new ActiveContinuation{
@@ -2124,6 +2276,10 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
       std::move(*lease),marker_id,active_id,activation,base,capacity});
   descriptor_=file.release();
   recover(cutoff,index);
+}
+
+int Gro2WalV1::archive_notification_fd() const noexcept {
+  return continuation_ ? continuation_->history.verifier.notification_fd() : -1;
 }
 
 void Gro2WalV1::block_archive_reopen() noexcept {
@@ -2337,7 +2493,15 @@ std::optional<Gro2SealedContinuationV1> Gro2ContinuationManifestV1::recover_seal
   if (!cut) return std::nullopt;
   const auto& retirement=chain.retirement;
   const auto& snapshot=retirement.snapshot;
-  const auto lease=acquire_gro2_split_writer_v1(retirement);
+  // Only a live, single-segment packed handoff can lend a reference.
+  // Rehash it against the catalog in this lease and independently read
+  // both files in full. Cold recovery still obtains its own reference.
+  using View=std::span<const std::uint8_t>;
+  const View prefix=reuse ? View(reuse->images.prefix) : View{};
+  const bool paired=history_reader && !prefix.empty() && !snapshot.continuation_bytes &&
+      snapshot.archive.packed_bytes && snapshot.archive.segments.size()==1;
+  const auto lease=paired ? Gro2SplitWriterLeaseV1::acquire(retirement,prefix,true)
+                          : acquire_gro2_split_writer_v1(retirement);
   const auto image=lease ? writer_retirement_image(snapshot) : std::nullopt;
   if (!image) return std::nullopt;
   const auto parent=snapshot.source_path.parent_path();
@@ -2359,8 +2523,6 @@ std::optional<Gro2SealedContinuationV1> Gro2ContinuationManifestV1::recover_seal
   // The initial lease independently verifies both physical prefix copies
   // against the archive digest. After fsync and on successor acquisition,
   // compare every byte again against the manifest-bound reference.
-  using View=std::span<const std::uint8_t>;
-  const View prefix=reuse ? View(reuse->images.prefix) : View{};
   const auto prior=[&]() -> View { return reuse ? View(reuse->images.seals) : View{}; };
   const auto width=active_frame_limit(snapshot)*kFrameBytes;
   const auto old=prior().size();
@@ -2578,7 +2740,8 @@ std::optional<Gro2ContinuationManifestReceiptV1> publish_gro2_continuation_manif
       !manifest_root_binding(retirement)) return std::nullopt;
   if (witness_path!=retirement.snapshot.witness_path) return std::nullopt;
   const bool witnessed=!witness_path.empty();
-  if (initial.witnessed_tip && (!witnessed || retirement.snapshot.quorum.cluster_id))
+  if (retirement.snapshot.quorum.reserved_append && !initial.witnessed_tip) return std::nullopt;
+  if (initial.witnessed_tip && (!witnessed || retirement.snapshot.quorum.archive_window_ms))
     return std::nullopt;
   if (witnessed && (!retirement.snapshot.archive.packed_bytes ||
       !valid_checkpoint_path(witness_path) ||
@@ -2610,7 +2773,7 @@ std::optional<Gro2ContinuationManifestReceiptV1> publish_gro2_continuation_manif
   if (witnessed) {
     ManifestDigest tip;
     std::copy_n(encoded->begin()+kManifestDigestOffset,tip.size(),tip.begin());
-    witness.emplace(*receipt.witness,*root,tip,0,*cut,guard,true);
+    witness.emplace(*receipt.witness,*root,tip,0,*cut,guard,true,retirement.snapshot.quorum.reserved_append);
     if (!witness->current()) return std::nullopt;
   }
   if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
@@ -2638,7 +2801,8 @@ Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
   if (runtime::HotPathIoScopeV1::active()) return;
   const auto& root=selection_.chain.retirement;
   const auto& config=root.snapshot.quorum;
-  if (receipt_.initial.witnessed_tip && (!receipt_.witness || config.cluster_id)) return;
+  if (config.reserved_append && !receipt_.initial.witnessed_tip) return;
+  if (receipt_.initial.witnessed_tip && (!receipt_.witness || config.archive_window_ms)) return;
   // A G2W4 receipt is never usable by an ordinary local writer. The only
   // non-worker opener is a scoped audit which cannot return an active handle.
   if (bool(config.cluster_id)!=bool(receipt_.quorum_genesis) ||
@@ -2706,7 +2870,7 @@ Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
         static_cast<std::uint64_t>(wal.st_size)!=latest->active.byte_cut ||
         !archive_file_id_matches(wal,{latest->active.device,latest->active.inode})) return;
     witness_=std::make_shared<Gro2StorageWitnessV1>(
-        witness,root_binding_,prior,generation,*latest,guard,false);
+        witness,root_binding_,prior,generation,*latest,guard,false,config.reserved_append);
     if (!witness_->current()) return;
     if (config.cluster_id && !witness_->attach(config,receipt_.quorum_genesis,!audit)) return;
   }
@@ -2723,6 +2887,10 @@ bool report_gro2_range_fault_v1(const Gro2WriterRetirementV1& retirement,
   // Reporting must still work when the covered paths are unreadable.
   const auto root=storage_root(retirement,receipt);
   if (!root) return false;
+  if (retirement.snapshot.quorum.reserved_append) {
+    auto head=detail::Gro2ReservedAppendV1::loopback(retirement.snapshot.quorum,*root);
+    return head && head->fault(receipt.quorum_genesis);
+  }
   auto head=detail::Gro2QuorumHeadV1::loopback(retirement.snapshot.quorum,*root);
   return head && head->fault(receipt.quorum_genesis);
 } catch (...) { return false; }
@@ -2821,7 +2989,6 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
   if (!live_seal && (store || wal)) return false;
   try {
     std::optional<Gro2WalV1::RotationIndex> reuse;
-    std::optional<detail::HistoryVeto> previous_scan;
     if (live_seal) {
       if (!healthy() || !wal || !store || !wal->segment_full() ||
           wal->status_!=Gro2WalStatusV1::Retired || wal->owner_pid_!=owner_pid_ ||
@@ -2845,14 +3012,17 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
       reuse.emplace(Gro2WalV1::RotationIndex{*live_seal,std::move(wal->entries_),
           wal->ready_versions_,std::move(wal->ready_risk_tokens_),
           std::move(wal->appended_risk_tokens_),std::move(active.history.sealed),
-          std::move(active.history.images),tip});
-      // Old immutable files remain watched until the new writer has
-      // independently read and registered them. Never reuse old stamps.
-      previous_scan=active.history.verifier.retire();
+          std::move(active.history.images),tip,active.history.verifier.retire()});
       wal.reset();
       store.reset();
     }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1::Release);
+#endif
     if (recover_rotation(allow_successor,store,wal,reuse ? &*reuse : nullptr) && wal) {
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+      finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1::Commit);
+#endif
       // Publication has already verified and retained this exact empty cut.
       if (sync) wal->sync_=std::move(sync);
       if (witness_ && witness_.use_count()!=1) {
@@ -2866,7 +3036,7 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
                (*slot)->retain(cut);
       };
       if (!witness_ || (store && bind_store(*store) && wal->healthy())) {
-        if (!previous_scan || previous_scan->no_changes()) return true;
+        if (!reuse || !reuse->veto || reuse->veto->no_changes()) return true;
         wal->quarantine_archive();
       }
     }
@@ -2902,38 +3072,57 @@ bool Gro2ContinuationManifestV1::recover_rotation(
   Gro2ContinuationCutStoreV1 previous_store(selection_.store);
   const auto sealed=recover_seal(chain,previous_store,reuse);
   if (!sealed || (reuse && !same_manifest_seal(reuse->seal,*sealed))) return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1::Recover);
+#endif
+  auto candidate=stage_successor(*sealed,next_store,next_wal,reuse);
+  if (!candidate) return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1::Stage);
+#endif
+  return commit_successor(std::move(*candidate),previous_store,*next_store,*next_wal,
+                          reuse && reuse->veto ? &*reuse->veto : nullptr);
+}
+
+std::optional<Gro2ContinuationManifestSelectionV1> Gro2ContinuationManifestV1::stage_successor(
+    const Gro2SealedContinuationV1& sealed,
+    std::optional<Gro2ContinuationCutStoreV1>& next_store,
+    std::optional<Gro2WalV1>& next_wal,Gro2WalV1::RotationIndex* reuse) const {
+  const auto& chain=selection_.chain;
+  const auto& source=chain.retirement.snapshot.source_path;
+  const auto index=chain.sealed.size();
+  struct stat info{};
   auto successor=chain;
-  successor.sealed.push_back(*sealed);
+  successor.sealed.push_back(sealed);
   const auto wal_path=gro2_continuation_path_v1(source,index+1);
   const auto cut_path=gro2_manifest_cut_path_v1(receipt_.path,index+1);
 
   const bool wal_exists=::lstat(wal_path.c_str(),&info)==0;
   if (!wal_exists) {
-    if (errno!=ENOENT) return false;
-    if (::lstat(cut_path.c_str(),&info)==0 || errno!=ENOENT) return false;
+    if (errno!=ENOENT) return std::nullopt;
+    if (::lstat(cut_path.c_str(),&info)==0 || errno!=ENOENT) return std::nullopt;
   }
   const auto mode=wal_exists ? Gro2WalOpenModeV1::RecoverExisting : Gro2WalOpenModeV1::CreateNew;
   auto& wal=reuse ? next_wal.emplace(successor,mode,*reuse) : next_wal.emplace(successor,mode);
   const auto cut=wal.capture_continuation_cut();
-  if (!cut || cut->active.byte_cut!=0) return false;
+  if (!cut || cut->active.byte_cut!=0) return std::nullopt;
   std::optional<Gro2ContinuationCutStoreReceiptV1> receipt;
   const bool cut_exists=::lstat(cut_path.c_str(),&info)==0;
   if (cut_exists) {
-    if (!S_ISREG(info.st_mode)) return false;
+    if (!S_ISREG(info.st_mode)) return std::nullopt;
     receipt=Gro2ContinuationCutStoreReceiptV1{cut_path,archive_file_id(info),*cut,receipt_.initial.witnessed_tip};
   } else {
-    if (errno!=ENOENT) return false;
+    if (errno!=ENOENT) return std::nullopt;
     receipt=publish_verified_continuation_cut_store(cut_path,wal,*cut,receipt_.initial.witnessed_tip);
   }
-  if (!receipt || !can_advance(*sealed,*receipt)) return false;
+  if (!receipt || !can_advance(sealed,*receipt)) return std::nullopt;
   auto& retained=next_store.emplace(*receipt);
   if (cut_exists) {
     // Only a verified staged store can be made durable by this handoff.
     const auto latest=retained.latest();
-    if (!latest || !same_cut(*latest,*cut) || !sync_parent(cut_path)) return false;
+    if (!latest || !same_cut(*latest,*cut) || !sync_parent(cut_path)) return std::nullopt;
   }
-  return commit_successor({std::move(successor),std::move(*receipt)},
-                          previous_store,retained,wal);
+  return Gro2ContinuationManifestSelectionV1{std::move(successor),std::move(*receipt)};
 }
 
 bool Gro2ContinuationManifestV1::can_advance(const Gro2SealedContinuationV1& sealed,
@@ -2965,14 +3154,25 @@ bool Gro2ContinuationManifestV1::advance(const Gro2SealedContinuationV1& sealed,
 
 bool Gro2ContinuationManifestV1::commit_successor(
     Gro2ContinuationManifestSelectionV1 updated,const Gro2ContinuationCutStoreV1& previous_store,
-    const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal) {
+    const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal,
+    const detail::HistoryVeto* veto) {
   const auto& sealed=updated.chain.sealed.back();
   const auto& next=updated.store;
-  const auto current=[&] {
+  // Check both sides of manifest sync. A change during staging must
+  // prevent selection. A change during sync must leave the old witness
+  // in place even if the new manifest record reached durable storage.
+  const auto files_current=[&] {
     if (!manifest_live_cut_matches(next_store,next_wal,next.initial)) return false;
     const auto retained=previous_store.latest();
     return retained && same_cut(*retained,sealed.cut) &&
            (!witness_ || witness_->matches(sealed.cut)) && healthy();
+  };
+  const auto current=[&] {
+    const bool verified=files_current();
+    if (!veto || veto->no_changes()) return verified;
+    failed_=true;
+    if (witness_) witness_->quarantine();
+    return false;
   };
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
   using Clock=std::chrono::steady_clock;
@@ -3137,7 +3337,7 @@ std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
     const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames,
     const std::filesystem::path& witness_path,Gro2QuorumConfigV1 quorum) {
   if (quorum!=Gro2QuorumConfigV1{} &&
-      (witness_path.empty() || quorum.reserved_append || !detail::Gro2QuorumHeadV1::valid(quorum))) return std::nullopt;
+      (witness_path.empty() || !detail::Gro2QuorumHeadV1::valid(quorum))) return std::nullopt;
   if ((!witness_path.empty() && !valid_checkpoint_path(witness_path)) ||
       runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(source) ||
       !active_frames || active_frames>kMaxSegmentFrames ||
@@ -3257,8 +3457,12 @@ std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
 }
 
 std::optional<Gro2SplitWriterLeaseV1> Gro2SplitWriterLeaseV1::acquire(
-    const Gro2WriterRetirementV1& receipt,std::span<const std::uint8_t> prefix) {
+    const Gro2WriterRetirementV1& receipt,std::span<const std::uint8_t> prefix,bool rehash) {
   const auto& source_path=receipt.snapshot.source_path;
+  const auto& archive=receipt.snapshot.archive;
+  if (rehash && (prefix.empty() || !archive.packed_bytes || archive.segments.size()!=1 ||
+                 prefix.size()!=physical_prefix_size(archive) || receipt.snapshot.continuation_bytes))
+    return std::nullopt;
   if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(source_path))
     return std::nullopt;
   ScopedDescriptor source(open_locked_retirement_source(source_path));
@@ -3274,7 +3478,12 @@ std::optional<Gro2SplitWriterLeaseV1> Gro2SplitWriterLeaseV1::acquire(
   const auto name=retirement_marker(source_path.filename());
   if (!retirement_marker_matches(directory.get(),name,parent,receipt.marker,*image) ||
       !split_matches_locked_source(receipt.snapshot,source.get(),[] { return true; },
-          [](std::uint64_t,std::span<const std::uint8_t>) { return true; },nullptr,prefix) ||
+          [&](std::uint64_t offset,std::span<const std::uint8_t> part) {
+            // A zero-length continuation is still checked by visit_verified_split.
+            return !rehash || (offset==prefix.size() ? part.empty() :
+                offset==0 && part.size()==prefix.size() &&
+                archive_digest_matches(archive.segments.front(),part));
+          },nullptr,prefix) ||
       !retirement_marker_matches(directory.get(),name,parent,receipt.marker,*image) ||
       !same_file(source.get(),source_path) || ::fstat(source.get(),&after)!=0 ||
       !same_snapshot(before,after)) return std::nullopt;
@@ -3335,7 +3544,7 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
 // live handoff still reads all physical files and checks both copies.
 template<class Replay>
 bool Gro2WalV1::ActiveContinuation::LocalHistory::restore(
-    std::uint64_t base,std::size_t generation,HistoryImages* prior,const Replay& replay) {
+    int source,std::uint64_t base,std::size_t generation,HistoryImages* prior,const Replay& replay) {
   const auto& archive=retirement.snapshot.archive;
   const auto prefix_size=physical_prefix_size(archive);
   std::vector<std::uint8_t> reference;
@@ -3382,8 +3591,15 @@ bool Gro2WalV1::ActiveContinuation::LocalHistory::restore(
     return replay_packed_prefix(archive,bytes,replay);
   };
   const auto prior_prefix=inherited ? std::span(reference) : std::span<std::uint8_t>{};
-  if (!visit_verified_split(retirement.snapshot,replay_split,[] { return true; },
-                            nullptr,prior_prefix) ||
+  // A live restore has a locked source. Compare it in the same pass as
+  // the replica, even though the lease acquisition already checked it.
+  const bool paired=history_reader && inherited && archive.packed_bytes &&
+                    !retirement.snapshot.continuation_bytes;
+  const auto accept=[] { return true; };
+  const bool verified=paired ?
+      split_matches_locked_source(retirement.snapshot,source,accept,replay_split,nullptr,prior_prefix) :
+      visit_verified_split(retirement.snapshot,replay_split,accept,nullptr,prior_prefix);
+  if (!verified ||
       !visit_verified_sealed(retirement.snapshot,sealed,replay_seal,
                              nullptr,prior_seals) ||
       seals.size()!=keep_bytes) return false;
@@ -3428,7 +3644,8 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
       status_=Gro2WalStatusV1::Corrupt;
       return;
     }
-    if (!continuation_->history.restore(continuation_->base,continuation_->capacity_bytes,
+    if (!continuation_->history.restore(continuation_->lease.descriptor_,
+                                        continuation_->base,continuation_->capacity_bytes,
                                         index ? &index->images : nullptr,replay)) {
       status_=Gro2WalStatusV1::Corrupt;
       return;
@@ -3491,7 +3708,7 @@ bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
   const bool have_before=measured && ::fstat(descriptor_,&before)==0 &&
                          before.st_size>=0 && before.st_size==offset;
 #endif
-  if (witness_ && !witness_->prepare(detail::Gro2QuorumHeadV1::Change::Append,frame)) {
+  if (witness_ && !witness_->prepare(detail::Gro2QuorumHeadV1::Change::Append,frame,journal_bytes_)) {
     fail_append();
     return false;
   }
