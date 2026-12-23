@@ -229,6 +229,9 @@ class Gro2SplitWriterLeaseV1 {
 
   Gro2SplitWriterLeaseV1(std::filesystem::path source_path,int descriptor);
   friend class Gro2WalV1;
+  friend class Gro2ContinuationManifestV1;
+  static std::optional<Gro2SplitWriterLeaseV1> acquire(
+      const Gro2WriterRetirementV1&,std::span<const std::uint8_t>);
   friend std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
       const Gro2WriterRetirementV1&);
   friend std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
@@ -272,6 +275,7 @@ class Gro2WalV1 {
   std::set<std::uint64_t> appended_risk_tokens_;
   std::vector<std::uint8_t> journal_bytes_;
   mutable Gro2ReadStatsV1 read_stats_{};
+  mutable bool verification_failed_{};
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   std::function<bool(const Gro2ContinuationCutV1&)> retain_cut_;
@@ -339,6 +343,7 @@ class Gro2WalV1 {
     const std::filesystem::path& witness_path,Gro2QuorumConfigV1 quorum);
   // Offline assertions inspect replayed entries without changing the read API.
   friend struct Gro2SoakRecoveryAuditV1;
+  friend std::array<std::size_t,3> gro2_image_capacities_for_test(const Gro2WalV1&) noexcept;
   // Only the serialized child can open a bounded observation on its own
   // recovered writer. Cold readers and raw WAL calls always verify everything.
   friend struct detail::Gro2StorageWorkerV1;
@@ -398,6 +403,9 @@ public:
   ~Gro2WalV1();
   Gro2WalV1(const Gro2WalV1&)=delete;
   Gro2WalV1& operator=(const Gro2WalV1&)=delete;
+  // Sticky on this serialized WAL. A retry must not mask the first failure
+  // when the partition owner decides whether to publish a completion.
+  [[nodiscard]] bool verification_failed() const noexcept { return verification_failed_; }
   [[nodiscard]] Gro2WalStatusV1 status() const noexcept { return status_; }
   [[nodiscard]] Gro2ReadStatsV1 read_stats() const noexcept {
     return read_stats_;
@@ -460,7 +468,7 @@ class Gro2ContinuationCutStoreV1 {
   int descriptor_{-1};
   pid_t owner_pid_{};
   bool failed_{};
-  [[nodiscard]] bool bytes_match() const noexcept;
+  [[nodiscard]] bool bytes_match(std::span<const std::uint8_t> pending={}) const noexcept;
   // Only the serialized worker can supply a post-sync binding check.
   template<class Check>
   bool retain_checked(const Gro2ContinuationCutV1& cut,Check check);
@@ -543,6 +551,11 @@ class Gro2ContinuationManifestV1 {
   [[nodiscard]] bool commit_successor(Gro2ContinuationManifestSelectionV1 updated,
       const Gro2ContinuationCutStoreV1& previous_store,
       const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal);
+  friend std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
+      const Gro2ContinuationChainV1&,const Gro2ContinuationCutStoreV1&);
+  static std::optional<Gro2SealedContinuationV1> recover_seal(
+      const Gro2ContinuationChainV1&,const Gro2ContinuationCutStoreV1&,
+      Gro2WalV1::RotationIndex*);
   [[nodiscard]] bool recover_rotation(
       const std::function<bool(std::size_t)>& allow_successor,
       std::optional<Gro2ContinuationCutStoreV1>& next_store,

@@ -1096,6 +1096,7 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME gro2_history_verifier_v1 COMMAND gtrader_gro2_history_verifier_v1_test)
   add_executable(gtrader_gro2_wal_v1_test tests/gro2_wal_v1_test.cpp)
+  target_compile_definitions(gtrader_gro2_wal_v1_test PRIVATE GTRADER_GRO2_IO_METRICS_TESTING)
   target_link_libraries(gtrader_gro2_wal_v1_test PRIVATE gtrader_ems_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_gro2_wal_v1_test PRIVATE
@@ -1129,6 +1130,8 @@ if(BUILD_TESTING)
   add_test(NAME gro2_retained_seal_budget_v1
     COMMAND gtrader_gro2_wal_v1_test retained-seal-budget)
   set_tests_properties(gro2_retained_seal_budget_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME gro2_witness_budget_v1 COMMAND gtrader_gro2_wal_v1_test witness-budget)
+  set_tests_properties(gro2_witness_budget_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(gtrader_gro2_prefix_cost tools/gro2_prefix_cost.cpp)
   target_link_libraries(gtrader_gro2_prefix_cost PRIVATE gtrader_ems_sim)
   target_compile_definitions(gtrader_gro2_prefix_cost PRIVATE
