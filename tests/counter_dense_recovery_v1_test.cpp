@@ -18,6 +18,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <iostream>
 #include <cstdlib>
 #include <optional>
 #include <semaphore>
@@ -335,7 +336,8 @@ struct Cut : Fixture {
 using Receiver=LeasedCounterV1;
 using Dispatch=CounterDispatchV1;
 using Clock=std::chrono::steady_clock;
-Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::Anchor id) {
+Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::Anchor id,
+                                bool wait_for_fence=false) {
   int control[2];
   assert(!::socketpair(AF_UNIX,SOCK_STREAM,0,control));
   const auto pid=::fork();
@@ -367,6 +369,17 @@ Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::An
   ::close(control[1]);
   char ready;
   assert(::read(control[0],&ready,1)==1 && ready=='Y');
+  if (wait_for_fence) {
+    // The old receiver is still alive. No timeout or loss of contact
+    // permits the remote controller to certify its termination.
+    std::cout<<"live"<<std::endl;
+    std::string command;
+    if (!(std::cin>>command) || command!="stop") {
+      ::close(control[0]);
+      ::waitpid(pid,nullptr,0);
+      std::exit(3);
+    }
+  }
   const auto start=Clock::now();
   assert(!::kill(pid,SIGKILL));
   int status{};
@@ -385,7 +398,7 @@ void restart_denials(const LeasedCounterConfigV1& config,LeasedCounterV1::Anchor
     Cut f(true);
     auto cfg=config;
     auto& proof=f.a.receiver_restart.emplace(
-        CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});
+        CounterAuthorityV1::ReceiverRestart{id.device,id.inode,config.deployment_id,1,52,true});
     switch (change) {
       case NoProof: f.a.receiver_restart.reset(); break;
       case ReportsOpen: proof.previous_reports_closed=false; break;
@@ -464,7 +477,8 @@ auto restart_plan(bool changed=false) {
                  A::Child{2,beta.instance,{{1,changed ? 3U : 2U},{2,changed ? 1U : 2U}}}});
 }
 
-void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=false) {
+void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=false,bool witnessed=false,
+                              bool relocate=false,std::string_view host={}) {
   const bool trace=measure && std::getenv("GTRADER_TRACE_HOT_PATH");
   const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
   const auto mark=[&](std::string_view s) {
@@ -474,9 +488,32 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
   assert(::mkdtemp(path));
   auto numbers=range;
   numbers.pooled=pooled;
-  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,4,55,Fixture{}.strategy,
+  LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,4,55,Fixture{}.strategy,
       Directory::make(numbers,3,7,entries,Fixture{}.slots),pooled ? restart_plan() : nullptr};
   assert(config.directory && (!pooled || config.parents));
+  if (relocate && !witnessed) {
+    // Regression control. The separate --relocate run uses the durable peer.
+    config.witness_id=777;
+    config.confirm=[](const LeasedCounterConfigV1::Request& row) {
+      return row[0]==777 && row[4]>=1 && row[4]<=3 &&
+             row[3]==(row[4]==1 ? 55U : 56U) && row[5]==50+row[4];
+    };
+  }
+  if (witnessed) {
+    config.witness_id=777;
+    config.confirm=[](const LeasedCounterConfigV1::Request& request) {
+      std::cout<<"grant";
+      for (auto v:request) std::cout<<' '<<v;
+      std::cout<<std::endl;
+      std::string ack;
+      if (!(std::cin>>ack) || ack!="committed") return false;
+      for (auto expected:request) {
+        Word received{};
+        if (!(std::cin>>received) || received!=expected) return false;
+      }
+      return true;
+    };
+  }
   const auto receipt=pooled ?
       counter_parent_binding_v1(Cut::account_key(),*config.directory,*config.parents) : "";
   const auto authorize=[&](Cut& state,bool substitute=false) {
@@ -493,9 +530,52 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     a.parent_continuation.emplace(CounterAuthorityV1::ParentContinuation{
         a.issued_parent_binding,a.strategy,a.cut,a.exclusive_epoch,a.last_quote,a.quote_barrier,2,3});
   };
-  const auto id=Receiver::provision(config).value();
-  const auto start=receiver_exit(config,id);
-  if (!measure && !pooled) restart_denials(config,id);
+  auto pinned=Receiver::migration_terms(config);
+  Receiver::Anchor id{};
+  auto start=Clock::now();
+  // Losing the first replacement's grant reply consumes that term.
+  // After independent isolation, another fresh deployment must advance it.
+  const Word term=host=="--rehome" ? 3 : 2;
+  const Word principal=50+term;
+  if (host=="--arrive" || host=="--lost-grant" || host=="--rehome") {
+    // The controller sends the original, fixed-size binary binding before
+    // any grant. Never reconstruct the lost anchor on the new host.
+    std::string original(pinned.size(),'\0');
+    if (!std::cin.read(original.data(),original.size()) || original!=pinned) {
+      std::filesystem::remove_all(path);
+      std::exit(2);
+    }
+    pinned=std::move(original);
+  } else {
+    if (host=="--depart" || host=="--partition") {
+      assert(!pinned.empty());
+      std::cout<<pinned.size()<<'\n'<<pinned<<std::flush;
+    }
+    id=Receiver::provision(config).value();
+    start=receiver_exit(config,id,host=="--partition");
+    if (relocate) assert(std::filesystem::remove(config.path));
+    if (host=="--depart" || host=="--partition") {
+      // Only a reaped SIGKILL and a clean controller exit permit arrival.
+      std::filesystem::remove_all(path);
+      return;
+    }
+  }
+  if (relocate) {
+    assert(config.witness_id && measure && !pinned.empty());
+    config.path=std::filesystem::path(path)/"replacement";
+    config.deployment_id=54+term;
+    config.retired_host_term=term-1;
+    assert(!pinned.empty() && !Receiver::provision(config));
+    config.original_terms=pinned;
+    auto substituted=config;
+    ++substituted.max_lots;
+    assert(!Receiver::provision(substituted));
+    id=Receiver::provision(config).value();
+    Receiver blank(config,id,64,512);
+    assert(!blank.activate(blank.cut().value(),0,principal,0,100));
+    assert(!blank.activate(blank.cut().value(),term-1,principal,70,170));
+  }
+  if ((!measure || relocate) && !pooled && term==2) restart_denials(config,id);
   if (!measure && pooled) {
     // Neither a replacement authorization nor a replacement receiver can
     // revise an unsubmitted child's shares. Even replacing both must fail
@@ -509,7 +589,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
       Cut other(enumerate);
       authorize(other,change!=ReceiverOnly);
       other.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{
-          id.device,id.inode,55,1,52,true});
+          id.device,id.inode,config.deployment_id,term-1,principal,true});
       Receiver attempt(change==AuthorityOnly ? config : altered,id,64,512);
       auto cold=other.owner();
       CounterSendFenceV1 fence(scope,42,CounterSendFenceV1::OriginalIssuer{});
@@ -521,7 +601,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
   }
   Cut f(enumerate);
   authorize(f);
-  f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});
+  f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,config.deployment_id,term-1,principal,true});
   Receiver end(config,id,64,512);
   auto owner=f.owner();
   CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
@@ -531,15 +611,25 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     Cut wrong(true);
     authorize(wrong);
     wrong.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{
-        id.device,id.inode,55,2,52,true});
+        id.device,id.inode,config.deployment_id,term,principal,true});
     Receiver attempt(config,id,64,512);
     auto other=wrong.owner();
     CounterRecoveryV1 failed(wrong.a,sender);
     assert(failed.restore(other,wrong.q,nullptr,nullptr,&attempt)!=Recovery::Ready);
     assert(!failed.recovered_channel() && !failed.receiver_permit());
   }
-  assert(!end.activate(end.cut().value(),1,52,70,170));
-  assert(claim.restore(owner,f.q,nullptr,nullptr,&end)==Recovery::Ready);
+  assert(!end.activate(end.cut().value(),term-1,principal,70,170));
+  const auto restored=claim.restore(owner,f.q,nullptr,nullptr,&end);
+  if (host=="--lost-grant") {
+    assert(restored!=Recovery::Ready && !owner.healthy() &&
+           !claim.receiver_permit() && !claim.recovered_channel());
+    Fact refused{};
+    assert(owner.try_route(f.quote(71),175,refused,beta)!=Status::HandedOff && refused==Fact{});
+    std::filesystem::remove_all(path);
+    std::cout<<"isolated"<<std::endl;
+    return;
+  }
+  assert(restored==Recovery::Ready);
   const auto ready=Clock::now();
   assert(owner.position_lots()==4 && owner.reserved_lots()==4 && owner.pending()==4);
   const auto* live=claim.recovered_channel();
@@ -577,10 +667,10 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
       const int fd=::open("/dev/null",O_WRONLY);
       assert(fd>=0 && !::close(fd));
     }
-    assert(end.try_command(*live,2,scope,cancel,second,ref,{},0)==Dispatch::Fenced && !ref);
-    assert(end.try_receive(*live,1,174,got,ref)==Dispatch::Fenced && got==Fact{} && !ref);
-    assert(end.try_receive(*live,2,174,got,ref)==Dispatch::Applied && got==cancel && ref==second);
-    assert(end.try_receive(*live,2,174,got,ref)==Dispatch::Busy && got==Fact{} && !ref);
+    assert(end.try_command(*live,term,scope,cancel,second,ref,{},0)==Dispatch::Fenced && !ref);
+    assert(end.try_receive(*live,term-1,174,got,ref)==Dispatch::Fenced && got==Fact{} && !ref);
+    assert(end.try_receive(*live,term,174,got,ref)==Dispatch::Applied && got==cancel && ref==second);
+    assert(end.try_receive(*live,term,174,got,ref)==Dispatch::Busy && got==Fact{} && !ref);
     assert(end.try_report(scope,cancelled)==Dispatch::Applied);
     assert(end.try_report(scope,cancelled)==Dispatch::Replay);
     mark("GTRADER_HOT_END:restart_receive_cancel\n");
@@ -593,7 +683,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
   assert(owner.retire_gateway() && owner.pending()==6 && !owner.delivered());
 
   // An independently started controller cannot acquire the still-held lease.
-  const CounterAuthorityV1::ReceiverRestart second_grant{id.device,id.inode,55,2,53,true};
+  const CounterAuthorityV1::ReceiverRestart second_grant{id.device,id.inode,config.deployment_id,term,principal+1,true};
   if (!measure) {
     Cut competing(true,true);
     authorize(competing);
@@ -604,13 +694,13 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     CounterRecoveryV1 loser(competing.a,competing_sender);
     assert(loser.restore(other,competing.q,nullptr,nullptr,&blocked)!=Recovery::Ready);
     assert(!other.healthy() && !loser.receiver_permit() && !loser.recovered_channel());
-    assert(!blocked.activate(blocked.cut().value(),2,53,70,170));
+    assert(!blocked.activate(blocked.cut().value(),term,principal+1,70,170));
   }
   assert(end.revoke(*live));
   const auto out=end.cut().value();
-  assert(out.term==2 && out.last_quote==70 && out.orders==2 && out.facts==6 &&
+  assert(out.term==term && out.last_quote==70 && out.orders==2 && out.facts==6 &&
          out.position==4 && !out.reserved && !out.isolated);
-  assert(!end.activate(out,2,53,70,170));
+  assert(!end.activate(out,term,principal+1,70,170));
 
   // Persist the recovered prefix only after cancellation. The next handoff
   // must match it and the closed account before making a fresh decision.
@@ -654,8 +744,8 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     Word ref{};
     assert(final.bind_receiver(resume.receiver_permit()));
     mark("GTRADER_HOT_BEGIN:restart_receive_order\n");
-    assert(final.try_receive(*live,3,175,got,ref)==Dispatch::Fenced && !ref);
-    assert(final.try_receive(*active,3,175,got,ref)==Dispatch::Applied && got==sent && ref==base+141);
+    assert(final.try_receive(*live,term+1,175,got,ref)==Dispatch::Fenced && !ref);
+    assert(final.try_receive(*active,term+1,175,got,ref)==Dispatch::Applied && got==sent && ref==base+141);
     assert(final.try_report(scope,fill)==Dispatch::Applied);
     assert(final.try_report(scope,fill)==Dispatch::Replay);
     mark("GTRADER_HOT_END:restart_receive_order\n");
@@ -667,7 +757,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
   const auto filled_at=Clock::now();
   assert(successor.retire_gateway() && final.revoke(*active));
   const auto closed=final.cut().value();
-  assert(closed.term==3 && closed.orders==3 && closed.facts==8 && !closed.reserved &&
+  assert(closed.term==term+1 && closed.orders==3 && closed.facts==8 && !closed.reserved &&
          closed.position==8 && closed.last_quote==71 && !closed.isolated);
   std::thread persist([&] {
     MemorySidecarV1 writer(file,scope,MemorySidecarOpenModeV1::RecoverExisting);
@@ -685,7 +775,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     expected[i].delivery_sequence=i+1;
     assert(check.facts()[i]==expected[i]);
   }
-  if (measure) {
+  if (measure && !witnessed && !relocate) {
     const auto us=[&](auto t) {
       return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(t-start).count());
     };
@@ -1203,12 +1293,28 @@ void reject_incomplete_or_changed_cut(bool enumerate) {
 } // namespace
 
 int main(int argc,char** argv) {
+  if (argc==2 && (std::string_view(argv[1])=="--partition" ||
+                  std::string_view(argv[1])=="--depart" ||
+                  std::string_view(argv[1])=="--lost-grant" ||
+                  std::string_view(argv[1])=="--rehome" ||
+                  std::string_view(argv[1])=="--arrive")) {
+    ::alarm(25);
+    resume_nonempty_receiver(true,true,false,true,true,argv[1]);
+    return 0;
+  }
+  if (argc==2 && (std::string_view(argv[1])=="--witness" ||
+                  std::string_view(argv[1])=="--relocate")) {
+    ::alarm(25);
+    resume_nonempty_receiver(true,true,false,true,std::string_view(argv[1])=="--relocate");
+    return 0;
+  }
   if (argc==2 && (std::string_view(argv[1])=="--restart" ||
                   std::string_view(argv[1])=="--parent-restart")) {
     resume_nonempty_receiver(true,true,std::string_view(argv[1])=="--parent-restart");
     return 0;
   }
   if (argc!=1) return 2;
+  resume_nonempty_receiver(true,true,false,false,true);
   resume_nonempty_receiver(true);
   resume_nonempty_receiver(false);
   resume_nonempty_receiver(true,false,true);

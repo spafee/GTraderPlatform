@@ -4,6 +4,8 @@
 #include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/runtime/simulated_receiver_lease_v1.hpp>
 
+#include <array>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -19,6 +21,19 @@ struct LeasedCounterConfigV1 {
   strategy_sim::StrategyIntentConfigV1 strategy;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
   std::shared_ptr<const CounterParentAllocationV1> parents{};
+  // Optional cold witness, provisioned independently of the archive. The
+  // trusted adapter must match the complete reply on a bounded exchange.
+  // ID, device, inode, deployment, term, owner, quote, feed and receiver clocks.
+  using Request=std::array<std::uint64_t,9>;
+  std::uint64_t witness_id{};
+  std::function<bool(const Request&)> confirm{};
+  // Replacement host only. The independent coordinator has fenced the
+  // original host and pinned the retired global term to this fresh lease.
+  // The first channel requires a complete account recovery and a witness.
+  std::uint64_t retired_host_term{};
+  // Retained by the trusted coordinator before loss, never learned from
+  // the replacement's account query or configuration.
+  std::string original_terms{};
 };
 
 // Offline local-host authority. A single controller provides independently
@@ -30,6 +45,7 @@ public:
   using Anchor=runtime::SimulatedLeaseAnchorV1;
   using Channel=FencedCounterV1::Channel;
   using Cut=FencedCounterV1::Cut;
+  [[nodiscard]] static std::string migration_terms(const LeasedCounterConfigV1&);
   [[nodiscard]] static std::optional<Anchor> provision(const LeasedCounterConfigV1&) noexcept;
   LeasedCounterV1(const LeasedCounterConfigV1&,Anchor,std::size_t orders,std::size_t facts);
 
@@ -76,6 +92,8 @@ private:
   const Anchor anchor_;
   const Word deployment_id_;
   const std::string binding_;
+  const Word witness_id_,retired_host_term_;
+  const std::function<bool(const LeasedCounterConfigV1::Request&)> confirm_;
   const strategy_sim::StrategyIntentConfigV1 strategy_;
   const std::shared_ptr<const CounterStrategyDirectoryV1> directory_;
   const std::shared_ptr<const CounterParentAllocationV1> parents_;

@@ -54,6 +54,38 @@ Proof empty(End::Anchor id,std::uint64_t term,std::uint64_t last_quote=0) {
   return proof;
 }
 
+// Even if a confirmation was committed but its response was lost, an
+// ordinary activation must not reuse that term or bypass the witness.
+void witness_loss(Config config) {
+  auto plain=config;
+  config.witness_id=777;
+  assert(!End::provision(config));
+  unsigned attempts=0;
+  config.confirm=[&](const Config::Request& request) {
+    assert(!runtime::HotPathIoScopeV1::active());
+    assert(request[0]==777 && request[3]==55 && request[4]==++attempts);
+    if (attempts==2) throw 1;
+    return attempts>=3;
+  };
+  const auto id=End::provision(config).value();
+  End first(config,id,2,16);
+  const auto blank=first.cut().value();
+  assert(!first.activate(blank,0,51,0,100));
+  assert(!first.activate(blank,0,51,0,100) && attempts==1);
+  End downgrade(plain,id,2,16);
+  assert(!downgrade.recover_empty(downgrade.cut().value(),empty(id,1),52));
+  auto other=config;
+  ++other.witness_id;
+  End wrong(other,id,2,16);
+  assert(!wrong.recover_empty(wrong.cut().value(),empty(id,1),52));
+  End next(config,id,2,16);
+  assert(!next.recover_empty(next.cut().value(),empty(id,1),52) && attempts==2);
+  End final(config,id,2,16);
+  assert(!final.recover_empty(final.cut().value(),empty(id,1),52));
+  const auto live=final.recover_empty(final.cut().value(),empty(id,2),53);
+  assert(live && attempts==3 && final.revoke(*live));
+}
+
 void binding(Config config) {
   std::uint64_t ref{};
   auto invalid=config;
@@ -699,6 +731,8 @@ int main(int argc,char** argv) {
     std::filesystem::remove_all(root);
     return 0;
   }
+  config.path=root/"witness";
+  witness_loss(config);
   config.path=root/"binding";
   binding(config);
   config.path=root/"changes";
