@@ -497,6 +497,11 @@ target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
   gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
 target_link_libraries(gtrader_ems_sim PRIVATE gtrader_fencing_sim)
+option(GTRADER_GRO2_PARALLEL_ACTIVE
+  "Experiment with parallel full reads of G2W6 active WAL blocks" OFF)
+if(GTRADER_GRO2_PARALLEL_ACTIVE)
+  target_compile_definitions(gtrader_ems_sim PRIVATE GTRADER_GRO2_PARALLEL_ACTIVE)
+endif()
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_ems_sim PRIVATE
     GTRADER_GRO2_IO_METRICS_TESTING)
@@ -1121,6 +1126,8 @@ if(BUILD_TESTING)
   add_test(NAME gro2_loaded_rotation_crash_v1
     COMMAND gtrader_gro2_wal_v1_test loaded-rotation-crash)
   set_tests_properties(gro2_loaded_rotation_crash_v1 PROPERTIES TIMEOUT 120)
+  add_test(NAME gro2_active_reads_v1 COMMAND gtrader_gro2_wal_v1_test active-reads)
+  set_tests_properties(gro2_active_reads_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_test(NAME gro2_retained_seal_budget_v1
     COMMAND gtrader_gro2_wal_v1_test retained-seal-budget)
   set_tests_properties(gro2_retained_seal_budget_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

@@ -679,8 +679,13 @@ int run_gro2_storage_child_v1() noexcept {
     if (!decode(boot,retirement,receipt) || !identity(lease,receipt)) return 1;
     // Reader lanes borrow descriptors for a single comparison. The owning
     // thread keeps the manifest lease, quorum client and publication reply.
+    using ActiveReads=Gro2VerificationWorkspaceV1::ActiveReads;
+    auto active=ActiveReads::Serial;
+#if defined(GTRADER_GRO2_PARALLEL_ACTIVE)
+    if (boot.session.magic==reserved_session) active=ActiveReads::Parallel;
+#endif
     Gro2VerificationWorkspaceV1 workspace(boot.session.magic==readers_session ||
-                                           boot.session.magic==reserved_session);
+                                           boot.session.magic==reserved_session,active);
     const auto path=receipt.path;
     Gro2ContinuationManifestV1 manifest(std::move(receipt),std::move(retirement),lease);
     ::close(lease);

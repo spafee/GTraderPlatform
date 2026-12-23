@@ -26,8 +26,11 @@ namespace gtrader::ems {
 namespace detail { class Gro2HistoryReaderV1; class HistoryVeto; }
 class Gro2VerificationWorkspaceV1 final {
 public:
+  enum class ActiveReads { Serial, Parallel };
+  // Per lane. Parallel active reads require four disjoint buffers.
   static constexpr std::size_t capacity=512*Gro2FrameV1{}.size();
   explicit Gro2VerificationWorkspaceV1(bool parallel_history=false);
+  Gro2VerificationWorkspaceV1(bool parallel_history,ActiveReads active);
   ~Gro2VerificationWorkspaceV1();
   Gro2VerificationWorkspaceV1(const Gro2VerificationWorkspaceV1&)=delete;
   Gro2VerificationWorkspaceV1& operator=(const Gro2VerificationWorkspaceV1&)=delete;
