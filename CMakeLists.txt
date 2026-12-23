@@ -194,6 +194,8 @@ if(BUILD_TESTING)
       add_test(NAME gro2_incremental_contract COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/gro2_incremental_contract_test.py")
     endif()
+    add_test(NAME daily_soak_guard COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_soak_guard_test.py")
     add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/sidecar_sync_parser_test.py"
       "$<TARGET_FILE:gtrader_memory_sidecar_flow_v1_test>")

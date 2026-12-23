@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <semaphore>
 #include <thread>
+#include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -604,10 +605,20 @@ void rotate(Word count,bool measure) {
   assert(!end.issue() && !end.close_working(done,late,root/"0"));
   std::filesystem::remove_all(root);
 }
-void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false) {
+constexpr Word soak_offset(Word index) {
+  constexpr Word period=4320000000000ULL,step=250000,burst=5000*step;
+  const auto slot=index%10000;
+  return index/10000*period+(slot<5000 ? slot*step :
+      burst+(slot-5000)*((period-burst)/5000));
+}
+static_assert(soak_offset(5000)==1250000000 && soak_offset(10000)==4320000000000ULL &&
+              soak_offset(199999)<86400000000000ULL && soak_offset(200000)==86400000000000ULL);
+
+void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,bool soak=false) {
   const Word capacity=config.daily_order_slots,daily=capacity;
   assert(n<=capacity && (!overflow || n==daily));
-  char tmp[]="/tmp/gt-daily-XXXXXX";
+  char ordinary[]="/tmp/gt-daily-XXXXXX",isolated[]="./gt-daily-XXXXXX";
+  char* tmp=soak ? isolated : ordinary;
   assert(::mkdtemp(tmp));
   const Path root(tmp),log=root/"issuer";
   const auto p=Issuer::daily_policy({{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
@@ -668,7 +679,7 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false)
     const auto start=now();
     Word end=start,service_peak=0;
     for (Word i=1;i<=n;++i) {
-      const auto due=start+(i-1)*interval;
+      const auto due=start+(soak ? soak_offset(i-1) : (i-1)*interval);
       if (interval && now()<due)
         std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due)));
       const auto arrived=now();
@@ -679,8 +690,17 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false)
       end=now();
       latencies[i-1]=end-(interval ? due : arrived);
       service_peak=std::max(service_peak,end-arrived);
+      if (soak && i%5000==0) {
+        assert(owner.pending()==2*i && !owner.delivered() && !owner.throttled());
+        std::fprintf(stderr,"completed=%llu pending=%llu\n",
+            (unsigned long long)i,(unsigned long long)owner.pending());
+      }
     }
     receiver.join();
+    if (soak) {
+      std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(start+soak_offset(n))));
+      assert(now()-start>=soak_offset(n));
+    }
     assert(owner.remaining_order_slots()==capacity-n && owner.pending()==2*n &&
            !owner.delivered() && !owner.throttled() && owner.reserved_lots()==Word(n>0));
     if (capacity==n) {
@@ -787,7 +807,15 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false)
   std::filesystem::remove_all(root);
 }
 }
-int main() {
+int main(int argc,char** argv) {
+  if (argc!=1) {
+    if (argc!=3 || std::string_view(argv[1])!="--daily-soak") return 2;
+    const auto config=SystemConfigV1::load(argv[2]);
+    if (!config || config->daily_order_slots<200000) return 2;
+    ::alarm(87000);
+    trading_day(*config,200000,250000,false,true);
+    return 0;
+  }
   ::alarm(90);
   Supervisor::Policy p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
       40,8,88,10,1,86,100,902,802,301,1000000,100,99};
