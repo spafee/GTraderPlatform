@@ -1,4 +1,7 @@
+import csv
+import gzip
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -15,6 +18,72 @@ import gro2_quorum_lab
 
 
 class OfferWindowTest(unittest.TestCase):
+    def test_read_slopes_separate_rotation_and_compare_matching_slots(self):
+        # A partial second generation ends at slot three. No delta may use
+        # either first slot, even when the very first pair has no rotation.
+        rows = [dict(completed_pairs=i+1, rotations_finished=i//4,
+                     gro2_bytes_read=n, gro2_archive_bytes_read=a,
+                     gro2_cut_store_bytes_read=c)
+                for i, (n, a, c) in enumerate([(97, 15, 1), (10, 15, 2), (14, 15, 3),
+                                                (18, 15, 4), (199, 100, 1), (12, 23, 2),
+                                                (16, 23, 3)])]
+        measure = gro2_persistent_soak.read_slopes
+        result = measure(rows, 8)
+        self.assertEqual(result["archive_per_generation"], dict(count=2, minimum=8, maximum=8))
+        self.assertEqual(result["read_per_pair"], dict(count=3, minimum=4, maximum=4))
+        self.assertEqual(result["cut_per_pair"]["minimum"], 1)
+        self.assertEqual(result["non_cut_per_pair"]["maximum"], 3)
+        self.assertEqual(result["rotation_pairs"], 1)
+        self.assertEqual(result["rotation_archive_bytes"], 100)
+        self.assertEqual(result["rotation_read_bytes"], 199)
+        self.assertEqual(measure(rows[:2], 8)["read_per_pair"],
+                         dict(count=0, minimum=None, maximum=None))
+        # A single regression must remain visible even if the mean cancels.
+        rows[2]["gro2_bytes_read"] = 20
+        self.assertEqual(measure(rows, 8)["read_per_pair"], dict(count=3, minimum=-2, maximum=10))
+        for field in ("completed_pairs", "rotations_finished", "gro2_cut_store_bytes_read"):
+            with self.assertRaises(RuntimeError):
+                measure([rows[0], dict(rows[1], **{field: 99})], 8)
+
+    def test_unaligned_segments_do_not_report_false_slopes(self):
+        rows = [dict(completed_pairs=i+1, rotations_finished=(2*i+1)//3,
+                     gro2_bytes_read=7, gro2_archive_bytes_read=9,
+                     gro2_cut_store_bytes_read=1) for i in range(5)]
+        result = gro2_persistent_soak.read_slopes(rows, 3)
+        self.assertFalse(result["aligned"])
+        self.assertEqual(result["rotation_pairs"], 3)
+        self.assertIsNone(result["archive_per_generation"]["minimum"])
+        self.assertIsNone(result["read_per_pair"]["maximum"])
+
+    def test_witnessed_history_read_slopes_against_recorded_pairs(self):
+        # Pin only this archived experiment. Future optimizations need not
+        # reproduce the same cost, and these checks do not certify throughput.
+        root = Path(__file__).resolve().parents[1] / "docs/verification/2026-12-20-gro2-worker-block"
+        with (root / "results.csv").open(newline="") as file:
+            expected = [r["run"] for r in csv.DictReader(file)]
+        self.assertEqual(len(expected), 60)
+        observed = []
+        with gzip.open(root / "pairs.csv.gz", "rt", newline="") as file:
+            for name, group in itertools.groupby(csv.DictReader(file), lambda r: r["run"]):
+                observed.append(name)
+                rows = [{k: int(v) for k, v in r.items() if k != "run"} for r in group]
+                self.assertEqual(len(rows), 20*int(name.split("-")[-1]))
+                result = gro2_persistent_soak.read_slopes(rows, 4096)
+                rotations = (len(rows)-1)//2048
+                self.assertEqual(result["rotation_pairs"], rotations)
+                count = len(rows)-2*(1+rotations)
+                for label, delta in (("read_per_pair", 31848), ("cut_per_pair", 14880),
+                                     ("non_cut_per_pair", 16968)):
+                    self.assertEqual(result[label], dict(count=count, minimum=delta, maximum=delta), name)
+                if rotations:
+                    self.assertEqual(result["archive_per_generation"],
+                                     dict(count=3950, minimum=34760544, maximum=34760544), name)
+                    self.assertEqual(result["rotation_read_bytes"], 382592336)
+                    self.assertEqual(result["rotation_archive_bytes"], 536582348)
+                else:
+                    self.assertEqual(result["archive_per_generation"]["count"], 0)
+        self.assertEqual(observed, expected)
+
     def test_claim_fence_scope_and_missing_old_metrics(self):
         summary = gro2_persistent_soak.claim_fence_summary
         field = "claim_fence_acquire_ns"
@@ -792,6 +861,8 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
             self.assertEqual([trial["archive_segment_frames"] for trial in trials], [1, 1])
             self.assertEqual([trial["rotations_finished"] for trial in trials], [0, 1])
             self.assertEqual([t["manifest_publication"]["commits"] for t in trials], [0, 1])
+            self.assertEqual([t["read_slopes"]["read_per_pair"]["count"] for t in trials], [1, 2])
+            self.assertEqual(trials[1]["read_slopes"]["archive_per_generation"]["count"], 1)
             for field in gro2_persistent_soak.MANIFEST_PHASES:
                 self.assertGreater(trials[1]["manifest_publication"][field]["total"], 0)
             self.assertEqual([trial["gro2_successful_durable_syncs_total"]
