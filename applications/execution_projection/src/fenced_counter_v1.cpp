@@ -95,11 +95,39 @@ std::optional<FencedCounterV1::History> FencedCounterV1::history() noexcept {
 std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
     const Cut& verified,Word next_term,Word last_quote,Word quote_barrier,
     Word receiver_barrier_ns) noexcept {
+  return activate_impl(verified,next_term,last_quote,quote_barrier,receiver_barrier_ns,{},0);
+}
+
+std::optional<FencedCounterV1::Channel> FencedCounterV1::activate_window(
+    const Cut& verified,Word next_term,Word last_quote,Word quote_barrier,
+    Word receiver_barrier_ns,std::shared_ptr<const WindowGuardV1> guard,Word first_order) noexcept {
+  if (!guard || !first_order) return {};
+  return activate_impl(verified,next_term,last_quote,quote_barrier,receiver_barrier_ns,
+                       std::move(guard),first_order);
+}
+
+std::optional<FencedCounterV1::Channel> FencedCounterV1::activate_impl(
+    const Cut& verified,Word next_term,Word last_quote,Word quote_barrier,
+    Word receiver_barrier_ns,std::shared_ptr<const WindowGuardV1> guard,Word first_order) noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
   Turn turn(venue_);
   if (!turn || !receiver_ || active_ || isolated_ || next_term<=term_ ||
       last_quote<last_quote_ || !quote_barrier || quote_barrier<verified.quote_barrier ||
       verified!=Cut(*this)) return {};
+  if (guard_) {
+    if (!guard || !guard->supersedes(*guard_) || first_order!=first_order_) return {};
+  } else if (term_ && guard) return {};
+  if (guard) {
+    const auto& s=verified.scope;
+    const auto& b=guard->binding();
+    const WindowGuardV1::Binding expected{{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,
+        s.venue_session_id,s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,
+        s.feed_id,s.feed_partition,s.feed_epoch,0,b[14]}};
+    if (b!=expected || !b[14] || b[14]-1>UINT64_MAX-first_order ||
+        venue_.gateway_ || !guard->permits()) return {};
+    guard_=std::move(guard);
+    first_order_=first_order;
+  }
   // A verified, unchanged cut ends the late-fill window for cancellations
   // already confirmed. Revocation or a failed activation alone cannot.
   window_.held-=window_.late;
@@ -151,6 +179,11 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
     isolated_=true;
     return Dispatch::Rejected;
   }
+  // Inside the same turn as append/revoke. The old channel cannot use a
+  // successor's term. Exact repeats and protective cancels need no new risk.
+  if (guard_ && (!guard_->permits() || command.plan.order_id<first_order_ ||
+      command.plan.order_id-first_order_>=guard_->binding()[14] ||
+      venue_.order_count_>=guard_->binding()[14])) return Dispatch::Fenced;
   // An exact repeat has no new effect. Only fresh submits can create risk.
   if (isolated_ || !venue_.fresh(timing,now_ns)) {
     isolated_=true;

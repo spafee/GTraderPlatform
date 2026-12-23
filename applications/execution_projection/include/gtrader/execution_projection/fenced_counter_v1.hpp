@@ -2,6 +2,7 @@
 
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 
+#include <gtrader/execution_projection/window_guard_v1.hpp>
 #include <memory>
 #include <span>
 #include <utility>
@@ -73,6 +74,13 @@ public:
   // Both coordinates of the authoritative feed cutoff are required.
   [[nodiscard]] std::optional<Channel> activate(const Cut& verified,Word next_term,
       Word last_quote,Word quote_barrier,Word receiver_barrier_ns=0) noexcept;
+  // Opt-in direct receiver for a fixed daily grant. A trusted coordinator
+  // binds each connection to a strictly increasing process incarnation.
+  // The control thread serializes activation with updates of both guards.
+  // No fallback to unguarded activation, including after revocation.
+  [[nodiscard]] std::optional<Channel> activate_window(const Cut& verified,Word next_term,
+      Word last_quote,Word quote_barrier,Word receiver_barrier_ns,
+      std::shared_ptr<const WindowGuardV1> guard,Word first_order) noexcept;
   // Busy has no effect. A submit without room for all its reports is
   // rejected before admission. Never move a request to a new connection.
   // The trusted adapter supplies the original timing and a current clock
@@ -95,6 +103,10 @@ private:
       Word* recorded,Word reference,const CounterReferenceRangeV1* range=nullptr) noexcept;
   [[nodiscard]] CounterDispatchV1 report(const MemoryScopeV1&,const MemoryRouteFactV1&,
       const CounterParentAllocationV1* parents,Word first_order) noexcept;
+  [[nodiscard]] std::optional<Channel> activate_impl(const Cut&,Word,Word,Word,Word,
+      std::shared_ptr<const WindowGuardV1>,Word) noexcept;
+  std::shared_ptr<const WindowGuardV1> guard_;
+  Word first_order_{};
   struct Turn;
   SimulatedCounterV1 venue_;
   SimulatedCounterV1::ReportWindow window_;
