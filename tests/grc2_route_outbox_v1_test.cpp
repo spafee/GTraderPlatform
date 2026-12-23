@@ -471,6 +471,7 @@ void check_memory_result(const execution_projection::InMemoryExecutionResultV1& 
 
 struct SteadyPairTiming {
   std::int64_t scheduled_ns,started_ns,completed_ns;
+  std::chrono::steady_clock::time_point origin;
 };
 
 void owner_causal_execution_flow(
@@ -667,7 +668,7 @@ void owner_causal_execution_flow(
         observe_pair(index+1,workload_epoch_ms+elapsed,elapsed,
                      {scheduled.count(),
                       std::chrono::duration_cast<std::chrono::nanoseconds>(started).count(),
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(completed).count()},
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(completed).count(),workload_started},
                      ems::gro2_read_metrics_v1(),
                      ems::gro2_write_metrics_v1());
       }
@@ -5634,6 +5635,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           const auto ns=[](RouteClock::duration duration) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
           };
+          // Endpoints already observed by the harness. Keep the three
+          // gaps separate from the two queue and two service intervals.
+          const auto before_ready=ns(ready.published-timing.origin)-timing.started_ns;
+          const auto between=ns(claim.published-ready.completed);
+          const auto after_claim=timing.completed_ns-ns(claim.completed-timing.origin);
+          assert(before_ready>=0 && between>=0 && after_claim>=0);
           std::fprintf(stdout,
               "{\"type\":\"sample\",\"utc_ms\":%lld,\"elapsed_ms\":%lld,"
               "\"scheduled_ns\":%lld,\"started_ns\":%lld,\"completed_ns\":%lld,"
@@ -5677,6 +5684,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_write_calls\":%llu,\"gro2_bytes_written\":%llu,"
               "\"gro2_durable_syncs\":%llu,\"gro2_file_growth_bytes\":%llu,"
               "\"gro2_write_measurement_errors\":%llu,"
+              "\"before_ready_ns\":%lld,\"ready_to_claim_ns\":%lld,\"after_claim_ns\":%lld,"
               "\"ready_owner_submit_ns\":%lld,\"claim_owner_submit_ns\":%lld,"
               "\"ready_queue_ns\":%lld,\"ready_service_ns\":%lld,"
               "\"ready_fsync_ns\":%lld,\"claim_queue_ns\":%lld,"
@@ -5745,6 +5753,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(writes.durable_syncs),
               static_cast<unsigned long long>(writes.file_growth_bytes),
               static_cast<unsigned long long>(writes.measurement_errors),
+              static_cast<long long>(before_ready),static_cast<long long>(between),
+              static_cast<long long>(after_claim),
               static_cast<long long>(ns(ready.owner_end-ready.owner_start)),
               static_cast<long long>(ns(claim.owner_end-claim.owner_start)),
               static_cast<long long>(ns(ready.dequeued-ready.published)),
