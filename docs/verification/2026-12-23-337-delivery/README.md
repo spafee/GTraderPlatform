@@ -19,7 +19,7 @@
 - 12 月 22 日内存压力说明和槽位交接的 README、DAILY、OVERNIGHT 保留原实验的适用版本、现行配置和长稳保护停止记录。未跑满不能计为通过。
 - gro2_wal 测试保留自定义分配失败探针。两个释放入口禁止内联，带大小的入口委托给同一释放函数，避免 GCC Release 将探针误判为分配与释放不匹配。
 - gro2_owner_reads 测试增加轮换开始数、整数类型和正见证次数检查。gro2_persistent_soak 工具与测试同时保留主干的段内读取斜率和冻结分支的轮换分段计量。
-- memory_generation 测试显式包含所用头文件，全天模式检查指定配置。verify_sidecar_sync 与 sidecar_sync_parser 测试分别核对旧水位样本和整代事实数。
+- memory_generation 测试显式包含所用头文件，全天模式检查指定配置。无参数功能用例按计划时间校验行情，输出标记 functional_only。显式压测继续用实测时钟执行 50 毫秒保护。verify_sidecar_sync 与 sidecar_sync_parser 测试分别核对旧水位样本和整代事实数。
 - memory_delivery 清单保留配置与守护检查。run_daily_soak 记录保护停止原因，避免子进程正常退出覆盖保护结果。
 
 ## 实验筛选
