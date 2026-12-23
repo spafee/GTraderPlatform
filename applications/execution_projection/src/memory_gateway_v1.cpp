@@ -237,6 +237,19 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
   auto& link=*session_->gateway;
   if (quote && (bool(input)!=bool(link.directory) ||
                 (input && !link.directory->accepts(*input)))) return Status::Unavailable;
+  // A queued report can defer evaluation. Remember elapsed time even
+  // when this attempt cannot take the turn. Replays and cancels are not
+  // new observations and cannot advance this clock.
+  if (quote && quote->sequence>session_->quote_base &&
+      quote->sequence-session_->quote_base==evaluator_.seen_count()+1 &&
+      quote->trading_day.yyyymmdd==session_->scope.trading_day &&
+      quote->source==session_->strategy.source) {
+    if (now_or_plan<session_->evaluation_floor) {
+      session_->isolated=true;
+      return Status::ReconcileRequired;
+    }
+    session_->evaluation_floor=now_or_plan;
+  }
   auto idle=Turn::Idle;
   if (!link.turn.compare_exchange_strong(idle,Turn::Offering))
     return idle==Turn::Reporting ? Status::Backpressure : Status::Unavailable;

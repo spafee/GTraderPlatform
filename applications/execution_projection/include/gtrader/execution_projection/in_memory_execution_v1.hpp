@@ -135,6 +135,8 @@ class InMemoryExecutionV1 {
     MemoryScopeV1 scope;
     strategy_sim::StrategyIntentConfigV1 strategy;
     std::uint64_t maximum{},initial_event{},quote_barrier{},quote_base{};
+    // Owner only. Includes attempts blocked before quote consumption.
+    std::uint64_t evaluation_floor{};
     // One immutable submit or applied report per delivery. A cancel only
     // adds its request ID to the original submit. No caller-owned addresses.
     struct Delivery {
@@ -300,6 +302,9 @@ public:
       std::uint64_t plan,std::uint64_t request_id,MemoryRouteFactV1& request) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 try_report(
       const MemoryScopeV1&,const MemoryRouteFactV1&) noexcept;
+  // Apply at most one already published receiver fact in source order.
+  // Unavailable means there is no next report or no active gateway.
+  [[nodiscard]] InMemoryExecutionStatusV1 try_apply_gateway_report() noexcept;
   // One deferred report per call, preserving a bounded owner turn.
   [[nodiscard]] InMemoryExecutionStatusV1 try_apply_buffered() noexcept;
   // A missing plan, unavailable session or foreign thread has no observation.
