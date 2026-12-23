@@ -18,7 +18,7 @@ class Gro2ProcessStoreV1 {
   std::unique_ptr<Client> client_;
 public:
   Gro2ProcessStoreV1(const Gro2WriterRetirementV1& retirement,
-                     const Gro2ContinuationManifestReceiptV1& receipt);
+                     const Gro2ContinuationManifestReceiptV1& receipt,bool parallel_history=false);
   ~Gro2ProcessStoreV1();
   Gro2ProcessStoreV1(const Gro2ProcessStoreV1&)=delete;
   Gro2ProcessStoreV1& operator=(const Gro2ProcessStoreV1&)=delete;

@@ -43,6 +43,9 @@ std::atomic<pid_t> enabled{};
 // Each reply binds the entire request. Each request binds the previous reply,
 // including its retained cut. No addressable listener or reconnect operation.
 enum class Op : Word { Open=1,Healthy,Retained,Plan,Version,Evidence,Ready,Unknown,Rotate };
+constexpr Word tip_session=0x4732503100000002ULL;
+constexpr Word readers_session=0x4732503100000003ULL;
+constexpr Word reserved_session=0x4732503100000004ULL;
 struct Session {
   Word magic{0x4732503100000001ULL},supervisor{},worker{};
   Digest nonce{};
@@ -57,7 +60,7 @@ struct Bootstrap {
   Gro2ArchiveSegmentV1 segment{},empty{};
   Word segment_frames{},packed_bytes{},active_frames{};
   Cut initial{};
-  // Keep the original wire layout. This bootstrap rejects reserved append.
+  // Keep the original wire layout. Session magic pins the append protocol.
   struct { Word cluster_id{},port{}; Digest nonce{}; Word archive_window_ms{}; } quorum{};
   Word quorum_genesis{};
   Digest checksum{};
@@ -102,11 +105,14 @@ bool put(Path& out,const std::filesystem::path& path) {
   return true;
 }
 bool encode(Bootstrap& b,const Gro2WriterRetirementV1& r,
-            const Gro2ContinuationManifestReceiptV1& m) {
+            const Gro2ContinuationManifestReceiptV1& m,bool parallel) {
   const auto& s=r.snapshot;
   const auto& a=s.archive;
-  // Bootstrap carries only G2M1. Never silently drop a pinned G2M2 requirement.
-  if (m.initial.witnessed_tip) return false;
+  // Bind the format to every request and reply, including bootstrap.
+  if (m.initial.witnessed_tip) {
+    if (!s.quorum.cluster_id || s.quorum.archive_window_ms) return false;
+    b.session.magic=parallel ? readers_session : tip_session;
+  } else if (parallel) return false;
   if (!m.witness || s.witness_path!=m.witness->path || !a.packed_bytes ||
       a.segments.size()!=1 || s.continuation_bytes!=0 ||
       !put(b.source,s.source_path) || !put(b.continuation,s.continuation_path) ||
@@ -125,7 +131,10 @@ bool encode(Bootstrap& b,const Gro2WriterRetirementV1& r,
   b.store_id=m.initial.file;
   b.witness_id=m.witness->file;
   b.initial=m.initial.initial;
-  if (s.quorum.reserved_append) return false;
+  if (s.quorum.reserved_append) {
+    if (!parallel || !m.initial.witnessed_tip) return false;
+    b.session.magic=reserved_session;
+  }
   b.quorum={s.quorum.cluster_id,s.quorum.port,s.quorum.nonce,s.quorum.archive_window_ms};
   b.quorum_genesis=m.quorum_genesis;
   if (bool(s.quorum.cluster_id)!=bool(m.quorum_genesis)) return false;
@@ -146,11 +155,14 @@ bool decode(const Bootstrap& b,Gro2WriterRetirementV1& r,
   r.marker=b.marker;
   m={b.manifest.data(),b.manifest_id,{b.store.data(),b.store_id,b.initial},
      Gro2StorageWitnessReceiptV1{s.witness_path,b.witness_id}};
-  s.quorum={b.quorum.cluster_id,b.quorum.port,b.quorum.nonce,b.quorum.archive_window_ms,false};
+  const bool reserved=b.session.magic==reserved_session;
+  const bool parallel=reserved || b.session.magic==readers_session;
+  m.initial.witnessed_tip=parallel || b.session.magic==tip_session;
+  s.quorum={b.quorum.cluster_id,b.quorum.port,b.quorum.nonce,b.quorum.archive_window_ms,reserved};
   m.quorum_genesis=b.quorum_genesis;
   Bootstrap check{};
   check.session=b.session;
-  return encode(check,r,m) && hash(check,check.checksum) && check.checksum==b.checksum;
+  return encode(check,r,m,parallel) && hash(check,check.checksum) && check.checksum==b.checksum;
 }
 
 struct Fd {
@@ -311,17 +323,36 @@ struct detail::Gro2StorageWorkerV1 {
     const auto next=gro2_manifest_cut_path_v1(manifest_path,generation+1);
     struct stat info{};
     if (::lstat(next.c_str(),&info)==0 || errno!=ENOENT) return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    begin_gro2_rotation_timing_v1();
+#endif
     const auto seal=seal_gro2_continuation_v1(*store,*wal);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1::Seal);
+#endif
     if (!seal || !manifest.recover_rotated_writer(store,wal,
         [this](int fd){ return sync(fd); },{},&*seal)) return false;
     const auto selected=manifest.latest();
     if (!selected || selected->chain.sealed.size()!=generation+1 || !wal || !wal->healthy())
       return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1::Bind);
+#endif
     ++generation;
     return true;
   }
   bool timely() {
     if (!window_ms || Clock::now()<expires) return true;
+    wal->quarantine_archive();
+    return false;
+  }
+
+  // A publication may already hold the fence while waiting on this socket.
+  // First block recovery, then wake the caller before taking the fence.
+  bool idle_fault() {
+    wal->block_archive_reopen();
+    ::shutdown(channel,SHUT_RDWR);
+    const runtime::RetirementPublicationFenceV1 publication;
     wal->quarantine_archive();
     return false;
   }
@@ -338,18 +369,8 @@ struct detail::Gro2StorageWorkerV1 {
     if (!guarded || (!fresh_generation && start>=expires) ||
         !wal->audit_archive(generation,payload,deadline) ||
         (!fresh_generation && Clock::now()>=expires) || Clock::now()>=deadline) {
-      // The last Plan may still be under the parent's publication fence.
-      // Closing the RPC channel first wakes a parent waiting for this worker.
-      // A fresh generation is always installed inside a synchronous request.
-      if (!fresh_generation) {
-        // Register the need for offline review before disconnecting. A
-        // crash waiting for the fence must not make an acknowledged
-        // notice disappear on reopen. Lost replies still require review.
-        wal->block_archive_reopen();
-        ::shutdown(channel,SHUT_RDWR);
-        const runtime::RetirementPublicationFenceV1 publication;
-        wal->quarantine_archive();
-      } else wal->quarantine_archive();
+      if (!fresh_generation) return idle_fault();
+      wal->quarantine_archive();
       return false;
     }
     expires=deadline;
@@ -452,6 +473,7 @@ struct detail::Gro2StorageWorkerV1 {
   }
   bool serve(const Bootstrap& boot) {
     const auto& session=boot.session;
+    const bool notified=session.magic==reserved_session;
     const auto owned=[&]{ return static_cast<Word>(::getppid())==session.supervisor; };
     Reply last{};
     last.request=boot.checksum;
@@ -462,10 +484,15 @@ struct detail::Gro2StorageWorkerV1 {
       // G2W5 continues archive patrols even without incoming requests.
       for (;;) {
         if (!owned() || !audit()) return false;
-        pollfd pending{channel,POLLIN,0};
-        const int rc=::poll(&pending,1,window_ms ? 100 : 1000);
+        // Borrow the current generation's descriptor only for this wait.
+        // Never consume an event, even when an RPC is also ready.
+        const int veto=notified ? wal->archive_notification_fd() : -1;
+        if (notified && veto<0) return idle_fault();
+        pollfd pending[]{{channel,POLLIN,0},{veto,POLLIN,0}};
+        const int rc=::poll(pending,notified ? 2 : 1,window_ms ? 100 : 1000);
         if (!rc || (rc<0 && errno==EINTR)) continue;
-        if (rc<0 || !(pending.revents&POLLIN)) return false;
+        if (notified && (rc<0 || pending[1].revents)) return idle_fault();
+        if (rc<0 || !(pending[0].revents&POLLIN)) return false;
         break;
       }
       Request request{};
@@ -533,6 +560,7 @@ struct detail::Gro2StorageWorkerV1 {
       }
       if (!owned()) return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+      if (op==Op::Rotate) finish_gro2_rotation_phase_v1(Gro2RotationPhaseV1::Confirm);
       result.reads=gro2_read_metrics_v1();
       result.writes=gro2_write_metrics_v1();
       auto& reads=result.reads;
@@ -640,14 +668,19 @@ int run_gro2_storage_child_v1() noexcept {
   try {
     Bootstrap boot{};
     if (!prepare(channel) || !read_packet(channel,boot,Clock::now()+timeout) ||
-        boot.session.magic!=Session{}.magic || boot.session.supervisor<=1 ||
+        (boot.session.magic!=Session{}.magic && boot.session.magic!=tip_session &&
+         boot.session.magic!=readers_session && boot.session.magic!=reserved_session) ||
+        boot.session.supervisor<=1 ||
         boot.session.supervisor!=static_cast<Word>(::getppid()) ||
         boot.session.worker!=static_cast<Word>(::getpid()) || boot.session.nonce==Digest{})
       return 1;
     Gro2WriterRetirementV1 retirement;
     Gro2ContinuationManifestReceiptV1 receipt;
     if (!decode(boot,retirement,receipt) || !identity(lease,receipt)) return 1;
-    Gro2VerificationWorkspaceV1 workspace;
+    // Reader lanes borrow descriptors for a single comparison. The owning
+    // thread keeps the manifest lease, quorum client and publication reply.
+    Gro2VerificationWorkspaceV1 workspace(boot.session.magic==readers_session ||
+                                           boot.session.magic==reserved_session);
     const auto path=receipt.path;
     Gro2ContinuationManifestV1 manifest(std::move(receipt),std::move(retirement),lease);
     ::close(lease);
@@ -701,10 +734,10 @@ struct Gro2ProcessStoreV1::Client {
     return rc==0 && status.si_pid==0 && identity(manifest.value,receipt) && Clock::now()<end;
   }
   bool start(const Gro2WriterRetirementV1& retirement,
-             const Gro2ContinuationManifestReceiptV1& m) {
+             const Gro2ContinuationManifestReceiptV1& m,bool parallel) {
     Bootstrap boot{};
     if (enabled.load()!=owner || runtime::HotPathIoScopeV1::active() ||
-        !encode(boot,retirement,m) ||
+        !encode(boot,retirement,m,parallel) ||
         ::getentropy(session.nonce.data(),session.nonce.size())!=0) return false;
     receipt=m;
     window_ms=boot.quorum.archive_window_ms;
@@ -733,6 +766,7 @@ struct Gro2ProcessStoreV1::Client {
         ::stat(host,&a)!=0 || ::stat(worker,&b)!=0 ||
         a.st_ino!=b.st_ino || a.st_dev!=b.st_dev) return false;
 #endif
+    session.magic=boot.session.magic;
     session.supervisor=owner;
     session.worker=child;
     boot.session=session;
@@ -783,9 +817,9 @@ struct Gro2ProcessStoreV1::Client {
 };
 
 Gro2ProcessStoreV1::Gro2ProcessStoreV1(const Gro2WriterRetirementV1& retirement,
-    const Gro2ContinuationManifestReceiptV1& receipt) {
+    const Gro2ContinuationManifestReceiptV1& receipt,bool parallel_history) {
   auto client=std::make_unique<Client>();
-  if (client->start(retirement,receipt)) client_=std::move(client);
+  if (client->start(retirement,receipt,parallel_history)) client_=std::move(client);
 }
 Gro2ProcessStoreV1::~Gro2ProcessStoreV1()=default;
 

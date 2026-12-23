@@ -4,6 +4,7 @@
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cassert>
 #include <cerrno>
@@ -62,6 +63,9 @@ struct ArchiveReadProbe {
   std::size_t corrupt_after_bytes{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
+// All reader lanes must see this one-shot fault. The handoff joins them
+// before the test releases the borrowed stat record.
+std::atomic<const struct stat*> initial_lease_fault{};
 struct HistoryMutationProbe {
   dev_t device;
   ino_t inode;
@@ -168,7 +172,14 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
     return -1;
   }
   struct stat file{};
-  const bool identified=(archive_reads || change_history) && ::fstat(descriptor,&file)==0;
+  const auto* lease=initial_lease_fault.load();
+  const bool identified=(lease || archive_reads || change_history) && ::fstat(descriptor,&file)==0;
+  if (lease && identified && file.st_dev==lease->st_dev && file.st_ino==lease->st_ino &&
+      offset==0 && initial_lease_fault.exchange(nullptr)) {
+    assert(size>0 && size<static_cast<std::size_t>(file.st_size));
+    errno=EIO;
+    return -1;
+  }
   auto* const probe=identified && archive_reads && file.st_dev==archive_reads->device &&
       file.st_ino==archive_reads->inode ? &*archive_reads : nullptr;
   if (probe && size>=probe->largest_request) {
@@ -2523,7 +2534,7 @@ void verify_storage_witness(const std::filesystem::path& directory,
 // Exercise the persistent rotation path across a real process boundary.
 // Keep the last Ready pending when the third full generation is sealed.
 void verify_loaded_rotation_crash(const std::filesystem::path& root,
-                                  Gro2RecordV1 ready,bool packed) {
+                                  Gro2RecordV1 ready,bool packed,bool parallel=false,bool replica=false) {
   constexpr std::size_t history=4096, capacity=8, rotations=3;
   const auto source=packed ? root/"packed"/"loaded.gro2" : root/"loaded.gro2";
   const auto manifest_path=root/"loaded.g2m";
@@ -2608,6 +2619,8 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   const auto child=::fork();
   assert(child>=0);
   if (!child) {
+    std::optional<Gro2VerificationWorkspaceV1> lanes;
+    if (parallel) lanes.emplace(true);
     Gro2ContinuationManifestV1 manifest(*receipt,*retired);
     std::optional<Gro2ContinuationCutStoreV1> store(*initial);
     std::optional<Gro2WalV1> wal;
@@ -2626,19 +2639,25 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
       assert(seal && wal->status()==Gro2WalStatusV1::Retired);
       if (generation+1==rotations) {
         if (packed) {
-          // Fail the last source byte after the transfer released the old
-          // leases. No successor may escape, even with a complete index.
+          // Fail the first parallel block or the final serial byte after
+          // release. No successor may escape, even with a complete index.
           struct stat info{};
-          assert(::stat(source.c_str(),&info)==0 && info.st_size>0);
-          const auto fail_last_byte=[&](std::size_t next) {
+          const auto target=replica ? retired->snapshot.archive.path/"0.gro2" : source;
+          assert(::stat(target.c_str(),&info)==0 && info.st_size>0);
+          const auto fail_read=[&](std::size_t next) {
             assert(next==rotations && !wal && !store);
+            if (parallel) {
+              initial_lease_fault.store(&info);
+              return true;
+            }
             archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
             archive_reads->error_offset=info.st_size-1;
             return true;
           };
-          assert(!manifest.recover_rotated_writer(store,wal,{},fail_last_byte,&*seal));
-          assert(!wal && !store && archive_reads &&
-                 archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+          assert(!manifest.recover_rotated_writer(store,wal,{},fail_read,&*seal));
+          assert(!wal && !store && !initial_lease_fault.load());
+          if (!parallel)
+            assert(archive_reads && archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
           archive_reads.reset();
           const auto selected=manifest.latest();
           assert(selected && selected->chain.sealed.size()==generation);
@@ -3788,6 +3807,11 @@ int main(int argc,char** argv) {
     const auto packed=std::filesystem::path(directory)/"second";
     assert(std::filesystem::create_directory(packed));
     verify_loaded_rotation_crash(packed,ready,true);
+    for (const bool replica:{false,true}) {
+      const auto path=std::filesystem::path(directory)/(replica ? "replica" : "source");
+      assert(std::filesystem::create_directory(path));
+      verify_loaded_rotation_crash(path,ready,true,true,replica);
+    }
     std::filesystem::remove_all(directory);
     return 0;
   }
