@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/execution_projection/route_storage_monitor_v1.hpp>
 
 #include <gtrader/execution_projection/route_storage_fault_v1.hpp>
 
@@ -118,16 +119,6 @@ struct PartitionStorageHooksV1 {
   // the offline sink understands all request kinds. No extra sync hooks.
   bool time_all_storage_requests{};
 };
-// The offline supervisor pins a fresh permit outside the route directory.
-// One owner start consumes it even on failure. No implicit reissue on restart.
-struct RouteStartPermitV1 {
-  std::filesystem::path path;
-  ems::Gro2ArchiveFileIdV1 file{};
-  std::uint64_t serial{};
-  // Independently approved G2H1 bytes, never learned from the recovering route.
-  std::array<std::uint8_t,232> approved_witness{};
-};
-
 // Use the original retirement with either an explicit cut store and sealed
 // chain or an independently retained manifest receipt.
 struct PartitionRouteContinuationV1 {

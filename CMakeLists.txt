@@ -536,6 +536,7 @@ add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/grc2_trade_stream_ingress_v1.cpp
   applications/execution_projection/src/causal_recovery_v1.cpp
   applications/execution_projection/src/partition_storage_owner_v1.cpp
+  applications/execution_projection/src/route_storage_monitor_v1.cpp
   applications/execution_projection/src/durable_cancel_verifier_factory_v1.cpp)
 target_include_directories(gtrader_execution_projection_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_projection/include")
