@@ -177,6 +177,10 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    if(NOT GTRADER_MEMORY_SIM_ONLY)
+      add_test(NAME gro2_incremental_contract COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/gro2_incremental_contract_test.py")
+    endif()
     add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/sidecar_sync_parser_test.py"
       "$<TARGET_FILE:gtrader_memory_sidecar_flow_v1_test>")
