@@ -4,8 +4,15 @@
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/simulated_etcd_gateway_txn_v1.hpp>
 
+#include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <vector>
 #include <charconv>
 #include <cstdint>
 #include <memory>
@@ -95,7 +102,7 @@ enum class Fault {
 // response is lost. The durable state of those two failures is different.
 enum class RangeFault {
   None,Unavailable,Partial,CountMismatch,WrongCluster,OldRevision,
-  WrongKey,WrongVersion,WrongCreation,WrongModification,WrongToken
+  WrongKey,WrongVersion,WrongCreation,WrongModification,WrongToken,WrongProof,MissingHead,Throw
 };
 enum class Delay { None,Review,Write };
 struct Authority {
@@ -171,6 +178,9 @@ public:
   std::optional<runtime::QuorumRangeReplyV1> range(
       const runtime::QuorumRangeRequestV1& request) override {
     ++authority_.calls;
+    if (authority_.fault==Fault::NoQuorum) return std::nullopt;
+    assert(request.revision==0 && request.limit==2 &&
+           request.end==request.begin+"/fault"+'\0');
     auto reply=authority_.store->range(request);
     assert(reply && !reply->records.empty());
     auto& row=reply->records.front();
@@ -185,7 +195,13 @@ public:
       case RangeFault::WrongVersion: ++row.version; break;
       case RangeFault::WrongCreation: ++row.create_revision; break;
       case RangeFault::WrongModification: ++row.mod_revision; break;
-      case RangeFault::WrongToken: row.value.back()^=1; break;
+      case RangeFault::WrongToken: row.value.at(4+Head::Image{}.size())^=1; break;
+      case RangeFault::WrongProof:
+        assert(row.value.size()==4+Head::Image{}.size()+2*Digest{}.size());
+        row.value.back()^=1;
+        break;
+      case RangeFault::MissingHead: reply->records.clear(); break;
+      case RangeFault::Throw: throw std::runtime_error("lost range response");
     }
     return reply;
   }
@@ -339,6 +355,305 @@ void configure(Authority& a,ems::Gro2QuorumConfigV1 policy,bool loopback) {
   a.store=std::make_unique<runtime::EtcdGatewayTxnTransportV1>(std::move(gateway));
 }
 
+void reserved_append(const History& h,ems::Gro2QuorumConfigV1 policy,bool loopback) {
+  using Reserved=ems::detail::Gro2ReservedAppendV1;
+  for (const std::string_view scenario:{"complete","wrong-local","lost","late","fault","no-read",
+                                       "stale","wrong-frame","crash","bad-proof","lost-after-proof"}) {
+    Authority a;
+    configure(a,policy,loopback);
+    const auto fresh=[&] { return Reserved(a.policy,root,std::make_unique<Proxy>(a)); };
+    const auto creation=fresh().create(h.genesis);
+    auto writer=fresh();
+    assert(creation && writer.open(creation,h.genesis,{},true));
+    assert(!head(a).open(creation,h.genesis,true));
+    const auto before=a.writes;
+    if (scenario=="late") {
+      a.delay=Delay::Write;
+      assert(!writer.reserve(h.genesis,h.frame,h.appended));
+      auto replacement=fresh();
+      assert(replacement.open(creation,h.genesis,{},true));
+      assert(!a.deliver().succeeded && replacement.current());
+      continue;
+    }
+    if (scenario=="stale") {
+      assert(fresh().open(creation,h.genesis,{},true));
+      assert(!writer.reserve(h.genesis,h.frame,h.appended));
+      continue;
+    }
+    if (scenario=="wrong-frame") {
+      auto bad=h.frame;
+      bad.back()^=1;
+      assert(!writer.reserve(h.genesis,bad,h.appended) && a.writes==before);
+      continue;
+    }
+    if (scenario=="lost") a.fault=Fault::LostWrite;
+    const bool reserved=writer.reserve(h.genesis,h.frame,h.appended);
+    assert(reserved==(scenario!="lost") && a.writes==before+1);
+    assert(!writer.current() && !fresh().open(creation,h.genesis,{},true) &&
+           !fresh().open(creation,h.appended,{},true) &&
+           !fresh().open(creation,h.appended,Digest{1},false));
+    if (scenario=="crash") continue;
+    if (scenario=="fault") assert(fresh().fault(creation));
+    if (scenario=="no-read") a.fault=Fault::NoQuorum;
+    const auto proof=writer.release(scenario=="wrong-local" ? h.genesis : h.appended);
+    if (scenario!="complete" && scenario!="bad-proof" && scenario!="lost-after-proof") {
+      assert(!proof && !writer.release(h.appended));
+      continue;
+    }
+    assert(proof && *proof!=Digest{} && !writer.current());
+    auto damaged=*proof;
+    damaged.back()^=1;
+    assert(!fresh().open(creation,h.appended,damaged,true));
+    if (scenario=="bad-proof") {
+      assert(!writer.confirm(damaged) && !writer.confirm(*proof));
+      continue;
+    }
+    if (scenario=="lost-after-proof") {
+      a.fault=Fault::NoQuorum;
+      assert(!writer.confirm(*proof));
+      a.fault=Fault::None;
+    } else assert(writer.confirm(*proof) && writer.current());
+    assert(a.writes==before+1);
+    assert(!fresh().open(creation,h.genesis,*proof,false));
+    auto next=fresh();
+    assert(next.open(creation,h.appended,*proof,true) && !writer.current());
+    auto both=std::vector<std::uint8_t>(h.frame.begin(),h.frame.end());
+    both.insert(both.end(),h.frame.begin(),h.frame.end());
+    const auto second=image(0,frame_size,both);
+    assert(next.reserve(h.appended,both,second));
+    assert(!fresh().open(creation,second,*proof,false));
+    const auto updated=next.release(second);
+    assert(updated && *updated!=*proof && next.confirm(*updated));
+    assert(!fresh().open(creation,h.appended,*proof,true) &&
+           fresh().open(creation,second,*updated,false));
+    // The next file identity cannot be predicted before sealing. Keep
+    // both CAS barriers, with no grant while the rotating head is pending.
+    const auto successor=image(1,3*frame_size,{},0x32);
+    assert(next.prepare_rotation(second) && !next.current() &&
+           !fresh().open(creation,second,*updated,true) &&
+           !fresh().open(creation,successor,{},true));
+    if (scenario=="lost-after-proof") {
+      a.fault=Fault::LostWrite;
+      assert(!next.commit_rotation(second,successor) && !next.current());
+    } else assert(next.commit_rotation(second,successor) && next.current());
+    assert(!fresh().open(creation,successor,*updated,true));
+    auto rotated=fresh();
+    assert(rotated.open(creation,successor,{},true));
+    const auto after=image(1,3*frame_size,h.frame,0x32);
+    assert(rotated.reserve(successor,h.frame,after));
+    const auto post=rotated.release(after);
+    assert(post && rotated.confirm(*post) && !fresh().open(creation,second,*updated,true) &&
+           fresh().open(creation,after,*post,false));
+  }
+}
+
+// The lab runs the writer and recovery verifier as separate executables.
+// These files model byte persistence only. They are not route manifests.
+struct LabFile {
+  int fd;
+  LabFile(const std::string& path,bool create)
+      :fd(::open(path.c_str(),O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK|
+                 (create ? O_RDWR|O_CREAT|O_EXCL : O_RDONLY),0600)) {
+    struct stat info{};
+    assert(fd>=0 && ::fstat(fd,&info)==0 && S_ISREG(info.st_mode) && info.st_nlink==1);
+  }
+  LabFile(const LabFile&)=delete;
+  ~LabFile() { assert(::close(fd)==0); }
+  void read(std::span<std::uint8_t> out) {
+    struct stat info{};
+    assert(::fstat(fd,&info)==0 && info.st_size==static_cast<off_t>(out.size()) &&
+           runtime::journal_read_exact_v1(fd,0,out.data(),out.size()));
+  }
+  void sync(std::span<const std::uint8_t> data,bool append=false) {
+    assert(::lseek(fd,0,append ? SEEK_END : SEEK_SET)>=0 &&
+           runtime::journal_write_exact_v1(fd,data.data(),data.size()) && ::fsync(fd)==0);
+  }
+};
+
+void reservation_disk(ems::Gro2QuorumConfigV1 policy,bool create) {
+  using Reserved=ems::detail::Gro2ReservedAppendV1;
+  const History h;
+  for (const std::string_view point:{"intent","wal","cut","witness","release","torn","receipt","done"}) {
+    const auto base="reserved-"+std::string(point)+"-";
+    LabFile pin(base+"pin",create),wal(base+"wal",create),cut(base+"cut",create),
+        witness(base+"witness",create),proof(base+"proof",create);
+    Authority a;
+    configure(a,policy,true);
+    std::array<std::uint8_t,40> binding{};
+    const auto fresh=[&] { return Reserved(a.policy,root,std::make_unique<Proxy>(a)); };
+    Digest observed{};
+    Image retained{};
+    if (!create) {
+      pin.read(binding);
+      std::copy_n(binding.begin(),32,a.policy.nonce.begin());
+      Word id{};
+      for (auto byte:std::span(binding).last<8>()) id=(id<<8)|byte;
+      assert(id && Head::valid(a.policy));
+      // No old head may be adopted, even if the complete old directory returns.
+      assert(!fresh().open(id,h.genesis,{},true));
+      proof.read(observed);
+      const bool complete=point=="receipt" || point=="done";
+      if (!complete) {
+        assert(!fresh().open(id,h.appended,observed,true));
+        continue;
+      }
+      ems::Gro2FrameV1 frame{};
+      std::array<std::uint8_t,120> record{};
+      wal.read(frame);
+      cut.read(record);
+      witness.read(retained);
+      assert(frame==h.frame && retained==image(0,frame_size,frame) &&
+             std::equal(record.begin(),record.end(),retained.begin()+80));
+      auto cold=fresh();
+      assert(cold.open(id,retained,observed,true) && cold.current());
+      continue;
+    }
+    const auto id=fresh().create(h.genesis);
+    assert(id);
+    std::copy(a.policy.nonce.begin(),a.policy.nonce.end(),binding.begin());
+    for (int shift=56;shift>=0;shift-=8) binding[39-shift/8]=static_cast<std::uint8_t>(id>>shift);
+    pin.sync(binding);
+    proof.sync(observed);
+    witness.sync(h.genesis);
+    cut.sync(std::span(h.genesis).subspan<80,120>());
+    const int dir=::open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(dir>=0 && ::fsync(dir)==0 && ::close(dir)==0);
+    auto writer=fresh();
+    assert(writer.open(id,h.genesis,{},true) && writer.reserve(h.genesis,h.frame,h.appended));
+    if (point=="intent") continue;
+    wal.sync(h.frame);
+    ems::Gro2FrameV1 frame{};
+    wal.read(frame);
+    assert(frame==h.frame);
+    if (point=="wal") continue;
+    const auto next=image(0,frame_size,frame);
+    cut.sync(std::span(next).subspan<80,120>());
+    std::array<std::uint8_t,120> record{};
+    cut.read(record);
+    assert(std::equal(record.begin(),record.end(),next.begin()+80));
+    if (point=="cut") continue;
+    witness.sync(next);
+    witness.read(retained);
+    if (point=="witness") continue;
+    const auto ticket=writer.release(retained);
+    assert(ticket);
+    if (point=="release") continue;
+    if (point=="torn") {
+      auto damaged=*ticket;
+      damaged[16]^=1;
+      proof.sync(damaged);
+      continue;
+    }
+    proof.sync(*ticket);
+    if (point=="receipt") continue;
+    proof.read(observed);
+    assert(writer.confirm(observed) && writer.current());
+  }
+}
+
+// Isolate the serial persistence cost. No trading API, archived history,
+// segment rotation, Gateway handoff or throughput claim in this fixture.
+void reservation_cost(ems::Gro2QuorumConfigV1 policy) {
+  using Reserved=ems::detail::Gro2ReservedAppendV1;
+  using Clock=std::chrono::steady_clock;
+  const auto elapsed=[](auto start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+  };
+  for (unsigned run=0;run<4;++run) {
+    const bool single=run==1 || run==2;
+    const auto base="cost-"+std::to_string(run)+"-";
+    LabFile wal(base+"wal",true),cut(base+"cut",true),witness(base+"witness",true),
+        proof(base+"proof",true);
+    Authority a;
+    configure(a,policy,true);
+    const auto fresh=[&] { return Reserved(a.policy,root,std::make_unique<Proxy>(a)); };
+    auto dual=head(a);
+    auto one=fresh();
+    Image prior=image(0,frame_size);
+    const auto id=single ? fresh().create(prior) : head(a).create(prior);
+    assert(id && (single ? one.open(id,prior,{},true) : dual.open(id,prior,true)));
+    cut.sync(std::span(prior).subspan<80,120>());
+    witness.sync(prior);
+    Digest ticket{};
+    if (single) proof.sync(ticket);
+    const auto writes=a.writes;
+    const auto calls=a.calls;
+    std::vector<std::uint8_t> active,observed;
+    constexpr std::size_t count=128;
+    active.reserve(count*frame_size);
+    observed.reserve(count*frame_size);
+    std::vector<long long> times;
+    long long total{},proof_ns{};
+    for (std::size_t i=0;i<count;++i) {
+      auto record=ems::decode_gro2(ready());
+      assert(record);
+      record->fields[0]=i+1;
+      const auto frame=ems::encode_gro2(*record);
+      assert(frame);
+      const auto start=Clock::now();
+      active.insert(active.end(),frame->begin(),frame->end());
+      if (single) {
+        const auto proposed=image(0,frame_size,active);
+        assert(one.reserve(prior,active,proposed));
+      } else assert(dual.prepare(Change::Append,*frame));
+      wal.sync(*frame,true);
+      observed.resize(active.size());
+      wal.read(observed);
+      assert(observed==active);
+      const auto next=image(0,frame_size,observed);
+      std::array<std::uint8_t,120> frontier{};
+      cut.sync(std::span(next).subspan<80,120>());
+      cut.read(frontier);
+      assert(std::equal(frontier.begin(),frontier.end(),next.begin()+80));
+      witness.sync(next);
+      Image durable{};
+      witness.read(durable);
+      assert(durable==next);
+      if (single) {
+        const auto receipt=one.release(durable);
+        assert(receipt);
+        const auto before=Clock::now();
+        proof.sync(*receipt);
+        proof.read(ticket);
+        proof_ns+=elapsed(before);
+        assert(one.confirm(ticket));
+      } else assert(dual.commit(Change::Append,prior,durable) && dual.current());
+      prior=durable;
+      times.push_back(elapsed(start));
+      total+=times.back();
+    }
+    assert(a.calls-calls==3*count && a.writes-writes==(single ? count : 2*count));
+    assert(single ? fresh().open(id,prior,ticket,false) : head(a).open(id,prior,false));
+    std::sort(times.begin(),times.end());
+    std::printf("{\"protocol\":\"%s\",\"frames\":%zu,\"writes\":%zu,\"total_ns\":%lld,"
+                "\"p99_ns\":%lld,\"receipt_io_ns\":%lld}\n",
+                single ? "reserved" : "dual",count,a.writes-writes,total,times[126],proof_ns);
+  }
+}
+
+void reserved_review_at_takeover(const History& h,ems::Gro2QuorumConfigV1 policy,bool loopback) {
+  policy.reserved_append=true;
+  Authority a;
+  configure(a,policy,loopback);
+  const auto fresh=[&] { return ems::detail::Gro2ReservedAppendV1(a.policy,root,std::make_unique<Proxy>(a)); };
+  const auto creation=fresh().create(h.genesis);
+  {
+    auto writer=fresh();
+    assert(creation && writer.open(creation,h.genesis,{},true));
+    a.delay=Delay::Review;
+    writer.block_reopen();
+    assert(a.held && !writer.current());
+  }
+  auto candidate=fresh();
+  const auto before=a.writes;
+  assert(!candidate.open(creation,h.genesis,{},true));
+  assert(!a.held && a.writes==before+1 && candidate.transactions()==2);
+  const auto calls=a.calls;
+  assert(!candidate.current() && a.calls==calls);
+  assert(!fresh().open(creation,h.genesis,{},false) && !fresh().open(creation,h.genesis,{},true));
+  assert(a.writes==before+1);
+}
+
 void review_at_takeover(const History& h,ems::Gro2QuorumConfigV1 policy,bool loopback) {
   assert(policy.archive_window_ms);
   Authority a;
@@ -419,6 +734,44 @@ void reserved_crossing_field_is_rejected_before_prepare(const History& h) {
   const auto calls=a.calls;
   assert(!writer.prepare(Change::Append,*frame) && a.calls==calls);
   assert(writer.current());
+}
+
+// Both release and confirmation must use a fresh read of the complete
+// head and fault interval, including when the append reservation exists.
+void reserved_observation(const History& h,ems::Gro2QuorumConfigV1 policy,bool loopback) {
+  using Reserved=ems::detail::Gro2ReservedAppendV1;
+  enum class Point { Release, Confirm, Serve };
+  for (auto point:{Point::Release,Point::Confirm,Point::Serve}) {
+    for (auto fault:{RangeFault::None,RangeFault::Unavailable,RangeFault::Partial,
+                     RangeFault::CountMismatch,RangeFault::WrongCluster,RangeFault::OldRevision,
+                     RangeFault::WrongKey,RangeFault::WrongVersion,RangeFault::WrongCreation,
+                     RangeFault::WrongModification,RangeFault::WrongToken,RangeFault::WrongProof,
+                     RangeFault::MissingHead,RangeFault::Throw}) {
+      Authority a;
+      configure(a,policy,loopback);
+      const auto fresh=[&] { return Reserved(a.policy,root,std::make_unique<Proxy>(a)); };
+      const auto creation=fresh().create(h.genesis);
+      auto writer=fresh();
+      assert(creation && writer.open(creation,h.genesis,{},true));
+      assert(writer.reserve(h.genesis,h.frame,h.appended));
+      std::optional<Digest> proof;
+      if (point!=Point::Release) {
+        proof=writer.release(h.appended);
+        assert(proof);
+      }
+      if (point==Point::Serve) assert(writer.confirm(*proof));
+      if (fault==RangeFault::None) assert(fresh().fault(creation));
+      a.range_fault=fault;
+      const auto calls=a.calls;
+      const auto writes=a.writes;
+      if (point==Point::Serve) assert(!writer.current());
+      else if (point==Point::Confirm) assert(!writer.confirm(*proof));
+      else assert(!writer.release(h.appended));
+      assert(a.calls==calls+1 && a.writes==writes);
+      a.range_fault=RangeFault::None;
+      assert(!writer.current() && !writer.release(h.appended) && a.calls==calls+1);
+    }
+  }
 }
 
 void tiered_observation_cannot_mask_a_fault(const History& h) {
@@ -589,23 +942,45 @@ int main(int argc,char** argv) {
   auto tiered=config;
   tiered.archive_window_ms=5000;
   assert(Head::valid(tiered));
+  const std::string_view mode=argc>1 ? argv[1] : "";
+  const bool disk=mode=="--reserve-write" || mode=="--reserve-recover";
   if (argc!=1) {
     const auto parse=[](std::string_view text,Word& value) {
       const auto end=text.data()+text.size();
       const auto result=std::from_chars(text.data(),end,value);
       return result.ec==std::errc{} && result.ptr==end;
     };
-    if (argc!=4 || (std::string_view(argv[1])!="--review-loopback" &&
+    if (argc!=4 || (!disk && mode!="--reserve-cost" && mode!="--review-loopback" &&
                     std::string_view(argv[1])!="--delayed-loopback") ||
         !parse(argv[2],tiered.port) || !parse(argv[3],tiered.cluster_id) ||
         !Head::valid(tiered))
       return 2;
+  }
+  if (mode=="--reserve-cost") {
+    tiered.archive_window_ms=0;
+    reservation_cost(tiered);
+    return 0;
+  }
+  if (disk) {
+    tiered.archive_window_ms=0;
+    reservation_disk(tiered,mode=="--reserve-write");
+    return 0;
   }
   const bool loopback=argc!=1;
   review_at_takeover(History{},tiered,loopback);
   if (loopback && std::string_view(argv[1])=="--review-loopback") return 0;
   auto full=tiered;
   full.archive_window_ms=0;
+  auto incompatible=tiered;
+  incompatible.reserved_append=true;
+  assert(!Head::valid(incompatible));
+  auto reserved=full;
+  reserved.reserved_append=true;
+  assert(Head::valid(reserved) && !Head::loopback(reserved,root) &&
+         !ems::detail::Gro2ReservedAppendV1::loopback(full,root));
+  reserved_review_at_takeover(History{},full,loopback);
+  reserved_observation(History{},reserved,loopback);
+  reserved_append(History{},reserved,loopback);
   for (const auto& policy:{full,tiered}) {
     for (const auto fault:{Fault::LostWrite,Fault::ThrowAfterWrite}) {
       lost_response(History{},fault,false,policy,loopback);

@@ -57,7 +57,8 @@ struct Bootstrap {
   Gro2ArchiveSegmentV1 segment{},empty{};
   Word segment_frames{},packed_bytes{},active_frames{};
   Cut initial{};
-  Gro2QuorumConfigV1 quorum{};
+  // Keep the original wire layout. This bootstrap rejects reserved append.
+  struct { Word cluster_id{},port{}; Digest nonce{}; Word archive_window_ms{}; } quorum{};
   Word quorum_genesis{};
   Digest checksum{};
 };
@@ -122,7 +123,8 @@ bool encode(Bootstrap& b,const Gro2WriterRetirementV1& r,
   b.store_id=m.initial.file;
   b.witness_id=m.witness->file;
   b.initial=m.initial.initial;
-  b.quorum=s.quorum;
+  if (s.quorum.reserved_append) return false;
+  b.quorum={s.quorum.cluster_id,s.quorum.port,s.quorum.nonce,s.quorum.archive_window_ms};
   b.quorum_genesis=m.quorum_genesis;
   if (bool(s.quorum.cluster_id)!=bool(m.quorum_genesis)) return false;
   return true;
@@ -142,7 +144,7 @@ bool decode(const Bootstrap& b,Gro2WriterRetirementV1& r,
   r.marker=b.marker;
   m={b.manifest.data(),b.manifest_id,{b.store.data(),b.store_id,b.initial},
      Gro2StorageWitnessReceiptV1{s.witness_path,b.witness_id}};
-  s.quorum=b.quorum;
+  s.quorum={b.quorum.cluster_id,b.quorum.port,b.quorum.nonce,b.quorum.archive_window_ms,false};
   m.quorum_genesis=b.quorum_genesis;
   Bootstrap check{};
   check.session=b.session;

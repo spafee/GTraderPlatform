@@ -147,6 +147,8 @@ struct Gro2QuorumConfigV1 {
   std::array<std::uint8_t,32> nonce{};
   // Zero keeps G2W4. Only the five-second G2W5 offline experiment is defined.
   std::uint64_t archive_window_ms{};
+  // Fresh G2W6 offline namespaces only. Full verification is mandatory.
+  bool reserved_append{};
   bool operator==(const Gro2QuorumConfigV1&) const = default;
 };
 
