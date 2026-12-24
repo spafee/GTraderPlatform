@@ -111,13 +111,13 @@ std::vector<std::uint8_t> encode(std::uint8_t type,
 
 DurableReservationLedger::DurableReservationLedger(
     std::filesystem::path path,DurableReservationOpenMode mode)
-    : path_(std::move(path)) {
-  const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
+    : path_(std::move(path)),read_only_(mode==DurableReservationOpenMode::InspectArchive) {
+  const int flags=(read_only_ ? O_RDONLY : O_RDWR|O_APPEND)|O_CLOEXEC|O_NOFOLLOW|
       (mode==DurableReservationOpenMode::CreateIfMissing ? O_CREAT : 0);
   descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
   if (descriptor_ < 0) {
     fail(errno==ENOENT &&
-         mode==DurableReservationOpenMode::RecoverExisting ?
+         mode!=DurableReservationOpenMode::CreateIfMissing ?
              OmsRecoveryStatus::Missing : OmsRecoveryStatus::IoError);
     return;
   }
@@ -126,7 +126,7 @@ DurableReservationLedger::DurableReservationLedger(
                               : OmsRecoveryStatus::IoError);
     return;
   }
-  if (!same_file(descriptor_,path_) || !sync_parent(path_)) {
+  if (!same_file(descriptor_,path_) || (!read_only_ && !sync_parent(path_))) {
     fail(OmsRecoveryStatus::IoError);
     return;
   }
@@ -211,7 +211,21 @@ void DurableReservationLedger::recover() {
   while (offset<file_size) {
     const auto saved=runtime::read_journal_frame_v1(
         descriptor_,offset,file_size,kJournalLayout);
-    if (saved.status==JournalFrameStatusV1::TornTail) break;
+    if (saved.status==JournalFrameStatusV1::TornTail) {
+      // The generic reader does not return a version for partial frames.
+      // A version is already identifiable after the first ten bytes.
+      std::array<std::uint8_t,10> header{};
+      if (file_size-offset>=header.size() &&
+          !runtime::journal_read_exact_v1(descriptor_,offset,header.data(),header.size())) {
+        fail(OmsRecoveryStatus::IoError);
+        return;
+      }
+      if (read_only_ || ((header[8]<<8U)|header[9])==kCrossingRouteVersion) {
+        fail(OmsRecoveryStatus::CorruptJournal);
+        return;
+      }
+      break;
+    }
     if (saved.status!=JournalFrameStatusV1::Frame) {
       fail(saved.status==JournalFrameStatusV1::IoError ?
           OmsRecoveryStatus::IoError :
@@ -237,6 +251,13 @@ void DurableReservationLedger::recover() {
     for (std::size_t i=0;i<(version==7 ? 20U :
                             (version==6 ? 15U : 10U));++i)
       args[i] = u64_at(frame, 12 + i * 8);
+    if (frame[10]==kCrossingRouteType) {
+      read_only_=true; // quarantine the entire ledger, including other IDs
+      if (args[6]>255) {
+        fail(OmsRecoveryStatus::CorruptJournal);
+        return;
+      }
+    }
     const auto result = dispatch(frame[10], args);
     if (result != static_cast<Status>(frame[11])) {
       fail(OmsRecoveryStatus::ReplayConflict);
@@ -249,7 +270,7 @@ void DurableReservationLedger::recover() {
   const bool torn_tail = offset < file_size;
   if (!same_file(descriptor_,path_) ||
       (torn_tail && ::ftruncate(descriptor_, static_cast<off_t>(offset)) != 0) ||
-      ::fsync(descriptor_) != 0 || !same_file(descriptor_,path_)) {
+      (!read_only_ && ::fsync(descriptor_) != 0) || !same_file(descriptor_,path_)) {
     fail(OmsRecoveryStatus::IoError);
     return;
   }
@@ -312,6 +333,7 @@ Status DurableReservationLedger::execute_and_log(std::uint8_t type,
     fail(OmsRecoveryStatus::IoError);
     return Status::IoError;
   }
+  if (read_only_) return Status::Invalid;
   const auto result = dispatch(type, args);
   const auto frame = encode(type, args, result);
   if (!journal_write_exact_v1(descriptor_, frame.data(), frame.size()) ||

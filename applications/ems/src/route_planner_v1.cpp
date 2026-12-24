@@ -18,7 +18,7 @@ bool current_route_is_valid(
     const execution_flow::OpenedIngressSourcesV1& sources,
     std::uint64_t order_id,std::uint64_t order_revision,
     std::uint64_t reservation_id) {
-  if (!plan_id || !order_id || !order_revision || !reservation_id ||
+  if (oms.read_only() || !plan_id || !order_id || !order_revision || !reservation_id ||
       !risk.verifies(admission,intent) || !oms.path_identity_matches() ||
       !risk.oms_consistent(oms))
     return false;

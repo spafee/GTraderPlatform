@@ -19,7 +19,7 @@ std::optional<ProofCut> verified_cut(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const std::vector<const execution::ExecutionIngressJournal*>& sources) {
-  if (!risk.healthy() || !oms.healthy() || !manifest.matches(registry) ||
+  if (oms.read_only() || !risk.healthy() || !oms.healthy() || !manifest.matches(registry) ||
       sources.size()!=manifest.required().size()) return std::nullopt;
   const auto choices=oms.crossing_external_choices();
   // Historical route evidence cannot authorize joint publication.

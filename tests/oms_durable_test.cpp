@@ -78,9 +78,11 @@ int main() {
     out.write(reinterpret_cast<const char*>(bytes),sizeof route1);
     out.close();
     assert(out);
-    {
-      DurableReservationLedger oms(crossing_path,DurableReservationOpenMode::RecoverExisting);
-      assert(oms.healthy());
+    for (auto mode:{DurableReservationOpenMode::RecoverExisting,
+                    DurableReservationOpenMode::CreateIfMissing,
+                    DurableReservationOpenMode::InspectArchive}) {
+      DurableReservationLedger oms(crossing_path,mode);
+      assert(oms.healthy() && oms.read_only());
       const auto choice=oms.external_route_choice(1,6002);
       assert(choice && choice->kind==kind && choice->plan_id==9001);
       const auto choices=oms.crossing_external_choices();
@@ -89,11 +91,35 @@ int main() {
       assert(oms.crossing_route_progress_matches(1,6002,701,1,10,7,99,Side::Buy,20));
       for (auto request:{ExternalRouteKindV1::Gro1,ExternalRouteKindV1::Gro2})
         assert(oms.reserve_crossing_external(71,1,701,1,6002,20,request,9002)==Status::Invalid);
+      assert(oms.release_external(72,1,6002)==Status::Invalid);
+      assert(oms.request_cancel_external(73,1,6002)==Status::Invalid);
+      assert(oms.confirm_cancel_external(74,1,6002)==Status::Invalid);
+      assert(oms.apply_external_fill(75,1,6002,901,4)==Status::Invalid);
+      assert(oms.reserve_external(76,1,701,1,6003,20)==Status::Invalid);
+      assert(!oms.snapshot_hold(1,6003));
       assert(oms.external_route_choice(1,6002)==choice && oms.snapshot(1,701)->external==20);
     }
     std::ifstream in(crossing_path,std::ios::binary);
     const std::vector<unsigned char> actual(std::istreambuf_iterator<char>{in},{});
     assert(actual==std::vector<unsigned char>(bytes,bytes+sizeof route1));
+    in.close();
+    for (auto length:{110u,111u,199u,201u}) {
+      std::vector<unsigned char> damaged(bytes,bytes+sizeof route1);
+      damaged.resize(length,0x4f);
+      std::ofstream torn(crossing_path,std::ios::binary);
+      torn.write(reinterpret_cast<const char*>(damaged.data()),damaged.size());
+      torn.close();
+      assert(torn);
+      for (auto mode:{DurableReservationOpenMode::RecoverExisting,
+                      DurableReservationOpenMode::CreateIfMissing,
+                      DurableReservationOpenMode::InspectArchive}) {
+        DurableReservationLedger rejected(crossing_path,mode);
+        assert(!rejected.healthy() && !rejected.snapshot(1,701));
+        std::ifstream check(crossing_path,std::ios::binary);
+        const std::vector<unsigned char> after(std::istreambuf_iterator<char>{check},{});
+        assert(after==damaged);
+      }
+    }
     std::filesystem::remove(crossing_path);
   }
   const auto race_path=std::filesystem::temp_directory_path()/
@@ -380,6 +406,8 @@ int main() {
     tail.write("OMJ",3);
   }
   {
+    DurableReservationLedger archive(torn_path,DurableReservationOpenMode::InspectArchive);
+    assert(!archive.healthy() && std::filesystem::file_size(torn_path)==committed_size+3);
     DurableReservationLedger recovered(torn_path);
     assert(recovered.healthy());
     assert(recovered.recovery_status()==OmsRecoveryStatus::RecoveredTornTail);
