@@ -263,6 +263,7 @@ public:
   }
 private:
   friend class MemorySidecarV1;
+  friend class OfflineMirrorProbeV1;
   friend class GenerationIssuerV1;
   [[nodiscard]] bool reserve_carry_reopen(SimulatedCounterV1&) noexcept;
   void release_carry_reopen(bool enabled) noexcept;

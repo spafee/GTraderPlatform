@@ -23,6 +23,60 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#include <dispatch/dispatch.h>
+#include <mach/mach_time.h>
+#include <mach/mach.h>
+#include <libproc.h>
+#endif
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
+namespace gtrader::execution_projection {
+// Dedicated receiver. It never retires a queue slot or issues an ACK.
+// Only synthetic little-endian records are exported by this offline test.
+class OfflineMirrorProbeV1 {
+public:
+  static void stream(InMemoryExecutionV1& owner,std::size_t count,std::uint64_t& failure) {
+    using Clock=std::chrono::steady_clock;
+    assert(owner.bind_sidecar());
+    const auto flags=::fcntl(STDOUT_FILENO,F_GETFL);
+    assert(flags>=0 && ::fcntl(STDOUT_FILENO,F_SETFL,flags|O_NONBLOCK)==0);
+    std::array<MemoryRouteWordsV1,32> batch{};
+    for (std::size_t i=0;i<count;) {
+      const auto size=std::min(batch.size(),count-i);
+      for (std::size_t j=0;j<size;++j) {
+        MemoryRouteFactV1 scratch{};
+        const MemoryRouteFactV1* row=nullptr;
+        while (!(row=owner.sidecar_front(i+j,scratch)))
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(row->delivery_sequence==i+j+1);
+        batch[j]=memory_route_words_v1(*row);
+      }
+      const auto bytes=std::as_bytes(std::span(batch).first(size));
+      auto deadline=Clock::now()+std::chrono::seconds(2);
+      for (std::size_t sent=0;sent<bytes.size();) {
+        const auto written=::write(STDOUT_FILENO,bytes.data()+sent,bytes.size()-sent);
+        if (written>0) {
+          sent+=static_cast<std::size_t>(written);
+          deadline=Clock::now()+std::chrono::seconds(2);
+        } else if (written<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK) &&
+                   Clock::now()<deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+          failure=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+          std::fprintf(stderr,"mirror_failed_batch=%zu errno=%d\n",i+1,errno);
+          return;
+        }
+      }
+      i+=size;
+    }
+  }
+};
+}
+
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
@@ -989,7 +1043,134 @@ void offline_day(Word n,Word generations,Word interval,bool limit_writer=false,b
       (unsigned long long)delay[total*99/100],(unsigned long long)delay.back());
   std::filesystem::remove_all(root);
 }
+void configuration() {
+  char tmp[]="/tmp/gt-config-XXXXXX";
+  assert(::mkdtemp(tmp));
+  const Path file=Path(tmp)/"system.conf";
+  assert(!SystemConfigV1::load(file));
+  const auto parse=[&](const char* value) {
+    std::ofstream(file)<<value;
+    return SystemConfigV1::load(file);
+  };
+  assert(parse("# defaults")->daily_order_slots==500000);
+  assert(parse(" daily_order_slots = 750000 # custom\r\n")->daily_order_slots==750000);
+  assert(parse("daily_order_slots=1")->daily_order_slots==1);
+  for (auto text:{"daily_order_slots=0","daily_order_slots=-1","daily_order_slots=1000001",
+                  "daily_order_slots=18446744073709551616","daily_order_slots=42x","daily_order_slots=",
+                  "daily_order_slots=1\ndaily_order_slots=2","daily_order_slot=10"})
+    assert(!parse(text));
+  std::filesystem::remove_all(tmp);
+}
 
+// Physical capacity and the observed prefix length are independent.
+enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,Stall,Drain };
+// One producer, one consumer, one outstanding request. A sequence cannot
+// be recycled while the preceding reply is still in use.
+struct alignas(64) Completion {
+  std::atomic<Word> value{};
+  void publish(Word i) {
+    value.store(i,std::memory_order_release);
+    value.notify_one();
+  }
+  void await(Word i) {
+    value.wait(i-1,std::memory_order_acquire);
+    assert(value.load(std::memory_order_relaxed)==i);
+  }
+};
+void select_latency_class(Run run) {
+#ifdef __APPLE__
+  if (run==Run::Interactive)
+    assert(::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0)==0);
+#else
+  (void)run;
+#endif
+}
+#ifdef __APPLE__
+// Diagnostic only. Bracket service with process counters, never infer IRQ
+// execution time from a task wakeup count. No allocations in the loop.
+struct HostSample {
+  using Values=std::array<Word,8>;
+  static Values read() {
+    rusage_info_v2 info{};
+    rusage usage{};
+    assert(!proc_pid_rusage(getpid(),RUSAGE_INFO_V2,reinterpret_cast<rusage_info_t*>(&info)));
+    assert(!getrusage(RUSAGE_SELF,&usage));
+    static const auto host=mach_host_self();
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t size=HOST_VM_INFO64_COUNT;
+    assert(host_statistics64(host,HOST_VM_INFO64,reinterpret_cast<host_info64_t>(&vm),
+                             &size)==KERN_SUCCESS && size==HOST_VM_INFO64_COUNT);
+    return {Word(usage.ru_minflt),Word(usage.ru_majflt),info.ri_pageins,info.ri_interrupt_wkups,
+            Word(usage.ru_nvcsw),Word(usage.ru_nivcsw),vm.swapins,vm.swapouts};
+  }
+  struct Group { Word count{}; Values changed{},total{}; };
+  std::array<Group,3> groups{};
+  void add(const Values& before,Word ns) {
+    const auto after=read();
+    auto& g=groups[ns>=5000000 ? 2 : ns>=1000000 ? 1 : 0];
+    ++g.count;
+    for (size_t i=0;i<after.size();++i) {
+      assert(after[i]>=before[i]);
+      g.changed[i]+=after[i]!=before[i];
+      g.total[i]+=after[i]-before[i];
+    }
+  }
+  void show() const {
+    for (auto& g:groups) {
+      std::fprintf(stderr,"host_samples=%llu",(unsigned long long)g.count);
+      constexpr std::array names{"minor","major","pagein","irq_wake","vol","invol","swapin","swapout"};
+      for (size_t i=0;i<names.size();++i)
+        std::fprintf(stderr," %s=%llu/%llu",names[i],(unsigned long long)g.changed[i],
+                     (unsigned long long)g.total[i]);
+      std::fputc('\n',stderr);
+    }
+  }
+};
+#endif
+struct ServiceTrace {
+  // Route, wake receiver, process, return to owner, apply report.
+  std::array<Word,5> peak{},over_ms{};
+  struct Slow { Word begin,end,owner,receiver; };
+  std::array<Slow,256> gaps{};
+  Word worst{},peak_at{},owner_cpu{},receiver_cpu{},slow{},sample{},owner_sum{},receiver_sum{};
+  void add(Word i,Word start,Word sent,Word received,Word done,Word resumed,Word end,
+           Word owner,Word receiver) {
+    assert(start<=sent && sent<=received && received<=done && done<=resumed && resumed<=end);
+    const std::array<Word,5> split{sent-start,received-sent,done-received,resumed-done,end-resumed};
+    owner_sum+=owner;
+    receiver_sum+=receiver;
+    if (end-start>=1000000) {
+      if (slow<gaps.size()) gaps[slow]={start,end,owner,receiver};
+      ++slow;
+      ++over_ms[std::max_element(split.begin(),split.end())-split.begin()];
+    }
+    if (end-start>worst) {
+      worst=end-start;
+      sample=i;
+      peak_at=start;
+      peak=split;
+      owner_cpu=owner;
+      receiver_cpu=receiver;
+    }
+  }
+  void show() const {
+    const auto n=[](Word x){return static_cast<unsigned long long>(x);};
+    for (Word i=0;i<std::min<Word>(slow,gaps.size());++i) {
+      const auto& g=gaps[i];
+      std::fprintf(stderr,"slow_ns=%llu,%llu,%llu,%llu\n",
+                   n(g.begin),n(g.end),n(g.owner),n(g.receiver));
+    }
+    std::fprintf(stderr,"sample=%llu ms_count=%llu owner_cpu_ns=%llu receiver_cpu_ns=%llu "
+        "owner_sum=%llu receiver_sum=%llu",n(sample),n(slow),n(owner_cpu),n(receiver_cpu),
+        n(owner_sum),n(receiver_sum));
+    constexpr std::array names{"route","send","receive","return","apply"};
+    for (std::size_t j=0;j<peak.size();++j)
+      std::fprintf(stderr," %s_ns=%llu %s_slow=%llu",names[j],n(peak[j]),names[j],n(over_ms[j]));
+    std::fputc('\n',stderr);
+  }
+};
+// Each 72-minute period starts with 5,000 peak orders followed by
+// 5,000 evenly spaced orders. No compressed wall clock or long idle gap.
 constexpr Word soak_offset(Word index) {
   constexpr Word period=4320000000000ULL,step=250000,burst=5000*step;
   const auto slot=index%10000;
@@ -999,13 +1180,14 @@ constexpr Word soak_offset(Word index) {
 static_assert(soak_offset(5000)==1250000000 && soak_offset(10000)==4320000000000ULL &&
               soak_offset(199999)<86400000000000ULL && soak_offset(200000)==86400000000000ULL);
 
-void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,bool soak=false) {
+void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,Run run=Run::Normal) {
   const Word capacity=config.daily_order_slots,daily=capacity;
   assert(n<=capacity && (!overflow || n==daily));
-  char ordinary[]="/tmp/gt-daily-XXXXXX",isolated[]="./gt-daily-XXXXXX";
-  char* tmp=soak ? isolated : ordinary;
+  char ordinary[]="/tmp/gt-daily-XXXXXX";
+  char isolated[]="./gt-daily-XXXXXX";
+  char* tmp=run==Run::Soak ? isolated : ordinary;
   assert(::mkdtemp(tmp));
-  const Path root(tmp),log=root/"issuer";
+  const Path root=std::filesystem::canonical(tmp),log=root/"issuer";
   const auto p=Issuer::daily_policy({{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
       2*daily,0,22*daily,10,1,86,100,902,802,301,3000000,100,99},config);
   constexpr auto source=Issuer::Evidence::TradingDay;
@@ -1045,44 +1227,236 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,
     auto permit=owner.bind_gateway(venue);
     assert(permit && owner.remaining_order_slots()==capacity && owner.storage_capacity()>=5*capacity);
     Fact order{},reply{};
+    const bool trace=run!=Run::Normal && run!=Run::Soak && run!=Run::MinimalSequence && run!=Run::MinimalDispatch;
+    const bool sequence=run==Run::Sequence || run==Run::MinimalSequence;
+    ServiceTrace stats;
+    Completion request_seq,reply_seq;
+#ifdef __APPLE__
+    HostSample host_sample;
+    HostSample::Values before{};
+    mach_timebase_info_data_t scale{};
+    if (run==Run::Deadline) assert(mach_timebase_info(&scale)==KERN_SUCCESS);
+    const bool native=run==Run::Dispatch || run==Run::MinimalDispatch;
+    auto request_signal=native ? dispatch_semaphore_create(0) : nullptr;
+    auto response_signal=native ? dispatch_semaphore_create(0) : nullptr;
+    assert(!native || (request_signal && response_signal));
+#endif
+    const bool stall=run==Run::Stall || run==Run::Drain;
+    const bool drain=run==Run::Drain;
+    const Word period=n>=1000 ? 1000 : 32;
+    std::atomic<Word> published{};
+    // Poll only when the next quote is already published. Both participants
+    // retain the same ordered, one-command-at-a-time semaphore protocol.
+    const auto bounded=[](std::binary_semaphore& signal) {
+      const auto until=now()+15000;
+      do { if (signal.try_acquire()) return; } while (now()<until);
+      signal.acquire();
+    };
+    Word received{},finished{},cpu{};
     std::binary_semaphore sent{0},done{0},ready{0};
+    select_latency_class(run);
     std::thread receiver([&] {
+      select_latency_class(run);
       assert(venue.bind_receiver(permit));
       ready.release();
       for (Word i=1;i<=n;++i) {
-        sent.acquire();
+#ifdef __APPLE__
+        if (native) dispatch_semaphore_wait(request_signal,DISPATCH_TIME_FOREVER);
+        else
+#endif
+        if (sequence) request_seq.await(i);
+        else if (drain && published.load(std::memory_order_acquire)>=i) bounded(sent);
+        else sent.acquire();
+        const auto busy=trace ? thread_cpu() : 0;
+        if (trace) received=now();
+        if ((run==Run::Inject && i==n/2) || (stall && i%period==0 && i+8<=n))
+          std::this_thread::sleep_for(std::chrono::milliseconds(3));
         Fact item{};
         assert(venue.try_receive(105+i,item)==SimulatedCounterV1::Receive::Accepted && item==order);
         reply=i==n ? Fact{0,Kind::Accepted,item.plan,i,i+1,p.first_fill+p.limit+i-1}
                    : Fact{0,Kind::Fill,item.plan,i,i+1,p.first_fill+i-1,i,0,1,99};
         assert(venue.record(scope,reply));
-        done.release();
+        if (trace) {
+          finished=now();
+          cpu=thread_cpu()-busy;
+        }
+#ifdef __APPLE__
+        if (native) dispatch_semaphore_signal(response_signal);
+        else
+#endif
+        if (sequence) reply_seq.publish(i);
+        else done.release();
       }
     });
-    std::vector<Word> latencies(n);
+    Word failure{};
+    std::thread mirror;
+    const bool independent=run==Run::Feed || run==Run::Early || run==Run::FeedMirror || stall;
+    const bool mirrored=run==Run::Mirror || run==Run::FeedMirror;
+    if (mirrored)
+      mirror=std::thread(OfflineMirrorProbeV1::stream,std::ref(owner),2*n,std::ref(failure));
+    std::vector<Word> latencies(n),wake(n),service(n);
+    // One immutable slot per input. The source never waits for trading or
+    // overwrites an unread quote, including during a backlog.
+    struct Input { decltype(f.quote(1)) quote; Word published; };
+    std::vector<Input> inputs(independent ? n : 0);
+    std::vector<Word> source(inputs.size()),backlog(inputs.size()),handoff(inputs.size());
+    std::vector<Word> catchup;
+    if (stall) catchup.reserve(n/period);
+    Word resumed_at=0;
+    std::thread feed;
+    Word feed_cpu=0;
     ready.acquire();
-    const auto start=now();
+    const auto start=now()+(independent ? 20000000 : 0);
+    if (independent) feed=std::thread([&] {
+      const auto begin=thread_cpu();
+      for (Word j=0;j<n;++j) {
+        const auto due=start+j*interval;
+        const auto advance=run==Run::Early ? std::min<Word>(65000,interval) : 0;
+        if (now()<due-advance)
+          std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due-advance)));
+        while (now()<due) {}
+        inputs[j].quote=f.quote(j+1);
+        inputs[j].published=now();
+        published.store(j+1,std::memory_order_release);
+        published.notify_one();
+      }
+      feed_cpu=thread_cpu()-begin;
+    });
     Word end=start,service_peak=0;
     for (Word i=1;i<=n;++i) {
-      const auto due=start+(soak ? soak_offset(i-1) : (i-1)*interval);
-      if (interval && now()<due)
+      const auto due=start+(run==Run::Soak ? soak_offset(i-1) : (i-1)*interval);
+#ifdef __APPLE__
+      if (interval && run==Run::Deadline) {
+        // Convert only the remaining duration. Keep the original due time
+        // and the same service accounting even after a late wakeup.
+        for (;;) {
+          const auto tick=mach_absolute_time();
+          const auto current=now();
+          if (current>=due) break;
+          const auto rc=mach_wait_until(tick+(due-current)*scale.denom/scale.numer);
+          assert(rc==KERN_SUCCESS || rc==KERN_ABORTED);
+        }
+      } else
+#endif
+      if (independent) {
+        while (true) {
+          const Word seen=published.load(std::memory_order_acquire);
+          if (seen>=i) break;
+          published.wait(seen,std::memory_order_acquire);
+        }
+      } else if (interval && now()<due)
         std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due)));
+#ifdef __APPLE__
+      if (run==Run::Host) before=HostSample::read();
+#endif
+      const auto active=trace ? thread_cpu() : 0;
       const auto arrived=now();
-      assert(owner.try_route(f.quote(i),104+i,order)==Status::HandedOff);
-      sent.release();
-      done.acquire();
+      assert(owner.try_route(independent ? inputs[i-1].quote : f.quote(i),104+i,order)==Status::HandedOff);
+      const auto routed=trace ? now() : 0;
+#ifdef __APPLE__
+      if (native) {
+        dispatch_semaphore_signal(request_signal);
+        dispatch_semaphore_wait(response_signal,DISPATCH_TIME_FOREVER);
+      } else
+#endif
+      if (sequence) {
+        request_seq.publish(i);
+        reply_seq.await(i);
+      } else if (drain && published.load(std::memory_order_acquire)>i) {
+        sent.release();
+        bounded(done);
+      } else if (run==Run::Adaptive) {
+        sent.release();
+        // Bound the fast path. A delayed receiver always falls back to parking.
+        while (!done.try_acquire()) {
+          if (now()-routed>=10000) {done.acquire(); break;}
+        }
+      } else {
+        sent.release();
+        done.acquire();
+      }
+      const auto resumed=trace ? now() : 0;
       assert(owner.try_report(scope,reply)==Status::ReportApplied);
+      const auto previous=end;
       end=now();
+      if (independent) {
+        if (stall && i%period==0 && i+8<=n)
+          resumed_at=published.load(std::memory_order_acquire)>=i+8 ? end : 0;
+        if (stall && i%period==8 && resumed_at) catchup.push_back(end-resumed_at);
+        const Word t=inputs[i-1].published;
+        assert(due<=t && t<=arrived && previous<=arrived);
+        source[i-1]=t-due;
+        backlog[i-1]=std::max(t,previous)-t;
+        handoff[i-1]=arrived-std::max(t,previous);
+        assert(source[i-1]+backlog[i-1]+handoff[i-1]==arrived-due);
+      }
+      if (trace) stats.add(i,arrived,routed,received,finished,resumed,end,thread_cpu()-active,cpu);
+#ifdef __APPLE__
+      if (run==Run::Host) host_sample.add(before,end-arrived);
+#endif
       latencies[i-1]=end-(interval ? due : arrived);
+      assert(!interval || arrived>=due);
+      wake[i-1]=interval ? arrived-due : 0;
+      service[i-1]=end-arrived;
       service_peak=std::max(service_peak,end-arrived);
-      if (soak && i%5000==0) {
+      if (run==Run::Soak && i%5000==0) {
         assert(owner.pending()==2*i && !owner.delivered() && !owner.throttled());
         std::fprintf(stderr,"completed=%llu pending=%llu\n",
             (unsigned long long)i,(unsigned long long)owner.pending());
       }
     }
     receiver.join();
-    if (soak) {
+    if (feed.joinable()) {
+      feed.join();
+      assert(n && published.load()==n);
+      const auto peak=std::max_element(wake.begin(),wake.end())-wake.begin();
+      const auto u=[](Word v){return static_cast<unsigned long long>(v);};
+      if (!catchup.empty()) {
+        std::ranges::sort(catchup);
+        std::fprintf(stderr,"catchup8=%zu,%llu,%llu,%llu\n",catchup.size(),
+                     u(catchup[catchup.size()/2]),u(catchup[catchup.size()*95/100]),u(catchup.back()));
+      }
+      std::fprintf(stderr,"feed_cpu=%llu peak_split=%llu,%llu,%llu peak_pre=%llu",
+          u(feed_cpu),u(source[peak]),u(backlog[peak]),u(handoff[peak]),u(wake[peak]));
+      std::array<Word,3> largest{};
+      Word episodes=0;
+      for (Word j=0;j<n;++j) if (wake[j]>=1000000) {
+        const std::array parts{source[j],backlog[j],handoff[j]};
+        ++largest[std::max_element(parts.begin(),parts.end())-parts.begin()];
+        if (!j || wake[j-1]<1000000) ++episodes;
+      }
+      std::fprintf(stderr," episodes=%llu dominant=%llu,%llu,%llu",u(episodes),
+                   u(largest[0]),u(largest[1]),u(largest[2]));
+      auto pre=wake;
+      for (auto* series:{&source,&backlog,&handoff,&pre}) {
+        std::ranges::sort(*series);
+        std::fprintf(stderr," p99_max=%llu,%llu",u((*series)[n*99/100]),u(series->back()));
+      }
+      std::fputc('\n',stderr);
+    }
+#ifdef __APPLE__
+    if (run==Run::Host) host_sample.show();
+    if (native) {
+      dispatch_release(request_signal);
+      dispatch_release(response_signal);
+    }
+#endif
+    if (n && !trace && run!=Run::Soak) {
+      std::fprintf(stderr,"ms_count=%llu\n",(unsigned long long)std::count_if(
+          service.begin(),service.end(),[](Word ns){return ns>=1000000;}));
+    }
+    if (trace) {
+      assert(stats.worst==service_peak);
+      stats.show();
+      std::fprintf(stderr,"trading_done_ns=%llu peak_at_ns=%llu\n",(unsigned long long)(end-start),
+                   (unsigned long long)(stats.peak_at-start));
+    }
+    if (mirror.joinable()) {
+      mirror.join();
+      if (failure) std::fprintf(stderr,"failure_ns=%llu remaining_ns=%llu\n",
+          (unsigned long long)(failure-start),(unsigned long long)(failure<end ? end-failure : 0));
+    }
+    if (run==Run::Soak) {
       std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(start+soak_offset(n))));
       assert(now()-start>=soak_offset(n));
     }
@@ -1094,10 +1468,18 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,
     }
     assert(owner.retire_gateway());
     if (n) {
+      const auto worst=std::max_element(latencies.begin(),latencies.end())-latencies.begin();
+      const auto wait_at_peak=wake[worst],work_at_peak=service[worst];
+      std::ranges::sort(wake);
+      std::ranges::sort(service);
       std::ranges::sort(latencies);
+      std::fprintf(stderr,"wake99=%llu service99=%llu p999=%llu peak_wait=%llu peak_work=%llu ",
+          (unsigned long long)wake[n*99/100],(unsigned long long)service[n*99/100],
+          (unsigned long long)latencies[n*999/1000],(unsigned long long)wait_at_peak,
+          (unsigned long long)work_at_peak);
       rusage usage{};
       assert(!::getrusage(RUSAGE_SELF,&usage));
-      std::printf("capacity=%llu count=%llu cold_ns=%llu input_ns=%llu p99_ns=%llu max_ns=%llu service_max_ns=%llu maxrss=%ld\n",
+      std::fprintf(mirrored ? stderr : stdout,"capacity=%llu count=%llu cold_ns=%llu input_ns=%llu p99_ns=%llu max_ns=%llu service_max_ns=%llu maxrss=%ld\n",
           (unsigned long long)capacity,(unsigned long long)n,(unsigned long long)(start-cold),
           (unsigned long long)(end-start),(unsigned long long)latencies[n*99/100],
           (unsigned long long)latencies.back(),(unsigned long long)service_peak,usage.ru_maxrss);
@@ -1194,7 +1576,74 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,
 }
 int main(int argc,char** argv) {
   ::alarm(240);
-  if (argc==2 && std::string_view(argv[1])=="--offline-day") offline_day(4000,50,250000);
+  if (argc==2 && std::string_view(argv[1])=="--daily-scale") trading_day({80000},80000,250000);
+  else if ((argc==2 || argc==3) && std::string_view(argv[1]).starts_with("--daily")) {
+    if (std::string_view(argv[1])=="--daily-soak" && argc!=3) return 2;
+    const auto file=argc==3 ? argv[2] : GTRADER_SYSTEM_CONFIG;
+    const auto config=SystemConfigV1::load(file);
+    if (!config) {
+      std::fprintf(stderr,"Invalid or unreadable system configuration: %s\n",file);
+      return 2;
+    }
+    const Word slots=config->daily_order_slots;
+    const std::string_view mode=argv[1];
+    ::alarm(120+slots/4000);
+    if (mode=="--daily-soak") {
+      if (slots<200000) return 2;
+      ::alarm(87000);
+      trading_day(*config,200000,250000,false,Run::Soak);
+    }
+#ifdef __linux__
+    else if (mode=="--daily-tight") {
+      if (::prctl(PR_SET_TIMERSLACK,1UL,0UL,0UL,0UL)!=0) return 2;
+      trading_day(*config,std::min<Word>(slots,200000),250000);
+    }
+#endif
+#ifdef __APPLE__
+    else if (mode=="--daily-host")
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,Run::Host);
+    else if (mode=="--daily-deadline")
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,Run::Deadline);
+    else if (mode=="--daily-dispatch" || mode=="--daily-minimal-dispatch")
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,
+                  mode=="--daily-dispatch" ? Run::Dispatch : Run::MinimalDispatch);
+    else if (mode=="--daily-qos")
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,Run::Interactive);
+#endif
+    else if (mode=="--daily-feed-stall" || mode=="--daily-feed-drain")
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,
+                  mode=="--daily-feed-stall" ? Run::Stall : Run::Drain);
+    else if (mode=="--daily-feed" || mode=="--daily-feed-early" || mode=="--daily-feed-mirror") {
+      if (mode=="--daily-feed-mirror") {
+        if (std::endian::native!=std::endian::little || ::isatty(STDOUT_FILENO)) return 2;
+        std::signal(SIGPIPE,SIG_IGN);
+      }
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,
+                  mode=="--daily-feed" ? Run::Feed : mode=="--daily-feed-early" ? Run::Early : Run::FeedMirror);
+    }
+    else if (mode=="--daily-trace" || mode=="--daily-sequence" || mode=="--daily-adaptive" ||
+             mode=="--daily-inject" || mode=="--daily-mirror") {
+#ifdef __linux__
+      if (::prctl(PR_SET_TIMERSLACK,1UL,0UL,0UL,0UL)!=0) return 2;
+#endif
+      if (mode=="--daily-mirror") {
+        if (std::endian::native!=std::endian::little || ::isatty(STDOUT_FILENO)) return 2;
+        std::signal(SIGPIPE,SIG_IGN);
+      }
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,
+                  mode=="--daily-mirror" ? Run::Mirror : mode=="--daily-adaptive" ?
+                  Run::Adaptive : mode=="--daily-inject" ? Run::Inject :
+                  mode=="--daily-sequence" ? Run::Sequence : Run::Trace);
+    }
+    else if (mode=="--daily-minimal-sequence")
+      trading_day(*config,std::min<Word>(slots,200000),250000,false,Run::MinimalSequence);
+    else if (mode=="--daily") trading_day(*config,std::min<Word>(slots,200000),250000);
+    else if (mode=="--daily-full") trading_day(*config,slots,250000,true);
+    else if (mode=="--daily-overrun-fast") trading_day(*config,slots,0,true);
+    else if (mode=="--daily-fast") trading_day(*config,slots,0);
+    else return 2;
+  }
+  else if (argc==2 && std::string_view(argv[1])=="--offline-day") offline_day(4000,50,250000);
   else if (argc==2 && std::string_view(argv[1])=="--offline-poll") offline_day(4000,50,250000,false,true);
   else if (argc==2 && std::string_view(argv[1])=="--offline-limits") offline_day(4000,50,250000,true);
   else if (argc==2 && std::string_view(argv[1])=="--limits-smoke") offline_day(400,25,250000,true);
@@ -1204,41 +1653,44 @@ int main(int argc,char** argv) {
   } else if (argc==2 && std::string_view(argv[1])=="--managers") managers(30,true);
   else if (argc==2 && std::string_view(argv[1])=="--paced") run(8192,21,true);
   else if (argc==2 && std::string_view(argv[1])=="--full") run(8192,21,false,true);
-  else if (argc!=1) {
-    if (argc!=3 || std::string_view(argv[1])!="--daily-soak") return 2;
-    const auto config=SystemConfigV1::load(argv[2]);
-    if (!config || config->daily_order_slots<200000) return 2;
-    ::alarm(87000);
-    trading_day(*config,200000,250000,false,true);
-    return 0;
+  else {
+    assert(argc==1);
+    Supervisor::Policy p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+        40,8,88,10,1,86,100,902,802,301,1000000,100,99};
+    assert(Supervisor(p).issue());
+    for (int i=0;i<8;++i) {
+      auto bad=p;
+      if (i==0) bad.cash=87;
+      if (i==1) bad.limit=7;
+      if (i==2) bad.first_order=UINT64_MAX-6;
+      if (i==3) bad.margin=UINT64_MAX;
+      if (i==4) bad.scope.epoch=UINT64_MAX;
+      if (i==5) bad.scope.feed_epoch=UINT64_MAX;
+      if (i==6) bad.scope.trading_day=20241131;
+      if (i==7) bad.slots=0;
+      assert(!Supervisor(bad).issue());
+    }
+    run(8,5,false,true);
+    managers(4,false);
+    delivered_windows();
+    working_limit();
+    rotate(4,false);
+    offline_day(8,6,0);
+    witness_failures();
+    configuration();
+    trading_day({64},0,0);
+    trading_day({64},37,0);
+    trading_day({64},64,0);
+    trading_day({64},64,0,true);
+    trading_day({64},64,0,false,Run::Sequence);
+    trading_day({64},64,250000,false,Run::Feed);
+    trading_day({64},64,250000,false,Run::Early);
+    trading_day({64},64,250000,false,Run::Drain);
+#ifdef __APPLE__
+    trading_day({64},64,0,false,Run::Dispatch);
+    trading_day({64},64,250000,false,Run::Deadline);
+    trading_day({64},64,250000,false,Run::Host);
+#endif
+    trading_day({1},1,0,true);
   }
-  if (argc!=1) return 0;
-  ::alarm(90);
-  Supervisor::Policy p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
-      40,8,88,10,1,86,100,902,802,301,1000000,100,99};
-  assert(Supervisor(p).issue());
-  for (int i=0;i<8;++i) {
-    auto bad=p;
-    if (i==0) bad.cash=87;
-    if (i==1) bad.limit=7;
-    if (i==2) bad.first_order=UINT64_MAX-6;
-    if (i==3) bad.margin=UINT64_MAX;
-    if (i==4) bad.scope.epoch=UINT64_MAX;
-    if (i==5) bad.scope.feed_epoch=UINT64_MAX;
-    if (i==6) bad.scope.trading_day=20241131;
-    if (i==7) bad.slots=0;
-    assert(!Supervisor(bad).issue());
-  }
-  run(8,5,false,true);
-  managers(4,false);
-  delivered_windows();
-  working_limit();
-  rotate(4,false);
-  offline_day(8,6,0);
-  witness_failures();
-  trading_day({64},0,0);
-  trading_day({64},37,0);
-  trading_day({64},64,0);
-  trading_day({64},64,0,true);
-  trading_day({1},1,0,true);
 }
