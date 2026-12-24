@@ -9,6 +9,7 @@
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <chrono>
 #include <semaphore>
 #include <unistd.h>
@@ -349,6 +350,7 @@ void continuous(const Path& dir) {
   base.order_capacity=4;
   auto other=base;
   other.strategy.intent_id_base=300;
+  other.scope.feed_partition=other.strategy.source.partition=4;
   ++other.order;
   ++other.plan;
   ++other.reservation;
@@ -365,11 +367,18 @@ void continuous(const Path& dir) {
   bad=c;
   bad.partitions[1].plan=UINT64_MAX-1;
   assert(!Group::start(bad,dir/"overflow"));
+  bad=c;
+  bad.partitions[1].strategy.intent_id_base=base.strategy.intent_id_base+4;
+  assert(!Group::start(bad,dir/"overlapping-intents"));
+  bad=c;
+  bad.partitions[1].scope.feed_partition=bad.partitions[1].strategy.source.partition=3;
+  assert(!Group::start(bad,dir/"ambiguous-feed"));
   auto group=Group::start(c,dir/"multi");
   assert(group && !group->find_order(base.order));
   test::MemoryFixture f;
   auto q=f.quote(1),q2=q;
   q2.instrument=100;
+  q2.source=other.strategy.source;
   Fact a{},b{},d{},out{};
   test::owner_allocations=test::owner_deallocations=0;
   test::count_owner_allocations=true;
@@ -442,6 +451,108 @@ void many_accounts(const Path& dir) {
   assert(seal);
   group=Group::reopen(c,dir/"accounts",*seal,dir/"accounts-copy");
   assert(group && group->account_reserved(163)==8 && group->finish());
+}
+
+void overlap(const Path& dir) {
+  auto c=config();
+  c.partitions.resize(1);
+  auto& p=c.partitions.front();
+  p.limit=24;
+  p.order_capacity=3;
+  auto group=Group::start(c,dir/"overlap");
+  assert(group);
+  test::MemoryFixture f;
+  for (unsigned n=1;n<=3;++n)
+    assert(group->quote(0,f.quote(n),104+n,104+n)==Step::Reserved);
+  const auto first=group->order_lane(0,0),second=group->order_lane(0,1),third=group->order_lane(0,2);
+  assert(first && second && third && !group->order_lane(0,3));
+  Fact a{},b{},out{};
+  assert(group->submit(*second,107,b)==Step::Submitted);
+  assert(group->submit(*first,107,a)==Step::Submitted);
+  assert(group->account_reserved(10)==24);
+  assert(group->quote(0,f.quote(4),108,108)==Step::Refused);
+  assert(group->quote(0,f.quote(1),108,108)==Step::Replay);
+  assert(group->revoke(0,108)==Step::Revoked && group->balance(*third)->revoked);
+  assert(group->submit(*third,108,out)==Step::Refused && out==Fact{});
+  Fact first_fill{0,Kind::Fill,a.plan,1,3,705,505,0,2,99};
+  Fact second_fill{0,Kind::Fill,b.plan,2,2,704,504,0,3,99};
+  assert(group->report(*second,p.scope,second_fill,109)==Step::Reported);
+  auto cut=group->checkpoint();
+  auto seal=group->finish();
+  assert(cut && seal);
+  group=Group::recover(c,*cut,dir/"overlap",*seal,dir/"overlap-restored");
+  assert(group && group->report(*first,p.scope,first_fill,110)==Step::Reported);
+  assert(group->report(*second,p.scope,second_fill,110)==Step::Replay);
+  assert(group->account_reserved(10)==19 && group->position(10,7,99)==5);
+  assert(group->cancel(*second,9100,110,out)==Step::CancelRequested && out.plan==b.plan);
+  assert(group->balance(*first)->cancel_id==0);
+  assert(group->finish());
+  group=Group::reopen(c,dir/"overlap",*seal,dir/"conflict");
+  assert(group);
+  first_fill.source_sequence=2;
+  assert(group->report(*first,p.scope,first_fill,110)==Step::Isolated);
+  assert(!group->finish());
+}
+
+void same_quote(const Path& dir) {
+  auto c=config();
+  auto& p=c.partitions[0];
+  p.limit=16;
+  auto& second=c.partitions[1];
+  second=p;
+  ++second.order;
+  ++second.plan;
+  ++second.reservation;
+  second.strategy.intent_id_base=200;
+  auto group=Group::start(c,dir/"same-quote");
+  const std::array<GroupIntentRangeV1,2> ranges{{{99,65},{200,65}}};
+  SimulatedCounterV1 venue(p.scope,16,2,8,{},ranges);
+  SimulatedCounterV1 single(p.scope,16,2,8);
+  auto q=test::MemoryFixture{}.quote(1);
+  Fact a{},b{};
+  assert(group && group->quote(0,q,105,105)==Step::Reserved &&
+      group->quote(1,q,105,105)==Step::Reserved);
+  assert(group->submit(0,106,a)==Step::Submitted && group->submit(1,106,b)==Step::Submitted);
+  auto wrong=b;
+  ++wrong.plan.intent_id;
+  assert(!venue.record(p.scope,wrong));
+  assert(single.record(p.scope,a) && !single.record(p.scope,b));
+  assert(venue.record(p.scope,a) && venue.record(p.scope,b) && venue.orders().size()==2);
+  Fact fill{0,Kind::Fill,b.plan,1,2,801,601,0,8,99};
+  assert(venue.record(p.scope,fill) && group->report(1,p.scope,fill,107)==Step::Reported);
+  assert(group->position(10,7,99)==8 && group->account_reserved(10)==8);
+  assert(group->finish());
+}
+
+void withdrawal(const Path& dir) {
+  auto c=config();
+  test::MemoryFixture f;
+  auto q=f.quote(1);
+  Fact out{};
+  auto group=Group::start(c,dir/"withdraw");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->submit(0,111,out)==Step::Refused);
+  assert(group->withdraw(0,111)==Step::Withdrawn && group->account_reserved(10)==0);
+  assert(group->withdraw(0,111)==Step::Replay && group->balance(0)->withdrawn==8);
+  assert(group->quote(0,f.quote(2),111,111)==Step::Reserved);
+  auto next=group->order_lane(0,1);
+  assert(next && group->submit(*next,111,out)==Step::Submitted);
+  assert(group->withdraw(*next,111)==Step::Refused && group->account_reserved(10)==8);
+  auto seal=group->finish();
+  assert(seal);
+  group=Group::reopen(c,dir/"withdraw",*seal,dir/"withdraw-copy");
+  assert(group && group->balance(0)->withdrawn==8 && group->account_reserved(10)==8);
+  assert(group->finish());
+  c.partitions[0].order_capacity=1;
+  group=Group::start(c,dir/"full-conflict");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(0,q,105,105)==Step::Replay);
+  ++q.ask_lots;
+  assert(group->quote(0,q,105,105)==Step::Isolated);
+  assert(group->submit(0,106,out)==Step::Refused && !group->finish());
+  group=Group::start(c,dir/"feed-conflict");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(1,f.quote(1),105,105)==Step::Isolated && !group->finish());
 }
 
 void rolling(const Path& dir) {
@@ -523,6 +634,9 @@ int main() {
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);
   many_accounts(root);
+  same_quote(root);
+  withdrawal(root);
+  overlap(root);
   rolling(root);
   restart(root);
   scenario(root);

@@ -51,12 +51,13 @@ struct BusinessBalanceV1 {
   std::uint64_t internal{},external{},reserved{},notional_ticks{},cancel_id{};
   std::int64_t position{};
   bool sent{},accepted{},cancelled{},rejected{},revoked{};
+  std::uint64_t withdrawn{};
   bool operator==(const BusinessBalanceV1&) const=default;
 };
 
 enum class BusinessStepV1 {
   Refused,Replay,Observed,Reserved,Matched,Submitted,CancelRequested,
-  Reported,Corrected,Revoked,DayClosed,Isolated
+  Reported,Corrected,Revoked,DayClosed,Isolated,Withdrawn
 };
 
 // A single owner serializes turns across partitions. Only submit/cancel
@@ -83,6 +84,7 @@ class MemoryBusinessGroupV1 final {
   std::vector<Word> reserved_,source_next_;
   std::vector<std::int64_t> positions_;
   runtime::FixedIndexV1<2> source_sequences_,source_events_;
+  runtime::FixedIndexV1<4> quotes_;
   Word strategies_{};
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
@@ -128,6 +130,8 @@ public:
       Word now,const Evidence* plugin=nullptr);
   [[nodiscard]] Step confirm(Word buy,Word sell,const InternalPairV1&,Word now);
   [[nodiscard]] Step submit(Word lane,Word now,Fact& output);
+  // Retire only the never-dispatched residual. No counter cancel is emitted.
+  [[nodiscard]] Step withdraw(Word lane,Word now);
   [[nodiscard]] Step cancel(Word lane,Word request,Word now,Fact& output);
   [[nodiscard]] Step report(Word lane,const MemoryScopeV1&,const Fact&,Word now);
   [[nodiscard]] Step correct(Word lane,const Correction&,Word now);

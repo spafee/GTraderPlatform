@@ -34,7 +34,9 @@ bool Group::initialize() {
   day_=c.partitions.front().scope.trading_day;
   strategies_=count;
   std::set<U> orders,plans,holds;
-  std::map<U,U> limits;
+  std::map<U,U> limits,intents;
+  std::map<std::tuple<U,U,U>,std::pair<U,U>> feeds;
+  U quote_capacity=0;
   std::map<std::tuple<U,U,U>,std::pair<U,bool>> streams;
   auto stream=[&](U producer,U partition,U epoch,bool correction)->std::optional<U> {
     const auto [it,fresh]=streams.try_emplace({producer,partition,epoch},streams.size(),correction);
@@ -69,6 +71,14 @@ bool Group::initialize() {
     if (p.promotion && (p.promotion->manifest.stage!=runtime::PluginRolloutStageV1::PromotionCandidate ||
         !p.promotion->manifest.generation || p.promotion->manifest.last_sequence>q.max_sequence ||
         std::ranges::all_of(p.promotion->approval_digest,[](auto x){return !x;}))) return false;
+    if (q.intent_id_base>UINT64_MAX-q.max_sequence) return false;
+    const auto [range,unique]=intents.emplace(q.intent_id_base,q.intent_id_base+q.max_sequence);
+    if (!unique || (range!=intents.begin() && std::prev(range)->second>range->first) ||
+        (std::next(range)!=intents.end() && range->second>std::next(range)->first)) return false;
+    const auto [feed,inserted]=feeds.try_emplace({s.feed_id,s.feed_partition,s.feed_epoch},
+                                                 s.venue_id,s.instrument_id);
+    if (!inserted && feed->second!=std::pair{s.venue_id,s.instrument_id}) return false;
+    quote_capacity+=q.max_sequence;
     const auto parents=p.order_capacity ? p.order_capacity : q.max_sequence;
     capacity+=q.max_sequence+parents*(q.lots*(1+p.correction_capacity)+p.correction_capacity+8);
     if (capacity>262144) return false;
@@ -117,6 +127,7 @@ bool Group::initialize() {
       lanes_[lane]=std::move(l);
     }
   }
+  quotes_=runtime::FixedIndexV1<4>(quote_capacity);
   source_sequences_=runtime::FixedIndexV1<2>(capacity);
   source_events_=runtime::FixedIndexV1<2>(capacity);
   executions_=runtime::FixedIndexV1<3>(capacity);
@@ -180,11 +191,18 @@ std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
 
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
   if (!on_owner() || i>=strategies_) return Step::Refused;
+  if (isolated_) return Step::Isolated;
   const auto& root=*lanes_[i];
   const auto& cfg=root.cfg;
   if (q.source!=cfg.strategy.source || q.venue!=cfg.strategy.venue ||
-      q.instrument!=cfg.strategy.instrument ||
-      root.opened>=(cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence))
+      q.instrument!=cfg.strategy.instrument || stopped_ || !now) return Step::Refused;
+  const auto prior=quotes_.find({q.source.feed,q.source.partition,q.source.epoch,q.sequence});
+  if (prior && Event::decode(history_->rows[*prior].input).book!=q) {
+    isolated_=true;
+    return Step::Isolated;
+  }
+  if (prior && q.sequence<=root.evaluator.seen_count()) return Step::Replay;
+  if (root.opened>=(cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence))
     return Step::Refused;
   Event e{Op::Quote,root.opened ? root.extra+root.opened-1 : i,now};
   e.book=q;
@@ -223,6 +241,7 @@ Step Group::correct(Word lane,const Correction& c,Word now) {
   e.correction=c;
   return turn(e);
 }
+Step Group::withdraw(Word lane,Word now) { return turn({Op::Withdraw,lane,now}); }
 Step Group::revoke(Word lane,Word now) { return turn({Op::Revoke,lane,now}); }
 Step Group::close_day(Word day,Word now) { return turn({Op::Close,0,now,0,day}); }
 
@@ -258,7 +277,7 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
     positions_[l.instrument]+=b->position-l.prior_position;
     l.prior_reserved=b->reserved;
     l.prior_position=b->position;
-    if (filled+b->reserved!=l.intent.open_quantity_lots ||
+    if (filled+b->reserved+b->withdrawn!=l.intent.open_quantity_lots ||
         b->position!=(l.cfg.strategy.side==Side::Buy ? std::int64_t(filled) : -std::int64_t(filled)))
       return false;
     for (U w:std::array<U,11>{b->internal,b->external,b->reserved,b->notional_ticks,
@@ -267,6 +286,7 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
     return true;
   };
   if (!record(e.lane) || (e.op==Op::Pair && !record(e.peer))) return false;
+  if (result==Step::Withdrawn) *at++=lanes_[e.lane]->view.withdrawn;
   const auto words=memory_route_words_v1(request);
   std::copy(words.begin(),words.end(),at);
   const auto& s=history_->config.group;
@@ -299,6 +319,15 @@ Step Group::transition(const Event& e,Fact& out) {
   }
   if (e.op==Op::Report) return receive(e);
   if (e.op==Op::Correction) return revise(e);
+  if (e.op==Op::Withdraw) {
+    if (b.withdrawn) return Step::Replay;
+    if (isolated_ || recovered_ || b.sent || !l.intent.intent_id ||
+        b.internal>=c.strategy.lots) return Step::Refused;
+    const auto remaining=c.strategy.lots-b.internal;
+    if (!l.oms.withdraw_unsent(s.tenant_id,c.reservation,remaining)) return Step::Isolated;
+    b.withdrawn=remaining;
+    return Step::Withdrawn;
+  }
   if (e.op==Op::Cancel) {
     if (reports_only_ || !b.sent || !e.id || e.id==c.plan || b.rejected || b.cancelled ||
         b.external==l.plan.lots) return Step::Refused;
@@ -310,7 +339,7 @@ Step Group::transition(const Event& e,Fact& out) {
     out={0,Kind::CancelRequest,l.plan,l.quote,0,e.id,0,e.id,0,0};
     return Step::CancelRequested;
   }
-  if (isolated_ || closed_ || root.view.revoked) return Step::Refused;
+  if (isolated_ || closed_ || root.view.revoked || b.withdrawn) return Step::Refused;
   if (recovered_) return e.op==Op::Submit && b.sent ? Step::Replay : Step::Refused;
   if (e.op==Op::Pair) return match(e);
   if (e.op==Op::Submit) {
@@ -331,6 +360,10 @@ Step Group::transition(const Event& e,Fact& out) {
   if ((selected && e.generation!=c.promotion->manifest.generation) ||
       (!selected && e.generation)) return Step::Refused;
   if (e.lane!=(root.opened ? root.extra+root.opened-1 : l.root)) return Step::Refused;
+  const runtime::FixedIndexV1<4>::Key key{q.source.feed,q.source.partition,q.source.epoch,q.sequence};
+  if (const auto prior=quotes_.find(key)) {
+    if (Event::decode(history_->rows[*prior].input).book!=q) return Step::Isolated;
+  } else if (!quotes_.insert(key,history_->rows.size())) return Step::Isolated;
   auto decision=root.evaluator.evaluate(q,e.evaluated);
   using Q=strategy_sim::QuoteDecisionStatusV1;
   if (decision.status==Q::ReplayCandidate || decision.status==Q::ReplayNoSignal) return Step::Replay;

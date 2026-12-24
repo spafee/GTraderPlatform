@@ -5,7 +5,7 @@
 namespace gtrader::execution_projection {
 namespace business {
 using U=std::uint64_t;
-enum class Op : U { Quote=1,Pair,Submit,Cancel,Report,Correction,Revoke,Close };
+enum class Op : U { Quote=1,Pair,Submit,Cancel,Report,Correction,Revoke,Close,Withdraw };
 using Input=std::array<U,48>;
 using Result=std::array<U,48>;
 struct Row {

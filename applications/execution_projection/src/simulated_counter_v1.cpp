@@ -17,7 +17,8 @@ using Side=contracts::Side;
 } // namespace
 
 SimulatedCounterV1::SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lots,
-    std::size_t max_orders,std::size_t max_facts,std::optional<CounterFundingV1> funding)
+    std::size_t max_orders,std::size_t max_facts,std::optional<CounterFundingV1> funding,
+    std::span<const GroupIntentRangeV1> group_intents)
     :scope_(scope),funding_(funding),max_lots_(max_lots) {
   // Use the existing calendar date check only. The scope supplies no calendar version.
   if (!scope.tenant_id || !scope.account_id || !scope.venue_id || !scope.instrument_id ||
@@ -27,6 +28,14 @@ SimulatedCounterV1::SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lot
       !contracts::TradingDayV1{1,1,static_cast<std::uint32_t>(scope.trading_day)}.valid() ||
       (funding && !funding->margin_per_lot) || !max_lots || !max_orders || !max_facts ||
       max_orders>orders_.max_size() || max_facts>std::vector<Fact>{}.max_size()) return;
+  group_intents_.assign(group_intents.begin(),group_intents.end());
+  std::ranges::sort(group_intents_,{},&GroupIntentRangeV1::base);
+  std::uint64_t end=0;
+  for (const auto& range:group_intents_) {
+    if (!range.base || range.base<end || !range.max_sequence ||
+        range.max_sequence>UINT64_MAX-range.base) return;
+    end=range.base+range.max_sequence;
+  }
   orders_.resize(max_orders);
   storage_=std::make_shared<std::vector<Fact>>(max_facts);
   facts_=*storage_;
@@ -130,17 +139,26 @@ bool SimulatedCounterV1::append(const Fact& fact,ReportWindow* window) noexcept 
   const auto& plan=fact.plan;
   if (fact.kind==Kind::Submit) {
     if (order_count_==orders_.size() || plan.lots>max_lots_-reserved_) return false;
+    auto quote_key=fact.quote_sequence;
+    if (!group_intents_.empty()) {
+      if (gateway_ || plan.intent_id<=fact.quote_sequence) return false;
+      const auto base=plan.intent_id-fact.quote_sequence;
+      const auto range=std::ranges::lower_bound(group_intents_,base,{},&GroupIntentRangeV1::base);
+      if (range==group_intents_.end() || range->base!=base ||
+          fact.quote_sequence>range->max_sequence) return false;
+      quote_key=plan.intent_id;
+    }
     // Validate every identity first. Each index owns one entry per order
     // and has exactly the capacity of orders_, so no insert can evict a key.
     if (plans_.find({plan.plan_id}) || intents_.find({plan.intent_id}) ||
         order_ids_.find({plan.order_id}) || reservations_.find({plan.reservation_id}) ||
-        tokens_.find({plan.risk_token}) || quotes_.find({fact.quote_sequence})) return false;
+        tokens_.find({plan.risk_token}) || quotes_.find({quote_key})) return false;
     if (!plans_.insert({plan.plan_id},order_count_) ||
         !intents_.insert({plan.intent_id},order_count_) ||
         !order_ids_.insert({plan.order_id},order_count_) ||
         !reservations_.insert({plan.reservation_id},order_count_) ||
         !tokens_.insert({plan.risk_token},order_count_) ||
-        !quotes_.insert({fact.quote_sequence},order_count_)) return false;
+        !quotes_.insert({quote_key},order_count_)) return false;
     auto& order=orders_[order_count_++];
     order.submit=fact;
     reserved_+=plan.lots;

@@ -14,6 +14,9 @@
 namespace gtrader::execution_projection {
 
 struct MemoryGatewayV1;
+// Opt-in ranges for standalone grouped simulation. Each strategy maps
+// quote N to intent base+N; a repeated intent is still forbidden.
+struct GroupIntentRangeV1 { std::uint64_t base{},max_sequence{}; };
 
 // Process-local, single-use right to bind the venue's receiver thread.
 // Does not survive owner replacement or authorize network access.
@@ -113,6 +116,7 @@ class SimulatedCounterV1 {
   std::span<MemoryRouteFactV1> facts_;
   // Keys select a slot, never replace the full payload comparison.
   runtime::FixedIndexV1<2> events_;
+  std::vector<GroupIntentRangeV1> group_intents_;
   runtime::FixedIndexV1<1> executions_,plans_,intents_,order_ids_,reservations_,tokens_,quotes_;
   std::size_t order_count_{},fact_count_{};
   std::uint64_t last_source_{1},reserved_{};
@@ -174,7 +178,8 @@ private:
 public:
   SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lots,
                      std::size_t max_orders,std::size_t max_facts,
-                     std::optional<CounterFundingV1> funding=std::nullopt);
+                     std::optional<CounterFundingV1> funding=std::nullopt,
+                     std::span<const GroupIntentRangeV1> group_intents={});
   ~SimulatedCounterV1();
   // Bind once on the receiving thread before polling. No first-poller claim.
   [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;

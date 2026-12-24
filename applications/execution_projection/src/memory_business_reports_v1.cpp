@@ -54,7 +54,7 @@ Step Group::match(const Event& e) {
   auto& sell=*lanes_[e.peer];
   if (p.sequence!=pair_sequence_+1 || pair_sequence_>=pairs_.size() ||
       buy.view.sent || sell.view.sent || buy.view.internal || sell.view.internal ||
-      lanes_[sell.root]->view.revoked || reserved_[buy.account]>buy.cfg.limit ||
+      sell.view.withdrawn || lanes_[sell.root]->view.revoked || reserved_[buy.account]>buy.cfg.limit ||
       reserved_[sell.account]>sell.cfg.limit || buy.plan.side!=Side::Buy || sell.plan.side!=Side::Sell ||
       !buy.expiry.fresh(e.now,0) || !sell.expiry.fresh(e.now,0)) return Step::Refused;
   const auto proposal=crossing::propose(buy.intent,sell.intent,c.policy,c.price,
