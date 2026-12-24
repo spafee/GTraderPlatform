@@ -46,9 +46,10 @@ int main(int argc,char** argv) {
   assert(first.effect_snapshot(1));
   assert(first.submit(*receiver,*writer,9,"one")==
          SimulatedFenceSubmitV1::Applied);
-  if (argc==6 && std::string(argv[5])=="--leader-loss") {
-    // The controller stops the elected leader (endpoint one), then one
-    // follower. No grant is inferred from heartbeat timeouts.
+  const bool partition=argc==6 && std::string(argv[5])=="--leader-partition";
+  if (partition || (argc==6 && std::string(argv[5])=="--leader-loss")) {
+    // Endpoint one is the original leader. In partition mode its client
+    // remains reachable after both peer links have been cut.
     const auto phase=[](const char* name) {
       std::cout<<name<<std::endl;
       std::string ack;
@@ -75,14 +76,32 @@ int main(int argc,char** argv) {
     assert(other.submit(*promoted,*writer,10,"two")==Result::Applied);
     assert(second.effect_snapshot(1));
     phase("MAJORITY");
-    assert(second.submit(*promoted,*writer,11,"unconfirmed")==Result::Unavailable);
-    assert(!second.grant_receiver(2,103,1003));
+    if (partition) {
+      assert(first.submit(*receiver,*writer,11,"isolated")==Result::Unavailable);
+      assert(!first.grant_receiver(1,103,1003));
+      assert(!first.identity());
+    } else {
+      assert(second.submit(*promoted,*writer,11,"unconfirmed")==Result::Unavailable);
+      assert(!second.grant_receiver(2,103,1003));
+    }
     phase("MINORITY");
     const auto restart=SimulatedQuorumIdentityFileV1::read(child_path);
     assert(restart);
     SimulatedQuorumFenceV1 recovered(t2,*restart,persist(child_path));
     assert(recovered.recover());
-    assert(first.submit(*receiver,*writer,11,"old")==Result::Fenced);
+    if (partition) {
+      // A failed authority read latches the old instance unavailable.
+      // Reopening its persisted identity must still fence the old token.
+      assert(!first.recover());
+      assert(first.submit(*receiver,*writer,11,"old")==Result::Unavailable);
+      const auto local=SimulatedQuorumIdentityFileV1::read(first_path);
+      assert(local);
+      SimulatedQuorumFenceV1 rejoined(t1,*local,persist(first_path));
+      assert(rejoined.recover());
+      assert(rejoined.submit(*receiver,*writer,11,"old")==Result::Fenced);
+    } else {
+      assert(first.submit(*receiver,*writer,11,"old")==Result::Fenced);
+    }
     const auto snapshot=recovered.effect_snapshot(1);
     assert(snapshot && snapshot->size()==2);
     assert(recovered.submit(*promoted,*writer,10,"two")==Result::Replay);
