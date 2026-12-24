@@ -1080,7 +1080,7 @@ void configuration() {
 }
 
 // Physical capacity and the observed prefix length are independent.
-enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,CancelRetry,Sleep32,Sleep32Overload,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
+enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,CancelRetry,Sleep32,Sleep32Mirror,Sleep32Overload,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
 // One producer, one consumer, one outstanding request. A sequence cannot
 // be recycled while the preceding reply is still in use.
 struct alignas(64) Completion {
@@ -1247,7 +1247,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::vector<Word> late(n),wait(n),handoff(n),complete(n),after_publish(n);
   const bool sealed=run==Run::Sealed || run==Run::SealedMirror;
   const bool poll=run==Run::Poll32 || run==Run::Poll32Overload;
-  const bool park=run==Run::Sleep32 || run==Run::Sleep32Overload;
+  const bool park=run==Run::Sleep32 || run==Run::Sleep32Mirror || run==Run::Sleep32Overload;
   const bool overload=run==Run::Overload || run==Run::Poll32Overload || run==Run::Sleep32Overload;
   const bool mixed=sealed || park || poll || overload || run==Run::ReceiverPoll32 ||
                    run==Run::Mixed || run==Run::MixedMirror || run==Run::CancelRetry;
@@ -1291,7 +1291,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::atomic<Word> terminal{};
   constexpr Word batch=128;
   if (run==Run::FeedMirror || run==Run::ReplayMirror || run==Run::MixedMirror ||
-      run==Run::SealedMirror)
+      run==Run::Sleep32Mirror || run==Run::SealedMirror)
     sink=std::thread(run==Run::ReplayMirror ? OfflineMirrorProbeV1::replay : OfflineMirrorProbeV1::stream,
                      std::ref(owner),facts,std::ref(failure));
   const auto generate=[&](Word index) {
@@ -1316,9 +1316,18 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     return i==n ? Fact{0,Kind::Accepted,plan,i,i+1,first_fill+limit+i-1}
                 : Fact{0,Kind::Fill,plan,i,i+1,first_fill+i-1,i,0,1,99};
   };
+#ifdef __linux__
+  // Label only the opt-in parked workload for external schedstat sampling.
+  const auto label=[park](const char* role) {
+    if (park) assert(::prctl(PR_SET_NAME,role,0UL,0UL,0UL)==0);
+  };
+#else
+  const auto label=[](const char*) {};
+#endif
   // One-way publication. The worker cannot touch the venue or owner.
   std::thread generator;
   if (worker) generator=std::thread([&] {
+    label("gro2-generator");
     for (Word i=0;i<n;++i) {
       await_change(for_generator,accepted,i,false);
       reports[i%depth]=generate(i);
@@ -1327,6 +1336,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     }
   });
   std::thread receiver([&] {
+    label("gro2-receiver");
     assert(venue.bind_receiver(permit));
     bound.release();
     Word taken=0,replied=0;
@@ -1389,6 +1399,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   bound.acquire();
   const auto start=now()+20000000;
   std::thread source([&] {
+    label("gro2-source");
     for (Word j=0;j<n;++j) {
       const auto due=start+j*interval;
       std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due)));
@@ -2124,7 +2135,7 @@ int main(int argc,char** argv) {
         mode=="--daily-mixed32-receiver-poll" || mode=="--daily-mixed16" || mode=="--daily-mixed32" ||
         mode=="--daily-mixed32-sealed" || mode=="--daily-mixed32-sealed-mirror" ||
         mode=="--daily-mixed32-overload" || mode=="--daily-mixed32-mirror" ||
-        mode=="--daily-mixed-dynamic") {
+        mode=="--daily-mixed32-sleep-mirror" || mode=="--daily-mixed-dynamic") {
       if (mode.ends_with("-mirror")) {
         if (std::endian::native!=std::endian::little || ::isatty(STDOUT_FILENO)) return 2;
         std::signal(SIGPIPE,SIG_IGN);
@@ -2138,6 +2149,7 @@ int main(int argc,char** argv) {
                    mode.starts_with("--daily-mixed32") ? 32 : 16,
                    mode.ends_with("-sealed-mirror") ? Run::SealedMirror :
                    mode.ends_with("-sealed") ? Run::Sealed :
+                   mode.ends_with("-sleep-mirror") ? Run::Sleep32Mirror :
                    mode.ends_with("-mirror") ? Run::MixedMirror :
                    mode.ends_with("-overload-sleep") ? Run::Sleep32Overload :
                    mode.ends_with("-sleep") ? Run::Sleep32 :
