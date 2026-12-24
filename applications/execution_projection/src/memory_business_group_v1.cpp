@@ -29,7 +29,7 @@ Group::~MemoryBusinessGroupV1()=default;
 bool Group::initialize() {
   const auto& c=history_->config;
   const auto count=c.partitions.size();
-  if (!c.group.valid() || !count || count>32) return false;
+  if (!c.group.valid() || !count || count>32 || c.policy.permitted_pairs.size()>1024) return false;
   day_=c.partitions.front().scope.trading_day;
   std::set<U> accounts,orders,plans,holds;
   std::set<std::tuple<U,U,U>> streams;
@@ -71,10 +71,19 @@ bool Group::initialize() {
   acknowledgements_=runtime::FixedIndexV1<3>(count);
   pair_events_=runtime::FixedIndexV1<1>(count);
   pair_executions_=runtime::FixedIndexV1<1>(count);
-  cancel_ids_=runtime::FixedIndexV1<1>(count);
+  cancel_ids_=runtime::FixedIndexV1<1>(2*count);
+  for (auto plan:plans) if (!cancel_ids_.insert({plan},0)) return false;
   pairs_.resize(count);
   history_->rows.reserve(capacity);
-  writer_=std::make_unique<Writer>(c.group,capacity);
+  const auto pins=header(c);
+  header_rows_=pins.size();
+  writer_=std::make_unique<Writer>(c.group,capacity+header_rows_);
+  U id=0;
+  for (const auto& row:pins) {
+    ++id;
+    if (!writer_->recorder.record({id,c.group.tenant,c.group.partition,c.group.generation,id,0,0,1},
+                                   0,0,row.input,row.result)) return false;
+  }
   return !writer_->recorder.cut().first_loss;
 }
 
@@ -174,7 +183,7 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
   const auto words=memory_route_words_v1(request);
   std::copy(words.begin(),words.end(),at);
   const auto& s=history_->config.group;
-  const U n=history_->rows.size()+1;
+  const U n=header_rows_+history_->rows.size()+1;
   const auto input=e.encode();
   history_->rows.push_back({input,r});
   return writer_->recorder.record({n,s.tenant,s.partition,s.generation,n,e.lane+1,U(e.op),1},
@@ -213,6 +222,7 @@ Step Group::transition(const Event& e,Fact& out) {
     return Step::CancelRequested;
   }
   if (isolated_ || closed_ || b.revoked) return Step::Refused;
+  if (recovered_) return e.op==Op::Submit && b.sent ? Step::Replay : Step::Refused;
   if (e.op==Op::Pair) return match(e);
   if (e.op==Op::Submit) {
     if (b.sent) return Step::Replay;
@@ -228,11 +238,9 @@ Step Group::transition(const Event& e,Fact& out) {
   const MemoryDispatchTimeV1 expiry{q.exchange_time_ns,q.receive_time_ns,e.evaluated,c.strategy.max_age_ns};
   if (!expiry.fresh(e.now,0)) return Step::Refused;
   const bool selected=c.promotion && runtime::plugin_rollout_selects_v1(c.promotion->manifest,q.sequence);
-  if (c.promotion && (!selected || e.generation!=c.promotion->manifest.generation)) {
-    // Consume only the pre-activation warm-up. A missing selected decision
-    // cannot silently turn into a built-in order.
-    if (q.sequence>=c.promotion->manifest.effective_sequence || e.generation) return Step::Refused;
-  } else if (!c.promotion && e.generation) return Step::Refused;
+  // Non-selected observations advance continuity but cannot route.
+  if ((selected && e.generation!=c.promotion->manifest.generation) ||
+      (!selected && e.generation)) return Step::Refused;
   auto decision=l.evaluator.evaluate(q,e.evaluated);
   using Q=strategy_sim::QuoteDecisionStatusV1;
   if (decision.status==Q::ReplayCandidate || decision.status==Q::ReplayNoSignal) return Step::Replay;

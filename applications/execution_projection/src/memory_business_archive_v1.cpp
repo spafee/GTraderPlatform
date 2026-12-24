@@ -5,6 +5,62 @@ using namespace business;
 using Group=MemoryBusinessGroupV1;
 using Step=BusinessStepV1;
 
+// Exact configuration image, including inactive partitions and the complete
+// promotion tip. Prefix compatibility must not depend on a caller-chosen ID.
+std::vector<Row> business::header(const BusinessGroupConfigV1& c) {
+  std::vector<U> words;
+  const auto put=[&](auto... fields) { (words.push_back(U(fields)),...); };
+  const auto bytes=[&](const auto& value) {
+    put(value.size());
+    for (auto b:value) put(static_cast<unsigned char>(b));
+  };
+  put(c.group.tenant,c.group.partition,c.group.generation,c.group.revision,c.internal_producer,
+      c.internal_epoch,c.internal_session,c.policy.version,c.price.venue_id,c.price.instrument_id,
+      c.price.price_ticks,c.price.snapshot_id,c.price.approved_policy_version,c.policy.permitted_pairs.size());
+  for (const auto& p:c.policy.permitted_pairs)
+    put(p.tenant_id,p.account_a,p.account_b,p.venue_id,p.instrument_id);
+  put(c.partitions.size());
+  for (const auto& p:c.partitions) {
+    const auto& s=p.scope;
+    const auto& q=p.strategy;
+    const auto& r=p.reference;
+    const auto& i=r.instrument;
+    put(s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,s.producer_id,
+        s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,s.feed_partition,s.feed_epoch,
+        p.order,p.revision,p.reservation,p.plan,p.limit,p.correction_producer,p.correction_epoch,
+        p.correction_capacity,q.source.tenant,q.source.feed,q.source.partition,q.source.epoch,
+        q.account,q.book,q.venue,q.instrument,q.side,q.threshold_ticks,q.lots,q.intent_id_base,
+        q.max_sequence,q.max_age_ns,r.currency.id,r.currency.revision,r.currency.minor_units,
+        r.calendar.id,r.calendar.revision,r.book.tenant_id,r.book.account_id,r.book.book_id,
+        r.book.revision,i.venue_id,i.instrument_id,i.revision,i.quote_currency_id,i.calendar_id,
+        i.price_tick.coefficient,i.price_tick.scale,i.lot_size.coefficient,i.lot_size.scale,
+        i.contract_multiplier.coefficient,i.contract_multiplier.scale);
+    bytes(r.currency.code);
+    bytes(r.calendar.zone_label);
+    put(p.promotion.has_value());
+    if (p.promotion) {
+      const auto& m=p.promotion->manifest;
+      put(m.generation,m.effective_sequence,m.stage,m.capability.high,m.capability.low,m.abi_version,
+          m.input_schema_version,m.output_schema_version,m.input_bytes,m.output_bytes,
+          m.first_sequence,m.last_sequence,m.every_nth);
+      bytes(m.scope_digest);
+      bytes(m.module_digest);
+      bytes(m.helper_digest);
+      bytes(m.configuration_digest);
+      bytes(p.promotion->approval_digest);
+    }
+  }
+  std::vector<Row> rows;
+  for (std::size_t offset=0;offset<words.size();offset+=Codec::width-2) {
+    std::array<U,Codec::width> block{words.size(),offset};
+    std::copy_n(words.begin()+offset,std::min<std::size_t>(Codec::width-2,words.size()-offset),
+                block.begin()+2);
+    auto& row=rows.emplace_back();
+    (void)Codec{}.decode(block,row.input,row.result);
+  }
+  return rows;
+}
+
 // Fixed-width canonical words. Every decoded command must re-encode exactly.
 Input Group::Event::encode() const noexcept {
   Input w{U(op),lane,now,peer,id};
@@ -80,10 +136,12 @@ std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
   return g;
 }
 
-std::optional<Group::Cut> Group::checkpoint() const {
+std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
-      history_->rows.empty()) return {};
-  return Cut(std::make_shared<const History>(*history_));
+      history_->rows.empty() || cut_taken_) return {};
+  Cut cut(std::make_shared<const History>(*history_));
+  stopped_=cut_taken_=true;
+  return cut;
 }
 
 std::optional<runtime::ReplaySealV1> Group::finish() {
@@ -93,30 +151,65 @@ std::optional<runtime::ReplaySealV1> Group::finish() {
   return isolated_ ? std::nullopt : writer_->result.seal;
 }
 
+std::shared_ptr<Group::History> Group::load(const BusinessGroupConfigV1& config,
+    const std::filesystem::path& path,const runtime::ReplaySealV1& seal) {
+  if (runtime::HotPathIoScopeV1::active() || config.partitions.size()>32 ||
+      config.policy.permitted_pairs.size()>1024 || seal.cut.attempted>263000) return {};
+  const auto stored=runtime::load_owner_archive_v1<Input,Result>(
+      path,manifest(config.group),seal,Codec{});
+  if (!stored) return {};
+  const auto pins=header(config);
+  if (stored->size()<=pins.size()) return {};
+  auto data=std::make_shared<History>(config);
+  for (std::size_t n=0;n<stored->size();++n) {
+    const auto& r=(*stored)[n];
+    if (r.event.event_id!=n+1 || r.event.producer_sequence!=n+1 ||
+        r.event.producer_id!=config.group.generation || r.source_ns!=r.owner_ns) return {};
+    if (n<pins.size()) {
+      if (r.input!=pins[n].input || r.expected!=pins[n].result || r.event.correlation_id ||
+          r.event.causation_id || r.owner_ns) return {};
+    } else {
+      if (r.event.correlation_id!=r.input[1]+1 || r.event.causation_id!=r.input[0] ||
+          r.owner_ns!=r.input[2]) return {};
+      data->rows.push_back({r.input,r.expected});
+    }
+  }
+  return data;
+}
+
+bool Group::replay(const History& independent) {
+  if (!initialize()) return false;
+  for (const auto& row:independent.rows) {
+    const auto n=history_->rows.size();
+    // Outputs are observations only. Never deliver from a recovered turn.
+    (void)turn(Event::decode(row.input));
+    if (history_->rows.size()!=n+1 || history_->rows.back()!=row) return false;
+  }
+  recovered_=true;
+  return true;
+}
+
 std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
     const Cut& evidence,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
     const std::filesystem::path& next) {
   if (runtime::HotPathIoScopeV1::active() || !evidence.rows_ ||
-      config!=evidence.rows_->config || seal.cut.attempted>evidence.rows_->rows.size()) return {};
-  const auto stored=runtime::load_owner_archive_v1<Input,Result>(
-      prefix,manifest(config.group),seal,Codec{});
-  if (!stored) return {};
+      config!=evidence.rows_->config || evidence.consumed_->load()) return {};
+  auto stored=load(config,prefix,seal);
+  if (!stored || stored->rows.size()>evidence.rows_->rows.size() ||
+      !std::equal(stored->rows.begin(),stored->rows.end(),evidence.rows_->rows.begin())) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (!group->initialize()) return {};
-  for (const auto& row:evidence.rows_->rows) {
-    const auto n=group->history_->rows.size();
-    if (n<stored->size()) {
-      const auto& r=(*stored)[n];
-      if (r.input!=row.input || r.expected!=row.result || r.event.event_id!=n+1 ||
-          r.event.producer_sequence!=n+1 || r.event.producer_id!=config.group.generation ||
-          r.event.correlation_id!=row.input[1]+1 || r.event.causation_id!=row.input[0] ||
-          r.owner_ns!=row.input[2] || r.source_ns!=r.owner_ns) return {};
-    }
-    // Replay to an unpublished owner. No Gateway outputs are returned.
-    (void)group->turn(Event::decode(row.input));
-    if (group->history_->rows.size()!=n+1 || group->history_->rows.back()!=row) return {};
-  }
-  if (!group->start_writer(next,{})) return {};
+  if (!group->replay(*evidence.rows_) || evidence.consumed_->exchange(true) ||
+      !group->start_writer(next,{})) return {};
+  return group;
+}
+
+std::unique_ptr<Group> Group::reopen(const BusinessGroupConfigV1& config,
+    const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
+    const std::filesystem::path& next) {
+  auto verified=load(config,prefix,seal);
+  if (!verified) return {};
+  auto group=std::unique_ptr<Group>(new Group(config));
+  if (!group->replay(*verified) || !group->start_writer(next,{})) return {};
   return group;
 }
 } // namespace gtrader::execution_projection

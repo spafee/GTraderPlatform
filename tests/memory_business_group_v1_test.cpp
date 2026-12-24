@@ -6,6 +6,7 @@
 #include <chrono>
 #include <semaphore>
 #include <unistd.h>
+#include <sys/wait.h>
 
 namespace gtrader::test {
 extern thread_local bool count_owner_allocations;
@@ -88,7 +89,7 @@ void scenario(const Path& dir) {
   stall.go.release();
   const auto cut=group->checkpoint();
   const auto prefix=group->finish();
-  assert(cut && prefix && prefix->cut.attempted==4);
+  assert(cut && prefix && prefix->cut.attempted>4);
   group.reset();
   auto wrong=c;
   ++wrong.partitions[1].scope.epoch;
@@ -97,6 +98,7 @@ void scenario(const Path& dir) {
   group=Group::recover(c,*cut,dir/"group",*prefix,dir/"continued");
   assert(group && group->balance(0)->reserved==4 && group->balance(1)->reserved==0);
   // Unknown external result survives restart. Neither replay nor retry sends it.
+  assert(!Group::recover(c,*cut,dir/"group",*prefix,dir/"duplicate"));
   assert(group->submit(0,107,output)==Step::Replay && output==Fact{});
   auto p=request.plan;
   Fact accepted{0,Kind::Accepted,p,1,2,701};
@@ -137,7 +139,7 @@ void scenario(const Path& dir) {
       end->internal==4 && end->notional_ticks==494 && end->cancelled && end->revoked);
   const auto full=group->checkpoint();
   const auto complete=group->finish();
-  assert(full && complete && complete->cut.attempted==13);
+  assert(full && complete && complete->cut.attempted==prefix->cut.attempted+9);
   group.reset();
   // A shorter witness cannot certify the end of a longer archive.
   assert(!Group::recover(c,*cut,dir/"continued",*complete,dir/"ahead"));
@@ -178,17 +180,59 @@ void failures(const Path& dir) {
   assert(group->quote(1,q,105,105)==Step::Reserved);
   Fact second{};
   assert(group->submit(0,106,request)==Step::Submitted);
+  assert(group->cancel(0,87,106,second)==Step::Refused && second==Fact{});
   assert(group->submit(1,106,second)==Step::Submitted);
+  Fact conflict{};
+  assert(group->cancel(1,86,106,conflict)==Step::Refused && conflict==Fact{});
   Fact f{0,Kind::Fill,request.plan,1,2,701,501,0,1,99};
   assert(group->report(0,c.partitions[0].scope,f,107)==Step::Reported);
   f.plan=second.plan;
   assert(group->report(1,c.partitions[1].scope,f,107)==Step::Isolated);
   assert(group->balance(1)->reserved==4 && !group->checkpoint() && !group->finish());
 }
+void restart(const Path& dir) {
+  auto c=config();
+  int receipt[2]{};
+  assert(::pipe(receipt)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    ::close(receipt[0]);
+    auto g=Group::start(c,dir/"child");
+    auto q=test::MemoryFixture{}.quote(1);
+    assert(g && g->quote(0,q,105,105)==Step::Reserved && g->quote(1,q,105,105)==Step::Reserved);
+    const auto seal=g->finish();
+    static_assert(std::is_trivially_copyable_v<runtime::ReplaySealV1>);
+    assert(seal && ::write(receipt[1],&*seal,sizeof *seal)==sizeof *seal);
+    _exit(0);
+  }
+  ::close(receipt[1]);
+  runtime::ReplaySealV1 seal{};
+  assert(::read(receipt[0],&seal,sizeof seal)==sizeof seal);
+  ::close(receipt[0]);
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  auto wrong=c;
+  ++wrong.partitions[1].order;
+  assert(!Group::reopen(wrong,dir/"child",seal,dir/"mixed"));
+  auto other=Group::start(wrong,dir/"other");
+  auto q=test::MemoryFixture{}.quote(1);
+  assert(other && other->quote(0,q,105,105)==Step::Reserved && other->quote(1,q,105,105)==Step::Reserved);
+  auto other_cut=other->checkpoint();
+  assert(other_cut && other->finish());
+  assert(!Group::recover(wrong,*other_cut,dir/"child",seal,dir/"mixed"));
+  auto g=Group::reopen(c,dir/"child",seal,dir/"parent");
+  assert(g && g->balance(0)->reserved==8 && g->balance(1)->reserved==4);
+  Fact output{};
+  assert(g->submit(0,106,output)==Step::Refused && output==Fact{});
+  assert(g->confirm(0,1,pair,106)==Step::Refused && g->finish());
+}
+
 }
 int main() {
   char root[]="/tmp/gtrader-group-XXXXXX";
   assert(::mkdtemp(root));
+  restart(root);
   scenario(root);
   failures(root);
   std::filesystem::remove_all(root);

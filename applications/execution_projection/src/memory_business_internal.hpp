@@ -13,6 +13,7 @@ struct Row {
   Result result;
   bool operator==(const Row&) const=default;
 };
+std::vector<Row> header(const BusinessGroupConfigV1&);
 struct Codec {
   static constexpr U domain=0x4d424731,schema=1,width=96;
   std::array<U,width> encode(const Input& i,const Result& r) const noexcept {

@@ -77,9 +77,13 @@ class MemoryBusinessGroupV1 final {
   std::vector<Word> pairs_;
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
-  bool isolated_{},closed_{},stopped_{};
+  bool isolated_{},closed_{},stopped_{},recovered_{},cut_taken_{};
+  std::size_t header_rows_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
+  bool replay(const History&);
+  static std::shared_ptr<History> load(const BusinessGroupConfigV1&,
+      const std::filesystem::path&,const runtime::ReplaySealV1&);
   bool on_owner() const noexcept { return owner_==std::this_thread::get_id(); }
   Step turn(const Event&,Fact* output=nullptr);
   Step transition(const Event&,Fact&);
@@ -94,7 +98,9 @@ public:
   class Cut {
     friend class MemoryBusinessGroupV1;
     std::shared_ptr<const History> rows_;
-    explicit Cut(std::shared_ptr<const History> rows):rows_(std::move(rows)) {}
+    std::shared_ptr<std::atomic<bool>> consumed_;
+    explicit Cut(std::shared_ptr<const History> rows)
+        :rows_(std::move(rows)),consumed_(std::make_shared<std::atomic<bool>>()) {}
   };
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
@@ -109,7 +115,13 @@ public:
   [[nodiscard]] Step revoke(Word lane,Word now);
   [[nodiscard]] Step close_day(Word next_day,Word now);
   [[nodiscard]] std::optional<BusinessBalanceV1> balance(Word lane) const;
-  [[nodiscard]] std::optional<Cut> checkpoint() const;
+  // Stops this owner permanently. Copies share a single takeover right.
+  [[nodiscard]] std::optional<Cut> checkpoint();
+  // After a process restart the controller supplies the independently
+  // retained final seal. No new trading authority is reconstructed.
+  static std::unique_ptr<MemoryBusinessGroupV1> reopen(const BusinessGroupConfigV1&,
+      const std::filesystem::path&,const runtime::ReplaySealV1&,
+      const std::filesystem::path& next);
   [[nodiscard]] std::optional<runtime::ReplaySealV1> finish();
   // Cold recovery after external fencing. Revalidate the sealed prefix and
   // reproduce the complete independent cut into a new archive, never in place.
