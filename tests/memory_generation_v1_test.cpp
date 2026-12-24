@@ -2011,6 +2011,9 @@ void trading_day(SystemConfigV1 config,Word n,Word interval,bool overflow=false,
     assert(after.ready() && after.day_end()==summary && !after.issue() &&
            !after.overflow() && !after.checkpoint() && !after.outstanding());
     assert(!Issuer(log,p,Open::Takeover,3,4,nullptr,Issuer::Evidence::FencedCounter).ready());
+    if (run==Run::Soak)
+      std::fprintf(stderr,"reopened=1 position=%lld working=%zu\n",
+                   static_cast<long long>(summary->position),summary->working.size());
     if (n && n<=64) {
       SimulatedCounterV1 late(scope,capacity,capacity,5*capacity);
       for (auto fact:venue.facts()) assert(late.record(scope,fact));

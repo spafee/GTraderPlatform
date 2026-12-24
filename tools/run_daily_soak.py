@@ -11,6 +11,34 @@ import tempfile
 import time
 
 
+def cgroup_headroom(pid, root=Path("/sys/fs/cgroup"), proc=Path("/proc")):
+    """Minimum visible hard-limit margin, in MiB. None means no finite limit."""
+    groups = (proc / str(pid) / "cgroup").read_text().splitlines()
+    for line in groups:
+        _, controllers, group = line.split(":", 2)
+        if "memory" in controllers.split(","):
+            root = root / "memory"
+            limit, usage = "memory.limit_in_bytes", "memory.usage_in_bytes"
+            break
+    else:
+        group = next((line[3:] for line in groups if line.startswith("0::")), "")
+        limit, usage = "memory.max", "memory.current"
+    if not group.startswith("/") or ".." in Path(group).parts:
+        raise ValueError("unresolved memory cgroup")
+    path = root / group.lstrip("/")
+    margins = []
+    while True:
+        if path == root and limit == "memory.max" and not (path / limit).exists():
+            break
+        bound = (path / limit).read_text().strip()
+        if bound != "max" and int(bound) < 1 << 60:
+            margins.append((int(bound) - int((path / usage).read_text())) // (1 << 20))
+        if path == root:
+            break
+        path = path.parent
+    return min(margins, default=None)
+
+
 def memory():
     fields = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
@@ -55,12 +83,16 @@ def run(binary, config, summary):
                     ("low_available", available < 8192),
                     ("low_free", current["MemFree"] < 3072),
                     ("timeout", elapsed > 87120)) if triggered]
-                if reasons:
-                    report.update(state="guard_stop", guard_reasons=reasons,
-                                  guard_available_mib=available, guard_free_mib=current["MemFree"],
-                                  guard_elapsed_seconds=int(elapsed))
-                    break
-                if elapsed - last >= 60:
+                if reasons or elapsed - last >= 60:
+                    report.update(available_mib=available, free_mib=current["MemFree"])
+                    try:
+                        report["cgroup_margin_mib"] = cgroup_headroom(child.pid)
+                    except (OSError, ValueError):
+                        report["cgroup_margin_mib"] = "unavailable"
+                    if reasons:
+                        report.update(state="guard_stop", guard_reasons=reasons,
+                                      guard_available_mib=available, guard_free_mib=current["MemFree"],
+                                      guard_elapsed_seconds=int(elapsed))
                     # pread leaves the child writer's offset untouched.
                     data = os.pread(metrics.fileno(), 16384, 0).decode(errors="replace")
                     for line in data.split("\n")[:-1]:
@@ -68,6 +100,8 @@ def run(binary, config, summary):
                             report.update({k: int(v) for k, v in
                                            (field.split("=") for field in line.split())})
                     publish()
+                    if reasons:
+                        break
                     last = elapsed
                 time.sleep(1)
         finally:
@@ -85,7 +119,9 @@ def run(binary, config, summary):
             key, value = field.split("=")
             report[key] = int(value)
     if (report["elapsed_seconds"] < 86400 or report.get("count") != 200000 or
-            report.get("completed") != 200000 or report.get("pending") != 400000):
+            report.get("completed") != 200000 or report.get("pending") != 400000 or
+            report.get("reopened") != 1 or report.get("position") != 199999 or
+            report.get("working") != 1):
         report["state"] = "failed"
         publish()
         return 1

@@ -345,13 +345,15 @@ struct Pulse {
   std::size_t free_before{},free_after{},ack_before{},ack_after{};
 };
 
-constexpr std::size_t missing_tail=1024;
+constexpr std::size_t crash_orders=65536;
 enum class Schedule { Immediate, Default, Utility };
 // An opt-in capacity measurement. No elapsed-time threshold in unit tests.
 void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
-           std::size_t high,Ns interval,bool extended,bool pressure,int crash_fd=-1,Schedule schedule=Schedule::Immediate) {
+           std::size_t high,Ns interval,bool extended,bool pressure,int crash_fd=-1,Schedule schedule=Schedule::Immediate,
+           std::size_t missing_tail=1024) {
   const bool tail=mode=="tail";
-  const std::size_t count=tail ? 512 : extended ? 65536 : 48000,low=1024;
+  const std::size_t count=tail ? 512 : extended ? crash_orders : 48000,low=1024;
+  assert(crash_fd<0 || (missing_tail && missing_tail<=2*count));
   Interruption pause{mode=="second" ? 1000U : mode=="overload" ? 600U :
                      mode=="pause" || tail ? 100U : 0U,tail ? 2*count-1 : 24000};
   test::MemoryFixture f;
@@ -604,10 +606,10 @@ void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
 }
 // Same-binary offline control. The parent keeps a separate copy of the
 // simulated venue stream before killing the sender. No production authority.
-void slot_crash(const std::filesystem::path& path) {
+void slot_crash(const std::filesystem::path& path,std::size_t missing_tail,bool twice) {
   // Isolate slot exhaustion from backlog rejection, even if the host
   // suspends the writer for the entire offer window.
-  constexpr std::size_t count=65536,high=2*count;
+  constexpr std::size_t count=crash_orders,high=2*count;
   int channel[2]{};
   assert(::pipe(channel)==0);
   const auto pid=::fork();
@@ -615,7 +617,7 @@ void slot_crash(const std::filesystem::path& path) {
   if (!pid) {
     ::close(channel[0]);
     ::alarm(60);
-    paced(path,"normal",false,high,20000,true,false,channel[1]);
+    paced(path,"normal",false,high,20000,true,false,channel[1],Schedule::Immediate,missing_tail);
     ::_exit(1);
   }
   ::close(channel[1]);
@@ -638,6 +640,23 @@ void slot_crash(const std::filesystem::path& path) {
   assert(reaped==pid);
   assert(!left && !killed && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
   const auto stopped=Clock::now();
+  // Start each recovery from the independent venue copy. The first restorer
+  // dies after committing an order but before its fill, without closing the log.
+  constexpr std::size_t first_prefix=count-1;
+  bool interrupt=false;
+  if (twice) {
+    assert(missing_tail==2*count);
+    const auto restorer=::fork();
+    assert(restorer>=0);
+    if (!restorer) {
+      ::alarm(60);
+      interrupt=true;
+    } else {
+      do { reaped=::waitpid(restorer,&status,0); } while (reaped<0 && errno==EINTR);
+      assert(reaped==restorer && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+      missing_tail-=first_prefix;
+    }
+  }
   test::MemoryFixture f;
   auto next=make_owner(f,count,high+4,high,1024,true);
   SimulatedCounterV1 evidence(scope,count,count,2*count);
@@ -672,6 +691,14 @@ void slot_crash(const std::filesystem::path& path) {
   std::binary_semaphore drained{0},checked{0};
   std::thread writer([&] {
     MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+    if (interrupt) {
+      while (next.delivered()<first_prefix)
+        assert(log.consume_batch(next,std::min<std::size_t>(MemorySidecarV1::max_batch,
+                                               first_prefix-next.delivered()))==Step::Stored);
+      assert(log.healthy() && next.delivered()==first_prefix);
+      assert(::kill(::getpid(),SIGKILL)==0);
+      for (;;) ::pause();
+    }
     while (next.pending()) assert(log.consume_batch(next,MemorySidecarV1::max_batch)==Step::Stored);
     assert(log.healthy());
     // Keep the writer alive until the owner checks the exhausted slot again.
@@ -726,12 +753,15 @@ int main(int argc,char** argv) {
   }
   const bool stream=pressure || trace || (argc==3 && std::string_view(argv[1])=="--paced");
   const bool crash=argc==2 && std::string_view(argv[1])=="--slot-crash";
-  if (!crash && !benchmark && !stream && argc!=1) return 2;
+  const bool unwritten=argc==2 && std::string_view(argv[1])=="--slot-crash-unwritten";
+  const bool twice=argc==2 && std::string_view(argv[1])=="--slot-crash-twice";
+  if (!twice && !crash && !unwritten && !benchmark && !stream && argc!=1) return 2;
   char directory[]="/tmp/gtrader-sidecar-flow-XXXXXX";
   assert(::mkdtemp(directory));
   bool ran=false;
-  if (crash) {
-    slot_crash(std::filesystem::path(directory)/"fault");
+  if (crash || unwritten || twice) {
+    // Even with no stored facts, the independent venue must account for every order.
+    slot_crash(std::filesystem::path(directory)/"fault",crash ? 1024 : 2*crash_orders,twice);
     ran=true;
   } else if (stream) {
     for (auto mode:{"normal","pause","overload","burst","second","tail"}) {
