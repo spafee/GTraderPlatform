@@ -95,6 +95,9 @@ int main() {
   execution_projection::BackgroundIngressResolverV1 owner_resolver(
       *manifest,registry);
   // A journal ACK alone cannot bind an economic event to an in-memory order.
+  auto foreign=completions[0];
+  ++foreign.cut->stream.epoch;
+  assert(owner_resolver.resolve(foreign).status==execution_projection::ResolveStatusV1::Unavailable);
   auto unbound=completions[0];
   unbound.economic=true;
   unbound.status=execution::AsyncIngressCompletionStatusV1::BusinessApplied;

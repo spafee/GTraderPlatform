@@ -1,6 +1,7 @@
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <tuple>
@@ -117,7 +118,9 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve_impl(
     return {ResolveStatusV1::Replay,{}};
   if (completion.status==execution::AsyncIngressCompletionStatusV1::Rejected)
     return {ResolveStatusV1::Rejected,{}};
-  if (!matches_source(completion,recovery))
+  if (!matches_source(completion,recovery) || !manifest_.matches(registry_) ||
+      std::none_of(manifest_.required().begin(),manifest_.required().end(),
+          [&](const auto& stream) { return same_stream(stream,completion.cut->stream); }))
     return {ResolveStatusV1::Unavailable,{}};
   if (completion.cancel) {
     execution::TradeReportV1 empty_report{};

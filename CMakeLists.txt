@@ -613,7 +613,7 @@ endif()
 # Keep archive and historical simulation adapters out of the trading build.
 # Independent business libraries remain available to SDK consumers.
 if(NOT BUILD_TESTING)
-  set_target_properties(gtrader_archive_frames gtrader_ems_sim gtrader_gateway_sim
+  set_target_properties(gtrader_archive_frames gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
     gtrader_execution_projection_sim gtrader_settlement_handoff
     gtrader_crossing_recovery gtrader_source_retirement_sim PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()

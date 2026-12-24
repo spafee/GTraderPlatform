@@ -5,7 +5,7 @@
 #include "memory_thread_io.hpp"
 #include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
 #include <gtrader/execution_projection/leased_counter_v1.hpp>
-#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
+#include <gtrader/execution_projection/async_memory_writer_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <array>
@@ -117,11 +117,9 @@ void zero_ack_generation(const std::filesystem::path& path) {
   }
   Fact extra{};
   assert(owner.try_route(f.quote(count+1),105+count,extra)==Status::SlotsExhausted);
-  std::thread consumer([&] {
-    MemorySidecarV1 writer(path,scope,Mode::CreateNew);
-    while (owner.pending()) assert(writer.consume_batch(owner,32)==Step::Stored);
-  });
-  consumer.join();
+  AsyncMemoryWriterV1 writer(owner,path,Mode::CreateNew);
+  assert(writer.finish() && writer.state()==AsyncMemoryWriterV1::State::Drained);
+  assert(!owner.pending() && owner.delivered()==expected.size());
   MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
   assert(reopened.healthy() && reopened.facts().size()==expected.size());
   for (std::size_t i=0;i<expected.size();++i) {

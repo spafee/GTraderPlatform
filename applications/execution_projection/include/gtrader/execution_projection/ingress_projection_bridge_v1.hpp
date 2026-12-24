@@ -66,6 +66,8 @@ struct ResolveIngressResultV1 {
 };
 
 class BackgroundIngressResolverV1 {
+  const execution_flow::DurableSourceManifestV1& manifest_;
+  const execution_flow::DurableIngressSourceRegistry& registry_;
   CancelEvidenceVerifierV1 cancel_verifier_;
   std::thread::id thread_;
   [[nodiscard]] ResolveIngressResultV1 resolve_impl(
@@ -74,17 +76,16 @@ class BackgroundIngressResolverV1 {
       const execution::AsyncIngressCompletionV1& completion) const;
 public:
   BackgroundIngressResolverV1(
-      const execution_flow::DurableSourceManifestV1&,
-      const execution_flow::DurableIngressSourceRegistry&,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
       CancelEvidenceVerifierV1 cancel_verifier={}) noexcept
-      :cancel_verifier_(std::move(cancel_verifier)),
+      :manifest_(manifest),registry_(registry),cancel_verifier_(std::move(cancel_verifier)),
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;
 };
 
-// Observation of volatile state. It is not a durable checkpoint or a new
-// Outbox authorization cut; GRC2 must bind and verify it separately.
+// Volatile observation only. Never grants outbound authority.
 struct AppliedIngressCutV1 {
   execution::AsyncIngressSourceCutV1 source{};
   std::uint64_t generation{},issuer_id{};
@@ -100,8 +101,7 @@ struct ApplyIngressResultV1 {
   std::optional<AppliedIngressCutV1> cut;
 };
 
-// One owner-thread, single-source live cut. Startup with existing facts needs
-// interleaved GRC2 recovery before this component can authorize new work.
+// Offline single-source projection for cancellation and classification.
 class AppliedIngressProjectionV1 {
   trading_sim::PreallocatedRiskOmsV1& state_;
   execution::IngressStreamV1 stream_{};

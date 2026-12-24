@@ -5,8 +5,7 @@
 
 namespace gtrader::strategy_sim {
 
-// Candidate values for offline plugin validation. The storage owner must reread this
-// exact pair at Ready, Claim and the economic effect boundary.
+// Offline plugin evidence only. A matching pair cannot authorize a send.
 struct CommonPluginRouteEvidenceV1 {
   DurableCandidateReceiptV1 decision;
   std::uint64_t common_plugin_fingerprint{};
