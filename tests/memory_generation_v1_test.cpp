@@ -1078,7 +1078,7 @@ void configuration() {
 }
 
 // Physical capacity and the observed prefix length are independent.
-enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
+enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,CancelRetry,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
 // One producer, one consumer, one outstanding request. A sequence cannot
 // be recycled while the preceding reply is still in use.
 struct alignas(64) Completion {
@@ -1227,7 +1227,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   const bool poll=run==Run::Poll32 || run==Run::Poll32Overload;
   const bool overload=run==Run::Overload || run==Run::Poll32Overload;
   const bool mixed=sealed || poll || overload || run==Run::ReceiverPoll32 ||
-                   run==Run::Mixed || run==Run::MixedMirror;
+                   run==Run::Mixed || run==Run::MixedMirror || run==Run::CancelRetry;
   const auto facts=mixed ? 3*n+n/2 : 2*n;
   const auto cancel=[&](Word index){return mixed && index%4>=2;};
   const auto cancel_id=[](Word index){return 10000000+index;};
@@ -1374,6 +1374,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   Word routed=0,applied=0,high=0,retries=0;
   Word window=feedback==Feedback::Dynamic ? 2 : depth,expansions=0;
   Word pending_cancel=0,backlog=0;
+  bool injected_cancel_retry=false;
   bool first=mixed;
   Word filled=0,protected_cancel=0,peak_open=0,peak_reserved=0;
   Word released=0,checked=0,peak_cancel=0;
@@ -1435,10 +1436,22 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     // the receiver together so a fill cannot race ahead of the request.
     if (pending_cancel) {
       Fact out{};
-      const auto status=owner.try_cancel(commands[routed-1].plan.plan_id,pending_cancel,out);
+      // At depth one no earlier report can rescue a lost notification.
+      // Model one transient Reporting turn after the final input has stopped.
+      const bool inject=run==Run::CancelRetry && routed==n && !injected_cancel_retry;
+      if (inject) {
+        assert(depth==1 && applied+1==routed);
+        source.join();
+        injected_cancel_retry=true;
+      }
+      const auto status=inject ? Status::Backpressure :
+          owner.try_cancel(commands[routed-1].plan.plan_id,pending_cancel,out);
       if (status==Status::Backpressure) {
-        offer_done();
-        await_change(activity,seen,poll);
+        // The submit is queued but issued still hides the pair. A concurrent
+        // report can see this request and return Busy without publishing any
+        // activity. Waiting here would leave both sides asleep. Retry the
+        // same cancel after checking reports, without releasing another order.
+        std::this_thread::yield();
         continue;
       }
       assert(status==Status::CancelRequested);
@@ -1491,7 +1504,8 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     }
     await_change(activity,seen,poll);
   }
-  source.join();
+  assert(injected_cancel_retry==(run==Run::CancelRetry));
+  if (source.joinable()) source.join();
   receiver.join();
   if (generator.joinable()) generator.join();
   if (sink.joinable()) sink.join();
@@ -2229,6 +2243,7 @@ int main(int argc,char** argv) {
     mixed_window(128,64,Feedback::Worker,32,Run::Mixed,QuoteClock::Scheduled);
     mixed_window(64,64,Feedback::Worker,16,Run::Mixed,QuoteClock::Scheduled);
     mixed_window(64,64,Feedback::Dynamic,16,Run::Mixed,QuoteClock::Scheduled);
+    mixed_window(4,4,Feedback::Worker,1,Run::CancelRetry,QuoteClock::Scheduled);
     mixed_window(128,64,Feedback::Worker,32,Run::Poll32,QuoteClock::Scheduled);
     mixed_window(128,64,Feedback::Worker,32,Run::ReceiverPoll32,QuoteClock::Scheduled);
     mixed_window(256,256,Feedback::Worker,32,Run::Overload,QuoteClock::Scheduled);
