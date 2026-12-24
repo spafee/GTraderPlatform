@@ -2,7 +2,7 @@
 
 #include <gtrader/runtime/plugin_process_v1.hpp>
 #include <gtrader/runtime/approved_plugin_session_v1.hpp>
-#include <gtrader/strategy_sim/quote_intent_v1.hpp>
+#include <gtrader/strategy_sim/in_memory_quote_evaluator_v1.hpp>
 
 #include <array>
 #include <filesystem>
@@ -23,14 +23,22 @@ class DurableCommonPluginDecisionV1;
 class CommonQuoteSignalPluginV1;
 
 class CommonQuoteSignalEvidenceV1 {
+  NormalizedTopOfBookV1 input_;
+  StrategyIntentConfigV1 config_;
+  std::uint64_t evaluated_{};
   bool signal{};
   runtime::ApprovedPluginEvaluationV1 evaluation;
-  CommonQuoteSignalEvidenceV1(bool value,
+  CommonQuoteSignalEvidenceV1(const NormalizedTopOfBookV1& input,
+      const StrategyIntentConfigV1& config,std::uint64_t evaluated,bool value,
       runtime::ApprovedPluginEvaluationV1 approved)
-      :signal(value),evaluation(std::move(approved)) {}
+      :input_(input),config_(config),evaluated_(evaluated),signal(value),evaluation(std::move(approved)) {}
   friend class CommonQuoteSignalPluginV1;
   friend class DurableCommonPluginDecisionV1;
 public:
+  [[nodiscard]] bool matches(const NormalizedTopOfBookV1& input,
+      const StrategyIntentConfigV1& config,std::uint64_t evaluated) const noexcept {
+    return input_==input && config_==config && evaluated_==evaluated;
+  }
   [[nodiscard]] bool signal_value() const noexcept { return signal; }
   [[nodiscard]] const runtime::ApprovedPluginEvaluationV1&
   approved_evaluation() const noexcept { return evaluation; }

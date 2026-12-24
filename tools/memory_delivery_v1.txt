@@ -1,8 +1,12 @@
 CMakeLists.txt
+applications/crossing/include/gtrader/crossing/crossing.hpp
+applications/crossing/src/crossing.cpp
 applications/ems/include/gtrader/ems/route_plan_v1.hpp
 applications/execution_facts/include/gtrader/execution/correction_v2.hpp
 applications/execution_facts/include/gtrader/execution/fact_ledger.hpp
 applications/execution_ingress/include/gtrader/execution/ingress_stream_v1.hpp
+applications/execution_ingress/include/gtrader/execution/trade_report_message_v1.hpp
+applications/execution_ingress/src/trade_report_message_v1.cpp
 applications/execution_projection/include/gtrader/execution_projection/async_memory_writer_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_parent_allocation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_recovery_v1.hpp
@@ -11,6 +15,7 @@ applications/execution_projection/include/gtrader/execution_projection/fenced_co
 applications/execution_projection/include/gtrader/execution_projection/generation_issuer_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/in_memory_execution_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/leased_counter_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/memory_business_group_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_generation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_route_fact_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_sidecar_v1.hpp
@@ -27,6 +32,10 @@ applications/execution_projection/src/counter_strategy_directory_v1.cpp
 applications/execution_projection/src/fenced_counter_v1.cpp
 applications/execution_projection/src/in_memory_execution_v1.cpp
 applications/execution_projection/src/leased_counter_v1.cpp
+applications/execution_projection/src/memory_business_archive_v1.cpp
+applications/execution_projection/src/memory_business_group_v1.cpp
+applications/execution_projection/src/memory_business_internal.hpp
+applications/execution_projection/src/memory_business_reports_v1.cpp
 applications/execution_projection/src/memory_gateway_v1.cpp
 applications/execution_projection/src/memory_gateway_v1.hpp
 applications/execution_projection/src/memory_reports_v1.cpp
@@ -36,6 +45,7 @@ applications/gateway_sim/include/gtrader/gateway_sim/simulated_fill_v1.hpp
 applications/gateway_sim/src/simulated_fill_v1.cpp
 applications/oms/include/gtrader/oms/reservation_ledger.hpp
 applications/risk/include/gtrader/risk/quantity_risk_types_v1.hpp
+applications/strategy_sim/include/gtrader/strategy_sim/common_quote_signal_plugin_v1.hpp
 applications/strategy_sim/include/gtrader/strategy_sim/in_memory_quote_evaluator_v1.hpp
 applications/strategy_sim/include/gtrader/strategy_sim/quote_message_v1.hpp
 applications/strategy_sim/src/in_memory_quote_evaluator_v1.cpp
@@ -76,6 +86,7 @@ tests/in_memory_execution_dependencies.cmake
 tests/in_memory_execution_fixture.hpp
 tests/in_memory_execution_v1_test.cpp
 tests/leased_counter_v1_test.cpp
+tests/memory_business_group_v1_test.cpp
 tests/memory_gateway_restart_v1_test.cpp
 tests/memory_gateway_v1_test.cpp
 tests/memory_generation_v1_test.cpp

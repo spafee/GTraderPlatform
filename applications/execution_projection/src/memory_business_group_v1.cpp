@@ -1,0 +1,268 @@
+#include "memory_business_internal.hpp"
+#include <gtrader/gateway_sim/simulated_fill_v1.hpp>
+#include <set>
+
+namespace gtrader::execution_projection {
+using namespace business;
+using namespace trading_sim;
+using Group=MemoryBusinessGroupV1;
+using Step=BusinessStepV1;
+using Kind=MemoryRouteKindV1;
+using Side=contracts::Side;
+
+bool BusinessGroupConfigV1::operator==(const BusinessGroupConfigV1& o) const {
+  return group==o.group && partitions==o.partitions && policy.version==o.policy.version &&
+      std::ranges::equal(policy.permitted_pairs,o.policy.permitted_pairs,[](const auto& a,const auto& b){
+        return a.tenant_id==b.tenant_id && a.account_a==b.account_a && a.account_b==b.account_b &&
+               a.venue_id==b.venue_id && a.instrument_id==b.instrument_id;
+      }) && price.venue_id==o.price.venue_id && price.instrument_id==o.price.instrument_id &&
+      price.price_ticks==o.price.price_ticks && price.snapshot_id==o.price.snapshot_id &&
+      price.approved_policy_version==o.price.approved_policy_version &&
+      internal_producer==o.internal_producer && internal_epoch==o.internal_epoch &&
+      internal_session==o.internal_session;
+}
+
+Group::MemoryBusinessGroupV1(BusinessGroupConfigV1 c)
+    :history_(std::make_unique<History>(std::move(c))) {}
+Group::~MemoryBusinessGroupV1()=default;
+
+bool Group::initialize() {
+  const auto& c=history_->config;
+  const auto count=c.partitions.size();
+  if (!c.group.valid() || !count || count>32 || c.policy.permitted_pairs.size()>1024) return false;
+  day_=c.partitions.front().scope.trading_day;
+  std::set<U> accounts,orders,plans,holds;
+  std::set<std::tuple<U,U,U>> streams;
+  std::size_t capacity=1;
+  for (const auto& p:c.partitions) {
+    const auto& s=p.scope;
+    const auto& q=p.strategy;
+    if (!s.tenant_id || s.tenant_id!=c.group.tenant || s.trading_day!=day_ ||
+        !contracts::TradingDayV1{p.reference.calendar.id,p.reference.calendar.revision,
+                                std::uint32_t(day_)}.valid() || day_>UINT32_MAX ||
+        q.source!=strategy_sim::QuoteSourceV1{s.tenant_id,s.feed_id,s.feed_partition,s.feed_epoch} ||
+        q.account!=s.account_id || q.venue!=s.venue_id || q.instrument!=s.instrument_id ||
+        q.book!=s.book_id || !s.venue_session_id || !s.producer_id || !s.partition_key || !s.epoch ||
+        !p.order || !p.revision || !p.reservation || !p.plan || !p.limit ||
+        !p.correction_producer || !p.correction_epoch || !p.correction_capacity ||
+        q.max_sequence>65536 || q.lots>32767 || p.correction_capacity>32767 ||
+        q.lots*(1+p.correction_capacity)+p.correction_capacity>=65536 ||
+        !accounts.insert(s.account_id).second || !orders.insert(p.order).second ||
+        !plans.insert(p.plan).second || !holds.insert(p.reservation).second ||
+        !streams.emplace(s.producer_id,s.partition_key,s.epoch).second ||
+        !streams.emplace(p.correction_producer,s.partition_key,p.correction_epoch).second ||
+        (c.internal_session && c.internal_session==s.venue_session_id) ||
+        c.internal_producer==s.producer_id || c.internal_producer==p.correction_producer) return false;
+    if (p.promotion && (p.promotion->manifest.stage!=runtime::PluginRolloutStageV1::PromotionCandidate ||
+        !p.promotion->manifest.generation || p.promotion->manifest.last_sequence>q.max_sequence ||
+        std::ranges::all_of(p.promotion->approval_digest,[](auto x){return !x;}))) return false;
+    // Entire generation, including one additional unit fill per restored lot.
+    capacity+=q.max_sequence+q.lots*(1+p.correction_capacity)+p.correction_capacity+8;
+    if (capacity>262144) return false;
+    auto l=std::make_unique<Partition>(p);
+    if (!l->evaluator.preallocate_history() ||
+        !l->oms.preload_limit({s.tenant_id,s.account_id,s.instrument_id},p.limit) ||
+        !l->oms.preload_order({s.tenant_id,p.order,p.revision,s.account_id,s.venue_id,
+                               s.instrument_id,q.lots,q.side}) || !l->oms.seal()) return false;
+    lanes_.push_back(std::move(l));
+  }
+  executions_=runtime::FixedIndexV1<3>(capacity);
+  corrections_=runtime::FixedIndexV1<3>(capacity);
+  acknowledgements_=runtime::FixedIndexV1<3>(count);
+  pair_events_=runtime::FixedIndexV1<1>(count);
+  pair_executions_=runtime::FixedIndexV1<1>(count);
+  cancel_ids_=runtime::FixedIndexV1<1>(2*count);
+  for (auto plan:plans) if (!cancel_ids_.insert({plan},0)) return false;
+  pairs_.resize(count);
+  history_->rows.reserve(capacity);
+  const auto pins=header(c);
+  header_rows_=pins.size();
+  writer_=std::make_unique<Writer>(c.group,capacity+header_rows_);
+  U id=0;
+  for (const auto& row:pins) {
+    ++id;
+    if (!writer_->recorder.record({id,c.group.tenant,c.group.partition,c.group.generation,id,0,0,1},
+                                   0,0,row.input,row.result)) return false;
+  }
+  return !writer_->recorder.cut().first_loss;
+}
+
+std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
+  if (!on_owner() || lane>=lanes_.size()) return {};
+  const auto& l=*lanes_[lane];
+  const auto& s=l.cfg.scope;
+  auto result=l.view;
+  const auto held=l.oms.reserved_lots({s.tenant_id,s.account_id,s.instrument_id});
+  const auto position=l.oms.position_lots(s.tenant_id,s.account_id,s.instrument_id);
+  if (!held || (!position && result.internal+result.external)) return {};
+  result.reserved=*held;
+  result.position=position.value_or(0);
+  return result;
+}
+
+Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
+  if (!on_owner() || i>=lanes_.size()) return Step::Refused;
+  const auto& cfg=lanes_[i]->cfg;
+  if (q.source!=cfg.strategy.source) return Step::Refused;
+  Event e{Op::Quote,i,now};
+  e.book=q;
+  e.evaluated=evaluated;
+  if (proof) {
+    const auto& v=proof->approved_evaluation();
+    if (!cfg.promotion || v.approval!=*cfg.promotion || v.source_sequence!=q.sequence ||
+        !proof->matches(q,cfg.strategy,evaluated)) return Step::Refused;
+    e.generation=v.approval.manifest.generation;
+    e.signal=proof->signal_value();
+  }
+  return turn(e);
+}
+
+Step Group::confirm(Word buy,Word sell,const InternalPairV1& pair,Word now) {
+  Event e{Op::Pair,buy,now,sell};
+  e.pair=pair;
+  return turn(e);
+}
+
+Step Group::submit(Word lane,Word now,Fact& output) {
+  return turn({Op::Submit,lane,now},&output);
+}
+Step Group::cancel(Word lane,Word request,Word now,Fact& output) {
+  return turn({Op::Cancel,lane,now,0,request},&output);
+}
+Step Group::report(Word lane,const MemoryScopeV1& s,const Fact& f,Word now) {
+  if (!on_owner() || lane>=lanes_.size()) return Step::Refused;
+  if (lanes_[lane]->cfg.scope!=s) return Step::Refused;
+  Event e{Op::Report,lane,now};
+  e.fact=f;
+  return turn(e);
+}
+Step Group::correct(Word lane,const Correction& c,Word now) {
+  Event e{Op::Correction,lane,now};
+  e.correction=c;
+  return turn(e);
+}
+Step Group::revoke(Word lane,Word now) { return turn({Op::Revoke,lane,now}); }
+Step Group::close_day(Word day,Word now) { return turn({Op::Close,0,now,0,day}); }
+
+Step Group::turn(const Event& e,Fact* output) {
+  if (output) *output={};
+  if (!on_owner() || stopped_ || e.lane>=lanes_.size() || !e.now || e.now<now_) return Step::Refused;
+  runtime::HotPathIoScopeV1 hot;
+  now_=e.now;
+  if (history_->rows.size()>=history_->rows.capacity()) {
+    isolated_=true;
+    return Step::Isolated;
+  }
+  Fact request{};
+  const auto result=transition(e,request);
+  if (result==Step::Refused || result==Step::Replay) return result;
+  if (result==Step::Isolated || !publish(e,result,request)) {
+    isolated_=true;
+    return Step::Isolated;
+  }
+  if (output) *output=request;
+  return result;
+}
+
+bool Group::publish(const Event& e,Step result,const Fact& request) {
+  Result r{U(result)};
+  auto at=r.begin()+1;
+  const auto record=[&](U i) {
+    auto b=balance(i);
+    if (!b) return false;
+    const auto filled=b->internal+b->external;
+    const auto& l=*lanes_[i];
+    if (filled+b->reserved!=l.intent.open_quantity_lots ||
+        b->position!=(l.cfg.strategy.side==Side::Buy ? std::int64_t(filled) : -std::int64_t(filled)))
+      return false;
+    for (U w:std::array<U,11>{b->internal,b->external,b->reserved,b->notional_ticks,
+           b->cancel_id,U(b->position),b->sent,b->accepted,b->cancelled,b->rejected,b->revoked})
+      *at++=w;
+    return true;
+  };
+  if (!record(e.lane) || (e.op==Op::Pair && !record(e.peer))) return false;
+  const auto words=memory_route_words_v1(request);
+  std::copy(words.begin(),words.end(),at);
+  const auto& s=history_->config.group;
+  const U n=header_rows_+history_->rows.size()+1;
+  const auto input=e.encode();
+  history_->rows.push_back({input,r});
+  return writer_->recorder.record({n,s.tenant,s.partition,s.generation,n,e.lane+1,U(e.op),1},
+      e.now,e.now,input,r);
+}
+
+Step Group::transition(const Event& e,Fact& out) {
+  auto& l=*lanes_[e.lane];
+  auto& b=l.view;
+  const auto& c=l.cfg;
+  const auto& s=c.scope;
+  if (e.op==Op::Revoke) {
+    if (b.revoked) return Step::Replay;
+    b.revoked=true;
+    return Step::Revoked;
+  }
+  if (e.op==Op::Close) {
+    if (closed_ || e.id<=day_ || e.id>UINT32_MAX ||
+        !contracts::TradingDayV1{c.reference.calendar.id,c.reference.calendar.revision,
+                                 std::uint32_t(e.id)}.valid()) return Step::Refused;
+    closed_=true;
+    day_=e.id;
+    return Step::DayClosed;
+  }
+  if (e.op==Op::Report) return receive(e);
+  if (e.op==Op::Correction) return revise(e);
+  if (e.op==Op::Cancel) {
+    if (reports_only_ || !b.sent || !e.id || e.id==c.plan || b.rejected || b.cancelled ||
+        b.external==l.plan.lots) return Step::Refused;
+    if (b.cancel_id) return b.cancel_id==e.id ? Step::Replay : Step::Refused;
+    if (cancel_ids_.find({e.id})) return Step::Refused;
+    if (l.oms.begin_external_cancel(s.tenant_id,c.reservation,e.id)!=CancelRequestStatusV1::Accepted ||
+        !cancel_ids_.insert({e.id},e.lane)) return Step::Isolated;
+    b.cancel_id=e.id;
+    out={0,Kind::CancelRequest,l.plan,l.quote,0,e.id,0,e.id,0,0};
+    return Step::CancelRequested;
+  }
+  if (isolated_ || closed_ || b.revoked) return Step::Refused;
+  if (recovered_) return e.op==Op::Submit && b.sent ? Step::Replay : Step::Refused;
+  if (e.op==Op::Pair) return match(e);
+  if (e.op==Op::Submit) {
+    if (b.sent) return Step::Replay;
+    if (!l.intent.intent_id || b.internal>=c.strategy.lots || !l.expiry.fresh(e.now,0))
+      return Step::Refused;
+    l.plan.lots=c.strategy.lots-b.internal;
+    b.sent=true;
+    out={0,Kind::Submit,l.plan,l.quote,0,c.plan,0,0,l.plan.lots,0};
+    return Step::Submitted;
+  }
+  if (e.op!=Op::Quote || l.intent.intent_id || e.book.trading_day.yyyymmdd!=day_) return Step::Refused;
+  const auto& q=e.book;
+  const MemoryDispatchTimeV1 expiry{q.exchange_time_ns,q.receive_time_ns,e.evaluated,c.strategy.max_age_ns};
+  if (!expiry.fresh(e.now,0)) return Step::Refused;
+  const bool selected=c.promotion && runtime::plugin_rollout_selects_v1(c.promotion->manifest,q.sequence);
+  // Non-selected observations advance continuity but cannot route.
+  if ((selected && e.generation!=c.promotion->manifest.generation) ||
+      (!selected && e.generation)) return Step::Refused;
+  auto decision=l.evaluator.evaluate(q,e.evaluated);
+  using Q=strategy_sim::QuoteDecisionStatusV1;
+  if (decision.status==Q::ReplayCandidate || decision.status==Q::ReplayNoSignal) return Step::Replay;
+  if (decision.status!=Q::Candidate && decision.status!=Q::NoSignal) return Step::Isolated;
+  if (c.promotion) {
+    if (!selected) return Step::Observed;
+    decision=strategy_sim::derive_promoted_quote_decision_v1(c.strategy,q,decision,e.signal);
+  }
+  if (decision.status==Q::NoSignal) return Step::Observed;
+  if (!decision.intent) return Step::Isolated;
+  const auto prepared=l.oms.prepare({c.plan,c.reservation,*decision.intent,c.order,c.revision,c.reservation});
+  if (prepared.status()==RiskOmsStatusV1::LimitExceeded) return Step::Observed;
+  if (prepared.status()!=RiskOmsStatusV1::Ready || !prepared.prospective_token() ||
+      l.oms.apply(prepared).status!=RiskOmsStatusV1::Applied) return Step::Isolated;
+  l.intent=*decision.intent;
+  l.intent.risk_admission_token=*prepared.prospective_token();
+  l.expiry=expiry;
+  l.quote=q.sequence;
+  l.plan={c.plan,l.intent.intent_id,s.tenant_id,s.account_id,c.order,c.revision,c.reservation,
+      s.venue_id,s.instrument_id,c.strategy.lots,l.intent.risk_admission_token,c.strategy.side,
+      c.strategy.threshold_ticks,s.venue_session_id};
+  return Step::Reserved;
+}
+} // namespace gtrader::execution_projection

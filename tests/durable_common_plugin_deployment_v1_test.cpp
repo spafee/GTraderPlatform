@@ -1,3 +1,5 @@
+#include <gtrader/execution_projection/memory_business_group_v1.hpp>
+#include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/common_plugin_route_evidence_v1.hpp>
 #include <gtrader/strategy_sim/common_plugin_rollback_fence_v1.hpp>
@@ -45,7 +47,7 @@ std::vector<fs::path> approval_paths(const fs::path& dir) {
 }
 
 bool publish(const fs::path& dir,const fs::path& helper,
-             const fs::path& module) {
+             const fs::path& module,std::uint64_t stride=1) {
   PluginApprovalRecordV1 record;
   auto& m=record.manifest;
   m.generation=1;
@@ -63,7 +65,7 @@ bool publish(const fs::path& dir,const fs::path& helper,
   m.helper_digest=digest(helper);
   m.first_sequence=1;
   m.last_sequence=10;
-  m.every_nth=1;
+  m.every_nth=stride;
   const auto paths=approval_paths(dir);
   for (std::size_t i=0;i<paths.size();++i) {
     if (i) {
@@ -81,6 +83,84 @@ bool publish(const fs::path& dir,const fs::path& helper,
       return false;
   }
   return true;
+}
+
+// Evaluate the approved module outside the owner. No quote journal,
+// promoted-decision journal or storage receipt exists for this flow.
+bool memory_delivery(const fs::path& dir,CommonQuoteSignalPluginV1& plugin,
+                     const PluginApprovalTipV1& tip,const contracts::MarketReferenceV1& reference) {
+  using namespace execution_projection;
+  using Step=BusinessStepV1;
+  using Group=MemoryBusinessGroupV1;
+  BusinessPartitionV1 lane{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      kConfig,reference,902,1,802,86,4,91,43,4,tip};
+  BusinessGroupConfigV1 config{{1,99,7,11},{lane},{},{},0,0,0};
+  NormalizedTopOfBookV1 q{kSource,1,7,99,101,102,{2,1,20241128},100,104,2,3};
+  auto owner=Group::start(config,dir/"group");
+  if (!owner) return false;
+  for (;q.sequence<3;++q.sequence) {
+    if (owner->quote(0,q,104+q.sequence,104+q.sequence)!=Step::Observed) return false;
+    ++q.exchange_time_ns;
+    ++q.receive_time_ns;
+  }
+  std::optional<CommonQuoteSignalEvidenceV1> witness;
+  std::thread worker([&] { witness=plugin.evaluate_approved_with_evidence(q,kConfig,107); });
+  worker.join();
+  if (!witness || !witness->signal_value()) return false;
+  auto changed=q;
+  ++changed.ask_lots;
+  MemoryRouteFactV1 out{};
+  if (owner->quote(0,q,107,107)!=Step::Refused ||
+      owner->quote(0,changed,107,107,&*witness)!=Step::Refused ||
+      owner->quote(0,q,107,107,&*witness)!=Step::Reserved) return false;
+  if (owner->submit(0,108,out)!=Step::Submitted ||
+      out.plan.intent_id!=1003 || out.lots!=4) return false;
+  SimulatedCounterV1 venue(lane.scope,4,1,8);
+  if (!venue.record(lane.scope,out)) return false;
+  const auto p=out.plan;
+  if (owner->revoke(0,109)!=Step::Revoked || owner->submit(0,109,out)!=Step::Refused ||
+      out!=MemoryRouteFactV1{}) return false;
+  const MemoryRouteFactV1 fill{0,MemoryRouteKindV1::Fill,p,3,2,702,501,0,2,104};
+  if (!venue.record(lane.scope,fill) || venue.facts().size()!=2 ||
+      owner->report(0,lane.scope,venue.facts().back(),110)!=Step::Reported) return false;
+  const auto b=owner->balance(0);
+  const auto seal=owner->finish();
+  if (!b || b->position!=2 || b->reserved!=2 || !seal) return false;
+  owner.reset();
+  owner=Group::reopen(config,dir/"group",*seal,dir/"resumed");
+  return owner && owner->balance(0)==b &&
+      owner->submit(0,111,out)==Step::Refused && out==MemoryRouteFactV1{} &&
+      owner->finish().has_value();
+}
+
+bool sparse_delivery(const fs::path& dir,const fs::path& helper,const fs::path& module,
+                     const contracts::MarketReferenceV1& reference) {
+  using namespace execution_projection;
+  using Step=BusinessStepV1;
+  auto paths=approval_paths(dir/"sparse");
+  auto plugin=CommonQuoteSignalPluginV1::load_approved(module,helper,paths,kConfig);
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!plugin || !common_quote_plugin_digests_v1(kConfig,scope,configuration)) return false;
+  auto tip=DurablePluginApprovalV1::recover(paths,scope,kCapability);
+  if (!tip) return false;
+  BusinessPartitionV1 lane{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      kConfig,reference,902,1,802,86,4,91,43,4,tip};
+  BusinessGroupConfigV1 config{{1,99,8,11},{lane},{},{},0,0,0};
+  auto owner=MemoryBusinessGroupV1::start(config,dir/"data"/"sparse");
+  if (!owner) return false;
+  for (std::uint64_t i=1;i<=5;++i) {
+    NormalizedTopOfBookV1 q{kSource,i,7,99,100+i,101+i,{2,1,20241128},100,i==3 ? 106 : 104,2,3};
+    std::optional<CommonQuoteSignalEvidenceV1> proof;
+    if (i==3 || i==5) {
+      proof=plugin->evaluate_approved_with_evidence(q,kConfig,104+i);
+      if (!proof) return false;
+    }
+    if (owner->quote(0,q,104+i,104+i,proof ? &*proof : nullptr)!=
+        (i==5 ? Step::Reserved : Step::Observed)) return false;
+  }
+  MemoryRouteFactV1 out{};
+  return owner->revoke(0,110)==Step::Revoked && owner->submit(0,110,out)==Step::Refused &&
+      out==MemoryRouteFactV1{} && owner->finish().has_value();
 }
 
 bool exercise(uid_t user,gid_t group,const fs::path& dir,
@@ -104,6 +184,7 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
   const contracts::MarketReferenceV1 reference{
       {1,1,"USD",2},{2,1,"America/New_York"},
       {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
+  if (!memory_delivery(data,*plugin,*tip,reference) || !sparse_delivery(dir,helper,module,reference)) return fail(__LINE__);
   market_reference::DurableMarketReferenceV1 catalog(reference_path);
   if (catalog.publish(1,reference)!=
       market_reference::ReferencePublishStatusV1::Published) return fail(__LINE__);
@@ -526,7 +607,8 @@ int main(int argc,char** argv) {
         fs::create_directory(data) && ::chmod(data.c_str(),0777)==0 &&
         fs::copy_file(argv[3],helper) && fs::copy_file(argv[4],module) &&
         ::chmod(helper.c_str(),0555)==0 && ::chmod(module.c_str(),0444)==0 &&
-        publish(dir,helper,module);
+        publish(dir,helper,module) && fs::create_directory(dir/"sparse") &&
+        ::chmod((dir/"sparse").c_str(),0755)==0 && publish(dir/"sparse",helper,module,2);
     if (!ready) { cleanup(); return 4; }
     const pid_t child=::fork();
     if (child==0) _exit(exercise(user,group,dir,helper,module) ? 0 : 5);

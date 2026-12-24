@@ -540,6 +540,12 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
 PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
     const execution::ExecutionCorrectionV2& correction,
     std::uint64_t expected_risk_token) const noexcept {
+  return prepare_revision(correction,expected_risk_token,false);
+}
+
+PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_revision(
+    const execution::ExecutionCorrectionV2& correction,
+    std::uint64_t expected_risk_token,bool ordered) const noexcept {
   PreparedCorrectionV1 prepared;
   prepared.correction_=correction;
   auto reject=[&](CorrectionApplyStatusV1 status) noexcept {
@@ -549,7 +555,7 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
   if (!valid_ || !sealed_) return reject(CorrectionApplyStatusV1::Invalid);
   if (!on_owner()) return reject(CorrectionApplyStatusV1::WrongThread);
   prepared.origin_=preparation_origin();
-  if (correction.predecessor_revision!=0 || correction.revision!=1)
+  if (!ordered && (correction.predecessor_revision!=0 || correction.revision!=1))
     return reject(CorrectionApplyStatusV1::OldRevision);
   if (!execution::ExecutionCorrectionLedgerV2::valid_event(correction))
     return reject(CorrectionApplyStatusV1::Invalid);
@@ -559,7 +565,7 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
       target.venue_session_id,target.execution_id});
   auto prior=correction_index_.find(correction_key(correction));
   if (!prior) prior=correction_source_index_.find(source_key(correction.source_key));
-  if (!prior && selected && executions_[*selected].correction) prior=selected;
+  if (!ordered && !prior && selected && executions_[*selected].correction) prior=selected;
   if (prior) {
     const auto& slot=executions_[*prior];
     return reject(slot.correction->tie()==correction.tie() &&
@@ -574,6 +580,9 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
   if (!selected) return reject(CorrectionApplyStatusV1::MissingExecution);
   prepared.execution_slot_=*selected;
   const auto& slot=executions_[*selected];
+  if (ordered && correction.predecessor_revision!=
+      (slot.correction ? slot.correction->revision : 0))
+    return reject(CorrectionApplyStatusV1::OldRevision);
   const auto& original=slot.trade;
   const auto& report=original.report;
   const execution::SourceEventKeyV2 expected_source{
@@ -602,7 +611,7 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
       hold.view.revision!=report.order_revision ||
       order.account!=report.account_id || order.venue!=report.venue_id ||
       order.instrument!=report.instrument_id || order.side!=report.side ||
-      slot.effective_lots!=report.quantity_lots)
+      (!ordered && slot.effective_lots!=report.quantity_lots))
     return reject(CorrectionApplyStatusV1::ScopeMismatch);
 
   const auto* receipt=admission_receipt(original.risk_token);

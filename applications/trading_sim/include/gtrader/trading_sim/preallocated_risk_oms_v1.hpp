@@ -15,6 +15,7 @@
 
 namespace gtrader::execution_projection {
 class InMemoryExecutionV1;
+class MemoryBusinessGroupV1;
 }
 
 namespace gtrader::trading_sim {
@@ -136,6 +137,10 @@ public:
 class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
   friend class execution_projection::InMemoryExecutionV1;
+  friend class execution_projection::MemoryBusinessGroupV1;
+  // Only the grouped owner has the complete ordered event/revision index.
+  PreparedCorrectionV1 prepare_revision(const execution::ExecutionCorrectionV2&,
+      std::uint64_t token,bool ordered) const noexcept;
   static constexpr std::uint32_t kRouteFrozen=1U<<31;
   struct LimitSlot {
     risk::QuantityRiskScopeV1 scope{};

@@ -1,0 +1,390 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/memory_business_group_v1.hpp>
+#include <gtrader/execution/trade_report_message_v1.hpp>
+#include <gtrader/gateway_sim/simulated_fill_v1.hpp>
+#include <gtrader/runtime/authenticated_tcp_port_v1.hpp>
+#include <gtrader/strategy_sim/quote_message_v1.hpp>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <chrono>
+#include <semaphore>
+#include <unistd.h>
+#include <sys/wait.h>
+
+namespace gtrader::test {
+extern thread_local bool count_owner_allocations;
+extern thread_local std::size_t owner_allocations,owner_deallocations;
+}
+namespace {
+using namespace gtrader;
+using namespace execution_projection;
+using namespace std::chrono_literals;
+using Group=MemoryBusinessGroupV1;
+using Step=BusinessStepV1;
+using Kind=MemoryRouteKindV1;
+using Fact=MemoryRouteFactV1;
+using Side=contracts::Side;
+using Path=std::filesystem::path;
+
+BusinessGroupConfigV1 config() {
+  test::MemoryFixture f;
+  BusinessPartitionV1 a{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      f.strategy,f.reference,902,1,802,86,8,91,43,4,{}};
+  a.strategy.lots=8;
+  auto b=a;
+  b.scope.account_id=b.strategy.account=b.reference.book.account_id=20;
+  b.scope.partition_key=8;
+  b.strategy.intent_id_base=200;
+  b.strategy.side=Side::Sell;
+  b.strategy.threshold_ticks=98;
+  b.strategy.lots=4;
+  ++b.order;
+  ++b.reservation;
+  ++b.plan;
+  return {{1,99,7,11},{a,b},{5,{{1,10,20,7,99}}},{7,99,99,11,5},95,12,32};
+}
+
+constexpr InternalPairV1 pair{95,12,1,5,11,4,99,{902,802,700,200,100,802},{903,803,701,201,201,803}};
+
+std::array<int,2> connected_trade_sockets(std::string_view transport) {
+  std::array<int,2> endpoints{};
+  if (transport=="unix") {
+    assert(::socketpair(AF_UNIX,SOCK_STREAM,0,endpoints.data())==0);
+    return endpoints;
+  }
+  assert(transport=="tcp");
+  const int listener=::socket(AF_INET,SOCK_STREAM,0);
+  assert(listener>=0);
+  sockaddr_in address{};
+  address.sin_family=AF_INET;
+  address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+  assert(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0);
+  socklen_t length=sizeof(address);
+  assert(::getsockname(listener,reinterpret_cast<sockaddr*>(&address),&length)==0);
+  assert(::listen(listener,1)==0);
+  endpoints[0]=::socket(AF_INET,SOCK_STREAM,0);
+  assert(endpoints[0]>=0 && ::connect(endpoints[0],
+      reinterpret_cast<const sockaddr*>(&address),length)==0);
+  endpoints[1]=::accept(listener,nullptr,nullptr);
+  assert(endpoints[1]>=0 && ::close(listener)==0);
+  return endpoints;
+}
+
+// The simulator transports the immutable plan to a child. Its response
+// travels through the same framed ports as an independent report producer.
+void transport(const Path& dir,std::string_view mode) {
+  using Status=runtime::StreamMessageStatusV1;
+  const auto c=config();
+  const auto& scope=c.partitions.front().scope;
+  const bool auth=mode=="authenticated-tcp";
+  const auto sockets=connected_trade_sockets(auth ? "tcp" : mode);
+  runtime::TcpAuthSourceV1 source{1,7,90,42,execution::kTradeReportMessageKindV1,{}};
+  source.key.fill(0x69); // isolated simulation fixture
+  const auto deadline=std::chrono::steady_clock::now()+10s;
+  int plans[2]{};
+  assert(::pipe(plans)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    ::close(plans[1]);
+    ::close(sockets[1]);
+    ems::RoutePlanV1 plan{};
+    static_assert(std::is_trivially_copyable_v<ems::RoutePlanV1>);
+    assert(::read(plans[0],&plan,sizeof plan)==sizeof plan);
+    const auto fill=gateway_sim::simulated_fill_v1(plan,{1,90,7,42},2,702,501,31,2,99);
+    assert(fill);
+    const auto send=[&](auto& port) {
+      std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> body{};
+      for (auto epoch:{43,42,42}) {
+        auto frame=execution::encode_trade_report_message_v1(*fill,epoch,body);
+        assert(frame && port.queue_send(*frame)==Status::Queued);
+        for (;;) {
+          const auto result=port.poll_send();
+          if (result==Status::Sent) break;
+          assert((result==Status::Pending || result==Status::WouldBlock) &&
+                 std::chrono::steady_clock::now()<deadline);
+          std::this_thread::yield();
+        }
+      }
+    };
+    if (auth) {
+      auto session=runtime::authenticate_tcp_client_v1(sockets[0],source,deadline);
+      assert(session);
+      runtime::AuthenticatedTcpSenderV1 sender(std::move(session));
+      send(sender);
+    } else {
+      runtime::StreamMessagePortV1 sender(sockets[0]);
+      send(sender);
+    }
+    _exit(0);
+  }
+  ::close(plans[0]);
+  ::close(sockets[0]);
+  const auto archive=dir/mode;
+  auto owner=Group::start(c,archive);
+  std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> input{};
+  auto book=test::MemoryFixture{}.quote(1);
+  ++book.source.epoch;
+  auto stale=strategy_sim::encode_quote_message_v1(1,book,105,input);
+  assert(owner && stale && owner->ingest(0,scope,*stale,105)==Step::Refused);
+  --book.source.epoch;
+  auto quote=strategy_sim::encode_quote_message_v1(1,book,105,input);
+  assert(owner && quote && owner->ingest(0,scope,*quote,105)==Step::Reserved);
+  Fact out{};
+  assert(owner->submit(0,106,out)==Step::Submitted);
+  assert(::write(plans[1],&out.plan,sizeof out.plan)==sizeof out.plan);
+  ::close(plans[1]);
+  const auto receive=[&](auto& port) {
+    for (auto expected:{Step::Refused,Step::Reported,Step::Replay}) {
+      for (;;) {
+        auto frame=port.poll_receive();
+        if (frame.status==Status::Message) {
+          auto wrong=frame.message;
+          ++wrong.envelope.causation_id;
+          {
+            runtime::HotPathIoScopeV1 hot;
+            assert(owner->ingest(0,scope,wrong,107)==Step::Refused);
+            assert(owner->ingest(0,scope,frame.message,107)==expected);
+          }
+          assert(port.release_received());
+          break;
+        }
+        assert((frame.status==Status::Pending || frame.status==Status::WouldBlock) &&
+               std::chrono::steady_clock::now()<deadline);
+        std::this_thread::yield();
+      }
+    }
+  };
+  if (auth) {
+    auto session=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
+    assert(session);
+    runtime::AuthenticatedTcpReceiverV1 receiver(std::move(session));
+    receive(receiver);
+  } else {
+    runtime::StreamMessagePortV1 receiver(sockets[1]);
+    receive(receiver);
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  auto b=owner->balance(0);
+  auto seal=owner->finish();
+  assert(b && b->position==2 && b->notional_ticks==198 && b->reserved==6 && seal);
+  owner=Group::reopen(c,archive,*seal,archive.string()+".copy");
+  assert(owner && owner->balance(0)==b && owner->finish());
+}
+
+struct Stall {
+  std::binary_semaphore reached{0},go{0};
+  bool first=true;
+  static int sync(void* p,int fd) noexcept {
+    auto& s=*static_cast<Stall*>(p);
+    if (s.first) {
+      s.first=false;
+      s.reached.release();
+      assert(s.go.try_acquire_for(15s));
+    }
+    return ::fsync(fd);
+  }
+};
+
+void scenario(const Path& dir) {
+  auto c=config();
+  test::MemoryFixture fixture;
+  const auto q=fixture.quote(1);
+  const auto& scope=c.partitions.front().scope;
+  Stall stall;
+  auto group=Group::start(c,dir/"group",{&stall,nullptr,Stall::sync});
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(stall.reached.try_acquire_for(10s));
+  Fact request{},output{};
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(group->quote(1,q,105,105)==Step::Reserved);
+    auto wrong=pair;
+    ++wrong.sell.token;
+    assert(group->confirm(0,1,wrong,105)==Step::Refused);
+    assert(group->balance(0)->reserved==8 && group->balance(1)->reserved==4);
+    assert(group->confirm(0,1,pair,106)==Step::Matched);
+    assert(group->confirm(0,1,pair,106)==Step::Replay);
+    assert(group->balance(0)->position==4 && group->balance(1)->position==-4);
+    assert(group->submit(1,106,output)==Step::Refused && output==Fact{});
+    assert(group->submit(0,106,request)==Step::Submitted && request.lots==4);
+    assert(group->submit(0,106,output)==Step::Replay && output==Fact{});
+    assert(!group->finish() && !group->checkpoint());
+  }
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  stall.go.release();
+  const auto cut=group->checkpoint();
+  const auto prefix=group->finish();
+  assert(cut && prefix && prefix->cut.attempted>4);
+  group.reset();
+  auto wrong=c;
+  ++wrong.partitions[1].scope.epoch;
+  assert(!Group::recover(wrong,*cut,dir/"group",*prefix,dir/"wrong"));
+  assert(!std::filesystem::exists(dir/"wrong"));
+  for (const auto name:{"reader1","reader2"}) {
+    auto reader=Group::reopen(c,dir/"group",*prefix,dir/name);
+    output=request;
+    assert(reader && reader->cancel(0,950,107,output)==Step::Refused && output==Fact{});
+    assert(!reader->checkpoint() && reader->finish());
+  }
+  assert(!Group::recover(c,*cut,dir/"group",*prefix,{}));
+  group=Group::recover(c,*cut,dir/"group",*prefix,dir/"continued");
+  assert(group && group->balance(0)->reserved==4 && group->balance(1)->reserved==0);
+  // Unknown external result survives restart. Neither replay nor retry sends it.
+  assert(!Group::recover(c,*cut,dir/"group",*prefix,dir/"duplicate"));
+  assert(group->submit(0,107,output)==Step::Replay && output==Fact{});
+  auto p=request.plan;
+  Fact accepted{0,Kind::Accepted,p,1,2,701};
+  Fact fill{0,Kind::Fill,p,1,3,702,501,0,2,99};
+  Fact cancelled{0,Kind::Cancelled,p,1,4,703,0,950,2};
+  Fact late{0,Kind::Fill,p,1,5,704,502,0,1,98};
+  execution::ExecutionCorrectionV2 replace{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
+      execution::CorrectionKindV2::Replace,{1,91,7,43,901},{1,90,7,42,702},
+      contracts::ReplacementTradeV2{10,99,Side::Buy,902,1,1,97}};
+  auto reverse=replace;
+  reverse.source_key.event_id=reverse.source_event_id=902;
+  reverse.correction_id=1002;
+  reverse.producer_sequence=reverse.revision=2;
+  reverse.predecessor_revision=1;
+  reverse.kind=execution::CorrectionKindV2::Reverse;
+  reverse.replacement.reset();
+  test::count_owner_allocations=true;
+  assert(group->report(0,c.partitions[1].scope,accepted,108)==Step::Refused);
+  assert(group->report(0,scope,accepted,108)==Step::Reported);
+  assert(group->report(0,scope,fill,109)==Step::Reported);
+  assert(group->report(0,scope,fill,109)==Step::Replay);
+  assert(group->revoke(0,110)==Step::Revoked);
+  assert(group->cancel(0,950,110,output)==Step::CancelRequested && output.plan==p);
+  assert(group->cancel(0,950,110,output)==Step::Replay && output==Fact{});
+  assert(group->report(0,scope,cancelled,111)==Step::Reported);
+  assert(group->balance(0)->reserved==2);
+  assert(group->close_day(20241129,112)==Step::DayClosed);
+  assert(group->report(0,scope,late,113)==Step::Reported);
+  assert(group->correct(0,replace,114)==Step::Corrected);
+  auto before=group->balance(0);
+  assert(before && before->position==6 && before->reserved==2 && before->notional_ticks==591);
+  assert(group->correct(0,reverse,115)==Step::Corrected);
+  assert(group->correct(0,replace,115)==Step::Replay);
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  const auto end=group->balance(0);
+  assert(end && end->position==5 && end->reserved==3 && end->external==1 &&
+      end->internal==4 && end->notional_ticks==494 && end->cancelled && end->revoked);
+  const auto full=group->checkpoint();
+  const auto complete=group->finish();
+  assert(full && complete && complete->cut.attempted==prefix->cut.attempted+9);
+  group.reset();
+  // A shorter witness cannot certify the end of a longer archive.
+  auto shorter=Group::start(c,dir/"shorter");
+  assert(shorter && shorter->quote(0,q,105,105)==Step::Reserved);
+  auto short_cut=shorter->checkpoint();
+  assert(short_cut && shorter->finish());
+  assert(!Group::recover(c,*short_cut,dir/"continued",*complete,dir/"ahead"));
+  group=Group::recover(c,*full,dir/"group",*prefix,dir/"repaired");
+  assert(group && group->balance(0)==end && group->balance(1)->position==-4);
+  assert(group->report(0,scope,late,116)==Step::Replay);
+  assert(group->correct(0,reverse,116)==Step::Replay);
+  assert(group->finish());
+  std::filesystem::resize_file(dir/"continued",complete->file.length-1);
+  assert(!Group::reopen(c,dir/"continued",*complete,dir/"corrupt"));
+}
+
+void failures(const Path& dir) {
+  auto c=config();
+  test::MemoryFixture fixture;
+  auto q=fixture.quote(1);
+  Fact request{};
+  auto group=Group::start(c,dir/"empty");
+  assert(group);
+  const auto empty=group->finish();
+  assert(empty);
+  group=Group::reopen(c,dir/"empty",*empty,dir/"empty-copy");
+  assert(group && group->balance(0)->reserved==0 && group->finish());
+  group=Group::start(c,dir/"revoke");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->revoke(0,105)==Step::Revoked);
+  assert(group->submit(0,106,request)==Step::Refused && request==Fact{});
+  assert(group->quote(1,q,105,106)==Step::Reserved);
+  assert(group->submit(1,111,request)==Step::Refused);
+  assert(group->finish());
+  auto denied=c;
+  denied.partitions[0].limit=7;
+  group=Group::start(denied,dir/"limit");
+  assert(group && group->quote(0,q,105,105)==Step::Observed);
+  assert(group->submit(0,105,request)==Step::Refused && group->balance(0)->reserved==0);
+  assert(group->finish());
+  auto fail=[](void*,int) noexcept {return -1;};
+  group=Group::start(c,dir/"fault",{nullptr,nullptr,fail});
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->submit(0,106,request)==Step::Submitted);
+  assert(!group->finish() && group->balance(0)->reserved==8 && group->checkpoint());
+  group=Group::start(c,dir/"dual");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(1,q,105,105)==Step::Reserved);
+  Fact second{};
+  assert(group->submit(0,106,request)==Step::Submitted);
+  assert(group->cancel(0,87,106,second)==Step::Refused && second==Fact{});
+  assert(group->submit(1,106,second)==Step::Submitted);
+  Fact conflict{};
+  assert(group->cancel(1,86,106,conflict)==Step::Refused && conflict==Fact{});
+  Fact f{0,Kind::Fill,request.plan,1,2,701,501,0,1,99};
+  assert(group->report(0,c.partitions[0].scope,f,107)==Step::Reported);
+  f.plan=second.plan;
+  assert(group->report(1,c.partitions[1].scope,f,107)==Step::Isolated);
+  assert(group->balance(1)->reserved==4 && !group->checkpoint() && !group->finish());
+}
+void restart(const Path& dir) {
+  auto c=config();
+  int receipt[2]{};
+  assert(::pipe(receipt)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    ::close(receipt[0]);
+    auto g=Group::start(c,dir/"child");
+    auto q=test::MemoryFixture{}.quote(1);
+    assert(g && g->quote(0,q,105,105)==Step::Reserved && g->quote(1,q,105,105)==Step::Reserved);
+    const auto seal=g->finish();
+    static_assert(std::is_trivially_copyable_v<runtime::ReplaySealV1>);
+    assert(seal && ::write(receipt[1],&*seal,sizeof *seal)==sizeof *seal);
+    _exit(0);
+  }
+  ::close(receipt[1]);
+  runtime::ReplaySealV1 seal{};
+  assert(::read(receipt[0],&seal,sizeof seal)==sizeof seal);
+  ::close(receipt[0]);
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  auto wrong=c;
+  ++wrong.partitions[1].order;
+  assert(!Group::reopen(wrong,dir/"child",seal,dir/"mixed"));
+  auto other=Group::start(wrong,dir/"other");
+  auto q=test::MemoryFixture{}.quote(1);
+  assert(other && other->quote(0,q,105,105)==Step::Reserved && other->quote(1,q,105,105)==Step::Reserved);
+  auto other_cut=other->checkpoint();
+  assert(other_cut && other->finish());
+  assert(!Group::recover(wrong,*other_cut,dir/"child",seal,dir/"mixed"));
+  auto g=Group::reopen(c,dir/"child",seal,dir/"parent");
+  assert(g && g->balance(0)->reserved==8 && g->balance(1)->reserved==4);
+  Fact output{};
+  assert(g->submit(0,106,output)==Step::Refused && output==Fact{});
+  assert(g->confirm(0,1,pair,106)==Step::Refused && g->finish());
+}
+
+}
+int main() {
+  char root[]="/tmp/gtrader-group-XXXXXX";
+  assert(::mkdtemp(root));
+  for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
+  restart(root);
+  scenario(root);
+  failures(root);
+  std::filesystem::remove_all(root);
+}

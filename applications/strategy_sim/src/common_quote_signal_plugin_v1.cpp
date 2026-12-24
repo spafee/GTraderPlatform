@@ -167,7 +167,7 @@ CommonQuoteSignalPluginV1::evaluate_approved_with_evidence(
       quote.sequence,encode(input),std::chrono::seconds(2));
   if (!evaluation || evaluation->payload.size()!=1 ||
       evaluation->payload[0]>1) return {};
-  return CommonQuoteSignalEvidenceV1{
+  return CommonQuoteSignalEvidenceV1{quote,config,evaluation_time_ns,
       evaluation->payload[0]!=0,std::move(*evaluation)};
 }
 

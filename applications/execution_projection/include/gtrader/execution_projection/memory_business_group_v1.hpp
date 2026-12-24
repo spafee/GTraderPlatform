@@ -1,0 +1,137 @@
+#pragma once
+
+#include <gtrader/crossing/crossing.hpp>
+#include <gtrader/execution_projection/memory_route_fact_v1.hpp>
+#include <gtrader/runtime/owner_archive_v1.hpp>
+#include <gtrader/strategy_sim/common_quote_signal_plugin_v1.hpp>
+#include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
+
+#include <gtrader/runtime/message_wire_v1.hpp>
+#include <memory>
+#include <thread>
+
+namespace gtrader::execution_projection {
+
+// One independent account grant per parent. The caller fences other owners
+// and pins these values at a verified, empty initial account cut.
+struct BusinessPartitionV1 {
+  MemoryScopeV1 scope;
+  strategy_sim::StrategyIntentConfigV1 strategy;
+  contracts::MarketReferenceV1 reference;
+  std::uint64_t order{},revision{},reservation{},plan{},limit{};
+  std::uint64_t correction_producer{},correction_epoch{},correction_capacity{};
+  std::optional<runtime::PluginApprovalTipV1> promotion;
+  bool operator==(const BusinessPartitionV1&) const=default;
+};
+
+struct BusinessGroupConfigV1 {
+  runtime::ReplayScopeV1 group;
+  std::vector<BusinessPartitionV1> partitions;
+  crossing::PolicySnapshotV1 policy;
+  crossing::ReferencePriceV1 price;
+  // Internal executions are a distinct, independently confirmed stream.
+  std::uint64_t internal_producer{},internal_epoch{},internal_session{};
+  bool operator==(const BusinessGroupConfigV1&) const;
+};
+
+struct InternalFillV1 {
+  std::uint64_t order{},reservation{},execution{},event{},intent{},token{};
+  bool operator==(const InternalFillV1&) const=default;
+};
+struct InternalPairV1 {
+  std::uint64_t producer{},epoch{},sequence{},policy{},snapshot{},lots{};
+  std::int64_t price{};
+  InternalFillV1 buy,sell;
+  bool operator==(const InternalPairV1&) const=default;
+};
+
+struct BusinessBalanceV1 {
+  std::uint64_t internal{},external{},reserved{},notional_ticks{},cancel_id{};
+  std::int64_t position{};
+  bool sent{},accepted{},cancelled{},rejected{},revoked{};
+  bool operator==(const BusinessBalanceV1&) const=default;
+};
+
+enum class BusinessStepV1 {
+  Refused,Replay,Observed,Reserved,Matched,Submitted,CancelRequested,
+  Reported,Corrected,Revoked,DayClosed,Isolated
+};
+
+// A single owner serializes turns across partitions. Only submit/cancel
+// can return a new simulated Gateway request. No request escapes replay.
+class MemoryBusinessGroupV1 final {
+  using Word=std::uint64_t;
+  using Step=BusinessStepV1;
+  using Fact=MemoryRouteFactV1;
+  using Quote=strategy_sim::NormalizedTopOfBookV1;
+  using Correction=execution::ExecutionCorrectionV2;
+  using Evidence=strategy_sim::CommonQuoteSignalEvidenceV1;
+  struct Partition;
+  struct Event;
+  struct History;
+  struct Writer;
+  std::unique_ptr<History> history_;
+  std::vector<std::unique_ptr<Partition>> lanes_;
+  std::unique_ptr<Writer> writer_;
+  runtime::FixedIndexV1<3> executions_,corrections_,acknowledgements_;
+  runtime::FixedIndexV1<1> pair_events_,pair_executions_,cancel_ids_;
+  std::vector<Word> pairs_;
+  std::thread::id owner_=std::this_thread::get_id();
+  Word now_{},pair_sequence_{},day_{};
+  bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
+  std::size_t header_rows_{};
+  explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
+  bool initialize();
+  bool replay(const History&);
+  static std::shared_ptr<History> load(const BusinessGroupConfigV1&,
+      const std::filesystem::path&,const runtime::ReplaySealV1&);
+  bool on_owner() const noexcept { return owner_==std::this_thread::get_id(); }
+  Step turn(const Event&,Fact* output=nullptr);
+  Step transition(const Event&,Fact&);
+  Step match(const Event&);
+  Step receive(const Event&);
+  Step revise(const Event&);
+  bool publish(const Event&,Step,const Fact&);
+  bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1);
+public:
+  // A complete independent copy, captured with the owner quiescent. Retain
+  // this separately from the archive. A partial local file is never a cut.
+  class Cut {
+    friend class MemoryBusinessGroupV1;
+    std::shared_ptr<const History> rows_;
+    std::shared_ptr<std::atomic<bool>> consumed_;
+    explicit Cut(std::shared_ptr<const History> rows)
+        :rows_(std::move(rows)),consumed_(std::make_shared<std::atomic<bool>>()) {}
+  };
+  static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
+      const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
+  ~MemoryBusinessGroupV1();
+  [[nodiscard]] Step quote(Word lane,const Quote&,Word evaluated,Word now,
+      const Evidence* plugin=nullptr);
+  // The receiver binds the source before handing over a borrowed frame.
+  // This call performs no transport I/O and retains no view.
+  [[nodiscard]] Step ingest(Word lane,const MemoryScopeV1&,const runtime::RuntimeMessageViewV1&,
+      Word now,const Evidence* plugin=nullptr);
+  [[nodiscard]] Step confirm(Word buy,Word sell,const InternalPairV1&,Word now);
+  [[nodiscard]] Step submit(Word lane,Word now,Fact& output);
+  [[nodiscard]] Step cancel(Word lane,Word request,Word now,Fact& output);
+  [[nodiscard]] Step report(Word lane,const MemoryScopeV1&,const Fact&,Word now);
+  [[nodiscard]] Step correct(Word lane,const Correction&,Word now);
+  [[nodiscard]] Step revoke(Word lane,Word now);
+  [[nodiscard]] Step close_day(Word next_day,Word now);
+  [[nodiscard]] std::optional<BusinessBalanceV1> balance(Word lane) const;
+  // Stops this owner permanently. Copies share a single takeover right.
+  [[nodiscard]] std::optional<Cut> checkpoint();
+  // After a process restart the controller supplies the independently
+  // retained final seal. No new trading authority is reconstructed.
+  static std::unique_ptr<MemoryBusinessGroupV1> reopen(const BusinessGroupConfigV1&,
+      const std::filesystem::path&,const runtime::ReplaySealV1&,
+      const std::filesystem::path& next);
+  [[nodiscard]] std::optional<runtime::ReplaySealV1> finish();
+  // Cold recovery after external fencing. Revalidate the sealed prefix and
+  // reproduce the complete independent cut into a new archive, never in place.
+  static std::unique_ptr<MemoryBusinessGroupV1> recover(const BusinessGroupConfigV1&,
+      const Cut&,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
+      const std::filesystem::path& next);
+};
+} // namespace gtrader::execution_projection
