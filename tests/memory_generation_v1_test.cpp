@@ -14,6 +14,8 @@
 #include <ctime>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -1078,7 +1080,7 @@ void configuration() {
 }
 
 // Physical capacity and the observed prefix length are independent.
-enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,CancelRetry,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
+enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,CancelRetry,Sleep32,Sleep32Overload,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
 // One producer, one consumer, one outstanding request. A sequence cannot
 // be recycled while the preceding reply is still in use.
 struct alignas(64) Completion {
@@ -1209,6 +1211,26 @@ constexpr Word next_window(Word window,Word outstanding,Word oldest_ns) {
 static_assert(next_window(2,2,1)==4 && next_window(16,16,1)==16 &&
               next_window(16,14,4000000)==2 && next_window(8,0,0)==2);
 
+// Offline comparison with the standard library's atomic wait. Each signal
+// has exactly one waiter. Publish under the predicate mutex so a notification
+// between observing the sequence and parking cannot be lost.
+class PipelineWake {
+  std::mutex mutex_;
+  std::condition_variable changed_;
+public:
+  void publish(std::atomic<Word>& sequence) {
+    {
+      std::lock_guard lock(mutex_);
+      sequence.fetch_add(1,std::memory_order_release);
+    }
+    changed_.notify_one();
+  }
+  void wait(std::atomic<Word>& sequence,Word seen) {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock,[&]{return sequence.load(std::memory_order_acquire)!=seen;});
+  }
+};
+
 // Same market schedule and single owner for all windows. The receiver
 // retains busy reports and first drains commands already in history.
 void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
@@ -1225,8 +1247,9 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::vector<Word> late(n),wait(n),handoff(n),complete(n),after_publish(n);
   const bool sealed=run==Run::Sealed || run==Run::SealedMirror;
   const bool poll=run==Run::Poll32 || run==Run::Poll32Overload;
-  const bool overload=run==Run::Overload || run==Run::Poll32Overload;
-  const bool mixed=sealed || poll || overload || run==Run::ReceiverPoll32 ||
+  const bool park=run==Run::Sleep32 || run==Run::Sleep32Overload;
+  const bool overload=run==Run::Overload || run==Run::Poll32Overload || run==Run::Sleep32Overload;
+  const bool mixed=sealed || park || poll || overload || run==Run::ReceiverPoll32 ||
                    run==Run::Mixed || run==Run::MixedMirror || run==Run::CancelRetry;
   const auto facts=mixed ? 3*n+n/2 : 2*n;
   const auto cancel=[&](Word index){return mixed && index%4>=2;};
@@ -1238,7 +1261,9 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::vector<Fact> reports(depth),initial(mixed ? depth : 0);
   // Offline A/B only. Poll for just over one 250 us arrival interval.
   // Preserve release/acquire, the original wait value and all wake-ups.
-  const auto await_change=[](std::atomic<Word>& signal,Word seen,bool spin) {
+  PipelineWake for_owner,for_receiver,for_generator;
+  const auto await_change=[&](PipelineWake& wake,std::atomic<Word>& signal,Word seen,bool spin) {
+    if (park) return wake.wait(signal,seen);
     if (spin) {
       const auto begin=now();
       do {
@@ -1249,10 +1274,12 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   };
   std::atomic<Word> ready{},issued{},activity{},offers{},accepted{},generated{};
   const auto offer_done=[&] {
+    if (park) return for_receiver.publish(offers);
     offers.fetch_add(1,std::memory_order_release);
     offers.notify_one();
   };
   const auto notify=[&] {
+    if (park) return for_owner.publish(activity);
     activity.fetch_add(1,std::memory_order_release);
     activity.notify_one();
   };
@@ -1293,7 +1320,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::thread generator;
   if (worker) generator=std::thread([&] {
     for (Word i=0;i<n;++i) {
-      accepted.wait(i,std::memory_order_acquire);
+      await_change(for_generator,accepted,i,false);
       reports[i%depth]=generate(i);
       generated.store(i+1,std::memory_order_release);
       offer_done();
@@ -1318,14 +1345,17 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
                  request.cancel_request_id==cancel_id(taken));
         }
         if (worker) {
-          accepted.store(taken+1,std::memory_order_release);
-          accepted.notify_one();
+          if (park) for_generator.publish(accepted);
+          else {
+            accepted.store(taken+1,std::memory_order_release);
+            accepted.notify_one();
+          }
         } else reports[taken%depth]=generate(taken);
         ++taken;
         continue;
       }
       if (taken==replied || (worker && generated.load(std::memory_order_acquire)==replied)) {
-        await_change(offers,turn,poll || run==Run::ReceiverPoll32);
+        await_change(for_receiver,offers,turn,poll || run==Run::ReceiverPoll32);
         continue;
       }
       const auto result=venue.try_record(scope,first ? initial[replied%depth] : reports[replied%depth]);
@@ -1333,7 +1363,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
         ++busy;
         // Only this owner can be offering. Wait for its completion even
         // if it failed, without spinning while the owner is descheduled.
-        await_change(offers,turn,poll || run==Run::ReceiverPoll32);
+        await_change(for_receiver,offers,turn,poll || run==Run::ReceiverPoll32);
         continue;
       }
       assert(result==Counter::Record::Recorded);
@@ -1480,7 +1510,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
         offer_done();
         // The queue is provisioned for this entire day. Only a pending
         // report or its publication turn can block the next offer here.
-        await_change(activity,seen,poll);
+        await_change(for_owner,activity,seen,poll);
         continue;
       }
       if (result!=Status::HandedOff)
@@ -1502,7 +1532,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
       offer_done();
       continue;
     }
-    await_change(activity,seen,poll);
+    await_change(for_owner,activity,seen,poll);
   }
   assert(injected_cancel_retry==(run==Run::CancelRetry));
   if (source.joinable()) source.join();
@@ -2089,7 +2119,8 @@ int main(int argc,char** argv) {
     const std::string_view mode=argv[1];
     ::alarm(120+slots/4000);
     const bool peak=mode=="--daily-mixed32-peak" || mode=="--daily-mixed32-peak-mirror";
-    if (peak || mode=="--daily-mixed32-poll" || mode=="--daily-mixed32-overload-poll" ||
+    if (peak || mode=="--daily-mixed32-sleep" || mode=="--daily-mixed32-overload-sleep" ||
+        mode=="--daily-mixed32-poll" || mode=="--daily-mixed32-overload-poll" ||
         mode=="--daily-mixed32-receiver-poll" || mode=="--daily-mixed16" || mode=="--daily-mixed32" ||
         mode=="--daily-mixed32-sealed" || mode=="--daily-mixed32-sealed-mirror" ||
         mode=="--daily-mixed32-overload" || mode=="--daily-mixed32-mirror" ||
@@ -2108,6 +2139,8 @@ int main(int argc,char** argv) {
                    mode.ends_with("-sealed-mirror") ? Run::SealedMirror :
                    mode.ends_with("-sealed") ? Run::Sealed :
                    mode.ends_with("-mirror") ? Run::MixedMirror :
+                   mode.ends_with("-overload-sleep") ? Run::Sleep32Overload :
+                   mode.ends_with("-sleep") ? Run::Sleep32 :
                    mode.ends_with("-receiver-poll") ? Run::ReceiverPoll32 :
                    mode.ends_with("-overload-poll") ? Run::Poll32Overload :
                    mode.ends_with("-poll") ? Run::Poll32 :
@@ -2244,6 +2277,8 @@ int main(int argc,char** argv) {
     mixed_window(64,64,Feedback::Worker,16,Run::Mixed,QuoteClock::Scheduled);
     mixed_window(64,64,Feedback::Dynamic,16,Run::Mixed,QuoteClock::Scheduled);
     mixed_window(4,4,Feedback::Worker,1,Run::CancelRetry,QuoteClock::Scheduled);
+    mixed_window(128,64,Feedback::Worker,32,Run::Sleep32,QuoteClock::Scheduled);
+    mixed_window(256,256,Feedback::Worker,32,Run::Sleep32Overload,QuoteClock::Scheduled);
     mixed_window(128,64,Feedback::Worker,32,Run::Poll32,QuoteClock::Scheduled);
     mixed_window(128,64,Feedback::Worker,32,Run::ReceiverPoll32,QuoteClock::Scheduled);
     mixed_window(256,256,Feedback::Worker,32,Run::Overload,QuoteClock::Scheduled);
