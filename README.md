@@ -1,6 +1,6 @@
 # GTraderPlatform
 
-> 全内存交易为唯一目标。订单和回报统一异步持久化，GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](docs/architecture/ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+> 全内存交易为唯一目标。订单和回报统一异步持久化，GRO1、GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](docs/architecture/ADR-0034-MEMORY-ONLY-EXECUTION.md) 和 [ADR 0035](docs/architecture/ADR-0035-RETIRE-GRO1.md)。
 
 Global Trading Platform · 全球统一交易平台
 
