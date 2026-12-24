@@ -115,6 +115,24 @@ target_link_libraries(gtrader_leased_counter_sim PUBLIC
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_leased_counter_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
+add_library(gtrader_crossing STATIC applications/crossing/src/crossing.cpp)
+target_include_directories(gtrader_crossing PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing/include")
+target_include_directories(gtrader_crossing PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
+target_link_libraries(gtrader_crossing PUBLIC GTraderRuntime::runtime)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_crossing PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+add_library(gtrader_memory_business_sim STATIC
+  applications/execution_projection/src/memory_business_group_v1.cpp
+  applications/execution_projection/src/memory_business_reports_v1.cpp
+  applications/execution_projection/src/memory_business_archive_v1.cpp)
+target_link_libraries(gtrader_memory_business_sim PUBLIC gtrader_memory_execution_sim gtrader_crossing)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_memory_business_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_library(gtrader_memory_sidecar_sim STATIC
   applications/execution_projection/src/async_memory_writer_v1.cpp
   applications/execution_projection/src/memory_sidecar_v1.cpp)
@@ -131,7 +149,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_counter_recovery_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(BUILD_TESTING)
-  foreach(item IN ITEMS async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
+  foreach(item IN ITEMS memory_business_group async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity system_config)
@@ -143,7 +161,9 @@ if(BUILD_TESTING)
       target_compile_definitions(gtrader_${item}_v1_test PRIVATE
         GTRADER_SYSTEM_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/system.conf")
     endif()
-    if(item STREQUAL "leased_counter")
+    if(item STREQUAL "memory_business_group")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_business_sim)
+    elseif(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
     elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery|counter_parent_resume)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_counter_recovery_sim)
@@ -158,7 +178,7 @@ if(BUILD_TESTING)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
-    if(item MATCHES "^(async_memory_writer|counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
+    if(item MATCHES "^(memory_business_group|async_memory_writer|counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
        item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()
@@ -334,14 +354,6 @@ target_link_libraries(gtrader_market_reference PUBLIC gtrader_contracts)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_market_reference PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
-endif()
-
-add_library(gtrader_crossing STATIC applications/crossing/src/crossing.cpp)
-target_include_directories(gtrader_crossing PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing/include")
-target_link_libraries(gtrader_crossing PUBLIC gtrader_contracts)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(gtrader_crossing PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 add_library(gtrader_execution_fact_ledger STATIC
@@ -1014,7 +1026,7 @@ if(BUILD_TESTING)
     add_executable(gtrader_durable_common_plugin_deployment_v1_test
       tests/durable_common_plugin_deployment_v1_test.cpp)
     target_link_libraries(gtrader_durable_common_plugin_deployment_v1_test
-      PRIVATE gtrader_strategy_sim gtrader_quote_plugin_sha256)
+      PRIVATE gtrader_strategy_sim gtrader_quote_plugin_sha256 gtrader_memory_business_sim)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_durable_common_plugin_deployment_v1_test
         PRIVATE -Wall -Wextra -Wpedantic -Werror)
