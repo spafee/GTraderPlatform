@@ -138,7 +138,7 @@ std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
 
 std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
-      history_->rows.empty() || cut_taken_) return {};
+      history_->rows.empty() || reports_only_ || cut_taken_) return {};
   Cut cut(std::make_shared<const History>(*history_));
   stopped_=cut_taken_=true;
   return cut;
@@ -159,7 +159,7 @@ std::shared_ptr<Group::History> Group::load(const BusinessGroupConfigV1& config,
       path,manifest(config.group),seal,Codec{});
   if (!stored) return {};
   const auto pins=header(config);
-  if (stored->size()<=pins.size()) return {};
+  if (stored->size()<pins.size()) return {};
   auto data=std::make_shared<History>(config);
   for (std::size_t n=0;n<stored->size();++n) {
     const auto& r=(*stored)[n];
@@ -192,7 +192,7 @@ bool Group::replay(const History& independent) {
 std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
     const Cut& evidence,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
     const std::filesystem::path& next) {
-  if (runtime::HotPathIoScopeV1::active() || !evidence.rows_ ||
+  if (runtime::HotPathIoScopeV1::active() || next.empty() || !evidence.rows_ ||
       config!=evidence.rows_->config || evidence.consumed_->load()) return {};
   auto stored=load(config,prefix,seal);
   if (!stored || stored->rows.size()>evidence.rows_->rows.size() ||
@@ -210,6 +210,7 @@ std::unique_ptr<Group> Group::reopen(const BusinessGroupConfigV1& config,
   if (!verified) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
   if (!group->replay(*verified) || !group->start_writer(next,{})) return {};
+  group->reports_only_=true;
   return group;
 }
 } // namespace gtrader::execution_projection

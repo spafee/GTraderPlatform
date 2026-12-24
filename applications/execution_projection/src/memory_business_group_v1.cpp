@@ -211,7 +211,7 @@ Step Group::transition(const Event& e,Fact& out) {
   if (e.op==Op::Report) return receive(e);
   if (e.op==Op::Correction) return revise(e);
   if (e.op==Op::Cancel) {
-    if (!b.sent || !e.id || e.id==c.plan || b.rejected || b.cancelled ||
+    if (reports_only_ || !b.sent || !e.id || e.id==c.plan || b.rejected || b.cancelled ||
         b.external==l.plan.lots) return Step::Refused;
     if (b.cancel_id) return b.cancel_id==e.id ? Step::Replay : Step::Refused;
     if (cancel_ids_.find({e.id})) return Step::Refused;

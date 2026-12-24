@@ -95,6 +95,13 @@ void scenario(const Path& dir) {
   ++wrong.partitions[1].scope.epoch;
   assert(!Group::recover(wrong,*cut,dir/"group",*prefix,dir/"wrong"));
   assert(!std::filesystem::exists(dir/"wrong"));
+  for (const auto name:{"reader1","reader2"}) {
+    auto reader=Group::reopen(c,dir/"group",*prefix,dir/name);
+    output=request;
+    assert(reader && reader->cancel(0,950,107,output)==Step::Refused && output==Fact{});
+    assert(!reader->checkpoint() && reader->finish());
+  }
+  assert(!Group::recover(c,*cut,dir/"group",*prefix,{}));
   group=Group::recover(c,*cut,dir/"group",*prefix,dir/"continued");
   assert(group && group->balance(0)->reserved==4 && group->balance(1)->reserved==0);
   // Unknown external result survives restart. Neither replay nor retry sends it.
@@ -142,14 +149,18 @@ void scenario(const Path& dir) {
   assert(full && complete && complete->cut.attempted==prefix->cut.attempted+9);
   group.reset();
   // A shorter witness cannot certify the end of a longer archive.
-  assert(!Group::recover(c,*cut,dir/"continued",*complete,dir/"ahead"));
+  auto shorter=Group::start(c,dir/"shorter");
+  assert(shorter && shorter->quote(0,q,105,105)==Step::Reserved);
+  auto short_cut=shorter->checkpoint();
+  assert(short_cut && shorter->finish());
+  assert(!Group::recover(c,*short_cut,dir/"continued",*complete,dir/"ahead"));
   group=Group::recover(c,*full,dir/"group",*prefix,dir/"repaired");
   assert(group && group->balance(0)==end && group->balance(1)->position==-4);
   assert(group->report(0,scope,late,116)==Step::Replay);
   assert(group->correct(0,reverse,116)==Step::Replay);
   assert(group->finish());
   std::filesystem::resize_file(dir/"continued",complete->file.length-1);
-  assert(!Group::recover(c,*full,dir/"continued",*complete,dir/"corrupt"));
+  assert(!Group::reopen(c,dir/"continued",*complete,dir/"corrupt"));
 }
 
 void failures(const Path& dir) {
@@ -157,7 +168,13 @@ void failures(const Path& dir) {
   test::MemoryFixture fixture;
   auto q=fixture.quote(1);
   Fact request{};
-  auto group=Group::start(c,dir/"revoke");
+  auto group=Group::start(c,dir/"empty");
+  assert(group);
+  const auto empty=group->finish();
+  assert(empty);
+  group=Group::reopen(c,dir/"empty",*empty,dir/"empty-copy");
+  assert(group && group->balance(0)->reserved==0 && group->finish());
+  group=Group::start(c,dir/"revoke");
   assert(group && group->quote(0,q,105,105)==Step::Reserved);
   assert(group->revoke(0,105)==Step::Revoked);
   assert(group->submit(0,106,request)==Step::Refused && request==Fact{});

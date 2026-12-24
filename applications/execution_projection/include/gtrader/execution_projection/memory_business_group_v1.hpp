@@ -77,7 +77,7 @@ class MemoryBusinessGroupV1 final {
   std::vector<Word> pairs_;
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
-  bool isolated_{},closed_{},stopped_{},recovered_{},cut_taken_{};
+  bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
   std::size_t header_rows_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
