@@ -134,10 +134,10 @@ public:
   Status reserve_external(std::uint64_t command_id, std::uint64_t tenant,
                           std::uint64_t order, std::uint64_t revision,
                           std::uint64_t reservation, std::uint64_t lots);
-  Status reserve_crossing_external(std::uint64_t command_id,
-      std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
-      std::uint64_t reservation,std::uint64_t lots,
-      ExternalRouteKindV1 kind,std::uint64_t plan_id);
+  // Reject legacy callers before allocating a hold or appending a command.
+  Status reserve_crossing_external(std::uint64_t,std::uint64_t,std::uint64_t,
+      std::uint64_t,std::uint64_t,std::uint64_t,ExternalRouteKindV1,
+      std::uint64_t) noexcept { return Status::Invalid; }
   [[nodiscard]] std::optional<ExternalRouteChoiceV1> external_route_choice(
       std::uint64_t tenant,std::uint64_t reservation) const {
     std::lock_guard lock(operation_mutex_);

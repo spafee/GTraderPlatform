@@ -17,7 +17,7 @@ foreach(file IN ITEMS "${LIBRARY}" "${PROGRAM}")
   # CMake 3.20 limits capture groups. Use optional characters for the
   # positional and vector variants of read and write.
   foreach(line IN LISTS lines)
-    if(line MATCHES "Durable|Journal|Gro2|Grc2|RetirementPublicationFence|StorageOwner|[Ff]ilesystem|fstream|_filebuf"
+    if(line MATCHES "Durable|Journal|Gro1|Gro2|Grc2|RetirementPublicationFence|StorageOwner|[Ff]ilesystem|fstream|_filebuf"
         OR line MATCHES "(^|[ \t])_*(open(at2?)?|fopen|close|fclose|p?readv?|p?writev?|fread|fwrite|fsync|fdatasync|sync|fflush|mmap|msync|flock|fcntl|f?stat(at)?|lstat|access|unlink|rename|socket|connect|send|recv|poll|select|syscall|pthread_mutex_lock|pthread_cond_wait)(64)?([@$.]|$)")
       message(FATAL_ERROR "Unexpected trading dependency in ${file} ${line}")
     endif()

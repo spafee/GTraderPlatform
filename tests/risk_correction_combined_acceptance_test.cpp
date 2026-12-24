@@ -1,5 +1,4 @@
 #include <gtrader/crossing/crossing.hpp>
-#include <gtrader/ems/durable_route_outbox_v1.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
@@ -46,7 +45,6 @@ int main() {
   const auto manifest_path=dir/"sources.gtm";
   const auto risk_path=dir/"risk.grk";
   const auto oms_path=dir/"orders.omj";
-  const auto outbox_path=dir/"routes.gro";
   const auto correction_path=dir/"correction.gtc";
   const auto recovery_path=dir/"correction.gtr";
   const auto checkpoint_path=dir/"risk.grcp";
@@ -100,14 +98,12 @@ int main() {
 
     assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
     assert(oms.add({1,903,1,20,7,99,2,contracts::Side::Sell})==oms::Status::Ok);
-    ems::DurableRouteOutboxV1 outbox(outbox_path);
-    assert(outbox.healthy());
-    const auto enqueue=[&] {
-      return outbox.enqueue(70,routed,*buy_admission,risk,oms,*manifest,
+    const auto make_plan=[&] {
+      return ems::RoutePlannerV1::plan(70,routed,*buy_admission,risk,oms,*manifest,
                             registry,*sources,901,1,801);
     };
-    assert(enqueue()==ems::OutboxEnqueueStatusV1::Unavailable);
-    assert(!outbox.state(70) && original.ledger().snapshot().empty());
+    assert(!make_plan());
+    assert(original.ledger().snapshot().empty());
     oms::Status external{},internal{};
     std::barrier start(2);
     std::thread external_route([&] {
@@ -127,7 +123,7 @@ int main() {
       assert(external==oms::Status::NoCapacity &&
              raced->internal==2 && raced->external==0 &&
              oms.snapshot(1,903)->internal==2 && !oms.snapshot_hold(1,801));
-      assert(enqueue()==ems::OutboxEnqueueStatusV1::Unavailable && !outbox.state(70));
+      assert(!make_plan());
       assert(oms.release_pair(111,1,811,812)==oms::Status::Ok);
       assert(oms.snapshot(1,901)->available()==4);
       assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::NoCapacity);
@@ -140,19 +136,14 @@ int main() {
     }
     assert(oms.snapshot(1,901)->external==4 && oms.snapshot(1,901)->internal==0 &&
            oms.snapshot(1,903)->internal==0 && original.ledger().snapshot().empty());
-    assert(enqueue()==ems::OutboxEnqueueStatusV1::Ready);
-    assert(outbox.state(70)==ems::RouteHandoffStateV1::Ready);
-    const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
-    assert(claim.status==ems::OutboxClaimStatusV1::Claimed && claim.plan);
-    assert(claim.plan->reservation_id==801 &&
+    const auto plan=make_plan();
+    assert(plan && plan->reservation_id==801 &&
            risk.route_matches(buy_admission->token,901,1,801));
-    const auto second_claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
-    assert(second_claim.status==ems::OutboxClaimStatusV1::Unknown && !second_claim.plan);
 
     const auto offered=gateway_sim::SimulatedGatewayV1::fill(
-        *claim.plan,original_stream,1,partial_event.event_id,500,4001,2,90);
+        *plan,original_stream,1,partial_event.event_id,500,4001,2,90);
     assert(offered && runtime::identity_of(offered->envelope)==partial_event &&
-           offered->envelope.causation_id==claim.plan->plan_id);
+           offered->envelope.causation_id==plan->plan_id);
     const auto& partial=*offered;
     const auto oms_before_fill=oms.journal_position();
     const auto risk_before_fill=risk.journal_position();
@@ -177,9 +168,9 @@ int main() {
            oms.snapshot_hold(1,801)->lots==2 && oms.snapshot(1,901)->available()==0);
     assert(oms.reserve_pair(113,1,901,1,903,1,813,814,1)==oms::Status::NoCapacity);
     delayed=gateway_sim::SimulatedGatewayV1::fill(
-        *claim.plan,successor_stream,1,late_event.event_id,501,4001,1,90);
+        *plan,successor_stream,1,late_event.event_id,501,4001,1,90);
     assert(delayed && runtime::identity_of(delayed->envelope)==late_event &&
-           delayed->envelope.causation_id==claim.plan->plan_id);
+           delayed->envelope.causation_id==plan->plan_id);
   }
   {
     // Reopen the durable participants while the venue cancel is still pending.
@@ -196,11 +187,6 @@ int main() {
     auto& original=*(*sources)[0];
     auto& successor=*(*sources)[1];
     assert(original.path()==original_path && successor.path()==successor_path);
-    ems::DurableRouteOutboxV1 outbox(outbox_path,
-        ems::OutboxOpenModeV1::RecoverExisting);
-    const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
-    assert(outbox.healthy() && claim.status==ems::OutboxClaimStatusV1::Unknown &&
-           !claim.plan);
 
     const auto order=oms.snapshot(1,901);
     const auto hold=oms.snapshot_hold(1,801);
@@ -368,10 +354,6 @@ int main() {
     risk::DurableRiskConsumerCheckpointV1 checkpoint(checkpoint_path,77,
         risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
     assert(risk.healthy() && checkpoint.healthy());
-    ems::DurableRouteOutboxV1 outbox(outbox_path,ems::OutboxOpenModeV1::RecoverExisting);
-    assert(outbox.healthy() && outbox.state(70)==ems::RouteHandoffStateV1::HandoffUnknown);
-    const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
-    assert(claim.status==ems::OutboxClaimStatusV1::Unknown && !claim.plan);
     const auto partial=original.ledger().find(partial_event);
     const auto late_fill=successor.ledger().find(late_event);
     assert(partial && late_fill && partial->envelope.causation_id==70 &&

@@ -47,7 +47,7 @@ public:
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_consumer(
       std::uint64_t venue_session_id=0) noexcept;
-  // Control-plane stop closes admission and waits for the current Outbox
+  // Control-plane stop closes admission and waits for the current producer
   // reservation to publish or cancel. The consumer must then drain pending.
   void close_for_consumer() noexcept;
   [[nodiscard]] bool admission_closed() const noexcept {

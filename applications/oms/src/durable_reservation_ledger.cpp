@@ -333,15 +333,6 @@ Status DurableReservationLedger::reserve_external(std::uint64_t command_id,
     std::uint64_t reservation,std::uint64_t lots) {
   return execute_and_log(2,{command_id,tenant,order,revision,reservation,lots});
 }
-Status DurableReservationLedger::reserve_crossing_external(
-    std::uint64_t command_id,std::uint64_t tenant,std::uint64_t order,
-    std::uint64_t revision,std::uint64_t reservation,std::uint64_t lots,
-    ExternalRouteKindV1 kind,std::uint64_t plan_id) {
-  if (kind!=ExternalRouteKindV1::Gro1) return Status::Invalid;
-  return execute_and_log(kCrossingRouteType,
-      {command_id,tenant,order,revision,reservation,lots,
-       static_cast<std::uint64_t>(kind),plan_id});
-}
 Status DurableReservationLedger::reserve_pair(std::uint64_t command_id,
     std::uint64_t tenant,std::uint64_t buy,std::uint64_t buy_revision,
     std::uint64_t sell,std::uint64_t sell_revision,std::uint64_t buy_res,

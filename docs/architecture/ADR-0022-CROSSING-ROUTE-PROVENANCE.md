@@ -1,5 +1,7 @@
 # ADR-0022: Durable route provenance for offline Crossing recovery
 
+> GRO1 的外发和交叉撮合附件已退役，历史实现见原文。当前约束见 [ADR 0035](ADR-0035-RETIRE-GRO1.md)。
+
 > 本文涉及 GRO2 外发、存储门禁及全读专项的内容已失效。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
 
 **Status:** Offline implementation verified with fixtures

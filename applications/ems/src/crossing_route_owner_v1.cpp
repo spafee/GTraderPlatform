@@ -11,10 +11,6 @@ namespace {
 using Frame=std::array<std::uint8_t,40>;
 constexpr std::uint8_t kMagic[]{'C','R','O','1'};
 constexpr std::uint8_t kCommit[]{'C','M','I','T'};
-void put(Frame& frame,std::size_t& at,std::uint64_t value,unsigned width) {
-  for (unsigned i=0;i<width;++i)
-    frame[at++]=static_cast<std::uint8_t>(value>>((width-i-1)*8));
-}
 std::uint64_t get(const Frame& frame,std::size_t& at,unsigned width) {
   std::uint64_t value{};
   for (unsigned i=0;i<width;++i) value=(value<<8)|frame[at++];
@@ -60,20 +56,6 @@ bool same_times(const struct stat& a,const struct stat& b) noexcept {
          a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
 #endif
 }
-Frame encode(std::uint64_t tenant,std::uint64_t reservation,
-             CrossingRouteKindV1 kind,std::uint64_t plan_id) {
-  Frame frame{};
-  for (std::size_t i=0;i<4;++i) frame[i]=kMagic[i];
-  std::size_t at=4;
-  put(frame,at,1,2);
-  put(frame,at,static_cast<std::uint8_t>(kind),2);
-  put(frame,at,tenant,8);
-  put(frame,at,reservation,8);
-  put(frame,at,plan_id,8);
-  put(frame,at,crc32(frame.data(),32),4);
-  for (std::size_t i=0;i<4;++i) frame[at++]=kCommit[i];
-  return frame;
-}
 struct Decoded {
   std::uint64_t tenant{},reservation{},plan_id{};
   CrossingRouteKindV1 kind{CrossingRouteKindV1::Gro1};
@@ -103,15 +85,6 @@ bool same_file(int fd,const std::filesystem::path& path) noexcept {
       S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
       opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
 }
-bool sync_parent(const std::filesystem::path& path) noexcept {
-  const auto parent=path.has_parent_path()?path.parent_path():
-                                      std::filesystem::path(".");
-  const int fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-  if (fd<0) return false;
-  const bool okay=::fsync(fd)==0;
-  ::close(fd);
-  return okay;
-}
 bool read_frame(int fd,std::uint64_t offset,Frame& frame) noexcept {
   std::size_t at{};
   while (at<frame.size()) {
@@ -126,22 +99,14 @@ bool read_frame(int fd,std::uint64_t offset,Frame& frame) noexcept {
 } // namespace
 
 CrossingRouteOwnerV1::CrossingRouteOwnerV1(std::filesystem::path path,
-    CrossingRouteOwnerOpenModeV1 mode,std::function<int(int)> sync,
     std::optional<CrossingRouteRegistryIdentityV1> expected)
-    :path_(std::move(path)),owner_pid_(::getpid()),
-     sync_(sync?std::move(sync):std::function<int(int)>(::fsync)) {
-  bool created=false;
-  if (mode==CrossingRouteOwnerOpenModeV1::CreateIfMissing && !expected) {
-    fd_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (fd_>=0) created=true;
-    else if (errno!=EEXIST) return;
-  }
-  if (fd_<0) fd_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+    :path_(std::move(path)),owner_pid_(::getpid()) {
+  fd_=::open(path_.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
   if (fd_<0) {
     if (errno==ENOENT) status_=CrossingRouteOwnerStatusV1::Missing;
     return;
   }
-  if (::flock(fd_,LOCK_EX|LOCK_NB)!=0) {
+  if (::flock(fd_,LOCK_SH|LOCK_NB)!=0) {
     status_=errno==EWOULDBLOCK?CrossingRouteOwnerStatusV1::WriterBusy:
                                     CrossingRouteOwnerStatusV1::IoError;
     return;
@@ -150,8 +115,7 @@ CrossingRouteOwnerV1::CrossingRouteOwnerV1(std::filesystem::path path,
   if (!same_file(fd_,path_) || ::fstat(fd_,&info)!=0 ||
       (expected &&
        (static_cast<std::uint64_t>(info.st_dev)!=expected->device ||
-        static_cast<std::uint64_t>(info.st_ino)!=expected->inode)) ||
-      (created && !sync_parent(path_))) return;
+        static_cast<std::uint64_t>(info.st_ino)!=expected->inode))) return;
   recover();
 }
 CrossingRouteOwnerV1::~CrossingRouteOwnerV1() {
@@ -194,43 +158,6 @@ bool CrossingRouteOwnerV1::bytes_match() const noexcept {
   }
   return same_file(fd_,path_) && ::fstat(fd_,&after)==0 &&
       info.st_size==after.st_size && same_times(info,after);
-}
-CrossingRouteChoiceStatusV1 CrossingRouteOwnerV1::choose(
-    std::uint64_t tenant,std::uint64_t reservation,
-    CrossingRouteKindV1 kind,std::uint64_t plan_id) {
-  std::lock_guard lock(operation_mutex_);
-  if (!healthy_unlocked() || !tenant || !reservation || !plan_id ||
-      kind!=CrossingRouteKindV1::Gro1)
-    return CrossingRouteChoiceStatusV1::Unavailable;
-  const auto key=std::pair{tenant,reservation};
-  if (const auto found=choices_.find(key);found!=choices_.end())
-    return found->second.kind==kind && found->second.plan_id==plan_id ?
-        CrossingRouteChoiceStatusV1::Replay:
-        CrossingRouteChoiceStatusV1::Conflict;
-  const auto frame=encode(tenant,reservation,kind,plan_id);
-  const auto offset=frames_.size()*Frame{}.size();
-  std::size_t at{};
-  while (at<frame.size()) {
-    const auto n=::pwrite(fd_,frame.data()+at,frame.size()-at,
-                          static_cast<off_t>(offset+at));
-    if (n<0 && errno==EINTR) continue;
-    if (n<=0) {
-      status_=CrossingRouteOwnerStatusV1::IoError;
-      return CrossingRouteChoiceStatusV1::Unavailable;
-    }
-    at+=static_cast<std::size_t>(n);
-  }
-  if (sync_(fd_)!=0 || !same_file(fd_,path_)) {
-    status_=CrossingRouteOwnerStatusV1::IoError;
-    return CrossingRouteChoiceStatusV1::Unavailable;
-  }
-  frames_.push_back(frame);
-  choices_.emplace(key,Choice{kind,plan_id});
-  if (!healthy_unlocked()) {
-    status_=CrossingRouteOwnerStatusV1::IoError;
-    return CrossingRouteChoiceStatusV1::Unavailable;
-  }
-  return CrossingRouteChoiceStatusV1::Chosen;
 }
 std::optional<CrossingRouteWitnessV1> CrossingRouteOwnerV1::capture(
     std::uint64_t tenant,std::uint64_t reservation) const noexcept {

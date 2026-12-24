@@ -468,7 +468,7 @@ add_library(gtrader_crossing_recovery STATIC
 target_include_directories(gtrader_crossing_recovery PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing_recovery/include")
 target_link_libraries(gtrader_crossing_recovery PUBLIC
-  gtrader_risk_sim gtrader_settlement_handoff gtrader_ems_sim)
+  gtrader_risk_sim gtrader_settlement_handoff)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_crossing_recovery PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -480,10 +480,7 @@ endif()
 
 add_library(gtrader_ems_sim STATIC
   applications/ems/src/route_planner_v1.cpp
-  applications/ems/src/durable_route_outbox_v1.cpp
   applications/ems/src/crossing_route_owner_v1.cpp
-  applications/ems/src/crossing_hold_handoff_v1.cpp
-  applications/ems/src/crossing_pair_evidence.cpp
   applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/ems/include")
@@ -497,7 +494,6 @@ endif()
 
 add_library(gtrader_gateway_sim STATIC
   applications/gateway_sim/src/async_simulated_gateway_v1.cpp
-  applications/gateway_sim/src/simulated_gateway_v1.cpp
   applications/gateway_sim/src/simulated_terminal_candidate_v1.cpp
   applications/gateway_sim/src/simulated_producer_epoch_v1.cpp)
 target_include_directories(gtrader_gateway_sim PUBLIC
@@ -840,18 +836,6 @@ if(BUILD_TESTING)
   add_test(NAME crossing_route_owner_v1
     COMMAND gtrader_crossing_route_owner_v1_test)
 
-  add_executable(gtrader_crossing_hold_handoff_v1_test
-    tests/crossing_hold_handoff_v1_test.cpp)
-  target_link_libraries(gtrader_crossing_hold_handoff_v1_test PRIVATE
-    gtrader_ems_sim)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_crossing_hold_handoff_v1_test PRIVATE
-      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-  endif()
-  add_test(NAME crossing_hold_handoff_v1
-    COMMAND gtrader_crossing_hold_handoff_v1_test)
-  add_executable(gtrader_durable_route_outbox_v1_test
-    tests/durable_route_outbox_v1_test.cpp)
   add_executable(gtrader_archive_frame_v1_test
     tests/gro2_frame_v1_test.cpp)
   target_link_libraries(gtrader_archive_frame_v1_test PRIVATE gtrader_archive_frames)
@@ -877,15 +861,6 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gateway_claim_queue_v1 COMMAND gtrader_gateway_claim_queue_v1_test)
-  target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
-    gtrader_gateway_sim gtrader_position_projection)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_durable_route_outbox_v1_test PRIVATE
-      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-  endif()
-  add_test(NAME durable_route_outbox_v1
-    COMMAND gtrader_durable_route_outbox_v1_test)
-
   add_executable(gtrader_crossing_external_residual_test
     tests/crossing_external_residual_test.cpp)
   target_link_libraries(gtrader_crossing_external_residual_test PRIVATE
@@ -901,8 +876,6 @@ if(BUILD_TESTING)
     COMMAND gtrader_crossing_external_residual_test migrated)
   add_test(NAME crossing_migrated_shared_residual_v1
     COMMAND gtrader_crossing_external_residual_test migrated-shared-source)
-  add_test(NAME crossing_migrated_truncated_attachment_v1
-    COMMAND gtrader_crossing_external_residual_test migrated-truncated-attachment)
 
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)
