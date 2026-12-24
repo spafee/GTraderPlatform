@@ -45,6 +45,8 @@ static int transfer(FILE *file, int replay, const char *mode, size_t count) {
     struct mixed_state state={0};
     const int mixed=!strncmp(mode,"mixed",5);
     const int pipeline=!strncmp(mode,"pipeline",8);
+    const int slow=!strcmp(mode,"mixed-slow");
+    const int pause=!strcmp(mode,"mixed-resume");
     if (!strncmp(mode,"mixed-",6)) mode+=6;
     if (!strncmp(mode,"pipeline-",9)) mode+=9;
     for (size_t i = 1; i <= count; ++i) {
@@ -83,6 +85,12 @@ static int transfer(FILE *file, int replay, const char *mode, size_t count) {
         if (i % 256 == 0 || i == count) {
             if (fflush(file) || fdatasync(fileno(file))) return 1;
         }
+        // Stay below the mirror writer's two-second no-progress cutoff.
+        if (slow && i%256==0 && usleep(20000)) return 1;
+        if (pause && i==count/4) {
+            fprintf(stderr, "paused_at=%zu\n",i);
+            if (sleep(1)) return 1;
+        }
         if (!strcmp(mode, "stall") && i == count / 4) {
             fprintf(stderr, "stall_at=%zu\n", i);
             sleep(10);
@@ -97,7 +105,8 @@ static int transfer(FILE *file, int replay, const char *mode, size_t count) {
 int main(int argc, char **argv) {
     const uint16_t one = 1;
     if (argc != 3 || *(const unsigned char *)&one != 1 ||
-        (strcmp(argv[2],"mixed") && strcmp(argv[2],"mixed-file") &&
+        (strcmp(argv[2],"mixed-slow") && strcmp(argv[2],"mixed-resume") &&
+         strcmp(argv[2],"mixed") && strcmp(argv[2],"mixed-file") &&
          strcmp(argv[2],"mixed-cpu") && strcmp(argv[2],"mixed-memory") &&
          strcmp(argv[2], "pipeline-file") && strcmp(argv[2], "pipeline-cpu") &&
          strcmp(argv[2], "pipeline") && strcmp(argv[2], "stall") && strcmp(argv[2], "normal") &&
