@@ -67,7 +67,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& ven
 bool SimulatedCounterV1::reserve_blank(std::size_t orders,std::size_t facts) noexcept {
   auto open=State::Open;
   if (!state_.compare_exchange_strong(open,State::Busy)) return false;
-  if (!gateway_ && !fact_count_ && !required_orders_ && !required_facts_ &&
+  if (group_intents_.empty() && !gateway_ && !fact_count_ && !required_orders_ && !required_facts_ &&
       required_source_==1 && orders_.size()>=orders && facts_.size()>=facts) return true;
   state_.store(State::Open);
   return false;

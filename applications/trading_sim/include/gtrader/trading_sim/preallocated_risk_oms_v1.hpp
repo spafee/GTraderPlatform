@@ -138,6 +138,8 @@ class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
   friend class execution_projection::InMemoryExecutionV1;
   friend class execution_projection::MemoryBusinessGroupV1;
+  // The group owns the sole dispatch flag and has verified no delivery.
+  bool withdraw_unsent(std::uint64_t tenant,std::uint64_t reservation,std::uint64_t lots) noexcept;
   // Only the grouped owner has the complete ordered event/revision index.
   PreparedCorrectionV1 prepare_revision(const execution::ExecutionCorrectionV2&,
       std::uint64_t token,bool ordered) const noexcept;

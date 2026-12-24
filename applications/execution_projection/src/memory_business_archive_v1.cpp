@@ -50,6 +50,11 @@ std::vector<Row> business::header(const BusinessGroupConfigV1& c) {
       bytes(p.promotion->approval_digest);
     }
   }
+  // Keep the legacy image only for explicit single-parent configurations.
+  if (std::ranges::any_of(c.partitions,[](const auto& p){return p.order_capacity!=1;})) {
+    put(0x4d424732,c.partitions.size());
+    for (const auto& p:c.partitions) put(p.order_capacity);
+  }
   std::vector<Row> rows;
   for (std::size_t offset=0;offset<words.size();offset+=Codec::width-2) {
     std::array<U,Codec::width> block{words.size(),offset};
@@ -153,12 +158,13 @@ std::optional<runtime::ReplaySealV1> Group::finish() {
 
 std::shared_ptr<Group::History> Group::load(const BusinessGroupConfigV1& config,
     const std::filesystem::path& path,const runtime::ReplaySealV1& seal) {
-  if (runtime::HotPathIoScopeV1::active() || config.partitions.size()>32 ||
-      config.policy.permitted_pairs.size()>1024 || seal.cut.attempted>263000) return {};
+  if (runtime::HotPathIoScopeV1::active() || config.partitions.size()>262144 ||
+      config.policy.permitted_pairs.size()>1024) return {};
+  const auto pins=header(config);
+  if (seal.cut.attempted>262144+pins.size()) return {};
   const auto stored=runtime::load_owner_archive_v1<Input,Result>(
       path,manifest(config.group),seal,Codec{});
   if (!stored) return {};
-  const auto pins=header(config);
   if (stored->size()<pins.size()) return {};
   auto data=std::make_shared<History>(config);
   for (std::size_t n=0;n<stored->size();++n) {

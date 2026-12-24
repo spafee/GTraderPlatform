@@ -9,6 +9,7 @@
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <chrono>
 #include <semaphore>
 #include <unistd.h>
@@ -340,6 +341,287 @@ void failures(const Path& dir) {
   assert(group->report(1,c.partitions[1].scope,f,107)==Step::Isolated);
   assert(group->balance(1)->reserved==4 && !group->checkpoint() && !group->finish());
 }
+void continuous(const Path& dir) {
+  auto c=config();
+  auto base=c.partitions.front();
+  base.strategy.lots=4;
+  base.strategy.max_sequence=8;
+  base.limit=8;
+  base.order_capacity=4;
+  auto other=base;
+  other.strategy.intent_id_base=300;
+  other.scope.feed_partition=other.strategy.source.partition=4;
+  ++other.order;
+  ++other.plan;
+  ++other.reservation;
+  other.scope.instrument_id=other.strategy.instrument=other.reference.instrument.instrument_id=100;
+  auto third=base;
+  third.strategy.intent_id_base=500;
+  third.order+=2;
+  third.plan+=2;
+  third.reservation+=2;
+  c.partitions={base,other,third};
+  auto bad=c;
+  ++bad.partitions[1].limit;
+  assert(!Group::start(bad,dir/"split-limit"));
+  bad=c;
+  bad.partitions[1].plan=UINT64_MAX-1;
+  assert(!Group::start(bad,dir/"overflow"));
+  bad=c;
+  bad.partitions[1].strategy.intent_id_base=base.strategy.intent_id_base+4;
+  assert(!Group::start(bad,dir/"overlapping-intents"));
+  bad=c;
+  bad.partitions[1].scope.feed_partition=bad.partitions[1].strategy.source.partition=3;
+  assert(!Group::start(bad,dir/"ambiguous-feed"));
+  auto group=Group::start(c,dir/"multi");
+  assert(group && !group->find_order(base.order));
+  test::MemoryFixture f;
+  auto q=f.quote(1),q2=q;
+  q2.instrument=100;
+  q2.source=other.strategy.source;
+  Fact a{},b{},d{},out{};
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  assert(group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(0,q,105,105)==Step::Replay);
+  assert(group->quote(1,q2,105,105)==Step::Reserved);
+  assert(group->quote(2,q,105,105)==Step::Observed && !group->order_lane(2,0));
+  assert(group->account_reserved(10)==8);
+  assert(group->submit(0,105,a)==Step::Submitted && group->submit(1,105,b)==Step::Submitted);
+  Fact fill{0,Kind::Fill,a.plan,1,2,702,501,0,4,99};
+  assert(group->report(0,base.scope,fill,106)==Step::Reported);
+  assert(group->position(10,7,99)==4 && group->account_reserved(10)==4);
+  assert(group->quote(0,f.quote(2),106,106)==Step::Reserved);
+  auto second=group->order_lane(0,1);
+  assert(second && *second!=0 && group->submit(*second,106,d)==Step::Submitted);
+  assert(group->find_order(d.plan.order_id)==second && group->find_order(a.plan.order_id)==0);
+  assert(a.plan.plan_id!=d.plan.plan_id && a.plan.risk_token!=d.plan.risk_token);
+  assert(group->report(0,base.scope,fill,107)==Step::Replay);
+  execution::ExecutionCorrectionV2 reverse{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
+      execution::CorrectionKindV2::Reverse,{1,91,7,43,901},{1,90,7,42,702},{}};
+  assert(group->correct(0,reverse,107)==Step::Corrected);
+  assert(group->account_reserved(10)==12 && group->position(10,7,99)==0);
+  assert(group->quote(2,f.quote(2),107,107)==Step::Observed);
+  Fact other_fill{0,Kind::Fill,b.plan,1,3,703,502,0,4,99};
+  assert(group->report(1,other.scope,other_fill,108)==Step::Reported);
+  assert(group->position(10,7,100)==4 && group->position(10,7,99)==0);
+  Fact latest{0,Kind::Fill,d.plan,2,4,704,503,0,4,99};
+  assert(group->report(*second,base.scope,latest,108)==Step::Reported);
+  assert(group->quote(2,f.quote(3),108,108)==Step::Reserved);
+  assert(group->account_reserved(10)==8 && group->position(10,7,99)==4);
+  assert(group->correct(0,reverse,109)==Step::Replay);
+  assert(group->submit(2,109,out)==Step::Submitted);
+  assert(group->cancel(2,9999,110,out)==Step::CancelRequested);
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  const auto seal=group->finish();
+  assert(seal);
+  bad=c;
+  ++bad.partitions[0].order_capacity;
+  assert(!Group::reopen(bad,dir/"multi",*seal,dir/"wrong-size"));
+  group=Group::reopen(c,dir/"multi",*seal,dir/"multi-copy");
+  assert(group && group->account_reserved(10)==8 && group->position(10,7,100)==4 &&
+      group->position(10,7,99)==4 && group->order_lane(0,1)==second);
+  assert(group->report(1,other.scope,other_fill,111)==Step::Replay);
+  assert(group->quote(0,f.quote(3),111,111)==Step::Refused);
+  assert(group->finish());
+}
+
+void independent_counters(const Path& dir) {
+  auto c=config();
+  auto& a=c.partitions[0];
+  auto& b=c.partitions[1];
+  b.scope.account_id=b.strategy.account=b.reference.book.account_id=a.scope.account_id;
+  b.scope.instrument_id=b.strategy.instrument=b.reference.instrument.instrument_id=100;
+  b.scope.feed_partition=b.strategy.source.partition=4;
+  a.limit=b.limit=12;
+  auto group=Group::start(c,dir/"two-counters");
+  SimulatedCounterV1 first(a.scope,8,2,8),second(b.scope,4,2,8);
+  auto q=test::MemoryFixture{}.quote(1);
+  Fact x{},y{};
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  q.source=b.strategy.source;
+  q.instrument=100;
+  assert(group->quote(1,q,105,105)==Step::Reserved);
+  assert(group->submit(0,106,x)==Step::Submitted && group->submit(1,106,y)==Step::Submitted);
+  assert(first.record(a.scope,x) && second.record(b.scope,y));
+  Fact buy{0,Kind::Fill,x.plan,1,2,701,501,0,8,99};
+  Fact sell{0,Kind::Fill,y.plan,1,2,701,502,0,4,99};
+  assert(first.record(a.scope,buy) && second.record(b.scope,sell));
+  assert(group->report(1,b.scope,second.facts().back(),107)==Step::Reported);
+  assert(group->report(0,a.scope,first.facts().back(),107)==Step::Reported);
+  assert(group->position(10,7,99)==8 && group->position(10,7,100)==-4 &&
+      group->account_reserved(10)==0 && group->finish());
+}
+
+void many_accounts(const Path& dir) {
+  auto c=config();
+  auto p=c.partitions.front();
+  p.strategy.max_sequence=3;
+  c.partitions.clear();
+  for (unsigned i=0;i<64;++i) {
+    p.scope.account_id=p.strategy.account=p.reference.book.account_id=100+i;
+    p.strategy.intent_id_base=1000+i*10;
+    ++p.order;
+    ++p.plan;
+    ++p.reservation;
+    c.partitions.push_back(p);
+  }
+  auto group=Group::start(c,dir/"accounts");
+  test::MemoryFixture f;
+  assert(group);
+  for (unsigned i=0;i<64;++i) {
+    assert(group->quote(i,f.quote(1),105,105)==Step::Reserved);
+    assert(group->account_reserved(100+i)==8);
+  }
+  const auto seal=group->finish();
+  assert(seal);
+  group=Group::reopen(c,dir/"accounts",*seal,dir/"accounts-copy");
+  assert(group && group->account_reserved(163)==8 && group->finish());
+}
+
+void overlap(const Path& dir) {
+  auto c=config();
+  c.partitions.resize(1);
+  auto& p=c.partitions.front();
+  p.limit=24;
+  p.order_capacity=3;
+  auto group=Group::start(c,dir/"overlap");
+  assert(group);
+  test::MemoryFixture f;
+  for (unsigned n=1;n<=3;++n)
+    assert(group->quote(0,f.quote(n),104+n,104+n)==Step::Reserved);
+  const auto first=group->order_lane(0,0),second=group->order_lane(0,1),third=group->order_lane(0,2);
+  assert(first && second && third && !group->order_lane(0,3));
+  Fact a{},b{},out{};
+  assert(group->submit(*second,107,b)==Step::Submitted);
+  assert(group->submit(*first,107,a)==Step::Submitted);
+  assert(group->account_reserved(10)==24);
+  assert(group->quote(0,f.quote(4),108,108)==Step::Refused);
+  assert(group->quote(0,f.quote(1),108,108)==Step::Replay);
+  assert(group->revoke(0,108)==Step::Revoked && group->balance(*third)->revoked);
+  assert(group->submit(*third,108,out)==Step::Refused && out==Fact{});
+  Fact first_fill{0,Kind::Fill,a.plan,1,3,705,505,0,2,99};
+  Fact second_fill{0,Kind::Fill,b.plan,2,2,704,504,0,3,99};
+  assert(group->report(*second,p.scope,second_fill,109)==Step::Reported);
+  auto cut=group->checkpoint();
+  auto seal=group->finish();
+  assert(cut && seal);
+  group=Group::recover(c,*cut,dir/"overlap",*seal,dir/"overlap-restored");
+  assert(group && group->report(*first,p.scope,first_fill,110)==Step::Reported);
+  assert(group->report(*second,p.scope,second_fill,110)==Step::Replay);
+  assert(group->account_reserved(10)==19 && group->position(10,7,99)==5);
+  assert(group->cancel(*second,9100,110,out)==Step::CancelRequested && out.plan==b.plan);
+  assert(group->balance(*first)->cancel_id==0);
+  assert(group->finish());
+  group=Group::reopen(c,dir/"overlap",*seal,dir/"conflict");
+  assert(group);
+  first_fill.source_sequence=2;
+  assert(group->report(*first,p.scope,first_fill,110)==Step::Isolated);
+  assert(!group->finish());
+}
+
+void same_quote(const Path& dir) {
+  auto c=config();
+  auto& p=c.partitions[0];
+  p.limit=16;
+  auto& second=c.partitions[1];
+  second=p;
+  ++second.order;
+  ++second.plan;
+  ++second.reservation;
+  second.strategy.intent_id_base=200;
+  auto group=Group::start(c,dir/"same-quote");
+  const std::array<GroupIntentRangeV1,2> ranges{{{99,65},{200,65}}};
+  SimulatedCounterV1 venue(p.scope,16,2,8,{},ranges);
+  SimulatedCounterV1 single(p.scope,16,2,8);
+  auto q=test::MemoryFixture{}.quote(1);
+  Fact a{},b{};
+  assert(group && group->quote(0,q,105,105)==Step::Reserved &&
+      group->quote(1,q,105,105)==Step::Reserved);
+  assert(group->submit(0,106,a)==Step::Submitted && group->submit(1,106,b)==Step::Submitted);
+  auto wrong=b;
+  ++wrong.plan.intent_id;
+  assert(!venue.record(p.scope,wrong));
+  assert(single.record(p.scope,a) && !single.record(p.scope,b));
+  assert(venue.record(p.scope,a) && venue.record(p.scope,b) && venue.orders().size()==2);
+  Fact fill{0,Kind::Fill,b.plan,1,2,801,601,0,8,99};
+  assert(venue.record(p.scope,fill) && group->report(1,p.scope,fill,107)==Step::Reported);
+  assert(group->position(10,7,99)==8 && group->account_reserved(10)==8);
+  assert(group->finish());
+}
+
+void withdrawal(const Path& dir) {
+  auto c=config();
+  test::MemoryFixture f;
+  auto q=f.quote(1);
+  Fact out{};
+  auto group=Group::start(c,dir/"withdraw");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(0,q,105,111)==Step::Replay);
+  assert(group->submit(0,106,out)==Step::Refused && out==Fact{});
+  assert(group->submit(0,111,out)==Step::Refused);
+  assert(group->withdraw(0,111)==Step::Withdrawn && group->account_reserved(10)==0);
+  assert(group->withdraw(0,111)==Step::Replay && group->balance(0)->withdrawn==8);
+  assert(group->quote(0,f.quote(2),111,111)==Step::Reserved);
+  auto next=group->order_lane(0,1);
+  assert(next && group->submit(*next,111,out)==Step::Submitted);
+  assert(group->withdraw(*next,111)==Step::Refused && group->account_reserved(10)==8);
+  auto seal=group->finish();
+  assert(seal);
+  group=Group::reopen(c,dir/"withdraw",*seal,dir/"withdraw-copy");
+  assert(group && group->balance(0)->withdrawn==8 && group->account_reserved(10)==8);
+  assert(group->finish());
+  c.partitions[0].order_capacity=1;
+  group=Group::start(c,dir/"full-time");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(0,f.quote(2),106,111)==Step::Refused);
+  assert(group->submit(0,106,out)==Step::Refused && out==Fact{} && group->finish());
+  group=Group::start(c,dir/"full-conflict");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(0,q,105,105)==Step::Replay);
+  ++q.ask_lots;
+  assert(group->quote(0,q,105,105)==Step::Isolated);
+  assert(group->submit(0,106,out)==Step::Refused && !group->finish());
+  group=Group::start(c,dir/"feed-conflict");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(1,f.quote(1),105,105)==Step::Isolated && !group->finish());
+}
+
+void rolling(const Path& dir) {
+  auto c=config();
+  c.partitions.resize(1);
+  auto& p=c.partitions.front();
+  p.strategy.max_sequence=256;
+  p.limit=16;
+  auto group=Group::start(c,dir/"rolling");
+  assert(group);
+  test::MemoryFixture f;
+  Fact old{},out{};
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  for (std::uint64_t n=1;n<=256;++n) {
+    auto now=104+n;
+    assert(group->quote(0,f.quote(n),now,now)==Step::Reserved);
+    auto slot=group->order_lane(0,n-1);
+    assert(slot && group->submit(*slot,now,out)==Step::Submitted);
+    assert(group->find_order(out.plan.order_id)==slot && group->account_reserved(10)==8);
+    Fact fill{0,Kind::Fill,out.plan,n,n+1,700+n,500+n,0,8,99};
+    if (n==1) old=fill;
+    assert(group->report(*slot,p.scope,fill,now)==Step::Reported);
+  }
+  assert(group->position(10,7,99)==2048 && group->account_reserved(10)==0);
+  assert(group->report(0,p.scope,old,361)==Step::Replay);
+  assert(group->quote(0,f.quote(257),361,361)==Step::Refused);
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  auto seal=group->finish();
+  assert(seal);
+  group=Group::reopen(c,dir/"rolling",*seal,dir/"rolling-copy");
+  assert(group && group->position(10,7,99)==2048 && group->account_reserved(10)==0);
+  assert(group->finish());
+}
+
 void restart(const Path& dir) {
   auto c=config();
   int receipt[2]{};
@@ -383,6 +665,13 @@ int main() {
   char root[]="/tmp/gtrader-group-XXXXXX";
   assert(::mkdtemp(root));
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
+  continuous(root);
+  independent_counters(root);
+  many_accounts(root);
+  same_quote(root);
+  withdrawal(root);
+  overlap(root);
+  rolling(root);
   restart(root);
   scenario(root);
   failures(root);

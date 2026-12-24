@@ -5,7 +5,7 @@
 namespace gtrader::execution_projection {
 namespace business {
 using U=std::uint64_t;
-enum class Op : U { Quote=1,Pair,Submit,Cancel,Report,Correction,Revoke,Close };
+enum class Op : U { Quote=1,Pair,Submit,Cancel,Report,Correction,Revoke,Close,Withdraw };
 using Input=std::array<U,48>;
 using Result=std::array<U,48>;
 struct Row {
@@ -67,7 +67,10 @@ struct MemoryBusinessGroupV1::Writer {
 };
 
 struct MemoryBusinessGroupV1::Partition {
-  const BusinessPartitionV1& cfg;
+  BusinessPartitionV1 cfg;
+  Word root{},extra{},opened{},account{},instrument{},reports_source{},corrections_source{};
+  Word prior_reserved{};
+  std::int64_t prior_position{};
   strategy_sim::InMemoryQuoteEvaluatorV1 evaluator;
   trading_sim::PreallocatedRiskOmsV1 oms;
   contracts::ExecutionIntentV1 intent{};
@@ -76,15 +79,14 @@ struct MemoryBusinessGroupV1::Partition {
   Word quote{},reports{},corrections{};
   BusinessBalanceV1 view{};
   // Ordinal of each applied report and correction, in source order.
-  std::vector<Word> receipt,revision;
+  Word report_capacity{};
   struct Fill { Word lots,price; };
   std::vector<Fill> active;
-  runtime::FixedIndexV1<1> report_ids,correction_events,executions;
+  runtime::FixedIndexV1<1> executions;
   explicit Partition(const BusinessPartitionV1& c)
       :cfg(c),evaluator(c.strategy,c.reference),
        oms(1,1,1,1,1,c.reservation,c.strategy.lots*(1+c.correction_capacity)+c.correction_capacity+1,1),
-       receipt(c.strategy.lots*(1+c.correction_capacity)+2),revision(c.correction_capacity),
-       active(receipt.size()),report_ids(receipt.size()),
-       correction_events(revision.size()),executions(receipt.size()) {}
+       report_capacity(c.strategy.lots*(1+c.correction_capacity)+2),
+       active(report_capacity),executions(report_capacity) {}
 };
 } // namespace gtrader::execution_projection

@@ -543,6 +543,24 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
   return prepare_revision(correction,expected_risk_token,false);
 }
 
+bool PreallocatedRiskOmsV1::withdraw_unsent(std::uint64_t tenant,std::uint64_t reservation,
+                                            std::uint64_t lots) noexcept {
+  if (!on_owner() || !valid_ || !sealed_ || !lots || generation_==UINT64_MAX) return false;
+  const auto slot=hold_index_.find({tenant,reservation});
+  if (!slot) return false;
+  auto& hold=holds_[*slot].view;
+  const auto order=order_index_.find({tenant,hold.order});
+  if (!order || hold.lots!=lots || hold.cancel_pending || hold.cancel_confirmed) return false;
+  auto& view=orders_[*order].view;
+  auto limit=limit_index_.find({tenant,view.order.account,view.order.instrument});
+  if (!limit || limits_[*limit].reserved<lots || view.external<lots) return false;
+  limits_[*limit].reserved-=lots;
+  view.external-=lots;
+  hold.lots=0;
+  ++generation_;
+  return true;
+}
+
 PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_revision(
     const execution::ExecutionCorrectionV2& correction,
     std::uint64_t expected_risk_token,bool ordered) const noexcept {

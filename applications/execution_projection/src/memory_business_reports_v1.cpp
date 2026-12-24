@@ -54,7 +54,8 @@ Step Group::match(const Event& e) {
   auto& sell=*lanes_[e.peer];
   if (p.sequence!=pair_sequence_+1 || pair_sequence_>=pairs_.size() ||
       buy.view.sent || sell.view.sent || buy.view.internal || sell.view.internal ||
-      sell.view.revoked || buy.plan.side!=Side::Buy || sell.plan.side!=Side::Sell ||
+      sell.view.withdrawn || lanes_[sell.root]->view.revoked || reserved_[buy.account]>buy.cfg.limit ||
+      reserved_[sell.account]>sell.cfg.limit || buy.plan.side!=Side::Buy || sell.plan.side!=Side::Sell ||
       !buy.expiry.fresh(e.now,0) || !sell.expiry.fresh(e.now,0)) return Step::Refused;
   const auto proposal=crossing::propose(buy.intent,sell.intent,c.policy,c.price,
       {p.buy.event,c.group.tenant,buy.plan.instrument_id,p.producer,p.sequence,
@@ -101,11 +102,13 @@ Step Group::receive(const Event& e) {
   const auto& s=l.cfg.scope;
   if (!b.sent || f.plan!=p || l.quote!=f.quote_sequence || f.source_sequence<2 ||
       !valid_memory_route_fact_v1(f,s,0,f.source_sequence)) return Step::Isolated;
-  const U n=f.source_sequence-2;
-  if (n<l.reports)
-    return Event::decode(history_->rows[l.receipt[n]].input).fact==f ? Step::Replay : Step::Isolated;
-  if (n!=l.reports || n>=l.receipt.size() || b.rejected ||
-      (b.cancelled && f.kind!=Kind::Fill) || l.report_ids.find({f.event_id})) return Step::Isolated;
+  const U src=l.reports_source,n=l.reports;
+  if (auto prior=source_sequences_.find({src,f.source_sequence})) {
+    const auto old=Event::decode(history_->rows[*prior].input);
+    return old.lane==e.lane && old.fact==f ? Step::Replay : Step::Isolated;
+  }
+  if (f.source_sequence!=source_next_[src] || n>=l.report_capacity || b.rejected ||
+      (b.cancelled && f.kind!=Kind::Fill) || source_events_.find({src,f.event_id})) return Step::Isolated;
   const auto session=s.venue_session_id;
   switch (f.kind) {
     case Kind::Accepted:
@@ -148,8 +151,10 @@ Step Group::receive(const Event& e) {
     }
     default: return Step::Isolated;
   }
-  if (!l.report_ids.insert({f.event_id},n)) return Step::Isolated;
-  l.receipt[l.reports++]=history_->rows.size();
+  if (!source_events_.insert({src,f.event_id},n) ||
+      !source_sequences_.insert({src,f.source_sequence},history_->rows.size())) return Step::Isolated;
+  ++source_next_[src];
+  ++l.reports;
   return Step::Reported;
 }
 
@@ -161,14 +166,16 @@ Step Group::revise(const Event& e) {
       c.producer_id!=l.cfg.correction_producer || c.source_epoch!=l.cfg.correction_epoch ||
       c.source_key.partition_key!=s.partition_key || c.target.venue_session_id!=s.venue_session_id)
     return Step::Isolated;
-  const U n=c.producer_sequence-1;
-  if (n<l.corrections)
-    return Event::decode(history_->rows[l.revision[n]].input).correction.tie()==c.tie() ?
-           Step::Replay : Step::Isolated;
+  const U src=l.corrections_source;
+  if (auto prior=source_sequences_.find({src,c.producer_sequence})) {
+    const auto old=Event::decode(history_->rows[*prior].input);
+    return old.lane==e.lane && old.correction.tie()==c.tie() ? Step::Replay : Step::Isolated;
+  }
   const auto which=l.executions.find({c.target.execution_id});
   const runtime::FixedIndexV1<3>::Key key{s.venue_id,s.venue_session_id,c.correction_id};
-  if (!which || n!=l.corrections || n>=l.revision.size() || corrections_.find(key) ||
-      l.correction_events.find({c.source_event_id})) return Step::Isolated;
+  if (!which || c.producer_sequence!=source_next_[src] ||
+      l.corrections>=l.cfg.correction_capacity || corrections_.find(key) ||
+      source_events_.find({src,c.source_event_id})) return Step::Isolated;
   auto& b=l.view;
   auto& fill=l.active[*which];
   const auto other=b.notional_ticks-fill.lots*fill.price;
@@ -177,9 +184,10 @@ Step Group::revise(const Event& e) {
   if (qty>l.plan.lots-(b.external-fill.lots) || (qty && !fits(other,qty,price))) return Step::Isolated;
   const auto prepared=l.oms.prepare_revision(c,l.plan.risk_token,true);
   if (l.oms.apply_correction(prepared)!=CorrectionApplyStatusV1::Applied ||
-      !corrections_.insert(key,e.lane) || !l.correction_events.insert({c.source_event_id},n))
-    return Step::Isolated;
-  l.revision[l.corrections++]=history_->rows.size();
+      !corrections_.insert(key,e.lane) || !source_events_.insert({src,c.source_event_id},e.lane) ||
+      !source_sequences_.insert({src,c.producer_sequence},history_->rows.size())) return Step::Isolated;
+  ++source_next_[src];
+  ++l.corrections;
   b.external=b.external-fill.lots+qty;
   b.notional_ticks=other+qty*price;
   fill={qty,price};
