@@ -427,6 +427,33 @@ void continuous(const Path& dir) {
   assert(group->finish());
 }
 
+void independent_counters(const Path& dir) {
+  auto c=config();
+  auto& a=c.partitions[0];
+  auto& b=c.partitions[1];
+  b.scope.account_id=b.strategy.account=b.reference.book.account_id=a.scope.account_id;
+  b.scope.instrument_id=b.strategy.instrument=b.reference.instrument.instrument_id=100;
+  b.scope.feed_partition=b.strategy.source.partition=4;
+  a.limit=b.limit=12;
+  auto group=Group::start(c,dir/"two-counters");
+  SimulatedCounterV1 first(a.scope,8,2,8),second(b.scope,4,2,8);
+  auto q=test::MemoryFixture{}.quote(1);
+  Fact x{},y{};
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  q.source=b.strategy.source;
+  q.instrument=100;
+  assert(group->quote(1,q,105,105)==Step::Reserved);
+  assert(group->submit(0,106,x)==Step::Submitted && group->submit(1,106,y)==Step::Submitted);
+  assert(first.record(a.scope,x) && second.record(b.scope,y));
+  Fact buy{0,Kind::Fill,x.plan,1,2,701,501,0,8,99};
+  Fact sell{0,Kind::Fill,y.plan,1,2,701,502,0,4,99};
+  assert(first.record(a.scope,buy) && second.record(b.scope,sell));
+  assert(group->report(1,b.scope,second.facts().back(),107)==Step::Reported);
+  assert(group->report(0,a.scope,first.facts().back(),107)==Step::Reported);
+  assert(group->position(10,7,99)==8 && group->position(10,7,100)==-4 &&
+      group->account_reserved(10)==0 && group->finish());
+}
+
 void many_accounts(const Path& dir) {
   auto c=config();
   auto p=c.partitions.front();
@@ -531,6 +558,8 @@ void withdrawal(const Path& dir) {
   Fact out{};
   auto group=Group::start(c,dir/"withdraw");
   assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(0,q,105,111)==Step::Replay);
+  assert(group->submit(0,106,out)==Step::Refused && out==Fact{});
   assert(group->submit(0,111,out)==Step::Refused);
   assert(group->withdraw(0,111)==Step::Withdrawn && group->account_reserved(10)==0);
   assert(group->withdraw(0,111)==Step::Replay && group->balance(0)->withdrawn==8);
@@ -544,6 +573,10 @@ void withdrawal(const Path& dir) {
   assert(group && group->balance(0)->withdrawn==8 && group->account_reserved(10)==8);
   assert(group->finish());
   c.partitions[0].order_capacity=1;
+  group=Group::start(c,dir/"full-time");
+  assert(group && group->quote(0,q,105,105)==Step::Reserved);
+  assert(group->quote(0,f.quote(2),106,111)==Step::Refused);
+  assert(group->submit(0,106,out)==Step::Refused && out==Fact{} && group->finish());
   group=Group::start(c,dir/"full-conflict");
   assert(group && group->quote(0,q,105,105)==Step::Reserved);
   assert(group->quote(0,q,105,105)==Step::Replay);
@@ -633,6 +666,7 @@ int main() {
   assert(::mkdtemp(root));
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);
+  independent_counters(root);
   many_accounts(root);
   same_quote(root);
   withdrawal(root);

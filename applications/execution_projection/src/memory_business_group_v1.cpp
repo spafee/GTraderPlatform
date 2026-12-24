@@ -196,14 +196,10 @@ Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* 
   const auto& cfg=root.cfg;
   if (q.source!=cfg.strategy.source || q.venue!=cfg.strategy.venue ||
       q.instrument!=cfg.strategy.instrument || stopped_ || !now) return Step::Refused;
-  const auto prior=quotes_.find({q.source.feed,q.source.partition,q.source.epoch,q.sequence});
-  if (prior && Event::decode(history_->rows[*prior].input).book!=q) {
-    isolated_=true;
-    return Step::Isolated;
-  }
-  if (prior && q.sequence<=root.evaluator.seen_count()) return Step::Replay;
-  if (root.opened>=(cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence))
-    return Step::Refused;
+  if (now<now_) return Step::Refused;
+  now_=now;
+  if (bool(proof)!=bool(cfg.promotion &&
+      runtime::plugin_rollout_selects_v1(cfg.promotion->manifest,q.sequence))) return Step::Refused;
   Event e{Op::Quote,root.opened ? root.extra+root.opened-1 : i,now};
   e.book=q;
   e.evaluated=evaluated;
@@ -214,6 +210,14 @@ Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* 
     e.generation=v.approval.manifest.generation;
     e.signal=proof->signal_value();
   }
+  const auto prior=quotes_.find({q.source.feed,q.source.partition,q.source.epoch,q.sequence});
+  if (prior && Event::decode(history_->rows[*prior].input).book!=q) {
+    isolated_=true;
+    return Step::Isolated;
+  }
+  if (prior && q.sequence<=root.evaluator.seen_count()) return Step::Replay;
+  if (root.opened>=(cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence))
+    return Step::Refused;
   return turn(e);
 }
 
