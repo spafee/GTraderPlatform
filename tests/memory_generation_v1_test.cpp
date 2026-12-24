@@ -1078,7 +1078,7 @@ void configuration() {
 }
 
 // Physical capacity and the observed prefix length are independent.
-enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,Overload,MixedMirror,Sealed,SealedMirror };
+enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
 // One producer, one consumer, one outstanding request. A sequence cannot
 // be recycled while the preceding reply is still in use.
 struct alignas(64) Completion {
@@ -1224,7 +1224,10 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::vector<Fact> commands(n);
   std::vector<Word> late(n),wait(n),handoff(n),complete(n),after_publish(n);
   const bool sealed=run==Run::Sealed || run==Run::SealedMirror;
-  const bool mixed=sealed || run==Run::Mixed || run==Run::Overload || run==Run::MixedMirror;
+  const bool poll=run==Run::Poll32 || run==Run::Poll32Overload;
+  const bool overload=run==Run::Overload || run==Run::Poll32Overload;
+  const bool mixed=sealed || poll || overload || run==Run::ReceiverPoll32 ||
+                   run==Run::Mixed || run==Run::MixedMirror;
   const auto facts=mixed ? 3*n+n/2 : 2*n;
   const auto cancel=[&](Word index){return mixed && index%4>=2;};
   const auto cancel_id=[](Word index){return 10000000+index;};
@@ -1233,6 +1236,17 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   // A ring slot cannot be reused until the owner has applied its prior
   // report and released the next command through issued -> accepted.
   std::vector<Fact> reports(depth),initial(mixed ? depth : 0);
+  // Offline A/B only. Poll for just over one 250 us arrival interval.
+  // Preserve release/acquire, the original wait value and all wake-ups.
+  const auto await_change=[](std::atomic<Word>& signal,Word seen,bool spin) {
+    if (spin) {
+      const auto begin=now();
+      do {
+        if (signal.load(std::memory_order_acquire)!=seen) return;
+      } while (now()-begin<300000);
+    }
+    signal.wait(seen,std::memory_order_acquire);
+  };
   std::atomic<Word> ready{},issued{},activity{},offers{},accepted{},generated{};
   const auto offer_done=[&] {
     offers.fetch_add(1,std::memory_order_release);
@@ -1258,7 +1272,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     if (stall && i%period==0 && i+8<=n) {
       auto& pause=pauses[i/period-1];
       pause.first=now();
-      const auto ms=run==Run::Overload && (i/period)%4==0 ? 12 :
+      const auto ms=overload && (i/period)%4==0 ? 12 :
                     mixed && (i/period)%2==0 ? 6 : 3;
       std::this_thread::sleep_for(std::chrono::milliseconds(ms));
       pause.second=now();
@@ -1311,7 +1325,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
         continue;
       }
       if (taken==replied || (worker && generated.load(std::memory_order_acquire)==replied)) {
-        offers.wait(turn,std::memory_order_acquire);
+        await_change(offers,turn,poll || run==Run::ReceiverPoll32);
         continue;
       }
       const auto result=venue.try_record(scope,first ? initial[replied%depth] : reports[replied%depth]);
@@ -1319,7 +1333,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
         ++busy;
         // Only this owner can be offering. Wait for its completion even
         // if it failed, without spinning while the owner is descheduled.
-        offers.wait(turn,std::memory_order_acquire);
+        await_change(offers,turn,poll || run==Run::ReceiverPoll32);
         continue;
       }
       assert(result==Counter::Record::Recorded);
@@ -1424,7 +1438,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
       const auto status=owner.try_cancel(commands[routed-1].plan.plan_id,pending_cancel,out);
       if (status==Status::Backpressure) {
         offer_done();
-        activity.wait(seen,std::memory_order_acquire);
+        await_change(activity,seen,poll);
         continue;
       }
       assert(status==Status::CancelRequested);
@@ -1453,7 +1467,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
         offer_done();
         // The queue is provisioned for this entire day. Only a pending
         // report or its publication turn can block the next offer here.
-        activity.wait(seen,std::memory_order_acquire);
+        await_change(activity,seen,poll);
         continue;
       }
       if (result!=Status::HandedOff)
@@ -1475,7 +1489,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
       offer_done();
       continue;
     }
-    activity.wait(seen,std::memory_order_acquire);
+    await_change(activity,seen,poll);
   }
   source.join();
   receiver.join();
@@ -1529,6 +1543,21 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
       std::fprintf(stderr," q%llu=%llu,%llu",u(part+1),u(*std::max_element(left,right)),
                    u(std::count_if(left,right,[](Word v){return v>=1000000;})));
     }
+    // Attribute each millisecond receipt to its largest non-overlapping
+    // interval. The last interval includes paired cancel and receiver work.
+    Word dominant[4]{};
+    const auto peak=std::max_element(received.begin(),received.end())-received.begin();
+    for (Word j=0;j<n;++j) {
+      assert(received[j]>=late[j]+handoff[j] && handoff[j]>=wait[j]);
+      const Word phases[]{late[j],wait[j],handoff[j]-wait[j],received[j]-late[j]-handoff[j]};
+      if (received[j]>=1000000)
+        ++dominant[std::max_element(phases,phases+4)-phases];
+      if (j==static_cast<Word>(peak))
+        std::fprintf(stderr," worst_index=%llu worst_ns=%llu,%llu,%llu,%llu",u(j),
+                     u(phases[0]),u(phases[1]),u(phases[2]),u(phases[3]));
+    }
+    std::fprintf(stderr," dominant_ms=%llu,%llu,%llu,%llu",u(dominant[0]),u(dominant[1]),
+                 u(dominant[2]),u(dominant[3]));
     Word longest=0,streak=0;
     for (auto latency:received) {
       streak=latency>=1000000 ? streak+1 : 0;
@@ -2046,7 +2075,8 @@ int main(int argc,char** argv) {
     const std::string_view mode=argv[1];
     ::alarm(120+slots/4000);
     const bool peak=mode=="--daily-mixed32-peak" || mode=="--daily-mixed32-peak-mirror";
-    if (peak || mode=="--daily-mixed16" || mode=="--daily-mixed32" ||
+    if (peak || mode=="--daily-mixed32-poll" || mode=="--daily-mixed32-overload-poll" ||
+        mode=="--daily-mixed32-receiver-poll" || mode=="--daily-mixed16" || mode=="--daily-mixed32" ||
         mode=="--daily-mixed32-sealed" || mode=="--daily-mixed32-sealed-mirror" ||
         mode=="--daily-mixed32-overload" || mode=="--daily-mixed32-mirror" ||
         mode=="--daily-mixed-dynamic") {
@@ -2064,6 +2094,9 @@ int main(int argc,char** argv) {
                    mode.ends_with("-sealed-mirror") ? Run::SealedMirror :
                    mode.ends_with("-sealed") ? Run::Sealed :
                    mode.ends_with("-mirror") ? Run::MixedMirror :
+                   mode.ends_with("-receiver-poll") ? Run::ReceiverPoll32 :
+                   mode.ends_with("-overload-poll") ? Run::Poll32Overload :
+                   mode.ends_with("-poll") ? Run::Poll32 :
                    mode.ends_with("-overload") ? Run::Overload : Run::Mixed);
     }
     else if (mode=="--daily-soak") {
@@ -2196,7 +2229,10 @@ int main(int argc,char** argv) {
     mixed_window(128,64,Feedback::Worker,32,Run::Mixed,QuoteClock::Scheduled);
     mixed_window(64,64,Feedback::Worker,16,Run::Mixed,QuoteClock::Scheduled);
     mixed_window(64,64,Feedback::Dynamic,16,Run::Mixed,QuoteClock::Scheduled);
+    mixed_window(128,64,Feedback::Worker,32,Run::Poll32,QuoteClock::Scheduled);
+    mixed_window(128,64,Feedback::Worker,32,Run::ReceiverPoll32,QuoteClock::Scheduled);
     mixed_window(256,256,Feedback::Worker,32,Run::Overload,QuoteClock::Scheduled);
+    mixed_window(256,256,Feedback::Worker,32,Run::Poll32Overload,QuoteClock::Scheduled);
     mixed_window(260,260,Feedback::Worker,32,Run::Sealed,QuoteClock::Scheduled);
 #ifdef __APPLE__
     trading_day({64},64,0,false,Run::Dispatch);
