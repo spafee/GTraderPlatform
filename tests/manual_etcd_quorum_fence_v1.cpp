@@ -46,6 +46,62 @@ int main(int argc,char** argv) {
   assert(first.effect_snapshot(1));
   assert(first.submit(*receiver,*writer,9,"one")==
          SimulatedFenceSubmitV1::Applied);
+  if (argc==6 && std::string(argv[5])=="--leader-loss") {
+    // The controller stops the elected leader (endpoint one), then one
+    // follower. No grant is inferred from heartbeat timeouts.
+    const auto phase=[](const char* name) {
+      std::cout<<name<<std::endl;
+      std::string ack;
+      assert(std::getline(std::cin,ack) && ack=="NEXT");
+    };
+    const auto saved=SimulatedQuorumIdentityFileV1::read(first_path);
+    assert(saved && SimulatedQuorumIdentityFileV1::append(child_path,*saved));
+    phase("READY");
+    SimulatedQuorumFenceV1 second(t2,*saved,persist(child_path));
+    assert(second.recover());
+    assert(second.grant_receiver(1,102,1002));
+    // Discard the successful reply. A fresh client must recover the same
+    // grant via the other surviving member, without advancing the term.
+    const auto durable=SimulatedQuorumIdentityFileV1::read(child_path);
+    assert(durable && SimulatedQuorumIdentityFileV1::append(third_path,*durable));
+    SimulatedQuorumFenceV1 other(t3,*durable,persist(third_path));
+    assert(other.recover());
+    const auto promoted=other.grant_receiver(1,102,1002);
+    assert(promoted && promoted->term==2 && promoted->owner_id==102);
+    assert(!other.grant_receiver(1,103,1002) && !other.grant_receiver(1,103,1003));
+    assert(other.effect_snapshot(1));
+    using Result=SimulatedFenceSubmitV1;
+    assert(other.submit(*receiver,*writer,11,"old")==Result::Fenced);
+    assert(other.submit(*promoted,*writer,10,"two")==Result::Applied);
+    assert(second.effect_snapshot(1));
+    phase("MAJORITY");
+    assert(second.submit(*promoted,*writer,11,"unconfirmed")==Result::Unavailable);
+    assert(!second.grant_receiver(2,103,1003));
+    phase("MINORITY");
+    const auto restart=SimulatedQuorumIdentityFileV1::read(child_path);
+    assert(restart);
+    SimulatedQuorumFenceV1 recovered(t2,*restart,persist(child_path));
+    assert(recovered.recover());
+    assert(first.submit(*receiver,*writer,11,"old")==Result::Fenced);
+    const auto snapshot=recovered.effect_snapshot(1);
+    assert(snapshot && snapshot->size()==2);
+    assert(recovered.submit(*promoted,*writer,10,"two")==Result::Replay);
+    const auto next=recovered.grant_receiver(2,103,1003);
+    assert(next && next->term==3 && next->owner_id==103);
+    assert(!other.grant_receiver(1,102,1002));
+    assert(other.submit(*promoted,*writer,11,"stale")==Result::Fenced);
+    assert(recovered.effect_snapshot(1));
+    const auto successor=recovered.grant_writer(1,202,2002);
+    assert(successor && successor->term==2 && successor->writer_id==202);
+    assert(recovered.submit(*next,*writer,11,"stale-writer")==Result::Fenced);
+    assert(recovered.submit(*next,*successor,11,"three")==Result::Applied);
+    assert(recovered.submit(*next,*successor,11,"three")==Result::Replay);
+    const auto final=recovered.effect_snapshot(1);
+    assert(final && final->size()==3 && final->back().value=="three");
+    std::filesystem::remove_all(directory);
+    std::cout<<"RESTORED"<<std::endl;
+    return 0;
+  }
   if (argc==6) {
     if (std::string(argv[5])!="--quorum-probe") return 2;
     std::string line;
