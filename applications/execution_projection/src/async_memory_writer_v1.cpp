@@ -9,7 +9,8 @@ namespace gtrader::execution_projection {
 AsyncMemoryWriterV1::AsyncMemoryWriterV1(InMemoryExecutionV1& owner,
     std::filesystem::path path,MemorySidecarOpenModeV1 mode,runtime::JournalCommitIoV1 io) {
   const auto scope=owner.protected_scope();
-  if (!scope || !owner.on_owner_thread() || runtime::HotPathIoScopeV1::active()) {
+  if (!scope || !owner.on_owner_thread() || !owner.session_->running ||
+      runtime::HotPathIoScopeV1::active()) {
     state_.store(State::Failed);
     return;
   }

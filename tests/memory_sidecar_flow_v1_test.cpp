@@ -2,7 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
-#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
+#include <gtrader/execution_projection/async_memory_writer_v1.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -688,28 +688,26 @@ void slot_crash(const std::filesystem::path& path,std::size_t missing_tail,bool 
   Fact extra{};
   assert(next.try_route(quote,barrier+4,extra)==Status::SlotsExhausted && extra==Fact{});
   const auto rebuilt=Clock::now();
-  std::binary_semaphore drained{0},checked{0};
-  std::thread writer([&] {
-    MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
-    if (interrupt) {
+  if (interrupt) {
+    std::thread interrupted([&] {
+      MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
       while (next.delivered()<first_prefix)
         assert(log.consume_batch(next,std::min<std::size_t>(MemorySidecarV1::max_batch,
                                                first_prefix-next.delivered()))==Step::Stored);
       assert(log.healthy() && next.delivered()==first_prefix);
       assert(::kill(::getpid(),SIGKILL)==0);
       for (;;) ::pause();
-    }
-    while (next.pending()) assert(log.consume_batch(next,MemorySidecarV1::max_batch)==Step::Stored);
-    assert(log.healthy());
-    // Keep the writer alive until the owner checks the exhausted slot again.
-    drained.release();
-    wait(checked);
-  });
-  wait(drained);
+    });
+    interrupted.join();
+  }
+  AsyncMemoryWriterV1 writer(next,path,Mode::RecoverExisting);
+  const auto deadline=Clock::now()+std::chrono::seconds(60);
+  while (next.pending() && Clock::now()<deadline &&
+         writer.state()!=AsyncMemoryWriterV1::State::Failed)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   assert(next.delivered()==2*count && !next.pending() && !next.throttled());
   assert(next.try_route(quote,barrier+4,extra)==Status::SlotsExhausted && extra==Fact{});
-  checked.release();
-  writer.join();
+  assert(writer.finish());
   const auto caught_up=Clock::now();
   verify(path,evidence,count);
   std::printf("fault_ns=%llu slots=%zu tail=%zu stopped_ns=%llu evidence_ns=%llu rebuilt_ns=%llu caught_up_ns=%llu verified_ns=%llu\n",

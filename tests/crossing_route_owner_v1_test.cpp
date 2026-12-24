@@ -3,6 +3,7 @@
 #include <cassert>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <unistd.h>
 
@@ -11,6 +12,29 @@ int main() {
   using namespace gtrader::ems;
   const auto path=fs::temp_directory_path()/
       ("gtrader-crossing-owner-"+std::to_string(::getpid())+".cro1");
+  fs::remove(path);
+  {
+    // Written by 2429cd91 for tenant 1, reservation 6002, route 2, plan 9001.
+    constexpr unsigned char legacy[]={
+      0x43,0x52,0x4f,0x31,0x00,0x01,0x00,0x02,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x17,0x72,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x23,0x29,0x61,0x13,0xe3,0x4c,
+      0x43,0x4d,0x49,0x54,
+    };
+    std::ofstream out(path,std::ios::binary);
+    out.write(reinterpret_cast<const char*>(legacy),sizeof legacy);
+    out.close();
+    assert(out);
+  }
+  {
+    CrossingRouteOwnerV1 recovered(path,CrossingRouteOwnerOpenModeV1::RecoverExisting);
+    assert(recovered.healthy());
+    const auto witness=recovered.capture(1,6002);
+    assert(witness && witness->kind==CrossingRouteKindV1::Gro2 && witness->plan_id==9001);
+    assert(recovered.choose(1,6002,CrossingRouteKindV1::Gro1,9001)==
+           CrossingRouteChoiceStatusV1::Conflict);
+    assert(recovered.matches(*witness));
+  }
   fs::remove(path);
   std::optional<CrossingRouteWitnessV1> original_witness;
   {

@@ -42,6 +42,11 @@ void exercise(const std::filesystem::path& path,bool fail) {
   InMemoryExecutionV1 owner(f.scope,256,f.stream,31,f.initial,f.orders,f.slots,16,
       f.strategy,f.reference,MemoryProtectionV1{20241128});
   const auto scope=owner.protected_scope().value();
+  {
+    AsyncMemoryWriterV1 early(owner,path,Mode::CreateNew);
+    assert(!early.finish() && early.state()==State::Failed);
+    assert(!std::filesystem::exists(path) && !std::filesystem::exists(path.string()+".head"));
+  }
   SimulatedCounterV1 empty(scope,256,2,16);
   assert(empty.fence_and_close({0,0,1,0,{1,10,7,99,20241128,31,90,7,42}}));
   assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
@@ -82,6 +87,17 @@ void exercise(const std::filesystem::path& path,bool fail) {
     return;
   }
   assert(writer.state()==State::Drained && owner.delivered()==f.count && !owner.pending());
+  {
+    // The file is ahead of a fresh owner, even though their scopes match.
+    InMemoryExecutionV1 fresh(f.scope,256,f.stream,31,f.initial,f.orders,f.slots,16,
+        f.strategy,f.reference,MemoryProtectionV1{20241128});
+    SimulatedCounterV1 initial(scope,256,2,16);
+    assert(initial.fence_and_close({0,0,1,0,{1,10,7,99,20241128,31,90,7,42}}));
+    assert(fresh.start_empty(initial,99)==MemoryRecoveryV1::Ready);
+    AsyncMemoryWriterV1 wrong(fresh,path,Mode::RecoverExisting);
+    assert(!wrong.finish() && wrong.state()==State::Failed);
+    assert(!fresh.sidecar_failed() && !fresh.pending() && !fresh.delivered());
+  }
   MemorySidecarV1 reader(path,scope,Mode::RecoverExisting);
   const auto facts=reader.facts();
   assert(reader.healthy() && facts.size()==f.count);
