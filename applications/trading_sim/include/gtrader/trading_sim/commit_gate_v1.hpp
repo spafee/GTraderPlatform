@@ -96,7 +96,7 @@ public:
   }
 };
 
-// Held by the background Outbox through Gateway queue publication. Dropping
+// Offline lease fixture for testing revocation during publication. Dropping
 // it releases the lease on every claim outcome, including exceptions.
 class RouteClaimLeaseV1 {
   friend class CommitGateV1;
@@ -185,8 +185,7 @@ public:
   // predecessor is immutable and can seed a GRC2 transition anchor.
   [[nodiscard]] std::optional<Grc1PredecessorCutV1>
   freeze_for_causal() noexcept;
-  // Recovery evidence only; never authorizes a fresh send without a
-  // separately recovered durable Outbox Ready and external reconciliation.
+  // Recovery evidence only. A replayed receipt never authorizes a send.
   [[nodiscard]] std::optional<ReplayedRiskOmsReceiptV1> replayed_receipt(
       std::uint64_t sequence) const noexcept;
   [[nodiscard]] bool faulted() const noexcept {

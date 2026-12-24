@@ -17,7 +17,7 @@ enum class OmsRecoveryStatus : std::uint8_t {
   UnsupportedVersion, ReplayConflict
 };
 enum class DurableReservationOpenMode : std::uint8_t {
-  CreateIfMissing, RecoverExisting
+  CreateIfMissing, RecoverExisting, InspectArchive
 };
 
 // Offline single-writer command/result journal. All mutations must use this
@@ -27,6 +27,7 @@ class DurableReservationLedger : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};
+  bool read_only_{};
   OmsRecoveryStatus recovery_status_{OmsRecoveryStatus::IoError};
   ReservationLedger ledger_;
   std::uint64_t observed_size_{};
@@ -47,6 +48,8 @@ public:
   DurableReservationLedger(const DurableReservationLedger&) = delete;
   DurableReservationLedger& operator=(const DurableReservationLedger&) = delete;
 
+  // Fixed during construction. Historical commands can only be replayed.
+  [[nodiscard]] bool read_only() const noexcept { return read_only_; }
   [[nodiscard]] bool healthy() const noexcept {
     std::lock_guard lock(operation_mutex_);
     return healthy_;
@@ -134,10 +137,10 @@ public:
   Status reserve_external(std::uint64_t command_id, std::uint64_t tenant,
                           std::uint64_t order, std::uint64_t revision,
                           std::uint64_t reservation, std::uint64_t lots);
-  Status reserve_crossing_external(std::uint64_t command_id,
-      std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
-      std::uint64_t reservation,std::uint64_t lots,
-      ExternalRouteKindV1 kind,std::uint64_t plan_id);
+  // Reject legacy callers before allocating a hold or appending a command.
+  Status reserve_crossing_external(std::uint64_t,std::uint64_t,std::uint64_t,
+      std::uint64_t,std::uint64_t,std::uint64_t,ExternalRouteKindV1,
+      std::uint64_t) noexcept { return Status::Invalid; }
   [[nodiscard]] std::optional<ExternalRouteChoiceV1> external_route_choice(
       std::uint64_t tenant,std::uint64_t reservation) const {
     std::lock_guard lock(operation_mutex_);

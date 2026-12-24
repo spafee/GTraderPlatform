@@ -1,5 +1,7 @@
 # ADR-0009: Offline risk admission and route plan
 
+> GRO1 的外发和交叉撮合附件已退役，历史实现见原文。当前约束见 [ADR 0035](ADR-0035-RETIRE-GRO1.md)。
+
 Status: Proposed simulation slice. No live order, venue access, financial risk approval or production gateway is provided.
 
 Before and after binding an OMS hold, route planning scans the complete registered Ingress source set for unreconciled confirmed fills. A pending fill or an unassignable fill without a durable Risk route binding closes the route gate, even when Risk and OMS currently agree because neither has applied that fill. This also rejects a confirmed report for an unknown order in the registered set. The scan is an observed cut and cannot guarantee that no new fact arrives after the plan returns.

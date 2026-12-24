@@ -188,7 +188,7 @@ class PreallocatedRiskOmsV1 {
   std::atomic<bool> valid_{};
   bool sealed_{},token_exhausted_{},grc1_pending_{},
       causal_transition_frozen_{},unbound_correction_applied_{};
-  // Low bits count in-flight Outbox claims; high bit permanently revokes
+  // Low bits count in-flight simulation claims; high bit permanently revokes
   // GRC1 route authority before the first applied fill.
   std::atomic<std::uint32_t> route_claim_state_{};
   [[nodiscard]] bool on_owner() const noexcept;

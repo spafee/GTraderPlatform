@@ -209,13 +209,10 @@ public:
     holds_.emplace(Key{tenant,reservation},Hold{order,revision,lots,0,Route::External});
     return done(cmd,Status::Ok);
   }
-  Status reserve_crossing_external(std::uint64_t command_id,
-      std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
-      std::uint64_t reservation,std::uint64_t lots,
-      ExternalRouteKindV1 kind,std::uint64_t plan_id) {
-    if (kind!=ExternalRouteKindV1::Gro1) return Status::Invalid;
-    return replay_crossing_external(command_id,tenant,order,revision,reservation,lots,kind,plan_id);
-  }
+  // Reject legacy callers before allocating a hold or appending a command.
+  Status reserve_crossing_external(std::uint64_t,std::uint64_t,std::uint64_t,
+      std::uint64_t,std::uint64_t,std::uint64_t,ExternalRouteKindV1,
+      std::uint64_t) noexcept { return Status::Invalid; }
 private:
   // Only journal replay may reconstruct a retired choice. It cannot authorize a send.
   Status replay_crossing_external(std::uint64_t command_id,

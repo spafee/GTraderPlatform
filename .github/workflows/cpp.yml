@@ -209,5 +209,5 @@ jobs:
           cat injected-live-cancel-trace.log
           grep -F 'negative control detected on TID' injected-live-cancel-trace.log
           python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
-      - name: Repeat durable outbox corruption test
-        run: ctest --test-dir build -R '^durable_route_outbox_v1$' --repeat until-fail:50 --output-on-failure
+      - name: Verify historical route isolation
+        run: ctest --test-dir build -R '^(crossing_route_owner_v1|oms_durable_commands_v1|crossing_external_residual_v1)$' --no-tests=error --output-on-failure
