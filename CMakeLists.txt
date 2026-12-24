@@ -124,11 +124,22 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_crossing PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(gtrader_trade_report_codec STATIC
+  applications/execution_ingress/src/trade_report_message_v1.cpp)
+target_include_directories(gtrader_trade_report_codec PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_facts/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
+target_link_libraries(gtrader_trade_report_codec PUBLIC GTraderRuntime::runtime)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_trade_report_codec PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_library(gtrader_memory_business_sim STATIC
   applications/execution_projection/src/memory_business_group_v1.cpp
   applications/execution_projection/src/memory_business_reports_v1.cpp
   applications/execution_projection/src/memory_business_archive_v1.cpp)
-target_link_libraries(gtrader_memory_business_sim PUBLIC gtrader_memory_execution_sim gtrader_crossing)
+target_link_libraries(gtrader_memory_business_sim PUBLIC gtrader_memory_execution_sim gtrader_crossing gtrader_trade_report_codec)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_business_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
@@ -369,13 +380,12 @@ endif()
 
 add_library(gtrader_execution_ingress STATIC
   applications/execution_ingress/src/ingress_journal.cpp
-  applications/execution_ingress/src/trade_report_message_v1.cpp
   applications/execution_ingress/src/durable_correction_journal_v2.cpp
   applications/execution_ingress/src/async_ingress_worker_v1.cpp)
 target_include_directories(gtrader_execution_ingress PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include")
 target_link_libraries(gtrader_execution_ingress PUBLIC
-  gtrader_execution_fact_ledger PRIVATE GTraderRuntime::runtime)
+  gtrader_trade_report_codec gtrader_execution_fact_ledger PRIVATE GTraderRuntime::runtime)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_execution_ingress PRIVATE
     -Wall -Wextra -Wpedantic -Werror)

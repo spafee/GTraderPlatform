@@ -3,6 +3,12 @@
 #endif
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
+#include <gtrader/execution/trade_report_message_v1.hpp>
+#include <gtrader/gateway_sim/simulated_fill_v1.hpp>
+#include <gtrader/runtime/authenticated_tcp_port_v1.hpp>
+#include <gtrader/strategy_sim/quote_message_v1.hpp>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <chrono>
 #include <semaphore>
 #include <unistd.h>
@@ -42,6 +48,128 @@ BusinessGroupConfigV1 config() {
 }
 
 constexpr InternalPairV1 pair{95,12,1,5,11,4,99,{902,802,700,200,100,802},{903,803,701,201,201,803}};
+
+std::array<int,2> connected_trade_sockets(std::string_view transport) {
+  std::array<int,2> endpoints{};
+  if (transport=="unix") {
+    assert(::socketpair(AF_UNIX,SOCK_STREAM,0,endpoints.data())==0);
+    return endpoints;
+  }
+  assert(transport=="tcp");
+  const int listener=::socket(AF_INET,SOCK_STREAM,0);
+  assert(listener>=0);
+  sockaddr_in address{};
+  address.sin_family=AF_INET;
+  address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+  assert(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0);
+  socklen_t length=sizeof(address);
+  assert(::getsockname(listener,reinterpret_cast<sockaddr*>(&address),&length)==0);
+  assert(::listen(listener,1)==0);
+  endpoints[0]=::socket(AF_INET,SOCK_STREAM,0);
+  assert(endpoints[0]>=0 && ::connect(endpoints[0],
+      reinterpret_cast<const sockaddr*>(&address),length)==0);
+  endpoints[1]=::accept(listener,nullptr,nullptr);
+  assert(endpoints[1]>=0 && ::close(listener)==0);
+  return endpoints;
+}
+
+// The simulator transports the immutable plan to a child. Its response
+// travels through the same framed ports as an independent report producer.
+void transport(const Path& dir,std::string_view mode) {
+  using Status=runtime::StreamMessageStatusV1;
+  const auto c=config();
+  const auto& scope=c.partitions.front().scope;
+  const bool auth=mode=="authenticated-tcp";
+  const auto sockets=connected_trade_sockets(auth ? "tcp" : mode);
+  runtime::TcpAuthSourceV1 source{1,7,90,42,execution::kTradeReportMessageKindV1,{}};
+  source.key.fill(0x69); // isolated simulation fixture
+  const auto deadline=std::chrono::steady_clock::now()+10s;
+  int plans[2]{};
+  assert(::pipe(plans)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    ::close(plans[1]);
+    ::close(sockets[1]);
+    ems::RoutePlanV1 plan{};
+    static_assert(std::is_trivially_copyable_v<ems::RoutePlanV1>);
+    assert(::read(plans[0],&plan,sizeof plan)==sizeof plan);
+    const auto fill=gateway_sim::simulated_fill_v1(plan,{1,90,7,42},2,702,501,31,2,99);
+    assert(fill);
+    const auto send=[&](auto& port) {
+      std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> body{};
+      for (auto epoch:{43,42,42}) {
+        auto frame=execution::encode_trade_report_message_v1(*fill,epoch,body);
+        assert(frame && port.queue_send(*frame)==Status::Queued);
+        for (;;) {
+          const auto result=port.poll_send();
+          if (result==Status::Sent) break;
+          assert((result==Status::Pending || result==Status::WouldBlock) &&
+                 std::chrono::steady_clock::now()<deadline);
+          std::this_thread::yield();
+        }
+      }
+    };
+    if (auth) {
+      auto session=runtime::authenticate_tcp_client_v1(sockets[0],source,deadline);
+      assert(session);
+      runtime::AuthenticatedTcpSenderV1 sender(std::move(session));
+      send(sender);
+    } else {
+      runtime::StreamMessagePortV1 sender(sockets[0]);
+      send(sender);
+    }
+    _exit(0);
+  }
+  ::close(plans[0]);
+  ::close(sockets[0]);
+  const auto archive=dir/mode;
+  auto owner=Group::start(c,archive);
+  std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> input{};
+  auto quote=strategy_sim::encode_quote_message_v1(1,test::MemoryFixture{}.quote(1),105,input);
+  assert(owner && quote && owner->ingest(0,scope,*quote,105)==Step::Reserved);
+  Fact out{};
+  assert(owner->submit(0,106,out)==Step::Submitted);
+  assert(::write(plans[1],&out.plan,sizeof out.plan)==sizeof out.plan);
+  ::close(plans[1]);
+  const auto receive=[&](auto& port) {
+    for (auto expected:{Step::Refused,Step::Reported,Step::Replay}) {
+      for (;;) {
+        auto frame=port.poll_receive();
+        if (frame.status==Status::Message) {
+          auto wrong=frame.message;
+          ++wrong.envelope.causation_id;
+          {
+            runtime::HotPathIoScopeV1 hot;
+            assert(owner->ingest(0,scope,wrong,107)==Step::Refused);
+            assert(owner->ingest(0,scope,frame.message,107)==expected);
+          }
+          assert(port.release_received());
+          break;
+        }
+        assert((frame.status==Status::Pending || frame.status==Status::WouldBlock) &&
+               std::chrono::steady_clock::now()<deadline);
+        std::this_thread::yield();
+      }
+    }
+  };
+  if (auth) {
+    auto session=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
+    assert(session);
+    runtime::AuthenticatedTcpReceiverV1 receiver(std::move(session));
+    receive(receiver);
+  } else {
+    runtime::StreamMessagePortV1 receiver(sockets[1]);
+    receive(receiver);
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  auto b=owner->balance(0);
+  auto seal=owner->finish();
+  assert(b && b->position==2 && b->notional_ticks==198 && b->reserved==6 && seal);
+  owner=Group::reopen(c,archive,*seal,archive.string()+".copy");
+  assert(owner && owner->balance(0)==b && owner->finish());
+}
 
 struct Stall {
   std::binary_semaphore reached{0},go{0};
@@ -249,6 +377,7 @@ void restart(const Path& dir) {
 int main() {
   char root[]="/tmp/gtrader-group-XXXXXX";
   assert(::mkdtemp(root));
+  for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   restart(root);
   scenario(root);
   failures(root);

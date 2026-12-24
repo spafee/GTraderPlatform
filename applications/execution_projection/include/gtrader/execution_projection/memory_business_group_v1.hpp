@@ -6,6 +6,7 @@
 #include <gtrader/strategy_sim/common_quote_signal_plugin_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 
+#include <gtrader/runtime/message_wire_v1.hpp>
 #include <memory>
 #include <thread>
 
@@ -107,6 +108,10 @@ public:
   ~MemoryBusinessGroupV1();
   [[nodiscard]] Step quote(Word lane,const Quote&,Word evaluated,Word now,
       const Evidence* plugin=nullptr);
+  // The receiver binds the source before handing over a borrowed frame.
+  // This call performs no transport I/O and retains no view.
+  [[nodiscard]] Step ingest(Word lane,const MemoryScopeV1&,const runtime::RuntimeMessageViewV1&,
+      Word now,const Evidence* plugin=nullptr);
   [[nodiscard]] Step confirm(Word buy,Word sell,const InternalPairV1&,Word now);
   [[nodiscard]] Step submit(Word lane,Word now,Fact& output);
   [[nodiscard]] Step cancel(Word lane,Word request,Word now,Fact& output);

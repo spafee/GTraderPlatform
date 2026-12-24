@@ -1,4 +1,6 @@
 #include "memory_business_internal.hpp"
+#include <gtrader/execution/trade_report_message_v1.hpp>
+#include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <gtrader/gateway_sim/simulated_fill_v1.hpp>
 
 namespace gtrader::execution_projection {
@@ -13,6 +15,28 @@ namespace {
 bool fits(U total,U lots,U ticks) noexcept {
   return ticks && lots<=(UINT64_MAX-total)/ticks;
 }
+}
+
+Step Group::ingest(Word lane,const MemoryScopeV1& scope,const runtime::RuntimeMessageViewV1& frame,
+                   Word now,const Evidence* proof) {
+  if (!on_owner() || lane>=lanes_.size() || lanes_[lane]->cfg.scope!=scope) return Step::Refused;
+  if (frame.kind==strategy_sim::kQuoteMessageKindV1) {
+    const auto q=strategy_sim::decode_quote_message_v1(frame);
+    return q ? quote(lane,q->quote,q->evaluation_time_ns,now,proof) : Step::Refused;
+  }
+  const auto decoded=execution::decode_trade_report_message_v1(frame);
+  const auto& l=*lanes_[lane];
+  if (!decoded || proof || !l.view.sent || decoded->source_epoch!=scope.epoch) return Step::Refused;
+  const auto& r=decoded->report;
+  const auto& h=r.envelope;
+  const auto& p=l.plan;
+  if (h.tenant_id!=scope.tenant_id || h.partition_key!=scope.partition_key ||
+      h.producer_id!=scope.producer_id || h.correlation_id!=p.plan_id || h.causation_id!=p.plan_id ||
+      r.order_id!=p.order_id || r.order_revision!=p.order_revision || r.account_id!=p.account_id ||
+      r.venue_session_id!=scope.venue_session_id || r.venue_id!=p.venue_id ||
+      r.instrument_id!=p.instrument_id || r.side!=p.side) return Step::Refused;
+  return report(lane,scope,{0,Kind::Fill,p,l.quote,h.producer_sequence,h.event_id,
+      r.execution_id,0,r.quantity_lots,r.price_ticks},now);
 }
 
 Step Group::match(const Event& e) {

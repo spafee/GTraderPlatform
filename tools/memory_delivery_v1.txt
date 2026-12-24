@@ -5,6 +5,8 @@ applications/ems/include/gtrader/ems/route_plan_v1.hpp
 applications/execution_facts/include/gtrader/execution/correction_v2.hpp
 applications/execution_facts/include/gtrader/execution/fact_ledger.hpp
 applications/execution_ingress/include/gtrader/execution/ingress_stream_v1.hpp
+applications/execution_ingress/include/gtrader/execution/trade_report_message_v1.hpp
+applications/execution_ingress/src/trade_report_message_v1.cpp
 applications/execution_projection/include/gtrader/execution_projection/async_memory_writer_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_parent_allocation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_recovery_v1.hpp
