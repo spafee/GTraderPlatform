@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 
-from gro2_quorum_lab import Cluster, stop
+from receiver_cluster import Cluster, stop
 
 
 def phase(actor, expected):

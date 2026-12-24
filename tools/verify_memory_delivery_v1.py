@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "tools/memory_delivery_v1.txt"
 # One test per *_test.cpp or *_test.py, plus these variant and dependency checks.
 EXTRA_TESTS = {
+    "recovery_slot-crash", "recovery_slot-crash-unwritten", "recovery_slot-crash-twice",
     "counter_decimal_takeover_v1", "counter_dense_allocation_takeover_v1",
     "memory_pooled_scale_v1", "memory_bounded_scale_v1",
     "in_memory_execution_dependencies_v1", "memory_sidecar_dependencies_v1",

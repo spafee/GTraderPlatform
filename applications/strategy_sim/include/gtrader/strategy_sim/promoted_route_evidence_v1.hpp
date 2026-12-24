@@ -5,7 +5,7 @@
 
 namespace gtrader::strategy_sim {
 
-// Derived values for a future GRO2 V5 Ready. They are not route authority;
+// Derived values for offline plugin validation. They are not route authority;
 // the storage owner must reread both prefixes and current policy at every
 // Ready, Claim, and economic admission boundary.
 struct PromotedRouteEvidenceV1 {

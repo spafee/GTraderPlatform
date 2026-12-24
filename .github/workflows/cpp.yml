@@ -19,6 +19,8 @@ jobs:
           sudo apt-get install -y libcurl4-openssl-dev
       - name: Configure
         run: cmake -S . -B build -DGTRADER_TEST_OWNER_REPLAY=ON -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+      - name: Check retired routing dependencies
+        run: python3 -B tests/retired_routing_test.py
       - name: Build
         run: cmake --build build --parallel 2
       - name: Require source replay
@@ -39,8 +41,7 @@ jobs:
           sudo -n build/gtrader_durable_common_plugin_deployment_v1_test \
             "$(id -u)" "$(id -g)" \
             build/runtime/gtrader_plugin_helper_v1 \
-            build/libgtrader_common_quote_plugin_fixture.so \
-            build/gtrader_grc2_route_outbox_v1_test
+            build/libgtrader_common_quote_plugin_fixture.so
       - name: Build and test standalone Trading Runtime
         run: |
           cp -R runtime "$RUNNER_TEMP/gtrader-runtime-src"
@@ -54,9 +55,9 @@ jobs:
           cmake -S . -B build-runtime-consumer -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DGTRADER_USE_INSTALLED_RUNTIME=ON -DGTRADER_TEST_OWNER_REPLAY=ON -DCMAKE_PREFIX_PATH="$sdk_prefix"
           cmake --build build-runtime-consumer --parallel 2 --target \
-            gtrader_strategy_quote_event_loop_v1_test gtrader_owner_durable_boundary_v1_test \
-            gtrader_grc2_route_outbox_v1_test gtrader_fenced_ingress_simulation_v1_test \
-            gtrader_gro2_wal_v1_test gtrader_ingress_classified_prefix_cut_v1_test \
+            gtrader_strategy_quote_event_loop_v1_test gtrader_memory_generation_v1_test \
+            gtrader_async_memory_writer_v1_test gtrader_memory_sidecar_v1_test gtrader_fenced_ingress_simulation_v1_test \
+            gtrader_archive_frame_v1_test gtrader_ingress_classified_prefix_cut_v1_test \
             gtrader_memory_owner_replay_v1_test gtrader_position_owner_replay_v1_test gtrader_memory_gateway_v1_test gtrader_memory_gateway_restart_v1_test \
             gtrader_memory_reports_stall_v1_test gtrader_memory_inner_index_v1_test \
             gtrader_memory_sidecar_flow_v1_test \
@@ -66,11 +67,11 @@ jobs:
           python3 -B - <<'PY'
           from pathlib import Path
           from tools.check_owner_replay_v1 import check
-          for name in ("gro2_wal_v1", "gro2_retained_seal_budget_v1", "ingress_classified_prefix_cut_v1"):
+          for name in ("async_memory_writer_v1", "memory_generation_v1", "archive_frame_v1", "ingress_classified_prefix_cut_v1"):
               check(Path("build-runtime-consumer"), name)
           PY
           ctest --test-dir build-runtime-consumer \
-            -R '^(memory_gateway(_restart)?_v1|memory_reports_stall_v1|memory_(inner_index|index|scale|sidecar_flow)_v1|counter_recovery_v1|strategy_quote_event_loop_v1|verified_file_cut_cross_domain_contract_v1|trading_application_host_(cross_domain|early_producer|backpressure|execution_fault|group_.*)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|batched_v1|recovery_v1)|gro2_worker_crash_before_gateway_publish_v1|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
+            -R '^(memory_gateway(_restart)?_v1|memory_reports_stall_v1|memory_(inner_index|index|scale|sidecar_flow)_v1|counter_recovery_v1|strategy_quote_event_loop_v1|verified_file_cut_cross_domain_contract_v1|memory_generation_v1|archive_frame_v1|memory_sidecar_v1|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
       - name: Verify isolated memory and counter recovery consumer
         run: |
           python3 -B tools/verify_memory_delivery_v1.py \
@@ -80,51 +81,24 @@ jobs:
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
           python3 tests/spsc_hot_path_trace_parser_test.py
-          python3 tests/owner_durable_boundary_trace_parser_test.py
           python3 tests/durable_risk_hotpath_trace_parser_test.py
-      - name: Offline GRC2 latency sampler tests
-        env:
-          GTRADER_GRC2_BENCHMARK_BINARY: build/gtrader_grc2_route_outbox_v1_test
-          GTRADER_GRO2_PREFIX_COST_BINARY: build/gtrader_gro2_prefix_cost
-          GTRADER_CAUSAL_RECOVERY_BINARY: build/gtrader_causal_recovery_v1_test
+      - name: Offline bridge latency sampler tests
         run: |
-          python3 tests/gro2_persistent_soak_test.py
-          python3 tests/grc2_offline_benchmark_test.py
-          python3 tests/gro2_prefix_cost_cli_test.py --binary "$GTRADER_GRO2_PREFIX_COST_BINARY"
-          python3 tools/benchmark_grc2_offline.py --binary build/gtrader_grc2_route_outbox_v1_test --warmup 1 --runs 8 --output "${RUNNER_TEMP}/grc2-offline-smoke.json"
-          python3 tools/benchmark_grc2_offline.py --binary "$GTRADER_CAUSAL_RECOVERY_BINARY" --scenario position-query --warmup 0 --runs 1 --output "${RUNNER_TEMP}/verified-position-query-smoke.json"
           python3 tests/spsc_migration_benchmark_test.py
           python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario bridge --capacity 2 --iterations 1000 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-bridge-smoke.json"
-          python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario grc1_claim --capacity 1 --iterations 1 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-grc1-smoke.json"
-      - name: Offline Trading Host group load sampler tests
-        env:
-          GTRADER_HOST_GROUP_BINARY: build-runtime-consumer/gtrader_grc2_route_outbox_v1_test
-        run: python3 -B tests/trading_host_group_benchmark_test.py
-      - name: Trace GRC2 business-thread storage syscalls
+      - name: Install Linux syscall tracer
         if: runner.os == 'Linux'
         run: |
           if ! command -v strace >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y strace
           fi
-          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --inject > injected-trace.log 2>&1; then
-            cat injected-trace.log
-            exit 1
-          fi
-          grep -E 'forbidden syscall in owner window classified_projection.*open(at|at2)?\(.*"/dev/null"' injected-trace.log
-          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test
-          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --scheduled --inject > scheduled-injected-trace.log 2>&1; then
-            cat scheduled-injected-trace.log
-            exit 1
-          fi
-          grep -E 'forbidden syscall in owner window scheduled_causal_tick.*open(at|at2)?\(.*"/dev/null"' scheduled-injected-trace.log
-          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --scheduled
-          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --memory --inject > memory-injected-trace.log 2>&1; then
+          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_async_memory_writer_v1_test --memory --inject > memory-injected-trace.log 2>&1; then
             cat memory-injected-trace.log
             exit 1
           fi
           grep -E 'forbidden syscall in owner window memory_execution.*open(at|at2)?\(.*"/dev/null"' memory-injected-trace.log
-          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --memory
+          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_async_memory_writer_v1_test --memory
       - name: Trace rejected ingress storage calls on the hot path
         if: runner.os == 'Linux'
         run: |
@@ -165,26 +139,6 @@ jobs:
               "$dir/gtrader_counter_parent_resume_v1_test" \
               "$dir/gtrader_leased_counter_v1_test"
           done
-      - name: Trace Trading Application Host poll
-        if: runner.os == 'Linux'
-        run: |
-          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --hosted --inject > hosted-injected-trace.log 2>&1; then
-            cat hosted-injected-trace.log
-            exit 1
-          fi
-          grep -E 'forbidden syscall in owner window scheduled_causal_tick.*open(at|at2)?\(.*"/dev/null"' hosted-injected-trace.log
-          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --hosted
-      - name: Trace Trading Application Host group owners
-        if: runner.os == 'Linux'
-        run: |
-          for owner in execution strategy; do
-            if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --group-owner "$owner" --inject > "group-$owner-injected-trace.log" 2>&1; then
-              cat "group-$owner-injected-trace.log"
-              exit 1
-            fi
-            grep -E "forbidden syscall in owner window host_group_$owner.*open(at|at2)?\(.*\"/dev/null\"" "group-$owner-injected-trace.log"
-            python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --group-owner "$owner"
-          done
       - name: Trace migrated bridge owner window
         if: runner.os == 'Linux'
         run: |
@@ -212,15 +166,6 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window cancel_owner_apply.*open(at|at2)?\(.*"/dev/null"' injected-cancel-trace.log
           python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_cancel_owner_credential_v1_test --window cancel_owner_apply
-      - name: Trace migrated Gateway claim window
-        if: runner.os == 'Linux'
-        run: |
-          if python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_durable_grc1_route_outbox_v1_test --window gateway_claim --inject > injected-gateway-trace.log 2>&1; then
-            cat injected-gateway-trace.log
-            exit 1
-          fi
-          grep -E 'forbidden syscall in owner window gateway_claim.*open(at|at2)?\(.*"/dev/null"' injected-gateway-trace.log
-          python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_durable_grc1_route_outbox_v1_test --window gateway_claim
       - name: Trace Strategy owner command and completion
         if: runner.os == 'Linux'
         run: |
@@ -232,18 +177,6 @@ jobs:
             grep -E "forbidden syscall in owner window ${window}"'.*open(at|at2)?\(.*"/dev/null"' injected-strategy-trace.log
             python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_strategy_quote_event_loop_v1_test --window "$window"
           done
-      - name: Trace owner and durable worker boundary
-        if: runner.os == 'Linux'
-        run: |
-          for owner in business ingress; do
-            if python3 tools/check_owner_durable_boundary_trace.py --binary build/gtrader_owner_durable_boundary_v1_test --inject-owner "$owner" > "injected-${owner}-trace.log" 2>&1; then
-              cat "injected-${owner}-trace.log"
-              exit 1
-            fi
-            cat "injected-${owner}-trace.log"
-            grep -E "forbidden syscall in owner window .*/dev/null" "injected-${owner}-trace.log"
-          done
-          python3 tools/check_owner_durable_boundary_trace.py --binary build/gtrader_owner_durable_boundary_v1_test
       - name: Trace durable Risk owner API boundary
         if: runner.os == 'Linux'
         run: |
@@ -257,58 +190,14 @@ jobs:
             exit 1
           fi
           grep -F 'negative control detected on TID' injected-correction-owner-trace.log
-          if python3 tools/check_durable_risk_hotpath_trace.py --binary build/gtrader_grc2_commit_gate_v1_test --inject > injected-correction-query-trace.log 2>&1; then
-            cat injected-correction-query-trace.log
-            exit 1
-          fi
-          grep -F 'negative control detected on TID' injected-correction-query-trace.log
-          if python3 tools/check_durable_risk_hotpath_trace.py --binary build/gtrader_causal_recovery_v1_test --inject > injected-verified-correction-query-trace.log 2>&1; then
-            cat injected-verified-correction-query-trace.log
-            exit 1
-          fi
-          grep -F 'negative control detected on TID' injected-verified-correction-query-trace.log
           for fixture in \
             gtrader_risk_cancel_liability_test \
             gtrader_durable_risk_correction_test \
             gtrader_preallocated_risk_oms_v1_test \
-            gtrader_grc2_commit_gate_v1_test \
-            gtrader_causal_recovery_v1_test \
             gtrader_current_retirement_view_test \
             gtrader_cumulative_baseline_format_v2_test; do
             python3 tools/check_durable_risk_hotpath_trace.py --binary "build/${fixture}"
           done
-      - name: Trace live GRC2 correction owner
-        if: runner.os == 'Linux'
-        run: |
-          fixture=(
-            --binary build/gtrader_grc2_route_outbox_v1_test
-            --fixture-arg owner-promoted-active-correction
-            --fixture-arg "$PWD/build/libgtrader_quote_plugin_matching.so"
-            --fixture-arg "$PWD/build/gtrader_quote_plugin_helper_v1"
-          )
-          if python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --inject > injected-live-correction-trace.log 2>&1; then
-            cat injected-live-correction-trace.log
-            exit 1
-          fi
-          cat injected-live-correction-trace.log
-          grep -F 'negative control detected on TID' injected-live-correction-trace.log
-          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
-      - name: Trace live GRC2 fill owner
-        if: runner.os == 'Linux'
-        run: |
-          fixture=(
-            --binary build/gtrader_grc2_route_outbox_v1_test
-            --fixture-arg owner-loop-durable-fill
-            --fixture-arg "$PWD/build/libgtrader_quote_plugin_matching.so"
-            --fixture-arg "$PWD/build/gtrader_quote_plugin_helper_v1"
-          )
-          if python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --inject > injected-live-fill-trace.log 2>&1; then
-            cat injected-live-fill-trace.log
-            exit 1
-          fi
-          cat injected-live-fill-trace.log
-          grep -F 'negative control detected on TID' injected-live-fill-trace.log
-          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Trace live cancel credential owner
         if: runner.os == 'Linux'
         run: |

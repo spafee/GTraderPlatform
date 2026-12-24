@@ -27,10 +27,10 @@ int main() {
     assert(owner.choose(1,7001,CrossingRouteKindV1::Gro1,9001)==
            CrossingRouteChoiceStatusV1::Replay);
     assert(owner.choose(1,7001,CrossingRouteKindV1::Gro2,9001)==
-           CrossingRouteChoiceStatusV1::Conflict);
+           CrossingRouteChoiceStatusV1::Unavailable);
     assert(owner.choose(1,7001,CrossingRouteKindV1::Gro1,9002)==
            CrossingRouteChoiceStatusV1::Conflict);
-    assert(owner.choose(1,7002,CrossingRouteKindV1::Gro2,9003)==
+    assert(owner.choose(1,7002,CrossingRouteKindV1::Gro1,9003)==
            CrossingRouteChoiceStatusV1::Chosen);
     assert(!owner.matches(*witness));
     assert(owner.matches_prefix(*witness));
@@ -75,7 +75,7 @@ int main() {
     });
     std::thread second([&] {
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-      b=owner.choose(1,7001,CrossingRouteKindV1::Gro2,9002);
+      b=owner.choose(1,7001,CrossingRouteKindV1::Gro1,9002);
     });
     go.store(true,std::memory_order_release);
     first.join();
@@ -102,7 +102,7 @@ int main() {
         CrossingRouteOwnerOpenModeV1::CreateIfMissing,
         [](int) { return -1; });
     assert(owner.healthy());
-    assert(owner.choose(1,7001,CrossingRouteKindV1::Gro2,9001)==
+    assert(owner.choose(1,7001,CrossingRouteKindV1::Gro1,9001)==
            CrossingRouteChoiceStatusV1::Unavailable);
     assert(!owner.healthy());
   }

@@ -5,7 +5,7 @@
 
 namespace gtrader::strategy_sim {
 
-// Candidate values for a GRO2 V6 Ready. The storage owner must reread this
+// Candidate values for offline plugin validation. The storage owner must reread this
 // exact pair at Ready, Claim and the economic effect boundary.
 struct CommonPluginRouteEvidenceV1 {
   DurableCandidateReceiptV1 decision;

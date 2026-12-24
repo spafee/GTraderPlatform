@@ -30,15 +30,11 @@ std::optional<ProofCut> verified_cut(
           if (route.tenant!=choice.tenant ||
               route.reservation!=choice.reservation ||
               route.plan_id!=choice.choice.plan_id || !route.owner ||
-              bool(route.gro1)==bool(route.gro2)) return false;
+              !route.gro1) return false;
           if (choice.choice.kind==oms::ExternalRouteKindV1::Gro1)
             return route.gro1 && route.gro1->verifies_crossing_route(
                 route.plan_id,oms,*route.owner,risk,registry,
                 manifest,route.pair_path,route.internal_route_path);
-          if (choice.choice.kind==oms::ExternalRouteKindV1::Gro2)
-            return route.gro2 && route.gro2->verifies_unknown(
-                route.plan_id,oms,risk,manifest,registry,*route.owner,
-                route.pair_path,route.internal_route_path);
           return false;
         });
     if (count!=1) return std::nullopt;

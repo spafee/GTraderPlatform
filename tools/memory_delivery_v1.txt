@@ -3,6 +3,7 @@ applications/ems/include/gtrader/ems/route_plan_v1.hpp
 applications/execution_facts/include/gtrader/execution/correction_v2.hpp
 applications/execution_facts/include/gtrader/execution/fact_ledger.hpp
 applications/execution_ingress/include/gtrader/execution/ingress_stream_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/async_memory_writer_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_parent_allocation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_recovery_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_strategy_directory_v1.hpp
@@ -18,6 +19,7 @@ applications/execution_projection/include/gtrader/execution_projection/protected
 applications/execution_projection/include/gtrader/execution_projection/simulated_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/system_config_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/window_guard_v1.hpp
+applications/execution_projection/src/async_memory_writer_v1.cpp
 applications/execution_projection/src/counter_cash_v1.hpp
 applications/execution_projection/src/counter_parent_allocation_v1.cpp
 applications/execution_projection/src/counter_recovery_v1.cpp
@@ -52,6 +54,7 @@ schemas/include/gtrader/contracts/execution_correction_v2.hpp
 schemas/include/gtrader/contracts/execution_v1.hpp
 schemas/include/gtrader/contracts/external_cancel_v1.hpp
 schemas/include/gtrader/contracts/market_reference_v1.hpp
+tests/async_memory_writer_v1_test.cpp
 tests/compact_quote_history_v1_test.cpp
 tests/counter_allocation_takeover_v1_test.py
 tests/counter_cold_takeover_v1.cpp

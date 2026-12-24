@@ -1,5 +1,4 @@
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
-#include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <atomic>
@@ -75,22 +74,6 @@ bool matches_source(const execution::AsyncIngressCompletionV1& completion,
          stream.producer_id==envelope.producer_id &&
          stream.partition_key==envelope.partition_key && stream.epoch;
 }
-bool matches_plan(const execution::TradeReportV1& report,
-                  const ems::RoutePlanV1& plan) noexcept {
-  return plan.plan_id && plan.expected_venue_session_id &&
-      plan.risk_token && plan.reservation_id && plan.lots &&
-      report.envelope.correlation_id==plan.plan_id &&
-      report.envelope.tenant_id==plan.tenant_id &&
-      report.account_id==plan.account_id &&
-      report.order_id==plan.order_id &&
-      report.order_revision==plan.order_revision &&
-      report.venue_id==plan.venue_id &&
-      report.venue_session_id==plan.expected_venue_session_id &&
-      report.instrument_id==plan.instrument_id &&
-      report.side==plan.side && report.quantity_lots &&
-      report.quantity_lots<=plan.lots &&
-      contracts::within_positive_limit_v1(plan.side,plan.limit_price_ticks,report.price_ticks);
-}
 std::uint64_t next_issuer_id() noexcept {
   static std::atomic<std::uint64_t> next{1};
   return next.fetch_add(1,std::memory_order_relaxed);
@@ -113,24 +96,6 @@ bool ResolvedIngressEventV1::same_authority(
          same_correction(other) &&
          trade_.has_value()==other.trade_.has_value() &&
          (!trade_ || same_trade(*trade_,*other.trade_));
-}
-
-std::optional<trading_sim::BoundTradeV1> BackgroundIngressResolverV1::bind_candidate_trade(
-    const execution::TradeReportV1& report,
-    const execution::AsyncIngressSourceCutV1* witnessed_prefix) const {
-  if (!grc2_outbox_ || thread_!=std::this_thread::get_id() ||
-      runtime::HotPathIoScopeV1::active()) return std::nullopt;
-  const auto plan=witnessed_prefix ? grc2_outbox_->session_bound_unknown_plan(
-      report.envelope.correlation_id,*witnessed_prefix,
-      report.envelope.producer_sequence,nullptr,true) :
-      grc2_outbox_->session_bound_unknown_plan_for_candidate(report.envelope);
-  if (!plan || !matches_plan(report,*plan)) return std::nullopt;
-  const auto& key=report.envelope;
-  return trading_sim::BoundTradeV1{
-      report,plan->plan_id,plan->expected_venue_session_id,
-      plan->risk_token,plan->reservation_id,
-      {key.tenant_id,key.producer_id,key.partition_key,
-       grc2_outbox_->ingress_.stream().epoch,key.event_id}};
 }
 
 ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
@@ -175,33 +140,8 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve_impl(
             ResolvedIngressEventV1(completion,std::nullopt,thread_)};
   }
   if (completion.economic) {
-    if (!outbox_ && !grc2_outbox_)
-      return {ResolveStatusV1::Unavailable,{}};
-    if (completion.status!=
-            execution::AsyncIngressCompletionStatusV1::BusinessApplied ||
-        completion.result.status!=execution::IngressAppendStatus::BusinessApplied ||
-        completion.result.ack!=execution::AckLevel::BusinessApplied ||
-        completion.result.business_status!=execution::AppendStatus::Added)
-      return {ResolveStatusV1::Unavailable,{}};
-    const auto plan=grc2_outbox_ ?
-        grc2_outbox_->session_bound_unknown_plan(
-            completion.report.envelope.correlation_id,*completion.cut,
-            completion.report.envelope.producer_sequence) :
-        outbox_->session_bound_unknown_plan_for_source(
-            completion.report.envelope.correlation_id,manifest_,registry_,
-            *completion.cut);
-    if (!plan || !matches_plan(completion.report,*plan))
-      return {ResolveStatusV1::Unavailable,{}};
-    const trading_sim::BoundTradeV1 trade{
-        completion.report,plan->plan_id,plan->expected_venue_session_id,
-        plan->risk_token,plan->reservation_id,
-        {completion.cut->stream.tenant_id,
-         completion.cut->stream.producer_id,
-         completion.cut->stream.partition_key,
-         completion.cut->stream.epoch,
-         completion.report.envelope.event_id}};
-    return {ResolveStatusV1::Resolved,
-            ResolvedIngressEventV1(completion,trade,thread_)};
+    // Only the in-memory owner can bind economic reports to a live order.
+    return {ResolveStatusV1::Unavailable,{}};
   }
   if (completion.status!=
           execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic ||

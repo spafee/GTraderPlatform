@@ -188,8 +188,6 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, m
             "trace=%file,%desc,futex" if scheduled or ingress else "trace=%file,%desc",
             str(binary),
         ]
-        if memory:
-            command.append("owner-loop-memory-sidecar")
         if reports or scheduled:
             command.insert(1, "-yy")
         if scheduled:

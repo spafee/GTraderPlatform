@@ -14,11 +14,9 @@ class DurableSourceManifestV1;
 
 namespace gtrader::ems {
 class DurableRouteOutboxV1;
-class CrossingGro2RouteOutboxV1;
 
 class RoutePlannerV1 {
   friend class DurableRouteOutboxV1;
-  friend class CrossingGro2RouteOutboxV1;
   [[nodiscard]] static std::optional<RoutePlanV1> plan(
       std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
       const risk::AdmissionV1& admission,

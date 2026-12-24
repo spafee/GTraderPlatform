@@ -3,7 +3,6 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/settlement/settlement_handoff_v1.hpp>
 #include <gtrader/ems/durable_route_outbox_v1.hpp>
-#include <gtrader/ems/crossing_gro2_route_outbox_v1.hpp>
 
 #include <array>
 #include <cstdint>
@@ -23,7 +22,6 @@ struct CrossingRoutePublicationV1 {
   const ems::DurableRouteOutboxV1* gro1{};
   const ems::CrossingRouteOwnerV1* owner{};
   std::filesystem::path pair_path,internal_route_path;
-  const ems::CrossingGro2RouteOutboxV1* gro2{};
 };
 
 // Offline completeness value. A durable Position checkpoint is not published

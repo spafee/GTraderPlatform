@@ -43,7 +43,7 @@ int main() {
     assert((choices && choices->size()==1 &&
            (*choices)[0]==ScopedExternalRouteChoiceV1{1,6002,*choice}));
     assert(oms.reserve_crossing_external(70,1,701,1,6002,20,
-        ExternalRouteKindV1::Gro2,9002)==Status::IdempotencyConflict);
+        ExternalRouteKindV1::Gro1,9002)==Status::IdempotencyConflict);
     assert(oms.snapshot(1,701)->external==20);
   }
   {
@@ -58,7 +58,7 @@ int main() {
     assert((choices && choices->size()==1 &&
            (*choices)[0]==ScopedExternalRouteChoiceV1{1,6002,*choice}));
     assert(oms.reserve_crossing_external(71,1,701,1,6002,20,
-        ExternalRouteKindV1::Gro2,9002)==Status::ReservationExists);
+        ExternalRouteKindV1::Gro1,9002)==Status::ReservationExists);
     assert(oms.snapshot(1,701)->external==20);
     assert(oms.crossing_route_progress_matches(1,6002,701,1,10,7,99,
         Side::Buy,20));
@@ -73,8 +73,11 @@ int main() {
   {
     DurableReservationLedger oms(race_path);
     assert(oms.add({1,801,1,10,7,99,20,Side::Buy})==Status::Ok);
+    assert(oms.reserve_crossing_external(82,1,801,1,7001,20,
+        ExternalRouteKindV1::Gro2,9102)==Status::Invalid);
+    assert(oms.snapshot(1,801)->external==0);
     std::atomic<bool> go{false};
-    Status gro1=Status::IoError,gro2=Status::IoError;
+    Status gro1=Status::IoError,competing=Status::IoError;
     std::thread first([&] {
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
       gro1=oms.reserve_crossing_external(80,1,801,1,7001,20,
@@ -82,16 +85,15 @@ int main() {
     });
     std::thread second([&] {
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-      gro2=oms.reserve_crossing_external(81,1,801,1,7001,20,
-          ExternalRouteKindV1::Gro2,9102);
+      competing=oms.reserve_crossing_external(81,1,801,1,7001,20,
+          ExternalRouteKindV1::Gro1,9102);
     });
     go.store(true,std::memory_order_release);
     first.join(); second.join();
-    assert((gro1==Status::Ok && gro2==Status::ReservationExists) ||
-           (gro2==Status::Ok && gro1==Status::ReservationExists));
+    assert((gro1==Status::Ok && competing==Status::ReservationExists) ||
+           (competing==Status::Ok && gro1==Status::ReservationExists));
     const auto choice=oms.external_route_choice(1,7001);
-    assert(choice && choice->kind==(gro1==Status::Ok ?
-        ExternalRouteKindV1::Gro1 : ExternalRouteKindV1::Gro2));
+    assert(choice && choice->plan_id==(gro1==Status::Ok ? 9101u : 9102u));
     assert(oms.snapshot(1,801)->external==20);
   }
   std::filesystem::remove(race_path);

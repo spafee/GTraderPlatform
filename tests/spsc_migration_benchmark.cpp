@@ -78,19 +78,6 @@ bool parse_sample(std::string_view scenario,const std::string& output,
         &sample.publish,&sample.take_apply,&sample.batch_elapsed,&consumed);
     if (fields!=6 || sample.transport!=sample.publish+sample.take_apply ||
         !sample.batch_elapsed) return false;
-  } else {
-    fields=std::sscanf(line.c_str(),
-        "{\"scenario\":\"grc1_claim\",\"capacity\":1,\"iterations\":%llu,"
-        "\"transport_ns\":%llu,\"durable_ns\":%llu,"
-        "\"gateway_ns\":%llu,\"gateway_side_ns\":%llu,"
-        "\"allocations\":null,"
-        "\"publish_ns\":null,\"take_apply_ns\":null,"
-        "\"batch_elapsed_ns\":null}%n",
-        &sample.iterations,&sample.transport,&sample.durable,
-        &sample.gateway,&sample.gateway_side,&consumed);
-    if (fields!=5 || !sample.gateway_side ||
-        sample.transport!=sample.durable+sample.gateway)
-      return false;
   }
   return consumed>0 &&
       line.find_first_not_of("\r\n \t",static_cast<std::size_t>(consumed))==
@@ -112,14 +99,12 @@ int main(int argc,char** argv) {
     } else return 2;
   }
   if (!iterations || iterations>10000 ||
-      !((scenario=="bridge" && capacity==2) ||
-        (scenario=="grc1_claim" && capacity==1 && iterations==1))) {
+      scenario!="bridge" || capacity!=2) {
     std::fprintf(stderr,"unsupported fixture scenario or capacity\n");
     return 2;
   }
   const auto sibling=std::filesystem::path(argv[0]).parent_path()/
-      (scenario=="bridge" ? "gtrader_owned_ingress_bridge_v1_test" :
-                            "gtrader_durable_grc1_route_outbox_v1_test");
+      "gtrader_owned_ingress_bridge_v1_test";
   std::string output;
   if (!run_fixture(sibling,iterations,output)) {
     std::fprintf(stderr,"fixture failed: %s\n",output.c_str());
@@ -139,13 +124,4 @@ int main(int argc,char** argv) {
         "\"batch_elapsed_ns\":%llu}\n",
         iterations,sample.transport,sample.allocations,sample.publish,
         sample.take_apply,sample.batch_elapsed);
-  else
-    std::printf("{\"scenario\":\"grc1_claim\",\"capacity\":1,"
-        "\"iterations\":%llu,\"transport_ns\":%llu,"
-        "\"durable_ns\":%llu,\"gateway_ns\":%llu,"
-        "\"gateway_side_ns\":%llu,"
-        "\"allocations\":null,\"publish_ns\":null,"
-        "\"take_apply_ns\":null,\"batch_elapsed_ns\":null}\n",
-        iterations,sample.transport,sample.durable,sample.gateway,
-        sample.gateway_side);
 }

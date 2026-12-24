@@ -14,7 +14,7 @@ struct CrossingMigrationHandoffV1 {
   bool operator==(const CrossingMigrationHandoffV1&) const = default;
 };
 
-// CHH1 is an immutable offline proof shared by the GRO1 and GRO2 adapters.
+// CHH1 is an immutable offline proof for historical crossing verification.
 // The eight cuts are OMJ, GRK, GTS, GTM, GTB, GIR, buy GTW and sell GTW.
 struct CrossingHoldHandoffPayloadV1 {
   std::uint64_t plan_id{},tenant{},reservation{},route_kind{},risk_token{};

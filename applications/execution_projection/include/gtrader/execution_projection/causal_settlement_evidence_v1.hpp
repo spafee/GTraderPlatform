@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/ems/gro2_wal_v1.hpp>
+#include <gtrader/ems/gro2_frame_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
@@ -11,6 +11,14 @@
 #include <memory>
 #include <span>
 #include <vector>
+
+namespace gtrader::ems {
+struct Gro2UnknownEvidenceV1 {
+  std::filesystem::path path;
+  std::uint64_t device{},inode{},ready_offset{},unknown_offset{};
+  Gro2RecordV1 ready{},unknown{};
+};
+}
 
 namespace gtrader::execution_projection {
 
@@ -38,7 +46,6 @@ struct CausalSettlementPositionV1 {
 // As-of evidence for one recovered GRC2 partition. Only successful causal
 // recovery can issue it. Delivery and a durable consumer ACK are separate.
 class CausalSettlementEvidenceBatchV1 {
-  friend class CausalRecoveryV1;
   trading_sim::Grc2JournalBindingV1 binding_{};
   trading_sim::Grc2IngressCutV1 source_cut_{};
   std::filesystem::path ingress_path_,grc2_path_,source_witness_path_;

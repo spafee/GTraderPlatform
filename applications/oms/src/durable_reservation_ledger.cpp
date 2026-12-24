@@ -286,7 +286,7 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
   case kScopedFillType: return a[2] && a[3] ?
       ledger_.apply_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
       Status::Invalid;
-  case kCrossingRouteType: return ledger_.reserve_crossing_external(
+  case kCrossingRouteType: return ledger_.replay_crossing_external(
       a[0],a[1],a[2],a[3],a[4],a[5],
       static_cast<ExternalRouteKindV1>(a[6]),a[7]);
   case 16: return ledger_.replace_external_fill_v2(
@@ -337,6 +337,7 @@ Status DurableReservationLedger::reserve_crossing_external(
     std::uint64_t command_id,std::uint64_t tenant,std::uint64_t order,
     std::uint64_t revision,std::uint64_t reservation,std::uint64_t lots,
     ExternalRouteKindV1 kind,std::uint64_t plan_id) {
+  if (kind!=ExternalRouteKindV1::Gro1) return Status::Invalid;
   return execute_and_log(kCrossingRouteType,
       {command_id,tenant,order,revision,reservation,lots,
        static_cast<std::uint64_t>(kind),plan_id});
