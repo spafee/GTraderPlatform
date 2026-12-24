@@ -12,7 +12,7 @@
 
 namespace gtrader::execution_projection {
 
-// One independent account grant per parent. The caller fences other owners
+// One strategy binding. All bindings of an account share its limit. The caller fences other owners
 // and pins these values at a verified, empty initial account cut.
 struct BusinessPartitionV1 {
   MemoryScopeV1 scope;
@@ -21,6 +21,8 @@ struct BusinessPartitionV1 {
   std::uint64_t order{},revision{},reservation{},plan{},limit{};
   std::uint64_t correction_producer{},correction_epoch{},correction_capacity{};
   std::optional<runtime::PluginApprovalTipV1> promotion;
+  // Zero reserves one parent per potential quote. One selects legacy single-order layout.
+  std::uint64_t order_capacity{};
   bool operator==(const BusinessPartitionV1&) const=default;
 };
 
@@ -76,6 +78,12 @@ class MemoryBusinessGroupV1 final {
   runtime::FixedIndexV1<3> executions_,corrections_,acknowledgements_;
   runtime::FixedIndexV1<1> pair_events_,pair_executions_,cancel_ids_;
   std::vector<Word> pairs_;
+  runtime::FixedIndexV1<1> accounts_,orders_;
+  runtime::FixedIndexV1<3> instruments_;
+  std::vector<Word> reserved_,source_next_;
+  std::vector<std::int64_t> positions_;
+  runtime::FixedIndexV1<2> source_sequences_,source_events_;
+  Word strategies_{};
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
   bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
@@ -106,6 +114,12 @@ public:
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   ~MemoryBusinessGroupV1();
+  // Strategy indices are stable. Order operations take the returned order lane.
+  // The first parent retains the strategy index for compatibility.
+  [[nodiscard]] std::optional<Word> order_lane(Word strategy,Word ordinal) const;
+  [[nodiscard]] std::optional<Word> find_order(Word order_id) const;
+  [[nodiscard]] std::optional<Word> account_reserved(Word account) const;
+  [[nodiscard]] std::optional<std::int64_t> position(Word account,Word venue,Word instrument) const;
   [[nodiscard]] Step quote(Word lane,const Quote&,Word evaluated,Word now,
       const Evidence* plugin=nullptr);
   // The receiver binds the source before handing over a borrowed frame.
