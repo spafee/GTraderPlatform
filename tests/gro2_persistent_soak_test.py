@@ -309,6 +309,28 @@ class OfferWindowTest(unittest.TestCase):
         self.assertEqual(gro2_persistent_soak.completion_windows(
             [r["elapsed_ms"] for r in rows], 1), old)
 
+    def test_serial_processing_phases_are_complete_and_conserved(self):
+        summary = gro2_persistent_soak.serial_clock_summary
+        phases = dict(before_ready_ns=1, ready_queue_ns=2, ready_service_ns=3,
+                      ready_to_claim_ns=4, claim_queue_ns=5, claim_service_ns=6, after_claim_ns=7)
+        a = dict(completed_pairs=1, scheduled_ns=0, started_ns=0,
+                 completed_ns=28, elapsed_ms=0)
+        b = dict(completed_pairs=2, scheduled_ns=50000000, started_ns=50000000,
+                 completed_ns=50000029, elapsed_ms=50)
+        self.assertNotIn("processing_phases", summary([a, b], 20))
+        first = dict(a, **phases)
+        second = dict(b, **phases)
+        second["after_claim_ns"] += 1
+        result = summary([first, second], 20)
+        stats = result["processing_phases"]
+        self.assertEqual(stats["after_claim"]["p99_ns"], 8)
+        self.assertEqual(sum(v["total_ns"] for v in stats.values()), result["processing"]["total_ns"])
+        for bad in ([a, second], [first, b], [phases],
+                    [dict(first, before_ready_ns=True)], [dict(first, after_claim_ns=8)],
+                    [dict(first, ready_queue_ns=-1, ready_service_ns=6)]):
+            with self.assertRaises(RuntimeError):
+                summary(bad, 20)
+
     def test_serial_clock_accepts_legacy_only_as_a_complete_stream(self):
         summary = gro2_persistent_soak.serial_clock_summary
         self.assertIsNone(summary([{"elapsed_ms": 1}], 3))

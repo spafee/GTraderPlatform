@@ -470,7 +470,13 @@ def claim_fence_summary(rows: list[dict]) -> dict | None:
 def serial_clock_summary(rows: list[dict], rate: int) -> dict | None:
     """Split each planned-to-completion interval in the sequential test driver."""
     keys = ("scheduled_ns", "started_ns", "completed_ns")
-    if not any(key in row for row in rows for key in keys):
+    # Earlier drivers emitted queue/service only. The three gap fields
+    # distinguish the complete seven-phase protocol from those streams.
+    gaps = ("before_ready", "ready_to_claim", "after_claim")
+    detailed = any(name + "_ns" in row for row in rows for name in gaps)
+    phases = {name: [] for name in (*gaps, "ready_queue", "ready_service",
+                                    "claim_queue", "claim_service")} if detailed else {}
+    if not detailed and not any(key in row for row in rows for key in keys):
         return None  # Old binaries have only millisecond completion times.
     if type(rate) is not int or rate <= 0:
         raise ValueError("rate must be a positive integer")
@@ -485,18 +491,29 @@ def serial_clock_summary(rows: list[dict], rate: int) -> dict | None:
                 start < max(previous, due) or finish < start or
                 finish // 1_000_000 != row["elapsed_ms"]):
             raise RuntimeError(f"inconsistent serial driver clock at pair {i+1}")
+        if detailed:
+            spans = [row.get(name + "_ns") for name in phases]
+            if any(type(n) is not int or n < 0 for n in spans) or sum(spans) != finish - start:
+                raise RuntimeError(f"inconsistent processing phases at pair {i+1}")
+            for values, span in zip(phases.values(), spans):
+                values.append(span)
         parts["previous_work"].append(max(0, previous - due))
         # Includes observer/driver work and late wake-ups, not just the OS scheduler.
         parts["dispatch_gap"].append(start - max(previous, due))
         parts["processing"].append(finish - start)
         parts["schedule_to_finish"].append(finish - due)
         previous = finish
-    return {
-        "already_due": sum(delay > 0 for delay in parts["previous_work"]),
-        **{name: dict(total_ns=sum(values), max_ns=max(values),
-                      p50_ns=nearest_rank(values, 0.5), p99_ns=nearest_rank(values, 0.99))
-           for name, values in parts.items()},
-    }
+
+    def statistics(series):
+        return {name: dict(total_ns=sum(values), max_ns=max(values),
+                           p50_ns=nearest_rank(values, 0.5), p99_ns=nearest_rank(values, 0.99))
+                for name, values in series.items()}
+
+    result = statistics(parts)
+    result["already_due"] = sum(delay > 0 for delay in parts["previous_work"])
+    if detailed:
+        result["processing_phases"] = statistics(phases)
+    return result
 
 
 def reserved_performance(rows: list[dict]) -> dict:
