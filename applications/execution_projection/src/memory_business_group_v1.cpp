@@ -103,6 +103,7 @@ std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
   if (!on_owner() || i>=lanes_.size()) return Step::Refused;
   const auto& cfg=lanes_[i]->cfg;
+  if (q.source!=cfg.strategy.source) return Step::Refused;
   Event e{Op::Quote,i,now};
   e.book=q;
   e.evaluated=evaluated;

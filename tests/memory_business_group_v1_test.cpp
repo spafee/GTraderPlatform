@@ -126,7 +126,12 @@ void transport(const Path& dir,std::string_view mode) {
   const auto archive=dir/mode;
   auto owner=Group::start(c,archive);
   std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> input{};
-  auto quote=strategy_sim::encode_quote_message_v1(1,test::MemoryFixture{}.quote(1),105,input);
+  auto book=test::MemoryFixture{}.quote(1);
+  ++book.source.epoch;
+  auto stale=strategy_sim::encode_quote_message_v1(1,book,105,input);
+  assert(owner && stale && owner->ingest(0,scope,*stale,105)==Step::Refused);
+  --book.source.epoch;
+  auto quote=strategy_sim::encode_quote_message_v1(1,book,105,input);
   assert(owner && quote && owner->ingest(0,scope,*quote,105)==Step::Reserved);
   Fact out{};
   assert(owner->submit(0,106,out)==Step::Submitted);
