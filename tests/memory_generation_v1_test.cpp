@@ -1080,7 +1080,7 @@ void configuration() {
 }
 
 // Physical capacity and the observed prefix length are independent.
-enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,CancelRetry,Sleep32,Sleep32Mirror,Sleep32Overload,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
+enum class Run { Normal,Mirror,Soak,Trace,Adaptive,Inject,Interactive,Sequence,MinimalSequence,Dispatch,MinimalDispatch,Deadline,Host,Feed,Early,FeedMirror,ReplayMirror,Stall,Drain,Mixed,CancelRetry,Sleep32,Sleep32Cycle,Sleep32Mirror,Sleep32Overload,Poll32,ReceiverPoll32,Overload,Poll32Overload,MixedMirror,Sealed,SealedMirror };
 // One producer, one consumer, one outstanding request. A sequence cannot
 // be recycled while the preceding reply is still in use.
 struct alignas(64) Completion {
@@ -1231,6 +1231,15 @@ public:
   }
 };
 
+constexpr Word cycle_offset(Word index) {
+  // Two seconds at 4000/s followed by 64 seconds at 125/s.
+  const Word within=index%16000;
+  return index/16000*66000000000ULL+std::min<Word>(within,8000)*250000+
+         (within>8000 ? within-8000 : 0)*8000000;
+}
+static_assert(cycle_offset(7999)==1999750000 && cycle_offset(8000)==2000000000 &&
+              cycle_offset(15999)==65992000000ULL && cycle_offset(16000)==66000000000ULL);
+
 // Same market schedule and single owner for all windows. The receiver
 // retains busy reports and first drains commands already in history.
 void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
@@ -1247,7 +1256,11 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::vector<Word> late(n),wait(n),handoff(n),complete(n),after_publish(n);
   const bool sealed=run==Run::Sealed || run==Run::SealedMirror;
   const bool poll=run==Run::Poll32 || run==Run::Poll32Overload;
-  const bool park=run==Run::Sleep32 || run==Run::Sleep32Mirror || run==Run::Sleep32Overload;
+  const bool cycle=run==Run::Sleep32Cycle;
+  assert(!cycle || n%16000==0);
+  std::vector<Word> wake_time(cycle ? n : 0),before_sleep(cycle ? n : 0);
+  const auto offset=[&](Word index){return cycle ? cycle_offset(index) : index*interval;};
+  const bool park=cycle || run==Run::Sleep32 || run==Run::Sleep32Mirror || run==Run::Sleep32Overload;
   const bool overload=run==Run::Overload || run==Run::Poll32Overload || run==Run::Sleep32Overload;
   const bool mixed=sealed || park || poll || overload || run==Run::ReceiverPoll32 ||
                    run==Run::Mixed || run==Run::MixedMirror || run==Run::CancelRetry;
@@ -1346,8 +1359,14 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
       const auto available=issued.load(std::memory_order_acquire);
       if (taken<available) {
         Fact request{};
-        assert(venue.try_receive(scheduled ? rows[taken].quote.exchange_time_ns : now(),request)==Counter::Receive::Accepted &&
-               request==commands[taken]);
+        const auto due=rows[taken].quote.exchange_time_ns;
+        const auto dispatch=scheduled ? due : now();
+        const auto result=venue.try_receive(dispatch,request);
+        if (result!=Counter::Receive::Accepted || request!=commands[taken])
+          std::fprintf(stderr,"receive=%d index=%llu age_ns=%llu publish_late_ns=%llu\n",
+              int(result),(unsigned long long)taken,(unsigned long long)(dispatch-due),
+              (unsigned long long)(rows[taken].published-due));
+        assert(result==Counter::Receive::Accepted && request==commands[taken]);
         received[taken]=now();
         if (cancel(taken)) {
           assert(venue.try_receive(scheduled ? rows[taken].quote.exchange_time_ns : now(),request)==Counter::Receive::Accepted &&
@@ -1401,9 +1420,11 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   std::thread source([&] {
     label("gro2-source");
     for (Word j=0;j<n;++j) {
-      const auto due=start+j*interval;
+      const auto due=start+offset(j);
+      if (cycle) before_sleep[j]=now();
       std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due)));
       while (now()<due) std::this_thread::yield();
+      if (cycle) wake_time[j]=now();
       rows[j].quote=f.quote(j+1);
       rows[j].published=now();
       rows[j].quote.exchange_time_ns=due;
@@ -1460,7 +1481,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
         }
         first=mixed;
         const auto finish=now();
-        complete[applied]=finish-(start+applied*interval);
+        complete[applied]=finish-(start+offset(applied));
         after_publish[applied]=finish-rows[applied].published;
         if (mixed) {
           const Word left=partial ? 1 : 2;
@@ -1529,7 +1550,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
                      (unsigned long long)j,(unsigned long long)(begin-rows[j].quote.exchange_time_ns),
                      (unsigned long long)(begin-rows[j].published));
       assert(result==Status::HandedOff && commands[j].plan.order_id==902+j);
-      late[j]=rows[j].published-(start+j*interval);
+      late[j]=rows[j].published-(start+offset(j));
       wait[j]=begin-rows[j].published;
       handoff[j]=now()-rows[j].published;
       ++routed;
@@ -1588,7 +1609,21 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   };
   assert(worker || !arrived);
   std::fprintf(stderr," arrived=%llu expansions=%llu",u(arrived),u(expansions));
-  for (Word j=0;j<n;++j) received[j]-=start+j*interval;
+  for (Word j=0;j<n;++j) received[j]-=start+offset(j);
+  if (cycle) {
+    for (Word base=0;base<n;base+=8000) {
+      Word peak=base,slow=0,behind=0;
+      for (Word j=base;j<base+8000;++j) {
+        if (received[j]>received[peak]) peak=j;
+        slow+=received[j]>=1000000;
+        behind+=before_sleep[j]>=start+offset(j);
+      }
+      const auto due=start+offset(peak);
+      std::fprintf(stderr," segment%llu=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+          u(base/8000),u(peak),u(slow),u(behind),u(due),u(before_sleep[peak]),u(wake_time[peak]),
+          u(late[peak]),u(wait[peak]),u(handoff[peak]),u(received[peak]));
+    }
+  }
   if (mixed) {
     assert(!sealed || (released==3*(n/4) && !owner.protected_slots()));
     std::fprintf(stderr," peak_cancel=%llu online_release=%llu",u(peak_cancel),u(released));
@@ -1624,14 +1659,15 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   // strictly inside the offer window, before sorting destroys order.
   const auto window_counts=[&](const char* name,const auto& offsets) {
     Word inside=0;
-    for (Word j=0;j<n;++j) inside+=offsets[j]<(n-j)*interval;
+    for (Word j=0;j<n;++j) inside+=offsets[j]<offset(n)-offset(j);
     std::fprintf(stderr," %s_in_window=%llu",name,u(inside));
   };
   window_counts("source",late);
   window_counts("venue",received);
   window_counts("report",complete);
+  const auto last_interval=offset(n)-offset(n-1);
   std::fprintf(stderr," drain_ns=%llu minor=%ld major=%ld",
-               u(complete.back()>interval ? complete.back()-interval : 0),
+               u(complete.back()>last_interval ? complete.back()-last_interval : 0),
                usage.ru_minflt,usage.ru_majflt);
   show("venue",received);
   show("source",late);
@@ -2130,7 +2166,7 @@ int main(int argc,char** argv) {
     const std::string_view mode=argv[1];
     ::alarm(120+slots/4000);
     const bool peak=mode=="--daily-mixed32-peak" || mode=="--daily-mixed32-peak-mirror";
-    if (peak || mode=="--daily-mixed32-sleep" || mode=="--daily-mixed32-overload-sleep" ||
+    if (peak || mode=="--daily-mixed32-cycle" || mode=="--daily-mixed32-sleep" || mode=="--daily-mixed32-overload-sleep" ||
         mode=="--daily-mixed32-poll" || mode=="--daily-mixed32-overload-poll" ||
         mode=="--daily-mixed32-receiver-poll" || mode=="--daily-mixed16" || mode=="--daily-mixed32" ||
         mode=="--daily-mixed32-sealed" || mode=="--daily-mixed32-sealed-mirror" ||
@@ -2141,7 +2177,9 @@ int main(int argc,char** argv) {
         std::signal(SIGPIPE,SIG_IGN);
       }
       if (peak ? slots<200000 : slots%4!=0) return 2;
-      ::alarm(120+slots/4000);
+      const bool cycle=mode=="--daily-mixed32-cycle";
+      if (cycle && (!slots || slots%16000)) return 2;
+      ::alarm(120+(cycle ? slots/16000*66 : slots/4000));
 #ifdef __linux__
       if (::prctl(PR_SET_TIMERSLACK,1UL,0UL,0UL,0UL)!=0) return 2;
 #endif
@@ -2149,6 +2187,7 @@ int main(int argc,char** argv) {
                    mode.starts_with("--daily-mixed32") ? 32 : 16,
                    mode.ends_with("-sealed-mirror") ? Run::SealedMirror :
                    mode.ends_with("-sealed") ? Run::Sealed :
+                   cycle ? Run::Sleep32Cycle :
                    mode.ends_with("-sleep-mirror") ? Run::Sleep32Mirror :
                    mode.ends_with("-mirror") ? Run::MixedMirror :
                    mode.ends_with("-overload-sleep") ? Run::Sleep32Overload :
