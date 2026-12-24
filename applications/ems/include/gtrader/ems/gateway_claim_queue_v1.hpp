@@ -10,11 +10,8 @@
 #include <thread>
 
 namespace gtrader::gateway_sim { class AsyncSimulatedGatewayV1; }
-namespace gtrader::execution_projection { class Grc2RouteOutboxV1; }
 
 namespace gtrader::ems {
-class DurableGrc1RouteOutboxV1;
-class CrossingGro2RouteOutboxV1;
 
 enum class GatewayReserveStatusV1 : std::uint8_t {
   Reserved,Backpressure,AlreadyReserved,WrongThread,InvalidPlan,
@@ -22,12 +19,8 @@ enum class GatewayReserveStatusV1 : std::uint8_t {
   InvalidConfig
 };
 
-// One Outbox producer, one simulated Gateway consumer. A reserved slot is
-// invisible to the consumer until the Outbox has durably written Unknown.
+// Offline queue fixture. No durable route producer has publication authority.
 class GatewayClaimQueueV1 {
-  friend class DurableGrc1RouteOutboxV1;
-  friend class CrossingGro2RouteOutboxV1;
-  friend class execution_projection::Grc2RouteOutboxV1;
   friend class gateway_sim::AsyncSimulatedGatewayV1;
   runtime::BoundedSpscQueueV1<RoutePlanV1> queue_;
   // Bit 0 closes admission; bit 1 counts the one in-flight reservation.

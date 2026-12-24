@@ -31,16 +31,16 @@ public:
   MemorySidecarV1(const MemorySidecarV1&)=delete;
   MemorySidecarV1& operator=(const MemorySidecarV1&)=delete;
 
-  // A failed file check on the bound storage thread closes new risk even
-  // while idle. An empty poll itself does not check the filesystem.
+  // A failed file check latches a diagnostic. Only historical control
+  // fixtures use storage state for admission.
   [[nodiscard]] bool healthy() const noexcept;
   // Direct append is for unbound writers only. After joining a queue, even
   // while idle, only consume_one or consume_batch may advance the prefix.
   // An uncertain write stops this writer. Reopen and reconcile before retry.
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact) noexcept;
   // The first successful binding reserves the queue for this writer for
-  // the session, including when empty. Destroying the bound writer closes
-  // new risk but preserves in-flight protection until cold recovery.
+  // the session, including when empty. Closing the writer preserves the
+  // backlog and does not transfer its claim to another thread.
   [[nodiscard]] MemorySidecarStepV1 consume_one(InMemoryExecutionV1& owner) noexcept;
   // Drain only the published prefix, without waiting to fill a group.
   // Stored means that every selected frame was verified before the first

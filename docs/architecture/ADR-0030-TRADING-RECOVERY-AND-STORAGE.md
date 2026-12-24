@@ -1,5 +1,7 @@
 # ADR 0030 · 交易、恢复与存储的最小依赖
 
+> 本文涉及 GRO2 外发、存储门禁及全读专项的内容已失效。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+
 2026-12-16 · [#337](https://github.com/spafee/GTraderPlatform/issues/337) 离线实现，2026-12-18 按[存储评审 #364](https://github.com/spafee/GTraderPlatform/pull/364)调整验收目标。沿用 [ADR 0026](ADR-0026-STORAGE-AND-EXECUTION-CORRECTNESS.md) 的故障域。单一故障域失效时，可恢复的核心事实 RPO 0、恢复接单 RTO ≤ 10 秒仍待验证。[双机冷启动](../verification/2026-12-17-cold-takeover/README.md)只验证交易进程故障。整机丢失时，未离机、柜台查不到且无法重建的内部事实仍可能丢失。
 
 ## 1. 把历史查验移出热链路

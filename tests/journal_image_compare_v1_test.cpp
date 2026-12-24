@@ -68,7 +68,7 @@ void test_borrowed_batch() {
 int main() {
   test_borrowed_batch();
   using Images=gtrader::runtime::ParallelJournalImagesV1;
-  char path[]="/tmp/gro2-images-XXXXXX";
+  char path[]="/tmp/journal-images-XXXXXX";
   const int fd=::mkstemp(path);
   assert(fd>=0 && ::unlink(path)==0);
   std::vector<std::uint8_t> contents(base+size);

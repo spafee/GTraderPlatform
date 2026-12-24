@@ -38,12 +38,7 @@ EXPECTED_WINDOWS = {
     "gtrader_risk_cancel_liability_test": {"ledger_api", "cancel_register", "cancel_transfer"},
     "gtrader_durable_risk_correction_test": {"correction_api"},
     "gtrader_preallocated_risk_oms_v1_test": {"correction_owner"},
-    "gtrader_grc2_commit_gate_v1_test": {
-        "correction_query", "correction_query_unbound"},
-    "gtrader_causal_recovery_v1_test": {"verified_correction_query"},
     "gtrader_cancel_owner_credential_v1_test": {"live_cancel_submit", "live_cancel_apply"},
-    "gtrader_grc2_route_outbox_v1_test": {
-        "live_correction_submit", "live_correction_complete", "live_correction_query"},
     "gtrader_current_retirement_view_test": {"baseline_v1_factory"},
     "gtrader_cumulative_baseline_format_v2_test": {"baseline_v2_factory"},
 }
@@ -172,10 +167,6 @@ def run(binary: Path, inject: bool, fixture_args: list[str], timed: bool = False
         expected_windows = EXPECTED_WINDOWS.get(binary.name)
         if expected_windows is None:
             raise TraceViolation(f"unknown fixture binary: {binary.name}")
-        live_fill = (binary.name == "gtrader_grc2_route_outbox_v1_test" and
-                     fixture_args[:1] == ["owner-loop-durable-fill"])
-        if live_fill:
-            expected_windows = {"live_fill_owner", "live_fill_query"}
         fixture_args = [str(binary), *fixture_args]
         if binary.name in {
             "gtrader_current_retirement_view_test",
@@ -184,22 +175,15 @@ def run(binary: Path, inject: bool, fixture_args: list[str], timed: bool = False
             fixture_args.append("--trace-owner-window")
         trace_filter = "trace=%file,%desc"
         journals = {
-            "gtrader_causal_recovery_v1_test": ("correction.gtc",),
             "gtrader_cancel_owner_credential_v1_test": ("cancel.grk", "cancel.omj"),
-            "gtrader_grc2_route_outbox_v1_test": ("group.gtc",),
         }.get(binary.name, ())
-        if live_fill:
-            journals = ("live-fill.grk", "live-fill.omj")
         timed_windows = {
             "gtrader_cancel_owner_credential_v1_test":
                 ("live_cancel_submit", ("cancel.grk", "cancel.omj")),
-            "gtrader_grc2_route_outbox_v1_test":
-                ("live_correction_complete", ("group.gtc", "group.grk", "group.omj")),
         }
-        timing = (("live_fill_owner", journals) if live_fill
-                  else timed_windows.get(binary.name))
+        timing = timed_windows.get(binary.name)
         if timed and (inject or timing is None):
-            raise TraceViolation("timing requires the positive live fill, cancel or correction fixture")
+            raise TraceViolation("timing requires the positive live cancel fixture")
         trace_options = []
         if journals:
             trace_filter += ",futex,clock_nanosleep,nanosleep,sched_yield,wait4,waitid"
@@ -219,7 +203,7 @@ def run(binary: Path, inject: bool, fixture_args: list[str], timed: bool = False
         owner_tid, violation = inspect(paths, expected_windows, timed)
         if journals:
             require_worker_journal_io(paths, owner_tid, journals,
-                                      require_write=binary.name != "gtrader_causal_recovery_v1_test",
+                                      require_write=True,
                                       timed=timed)
         if inject:
             if not violation or not is_injected_open(violation[1]):

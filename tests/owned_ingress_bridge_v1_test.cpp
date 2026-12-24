@@ -78,9 +78,6 @@ int main() {
   const auto manifest=execution_flow::DurableSourceManifestV1::recover(
       manifest_path);
   assert(registry.healthy() && manifest && manifest->matches(registry));
-  ems::DurableGrc1RouteOutboxV1 outbox(
-      dir/"routes.gro2",dir/"legacy.grc1");
-  assert(outbox.healthy());
 
   execution_projection::OwnedIngressBridgeV1 invalid(1);
   assert(!invalid.healthy());
@@ -96,7 +93,15 @@ int main() {
   assert(bridge.try_take().status==
          execution_projection::BridgeTakeStatusV1::Empty);
   execution_projection::BackgroundIngressResolverV1 owner_resolver(
-      outbox,*manifest,registry);
+      *manifest,registry);
+  // A journal ACK alone cannot bind an economic event to an in-memory order.
+  auto foreign=completions[0];
+  ++foreign.cut->stream.epoch;
+  assert(owner_resolver.resolve(foreign).status==execution_projection::ResolveStatusV1::Unavailable);
+  auto unbound=completions[0];
+  unbound.economic=true;
+  unbound.status=execution::AsyncIngressCompletionStatusV1::BusinessApplied;
+  assert(owner_resolver.resolve(unbound).status==execution_projection::ResolveStatusV1::Unavailable);
   const auto wrong_provenance=owner_resolver.resolve(completions[0]);
   assert(wrong_provenance.status==execution_projection::ResolveStatusV1::Resolved);
   assert(bridge.try_publish(wrong_provenance)==
@@ -104,7 +109,7 @@ int main() {
   std::atomic<bool> full{},drained{};
   std::thread producer([&] {
     execution_projection::BackgroundIngressResolverV1 resolver(
-        outbox,*manifest,registry);
+        *manifest,registry);
     assert(bridge.bind_producer()==
            execution_projection::BridgeBindStatusV1::Bound);
     assert(bridge.bind_producer()==
@@ -199,7 +204,7 @@ int main() {
     assert(revocation_bridge.bind_producer()==
            execution_projection::BridgeBindStatusV1::Bound);
     execution_projection::BackgroundIngressResolverV1 resolver(
-        outbox,*manifest,registry);
+        *manifest,registry);
     const auto generation=revocation_bridge.capture_authority_generation();
     assert(generation==1);
     captured_generation.store(generation,std::memory_order_release);
@@ -270,7 +275,7 @@ int main() {
     assert(overflow_bridge.bind_producer()==
            execution_projection::BridgeBindStatusV1::Bound);
     execution_projection::BackgroundIngressResolverV1 resolver(
-        outbox,*manifest,registry);
+        *manifest,registry);
     const auto generation=overflow_bridge.capture_authority_generation();
     const auto event=resolver.resolve(completions[0]);
     const auto second_event=resolver.resolve(completions[1]);
@@ -321,7 +326,7 @@ int main() {
     std::atomic<std::uint64_t> publish_total{};
     std::thread measured_producer([&] {
       execution_projection::BackgroundIngressResolverV1 resolver(
-          outbox,*manifest,registry);
+          *manifest,registry);
       const auto resolved=resolver.resolve(completions[2]);
       assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
       assert(measured.bind_producer()==execution_projection::BridgeBindStatusV1::Bound);

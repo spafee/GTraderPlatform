@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
@@ -17,9 +17,6 @@
 
 namespace gtrader::execution_projection {
 class OwnedIngressBridgeV1;
-class CausalRecoveryV1;
-class Grc2RouteOutboxV1;
-class Grc2CommitGateV1;
 
 // The verifier runs only on its owning storage thread. A production verifier
 // should be created there so its mutable Risk and OMS ledgers never cross
@@ -35,14 +32,11 @@ struct IngressAuthorityRevocationV1 {
   std::uint64_t authority_generation{};
 };
 
-// Immutable value copied from the storage side to the owner. Its route
-// binding is resolved from a persisted GRO2 V2 HandoffUnknown record.
+// Offline cancel and classification evidence. Live fills belong to memory execution.
 class ResolvedIngressEventV1 {
   friend class BackgroundIngressResolverV1;
-  friend class AsyncPartitionStorageOwnerV1;
   friend class AppliedIngressProjectionV1;
   friend class OwnedIngressBridgeV1;
-  friend class CausalRecoveryV1;
   execution::AsyncIngressCompletionV1 completion_{};
   std::optional<trading_sim::BoundTradeV1> trade_;
   std::optional<execution::ExecutionCorrectionV2> correction_;
@@ -71,14 +65,7 @@ struct ResolveIngressResultV1 {
   std::optional<ResolvedIngressEventV1> event;
 };
 
-// Construct and use only on a background storage thread that exclusively
-// owns the Outbox WAL. resolve() may check the file and must never be called
-// from the business owner or inside HotPathIoScopeV1.
 class BackgroundIngressResolverV1 {
-  friend class AsyncPartitionStorageOwnerV1;
-  friend class CausalRecoveryV1;
-  const ems::DurableGrc1RouteOutboxV1* outbox_{};
-  const Grc2RouteOutboxV1* grc2_outbox_{};
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   CancelEvidenceVerifierV1 cancel_verifier_;
@@ -87,39 +74,18 @@ class BackgroundIngressResolverV1 {
       const execution::AsyncIngressCompletionV1& completion,bool recovery) const;
   [[nodiscard]] ResolveIngressResultV1 resolve_recovered(
       const execution::AsyncIngressCompletionV1& completion) const;
-  [[nodiscard]] std::optional<trading_sim::BoundTradeV1> bind_candidate_trade(
-      const execution::TradeReportV1& report,
-      const execution::AsyncIngressSourceCutV1* witnessed_prefix=nullptr) const;
 public:
-  explicit BackgroundIngressResolverV1(
-      const ems::DurableGrc1RouteOutboxV1& outbox,
-      const execution_flow::DurableSourceManifestV1& manifest,
-      const execution_flow::DurableIngressSourceRegistry& registry,
-      CancelEvidenceVerifierV1 cancel_verifier={}) noexcept
-      :outbox_(&outbox),manifest_(manifest),registry_(registry),
-       cancel_verifier_(std::move(cancel_verifier)),
-       thread_(std::this_thread::get_id()) {}
   BackgroundIngressResolverV1(
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       CancelEvidenceVerifierV1 cancel_verifier={}) noexcept
-      :manifest_(manifest),registry_(registry),
-       cancel_verifier_(std::move(cancel_verifier)),
-       thread_(std::this_thread::get_id()) {}
-  BackgroundIngressResolverV1(
-      const Grc2RouteOutboxV1& outbox,
-      const execution_flow::DurableSourceManifestV1& manifest,
-      const execution_flow::DurableIngressSourceRegistry& registry,
-      CancelEvidenceVerifierV1 cancel_verifier={}) noexcept
-      :grc2_outbox_(&outbox),manifest_(manifest),registry_(registry),
-       cancel_verifier_(std::move(cancel_verifier)),
+      :manifest_(manifest),registry_(registry),cancel_verifier_(std::move(cancel_verifier)),
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;
 };
 
-// Observation of volatile state. It is not a durable checkpoint or a new
-// Outbox authorization cut; GRC2 must bind and verify it separately.
+// Volatile observation only. Never grants outbound authority.
 struct AppliedIngressCutV1 {
   execution::AsyncIngressSourceCutV1 source{};
   std::uint64_t generation{},issuer_id{};
@@ -135,12 +101,8 @@ struct ApplyIngressResultV1 {
   std::optional<AppliedIngressCutV1> cut;
 };
 
-// One owner-thread, single-source live cut. Startup with existing facts needs
-// interleaved GRC2 recovery before this component can authorize new work.
+// Offline single-source projection for cancellation and classification.
 class AppliedIngressProjectionV1 {
-  friend class CausalRecoveryV1;
-  friend class Grc2CommitGateV1;
-  friend class OwnerCausalExecutionLoopV1;
   trading_sim::PreallocatedRiskOmsV1& state_;
   execution::IngressStreamV1 stream_{};
   execution::IngressFileIdentityV1 file_{};

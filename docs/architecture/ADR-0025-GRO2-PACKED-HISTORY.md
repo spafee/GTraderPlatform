@@ -1,5 +1,7 @@
 # ADR 0025 · Exact verification of lossless GRO2 snapshots
 
+> 本文作为历史记录保留，相关实现与验收任务已退役。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+
 Proposed for offline simulation. Existing G2A1 and monolithic writers keep
 their exact read contracts. Local macOS and Linux files do not attest to
 the readability of unseen bytes. A tree, timestamp or file notification

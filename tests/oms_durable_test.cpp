@@ -32,6 +32,43 @@ int main() {
       ("gtrader-oms-crossing-"+std::to_string(::getpid())+".wal");
   std::filesystem::remove(crossing_path);
   {
+    // Written by 2429cd91 for tenant 1, reservation 6002, route 2, plan 9001.
+    constexpr unsigned char legacy[]={
+      0x4f,0x4d,0x4a,0x31,0x00,0x00,0x00,0x64,0x00,0x05,0x01,0x00,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x02,0xbd,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0a,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x00,0x07,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x63,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x14,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x97,0xef,0x5d,0x05,
+      0x43,0x4f,0x4d,0x54,0x4f,0x4d,0x4a,0x31,0x00,0x00,0x00,0x64,
+      0x00,0x09,0x13,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x46,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x02,0xbd,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x17,0x72,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x00,0x14,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x02,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x23,0x29,0x00,0x00,0x00,0x00,
+      0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+      0x7d,0xd4,0x1d,0x19,0x43,0x4f,0x4d,0x54,
+    };
+    std::ofstream out(crossing_path,std::ios::binary);
+    out.write(reinterpret_cast<const char*>(legacy),sizeof legacy);
+    out.close();
+    assert(out);
+  }
+  {
+    DurableReservationLedger oms(crossing_path,DurableReservationOpenMode::RecoverExisting);
+    assert(oms.healthy());
+    const auto choice=oms.external_route_choice(1,6002);
+    assert(choice && choice->kind==ExternalRouteKindV1::Gro2 && choice->plan_id==9001);
+    assert(oms.snapshot(1,701)->external==20);
+    assert(oms.reserve_crossing_external(71,1,701,1,6002,20,
+        ExternalRouteKindV1::Gro1,9002)==Status::ReservationExists);
+    assert(oms.external_route_choice(1,6002)==choice && oms.snapshot(1,701)->external==20);
+  }
+  std::filesystem::remove(crossing_path);
+  {
     DurableReservationLedger oms(crossing_path);
     assert(oms.add({1,701,1,10,7,99,20,Side::Buy})==Status::Ok);
     assert(oms.reserve_crossing_external(70,1,701,1,6002,20,
@@ -43,7 +80,7 @@ int main() {
     assert((choices && choices->size()==1 &&
            (*choices)[0]==ScopedExternalRouteChoiceV1{1,6002,*choice}));
     assert(oms.reserve_crossing_external(70,1,701,1,6002,20,
-        ExternalRouteKindV1::Gro2,9002)==Status::IdempotencyConflict);
+        ExternalRouteKindV1::Gro1,9002)==Status::IdempotencyConflict);
     assert(oms.snapshot(1,701)->external==20);
   }
   {
@@ -58,7 +95,7 @@ int main() {
     assert((choices && choices->size()==1 &&
            (*choices)[0]==ScopedExternalRouteChoiceV1{1,6002,*choice}));
     assert(oms.reserve_crossing_external(71,1,701,1,6002,20,
-        ExternalRouteKindV1::Gro2,9002)==Status::ReservationExists);
+        ExternalRouteKindV1::Gro1,9002)==Status::ReservationExists);
     assert(oms.snapshot(1,701)->external==20);
     assert(oms.crossing_route_progress_matches(1,6002,701,1,10,7,99,
         Side::Buy,20));
@@ -73,8 +110,11 @@ int main() {
   {
     DurableReservationLedger oms(race_path);
     assert(oms.add({1,801,1,10,7,99,20,Side::Buy})==Status::Ok);
+    assert(oms.reserve_crossing_external(82,1,801,1,7001,20,
+        ExternalRouteKindV1::Gro2,9102)==Status::Invalid);
+    assert(oms.snapshot(1,801)->external==0);
     std::atomic<bool> go{false};
-    Status gro1=Status::IoError,gro2=Status::IoError;
+    Status gro1=Status::IoError,competing=Status::IoError;
     std::thread first([&] {
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
       gro1=oms.reserve_crossing_external(80,1,801,1,7001,20,
@@ -82,16 +122,15 @@ int main() {
     });
     std::thread second([&] {
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-      gro2=oms.reserve_crossing_external(81,1,801,1,7001,20,
-          ExternalRouteKindV1::Gro2,9102);
+      competing=oms.reserve_crossing_external(81,1,801,1,7001,20,
+          ExternalRouteKindV1::Gro1,9102);
     });
     go.store(true,std::memory_order_release);
     first.join(); second.join();
-    assert((gro1==Status::Ok && gro2==Status::ReservationExists) ||
-           (gro2==Status::Ok && gro1==Status::ReservationExists));
+    assert((gro1==Status::Ok && competing==Status::ReservationExists) ||
+           (competing==Status::Ok && gro1==Status::ReservationExists));
     const auto choice=oms.external_route_choice(1,7001);
-    assert(choice && choice->kind==(gro1==Status::Ok ?
-        ExternalRouteKindV1::Gro1 : ExternalRouteKindV1::Gro2));
+    assert(choice && choice->plan_id==(gro1==Status::Ok ? 9101u : 9102u));
     assert(oms.snapshot(1,801)->external==20);
   }
   std::filesystem::remove(race_path);

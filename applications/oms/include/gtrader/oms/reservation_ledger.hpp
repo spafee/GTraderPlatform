@@ -213,6 +213,15 @@ public:
       std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
       std::uint64_t reservation,std::uint64_t lots,
       ExternalRouteKindV1 kind,std::uint64_t plan_id) {
+    if (kind!=ExternalRouteKindV1::Gro1) return Status::Invalid;
+    return replay_crossing_external(command_id,tenant,order,revision,reservation,lots,kind,plan_id);
+  }
+private:
+  // Only journal replay may reconstruct a retired choice. It cannot authorize a send.
+  Status replay_crossing_external(std::uint64_t command_id,
+      std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
+      std::uint64_t reservation,std::uint64_t lots,
+      ExternalRouteKindV1 kind,std::uint64_t plan_id) {
     std::lock_guard lock(mutex_);
     const Command cmd{command_id,tenant,19,order,revision,
         static_cast<std::uint64_t>(kind),plan_id,reservation,0,lots};
@@ -234,6 +243,7 @@ public:
                                     ExternalRouteChoiceV1{kind,plan_id});
     return done(cmd,Status::Ok);
   }
+public:
   [[nodiscard]] std::optional<ExternalRouteChoiceV1> external_route_choice(
       std::uint64_t tenant,std::uint64_t reservation) const {
     std::lock_guard lock(mutex_);

@@ -1,5 +1,7 @@
 # ADR-0004: Durable single-stream execution ingress journal
 
+> 本文涉及 GRO2 外发、存储门禁及全读专项的内容已失效。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+
 Status: **Proposed; simulation-only implementation on `feature/durable-execution-ingress-journal`.**
 
 ## Context

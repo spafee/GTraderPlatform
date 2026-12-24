@@ -96,13 +96,12 @@ def host_metadata() -> dict:
 
 def create_report(binary: Path, scenario: str, capacity: int,
                   iterations: int, warmup: int, runs: int) -> dict:
-    if not binary.is_file() or scenario not in ("bridge", "grc1_claim"):
+    if not binary.is_file() or scenario not in ("bridge",):
         raise ValueError("binary or scenario invalid")
     if capacity < 1 or iterations < 1 or warmup < 0 or runs < 1:
         raise ValueError("capacity, iterations and runs must be positive")
     fixture = binary.parent / (
-        "gtrader_owned_ingress_bridge_v1_test" if scenario == "bridge"
-        else "gtrader_durable_grc1_route_outbox_v1_test"
+        "gtrader_owned_ingress_bridge_v1_test"
     )
     if not fixture.is_file():
         raise ValueError(f"measured fixture binary is missing: {fixture}")
@@ -163,7 +162,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--scenario", required=True,
-                        choices=("bridge", "grc1_claim"))
+                        choices=("bridge",))
     parser.add_argument("--capacity", required=True, type=int)
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=2)

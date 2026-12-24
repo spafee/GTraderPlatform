@@ -370,18 +370,6 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
     std::vector<DurableCorrectionRecoveryLocationV1> corrections,
     std::vector<DurableFillAuthorizationV1> fills,
     std::vector<DurableCancelAuthorizationV1> cancels,bool grouped_recovery) {
-  std::function<bool(const trading_sim::Grc2FillIntentV1&)> matches_fill_intent;
-  if (!fills.empty())
-    matches_fill_intent=[fills](const trading_sim::Grc2FillIntentV1& intent) {
-      return std::any_of(fills.begin(),fills.end(),[&](const auto& fill) {
-        return fill.producer_sequence==intent.sequence &&
-            fill.source.event_id==intent.event_id &&
-            fill.oms_command_id==intent.oms_command_id;
-      });
-    };
-  const bool can_resume=(grouped_recovery && !cancels.empty()) ||
-      std::any_of(corrections.begin(),corrections.end(),
-      [](const auto& entry) { return entry.resume.has_value(); });
   auto factory=[&manifest,&registry,risk_path=std::move(risk_path),
           oms_path=std::move(oms_path),corrections=std::move(corrections),
           fills=std::move(fills),cancels=std::move(cancels),grouped_recovery](
@@ -732,7 +720,7 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
               opened->risk->validates_journal_prefix(prefix);
         },std::move(prepare_fill),std::move(apply_fill),std::move(verify_fill)};
   };
-  return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true,can_resume,std::move(matches_fill_intent));
+  return RecoveredEvidenceVerifiersFactoryV1(std::move(factory));
 }
 
 RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(

@@ -506,7 +506,7 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
 }
 
 int main(int argc,char** argv) {
-  if (argc!=6 || ::geteuid()!=0) return 2;
+  if (argc!=5 || ::geteuid()!=0) return 2;
   try {
     const auto user=static_cast<uid_t>(std::stoul(argv[1]));
     const auto group=static_cast<gid_t>(std::stoul(argv[2]));
@@ -534,21 +534,8 @@ int main(int argc,char** argv) {
     const bool okay=child>0 && ::waitpid(child,&status,0)==child &&
         WIFEXITED(status) && WEXITSTATUS(status)==0;
     if (!okay) { cleanup(); return 6; }
-    const pid_t route_child=::fork();
-    if (route_child==0) {
-      const auto paths=approval_paths(dir);
-      if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
-          ::setuid(user)!=0) _exit(11);
-      ::execl(argv[5],argv[5],"owner-common-ready",module.c_str(),
-          helper.c_str(),paths[0].c_str(),paths[1].c_str(),
-          paths[2].c_str(),static_cast<char*>(nullptr));
-      _exit(12);
-    }
-    const bool route_okay=route_child>0 &&
-        ::waitpid(route_child,&status,0)==route_child &&
-        WIFEXITED(status) && WEXITSTATUS(status)==0;
-    if (!route_okay || !publish_rollback_and_fence(dir)) {
-      cleanup(); return route_okay ? 8 : 11;
+    if (!publish_rollback_and_fence(dir)) {
+      cleanup(); return 8;
     }
     const pid_t worker_child=::fork();
     if (worker_child==0)
@@ -565,49 +552,7 @@ int main(int argc,char** argv) {
         ::waitpid(unresolved_child,&status,0)==unresolved_child &&
         WIFEXITED(status) && WEXITSTATUS(status)==0;
     if (!unresolved_okay) { cleanup(); return 17; }
-    const pid_t fenced_route_child=::fork();
-    if (fenced_route_child==0) {
-      auto paths=approval_paths(dir);
-      paths.push_back(dir/"four.gpa2");
-      const auto qd=dir/"data"/"quote.gqd";
-      const auto gqp=dir/"data"/"decision.gqp2";
-      const auto reference=dir/"data"/"reference.grf";
-      const auto fence=dir/"fence.gqf2";
-      if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
-          ::setuid(user)!=0) _exit(13);
-      ::execl(argv[5],argv[5],"owner-common-fenced",module.c_str(),
-          helper.c_str(),paths[0].c_str(),paths[1].c_str(),
-          paths[2].c_str(),paths[3].c_str(),qd.c_str(),gqp.c_str(),
-          reference.c_str(),fence.c_str(),static_cast<char*>(nullptr));
-      _exit(14);
-    }
-    const bool fenced_route_okay=fenced_route_child>0 &&
-        ::waitpid(fenced_route_child,&status,0)==fenced_route_child &&
-        WIFEXITED(status) && WEXITSTATUS(status)==0;
-    if (!fenced_route_okay) { cleanup(); return 12; }
     if (!publish_new_cycle(dir)) { cleanup(); return 18; }
-    const pid_t next_cycle_child=::fork();
-    if (next_cycle_child==0) {
-      auto paths=approval_paths(dir);
-      paths.push_back(dir/"four.gpa2");
-      paths.push_back(dir/"five.gpa2");
-      const auto qd=dir/"data"/"quote.gqd";
-      const auto gqp=dir/"data"/"decision.gqp2";
-      const auto reference=dir/"data"/"reference.grf";
-      const auto fence=dir/"fence.gqf2";
-      if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
-          ::setuid(user)!=0) _exit(19);
-      ::execl(argv[5],argv[5],"owner-common-fenced",module.c_str(),
-          helper.c_str(),paths[0].c_str(),paths[1].c_str(),
-          paths[2].c_str(),paths[3].c_str(),paths[4].c_str(),
-          qd.c_str(),gqp.c_str(),reference.c_str(),fence.c_str(),
-          static_cast<char*>(nullptr));
-      _exit(20);
-    }
-    const bool next_cycle_okay=next_cycle_child>0 &&
-        ::waitpid(next_cycle_child,&status,0)==next_cycle_child &&
-        WIFEXITED(status) && WEXITSTATUS(status)==0;
-    if (!next_cycle_okay) { cleanup(); return 20; }
     const pid_t fence_child=::fork();
     if (fence_child==0)
       _exit(verify_fence(user,group,dir) ? 0 : 9);

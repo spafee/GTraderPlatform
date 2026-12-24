@@ -26,7 +26,7 @@ def sample(p, mode, initial, start):
         require(p.poll() is None and time.monotonic()-start < 6, 'startup failed')
         for t in tasks.iterdir():
             name = (t/'comm').read_text().strip()
-            if name in ('gro2-source', 'gro2-receiver', 'gro2-generator'):
+            if name in ('mem-source', 'mem-receiver', 'mem-generator'):
                 roles[name[5:]] = int(t.name)
         time.sleep(.001)
     for role, tid in roles.items():

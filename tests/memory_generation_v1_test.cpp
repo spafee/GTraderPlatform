@@ -1327,7 +1327,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   // One-way publication. The worker cannot touch the venue or owner.
   std::thread generator;
   if (worker) generator=std::thread([&] {
-    label("gro2-generator");
+    label("mem-generator");
     for (Word i=0;i<n;++i) {
       await_change(for_generator,accepted,i,false);
       reports[i%depth]=generate(i);
@@ -1336,7 +1336,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
     }
   });
   std::thread receiver([&] {
-    label("gro2-receiver");
+    label("mem-receiver");
     assert(venue.bind_receiver(permit));
     bound.release();
     Word taken=0,replied=0;
@@ -1399,7 +1399,7 @@ void pipeline_day(InMemoryExecutionV1& owner,SimulatedCounterV1& venue,
   bound.acquire();
   const auto start=now()+20000000;
   std::thread source([&] {
-    label("gro2-source");
+    label("mem-source");
     for (Word j=0;j<n;++j) {
       const auto due=start+j*interval;
       std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(due)));

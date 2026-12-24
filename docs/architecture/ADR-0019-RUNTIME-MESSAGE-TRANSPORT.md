@@ -1,5 +1,7 @@
 # ADR-0019 Runtime message transport
 
+> 本文涉及 GRO2 外发、存储门禁及全读专项的内容已失效。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+
 Status: Accepted for offline development.
 
 Use the same versioned frame for in-process delivery and connected Unix and

@@ -200,7 +200,7 @@ CrossingRouteChoiceStatusV1 CrossingRouteOwnerV1::choose(
     CrossingRouteKindV1 kind,std::uint64_t plan_id) {
   std::lock_guard lock(operation_mutex_);
   if (!healthy_unlocked() || !tenant || !reservation || !plan_id ||
-      (kind!=CrossingRouteKindV1::Gro1 && kind!=CrossingRouteKindV1::Gro2))
+      kind!=CrossingRouteKindV1::Gro1)
     return CrossingRouteChoiceStatusV1::Unavailable;
   const auto key=std::pair{tenant,reservation};
   if (const auto found=choices_.find(key);found!=choices_.end())

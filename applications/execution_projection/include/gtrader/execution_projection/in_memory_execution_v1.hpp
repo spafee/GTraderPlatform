@@ -262,6 +262,7 @@ public:
     return result;
   }
 private:
+  friend class AsyncMemoryWriterV1;
   friend class MemorySidecarV1;
   friend class OfflineMirrorProbeV1;
   friend class GenerationIssuerV1;

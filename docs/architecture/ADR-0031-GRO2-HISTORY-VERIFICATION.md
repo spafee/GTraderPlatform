@@ -1,5 +1,7 @@
 # ADR 0031 · GRO2 封存历史的核验边界
 
+> 本文作为历史记录保留，相关实现与验收任务已退役。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+
 2026-12-21 · [#337](https://github.com/spafee/GTraderPlatform/issues/337) · 离线模拟
 
 ## 决策

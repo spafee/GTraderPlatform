@@ -376,7 +376,7 @@ int main(int argc,char* argv[]) {
     const auto route_witness=route_owner.capture(1,6002);
     assert(route_witness);
     assert(route_owner.choose(1,6002,ems::CrossingRouteKindV1::Gro2,71)==
-           ems::CrossingRouteChoiceStatusV1::Conflict);
+           ems::CrossingRouteChoiceStatusV1::Unavailable);
     assert(outbox.enqueue(70,residual,*admission,risk,oms,*manifest,
         registry,*sources,1001,1,6002)==
         ems::OutboxEnqueueStatusV1::Unavailable);
