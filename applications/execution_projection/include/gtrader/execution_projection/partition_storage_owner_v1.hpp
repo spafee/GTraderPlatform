@@ -1,5 +1,4 @@
 #pragma once
-#include <gtrader/execution_projection/route_storage_monitor_v1.hpp>
 
 #include <gtrader/execution_projection/route_storage_fault_v1.hpp>
 
@@ -131,8 +130,11 @@ struct PartitionRouteContinuationV1 {
   bool process_backend{};
   std::shared_ptr<RouteStorageFaultV1> storage_fault{};
   std::optional<RouteStartPermitV1> start_permit{};
-  // Local witnessed G2M2 experiment. All physical reads are mandatory.
+  // Local witnessed or full quorum G2M2 only. All physical reads are mandatory.
   bool parallel_history{};
+  // Local witnessed and G2W6 owners may defer cumulative refresh for the
+  // worker lifetime. Busy startup precedes permit consumption or token grant.
+  bool defer_baseline_refresh{};
 };
 
 struct PartitionRouteWiringV1 {

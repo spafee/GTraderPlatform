@@ -1,3 +1,5 @@
+#include <gtrader/runtime/journal_image_compare_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
@@ -354,7 +356,11 @@ bool valid_paths(const PartitionStorageConfigV1& config) {
       if (!required.empty() && (!retained->manifest || !retained->manifest->witness ||
           retained->manifest->witness->path!=required)) return false;
       const bool local_witness=!required.empty() && !retained->process_backend;
-      if (retained->parallel_history && (!local_witness || !retained->manifest ||
+      const bool reserved_writer=pinned && snapshot.quorum.reserved_append &&
+          !snapshot.quorum.archive_window_ms && retained->parallel_history;
+      if (retained->defer_baseline_refresh && !local_witness && !reserved_writer) return false;
+      const bool full_quorum=quorum && !snapshot.quorum.archive_window_ms;
+      if (retained->parallel_history && ((!local_witness && !full_quorum) || !retained->manifest ||
           !retained->manifest->initial.witnessed_tip || !snapshot.archive.packed_bytes))
         return false;
       if (local_witness!=retained->start_permit.has_value() ||
@@ -978,8 +984,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     }
   } propagate{storage_fault(),faulted_};
   try {
-    const auto* guarded=config_.route && config_.route->continuation &&
-        config_.route->continuation->start_permit ? &*config_.route->continuation : nullptr;
+    const auto* retained_route=config_.route && config_.route->continuation ?
+        &*config_.route->continuation : nullptr;
+    const auto* guarded=retained_route && retained_route->start_permit ? retained_route : nullptr;
     const auto reject_start=[&] {
       faulted_.store(true,std::memory_order_release);
       start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
@@ -987,12 +994,26 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
     };
     if (auto* signal=storage_fault()) {
-      if (!signal->observe()) return reject_start();
+      if (!signal->observe() || (signal->monitor_ &&
+          (!guarded || !signal->monitor_->matches(*guarded->start_permit)))) return reject_start();
       // A watch is only supported on the local witnessed archive it was
       // provisioned for. Reject other origins before consuming the permit.
       if (signal->watch_ && (!guarded || guarded->process_backend ||
           !signal->watch_->matches_replica(guarded->retirement.snapshot.archive)))
         return reject_start();
+    }
+    using Window=runtime::BaselineRefreshWindowV1;
+    std::optional<Window> window;
+    // The parent spans Ready, Claim and trade completion. Acquire before
+    // consuming a local permit or starting a quorum writer. Keep the window
+    // through child teardown, without changing the publication fence.
+    if (retained_route && retained_route->defer_baseline_refresh) {
+      window.emplace(Window::Use::Trading);
+      if (!window->acquired()) {
+        start_status_.store(PartitionStorageStartStatusV1::WriterBusy,std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
     }
     if (guarded && !consume_route_permit(*guarded)) return reject_start();
     FdGuard predecessor{::open(config_.grc1_path.c_str(),
@@ -1037,6 +1058,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
+#if defined(GTRADER_GRO2_PARALLEL_EVIDENCE)
+    std::optional<runtime::ParallelJournalImagesV1> owner_images;
+#endif
     // Match the child process's read granularity for a local witnessed
     // packed history. The worker owns the scratch across segment rotations.
     std::optional<ems::Gro2VerificationWorkspaceV1> verification_workspace;
@@ -1179,10 +1203,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (!latest) return std::nullopt;
       active_cut_path=std::move(selected.store.path);
       active_generation=selected.chain.sealed.size();
-      if (auto* signal=storage_fault(); signal && signal->watch_) {
+      if (auto* signal=storage_fault(); signal && signal->tracks_payloads()) {
         const auto& snapshot=selected.chain.retirement.snapshot;
         const auto& archive=snapshot.archive;
-        if (!signal->watch_->matches_replica(archive)) return std::nullopt;
+        if (!archive.packed_bytes || archive.segments.size()!=1 ||
+            (signal->watch_ && !signal->watch_->matches_replica(archive))) return std::nullopt;
         const auto& copy=archive.segments.front();
         const auto& src=archive.source;
         if (!signal->cover(snapshot.source_path,
@@ -1355,7 +1380,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (process_backend) {
         const auto& continuation=*wiring.continuation;
         const auto& manifest=*continuation.manifest;
-        auto store=std::make_unique<ems::Gro2ProcessStoreV1>(continuation.retirement,manifest);
+        auto store=std::make_unique<ems::Gro2ProcessStoreV1>(
+            continuation.retirement,manifest,continuation.parallel_history);
+#if defined(GTRADER_GRO2_PARALLEL_EVIDENCE)
+        // Start only after launching the separate storage process. Parallelize
+        // local evidence reads within one check, never across a write or RPC.
+        if (continuation.retirement.snapshot.quorum.reserved_append)
+          owner_images.emplace();
+#endif
         active_generation=store->generation();
         if (!next_retained_paths_valid(active_generation)) {
           unavailable();
@@ -1721,7 +1753,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto sealed=ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_);
       syncing_route_seal=false;
       if (!sealed) return false;
-      if (auto* signal=storage_fault(); signal && signal->watch_ &&
+      if (auto* signal=storage_fault(); signal && signal->tracks_payloads() &&
           !signal->cover(ems::gro2_continuation_path_v1(route.gro2_path,active_generation),
                          sealed->cut.active)) return false;
       if (config_.hooks.route_timing)
@@ -1886,39 +1918,36 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       return;
     }
     if (guarded && !approved_route_witness(*guarded)) return reject_start();
-    if (storage_fault() && !storage_fault()->observe()) return reject_start();
-    const auto startup=recovery_required ?
-        PartitionStorageStartStatusV1::RecoveryRequired :
-        PartitionStorageStartStatusV1::Ready;
-    {
-      std::unique_lock<std::mutex> lock;
-      if (auto* signal=storage_fault()) {
-        lock=std::unique_lock(signal->publication_);
-        if (signal->failed()) {
-          start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
-                              std::memory_order_release);
-          startup_done_.store(true,std::memory_order_release);
-          return;
-        }
-      }
-      start_status_.store(startup,std::memory_order_release);
-      ready_.store(!recovery_required,std::memory_order_release);
+    const auto publish_start=[&](PartitionStorageStartStatusV1 status) {
+      RouteStorageFaultV1::Publication publication(storage_fault());
+      if (!publication || faulted() || stop_requested_.load(std::memory_order_acquire))
+        return false;
+      start_status_.store(status,std::memory_order_release);
+      ready_.store(status==PartitionStorageStartStatusV1::Ready,std::memory_order_release);
       startup_done_.store(true,std::memory_order_release);
-    }
+      return true;
+    };
+    if (!publish_start(recovery_required ? PartitionStorageStartStatusV1::RecoveryRequired :
+                                           PartitionStorageStartStatusV1::Ready))
+      return reject_start();
     if (recovery_required) {
-      while (!faulted() && !stop_requested_.load(std::memory_order_acquire) &&
+      const auto recovery_current=[&] {
+        auto* signal=storage_fault();
+        return !faulted() && (!signal || signal->observe());
+      };
+      while (recovery_current() && !stop_requested_.load(std::memory_order_acquire) &&
              !recovery_activation_requested_.load(std::memory_order_acquire))
         std::this_thread::yield();
-      if (faulted() || stop_requested_.load(std::memory_order_acquire)) return;
+      if (!recovery_current() || stop_requested_.load(std::memory_order_acquire)) return;
       if (config_.hooks.recovery_validation_entered)
         config_.hooks.recovery_validation_entered->store(
             true,std::memory_order_release);
-      while (!faulted() && config_.hooks.pause_before_recovery_validation &&
+      while (recovery_current() && config_.hooks.pause_before_recovery_validation &&
              config_.hooks.pause_before_recovery_validation->load(
                  std::memory_order_acquire) &&
              !stop_requested_.load(std::memory_order_acquire))
         std::this_thread::yield();
-      if (faulted() || stop_requested_.load(std::memory_order_acquire)) return;
+      if (!recovery_current() || stop_requested_.load(std::memory_order_acquire)) return;
       if (!correction_authority_current()) {
         faulted_.store(true,std::memory_order_release);
         return;
@@ -2004,9 +2033,10 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         faulted_.store(true,std::memory_order_release);
         return;
       }
-      start_status_.store(PartitionStorageStartStatusV1::Ready,
-                          std::memory_order_release);
-      ready_.store(true,std::memory_order_release);
+      if (!publish_start(PartitionStorageStartStatusV1::Ready)) {
+        faulted_.store(true,std::memory_order_release);
+        return;
+      }
     }
     // A process-backed enqueue starts with Healthy and a claim starts with
     // Plan. Publication also starts with Plan under the fence. Each response
@@ -2539,14 +2569,10 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (route_timing)
         route_timing(config_.hooks.route_timing_context,request.kind,request.id,
             PartitionRouteTimingStageV1::CompletionPublishing);
-      if (signal && !signal->observe()) return;
       {
-        std::unique_lock<std::mutex> lock;
-        if (signal) {
-          lock=std::unique_lock(signal->publication_);
-          // stop() records the still-inflight request as unresolved.
-          if (signal->failed()) return;
-        }
+        RouteStorageFaultV1::Publication publication(signal);
+        // stop() records the still-inflight request as unresolved.
+        if (!publication) return;
         completion_tail_.store(completion_tail+1,std::memory_order_release);
       }
       if (publish_fill && config_.hooks.fill_completion_enqueued)

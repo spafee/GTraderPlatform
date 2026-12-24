@@ -61,6 +61,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #if defined(__APPLE__)
 #include <sys/random.h>
@@ -323,8 +324,14 @@ bool g_compare_memory{};
 std::size_t g_soak_active_segment_frames=1;
 std::size_t g_soak_history_pairs=1;
 std::size_t g_soak_archive_frames=1;
+bool g_checked_monitor{},g_timer_monitor{},g_revoke_offer{};
+enum class QueuedEvent { None, Source, Replica, Seal, Mirror };
+QueuedEvent g_queued_event{};
+bool g_seal_timeout{},g_track_soak{},g_monitor_seal{},g_monitor_lease{},g_monitor_stall{},g_monitor_completion{},g_monitor_soak{},g_external_monitor{},g_monitor_loss{},g_monitor_event{},g_monitor_recovery{};
 bool g_local_storage_fault{};
 bool g_local_owner_crash{};
+bool g_defer_refresh{},g_storage_trace{};
+std::atomic<unsigned> g_last_storage_kind{},g_last_storage_stage{};
 bool g_tip_soak{},g_storage_phases{},g_parallel_history{};
 bool g_protected_fault{},g_sealed_fault{},g_protected_soak{};
 bool g_packed_history{},g_varied_history{},g_soak_witness{},g_soak_process{};
@@ -592,6 +599,13 @@ void owner_causal_execution_flow(
             last_tick==Tick::Stopped,static_cast<int>(last_tick),
             static_cast<long long>(elapsed.count()),
             execution_projection::detail::grc2_acquiring_fence.load());
+        if (g_storage_trace) {
+          const auto reads=ems::gro2_archive_progress_v1();
+          std::fprintf(stderr,"last storage kind=%u stage=%u archive_bytes=%llu validation_ns=%llu\n",
+              g_last_storage_kind.load(),g_last_storage_stage.load(),
+              static_cast<unsigned long long>(reads.archive_bytes_returned),
+              static_cast<unsigned long long>(reads.archive_validation_ns));
+        }
         std::fflush(stderr);
       };
       const auto stopped=wait_for<bool>([&]() -> std::optional<bool> {
@@ -4393,7 +4407,8 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
   const auto manifest=ems::publish_gro2_continuation_manifest_v1(
       manifest_path,*retired,*initial,witness_path);
   assert(manifest && manifest->witness.has_value()==g_soak_witness);
-  if (g_soak_witness) assert(std::filesystem::file_size(witness_path)==232);
+  if (g_soak_witness) assert(std::filesystem::file_size(witness_path)==
+      (g_soak_quorum && g_soak_quorum->reserved_append ? 264u : 232u));
   return {*retired,{}, {},*manifest};
 }
 
@@ -4414,6 +4429,10 @@ void verify_active_archive_checks(const ems::Gro2SplitSnapshotV1& source,
   if (source.quorum.archive_window_ms) {
     assert(reads.tiered_checks==checks && !reads.archive_compare_bytes);
   } else {
+    if (reads.archive_compare_bytes!=checks*source.archive.packed_bytes)
+      std::fprintf(stderr,"archive expected=%llu actual=%llu packed=%llu\n",
+          static_cast<unsigned long long>(checks),static_cast<unsigned long long>(reads.archive_compare_bytes),
+          static_cast<unsigned long long>(source.archive.packed_bytes));
     assert(!reads.tiered_checks && !reads.audit_runs && !reads.audit_payload_bytes &&
            reads.archive_compare_bytes==checks*source.archive.packed_bytes &&
            reads.archive_bytes_returned>=reads.archive_compare_bytes);
@@ -4612,7 +4631,7 @@ void verify_process_witness_before_gateway(
   const auto snapshot=[&] {
     std::array<std::vector<char>,files.size()> bytes;
     for (std::size_t i=0;i<files.size();++i) {
-      if (active && (i==3 || i==5)) assert(!std::filesystem::exists(files[i]));
+      if ((active || g_monitor_completion || g_seal_timeout) && (i==3 || i==5)) assert(!std::filesystem::exists(files[i]));
       else bytes[i]=read_fixture_bytes(files[i]);
     }
     return bytes;
@@ -4639,6 +4658,153 @@ void verify_process_witness_before_gateway(
            read_fixture_bytes(history.start_permit->path)==initial);
   }
 #endif
+  int control[2]{-1,-1},ack[2]{-1,-1};
+  pid_t provider=-1;
+  if (g_external_monitor) {
+    {
+      auto pending=RouteStorageMonitorV1::create(*history.start_permit);
+      assert(pending.receiver && pending.reporter);
+      const int held=::open(history.start_permit->path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+      assert(held>=0 && ::flock(held,LOCK_SH|LOCK_NB)==0);
+      assert(!pending.reporter->report());
+      assert(::close(held)==0 && pending.reporter->report());
+      auto vetoed=config;
+      vetoed.route->continuation->storage_fault=
+          std::make_shared<RouteStorageFaultV1>(std::move(pending.receiver));
+      ExecutionRecoveryFixture denied(vetoed,registry,manifest,2);
+      assert(denied.storage.start()==PartitionStorageStartStatusV1::SourceUnavailable &&
+             denied.storage.faulted() && std::filesystem::file_size(history.start_permit->path)==48);
+    }
+    if (g_checked_monitor) {
+      auto unpaired=RouteStorageMonitorV1::checked_tracking(
+          *history.start_permit,source,std::chrono::milliseconds(750),std::chrono::milliseconds(40));
+      assert(unpaired.receiver && unpaired.reporter);
+      RouteStorageFaultV1 missing(std::move(unpaired.receiver));
+      assert(missing.failed());
+    }
+    auto channel=g_checked_monitor ? RouteStorageMonitorV1::checked_tracking(
+        *history.start_permit,source,std::chrono::milliseconds(750),std::chrono::milliseconds(40)) :
+        g_monitor_seal ? RouteStorageMonitorV1::tracking(
+        *history.start_permit,source,std::chrono::milliseconds(750)) :
+        RouteStorageMonitorV1::create(*history.start_permit,
+        std::chrono::milliseconds(g_monitor_stall ? 500 : 0));
+    assert(channel.receiver && channel.reporter);
+    auto wrong=*history.start_permit;
+    assert(channel.receiver->matches(wrong));
+    ++wrong.serial;
+    assert(!channel.receiver->matches(wrong));
+    wrong=*history.start_permit;
+    wrong.approved_witness.back()^=1;
+    assert(!channel.receiver->matches(wrong));
+    const auto& archive=source.archive;
+    const auto& copy=archive.segments.front();
+    const ems::Gro2PrefixCutV1 original{archive.source.device,archive.source.inode,
+        archive.packed_bytes,copy.sha256};
+    const auto mirror=history.start_permit->path.parent_path()/"monitor-prefix";
+    std::optional<ems::Gro2ProtectedPayloadV1> protected_copy;
+    if (g_monitor_event) {
+      const ems::Gro2PrefixCutV1 replica{copy.file.device,copy.file.inode,archive.packed_bytes,copy.sha256};
+      protected_copy=g_monitor_seal ?
+          ems::publish_gro2_protected_payload_v1(archive.path/"0.gro2",replica,mirror) :
+          ems::publish_gro2_protected_payload_v1(source.source_path,original,mirror);
+      assert(protected_copy);
+    }
+    assert(::pipe(control)==0 && ::pipe(ack)==0);
+    provider=::fork();
+    assert(provider>=0);
+    if (!provider) {
+      channel.receiver.reset();
+      ::close(control[1]);
+      ::close(ack[0]);
+      char command{};
+      if (g_monitor_seal) {
+        if (!channel.reporter->arm(*protected_copy) || ::write(ack[1],"R",1)!=1) ::_exit(10);
+        const auto veto=wait_for<bool>([&]() -> std::optional<bool> {
+          if (g_checked_monitor) {
+            pollfd cmd{control[0],POLLIN,0};
+            if (::poll(&cmd,1,0)==1) {
+              if (g_queued_event!=QueuedEvent::None) {
+                // Stay alive but do not poll the provider watch again until
+                // the owner has independently refused publication.
+                if (channel.reporter->registered()!=3 ||
+                    ::read(control[0],&command,1)!=1 || command!='V' ||
+                    ::write(ack[1],"A",1)!=1 ||
+                    ::read(control[0],&command,1)!=1 || command!='Q') ::_exit(18);
+                ::_exit(!channel.reporter->renew() && channel.reporter->report() ? 0 : 19);
+              }
+              if (g_revoke_offer) {
+                // Owner already has the reply and holds the shared fence.
+                // Veto now, confirm drainage only after its refusal.
+                if (channel.reporter->registered()!=3 ||
+                    ::read(control[0],&command,1)!=1 || command!='V' ||
+                    channel.reporter->report() || ::write(ack[1],"A",1)!=1 ||
+                    ::read(control[0],&command,1)!=1 || command!='Q') ::_exit(16);
+                ::_exit(channel.reporter->report() ? 0 : 17);
+              }
+              // The provider is still responsive and has seen the new seal.
+              // Hold only the next reply until publication has been refused.
+              const auto count=channel.reporter->checks();
+              if (channel.reporter->registered()!=3 || count<3 ||
+                  ::read(control[0],&command,1)!=1 || command!='V' ||
+                  !channel.reporter->renew() || ::write(ack[1],"A",1)!=1 ||
+                  ::read(control[0],&command,1)!=1 || command!='Q') ::_exit(14);
+              // The lease is still live. A late reply must not revive the owner.
+              ::_exit(channel.reporter->renew() && channel.reporter->checks()==count+1 ? 0 : 15);
+            }
+          }
+          if (g_seal_timeout && channel.reporter->registered()==2) {
+            // Alive and holding all descriptors, but no acknowledgement
+            // for the next seal. Resume only after isolation.
+            if (::read(control[0],&command,1)!=1 || command!='Q') ::_exit(12);
+            ::_exit(channel.reporter->renew() || channel.reporter->registered()!=2 ? 13 : 0);
+          }
+          if (!channel.reporter->renew()) return true;
+          return {};
+        });
+        if (!veto || channel.reporter->registered()!=3) ::_exit(11);
+      } else if (g_monitor_event) {
+        auto watch=ems::Gro2PayloadWatchV1::bind(*protected_copy,original);
+        if (!watch || !watch->cover(source.source_path,original) ||
+            ::write(ack[1],"R",1)!=1) ::_exit(4);
+        const auto event=wait_for<bool>([&]() -> std::optional<bool> {
+          if (!watch->unchanged()) return true;
+          return {};
+        });
+        if (!event) ::_exit(5);
+      } else {
+        if (g_monitor_stall) {
+          pollfd commands{control[0],POLLIN,0};
+          while (::poll(&commands,1,25)==0) if (!channel.reporter->renew()) ::_exit(8);
+        }
+        if (::read(control[0],&command,1)!=1 || command!='V') ::_exit(6);
+      }
+      if (g_monitor_stall) {
+        if (::write(ack[1],"A",1)!=1 || ::read(control[0],&command,1)!=1 || command!='Q')
+          ::_exit(7);
+        ::_exit(channel.reporter->renew() ? 9 : 0);
+      }
+      if (!channel.reporter->report() || !channel.reporter->report() ||
+          ::write(ack[1],"A",1)!=1) ::_exit(2);
+      // Remain alive until the owner observes the veto.
+      ::_exit(::read(control[0],&command,1)==1 && command=='Q' ? 0 : 3);
+    }
+    channel.reporter.reset();
+    assert(::close(control[0])==0 && ::close(ack[1])==0);
+    if (g_monitor_event) {
+      char confirm{};
+      assert(::read(ack[0],&confirm,1)==1 && confirm=='R');
+    }
+    if (g_checked_monitor) {
+      // The local kernel queue belongs to the owner process, not the child.
+      auto watch=ems::Gro2PayloadWatchV1::bind(*protected_copy,protected_copy->origin);
+      assert(watch);
+      config.route->continuation->storage_fault=
+          std::make_shared<RouteStorageFaultV1>(std::move(channel.receiver),std::move(watch));
+    } else {
+      config.route->continuation->storage_fault=
+          std::make_shared<RouteStorageFaultV1>(std::move(channel.receiver));
+    }
+  }
   int crash_pipe[2]{-1,-1};
   if (g_local_owner_crash) {
     // Reject wrong or inaccessible permits before touching the route. Each
@@ -4745,6 +4911,36 @@ void verify_process_witness_before_gateway(
       auto restart=config;
       restart.hooks={};
       restart.route->continuation->start_permit=fresh;
+      if (g_monitor_recovery) {
+        auto channel=RouteStorageMonitorV1::create(fresh);
+        assert(channel.receiver && channel.reporter);
+        auto signal=std::make_shared<RouteStorageFaultV1>(std::move(channel.receiver));
+        restart.route->continuation->storage_fault=signal;
+        std::atomic<bool> hold{true},validating{};
+        restart.hooks.pause_before_recovery_validation=&hold;
+        restart.hooks.recovery_validation_entered=&validating;
+        ExecutionRecoveryFixture interrupted(restart,registry,manifest,2);
+        std::thread revoke([&] {
+          assert(wait_for<bool>([&]() -> std::optional<bool> {
+            if (validating.load(std::memory_order_acquire)) return true;
+            return {};
+          }));
+          assert(channel.reporter->report());
+          const auto veto=wait_for<bool>([&]() -> std::optional<bool> {
+            if (signal->failed()) return true;
+            return {};
+          });
+          hold.store(false,std::memory_order_release);
+          assert(veto && *veto);
+        });
+        assert(interrupted.recovery.recover()!=CausalRecoveryStatusV1::Ready);
+        revoke.join();
+        interrupted.storage.stop();
+        assert(interrupted.storage.faulted() && !interrupted.storage.owner_ready() &&
+               !interrupted.claims.pending() && snapshot()==before);
+        reject([&](auto& r) { r.start_permit=fresh; },Start::SourceUnavailable);
+        return;
+      }
       restart.route->continuation->storage_fault=std::make_shared<RouteStorageFaultV1>();
       ExecutionRecoveryFixture recovered(restart,registry,manifest,2);
       std::atomic<bool> paused{true};
@@ -4782,6 +4978,20 @@ void verify_process_witness_before_gateway(
     config.hooks.pause_before_gateway_publish=&pause_publication;
   if ((!locked && !waiting) || g_fence_wait==FenceWait::NotifyOnly)
     config.hooks.gateway_publication_entered=&entered;
+  RouteStorageMonitorV1::Channel completion;
+  if (g_monitor_completion) {
+    completion=RouteStorageMonitorV1::create(*history.start_permit);
+    assert(completion.receiver && completion.reporter);
+    config.route->continuation->storage_fault=
+        std::make_shared<RouteStorageFaultV1>(std::move(completion.receiver));
+    config.hooks.route_timing_context=completion.reporter.get();
+    config.hooks.route_timing=[](void* opaque,PartitionStorageRequestKindV1 kind,
+        std::uint64_t,PartitionRouteTimingStageV1 stage) noexcept {
+      if (kind==PartitionStorageRequestKindV1::RouteReady &&
+          stage==PartitionRouteTimingStageV1::CompletionPublishing)
+        assert(static_cast<RouteStorageMonitorV1::Reporter*>(opaque)->report());
+    };
+  }
   const auto retained=[&] {
     ExecutionRecoveryFixture data(config,registry,manifest,2);
     gateway_sim::AsyncSimulatedGatewayV1 gateway(
@@ -4807,11 +5017,55 @@ void verify_process_witness_before_gateway(
     ems::reset_gro2_read_metrics_v1();
     assert(data.storage.try_submit_route_ready(plan,*applied.route_permit,0,session)==
            Submit::Accepted);
+    if (g_monitor_completion) {
+      const auto veto=wait_for<bool>([&]() -> std::optional<bool> {
+        if (data.storage.try_poll()) return false;
+        if (history.storage_fault->failed()) return true;
+        return {};
+      });
+      assert(veto && *veto && data.storage.faulted() && !data.storage.owner_ready());
+      data.storage.stop();
+      gateway.stop();
+      const auto pending=data.storage.unresolved();
+      assert(!data.storage.try_poll() && !data.claims.pending() && !gateway.try_poll() &&
+             pending.size()==1 && pending.front().kind==PartitionStorageRequestKindV1::RouteReady &&
+             pending.front().request_id==plan &&
+             std::filesystem::file_size(files[4])==frame_bytes);
+      return snapshot();
+    }
     const auto ready=take();
     assert(ready && ready->status==Done::RouteReady);
     // The reporting thread can revoke authority while the publisher waits.
     std::optional<runtime::RetirementPublicationFenceV1> fence;
     if (waiting) fence.emplace();
+    if (g_seal_timeout) {
+      const auto before=snapshot();
+      assert(data.storage.try_submit_route_claim(plan,*applied.route_permit,0,session)==
+             Submit::Accepted);
+      const auto veto=wait_for<bool>([&]() -> std::optional<bool> {
+        if (data.claims.pending() || data.storage.try_poll() || entered.load()) return false;
+        if (history.storage_fault->failed()) return true;
+        return {};
+      });
+      assert(veto && *veto && data.storage.faulted() && !data.storage.owner_ready());
+      data.storage.stop();
+      gateway.stop();
+      const auto metrics=ems::gro2_read_metrics_v1();
+      const auto pending=data.storage.unresolved();
+      assert(!metrics.manifest_commits && metrics.witness_syncs==(source.quorum.reserved_append ? 2u : 1u) &&
+             pending.size()==1 && pending.front().kind==PartitionStorageRequestKindV1::RouteClaim &&
+             pending.front().request_id==plan && snapshot()==before &&
+             !data.claims.pending() && !data.storage.try_poll() && !gateway.try_poll());
+      int status{};
+      assert(::waitpid(provider,&status,WNOHANG)==0 &&
+             ::write(control[1],"Q",1)==1 && ::waitpid(provider,&status,0)==provider &&
+             WIFEXITED(status) && WEXITSTATUS(status)==0);
+      assert(::close(control[1])==0 && ::close(ack[0])==0);
+#if defined(__APPLE__)
+      assert(::chflags((history.start_permit->path.parent_path()/"monitor-prefix").c_str(),0)==0);
+#endif
+      return before;
+    }
     assert(data.storage.try_submit_route_claim(plan,*applied.route_permit,0,session)==
            Submit::Accepted);
     if (active) {
@@ -4830,7 +5084,7 @@ void verify_process_witness_before_gateway(
       }));
       const auto counts=ems::gro2_read_metrics_v1();
       assert(counts.process_requests==requests && counts.quorum_transactions==transactions &&
-             counts.witness_syncs==(reservation ? 1u : 2u) && !counts.manifest_commits &&
+             counts.witness_syncs==(reservation ? 1u : 2u)*(source.quorum.reserved_append ? 2u : 1u) && !counts.manifest_commits &&
              !data.storage.try_poll() && !data.claims.pending() && !gateway.try_poll());
       // Each append performs three WAL checks in its single request.
       verify_active_archive_checks(source,counts,requests+(reservation ? 2u : 4u));
@@ -4903,7 +5157,88 @@ void verify_process_witness_before_gateway(
                ::write(crash_pipe[1],&marker,1)==1);
         for (;;) ::pause();
       }
-      if (g_protected_fault) {
+      if (g_external_monitor) {
+        int status{};
+        if (g_monitor_loss) {
+          assert(::kill(provider,SIGKILL)==0 && ::waitpid(provider,&status,0)==provider &&
+                 WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+        } else {
+          char confirm{};
+          if (g_monitor_event) {
+            pollfd pending{ack[0],POLLIN,0};
+            assert(::poll(&pending,1,0)==0);
+            if (g_checked_monitor) {
+              if (g_revoke_offer) {
+                using Pause=execution_projection::detail::AdmissionPause;
+                auto& pause=execution_projection::detail::admission_pause;
+                pause.store(Pause::Requested);
+                pause_publication.store(false,std::memory_order_release);
+                assert(wait_for<bool>([&]() -> std::optional<bool> {
+                  if (pause.load()==Pause::Entered) return true;
+                  return {};
+                }));
+              }
+              assert(::write(control[1],"V",1)==1);
+            } else if (g_monitor_seal) {
+              const int fd=::open(files[4].c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+              std::uint8_t byte{};
+              assert(fd>=0 && ::pread(fd,&byte,1,0)==1 && ::pwrite(fd,&byte,1,0)==1 &&
+                     ::fsync(fd)==0 && ::close(fd)==0);
+            } else {
+              // The file is read-only throughout. Restore all permissions
+              // before releasing the paused gateway. The child alone watches it.
+              struct stat info{};
+              assert(::lstat(source.source_path.c_str(),&info)==0 && (info.st_mode&0777)==0400);
+              assert(::chmod(source.source_path.c_str(),0000)==0 &&
+                     ::chmod(source.source_path.c_str(),0400)==0);
+            }
+          } else assert(::write(control[1],"V",1)==1);
+          assert(::read(ack[0],&confirm,1)==1 && confirm=='A');
+          if (g_queued_event!=QueuedEvent::None) {
+            assert(::waitpid(provider,&status,WNOHANG)==0 && !history.storage_fault->failed());
+            if (g_queued_event==QueuedEvent::Seal) {
+              const int fd=::open(files[4].c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+              std::uint8_t byte{};
+              assert(fd>=0 && ::pread(fd,&byte,1,0)==1 && ::pwrite(fd,&byte,1,0)==1 &&
+                     ::fsync(fd)==0 && ::close(fd)==0);
+            } else if (g_queued_event==QueuedEvent::Mirror) {
+#if defined(__APPLE__)
+              const auto path=history.start_permit->path.parent_path()/"monitor-prefix";
+              assert(::chflags(path.c_str(),0)==0 && ::chflags(path.c_str(),UF_IMMUTABLE)==0);
+#endif
+            } else {
+              const auto path=g_queued_event==QueuedEvent::Source ?
+                  source.source_path : source.archive.path/"0.gro2";
+              struct stat st{};
+              assert(::stat(path.c_str(),&st)==0 && (st.st_mode&0777)==0400 &&
+                     ::chmod(path.c_str(),0000)==0 && ::chmod(path.c_str(),0400)==0);
+            }
+            assert(!history.storage_fault->failed() && snapshot()==before);
+          }
+          if (g_revoke_offer)
+            execution_projection::detail::admission_pause.store(
+                execution_projection::detail::AdmissionPause::Off);
+          if (g_monitor_stall) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(650));
+            assert(::waitpid(provider,&status,WNOHANG)==0);
+          }
+        }
+        pause_publication.store(false,std::memory_order_release);
+        const auto denied=wait_for<bool>([&]() -> std::optional<bool> {
+          if (data.claims.pending() || data.storage.try_poll()) return false;
+          if (history.storage_fault->failed()) return true;
+          return {};
+        });
+        assert(denied && *denied && !data.claims.pending());
+        if (!g_monitor_loss)
+          assert(::write(control[1],"Q",1)==1 && ::waitpid(provider,&status,0)==provider &&
+                 WIFEXITED(status) && WEXITSTATUS(status)==0);
+        assert(::close(control[1])==0 && ::close(ack[0])==0);
+#if defined(__APPLE__)
+        if (g_monitor_event)
+          assert(::chflags((history.start_permit->path.parent_path()/"monitor-prefix").c_str(),0)==0);
+#endif
+      } else if (g_protected_fault) {
 #if defined(__APPLE__)
         // An actual file event, with matching final flags and contents.
         // No manual signal and no damage to the transaction files.
@@ -4946,7 +5281,7 @@ void verify_process_witness_before_gateway(
       return before;
     }
     assert(metrics.process_requests && metrics.manifest_commits==1 &&
-           metrics.witness_syncs==3 && !data.storage.try_poll() &&
+           metrics.witness_syncs==(source.quorum.reserved_append ? 5u : 3u) && !data.storage.try_poll() &&
            data.claims.pending()==0 && !gateway.try_poll());
     const auto durable=snapshot();
     if (g_soak_quorum) {
@@ -5067,7 +5402,41 @@ struct RouteRequestTiming {
   RouteClock::time_point owner_start,owner_end,published,dequeued;
   RouteClock::time_point sync_start,sync_end,completed,observed;
 };
+// Single serialized fixture. The storage worker records both endpoints,
+// and the observer reads the result only after the completion handoff.
+struct WorkerSlice {
+  using Number=unsigned long long;
+  Number cpu{},bytes{},validation{};
+  std::array<Number,6> work{};
+
+  void mark(bool finish) noexcept {
+    timespec time{};
+    assert(::clock_gettime(CLOCK_THREAD_CPUTIME_ID,&time)==0);
+    const auto stamp=static_cast<Number>(time.tv_sec)*1000000000ULL+time.tv_nsec;
+    const auto reads=ems::gro2_archive_progress_v1();
+    const std::array<Number,6> current{reads.requests,reads.service_ns,reads.observe_ns,
+                                       reads.prepare_ns,reads.commit_ns,reads.observations};
+    if (finish) {
+      for (std::size_t i=0;i<work.size();++i) {
+        assert(current[i]>=work[i]);
+        work[i]=current[i]-work[i];
+      }
+      assert(cpu<=stamp && bytes<=reads.archive_bytes_returned &&
+             validation<=reads.archive_validation_ns);
+      cpu=stamp-cpu;
+      bytes=reads.archive_bytes_returned-bytes;
+      validation=reads.archive_validation_ns-validation;
+    } else {
+      work=current;
+      cpu=stamp;
+      bytes=reads.archive_bytes_returned;
+      validation=reads.archive_validation_ns;
+    }
+  }
+};
 struct RouteRotationCounter {
+  std::vector<std::array<WorkerSlice,4>> trace;
+  std::array<std::size_t,4> next{};
   std::atomic<std::size_t> started{},finished{};
   std::vector<RouteRequestTiming> ready,claim;
   // The serialized fixture sends one command and one fill per pair.
@@ -5088,7 +5457,7 @@ struct RouteRotationCounter {
     }
   } command,fill;
   explicit RouteRotationCounter(std::size_t pairs)
-      :ready(pairs),claim(pairs),command(pairs),fill(pairs) {}
+      :trace(g_storage_trace ? pairs : 0),ready(pairs),claim(pairs),command(pairs),fill(pairs) {}
   static void observe(void* context,
       execution_projection::PartitionStorageRequestKindV1 kind,
       std::uint64_t id,
@@ -5102,6 +5471,19 @@ struct RouteRotationCounter {
     } else if (stage==Stage::RotationFinished) {
       self.finished.fetch_add(1,std::memory_order_relaxed);
       return;
+    }
+    // The non-economic bootstrap precedes the measured command pairs.
+    if (kind==Kind::NonEconomicIngress) return;
+    if (g_storage_trace && (stage==Stage::RequestDequeued || stage==Stage::CompletionPublishing)) {
+      const auto lane=kind==Kind::CausalCommand ? 0U : kind==Kind::RouteReady ? 1U :
+          kind==Kind::RouteClaim ? 2U : 3U;
+      assert(lane!=3 || kind==Kind::EconomicIngress);
+      const bool finish=stage==Stage::CompletionPublishing;
+      g_last_storage_kind.store(static_cast<unsigned>(kind));
+      g_last_storage_stage.store(static_cast<unsigned>(stage));
+      auto& index=self.next[lane];
+      self.trace.at(index)[lane].mark(finish);
+      if (finish) ++index;
     }
     if (kind==Kind::CausalCommand) return self.command.record(stage);
     if (kind==Kind::EconomicIngress) return self.fill.record(stage);
@@ -5773,25 +6155,30 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     if (g_packed_history) config.route->gro2_path=dir/"packed"/"routes.gro2";
     config.route->continuation=create_soak_route_history(
         config.route->gro2_path,g_soak_active_segment_frames);
-    if (g_soak_process) config.route->continuation->process_backend=true;
+    if (g_soak_process) {
+      config.route->continuation->process_backend=true;
+      config.route->continuation->parallel_history=g_parallel_history;
+      config.route->continuation->defer_baseline_refresh=g_defer_refresh;
+    }
+    pid_t monitor_pid=-1;
+    int monitor_link=-1;
     if (g_soak_witness && !g_soak_process) {
       auto& history=*config.route->continuation;
       history.parallel_history=g_parallel_history;
+      history.defer_baseline_refresh=g_defer_refresh;
       history.storage_fault=std::make_shared<execution_projection::RouteStorageFaultV1>();
       const auto& receipt=*history.manifest;
       const auto guard=dir/"supervisor";
       assert(std::filesystem::create_directory(guard));
+      std::optional<ems::Gro2ProtectedPayloadV1> mirror;
       if (g_protected_fault || g_protected_soak) {
         const auto& archive=history.retirement.snapshot.archive;
         const auto& copy=archive.segments.at(0);
         const ems::Gro2PrefixCutV1 physical{copy.file.device,copy.file.inode,
                                            archive.packed_bytes,copy.sha256};
-        const auto receipt=ems::publish_gro2_protected_payload_v1(
+        mirror=ems::publish_gro2_protected_payload_v1(
             archive.path/"0.gro2",physical,guard/"prefix");
-        assert(receipt);
-        history.storage_fault=std::make_shared<execution_projection::RouteStorageFaultV1>(
-            ems::Gro2PayloadWatchV1::bind(*receipt,physical));
-        assert(!history.storage_fault->failed());
+        assert(mirror);
       }
       const auto permit=guard/"start";
       const int fd=::open(permit.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
@@ -5808,6 +6195,72 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       history.start_permit=execution_projection::RouteStartPermitV1{permit,
           {static_cast<std::uint64_t>(info.st_dev),info.st_ino},17};
       std::copy(approved.begin(),approved.end(),history.start_permit->approved_witness.begin());
+      if (mirror) {
+        auto watch=ems::Gro2PayloadWatchV1::bind(*mirror,mirror->origin);
+        assert(watch);
+        using Signal=execution_projection::RouteStorageFaultV1;
+        if (g_monitor_soak) {
+          using Monitor=execution_projection::RouteStorageMonitorV1;
+          auto channel=g_checked_monitor ? Monitor::checked_tracking(*history.start_permit,
+              history.retirement.snapshot,std::chrono::milliseconds(750),std::chrono::milliseconds(40)) :
+              g_track_soak ? Monitor::tracking(*history.start_permit,
+              history.retirement.snapshot,std::chrono::milliseconds(750)) :
+              Monitor::create(*history.start_permit,
+              std::chrono::milliseconds(g_monitor_lease ? 750 : 0));
+          assert(channel.receiver && channel.reporter);
+          int sockets[2];
+          assert(::socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
+          monitor_pid=::fork();
+          assert(monitor_pid>=0);
+          if (!monitor_pid) {
+            channel.receiver.reset();
+            ::close(sockets[0]);
+            const auto& snapshot=history.retirement.snapshot;
+            const auto& archive=snapshot.archive;
+            const ems::Gro2PrefixCutV1 original{archive.source.device,archive.source.inode,
+                archive.packed_bytes,archive.segments.front().sha256};
+            std::unique_ptr<ems::Gro2PayloadWatchV1> peer;
+            if (g_track_soak) {
+              if (!channel.reporter->arm(*mirror)) ::_exit(2);
+            } else {
+              peer=ems::Gro2PayloadWatchV1::bind(*mirror,mirror->origin);
+              if (!peer || !peer->cover(snapshot.source_path,original) ||
+                  !peer->cover(archive.path/"0.gro2",mirror->origin)) ::_exit(2);
+            }
+            if (::write(sockets[1],"R",1)!=1) ::_exit(2);
+            pollfd control{sockets[1],POLLIN,0};
+            for (;;) {
+              const bool wake=g_checked_monitor && !g_timer_monitor;
+              const auto event=::poll(&control,1,wake ? 0 : 1);
+              if (event<0 || (wake && !event &&
+                  !channel.reporter->wait_for_request(std::chrono::milliseconds(1))) ||
+                  (peer && !peer->unchanged()) ||
+                  (g_monitor_lease && !channel.reporter->renew())) {
+                (void)channel.reporter->report();
+                ::_exit(3);
+              }
+              if (event) {
+                char cmd{};
+                if (g_checked_monitor) {
+                  const auto count=channel.reporter->checks();
+                  std::fprintf(stderr,"publication checks %llu\n",
+                      static_cast<unsigned long long>(count));
+                  if (count!=5*g_persistent_worker_pairs+3) ::_exit(6);
+                }
+                if (g_track_soak && channel.reporter->registered()!=
+                    2+(2*g_persistent_worker_pairs-1)/g_soak_active_segment_frames) ::_exit(5);
+                ::_exit(::read(sockets[1],&cmd,1)==1 && cmd=='Q' ? 0 : 4);
+              }
+            }
+          }
+          channel.reporter.reset();
+          monitor_link=sockets[0];
+          char ready{};
+          assert(::close(sockets[1])==0 && ::read(monitor_link,&ready,1)==1 && ready=='R');
+          history.storage_fault=std::make_shared<Signal>(std::move(channel.receiver),std::move(watch));
+        } else history.storage_fault=std::make_shared<Signal>(std::move(watch));
+        assert(!history.storage_fault->failed());
+      }
     }
     if (process_fault) {
       const auto verify=fault_before_ingress ? verify_quorum_fault_before_ingress_completion :
@@ -5820,6 +6273,20 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     config.hooks.time_all_storage_requests=g_storage_phases;
     config.hooks.route_timing_context=&rotation_counter;
     config.hooks.route_timing=&RouteRotationCounter::observe;
+    if (g_defer_refresh) {
+      using Window=runtime::BaselineRefreshWindowV1;
+      const Window busy(Window::Use::Refresh);
+      assert(busy.acquired());
+      auto& retained=*config.route->continuation;
+      const auto& untouched=retained.process_backend ? retained.manifest->witness->path :
+          retained.start_permit->path;
+      const auto initial=read_fixture_bytes(untouched);
+      ExecutionRecoveryFixture denied(config,registry,*manifest,
+          g_persistent_worker_pairs,4*g_persistent_worker_pairs,g_persistent_worker_pairs);
+      assert(denied.storage.start()==execution_projection::PartitionStorageStartStatusV1::WriterBusy &&
+             !denied.storage.faulted() && !denied.storage.owner_ready() && !denied.claims.pending() &&
+             read_fixture_bytes(untouched)==initial);
+    }
     ExecutionRecoveryFixture fixture(config,registry,*manifest,
         g_persistent_worker_pairs,4*g_persistent_worker_pairs,
         g_persistent_worker_pairs);
@@ -5873,14 +6340,27 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             const bool tiered=g_soak_quorum->archive_window_ms!=0;
             const auto rotations=completed>1 && (2*completed-2)%g_soak_active_segment_frames==0;
             const auto requests=(tiered ? 14u : 16u)+2u*(completed==1)+5u*rotations;
+            const bool reserved=g_soak_quorum->reserved_append;
+            // G2W6 rechecks the committed empty generation before installing
+            // its successor, in addition to the worker's final observation.
+            const auto extra=reserved && rotations ? 1u : 0u;
             assert(reads.manifest_commits==rotations && reads.process_requests==requests &&
-                   reads.quorum_transactions==requests+4+2*rotations && reads.active_ready_reads==9);
+                   reads.quorum_transactions==requests+4+2*rotations+extra && reads.active_ready_reads==9);
+            // Parallel handoff compares both copies against the rehashed
+            // prefix in the initial lease, in addition to later full checks.
+            const auto rotation_checks=g_parallel_history ? 25u : 24u;
             verify_active_archive_checks(continuation.retirement.snapshot,reads,
-                                         tiered ? 15u : 17u+21u*rotations);
-            assert(reads.quorum_phases[0].calls==requests &&
+                                         tiered ? 15u : 17u+rotation_checks*rotations);
+            assert(reads.quorum_phases[0].calls==requests+extra+(reserved ? 2u : 0u) &&
                    reads.quorum_phases[1].calls==2u+rotations &&
-                   reads.quorum_phases[2].calls==2u+rotations &&
+                   reads.quorum_phases[2].calls==(reserved ? 0u : 2u)+rotations &&
                    reads.quorum_phases[3].calls==0);
+          }
+          std::uint64_t rotation_total{};
+          for (const auto ns:reads.rotation_ns) {
+            assert((ns>0)==(g_soak_process && reads.manifest_commits>0));
+            assert(ns<=reads.process_service_ns-rotation_total);
+            rotation_total+=ns;
           }
           std::uint64_t phase_calls{},phase_time{};
           for (const auto& phase:reads.quorum_phases) {
@@ -5916,7 +6396,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             assert(reads.witness_checks>0 &&
                    reads.witness_bytes_returned/232>=reads.witness_checks &&
                    reads.witness_bytes_returned<=reads.bytes_returned &&
-                   reads.witness_syncs==2+reads.manifest_commits);
+                   reads.witness_syncs==(g_soak_quorum && g_soak_quorum->reserved_append ? 4u : 2u)+reads.manifest_commits);
           } else {
             assert(!reads.witness_checks && !reads.witness_bytes_returned && !reads.witness_syncs);
           }
@@ -5929,6 +6409,39 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           const auto between=ns(claim.published-ready.completed);
           const auto after_claim=timing.completed_ns-ns(claim.completed-timing.origin);
           assert(before_ready>=0 && between>=0 && after_claim>=0);
+          if (g_storage_trace) {
+            const auto& slices=rotation_counter.trace.at(completed-1);
+            std::fprintf(stdout,"{\"type\":\"storage_trace\",\"completed_pairs\":%zu",completed);
+            auto remaining=reads.archive_bytes_returned;
+            std::array<WorkerSlice::Number,6> outside{
+                reads.process_requests,reads.process_service_ns,reads.quorum_phases[0].ns,
+                reads.quorum_phases[1].ns,reads.quorum_phases[2].ns,reads.quorum_phases[0].calls};
+            const auto emit=[&](const char* key,const RouteRequestTiming& span,const WorkerSlice& sample) {
+              assert(sample.bytes<=remaining);
+              remaining-=sample.bytes;
+              if (g_soak_quorum) {
+                auto& w=sample.work;
+                for (std::size_t i=0;i<w.size();++i) {
+                  assert(w[i]<=outside[i]);
+                  outside[i]-=w[i];
+                }
+                assert(w[2]+w[3]+w[4]<=w[1]);
+                std::fprintf(stdout,",\"%s_worker\":[%llu,%llu,%llu,%llu,%llu,%llu]",key,
+                    w[0],w[1],w[2],w[3],w[4],w[5]);
+              }
+              std::fprintf(stdout,",\"%s\":[%lld,%llu,%llu,%llu]",key,
+                  static_cast<long long>(ns(span.completed-span.dequeued)),
+                  sample.cpu,sample.bytes,sample.validation);
+            };
+            emit("command",rotation_counter.command.samples.at(completed-1),slices[0]);
+            emit("ready",ready,slices[1]);
+            emit("claim",claim,slices[2]);
+            emit("fill",rotation_counter.fill.samples.at(completed-1),slices[3]);
+            if (g_soak_quorum)
+              std::fprintf(stdout,",\"outside_worker\":[%llu,%llu,%llu,%llu,%llu,%llu]",
+                  outside[0],outside[1],outside[2],outside[3],outside[4],outside[5]);
+            std::fprintf(stdout,",\"outside_bytes\":%llu}\n",static_cast<unsigned long long>(remaining));
+          }
           if (g_storage_phases) {
             const auto split_interval=[&](const RouteRequestTiming& span,
                                           std::int64_t start,std::int64_t end) {
@@ -5981,6 +6494,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_commit_calls\":%llu,\"gro2_commit_ns\":%llu,"
               "\"gro2_other_calls\":%llu,\"gro2_other_ns\":%llu,"
               "\"gro2_process_roundtrip_ns\":%llu,\"gro2_process_service_ns\":%llu,"
+              "\"gro2_rotate_seal_ns\":%llu,"
+              "\"gro2_rotate_release_ns\":%llu,"
+              "\"gro2_rotate_recover_ns\":%llu,"
+              "\"gro2_rotate_stage_ns\":%llu,"
+              "\"gro2_rotate_commit_ns\":%llu,"
+              "\"gro2_rotate_bind_ns\":%llu,"
+              "\"gro2_rotate_confirm_ns\":%llu,"
               "\"manifest_commits\":%llu,"
               "\"manifest_precheck_ns\":%llu,"
               "\"manifest_encode_write_ns\":%llu,"
@@ -6048,6 +6568,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.quorum_phases[3].ns),
               static_cast<unsigned long long>(reads.process_roundtrip_ns),
               static_cast<unsigned long long>(reads.process_service_ns),
+              static_cast<unsigned long long>(reads.rotation_ns[0]),
+              static_cast<unsigned long long>(reads.rotation_ns[1]),
+              static_cast<unsigned long long>(reads.rotation_ns[2]),
+              static_cast<unsigned long long>(reads.rotation_ns[3]),
+              static_cast<unsigned long long>(reads.rotation_ns[4]),
+              static_cast<unsigned long long>(reads.rotation_ns[5]),
+              static_cast<unsigned long long>(reads.rotation_ns[6]),
               static_cast<unsigned long long>(reads.manifest_commits),
               static_cast<unsigned long long>(reads.manifest_precheck_ns),
               static_cast<unsigned long long>(reads.manifest_encode_write_ns),
@@ -6077,6 +6604,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(fixture.storage.owner_ready());
     fixture.storage.stop();
     measured_gateway.stop();
+    if (g_monitor_soak) {
+      int status{};
+      assert(monitor_pid>0 && ::write(monitor_link,"Q",1)==1 && ::close(monitor_link)==0 &&
+             ::waitpid(monitor_pid,&status,0)==monitor_pid && WIFEXITED(status) &&
+             WEXITSTATUS(status)==0);
+    }
     const auto expected_rotations=(2*g_persistent_worker_pairs-1)/
         g_soak_active_segment_frames;
     assert(fixture.storage.unresolved().empty() &&
@@ -6094,7 +6627,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       // Verify the retained generation through the storage child first,
       // then release its writer lock before the independent cold audit.
       {
-        ems::Gro2ProcessStoreV1 audit(retained.retirement,*retained.manifest);
+        ems::Gro2ProcessStoreV1 audit(retained.retirement,*retained.manifest,retained.parallel_history);
         assert(audit.healthy() && audit.retained() && audit.generation()==expected_rotations);
       }
       selected=ems::Gro2ContinuationManifestV1::audit_quorum_v1(
@@ -6398,10 +6931,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                second_handoffs.load(std::memory_order_acquire)==1);
       }
     }
+    // Time only the final settlement reconstruction. Earlier journal repair,
+    // fencing and the first accepted post-restart order have different boundaries.
+    const auto snapshot_begin=RouteClock::now();
     const auto recovered=owner_group_crash_load ?
         recover_settlement_snapshot(config,registry,*manifest,2,{},1,0,false,{},
             RestartCommandCut::BothCompleted,{},0,4) :
         recover_settlement_snapshot(config,registry,*manifest,2,replay_commands);
+    const auto snapshot_duration=RouteClock::now()-snapshot_begin;
     if (owner_group_crash_load) {
       assert(recovered && recovered->source_cut().sequence==1 &&
              recovered->fills().empty());
@@ -6466,6 +7003,15 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           "gro2_torn_tail_bytes=1 recovered_fills=%zu\n",
           HostGroupCrashCut::kLoadQuoteRecords,quotes_before.size(),
           read_routes().size(),HostGroupCrashCut::kLoadRouteHistoryPairs,
+          recovered->fills().size());
+    }
+    if ((owner_group_execution_recovery && retained_continuation) ||
+        owner_group_crash_load || rotation_crash) {
+      std::fprintf(stderr,
+          "gro2_settlement_reconstruction scenario=%s snapshot_ns=%lld fills=%zu\n",
+          rotation_crash ? "rotation" : owner_group_crash_load ? "torn_tail" : "retained",
+          static_cast<long long>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(snapshot_duration).count()),
           recovered->fills().size());
     }
     std::filesystem::remove_all(dir);
@@ -8721,25 +9267,47 @@ int main(int argc,char** argv) {
     std::filesystem::remove_all(dir);
     return 0;
   }
+  const bool reserved_ingress=mode=="owner-loop-reserved-fault-before-ingress-completion";
+  const bool reserved_fault=reserved_ingress || mode=="owner-loop-reserved-fault-before-gateway";
+  const bool parallel_ingress=reserved_ingress || mode=="owner-loop-quorum-readers-fault-before-ingress-completion";
+  const bool parallel_fault=reserved_fault || parallel_ingress || mode=="owner-loop-quorum-readers-fault-before-gateway";
   const bool tiered_ingress=mode=="owner-loop-tiered-fault-before-ingress-completion";
-  const bool ingress_fault=mode=="owner-loop-quorum-fault-before-ingress-completion" ||
+  const bool ingress_fault=parallel_ingress || mode=="owner-loop-quorum-tip-fault-before-ingress-completion" ||
+                           mode=="owner-loop-quorum-fault-before-ingress-completion" ||
                            tiered_ingress;
   const bool tiered_fault=mode=="owner-loop-tiered-fault-before-gateway" || tiered_ingress;
-  const bool quorum_fault=mode=="owner-loop-quorum-fault-before-gateway" ||
+  const bool quorum_fault=parallel_fault || mode=="owner-loop-quorum-tip-fault-before-gateway" ||
+                          mode=="owner-loop-quorum-fault-before-gateway" ||
                           tiered_fault || ingress_fault;
-  g_parallel_history=mode=="owner-loop-readers-crash" || mode=="owner-loop-readers-event";
-  g_tip_soak=g_parallel_history || mode=="owner-loop-tip-crash" || mode=="owner-loop-tip-event";
-  g_local_owner_crash=mode=="owner-loop-local-owner-crash" ||
+  g_monitor_loss=mode=="owner-loop-monitor-loss";
+  g_seal_timeout=mode=="owner-loop-monitor-seal-timeout";
+  if (mode=="owner-loop-monitor-queued-source") g_queued_event=QueuedEvent::Source;
+  if (mode=="owner-loop-monitor-queued-replica") g_queued_event=QueuedEvent::Replica;
+  if (mode=="owner-loop-monitor-queued-seal") g_queued_event=QueuedEvent::Seal;
+  if (mode=="owner-loop-monitor-queued-mirror") g_queued_event=QueuedEvent::Mirror;
+  g_revoke_offer=g_queued_event!=QueuedEvent::None || mode=="owner-loop-monitor-revoke-offer";
+  g_checked_monitor=g_revoke_offer || mode=="owner-loop-monitor-check-timeout";
+  g_monitor_seal=g_checked_monitor || g_seal_timeout || mode=="owner-loop-monitor-seal";
+  g_monitor_event=g_monitor_seal || mode=="owner-loop-monitor-event";
+  g_monitor_completion=mode=="owner-loop-monitor-completion";
+  g_monitor_recovery=mode=="owner-loop-monitor-recovery";
+  g_monitor_stall=mode=="owner-loop-monitor-stall";
+  g_external_monitor=g_monitor_stall || g_monitor_event || g_monitor_loss || mode=="owner-loop-monitor-report";
+  g_parallel_history=parallel_fault || g_monitor_completion || g_monitor_recovery || g_external_monitor || mode=="owner-loop-readers-crash" || mode=="owner-loop-readers-event";
+  g_tip_soak=mode=="owner-loop-quorum-tip-fault-before-ingress-completion" ||
+      mode=="owner-loop-quorum-tip-fault-before-gateway" || g_parallel_history || mode=="owner-loop-tip-crash" || mode=="owner-loop-tip-event";
+  g_local_owner_crash=g_monitor_recovery || mode=="owner-loop-local-owner-crash" ||
       mode=="owner-loop-tip-crash" || mode=="owner-loop-readers-crash";
   g_sealed_fault=mode=="owner-loop-sealed-event" ||
       mode=="owner-loop-tip-event" || mode=="owner-loop-readers-event";
   g_protected_fault=g_sealed_fault || mode=="owner-loop-protected-fault";
-  g_local_storage_fault=g_local_owner_crash || g_protected_fault || mode=="owner-loop-local-storage-fault";
+  g_local_storage_fault=g_monitor_completion || g_external_monitor || g_local_owner_crash || g_protected_fault || mode=="owner-loop-local-storage-fault";
   if (mode=="owner-loop-process-witness-before-gateway" || quorum_fault || g_local_storage_fault) {
     // Each injection requires a fresh quorum namespace with the same policy.
     const auto configure_fault=[&] {
       if (argc!=4) return 2;
       if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
+      g_soak_quorum->reserved_append=reserved_fault;
       if (tiered_fault) g_soak_quorum->archive_window_ms=5000;
       assert(g_soak_quorum->archive_window_ms==(tiered_fault ? 5000u : 0u));
       return 0;
@@ -8818,18 +9386,36 @@ int main(int argc,char** argv) {
       g_soak_archive_frames=128;
       if (argc>=7) {
         const std::string_view frames=argv[6];
-        g_storage_phases=frames=="packed-varied-tip-phases";
-        g_parallel_history=frames=="packed-varied-readers";
-        g_tip_soak=g_parallel_history || g_storage_phases || frames=="packed-varied-tip";
-        g_protected_soak=frames=="packed-varied-protected";
+        g_defer_refresh=frames=="packed-varied-window";
+        g_storage_trace=g_defer_refresh || frames=="packed-varied-lease-trace" || frames=="packed-varied-readers-trace";
+        g_storage_phases=g_storage_trace || frames=="packed-varied-tip-phases";
+        g_timer_monitor=frames=="packed-varied-timer-monitor";
+        g_checked_monitor=g_timer_monitor || frames=="packed-varied-checked-monitor";
+        g_track_soak=g_checked_monitor || frames=="packed-varied-seal-monitor" || frames=="packed-varied-tracked-window";
+        if (frames=="packed-varied-tracked-window") {
+          g_defer_refresh=true;
+          g_storage_trace=g_storage_phases=true;
+        }
+        g_monitor_lease=g_track_soak || frames=="packed-varied-lease" || frames=="packed-varied-lease-trace";
+        g_monitor_soak=g_monitor_lease || frames=="packed-varied-monitor";
+        const bool reserved_window=frames=="packed-varied-reserved-window";
+        const bool trace_reserved=frames=="packed-varied-reserved-trace";
+        const bool reserved=reserved_window || trace_reserved || frames=="packed-varied-reserved";
+        if (trace_reserved || reserved_window) g_storage_trace=g_storage_phases=true;
+        if (reserved_window) g_defer_refresh=true;
+        const bool quorum_readers=reserved || frames=="packed-varied-quorum-readers";
+        g_parallel_history=quorum_readers || g_monitor_soak || g_storage_trace || frames=="packed-varied-readers";
+        g_tip_soak=frames=="packed-varied-quorum-tip" || g_parallel_history || g_storage_phases || frames=="packed-varied-tip";
+        g_protected_soak=g_monitor_soak || frames=="packed-varied-protected";
 #if !defined(__APPLE__)
         if (g_protected_soak) return 77;
 #endif
         const bool tiered=frames=="packed-varied-tiered";
-        const bool quorum=frames=="packed-varied-quorum" || tiered;
+        const bool quorum=quorum_readers || frames=="packed-varied-quorum-tip" || frames=="packed-varied-quorum" || tiered;
         if (quorum!=(argc==9)) return 2;
         if (quorum) {
           if (const auto status=configure_soak_quorum(argv[7],argv[8])) return status;
+          g_soak_quorum->reserved_append=reserved;
           if (tiered) g_soak_quorum->archive_window_ms=5000;
         }
         g_soak_process=frames=="packed-varied-process" || quorum;

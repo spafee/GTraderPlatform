@@ -852,13 +852,8 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh_impl(
     if (!matches_active_unknown() || !verified) return ems::Gro2ClaimStatusV1::Unavailable;
   } else if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
   if (process_store_ && !process_store_->publication_current()) return ems::Gro2ClaimStatusV1::IoError;
-  if (signal && !signal->observe()) return ems::Gro2ClaimStatusV1::IoError;
-  // Serialize only the final handoff. No callbacks or file I/O under this lock.
-  std::unique_lock<std::mutex> lock;
-  if (signal) {
-    lock=std::unique_lock(signal->publication_);
-    if (signal->failed()) return ems::Gro2ClaimStatusV1::IoError;
-  }
+  RouteStorageFaultV1::Publication storage_publication(signal);
+  if (!storage_publication) return ems::Gro2ClaimStatusV1::IoError;
   gateway_queue.publish_reserved();
   return ems::Gro2ClaimStatusV1::Claimed;
 }

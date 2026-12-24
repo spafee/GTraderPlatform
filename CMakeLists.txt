@@ -544,6 +544,14 @@ target_link_libraries(gtrader_execution_projection_sim PUBLIC
   gtrader_memory_execution_sim
   gtrader_gateway_sim gtrader_execution_ingress gtrader_execution_flow
   gtrader_trading_sim)
+if(APPLE)
+  option(GTRADER_GRO2_PARALLEL_EVIDENCE
+    "Experiment with parallel full reads of local evidence on macOS G2W6 owners" OFF)
+  if(GTRADER_GRO2_PARALLEL_EVIDENCE)
+    target_compile_definitions(gtrader_execution_projection_sim PRIVATE
+      GTRADER_GRO2_PARALLEL_EVIDENCE)
+  endif()
+endif()
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_execution_projection_sim PRIVATE
     GTRADER_GRO2_IO_METRICS_TESTING)
@@ -789,6 +797,11 @@ if(BUILD_TESTING)
   add_test(NAME gro2_tip_crash_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-tip-crash)
   set_tests_properties(gro2_tip_crash_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  foreach(scenario IN ITEMS report loss recovery completion stall)
+    add_test(NAME gro2_monitor_${scenario}_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-monitor-${scenario})
+    set_tests_properties(gro2_monitor_${scenario}_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endforeach()
   add_test(NAME gro2_readers_crash_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-readers-crash)
   set_tests_properties(gro2_readers_crash_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
@@ -796,6 +809,29 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-local-storage-fault)
   set_tests_properties(gro2_local_storage_fault_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   if(APPLE)
+    add_test(NAME gro2_monitor_checked_rotations_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-soak 2 20 32 41527 packed-varied-checked-monitor)
+    set_tests_properties(gro2_monitor_checked_rotations_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    foreach(payload IN ITEMS source replica seal mirror)
+      add_test(NAME gro2_monitor_queued_${payload}_v1
+        COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-monitor-queued-${payload})
+      set_tests_properties(gro2_monitor_queued_${payload}_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endforeach()
+    add_test(NAME gro2_monitor_revoke_offer_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-monitor-revoke-offer)
+    set_tests_properties(gro2_monitor_revoke_offer_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME gro2_monitor_check_timeout_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-monitor-check-timeout)
+    set_tests_properties(gro2_monitor_check_timeout_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME gro2_monitor_seal_timeout_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-monitor-seal-timeout)
+    set_tests_properties(gro2_monitor_seal_timeout_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME gro2_monitor_seal_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-monitor-seal)
+    set_tests_properties(gro2_monitor_seal_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME gro2_monitor_event_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-monitor-event)
+    set_tests_properties(gro2_monitor_event_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_test(NAME gro2_tip_event_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-tip-event)
     set_tests_properties(gro2_tip_event_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
@@ -973,6 +1009,13 @@ if(BUILD_TESTING)
   # These tests deliberately request conflicting windows for this OS user.
   # Keep unrelated baseline fixtures outside the pair of coordinated processes.
   set_tests_properties(baseline_refresh_window_v1 PROPERTIES RUN_SERIAL TRUE TIMEOUT 30)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME gro2_refresh_admission_v1 COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/gro2_refresh_admission_v1_test.py"
+      "$<TARGET_FILE:gtrader_cumulative_baseline_format_v2_test>"
+      "$<TARGET_FILE:gtrader_grc2_route_outbox_v1_test>")
+    set_tests_properties(gro2_refresh_admission_v1 PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+  endif()
   add_test(NAME cumulative_baseline_format_v2
     COMMAND gtrader_cumulative_baseline_format_v2_test)
   add_test(NAME cumulative_baseline_v9_reservation
