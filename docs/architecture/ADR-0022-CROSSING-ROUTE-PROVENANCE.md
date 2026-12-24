@@ -1,5 +1,7 @@
 # ADR-0022: Durable route provenance for offline Crossing recovery
 
+> 本文涉及 GRO2 外发、存储门禁及全读专项的内容已失效。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+
 **Status:** Offline implementation verified with fixtures
 **Date:** 2026-12-04
 **Scope:** Issue #5, Crossing, OMS, Risk, EMS/GRO1/GRO2, Ingress, Position and Settlement

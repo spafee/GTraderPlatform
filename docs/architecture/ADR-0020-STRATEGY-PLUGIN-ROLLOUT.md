@@ -1,5 +1,7 @@
 # ADR-0020 Strategy plugin ABI and staged rollout
 
+> 本文涉及 GRO2 外发、存储门禁及全读专项的内容已失效。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+
 Status: Accepted for offline development.
 
 A Strategy plugin evaluates a validated quote and returns a candidate bit.
