@@ -1,5 +1,7 @@
 # GTraderPlatform
 
+> [ADR 0038](docs/architecture/ADR-0038-ORDER-CAPACITY.md) 更新容量约束，默认 50 万个活跃槽位。旧的固定事件上限已取消。
+
 > [ADR 0037](docs/architecture/ADR-0037-CONTINUOUS-MEMORY.md) 支持多账户、多策略、多合约连续接单，同一账户共享预占额度。
 
 > [ADR 0036](docs/architecture/ADR-0036-MEMORY-BUSINESS-GROUP.md) 更新插件、交叉撮合余量、跨日更正与分组恢复的离线迁移范围。旧账本仍然隔离。

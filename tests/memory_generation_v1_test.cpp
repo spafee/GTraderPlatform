@@ -543,18 +543,57 @@ void delivered_windows() {
   assert(std::filesystem::file_size(log)==damaged);
   std::filesystem::remove_all(root);
 }
-// The ninth working order cannot force the live table to grow. Closing a
+void large_checkpoint() {
+  char directory[]="/tmp/gt-large-cut-XXXXXX";
+  assert(::mkdtemp(directory));
+  const Path root(directory),log=root/"issuer";
+  const Supervisor::Policy policy{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      301,1,3311,10,1,86,100,902,802,301,1000000,100,99};
+  Issuer issuer(log,policy,Open::Bootstrap,0,1);
+  for (Word i=0;i<300;++i) {
+    auto w=issuer.issue();
+    assert(w);
+    auto rows=observed(*w);
+    rows.pop_back();
+    const auto file=root/std::to_string(i);
+    {
+      MemorySidecarV1 store(file,w->scope,Mode::CreateNew);
+      assert(store.append(rows.front()));
+    }
+    assert(issuer.reconcile({*w,0,3300-11*i,i+1,true,true},true,rows,file));
+  }
+  auto cp=issuer.checkpoint();
+  assert(cp && cp->working.size()==300);
+  std::array<std::uint8_t,32> digest{};
+  const std::array<std::uint8_t,1> sample{1};
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(sample,digest)) {
+    assert(!issuer.retire(*cp) && issuer.ready() && issuer.checkpoint()==cp);
+    std::filesystem::remove_all(root);
+    return;
+  }
+  assert(issuer.retire(*cp));
+  auto wrong=*cp;
+  ++wrong.available;
+  assert(!Issuer(log,policy,Open::Continue,0,2,&wrong).ready());
+  Issuer next(log,policy,Open::Continue,0,3,&*cp);
+  assert(next.ready() && next.reserved()==300);
+  Issuer takeover(log,policy,Open::Takeover,next.revision(),4,&*cp);
+  assert(takeover.ready() && takeover.reserved()==300 && takeover.issue());
+  std::filesystem::remove_all(root);
+}
+// The seventeenth working order cannot force the live table to grow. Closing a
 // non-head entry restores exactly one free slot, without refunding its cost.
 void working_limit() {
   char directory[]="/tmp/gt-issuer-limit-XXXXXX";
   assert(::mkdtemp(directory));
   const Path root(directory),log=root/"issuer";
-  const Supervisor::Policy policy{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
-      9,1,99,10,1,86,100,902,802,301,1000000,100,99};
+  Supervisor::Policy policy{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      17,1,187,10,1,86,100,902,802,301,1000000,100,99};
+  policy.working_capacity=16;
   quota(root/"uncapped",policy.scope,false);
   Issuer issuer(log,policy,Open::Bootstrap,0,7);
   std::vector<Window> windows;
-  for (Word i=0;i<Issuer::max_working;++i) {
+  for (Word i=0;i<policy.working_capacity;++i) {
     const auto w=issuer.issue();
     assert(w);
     windows.push_back(*w);
@@ -565,23 +604,23 @@ void working_limit() {
       MemorySidecarV1 out(file,w->scope,Mode::CreateNew);
       assert(out.append(rows.front()));
     }
-    assert(issuer.reconcile({*w,0,99-11*(i+1),i+1,true,true},true,rows,file));
+    assert(issuer.reconcile({*w,0,187-11*(i+1),i+1,true,true},true,rows,file));
   }
   const auto revision=issuer.revision();
   const auto earlier_size=std::filesystem::file_size(log);
   Issuer next(log,policy,Open::Takeover,revision,8);
-  assert(next.ready() && next.available()==11 && next.reserved()==8 && !next.issue());
+  assert(next.ready() && next.available()==11 && next.reserved()==16 && !next.issue());
   const auto& w=windows[4];
   auto rows=observed(w);
   {
     MemorySidecarV1 out(root/"4",w.scope,Mode::RecoverExisting);
     assert(out.append(rows.back()));
   }
-  assert(next.close_working({w,1,11,7,true,true},rows,root/"4"));
+  assert(next.close_working({w,1,11,15,true,true},rows,root/"4"));
   const auto last=next.issue();
-  assert(last && last->base==8 && !next.available());
+  assert(last && last->base==16 && !next.available());
   Issuer recovered(log,policy,Open::Takeover,revision+2,9);
-  assert(recovered.ready() && !recovered.issue() && recovered.reserved()==7 &&
+  assert(recovered.ready() && !recovered.issue() && recovered.reserved()==15 &&
          recovered.position()==1 && recovered.available()==0);
   // Even a correctly framed older local prefix conflicts with a surviving
   // independent revision. The log is disposable and never used for trading.
@@ -1072,7 +1111,8 @@ void configuration() {
   assert(parse("# defaults")->daily_order_slots==500000);
   assert(parse(" daily_order_slots = 750000 # custom\r\n")->daily_order_slots==750000);
   assert(parse("daily_order_slots=1")->daily_order_slots==1);
-  for (auto text:{"daily_order_slots=0","daily_order_slots=-1","daily_order_slots=1000001",
+  assert(parse("daily_order_slots=1000001")->daily_order_slots==1000001);
+  for (auto text:{"daily_order_slots=0","daily_order_slots=-1","daily_order_slots=18446744073709551615",
                   "daily_order_slots=18446744073709551616","daily_order_slots=42x","daily_order_slots=",
                   "daily_order_slots=1\ndaily_order_slots=2","daily_order_slot=10"})
     assert(!parse(text));
@@ -2270,6 +2310,7 @@ int main(int argc,char** argv) {
     run(8,5,false,true);
     managers(4,false);
     delivered_windows();
+    large_checkpoint();
     working_limit();
     rotate(4,false);
     offline_day(8,6,0);

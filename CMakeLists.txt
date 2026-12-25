@@ -168,7 +168,7 @@ if(BUILD_TESTING)
     if(item STREQUAL "memory_generation" OR item STREQUAL "memory_order_carry")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_receiver_fence_sim)
     endif()
-    if(item STREQUAL "system_config" OR item STREQUAL "memory_generation")
+    if(item MATCHES "^(system_config|memory_generation|memory_business_group)$")
       target_compile_definitions(gtrader_${item}_v1_test PRIVATE
         GTRADER_SYSTEM_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/system.conf")
     endif()

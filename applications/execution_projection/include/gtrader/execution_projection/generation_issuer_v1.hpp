@@ -6,6 +6,7 @@
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/execution_projection/system_config_v1.hpp>
 #include <gtrader/execution_projection/order_carry_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <charconv>
 #include <mutex>
 #include <map>
@@ -79,8 +80,8 @@ public:
     std::vector<Word> working;
     bool operator==(const Checkpoint&) const=default;
   };
-  static constexpr std::size_t max_working=8;
 private:
+  std::size_t max_working{};
   const Evidence evidence_;
   std::optional<Fence> log_;
   Word segment_{};
@@ -129,6 +130,8 @@ private:
                  p.first_plan,p.first_intent,p.first_order,p.first_reservation,p.first_submit,
                  p.first_fill,Word(p.limit_ticks),Word(p.fill_ticks)})
       key+=" "+std::to_string(v);
+    if (p.working_capacity!=default_daily_order_slots_v1)
+      key+=" working "+std::to_string(p.working_capacity);
     if (p.opening.cut_id) {
       key+=" overnight-2";
       for (Word v:{p.opening.cut_id,p.opening.previous_day,p.opening.position,p.opening.reserved,
@@ -146,7 +149,20 @@ private:
     for (Word v:{cp.segment,cp.previous_revision,cp.spent,cp.position,cp.available})
       value+=" "+std::to_string(v);
     for (Word base:cp.working) value+=" "+std::to_string(base);
-    return value;
+    // A fence effect has a 1024-byte wire limit, including "retire ".
+    // Keep short legacy records byte-identical. The coordinator retains
+    // the complete checkpoint; verify its canonical digest on every open.
+    if (value.size()<=1024-7) return value;
+    std::array<std::uint8_t,32> digest{};
+    if (!runtime::plugin_sha256_bytes_v1(
+        {reinterpret_cast<const std::uint8_t*>(value.data()),value.size()},digest)) return {};
+    constexpr char hex[]="0123456789abcdef";
+    std::string compact="generation-cut-sha256-v1 ";
+    for (auto b:digest) {
+      compact+=hex[b>>4];
+      compact+=hex[b&15];
+    }
+    return compact;
   }
   bool restore_cut(const Checkpoint& cp) {
     const auto& p=cursor_.policy_;
@@ -320,13 +336,17 @@ public:
     // Reserve disjoint event IDs for accepted orders before any grant.
     if (evidence!=Evidence::Archive && (!p.limit || p.first_fill>UINT64_MAX-p.event_span() ||
         p.first_fill+p.event_span()>UINT64_MAX-(p.event_span()-1))) return;
-    working_.reserve(max_working);
+    if (!p.working_capacity || !p.slots || !p.limit) return;
+    max_working=std::min(p.working_capacity,1+(p.limit-1)/p.slots);
+    if (max_working>working_.max_size()) return;
+    try { working_.reserve(max_working); } catch (const std::bad_alloc&) { return; }
     if ((mode!=Open::Bootstrap && mode!=Open::Continue && mode!=Open::Takeover) ||
         !manager || (mode==Open::Bootstrap && cp) || (mode==Open::Continue && !cp) ||
         ((mode==Open::Takeover)!=(expected!=0)) || (cp && !restore_cut(*cp))) return;
     const runtime::SimulatedFenceScopeV1 scope{p.scope.tenant_id,p.scope.producer_id,
                                                p.scope.partition_key};
     const auto header=cp ? encoded(p,*cp) : identity(p);
+    if (header.empty()) return;
     if (mode==Open::Continue) {
       // Only the successor creation reads its predecessor. Never create
       // the destination until the old log is durably closed to new grants.
@@ -376,7 +396,9 @@ public:
     return cp;
   }
   [[nodiscard]] bool retire(const Checkpoint& cp) {
-    if (checkpoint()!=cp || !commit("retire "+encoded(cursor_.policy_,cp))) return false;
+    if (checkpoint()!=cp) return false;
+    const auto binding=encoded(cursor_.policy_,cp);
+    if (binding.empty() || !commit("retire "+binding)) return false;
     ready_=false;
     return true;
   }
@@ -494,7 +516,7 @@ public:
   // The caller still has to fence the independent account and bind a gateway.
   [[nodiscard]] std::unique_ptr<InMemoryExecutionV1> prepare_day(
       runtime::EventEnvelopeV1 initial,contracts::MarketReferenceV1 reference,
-      Word quote_count,Word max_age,Word config_version, bool overrun=false) {
+      Word quote_count,Word max_age,Word config_version, bool overrun=false) try {
     if (evidence_!=Evidence::TradingDay || !ready() || outstanding_ || closed_ ||
         overrun!=(cursor_.position_!=0) || working_.size()>=max_working ||
         quote_count<cursor_.size_ || !max_age || !config_version) return {};
@@ -510,6 +532,12 @@ public:
     if (w->base>UINT64_MAX-p.slots) return {};
     for (auto first:{p.first_submit,p.first_order,p.first_reservation,p.first_plan})
       if (first>UINT64_MAX-(w->base+p.slots-1)) return {};
+    const auto pages=::sysconf(_SC_PHYS_PAGES),page_size=::sysconf(_SC_PAGESIZE);
+    if (pages<=0 || page_size<=0 || Word(pages)>UINT64_MAX/Word(page_size)) return {};
+    const Word physical=Word(pages)*Word(page_size);
+    // One-lot daily model: order, counter routing indexes, OMS and
+    // worst-case queued facts, plus every original quote.
+    if (quote_count>physical/64 || p.slots>(physical-quote_count*64)/4096) return {};
     std::vector<oms::Order> orders(p.slots);
     std::vector<InMemoryExecutionSlotV1> slots(p.slots);
     for (Word i=0;i<p.slots;++i) {
@@ -530,7 +558,8 @@ public:
     owner->session_->daily_grant=w->count;
     owner->session_->carry_block=block_;
     return owner;
-  }
+  } catch (const std::bad_alloc&) { return {}; }
+    catch (const std::length_error&) { return {}; }
   [[nodiscard]] std::optional<Window> outstanding() const {
     return ready() ? outstanding_ : std::nullopt;
   }

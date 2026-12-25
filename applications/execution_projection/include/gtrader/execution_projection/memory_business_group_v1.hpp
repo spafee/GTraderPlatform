@@ -1,7 +1,7 @@
 #pragma once
 
 #include <gtrader/crossing/crossing.hpp>
-#include <gtrader/execution_projection/memory_route_fact_v1.hpp>
+#include <gtrader/execution_projection/system_config_v1.hpp>
 #include <gtrader/runtime/owner_archive_v1.hpp>
 #include <gtrader/strategy_sim/common_quote_signal_plugin_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
@@ -33,6 +33,13 @@ struct BusinessGroupConfigV1 {
   crossing::ReferencePriceV1 price;
   // Internal executions are a distinct, independently confirmed stream.
   std::uint64_t internal_producer{},internal_epoch{},internal_session{};
+  // Physical working slots are independent of retained identities.
+  std::uint64_t active_slots{default_daily_order_slots_v1};
+  // Zero selects one generation per pool's worth of admissions.
+  std::uint64_t generation_orders{};
+  // Optional cold resource ceiling. Zero uses physical memory.
+  std::uint64_t memory_budget_bytes{};
+  void configure_slots(const SystemConfigV1& system) { active_slots=system.daily_order_slots; }
   bool operator==(const BusinessGroupConfigV1&) const;
 };
 
@@ -70,10 +77,22 @@ class MemoryBusinessGroupV1 final {
   using Correction=execution::ExecutionCorrectionV2;
   using Evidence=strategy_sim::CommonQuoteSignalEvidenceV1;
   struct Partition;
+  struct Work {
+    contracts::ExecutionIntentV1 intent;
+    MemoryDispatchTimeV1 expiry;
+    Word lane,generation;
+  };
+  std::vector<Work> work_;
+  std::vector<Word> free_;
+  struct Segment { Word start,admitted,active; };
+  std::vector<Segment> segments_;
+  Word window_{},generation_{};
+  struct Fill { Word lane,lots,price; };
+  std::vector<Fill> fills_;
   struct Event;
   struct History;
   struct Writer;
-  std::unique_ptr<History> history_;
+  std::shared_ptr<History> history_;
   std::vector<std::unique_ptr<Partition>> lanes_;
   std::unique_ptr<Writer> writer_;
   runtime::FixedIndexV1<3> executions_,corrections_,acknowledgements_;
@@ -89,12 +108,9 @@ class MemoryBusinessGroupV1 final {
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
   bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
-  std::size_t header_rows_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
-  bool replay(const History&);
-  static std::shared_ptr<History> load(const BusinessGroupConfigV1&,
-      const std::filesystem::path&,const runtime::ReplaySealV1&);
+  bool restore(const std::filesystem::path&,const runtime::ReplaySealV1&,const History*);
   bool on_owner() const noexcept { return owner_==std::this_thread::get_id(); }
   Step turn(const Event&,Fact* output=nullptr);
   Step transition(const Event&,Fact&);
@@ -104,7 +120,7 @@ class MemoryBusinessGroupV1 final {
   bool publish(const Event&,Step,const Fact&);
   bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1);
 public:
-  // A complete independent copy, captured with the owner quiescent. Retain
+  // A complete immutable snapshot, captured with the owner quiescent. Retain
   // this separately from the archive. A partial local file is never a cut.
   class Cut {
     friend class MemoryBusinessGroupV1;
@@ -116,6 +132,14 @@ public:
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   ~MemoryBusinessGroupV1();
+  // An order handle survives reuse of its physical slot and generation change.
+  struct Slot { Word index,generation; };
+  [[nodiscard]] std::optional<Slot> active_slot(Word lane) const;
+  [[nodiscard]] Word generation() const { return on_owner() ? generation_ : 0; }
+  [[nodiscard]] Word active_count() const { return on_owner() ? work_.size()-free_.size() : 0; }
+  [[nodiscard]] Word slot_capacity() const;
+  struct Generation { Word first_event,orders,active; };
+  [[nodiscard]] std::optional<Generation> generation_state(Word id) const;
   // Strategy indices are stable. Order operations take the returned order lane.
   // The first parent retains the strategy index for compatibility.
   [[nodiscard]] std::optional<Word> order_lane(Word strategy,Word ordinal) const;

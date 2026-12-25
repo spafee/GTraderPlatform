@@ -30,6 +30,11 @@ jobs:
           python3 -B tests/check_owner_replay_v1_test.py
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Verify active pool reuse and 200000 real-clock orders at 4000 per second
+        if: matrix.build_type == 'Release'
+        run: |
+          build/gtrader_memory_business_group_v1_test --fill-pool
+          build/gtrader_memory_business_group_v1_test --daily-capacity
       - name: Verify operator owned plugin promotion fixture
         run: |
           sudo -n build/runtime/gtrader_plugin_promotion_deployment_v1_test \

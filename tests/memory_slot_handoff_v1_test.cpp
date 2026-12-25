@@ -246,8 +246,9 @@ int main(int argc,char** argv) {
     assert(argc==1);
     Fixture f(2);
     assert(!f.make_session(2,2).healthy());
-    assert(!f.make_session(maximum_daily_order_slots_v1+1,0).healthy());
-    assert(!f.make_session(maximum_daily_order_slots_v1+2,1).healthy());
+    // Reject an unaddressable request without constructing a vector that size.
+    assert(!f.make_session(2,maximum_daily_order_slots_v1+1).healthy());
+    assert(!f.make_session(2,maximum_daily_order_slots_v1+2).healthy());
     auto cold=f.make_session(4,2);
     SimulatedCounterV1 empty(scope,4,1,1);
     assert(empty.fence_and_close({0,0,1,0,account}));

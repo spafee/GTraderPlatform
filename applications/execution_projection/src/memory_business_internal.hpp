@@ -14,6 +14,10 @@ struct Row {
   bool operator==(const Row&) const=default;
 };
 std::vector<Row> header(const BusinessGroupConfigV1&);
+struct Budget {
+  U slots{},quotes{},fills{},corrections{},reports{},events{},bytes{},ceiling{};
+  bool compute(const BusinessGroupConfigV1&);
+};
 struct Codec {
   static constexpr U domain=0x4d424731,schema=1,width=96;
   std::array<U,width> encode(const Input& i,const Result& r) const noexcept {
@@ -54,11 +58,17 @@ struct MemoryBusinessGroupV1::History {
 };
 
 struct MemoryBusinessGroupV1::Writer {
-  runtime::OwnerRecorderV1<business::Input,business::Result> recorder;
+  std::vector<business::Row> pins;
+  // The append-only arena is reserved before publication, never relocated.
+  const business::Row* first{};
+  std::atomic<Word> published{};
   std::atomic<bool> stop{};
   std::thread thread;
   runtime::ArchiveResultV1 result;
-  Writer(runtime::ReplayScopeV1 scope,std::size_t capacity):recorder(scope,capacity) {}
+  void publish(const std::vector<business::Row>& rows) {
+    if (rows.size()==1) first=rows.data();
+    published.store(rows.size(),std::memory_order_release);
+  }
   ~Writer() { join(); }
   void join() {
     stop.store(true,std::memory_order_release);
@@ -67,26 +77,27 @@ struct MemoryBusinessGroupV1::Writer {
 };
 
 struct MemoryBusinessGroupV1::Partition {
-  BusinessPartitionV1 cfg;
+  struct Book {
+    std::unique_ptr<trading_sim::PreallocatedRiskOmsV1> state;
+    Word reserved{};
+    std::int64_t position{};
+  };
+  const BusinessPartitionV1& cfg;
+  Word order,plan_id,reservation;
   Word root{},extra{},opened{},account{},instrument{},reports_source{},corrections_source{};
-  Word prior_reserved{};
+  Word prior_reserved{},slot{UINT64_MAX};
   std::int64_t prior_position{};
-  strategy_sim::InMemoryQuoteEvaluatorV1 evaluator;
-  trading_sim::PreallocatedRiskOmsV1 oms;
-  contracts::ExecutionIntentV1 intent{};
+  std::unique_ptr<strategy_sim::InMemoryQuoteEvaluatorV1> evaluator;
+  std::shared_ptr<Book> book;
+  trading_sim::PreallocatedRiskOmsV1& oms;
   ems::RoutePlanV1 plan{};
-  MemoryDispatchTimeV1 expiry{};
-  Word quote{},reports{},corrections{};
+  Word quote{},reports{},corrections{},report_capacity{};
   BusinessBalanceV1 view{};
-  // Ordinal of each applied report and correction, in source order.
-  Word report_capacity{};
-  struct Fill { Word lots,price; };
-  std::vector<Fill> active;
-  runtime::FixedIndexV1<1> executions;
-  explicit Partition(const BusinessPartitionV1& c)
-      :cfg(c),evaluator(c.strategy,c.reference),
-       oms(1,1,1,1,1,c.reservation,c.strategy.lots*(1+c.correction_capacity)+c.correction_capacity+1,1),
-       report_capacity(c.strategy.lots*(1+c.correction_capacity)+2),
-       active(report_capacity),executions(report_capacity) {}
+  bool had_fill{};
+  Partition(const BusinessPartitionV1& binding,const BusinessPartitionV1& p,
+            std::shared_ptr<Book> shared)
+      :cfg(binding),order(p.order),plan_id(p.plan),reservation(p.reservation),
+       book(std::move(shared)),oms(*book->state),
+       report_capacity(p.strategy.lots*(1+p.correction_capacity)+2) {}
 };
 } // namespace gtrader::execution_projection

@@ -55,6 +55,8 @@ std::vector<Row> business::header(const BusinessGroupConfigV1& c) {
     put(0x4d424732,c.partitions.size());
     for (const auto& p:c.partitions) put(p.order_capacity);
   }
+  if (c.active_slots!=default_daily_order_slots_v1 || c.generation_orders)
+    put(0x4d424733,c.active_slots,c.generation_orders);
   std::vector<Row> rows;
   for (std::size_t offset=0;offset<words.size();offset+=Codec::width-2) {
     std::array<U,Codec::width> block{words.size(),offset};
@@ -125,26 +127,74 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
 }
 
 bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
-  if (path.empty() || writer_->recorder.cut().first_loss) return false;
+  if (path.empty()) return false;
   auto& w=*writer_;
   w.thread=std::thread([&w,path,scope=history_->config.group,io] {
-    w.result=runtime::archive_owner_v1(path,manifest(scope),w.recorder,w.stop,Codec{},io);
+    using Poll=runtime::detail::ArchivePollV1;
+    using Record=runtime::detail::ArchiveRowV1;
+    U cursor=0;
+    const auto row=[&](U i)->const Row& {
+      return i<w.pins.size() ? w.pins[i] : w.first[i-w.pins.size()];
+    };
+    const auto render=[&](Record& out,U i) {
+      const auto& src=row(i);
+      const auto& input=src.input;
+      const bool pin=i<w.pins.size();
+      out.ordinal=i+1;
+      out.event={i+1,scope.tenant,scope.partition,scope.generation,i+1,
+                 pin ? 0 : input[1]+1,pin ? 0 : input[0],1};
+      out.source_ns=out.owner_ns=pin ? 0 : input[2];
+      auto words=Codec{}.encode(input,src.result);
+      out.payload.assign(words.begin(),words.end());
+    };
+    try {
+      // Read only published rows via their stable addresses. The owner
+      // never touches a published row or waits for this worker.
+      auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
+          [&](Record& out,runtime::ReplayCutV1& cut) {
+            const bool done=w.stop.load(std::memory_order_acquire);
+            const U count=w.pins.size()+w.published.load(std::memory_order_acquire);
+            if (cursor==count) {
+              if (!done) return Poll::Empty;
+              cut={scope,count,0};
+              return Poll::Finished;
+            }
+            render(out,cursor++);
+            return Poll::Row;
+          },io);
+      if (!result.seal) { w.result=result; return; }
+      Record expected;
+      U verified=0;
+      if (runtime::detail::read_archive_v1(path,*result.seal,Codec::width,[&](const Record& got){
+        if (verified==cursor) return false;
+        render(expected,verified++);
+        const auto& e=got.event;
+        return got.ordinal==expected.ordinal && got.source_ns==expected.source_ns &&
+            got.owner_ns==expected.owner_ns && e.valid() && e.tenant_id==scope.tenant &&
+            e.partition_key==scope.partition && e.event_id==verified &&
+            e.producer_sequence==verified && e.producer_id==scope.generation &&
+            e.correlation_id==expected.event.correlation_id &&
+            e.causation_id==expected.event.causation_id && got.payload==expected.payload;
+      }) && verified==cursor) w.result=result;
+    } catch (...) { w.result.status=runtime::ArchiveStatusV1::Unknown; }
   });
   return true;
 }
 
 std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
-    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) try {
   if (runtime::HotPathIoScopeV1::active()) return {};
   auto g=std::unique_ptr<Group>(new Group(std::move(config)));
   if (!g->initialize() || !g->start_writer(path,io)) return {};
   return g;
-}
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+  catch (const std::system_error&) { return {}; }
 
 std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
       history_->rows.empty() || reports_only_ || cut_taken_) return {};
-  Cut cut(std::make_shared<const History>(*history_));
+  Cut cut(history_);
   stopped_=cut_taken_=true;
   return cut;
 }
@@ -156,40 +206,43 @@ std::optional<runtime::ReplaySealV1> Group::finish() {
   return isolated_ ? std::nullopt : writer_->result.seal;
 }
 
-std::shared_ptr<Group::History> Group::load(const BusinessGroupConfigV1& config,
-    const std::filesystem::path& path,const runtime::ReplaySealV1& seal) {
-  if (runtime::HotPathIoScopeV1::active() || config.partitions.size()>262144 ||
-      config.policy.permitted_pairs.size()>1024) return {};
-  const auto pins=header(config);
-  if (seal.cut.attempted>262144+pins.size()) return {};
-  const auto stored=runtime::load_owner_archive_v1<Input,Result>(
-      path,manifest(config.group),seal,Codec{});
-  if (!stored) return {};
-  if (stored->size()<pins.size()) return {};
-  auto data=std::make_shared<History>(config);
-  for (std::size_t n=0;n<stored->size();++n) {
-    const auto& r=(*stored)[n];
-    if (r.event.event_id!=n+1 || r.event.producer_sequence!=n+1 ||
-        r.event.producer_id!=config.group.generation || r.source_ns!=r.owner_ns) return {};
-    if (n<pins.size()) {
-      if (r.input!=pins[n].input || r.expected!=pins[n].result || r.event.correlation_id ||
-          r.event.causation_id || r.owner_ns) return {};
-    } else {
-      if (r.event.correlation_id!=r.input[1]+1 || r.event.causation_id!=r.input[0] ||
-          r.owner_ns!=r.input[2]) return {};
-      data->rows.push_back({r.input,r.expected});
-    }
-  }
-  return data;
-}
-
-bool Group::replay(const History& independent) {
+bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
+                    const History* evidence) {
+  const auto& config=history_->config;
+  Budget budget;
+  if (!budget.compute(config) || seal.manifest!=manifest(config.group) ||
+      (evidence && evidence->rows.capacity()>(budget.ceiling-budget.bytes)/sizeof(Row))) return false;
   if (!initialize()) return false;
-  for (const auto& row:independent.rows) {
-    const auto n=history_->rows.size();
-    // Outputs are observations only. Never deliver from a recovered turn.
+  const auto& pins=writer_->pins;
+  if (seal.cut.attempted<pins.size() || seal.cut.attempted-pins.size()>budget.events ||
+      (evidence && seal.cut.attempted-pins.size()>evidence->rows.size())) return false;
+  const auto replay=[&](const Row& row) {
+    const auto old=history_->rows.size();
+    // Replay is private. Never deliver a historical request to the counter.
     (void)turn(Event::decode(row.input));
-    if (history_->rows.size()!=n+1 || history_->rows.back()!=row) return false;
+    return history_->rows.size()==old+1 && history_->rows.back()==row;
+  };
+  U n=0;
+  if (!runtime::detail::read_archive_v1(path,seal,Codec::width,[&](const auto& r) {
+    Row row{};
+    if (!Codec{}.decode(r.payload,row.input,row.result) ||
+        r.ordinal!=n+1 || !r.event.valid() || r.event.tenant_id!=config.group.tenant ||
+        r.event.partition_key!=config.group.partition ||
+        r.event.event_id!=n+1 || r.event.producer_sequence!=n+1 ||
+        r.event.producer_id!=config.group.generation || r.source_ns!=r.owner_ns) return false;
+    if (n<pins.size()) {
+      if (row!=pins[n] || r.event.correlation_id || r.event.causation_id || r.owner_ns) return false;
+    } else {
+      if (r.event.correlation_id!=row.input[1]+1 || r.event.causation_id!=row.input[0] ||
+          r.owner_ns!=row.input[2] || (evidence && evidence->rows[n-pins.size()]!=row) ||
+          !replay(row)) return false;
+    }
+    ++n;
+    return true;
+  }) || n!=seal.cut.attempted) return false;
+  if (evidence) {
+    for (U k=n-pins.size();k<evidence->rows.size();++k)
+      if (!replay(evidence->rows[k])) return false;
   }
   recovered_=true;
   return true;
@@ -197,26 +250,26 @@ bool Group::replay(const History& independent) {
 
 std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
     const Cut& evidence,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
-    const std::filesystem::path& next) {
+    const std::filesystem::path& next) try {
   if (runtime::HotPathIoScopeV1::active() || next.empty() || !evidence.rows_ ||
       config!=evidence.rows_->config || evidence.consumed_->load()) return {};
-  auto stored=load(config,prefix,seal);
-  if (!stored || stored->rows.size()>evidence.rows_->rows.size() ||
-      !std::equal(stored->rows.begin(),stored->rows.end(),evidence.rows_->rows.begin())) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (!group->replay(*evidence.rows_) || evidence.consumed_->exchange(true) ||
+  if (!group->restore(prefix,seal,evidence.rows_.get()) || evidence.consumed_->exchange(true) ||
       !group->start_writer(next,{})) return {};
   return group;
-}
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+  catch (const std::system_error&) { return {}; }
 
 std::unique_ptr<Group> Group::reopen(const BusinessGroupConfigV1& config,
     const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
-    const std::filesystem::path& next) {
-  auto verified=load(config,prefix,seal);
-  if (!verified) return {};
+    const std::filesystem::path& next) try {
+  if (runtime::HotPathIoScopeV1::active() || next.empty()) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (!group->replay(*verified) || !group->start_writer(next,{})) return {};
+  if (!group->restore(prefix,seal,nullptr) || !group->start_writer(next,{})) return {};
   group->reports_only_=true;
   return group;
-}
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+  catch (const std::system_error&) { return {}; }
 } // namespace gtrader::execution_projection

@@ -41,6 +41,7 @@ public:
       bool operator==(const Opening&) const=default;
     };
     Opening opening{};
+    Word working_capacity{default_daily_order_slots_v1};
     // Late adjustments must not move the already reserved event ID range.
     Word event_span() const {return opening.cut_id ? opening.gross_limit : limit;}
   };

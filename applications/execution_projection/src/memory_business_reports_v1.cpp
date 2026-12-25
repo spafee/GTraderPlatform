@@ -56,8 +56,9 @@ Step Group::match(const Event& e) {
       buy.view.sent || sell.view.sent || buy.view.internal || sell.view.internal ||
       sell.view.withdrawn || lanes_[sell.root]->view.revoked || reserved_[buy.account]>buy.cfg.limit ||
       reserved_[sell.account]>sell.cfg.limit || buy.plan.side!=Side::Buy || sell.plan.side!=Side::Sell ||
-      !buy.expiry.fresh(e.now,0) || !sell.expiry.fresh(e.now,0)) return Step::Refused;
-  const auto proposal=crossing::propose(buy.intent,sell.intent,c.policy,c.price,
+      !active_slot(e.lane) || !active_slot(e.peer) ||
+      !work_[buy.slot].expiry.fresh(e.now,0) || !work_[sell.slot].expiry.fresh(e.now,0)) return Step::Refused;
+  const auto proposal=crossing::propose(work_[buy.slot].intent,work_[sell.slot].intent,c.policy,c.price,
       {p.buy.event,c.group.tenant,buy.plan.instrument_id,p.producer,p.sequence,
        buy.plan.plan_id,sell.plan.plan_id,1}).proposal;
   if (!proposal || proposal->price_snapshot_id!=p.snapshot || p.policy!=proposal->policy_version ||
@@ -117,7 +118,7 @@ Step Group::receive(const Event& e) {
       break;
     case Kind::Rejected:
       // Negative reports never grant reusable funds without reconciliation.
-      if (b.accepted || l.executions.size()) return Step::Isolated;
+      if (b.accepted || l.had_fill) return Step::Isolated;
       b.rejected=true;
       break;
     case Kind::Cancelled: {
@@ -142,9 +143,10 @@ Step Group::receive(const Event& e) {
       const auto prepared=l.oms.prepare_trade({*trade,p.plan_id,session,p.risk_token,p.reservation_id,
           {s.tenant_id,s.producer_id,s.partition_key,s.epoch,f.event_id}});
       if (l.oms.apply_trade(prepared)!=TradeApplyStatusV1::Applied ||
-          !executions_.insert({s.venue_id,session,f.execution_id},e.lane) ||
-          !l.executions.insert({f.execution_id},n)) return Step::Isolated;
-      l.active[n]={f.lots,U(f.price_ticks)};
+          fills_.size()==fills_.capacity() ||
+          !executions_.insert({s.venue_id,session,f.execution_id},fills_.size())) return Step::Isolated;
+      fills_.push_back({e.lane,f.lots,U(f.price_ticks)});
+      l.had_fill=true;
       b.external+=f.lots;
       b.notional_ticks+=f.lots*U(f.price_ticks);
       break;
@@ -171,13 +173,13 @@ Step Group::revise(const Event& e) {
     const auto old=Event::decode(history_->rows[*prior].input);
     return old.lane==e.lane && old.correction.tie()==c.tie() ? Step::Replay : Step::Isolated;
   }
-  const auto which=l.executions.find({c.target.execution_id});
+  const auto which=executions_.find({s.venue_id,s.venue_session_id,c.target.execution_id});
   const runtime::FixedIndexV1<3>::Key key{s.venue_id,s.venue_session_id,c.correction_id};
-  if (!which || c.producer_sequence!=source_next_[src] ||
+  if (!which || fills_[*which].lane!=e.lane || c.producer_sequence!=source_next_[src] ||
       l.corrections>=l.cfg.correction_capacity || corrections_.find(key) ||
       source_events_.find({src,c.source_event_id})) return Step::Isolated;
   auto& b=l.view;
-  auto& fill=l.active[*which];
+  auto& fill=fills_[*which];
   const auto other=b.notional_ticks-fill.lots*fill.price;
   const U qty=c.replacement ? c.replacement->quantity_lots : 0;
   const U price=c.replacement ? U(c.replacement->price_ticks) : 0;
@@ -190,7 +192,7 @@ Step Group::revise(const Event& e) {
   ++l.corrections;
   b.external=b.external-fill.lots+qty;
   b.notional_ticks=other+qty*price;
-  fill={qty,price};
+  fill={e.lane,qty,price};
   return Step::Corrected;
 }
 } // namespace gtrader::execution_projection
