@@ -178,6 +178,7 @@ public:
   struct ArchiveProgress {
     Word published;
     runtime::AsyncArchiveWorkerV1::Progress local;
+    Word reclaimed_payload_bytes;
   };
   [[nodiscard]] ArchiveProgress archive_progress() const noexcept;
   [[nodiscard]] std::optional<runtime::ArchiveDiagnosticV1> archive_diagnostic() const noexcept;

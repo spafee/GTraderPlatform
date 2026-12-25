@@ -73,7 +73,9 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   auto result=std::unique_ptr<Replay>(new Replay);
   auto& d=*result->domain_;
   d.pins=original->writer_->pins.size();
-  d.image=original->history_->rows;
+  d.image.reserve(original->history_->rows.size());
+  for (Word i=0;i<original->history_->rows.size();++i)
+    d.image.push_back(original->history_->rows[i]);
   original.reset();
   std::vector<runtime::OwnerRecordV1<Word,Word>> records;
   records.reserve(d.image.size());

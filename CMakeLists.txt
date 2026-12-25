@@ -138,6 +138,7 @@ endif()
 
 add_library(gtrader_memory_business_sim STATIC
   applications/execution_projection/src/memory_business_group_v1.cpp
+  applications/execution_projection/src/memory_business_history_v1.cpp
   applications/execution_projection/src/memory_business_reports_v1.cpp
   applications/execution_projection/src/memory_business_replay_v1.cpp
   applications/execution_projection/src/memory_business_archive_v1.cpp)

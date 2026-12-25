@@ -128,13 +128,13 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
 bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
   if (path.empty()) return false;
   auto& w=*writer_;
-  w.worker.start([&w,path,scope=history_->config.group,io,
+  w.worker.start([&w,&rows=history_->rows,path,scope=history_->config.group,io,
                         coalesce=history_->config.coalesce_archive](auto& worker) {
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
     U cursor=0;
-    const auto row=[&](U i)->const Row& {
-      return i<w.pins.size() ? w.pins[i] : w.first[i-w.pins.size()];
+    const auto row=[&](U i)->Row {
+      return i<w.pins.size() ? w.pins[i] : rows[i-w.pins.size()];
     };
     const auto render=[&](Record& out,U i) {
       const auto& src=row(i);
@@ -148,12 +148,17 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
       out.payload.assign(words.begin(),words.end());
     };
     try {
-      // Read only published rows via their stable addresses. The owner
-      // never touches a published row or waits for this worker.
+      // Never retire a partial or unsynced block. Reading the worker's
+      // confirmed prefix here excludes the currently staged batch.
+      const auto compact=[&] {
+        const auto synced=worker.progress().confirmed;
+        if (synced>w.pins.size()) rows.retire(synced-w.pins.size());
+      };
       bool caught_up=false;
       U count=w.pins.size();
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
+            if (cursor%64==0 || cursor==count) compact();
             // Drain the acquired immutable prefix before reading the owner cursor again.
             if (cursor<count) { render(out,cursor++); return Poll::Row; }
             // Returning Empty flushes all staged records. Only on the next
@@ -173,6 +178,7 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
             return Poll::Row;
           },io,w.diagnostic,&worker);
       if (!result.seal) { w.result=result; return false; }
+      compact();
       Record expected;
       U verified=0;
       if (runtime::detail::read_archive_v1(path,*result.seal,Codec::width,[&](const Record& got){
@@ -212,7 +218,8 @@ std::optional<Group::Cut> Group::checkpoint() {
 
 Group::ArchiveProgress Group::archive_progress() const noexcept {
   const auto local=writer_->worker.progress();
-  return {writer_->pins.size()+writer_->published.load(std::memory_order_acquire),local};
+  return {writer_->pins.size()+writer_->published.load(std::memory_order_acquire),local,
+          history_->rows.reclaimed()};
 }
 
 std::optional<runtime::ArchiveDiagnosticV1> Group::archive_diagnostic() const noexcept {

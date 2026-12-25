@@ -761,7 +761,9 @@ void rolling(const Path& dir) {
   auto& p=c.partitions.front();
   p.strategy.max_sequence=256;
   p.limit=16;
-  auto group=Group::start(c,dir/"rolling");
+  Stall stall;
+  auto group=Group::start(c,dir/"rolling",{&stall,nullptr,Stall::sync});
+  assert(group && stall.reached.try_acquire_for(10s));
   assert(group);
   test::MemoryFixture f;
   Fact old{},out{};
@@ -782,13 +784,28 @@ void rolling(const Path& dir) {
     assert(group->report(*slot,p.scope,fill,now)==Step::Reported);
   }
   assert(group->position(10,7,99)==2048 && group->account_reserved(10)==0);
+  assert(!group->archive_progress().reclaimed_payload_bytes);
+  stall.go.release();
+  const auto deadline=std::chrono::steady_clock::now()+10s;
+  while (!group->archive_progress().reclaimed_payload_bytes) {
+    assert(std::chrono::steady_clock::now()<deadline);
+    assert(group->report(0,p.scope,old,361)==Step::Replay);
+    std::this_thread::yield();
+  }
   assert(group->report(0,p.scope,old,361)==Step::Replay);
+  assert(group->quote(0,f.quote(1),361,361)==Step::Replay);
   group->warm_next(0);
   assert(group->quote(0,f.quote(257),361,361)==Step::Refused);
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
+  const auto cut=group->checkpoint();
   auto seal=group->finish();
-  assert(seal);
+  assert(seal && cut && group->archive_progress().reclaimed_payload_bytes);
+  group.reset();
+  auto recovered=Group::recover(c,*cut,dir/"rolling",*seal,dir/"rolling-recovered");
+  assert(recovered && recovered->report(0,p.scope,old,362)==Step::Replay);
+  ++old.price_ticks;
+  assert(recovered->report(0,p.scope,old,363)==Step::Isolated && !recovered->finish());
   group=Group::reopen(c,dir/"rolling",*seal,dir/"rolling-copy");
   assert(group && group->position(10,7,99)==2048 && group->account_reserved(10)==0);
   assert(group->finish());
@@ -1087,6 +1104,9 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   const auto end=Clock::now();
   auto seal=group->finish();
   assert(seal);
+  const auto retired=group->archive_progress().reclaimed_payload_bytes;
+  assert(retired>0);
+  std::printf("reclaimed_payload_bytes=%zu\n",size_t(retired));
   group.reset();
   const auto sealed=Clock::now();
   group=Group::reopen(c,file,*seal,dir/"daily-copy");
