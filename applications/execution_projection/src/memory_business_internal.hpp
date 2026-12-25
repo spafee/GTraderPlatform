@@ -117,6 +117,8 @@ struct MemoryBusinessGroupV1::Writer {
   std::vector<business::Row> pins;
   // Publication never depends on the storage cursor.
   std::atomic<Word> published{};
+  // Updated only by the cold verifier and authenticated return path.
+  std::atomic<Word> verified_copy{},receiver_ack{};
   struct Attempt {
     explicit Attempt(Word n):number(n) {}
     const Word number;

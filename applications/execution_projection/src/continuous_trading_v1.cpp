@@ -97,6 +97,11 @@ std::unique_ptr<Session> Session::start(Config c,Permit permit,Limits limits,
   if (!valid(c,permit) || limits.segments<2 || !limits.consumer ||
       !limits.max_open_layers || !budget.compute(c) || budget.bytes>limits.bytes ||
       budget.fills>(limits.bytes-budget.bytes)/sizeof(U)) return {};
+  if (!limits.high_rows) {
+    limits.high_rows=budget.events;
+    if (!limits.resume_rows) limits.resume_rows=limits.high_rows/2;
+  }
+  if (limits.resume_rows>=limits.high_rows) return {};
   auto result=std::unique_ptr<Session>(new Session);
   result->limits_=limits;
   result->live_.reserve(limits.segments);
@@ -280,7 +285,7 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   if (!state || q.exchange_time_ns<s.permit.valid_from_ns ||
       q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
   const auto& terms=capital_[s.group->lanes_[binding]->account].terms;
-  const bool observe=!cash || !state->available_slots || cash->held>p.limit ||
+  const bool observe=protect() || !cash || !state->available_slots || cash->held>p.limit ||
       p.strategy.lots>p.limit-cash->held ||
       !detail::counter_cash({cash->available,terms.margin_per_lot,terms.fee_per_lot},
                             0,p.strategy.lots,detail::PendingFees::ReserveWorking);
@@ -300,7 +305,7 @@ Step Session::submit(Handle h,U now,Fact& out) {
   if (!tick(now)) return Step::Refused;
   if (next_.group && now>=next_.permit.valid_from_ns && !advance(now)) return record(Step::Refused);
   auto* g=find(h.segment);
-  if (!safe() || g!=&active() || now<live_.back().permit.valid_from_ns) return record(Step::Refused);
+  if (!safe() || protect() || g!=&active() || now<live_.back().permit.valid_from_ns) return record(Step::Refused);
   const auto lane=g->find_order(h.order);
   if (!lane || !exposure(g->lanes_[*lane]->cfg.scope.account_id) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
   return record(g->submit(*lane,now,out));
@@ -334,7 +339,7 @@ Step Session::confirm(Handle buy,Handle sell,const InternalPairV1& pair,U now) {
   if (!tick(now)) return Step::Refused;
   if (next_.group && now>=next_.permit.valid_from_ns && !advance(now)) return record(Step::Refused);
   auto& s=live_.back();
-  if (!safe() || find(buy.segment)!=s.group.get() || buy.segment!=sell.segment)
+  if (!safe() || protect() || find(buy.segment)!=s.group.get() || buy.segment!=sell.segment)
     return record(Step::Refused);
   const auto a=s.group->find_order(buy.order),b=s.group->find_order(sell.order);
   if (!a || !b || !exposure(s.group->lanes_[*a]->cfg.scope.account_id) ||
@@ -395,6 +400,116 @@ std::optional<runtime::ReplaySealV1> Session::Source::copy(
   return group_->copy_prefix(path,io);
 }
 Group::ArchiveProgress Session::Source::progress() const { return group_->archive_progress(); }
+namespace {
+void publish_max(std::atomic<U>& cursor,U value) {
+  auto prior=cursor.load();
+  while (value>prior && !cursor.compare_exchange_weak(prior,value)) {}
+}
+}
+
+std::unique_ptr<MemoryBusinessGroupV1::Replay> Session::Source::verify(
+    const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
+    U expected,const Replay::BudgetPool& pool) const try {
+  const auto& g=*group_;
+  if (runtime::HotPathIoScopeV1::active() || !g.in_process() || g.on_owner() ||
+      g.isolated_ || !expected || seal.cut.first_loss || seal.cut.attempted!=expected ||
+      seal.cut.scope!=g.history_->config.group || expected!=progress().published) return {};
+  auto replay=Replay::open(g.history_->config,path,seal,&pool);
+  if (!replay) return {};
+  replay->advance(UINT64_MAX);
+  const auto prefix=replay->verified_prefix();
+  const auto& h=prefix.source_;
+  if (!h || h->rows.size()+g.writer_->pins.size()!=expected) return {};
+  // Pinned immutable blocks are readable through the acquired publication
+  // cursor. Never inspect the concurrently changing owner-only rows.size().
+  for (U i=0;i<h->rows.size();++i)
+    if (h->rows[i]!=g.history_->rows[i]) return {};
+  if (g.isolated_ || progress().published!=expected) return {};
+  publish_max(g.writer_->verified_copy,expected);
+  return replay;
+} catch (...) { return {}; }
+
+std::optional<runtime::ReplaySealV1> Session::Source::transfer(
+    const std::filesystem::path& spool,MemoryArchiveRelayV1& relay,
+    runtime::AuthenticatedTcpReceiverV1& reply) const {
+  const auto seal=copy(spool,relay.replica_io());
+  if (!seal || !relay.finish(*seal)) return {};
+  auto receipt=relay.receipt(reply);
+  if (!receipt || group_->isolated_ || receipt->cut.scope!=seal->cut.scope ||
+      receipt->cut.first_loss || receipt->cut.attempted!=seal->cut.attempted) return {};
+  publish_max(group_->writer_->receiver_ack,receipt->cut.attempted);
+  return receipt;
+}
+
+std::optional<Session::Window> Session::window(U id) const {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  const auto* group=find(id);
+  if (!group) return {};
+  const auto p=group->archive_progress();
+  const auto verified=group->writer_->verified_copy.load();
+  const auto ack=group->writer_->receiver_ack.load();
+  if (!p.attempt || std::max({verified,ack,p.local.confirmed})>p.published) return {};
+  const bool failed=p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed;
+  return Window{id,p.published,p.local.confirmed,verified,ack,
+      p.published-(failed ? 0 : p.local.confirmed),p.published-verified,
+      p.published-ack,p.attempt,failed};
+}
+
+// No writer lock, disk polling or allocation on an order turn. Until the
+// next sample all newly published rows cost a credit, even after an I/O ACK.
+bool Session::protect() {
+  if (protecting_) return true;
+  U pending=0;
+  for (const auto& s:live_) {
+    const auto rows=s.group->history_->rows.size();
+    if (s.sampled_rows>rows || !add(pending,rows-s.sampled_rows) ||
+        pending>=limits_.high_rows) {
+      protecting_=true;
+      break;
+    }
+  }
+  return protecting_;
+}
+
+std::optional<Session::Monitor> Session::sample(U binding,U warn,U ns) {
+  if (!ns || ns<=last_ns_) return {};
+  auto m=monitor(binding,warn);
+  if (!m) return {};
+  U pending=0;
+  for (auto& s:live_) {
+    const auto& g=*s.group;
+    const auto w=window(s.permit.scope.generation);
+    if (!w) return {};
+    const U pins=g.writer_->pins.size();
+    const U trusted=std::max(w->failed ? U{} : w->primary_confirmed,w->verified_copy);
+    s.sampled_rows=trusted>pins ? trusted-pins : 0;
+    if (!add(pending,g.history_->rows.size()-s.sampled_rows)) return {};
+  }
+  if (pending>=limits_.high_rows) protecting_=true;
+  else if (pending<=limits_.resume_rows) protecting_=false;
+  m->pending_business=pending;
+  m->protecting=protecting_;
+  if (pending>=limits_.high_rows) m->estimated_ns_to_high=0;
+  else if (last_ns_ && m->state.segment==last_active_ && last_oldest_==m->state.oldest &&
+           pending>last_pending_) {
+    const U headroom=limits_.high_rows-pending;
+    const U elapsed=ns-last_ns_;
+    if (headroom<=UINT64_MAX/elapsed)
+      m->estimated_ns_to_high=headroom*elapsed/(pending-last_pending_);
+  }
+  last_ns_=ns;
+  last_pending_=pending;
+  last_active_=m->state.segment;
+  last_oldest_=m->state.oldest;
+  if (m->alarm==Alarm::Protecting) m->alarm=Alarm::Healthy;
+  if (m->alarm==Alarm::Healthy || m->alarm==Alarm::Lagging) {
+    if (protecting_) m->alarm=Alarm::Protecting;
+    else if (m->backlog>warn || (m->estimated_ns_to_high &&
+             *m->estimated_ns_to_high<=limits_.lead_ns)) m->alarm=Alarm::Lagging;
+  }
+  return m;
+}
+
 std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
   if (runtime::HotPathIoScopeV1::active()) return {};
   const auto snapshot=status(binding);
@@ -402,18 +517,25 @@ std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
   Monitor m{*snapshot,0,0,0,0,draining_.size(),
       limits_.segments-live_.size()-draining_.size()-bool(next_.group),
       limits_.bytes-bytes_,Alarm::Healthy};
+  m.next_bytes=active().planned_bytes_+live_.back().sequence.capacity()*sizeof(U);
+  m.fits_next=m.state.armed || (m.free_segments && m.free_bytes>=m.next_bytes);
+  m.high_rows=limits_.high_rows;
+  m.resume_rows=limits_.resume_rows;
   for (const auto& s:live_) {
+    if (!add(m.pending_business,s.group->history_->rows.size()-s.sampled_rows)) return {};
     const auto p=s.group->archive_progress();
     if (!p.attempt || p.local.confirmed>p.published ||
         !add(m.published,p.published) || !add(m.confirmed,p.local.confirmed)) return {};
     if (p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed) ++m.failed_writers;
   }
   m.backlog=m.published-m.confirmed;
+  m.protecting=protecting_ || m.pending_business>=m.high_rows;
   if (m.state.isolated) m.alarm=Alarm::Isolated;
   else if (m.failed_writers) m.alarm=Alarm::Failed;
   else if (!m.state.available_slots || !m.state.remaining_orders ||
            !m.state.remaining_quotes || !m.state.remaining_rows) m.alarm=Alarm::Exhausted;
-  else if (!m.state.armed && (!m.free_segments || !m.free_bytes)) m.alarm=Alarm::Exhausted;
+  else if (!m.fits_next) m.alarm=Alarm::Exhausted;
+  else if (m.protecting) m.alarm=Alarm::Protecting;
   else if (m.backlog>warn_rows) m.alarm=Alarm::Lagging;
   return m;
 }
@@ -451,6 +573,7 @@ bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtim
     bytes_+=restored->planned_bytes_;
     drain(s.group);
     s.group.swap(restored);
+    s.sampled_rows=0;
     return true;
   }
   return false;
@@ -458,7 +581,9 @@ bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtim
 
 bool Session::retry(U segment,const std::filesystem::path& fresh) {
   auto* g=find(segment);
-  return g && g->restart_archive(fresh);
+  if (!g || !g->restart_archive(fresh)) return false;
+  for (auto& s:live_) if (s.group.get()==g) s.sampled_rows=0;
+  return true;
 }
 
 bool Session::retire(const MemorySettlementDeliveryV1& delivery,U through,

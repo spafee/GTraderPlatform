@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
 #include <gtrader/execution_projection/rolling_accounts_v1.hpp>
+#include <gtrader/execution_projection/memory_archive_relay_v1.hpp>
 
 namespace gtrader::execution_projection {
 
@@ -23,6 +24,8 @@ public:
   };
   struct Limits {
     U segments,bytes,consumer,max_open_layers;
+    // Business rows only. Zero high selects one full segment of headroom.
+    U high_rows{},resume_rows{},lead_ns{};
   };
   struct Status {
     U day,segment,term,live_segments,active,available_slots,planned_bytes;
@@ -48,6 +51,15 @@ public:
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy(
         const std::filesystem::path& path,runtime::JournalCommitIoV1 io={}) const;
     [[nodiscard]] Group::ArchiveProgress progress() const;
+    // Reconstruct and compare every row to the independently published owner.
+    // The extent is sampled by the controller, never inferred from the file.
+    [[nodiscard]] std::unique_ptr<Replay> verify(const std::filesystem::path&,
+        const runtime::ReplaySealV1&,U expected_through,const Replay::BudgetPool&) const;
+    // Cold worker only. A transfer without an authenticated return receipt
+    // advances no receiver watermark. Keep the resulting files immutable.
+    [[nodiscard]] std::optional<runtime::ReplaySealV1> transfer(
+        const std::filesystem::path& spool,MemoryArchiveRelayV1&,
+        runtime::AuthenticatedTcpReceiverV1&) const;
   };
   static std::unique_ptr<ContinuousTradingV1> start(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
@@ -73,13 +85,25 @@ public:
   [[nodiscard]] std::optional<Exposure> exposure(U account) const;
   [[nodiscard]] std::optional<std::int64_t> position(U account,U venue,U instrument) const;
   [[nodiscard]] std::optional<Source> source(U segment) const;
-  enum class Alarm { Healthy, Lagging, Failed, Isolated, Exhausted };
+  enum class Alarm { Healthy, Lagging, Failed, Isolated, Exhausted, Protecting };
+  struct Window {
+    U segment,published,primary_confirmed,verified_copy,receiver_ack;
+    U primary_gap,unverified_rows,unacknowledged_rows,attempt;
+    bool failed;
+  };
+  [[nodiscard]] std::optional<Window> window(U segment) const;
   struct Monitor {
     Status state;
     U published,confirmed,backlog,failed_writers;
     U draining,free_segments,free_bytes;
     Alarm alarm;
+    U next_bytes{},pending_business{},high_rows{},resume_rows{};
+    bool fits_next{},protecting{};
+    std::optional<U> estimated_ns_to_high{};
   };
+  // Cold, owner-side control tick. Refresh conservative credits, estimate
+  // backlog growth and release protection only below the resume threshold.
+  [[nodiscard]] std::optional<Monitor> sample(U binding,U warn_rows,U monotonic_ns);
   // Cold maintenance only. Reclaim writers which have already stopped.
   void poll_drains();
   [[nodiscard]] std::optional<Monitor> monitor(U binding,U warn_rows) const;
@@ -100,6 +124,7 @@ private:
     std::shared_ptr<Group> group;
     Permit permit{};
     std::vector<U> sequence;
+    U sampled_rows{};
   };
   struct Capital {
     Replay::Funding terms;
@@ -118,7 +143,9 @@ private:
   std::vector<unsigned char> revoked_;
   RollingAccountsV1 book_;
   U last_term_{},bytes_{},now_{},denials_{},sequence_{};
-  bool isolated_{};
+  bool isolated_{},protecting_{};
+  U last_ns_{},last_pending_{},last_active_{},last_oldest_{};
+  bool protect();
   ContinuousTradingV1()=default;
   const Group& active() const { return *live_.back().group; }
   Group* find(U) const;

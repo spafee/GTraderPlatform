@@ -2,6 +2,8 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/continuous_trading_v1.hpp>
+#include <future>
 #include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
 #include <fcntl.h>
@@ -620,6 +622,78 @@ void exclusive_accounts(const Path& dir) {
   final_cut.reset();
   auto fresh=Group::start(c,dir/"after-drop");
   assert(fresh && fresh->finish());
+}
+
+// A separate process verifies the actual prefix. Neither a local sync nor
+// completion of the sender is an acknowledgement from the receiver.
+void continuity_receipts(const Path& dir) {
+  using Relay=MemoryArchiveRelayV1;
+  using Session=ContinuousTradingV1;
+  using Funding=Group::Replay::Funding;
+  auto c=config();
+  c.active_slots=64;
+  for (bool acknowledge:{false,true}) {
+    const auto prefix=dir/(acknowledge ? "acknowledged" : "unacknowledged");
+    assert(std::filesystem::create_directory(prefix));
+    const auto sockets=connected_trade_sockets("tcp");
+    const auto reverse=connected_trade_sockets("tcp");
+    runtime::TcpAuthSourceV1 source{c.group.tenant,c.group.partition,c.group.generation,
+                                    c.group.revision,Relay::kind,{}};
+    source.key.fill(0x71);
+    auto ack=source;
+    ack.kind=Relay::receipt_kind;
+    ack.key.fill(0x72);
+    const auto deadline=std::chrono::steady_clock::now()+15s;
+    const auto child=::fork();
+    assert(child>=0);
+    if (!child) {
+      ::close(sockets[0]);
+      ::close(reverse[1]);
+      auto session=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
+      assert(session);
+      runtime::AuthenticatedTcpReceiverV1 receiver(std::move(session));
+      auto back=runtime::authenticate_tcp_client_v1(reverse[0],ack,deadline);
+      assert(back);
+      runtime::AuthenticatedTcpSenderV1 response(std::move(back));
+      auto snapshot=Relay::receive_snapshot(receiver,c,prefix/"received",1<<20,deadline,
+                                             acknowledge ? &response : nullptr);
+      assert(snapshot && snapshot->image->complete());
+      ::_exit(0);
+    }
+    ::close(sockets[1]);
+    ::close(reverse[0]);
+    auto session=runtime::authenticate_tcp_client_v1(sockets[0],source,deadline);
+    assert(session);
+    runtime::AuthenticatedTcpSenderV1 sender(std::move(session));
+    auto back=runtime::authenticate_tcp_server_v1(reverse[1],ack,deadline);
+    assert(back);
+    runtime::AuthenticatedTcpReceiverV1 reply(std::move(back));
+    Relay relay(sender,c.group,deadline);
+    const auto currency=c.partitions[0].reference.currency;
+    std::array funds{Funding{c.group,10,currency,10000,100,2},
+                     Funding{c.group,20,currency,10000,100,2}};
+    auto owner=Session::start(c,{c.group,20241128,1,90},{3,1ULL<<30,18,100},
+                              funds,prefix/"primary");
+    Session::Handle h{};
+    Fact order{};
+    assert(owner && owner->quote(0,test::MemoryFixture{}.quote(1),105,105,h)==Step::Reserved);
+    assert(owner->submit(h,106,order)==Step::Submitted);
+    const auto before=owner->window(h.segment).value();
+    assert(!before.receiver_ack && before.unacknowledged_rows==before.published);
+    auto pin=owner->source(h.segment).value();
+    auto received=std::async(std::launch::async,[&]{
+      return pin.transfer(prefix/"spool",relay,reply);
+    }).get();
+    int status{};
+    assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    const auto w=owner->window(h.segment).value();
+    assert(bool(received)==acknowledge && w.receiver_ack==(acknowledge ? before.published : 0));
+    assert(owner->exposure(10)->held==8);
+    Fact cancel{};
+    assert(owner->cancel(h,99000,107,cancel)==Step::CancelRequested);
+    assert(owner->window(h.segment)->unacknowledged_rows==w.unacknowledged_rows+1);
+    assert(owner->exposure(10)->held==8);
+  }
 }
 
 void archive_relay(const Path& dir) {
@@ -3021,6 +3095,7 @@ int main(int argc,char** argv) {
   live_prefix(root);
   scenario(root);
   exclusive_accounts(root);
+  continuity_receipts(root);
   archive_relay(root);
   counter_discrepancy(root);
   archive_catchup(root);

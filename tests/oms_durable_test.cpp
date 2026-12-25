@@ -1,3 +1,4 @@
+#include <gtrader/legacy_archive/oms_archive_v1.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/contracts/external_cancel_v1.hpp>
 #include <gtrader/execution_flow/confirmed_pair.hpp>
@@ -72,8 +73,8 @@ int main() {
     0x7d,0xd4,0x1d,0x19,0x43,0x4f,0x4d,0x54,
   };
   static_assert(sizeof route1==sizeof route2);
-  for (auto kind:{ExternalRouteKindV1::Gro1,ExternalRouteKindV1::Gro2}) {
-    const auto bytes=kind==ExternalRouteKindV1::Gro1 ? route1 : route2;
+  for (auto kind:OmsArchiveV1::kinds) {
+    const auto bytes=kind==OmsArchiveV1::kinds[0] ? route1 : route2;
     std::ofstream out(crossing_path,std::ios::binary);
     out.write(reinterpret_cast<const char*>(bytes),sizeof route1);
     out.close();
@@ -83,21 +84,21 @@ int main() {
                     DurableReservationOpenMode::InspectArchive}) {
       DurableReservationLedger oms(crossing_path,mode);
       assert(oms.healthy() && oms.read_only());
-      const auto choice=oms.external_route_choice(1,6002);
+      const auto choice=OmsArchiveV1::external_route_choice(oms,1,6002);
       assert(choice && choice->kind==kind && choice->plan_id==9001);
-      const auto choices=oms.crossing_external_choices();
+      const auto choices=OmsArchiveV1::crossing_external_choices(oms);
       assert((choices && choices->size()==1 &&
              (*choices)[0]==ScopedExternalRouteChoiceV1{1,6002,*choice}));
       assert(oms.crossing_route_progress_matches(1,6002,701,1,10,7,99,Side::Buy,20));
-      for (auto request:{ExternalRouteKindV1::Gro1,ExternalRouteKindV1::Gro2})
-        assert(oms.reserve_crossing_external(71,1,701,1,6002,20,request,9002)==Status::Invalid);
+      for (auto request:OmsArchiveV1::kinds)
+        assert(OmsArchiveV1::reserve_crossing_external(oms,71,1,701,1,6002,20,request,9002)==Status::Invalid);
       assert(oms.release_external(72,1,6002)==Status::Invalid);
       assert(oms.request_cancel_external(73,1,6002)==Status::Invalid);
       assert(oms.confirm_cancel_external(74,1,6002)==Status::Invalid);
       assert(oms.apply_external_fill(75,1,6002,901,4)==Status::Invalid);
       assert(oms.reserve_external(76,1,701,1,6003,20)==Status::Invalid);
       assert(!oms.snapshot_hold(1,6003));
-      assert(oms.external_route_choice(1,6002)==choice && oms.snapshot(1,701)->external==20);
+      assert(OmsArchiveV1::external_route_choice(oms,1,6002)==choice && oms.snapshot(1,701)->external==20);
     }
     std::ifstream in(crossing_path,std::ios::binary);
     const std::vector<unsigned char> actual(std::istreambuf_iterator<char>{in},{});
@@ -115,6 +116,8 @@ int main() {
                       DurableReservationOpenMode::InspectArchive}) {
         DurableReservationLedger rejected(crossing_path,mode);
         assert(!rejected.healthy() && !rejected.snapshot(1,701));
+        assert(!OmsArchiveV1::external_route_choice(rejected,1,6002));
+        assert(!OmsArchiveV1::crossing_external_choices(rejected));
         std::ifstream check(crossing_path,std::ios::binary);
         const std::vector<unsigned char> after(std::istreambuf_iterator<char>{check},{});
         assert(after==damaged);
@@ -128,25 +131,30 @@ int main() {
   {
     DurableReservationLedger oms(race_path);
     assert(oms.add({1,801,1,10,7,99,20,Side::Buy})==Status::Ok);
-    assert(oms.reserve_crossing_external(82,1,801,1,7001,20,
-        ExternalRouteKindV1::Gro2,9102)==Status::Invalid);
+    const auto before=oms.journal_position();
+    assert(before);
+    assert(OmsArchiveV1::reserve_crossing_external(oms,82,1,801,1,7001,20,
+        OmsArchiveV1::kinds[1],9102)==Status::Invalid);
     assert(oms.snapshot(1,801)->external==0);
     std::atomic<bool> go{false};
-    Status gro1=Status::IoError,competing=Status::IoError;
+    Status first_result=Status::IoError,competing=Status::IoError;
     std::thread first([&] {
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-      gro1=oms.reserve_crossing_external(80,1,801,1,7001,20,
-          ExternalRouteKindV1::Gro1,9101);
+      first_result=OmsArchiveV1::reserve_crossing_external(oms,80,1,801,1,7001,20,
+          OmsArchiveV1::kinds[0],9101);
     });
     std::thread second([&] {
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-      competing=oms.reserve_crossing_external(81,1,801,1,7001,20,
-          ExternalRouteKindV1::Gro2,9102);
+      competing=OmsArchiveV1::reserve_crossing_external(oms,81,1,801,1,7001,20,
+          OmsArchiveV1::kinds[1],9102);
     });
     go.store(true,std::memory_order_release);
     first.join(); second.join();
-    assert(gro1==Status::Invalid && competing==Status::Invalid);
-    assert(!oms.external_route_choice(1,7001) && oms.snapshot(1,801)->external==0);
+    assert(first_result==Status::Invalid && competing==Status::Invalid);
+    assert(oms.journal_position()==before);
+    const auto choices=OmsArchiveV1::crossing_external_choices(oms);
+    assert(choices && choices->empty());
+    assert(!OmsArchiveV1::external_route_choice(oms,1,7001) && oms.snapshot(1,801)->external==0);
   }
   std::filesystem::remove(race_path);
   const auto path = std::filesystem::temp_directory_path() /

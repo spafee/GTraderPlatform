@@ -1,3 +1,4 @@
+#include <gtrader/legacy_archive/oms_archive_v1.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
@@ -26,14 +27,12 @@ constexpr std::uint32_t kFrameSize = 100;
 constexpr std::uint16_t kVersion = 5;
 constexpr std::uint16_t kScopedFillVersion = 8;
 constexpr std::uint8_t kScopedFillType = 18;
-constexpr std::uint16_t kCrossingRouteVersion = 9;
-constexpr std::uint8_t kCrossingRouteType = 19;
 constexpr std::uint32_t kReplaceFrameSize=140;
 constexpr std::uint32_t kCancelFrameSize=180;
 constexpr std::uint32_t kCommitMarker=runtime::kJournalCommitMarkerV1;
 JournalFrameStatusV1 validate_frame(std::uint16_t version,
                                     std::uint32_t size) noexcept {
-  if (version<1 || version>kCrossingRouteVersion)
+  if (version<1 || version>OmsArchiveV1::version)
     return JournalFrameStatusV1::UnsupportedVersion;
   const auto expected=version==7 ? kCancelFrameSize :
                        version==6 ? kReplaceFrameSize : kFrameSize;
@@ -95,8 +94,7 @@ std::vector<std::uint8_t> encode(std::uint8_t type,
   put_u32(bytes,cancelling ? kCancelFrameSize :
                 (replacing ? kReplaceFrameSize : kFrameSize));
   put_u16(bytes,cancelling ? 7 :
-      replacing ? 6 : type==kScopedFillType ? kScopedFillVersion :
-      type==kCrossingRouteType ? kCrossingRouteVersion : kVersion);
+      replacing ? 6 : type==kScopedFillType ? kScopedFillVersion : kVersion);
   bytes.push_back(type);
   bytes.push_back(static_cast<std::uint8_t>(result));
   for (std::size_t i=0;i<(cancelling ? 20U :
@@ -220,7 +218,7 @@ void DurableReservationLedger::recover() {
         fail(OmsRecoveryStatus::IoError);
         return;
       }
-      if (read_only_ || ((header[8]<<8U)|header[9])==kCrossingRouteVersion) {
+      if (read_only_ || ((header[8]<<8U)|header[9])==OmsArchiveV1::version) {
         fail(OmsRecoveryStatus::CorruptJournal);
         return;
       }
@@ -237,7 +235,7 @@ void DurableReservationLedger::recover() {
     const auto& frame=saved.bytes;
     const auto version=saved.version;
     if (frame[10] < 1 ||
-        (version==kCrossingRouteVersion ? frame[10]!=kCrossingRouteType :
+        (version==OmsArchiveV1::version ? frame[10]!=OmsArchiveV1::type :
          version==kScopedFillVersion ? frame[10]!=kScopedFillType :
          version==7 ? frame[10]!=17 :
          version==6 ? frame[10]!=16 :
@@ -251,14 +249,18 @@ void DurableReservationLedger::recover() {
     for (std::size_t i=0;i<(version==7 ? 20U :
                             (version==6 ? 15U : 10U));++i)
       args[i] = u64_at(frame, 12 + i * 8);
-    if (frame[10]==kCrossingRouteType) {
+    Status result;
+    if (frame[10]==OmsArchiveV1::type) {
       read_only_=true; // quarantine the entire ledger, including other IDs
       if (args[6]>255) {
         fail(OmsRecoveryStatus::CorruptJournal);
         return;
       }
+      if (!archive_) archive_=std::make_unique<OmsArchiveV1>();
+      result=archive_->replay(ledger_,args);
+    } else {
+      result=dispatch(frame[10],args);
     }
-    const auto result = dispatch(frame[10], args);
     if (result != static_cast<Status>(frame[11])) {
       fail(OmsRecoveryStatus::ReplayConflict);
       return;
@@ -307,9 +309,6 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
   case kScopedFillType: return a[2] && a[3] ?
       ledger_.apply_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
       Status::Invalid;
-  case kCrossingRouteType: return ledger_.replay_crossing_external(
-      a[0],a[1],a[2],a[3],a[4],a[5],
-      static_cast<ExternalRouteKindV1>(a[6]),a[7]);
   case 16: return ledger_.replace_external_fill_v2(
       a[0],a[1],a[2],a[3],a[4],a[5],a[6],
       static_cast<std::int64_t>(a[13]),
@@ -333,7 +332,7 @@ Status DurableReservationLedger::execute_and_log(std::uint8_t type,
     fail(OmsRecoveryStatus::IoError);
     return Status::IoError;
   }
-  if (read_only_) return Status::Invalid;
+  if (read_only_ || type==OmsArchiveV1::type) return Status::Invalid;
   const auto result = dispatch(type, args);
   const auto frame = encode(type, args, result);
   if (!journal_write_exact_v1(descriptor_, frame.data(), frame.size()) ||

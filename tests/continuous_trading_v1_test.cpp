@@ -4,6 +4,7 @@
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <future>
+#include <semaphore>
 #include <unistd.h>
 
 namespace gtrader::test {
@@ -126,10 +127,116 @@ static void pressure(const Path& dir) {
   assert(seal && !s->rebuild(first.segment,dir/"unsent",*seal,seal->cut.attempted,dir/"copy"));
   assert(s->withdraw(second,111)==B::Withdrawn && !s->exposure(10)->held);
 }
+struct Stall {
+  std::binary_semaphore reached{0},resume{0};
+  bool first=true;
+  static int sync(void* ctx,int fd) noexcept {
+    auto& gate=*static_cast<Stall*>(ctx);
+    if (gate.first) {
+      gate.first=false;
+      gate.reached.release();
+      assert(gate.resume.try_acquire_for(std::chrono::seconds(20)));
+    }
+    return fsync(fd);
+  }
+};
+static void backlog(const Path& dir) {
+  test::MemoryFixture f;
+  Config c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      f.strategy,f.reference,902,1,802,602,16,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=6;
+  c.partitions.push_back(p);
+  c.active_slots=4;
+  c.memory_budget_bytes=1<<20;
+  using R=MemoryBusinessGroupV1::Replay;
+  R::Funding terms{c.group,10,p.reference.currency,2000,100,2};
+  auto start=[&](const char* name,S::Limits limits,runtime::JournalCommitIoV1 io={}) {
+    return S::start(c,grant(c,1,90),limits,{&terms,1},dir/name,io);
+  };
+  assert(!start("invalid",{3,1<<25,18,10,3,3}));
+  auto budget=start("measure",{3,1<<25,18,10});
+  const auto bytes=budget->monitor(0,10)->next_bytes;
+  budget.reset();
+  auto limited=start("tight",{3,2*bytes-1,18,10});
+  auto low=limited->monitor(0,10).value();
+  assert(low.free_bytes && !low.fits_next && low.alarm==S::Alarm::Exhausted);
+  limited.reset();
+  // Same number of valid rows and identical scope, different owner timestamps.
+  S::Handle h{},held{},other{};
+  Fact order{},unused{};
+  auto foreign=start("foreign",{3,1<<25,18,10});
+  assert(foreign->quote(0,f.quote(1),103,103,h)==B::Reserved);
+  assert(foreign->submit(h,104,order)==B::Submitted);
+  auto wrong=std::async(std::launch::async,[&dir,src=foreign->source(h.segment).value()]{
+    return src.copy(dir/"other");
+  }).get();
+  assert(wrong);
+  foreign.reset();
+  Stall gate;
+  auto s=start("paused",{3,1<<25,18,10,3,1,150},{&gate,nullptr,Stall::sync});
+  assert(s && !s->sample(0,10,100)->protecting);
+  assert(s->quote(0,f.quote(1),105,105,h)==B::Reserved);
+  assert(s->submit(h,106,order)==B::Submitted);
+  assert(gate.reached.try_acquire_for(std::chrono::seconds(10)));
+  auto src=s->source(h.segment).value();
+  auto forecast=s->sample(0,UINT64_MAX,300).value();
+  assert(forecast.pending_business==2 && forecast.estimated_ns_to_high==100 &&
+         forecast.alarm==S::Alarm::Lagging && !s->sample(0,0,299));
+  auto saved=std::async(std::launch::async,[&]{
+    R::BudgetPool pool(c.memory_budget_bytes);
+    auto seal=src.copy(dir/"earlier").value();
+    assert(!src.verify(dir/"other",*wrong,seal.cut.attempted,pool));
+    return seal;
+  }).get();
+  assert(!s->window(h.segment)->verified_copy);
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!s->sample(0,10,400) && !s->window(h.segment));
+    assert(s->quote(0,f.quote(2),107,107,held)==B::Reserved);
+    assert(s->submit(held,108,unused)==B::Refused && unused==Fact{});
+    assert(s->quote(0,f.quote(3),108,108,other)==B::Observed);
+    assert(s->withdraw(held,109)==B::Withdrawn);
+    Fact fill{0,MemoryRouteKindV1::Fill,order.plan,1,2,701,501,0,4,99};
+    assert(s->report(h,p.scope,fill,110)==B::Reported);
+  }
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  assert(s->sample(0,10,400)->alarm==S::Alarm::Protecting && s->position(10,7,99)==4);
+  const U through=s->window(h.segment)->published;
+  auto snapshot=std::async(std::launch::async,[&] {
+    R::BudgetPool pool(c.memory_budget_bytes),small(1);
+    assert(!src.verify(dir/"earlier",saved,through,pool));
+    assert(!src.verify(dir/"earlier",saved,saved.cut.attempted,pool));
+    auto seal=src.copy(dir/"complete").value();
+    auto lost=seal;
+    lost.cut.first_loss=1;
+    assert(!src.verify(dir/"complete",lost,through,pool));
+    assert(!src.verify(dir/"complete",seal,through,small));
+    auto truncated=src.copy(dir/"truncated").value();
+    std::filesystem::resize_file(dir/"truncated",truncated.file.length-1);
+    assert(!src.verify(dir/"truncated",truncated,through,pool));
+    auto valid=src.verify(dir/"complete",seal,through,pool);
+    assert(valid && valid->complete() && !pool.available());
+    return seal;
+  }).get();
+  auto w=s->window(h.segment).value();
+  assert(w.published==snapshot.cut.attempted && w.primary_gap && !w.unverified_rows &&
+         w.unacknowledged_rows==w.published && !w.receiver_ack);
+  assert(!s->sample(0,10,500)->protecting);
+  assert(s->quote(0,f.quote(4),111,111,other)==B::Reserved);
+  assert(s->window(h.segment)->unverified_rows==1);
+  gate.resume.release();
+  for (int i=0;i<5000 && s->window(h.segment)->primary_gap;++i) usleep(1000);
+  assert(!s->window(h.segment)->primary_gap);
+}
 int main() {
   char tmp[]="/tmp/continuous-XXXXXX";
   const Path path=mkdtemp(tmp);
   exercise(path);
   pressure(path);
+  backlog(path);
   std::filesystem::remove_all(path);
 }

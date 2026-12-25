@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -30,6 +31,8 @@ class DurableReservationLedger : private runtime::ForkBoundOwnerV1 {
   bool read_only_{};
   OmsRecoveryStatus recovery_status_{OmsRecoveryStatus::IoError};
   ReservationLedger ledger_;
+  friend class OmsArchiveV1;
+  std::unique_ptr<class OmsArchiveV1> archive_;
   std::uint64_t observed_size_{};
   runtime::JournalCrc32V1 observed_crc_;
   mutable std::mutex operation_mutex_;
@@ -137,16 +140,6 @@ public:
   Status reserve_external(std::uint64_t command_id, std::uint64_t tenant,
                           std::uint64_t order, std::uint64_t revision,
                           std::uint64_t reservation, std::uint64_t lots);
-  // Reject legacy callers before allocating a hold or appending a command.
-  Status reserve_crossing_external(std::uint64_t,std::uint64_t,std::uint64_t,
-      std::uint64_t,std::uint64_t,std::uint64_t,ExternalRouteKindV1,
-      std::uint64_t) noexcept { return Status::Invalid; }
-  [[nodiscard]] std::optional<ExternalRouteChoiceV1> external_route_choice(
-      std::uint64_t tenant,std::uint64_t reservation) const {
-    std::lock_guard lock(operation_mutex_);
-    if (!healthy_) return std::nullopt;
-    return ledger_.external_route_choice(tenant,reservation);
-  }
   [[nodiscard]] bool crossing_route_progress_matches(
       std::uint64_t tenant,std::uint64_t reservation,std::uint64_t order,
       std::uint64_t revision,std::uint64_t account,std::uint64_t venue,
@@ -155,12 +148,6 @@ public:
     return healthy_ && ledger_.crossing_route_progress_matches(tenant,
         reservation,order,revision,account,venue,instrument,side,
         initial_lots);
-  }
-  [[nodiscard]] std::optional<std::vector<ScopedExternalRouteChoiceV1>>
-  crossing_external_choices() const {
-    std::lock_guard lock(operation_mutex_);
-    if (!healthy_) return std::nullopt;
-    return ledger_.crossing_external_choices();
   }
   Status reserve_pair(std::uint64_t command_id, std::uint64_t tenant,
                       std::uint64_t buy, std::uint64_t buy_revision,

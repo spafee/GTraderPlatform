@@ -54,8 +54,6 @@ bool current_route_is_valid(
   if (!pending || !pending->empty()) return false;
   const auto order=oms.snapshot(intent.tenant_id,order_id);
   const auto hold=oms.snapshot_hold(intent.tenant_id,reservation_id);
-  const auto choice=oms.external_route_choice(intent.tenant_id,reservation_id);
-  if (choice) return false; // Historical holds cannot be routed again.
   if (!order || !hold || hold->route!=oms::Route::External ||
       hold->order!=order_id || hold->revision!=order_revision ||
       hold->lots!=intent.open_quantity_lots ||

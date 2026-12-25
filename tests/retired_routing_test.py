@@ -8,20 +8,41 @@ RETIRED = re.compile(
     r"gro2_?(wal|process_?store|sealed_?store|route_?outbox|quorum_?head|parallel|persistent_?soak)"
     r"|durable_?grc1_?route_?outbox|grc2_?route_?outbox|async_?partition_?storage_?owner"
     r"|durable_?route_?outbox|crossing_?hold_?handoff|crossing_?pair_?evidence"
-    r"|fill_crossing|enqueue_crossing|claim_crossing|gro1_?(wal|outbox|route|worker)",
+    r"|(?:fill|enqueue|claim)_?crossing|gro1_?(wal|outbox|route|worker)"
+    r"|gro[12]_?(sender|send|worker|outbox)|grc2_?commit_?gate|async_?grc1_?outbox",
     re.I,
 )
 
 
-WIRE = re.compile(r"legacy_archive[/\\]|gtrader_legacy_archive|CrossingRouteOwnerV1"
-                  r"|gro[12]_?frame|causal_settlement_evidence", re.I)
-TAG = re.compile(r"gro[12]", re.I)
+WIRE = re.compile(
+    r"legacy_archive|gro[12]|CrossingRoute(?:Owner|Witness|Kind|Registry)"
+    r"|crossing_route_owner_v1\.hpp|causal_?settlement|grc2_?settlement_?route"
+    r"|durable_?settlement_?inbox|oms_archive_v1", re.I)
+OMS_PROTOCOL = re.compile(
+    r"ExternalRoute(?:Kind|Choice)V1|reserve_crossing_external|external_route_choice"
+    r"|crossing_external_choices", re.I)
+OMS_READERS = {
+    "applications/oms/src/durable_reservation_ledger.cpp",
+    "tests/oms_durable_test.cpp",
+    "tests/crossing_external_residual_test.cpp",
+}
+FIXTURES = {
+    "tests/gro2_frame_v1_test.cpp",
+    "tests/crossing_route_owner_v1_test.cpp",
+    "tests/settlement_inbox_v1_test.cpp",
+}
 
 
 # Allow only the historical parser, its private adapter and fixture targets.
 # Match whole commands, including the consumer, across line breaks. An
 # extra link with the same final line must not inherit the exception.
 ARCHIVE_COMMANDS = (
+    "target_include_directories(gtrader_oms_durable PRIVATE applications/legacy_archive/oms/include)",
+    "target_include_directories(gtrader_oms_durable_test PRIVATE applications/legacy_archive/oms/include)",
+    "target_include_directories(gtrader_crossing_external_residual_test PRIVATE "
+    "applications/legacy_archive/oms/include)",
+    "add_executable(gtrader_settlement_inbox_v1_test tests/settlement_inbox_v1_test.cpp "
+    "applications/legacy_archive/src/durable_settlement_inbox_v1.cpp)",
     "add_library(gtrader_legacy_archive STATIC applications/legacy_archive/src/gro2_frame_v1.cpp "
     "applications/legacy_archive/src/crossing_route_owner_v1.cpp)",
     "target_link_libraries(gtrader_legacy_archive PUBLIC GTraderRuntime::runtime)",
@@ -49,25 +70,34 @@ def check(root):
                      if path.suffix in (".h", ".hpp", ".hh", ".ipp", ".inl", ".inc", ".c", ".cc",
                                         ".cpp", ".cxx", ".py", ".cmake", ".in", ".sh", ".yml", ".yaml")
                      or path.name == "CMakeLists.txt")
+    # Include C++ tests so a new fixture cannot silently import an old sender.
+    files.extend(path for path in (root / "tests").rglob("*")
+                 if path.suffix in (".h", ".hpp", ".hh", ".ipp", ".inl", ".inc", ".c", ".cc",
+                                    ".cpp", ".cxx"))
     violations = []
-    # Only the archived settlement parser can import historical wire types.
-    # The OMS ledger keeps numeric tags to reject historical reservations.
-    inbox = "applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp"
-    ledger = "applications/oms/include/gtrader/oms/reservation_ledger.hpp"
     for path in files:
         rel = path.relative_to(root).as_posix()
-        if rel.startswith("applications/legacy_archive/") or rel == inbox:
-            continue
+        # The OMS decoder can reach production journal replay. Keep it isolated
+        # from test-only frame, ownership and settlement adapters as well.
+        oms_archive = rel.startswith("applications/legacy_archive/oms/")
+        archive = (rel.startswith("applications/legacy_archive/") and not oms_archive) or rel in FIXTURES
         source = path.read_text()
         if rel == "CMakeLists.txt":
             source = strip_archive_commands(source)
         for i, line in enumerate([path.name, *source.splitlines()]):
-            if WIRE.search(line) or (rel != ledger and TAG.search(line)):
-                violations.append(f"{rel}:{i}: historical dependency: {line.strip()}")
-    for path in files:
-        for index, line in enumerate([path.name, *path.read_text().splitlines()]):
+            # No sender or commit gate, even inside historical code.
             if RETIRED.search(line):
-                violations.append(f"{path.relative_to(root)}:{index}: {line.strip()}")
+                violations.append(f"{rel}:{i}: {line.strip()}")
+            if rel in OMS_READERS and line == "#include <gtrader/legacy_archive/oms_archive_v1.hpp>":
+                continue
+            if oms_archive:
+                if i == 0 and line == "oms_archive_v1.hpp":
+                    continue
+                # OMJ1 stores numeric kinds. No frame or sender is needed.
+                line = re.sub(r"\bGro[12]\b", "", line)
+            protocol_leak = not oms_archive and rel not in OMS_READERS and OMS_PROTOCOL.search(line)
+            if not archive and (WIRE.search(line) or protocol_leak):
+                violations.append(f"{rel}:{i}: historical dependency: {line.strip()}")
     if violations:
         raise SystemExit("Retired routing dependency:\n" + "\n".join(violations))
 
@@ -79,6 +109,15 @@ def check_rejections():
         ".github/workflows/deploy.yaml": "run: build gro2_frame",
         "tools/old.sh": "build gro1_worker",
         "applications/oms/old.inl": "using T=CrossingRouteOwnerV1;",
+        "applications/oms/include/gtrader/oms/reservation_ledger.hpp": "enum Kind { Gro1 };",
+        "applications/oms/include/old.hpp": "enum class ExternalRouteKindV1 {};",
+        "applications/oms/src/durable_reservation_ledger.cpp":
+            "#include <gtrader/legacy_archive/gro2_frame_v1.hpp>",
+        "applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp": "Gro2FrameV1",
+        "applications/crossing_recovery/active.hpp": "class CausalSettlementEvidenceBatchV1;",
+        "applications/legacy_archive/oms/unsafe.hpp": "class CrossingRouteOwnerV1;",
+        "applications/legacy_archive/old.cpp": "class Gro2Sender;",
+        "tests/bad.cpp": "#include <gtrader/legacy_archive/oms_archive_v1.hpp>",
         "runtime/bad.c": "GRO2",
         "examples/CMakeLists.txt": "add_subdirectory(legacy_archive/src)",
     }

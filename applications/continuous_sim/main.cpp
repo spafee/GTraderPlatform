@@ -66,6 +66,7 @@ public:
 Config initial() {
   Config c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
   c.active_slots=2;
+  c.memory_budget_bytes=1ULL<<20;
   BusinessPartitionV1 p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
       {{1,20,3,7},10,300,7,99,contracts::Side::Buy,100,1,99,1,10},
       {{1,1,"USD",2},{2,1,"America/New_York"},{1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}},
@@ -81,7 +82,9 @@ std::unique_ptr<D> settle(S::Source source,const Config& c,const Path& dir,
   const auto local=source.copy(dir/"local");
   const auto origin=source.copy(dir/"origin");
   require(local && origin && origin->cut.attempted==source.progress().published,"published tail");
-  auto replay=R::open(c,dir/"local",*local);
+  R::BudgetPool pool(1<<22);
+  const auto tip=source.progress().published;
+  auto replay=source.verify(dir/"local",*local,tip,pool);
   require(bool(replay),"open replay");
   replay->advance(UINT64_MAX);
   const auto& p=c.partitions.front();
@@ -94,7 +97,6 @@ std::unique_ptr<D> settle(S::Source source,const Config& c,const Path& dir,
   R::Reconciliation proof{*origin,c.group.generation,p.scope.trading_day,{&account,1},
                          {&position,1},{&closed,1},{&*evidence,1}};
   std::array ends{&counter};
-  R::BudgetPool pool(1<<22);
   const auto pin=std::make_shared<S::Source>(source);
   auto item=D::prepare_current(*replay,18,dir/"local",proof,ends,
       [origin,weak=std::weak_ptr<S::Source>(pin)] {
@@ -156,6 +158,9 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
     }
     auto receipt=std::async(std::launch::async,settle,session->source(h.segment).value(),
                             std::cref(c),path,std::ref(counter),std::cref(order),opening).get();
+    const auto window=session->window(h.segment).value();
+    require(!window.unverified_rows && !window.receiver_ack &&
+            window.published==window.unacknowledged_rows,"local verification is not a peer receipt");
     const RollingAccountsV1::Mark mark{p.reference.instrument,loss ? 98 : 99};
     require(!session->retire(*receipt,h.segment,{}) &&
             !session->retire(*receipt,h.segment+1,{&mark,1}) &&
@@ -166,12 +171,15 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
               session->exposure(10)->available<102,"loss must block dispatch");
       return;
     }
-    const auto monitor=session->monitor(0,10).value();
+    const auto monitor=session->sample(0,10,t+100).value();
     require(monitor.state.live_segments==1 && session->position(10,7,99)==std::int64_t(term) &&
             session->exposure(10)->available==opening-term*102,"carry");
     std::cout<<"day="<<days[i]<<" segment="<<h.segment<<" order="<<h.order
              <<" confirmed=1 position="<<term<<" available="<<session->exposure(10)->available
              <<" live="<<monitor.state.live_segments<<" pending_rows="<<monitor.backlog
+             <<" published="<<window.published<<" primary_gap="<<window.primary_gap
+             <<" replay_verified="<<window.verified_copy<<" peer_gap="<<window.unacknowledged_rows
+             <<" next_bytes="<<monitor.next_bytes<<" protects="<<monitor.protecting
              <<" draining="<<monitor.draining<<" free_segments="<<monitor.free_segments
              <<" free_bytes="<<monitor.free_bytes<<" failed_writers="<<monitor.failed_writers<<" bytes="<<monitor.state.planned_bytes<<'\n';
     c=std::move(next);
