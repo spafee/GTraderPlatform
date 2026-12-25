@@ -21,6 +21,12 @@ jobs:
         run: cmake -S . -B build -DGTRADER_TEST_OWNER_REPLAY=ON -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
       - name: Check retired routing dependencies
         run: python3 -B tests/retired_routing_test.py
+      - name: Verify pool reuse and P99 gates for 200000 orders at 4000 per second
+        if: matrix.build_type == 'Release'
+        run: |
+          cmake --build build --target gtrader_memory_business_group_v1_test --parallel 2
+          build/gtrader_memory_business_group_v1_test --fill-pool
+          build/gtrader_memory_business_group_v1_test --daily-capacity
       - name: Build
         run: cmake --build build --parallel 2
       - name: Require source replay
@@ -30,11 +36,6 @@ jobs:
           python3 -B tests/check_owner_replay_v1_test.py
       - name: Test
         run: ctest --test-dir build --output-on-failure
-      - name: Verify pool reuse and P99 gates for 200000 orders at 4000 per second
-        if: matrix.build_type == 'Release'
-        run: |
-          build/gtrader_memory_business_group_v1_test --fill-pool
-          build/gtrader_memory_business_group_v1_test --daily-capacity
       - name: Verify operator owned plugin promotion fixture
         run: |
           sudo -n build/runtime/gtrader_plugin_promotion_deployment_v1_test \

@@ -40,6 +40,9 @@ struct BusinessGroupConfigV1 {
   std::uint64_t generation_orders{};
   // Optional cold resource ceiling. Zero uses physical memory.
   std::uint64_t memory_budget_bytes{};
+  // Startup and writer scheduling hints. Neither changes event identity.
+  std::uint64_t prefault_rows{};
+  bool coalesce_archive{};
   void configure_slots(const SystemConfigV1& system) { active_slots=system.daily_order_slots; }
   bool operator==(const BusinessGroupConfigV1&) const;
 };

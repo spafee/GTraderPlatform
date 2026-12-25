@@ -22,12 +22,8 @@ template<std::size_t Words> class FixedIndexV1 {
 public:
   using Key=std::array<std::uint64_t,Words>;
 
-  explicit FixedIndexV1(std::size_t capacity=0):capacity_(capacity) { nodes_.reserve(capacity); }
-  FixedIndexV1(const FixedIndexV1& other):FixedIndexV1(other.capacity_) {
-    nodes_.insert(nodes_.end(),other.nodes_.begin(),other.nodes_.end());
-    root_=other.root_;
-    dense_=other.dense_;
-  }
+  explicit FixedIndexV1(std::size_t capacity=0):nodes_(capacity) {}
+  FixedIndexV1(const FixedIndexV1&)=default;
   // The root and size belong to the storage. Leave a moved-from owner with
   // a valid zero-capacity index, even when a partially filled book is moved.
   FixedIndexV1(FixedIndexV1&& other) noexcept { swap(*this,other); }
@@ -38,19 +34,17 @@ public:
   friend void swap(FixedIndexV1& a,FixedIndexV1& b) noexcept {
     a.nodes_.swap(b.nodes_);
     std::swap(a.root_,b.root_);
-    std::swap(a.capacity_,b.capacity_);
+    std::swap(a.used_,b.used_);
     std::swap(a.dense_,b.dense_);
   }
 
-  [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
-  [[nodiscard]] std::size_t size() const noexcept { return nodes_.size(); }
+  [[nodiscard]] std::size_t capacity() const noexcept { return nodes_.size(); }
+  [[nodiscard]] std::size_t size() const noexcept { return used_; }
 
-  // Single-owner idle hint. No published key, resize or allocation survives.
+  // Single-owner idle hint. Touch a preallocated node without changing it.
   void warm_next() noexcept {
     if (size()==capacity()) return;
-    nodes_.emplace_back();
-    (void)*static_cast<volatile int*>(&nodes_.back().height);
-    nodes_.pop_back();
+    (void)*static_cast<volatile int*>(&nodes_[used_].height);
   }
 
   [[nodiscard]] std::optional<std::size_t> find(const Key& key) const noexcept {
@@ -68,10 +62,10 @@ public:
   [[nodiscard]] bool insert(const Key& key,std::size_t value) noexcept {
     if (size()==capacity() || direct(key)) return false;
     const auto before=size();
-    if (!before || (before==dense_ && key.back()>nodes_.back().key.back() &&
-        key.back()-nodes_.back().key.back()==1 &&
-        std::equal(key.begin(),key.end()-1,nodes_.back().key.begin()))) {
-      nodes_.push_back({key,value});
+    if (!before || (before==dense_ && key.back()>nodes_[before-1].key.back() &&
+        key.back()-nodes_[before-1].key.back()==1 &&
+        std::equal(key.begin(),key.end()-1,nodes_[before-1].key.begin()))) {
+      nodes_[used_++]={key,value};
       ++dense_;
     } else {
       root_=add(root_,key,value);
@@ -87,7 +81,7 @@ private:
     int height{1};
   };
   std::vector<Node> nodes_;
-  std::size_t root_{none},capacity_{},dense_{};
+  std::size_t root_{none},used_{},dense_{};
 
   std::optional<std::size_t> direct(const Key& key) const noexcept {
     if (!dense_ || key.back()<nodes_.front().key.back()) return std::nullopt;
@@ -123,7 +117,7 @@ private:
   std::size_t add(std::size_t at,const Key& key,std::size_t value) noexcept {
     if (at==none) {
       const auto slot=size();
-      nodes_.push_back({key,value});
+      nodes_[used_++]={key,value};
       return slot;
     }
     auto& n=nodes_[at];

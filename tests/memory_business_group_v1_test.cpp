@@ -205,6 +205,7 @@ void scenario(const Path& dir) {
   test::MemoryFixture fixture;
   const auto q=fixture.quote(1);
   const auto& scope=c.partitions.front().scope;
+  c.coalesce_archive=true;
   Stall stall;
   auto group=Group::start(c,dir/"group",{&stall,nullptr,Stall::sync});
   assert(group && group->quote(0,q,105,105)==Step::Reserved);
@@ -759,7 +760,9 @@ void configure_latency_thread(int index) {
   std::printf("thread=%d qos_result=%d\n",index,rc);
 #elif defined(__linux__)
   cpu_set_t allowed;
-  if (!sched_getaffinity(0,sizeof(allowed),&allowed) && CPU_COUNT(&allowed)>=3) {
+  if (sched_getaffinity(0,sizeof(allowed),&allowed) || CPU_COUNT(&allowed)<3) {
+    std::printf("thread=%d affinity=unavailable_or_less_than_three_cpus\n",index);
+  } else {
     int n=0;
     for (int i=0;i<CPU_SETSIZE;++i) if (CPU_ISSET(i,&allowed) && n++==index) {
       cpu_set_t chosen;
@@ -794,6 +797,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
   c.partitions.resize(1);
   c.configure_slots(*cfg);
   c.generation_orders=50000;
+  c.prefault_rows=3*count;
+  c.coalesce_archive=true;
   auto& p=c.partitions.front();
   p.strategy.max_sequence=p.order_capacity=c.active_slots;
   p.strategy.lots=p.correction_capacity=1;
@@ -824,9 +829,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
         auto q=fixture.quote(i+1);
         scheduled[i]=i*second/rate;
         const auto target=start+std::chrono::nanoseconds(scheduled[i]);
-#if defined(__linux__)
         std::this_thread::sleep_until(target-100us);
-#endif
         while (Clock::now()<target) relax_cpu();
         arrivals[i]=instant();
         q.exchange_time_ns=q.receive_time_ns=arrivals[i]+1;

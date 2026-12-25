@@ -191,6 +191,8 @@ bool Group::initialize() {
   pair_executions_=runtime::FixedIndexV1<1>(slots);
   pairs_.resize(slots);
   history_->rows.reserve(budget.events);
+  history_->rows.resize(std::min(c.prefault_rows,budget.events));
+  history_->rows.clear();
   writer_=std::make_unique<Writer>();
   writer_->pins=header(c);
   return true;

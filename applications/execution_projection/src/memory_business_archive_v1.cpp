@@ -129,7 +129,8 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
 bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
   if (path.empty()) return false;
   auto& w=*writer_;
-  w.thread=std::thread([&w,path,scope=history_->config.group,io] {
+  w.thread=std::thread([&w,path,scope=history_->config.group,io,
+                        coalesce=history_->config.coalesce_archive] {
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
     U cursor=0;
@@ -150,12 +151,19 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
     try {
       // Read only published rows via their stable addresses. The owner
       // never touches a published row or waits for this worker.
+      bool caught_up=false;
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
+            // Returning Empty flushes all staged records. Only on the next
+            // poll can the worker wait to coalesce a new burst. Never delay a
+            // nonempty batch or a backlog, and bypass the wait on shutdown.
+            if (coalesce && caught_up && !w.stop.load(std::memory_order_acquire))
+              std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            caught_up=false;
             const bool done=w.stop.load(std::memory_order_acquire);
             const U count=w.pins.size()+w.published.load(std::memory_order_acquire);
             if (cursor==count) {
-              if (!done) return Poll::Empty;
+              if (!done) { caught_up=true; return Poll::Empty; }
               cut={scope,count,0};
               return Poll::Finished;
             }
