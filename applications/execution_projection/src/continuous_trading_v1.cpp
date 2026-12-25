@@ -401,6 +401,14 @@ std::optional<runtime::ReplaySealV1> Session::Source::copy(
 }
 Group::ArchiveProgress Session::Source::progress() const { return group_->archive_progress(); }
 namespace {
+std::unique_ptr<Group::Replay> open_budgeted(const Config& config,
+    const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
+    const Group::Replay::BudgetPool& pool,U cap) {
+  if (!cap) return Group::Replay::open(config,path,seal,&pool);
+  auto cold=config;
+  cold.memory_budget_bytes=config.memory_budget_bytes ? std::min(cap,config.memory_budget_bytes) : cap;
+  return Group::Replay::open(cold,path,seal,&pool);
+}
 void publish_max(std::atomic<U>& cursor,U value) {
   auto prior=cursor.load();
   while (value>prior && !cursor.compare_exchange_weak(prior,value)) {}
@@ -409,12 +417,12 @@ void publish_max(std::atomic<U>& cursor,U value) {
 
 std::unique_ptr<MemoryBusinessGroupV1::Replay> Session::Source::verify(
     const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
-    U expected,const Replay::BudgetPool& pool) const try {
+    U expected,const Replay::BudgetPool& pool,U replay_bytes) const try {
   const auto& g=*group_;
   if (runtime::HotPathIoScopeV1::active() || !g.in_process() || g.on_owner() ||
       g.isolated_ || !expected || seal.cut.first_loss || seal.cut.attempted!=expected ||
       seal.cut.scope!=g.history_->config.group || expected!=progress().published) return {};
-  auto replay=Replay::open(g.history_->config,path,seal,&pool);
+  auto replay=open_budgeted(g.history_->config,path,seal,pool,replay_bytes);
   if (!replay) return {};
   replay->advance(UINT64_MAX);
   const auto prefix=replay->verified_prefix();
@@ -472,9 +480,12 @@ bool Session::protect() {
 }
 
 std::optional<Session::Monitor> Session::sample(U binding,U warn,U ns) {
-  if (!ns || ns<=last_ns_) return {};
+  if (!active().on_owner() || !ns || ns<=last_ns_) return {};
   auto m=monitor(binding,warn);
   if (!m) return {};
+  // Capture a threshold crossed by the last published turn before
+  // subtracting credits. Hysteresis applies even without another quote.
+  protecting_=m->protecting;
   U pending=0;
   for (auto& s:live_) {
     const auto& g=*s.group;
@@ -539,6 +550,25 @@ std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
   else if (m.backlog>warn_rows) m.alarm=Alarm::Lagging;
   return m;
 }
+
+std::shared_ptr<const Group::Replay::Projection> Session::inspect_after_loss(
+    const Config& config,const std::filesystem::path& local,const runtime::ReplaySealV1& seal,
+    const Replay::Reconciliation& proof,std::span<FencedCounterV1* const> receivers,
+    MemorySettlementDeliveryV1::Latest latest,const Replay::BudgetPool& pool,
+    U consumer,U payload_bytes,U replay_bytes) try {
+  if (runtime::HotPathIoScopeV1::active() || !latest || seal.cut.first_loss ||
+      seal.cut.scope!=config.group || seal.cut.attempted!=proof.origin.cut.attempted) return {};
+  auto replay=open_budgeted(config,local,seal,pool,replay_bytes);
+  if (!replay) return {};
+  replay->advance(UINT64_MAX);
+  // Reuse the same before/after tip, receiver and file checks as settlement.
+  // The alias retains the budget reservations but exposes no posting method.
+  std::shared_ptr<const MemorySettlementDeliveryV1> evidence=
+      MemorySettlementDeliveryV1::prepare_current(*replay,consumer,local,proof,receivers,
+                                                  std::move(latest),pool,payload_bytes);
+  if (!evidence || !evidence->projection()) return {};
+  return {evidence,evidence->projection()};
+} catch (...) { return {}; }
 
 bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
     U published_through,const std::filesystem::path& fresh) try {

@@ -53,8 +53,10 @@ public:
     [[nodiscard]] Group::ArchiveProgress progress() const;
     // Reconstruct and compare every row to the independently published owner.
     // The extent is sampled by the controller, never inferred from the file.
+    // Pass a cold replay cap for configurations with no explicit byte limit.
     [[nodiscard]] std::unique_ptr<Replay> verify(const std::filesystem::path&,
-        const runtime::ReplaySealV1&,U expected_through,const Replay::BudgetPool&) const;
+        const runtime::ReplaySealV1&,U expected_through,const Replay::BudgetPool&,
+        U replay_bytes=0) const;
     // Cold worker only. A transfer without an authenticated return receipt
     // advances no receiver watermark. Keep the resulting files immutable.
     [[nodiscard]] std::optional<runtime::ReplaySealV1> transfer(
@@ -107,6 +109,13 @@ public:
   // Cold maintenance only. Reclaim writers which have already stopped.
   void poll_drains();
   [[nodiscard]] std::optional<Monitor> monitor(U binding,U warn_rows) const;
+  // After process loss return only a reconciled, immutable view. The caller
+  // supplies the independent published tip, account proof and fenced venues.
+  [[nodiscard]] static std::shared_ptr<const Replay::Projection> inspect_after_loss(
+      const BusinessGroupConfigV1&,const std::filesystem::path&,const runtime::ReplaySealV1&,
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      MemorySettlementDeliveryV1::Latest,const Replay::BudgetPool&,U consumer,U payload_bytes,
+      U replay_bytes=0);
   // Rebuild a retained predecessor from an independent prefix and the
   // complete in-memory tail. Never reopen dispatch or touch a live grant.
   bool rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
