@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/memory_archive_relay_v1.hpp>
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/gateway_sim/simulated_fill_v1.hpp>
@@ -420,6 +421,77 @@ void exclusive_accounts(const Path& dir) {
   auto reader=Group::reopen(c,dir/"exclusive",*seal,dir/"read-only-account");
   assert(reader && !reader->checkpoint() && reader->finish());
   assert(handoff->finish());
+}
+
+void archive_relay(const Path& dir) {
+  using Relay=MemoryArchiveRelayV1;
+  auto c=config();
+  c.active_slots=64;
+  c.partitions[0].limit=64*8;
+  for (int mode=0;mode<4;++mode) {
+    const auto prefix=dir/("relay-"+std::to_string(mode));
+    assert(std::filesystem::create_directory(prefix));
+    const auto sockets=connected_trade_sockets("tcp");
+    runtime::TcpAuthSourceV1 source{c.group.tenant,c.group.partition,c.group.generation,
+                                    c.group.revision,Relay::kind,{}};
+    source.key.fill(0x71); // simulation only
+    const auto deadline=std::chrono::steady_clock::now()+15s;
+    const auto child=::fork();
+    assert(child>=0);
+    if (!child) {
+      ::close(sockets[0]);
+      auto session=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
+      assert(session);
+      runtime::AuthenticatedTcpReceiverV1 receiver(std::move(session));
+      auto expected=c;
+      if (mode==2) ++expected.partitions.back().limit;
+      {
+        runtime::HotPathIoScopeV1 hot;
+        assert(!Relay::receive(receiver,expected,prefix/"received",1<<20,deadline));
+      }
+      assert(!Relay::receive(receiver,expected,prefix/"received",1<<20,{}));
+      assert(!std::filesystem::exists(prefix/"received"));
+      auto seal=Relay::receive(receiver,expected,prefix/"received",1<<20,deadline);
+      assert(bool(seal)==(mode==0));
+      if (seal) {
+        auto view=Group::reopen(c,prefix/"received",*seal,prefix/"reports");
+        Fact old{};
+        assert(view && view->account_reserved(10)==64*8 &&
+               view->submit(0,200,old)==Step::Replay && old==Fact{});
+        assert(view->finish());
+      }
+      ::_exit(0);
+    }
+    ::close(sockets[1]);
+    {
+      auto session=runtime::authenticate_tcp_client_v1(sockets[0],source,deadline);
+      assert(session);
+      runtime::AuthenticatedTcpSenderV1 sender(std::move(session));
+      Relay relay(sender,c.group,deadline);
+      auto group=Group::start(c,prefix/"primary");
+      assert(group);
+      for (std::uint64_t i=1;i<=64;++i) {
+        Fact pending{};
+        assert(group->quote(0,test::MemoryFixture{}.quote(i),104+i,104+i)==Step::Reserved);
+        auto lane=group->order_lane(0,i-1);
+        assert(lane && group->submit(*lane,105+i,pending)==Step::Submitted);
+      }
+      // Catch up after the owner has published more than one transport frame.
+      assert(group->start_replica(prefix/"spool",relay.replica_io()));
+      const auto primary=group->finish();
+      auto copy=group->finish_replica();
+      assert(primary && copy && copy->file.length>65536 && copy->file.crc32==primary->file.crc32);
+      if (mode==3) ++copy->file.crc32;
+      {
+        runtime::HotPathIoScopeV1 hot;
+        assert(!relay.finish(*copy));
+      }
+      if (mode!=1) assert(relay.finish(*copy) && !relay.finish(*copy));
+    }
+    int status{};
+    assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    assert(std::filesystem::file_size(prefix/"received")==std::filesystem::file_size(prefix/"primary"));
+  }
 }
 
 void counter_discrepancy(const Path& dir) {
@@ -1577,6 +1649,7 @@ int main(int argc,char** argv) {
   restart(root);
   scenario(root);
   exclusive_accounts(root);
+  archive_relay(root);
   counter_discrepancy(root);
   archive_catchup(root);
   failures(root);
