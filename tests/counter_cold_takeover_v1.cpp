@@ -703,8 +703,13 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
   const bool host=!prefix.empty();
   std::optional<MemorySidecarV1> evidence;
   if (host) {
-    a.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
-        scope,a.account,a.retired_epoch,1,archive});
+    if (archive.empty()) {
+      // Explicitly no prior receipt. Never infer this from a damaged file.
+      assert(fresh_disk && !std::filesystem::exists(prefix));
+    } else {
+      a.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+          scope,a.account,a.retired_epoch,1,archive});
+    }
     if (!fresh_disk) {
       a.minimum_local_delivery=1;
       evidence.emplace(prefix,scope,MemorySidecarOpenModeV1::RecoverExisting);
@@ -934,7 +939,11 @@ void standby(std::string_view mode) {
   assert(::mkdtemp(dir));
   const auto file=std::filesystem::path(dir)/"facts";
   Fact confirmed{};
-  {
+  if (mode=="zero_prefix") {
+    // No old delivery or command is exported to this standby. Only the
+    // independent receiver and issuer may establish the takeover cut.
+    std::cout<<"UNWRITTEN"<<std::endl;
+  } else {
     std::string line;
     assert(std::getline(std::cin,line));
     confirmed=live_test::parse_command(line,range);
@@ -952,7 +961,9 @@ void standby(std::string_view mode) {
   monitor_sender();
   // The independent receipt outlives both old endpoints. An explicitly
   // fresh journal has no local credit. Never retry an invalid file as fresh.
-  if (mode=="fresh_disk") {
+  if (mode=="zero_prefix") {
+    restore("successor",false,file,{},true);
+  } else if (mode=="fresh_disk") {
     restore("successor",false,std::filesystem::path(dir)/"new",{&confirmed,1},true);
   } else if (mode=="rollback") {
     const auto empty=std::filesystem::path(dir)/"empty";
@@ -983,7 +994,7 @@ int main(int argc,char** argv) {
   assert(argc==2);
   const std::string_view mode=argv[1];
   if (mode=="live") live();
-  else if (mode=="standby" || mode=="rollback" || mode=="corrupt" || mode=="fresh_disk") standby(mode);
+  else if (mode=="standby" || mode=="rollback" || mode=="corrupt" || mode=="fresh_disk" || mode=="zero_prefix") standby(mode);
   else if (mode=="strategy_restore") strategy_restore(strategy_range);
   else if (mode=="allocation_restore") strategy_restore(pooled_range);
   else if (mode=="dense_allocation_restore") strategy_restore(dense_pooled_range);

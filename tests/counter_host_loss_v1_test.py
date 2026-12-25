@@ -39,7 +39,8 @@ def observe_shutdown(old, guest, evidence):
 
 
 def run(old_program, new_program, broker, guest, case):
-    loss = case in ("loss", "fresh_disk")
+    no_receipt = case == "zero_prefix"
+    loss = case in ("loss", "fresh_disk", "zero_prefix")
     blocked = case in ("rollback", "corrupt")
     control = "host_loss" if loss else "host_partition"
     if blocked or case == "no_proof":
@@ -47,7 +48,7 @@ def run(old_program, new_program, broker, guest, case):
     result = dict(case=case, fault="guest_off" if guest else "kill" if loss else "partition")
     with channels(broker, control) as (end, old_pipe, new_pipe), \
             source(guest or old_program, loss and not guest) as old, \
-            process(new_program, case if blocked or case == "fresh_disk" else "standby") as new:
+            process(new_program, case if blocked or case in ("fresh_disk", "zero_prefix") else "standby") as new:
         first = command(old, 1, 902, 1)
         relay(old_pipe, first)
         relay(old_pipe, command(old, 3, 903, 2))
@@ -58,8 +59,11 @@ def run(old_program, new_program, broker, guest, case):
         # all reports are absent from this durable prefix.
         # The journal keeps only the normalized request. The volatile
         # delivery clock belongs to the live receiver and cannot be replayed.
-        send(new, *first[:first.index("CLOCK")])
-        expect(new, "SYNCED", 1, "100000000000")
+        if no_receipt:
+            expect(new, "UNWRITTEN")
+        else:
+            send(new, *first[:first.index("CLOCK")])
+            expect(new, "SYNCED", 1, "100000000000")
         del first
         send(old, "CONFIRMED", live[-1])
         expect(old, "LIVE", 4, 104)
@@ -95,7 +99,7 @@ def run(old_program, new_program, broker, guest, case):
         check(detected[0] == "SUSPECT" and int(detected[1]) >= 300, detected)
         suspect = time.monotonic_ns()
         check(suspect - start >= 300_000_000, "premature timeout")
-        result.update(detect_us=(suspect - start) // 1000, confirmed_prefix=1)
+        result.update(detect_us=(suspect - start) // 1000, confirmed_prefix=int(not no_receipt))
         send(end, "REVOKE", 5, 105)
         proof = receive(end)
         if case == "no_proof":
@@ -108,8 +112,11 @@ def run(old_program, new_program, broker, guest, case):
             return result
         check(proof == ["FROZEN", "42", "43", "5", "105", "108", "204", "2", "1",
                         "1", "1", "1"], proof)
+        revoked = time.monotonic_ns()
         send(new, *proof)
-        send(new, *snapshot(end, "QUERY", 4, 4, 4))
+        query = snapshot(end, "QUERY", 4, 4, 4)
+        queried = time.monotonic_ns()
+        send(new, *query)
         if blocked:
             expect(new, "BLOCKED", "PREFIX")
             send(end, "SKIP")
@@ -118,13 +125,22 @@ def run(old_program, new_program, broker, guest, case):
         else:
             receipt = receive(new)
             check(receipt[:3] == ["READY", "4", "4"], receipt)
+            reconciled = time.monotonic_ns()
             send(end, *receipt)
             expect(end, "ACTIVE", 43)
-            result.update(grant_us=(time.monotonic_ns() - start) // 1000)
+            granted = time.monotonic_ns()
+            result.update(grant_us=(granted - start) // 1000)
             send(new, "ACTIVE")
             relay(new_pipe, command(new, 6, 907, 3))
             expect(end, "ACCEPTED", 907, "100000000325")
-            result.update(accepted_us=(time.monotonic_ns() - start) // 1000)
+            accepted = time.monotonic_ns()
+            phases = dict(detection=suspect - start, revoke=revoked - suspect,
+                          query=queried - revoked, rebuild_and_reconcile=reconciled - queried,
+                          grant=granted - reconciled, first_accept=accepted - granted)
+            check(min(phases.values()) >= 0 and sum(phases.values()) == accepted - start, phases)
+            check(accepted - start <= 10_000_000_000, ("first acceptance exceeded RTO", phases))
+            result.update(accepted_us=(accepted - start) // 1000, fault_to_accept_ns=accepted - start,
+                          phase_ns=phases)
             fill = receive(end)
             check(fill == ["FILL", "100000000325", "4", "99", "T2"], fill)
             send(new, *fill)
@@ -160,7 +176,8 @@ def run(old_program, new_program, broker, guest, case):
             expect(new, "VERIFIED", "T2", 8)
             expect(new, "ACK", 8, 0, 8)
             result.update(result="ACK", rto_ns=elapsed, fresh="100000000325",
-                          recovered=3, local_at_start=0 if case == "fresh_disk" else 1,
+                          recovered=4 if no_receipt else 3, local_at_start=int(not (case == "fresh_disk" or no_receipt)),
+                          reconstructed_from_receiver=4 if no_receipt else 3,
                           new_facts=4, verified=8, stale_rejected=0 if loss else 2,
                           late_hold=4, final_hold=0)
         if loss:
@@ -194,12 +211,12 @@ def main():
         for trial in range(args.rounds):
             cases = ("partition", "loss")
             if trial == 0:
-                cases += ("rollback", "corrupt", "no_proof", "fresh_disk")
+                cases += ("rollback", "corrupt", "no_proof", "fresh_disk", "zero_prefix")
             for case in cases:
                 signal.alarm(45)
                 try:
                     row = run(program, target, args.broker.resolve(strict=True),
-                              guest if case in ("loss", "fresh_disk") else None, case)
+                              guest if case in ("loss", "fresh_disk", "zero_prefix") else None, case)
                 finally:
                     signal.alarm(0)
                 print(json.dumps(dict(direction=direction, trial=trial, **row)), flush=True)
