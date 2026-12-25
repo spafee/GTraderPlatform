@@ -1441,28 +1441,49 @@ void same_quote(const Path& dir) {
   assert(first_delivery && first_delivery->key().ordinal==ordinal);
   const auto downstream=dir/"settlement";
   assert(std::filesystem::create_directory(downstream));
+  const auto intents=dir/"sender-intents",refusal=dir/"rejected-intents";
+  assert(std::filesystem::create_directory(intents) && std::filesystem::create_directory(refusal));
   TestConsumer target(downstream,first_delivery->key());
   {
     runtime::HotPathIoScopeV1 hot;
-    assert(!prepare() && first_delivery->submit_once(target)==D::Forbidden &&
+    assert(!prepare() && first_delivery->submit_once(target,intents)==D::Forbidden &&
            first_delivery->resolve(target)==D::Forbidden);
   }
-  assert(!target.submits && !target.queries);
+  assert(!target.submits && !target.queries && std::filesystem::is_empty(intents));
+  // A failed sender-side commit never contacts the consumer. The next
+  // process sees a used key even if no business receipt can yet be found.
+  const auto uncertain=dir/"uncertain-intents";
+  assert(std::filesystem::create_directory(uncertain));
+  auto fail_sync=[](void*,int fd) noexcept {
+    assert(!::fsync(fd));
+    errno=EIO;
+    return -1;
+  };
+  auto lost_sync=prepare();
+  assert(lost_sync && lost_sync->submit_once(target,uncertain,{nullptr,nullptr,fail_sync})==D::Unknown);
+  assert(!std::filesystem::is_empty(uncertain) && !target.submits);
+  const auto marker=std::filesystem::directory_iterator(uncertain)->path();
+  std::filesystem::resize_file(marker,1);
+  auto blocked=prepare();
+  assert(blocked && blocked->submit_once(target,uncertain)==D::Unknown &&
+         blocked->resolve(target)==D::Unknown && !target.submits && std::filesystem::file_size(marker)==1);
+  auto lost_dir=prepare();
+  assert(lost_dir && lost_dir->submit_once(target,dir/"missing-store")==D::Unknown && !target.submits);
   target.reject=true;
   auto refused=prepare();
-  assert(refused && refused->submit_once(target)==D::Rejected);
+  assert(refused && refused->submit_once(target,refusal)==D::Rejected);
   target.reject=false;
-  assert(refused->submit_once(target)==D::Rejected && target.submits==1);
+  assert(refused->submit_once(target,refusal)==D::Rejected && target.submits==1);
   auto inspect=prepare();
   assert(inspect && inspect->resolve(target)==D::Unknown &&
-         inspect->submit_once(target)==D::Unknown && target.submits==1);
+         inspect->submit_once(target,intents)==D::Unknown && target.submits==1);
   // Simulate the consumer committing and losing its reply before restart.
   target.lose_reply=true;
   const auto child=::fork();
   assert(child>=0);
   if (!child) {
-    assert(first_delivery->submit_once(target)==D::Unknown && target.submits==2);
-    assert(first_delivery->submit_once(target)==D::Unknown && target.submits==2);
+    assert(first_delivery->submit_once(target,intents)==D::Unknown && target.submits==2);
+    assert(first_delivery->submit_once(target,intents)==D::Unknown && target.submits==2);
     ::_exit(0);
   }
   int status{};
@@ -1470,16 +1491,16 @@ void same_quote(const Path& dir) {
   TestConsumer restarted(downstream,first_delivery->key());
   restarted.offline=true;
   assert(first_delivery->resolve(restarted)==D::Unknown &&
-         first_delivery->submit_once(restarted)==D::Unknown && !restarted.submits);
+         first_delivery->submit_once(restarted,intents)==D::Unknown && !restarted.submits);
   restarted.offline=false;
   assert(first_delivery->resolve(restarted)==D::Confirmed && !restarted.submits);
   const auto identity=runtime::verified_file_cut_v1(downstream/"committed");
   assert(identity);
   auto repeated_delivery=prepare(),divergent=prepare(2);
-  assert(repeated_delivery && repeated_delivery->submit_once(restarted)==D::Unknown &&
+  assert(repeated_delivery && repeated_delivery->submit_once(restarted,intents)==D::Unknown &&
          repeated_delivery->resolve(restarted)==D::Confirmed);
   assert(divergent && divergent->key()==repeated_delivery->key() &&
-         divergent->submit_once(restarted)==D::Conflict);
+         divergent->submit_once(restarted,intents)==D::Unknown && divergent->resolve(restarted)==D::Conflict);
   // Same account, same execution facts, different independently consistent
   // opening funds. A matching order total cannot acknowledge this payload.
   ++account.terms.opening_balance;
@@ -1496,10 +1517,19 @@ void same_quote(const Path& dir) {
     restarted.wrong_key=key;
     restarted.wrong_payload=!key;
     assert(mismatch && mismatch->resolve(restarted)==D::Conflict &&
-           mismatch->submit_once(restarted)==D::Conflict);
+           mismatch->submit_once(restarted,intents)==D::Conflict);
   }
-  assert(restarted.submits==2);
+  assert(!restarted.submits);
   restarted.wrong_key=restarted.wrong_payload=false;
+  // Independent consumers must still deduplicate when an unrelated
+  // controller presents the same content with no local marker history.
+  const auto independent=dir/"independent";
+  assert(std::filesystem::create_directory(independent));
+  TestConsumer external_duplicate(downstream,first_delivery->key());
+  auto separate=prepare();
+  assert(separate && separate->submit_once(external_duplicate,independent)==D::Unknown &&
+         separate->resolve(external_duplicate)==D::Confirmed && external_duplicate.submits==1 &&
+         runtime::verified_file_cut_v1(downstream/"committed")==identity);
   assert(!first_delivery->prepare_next(*replay,dir/"same-quote",closing,ends));
   // Two independent successors start from the same confirmed receipt.
   // The second extends a stale base even though its ordinal is larger.
@@ -1557,7 +1587,7 @@ void same_quote(const Path& dir) {
       assert(::read(gate[0],&go,1)==1);
       TestConsumer external(race,first_delivery->key());
       auto& candidate=i ? *later : *tomorrow;
-      const auto result=candidate.submit_once(external);
+      const auto result=candidate.submit_once(external,race);
       if (result==D::Conflict) ::_exit(11);
       assert(result==D::Unknown && candidate.resolve(external)==D::Confirmed);
       ::_exit(10);
@@ -1580,13 +1610,13 @@ void same_quote(const Path& dir) {
   verify_winner(0);
   verify_winner(1);
   assert(winners==1);
-  assert(tomorrow->submit_once(restarted)==D::Unknown && tomorrow->resolve(restarted)==D::Confirmed);
+  assert(tomorrow->submit_once(restarted,intents)==D::Unknown && tomorrow->resolve(restarted)==D::Confirmed);
   assert(successor(true,tomorrow.get()));
   const auto advanced=runtime::verified_file_cut_v1(downstream/"committed");
   assert(advanced && advanced!=identity);
-  assert(later->submit_once(restarted)==D::Conflict);
+  assert(later->submit_once(restarted,intents)==D::Conflict);
   auto stale=prepare();
-  assert(stale && stale->submit_once(restarted)==D::Conflict);
+  assert(stale && stale->submit_once(restarted,intents)==D::Unknown && stale->resolve(restarted)==D::Conflict);
   assert(runtime::verified_file_cut_v1(downstream/"committed")==advanced);
   auto rotated=endpoint.activate(proof->cut,2,1,120);
   assert(!prepare());
@@ -2346,7 +2376,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       assert(delivery && std::filesystem::create_directory(downstream));
       {
         TestConsumer consumer(downstream,delivery->key());
-        assert(delivery->submit_once(consumer)==Delivery::Status::Unknown);
+        assert(delivery->submit_once(consumer,dir)==Delivery::Status::Unknown);
       }
       TestConsumer recovered(downstream,delivery->key());
       assert(delivery->resolve(recovered)==Delivery::Status::Confirmed && !recovered.submits);
@@ -2524,7 +2554,8 @@ int main(int argc,char** argv) {
   group_takeover(root,false);
   many_accounts(root);
   shared_feed_boundaries(root);
-  same_quote(root);
+  assert(std::filesystem::create_directory(Path(root)/"settlement-case"));
+  same_quote(Path(root)/"settlement-case");
   withdrawal(root);
   overlap(root);
   rollover(root);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
+#include <gtrader/runtime/journal_commit_v1.hpp>
 
 namespace gtrader::execution_projection {
 
@@ -43,7 +44,10 @@ public:
   [[nodiscard]] const Key& key() const noexcept { return candidate_->key; }
   [[nodiscard]] Status status() const noexcept { return status_; }
   // On restart use resolve, never infer permission to post from a missing ACK.
-  [[nodiscard]] Status submit_once(Consumer&) noexcept;
+  // Cold settlement worker only. Use the same independently retained
+  // directory across restarts. An existing or uncertain marker blocks send.
+  [[nodiscard]] Status submit_once(Consumer&,const std::filesystem::path& intent_root,
+                                   runtime::JournalCommitIoV1 io={}) noexcept;
   [[nodiscard]] Status resolve(Consumer&) noexcept;
 private:
   explicit MemorySettlementDeliveryV1(const Replay::JointHandoff&);

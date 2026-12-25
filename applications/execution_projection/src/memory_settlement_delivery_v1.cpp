@@ -1,5 +1,10 @@
 #include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <array>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace gtrader::execution_projection {
 using Delivery=MemorySettlementDeliveryV1;
@@ -104,15 +109,52 @@ std::unique_ptr<Delivery> Delivery::prepare_next(
   return next;
 }
 
-Delivery::Status Delivery::submit_once(Consumer& sink) noexcept {
+namespace {
+// The marker records an attempted delivery, never a settlement ACK. One
+// path per economic key, independent of payload and projection version.
+bool reserve_delivery(const std::filesystem::path& root,const Delivery::Key& key,
+                      runtime::JournalCommitIoV1 io) {
+  if (root.empty() || root.native().find('\0')!=std::string::npos) return false;
+  const auto& s=key.scope;
+  const std::array words{key.consumer,s.tenant,s.partition,s.generation,s.revision,key.ordinal};
+  std::string name="settlement-v1";
+  for (auto word:words) {
+    name.push_back('-');
+    name+=std::to_string(word);
+  }
+  struct File { int fd; ~File() { if (fd>=0) ::close(fd); } };
+  File dir{::open(root.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)};
+  if (dir.fd<0) return false;
+  File mark{::openat(dir.fd,name.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600)};
+  if (mark.fd<0) return false;
+  const auto bytes=std::span{reinterpret_cast<const std::uint8_t*>(name.data()),name.size()};
+  if (runtime::journal_commit_bytes_v1(mark.fd,bytes,io)!=runtime::JournalCommitStatusV1::Durable ||
+      ::fsync(dir.fd)) return false;
+  std::array<std::uint8_t,256> scratch{};
+  if (runtime::journal_compare_range_v1(mark.fd,0,bytes,scratch).status!=
+      runtime::JournalCompareStatusV1::Equal) return false;
+  struct stat opened{},named{},parent{},current{};
+  return !::fstat(mark.fd,&opened) && S_ISREG(opened.st_mode) && opened.st_nlink==1 &&
+      opened.st_size==static_cast<off_t>(bytes.size()) &&
+      !::fstatat(dir.fd,name.c_str(),&named,AT_SYMLINK_NOFOLLOW) &&
+      opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+      !::fstat(dir.fd,&parent) && !::lstat(root.c_str(),&current) &&
+      parent.st_dev==current.st_dev && parent.st_ino==current.st_ino;
+}
+}
+
+Delivery::Status Delivery::submit_once(Consumer& sink,const std::filesystem::path& intent_root,
+                                       runtime::JournalCommitIoV1 io) noexcept {
   if (runtime::HotPathIoScopeV1::active() || busy_) return Status::Forbidden;
   if (status_!=Status::Ready) return status_;
   status_=Status::Unknown;
   busy_=true;
   try {
-    const auto attempt=sink.submit(*candidate_,prior_.get());
-    if (attempt==Attempt::Rejected) status_=Status::Rejected;
-    if (attempt==Attempt::Conflict) status_=Status::Conflict;
+    if (reserve_delivery(intent_root,key(),io)) {
+      const auto attempt=sink.submit(*candidate_,prior_.get());
+      if (attempt==Attempt::Rejected) status_=Status::Rejected;
+      if (attempt==Attempt::Conflict) status_=Status::Conflict;
+    }
   } catch (...) { /* Ambiguous delivery. Only an independent lookup can resolve it. */ }
   busy_=false;
   return status_;
