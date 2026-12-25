@@ -98,7 +98,9 @@ static void exercise(const Path& path) {
   arm(d,4,140);
   assert(s->advance(140) && s->status(0)->day==20241202);
   assert(s->quote(0,quote(d,144),144,144,third)==B::Observed);
-  assert(!s->monitor(0,0)->failed_writers);
+  const auto m=s->monitor(0,0).value();
+  assert(!m.failed_writers && !m.free_segments && !m.draining && m.free_bytes &&
+         m.alarm==S::Alarm::Exhausted);
 }
 static void pressure(const Path& dir) {
   test::MemoryFixture f;

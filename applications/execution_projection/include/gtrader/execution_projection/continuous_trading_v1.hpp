@@ -77,8 +77,11 @@ public:
   struct Monitor {
     Status state;
     U published,confirmed,backlog,failed_writers;
+    U draining,free_segments,free_bytes;
     Alarm alarm;
   };
+  // Cold maintenance only. Reclaim writers which have already stopped.
+  void poll_drains();
   [[nodiscard]] std::optional<Monitor> monitor(U binding,U warn_rows) const;
   // Rebuild a retained predecessor from an independent prefix and the
   // complete in-memory tail. Never reopen dispatch or touch a live grant.

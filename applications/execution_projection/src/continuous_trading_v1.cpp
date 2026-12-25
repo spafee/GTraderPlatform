@@ -169,6 +169,10 @@ bool Session::arm(Prepared& prepared) try {
   return true;
 } catch (...) { return false; }
 
+void Session::poll_drains() {
+  if (!runtime::HotPathIoScopeV1::active() && active().on_owner()) collect();
+}
+
 void Session::collect() {
   using State=runtime::AsyncArchiveWorkerV1::State;
   std::erase_if(draining_,[this](const auto& g){
@@ -395,7 +399,9 @@ std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
   if (runtime::HotPathIoScopeV1::active()) return {};
   const auto snapshot=status(binding);
   if (!snapshot) return {};
-  Monitor m{*snapshot,0,0,0,0,Alarm::Healthy};
+  Monitor m{*snapshot,0,0,0,0,draining_.size(),
+      limits_.segments-live_.size()-draining_.size()-bool(next_.group),
+      limits_.bytes-bytes_,Alarm::Healthy};
   for (const auto& s:live_) {
     const auto p=s.group->archive_progress();
     if (!p.attempt || p.local.confirmed>p.published ||
@@ -407,6 +413,7 @@ std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
   else if (m.failed_writers) m.alarm=Alarm::Failed;
   else if (!m.state.available_slots || !m.state.remaining_orders ||
            !m.state.remaining_quotes || !m.state.remaining_rows) m.alarm=Alarm::Exhausted;
+  else if (!m.state.armed && (!m.free_segments || !m.free_bytes)) m.alarm=Alarm::Exhausted;
   else if (m.backlog>warn_rows) m.alarm=Alarm::Lagging;
   return m;
 }

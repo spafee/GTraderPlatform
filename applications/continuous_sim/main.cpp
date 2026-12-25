@@ -1,5 +1,7 @@
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <charconv>
+#include <chrono>
+#include <thread>
 #include <fcntl.h>
 #include <fstream>
 #include <future>
@@ -136,6 +138,14 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
     require(counter.try_report(p.scope,fill)==CounterDispatchV1::Applied &&
             session->report(h,p.scope,fill,t+5)==B::Reported && counter.revoke(*channel),"fill");
     auto prepared=ready.get();
+    // The scripted harness may pace the next synthetic day at a control
+    // boundary. No live quote, report or dispatch waits for a writer.
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while (!session->monitor(0,10).value().free_segments) {
+      require(std::chrono::steady_clock::now()<deadline,"drain capacity exhausted");
+      session->poll_drains();
+      std::this_thread::yield();
+    }
     require(prepared && session->arm(*prepared) && session->advance(t+100),"roll");
     S::Handle pending{};
     if (loss) {
@@ -147,7 +157,8 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
     auto receipt=std::async(std::launch::async,settle,session->source(h.segment).value(),
                             std::cref(c),path,std::ref(counter),std::cref(order),opening).get();
     const RollingAccountsV1::Mark mark{p.reference.instrument,loss ? 98 : 99};
-    require(!session->retire(*receipt,h.segment+1,{&mark,1}) &&
+    require(!session->retire(*receipt,h.segment,{}) &&
+            !session->retire(*receipt,h.segment+1,{&mark,1}) &&
             session->retire(*receipt,h.segment,{&mark,1}),"retire");
     if (loss) {
       require(!session->exposure(10) && session->submit(pending,t+104,order)==B::Refused &&
@@ -161,7 +172,8 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
     std::cout<<"day="<<days[i]<<" segment="<<h.segment<<" order="<<h.order
              <<" confirmed=1 position="<<term<<" available="<<session->exposure(10)->available
              <<" live="<<monitor.state.live_segments<<" pending_rows="<<monitor.backlog
-             <<" failed_writers="<<monitor.failed_writers<<" bytes="<<monitor.state.planned_bytes<<'\n';
+             <<" draining="<<monitor.draining<<" free_segments="<<monitor.free_segments
+             <<" free_bytes="<<monitor.free_bytes<<" failed_writers="<<monitor.failed_writers<<" bytes="<<monitor.state.planned_bytes<<'\n';
     c=std::move(next);
   }
 }
