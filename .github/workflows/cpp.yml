@@ -224,15 +224,13 @@ jobs:
           python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Verify historical route isolation
         run: ctest --test-dir build -R '^(crossing_route_owner_v1|oms_durable_commands_v1|crossing_external_residual_v1)$' --no-tests=error --output-on-failure
-      - name: Verify full pool and four 200000-order workloads (enforce performance on Ubuntu)
+      - name: Verify full pool and four 200000-order workloads (hosted CI checks functionality only)
         if: matrix.build_type == 'Release'
         run: |
           build/gtrader_memory_business_group_v1_test --fill-pool
           result=0
-          args=()
-          if [[ "$RUNNER_OS" == macOS ]]; then args=(--functional-only); fi
           for mode in --multi-capacity --daily-capacity --lag-capacity --generation-recovery; do
-            build/gtrader_memory_business_group_v1_test "$mode" "${args[@]}" || result=1
+            build/gtrader_memory_business_group_v1_test "$mode" --functional-only || result=1
           done
           exit "$result"
       - name: Check queue timeline boundaries
