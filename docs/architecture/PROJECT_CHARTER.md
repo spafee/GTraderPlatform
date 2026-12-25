@@ -1,5 +1,7 @@
 # GTraderPlatform 项目总纲
 
+> 全项目所有现有及新增功能的性能验收只看 GitHub Actions 托管 Ubuntu Release。macOS、.4、.5 和其他环境仅提供性能诊断，不参与通过或否决。见[统一验收规则](CURRENT.md#全项目性能验收)。
+
 > 开发、评审与验收先看[当前架构与派工](CURRENT.md)及[交接总单 #337](https://github.com/spafee/GTraderPlatform/issues/337)。旧实现与旧指标仅供追溯。
 
 > 全内存交易为唯一目标。订单和回报统一异步持久化，GRO1、GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md) 和 [0035](ADR-0035-RETIRE-GRO1.md)。
