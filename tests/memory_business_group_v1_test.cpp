@@ -198,12 +198,13 @@ void transport(const Path& dir,std::string_view mode) {
 struct Stall {
   std::binary_semaphore reached{0},go{0};
   bool first=true;
+  std::chrono::seconds timeout{15};
   static int sync(void* p,int fd) noexcept {
     auto& s=*static_cast<Stall*>(p);
     if (s.first) {
       s.first=false;
       s.reached.release();
-      assert(s.go.try_acquire_for(15s));
+      assert(s.go.try_acquire_for(s.timeout));
     }
     return ::fsync(fd);
   }
@@ -1472,7 +1473,7 @@ void configure_latency_thread(int index) {
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
 template<bool Mixed>
-bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool close=false) {
+bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool close=false,bool lag=false) {
   using U=std::uint64_t;
   using Clock=std::chrono::steady_clock;
   constexpr U count=200000,depth=32,second=1000000000;
@@ -1521,9 +1522,47 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       size_t(accounts),size_t(strategies),size_t(contracts),size_t(routes),size_t(per_route));
   std::fflush(stdout);
   const auto file=dir/"daily";
-  auto group=Group::start(c,file);
+  Stall stalled;
+  stalled.timeout=120s;
+  runtime::JournalCommitIoV1 io{};
+  if (lag) io={&stalled,nullptr,Stall::sync};
+  auto group=Group::start(c,file,io);
   assert(group && group->slot_capacity()==500000);
   if constexpr (Mixed) assert(group->start_replica(dir/"daily-replica"));
+  std::optional<runtime::ReplaySealV1> prefix;
+  std::thread monitor;
+  U target=0,mirror_cut=0,primary_peak=0,mirror_peak=0,catchup_ns=0,confirmed=0;
+  if (lag) monitor=std::thread([&] {
+    assert(stalled.reached.try_acquire_for(120s));
+    const auto deadline=Clock::now()+120s;
+    Clock::time_point released{};
+    std::thread copier;
+    // Sample on a cold thread. Measure catch-up to a fixed release cut,
+    // independent of the moving publication cursor and copy duration.
+    for (;;) {
+      const auto p=group->archive_progress();
+      const auto m=group->replica_progress();
+      assert(m && Clock::now()<deadline && p.published>=p.local.confirmed &&
+             m->published>=m->local.confirmed);
+      primary_peak=std::max<U>(primary_peak,p.published-p.local.confirmed);
+      mirror_peak=std::max<U>(mirror_peak,m->published-m->local.confirmed);
+      if (!target && p.published>=150000 && m->local.confirmed>0) {
+        assert(!p.local.confirmed);
+        target=p.published;
+        mirror_cut=m->local.confirmed;
+        released=Clock::now();
+        stalled.go.release();
+        copier=std::thread([&] { prefix=group->copy_prefix(dir/"daily-prefix"); });
+      }
+      if (target && p.local.confirmed>=target) {
+        confirmed=p.local.confirmed;
+        catchup_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-released).count();
+        break;
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+    copier.join();
+  });
   std::vector<FencedCounterV1::History> receipts;
   receipts.reserve(routes);
   std::vector<U> arrivals(count),elapsed(count),input(count),accepted(count);
@@ -1733,6 +1772,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     passed=passed && peak(accepted)>=4000 && accepted.back()<offset(count-1)+second+second/rate;
   }
+  if (monitor.joinable()) monitor.join();
   const auto end=Clock::now();
   auto seal=group->finish();
   assert(seal);
@@ -1742,6 +1782,17 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
            mirror->file.length==seal->file.length && mirror->file.crc32==seal->file.crc32 &&
            mirror->file.inode!=seal->file.inode && group->replica_progress()->local.verified==seal->cut.attempted);
     std::printf("replica_rows=%zu replica_bytes=%zu\n",size_t(mirror->cut.attempted),size_t(mirror->file.length));
+  }
+  if (lag) {
+    assert(prefix && prefix->cut.attempted>=target && prefix->cut.attempted<seal->cut.attempted &&
+           catchup_ns && seal->file.length%seal->cut.attempted==0);
+    const auto width=seal->file.length/seal->cut.attempted;
+    std::printf("release_rows=%zu mirror_confirmed_at_release=%zu sampled_primary_peak_rows=%zu "
+                "sampled_primary_peak_bytes=%zu sampled_mirror_peak_rows=%zu sampled_mirror_peak_bytes=%zu "
+                "catchup_ns=%zu confirmed_rows_per_s=%zu snapshot_rows=%zu suffix_rows=%zu\n",
+        size_t(target),size_t(mirror_cut),size_t(primary_peak),size_t(primary_peak*width),
+        size_t(mirror_peak),size_t(mirror_peak*width),size_t(catchup_ns),size_t(confirmed*second/catchup_ns),
+        size_t(prefix->cut.attempted),size_t(seal->cut.attempted-prefix->cut.attempted));
   }
   const auto counter_cut=group->compare_counter_facts(receipts);
   assert(counter_cut.complete && !counter_cut.first_conflict && counter_cut.compared==count*2);
@@ -1758,7 +1809,13 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       size_t(capacity->planned_bytes),size_t(capacity->ceiling_bytes));
   group.reset();
   const auto sealed=Clock::now();
-  group=Group::reopen(c,file,*seal,dir/"daily-copy");
+  if (lag) {
+    auto snapshot=Group::Replay::open(c,dir/"daily-prefix",*prefix);
+    assert(snapshot);
+    snapshot->advance(UINT64_MAX);
+    assert(snapshot->complete());
+    group=Group::Replay::resume_reports(std::move(snapshot),file,*seal,dir/"daily-copy");
+  } else group=Group::reopen(c,file,*seal,dir/"daily-copy");
   assert(group && !group->active_count() && group->generation()==c.group.generation+3);
   for (U a=0;a<accounts;++a) {
     assert(group->account_reserved(10+a)==0);
@@ -1973,10 +2030,11 @@ int main(int argc,char** argv) {
   const bool functional=argc==3 && std::string_view(argv[2])=="--functional-only";
   const bool soak=argc==2 && std::string_view(argv[1])=="--soak-24h";
   const bool rollover_run=argc==2 && std::string_view(argv[1])=="--peak-rollover";
-  if (soak || rollover_run || ((argc==2 || functional) && (std::string_view(argv[1])=="--daily-capacity" ||
+  const bool lag=(argc==2 || functional) && std::string_view(argv[1])=="--lag-capacity";
+  if (lag || soak || rollover_run || ((argc==2 || functional) && (std::string_view(argv[1])=="--daily-capacity" ||
                   std::string_view(argv[1])=="--multi-capacity"))) {
-    const bool passed=soak || rollover_run || std::string_view(argv[1])=="--multi-capacity" ?
-        daily_capacity<true>(root,4000,soak,soak || rollover_run) : daily_capacity<false>(root,4000);
+    const bool passed=lag || soak || rollover_run || std::string_view(argv[1])=="--multi-capacity" ?
+        daily_capacity<true>(root,4000,soak,soak || rollover_run,lag) : daily_capacity<false>(root,4000);
     std::filesystem::remove_all(root);
     std::printf("functional=passed performance=%s enforce_performance=%d\n",
         passed ? "passed" : "missed",!functional);
