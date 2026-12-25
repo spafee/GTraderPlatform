@@ -1,10 +1,57 @@
 #include "memory_business_internal.hpp"
 #include "counter_cash_v1.hpp"
+#include <set>
 
 namespace gtrader::execution_projection {
 using namespace business;
 using Group=MemoryBusinessGroupV1;
 using Replay=Group::Replay;
+
+Group::CounterComparison Group::compare_counter_facts(
+    std::span<const FencedCounterV1::History> histories) const try {
+  if (runtime::HotPathIoScopeV1::active() || !on_owner() || isolated_ ||
+      !stopped_ || histories.size()!=strategies_) return {};
+  const auto& partitions=history_->config.partitions;
+  std::vector<Word> next(strategies_);
+  std::set<std::array<Word,13>> scopes;
+  for (Word r=0;r<strategies_;++r) {
+    const auto& cut=histories[r].cut;
+    if (cut.scope!=partitions[r].scope || !cut.term || cut.isolated) return {};
+    // Shared receiver scopes require a single externally ordered stream,
+    // not multiple independent copies of the same receipt.
+    const auto& s=cut.scope;
+    if (!scopes.insert({s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
+        s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,s.feed_partition,
+        s.feed_epoch}).second) return {};
+  }
+  CounterComparison result{};
+  for (Word i=0;i<history_->rows.size();++i) {
+    const auto row=history_->rows[i];
+    const auto op=Op(row.input[0]);
+    if (op!=Op::Submit && op!=Op::Cancel && op!=Op::Report) continue;
+    const auto route=lanes_[row.input[1]]->root;
+    const auto facts=histories[route].facts();
+    // One primary balance (11 words) follows the outcome, then the
+    // request. The input of an external report holds its original Fact.
+    const auto expected=op==Op::Report ? Event::decode(row.input).fact :
+        memory_route_from_words_v1(std::span{row.result}.subspan<12,23>());
+    auto& ordinal=next[route];
+    if (ordinal==facts.size() || facts[ordinal]!=expected) {
+      result.first_conflict=writer_->pins.size()+i+1;
+      return result;
+    }
+    ++ordinal;
+    ++result.compared;
+  }
+  for (Word r=0;r<strategies_;++r) {
+    if (next[r]!=histories[r].facts().size()) {
+      result.first_conflict=writer_->pins.size()+history_->rows.size()+1;
+      return result;
+    }
+  }
+  result.complete=true;
+  return result;
+} catch (const std::bad_alloc&) { return {}; }
 
 // Indices refer only to our immutable, independently verified input image.
 // No historical Fact can be retrieved via the public cursor.

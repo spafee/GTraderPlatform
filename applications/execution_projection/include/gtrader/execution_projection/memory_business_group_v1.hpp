@@ -2,6 +2,7 @@
 
 #include <gtrader/crossing/crossing.hpp>
 #include <gtrader/execution_projection/system_config_v1.hpp>
+#include <gtrader/execution_projection/fenced_counter_v1.hpp>
 #include <gtrader/runtime/owner_archive_v1.hpp>
 #include <gtrader/strategy_sim/common_quote_signal_plugin_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
@@ -240,6 +241,15 @@ public:
   [[nodiscard]] Step revoke(Word lane,Word now);
   [[nodiscard]] Step close_day(Word next_day,Word now);
   [[nodiscard]] std::optional<BusinessBalanceV1> balance(Word lane) const;
+  // Cold comparison of all external commands and reports, in order per
+  // receiver. A match grants no authority and cannot certify internal-only
+  // events or corrections. Callers must still check each cut at activation.
+  struct CounterComparison {
+    Word compared{},first_conflict{};
+    bool complete{};
+  };
+  [[nodiscard]] CounterComparison compare_counter_facts(
+      std::span<const FencedCounterV1::History> histories) const;
   // Stops this owner permanently. Copies share a single takeover right.
   [[nodiscard]] std::optional<Cut> checkpoint();
   // After a process restart the controller supplies the independently

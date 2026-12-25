@@ -25,6 +25,8 @@
 #include <semaphore>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <poll.h>
+#include <csignal>
 
 namespace gtrader::test {
 extern thread_local bool count_owner_allocations;
@@ -418,6 +420,46 @@ void exclusive_accounts(const Path& dir) {
   auto reader=Group::reopen(c,dir/"exclusive",*seal,dir/"read-only-account");
   assert(reader && !reader->checkpoint() && reader->finish());
   assert(handoff->finish());
+}
+
+void counter_discrepancy(const Path& dir) {
+  auto c=config();
+  c.active_slots=2;
+  c.partitions.resize(1);
+  const auto& s=c.partitions.front().scope;
+  auto group=Group::start(c,dir/"counter-difference");
+  const auto q=test::MemoryFixture{}.quote(1);
+  Fact out{};
+  assert(group && group->quote(0,q,105,105)==Step::Reserved &&
+         group->submit(0,106,out)==Step::Submitted);
+  Fact fill{0,Kind::Fill,out.plan,1,2,702,501,0,2,99};
+  assert(group->report(0,s,fill,107)==Step::Reported);
+  const auto seal=group->finish();
+  assert(seal && !group->compare_counter_facts({}).complete);
+  for (int mode=0;mode<4;++mode) {
+    FencedCounterV1 counter(s,8,2,32);
+    auto channel=counter.activate(*counter.cut(),1,0,1);
+    assert(channel && counter.try_command(*channel,1,s,out,{100,101,105,10},106)==CounterDispatchV1::Applied);
+    if (mode!=1) {
+      auto seen=fill;
+      if (mode==2) --seen.price_ticks;
+      assert(counter.try_report(s,seen)==CounterDispatchV1::Applied);
+    }
+    if (mode==3) {
+      auto late=fill;
+      ++late.event_id;
+      ++late.execution_id;
+      ++late.source_sequence;
+      assert(counter.try_report(s,late)==CounterDispatchV1::Applied);
+    }
+    assert(counter.revoke(*channel));
+    auto proof=counter.history();
+    assert(proof);
+    const auto check=group->compare_counter_facts(std::span{&*proof,1});
+    assert(check.complete==(mode==0) && check.compared==(mode==1 || mode==2 ? 1u : 2u));
+    if (mode) assert(check.first_conflict==seal->cut.attempted+(mode==3));
+    assert(group->account_reserved(10)==6);
+  }
 }
 
 void archive_catchup(const Path& dir) {
@@ -1087,6 +1129,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   auto group=Group::start(c,file);
   assert(group && group->slot_capacity()==500000);
   if constexpr (Mixed) assert(group->start_replica(dir/"daily-replica"));
+  std::vector<FencedCounterV1::History> receipts;
+  receipts.reserve(routes);
   std::vector<U> arrivals(count),elapsed(count),input(count),accepted(count);
   std::array<Fact,depth> pending{};
   using Status=runtime::QueueStatusV1;
@@ -1225,6 +1269,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
                  fact.event_id==700000+n && fact.execution_id==900000+n*routes+r && fills<=sends);
       }
       assert(fills==per_route && sends==per_route);
+      receipts.push_back(*verified);
     }
     assert(!getrusage(RUSAGE_SELF,&after));
     std::printf("minor=%ld major=%ld involuntary=%ld maxrss=%ld\n",
@@ -1303,6 +1348,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
            mirror->file.inode!=seal->file.inode && group->replica_progress()->local.verified==seal->cut.attempted);
     std::printf("replica_rows=%zu replica_bytes=%zu\n",size_t(mirror->cut.attempted),size_t(mirror->file.length));
   }
+  const auto counter_cut=group->compare_counter_facts(receipts);
+  assert(counter_cut.complete && !counter_cut.first_conflict && counter_cut.compared==count*2);
   const auto retired=group->archive_progress().reclaimed_payload_bytes;
   assert(retired>0);
   std::printf("reclaimed_payload_bytes=%zu\n",size_t(retired));
@@ -1325,12 +1372,91 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   assert(group->submit(0,UINT64_MAX,out)==(close ? Step::Refused : Step::Replay) && out==Fact{});
   auto second_seal=group->finish();
   assert(second_seal && second_seal->cut.attempted==seal->cut.attempted);
+  const auto checked=group->compare_counter_facts(receipts);
+  assert(checked.complete && checked.compared==count*2);
+  std::printf("verified_external_facts=%zu\n",size_t(checked.compared));
   const auto progress=group->archive_progress();
   assert(progress.local.verified==progress.published && progress.published==seal->cut.attempted);
   std::printf("verified_rows=%zu seal_ms=%zu replay_and_reseal_ms=%zu\n",
       size_t(seal->cut.attempted),size_t(ns(sealed-end)/1000000),size_t(ns(Clock::now()-sealed)/1000000));
   std::fflush(stdout);
   return passed;
+}
+
+// Supervise a process whose primary commit never returns. The independent
+// receiver and the replica seal remain outside that process at termination.
+void wedged_primary(const Path& dir) {
+  auto c=config();
+  c.partitions.resize(1);
+  c.active_slots=2;
+  const auto& scope=c.partitions.front().scope;
+  FencedCounterV1 receiver(scope,8,2,32);
+  const auto channel=receiver.activate(*receiver.cut(),1,0,1);
+  assert(channel);
+  struct Receipt {
+    Fact order;
+    runtime::ReplaySealV1 seal;
+  };
+  static_assert(std::is_trivially_copyable_v<Receipt> && sizeof(Receipt)<=512);
+  int pipe[2]{};
+  assert(!::socketpair(AF_UNIX,SOCK_STREAM,0,pipe));
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    ::close(pipe[0]);
+    std::binary_semaphore entered{0};
+    const auto stall=[](void* signal,int) noexcept -> int {
+      static_cast<std::binary_semaphore*>(signal)->release();
+      for (;;) ::pause();
+    };
+    auto g=Group::start(c,dir/"wedged",{&entered,nullptr,stall});
+    assert(g && entered.try_acquire_for(10s) && g->start_replica(dir/"surviving"));
+    Receipt receipt{};
+    assert(g->quote(0,test::MemoryFixture{}.quote(1),105,105)==Step::Reserved);
+    assert(g->submit(0,106,receipt.order)==Step::Submitted);
+    assert(g->request_archive_stop() && !g->archive_progress().local.confirmed);
+    const auto backup=g->finish_replica();
+    assert(backup);
+    receipt.seal=*backup;
+    assert(::write(pipe[1],&receipt,sizeof receipt)==sizeof receipt);
+    // Even if the primary never returns, supervisor loss cannot strand
+    // this test process. No destructor is allowed to certify a partial cut.
+    char byte{};
+    while (::read(pipe[1],&byte,1)>0) {}
+    _exit(75);
+  }
+  ::close(pipe[1]);
+  pollfd ready{pipe[0],POLLIN,0};
+  Receipt receipt{};
+  const bool received=::poll(&ready,1,15000)>0 &&
+      ::read(pipe[0],&receipt,sizeof receipt)==sizeof receipt;
+  if (!received) {
+    ::kill(child,SIGKILL);
+    ::waitpid(child,nullptr,0);
+  }
+  assert(received);
+  assert(receiver.try_command(*channel,1,scope,receipt.order,{100,101,105,10},106)==CounterDispatchV1::Applied);
+  assert(receiver.revoke(*channel));
+  assert(receiver.try_command(*channel,2,scope,receipt.order,{},107)==CounterDispatchV1::Fenced);
+  ::close(pipe[0]);
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==75);
+  auto history=receiver.history();
+  assert(history && history->cut.reserved==8);
+  assert(!Group::reopen(c,dir/"wedged",receipt.seal,dir/"false-recovery"));
+  auto recovered=Group::reopen(c,dir/"surviving",receipt.seal,dir/"reconciled");
+  Fact extra{};
+  assert(recovered && !recovered->checkpoint() && recovered->account_reserved(10)==8 &&
+         recovered->submit(0,108,extra)==Step::Replay && extra==Fact{});
+  Fact fill{0,Kind::Fill,receipt.order.plan,1,2,702,501,0,2,99};
+  assert(receiver.try_report(scope,fill)==CounterDispatchV1::Applied);
+  assert(recovered->report(0,scope,fill,109)==Step::Reported &&
+         recovered->report(0,scope,fill,109)==Step::Replay &&
+         recovered->account_reserved(10)==6 && recovered->finish());
+  assert(!recovered->compare_counter_facts(std::span{&*history,1}).complete);
+  const auto current=receiver.history();
+  assert(current && current->cut.reserved==6 && current->cut.position==2 &&
+         recovered->compare_counter_facts(std::span{&*current,1}).complete);
 }
 
 void restart(const Path& dir) {
@@ -1403,9 +1529,11 @@ int main(int argc,char** argv) {
   overlap(root);
   rollover(root);
   rolling(root);
+  wedged_primary(root);
   restart(root);
   scenario(root);
   exclusive_accounts(root);
+  counter_discrepancy(root);
   archive_catchup(root);
   failures(root);
   std::filesystem::remove_all(root);
