@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <bit>
+#include <mutex>
 
 namespace gtrader::execution_projection {
 namespace business {
@@ -106,13 +107,24 @@ struct MemoryBusinessGroupV1::Writer {
   std::vector<business::Row> pins;
   // Publication never depends on the storage cursor.
   std::atomic<Word> published{};
-  runtime::ArchiveDiagnosticV1 diagnostic;
-  runtime::ArchiveResultV1 result;
-  runtime::AsyncArchiveWorkerV1 worker;
+  struct Attempt {
+    explicit Attempt(Word n):number(n) {}
+    const Word number;
+    runtime::ArchiveDiagnosticV1 diagnostic;
+    runtime::ArchiveResultV1 result;
+    runtime::AsyncArchiveWorkerV1 worker;
+  };
+  // Cold coordination only. The producer uses only published, never this lock.
+  mutable std::mutex monitoring;
+  std::shared_ptr<Attempt> active;
+  std::shared_ptr<Attempt> snapshot() const {
+    std::lock_guard lock(monitoring);
+    return active;
+  }
   void publish(const business::HistoryRows& rows) {
     published.store(rows.size(),std::memory_order_release);
   }
-  void join() { worker.join(); }
+  ~Writer() { if (active) active->worker.join(); }
 };
 
 struct MemoryBusinessGroupV1::Partition {

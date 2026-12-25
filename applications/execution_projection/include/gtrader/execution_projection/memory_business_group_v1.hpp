@@ -178,9 +178,14 @@ public:
   struct ArchiveProgress {
     Word published;
     runtime::AsyncArchiveWorkerV1::Progress local;
-    Word reclaimed_payload_bytes;
+    Word reclaimed_payload_bytes,attempt;
   };
+  // Cold monitoring only. Attempt zero means no observation was available.
   [[nodiscard]] ArchiveProgress archive_progress() const noexcept;
+  // Only after terminal failure. Starts a fresh exclusive archive from row
+  // one and follows live publications. Does not grant or change authority.
+  [[nodiscard]] bool restart_archive(const std::filesystem::path&,
+      runtime::JournalCommitIoV1 io={});
   [[nodiscard]] std::optional<runtime::ArchiveDiagnosticV1> archive_diagnostic() const noexcept;
   // An order handle survives reuse of its physical slot and generation change.
   struct Slot { Word index,generation; };
@@ -247,6 +252,12 @@ public:
   Replay& operator=(const Replay&)=delete;
   static std::unique_ptr<Replay> open(const BusinessGroupConfigV1&,
       const std::filesystem::path&,const runtime::ReplaySealV1&);
+  // Consume a fully checked in-memory snapshot. The independent final file
+  // must cover that exact prefix. Apply only its suffix in the private owner.
+  // The new session accepts reports, never a new send or a takeover cut.
+  static std::unique_ptr<MemoryBusinessGroupV1> resume_reports(
+      std::unique_ptr<Replay> snapshot,const std::filesystem::path& final_archive,
+      const runtime::ReplaySealV1& final_seal,const std::filesystem::path& next);
   [[nodiscard]] std::optional<SettlementEvent> step();
   [[nodiscard]] bool warm_to(Word business_ordinal);
   void advance(Word elapsed_ns,std::uint32_t speed=1);

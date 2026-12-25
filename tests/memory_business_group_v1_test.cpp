@@ -12,6 +12,7 @@
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/execution_projection/system_config_v1.hpp>
 #include <chrono>
+#include <cerrno>
 #include <sys/resource.h>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
@@ -325,6 +326,21 @@ void scenario(const Path& dir) {
   assert(final && final->step==Step::Corrected && final->primary->balance==*end &&
       final->archive_ordinal==complete->cut.attempted && final->primary->available_lots==5 &&
       replay->complete() && !replay->difference() && !replay->step());
+  assert(!Group::Replay::resume_reports(std::move(replay),dir/"group",*prefix,dir/"short-tail"));
+  auto snapshot=Group::Replay::open(c,dir/"group",*prefix);
+  assert(snapshot && snapshot->step());
+  assert(!Group::Replay::resume_reports(std::move(snapshot),dir/"continued",*complete,dir/"partial-snapshot"));
+  snapshot=Group::Replay::open(c,dir/"group",*prefix);
+  assert(snapshot);
+  snapshot->advance(UINT64_MAX);
+  auto resumed=Group::Replay::resume_reports(std::move(snapshot),dir/"continued",*complete,dir/"incremental");
+  assert(resumed && resumed->balance(0)==end && resumed->balance(1)->position==-4 &&
+      resumed->account_reserved(10)==3 && resumed->position(10,7,99)==5);
+  assert(!resumed->checkpoint() && resumed->cancel(0,951,116,output)==Step::Refused && output==Fact{});
+  assert(resumed->correct(0,reverse,116)==Step::Replay);
+  const auto resumed_seal=resumed->finish();
+  assert(resumed_seal && resumed_seal->cut.attempted==complete->cut.attempted &&
+      resumed_seal->file.crc32==complete->file.crc32);
   // A shorter witness cannot certify the end of a longer archive.
   auto shorter=Group::start(c,dir/"shorter");
   assert(shorter && shorter->quote(0,q,105,105)==Step::Reserved);
@@ -339,6 +355,65 @@ void scenario(const Path& dir) {
   std::filesystem::resize_file(dir/"continued",complete->file.length-1);
   assert(!Group::reopen(c,dir/"continued",*complete,dir/"corrupt"));
   assert(!Group::Replay::open(c,dir/"continued",*complete));
+}
+
+void archive_catchup(const Path& dir) {
+  struct Short {
+    int calls{};
+    static ssize_t write(void* ctx,int fd,const std::uint8_t* data,std::size_t n) noexcept {
+      auto& self=*static_cast<Short*>(ctx);
+      if (self.calls++==0) return ::write(fd,data,std::min<std::size_t>(17,n));
+      errno=ENOSPC;
+      return -1;
+    }
+  } disk;
+  const auto c=config();
+  auto group=Group::start(c,dir/"partial",{&disk,Short::write,nullptr});
+  assert(group);
+  const auto failed=[&](std::uint64_t number) {
+    const auto end=std::chrono::steady_clock::now()+10s;
+    for (;;) {
+      auto p=group->archive_progress();
+      assert(p.attempt==number && !p.local.verified);
+      if (p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed) return;
+      assert(std::chrono::steady_clock::now()<end);
+      std::this_thread::yield();
+    }
+  };
+  failed(1);
+  const auto unknown=group->archive_diagnostic();
+  assert(unknown && unknown->uncertain && unknown->uncertain->first==1);
+  const auto q=test::MemoryFixture{}.quote(1);
+  Fact out{};
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!group->restart_archive(dir/"hot") && !group->archive_progress().attempt);
+    assert(group->quote(0,q,105,105)==Step::Reserved);
+    assert(group->submit(0,106,out)==Step::Submitted);
+  }
+  assert(!std::filesystem::exists(dir/"hot"));
+  assert(group->restart_archive(dir/"partial"));
+  failed(2);
+  assert(std::filesystem::file_size(dir/"partial")==17);
+  auto no_sync=[](void*,int) noexcept { return -1; };
+  assert(group->restart_archive(dir/"unsynced",{nullptr,nullptr,no_sync}));
+  failed(3);
+  assert(group->archive_diagnostic()->uncertain && !group->archive_progress().local.confirmed);
+  Stall stall;
+  assert(group->restart_archive(dir/"fresh",{&stall,nullptr,Stall::sync}));
+  assert(stall.reached.try_acquire_for(10s));
+  assert(!group->restart_archive(dir/"concurrent"));
+  assert(group->submit(0,107,out)==Step::Replay && out==Fact{});
+  assert(group->account_reserved(10)==8 && group->quote(1,q,107,107)==Step::Reserved);
+  stall.go.release();
+  const auto seal=group->finish();
+  const auto final=group->archive_progress();
+  assert(seal && final.attempt==4 && final.local.verified==final.published &&
+         !group->restart_archive(dir/"stopped"));
+  group.reset();
+  auto restored=Group::reopen(c,dir/"fresh",*seal,dir/"recovered");
+  assert(restored && restored->account_reserved(10)==8 && restored->account_reserved(20)==4 &&
+         restored->submit(0,108,out)==Step::Replay && out==Fact{} && restored->finish());
 }
 
 void failures(const Path& dir) {
@@ -1206,6 +1281,7 @@ int main(int argc,char** argv) {
   rolling(root);
   restart(root);
   scenario(root);
+  archive_catchup(root);
   failures(root);
   std::filesystem::remove_all(root);
 }

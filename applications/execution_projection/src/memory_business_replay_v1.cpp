@@ -95,6 +95,19 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   return result;
 } catch (...) { return {}; }
 
+std::unique_ptr<Group> Replay::resume_reports(std::unique_ptr<Replay> snapshot,
+    const std::filesystem::path& final_archive,const runtime::ReplaySealV1& final_seal,
+    const std::filesystem::path& next) try {
+  if (runtime::HotPathIoScopeV1::active() || !snapshot || !snapshot->complete() || next.empty())
+    return {};
+  auto owner=std::move(snapshot->domain_->owner);
+  snapshot.reset();
+  if (!owner->restore(final_archive,final_seal,nullptr)) return {};
+  owner->reports_only_=true;
+  if (!owner->start_writer(next,{})) return {};
+  return owner;
+} catch (...) { return {}; }
+
 std::optional<Group::SettlementEvent> Replay::step() {
   auto& d=*domain_;
   if (!d.owner->on_owner() || !d.timeline->step(d)) return {};
