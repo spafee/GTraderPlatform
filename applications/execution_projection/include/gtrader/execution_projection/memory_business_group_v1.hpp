@@ -11,6 +11,7 @@
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <memory>
+#include <atomic>
 #include <thread>
 
 namespace gtrader::execution_projection {
@@ -313,8 +314,17 @@ public:
   ~Replay();
   Replay(const Replay&)=delete;
   Replay& operator=(const Replay&)=delete;
+  // Share one process budget across concurrent offline recovery workers.
+  // Reservations follow retained snapshots, including report-only resumes.
+  class BudgetPool {
+    std::shared_ptr<std::atomic<Word>> free_;
+  public:
+    explicit BudgetPool(Word bytes):free_(std::make_shared<std::atomic<Word>>(bytes)) {}
+    [[nodiscard]] Word available() const noexcept { return free_->load(); }
+    [[nodiscard]] std::shared_ptr<const void> reserve(Word bytes) const;
+  };
   static std::unique_ptr<Replay> open(const BusinessGroupConfigV1&,
-      const std::filesystem::path&,const runtime::ReplaySealV1&);
+      const std::filesystem::path&,const runtime::ReplaySealV1&,const BudgetPool* pool=nullptr);
   [[nodiscard]] bool can_resume(const BusinessGroupConfigV1&) const;
   // A retained, immutable history only. No orders or sending authority.
   class Prefix {
@@ -383,6 +393,25 @@ public:
     std::vector<FencedCounterV1::Cut> receivers;
     std::vector<settlement::SettlementExecutionLineV1> lines;
   };
+  // Exact gross turnover in the pinned currency's minor units. No netting,
+  // floating point or implicit rounding. Zero is a valid reversed order.
+  [[nodiscard]] static std::optional<Word> turnover(Word ticks,
+      const contracts::InstrumentV1&,const contracts::CurrencyV1&) noexcept;
+  struct Money {
+    Word order,account,currency,notional_minor,commission_minor,used_margin_minor,
+        frozen_margin_minor,frozen_commission_minor;
+  };
+  // One common read-only cut. Ingress histories pin the original source
+  // sequence. Orders and cash are the OMS and Risk views. Lines retain
+  // correction identity and final economic values in execution order.
+  struct Projection {
+    std::unique_ptr<const JointHandoff> cut;
+    std::vector<FencedCounterV1::History> ingress;
+    std::vector<Money> amounts;
+  };
+  [[nodiscard]] std::unique_ptr<const Projection> project(
+      Word consumer,const std::filesystem::path&,const Reconciliation&,
+      std::span<FencedCounterV1* const>) const;
   // Ordering applies only to the owned snapshot after reconciliation.
   // Funding and execution lines always preserve their original sequence.
   enum class HandoffOrder { Evidence, Identity };

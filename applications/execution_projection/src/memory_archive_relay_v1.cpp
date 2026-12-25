@@ -105,11 +105,65 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receipt(
   return {};
 }
 
+namespace {
+using Base=MemoryArchiveRelayV1::Base;
+bool valid_base(const Base& b,runtime::ReplayScopeV1 scope) {
+  const auto& s=b.seal;
+  return s.manifest==business::manifest(scope) && s.cut.scope==scope &&
+      s.cut.attempted && !s.cut.first_loss && s.file.length &&
+      s.file.length==s.file.file_size && runtime::verified_file_cut_v1(b.path)==s.file;
+}
+struct Input {
+  int fd;
+  explicit Input(const Base& b):fd(::open(b.path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)) {}
+  ~Input() { if (fd>=0) ::close(fd); }
+  bool matches(const Base& b) const {
+    struct stat st{};
+    return fd>=0 && !::fstat(fd,&st) && S_ISREG(st.st_mode) &&
+        std::uint64_t(st.st_dev)==b.seal.file.device && std::uint64_t(st.st_ino)==b.seal.file.inode &&
+        std::uint64_t(st.st_size)==b.seal.file.length;
+  }
+};
+}
+std::optional<MemoryArchiveRelayV1::U> MemoryArchiveRelayV1::send_suffix(
+    const Base& prior,const Base& final) {
+  if (runtime::HotPathIoScopeV1::active() || closed_ || offset_ || Clock::now()>=deadline_ ||
+      prior.seal.cut.attempted>=final.seal.cut.attempted ||
+      prior.seal.file.length>=final.seal.file.length ||
+      !valid_base(prior,scope_) || !valid_base(final,scope_)) return {};
+  Input old(prior),full(final);
+  if (!old.matches(prior) || !full.matches(final)) return {};
+  std::array<std::uint8_t,chunk> bytes,expected;
+  const U start=prior.seal.file.length;
+  for (U pos=0;pos<start;) {
+    const auto n=std::min<U>(chunk,start-pos);
+    if (Clock::now()>=deadline_ || ::read(old.fd,expected.data(),n)!=ssize_t(n) ||
+        ::read(full.fd,bytes.data(),n)!=ssize_t(n) ||
+        !std::equal(bytes.begin(),bytes.begin()+n,expected.begin())) return {};
+    pos+=n;
+  }
+  offset_=start;
+  while (offset_<final.seal.file.length) {
+    const auto n=std::min<U>(chunk,final.seal.file.length-offset_);
+    if (::read(full.fd,bytes.data(),n)!=ssize_t(n) || !send({bytes.data(),n},data_frame)) {
+      closed_=true;
+      return {};
+    }
+    offset_+=n;
+  }
+  if (!valid_base(prior,scope_) || !valid_base(final,scope_)) {
+    closed_=true;
+    return {};
+  }
+  if (!finish(final.seal)) return {};
+  return offset_-start;
+}
+
 template<class Validate>
 std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive_impl(
     runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
     const std::filesystem::path& path,U budget,Deadline deadline,
-    runtime::AuthenticatedTcpSenderV1* return_channel,Validate validate) try {
+    runtime::AuthenticatedTcpSenderV1* return_channel,Validate validate,const Base* prior) try {
   const auto scope=config.group;
   if (runtime::HotPathIoScopeV1::active() || !budget || !business::manifest(scope).valid() ||
       path.native().find('\0')!=std::string::npos || Clock::now()>=deadline) return {};
@@ -124,6 +178,20 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive_impl(
       O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600)};
   if (file.fd<0) return {};
   U offset=0,sequence=1;
+  if (prior) {
+    if (prior->seal.file.length>=budget || !valid_base(*prior,scope)) return {};
+    Input input(*prior);
+    if (!input.matches(*prior)) return {};
+    std::array<std::uint8_t,chunk> block;
+    while (offset<prior->seal.file.length) {
+      const auto n=std::min<U>(chunk,prior->seal.file.length-offset);
+      if (Clock::now()>=deadline || ::read(input.fd,block.data(),n)!=ssize_t(n) ||
+          runtime::journal_commit_bytes_v1(file.fd,{block.data(),n})!=runtime::JournalCommitStatusV1::Durable)
+        return {};
+      offset+=n;
+    }
+    if (!valid_base(*prior,scope)) return {};
+  }
   while (Clock::now()<deadline) {
     auto frame=receiver.poll_receive();
     if (pending(frame.status)) {
@@ -152,7 +220,8 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive_impl(
     std::array<std::uint8_t,56> reply{};
     std::ranges::copy(frame.message.payload,reply.begin());
     const auto envelope=e;
-    if (!rows || !receiver.release_received()) return {};
+    if (!rows || (prior && (rows<=prior->seal.cut.attempted || offset<=prior->seal.file.length)) ||
+        !receiver.release_received()) return {};
     struct stat st{};
     if (::fstat(file.fd,&st) || !S_ISREG(st.st_mode) || st.st_nlink!=1 ||
         ::close(std::exchange(file.fd,-1)) || ::fsync(directory.fd)) return {};
@@ -202,13 +271,13 @@ std::optional<MemoryArchiveRelayV1::Reports> MemoryArchiveRelayV1::receive_repor
     runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
     std::unique_ptr<MemoryBusinessGroupV1::Replay> snapshot,const std::filesystem::path& path,
     const std::filesystem::path& next,U budget,Deadline deadline,
-    runtime::AuthenticatedTcpSenderV1* return_channel) {
+    runtime::AuthenticatedTcpSenderV1* return_channel,const Base* prior) {
   if (!snapshot || !snapshot->can_resume(config) || next.empty() || next==path) return {};
   std::unique_ptr<MemoryBusinessGroupV1> group;
   const auto seal=receive_impl(receiver,config,path,budget,deadline,return_channel,[&](const auto& cut) {
     group=MemoryBusinessGroupV1::Replay::resume_reports(std::move(snapshot),path,cut,next);
     return bool(group);
-  });
+  },prior);
   if (!seal) return {};
   return Reports{*seal,std::move(group)};
 }

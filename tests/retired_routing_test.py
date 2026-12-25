@@ -27,8 +27,8 @@ ARCHIVE_COMMANDS = (
     "target_link_libraries(gtrader_legacy_archive PUBLIC GTraderRuntime::runtime)",
     "target_include_directories(gtrader_legacy_archive PUBLIC applications/legacy_archive/include)",
     "target_compile_options(gtrader_legacy_archive PRIVATE -Wall -Wextra -Wpedantic -Werror)",
-    "target_link_libraries(gtrader_settlement_handoff PUBLIC gtrader_position_projection "
-    "gtrader_trading_sim PRIVATE gtrader_execution_projection_sim gtrader_legacy_archive)",
+    "target_link_libraries(gtrader_settlement_inbox_v1_test PRIVATE "
+    "gtrader_settlement_handoff gtrader_execution_projection_sim gtrader_legacy_archive)",
     "target_link_libraries(gtrader_crossing_route_owner_v1_test PRIVATE gtrader_legacy_archive)",
     "add_executable(gtrader_archive_frame_v1_test tests/gro2_frame_v1_test.cpp)",
     "target_link_libraries(gtrader_archive_frame_v1_test PRIVATE gtrader_legacy_archive)",
@@ -39,10 +39,7 @@ def strip_archive_commands(source):
     for command in ARCHIVE_COMMANDS:
         pattern = r"(?m)^[ \t]*" + r"\s+".join(map(re.escape, command.split())) + r"[ \t]*$"
         source = re.sub(pattern, lambda m: "\n" * m[0].count("\n"), source, count=1)
-    # Exclusion from the non-test build must not add a dependency.
-    return re.sub(r"(?m)^  set_target_properties\(gtrader_legacy_archive "
-                  r"(?=(?:gtrader_\w+\s+)+PROPERTIES EXCLUDE_FROM_ALL TRUE\)$)",
-                  "  set_target_properties(", source, count=1)
+    return source
 
 
 def check(root):

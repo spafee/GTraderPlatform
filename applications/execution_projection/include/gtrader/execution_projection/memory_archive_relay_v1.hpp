@@ -54,6 +54,10 @@ public:
       runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
   // Consume a completed image on its owner. Match the entire prefix before
   // applying later reports. A receipt certifies the received file only.
+  // A previously acknowledged immutable file on this host. The sender
+  // checks the corresponding prefix before transmitting any suffix bytes.
+  struct Base { std::filesystem::path path; runtime::ReplaySealV1 seal; };
+  [[nodiscard]] std::optional<U> send_suffix(const Base& prior,const Base& final);
   struct Reports {
     runtime::ReplaySealV1 seal;
     std::unique_ptr<MemoryBusinessGroupV1> group;
@@ -62,11 +66,11 @@ public:
       runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
       std::unique_ptr<MemoryBusinessGroupV1::Replay>,const std::filesystem::path& received,
       const std::filesystem::path& next,U byte_budget,Deadline,
-      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
+      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr,const Base* prior=nullptr);
 private:
   template<class Validate>
   static std::optional<runtime::ReplaySealV1> receive_impl(
       runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
-      const std::filesystem::path&,U,Deadline,runtime::AuthenticatedTcpSenderV1*,Validate);
+      const std::filesystem::path&,U,Deadline,runtime::AuthenticatedTcpSenderV1*,Validate,const Base* prior=nullptr);
 };
 }

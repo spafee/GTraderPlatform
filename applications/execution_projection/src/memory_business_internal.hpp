@@ -21,7 +21,9 @@ public:
   static constexpr std::size_t block_size=512;
 private:
   struct Packed {
-    std::array<std::uint32_t,block_size> offsets;
+    // A packed row needs at most 96 nonzero words and two masks.
+    static_assert(block_size*(sizeof(Row)/sizeof(U)+2)<=UINT16_MAX);
+    std::array<std::uint16_t,block_size> offsets;
     std::vector<U> words;
     Row read(std::size_t) const noexcept;
   };
@@ -103,6 +105,7 @@ struct MemoryBusinessGroupV1::Event {
 };
 
 struct MemoryBusinessGroupV1::History {
+  std::shared_ptr<const void> recovery_reservation;
   BusinessGroupConfigV1 config;
   business::HistoryRows rows;
   // Owner-only high-water mark. Not logical size or a publication cursor.

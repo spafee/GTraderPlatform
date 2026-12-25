@@ -99,7 +99,7 @@ void HistoryRows::retire(std::size_t confirmed) noexcept {
           }
         };
         for (std::size_t i=0;i<block_size;++i) {
-          packed->offsets[i]=static_cast<std::uint32_t>(packed->words.size());
+          packed->offsets[i]=static_cast<std::uint16_t>(packed->words.size());
           encode(block.raw[i].input);
           encode(block.raw[i].result);
           if (packed->read(i)!=block.raw[i]) return;

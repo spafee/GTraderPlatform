@@ -17,10 +17,11 @@ namespace {
 // Both passes visit exactly the same logical fields, including optional
 // corrections. Count without allocating a growing payload on the first pass.
 template<class Put>
-void encode_receipt(const MemoryBusinessGroupV1::Replay::JointHandoff& h,Put put) {
+void encode_receipt(const MemoryBusinessGroupV1::Replay::JointHandoff& h,
+                    const MemoryBusinessGroupV1::Replay::Projection* projection,Put put) {
   const auto& s=h.origin.cut.scope;
   const auto& m=h.origin.manifest;
-  put(1,h.consumer,s.tenant,s.partition,s.generation,s.revision,h.origin.cut.attempted,
+  put(projection ? 2 : 1,h.consumer,s.tenant,s.partition,s.generation,s.revision,h.origin.cut.attempted,
       m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
       h.origin.file.length,h.origin.file.crc32,h.projection_version,h.generation,
       h.trading_day,h.external_facts,h.accounts.size());
@@ -77,22 +78,35 @@ void encode_receipt(const MemoryBusinessGroupV1::Replay::JointHandoff& h,Put put
       }
     }
   }
+  if (projection) {
+    put(projection->ingress.size());
+    for (const auto& source:projection->ingress) {
+      put(source.facts().size());
+      for (const auto& fact:source.facts())
+        for (auto word:memory_route_words_v1(fact)) put(word);
+    }
+    put(projection->amounts.size());
+    for (const auto& a:projection->amounts)
+      put(a.order,a.account,a.currency,a.notional_minor,a.commission_minor,a.used_margin_minor,
+          a.frozen_margin_minor,a.frozen_commission_minor);
+  }
 }
 
 }
 
-Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h,Word max_bytes)
+Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h,Word max_bytes,
+                                                          const Replay::Projection* projection)
     : max_bytes_(max_bytes),candidate_(std::make_shared<Receipt>()),version_(h.projection_version) {
   candidate_->key={h.consumer,h.origin.cut.scope,h.origin.cut.attempted};
   auto& body=candidate_->committed;
   const auto limit=std::min<Word>(max_bytes/sizeof(Word),body.max_size());
   Word words=0;
-  encode_receipt(h,[&](auto... fields) {
+  encode_receipt(h,projection,[&](auto... fields) {
     if (sizeof...(fields)>limit-words) throw std::length_error("settlement payload budget");
     words+=sizeof...(fields);
   });
   body.reserve(words);
-  encode_receipt(h,[&](auto... fields) {
+  encode_receipt(h,projection,[&](auto... fields) {
     (body.push_back(static_cast<Word>(fields)),...);
   });
   funding_.reserve(h.accounts.size());
@@ -126,12 +140,55 @@ std::unique_ptr<Delivery> Delivery::prepare_ordered(const Replay& replay,Word co
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }
 
-std::unique_ptr<Delivery> Delivery::prepare_next(
-    const Replay& replay,const std::filesystem::path& local,const Replay::Reconciliation& proof,
-    std::span<FencedCounterV1* const> receivers) const {
+namespace {
+bool at_tip(const Delivery::Latest& latest,const runtime::ReplaySealV1& origin) noexcept try {
+  const auto tip=latest();
+  return tip && !tip->cut.first_loss && tip->manifest==origin.manifest &&
+      tip->cut.scope==origin.cut.scope && tip->cut.attempted==origin.cut.attempted &&
+      tip->file.length==tip->file.file_size && tip->file.length==origin.file.length &&
+      tip->file.crc32==origin.file.crc32;
+} catch (...) { return false; }
+}
+
+bool Delivery::current() const noexcept {
+  return !projection_ || at_tip(latest_,projection_->cut->origin);
+}
+
+std::unique_ptr<Delivery> Delivery::prepare_current(const Replay& replay,Word consumer,
+    const std::filesystem::path& local,const Replay::Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers,Latest latest,const Replay::BudgetPool& pool,
+    Word max_bytes,const Delivery* previous) try {
+  if (runtime::HotPathIoScopeV1::active() || !max_bytes || !latest ||
+      !at_tip(latest,proof.origin)) return {};
+  if (previous && (previous->key().consumer!=consumer ||
+      !previous->continues(replay,proof))) return {};
+  // Reserve the encoding plus scratch and retained projections before building
+  // indices. Each row can carry two fills. The caller budgets receiver storage
+  // and the replay owner separately. This is admission accounting, not RSS.
+  constexpr Word row_charge=2048;
+  if (proof.origin.cut.attempted>(UINT64_MAX-max_bytes)/row_charge) return {};
+  auto lease=pool.reserve(max_bytes+proof.origin.cut.attempted*row_charge);
+  if (!lease) return {};
+  auto projection=replay.project(consumer,local,proof,receivers);
+  if (!projection) return {};
+  auto item=std::unique_ptr<Delivery>(new Delivery(*projection->cut,max_bytes,projection.get()));
+  item->reservation_=std::move(lease);
+  item->projection_=std::move(projection);
+  item->latest_=std::move(latest);
+  item->prefix_=replay.verified_prefix();
+  if (previous) {
+    item->prior_=previous->candidate_;
+    item->prior_reservation_=previous->reservation_;
+  }
+  if (!item->current()) return {};
+  return item;
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+
+bool Delivery::continues(const Replay& replay,const Replay::Reconciliation& proof) const {
   if (runtime::HotPathIoScopeV1::active() || status_!=Status::Confirmed || !replay.extends(prefix_) ||
       proof.origin.cut.scope!=key().scope || proof.origin.cut.attempted<=key().ordinal ||
-      proof.accounts.size()!=funding_.size()) return {};
+      proof.accounts.size()!=funding_.size()) return false;
   // Terms stay fixed across a cumulative projection. A new tariff needs
   // an explicit rebase, not a silent rewrite of the prior balances.
   for (std::size_t i=0;i<funding_.size();++i) {
@@ -139,8 +196,15 @@ std::unique_ptr<Delivery> Delivery::prepare_next(
     const auto& b=proof.accounts[i].terms;
     if (a.group!=b.group || a.account!=b.account || a.currency!=b.currency ||
         a.opening_balance!=b.opening_balance || a.margin_per_lot!=b.margin_per_lot ||
-        a.fee_per_lot!=b.fee_per_lot) return {};
+        a.fee_per_lot!=b.fee_per_lot) return false;
   }
+  return true;
+}
+
+std::unique_ptr<Delivery> Delivery::prepare_next(
+    const Replay& replay,const std::filesystem::path& local,const Replay::Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers) const {
+  if (projection_ || !continues(replay,proof)) return {};
   auto next=prepare(replay,key().consumer,version_,local,proof,receivers,max_bytes_-payload_bytes());
   if (next) {
     next->max_bytes_=max_bytes_;
@@ -187,10 +251,14 @@ Delivery::Status Delivery::submit_once(Consumer& sink,const std::filesystem::pat
                                        runtime::JournalCommitIoV1 io) noexcept {
   if (runtime::HotPathIoScopeV1::active() || busy_) return Status::Forbidden;
   if (status_!=Status::Ready) return status_;
-  status_=Status::Unknown;
   busy_=true;
+  if (!current()) {
+    busy_=false;
+    return Status::Forbidden;
+  }
+  status_=Status::Unknown;
   try {
-    if (reserve_delivery(intent_root,key(),io)) {
+    if (reserve_delivery(intent_root,key(),io) && current()) {
       const auto attempt=sink.submit(*candidate_,prior_.get());
       if (attempt==Attempt::Rejected) status_=Status::Rejected;
       if (attempt==Attempt::Conflict) status_=Status::Conflict;

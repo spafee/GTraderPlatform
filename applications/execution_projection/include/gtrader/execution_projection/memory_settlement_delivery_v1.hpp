@@ -2,6 +2,7 @@
 
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
+#include <functional>
 
 namespace gtrader::execution_projection {
 
@@ -34,6 +35,15 @@ public:
     virtual std::optional<Receipt> lookup(const Key&)=0;
   };
 
+  // Trusted independent published tip, not derived from the local replay.
+  // Return no seal when the source is unavailable or has an unresolved gap.
+  using Latest=std::function<std::optional<runtime::ReplaySealV1>()>;
+  [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare_current(
+      const Replay&,Word consumer,const std::filesystem::path& local,
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      Latest,const Replay::BudgetPool&,Word max_payload_bytes,
+      const MemorySettlementDeliveryV1* previous=nullptr);
+  [[nodiscard]] const Replay::Projection* projection() const noexcept { return projection_.get(); }
   [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare(
       const Replay&,Word consumer,Word version,const std::filesystem::path& local,
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
@@ -69,7 +79,13 @@ private:
       const Replay&,Word consumer,Word version,const std::filesystem::path& local,
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
       Word max_retained_payload_bytes,Replay::HandoffOrder);
-  MemorySettlementDeliveryV1(const Replay::JointHandoff&,Word max_bytes);
+  MemorySettlementDeliveryV1(const Replay::JointHandoff&,Word max_bytes,
+      const Replay::Projection* projection=nullptr);
+  bool continues(const Replay&,const Replay::Reconciliation&) const;
+  bool current() const noexcept;
+  std::shared_ptr<const void> reservation_,prior_reservation_;
+  std::unique_ptr<const Replay::Projection> projection_;
+  Latest latest_;
   Word max_bytes_;
   std::shared_ptr<Receipt> candidate_;
   std::shared_ptr<const Receipt> prior_;

@@ -471,23 +471,13 @@ target_include_directories(gtrader_position_projection PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/position_projection/include")
 target_link_libraries(gtrader_position_projection PUBLIC
   gtrader_execution_ingress gtrader_execution_flow)
-# Wire compatibility for archived settlement evidence only. No WAL or sender.
-add_library(gtrader_legacy_archive STATIC
-  applications/legacy_archive/src/gro2_frame_v1.cpp
-  applications/legacy_archive/src/crossing_route_owner_v1.cpp)
-target_link_libraries(gtrader_legacy_archive PUBLIC GTraderRuntime::runtime)
-target_include_directories(gtrader_legacy_archive PUBLIC applications/legacy_archive/include)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(gtrader_legacy_archive PRIVATE -Wall -Wextra -Wpedantic -Werror)
-endif()
 add_library(gtrader_settlement_handoff STATIC
-  applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp
   applications/settlement_handoff/src/settlement_handoff_v1.cpp)
 target_include_directories(gtrader_settlement_handoff PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/settlement_handoff/include")
 target_link_libraries(gtrader_settlement_handoff PUBLIC
   gtrader_position_projection gtrader_trading_sim PRIVATE
-  gtrader_execution_projection_sim gtrader_legacy_archive)
+  gtrader_execution_projection_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_settlement_handoff PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -653,7 +643,7 @@ endif()
 # Keep archive and historical simulation adapters out of the trading build.
 # Independent business libraries remain available to SDK consumers.
 if(NOT BUILD_TESTING)
-  set_target_properties(gtrader_legacy_archive gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
+  set_target_properties(gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
     gtrader_execution_projection_sim gtrader_settlement_handoff
     gtrader_crossing_recovery gtrader_source_retirement_sim
     gtrader_risk_sim gtrader_oms_durable gtrader_execution_ingress gtrader_execution_flow
@@ -873,6 +863,15 @@ if(BUILD_TESTING)
   add_test(NAME offline_risk_route_v1
     COMMAND gtrader_offline_risk_route_test)
 
+  # Wire compatibility for archived settlement evidence only. No WAL or sender.
+  add_library(gtrader_legacy_archive STATIC
+    applications/legacy_archive/src/gro2_frame_v1.cpp
+    applications/legacy_archive/src/crossing_route_owner_v1.cpp)
+  target_link_libraries(gtrader_legacy_archive PUBLIC GTraderRuntime::runtime)
+  target_include_directories(gtrader_legacy_archive PUBLIC applications/legacy_archive/include)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_legacy_archive PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
   add_executable(gtrader_crossing_route_owner_v1_test
     tests/crossing_route_owner_v1_test.cpp)
   target_link_libraries(gtrader_crossing_route_owner_v1_test PRIVATE
@@ -980,9 +979,10 @@ if(BUILD_TESTING)
   add_test(NAME settlement_handoff_v1
     COMMAND gtrader_settlement_handoff_v1_test)
   add_executable(gtrader_settlement_inbox_v1_test
-    tests/settlement_inbox_v1_test.cpp)
+    tests/settlement_inbox_v1_test.cpp
+    applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp)
   target_link_libraries(gtrader_settlement_inbox_v1_test PRIVATE
-    gtrader_settlement_handoff)
+    gtrader_settlement_handoff gtrader_execution_projection_sim gtrader_legacy_archive)
   add_test(NAME settlement_inbox_v1
     COMMAND gtrader_settlement_inbox_v1_test)
   add_executable(gtrader_strategy_intent_v1_test
