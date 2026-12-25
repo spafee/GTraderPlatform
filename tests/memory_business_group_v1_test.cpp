@@ -43,6 +43,7 @@ using namespace gtrader;
 using namespace execution_projection;
 using namespace std::chrono_literals;
 using Group=MemoryBusinessGroupV1;
+using Delivery=MemorySettlementDeliveryV1;
 using Step=BusinessStepV1;
 using Kind=MemoryRouteKindV1;
 using Fact=MemoryRouteFactV1;
@@ -283,6 +284,10 @@ void live_prefix(const Path& dir) {
   assert(Group::Replay::open(c,dir/"live-copy",*prefix));
 }
 
+void verify_mixed_receipt(const Path& dir,Group::Replay& replay,
+                          const Group::Replay::Reconciliation& closing,
+                          std::span<FencedCounterV1* const> endpoints);
+
 void scenario(const Path& dir) {
   auto c=config();
   test::MemoryFixture fixture;
@@ -363,6 +368,7 @@ void scenario(const Path& dir) {
   assert(group->report(0,scope,fill,109)==Step::Replay);
   assert(group->revoke(0,110)==Step::Revoked);
   assert(group->cancel(0,950,110,output)==Step::CancelRequested && output.plan==p);
+  const auto cancel_request=output;
   assert(group->cancel(0,950,110,output)==Step::Replay && output==Fact{});
   assert(group->report(0,scope,cancelled,111)==Step::Reported);
   assert(group->balance(0)->reserved==2);
@@ -421,6 +427,51 @@ void scenario(const Path& dir) {
   }
   const auto lines=replay->settlement_lines();
   assert(lines && lines->size()==4);
+  // The receiver sees only the four-lot residual, not the internal pair
+  // or accounting corrections. The idle seller also needs a fenced cut.
+  FencedCounterV1 buyer(scope,8,2,16),seller(c.partitions[1].scope,8,2,16);
+  const auto active=buyer.activate(*buyer.cut(),1,0,1);
+  const auto idle=seller.activate(*seller.cut(),1,0,1);
+  using Dispatch=CounterDispatchV1;
+  assert(active && idle &&
+         buyer.try_command(*active,1,scope,request,{100,101,105,10},106)==Dispatch::Applied);
+  for (const auto& fact:{accepted,fill})
+    assert(buyer.try_report(scope,fact)==Dispatch::Applied);
+  assert(buyer.try_command(*active,1,scope,cancel_request,{},110)==Dispatch::Applied);
+  for (const auto& fact:{cancelled,late})
+    assert(buyer.try_report(scope,fact)==Dispatch::Applied);
+  assert(buyer.revoke(*active) && seller.revoke(*idle));
+  const auto left=buyer.history(),right=seller.history();
+  assert(left && right && left->cut.position==3 && !right->cut.orders);
+  std::array histories{*left,*right};
+  std::array endpoints{&buyer,&seller};
+  using Replay=Group::Replay;
+  const auto ordinal=complete->cut.attempted;
+  auto other=terms;
+  other.account=20;
+  std::array accounts{
+      Replay::AccountCut{terms,{ordinal,5,3,9990,9184,500,300,10,6},5},
+      Replay::AccountCut{other,{ordinal,4,0,9992,9592,400,0,8,0},8}};
+  std::array positions{Replay::PositionCut{10,7,99,5},Replay::PositionCut{20,7,99,-4}};
+  std::array orders{
+      Replay::OrderCut{10,7,99,902,802,100,{4,1,3,494,950,5,true,true,true,false,true,0}},
+      Replay::OrderCut{20,7,99,903,803,201,{4,0,0,396,0,-4,false,false,false,false,false,0}}};
+  Replay::Reconciliation closing{*complete,c.group.generation,20241129,
+      accounts,positions,orders,histories};
+  const auto prepare_mixed=[&] {
+    return Delivery::prepare(*replay,18,1,dir/"continued",closing,endpoints);
+  };
+  assert(replay->reconcile(closing).complete);
+  verify_mixed_receipt(dir,*replay,closing,endpoints);
+  positions[0].lots=3;
+  assert(!prepare_mixed());
+  positions[0].lots=5;
+  ++accounts[0].cash.commission;
+  assert(!prepare_mixed());
+  --accounts[0].cash.commission;
+  ++orders[1].intent;
+  assert(!prepare_mixed());
+
   const auto& buy=lines->at(0);
   const auto& sell=lines->at(1);
   assert(buy.original.execution_id==700 && sell.original.execution_id==701 &&
@@ -1272,7 +1323,6 @@ void shared_feed_boundaries(const Path& dir) {
 
 // One independently pinned consumer and source scope. The offline receiver
 // publishes a synced file before returning, never appends economic deltas.
-using Delivery=MemorySettlementDeliveryV1;
 struct TestConsumer final : Delivery::Consumer {
   using U=std::uint64_t;
   Path root;
@@ -1327,6 +1377,26 @@ struct TestConsumer final : Delivery::Consumer {
     return A::Submitted;
   }
 };
+
+void verify_mixed_receipt(const Path& dir,Group::Replay& replay,
+                          const Group::Replay::Reconciliation& closing,
+                          std::span<FencedCounterV1* const> endpoints) {
+  const auto prepare_mixed=[&] {
+    return Delivery::prepare(replay,18,1,dir/"continued",closing,endpoints);
+  };
+  auto mixed=prepare_mixed();
+  assert(mixed);
+  const auto root=dir/"mixed-receipt",marker=dir/"mixed-sender";
+  assert(std::filesystem::create_directory(root) && std::filesystem::create_directory(marker));
+  TestConsumer ledger(root,mixed->key());
+  ledger.lose_reply=true;
+  using Status=Delivery::Status;
+  assert(mixed->submit_once(ledger,marker)==Status::Unknown && ledger.submits==1);
+  TestConsumer reopened(root,mixed->key());
+  auto retry=prepare_mixed();
+  assert(retry && retry->submit_once(reopened,marker)==Status::Unknown &&
+         retry->resolve(reopened)==Status::Confirmed && !reopened.submits);
+}
 
 void same_quote(const Path& dir) {
   auto c=config();
