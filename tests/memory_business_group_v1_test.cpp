@@ -15,6 +15,7 @@
 #include <sys/resource.h>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
+#include <mach/mach_time.h>
 #elif defined(__linux__)
 #include <sched.h>
 #endif
@@ -756,7 +757,7 @@ void fill_pool(const Path& dir) {
 // Dedicated cores for the timed run only. No privileged real-time policy.
 void configure_latency_thread(int index) {
 #if defined(__APPLE__)
-  const auto qos=index ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE;
+  const auto qos=QOS_CLASS_USER_INTERACTIVE;
   const int rc=pthread_set_qos_class_self_np(qos,0);
   std::printf("thread=%d qos=%u qos_result=%d\n",index,unsigned(qos),rc);
 #elif defined(__linux__)
@@ -818,12 +819,25 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     std::thread producer([&] {
       configure_latency_thread(1);
       assert(inbox.bind_producer()==Status::Ok);
+#if defined(__APPLE__)
+      mach_timebase_info_data_t timebase{};
+      assert(mach_timebase_info(&timebase)==KERN_SUCCESS && timebase.numer && timebase.denom);
+#endif
       for (U i=0;i<count;++i) {
         auto q=fixture.quote(i+1);
         scheduled[i]=i*second/rate;
         const auto target=start+std::chrono::nanoseconds(scheduled[i]);
 #if defined(__linux__)
         std::this_thread::sleep_until(target-100us);
+#elif defined(__APPLE__)
+        // Do not accumulate drift or assume the steady clock and Mach
+        // counter share an epoch. Recompute the remaining wait every tick.
+        const auto ticks=mach_absolute_time();
+        const auto remaining=target-Clock::now();
+        if (remaining>75us) {
+          const auto delta=ns(remaining-75us)*timebase.denom/timebase.numer;
+          (void)mach_wait_until(ticks+delta);
+        }
 #endif
         while (Clock::now()<target) {
 #if defined(__x86_64__)
