@@ -145,6 +145,23 @@ class MemoryBusinessGroupV1 final {
   bool publish(const Event&,Step,const Fact&);
   bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1);
 public:
+  // A read-only settlement view. A match carries both legs at one ordinal.
+  // Notional is in tick-lots, not a converted currency or a cash balance.
+  struct SettlementLeg {
+    Word account,venue,instrument,order,reservation;
+    Word account_reserved,available_lots;
+    std::int64_t instrument_position;
+    BusinessBalanceV1 balance;
+    bool operator==(const SettlementLeg&) const=default;
+  };
+  struct SettlementEvent {
+    runtime::ReplayScopeV1 group;
+    Word archive_ordinal,owner_ns,generation,trading_day;
+    BusinessStepV1 step;
+    std::optional<SettlementLeg> primary,peer;
+    bool operator==(const SettlementEvent&) const=default;
+  };
+  class Replay;
   // A complete immutable snapshot, captured with the owner quiescent. Retain
   // this separately from the archive. A partial local file is never a cut.
   class Cut {
@@ -215,5 +232,25 @@ public:
   static std::unique_ptr<MemoryBusinessGroupV1> recover(const BusinessGroupConfigV1&,
       const Cut&,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
       const std::filesystem::path& next);
+};
+// Offline private reconstruction. No writer, gateway, order command, cut
+// or external authority escapes. The archive is verified before opening.
+// step() yields every result in order. advance() is for paced inspection.
+class MemoryBusinessGroupV1::Replay final {
+  struct Domain;
+  std::unique_ptr<Domain> domain_;
+  Replay();
+public:
+  ~Replay();
+  Replay(const Replay&)=delete;
+  Replay& operator=(const Replay&)=delete;
+  static std::unique_ptr<Replay> open(const BusinessGroupConfigV1&,
+      const std::filesystem::path&,const runtime::ReplaySealV1&);
+  [[nodiscard]] std::optional<SettlementEvent> step();
+  [[nodiscard]] bool warm_to(Word business_ordinal);
+  void advance(Word elapsed_ns,std::uint32_t speed=1);
+  [[nodiscard]] std::optional<SettlementEvent> current() const;
+  [[nodiscard]] runtime::ReplayDifferenceV1 difference() const;
+  [[nodiscard]] bool complete() const;
 };
 } // namespace gtrader::execution_projection

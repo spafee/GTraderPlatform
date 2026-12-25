@@ -139,6 +139,7 @@ endif()
 add_library(gtrader_memory_business_sim STATIC
   applications/execution_projection/src/memory_business_group_v1.cpp
   applications/execution_projection/src/memory_business_reports_v1.cpp
+  applications/execution_projection/src/memory_business_replay_v1.cpp
   applications/execution_projection/src/memory_business_archive_v1.cpp)
 target_link_libraries(gtrader_memory_business_sim PUBLIC gtrader_memory_execution_sim gtrader_crossing gtrader_trade_report_codec)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

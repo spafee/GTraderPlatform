@@ -299,6 +299,32 @@ void scenario(const Path& dir) {
   const auto complete=group->finish();
   assert(full && complete && complete->cut.attempted==prefix->cut.attempted+9);
   group.reset();
+  // Rebuild through the common owner clock without creating a gateway or a writer.
+  assert(!Group::Replay::open(wrong,dir/"continued",*complete));
+  assert(!Group::Replay::open(c,dir/"continued",*prefix));
+  auto replay=Group::Replay::open(c,dir/"continued",*complete);
+  assert(replay && !replay->current());
+  replay->advance(1000,0);
+  assert(!replay->current());
+  const auto first=replay->step();
+  assert(first && first->step==Step::Reserved && first->primary->account_reserved==8);
+  assert(replay->warm_to(3));
+  const auto match=replay->step();
+  assert(match && match->step==Step::Matched && match->primary && match->peer &&
+      match->primary->balance.position==4 && match->peer->balance.position==-4 &&
+      match->primary->balance.notional_ticks==396 && match->peer->balance.notional_ticks==396);
+  replay->advance(7);
+  const auto close=replay->current();
+  assert(close && close->step==Step::DayClosed && !close->primary &&
+      close->trading_day==20241129 && close->owner_ns==112);
+  const auto after_close=replay->step();
+  assert(after_close && after_close->step==Step::Reported &&
+      after_close->primary->instrument_position==7 && after_close->primary->order==902);
+  replay->advance(5,2);
+  const auto final=replay->current();
+  assert(final && final->step==Step::Corrected && final->primary->balance==*end &&
+      final->archive_ordinal==complete->cut.attempted && final->primary->available_lots==5 &&
+      replay->complete() && !replay->difference() && !replay->step());
   // A shorter witness cannot certify the end of a longer archive.
   auto shorter=Group::start(c,dir/"shorter");
   assert(shorter && shorter->quote(0,q,105,105)==Step::Reserved);
@@ -312,6 +338,7 @@ void scenario(const Path& dir) {
   assert(group->finish());
   std::filesystem::resize_file(dir/"continued",complete->file.length-1);
   assert(!Group::reopen(c,dir/"continued",*complete,dir/"corrupt"));
+  assert(!Group::Replay::open(c,dir/"continued",*complete));
 }
 
 void failures(const Path& dir) {
@@ -715,6 +742,13 @@ void rollover(const Path& dir) {
   ++bad.active_slots;
   assert(!Group::reopen(bad,dir/"reuse",*seal,dir/"wrong-slots"));
   c.memory_budget_bytes=64*1024*1024;
+  auto cursor=Group::Replay::open(c,dir/"reuse",*seal);
+  assert(cursor);
+  while (cursor->step()) {}
+  const auto final=cursor->current();
+  assert(cursor->complete() && final && final->generation==generation+1 &&
+         final->primary->order==b.plan.order_id && final->primary->instrument_position==8 &&
+         final->primary->account_reserved==16);
   group=Group::reopen(c,dir/"reuse",*seal,dir/"reuse-replay");
   assert(group && group->generation()==generation+1 && group->active_count()==1 &&
       group->active_slot(latest)->index==original->index && group->account_reserved(10)==16);

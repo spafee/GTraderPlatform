@@ -35,6 +35,7 @@ applications/execution_projection/src/leased_counter_v1.cpp
 applications/execution_projection/src/memory_business_archive_v1.cpp
 applications/execution_projection/src/memory_business_group_v1.cpp
 applications/execution_projection/src/memory_business_internal.hpp
+applications/execution_projection/src/memory_business_replay_v1.cpp
 applications/execution_projection/src/memory_business_reports_v1.cpp
 applications/execution_projection/src/memory_gateway_v1.cpp
 applications/execution_projection/src/memory_gateway_v1.hpp
