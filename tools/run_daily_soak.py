@@ -2,6 +2,7 @@
 """Run the Linux 24-hour offline test with bounded memory and a single summary."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,24 @@ import resource
 import subprocess
 import tempfile
 import time
+
+
+MAX_SECONDS = 87120
+
+
+def launch(command, work, metrics, report):
+    # Resolve the executable once. A concurrent rebuild may replace the path
+    # between hashing and exec. Run the same open file we measured.
+    with command[0].open("rb") as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+        fd = stream.fileno()
+        report["binary_sha256"] = digest.hexdigest()
+        start = time.monotonic()
+        child = subprocess.Popen(command, cwd=work, executable=f"/proc/self/fd/{fd}",
+                                 pass_fds=(fd,), stdout=metrics, stderr=subprocess.STDOUT)
+        return child, start
 
 
 def cgroup_headroom(pid, root=Path("/sys/fs/cgroup"), proc=Path("/proc")):
@@ -109,7 +128,6 @@ def run(binary, config, summary):
     initial = memory()
     if initial["MemTotal"] < 16384 or initial["MemAvailable"] < 12288 or initial["MemFree"] < 5120:
         raise RuntimeError("insufficient physical memory")
-    start = time.monotonic()
     report = {"start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "state": "starting", "minimum_available_mib": initial["MemAvailable"]}
     with summary.open("x") as out:
@@ -130,8 +148,7 @@ def run(binary, config, summary):
     with tempfile.TemporaryDirectory(dir=summary.parent) as work, tempfile.TemporaryFile() as metrics:
         command = [binary, "--soak-24h"] if business else [binary, "--daily-soak", config]
         report.update(workload="business" if business else "session", binary=str(binary))
-        child = subprocess.Popen(command, cwd=work,
-                                 stdout=metrics, stderr=subprocess.STDOUT)
+        child, start = launch(command, work, metrics, report)
         report.update(state="running", pid=child.pid)
         last = -60
         try:
@@ -143,7 +160,7 @@ def run(binary, config, summary):
                 reasons = [name for name, triggered in (
                     ("low_available", available < 8192),
                     ("low_free", current["MemFree"] < 3072),
-                    ("timeout", elapsed > 87120)) if triggered]
+                    ("timeout", elapsed > MAX_SECONDS)) if triggered]
                 if reasons or elapsed - last >= 60:
                     report.update(available_mib=available, free_mib=current["MemFree"])
                     try:
@@ -169,6 +186,13 @@ def run(binary, config, summary):
             if child.poll() is None:
                 child.kill()
             report["returncode"] = child.wait()
+            # A successful exit can occur between polls. Check the exact
+            # duration before rounding or spending time parsing the report.
+            duration = time.monotonic() - start
+            report["child_elapsed_seconds"] = duration
+            if report["state"] == "running" and duration > MAX_SECONDS:
+                report.update(state="guard_stop", guard_reasons=["timeout"],
+                              guard_elapsed_seconds=int(duration))
             report["peak_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
             if report["state"] == "running":
                 report["state"] = "failed" if child.returncode else "verifying"
@@ -179,7 +203,7 @@ def run(binary, config, summary):
             report["output"] = data
             try:
                 report["business"] = business_metrics(data)
-                if report["elapsed_seconds"] < 86400:
+                if duration < 86400:
                     raise ValueError("supervisor observed less than 24 hours")
             except (KeyError, TypeError, ValueError) as exc:
                 report["validation_error"] = str(exc)
@@ -193,7 +217,7 @@ def run(binary, config, summary):
         for field in metrics.read().decode().split():
             key, value = field.split("=")
             report[key] = int(value)
-    if (report["elapsed_seconds"] < 86400 or report.get("count") != 200000 or
+    if (duration < 86400 or report.get("count") != 200000 or
             report.get("completed") != 200000 or report.get("pending") != 400000 or
             report.get("reopened") != 1 or report.get("position") != 199999 or
             report.get("working") != 1):

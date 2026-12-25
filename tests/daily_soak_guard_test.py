@@ -1,5 +1,7 @@
 """Exercise the supervisor without spawning a trading process or sleeping."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -12,7 +14,7 @@ import run_daily_soak as soak
 
 class GuardTest(unittest.TestCase):
     def supervise(self, free, available, seconds, rc=0, count=200000, reopened=1,
-                  position=199999, working=1, business=None):
+                  position=199999, working=1, business=None, finish=None, published=None):
         initial = dict(MemTotal=65536, MemAvailable=32000, MemFree=8192)
         current = dict(MemAvailable=available, MemFree=free)
         child = Mock(pid=123, returncode=rc)
@@ -20,8 +22,14 @@ class GuardTest(unittest.TestCase):
         child.wait.return_value = rc
 
         def launch(*args, stdout, **kwargs):
+            fd, = kwargs["pass_fds"]
+            self.assertEqual(kwargs["executable"], f"/proc/self/fd/{fd}")
+            replacement = binary.with_suffix(".new")
+            replacement.write_bytes(b"replacement")
+            replacement.replace(binary)
+            self.assertEqual(os.pread(fd, 32, 0), b"original")
             if business is not None:
-                self.assertEqual(args[0], [Path("unused"), "--soak-24h"])
+                self.assertEqual(args[0], [binary, "--soak-24h"])
                 stdout.write(business.encode())
             else:
                 stdout.write(f"completed=200000 pending=400000\ncount={count} reopened={reopened} position={position} working={working}\n".encode())
@@ -33,14 +41,53 @@ class GuardTest(unittest.TestCase):
                 patch.object(soak.os, "nice"), patch.object(soak.subprocess, "Popen", launch), \
                 patch.object(soak, "memory", side_effect=[initial, current]), \
                 patch.object(soak, "time") as clock:
-            clock.monotonic.side_effect = [0] + [seconds] * 6
+            finished = seconds if finish is None else finish
+            clock.monotonic.side_effect = [0, seconds, seconds, finished] + [
+                finished if published is None else published] * 5
             clock.strftime.return_value = "test"
             soak.resource.getrusage.return_value.ru_maxrss = 1234
             summary = Path(root) / "summary.json"
-            status = soak.run(Path("unused"), None if business is not None else Path("unused"), summary)
+            binary = Path(root) / "binary"
+            binary.write_bytes(b"original")
+            status = soak.run(binary, None if business is not None else Path("unused"), summary)
             report = json.loads(summary.read_text())
             self.assertEqual(status == 0, report["state"] == "passed")
             return report
+
+    @unittest.skipUnless(sys.platform == "linux", "the supervisor uses Linux procfs")
+    def test_real_launch_after_path_replacement(self):
+        # Exercise exec itself, without starting a workload or changing limits.
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as metrics:
+            binary = Path(work) / "program"
+            original = Path("/bin/echo")
+            binary.symlink_to(original)
+            popen = soak.subprocess.Popen
+
+            def replace_then_launch(*args, **kwargs):
+                binary.unlink()
+                binary.symlink_to("/bin/false")
+                return popen(*args, **kwargs)
+
+            report = {}
+            with patch.object(soak.subprocess, "Popen", replace_then_launch):
+                child, _ = soak.launch([binary, "original"], work, metrics, report)
+            with child:
+                self.assertEqual(child.wait(timeout=10), 0)
+            metrics.seek(0)
+            self.assertEqual(metrics.read(), b"original\n")
+            self.assertEqual(report["binary_sha256"], hashlib.sha256(original.read_bytes()).hexdigest())
+
+    def test_launched_binary(self):
+        for workload in (None, ""):
+            r = self.supervise(3072, 8192, 86400, business=workload)
+            self.assertEqual(r["binary_sha256"], hashlib.sha256(b"original").hexdigest())
+
+    def test_exit_between_polls(self):
+        for workload in (None, ""):
+            r = self.supervise(3072, 8192, 87119, business=workload, finish=87120.5)
+            self.assertEqual(r["state"], "guard_stop")
+            self.assertEqual(r["guard_reasons"], ["timeout"])
+        self.assertEqual(self.supervise(3072, 8192, 87119, finish=87120)["state"], "passed")
 
     def test_business_day(self):
         # Synthetic boundary data for the parser only, never a duration sample.
@@ -111,6 +158,11 @@ class GuardTest(unittest.TestCase):
             (root / "memory/memory.limit_in_bytes").write_text(str(64 << 20))
             (root / "memory/memory.usage_in_bytes").write_text(str(42 << 20))
             self.assertEqual(soak.cgroup_headroom(123, root, root), 22)
+
+    def test_time_spent_writing_summary_cannot_complete_a_short_day(self):
+        result = self.supervise(3072, 8192, 86398, finish=86399.99, published=86400)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["child_elapsed_seconds"], 86399.99)
 
     def test_guard_wins_even_if_child_just_exited_successfully(self):
         r = self.supervise(3071, 8191, 87121)
