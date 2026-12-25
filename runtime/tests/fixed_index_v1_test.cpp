@@ -59,6 +59,13 @@ void dense_then_sparse() {
     assert(x->find({17,257})==77 && x->find({17,258})==42 && x->find({18,1})==0);
     assert(!x->find({17,0}) && !x->find({18,257}));
   }
+  Index generated(35);
+  assert(generated.insert({9,200},200) && !generated.insert({9,200},0));
+  for (std::size_t i=0;i<32;++i) assert(generated.insert({9,i},i+50));
+  assert(generated.insert({9,UINT64_MAX},5) && generated.insert({7,0},7));
+  assert(generated.find({9,200})==200 && generated.find({9,UINT64_MAX})==5);
+  for (std::size_t i=0;i<32;++i) assert(generated.find({9,i})==i+50);
+  assert(!generated.find({9,32}) && generated.find({7,0})==7);
   Index edge(4);
   assert(edge.insert({1,UINT64_MAX-1},1) && edge.insert({1,UINT64_MAX},2));
   assert(edge.insert({1,0},3) && edge.find({1,0})==3 && edge.find({1,UINT64_MAX})==2);

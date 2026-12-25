@@ -107,7 +107,9 @@ class MemoryBusinessGroupV1 final {
   std::vector<Word> reserved_,source_next_;
   std::vector<std::int64_t> positions_;
   runtime::FixedIndexV1<2> source_sequences_,source_events_;
-  runtime::FixedIndexV1<4> quotes_;
+  // Feed identities are pinned at startup. Strategies sharing a feed must
+  // also share its sequence-to-original-row table (zero means unseen).
+  std::vector<std::vector<Word>> quote_rows_;
   Word strategies_{};
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};

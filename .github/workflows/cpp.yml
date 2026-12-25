@@ -7,6 +7,7 @@ jobs:
   build-and-test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
         build_type: [Debug, Release]
@@ -21,12 +22,6 @@ jobs:
         run: cmake -S . -B build -DGTRADER_TEST_OWNER_REPLAY=ON -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
       - name: Check retired routing dependencies
         run: python3 -B tests/retired_routing_test.py
-      - name: Verify pool reuse and P99 gates for 200000 orders at 4000 per second
-        if: matrix.build_type == 'Release'
-        run: |
-          cmake --build build --target gtrader_memory_business_group_v1_test --parallel 2
-          build/gtrader_memory_business_group_v1_test --fill-pool
-          build/gtrader_memory_business_group_v1_test --daily-capacity
       - name: Build
         run: cmake --build build --parallel 2
       - name: Require source replay
@@ -217,3 +212,11 @@ jobs:
           python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Verify historical route isolation
         run: ctest --test-dir build -R '^(crossing_route_owner_v1|oms_durable_commands_v1|crossing_external_residual_v1)$' --no-tests=error --output-on-failure
+      - name: Verify pool reuse and P99 for single and mixed runs of 200000 orders each
+        if: matrix.build_type == 'Release'
+        run: |
+          build/gtrader_memory_business_group_v1_test --fill-pool
+          result=0
+          build/gtrader_memory_business_group_v1_test --multi-capacity || result=1
+          build/gtrader_memory_business_group_v1_test --daily-capacity || result=1
+          exit "$result"

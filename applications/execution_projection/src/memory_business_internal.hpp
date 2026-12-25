@@ -87,7 +87,7 @@ struct MemoryBusinessGroupV1::Partition {
   const BusinessPartitionV1& cfg;
   Word order,plan_id,reservation;
   Word root{},extra{},opened{},account{},instrument{},reports_source{},corrections_source{};
-  Word prior_reserved{},slot{UINT64_MAX};
+  Word feed{},prior_reserved{},slot{UINT64_MAX};
   std::int64_t prior_position{};
   std::unique_ptr<strategy_sim::InMemoryQuoteEvaluatorV1> evaluator;
   std::shared_ptr<Book> book;

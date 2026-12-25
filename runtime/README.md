@@ -85,7 +85,7 @@ Allocate it before starting the owner. A single owner can find and insert in
 O(log n) worst-case time without allocating. A duplicate or full index rejects
 insertion and preserves existing entries. A move transfers the nodes and
 leaves an empty, zero-capacity source. Copying may allocate.
-An initial run with identical leading words and consecutive final words
+After an independent first key, a run with identical leading words and consecutive final words
 supports direct lookup. Later irregular keys use an independent AVL tree.
 The owner may call `warm_next()` when idle to touch the next reserved node
 without inserting a key. Neither this hint nor reservation pins physical pages.

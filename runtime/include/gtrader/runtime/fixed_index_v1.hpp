@@ -11,7 +11,8 @@
 namespace gtrader::runtime {
 
 // Append-only, single-owner map from a complete tuple of words to a slot.
-// Storage is reserved at construction. A consecutive last-word prefix
+// Storage is reserved at construction. The caller-supplied first key
+// can be unrelated to generated IDs. Starting at the second key, a run
 // with equal leading words uses direct addressing. The first gap freezes
 // that range forever. All later keys use a disjoint AVL tree, so switching
 // modes never rebuilds the prefix. AVL rotations change only index links,
@@ -62,7 +63,7 @@ public:
   [[nodiscard]] bool insert(const Key& key,std::size_t value) noexcept {
     if (size()==capacity() || direct(key)) return false;
     const auto before=size();
-    if (!before || (before==dense_ && key.back()>nodes_[before-1].key.back() &&
+    if (before<2 || (before==dense_ && key.back()>nodes_[before-1].key.back() &&
         key.back()-nodes_[before-1].key.back()==1 &&
         std::equal(key.begin(),key.end()-1,nodes_[before-1].key.begin()))) {
       nodes_[used_++]={key,value};
@@ -84,9 +85,11 @@ private:
   std::size_t root_{none},used_{},dense_{};
 
   std::optional<std::size_t> direct(const Key& key) const noexcept {
-    if (!dense_ || key.back()<nodes_.front().key.back()) return std::nullopt;
-    const auto slot=key.back()-nodes_.front().key.back();
-    if (slot<dense_ && nodes_[slot].key==key) return slot;
+    if (!dense_) return std::nullopt;
+    if (nodes_[0].key==key) return 0;
+    if (dense_<2 || key.back()<nodes_[1].key.back()) return std::nullopt;
+    const auto distance=key.back()-nodes_[1].key.back();
+    if (distance<dense_-1 && nodes_[1+distance].key==key) return 1+distance;
     return std::nullopt;
   }
 

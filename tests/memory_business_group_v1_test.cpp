@@ -531,6 +531,26 @@ void overlap(const Path& dir) {
   assert(!group->finish());
 }
 
+void shared_feed_boundaries(const Path& dir) {
+  auto c=config();
+  c.partitions.front().strategy.max_sequence=1;
+  c.partitions.back().strategy.max_sequence=2;
+  c.partitions.back().limit=8;
+  auto group=Group::start(c,dir/"shared-bounds");
+  test::MemoryFixture f;
+  const auto first=f.quote(1);
+  auto second=f.quote(2);
+  assert(group && group->quote(1,first,105,105)==Step::Reserved);
+  assert(group->quote(0,first,105,105)==Step::Reserved);
+  assert(group->quote(1,second,106,106)==Step::Reserved);
+  assert(group->quote(0,second,106,106)==Step::Refused);
+  assert(group->quote(1,second,106,106)==Step::Replay);
+  assert(group->quote(1,f.quote(UINT64_MAX),106,106)==Step::Refused);
+  // Even a shorter subscriber must detect a changed observation from its feed.
+  ++second.ask_lots;
+  assert(group->quote(0,second,106,106)==Step::Isolated && !group->finish());
+}
+
 void same_quote(const Path& dir) {
   auto c=config();
   auto& p=c.partitions[0];
@@ -781,23 +801,46 @@ void configure_latency_thread(int index) {
 }
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
+template<bool Mixed>
 bool daily_capacity(const Path& dir,std::uint64_t rate) {
   using U=std::uint64_t;
   using Clock=std::chrono::steady_clock;
   constexpr U count=200000,depth=32,second=1000000000;
   const auto cfg=SystemConfigV1::load(GTRADER_SYSTEM_CONFIG);
   assert(cfg && cfg->daily_order_slots==500000);
+  constexpr U accounts=Mixed ? 4 : 1,strategies=Mixed ? 2 : 1,contracts=Mixed ? 4 : 1;
+  constexpr U routes=accounts*strategies*contracts,per_route=count/routes;
+  static_assert(count%routes==0 && depth%routes==0 && 500000%routes==0);
   auto c=config();
   c.partitions.resize(1);
   c.configure_slots(*cfg);
   c.generation_orders=50000;
   c.prefault_rows=3*count;
   c.coalesce_archive=true;
-  auto& p=c.partitions.front();
-  p.strategy.max_sequence=p.order_capacity=c.active_slots;
-  p.strategy.lots=p.correction_capacity=1;
-  p.strategy.max_age_ns=second*5;
-  p.limit=depth;
+  const auto prototype=c.partitions.front();
+  c.partitions.assign(routes,prototype);
+  for (U r=0;r<routes;++r) {
+    auto& p=c.partitions[r];
+    const U a=r%accounts,k=r/accounts%contracts,s=r/(accounts*contracts);
+    p.scope.account_id=p.strategy.account=p.reference.book.account_id=10+a;
+    p.scope.instrument_id=p.strategy.instrument=p.reference.instrument.instrument_id=99+k;
+    p.scope.feed_partition=p.strategy.source.partition=3+r;
+    p.scope.partition_key+=r;
+    p.order+=r;
+    p.plan+=r;
+    p.reservation+=r;
+    p.strategy.max_sequence=p.order_capacity=c.active_slots/routes;
+    p.strategy.intent_id_base+=r*p.order_capacity;
+    p.strategy.lots=p.correction_capacity=1;
+    p.strategy.max_age_ns=second*5;
+    p.limit=depth/accounts;
+    const bool buy=(a+k)%2==0;
+    p.strategy.side=buy ? Side::Buy : Side::Sell;
+    p.strategy.threshold_ticks=buy ? 100-std::int64_t(s) : 98-std::int64_t(s);
+  }
+  std::printf("accounts=%zu strategies_per_account=%zu contracts=%zu routes=%zu orders_per_route=%zu\n",
+      size_t(accounts),size_t(strategies),size_t(contracts),size_t(routes),size_t(per_route));
+  std::fflush(stdout);
   const auto file=dir/"daily";
   auto group=Group::start(c,file);
   assert(group && group->slot_capacity()==500000);
@@ -811,7 +854,10 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
   const auto ns=[](auto t) {return U(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());};
   test::MemoryFixture fixture;
   {
-    SimulatedCounterV1 venue(p.scope,depth,count,2*count);
+    std::array<std::unique_ptr<SimulatedCounterV1>,routes> venues;
+    for (U r=0;r<routes;++r)
+      venues[r]=std::make_unique<SimulatedCounterV1>(c.partitions[r].scope,depth/accounts,
+                                                     per_route,2*per_route);
     struct rusage before{},after{};
     assert(!getrusage(RUSAGE_SELF,&before));
     auto start=Clock::now()+100ms;
@@ -820,7 +866,10 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
       configure_latency_thread(1);
       assert(inbox.bind_producer()==Status::Ok);
       for (U i=0;i<count;++i) {
-        auto q=fixture.quote(i+1);
+        const auto& binding=c.partitions[i%routes];
+        auto q=fixture.quote(i/routes+1);
+        q.instrument=binding.strategy.instrument;
+        q.source=binding.strategy.source;
         scheduled[i]=i*second/rate;
         const auto target=start+std::chrono::nanoseconds(scheduled[i]);
 #if defined(__linux__)
@@ -840,30 +889,42 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     configure_latency_thread(0);
     const auto fill=[&](U i) {
       const auto& order=pending[i%depth];
-      Fact report{0,Kind::Fill,order.plan,i+1,i+2,700000+i,900000+i,0,1,99};
+      const U r=i%routes,ordinal=i/routes;
+      const auto& p=c.partitions[r];
+      Fact report{0,Kind::Fill,order.plan,ordinal+1,ordinal+2,700000+ordinal,900000+i,0,1,99};
       auto lane=group->find_order(order.plan.order_id);
-      assert(lane && venue.record(p.scope,report) &&
+      assert(lane && lane==group->order_lane(r,ordinal) && venues[r]->record(p.scope,report) &&
           group->report(*lane,p.scope,report,instant()+1)==Step::Reported);
     };
     test::owner_allocations=test::owner_deallocations=0;
     test::count_owner_allocations=true;
     U peak_queue=0;
     for (U i=0;i<count;++i) {
-      auto status=group->poll_quote(0,inbox,512);
-      while (status==Status::Empty) status=group->poll_quote(0,inbox,512,false);
+      const U r=i%routes,ordinal=i/routes;
+      const auto& p=c.partitions[r];
+      auto status=group->poll_quote(r,inbox,512);
+      while (status==Status::Empty) status=group->poll_quote(r,inbox,512,false);
       assert(status==Status::Ok);
       peak_queue=std::max(peak_queue,U(inbox.pending()));
       const auto tick=inbox.front();
-      assert(tick.status==Status::Ok && tick.value && tick.value->sequence==i+1);
+      assert(tick.status==Status::Ok && tick.value && tick.value->sequence==ordinal+1);
       const auto& q=*tick.value;
       input[i]=instant();
-      assert(group->quote(0,q,input[i]+1,input[i]+1)==Step::Reserved);
-      const auto lane=group->order_lane(0,i);
+      assert(group->quote(r,q,input[i]+1,input[i]+1)==Step::Reserved);
+      const auto lane=group->order_lane(r,ordinal);
       auto& order=pending[i%depth];
       assert(lane && group->submit(*lane,instant()+1,order)==Step::Submitted);
       submitted[i]=instant();
-      assert(venue.record(p.scope,order));
+      assert(venues[r]->record(p.scope,order));
       accepted[i]=instant();
+      assert(order.plan.intent_id==p.strategy.intent_id_base+ordinal+1 &&
+          order.plan.account_id==p.scope.account_id && order.plan.instrument_id==p.scope.instrument_id &&
+          order.plan.side==p.strategy.side && order.plan.limit_price_ticks==p.strategy.threshold_ticks);
+      if (i+1==depth || (i+1)%c.generation_orders==0) {
+        assert(group->active_count()==depth);
+        for (U a=0;a<accounts;++a) assert(group->account_reserved(10+a)==depth/accounts);
+        for (const auto& v:venues) assert(v->reserved_lots()==depth/routes);
+      }
       // The queue owns the immutable book through D. Retire exactly once
       // and leave producer-only timestamp arrays untouched until join.
       assert(inbox.discard_front()==Status::Ok);
@@ -875,10 +936,16 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     test::count_owner_allocations=false;
     producer.join();
     assert(!test::owner_allocations && !test::owner_deallocations &&
-        venue.orders().size()==count && venue.facts().size()==count*2 &&
-        venue.position_lots()==std::int64_t(count) && !venue.reserved_lots() &&
-        group->position(10,7,99)==std::int64_t(count) && group->account_reserved(10)==0 &&
         group->active_count()==0 && group->generation()==c.group.generation+3);
+    for (U r=0;r<routes;++r) {
+      const auto& v=*venues[r];
+      const auto& p=c.partitions[r];
+      const auto signed_lots=p.strategy.side==Side::Buy ? std::int64_t(per_route) : -std::int64_t(per_route);
+      assert(v.orders().size()==per_route && v.facts().size()==per_route*2 &&
+          v.position_lots()==signed_lots && !v.reserved_lots() &&
+          group->position(p.scope.account_id,7,p.scope.instrument_id)==signed_lots*std::int64_t(strategies) &&
+          group->account_reserved(p.scope.account_id)==0);
+    }
     assert(!getrusage(RUSAGE_SELF,&after));
     std::printf("minor=%ld major=%ld involuntary=%ld maxrss=%ld\n",
         after.ru_minflt-before.ru_minflt,after.ru_majflt-before.ru_majflt,
@@ -905,6 +972,20 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     stage("CD",submitted,accepted);
     const U counter=stage("AD",arrivals,accepted);
     stage("scheduled-D",scheduled,accepted);
+    if constexpr (Mixed) {
+      // Report each binding too, so a slow subset cannot disappear in an aggregate.
+      std::vector<U> samples(per_route);
+      const auto route_p99=[&](U r,const auto& from,const auto& to) {
+        for (U j=0;j<per_route;++j) samples[j]=to[j*routes+r]-from[j*routes+r];
+        std::sort(samples.begin(),samples.end());
+        return size_t(samples[per_route*99/100]);
+      };
+      for (U r=0;r<routes;++r)
+        std::printf("route=%zu account=%zu strategy=%zu contract=%zu n=%zu BC_ns=%zu AC_ns=%zu AD_ns=%zu\n",
+            size_t(r),size_t(10+r%accounts),size_t(r/(accounts*contracts)),
+            size_t(99+r/accounts%contracts),size_t(per_route),route_p99(r,input,submitted),
+            route_p99(r,arrivals,submitted),route_p99(r,arrivals,accepted));
+    }
     passed=core<=10000 && order<=50000 && counter<=100000;
     std::sort(elapsed.begin(),elapsed.end());
     const auto peak=[](const auto& values) {
@@ -932,11 +1013,17 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
   group.reset();
   const auto sealed=Clock::now();
   group=Group::reopen(c,file,*seal,dir/"daily-copy");
-  assert(group && group->position(10,7,99)==std::int64_t(count) &&
-      group->account_reserved(10)==0 && group->generation()==c.group.generation+3);
+  assert(group && !group->active_count() && group->generation()==c.group.generation+3);
+  for (U a=0;a<accounts;++a) {
+    assert(group->account_reserved(10+a)==0);
+    for (U k=0;k<contracts;++k) {
+      const auto lots=std::int64_t(per_route*strategies);
+      assert(group->position(10+a,7,99+k)==((a+k)%2 ? -lots : lots));
+    }
+  }
   Fact out{};
   for (U i=0;i<count;++i) {
-    const auto lane=group->order_lane(0,i);
+    const auto lane=group->order_lane(i%routes,i/routes);
     assert(lane && group->balance(*lane)->external==1 && !group->active_slot(*lane));
   }
   assert(group->submit(0,UINT64_MAX,out)==Step::Replay && out==Fact{});
@@ -995,8 +1082,10 @@ int main(int argc,char** argv) {
     std::filesystem::remove_all(root);
     return 0;
   }
-  if (argc==2 && std::string_view(argv[1])=="--daily-capacity") {
-    const bool passed=daily_capacity(root,4000);
+  if (argc==2 && (std::string_view(argv[1])=="--daily-capacity" ||
+                  std::string_view(argv[1])=="--multi-capacity")) {
+    const bool passed=std::string_view(argv[1])=="--multi-capacity" ?
+        daily_capacity<true>(root,4000) : daily_capacity<false>(root,4000);
     std::filesystem::remove_all(root);
     if (!passed) std::fputs("P99 exceeded BC 10us, AC 50us or AD 100us\n",stderr);
     return passed ? 0 : 1;
@@ -1006,6 +1095,7 @@ int main(int argc,char** argv) {
   continuous(root);
   independent_counters(root);
   many_accounts(root);
+  shared_feed_boundaries(root);
   same_quote(root);
   withdrawal(root);
   overlap(root);
