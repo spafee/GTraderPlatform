@@ -1386,12 +1386,19 @@ void verify_mixed_receipt(const Path& dir,Group::Replay& replay,
   };
   auto mixed=prepare_mixed();
   assert(mixed);
+  const auto bytes=mixed->payload_bytes();
+  assert(bytes>0 && mixed->retained_payload_bytes()==bytes);
+  const auto limited=[&](std::uint64_t ceiling) {
+    return Delivery::prepare(replay,18,1,dir/"continued",closing,endpoints,ceiling);
+  };
+  assert(!limited(0) && !limited(bytes-1) && limited(bytes));
   const auto root=dir/"mixed-receipt",marker=dir/"mixed-sender";
   assert(std::filesystem::create_directory(root) && std::filesystem::create_directory(marker));
   TestConsumer ledger(root,mixed->key());
   ledger.lose_reply=true;
   using Status=Delivery::Status;
   assert(mixed->submit_once(ledger,marker)==Status::Unknown && ledger.submits==1);
+  assert(std::filesystem::file_size(root/"committed")==bytes);
   TestConsumer reopened(root,mixed->key());
   auto retry=prepare_mixed();
   assert(retry && retry->submit_once(reopened,marker)==Status::Unknown &&
@@ -1601,6 +1608,14 @@ void same_quote(const Path& dir) {
          separate->resolve(external_duplicate)==D::Confirmed && external_duplicate.submits==1 &&
          runtime::verified_file_cut_v1(downstream/"committed")==identity);
   assert(!first_delivery->prepare_next(*replay,dir/"same-quote",closing,ends));
+  // A day-close changes the cut but not the encoded payload length.
+  const auto two=first_delivery->payload_bytes()*2;
+  const auto limited=[&](std::uint64_t ceiling) {
+    auto item=Delivery::prepare(*replay,18,1,dir/"same-quote",closing,ends,ceiling);
+    assert(item && item->resolve(restarted)==D::Confirmed);
+    return item;
+  };
+  auto short_budget=limited(two-1),exact_budget=limited(two);
   // Two independent successors start from the same confirmed receipt.
   // The second extends a stale base even though its ordinal is larger.
   auto successor=[&](bool extra,const Delivery* established=nullptr) {
@@ -1619,6 +1634,11 @@ void same_quote(const Path& dir) {
     account.cash.archive_ordinal=seal->cut.attempted;
     orders[1].balance.revoked=extra;
     assert(!inspect->prepare_next(*image,path,next_proof,ends));
+    assert(!short_budget->prepare_next(*image,path,next_proof,ends) &&
+           short_budget->status()==D::Confirmed);
+    auto exact=exact_budget->prepare_next(*image,path,next_proof,ends);
+    assert(exact && exact->retained_payload_bytes()==two &&
+           exact->payload_bytes()==first_delivery->payload_bytes());
     auto result=first_delivery->prepare_next(*image,path,next_proof,ends);
     assert(result);
     if (established) {
@@ -2450,6 +2470,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       }
       TestConsumer recovered(downstream,delivery->key());
       assert(delivery->resolve(recovered)==Delivery::Status::Confirmed && !recovered.submits);
+      assert(delivery->payload_bytes()==std::filesystem::file_size(downstream/"committed"));
       std::printf("downstream_confirmed_orders=%zu downstream_bytes=%zu\n",orders.size(),
           size_t(std::filesystem::file_size(downstream/"committed")));
     }

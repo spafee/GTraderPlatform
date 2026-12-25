@@ -1,7 +1,9 @@
 #include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <algorithm>
 #include <array>
+#include <stdexcept>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -11,21 +13,19 @@ using Delivery=MemorySettlementDeliveryV1;
 
 // Ordered logical words, never raw object memory. Device/inode and the
 // process-local receiver handle are provenance, not economic identities.
-Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h)
-    : candidate_(std::make_shared<Receipt>()),version_(h.projection_version) {
-  candidate_->key={h.consumer,h.origin.cut.scope,h.origin.cut.attempted};
-  const auto put=[&](auto... fields) {
-    (candidate_->committed.push_back(static_cast<Word>(fields)),...);
-  };
-  const auto& s=key().scope;
+namespace {
+// Both passes visit exactly the same logical fields, including optional
+// corrections. Count without allocating a growing payload on the first pass.
+template<class Put>
+void encode_receipt(const MemoryBusinessGroupV1::Replay::JointHandoff& h,Put put) {
+  const auto& s=h.origin.cut.scope;
   const auto& m=h.origin.manifest;
-  put(1,h.consumer,s.tenant,s.partition,s.generation,s.revision,key().ordinal,
+  put(1,h.consumer,s.tenant,s.partition,s.generation,s.revision,h.origin.cut.attempted,
       m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
       h.origin.file.length,h.origin.file.crc32,h.projection_version,h.generation,
       h.trading_day,h.external_facts,h.accounts.size());
   for (const auto& a:h.accounts) {
     const auto& f=a.terms;
-    funding_.push_back(f);
     const auto& c=f.currency;
     put(f.account,c.id,c.revision,c.minor_units,c.code.size());
     for (unsigned char ch:c.code) put(ch);
@@ -79,15 +79,37 @@ Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h)
   }
 }
 
+}
+
+Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h,Word max_bytes)
+    : max_bytes_(max_bytes),candidate_(std::make_shared<Receipt>()),version_(h.projection_version) {
+  candidate_->key={h.consumer,h.origin.cut.scope,h.origin.cut.attempted};
+  auto& body=candidate_->committed;
+  const auto limit=std::min<Word>(max_bytes/sizeof(Word),body.max_size());
+  Word words=0;
+  encode_receipt(h,[&](auto... fields) {
+    if (sizeof...(fields)>limit-words) throw std::length_error("settlement payload budget");
+    words+=sizeof...(fields);
+  });
+  body.reserve(words);
+  encode_receipt(h,[&](auto... fields) {
+    (body.push_back(static_cast<Word>(fields)),...);
+  });
+  funding_.reserve(h.accounts.size());
+  for (const auto& a:h.accounts) funding_.push_back(a.terms);
+}
+
 std::unique_ptr<Delivery> Delivery::prepare(const Replay& replay,Word consumer,Word version,
     const std::filesystem::path& local,const Replay::Reconciliation& proof,
-    std::span<FencedCounterV1* const> receivers) try {
+    std::span<FencedCounterV1* const> receivers,Word max_bytes) try {
+  if (!max_bytes) return {};
   auto h=replay.handoff(consumer,version,local,proof,receivers);
   if (!h) return {};
-  auto delivery=std::unique_ptr<Delivery>(new Delivery(*h));
+  auto delivery=std::unique_ptr<Delivery>(new Delivery(*h,max_bytes));
   delivery->prefix_=replay.verified_prefix();
   return delivery;
 } catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
 
 std::unique_ptr<Delivery> Delivery::prepare_next(
     const Replay& replay,const std::filesystem::path& local,const Replay::Reconciliation& proof,
@@ -104,8 +126,11 @@ std::unique_ptr<Delivery> Delivery::prepare_next(
         a.opening_balance!=b.opening_balance || a.margin_per_lot!=b.margin_per_lot ||
         a.fee_per_lot!=b.fee_per_lot) return {};
   }
-  auto next=prepare(replay,key().consumer,version_,local,proof,receivers);
-  if (next) next->prior_=candidate_;
+  auto next=prepare(replay,key().consumer,version_,local,proof,receivers,max_bytes_-payload_bytes());
+  if (next) {
+    next->max_bytes_=max_bytes_;
+    next->prior_=candidate_;
+  }
   return next;
 }
 

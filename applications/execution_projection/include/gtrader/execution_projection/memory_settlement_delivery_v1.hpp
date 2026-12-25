@@ -36,12 +36,21 @@ public:
 
   [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare(
       const Replay&,Word consumer,Word version,const std::filesystem::path& local,
-      const Replay::Reconciliation&,std::span<FencedCounterV1* const>);
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      Word max_retained_payload_bytes=UINT64_MAX);
   [[nodiscard]] std::unique_ptr<MemorySettlementDeliveryV1> prepare_next(
       const Replay&,const std::filesystem::path& local,const Replay::Reconciliation&,
       std::span<FencedCounterV1* const>) const;
   MemorySettlementDeliveryV1(const MemorySettlementDeliveryV1&)=delete;
   [[nodiscard]] const Key& key() const noexcept { return candidate_->key; }
+  // Logical receipt bytes only. The next delivery shares this receipt
+  // and drops its predecessor. Replay and consumer storage are separate.
+  [[nodiscard]] Word payload_bytes() const noexcept {
+    return candidate_->committed.size()*sizeof(Word);
+  }
+  [[nodiscard]] Word retained_payload_bytes() const noexcept {
+    return payload_bytes()+(prior_ ? prior_->committed.size()*sizeof(Word) : 0);
+  }
   [[nodiscard]] Status status() const noexcept { return status_; }
   // On restart use resolve, never infer permission to post from a missing ACK.
   // Cold settlement worker only. Use the same independently retained
@@ -50,7 +59,8 @@ public:
                                    runtime::JournalCommitIoV1 io={}) noexcept;
   [[nodiscard]] Status resolve(Consumer&) noexcept;
 private:
-  explicit MemorySettlementDeliveryV1(const Replay::JointHandoff&);
+  MemorySettlementDeliveryV1(const Replay::JointHandoff&,Word max_bytes);
+  Word max_bytes_;
   std::shared_ptr<Receipt> candidate_;
   std::shared_ptr<const Receipt> prior_;
   Replay::Prefix prefix_;
