@@ -78,9 +78,12 @@ Group::MemoryBusinessGroupV1(BusinessGroupConfigV1 c)
     :history_(std::make_shared<History>(std::move(c))),claims_(Claims::instance()) {}
 Group::~MemoryBusinessGroupV1() { release_accounts(); }
 
+bool Group::in_process() const noexcept {
+  return claims_ && claims_==Claims::current.load(std::memory_order_relaxed);
+}
+
 bool Group::on_owner() const noexcept {
-  return claims_ && claims_==Claims::current.load(std::memory_order_relaxed) &&
-      owner_==std::this_thread::get_id();
+  return in_process() && owner_==std::this_thread::get_id();
 }
 
 bool Group::claim_accounts() {

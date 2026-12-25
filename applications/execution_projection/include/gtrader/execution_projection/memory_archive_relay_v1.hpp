@@ -5,7 +5,7 @@
 namespace gtrader::execution_projection {
 
 // Single-use transport for the replica worker. Keep the relay and its
-// authenticated sender alive through finish_replica(). Never attach it to
+// authenticated sender alive through finish_replica() or copy_prefix(). Do not attach it to
 // the primary writer. Sending a seal is not a remote acknowledgment.
 class MemoryArchiveRelayV1 final {
   using U=std::uint64_t;
@@ -29,7 +29,7 @@ public:
   [[nodiscard]] runtime::JournalCommitIoV1 replica_io() noexcept {
     return {this,forward,nullptr};
   }
-  // Only after joining the replica worker. A missing final frame leaves
+  // Only after the replica or prefix worker joins. A missing final frame leaves
   // an untrusted file on the receiver, never a recoverable cut.
   [[nodiscard]] bool finish(const runtime::ReplaySealV1&) noexcept;
   // Separate authenticated return channel. A single attempt after finish.

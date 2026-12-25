@@ -209,6 +209,67 @@ struct Stall {
   }
 };
 
+void live_prefix(const Path& dir) {
+  auto c=config();
+  c.active_slots=2;
+  c.partitions.resize(1);
+  const auto& scope=c.partitions.front().scope;
+  Stall primary,copy;
+  auto owner=Group::start(c,dir/"prefix-primary",{&primary,nullptr,Stall::sync});
+  assert(owner && primary.reached.try_acquire_for(10s));
+  assert(!owner->copy_prefix(dir/"owner-copy"));
+  std::thread empty([&] { assert(!owner->copy_prefix(dir/"empty-copy")); });
+  empty.join();
+  assert(!std::filesystem::exists(dir/"empty-copy"));
+  Fact submit{};
+  assert(owner->quote(0,test::MemoryFixture{}.quote(1),105,105)==Step::Reserved);
+  assert(owner->submit(0,106,submit)==Step::Submitted);
+  const auto published=owner->archive_progress().published;
+  std::optional<runtime::ReplaySealV1> prefix;
+  std::thread coordinator([&] {
+    {
+      runtime::HotPathIoScopeV1 hot;
+      assert(!owner->copy_prefix(dir/"hot-copy"));
+    }
+    prefix=owner->copy_prefix(dir/"live-copy",{&copy,nullptr,Stall::sync});
+  });
+  assert(copy.reached.try_acquire_for(10s));
+  std::thread duplicate([&] { assert(!owner->copy_prefix(dir/"duplicate-copy")); });
+  duplicate.join();
+  Fact fill{0,Kind::Fill,submit.plan,1,2,702,501,0,2,99};
+  assert(owner->report(0,scope,fill,107)==Step::Reported &&
+         owner->account_reserved(10)==6 && owner->archive_progress().published==published+1);
+  assert(!owner->archive_progress().local.confirmed);
+  copy.go.release();
+  coordinator.join();
+  assert(prefix && prefix->cut.attempted==published);
+  auto snapshot=Group::Replay::open(c,dir/"live-copy",*prefix);
+  assert(snapshot);
+  snapshot->advance(UINT64_MAX);
+  assert(snapshot->complete() && snapshot->current()->primary->account_reserved==8);
+  auto failure=[](void*,int) noexcept -> int { errno=ENOSPC; return -1; };
+  std::optional<runtime::ReplaySealV1> newer;
+  std::thread next([&] {
+    assert(!owner->copy_prefix(dir/"live-copy"));
+    assert(!owner->copy_prefix(dir/"lost-prefix",{nullptr,nullptr,failure}));
+    newer=owner->copy_prefix(dir/"next-copy");
+  });
+  next.join();
+  assert(newer && newer->cut.attempted==published+1);
+  Fact cancel{};
+  assert(owner->cancel(0,950,108,cancel)==Step::CancelRequested);
+  primary.go.release();
+  auto complete=owner->finish();
+  assert(complete && complete->cut.attempted==published+2);
+  auto reader=Group::Replay::resume_reports(std::move(snapshot),dir/"prefix-primary",
+                                           *complete,dir/"from-live");
+  Fact retry{};
+  assert(reader && reader->balance(0)->cancel_id==950 && reader->account_reserved(10)==6 &&
+         reader->report(0,scope,fill,109)==Step::Replay &&
+         reader->submit(0,110,retry)==Step::Replay && retry==Fact{} && reader->finish());
+  assert(Group::Replay::open(c,dir/"live-copy",*prefix));
+}
+
 void scenario(const Path& dir) {
   auto c=config();
   test::MemoryFixture fixture;
@@ -484,7 +545,7 @@ void archive_relay(const Path& dir) {
   auto c=config();
   c.active_slots=64;
   c.partitions[0].limit=64*8;
-  for (int mode=0;mode<6;++mode) {
+  for (int mode=0;mode<7;++mode) {
     const auto prefix=dir/("relay-"+std::to_string(mode));
     assert(std::filesystem::create_directory(prefix));
     const auto sockets=connected_trade_sockets("tcp");
@@ -548,7 +609,7 @@ void archive_relay(const Path& dir) {
       assert(!std::filesystem::exists(prefix/"received"));
       auto seal=Relay::receive(receiver,expected,prefix/"received",1<<20,deadline,
                                mode==4 ? nullptr : &response);
-      assert(bool(seal)==(mode==0 || mode==4));
+      assert(bool(seal)==(mode==0 || mode==4 || mode==6));
       if (seal) {
         auto view=Group::reopen(c,prefix/"received",*seal,prefix/"reports");
         Fact old{};
@@ -577,34 +638,70 @@ void archive_relay(const Path& dir) {
         auto lane=group->order_lane(0,i-1);
         assert(lane && group->submit(*lane,105+i,pending)==Step::Submitted);
       }
-      // Catch up after the owner has published more than one transport frame.
-      assert(group->start_replica(prefix/"spool",relay.replica_io()));
-      const auto primary=group->finish();
-      auto copy=group->finish_replica();
-      assert(primary && copy && copy->file.length>65536 && copy->file.crc32==primary->file.crc32);
-      if (mode==3) ++copy->file.crc32;
-      {
-        runtime::HotPathIoScopeV1 hot;
-        assert(!relay.finish(*copy));
-      }
-      if (mode!=1) assert(relay.finish(*copy) && !relay.finish(*copy));
-      {
-        runtime::HotPathIoScopeV1 hot;
-        assert(!relay.receipt(reply));
-      }
-      auto received=relay.receipt(reply);
-      assert(bool(received)==(mode==0) && !relay.receipt(reply));
-      if (received) {
-        assert(received->file.inode!=copy->file.inode &&
-               received->file.crc32==primary->file.crc32 &&
-               received->cut.attempted==primary->cut.attempted);
-        assert(Group::Replay::open(c,prefix/"received",*received));
-        assert(!Group::Replay::open(c,prefix/"primary",*received));
+      if (mode==6) {
+        // Hold the prefix sync in the cold coordinator while the live
+        // owner processes another command. The receipt covers only the cut.
+        const auto first=group->archive_progress().published;
+        Stall slow;
+        std::optional<runtime::ReplaySealV1> remote;
+        std::thread uploader([&] {
+          struct Both { runtime::JournalCommitIoV1 io; Stall* slow; } both{relay.replica_io(),&slow};
+          const auto write=[](void* ctx,int fd,const std::uint8_t* data,std::size_t n) noexcept {
+            const auto& io=static_cast<Both*>(ctx)->io;
+            return io.write(io.context,fd,data,n);
+          };
+          const auto sync=[](void* ctx,int fd) noexcept {
+            return Stall::sync(static_cast<Both*>(ctx)->slow,fd);
+          };
+          auto copy=group->copy_prefix(prefix/"live-spool",{&both,write,sync});
+          assert(copy && copy->cut.attempted==first && relay.finish(*copy));
+          remote=relay.receipt(reply);
+        });
+        assert(slow.reached.try_acquire_for(10s));
+        Fact cancel{};
+        assert(group->cancel(0,99000,200,cancel)==Step::CancelRequested);
+        slow.go.release();
+        uploader.join();
+        assert(remote && remote->cut.attempted==first);
+        auto snapshot=Group::Replay::open(c,prefix/"received",*remote);
+        assert(snapshot);
+        snapshot->advance(UINT64_MAX);
+        const auto final=group->finish();
+        assert(final && final->cut.attempted==first+1);
+        auto resumed=Group::Replay::resume_reports(std::move(snapshot),prefix/"primary",
+                                                   *final,prefix/"resume");
+        assert(resumed && resumed->balance(0)->cancel_id==99000 && resumed->finish());
+      } else {
+        // Catch up after the owner has published more than one transport frame.
+        assert(group->start_replica(prefix/"spool",relay.replica_io()));
+        const auto primary=group->finish();
+        auto copy=group->finish_replica();
+        assert(primary && copy && copy->file.length>65536 && copy->file.crc32==primary->file.crc32);
+        if (mode==3) ++copy->file.crc32;
+        {
+          runtime::HotPathIoScopeV1 hot;
+          assert(!relay.finish(*copy));
+        }
+        if (mode!=1) assert(relay.finish(*copy) && !relay.finish(*copy));
+        {
+          runtime::HotPathIoScopeV1 hot;
+          assert(!relay.receipt(reply));
+        }
+        auto received=relay.receipt(reply);
+        assert(bool(received)==(mode==0) && !relay.receipt(reply));
+        if (received) {
+          assert(received->file.inode!=copy->file.inode &&
+                 received->file.crc32==primary->file.crc32 &&
+                 received->cut.attempted==primary->cut.attempted);
+          assert(Group::Replay::open(c,prefix/"received",*received));
+          assert(!Group::Replay::open(c,prefix/"primary",*received));
+        }
       }
     }
     int status{};
     assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
     if (mode==5) assert(!std::filesystem::exists(prefix/"received"));
+    else if (mode==6) assert(std::filesystem::file_size(prefix/"received")<std::filesystem::file_size(prefix/"primary"));
     else assert(std::filesystem::file_size(prefix/"received")==std::filesystem::file_size(prefix/"primary"));
   }
 }
@@ -1898,6 +1995,7 @@ int main(int argc,char** argv) {
   rolling(root);
   wedged_primary(root);
   restart(root);
+  live_prefix(root);
   scenario(root);
   exclusive_accounts(root);
   archive_relay(root);

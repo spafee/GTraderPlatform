@@ -141,10 +141,12 @@ class MemoryBusinessGroupV1 final {
   void release_accounts() noexcept;
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{},planned_bytes_{},ceiling_bytes_{};
-  bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
+  std::atomic<bool> isolated_{};
+  bool closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
   bool restore(const std::filesystem::path&,const runtime::ReplaySealV1&,const History*);
+  bool in_process() const noexcept;
   bool on_owner() const noexcept;
   Step turn(const Event&,Fact* output=nullptr);
   Step transition(const Event&,Fact&);
@@ -217,6 +219,11 @@ public:
   [[nodiscard]] bool start_replica(const std::filesystem::path&,
       runtime::JournalCommitIoV1 io={});
   [[nodiscard]] std::optional<ArchiveProgress> replica_progress() const noexcept;
+  // Called by a separate cold coordinator while the group remains alive.
+  // Synchronously seal exactly the published prefix sampled at entry.
+  // Never a claim that subsequent orders or reports are covered.
+  [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_prefix(
+      const std::filesystem::path&,runtime::JournalCommitIoV1 io={}) const;
   // Permanently freeze the owner and signal both sinks without waiting for I/O.
   // Destruction still joins. A wedged device requires process supervision.
   [[nodiscard]] bool request_archive_stop() noexcept;

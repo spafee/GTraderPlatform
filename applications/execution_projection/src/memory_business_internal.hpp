@@ -124,6 +124,9 @@ struct MemoryBusinessGroupV1::Writer {
   // Cold coordination only. The producer uses only published, never this lock.
   mutable std::mutex monitoring;
   std::shared_ptr<Attempt> active,replica;
+  std::atomic_flag copying{};
+  void launch(Attempt&,History&,const std::filesystem::path&,runtime::JournalCommitIoV1,
+              bool mirror,std::optional<Word> through={});
   std::shared_ptr<Attempt> snapshot(bool mirror=false) const {
     std::lock_guard lock(monitoring);
     return mirror ? replica : active;

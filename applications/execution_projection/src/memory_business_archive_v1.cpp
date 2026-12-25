@@ -131,8 +131,19 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
   const auto prior=w.snapshot(replica);
   if (prior && prior->number==UINT64_MAX) return false;
   auto attempt=std::make_shared<Writer::Attempt>(prior ? prior->number+1 : 1);
-  attempt->worker.start([&w,&sink=*attempt,&rows=history_->rows,path,scope=history_->config.group,io,replica,
-                        coalesce=history_->config.coalesce_archive](auto& worker) {
+  w.launch(*attempt,*history_,path,io,replica);
+  {
+    std::lock_guard lock(w.monitoring);
+    (replica ? w.replica : w.active)=std::move(attempt);
+  }
+  return true;
+}
+
+void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem::path& path,
+                           runtime::JournalCommitIoV1 io,bool mirror,std::optional<Word> through) {
+  sink.worker.start([&w=*this,&sink,&rows=history.rows,path,scope=history.config.group,io,mirror,
+                     through,coalesce=history.config.coalesce_archive](auto& worker) {
+    if (through) worker.request_stop();
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
     U cursor=0;
@@ -155,7 +166,7 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
       // confirmed prefix here excludes the currently staged batch.
       const auto compact=[&] {
         const auto synced=worker.progress().confirmed;
-        if (!replica && synced>w.pins.size()) rows.retire(synced-w.pins.size());
+        if (!mirror && synced>w.pins.size()) rows.retire(synced-w.pins.size());
       };
       bool caught_up=false;
       U count=w.pins.size();
@@ -170,8 +181,8 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
             if (coalesce && caught_up && !worker.closing())
               std::this_thread::sleep_for(std::chrono::milliseconds{2});
             caught_up=false;
-            const bool done=worker.closing();
-            count=w.pins.size()+w.published.load(std::memory_order_acquire);
+            const bool done=through.has_value() || worker.closing();
+            count=w.pins.size()+(through ? *through : w.published.load(std::memory_order_acquire));
             if (cursor==count) {
               if (!done) { caught_up=true; return Poll::Empty; }
               cut={scope,count,0};
@@ -198,12 +209,25 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
     } catch (...) { sink.result.status=runtime::ArchiveStatusV1::Unknown; }
     return sink.result.seal.has_value();
   });
-  {
-    std::lock_guard lock(w.monitoring);
-    (replica ? w.replica : w.active)=std::move(attempt);
-  }
-  return true;
 }
+
+std::optional<runtime::ReplaySealV1> Group::copy_prefix(
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const try {
+  if (runtime::HotPathIoScopeV1::active() || !in_process() || on_owner() ||
+      path.empty() || isolated_ || writer_->copying.test_and_set()) return {};
+  struct Release {
+    std::atomic_flag& flag;
+    ~Release() { flag.clear(); }
+  } release{writer_->copying};
+  const auto through=writer_->published.load(std::memory_order_acquire);
+  if (!through) return {};
+  Writer::Attempt copy(1);
+  writer_->launch(copy,*history_,path,io,true,through);
+  copy.worker.join();
+  if (isolated_ || copy.worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained ||
+      !copy.result.seal || copy.result.seal->cut.attempted!=writer_->pins.size()+through) return {};
+  return copy.result.seal;
+} catch (...) { return {}; }
 
 bool Group::restart_archive(const std::filesystem::path& fresh,runtime::JournalCommitIoV1 io) try {
   if (!on_owner() || runtime::HotPathIoScopeV1::active() || isolated_ || stopped_ || fresh.empty())
