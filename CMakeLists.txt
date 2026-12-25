@@ -38,13 +38,19 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   unset(GTRADER_INSTALLED_MEMORY_API CACHE)
   check_cxx_source_compiles([=[
     #include <gtrader/runtime/fixed_index_v1.hpp>
+    #include <gtrader/runtime/owner_archive_v1.hpp>
     #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
     int main() {
       using namespace gtrader::runtime;
       const BoundedSpscQueueV1<int> queue(1);
       FixedIndexV1<1> index(1);
       index.warm_next();
-      return queue.peek(0).value || !index.insert({1},0);
+      AsyncArchiveWorkerV1 worker;
+      worker.request_stop();
+      ArchiveDiagnosticV1 diagnostic;
+      // Link the exact SDK overload, including the progress cursor.
+      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker);
+      return queue.peek(0).value || !index.insert({1},0) || probe.seal.has_value();
     }
   ]=] GTRADER_INSTALLED_MEMORY_API)
   if(NOT GTRADER_MEMORY_SIM_ONLY)
@@ -59,7 +65,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with async archive progress, FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
@@ -647,7 +653,11 @@ endif()
 if(NOT BUILD_TESTING)
   set_target_properties(gtrader_legacy_archive gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
     gtrader_execution_projection_sim gtrader_settlement_handoff
-    gtrader_crossing_recovery gtrader_source_retirement_sim PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    gtrader_crossing_recovery gtrader_source_retirement_sim
+    gtrader_risk_sim gtrader_oms_durable gtrader_execution_ingress gtrader_execution_flow
+    gtrader_position_projection gtrader_fenced_ingress_sim gtrader_execution_fact_ledger
+    gtrader_strategy_sim gtrader_market_reference gtrader_strategy_rollout_ledger
+    PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
 if(BUILD_TESTING)
   add_executable(gtrader_trade_report_wire_test tests/trade_report_wire_test.cpp)
