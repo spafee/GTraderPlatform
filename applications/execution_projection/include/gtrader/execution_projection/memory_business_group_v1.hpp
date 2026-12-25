@@ -133,8 +133,10 @@ class MemoryBusinessGroupV1 final {
   Word strategies_{};
   struct Claims;
   Claims* claims_{};
-  bool issuing_{};
+  struct Reservation;
+  std::shared_ptr<Reservation> reservation_;
   bool claim_accounts();
+  bool reserve_handoff();
   void release_accounts() noexcept;
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
@@ -173,10 +175,14 @@ public:
   class Cut {
     friend class MemoryBusinessGroupV1;
     std::shared_ptr<const History> rows_;
-    std::shared_ptr<std::atomic<bool>> consumed_;
+    struct Transfer {
+      std::atomic<bool> consumed{};
+      std::shared_ptr<Reservation> reservation;
+    };
+    std::shared_ptr<Transfer> transfer_;
     Claims* origin_;
     explicit Cut(std::shared_ptr<const History> rows,Claims* origin)
-        :rows_(std::move(rows)),consumed_(std::make_shared<std::atomic<bool>>()),origin_(origin) {}
+        :rows_(std::move(rows)),transfer_(std::make_shared<Transfer>()),origin_(origin) {}
   };
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
@@ -250,7 +256,8 @@ public:
   };
   [[nodiscard]] CounterComparison compare_counter_facts(
       std::span<const FencedCounterV1::History> histories) const;
-  // Stops this owner permanently. Copies share a single takeover right.
+  // Stops this owner permanently. Copies share a single takeover right
+  // and retain the account reservation until transfer or last release.
   [[nodiscard]] std::optional<Cut> checkpoint();
   // After a process restart the controller supplies the independently
   // retained final seal. No new trading authority is reconstructed.

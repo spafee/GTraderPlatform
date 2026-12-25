@@ -32,7 +32,11 @@ bool BusinessGroupConfigV1::operator==(const BusinessGroupConfigV1& o) const {
 struct Group::Claims {
   using Key=std::pair<Word,Word>;
   std::mutex mutex;
-  std::set<Key> accounts;
+  struct Entry {
+    const Reservation* owner;
+    bool held;
+  };
+  std::map<Key,Entry> accounts;
   inline static std::atomic<Claims*> current{};
   static_assert(std::atomic<Claims*>::is_always_lock_free);
 
@@ -52,6 +56,24 @@ struct Group::Claims {
   }
 };
 
+// A stopped issuer may still request its checkpoint after joining the
+// writer. A later claimant permanently supersedes that permission, even
+// after it stops. Only live owners or pending transfers retain entries.
+struct Group::Reservation {
+  Claims* registry;
+  std::set<Claims::Key> keys;
+  explicit Reservation(Claims* owner):registry(owner) {}
+  ~Reservation() {
+    if (registry!=Claims::current.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(registry->mutex);
+    for (auto key:keys) {
+      const auto found=registry->accounts.find(key);
+      if (found!=registry->accounts.end() && found->second.owner==this)
+        registry->accounts.erase(found);
+    }
+  }
+};
+
 Group::MemoryBusinessGroupV1(BusinessGroupConfigV1 c)
     :history_(std::make_shared<History>(std::move(c))),claims_(Claims::instance()) {}
 Group::~MemoryBusinessGroupV1() { release_accounts(); }
@@ -62,23 +84,43 @@ bool Group::on_owner() const noexcept {
 }
 
 bool Group::claim_accounts() {
-  if (!on_owner() || issuing_) return false;
-  std::set<Claims::Key> request;
+  if (!on_owner() || reservation_) return false;
+  auto grant=std::make_shared<Reservation>(claims_);
   for (const auto& p:history_->config.partitions)
-    request.emplace(p.scope.tenant_id,p.scope.account_id);
+    grant->keys.emplace(p.scope.tenant_id,p.scope.account_id);
+  std::map<Claims::Key,Claims::Entry> pending;
+  for (auto key:grant->keys) pending.emplace(key,Claims::Entry{grant.get(),true});
   std::lock_guard lock(claims_->mutex);
-  for (auto key:request) if (claims_->accounts.contains(key)) return false;
-  claims_->accounts.merge(request);
-  issuing_=true;
+  for (auto key:grant->keys) {
+    const auto prior=claims_->accounts.find(key);
+    if (prior!=claims_->accounts.end() && prior->second.held) return false;
+  }
+  // No allocation or partial replacement after checking the entire set.
+  claims_->accounts.merge(pending);
+  for (auto [key,value]:pending) claims_->accounts.at(key)=value;
+  reservation_=std::move(grant);
+  return true;
+}
+
+bool Group::reserve_handoff() {
+  if (!on_owner() || !reservation_) return false;
+  std::lock_guard lock(claims_->mutex);
+  for (auto key:reservation_->keys) {
+    const auto prior=claims_->accounts.find(key);
+    if (prior==claims_->accounts.end() || prior->second.owner!=reservation_.get()) return false;
+  }
+  for (auto key:reservation_->keys) claims_->accounts.at(key).held=true;
   return true;
 }
 
 void Group::release_accounts() noexcept {
-  if (!issuing_ || claims_!=Claims::current.load(std::memory_order_relaxed)) return;
+  if (!reservation_ || claims_!=Claims::current.load(std::memory_order_relaxed)) return;
   std::lock_guard lock(claims_->mutex);
-  for (const auto& p:history_->config.partitions)
-    claims_->accounts.erase({p.scope.tenant_id,p.scope.account_id});
-  issuing_=false;
+  for (auto key:reservation_->keys) {
+    const auto found=claims_->accounts.find(key);
+    if (found!=claims_->accounts.end() && found->second.owner==reservation_.get())
+      found->second.held=false;
+  }
 }
 
 // Checked product-and-sum before any size-dependent allocation. Include

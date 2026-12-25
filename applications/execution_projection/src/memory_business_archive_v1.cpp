@@ -228,8 +228,9 @@ std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
       history_->rows.empty() || reports_only_ || cut_taken_) return {};
   Cut cut(history_,claims_);
+  if (!reserve_handoff()) return {};
   stopped_=cut_taken_=true;
-  release_accounts();
+  cut.transfer_->reservation=std::move(reservation_);
   return cut;
 }
 
@@ -350,11 +351,13 @@ std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
     const Cut& evidence,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
     const std::filesystem::path& next) try {
   if (runtime::HotPathIoScopeV1::active() || next.empty() || !evidence.rows_ ||
-      config!=evidence.rows_->config || evidence.consumed_->load()) return {};
+      config!=evidence.rows_->config || evidence.transfer_->consumed.load()) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (evidence.origin_!=group->claims_ || !group->claim_accounts() ||
-      !group->restore(prefix,seal,evidence.rows_.get()) || evidence.consumed_->exchange(true) ||
-      !group->start_writer(next,{})) return {};
+  if (evidence.origin_!=group->claims_ || !group->on_owner() ||
+      !group->restore(prefix,seal,evidence.rows_.get()) ||
+      evidence.transfer_->consumed.exchange(true)) return {};
+  group->reservation_=std::move(evidence.transfer_->reservation);
+  if (!group->reservation_ || !group->start_writer(next,{})) return {};
   return group;
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }

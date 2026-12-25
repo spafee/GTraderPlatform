@@ -365,17 +365,17 @@ void scenario(const Path& dir) {
   const auto resumed_seal=resumed->finish();
   assert(resumed_seal && resumed_seal->cut.attempted==complete->cut.attempted &&
       resumed_seal->file.crc32==complete->file.crc32);
+  group=Group::recover(c,*full,dir/"group",*prefix,dir/"repaired");
+  assert(group && group->balance(0)==end && group->balance(1)->position==-4);
+  assert(group->report(0,scope,late,116)==Step::Replay);
+  assert(group->correct(0,reverse,116)==Step::Replay);
+  assert(group->finish());
   // A shorter witness cannot certify the end of a longer archive.
   auto shorter=Group::start(c,dir/"shorter");
   assert(shorter && shorter->quote(0,q,105,105)==Step::Reserved);
   auto short_cut=shorter->checkpoint();
   assert(short_cut && shorter->finish());
   assert(!Group::recover(c,*short_cut,dir/"continued",*complete,dir/"ahead"));
-  group=Group::recover(c,*full,dir/"group",*prefix,dir/"repaired");
-  assert(group && group->balance(0)==end && group->balance(1)->position==-4);
-  assert(group->report(0,scope,late,116)==Step::Replay);
-  assert(group->correct(0,reverse,116)==Step::Replay);
-  assert(group->finish());
   std::filesystem::resize_file(dir/"continued",complete->file.length-1);
   assert(!Group::reopen(c,dir/"continued",*complete,dir/"corrupt"));
   assert(!Group::Replay::open(c,dir/"continued",*complete));
@@ -416,11 +416,33 @@ void exclusive_accounts(const Path& dir) {
   auto cut=active->checkpoint();
   auto seal=active->finish();
   assert(cut && seal);
-  auto handoff=Group::recover(c,*cut,dir/"exclusive",*seal,dir/"taken");
+  auto copy=*cut;
+  cut.reset();
+  active.reset();
+  assert(!Group::start(c,dir/"between-owners"));
+  assert(!Group::recover(c,copy,dir/"wrong-origin",*seal,dir/"bad-handoff"));
+  assert(!Group::start(c,dir/"after-failed-handoff"));
+  auto handoff=Group::recover(c,copy,dir/"exclusive",*seal,dir/"taken");
   assert(handoff && !Group::start(c,dir/"duplicate-recovery"));
   auto reader=Group::reopen(c,dir/"exclusive",*seal,dir/"read-only-account");
   assert(reader && !reader->checkpoint() && reader->finish());
   assert(handoff->finish());
+  auto former=Group::start(c,dir/"former-owner");
+  assert(former && former->quote(0,test::MemoryFixture{}.quote(1),105,105)==Step::Reserved);
+  assert(former->finish());
+  auto newer=Group::start(c,dir/"newer-owner");
+  assert(newer && !former->checkpoint());
+  // Repeated stop/destruction of an older issuer cannot release its successor.
+  assert(former->finish() && !Group::start(c,dir/"stale-release") && newer->finish());
+  newer.reset();
+  assert(!former->checkpoint());
+  auto abandoned=Group::start(c,dir/"abandoned");
+  assert(abandoned && abandoned->quote(0,test::MemoryFixture{}.quote(1),105,105)==Step::Reserved);
+  auto final_cut=abandoned->checkpoint();
+  assert(final_cut && abandoned->finish() && !Group::start(c,dir/"still-held"));
+  final_cut.reset();
+  auto fresh=Group::start(c,dir/"after-drop");
+  assert(fresh && fresh->finish());
 }
 
 void archive_relay(const Path& dir) {
