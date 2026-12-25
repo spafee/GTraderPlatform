@@ -106,7 +106,7 @@ Group::CounterComparison Group::compare_counter_image(
 // Indices refer only to our immutable, independently verified input image.
 // No historical Fact can be retrieved via the public cursor.
 struct Replay::Domain {
-  std::vector<Row> image;
+  std::shared_ptr<const Group::History> source;
   std::unique_ptr<Group> owner;
   std::unique_ptr<runtime::OwnerReplayV1<Word,Word>> timeline;
   std::optional<SettlementEvent> observation;
@@ -116,7 +116,7 @@ struct Replay::Domain {
 
   bool apply(const runtime::EventEnvelopeV1& envelope,Word index,runtime::BusinessClockV1 clock) {
     observation.reset();
-    const auto& saved=image[index];
+    const auto saved=source->rows[index];
     const auto event=Event::decode(saved.input);
     if (event.now!=clock.now_ns() || envelope.event_id!=pins+index+1 ||
         owner->history_->rows.size()!=index) return false;
@@ -159,13 +159,15 @@ struct Replay::Domain {
     };
     if (!update(event.lane,first_before) || (event.op==Op::Pair && !update(event.peer,peer_before)))
       return false;
+    if ((index+1)%HistoryRows::block_size==0 && !runtime::HotPathIoScopeV1::active())
+      owner->history_->rows.retire(index+1);
     observation=next;
     return true;
   }
 
   std::string_view compare(Word index) const {
     const auto& got=owner->history_->rows.back();
-    const auto& expected=image[index];
+    const auto expected=source->rows[index];
     if (got.input!=expected.input) return "input";
     if (got.result[0]!=expected.result[0]) return "step";
     if (got.result!=expected.result) return "balance_or_request";
@@ -181,31 +183,37 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   if (runtime::HotPathIoScopeV1::active()) return {};
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group)) return {};
-  // Bound the second immutable image, cursor records and validation maps.
+  // Reserve cursor records and validation maps before loading the archive.
   // The two reconstructed owners are never alive together.
-  if (seal.cut.attempted>(budget.ceiling-budget.bytes)/(sizeof(Row)+640)) return {};
+  constexpr U cursor_bytes=640;
+  const auto spare=budget.ceiling-budget.bytes;
+  if (seal.cut.attempted>spare/cursor_bytes) return {};
   auto original=std::unique_ptr<Group>(new Group(config));
   if (!original->restore(path,seal,nullptr) || original->history_->rows.empty()) return {};
   auto result=std::unique_ptr<Replay>(new Replay);
   auto& d=*result->domain_;
   d.archive=seal;
   d.pins=original->writer_->pins.size();
-  d.image.reserve(original->history_->rows.size());
-  for (Word i=0;i<original->history_->rows.size();++i)
-    d.image.push_back(original->history_->rows[i]);
+  // Transfer the verified pages, not another full uncompressed copy.
+  // The forward replay keeps its own writable tail for resume_reports.
+  original->history_->rows.freeze();
+  original->history_->rows.retire(original->history_->rows.size());
+  d.source=original->history_;
   original.reset();
+  const auto& image=d.source->rows;
+  if (image.retained_bound()>spare-seal.cut.attempted*cursor_bytes) return {};
   std::vector<runtime::OwnerRecordV1<Word,Word>> records;
-  records.reserve(d.image.size());
+  records.reserve(image.size());
   const auto scope=config.group;
-  for (Word i=0;i<d.image.size();++i) {
-    const auto& input=d.image[i].input;
+  for (Word i=0;i<image.size();++i) {
+    const auto input=image[i].input;
     const auto id=d.pins+i+1;
     runtime::EventEnvelopeV1 envelope{id,scope.tenant,scope.partition,scope.generation,
                                      id,input[1]+1,input[0],1};
     records.push_back({scope,envelope,i+1,input[2],input[2],i,i});
   }
   d.timeline=std::make_unique<runtime::OwnerReplayV1<Word,Word>>(
-      scope,runtime::ReplayCutV1{scope,d.image.size(),0},records);
+      scope,runtime::ReplayCutV1{scope,image.size(),0},records);
   if (d.timeline->difference()) return {};
   d.owner.reset(new Group(config));
   if (!d.owner->initialize()) return {};
@@ -239,6 +247,10 @@ void Replay::advance(Word elapsed,std::uint32_t speed) {
   auto& d=*domain_;
   if (d.owner->on_owner()) d.timeline->advance(d,elapsed,speed);
 }
+Group::Word Replay::source_history_bytes() const noexcept {
+  return domain_->owner->on_owner() ? domain_->source->rows.retained_bound() : 0;
+}
+
 std::optional<Group::SettlementEvent> Replay::current() const {
   const auto& d=*domain_;
   if (!d.owner->on_owner() || d.timeline->difference()) return {};
@@ -337,7 +349,8 @@ Replay::settlement_lines() const try {
     lines.push_back({f,epoch,f.quantity_lots,f.price_ticks,{}});
     return true;
   };
-  for (const auto& row:d.image) {
+  for (U i=0;i<d.source->rows.size();++i) {
+    const auto row=d.source->rows[i];
     const auto op=Op(row.input[0]);
     if (op!=Op::Pair && op!=Op::Report && op!=Op::Correction) continue;
     const auto event=Group::Event::decode(row.input);

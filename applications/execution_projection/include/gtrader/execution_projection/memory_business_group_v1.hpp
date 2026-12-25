@@ -140,7 +140,7 @@ class MemoryBusinessGroupV1 final {
   bool reserve_handoff();
   void release_accounts() noexcept;
   std::thread::id owner_=std::this_thread::get_id();
-  Word now_{},pair_sequence_{},day_{};
+  Word now_{},pair_sequence_{},day_{},planned_bytes_{},ceiling_bytes_{};
   bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
@@ -184,10 +184,21 @@ public:
     Claims* origin_;
     explicit Cut(std::shared_ptr<const History> rows,Claims* origin)
         :rows_(std::move(rows)),transfer_(std::make_shared<Transfer>()),origin_(origin) {}
+  public:
+    // Upper bound for the retained history pages, directory and scratch.
+    [[nodiscard]] Word history_bytes() const noexcept;
   };
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   ~MemoryBusinessGroupV1();
+  // Owner-only diagnostics. Unlike archive progress these need no file
+  // or worker access. Capacity is per strategy, slots and rows are shared.
+  struct Capacity {
+    Word slot_limit,active_slots,order_limit,issued,quote_limit,observed;
+    Word row_limit,published_rows,planned_bytes,ceiling_bytes;
+    Word unused_bytes_released,retained_history_bound;
+  };
+  [[nodiscard]] std::optional<Capacity> capacity(Word strategy) const noexcept;
   // Archive ordinals include the immutable configuration prefix.
   struct ArchiveProgress {
     Word published;
@@ -299,6 +310,7 @@ public:
   [[nodiscard]] bool warm_to(Word business_ordinal);
   void advance(Word elapsed_ns,std::uint32_t speed=1);
   [[nodiscard]] std::optional<SettlementEvent> current() const;
+  [[nodiscard]] Word source_history_bytes() const noexcept;
   // Gross open-only simulation, one currency and a flat per-lot tariff
   // across the account. Caller supplies independent opening funds and rates.
   struct Funding {

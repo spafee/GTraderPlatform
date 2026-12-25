@@ -224,12 +224,17 @@ std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
   catch (const std::length_error&) { return {}; }
   catch (const std::system_error&) { return {}; }
 
+Group::Word Group::Cut::history_bytes() const noexcept {
+  return rows_ ? rows_->rows.retained_bound() : 0;
+}
+
 std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
       history_->rows.empty() || reports_only_ || cut_taken_) return {};
   Cut cut(history_,claims_);
   if (!reserve_handoff()) return {};
   stopped_=cut_taken_=true;
+  history_->rows.freeze();
   cut.transfer_->reservation=std::move(reservation_);
   return cut;
 }
@@ -293,6 +298,7 @@ std::optional<runtime::ReplaySealV1> Group::finish() {
   if (!request_archive_stop()) return {};
   const auto attempt=writer_->snapshot();
   attempt->worker.join();
+  history_->rows.freeze();
   if (isolated_ || attempt->worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained)
     return {};
   return attempt->result.seal;
@@ -303,7 +309,7 @@ bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV
   const auto& config=history_->config;
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group) ||
-      (evidence && evidence->rows.capacity()>(budget.ceiling-budget.bytes)/sizeof(Row))) return false;
+      (evidence && evidence->rows.retained_bound()>budget.ceiling-budget.bytes)) return false;
   if (!writer_ && !initialize()) return false;
   // A complete private replay may already hold the initial state. Require
   // the same immutable pins and every prefix row, even across equal times.

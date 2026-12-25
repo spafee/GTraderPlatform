@@ -34,6 +34,8 @@ private:
   std::unique_ptr<Block[]> blocks_;
   std::size_t capacity_{},used_{},retired_{};
   std::atomic<U> reclaimed_{};
+  std::size_t unused_rows_{};
+  bool frozen_{};
 public:
   static constexpr U metadata=sizeof(Block)+2*sizeof(void*);
   void reserve(std::size_t capacity);
@@ -55,6 +57,11 @@ public:
   }
   void clear() noexcept { used_=0; }
   void retire(std::size_t confirmed) noexcept;
+  // Permanent owner stop only. An in-flight reader can see at most the
+  // published prefix. No writer ever compacts an unpublished block.
+  void freeze() noexcept;
+  U unused_bytes() const noexcept { return unused_rows_*sizeof(Row); }
+  U retained_bound() const noexcept;
   U reclaimed() const noexcept { return reclaimed_.load(std::memory_order_acquire); }
 };
 std::vector<Row> header(const BusinessGroupConfigV1&);

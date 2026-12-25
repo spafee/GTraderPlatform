@@ -1254,11 +1254,22 @@ void rolling(const Path& dir) {
   assert(group->quote(0,f.quote(1),361,361)==Step::Replay);
   group->warm_next(0);
   assert(group->quote(0,f.quote(257),361,361)==Step::Refused);
+  const auto live=group->capacity(0);
+  assert(live && !group->capacity(1) && live->active_slots==0 &&
+      live->issued==256 && live->order_limit==256 && live->observed==live->quote_limit &&
+      live->published_rows==768 && !live->unused_bytes_released &&
+      live->planned_bytes<=live->ceiling_bytes);
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
   const auto cut=group->checkpoint();
   auto seal=group->finish();
   assert(seal && cut && group->archive_progress().reclaimed_payload_bytes);
+  const auto frozen=group->capacity(0);
+  assert(frozen && frozen->unused_bytes_released>0 &&
+         frozen->published_rows==live->published_rows &&
+         frozen->retained_history_bound+frozen->unused_bytes_released==live->retained_history_bound &&
+         cut->history_bytes()==frozen->retained_history_bound);
+  assert(group->finish() && group->capacity(0)->unused_bytes_released==frozen->unused_bytes_released);
   const auto lag=group->replica_progress();
   assert(lag && lag->published==seal->cut.attempted && !lag->local.confirmed && !lag->local.verified);
   replica.go.release();
@@ -1267,9 +1278,27 @@ void rolling(const Path& dir) {
          mirror->file.crc32==seal->file.crc32 && mirror->file.inode!=seal->file.inode);
   assert(group->replica_progress()->local.verified==lag->published);
   assert(!Group::reopen(c,dir/"mirror",*seal,dir/"wrong-inode"));
-  auto audit=Group::reopen(c,dir/"mirror",*mirror,dir/"mirror-audit");
-  assert(audit && audit->position(10,7,99)==2048 && !audit->checkpoint() && audit->finish());
+  auto reader=Group::reopen(c,dir/"mirror",*mirror,dir/"direct-audit");
+  assert(reader && reader->position(10,7,99)==2048 && !reader->checkpoint() && reader->finish());
+  reader.reset();
+  auto snapshot=Group::Replay::open(c,dir/"mirror",*mirror);
+  assert(snapshot && snapshot->source_history_bytes()==cut->history_bytes());
+  assert(snapshot->warm_to(512) && snapshot->step() && snapshot->step());
+  snapshot->advance(UINT64_MAX);
+  assert(snapshot->complete());
+  auto audit=Group::Replay::resume_reports(std::move(snapshot),dir/"rolling",*seal,dir/"mirror-audit");
+  assert(audit && audit->position(10,7,99)==2048 && !audit->checkpoint());
+  assert(audit->report(0,p.scope,old,362)==Step::Replay);
+  const auto resealed=audit->finish();
+  assert(resealed && resealed->file.crc32==mirror->file.crc32 &&
+         resealed->cut.attempted==mirror->cut.attempted);
   group.reset();
+  // Reopen under a ceiling that fits the retained evidence, not the
+  // original all-day directory of blank pages. Budget rejection is retryable.
+  c.memory_budget_bytes=live->planned_bytes+cut->history_bytes()-1;
+  assert(!Group::recover(c,*cut,dir/"rolling",*seal,dir/"over-budget") &&
+         !std::filesystem::exists(dir/"over-budget"));
+  ++c.memory_budget_bytes;
   auto recovered=Group::recover(c,*cut,dir/"rolling",*seal,dir/"rolling-recovered");
   assert(recovered && recovered->report(0,p.scope,old,362)==Step::Replay);
   ++old.price_ticks;
@@ -1622,6 +1651,14 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   const auto retired=group->archive_progress().reclaimed_payload_bytes;
   assert(retired>0);
   std::printf("reclaimed_payload_bytes=%zu\n",size_t(retired));
+  const auto capacity=group->capacity(0);
+  assert(capacity && capacity->issued==per_route && !capacity->active_slots &&
+         capacity->unused_bytes_released && capacity->slot_limit==500000);
+  std::printf("history_rows=%zu row_budget=%zu unused_reservation_bytes_released=%zu "
+              "retained_history_bound=%zu planned_bytes=%zu ceiling_bytes=%zu\n",
+      size_t(capacity->published_rows),size_t(capacity->row_limit),
+      size_t(capacity->unused_bytes_released),size_t(capacity->retained_history_bound),
+      size_t(capacity->planned_bytes),size_t(capacity->ceiling_bytes));
   group.reset();
   const auto sealed=Clock::now();
   group=Group::reopen(c,file,*seal,dir/"daily-copy");
@@ -1679,7 +1716,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     assert(orders.size()==count);
     auto image=Replay::open(c,dir/"daily-copy",*second_seal);
-    assert(image);
+    assert(image && image->source_history_bytes()<capacity->published_rows*96*sizeof(U));
+    std::printf("replay_source_history_bound=%zu\n",size_t(image->source_history_bytes()));
     image->advance(UINT64_MAX);
     Replay::Reconciliation proof{*seal,c.group.generation+3,close ? 20241129u : 20241128u,
                                  cash,positions,orders,reversed};

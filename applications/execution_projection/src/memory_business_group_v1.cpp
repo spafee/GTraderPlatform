@@ -168,6 +168,8 @@ bool Group::initialize() {
   const auto count=c.partitions.size();
   Budget budget;
   if (!budget.compute(c)) return false;
+  planned_bytes_=budget.bytes;
+  ceiling_bytes_=budget.ceiling;
   generation_=c.group.generation;
   window_=c.generation_orders ? c.generation_orders : c.active_slots;
   segments_.reserve((budget.slots-1)/window_+1);
@@ -318,6 +320,17 @@ std::optional<Group::Generation> Group::generation_state(Word id) const {
   if (id<first || id-first>=segments_.size()) return {};
   const auto& segment=segments_[id-first];
   return Generation{segment.start,segment.admitted,segment.active};
+}
+
+std::optional<Group::Capacity> Group::capacity(Word strategy) const noexcept {
+  if (!on_owner() || strategy>=strategies_) return {};
+  const auto& root=*lanes_[strategy];
+  const auto& cfg=root.cfg;
+  const auto& rows=history_->rows;
+  return Capacity{slot_capacity(),active_count(),
+      cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence,root.opened,
+      cfg.strategy.max_sequence,root.evaluator->seen_count(),rows.capacity(),rows.size(),
+      planned_bytes_,ceiling_bytes_,rows.unused_bytes(),rows.retained_bound()};
 }
 
 U Group::slot_capacity() const {

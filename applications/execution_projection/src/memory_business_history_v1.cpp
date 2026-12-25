@@ -52,6 +52,26 @@ Row HistoryRows::operator[](std::size_t i) const noexcept {
   return row;
 }
 
+void HistoryRows::freeze() noexcept {
+  if (frozen_) return;
+  frozen_=true;
+  const auto first=used_/block_size+(used_%block_size!=0);
+  const auto end=capacity_/block_size+(capacity_%block_size!=0);
+  for (auto i=first;i<end;++i) {
+    blocks_[i].raw.reset();
+    unused_rows_+=std::min(block_size,capacity_-i*block_size);
+  }
+}
+
+U HistoryRows::retained_bound() const noexcept {
+  // reserve() and Budget::compute checked these products. Include one
+  // transient block while an independent archive worker may still compact.
+  const auto blocks=capacity_/block_size+(capacity_%block_size!=0);
+  const auto retained=capacity_-unused_rows_;
+  return retained*sizeof(Row)-reclaimed()+blocks*metadata+
+      std::min(retained,block_size)*sizeof(Row);
+}
+
 void HistoryRows::retire(std::size_t confirmed) noexcept {
   // Only the cold writer mutates block ownership. Delay reclamation without
   // waiting for readers. The final partial block stays open for future rows.
