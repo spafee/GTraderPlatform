@@ -428,13 +428,17 @@ void archive_relay(const Path& dir) {
   auto c=config();
   c.active_slots=64;
   c.partitions[0].limit=64*8;
-  for (int mode=0;mode<4;++mode) {
+  for (int mode=0;mode<6;++mode) {
     const auto prefix=dir/("relay-"+std::to_string(mode));
     assert(std::filesystem::create_directory(prefix));
     const auto sockets=connected_trade_sockets("tcp");
     runtime::TcpAuthSourceV1 source{c.group.tenant,c.group.partition,c.group.generation,
                                     c.group.revision,Relay::kind,{}};
     source.key.fill(0x71); // simulation only
+    const auto reverse=connected_trade_sockets("tcp");
+    auto ack=source;
+    ack.kind=Relay::receipt_kind;
+    ack.key.fill(0x72);
     const auto deadline=std::chrono::steady_clock::now()+15s;
     const auto child=::fork();
     assert(child>=0);
@@ -443,6 +447,41 @@ void archive_relay(const Path& dir) {
       auto session=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
       assert(session);
       runtime::AuthenticatedTcpReceiverV1 receiver(std::move(session));
+      ::close(reverse[1]);
+      auto back=runtime::authenticate_tcp_client_v1(reverse[0],ack,deadline);
+      assert(back);
+      runtime::AuthenticatedTcpSenderV1 response(std::move(back));
+      if (mode==5) {
+        // A correctly authenticated reply for the same extent, row count
+        // and CRC but a different transfer cannot acknowledge this attempt.
+        using Status=runtime::StreamMessageStatusV1;
+        while (std::chrono::steady_clock::now()<deadline) {
+          const auto frame=receiver.poll_receive();
+          if (frame.status==Status::Pending || frame.status==Status::WouldBlock) {
+            std::this_thread::yield();
+            continue;
+          }
+          assert(frame.status==Status::Message);
+          const auto& msg=frame.message;
+          if (msg.envelope.causation_id==1) {
+            assert(receiver.release_received());
+            continue;
+          }
+          assert(msg.payload.size()==40);
+          std::array<std::uint8_t,56> stale{};
+          std::ranges::copy(msg.payload,stale.begin());
+          stale[24]^=1;
+          assert(response.queue_send({msg.envelope,Relay::receipt_kind,stale})==Status::Queued);
+          while (std::chrono::steady_clock::now()<deadline) {
+            const auto result=response.poll_send();
+            if (result==Status::Sent) ::_exit(0);
+            assert(result==Status::Pending || result==Status::WouldBlock);
+            std::this_thread::yield();
+          }
+          break;
+        }
+        ::_exit(1);
+      }
       auto expected=c;
       if (mode==2) ++expected.partitions.back().limit;
       {
@@ -451,8 +490,9 @@ void archive_relay(const Path& dir) {
       }
       assert(!Relay::receive(receiver,expected,prefix/"received",1<<20,{}));
       assert(!std::filesystem::exists(prefix/"received"));
-      auto seal=Relay::receive(receiver,expected,prefix/"received",1<<20,deadline);
-      assert(bool(seal)==(mode==0));
+      auto seal=Relay::receive(receiver,expected,prefix/"received",1<<20,deadline,
+                               mode==4 ? nullptr : &response);
+      assert(bool(seal)==(mode==0 || mode==4));
       if (seal) {
         auto view=Group::reopen(c,prefix/"received",*seal,prefix/"reports");
         Fact old{};
@@ -467,7 +507,12 @@ void archive_relay(const Path& dir) {
       auto session=runtime::authenticate_tcp_client_v1(sockets[0],source,deadline);
       assert(session);
       runtime::AuthenticatedTcpSenderV1 sender(std::move(session));
+      ::close(reverse[0]);
+      auto back=runtime::authenticate_tcp_server_v1(reverse[1],ack,deadline);
+      assert(back);
+      runtime::AuthenticatedTcpReceiverV1 reply(std::move(back));
       Relay relay(sender,c.group,deadline);
+      assert(!relay.receipt(reply));
       auto group=Group::start(c,prefix/"primary");
       assert(group);
       for (std::uint64_t i=1;i<=64;++i) {
@@ -487,10 +532,24 @@ void archive_relay(const Path& dir) {
         assert(!relay.finish(*copy));
       }
       if (mode!=1) assert(relay.finish(*copy) && !relay.finish(*copy));
+      {
+        runtime::HotPathIoScopeV1 hot;
+        assert(!relay.receipt(reply));
+      }
+      auto received=relay.receipt(reply);
+      assert(bool(received)==(mode==0) && !relay.receipt(reply));
+      if (received) {
+        assert(received->file.inode!=copy->file.inode &&
+               received->file.crc32==primary->file.crc32 &&
+               received->cut.attempted==primary->cut.attempted);
+        assert(Group::Replay::open(c,prefix/"received",*received));
+        assert(!Group::Replay::open(c,prefix/"primary",*received));
+      }
     }
     int status{};
     assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
-    assert(std::filesystem::file_size(prefix/"received")==std::filesystem::file_size(prefix/"primary"));
+    if (mode==5) assert(!std::filesystem::exists(prefix/"received"));
+    else assert(std::filesystem::file_size(prefix/"received")==std::filesystem::file_size(prefix/"primary"));
   }
 }
 

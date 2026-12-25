@@ -7,6 +7,7 @@
 #include <utility>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 namespace gtrader::execution_projection {
@@ -16,20 +17,27 @@ using Clock=std::chrono::steady_clock;
 constexpr std::size_t chunk=60*1024;
 constexpr std::uint64_t data_frame=1,seal_frame=2;
 bool pending(Status s) { return s==Status::Pending || s==Status::WouldBlock; }
+
+bool transmit(runtime::AuthenticatedTcpSenderV1& port,const runtime::RuntimeMessageViewV1& message,
+              Clock::time_point deadline) noexcept {
+  if (Clock::now()>=deadline || port.queue_send(message)!=Status::Queued) return false;
+  while (Clock::now()<deadline) {
+    const auto status=port.poll_send();
+    if (status==Status::Sent) return true;
+    if (!pending(status)) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds{50});
+  }
+  return false;
+}
 }
 bool MemoryArchiveRelayV1::send(std::span<const std::uint8_t> bytes,U type) noexcept {
   if (closed_ || Clock::now()>=deadline_ || offset_==UINT64_MAX || sequence_==UINT64_MAX)
     return false;
   const runtime::EventEnvelopeV1 event{offset_+1,scope_.tenant,scope_.partition,
       scope_.generation,sequence_,scope_.revision,type,1};
-  if (sender_.queue_send({event,kind,bytes})!=Status::Queued) return false;
-  while (Clock::now()<deadline_) {
-    const auto status=sender_.poll_send();
-    if (status==Status::Sent) { ++sequence_; return true; }
-    if (!pending(status)) return false;
-    std::this_thread::sleep_for(std::chrono::microseconds{50});
-  }
-  return false;
+  if (!transmit(sender_,{event,kind,bytes},deadline_)) return false;
+  ++sequence_;
+  return true;
 }
 
 ssize_t MemoryArchiveRelayV1::forward(void* self,int fd,const std::uint8_t* bytes,
@@ -60,24 +68,59 @@ bool MemoryArchiveRelayV1::finish(const runtime::ReplaySealV1& seal) noexcept {
     closed_=true;
     return false;
   }
-  std::array<std::uint8_t,24> end{};
-  std::span<std::uint8_t> out=end;
+  std::span<std::uint8_t> out=challenge_;
   for (auto v:{offset_,seal.cut.attempted,seal.file.crc32}) runtime::detail::put_be(out,v);
-  const bool ok=send(end,seal_frame);
+  // Bind the two independent sessions even when retrying identical bytes.
+  awaiting_=::getentropy(out.data(),out.size())==0 && send(challenge_,seal_frame);
   closed_=true;
-  return ok;
+  if (awaiting_) sent_=seal;
+  return awaiting_;
+}
+
+std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receipt(
+    runtime::AuthenticatedTcpReceiverV1& reply) noexcept {
+  if (runtime::HotPathIoScopeV1::active() || !std::exchange(awaiting_,false)) return {};
+  while (Clock::now()<deadline_) {
+    auto frame=reply.poll_receive();
+    if (pending(frame.status)) {
+      std::this_thread::sleep_for(std::chrono::microseconds{50});
+      continue;
+    }
+    if (frame.status!=Status::Message) return {};
+    const auto& e=frame.message.envelope;
+    auto bytes=frame.message.payload;
+    if (frame.message.kind!=receipt_kind || !e.valid() || e.event_id!=offset_+1 ||
+        e.tenant_id!=scope_.tenant || e.partition_key!=scope_.partition ||
+        e.producer_id!=scope_.generation || e.producer_sequence!=sequence_-1 ||
+        e.correlation_id!=scope_.revision || e.causation_id!=seal_frame ||
+        bytes.size()!=challenge_.size()+16 ||
+        !std::ranges::equal(bytes.first(challenge_.size()),challenge_)) return {};
+    bytes=bytes.subspan(challenge_.size());
+    auto remote=sent_;
+    remote.file.device=runtime::detail::take_be<U>(bytes);
+    remote.file.inode=runtime::detail::take_be<U>(bytes);
+    if (!reply.release_received()) return {};
+    return remote;
+  }
+  return {};
 }
 
 std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive(
     runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
-    const std::filesystem::path& path,U budget,Deadline deadline) try {
+    const std::filesystem::path& path,U budget,Deadline deadline,
+    runtime::AuthenticatedTcpSenderV1* return_channel) try {
   const auto scope=config.group;
   if (runtime::HotPathIoScopeV1::active() || !budget || !business::manifest(scope).valid() ||
       path.native().find('\0')!=std::string::npos || Clock::now()>=deadline) return {};
   struct Destination {
     int fd;
     ~Destination() { if (fd>=0) ::close(fd); }
-  } file{::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600)};
+  };
+  const auto parent=path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
+  Destination directory{::open(parent.c_str(),O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW)};
+  if (directory.fd<0) return {};
+  Destination file{::openat(directory.fd,path.filename().c_str(),
+      O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600)};
   if (file.fd<0) return {};
   U offset=0,sequence=1;
   while (Clock::now()<deadline) {
@@ -101,20 +144,30 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive(
       if (!receiver.release_received()) return {};
       continue;
     }
-    if (e.causation_id!=seal_frame || bytes.size()!=24 || !offset ||
+    if (e.causation_id!=seal_frame || bytes.size()!=40 || !offset ||
         runtime::detail::take_be<U>(bytes)!=offset) return {};
     const auto rows=runtime::detail::take_be<U>(bytes);
     const auto crc=runtime::detail::take_be<U>(bytes);
+    std::array<std::uint8_t,56> reply{};
+    std::ranges::copy(frame.message.payload,reply.begin());
+    const auto envelope=e;
     if (!rows || !receiver.release_received()) return {};
     struct stat st{};
     if (::fstat(file.fd,&st) || !S_ISREG(st.st_mode) || st.st_nlink!=1 ||
-        ::close(std::exchange(file.fd,-1))) return {};
+        ::close(std::exchange(file.fd,-1)) || ::fsync(directory.fd)) return {};
     runtime::VerifiedFileCutOptionsV1 options{};
     options.expected_identity_and_size=std::array<U,3>{U(st.st_dev),U(st.st_ino),offset};
     const auto local=runtime::verified_file_cut_v1(path,options);
     if (!local || local->crc32!=crc) return {};
     runtime::ReplaySealV1 seal{business::manifest(scope),{scope,rows,0},*local};
     if (!MemoryBusinessGroupV1::Replay::open(config,path,seal)) return {};
+    if (return_channel) {
+      auto out=std::span{reply}.subspan(40);
+      runtime::detail::put_be(out,local->device);
+      runtime::detail::put_be(out,local->inode);
+      // Losing the reply cannot invalidate the already verified local copy.
+      (void)transmit(*return_channel,{envelope,receipt_kind,reply},deadline);
+    }
     return seal;
   }
   return {};

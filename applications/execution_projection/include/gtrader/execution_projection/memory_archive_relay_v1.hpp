@@ -14,11 +14,14 @@ class MemoryArchiveRelayV1 final {
   runtime::ReplayScopeV1 scope_;
   Deadline deadline_;
   U offset_{},sequence_{1};
-  bool closed_{};
+  bool closed_{},awaiting_{};
+  std::array<std::uint8_t,40> challenge_{};
+  runtime::ReplaySealV1 sent_{};
   bool send(std::span<const std::uint8_t>,U) noexcept;
   static ssize_t forward(void*,int,const std::uint8_t*,std::size_t) noexcept;
 public:
-  static constexpr std::uint32_t kind=0x47415231; // GAR1
+  static constexpr std::uint32_t kind=0x47415232; // GAR2
+  static constexpr std::uint32_t receipt_kind=0x47414331; // GAC1
   MemoryArchiveRelayV1(runtime::AuthenticatedTcpSenderV1& sender,
                        runtime::ReplayScopeV1 scope,Deadline deadline)
       :sender_(sender),scope_(scope),deadline_(deadline) {}
@@ -29,10 +32,15 @@ public:
   // Only after joining the replica worker. A missing final frame leaves
   // an untrusted file on the receiver, never a recoverable cut.
   [[nodiscard]] bool finish(const runtime::ReplaySealV1&) noexcept;
+  // Separate authenticated return channel. A single attempt after finish.
+  // Failure leaves remote status unknown and cannot authorize a resend.
+  [[nodiscard]] std::optional<runtime::ReplaySealV1> receipt(
+      runtime::AuthenticatedTcpReceiverV1&) noexcept;
   // Cold, exclusive destination. Verify against independently supplied
   // business configuration before publishing the receiver's own file cut.
   [[nodiscard]] static std::optional<runtime::ReplaySealV1> receive(
       runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
-      const std::filesystem::path&,U byte_budget,Deadline);
+      const std::filesystem::path&,U byte_budget,Deadline,
+      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
 };
 }
