@@ -54,6 +54,8 @@ struct MemoryBusinessGroupV1::Event {
 struct MemoryBusinessGroupV1::History {
   BusinessGroupConfigV1 config;
   std::vector<business::Row> rows;
+  // Owner-only high-water mark. Not logical size or a publication cursor.
+  std::size_t warmed{};
   explicit History(BusinessGroupConfigV1 value):config(std::move(value)) {}
 };
 

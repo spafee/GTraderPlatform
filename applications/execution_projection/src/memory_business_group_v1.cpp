@@ -77,6 +77,8 @@ bool Group::initialize() {
   work_.reserve(c.active_slots);
   free_.reserve(c.active_slots);
   fills_.reserve(budget.fills);
+  fills_.resize(std::min(c.prefault_rows/3,budget.fills));
+  fills_.clear();
   day_=c.partitions.front().scope.trading_day;
   strategies_=count;
   std::set<U> orders,plans,holds;
@@ -192,6 +194,7 @@ bool Group::initialize() {
   pairs_.resize(slots);
   history_->rows.reserve(budget.events);
   history_->rows.resize(std::min(c.prefault_rows,budget.events));
+  history_->warmed=history_->rows.size();
   history_->rows.clear();
   writer_=std::make_unique<Writer>();
   writer_->pins=header(c);
@@ -303,8 +306,9 @@ void Group::warm_next(Word strategy) noexcept {
   auto& rows=history_->rows;
   const auto n=rows.size();
   const auto extra=std::min<std::size_t>(3,rows.capacity()-n);
-  if (extra) {
+  if (extra && n+extra>history_->warmed) {
     rows.resize(n+extra);
+    history_->warmed=n+extra;
     touch(rows.back().result.back());
     rows.resize(n);
   }

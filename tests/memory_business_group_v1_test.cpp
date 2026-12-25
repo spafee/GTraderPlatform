@@ -15,7 +15,6 @@
 #include <sys/resource.h>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
-#include <mach/mach_time.h>
 #elif defined(__linux__)
 #include <sched.h>
 #endif
@@ -819,33 +818,21 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     std::thread producer([&] {
       configure_latency_thread(1);
       assert(inbox.bind_producer()==Status::Ok);
-#if defined(__APPLE__)
-      mach_timebase_info_data_t timebase{};
-      assert(mach_timebase_info(&timebase)==KERN_SUCCESS && timebase.numer && timebase.denom);
-#endif
       for (U i=0;i<count;++i) {
         auto q=fixture.quote(i+1);
         scheduled[i]=i*second/rate;
         const auto target=start+std::chrono::nanoseconds(scheduled[i]);
 #if defined(__linux__)
         std::this_thread::sleep_until(target-100us);
-#elif defined(__APPLE__)
-        // Do not accumulate drift or assume the steady clock and Mach
-        // counter share an epoch. Recompute the remaining wait every tick.
-        const auto ticks=mach_absolute_time();
-        const auto remaining=target-Clock::now();
-        if (remaining>75us) {
-          const auto delta=ns(remaining-75us)*timebase.denom/timebase.numer;
-          (void)mach_wait_until(ticks+delta);
-        }
 #endif
         while (Clock::now()<target) {
 #if defined(__x86_64__)
           __builtin_ia32_pause();
 #endif
         }
-        arrivals[i]=instant();
-        q.exchange_time_ns=q.receive_time_ns=arrivals[i]+1;
+        const auto arrival=instant();
+        arrivals[i]=arrival;
+        q.exchange_time_ns=q.receive_time_ns=arrival+1;
         assert(inbox.try_emplace(q)==Status::Ok);
       }
     });
@@ -865,7 +852,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
       do { status=group->poll_quote(0,inbox,512); } while (status==Status::Empty);
       assert(status==Status::Ok);
       peak_queue=std::max(peak_queue,U(inbox.pending()));
-      const auto tick=inbox.try_take();
+      const auto tick=inbox.front();
       assert(tick.status==Status::Ok && tick.value && tick.value->sequence==i+1);
       const auto& q=*tick.value;
       input[i]=instant();
@@ -876,7 +863,9 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
       submitted[i]=instant();
       assert(venue.record(p.scope,order));
       accepted[i]=instant();
-      elapsed[i]=accepted[i]-arrivals[i];
+      // The queue owns the immutable book through D. Retire exactly once
+      // and leave producer-only timestamp arrays untouched until join.
+      assert(inbox.discard_front()==Status::Ok);
       // Same order of business events. Drain the oldest eligible report
       // immediately after D, without waiting for the next independent tick.
       if (i+1>=depth) fill(i+1-depth);
@@ -894,6 +883,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
         after.ru_minflt-before.ru_minflt,after.ru_majflt-before.ru_majflt,
         after.ru_nivcsw-before.ru_nivcsw,after.ru_maxrss);
     assert(!inbox.pending());
+    for (U i=0;i<count;++i) elapsed[i]=accepted[i]-arrivals[i];
     const auto stage=[&](const char* name,const auto& from,const auto& to) {
       std::vector<U> v(count);
       for (U i=0;i<count;++i) {
