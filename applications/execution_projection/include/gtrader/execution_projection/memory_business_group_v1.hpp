@@ -7,6 +7,7 @@
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 
 #include <gtrader/runtime/message_wire_v1.hpp>
+#include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <memory>
 #include <thread>
 
@@ -146,6 +147,14 @@ public:
   [[nodiscard]] std::optional<Word> find_order(Word order_id) const;
   [[nodiscard]] std::optional<Word> account_reserved(Word account) const;
   [[nodiscard]] std::optional<std::int64_t> position(Word account,Word venue,Word instrument) const;
+  // Optional owner idle work. Bring the next admission's pages into memory
+  // without deciding a quote, reserving risk or publishing evidence.
+  void warm_next(Word strategy) noexcept;
+  using QuoteInbox=runtime::BoundedSpscQueueV1<Quote>;
+  // Bounded wait for a dedicated owner. Does not dequeue, evaluate or skip
+  // anything. The strategy is a warming hint, never an authorization.
+  [[nodiscard]] runtime::QueueStatusV1 poll_quote(Word strategy,
+      QuoteInbox& inbox,std::size_t spins) noexcept;
   [[nodiscard]] Step quote(Word lane,const Quote&,Word evaluated,Word now,
       const Evidence* plugin=nullptr);
   // The receiver binds the source before handing over a borrowed frame.

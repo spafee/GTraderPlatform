@@ -258,6 +258,58 @@ std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
   return result;
 }
 
+runtime::QueueStatusV1 Group::poll_quote(Word strategy,QuoteInbox& inbox,std::size_t spins) noexcept {
+  using Status=runtime::QueueStatusV1;
+  if (!on_owner()) return Status::WrongThread;
+  if (strategy>=strategies_ || stopped_ || isolated_) return Status::InvalidConfig;
+  auto status=inbox.front().status;
+  if (status!=Status::Empty || !spins) return status;
+  warm_next(strategy);
+  for (std::size_t n=0;n<spins;++n) {
+    status=inbox.front().status;
+    if (status!=Status::Empty) break;
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+  }
+  return status;
+}
+
+void Group::warm_next(Word strategy) noexcept {
+  if (!on_owner() || stopped_ || isolated_ || strategy>=strategies_) return;
+  const auto& root=*lanes_[strategy];
+  const auto capacity=root.cfg.order_capacity ? root.cfg.order_capacity : root.cfg.strategy.max_sequence;
+  if (root.opened>=capacity) return;
+  const auto& next=*lanes_[root.opened ? root.extra+root.opened-1 : strategy];
+  auto& oms=next.oms;
+  const auto touch=[](const auto& value) {
+    (void)*reinterpret_cast<const volatile unsigned char*>(&value);
+  };
+  touch(next.view);
+  if (const auto slot=oms.order_index_.find({next.cfg.scope.tenant_id,next.order}))
+    touch(oms.orders_[*slot]);
+  if (oms.hold_index_.size()<oms.holds_.size()) touch(oms.holds_[oms.hold_index_.size()]);
+  if (oms.risk_command_index_.size()<oms.receipts_.size())
+    touch(oms.receipts_[oms.risk_command_index_.size()]);
+  oms.risk_command_index_.warm_next();
+  oms.oms_command_index_.warm_next();
+  oms.intent_index_.warm_next();
+  oms.hold_index_.warm_next();
+  quotes_.warm_next();
+  // Never access unconstructed storage or modify the immutable prefix.
+  // The writer only sees the released count and stable addresses.
+  auto& rows=history_->rows;
+  const auto n=rows.size();
+  const auto extra=std::min<std::size_t>(3,rows.capacity()-n);
+  if (extra) {
+    rows.resize(n+extra);
+    touch(rows.back().result.back());
+    rows.resize(n);
+  }
+}
+
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
   if (!on_owner() || i>=strategies_) return Step::Refused;
   if (isolated_) return Step::Isolated;

@@ -12,6 +12,12 @@
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/execution_projection/system_config_v1.hpp>
 #include <chrono>
+#include <sys/resource.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#elif defined(__linux__)
+#include <sched.h>
+#endif
 #include <cstdio>
 #include <algorithm>
 #include <semaphore>
@@ -611,6 +617,18 @@ void rollover(const Path& dir) {
   auto group=Group::start(c,dir/"reuse");
   test::MemoryFixture f;
   assert(group && group->slot_capacity()==2);
+  using Status=runtime::QueueStatusV1;
+  Group::QuoteInbox inbox(1);
+  assert(group->poll_quote(0,inbox,8)==Status::WrongThread);
+  assert(inbox.bind_consumer()==Status::Ok && inbox.bind_producer()==Status::Ok);
+  assert(group->poll_quote(0,inbox,8)==Status::Empty);
+  assert(inbox.try_emplace(f.quote(1))==Status::Ok);
+  assert(inbox.try_emplace(f.quote(2))==Status::Full);
+  assert(group->poll_quote(UINT64_MAX,inbox,8)==Status::InvalidConfig);
+  std::thread other([&]{ assert(group->poll_quote(0,inbox,8)==Status::WrongThread); });
+  other.join();
+  assert(group->poll_quote(0,inbox,0)==Status::Ok && inbox.pending()==1);
+  assert(inbox.try_take().value==f.quote(1) && !group->active_count());
   auto generation=c.group.generation;
   Fact a{},b{},out{};
   assert(group->quote(0,f.quote(1),105,105)==Step::Reserved);
@@ -669,6 +687,10 @@ void rolling(const Path& dir) {
   test::owner_allocations=test::owner_deallocations=0;
   test::count_owner_allocations=true;
   for (std::uint64_t n=1;n<=256;++n) {
+    group->warm_next(UINT64_MAX);
+    group->warm_next(0);
+    group->warm_next(0);
+    assert(group->active_count()==0 && !group->order_lane(0,n-1));
     auto now=104+n;
     assert(group->quote(0,f.quote(n),now,now)==Step::Reserved);
     auto slot=group->order_lane(0,n-1);
@@ -680,6 +702,7 @@ void rolling(const Path& dir) {
   }
   assert(group->position(10,7,99)==2048 && group->account_reserved(10)==0);
   assert(group->report(0,p.scope,old,361)==Step::Replay);
+  group->warm_next(0);
   assert(group->quote(0,f.quote(257),361,361)==Step::Refused);
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
@@ -729,9 +752,39 @@ void fill_pool(const Path& dir) {
   std::puts("live=500000 refused_overflow=1 withdrawn=1 reused=1 reopened=500000");
 }
 
+// Dedicated cores for the timed run only. No privileged real-time policy.
+void configure_latency_thread(int index) {
+#if defined(__APPLE__)
+  const int rc=pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+  std::printf("thread=%d qos_result=%d\n",index,rc);
+#elif defined(__linux__)
+  cpu_set_t allowed;
+  if (!sched_getaffinity(0,sizeof(allowed),&allowed) && CPU_COUNT(&allowed)>=3) {
+    int n=0;
+    for (int i=0;i<CPU_SETSIZE;++i) if (CPU_ISSET(i,&allowed) && n++==index) {
+      cpu_set_t chosen;
+      CPU_ZERO(&chosen);
+      CPU_SET(i,&chosen);
+      const int rc=sched_setaffinity(0,sizeof(chosen),&chosen);
+      std::printf("thread=%d cpu=%d affinity_result=%d\n",index,i,rc);
+      break;
+    }
+  }
+#else
+  (void)index;
+#endif
+}
+inline void relax_cpu() {
+#if defined(__x86_64__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  __asm__ volatile("yield");
+#endif
+}
+
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
-void daily_capacity(const Path& dir,std::uint64_t rate) {
+bool daily_capacity(const Path& dir,std::uint64_t rate) {
   using U=std::uint64_t;
   using Clock=std::chrono::steady_clock;
   constexpr U count=200000,depth=32,second=1000000000;
@@ -751,21 +804,36 @@ void daily_capacity(const Path& dir,std::uint64_t rate) {
   assert(group && group->slot_capacity()==500000);
   std::vector<U> arrivals(count),elapsed(count),input(count),accepted(count);
   std::array<Fact,depth> pending{};
-  std::atomic<U> ready{};
+  using Status=runtime::QueueStatusV1;
+  Group::QuoteInbox inbox(count);
+  assert(inbox.bind_consumer()==Status::Ok);
+  std::vector<U> submitted(count),scheduled(count);
+  bool passed=false;
   const auto ns=[](auto t) {return U(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());};
   test::MemoryFixture fixture;
   {
     SimulatedCounterV1 venue(p.scope,depth,count,2*count);
+    struct rusage before{},after{};
+    assert(!getrusage(RUSAGE_SELF,&before));
     auto start=Clock::now()+100ms;
     const auto instant=[&] {return ns(Clock::now()-start);};
     std::thread producer([&] {
+      configure_latency_thread(1);
+      assert(inbox.bind_producer()==Status::Ok);
       for (U i=0;i<count;++i) {
-        const auto target=start+std::chrono::nanoseconds(i*second/rate);
-        std::this_thread::sleep_until(target);
+        auto q=fixture.quote(i+1);
+        scheduled[i]=i*second/rate;
+        const auto target=start+std::chrono::nanoseconds(scheduled[i]);
+#if defined(__linux__)
+        std::this_thread::sleep_until(target-100us);
+#endif
+        while (Clock::now()<target) relax_cpu();
         arrivals[i]=instant();
-        ready.store(i+1,std::memory_order_release);
+        q.exchange_time_ns=q.receive_time_ns=arrivals[i]+1;
+        assert(inbox.try_emplace(q)==Status::Ok);
       }
     });
+    configure_latency_thread(0);
     const auto fill=[&](U i) {
       const auto& order=pending[i%depth];
       Fact report{0,Kind::Fill,order.plan,i+1,i+2,700000+i,900000+i,0,1,99};
@@ -777,21 +845,27 @@ void daily_capacity(const Path& dir,std::uint64_t rate) {
     test::count_owner_allocations=true;
     U peak_queue=0;
     for (U i=0;i<count;++i) {
-      while (ready.load(std::memory_order_acquire)<=i) std::this_thread::yield();
-      peak_queue=std::max(peak_queue,ready.load(std::memory_order_acquire)-i);
-      if (i>=depth) fill(i-depth);
-      auto q=fixture.quote(i+1);
-      q.exchange_time_ns=q.receive_time_ns=arrivals[i]+1;
+      Status status;
+      do { status=group->poll_quote(0,inbox,4096); } while (status==Status::Empty);
+      assert(status==Status::Ok);
+      peak_queue=std::max(peak_queue,U(inbox.pending()));
+      const auto tick=inbox.try_take();
+      assert(tick.status==Status::Ok && tick.value && tick.value->sequence==i+1);
+      const auto& q=*tick.value;
       input[i]=instant();
       assert(group->quote(0,q,input[i]+1,input[i]+1)==Step::Reserved);
       const auto lane=group->order_lane(0,i);
       auto& order=pending[i%depth];
-      assert(lane && group->submit(*lane,instant()+1,order)==Step::Submitted &&
-          venue.record(p.scope,order));
+      assert(lane && group->submit(*lane,instant()+1,order)==Step::Submitted);
+      submitted[i]=instant();
+      assert(venue.record(p.scope,order));
       accepted[i]=instant();
       elapsed[i]=accepted[i]-arrivals[i];
+      // Same order of business events. Drain the oldest eligible report
+      // immediately after D, without waiting for the next independent tick.
+      if (i+1>=depth) fill(i+1-depth);
     }
-    for (U i=count-depth;i<count;++i) fill(i);
+    for (U i=count-depth+1;i<count;++i) fill(i);
     test::count_owner_allocations=false;
     producer.join();
     assert(!test::owner_allocations && !test::owner_deallocations &&
@@ -799,6 +873,32 @@ void daily_capacity(const Path& dir,std::uint64_t rate) {
         venue.position_lots()==std::int64_t(count) && !venue.reserved_lots() &&
         group->position(10,7,99)==std::int64_t(count) && group->account_reserved(10)==0 &&
         group->active_count()==0 && group->generation()==c.group.generation+3);
+    assert(!getrusage(RUSAGE_SELF,&after));
+    std::printf("minor=%ld major=%ld involuntary=%ld maxrss=%ld\n",
+        after.ru_minflt-before.ru_minflt,after.ru_majflt-before.ru_majflt,
+        after.ru_nivcsw-before.ru_nivcsw,after.ru_maxrss);
+    assert(!inbox.pending());
+    const auto stage=[&](const char* name,const auto& from,const auto& to) {
+      std::vector<U> v(count);
+      for (U i=0;i<count;++i) {
+        assert(to[i]>=from[i]);
+        v[i]=to[i]-from[i];
+      }
+      std::sort(v.begin(),v.end());
+      std::printf("stage=%s n=%zu p50_ns=%zu p99_ns=%zu p999_ns=%zu max_ns=%zu over_1ms=%zu\n",
+          name,v.size(),size_t(v[count/2]),size_t(v[count*99/100]),
+          size_t(v[count*999/1000]),size_t(v.back()),
+          size_t(v.end()-std::lower_bound(v.begin(),v.end(),1000000)));
+      return v[count*99/100];
+    };
+    stage("scheduled-A",scheduled,arrivals);
+    stage("AB",arrivals,input);
+    const U core=stage("BC",input,submitted);
+    const U order=stage("AC",arrivals,submitted);
+    stage("CD",submitted,accepted);
+    const U counter=stage("AD",arrivals,accepted);
+    stage("scheduled-D",scheduled,accepted);
+    passed=core<=10000 && order<=50000 && counter<=100000;
     std::sort(elapsed.begin(),elapsed.end());
     const auto peak=[](const auto& values) {
       U best=0,left=0;
@@ -837,6 +937,8 @@ void daily_capacity(const Path& dir,std::uint64_t rate) {
   assert(second_seal && second_seal->cut.attempted==seal->cut.attempted);
   std::printf("verified_rows=%zu seal_ms=%zu replay_and_reseal_ms=%zu\n",
       size_t(seal->cut.attempted),size_t(ns(sealed-end)/1000000),size_t(ns(Clock::now()-sealed)/1000000));
+  std::fflush(stdout);
+  return passed;
 }
 
 void restart(const Path& dir) {
@@ -887,9 +989,10 @@ int main(int argc,char** argv) {
     return 0;
   }
   if (argc==2 && std::string_view(argv[1])=="--daily-capacity") {
-    daily_capacity(root,4000);
+    const bool passed=daily_capacity(root,4000);
     std::filesystem::remove_all(root);
-    return 0;
+    if (!passed) std::fputs("P99 exceeded BC 10us, AC 50us or AD 100us\n",stderr);
+    return passed ? 0 : 1;
   }
   assert(argc==1);
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
