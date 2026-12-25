@@ -6,6 +6,7 @@ namespace gtrader::test {
 
 thread_local bool count_owner_allocations{};
 thread_local bool fail_next_allocation{};
+thread_local std::size_t fail_allocation_at_least{};
 thread_local std::size_t owner_allocations{},owner_deallocations{},owner_allocated_bytes{};
 
 } // namespace gtrader::test
@@ -15,6 +16,11 @@ thread_local std::size_t owner_allocations{},owner_deallocations{},owner_allocat
 // whose matching replacement new has already been inlined differently.
 namespace {
 void* allocate(std::size_t size,std::size_t alignment=0) {
+  auto& threshold=gtrader::test::fail_allocation_at_least;
+  if (threshold && size>=threshold) {
+    threshold=0;
+    throw std::bad_alloc();
+  }
   if (gtrader::test::fail_next_allocation) {
     gtrader::test::fail_next_allocation=false;
     throw std::bad_alloc();

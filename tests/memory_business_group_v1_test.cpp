@@ -36,6 +36,7 @@
 
 namespace gtrader::test {
 extern thread_local bool count_owner_allocations;
+extern thread_local std::size_t fail_allocation_at_least;
 extern thread_local std::size_t owner_allocations,owner_deallocations;
 }
 namespace {
@@ -581,8 +582,24 @@ void exclusive_accounts(const Path& dir) {
   assert(!Group::start(c,dir/"between-owners"));
   assert(!Group::recover(c,copy,dir/"wrong-origin",*seal,dir/"bad-handoff"));
   assert(!Group::start(c,dir/"after-failed-handoff"));
-  auto handoff=Group::recover(c,copy,dir/"exclusive",*seal,dir/"taken");
-  assert(handoff && !Group::start(c,dir/"duplicate-recovery"));
+  // Make the worker's private path copy the only large allocation in
+  // this four-slot recovery. Fail before a filesystem call or thread launch.
+  const Path source=dir/"exclusive";
+  const Path target(std::string(8*1024*1024,'x'));
+  const auto retry=copy;
+  test::fail_allocation_at_least=target.native().size();
+  auto failed=Group::recover(c,copy,source,*seal,target);
+  assert(!test::fail_allocation_at_least && !failed);
+  assert(!Group::start(c,dir/"after-launch-failure"));
+  for (const auto& partition:c.partitions) {
+    auto single=c;
+    single.partitions={partition};
+    assert(!Group::start(single,dir/"partial-after-launch-failure"));
+  }
+  auto handoff=Group::recover(c,retry,source,*seal,dir/"taken");
+  assert(handoff && handoff->account_reserved(10)==8 && handoff->active_count()==1);
+  assert(!Group::recover(c,copy,source,*seal,dir/"twice"));
+  assert(!Group::start(c,dir/"duplicate-recovery"));
   auto reader=Group::reopen(c,dir/"exclusive",*seal,dir/"read-only-account");
   assert(reader && !reader->checkpoint() && reader->finish());
   assert(handoff->finish());
