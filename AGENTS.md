@@ -1,5 +1,7 @@
 # GTraderPlatform 任务入口
 
+> 全项目所有现有及新增功能的性能验收只看 GitHub Actions 托管 Ubuntu Release。macOS、.4、.5 和其他环境仅提供性能诊断，不参与通过或否决。见[统一验收规则](docs/architecture/CURRENT.md#全项目性能验收)。
+
 所有开发、测试、评审和每日增量任务先读[当前架构与派工](docs/architecture/CURRENT.md)，再核对 GitHub [交接总单 #337](https://github.com/spafee/GTraderPlatform/issues/337)、对应子单、最新 main 和开放 PR。旧工作树、旧任务说明、历史验收报告与现行架构冲突时，按现行架构重新划分工作。发现冲突先在交接中注明，不沿旧链路继续提交。
 
 - 唯一交易路径为全内存交易、异步持久化。GRO1、GRO2 外发和专属专项已退役。禁止以可靠性、兼容或性能为由恢复同步存储门禁、重复外发或历史开仓权。

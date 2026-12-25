@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -47,7 +48,14 @@ def verify_shutdown(monitor, evidence, start, suspect, result):
     result.update(off_us=(evidence[0] - start) // 1000)
 
 
-def run(old_program, new_program, broker, guest, case):
+def check_rto(elapsed_ns, detail, enforce):
+    within_budget = elapsed_ns <= 10_000_000_000
+    if enforce:
+        check(within_budget, ("RTO exceeded", elapsed_ns, detail))
+    return within_budget
+
+
+def run(old_program, new_program, broker, guest, case, enforce):
     no_receipt = case.startswith("zero_")
     loss = case in LOSS_CASES
     blocked = case in ("rollback", "corrupt")
@@ -184,7 +192,7 @@ def run(old_program, new_program, broker, guest, case):
                           query=queried - revoked, rebuild_and_reconcile=reconciled - queried,
                           grant=granted - reconciled, first_accept=accepted - granted)
             check(min(phases.values()) >= 0 and sum(phases.values()) == accepted - start, phases)
-            check(accepted - start <= 10_000_000_000, ("first acceptance exceeded RTO", phases))
+            result["accept_rto_met"] = check_rto(accepted - start, phases, enforce)
             result.update(accepted_us=(accepted - start) // 1000, fault_to_accept_ns=accepted - start,
                           phase_ns=phases)
             fill = receive(end)
@@ -202,7 +210,7 @@ def run(old_program, new_program, broker, guest, case):
                 expect(end, "FENCED", 2)
             expect(end, "UNIQUE", 43, 907, "T2", 6)
             elapsed = time.monotonic_ns() - start
-            check(elapsed <= 10_000_000_000, ("RTO exceeded", elapsed))
+            result["ack_rto_met"] = check_rto(elapsed, "ack", enforce)
             # The same sender, receiver and writer must still be usable.
             # A fresh protective cancel uses its own ID, never the stale 91.
             send(new, "PROTECT")
@@ -250,6 +258,10 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or (args.peer and not (args.guest and args.peer_guest)):
         parser.error("positive rounds and both guest launchers required for a two-host run")
+    policy = os.environ.get("GTRADER_ENFORCE_PERFORMANCE", "0")
+    if policy not in ("0", "1"):
+        parser.error("GTRADER_ENFORCE_PERFORMANCE must be 0 or 1")
+    enforce = policy == "1"
     signal.signal(signal.SIGALRM, expired)
     actors = [(args.actor.resolve(strict=True), args.guest)]
     if args.peer:
@@ -266,10 +278,10 @@ def main():
                 signal.alarm(45)
                 try:
                     row = run(program, target, args.broker.resolve(strict=True),
-                              guest if case in LOSS_CASES else None, case)
+                              guest if case in LOSS_CASES else None, case, enforce)
                 finally:
                     signal.alarm(0)
-                print(json.dumps(dict(direction=direction, trial=trial, **row)), flush=True)
+                print(json.dumps(dict(direction=direction, trial=trial, enforce_performance=enforce, **row)), flush=True)
 
 
 if __name__ == "__main__":
