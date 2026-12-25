@@ -1,0 +1,534 @@
+#include "memory_business_internal.hpp"
+#include "counter_cash_v1.hpp"
+#include <gtrader/execution_projection/continuous_trading_v1.hpp>
+#include <algorithm>
+#include <limits>
+
+namespace gtrader::execution_projection {
+using Session=ContinuousTradingV1;
+using U=std::uint64_t;
+using Step=BusinessStepV1;
+using Group=MemoryBusinessGroupV1;
+using Config=BusinessGroupConfigV1;
+
+namespace {
+bool valid(const Config& c,const Session::Permit& grant) {
+  if (runtime::HotPathIoScopeV1::active() || c.partitions.empty() || !grant.term ||
+      !grant.valid_from_ns || grant.scope!=c.group || !grant.day ||
+      grant.day!=c.partitions.front().scope.trading_day || grant.day>UINT32_MAX) return false;
+  return std::ranges::all_of(c.partitions,[&](const auto& p) {
+    return contracts::TradingDayV1{p.reference.calendar.id,p.reference.calendar.revision,
+                                   std::uint32_t(grant.day)}.valid();
+  });
+}
+bool add(U& a,U b) {
+  if (b>UINT64_MAX-a) return false;
+  a+=b;
+  return true;
+}
+bool move_position(std::int64_t& a,std::int64_t b) {
+  if ((b>0 && a>INT64_MAX-b) || (b<0 && a<INT64_MIN-b)) return false;
+  a+=b;
+  return true;
+}
+}
+
+std::optional<Config> Session::successor(const Config& base,U day) try {
+  if (runtime::HotPathIoScopeV1::active() || base.partitions.empty() ||
+      day<base.partitions.front().scope.trading_day || day>UINT32_MAX) return {};
+  Config c=base;
+  U order=0,hold=0,plan=0,extra=0,intent=0,session=c.internal_session;
+  U epoch=0,feed=0;
+  for (const auto& p:base.partitions) {
+    epoch=std::max(epoch,p.scope.epoch);
+    feed=std::max(feed,p.scope.feed_epoch);
+    epoch=std::max(epoch,p.correction_epoch);
+    const U n=p.order_capacity ? p.order_capacity : p.strategy.max_sequence;
+    if (!n || !add(extra,n-1) || p.strategy.intent_id_base>UINT64_MAX-p.strategy.max_sequence)
+      return {};
+    order=std::max(order,p.order);
+    hold=std::max(hold,p.reservation);
+    plan=std::max(plan,p.plan);
+    intent=std::max(intent,p.strategy.intent_id_base+p.strategy.max_sequence);
+    session=std::max(session,p.scope.venue_session_id);
+  }
+  const U window=c.generation_orders ? c.generation_orders : c.active_slots;
+  U total=extra;
+  if (!window || !add(total,c.partitions.size()) || !add(c.group.generation,1+(total-1)/window) ||
+      !add(order,extra) || !add(hold,extra) || !add(plan,extra) || !add(session,1)) return {};
+  if (c.internal_session) {
+    c.internal_session=session;
+    if (!add(session,1) || !add(c.internal_epoch,1)) return {};
+  }
+  // Preserve distinct venue/session relationships and shared feeds.
+  std::map<U,U> sessions,epochs,feeds,corrections;
+  const auto renew=[](auto& table,U& maximum,U& key){
+    auto [it,fresh]=table.try_emplace(key,0);
+    if (fresh) {
+      if (!add(maximum,1)) return false;
+      it->second=maximum;
+    }
+    key=it->second;
+    return true;
+  };
+  for (auto& p:c.partitions) {
+    auto& s=p.scope;
+    if (!add(order,1) || !add(plan,1) || !add(hold,1) ||
+        !renew(epochs,epoch,s.epoch) || !renew(feeds,feed,s.feed_epoch) ||
+        !renew(corrections,epoch,p.correction_epoch)) return {};
+    const auto [entry,fresh]=sessions.try_emplace(s.venue_session_id,session);
+    if (fresh && !add(session,1)) return {};
+    s.venue_session_id=entry->second;
+    p.order=order;
+    p.plan=plan;
+    p.reservation=hold;
+    p.strategy.intent_id_base=intent;
+    if (!add(intent,p.strategy.max_sequence)) return {};
+    s.trading_day=day;
+    p.strategy.source.epoch=s.feed_epoch;
+  }
+  return c;
+} catch (...) { return {}; }
+
+std::unique_ptr<Session> Session::start(Config c,Permit permit,Limits limits,
+    std::span<const Replay::Funding> terms,const std::filesystem::path& path,
+    runtime::JournalCommitIoV1 io) try {
+  business::Budget budget;
+  if (!valid(c,permit) || limits.segments<2 || !limits.consumer ||
+      !limits.max_open_layers || !budget.compute(c) || budget.bytes>limits.bytes ||
+      budget.fills>(limits.bytes-budget.bytes)/sizeof(U)) return {};
+  auto result=std::unique_ptr<Session>(new Session);
+  result->limits_=limits;
+  result->live_.reserve(limits.segments);
+  result->draining_.reserve(limits.segments);
+  result->revoked_.resize(c.partitions.size());
+  auto group=Group::start(c,path,io);
+  if (!group || group->accounts_.size()!=terms.size()) return {};
+  result->capital_.resize(terms.size());
+  for (const auto& f:terms) {
+    const auto index=group->accounts_.find({f.account});
+    if (!index || f.group!=c.group || !f.opening_balance || !f.margin_per_lot ||
+        f.opening_balance>INT64_MAX || result->capital_[*index].terms.account) return {};
+    result->capital_[*index]={f,0,f.opening_balance};
+  }
+  result->positions_.resize(group->instruments_.size());
+  for (const auto& p:c.partitions) {
+    const auto& s=p.scope;
+    if (p.reference.currency!=result->capital_[*group->accounts_.find({s.account_id})].terms.currency)
+      return {};
+    result->positions_[*group->instruments_.find({s.account_id,s.venue_id,s.instrument_id})]=
+        {s.account_id,s.venue_id,s.instrument_id,0};
+  }
+  result->book_=RollingAccountsV1(limits.max_open_layers);
+  result->live_.push_back({std::move(group),permit,{}});
+  result->live_.back().sequence.reserve(budget.fills);
+  if (result->live_.back().sequence.capacity()>(limits.bytes-budget.bytes)/sizeof(U)) return {};
+  result->bytes_=budget.bytes+result->live_.back().sequence.capacity()*sizeof(U);
+  return result;
+} catch (...) { return {}; }
+
+std::unique_ptr<Session::Prepared> Session::prepare(Config c,Permit permit,
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) try {
+  business::Budget budget;
+  if (!valid(c,permit) || !budget.compute(c)) return {};
+  auto next=std::make_unique<Prepared>();
+  next->permit=permit;
+  next->sequence.reserve(budget.fills);
+  next->group.reset(new Group(std::move(c)));
+  if (!next->group->initialize() || !next->group->start_writer(path,io)) return {};
+  return next;
+} catch (...) { return {}; }
+
+bool Session::arm(Prepared& prepared) try {
+  if (runtime::HotPathIoScopeV1::active() || !active().on_owner() || !prepared.group ||
+      !prepared.group->in_process() || next_.group) return false;
+  collect();
+  if (live_.size()+draining_.size()>=limits_.segments ||
+      prepared.group->planned_bytes_>limits_.bytes-bytes_ ||
+      prepared.sequence.capacity()>(limits_.bytes-bytes_-prepared.group->planned_bytes_)/sizeof(U) ||
+      prepared.permit.term<=last_term_ || prepared.permit.term<=live_.back().permit.term || prepared.permit.valid_from_ns<=now_ ||
+      prepared.permit.valid_from_ns<=live_.back().permit.valid_from_ns) return false;
+  auto expected=successor(active().history_->config,prepared.permit.day);
+  const auto& candidate=prepared.group->history_->config;
+  if (!expected || candidate.partitions.size()!=expected->partitions.size()) return false;
+  for (U i=0;i<candidate.partitions.size();++i) {
+    auto& approval=expected->partitions[i].promotion;
+    if (!approval) continue;
+    const auto& renewed=candidate.partitions[i].promotion;
+    if (!renewed || renewed->manifest.generation<=approval->manifest.generation ||
+        renewed->approval_digest==approval->approval_digest) return false;
+    approval=renewed;
+  }
+  if (*expected!=candidate) return false;
+  next_={std::move(prepared.group),prepared.permit,std::move(prepared.sequence)};
+  next_.group->owner_=std::this_thread::get_id();
+  // Prepared is private, has never processed a turn and holds no grant.
+  for (const auto& lane:next_.group->lanes_) lane->oms.owner_=next_.group->owner_;
+  last_term_=prepared.permit.term;
+  bytes_+=next_.group->planned_bytes_+next_.sequence.capacity()*sizeof(U);
+  return true;
+} catch (...) { return false; }
+
+void Session::poll_drains() {
+  if (!runtime::HotPathIoScopeV1::active() && active().on_owner()) collect();
+}
+
+void Session::collect() {
+  using State=runtime::AsyncArchiveWorkerV1::State;
+  std::erase_if(draining_,[this](const auto& g){
+    const auto state=g->archive_progress().local.state;
+    if (state!=State::Failed && state!=State::Drained) return false;
+    bytes_-=g->planned_bytes_;
+    return true;
+  });
+}
+void Session::drain(std::shared_ptr<Group>& group) {
+  (void)group->request_archive_stop();
+  draining_.push_back(std::move(group));
+}
+
+bool Session::disarm(U now) {
+  if (runtime::HotPathIoScopeV1::active() || !tick(now) || !next_.group ||
+      now>=next_.permit.valid_from_ns) return false;
+  bytes_-=next_.sequence.capacity()*sizeof(U);
+  drain(next_.group);
+  next_={};
+  return true;
+}
+
+bool Session::tick(U now) {
+  if (!active().on_owner() || !now || now<now_) return false;
+  now_=now;
+  return true;
+}
+
+bool Session::safe() const {
+  return !isolated_ && std::ranges::none_of(live_,[](const auto& s){return s.group->isolated_.load();});
+}
+
+bool Session::advance(U now) {
+  if (!tick(now) || !safe() || !next_.group || now<next_.permit.valid_from_ns) return false;
+  auto& previous=*live_.back().group;
+  // Give an idle segment an auditable final record, without revoking the successor.
+  if (previous.history_->rows.empty() && previous.revoke(0,now)!=Step::Revoked) return false;
+  // Both groups were constructed ahead of time. No registry release, heap
+  // operation, thread creation, join or I/O at the boundary.
+  next_.group->reservation_=std::move(previous.reservation_);
+  live_.push_back(std::move(next_));
+  return true;
+}
+
+Group* Session::find(U segment) const {
+  if (!active().on_owner()) return nullptr;
+  for (const auto& s:live_) if (s.permit.scope.generation==segment) return s.group.get();
+  return nullptr;
+}
+
+Step Session::record(Step result) {
+  if (result==Step::Isolated) isolated_=true;
+  if (result==Step::Refused && denials_<UINT64_MAX) ++denials_;
+  return result;
+}
+
+std::optional<Session::Status> Session::status(U binding) const {
+  const auto& g=active();
+  const auto cap=g.capacity(binding);
+  if (!cap) return {};
+  U used=0;
+  for (const auto& s:live_) if (!add(used,s.group->active_count())) return {};
+  if (used>cap->slot_limit) return {};
+  return Status{live_.back().permit.day,g.history_->config.group.generation,
+      live_.back().permit.term,live_.size(),used,cap->slot_limit-used,bytes_,
+      cap->order_limit-cap->issued,cap->quote_limit-cap->observed,cap->row_limit-cap->published_rows,
+      live_.front().permit.scope.generation,denials_,bool(next_.group),!safe()};
+}
+
+std::optional<Session::Exposure> Session::exposure(U account) const {
+  if (!active().on_owner()) return {};
+  const auto index=active().accounts_.find({account});
+  if (!index) return {};
+  const auto& a=capital_[*index];
+  U held=0;
+  for (const auto& s:live_) if (!add(held,s.group->reserved_[*index])) return {};
+  const auto cash=detail::counter_cash({a.base_available,a.terms.margin_per_lot,a.terms.fee_per_lot},
+      a.filled,held,detail::PendingFees::ReserveWorking);
+  if (!cash) return {};
+  return Exposure{held,a.filled,cash->commission,cash->used,cash->frozen,
+                  cash->frozen_commission,cash->available};
+}
+
+std::optional<std::int64_t> Session::position(U a,U venue,U instrument) const {
+  if (!active().on_owner()) return {};
+  const auto index=active().instruments_.find({a,venue,instrument});
+  if (!index) return {};
+  auto value=positions_[*index].carried;
+  for (const auto& s:live_) if (!move_position(value,s.group->positions_[*index])) return {};
+  return value;
+}
+
+Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U evaluated,
+                    U now,Handle& out,const strategy_sim::CommonQuoteSignalEvidenceV1* proof) {
+  out={};
+  if (!tick(now)) return Step::Refused;
+  if (!safe()) return Step::Isolated;
+  if (binding>=revoked_.size() || revoked_[binding]) return record(Step::Refused);
+  if (next_.group && now>=next_.permit.valid_from_ns && !advance(now)) return record(Step::Refused);
+  auto& s=live_.back();
+  const auto& p=s.group->history_->config.partitions[binding];
+  const auto state=status(binding);
+  const auto cash=exposure(p.scope.account_id);
+  if (!state || q.exchange_time_ns<s.permit.valid_from_ns ||
+      q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
+  const auto& terms=capital_[s.group->lanes_[binding]->account].terms;
+  const bool observe=!cash || !state->available_slots || cash->held>p.limit ||
+      p.strategy.lots>p.limit-cash->held ||
+      !detail::counter_cash({cash->available,terms.margin_per_lot,terms.fee_per_lot},
+                            0,p.strategy.lots,detail::PendingFees::ReserveWorking);
+  const auto step=s.group->evaluate_quote(binding,q,evaluated,now,proof,observe);
+  if (observe && step==Step::Observed && denials_<UINT64_MAX) ++denials_;
+  if (step==Step::Reserved) {
+    auto& root=*s.group->lanes_[binding];
+    const auto lane=s.group->order_lane(binding,root.opened-1);
+    if (!lane) return record(Step::Isolated);
+    out={s.permit.scope.generation,s.group->lanes_[*lane]->order};
+  }
+  return record(step);
+}
+
+Step Session::submit(Handle h,U now,Fact& out) {
+  out={};
+  if (!tick(now)) return Step::Refused;
+  if (next_.group && now>=next_.permit.valid_from_ns && !advance(now)) return record(Step::Refused);
+  auto* g=find(h.segment);
+  if (!safe() || g!=&active() || now<live_.back().permit.valid_from_ns) return record(Step::Refused);
+  const auto lane=g->find_order(h.order);
+  if (!lane || !exposure(g->lanes_[*lane]->cfg.scope.account_id) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
+  return record(g->submit(*lane,now,out));
+}
+
+template<class Action>
+Step Session::change(Handle h,U now,Action action) {
+  if (!tick(now)) return Step::Refused;
+  auto* g=find(h.segment);
+  if (!g) return record(Step::Refused);
+  const auto lane=g->find_order(h.order);
+  if (!lane) return record(Step::Refused);
+  const auto& p=*g->lanes_[*lane];
+  const auto before=p.view.internal+p.view.external;
+  const auto step=action(*g,*lane);
+  auto& filled=capital_[p.account].filled;
+  if (before>filled) return record(Step::Isolated);
+  filled-=before;
+  if (!add(filled,p.view.internal+p.view.external)) return record(Step::Isolated);
+  if (step==Step::Reported && p.view.external+p.view.internal>before) {
+    for (auto& s:live_) if (s.group.get()==g) {
+      if (s.sequence.size()>=s.sequence.capacity() || sequence_==UINT64_MAX)
+        return record(Step::Isolated);
+      s.sequence.push_back(++sequence_);
+    }
+  }
+  return record(step);
+}
+
+Step Session::confirm(Handle buy,Handle sell,const InternalPairV1& pair,U now) {
+  if (!tick(now)) return Step::Refused;
+  if (next_.group && now>=next_.permit.valid_from_ns && !advance(now)) return record(Step::Refused);
+  auto& s=live_.back();
+  if (!safe() || find(buy.segment)!=s.group.get() || buy.segment!=sell.segment)
+    return record(Step::Refused);
+  const auto a=s.group->find_order(buy.order),b=s.group->find_order(sell.order);
+  if (!a || !b || !exposure(s.group->lanes_[*a]->cfg.scope.account_id) ||
+      !exposure(s.group->lanes_[*b]->cfg.scope.account_id) || revoked_[s.group->lanes_[*a]->root] || revoked_[s.group->lanes_[*b]->root])
+    return record(Step::Refused);
+  if (sequence_>UINT64_MAX-2) return record(Step::Refused);
+  // The existing canonical id field is unused on Pair and Report. Pin
+  // economic order there, including ties in the business clock.
+  Group::Event event{business::Op::Pair,*a,now,*b,sequence_+1};
+  event.pair=pair;
+  const auto result=s.group->turn(event);
+  if (result==Step::Matched) {
+    if (s.sequence.capacity()-s.sequence.size()<2 || sequence_>UINT64_MAX-2)
+      return record(Step::Isolated);
+    for (const auto lane:{*a,*b}) {
+      s.sequence.push_back(++sequence_);
+      if (!add(capital_[s.group->lanes_[lane]->account].filled,pair.lots)) return record(Step::Isolated);
+    }
+  }
+  return record(result);
+}
+
+Step Session::withdraw(Handle h,U now) {
+  return change(h,now,[&](Group& g,U lane){return g.withdraw(lane,now);});
+}
+Step Session::cancel(Handle h,U request,U now,Fact& out) {
+  out={};
+  return change(h,now,[&](Group& g,U lane){return g.cancel(lane,request,now,out);});
+}
+Step Session::report(Handle h,const MemoryScopeV1& scope,const Fact& fact,U now) {
+  return change(h,now,[&](Group& g,U lane) {
+    if (g.lanes_[lane]->cfg.scope!=scope) return Step::Refused;
+    Group::Event event{business::Op::Report,lane,now};
+    event.fact=fact;
+    if (fact.kind==MemoryRouteKindV1::Fill) {
+      if (sequence_==UINT64_MAX) return Step::Isolated;
+      event.id=sequence_+1;
+    }
+    return g.turn(event);
+  });
+}
+Step Session::correct(Handle h,const execution::ExecutionCorrectionV2& correction,U now) {
+  return change(h,now,[&](Group& g,U lane){return g.correct(lane,correction,now);});
+}
+Step Session::revoke(U binding,U now) {
+  if (!tick(now) || binding>=revoked_.size()) return Step::Refused;
+  revoked_[binding]=1;
+  return record(live_.back().group->revoke(binding,now));
+}
+
+std::optional<Session::Source> Session::source(U segment) const {
+  if (runtime::HotPathIoScopeV1::active() || !active().on_owner()) return {};
+  for (const auto& s:live_) if (s.permit.scope.generation==segment) return Source{s.group};
+  return {};
+}
+std::optional<runtime::ReplaySealV1> Session::Source::copy(
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const {
+  return group_->copy_prefix(path,io);
+}
+Group::ArchiveProgress Session::Source::progress() const { return group_->archive_progress(); }
+std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  const auto snapshot=status(binding);
+  if (!snapshot) return {};
+  Monitor m{*snapshot,0,0,0,0,draining_.size(),
+      limits_.segments-live_.size()-draining_.size()-bool(next_.group),
+      limits_.bytes-bytes_,Alarm::Healthy};
+  for (const auto& s:live_) {
+    const auto p=s.group->archive_progress();
+    if (!p.attempt || p.local.confirmed>p.published ||
+        !add(m.published,p.published) || !add(m.confirmed,p.local.confirmed)) return {};
+    if (p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed) ++m.failed_writers;
+  }
+  m.backlog=m.published-m.confirmed;
+  if (m.state.isolated) m.alarm=Alarm::Isolated;
+  else if (m.failed_writers) m.alarm=Alarm::Failed;
+  else if (!m.state.available_slots || !m.state.remaining_orders ||
+           !m.state.remaining_quotes || !m.state.remaining_rows) m.alarm=Alarm::Exhausted;
+  else if (!m.state.armed && (!m.free_segments || !m.free_bytes)) m.alarm=Alarm::Exhausted;
+  else if (m.backlog>warn_rows) m.alarm=Alarm::Lagging;
+  return m;
+}
+
+bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
+    U published_through,const std::filesystem::path& fresh) try {
+  if (runtime::HotPathIoScopeV1::active() || !active().on_owner() || !safe() ||
+      fresh.empty() || prefix==fresh || segment==live_.back().permit.scope.generation) return false;
+  collect();
+  if (live_.size()+draining_.size()+bool(next_.group)>=limits_.segments) return false;
+  for (auto& s:live_) {
+    if (s.permit.scope.generation!=segment) continue;
+    auto& g=*s.group;
+    if (s.group.use_count()!=1 || g.archive_progress().published!=published_through ||
+        seal.cut.attempted>published_through || g.planned_bytes_>limits_.bytes-bytes_) return false;
+    // A recovered group cannot release unsent reservations. Withdraw those
+    // explicitly on the still-authoritative owner before attempting repair.
+    for (const auto& lane:g.lanes_)
+      if (!lane->view.sent && lane->prior_reserved) return false;
+    auto restored=std::shared_ptr<Group>(new Group(g.history_->config));
+    if (!restored->restore(prefix,seal,g.history_.get()) ||
+        restored->reserved_!=g.reserved_ || restored->positions_!=g.positions_ ||
+        restored->active_count()!=g.active_count()) return false;
+    U index=0;
+    for (U i=0;i<restored->history_->rows.size();++i) {
+      const auto e=Group::Event::decode(restored->history_->rows[i].input);
+      if (e.op==business::Op::Pair ||
+          (e.op==business::Op::Report && e.fact.kind==MemoryRouteKindV1::Fill)) {
+        if (index==s.sequence.size() || s.sequence[index++]!=e.id) return false;
+        if (e.op==business::Op::Pair &&
+            (index==s.sequence.size() || s.sequence[index++]!=e.id+1)) return false;
+      }
+    }
+    if (index!=s.sequence.size() || !restored->start_writer(fresh,{})) return false;
+    bytes_+=restored->planned_bytes_;
+    drain(s.group);
+    s.group.swap(restored);
+    return true;
+  }
+  return false;
+} catch (...) { return false; }
+
+bool Session::retry(U segment,const std::filesystem::path& fresh) {
+  auto* g=find(segment);
+  return g && g->restart_archive(fresh);
+}
+
+bool Session::retire(const MemorySettlementDeliveryV1& delivery,U through,
+                     std::span<const RollingAccountsV1::Mark> marks) {
+  const auto* one=&delivery;
+  return retire({&one,1},through,marks);
+}
+bool Session::retire(std::span<const MemorySettlementDeliveryV1* const> receipts,U through,
+                     std::span<const RollingAccountsV1::Mark> marks) try {
+  if (runtime::HotPathIoScopeV1::active() || !active().on_owner() || !safe() ||
+      receipts.empty() || receipts.size()>=live_.size() ||
+      live_[receipts.size()-1].permit.scope.generation!=through) return false;
+  auto cash=capital_;
+  auto positions=positions_;
+  auto book=book_;
+  std::vector<const Replay::Projection*> cuts;
+  std::vector<std::pair<U,U>> order;
+  U released=0;
+  for (U i=0;i<receipts.size();++i) {
+    const auto* receipt=receipts[i];
+    const auto& s=live_[i];
+    const auto& g=*s.group;
+    if (!receipt || receipt->status()!=MemorySettlementDeliveryV1::Status::Confirmed ||
+        !receipt->projection() || receipt->key().consumer!=limits_.consumer ||
+        receipt->key().scope!=s.permit.scope || g.active_count() || s.group.use_count()!=1)
+      return false;
+    const auto& history=receipt->prefix_.source_;
+    if (!history || history->config!=g.history_->config ||
+        history->rows.size()!=g.history_->rows.size()) return false;
+    for (U row=0;row<history->rows.size();++row)
+      if (history->rows[row]!=g.history_->rows[row]) return false;
+    const auto& p=*receipt->projection();
+    if (s.sequence.size()!=p.cut->lines.size()) return false;
+    for (const auto& a:p.cut->accounts) {
+      auto& c=cash[*g.accounts_.find({a.terms.account})];
+      if (a.cash.working_lots || a.cash.filled_lots>c.filled ||
+          a.terms.opening_balance!=c.terms.opening_balance ||
+          a.terms.margin_per_lot!=c.terms.margin_per_lot ||
+          a.terms.fee_per_lot!=c.terms.fee_per_lot) return false;
+      c.filled-=a.cash.filled_lots;
+    }
+    for (U k=0;k<positions.size();++k)
+      if (!move_position(positions[k].carried,g.positions_[k])) return false;
+    for (U j=0;j<s.sequence.size();++j) order.emplace_back(i,j);
+    cuts.push_back(&p);
+    released+=s.sequence.capacity()*sizeof(U);
+  }
+  const auto sequence=[&](auto entry){return live_[entry.first].sequence[entry.second];};
+  std::ranges::sort(order,{},sequence);
+  if (!order.empty())
+    for (U i=receipts.size();i<live_.size();++i)
+      if (!live_[i].sequence.empty() && live_[i].sequence.front()<=sequence(order.back())) return false;
+  for (const auto& partition:active().history_->config.partitions)
+    if (std::ranges::none_of(marks,[&](const auto& mark){
+      return mark.instrument==partition.reference.instrument;
+    })) return false;
+  if (!book.apply_ordered(cuts,marks,order)) return false;
+  for (const auto& p:positions)
+    if (book.position(p.account,p.venue,p.instrument)!=p.carried) return false;
+  for (auto& c:cash) {
+    const auto& a=book.accounts().at(c.terms.account);
+    c.base_available=a.available>0 ? U(a.available) : 0;
+  }
+  book_=std::move(book);
+  capital_.swap(cash);
+  positions_.swap(positions);
+  bytes_-=released;
+  for (U i=0;i<receipts.size();++i)
+    drain(live_[i].group);
+  live_.erase(live_.begin(),live_.begin()+receipts.size());
+  return true;
+} catch (...) { return false; }
+} // namespace gtrader::execution_projection

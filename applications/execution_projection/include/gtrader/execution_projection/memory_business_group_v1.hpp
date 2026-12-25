@@ -77,6 +77,7 @@ enum class BusinessStepV1 {
 // A single owner serializes turns across partitions. Only submit/cancel
 // can return a new simulated Gateway request. No request escapes replay.
 class MemoryBusinessGroupV1 final {
+  friend class ContinuousTradingV1;
   using Word=std::uint64_t;
   using Step=BusinessStepV1;
   using Fact=MemoryRouteFactV1;
@@ -148,6 +149,7 @@ class MemoryBusinessGroupV1 final {
   bool initialize();
   bool restore(const std::filesystem::path&,const runtime::ReplaySealV1&,const History*);
   bool in_process() const noexcept;
+  Step evaluate_quote(Word,const Quote&,Word,Word,const Evidence*,bool observe_only);
   bool on_owner() const noexcept;
   Step turn(const Event&,Fact* output=nullptr);
   Step transition(const Event&,Fact&);
@@ -328,6 +330,7 @@ public:
   [[nodiscard]] bool can_resume(const BusinessGroupConfigV1&) const;
   // A retained, immutable history only. No orders or sending authority.
   class Prefix {
+    friend class ContinuousTradingV1;
     friend class Replay;
     std::shared_ptr<const History> source_;
   };

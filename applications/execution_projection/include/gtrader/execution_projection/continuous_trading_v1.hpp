@@ -1,0 +1,130 @@
+#pragma once
+#include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
+#include <gtrader/execution_projection/rolling_accounts_v1.hpp>
+
+namespace gtrader::execution_projection {
+
+// One owner, bounded live segments. Only the trusted controller can arm
+// a fresh scope. Quotes, archives and callbacks cannot issue permits.
+class ContinuousTradingV1 final {
+  using U=std::uint64_t;
+  using Group=MemoryBusinessGroupV1;
+  using Replay=Group::Replay;
+  using Step=BusinessStepV1;
+  using Fact=MemoryRouteFactV1;
+public:
+  struct Handle {
+    U segment,order;
+    bool operator==(const Handle&) const=default;
+  };
+  struct Permit {
+    runtime::ReplayScopeV1 scope;
+    U day,term,valid_from_ns;
+  };
+  struct Limits {
+    U segments,bytes,consumer,max_open_layers;
+  };
+  struct Status {
+    U day,segment,term,live_segments,active,available_slots,planned_bytes;
+    U remaining_orders,remaining_quotes,remaining_rows,oldest,denials;
+    bool armed,isolated;
+  };
+  struct Exposure {
+    U held,filled,commission,used_margin,frozen_margin,frozen_fees,available;
+  };
+  struct Prepared {
+  private:
+    friend class ContinuousTradingV1;
+    std::unique_ptr<Group> group;
+    Permit permit{};
+    std::vector<U> sequence;
+  };
+  // An opaque pin for the cold worker. No order entry through this handle.
+  class Source {
+    friend class ContinuousTradingV1;
+    std::shared_ptr<Group> group_;
+    explicit Source(std::shared_ptr<Group> g):group_(std::move(g)) {}
+  public:
+    [[nodiscard]] std::optional<runtime::ReplaySealV1> copy(
+        const std::filesystem::path& path,runtime::JournalCommitIoV1 io={}) const;
+    [[nodiscard]] Group::ArchiveProgress progress() const;
+  };
+  static std::unique_ptr<ContinuousTradingV1> start(BusinessGroupConfigV1,Permit,
+      Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
+      runtime::JournalCommitIoV1 io={});
+  // Generate non-overlapping identity ranges. A controller must separately
+  // approve the resulting source epochs, receiver sessions and time barrier.
+  static std::optional<BusinessGroupConfigV1> successor(const BusinessGroupConfigV1&,U day);
+  static std::unique_ptr<Prepared> prepare(BusinessGroupConfigV1,Permit,
+      const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
+  bool arm(Prepared&);
+  bool disarm(U now);
+  [[nodiscard]] bool advance(U now);
+  [[nodiscard]] Step quote(U binding,const strategy_sim::NormalizedTopOfBookV1&,
+      U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr);
+  [[nodiscard]] Step submit(Handle,U now,Fact&);
+  [[nodiscard]] Step confirm(Handle,Handle,const InternalPairV1&,U now);
+  [[nodiscard]] Step withdraw(Handle,U now);
+  [[nodiscard]] Step cancel(Handle,U request,U now,Fact&);
+  [[nodiscard]] Step report(Handle,const MemoryScopeV1&,const Fact&,U now);
+  [[nodiscard]] Step correct(Handle,const execution::ExecutionCorrectionV2&,U now);
+  [[nodiscard]] Step revoke(U binding,U now);
+  [[nodiscard]] std::optional<Status> status(U binding) const;
+  [[nodiscard]] std::optional<Exposure> exposure(U account) const;
+  [[nodiscard]] std::optional<std::int64_t> position(U account,U venue,U instrument) const;
+  [[nodiscard]] std::optional<Source> source(U segment) const;
+  enum class Alarm { Healthy, Lagging, Failed, Isolated, Exhausted };
+  struct Monitor {
+    Status state;
+    U published,confirmed,backlog,failed_writers;
+    U draining,free_segments,free_bytes;
+    Alarm alarm;
+  };
+  // Cold maintenance only. Reclaim writers which have already stopped.
+  void poll_drains();
+  [[nodiscard]] std::optional<Monitor> monitor(U binding,U warn_rows) const;
+  // Rebuild a retained predecessor from an independent prefix and the
+  // complete in-memory tail. Never reopen dispatch or touch a live grant.
+  bool rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
+               U published_through,const std::filesystem::path& fresh);
+  bool retry(U segment,const std::filesystem::path& fresh);
+  // Cold boundary. Only the oldest retired, fully settled segment may leave
+  // memory after independent finality and byte-exact history comparison.
+  [[nodiscard]] bool retire(const MemorySettlementDeliveryV1&,U final_through,
+                             std::span<const RollingAccountsV1::Mark>);
+  [[nodiscard]] bool retire(std::span<const MemorySettlementDeliveryV1* const>,U final_through,
+                             std::span<const RollingAccountsV1::Mark>);
+  [[nodiscard]] const RollingAccountsV1& settled() const noexcept { return book_; }
+private:
+  struct Segment {
+    std::shared_ptr<Group> group;
+    Permit permit{};
+    std::vector<U> sequence;
+  };
+  struct Capital {
+    Replay::Funding terms;
+    U filled{},base_available{};
+  };
+  struct Position { U account,venue,instrument; std::int64_t carried; };
+  Limits limits_{};
+  std::vector<Segment> live_;
+  Segment next_;
+  // Stopped writers remain charged until their final I/O finishes.
+  std::vector<std::shared_ptr<Group>> draining_;
+  void collect();
+  void drain(std::shared_ptr<Group>&);
+  std::vector<Capital> capital_;
+  std::vector<Position> positions_;
+  std::vector<unsigned char> revoked_;
+  RollingAccountsV1 book_;
+  U last_term_{},bytes_{},now_{},denials_{},sequence_{};
+  bool isolated_{};
+  ContinuousTradingV1()=default;
+  const Group& active() const { return *live_.back().group; }
+  Group* find(U) const;
+  bool tick(U);
+  bool safe() const;
+  Step record(Step);
+  template<class Action> Step change(Handle,U,Action);
+};
+}

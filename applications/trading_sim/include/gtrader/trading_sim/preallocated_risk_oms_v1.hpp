@@ -16,6 +16,7 @@
 namespace gtrader::execution_projection {
 class InMemoryExecutionV1;
 class MemoryBusinessGroupV1;
+class ContinuousTradingV1;
 }
 
 namespace gtrader::trading_sim {
@@ -189,6 +190,7 @@ class PreallocatedRiskOmsV1 {
   runtime::FixedIndexV1<4> execution_index_,trade_event_index_,
       cancel_ack_index_,cancel_event_index_,correction_index_;
   runtime::FixedIndexV1<5> correction_source_index_;
+  friend class gtrader::execution_projection::ContinuousTradingV1;
   std::thread::id owner_{};
   const std::uint64_t instance_;
   std::uint64_t generation_{1},next_token_{1},first_token_{1};

@@ -2,6 +2,8 @@
 
 > 全项目所有现有及新增功能的性能验收只看 GitHub Actions 托管 Ubuntu Release。macOS、.4、.5 和其他环境仅提供性能诊断，不参与通过或否决。见[统一验收规则](docs/architecture/CURRENT.md#全项目性能验收)。
 
+> [ADR 0040](docs/architecture/ADR-0040-CONTINUOUS-TRADING.md) 统一跨日交易、分段回收和资金结转。本轮 8、9 为监控与并行评估，原 8–10 项等 Linux 环境另验。
+
 > [ADR 0039](docs/architecture/ADR-0039-MEMORY-CONVERGENCE.md) 规定归档进度、历史兼容隔离及双平台功能与 Ubuntu 性能验收。
 
 > [ADR 0038](docs/architecture/ADR-0038-ORDER-CAPACITY.md) 更新容量约束，默认 50 万个活跃槽位。旧的固定事件上限已取消。

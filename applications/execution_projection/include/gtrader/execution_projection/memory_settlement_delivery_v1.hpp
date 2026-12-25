@@ -9,6 +9,7 @@ namespace gtrader::execution_projection {
 // Offline downstream snapshot contract. No storage, retries or endpoints on
 // the owner. Consumer storage and authentication are external responsibilities.
 class MemorySettlementDeliveryV1 final {
+  friend class ContinuousTradingV1;
   using Word=std::uint64_t;
   using Replay=MemoryBusinessGroupV1::Replay;
 public:

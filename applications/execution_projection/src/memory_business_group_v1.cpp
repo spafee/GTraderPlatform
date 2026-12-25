@@ -455,6 +455,10 @@ void Group::warm_next(Word strategy) noexcept {
 }
 
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
+  return evaluate_quote(i,q,evaluated,now,proof,false);
+}
+Step Group::evaluate_quote(Word i,const Quote& q,Word evaluated,Word now,
+                           const Evidence* proof,bool observe_only) {
   if (!on_owner() || i>=strategies_) return Step::Refused;
   if (isolated_) return Step::Isolated;
   const auto& root=*lanes_[i];
@@ -466,6 +470,9 @@ Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* 
   if (bool(proof)!=bool(cfg.promotion &&
       runtime::plugin_rollout_selects_v1(cfg.promotion->manifest,q.sequence))) return Step::Refused;
   Event e{Op::Quote,root.opened ? root.extra+root.opened-1 : i,now};
+  // The outer owner may withhold capacity. Persist that decision so replay
+  // advances the input stream without synthesizing an order.
+  e.id=observe_only;
   e.book=q;
   e.evaluated=evaluated;
   if (proof) {
@@ -667,7 +674,8 @@ Step Group::transition(const Event& e,Fact& out) {
     if (!selected) return Step::Observed;
     decision=strategy_sim::derive_promoted_quote_decision_v1(c.strategy,q,decision,e.signal);
   }
-  if (decision.status==Q::NoSignal) return Step::Observed;
+  if (e.id>1) return Step::Isolated;
+  if (e.id || decision.status==Q::NoSignal) return Step::Observed;
   if (!decision.intent) return Step::Isolated;
   const U held=reserved_[l.account];
   if (held>c.limit || c.strategy.lots>c.limit-held) return Step::Observed;

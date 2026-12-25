@@ -9,6 +9,7 @@ applications/execution_ingress/include/gtrader/execution/ingress_stream_v1.hpp
 applications/execution_ingress/include/gtrader/execution/trade_report_message_v1.hpp
 applications/execution_ingress/src/trade_report_message_v1.cpp
 applications/execution_projection/include/gtrader/execution_projection/async_memory_writer_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/continuous_trading_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_parent_allocation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_recovery_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_strategy_directory_v1.hpp
@@ -24,10 +25,12 @@ applications/execution_projection/include/gtrader/execution_projection/memory_se
 applications/execution_projection/include/gtrader/execution_projection/memory_sidecar_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/order_carry_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/protected_backlog_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/rolling_accounts_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/simulated_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/system_config_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/window_guard_v1.hpp
 applications/execution_projection/src/async_memory_writer_v1.cpp
+applications/execution_projection/src/continuous_trading_v1.cpp
 applications/execution_projection/src/counter_cash_v1.hpp
 applications/execution_projection/src/counter_parent_allocation_v1.cpp
 applications/execution_projection/src/counter_recovery_v1.cpp
@@ -73,6 +76,7 @@ schemas/include/gtrader/contracts/external_cancel_v1.hpp
 schemas/include/gtrader/contracts/market_reference_v1.hpp
 tests/async_memory_writer_v1_test.cpp
 tests/compact_quote_history_v1_test.cpp
+tests/continuous_trading_v1_test.cpp
 tests/counter_allocation_takeover_v1_test.py
 tests/counter_cold_takeover_v1.cpp
 tests/counter_cold_takeover_v1_test.py
@@ -96,12 +100,14 @@ tests/leased_counter_v1_test.cpp
 tests/memory_business_dependencies.cmake
 tests/memory_business_group_v1_test.cpp
 tests/memory_business_trace_v1_test.cpp
+tests/memory_depth_v1_test.cpp
 tests/memory_gateway_restart_v1_test.cpp
 tests/memory_gateway_v1_test.cpp
 tests/memory_generation_v1_test.cpp
 tests/memory_index_v1_test.cpp
 tests/memory_inner_index_v1_test.cpp
 tests/memory_order_carry_v1_test.cpp
+tests/memory_parallel_v1_test.cpp
 tests/memory_reports_stall_v1_test.cpp
 tests/memory_reports_v1_test.cpp
 tests/memory_scale_v1_test.cpp
@@ -112,6 +118,7 @@ tests/memory_slot_handoff_v1_test.cpp
 tests/memory_thread_io.hpp
 tests/protected_backlog_v1_test.cpp
 tests/quote_capacity_v1_test.cpp
+tests/rolling_accounts_v1_test.cpp
 tests/sidecar_sync_parser_test.py
 tests/simulated_counter_v1_test.cpp
 tests/simulated_epoch_fence_v1_test.cpp
