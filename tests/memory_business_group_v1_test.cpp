@@ -27,6 +27,7 @@
 #include <sched.h>
 #endif
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <semaphore>
 #include <unistd.h>
@@ -2097,11 +2098,11 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   if constexpr (Mixed) assert(group->start_replica(dir/"daily-replica"));
   std::optional<runtime::ReplaySealV1> prefix;
   std::thread monitor;
+  Clock::time_point start{},released{},copied{};
   U target=0,mirror_cut=0,primary_peak=0,mirror_peak=0,catchup_ns=0,confirmed=0;
   if (lag) monitor=std::thread([&] {
     assert(stalled.reached.try_acquire_for(120s));
     const auto deadline=Clock::now()+120s;
-    Clock::time_point released{};
     std::thread copier;
     // Sample on a cold thread. Measure catch-up to a fixed release cut,
     // independent of the moving publication cursor and copy duration.
@@ -2118,7 +2119,10 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         mirror_cut=m->local.confirmed;
         released=Clock::now();
         stalled.go.release();
-        copier=std::thread([&] { prefix=group->copy_prefix(dir/"daily-prefix"); });
+        copier=std::thread([&] {
+          prefix=group->copy_prefix(dir/"daily-prefix");
+          copied=Clock::now();
+        });
       }
       if (target && p.local.confirmed>=target) {
         confirmed=p.local.confirmed;
@@ -2161,7 +2165,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     struct rusage before{},after{};
     assert(!getrusage(RUSAGE_SELF,&before));
-    auto start=Clock::now()+100ms;
+    start=Clock::now()+100ms;
     const auto instant=[&] {return ns(Clock::now()-start);};
     std::thread producer([&] {
       configure_latency_thread(1);
@@ -2593,6 +2597,21 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     assert(orders.front().account!=orders.back().account && !image->reconcile(proof).complete);
     std::printf("verified_accounts=%zu verified_positions=%zu verified_orders=%zu verified_receipts=%zu\n",
         cash.size(),positions.size(),orders.size(),reversed.size());
+  }
+  // Optional offline timeline. Nothing here runs during the measured
+  // window. The preceding fill completes after D, starting at order 32.
+  if (!close && std::getenv("GTRADER_QUEUE_TIMELINE")) {
+    std::printf("queue_clock %zu %zu %zu %zu\n",size_t(ns(start.time_since_epoch())),
+        size_t(lag ? ns(released-start) : 0),size_t(lag ? ns(copied-start) : 0),size_t(catchup_ns));
+    for (U i=0;i<count;++i) {
+      const U previous=i ? accepted[i-1] : 0;
+      const U ready=i>=depth ? reported[i-depth] : previous;
+      assert(previous<=ready && ready<=input[i] && arrivals[i]<=input[i]);
+      if (input[i]-arrivals[i]<1000000) continue;
+      std::printf("queue_tail %zu %zu %zu %zu %zu %zu %zu\n",size_t(i),size_t(arrivals[i]),
+          size_t(input[i]),size_t(accepted[i]),size_t(i ? input[i-1] : 0),
+          size_t(previous),size_t(ready));
+    }
   }
   return passed;
 }
