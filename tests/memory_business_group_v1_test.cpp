@@ -623,6 +623,7 @@ void rollover(const Path& dir) {
   assert(group->poll_quote(0,inbox,8)==Status::WrongThread);
   assert(inbox.bind_consumer()==Status::Ok && inbox.bind_producer()==Status::Ok);
   assert(group->poll_quote(0,inbox,8)==Status::Empty);
+  assert(group->poll_quote(0,inbox,8,false)==Status::Empty);
   assert(inbox.try_emplace(f.quote(1))==Status::Ok);
   assert(inbox.try_emplace(f.quote(2))==Status::Full);
   assert(group->poll_quote(UINT64_MAX,inbox,8)==Status::InvalidConfig);
@@ -848,8 +849,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     test::count_owner_allocations=true;
     U peak_queue=0;
     for (U i=0;i<count;++i) {
-      Status status;
-      do { status=group->poll_quote(0,inbox,512); } while (status==Status::Empty);
+      auto status=group->poll_quote(0,inbox,512);
+      while (status==Status::Empty) status=group->poll_quote(0,inbox,512,false);
       assert(status==Status::Ok);
       peak_queue=std::max(peak_queue,U(inbox.pending()));
       const auto tick=inbox.front();

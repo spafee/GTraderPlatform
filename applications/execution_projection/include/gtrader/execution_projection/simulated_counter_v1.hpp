@@ -3,6 +3,7 @@
 #include <gtrader/execution_projection/memory_route_fact_v1.hpp>
 #include <gtrader/runtime/fixed_index_v1.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -115,7 +116,8 @@ class SimulatedCounterV1 {
   std::shared_ptr<std::vector<MemoryRouteFactV1>> storage_;
   std::span<MemoryRouteFactV1> facts_;
   // Keys select a slot, never replace the full payload comparison.
-  runtime::FixedIndexV1<2> events_;
+  // Independent producer namespaces. Both address the same bounded fact log.
+  std::array<runtime::FixedIndexV1<1>,2> events_;
   std::vector<GroupIntentRangeV1> group_intents_;
   runtime::FixedIndexV1<1> executions_,plans_,intents_,order_ids_,reservations_,tokens_,quotes_;
   std::size_t order_count_{},fact_count_{};

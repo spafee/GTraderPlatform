@@ -136,6 +136,7 @@ bool Group::initialize() {
   orders_=runtime::FixedIndexV1<1>(slots);
   cancel_ids_=runtime::FixedIndexV1<1>(2*slots);
   U extra=count;
+  U warm_quotes=c.prefault_rows/3;
   for (U root=0;root<count;++root) {
     auto p=c.partitions[root];
     const auto& s=p.scope;
@@ -171,8 +172,12 @@ bool Group::initialize() {
       l->instrument=*instruments_.find({s.account_id,s.venue_id,s.instrument_id});
       l->reports_source=*reports;
       l->corrections_source=*corrections;
-      if ((!n && !l->evaluator->preallocate_history()) ||
-          !orders_.insert({p.order},lane) || !cancel_ids_.insert({p.plan},0) ||
+      if (!n) {
+        const auto warm=std::min(warm_quotes,p.strategy.max_sequence);
+        if (!l->evaluator->preallocate_history({},warm)) return false;
+        warm_quotes-=warm;
+      }
+      if (!orders_.insert({p.order},lane) || !cancel_ids_.insert({p.plan},0) ||
           !l->oms.preload_order({s.tenant_id,p.order,p.revision,s.account_id,s.venue_id,
                                  s.instrument_id,p.strategy.lots,p.strategy.side}) || ((!n || n+1==parents) && !l->oms.seal())) return false;
       if (!n || n+1==parents) {
@@ -263,13 +268,13 @@ std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
   return result;
 }
 
-runtime::QueueStatusV1 Group::poll_quote(Word strategy,QuoteInbox& inbox,std::size_t spins) noexcept {
+runtime::QueueStatusV1 Group::poll_quote(Word strategy,QuoteInbox& inbox,std::size_t spins,bool warm) noexcept {
   using Status=runtime::QueueStatusV1;
   if (!on_owner()) return Status::WrongThread;
   if (strategy>=strategies_ || stopped_ || isolated_) return Status::InvalidConfig;
   auto status=inbox.front().status;
   if (status!=Status::Empty || !spins) return status;
-  warm_next(strategy);
+  if (warm) warm_next(strategy);
   // Check the consumer binding only at the boundaries. Between checks,
   // touch only the head/tail cache lines and leave published slots alone.
   for (std::size_t n=0;n<spins && !inbox.pending();++n) {

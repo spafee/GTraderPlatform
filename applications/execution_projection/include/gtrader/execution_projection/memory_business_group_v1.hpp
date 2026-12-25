@@ -157,7 +157,7 @@ public:
   // Bounded wait for a dedicated owner. Does not dequeue, evaluate or skip
   // anything. The strategy is a warming hint, never an authorization.
   [[nodiscard]] runtime::QueueStatusV1 poll_quote(Word strategy,
-      QuoteInbox& inbox,std::size_t spins) noexcept;
+      QuoteInbox& inbox,std::size_t spins,bool warm=true) noexcept;
   [[nodiscard]] Step quote(Word lane,const Quote&,Word evaluated,Word now,
       const Evidence* plugin=nullptr);
   // The receiver binds the source before handing over a borrowed frame.

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <gtrader/strategy_sim/in_memory_quote_evaluator_v1.hpp>
 
 #include <limits>
@@ -64,7 +65,8 @@ InMemoryQuoteEvaluatorV1::InMemoryQuoteEvaluatorV1(
   valid_=invalid_reason_==QuoteDecisionReasonV1::None;
 }
 
-bool InMemoryQuoteEvaluatorV1::preallocate_history(std::optional<std::size_t> budget) noexcept {
+bool InMemoryQuoteEvaluatorV1::preallocate_history(std::optional<std::size_t> budget,
+                                                    std::size_t prefault) noexcept {
   const auto limit=budget ? *budget : config_.max_sequence;
   if (!healthy() || !seen_.empty() || !limit || limit>config_.max_sequence ||
       limit>seen_.max_size()) {
@@ -73,6 +75,8 @@ bool InMemoryQuoteEvaluatorV1::preallocate_history(std::optional<std::size_t> bu
   }
   try {
     seen_.reserve(static_cast<std::size_t>(limit));
+    seen_.resize(std::min(prefault,static_cast<std::size_t>(limit)));
+    seen_.clear();
   } catch (const std::bad_alloc&) {
     locked_=true;
     return false;

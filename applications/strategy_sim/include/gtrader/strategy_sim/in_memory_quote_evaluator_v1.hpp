@@ -76,7 +76,9 @@ public:
   // Existing journal users retain their incremental history allocation.
   // An explicit budget bounds this process's replay evidence. It does not
   // alter the global quote/intent range in the signed configuration.
-  [[nodiscard]] bool preallocate_history(std::optional<std::size_t> budget={}) noexcept;
+  // Touch at most the requested number of entries before the first quote.
+  [[nodiscard]] bool preallocate_history(std::optional<std::size_t> budget={},
+                                         std::size_t prefault=0) noexcept;
   [[nodiscard]] std::uint64_t history_limit() const noexcept {
     return history_limit_ ? history_limit_ : config_.max_sequence;
   }
