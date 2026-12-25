@@ -38,17 +38,34 @@ def observe_shutdown(old, guest, evidence):
     evidence.append(time.monotonic_ns())
 
 
+LOSS_CASES = {"loss", "fresh_disk", "zero_prefix", "zero_loss_no_proof"}
+
+
+def verify_shutdown(monitor, evidence, start, suspect, result):
+    monitor.join(timeout=5)
+    check(len(evidence) == 1 and start <= evidence[0] <= suspect, evidence)
+    result.update(off_us=(evidence[0] - start) // 1000)
+
+
 def run(old_program, new_program, broker, guest, case):
-    no_receipt = case == "zero_prefix"
-    loss = case in ("loss", "fresh_disk", "zero_prefix")
+    no_receipt = case.startswith("zero_")
+    loss = case in LOSS_CASES
     blocked = case in ("rollback", "corrupt")
     control = "host_loss" if loss else "host_partition"
-    if blocked or case == "no_proof":
-        control = "host_prefix" if blocked else "no_proof"
+    # Use the same final receiver modes with and without an archived prefix.
+    if blocked:
+        control = "host_prefix"
+    elif case in ("no_proof", "zero_loss_no_proof"):
+        control = "no_proof"
+    elif no_receipt and case not in ("zero_partition", "zero_prefix"):
+        control = case.removeprefix("zero_")
+    standby = case if blocked or case == "fresh_disk" else "standby"
+    if no_receipt:
+        standby = "zero_prefix"
     result = dict(case=case, fault="guest_off" if guest else "kill" if loss else "partition")
     with channels(broker, control) as (end, old_pipe, new_pipe), \
             source(guest or old_program, loss and not guest) as old, \
-            process(new_program, case if blocked or case in ("fresh_disk", "zero_prefix") else "standby") as new:
+            process(new_program, standby) as new:
         first = command(old, 1, 902, 1)
         relay(old_pipe, first)
         relay(old_pipe, command(old, 3, 903, 2))
@@ -102,26 +119,55 @@ def run(old_program, new_program, broker, guest, case):
         result.update(detect_us=(suspect - start) // 1000, confirmed_prefix=int(not no_receipt))
         send(end, "REVOKE", 5, 105)
         proof = receive(end)
-        if case == "no_proof":
+        if control == "no_proof":
             check(proof == ["NO_PROOF"], proof)
             send(new, *proof)
             expect(new, "BLOCKED", "NO_PROOF")
-            send(old, "STOP")
-            expect(old, "STOPPED")
+            if loss:
+                verify_shutdown(monitor, evidence, start, suspect, result)
+            else:
+                check(old.poll() is None, "old sender exited before isolation check")
+                send(old, "STOP")
+                expect(old, "STOPPED")
             result.update(result="NO_PROOF", fresh=None)
             return result
         check(proof == ["FROZEN", "42", "43", "5", "105", "108", "204", "2", "1",
                         "1", "1", "1"], proof)
         revoked = time.monotonic_ns()
+        if control == "missing_clock":
+            proof[5] = "0"
         send(new, *proof)
         query = snapshot(end, "QUERY", 4, 4, 4)
         queried = time.monotonic_ns()
+        if control == "cash":
+            query[-5] = str(int(query[-5]) + 1)
+        elif control == "reference":
+            query[query.index("100000000129")] = "100000000193"
         send(new, *query)
-        if blocked:
-            expect(new, "BLOCKED", "PREFIX")
+        if blocked or control in ("missing_clock", "cash"):
+            if not blocked:
+                resume(old, old_pipe, result)
+                expect(end, "FENCED", 2)
+            reason = {"missing_clock": "INCOMPLETE", "cash": "MISMATCH"}.get(control, "PREFIX")
+            expect(new, "BLOCKED", reason)
             send(end, "SKIP")
             expect(end, "CLOSED", 4, 4, 4)
-            result.update(result="BLOCKED", fresh=None)
+            result.update(result="BLOCKED", reason=reason, fresh=None, held=4, facts=4,
+                          stale_rejected=0 if blocked else 2)
+        elif control in ("lost_grant", "changed", "reference"):
+            receipt = receive(new)
+            check(receipt[:3] == ["READY", "4", "4"], receipt)
+            send(end, *receipt)
+            lost = control == "lost_grant"
+            expect(end, "UNCONFIRMED" if lost else "REQUERY")
+            send(new, "UNKNOWN" if lost else "REQUERY")
+            expect(new, "ISOLATED", "NO_GRANT" if lost else "CUT_CHANGED")
+            resume(old, old_pipe, result)
+            expect(end, "FENCED", 2)
+            late = int(control == "changed")
+            expect(end, "CLOSED", 4 + late, 4 - late, 4 + late)
+            result.update(result="UNKNOWN" if lost else "REQUERY", fresh=None, stale_rejected=2,
+                          position=4 + late, held=4 - late, facts=4 + late)
         else:
             receipt = receive(new)
             check(receipt[:3] == ["READY", "4", "4"], receipt)
@@ -147,6 +193,10 @@ def run(old_program, new_program, broker, guest, case):
             durable = receive(new)
             check(durable == ["DURABLE", "43", "907", "T2", "6"], durable)
             result.update(durable_us=(time.monotonic_ns() - start) // 1000)
+            if case == "zero_partition":
+                # The isolated old process originates a new submit and
+                # cancel after the successor already received a fill.
+                resume(old, old_pipe, result)
             send(end, *durable)
             if not loss:
                 expect(end, "FENCED", 2)
@@ -181,9 +231,7 @@ def run(old_program, new_program, broker, guest, case):
                           new_facts=4, verified=8, stale_rejected=0 if loss else 2,
                           late_hold=4, final_hold=0)
         if loss:
-            monitor.join(timeout=5)
-            check(len(evidence) == 1 and start <= evidence[0] <= suspect, evidence)
-            result.update(off_us=(evidence[0] - start) // 1000)
+            verify_shutdown(monitor, evidence, start, suspect, result)
         else:
             check(old.poll() is None, "isolated sender exited")
             send(old, "STOP")
@@ -209,14 +257,16 @@ def main():
     for direction, (program, guest) in enumerate(actors):
         target = actors[-1 - direction][0]
         for trial in range(args.rounds):
-            cases = ("partition", "loss")
+            cases = ("partition", "loss", "zero_partition")
             if trial == 0:
-                cases += ("rollback", "corrupt", "no_proof", "fresh_disk", "zero_prefix")
+                cases += ("rollback", "corrupt", "no_proof", "fresh_disk", "zero_prefix",
+                          "zero_no_proof", "zero_missing_clock", "zero_cash", "zero_reference",
+                          "zero_changed", "zero_lost_grant", "zero_loss_no_proof")
             for case in cases:
                 signal.alarm(45)
                 try:
                     row = run(program, target, args.broker.resolve(strict=True),
-                              guest if case in ("loss", "fresh_disk", "zero_prefix") else None, case)
+                              guest if case in LOSS_CASES else None, case)
                 finally:
                     signal.alarm(0)
                 print(json.dumps(dict(direction=direction, trial=trial, **row)), flush=True)
