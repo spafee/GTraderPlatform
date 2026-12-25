@@ -149,6 +149,7 @@ class MemoryBusinessGroupV1 final {
   bool initialize();
   bool restore(const std::filesystem::path&,const runtime::ReplaySealV1&,const History*);
   bool in_process() const noexcept;
+  Step evaluate_quote(Word,const Quote&,Word,Word,const Evidence*,bool observe_only);
   bool on_owner() const noexcept;
   Step turn(const Event&,Fact* output=nullptr);
   Step transition(const Event&,Fact&);

@@ -58,7 +58,7 @@ public:
   static std::unique_ptr<Prepared> prepare(BusinessGroupConfigV1,Permit,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   bool arm(Prepared&);
-  bool disarm();
+  bool disarm(U now);
   [[nodiscard]] bool advance(U now);
   [[nodiscard]] Step quote(U binding,const strategy_sim::NormalizedTopOfBookV1&,
       U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr);
@@ -106,6 +106,10 @@ private:
   Limits limits_{};
   std::vector<Segment> live_;
   Segment next_;
+  // Stopped writers remain charged until their final I/O finishes.
+  std::vector<std::shared_ptr<Group>> draining_;
+  void collect();
+  void drain(std::shared_ptr<Group>&);
   std::vector<Capital> capital_;
   std::vector<Position> positions_;
   std::vector<unsigned char> revoked_;

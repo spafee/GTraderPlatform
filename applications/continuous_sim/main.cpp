@@ -71,12 +71,11 @@ Config initial() {
   c.partitions.push_back(p);
   return c;
 }
-constexpr U opening=100000000;
-R::Funding terms(const Config& c) {
+R::Funding terms(const Config& c,U opening) {
   return {c.group,10,c.partitions.front().reference.currency,opening,100,2};
 }
 std::unique_ptr<D> settle(S::Source source,const Config& c,const Path& dir,
-                          FencedCounterV1& counter,const MemoryRouteFactV1& order) {
+                          FencedCounterV1& counter,const MemoryRouteFactV1& order,U opening) {
   const auto local=source.copy(dir/"local");
   const auto origin=source.copy(dir/"origin");
   require(local && origin && origin->cut.attempted==source.progress().published,"published tail");
@@ -84,7 +83,7 @@ std::unique_ptr<D> settle(S::Source source,const Config& c,const Path& dir,
   require(bool(replay),"open replay");
   replay->advance(UINT64_MAX);
   const auto& p=c.partitions.front();
-  R::AccountCut account{terms(c),{origin->cut.attempted,1,0,opening-2,opening-102,100,0,2,0},p.limit};
+  R::AccountCut account{terms(c,opening),{origin->cut.attempted,1,0,opening-2,opening-102,100,0,2,0},p.limit};
   R::PositionCut position{10,7,99,1};
   R::OrderCut closed{10,7,99,order.plan.order_id,order.plan.reservation_id,order.plan.intent_id,
                      {0,1,0,99,0,1,true,false,false,false,false,0}};
@@ -94,8 +93,11 @@ std::unique_ptr<D> settle(S::Source source,const Config& c,const Path& dir,
                          {&position,1},{&closed,1},{&*evidence,1}};
   std::array ends{&counter};
   R::BudgetPool pool(1<<22);
+  const auto pin=std::make_shared<S::Source>(source);
   auto item=D::prepare_current(*replay,18,dir/"local",proof,ends,
-      [origin,source] {return source.progress().published==origin->cut.attempted ?
+      [origin,weak=std::weak_ptr<S::Source>(pin)] {
+        const auto observer=weak.lock();
+        return observer && observer->progress().published==origin->cut.attempted ?
           origin : std::nullopt;},pool,65536);
   require(bool(item),"reconciliation");
   Sink sink(dir);
@@ -103,10 +105,11 @@ std::unique_ptr<D> settle(S::Source source,const Config& c,const Path& dir,
   require(item->resolve(sink)==D::Status::Confirmed,"settlement");
   return item;
 }
-void run(const Path& dir,std::span<const U> days) {
+void run(const Path& dir,std::span<const U> days,bool loss=false) {
+  const U opening=loss ? 204 : 100000000;
   Config c=initial();
   c.partitions[0].scope.trading_day=days.front();
-  const auto funding=terms(c);
+  const auto funding=terms(c,opening);
   auto session=S::start(c,{c.group,days.front(),1,100},{3,1ULL<<30,18,days.size()},
                         {&funding,1},dir/"primary-1");
   require(bool(session),"configuration");
@@ -134,11 +137,24 @@ void run(const Path& dir,std::span<const U> days) {
             session->report(h,p.scope,fill,t+5)==B::Reported && counter.revoke(*channel),"fill");
     auto prepared=ready.get();
     require(prepared && session->arm(*prepared) && session->advance(t+100),"roll");
+    S::Handle pending{};
+    if (loss) {
+      q.source=next.partitions.front().strategy.source;
+      q.exchange_time_ns+=100;
+      q.receive_time_ns+=100;
+      require(session->quote(0,q,t+103,t+103,pending)==B::Reserved,"reserve before mark");
+    }
     auto receipt=std::async(std::launch::async,settle,session->source(h.segment).value(),
-                            std::cref(c),path,std::ref(counter),std::cref(order)).get();
-    const RollingAccountsV1::Mark mark{p.reference.instrument,99};
+                            std::cref(c),path,std::ref(counter),std::cref(order),opening).get();
+    const RollingAccountsV1::Mark mark{p.reference.instrument,loss ? 98 : 99};
     require(!session->retire(*receipt,h.segment+1,{&mark,1}) &&
             session->retire(*receipt,h.segment,{&mark,1}),"retire");
+    if (loss) {
+      require(!session->exposure(10) && session->submit(pending,t+104,order)==B::Refused &&
+              session->withdraw(pending,t+105)==B::Withdrawn && session->exposure(10) &&
+              session->exposure(10)->available<102,"loss must block dispatch");
+      return;
+    }
     const auto monitor=session->monitor(0,10).value();
     require(monitor.state.live_segments==1 && session->position(10,7,99)==std::int64_t(term) &&
             session->exposure(10)->available==opening-term*102,"carry");
@@ -155,6 +171,9 @@ int main(int argc,char** argv) try {
     char tmp[]="/tmp/continuous-sim-XXXXXX";
     require(mkdtemp(tmp)!=nullptr,"temporary directory");
     run(tmp,std::array<U,4>{20241128,20241128,20241129,20241202});
+    const auto loss=Path(tmp)/"loss";
+    require(std::filesystem::create_directory(loss),"loss directory");
+    run(loss,std::array<U,1>{20241128},true);
     std::filesystem::remove_all(tmp);
     return 0;
   }

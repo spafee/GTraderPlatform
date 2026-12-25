@@ -6,12 +6,15 @@
 
 全内存交易和异步持久化已在主干实施。#448–#453 完成路由退役、业务组与容量改造。#465 集成 #454、#455 和 #458–#467，#468 修复跨版本回执顺序。代码基线可从 [be883b1f](https://github.com/spafee/GTraderPlatform/commit/be883b1f) 追溯。#447 只提取仍适用的独立差异。禁止合回旧外发、同步存储门禁或双轨回退。
 
-| 工作项 | 当前架构及责任 | 入口 |
+本轮按 [ADR 0040](ADR-0040-CONTINUOUS-TRADING.md) 执行。#469 已完成前轮 1–7 项离线基线。[旧案例清单](RETIREMENT-MATRIX.md) 和[结算协议](MEMORY-SETTLEMENT-CONSUMER.md) 继续有效。编号以本表为准。
+
+| 级别 | 本轮工作项 | 主责 |
 | --- | --- | --- |
-| 1、2、7 | 文档与派工统一。按业务语义核销旧案例，历史线格式只用于三个指定测试 | [迁移清单](RETIREMENT-MATRIX.md) · [#396](https://github.com/spafee/GTraderPlatform/issues/396) · [#457](https://github.com/spafee/GTraderPlatform/issues/457) |
-| 3、6 | 原始记录保留。归档故障从可信前缀追平。冷端严格比较独立截止，传输已验证的后缀，按恢复任务共享预算 | [恢复契约](ADR-0039-MEMORY-CONVERGENCE.md) · [#398](https://github.com/spafee/GTraderPlatform/issues/398) |
-| 4、5 | OMS、Risk、Ingress、Correction、Settlement 从同一已核验截止读取。新离线结算使用 prepare_current，旧回执按原格式核验 | [货币金额和确认](MEMORY-SETTLEMENT-CONSUMER.md) · [#456](https://github.com/spafee/GTraderPlatform/issues/456) |
-| 8、9、10 | Linux 具备条件后依次验收 CPU、磁盘和网络硬隔离，至少 86400 秒运行和三独立故障域接管 | [#397](https://github.com/spafee/GTraderPlatform/issues/397) · [#399](https://github.com/spafee/GTraderPlatform/issues/399) |
+| P0 | 1 跨日账户接续、2 身份和事件范围滚动 | #397 |
+| P0 | 3 分段留存与回收、4 异步故障与恢复核验 | #398、#396 |
+| P1 | 5 统一离线应用、6 多账户高在途负载、7 开平仓和资金结转 | #457、#397、#456 |
+| P2 | 8 监控和容量告警、9 [独立分区评估](PARALLEL-TRADING-EVALUATION.md) | #398、#397 |
+| 单独待验 | 原 8–10 项 CPU、磁盘、网络硬隔离，至少 86400 秒长稳和三独立故障域接管 | #397、#399，等待 Linux 环境 |
 
 所有结论仅限离线模拟。无法证明独立截止、恢复完整性或发送权时保护未决，不放行新增风险。生产接入须另行评审。
 
@@ -46,7 +49,7 @@ flowchart LR
 | --- | --- | --- |
 | P0 并行 | [#397](https://github.com/spafee/GTraderPlatform/issues/397) 交易与风险。提供同一批订单、跨代回报、故障时点和分段计时 | 满池、单路、多路、停写、跨日分别留证。逐单核对共享额度、撤余、迟到成交与更正 |
 | P0 并行 | [#398](https://github.com/spafee/GTraderPlatform/issues/398) Runtime 与恢复。消费 #397 事件，输出可信前缀、缺口和回演差异 | 短写、写满、同步未知、二次失败与重启。全量回放与快照增量逐事件、逐笔经济结果一致 |
-| P0 并行 | [#399](https://github.com/spafee/GTraderPlatform/issues/399) 唯一授权与异机接管。先核实独立主机和接收端，再联合 #397、#398 | 三独立故障域，旧主存活分区、整机及旁路丢失、丢回复和双故障分测。单域可恢复核心事实 RPO 0，故障至首笔有效模拟新单被接收 RTO ≤10 秒 |
+| Linux 待验 | [#399](https://github.com/spafee/GTraderPlatform/issues/399) 唯一授权与异机接管。先核实独立主机和接收端，再联合 #397、#398 | 三独立故障域，旧主存活分区、整机及旁路丢失、丢回复和双故障分测。单域可恢复核心事实 RPO 0，故障至首笔有效模拟新单被接收 RTO ≤10 秒 |
 | P0 全程 | [#396](https://github.com/spafee/GTraderPlatform/issues/396) 业务等价、依赖、独立评审和交付 | 按准确提交检查旧路径隔离、SDK、功能与性能。保留缺口，合并后在 main 复验 |
 | P1 | 统一存量消费者与结算交付，明确保留的外部确认。优化归档、增量恢复和内存预算 | 使用 P0 的对账样本及资源基线。任何数据差异、双主或越权立即升为 P0 |
 | P2 | 清理淘汰的构建依赖、工具、旧派工和过期示例，补可复现实验索引 | 先由 #396 确定替代覆盖和保留证据。不得删掉只读历史检查或反例 |
