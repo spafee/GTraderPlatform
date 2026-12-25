@@ -383,6 +383,20 @@ void rejection_and_full_execution_resolve_pending_requests() {
   assert(counter.fence_and_close(totals,std::array{rejected,filled}) && counter.position_lots()==-4 &&
          !counter.reserved_lots() && counter.orders()[1].filled==4);
 }
+void identical_event_numbers_use_independent_namespaces() {
+  SimulatedCounterV1 c(scope,20,2,2);
+  auto response=accepted;
+  response.event_id=submit.event_id;
+  assert(c.record(scope,submit) && c.record(scope,response));
+  assert(c.record(scope,submit) && c.record(scope,response));
+  auto conflict=response;
+  conflict.kind=Kind::Rejected;
+  auto duplicate=next;
+  duplicate.event_id=submit.event_id;
+  assert(!c.record(scope,conflict) && !c.record(scope,duplicate));
+  assert(!c.record(scope,next) && c.facts().size()==2 && c.orders().size()==1);
+  assert(c.reserved_lots()==10);
+}
 void requests_and_external_reports_bind_unique_identities() {
   SimulatedCounterV1 c(scope,20,3,12);
   assert(!c.record(scope,accepted) && c.record(scope,submit));
@@ -498,6 +512,7 @@ int main() {
   unresolved_requests_take_precedence_over_conflicting_rows();
   identical_account_totals_cannot_hide_misattributed_fills();
   a_contiguous_but_truncated_response_is_not_complete();
+  identical_event_numbers_use_independent_namespaces();
   requests_and_external_reports_bind_unique_identities();
   invalid_scopes_and_facts_cannot_change_the_counter();
   bounded_storage_never_loses_a_recorded_prefix();

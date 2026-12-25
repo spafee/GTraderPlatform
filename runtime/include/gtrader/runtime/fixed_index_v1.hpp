@@ -11,7 +11,11 @@
 namespace gtrader::runtime {
 
 // Append-only, single-owner map from a complete tuple of words to a slot.
-// Storage is fixed at construction. AVL rotations change only index links,
+// Storage is reserved at construction. The caller-supplied first key
+// can be unrelated to generated IDs. Starting at the second key, a run
+// with equal leading words uses direct addressing. The first gap freezes
+// that range forever. All later keys use a disjoint AVL tree, so switching
+// modes never rebuilds the prefix. AVL rotations change only index links,
 // never the caller's slots. Lookup and insertion are worst-case logarithmic
 // even for ordered or adversarial keys. No key or value is a sentinel.
 template<std::size_t Words> class FixedIndexV1 {
@@ -32,12 +36,27 @@ public:
     a.nodes_.swap(b.nodes_);
     std::swap(a.root_,b.root_);
     std::swap(a.used_,b.used_);
+    std::swap(a.dense_,b.dense_);
   }
 
   [[nodiscard]] std::size_t capacity() const noexcept { return nodes_.size(); }
   [[nodiscard]] std::size_t size() const noexcept { return used_; }
 
+  // Single-owner idle hint. Touch a preallocated node without changing it.
+  void warm_next() noexcept {
+    if (size()==capacity()) return;
+    const auto touch=[&](std::size_t i) {
+      (void)*static_cast<const volatile std::uint64_t*>(&nodes_[i].key.back());
+    };
+    if (dense_) touch(0);
+    if (dense_>1) touch(1);
+    if (dense_>2) touch(dense_-1);
+    touch(used_);
+    (void)*static_cast<volatile int*>(&nodes_[used_].height);
+  }
+
   [[nodiscard]] std::optional<std::size_t> find(const Key& key) const noexcept {
+    if (const auto slot=direct(key)) return nodes_[*slot].value;
     auto at=root_;
     while (at!=none) {
       const auto& node=nodes_[at];
@@ -49,10 +68,17 @@ public:
 
   // A duplicate keeps its original slot. A full index never evicts evidence.
   [[nodiscard]] bool insert(const Key& key,std::size_t value) noexcept {
-    if (used_==capacity()) return false;
-    const auto before=used_;
-    root_=add(root_,key,value);
-    return used_!=before;
+    if (size()==capacity() || direct(key)) return false;
+    const auto before=size();
+    if (before<2 || (before==dense_ && key.back()>nodes_[before-1].key.back() &&
+        key.back()-nodes_[before-1].key.back()==1 &&
+        std::equal(key.begin(),key.end()-1,nodes_[before-1].key.begin()))) {
+      nodes_[used_++]={key,value};
+      ++dense_;
+    } else {
+      root_=add(root_,key,value);
+    }
+    return size()!=before;
   }
 
 private:
@@ -63,7 +89,16 @@ private:
     int height{1};
   };
   std::vector<Node> nodes_;
-  std::size_t root_{none},used_{};
+  std::size_t root_{none},used_{},dense_{};
+
+  std::optional<std::size_t> direct(const Key& key) const noexcept {
+    if (!dense_) return std::nullopt;
+    if (nodes_[0].key==key) return 0;
+    if (dense_<2 || key.back()<nodes_[1].key.back()) return std::nullopt;
+    const auto distance=key.back()-nodes_[1].key.back();
+    if (distance<dense_-1 && nodes_[1+distance].key==key) return 1+distance;
+    return std::nullopt;
+  }
 
   int height(std::size_t at) const noexcept {
     return at==none ? 0 : nodes_[at].height;
@@ -91,8 +126,8 @@ private:
 
   std::size_t add(std::size_t at,const Key& key,std::size_t value) noexcept {
     if (at==none) {
-      const auto slot=used_++;
-      nodes_[slot]={key,value};
+      const auto slot=size();
+      nodes_[used_++]={key,value};
       return slot;
     }
     auto& n=nodes_[at];

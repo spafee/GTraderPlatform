@@ -45,12 +45,40 @@ void transfer_slots() {
   assert(next.find({0,0})==SIZE_MAX);
 }
 
+void dense_then_sparse() {
+  Index index(1024);
+  for (std::size_t i=0;i<256;++i) assert(index.insert({17,i+1},2000-i));
+  assert(index.insert({18,1},0) && index.insert({17,258},42));
+  auto copy=index;
+  for (auto* x:{&index,&copy}) {
+    assert(!x->insert({17,200},42));
+    assert(!x->insert({18,1},99));
+    for (std::size_t i=0;i<765;++i) assert(x->insert({19,765-i},i));
+    assert(x->insert({17,257},77) && x->size()==1024);
+    for (std::size_t i=0;i<256;++i) assert(x->find({17,i+1})==2000-i);
+    assert(x->find({17,257})==77 && x->find({17,258})==42 && x->find({18,1})==0);
+    assert(!x->find({17,0}) && !x->find({18,257}));
+  }
+  Index generated(35);
+  assert(generated.insert({9,200},200) && !generated.insert({9,200},0));
+  for (std::size_t i=0;i<32;++i) assert(generated.insert({9,i},i+50));
+  assert(generated.insert({9,UINT64_MAX},5) && generated.insert({7,0},7));
+  assert(generated.find({9,200})==200 && generated.find({9,UINT64_MAX})==5);
+  for (std::size_t i=0;i<32;++i) assert(generated.find({9,i})==i+50);
+  assert(!generated.find({9,32}) && generated.find({7,0})==7);
+  Index edge(4);
+  assert(edge.insert({1,UINT64_MAX-1},1) && edge.insert({1,UINT64_MAX},2));
+  assert(edge.insert({1,0},3) && edge.find({1,0})==3 && edge.find({1,UINT64_MAX})==2);
+}
+
 void retained_keys() {
   constexpr std::size_t count=4096;
   for (const bool descending:{false,true}) {
     Index index(count);
     for (std::size_t i=0;i<count;++i) {
       const Index::Key key{17,descending ? count-i : i+1};
+      index.warm_next();
+      assert(index.size()==i && !index.find(key));
       assert(index.insert(key,i));
       assert(!index.insert(key,i+1));
       assert(index.size()==i+1);
@@ -84,6 +112,7 @@ void published_batch() {
 
 int main() {
   transfer_slots();
+  dense_then_sparse();
   retained_keys();
   published_batch();
 }

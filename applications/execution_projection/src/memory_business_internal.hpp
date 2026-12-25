@@ -47,13 +47,15 @@ struct MemoryBusinessGroupV1::Event {
   InternalPairV1 pair{};
   Fact fact{};
   Correction correction{};
-  business::Input encode() const noexcept;
+  void encode(business::Input& zeroed) const noexcept;
   static Event decode(const business::Input&) noexcept;
 };
 
 struct MemoryBusinessGroupV1::History {
   BusinessGroupConfigV1 config;
   std::vector<business::Row> rows;
+  // Owner-only high-water mark. Not logical size or a publication cursor.
+  std::size_t warmed{};
   explicit History(BusinessGroupConfigV1 value):config(std::move(value)) {}
 };
 
@@ -85,7 +87,7 @@ struct MemoryBusinessGroupV1::Partition {
   const BusinessPartitionV1& cfg;
   Word order,plan_id,reservation;
   Word root{},extra{},opened{},account{},instrument{},reports_source{},corrections_source{};
-  Word prior_reserved{},slot{UINT64_MAX};
+  Word feed{},prior_reserved{},slot{UINT64_MAX};
   std::int64_t prior_position{};
   std::unique_ptr<strategy_sim::InMemoryQuoteEvaluatorV1> evaluator;
   std::shared_ptr<Book> book;

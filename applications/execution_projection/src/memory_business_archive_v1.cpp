@@ -69,10 +69,10 @@ std::vector<Row> business::header(const BusinessGroupConfigV1& c) {
 }
 
 // Fixed-width canonical words. Every decoded command must re-encode exactly.
-Input Group::Event::encode() const noexcept {
-  Input w{U(op),lane,now,peer,id};
-  auto at=w.begin()+5;
+void Group::Event::encode(Input& w) const noexcept {
+  auto at=w.begin();
   const auto put=[&](auto... fields) { ((*at++=U(fields)),...); };
+  put(op,lane,now,peer,id);
   if (op==Op::Quote) {
     const auto& q=book;
     put(q.source.tenant,q.source.feed,q.source.partition,q.source.epoch,q.sequence,q.venue,q.instrument,
@@ -97,7 +97,6 @@ Input Group::Event::encode() const noexcept {
       put(r.account_id,r.instrument_id,r.side,r.order_id,r.order_revision,r.quantity_lots,r.price_ticks);
     }
   }
-  return w;
 }
 
 Group::Event Group::Event::decode(const Input& w) noexcept {
@@ -129,7 +128,8 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
 bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
   if (path.empty()) return false;
   auto& w=*writer_;
-  w.thread=std::thread([&w,path,scope=history_->config.group,io] {
+  w.thread=std::thread([&w,path,scope=history_->config.group,io,
+                        coalesce=history_->config.coalesce_archive] {
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
     U cursor=0;
@@ -150,12 +150,22 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
     try {
       // Read only published rows via their stable addresses. The owner
       // never touches a published row or waits for this worker.
+      bool caught_up=false;
+      U count=w.pins.size();
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
+            // Drain the acquired immutable prefix before reading the owner cursor again.
+            if (cursor<count) { render(out,cursor++); return Poll::Row; }
+            // Returning Empty flushes all staged records. Only on the next
+            // poll can the worker wait to coalesce a new burst. Never delay a
+            // nonempty batch or a backlog, and bypass the wait on shutdown.
+            if (coalesce && caught_up && !w.stop.load(std::memory_order_acquire))
+              std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            caught_up=false;
             const bool done=w.stop.load(std::memory_order_acquire);
-            const U count=w.pins.size()+w.published.load(std::memory_order_acquire);
+            count=w.pins.size()+w.published.load(std::memory_order_acquire);
             if (cursor==count) {
-              if (!done) return Poll::Empty;
+              if (!done) { caught_up=true; return Poll::Empty; }
               cut={scope,count,0};
               return Poll::Finished;
             }

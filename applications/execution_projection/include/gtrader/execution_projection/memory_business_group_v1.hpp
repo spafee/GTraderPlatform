@@ -7,6 +7,7 @@
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 
 #include <gtrader/runtime/message_wire_v1.hpp>
+#include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <memory>
 #include <thread>
 
@@ -39,6 +40,9 @@ struct BusinessGroupConfigV1 {
   std::uint64_t generation_orders{};
   // Optional cold resource ceiling. Zero uses physical memory.
   std::uint64_t memory_budget_bytes{};
+  // Startup and writer scheduling hints. Neither changes event identity.
+  std::uint64_t prefault_rows{};
+  bool coalesce_archive{};
   void configure_slots(const SystemConfigV1& system) { active_slots=system.daily_order_slots; }
   bool operator==(const BusinessGroupConfigV1&) const;
 };
@@ -100,10 +104,31 @@ class MemoryBusinessGroupV1 final {
   std::vector<Word> pairs_;
   runtime::FixedIndexV1<1> accounts_,orders_;
   runtime::FixedIndexV1<3> instruments_;
-  std::vector<Word> reserved_,source_next_;
+  std::vector<Word> reserved_;
   std::vector<std::int64_t> positions_;
-  runtime::FixedIndexV1<2> source_sequences_,source_events_;
-  runtime::FixedIndexV1<4> quotes_;
+  // One contiguous history per (producer, partition, epoch), shared by
+  // every order on that source. Reports start at 2, corrections at 1.
+  struct SourceHistory {
+    Word first;
+    std::vector<Word> rows;
+    runtime::FixedIndexV1<1> events;
+    SourceHistory(Word start,Word capacity):first(start),rows(capacity),events(capacity) {}
+    [[nodiscard]] Word next() const noexcept { return first+events.size(); }
+    [[nodiscard]] std::optional<Word> prior(Word sequence) const noexcept {
+      if (sequence<first || sequence>=next()) return {};
+      return rows[sequence-first];
+    }
+    [[nodiscard]] bool append(Word id,Word row) noexcept {
+      const auto slot=events.size();
+      if (!events.insert({id},slot)) return false;
+      rows[slot]=row;
+      return true;
+    }
+  };
+  std::vector<SourceHistory> sources_;
+  // Feed identities are pinned at startup. Strategies sharing a feed must
+  // also share its sequence-to-original-row table (zero means unseen).
+  std::vector<std::vector<Word>> quote_rows_;
   Word strategies_{};
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
@@ -146,6 +171,14 @@ public:
   [[nodiscard]] std::optional<Word> find_order(Word order_id) const;
   [[nodiscard]] std::optional<Word> account_reserved(Word account) const;
   [[nodiscard]] std::optional<std::int64_t> position(Word account,Word venue,Word instrument) const;
+  // Optional owner idle work. Bring the next admission's pages into memory
+  // without deciding a quote, reserving risk or publishing evidence.
+  void warm_next(Word strategy) noexcept;
+  using QuoteInbox=runtime::BoundedSpscQueueV1<Quote>;
+  // Bounded wait for a dedicated owner. Does not dequeue, evaluate or skip
+  // anything. The strategy is a warming hint, never an authorization.
+  [[nodiscard]] runtime::QueueStatusV1 poll_quote(Word strategy,
+      QuoteInbox& inbox,std::size_t spins,bool warm=true) noexcept;
   [[nodiscard]] Step quote(Word lane,const Quote&,Word evaluated,Word now,
       const Evidence* plugin=nullptr);
   // The receiver binds the source before handing over a borrowed frame.

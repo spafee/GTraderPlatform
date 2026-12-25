@@ -39,7 +39,7 @@ SimulatedCounterV1::SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lot
   orders_.resize(max_orders);
   storage_=std::make_shared<std::vector<Fact>>(max_facts);
   facts_=*storage_;
-  events_=runtime::FixedIndexV1<2>(max_facts);
+  for (auto& index:events_) index=runtime::FixedIndexV1<1>(max_facts);
   executions_=runtime::FixedIndexV1<1>(max_facts);
   for (auto* index:{&plans_,&intents_,&order_ids_,&reservations_,&tokens_,&quotes_})
     *index=runtime::FixedIndexV1<1>(max_orders);
@@ -131,8 +131,8 @@ bool SimulatedCounterV1::seal_cancel(const MemoryScopeV1& scope,const CounterOrd
 bool SimulatedCounterV1::append(const Fact& fact,ReportWindow* window) noexcept {
   // Local commands and external reports have distinct producer namespaces.
   // A retry must match the original fact even after later reports or a full log.
-  const runtime::FixedIndexV1<2>::Key event{fact.source_sequence!=0,fact.event_id};
-  if (const auto prior=events_.find(event)) return facts_[*prior]==fact;
+  auto& events=events_[fact.source_sequence!=0];
+  if (const auto prior=events.find({fact.event_id})) return facts_[*prior]==fact;
   if ((fact.execution_id && executions_.find({fact.execution_id})) ||
       fact_count_==facts_.size() ||
       !valid_memory_route_fact_v1(fact,scope_,0,last_source_+1)) return false;
@@ -185,7 +185,7 @@ bool SimulatedCounterV1::append(const Fact& fact,ReportWindow* window) noexcept 
       } else if (order.cancelled) window->late-=fact.lots;
     }
   }
-  if (!events_.insert(event,fact_count_) ||
+  if (!events.insert({fact.event_id},fact_count_) ||
       (fact.execution_id && !executions_.insert({fact.execution_id},fact_count_))) return false;
   if (fact.source_sequence) last_source_=fact.source_sequence;
   facts_[fact_count_++]=fact;
@@ -220,7 +220,7 @@ bool SimulatedCounterV1::apply_report(CounterOrderV1& order,const Fact& fact) no
       if (order.cancelled && gateway_ && gateway_->recovered_facts) {
         // Recovery accepts only confirmed cancellations. A cancellation
         // issued later on the same working order still permits late fills.
-        const auto cancel=events_.find({0,order.cancel_request_id});
+        const auto cancel=events_[0].find({order.cancel_request_id});
         if (!cancel || *cancel<gateway_->recovered_facts) return false;
       }
       const auto quantity=static_cast<std::int64_t>(fact.lots);

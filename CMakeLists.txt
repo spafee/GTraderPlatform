@@ -43,6 +43,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       using namespace gtrader::runtime;
       const BoundedSpscQueueV1<int> queue(1);
       FixedIndexV1<1> index(1);
+      index.warm_next();
       return queue.peek(0).value || !index.insert({1},0);
     }
   ]=] GTRADER_INSTALLED_MEMORY_API)
@@ -58,7 +59,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with FixedIndexV1 and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")

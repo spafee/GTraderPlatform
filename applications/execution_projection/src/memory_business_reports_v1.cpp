@@ -103,13 +103,14 @@ Step Group::receive(const Event& e) {
   const auto& s=l.cfg.scope;
   if (!b.sent || f.plan!=p || l.quote!=f.quote_sequence || f.source_sequence<2 ||
       !valid_memory_route_fact_v1(f,s,0,f.source_sequence)) return Step::Isolated;
-  const U src=l.reports_source,n=l.reports;
-  if (auto prior=source_sequences_.find({src,f.source_sequence})) {
+  auto& source=sources_[l.reports_source];
+  const U n=l.reports;
+  if (auto prior=source.prior(f.source_sequence)) {
     const auto old=Event::decode(history_->rows[*prior].input);
     return old.lane==e.lane && old.fact==f ? Step::Replay : Step::Isolated;
   }
-  if (f.source_sequence!=source_next_[src] || n>=l.report_capacity || b.rejected ||
-      (b.cancelled && f.kind!=Kind::Fill) || source_events_.find({src,f.event_id})) return Step::Isolated;
+  if (f.source_sequence!=source.next() || n>=l.report_capacity || b.rejected ||
+      (b.cancelled && f.kind!=Kind::Fill) || source.events.find({f.event_id})) return Step::Isolated;
   const auto session=s.venue_session_id;
   switch (f.kind) {
     case Kind::Accepted:
@@ -153,9 +154,7 @@ Step Group::receive(const Event& e) {
     }
     default: return Step::Isolated;
   }
-  if (!source_events_.insert({src,f.event_id},n) ||
-      !source_sequences_.insert({src,f.source_sequence},history_->rows.size())) return Step::Isolated;
-  ++source_next_[src];
+  if (!source.append(f.event_id,history_->rows.size())) return Step::Isolated;
   ++l.reports;
   return Step::Reported;
 }
@@ -168,16 +167,16 @@ Step Group::revise(const Event& e) {
       c.producer_id!=l.cfg.correction_producer || c.source_epoch!=l.cfg.correction_epoch ||
       c.source_key.partition_key!=s.partition_key || c.target.venue_session_id!=s.venue_session_id)
     return Step::Isolated;
-  const U src=l.corrections_source;
-  if (auto prior=source_sequences_.find({src,c.producer_sequence})) {
+  auto& source=sources_[l.corrections_source];
+  if (auto prior=source.prior(c.producer_sequence)) {
     const auto old=Event::decode(history_->rows[*prior].input);
     return old.lane==e.lane && old.correction.tie()==c.tie() ? Step::Replay : Step::Isolated;
   }
   const auto which=executions_.find({s.venue_id,s.venue_session_id,c.target.execution_id});
   const runtime::FixedIndexV1<3>::Key key{s.venue_id,s.venue_session_id,c.correction_id};
-  if (!which || fills_[*which].lane!=e.lane || c.producer_sequence!=source_next_[src] ||
+  if (!which || fills_[*which].lane!=e.lane || c.producer_sequence!=source.next() ||
       l.corrections>=l.cfg.correction_capacity || corrections_.find(key) ||
-      source_events_.find({src,c.source_event_id})) return Step::Isolated;
+      source.events.find({c.source_event_id})) return Step::Isolated;
   auto& b=l.view;
   auto& fill=fills_[*which];
   const auto other=b.notional_ticks-fill.lots*fill.price;
@@ -186,9 +185,8 @@ Step Group::revise(const Event& e) {
   if (qty>l.plan.lots-(b.external-fill.lots) || (qty && !fits(other,qty,price))) return Step::Isolated;
   const auto prepared=l.oms.prepare_revision(c,l.plan.risk_token,true);
   if (l.oms.apply_correction(prepared)!=CorrectionApplyStatusV1::Applied ||
-      !corrections_.insert(key,e.lane) || !source_events_.insert({src,c.source_event_id},e.lane) ||
-      !source_sequences_.insert({src,c.producer_sequence},history_->rows.size())) return Step::Isolated;
-  ++source_next_[src];
+      !corrections_.insert(key,e.lane) ||
+      !source.append(c.source_event_id,history_->rows.size())) return Step::Isolated;
   ++l.corrections;
   b.external=b.external-fill.lots+qty;
   b.notional_ticks=other+qty*price;

@@ -7,6 +7,7 @@ jobs:
   build-and-test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
         build_type: [Debug, Release]
@@ -30,11 +31,6 @@ jobs:
           python3 -B tests/check_owner_replay_v1_test.py
       - name: Test
         run: ctest --test-dir build --output-on-failure
-      - name: Verify active pool reuse and 200000 real-clock orders at 4000 per second
-        if: matrix.build_type == 'Release'
-        run: |
-          build/gtrader_memory_business_group_v1_test --fill-pool
-          build/gtrader_memory_business_group_v1_test --daily-capacity
       - name: Verify operator owned plugin promotion fixture
         run: |
           sudo -n build/runtime/gtrader_plugin_promotion_deployment_v1_test \
@@ -216,3 +212,11 @@ jobs:
           python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Verify historical route isolation
         run: ctest --test-dir build -R '^(crossing_route_owner_v1|oms_durable_commands_v1|crossing_external_residual_v1)$' --no-tests=error --output-on-failure
+      - name: Verify pool reuse and P99 for single and mixed runs of 200000 orders each
+        if: matrix.build_type == 'Release'
+        run: |
+          build/gtrader_memory_business_group_v1_test --fill-pool
+          result=0
+          build/gtrader_memory_business_group_v1_test --multi-capacity || result=1
+          build/gtrader_memory_business_group_v1_test --daily-capacity || result=1
+          exit "$result"

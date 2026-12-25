@@ -173,7 +173,7 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   }
   if (command.kind!=Kind::Submit) return Dispatch::Rejected;
   if (command.quote_sequence<=last_quote_) {
-    const auto prior=venue_.events_.find({0,command.event_id});
+    const auto prior=venue_.events_[0].find({command.event_id});
     if (prior && venue_.facts_[*prior]==command && (!recorded || *recorded==reference))
       return Dispatch::Replay;
     isolated_=true;

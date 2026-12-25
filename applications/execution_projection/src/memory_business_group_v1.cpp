@@ -77,17 +77,22 @@ bool Group::initialize() {
   work_.reserve(c.active_slots);
   free_.reserve(c.active_slots);
   fills_.reserve(budget.fills);
+  fills_.resize(std::min(c.prefault_rows/3,budget.fills));
+  fills_.clear();
   day_=c.partitions.front().scope.trading_day;
   strategies_=count;
   std::set<U> orders,plans,holds;
   std::map<U,U> limits,intents;
-  std::map<std::tuple<U,U,U>,std::pair<U,U>> feeds;
-  std::map<std::tuple<U,U,U>,std::pair<U,bool>> streams;
+  struct Feed { U index,venue,instrument,capacity; };
+  std::map<std::tuple<U,U,U>,Feed> feeds;
+  std::map<std::tuple<U,U,U>,U> streams;
+  struct StreamBudget { bool correction; U capacity; };
+  std::vector<StreamBudget> stream_budgets;
   auto stream=[&](U producer,U partition,U epoch,bool correction)->std::optional<U> {
-    const auto [it,fresh]=streams.try_emplace({producer,partition,epoch},streams.size(),correction);
-    if (fresh) source_next_.push_back(correction ? 1 : 2);
-    if (it->second.second!=correction) return {};
-    return it->second.first;
+    const auto [it,fresh]=streams.try_emplace({producer,partition,epoch},streams.size());
+    if (fresh) stream_budgets.push_back({correction,0});
+    if (stream_budgets[it->second].correction!=correction) return {};
+    return it->second;
   };
   accounts_=runtime::FixedIndexV1<1>(count);
   instruments_=runtime::FixedIndexV1<3>(count);
@@ -117,9 +122,10 @@ bool Group::initialize() {
     const auto [range,unique]=intents.emplace(q.intent_id_base,q.intent_id_base+q.max_sequence);
     if (!unique || (range!=intents.begin() && std::prev(range)->second>range->first) ||
         (std::next(range)!=intents.end() && range->second>std::next(range)->first)) return false;
-    const auto [feed,inserted]=feeds.try_emplace({s.feed_id,s.feed_partition,s.feed_epoch},
-                                                 s.venue_id,s.instrument_id);
-    if (!inserted && feed->second!=std::pair{s.venue_id,s.instrument_id}) return false;
+    auto& feed=feeds.try_emplace({s.feed_id,s.feed_partition,s.feed_epoch},
+        Feed{feeds.size(),s.venue_id,s.instrument_id,0}).first->second;
+    if (feed.venue!=s.venue_id || feed.instrument!=s.instrument_id) return false;
+    feed.capacity=std::max(feed.capacity,q.max_sequence);
     const auto [limit,fresh]=limits.emplace(s.account_id,p.limit);
     if (limit->second!=p.limit) return false;
     if (fresh && !accounts_.insert({s.account_id},accounts_.size())) return false;
@@ -130,10 +136,13 @@ bool Group::initialize() {
   // locations retain old reports and corrections after the next admission.
   U next_order=*orders.rbegin(),next_plan=*plans.rbegin(),next_hold=*holds.rbegin();
   if (std::max({next_order,next_plan,next_hold})>=UINT64_MAX-(slots-count)) return false;
+  quote_rows_.resize(feeds.size());
+  for (const auto& item:feeds) quote_rows_[item.second.index].resize(item.second.capacity);
   lanes_.resize(slots);
   orders_=runtime::FixedIndexV1<1>(slots);
   cancel_ids_=runtime::FixedIndexV1<1>(2*slots);
   U extra=count;
+  U warm_quotes=c.prefault_rows/3;
   for (U root=0;root<count;++root) {
     auto p=c.partitions[root];
     const auto& s=p.scope;
@@ -141,6 +150,9 @@ bool Group::initialize() {
     const auto corrections=stream(p.correction_producer,s.partition_key,p.correction_epoch,true);
     if (!reports || !corrections) return false;
     const auto parents=p.order_capacity ? p.order_capacity : p.strategy.max_sequence;
+    // These sums are subsets of the checked totals in Budget::compute.
+    stream_budgets[*reports].capacity+=parents*(p.strategy.lots*(1+p.correction_capacity)+2);
+    stream_budgets[*corrections].capacity+=parents*p.correction_capacity;
     const auto first_extra=extra;
     std::shared_ptr<Partition::Book> book;
     for (U n=0;n<parents;++n) {
@@ -169,8 +181,13 @@ bool Group::initialize() {
       l->instrument=*instruments_.find({s.account_id,s.venue_id,s.instrument_id});
       l->reports_source=*reports;
       l->corrections_source=*corrections;
-      if ((!n && !l->evaluator->preallocate_history()) ||
-          !orders_.insert({p.order},lane) || !cancel_ids_.insert({p.plan},0) ||
+      if (!n) {
+        l->feed=feeds.at({s.feed_id,s.feed_partition,s.feed_epoch}).index;
+        const auto warm=std::min(warm_quotes/(count-root),p.strategy.max_sequence);
+        if (!l->evaluator->preallocate_history({},warm)) return false;
+        warm_quotes-=warm;
+      }
+      if (!orders_.insert({p.order},lane) || !cancel_ids_.insert({p.plan},0) ||
           !l->oms.preload_order({s.tenant_id,p.order,p.revision,s.account_id,s.venue_id,
                                  s.instrument_id,p.strategy.lots,p.strategy.side}) || ((!n || n+1==parents) && !l->oms.seal())) return false;
       if (!n || n+1==parents) {
@@ -181,9 +198,9 @@ bool Group::initialize() {
       lanes_[lane]=std::move(l);
     }
   }
-  quotes_=runtime::FixedIndexV1<4>(budget.quotes);
-  source_sequences_=runtime::FixedIndexV1<2>(budget.reports+budget.corrections);
-  source_events_=runtime::FixedIndexV1<2>(budget.reports+budget.corrections);
+  sources_.reserve(streams.size());
+  for (const auto& stream_budget:stream_budgets)
+    sources_.emplace_back(stream_budget.correction ? 1 : 2,stream_budget.capacity);
   executions_=runtime::FixedIndexV1<3>(budget.fills);
   corrections_=runtime::FixedIndexV1<3>(budget.corrections);
   acknowledgements_=runtime::FixedIndexV1<3>(slots);
@@ -191,6 +208,8 @@ bool Group::initialize() {
   pair_executions_=runtime::FixedIndexV1<1>(slots);
   pairs_.resize(slots);
   history_->rows.reserve(budget.events);
+  history_->rows.resize(std::min(c.prefault_rows,budget.events));
+  history_->rows.clear();
   writer_=std::make_unique<Writer>();
   writer_->pins=header(c);
   return true;
@@ -258,6 +277,70 @@ std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
   return result;
 }
 
+runtime::QueueStatusV1 Group::poll_quote(Word strategy,QuoteInbox& inbox,std::size_t spins,bool warm) noexcept {
+  using Status=runtime::QueueStatusV1;
+  if (!on_owner()) return Status::WrongThread;
+  if (strategy>=strategies_ || stopped_ || isolated_) return Status::InvalidConfig;
+  auto status=inbox.front().status;
+  if (status!=Status::Empty || !spins) return status;
+  if (warm) warm_next(strategy);
+  // Check the consumer binding only at the boundaries. Between checks,
+  // touch only the head/tail cache lines and leave published slots alone.
+  for (std::size_t n=0;n<spins && !inbox.pending();++n) {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+  }
+  return inbox.front().status;
+}
+
+void Group::warm_next(Word strategy) noexcept {
+  if (!on_owner() || stopped_ || isolated_ || strategy>=strategies_) return;
+  const auto& root=*lanes_[strategy];
+  const auto capacity=root.cfg.order_capacity ? root.cfg.order_capacity : root.cfg.strategy.max_sequence;
+  if (root.opened>=capacity) return;
+  const auto& next=*lanes_[root.opened ? root.extra+root.opened-1 : strategy];
+  auto& oms=next.oms;
+  const auto touch=[](const auto& value) {
+    const auto bytes=std::as_bytes(std::span{&value,1});
+    (void)*static_cast<const volatile std::byte*>(bytes.data());
+#if defined(__GNUC__) || defined(__clang__)
+    for (std::size_t i=0;i<bytes.size();i+=64) __builtin_prefetch(bytes.data()+i);
+    __builtin_prefetch(&bytes.back());
+#endif
+  };
+  touch(next);
+  touch(*root.evaluator);
+  touch(next.cfg.strategy);
+  if (!free_.empty()) touch(work_[free_.back()]);
+  const auto& s=next.cfg.scope;
+  const std::array<Word,3> key{s.tenant_id,s.account_id,s.instrument_id};
+  if (const auto limit=oms.limit_index_.find(key)) touch(oms.limits_[*limit]);
+  if (const auto pos=oms.position_index_.find(key)) touch(oms.positions_[*pos]);
+  if (const auto slot=oms.order_index_.find({next.cfg.scope.tenant_id,next.order}))
+    touch(oms.orders_[*slot]);
+  if (oms.hold_index_.size()<oms.holds_.size()) touch(oms.holds_[oms.hold_index_.size()]);
+  if (oms.risk_command_index_.size()<oms.receipts_.size())
+    touch(oms.receipts_[oms.risk_command_index_.size()]);
+  oms.risk_command_index_.warm_next();
+  oms.oms_command_index_.warm_next();
+  oms.intent_index_.warm_next();
+  oms.hold_index_.warm_next();
+  const auto seen=root.evaluator->seen_count();
+  if (seen<quote_rows_[root.feed].size()) touch(quote_rows_[root.feed][seen]);
+  // Never access unconstructed storage or modify the immutable prefix.
+  // The writer only sees the released count and stable addresses.
+  auto& rows=history_->rows;
+  const auto n=rows.size();
+  const auto extra=std::min<std::size_t>(3,rows.capacity()-n);
+  if (extra && n+extra>history_->warmed) {
+    rows.resize(n+extra);
+    history_->warmed=n+extra;
+    touch(rows.back().result.back());
+    rows.resize(n);
+  }
+}
+
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
   if (!on_owner() || i>=strategies_) return Step::Refused;
   if (isolated_) return Step::Isolated;
@@ -279,8 +362,9 @@ Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* 
     e.generation=v.approval.manifest.generation;
     e.signal=proof->signal_value();
   }
-  const auto prior=quotes_.find({q.source.feed,q.source.partition,q.source.epoch,q.sequence});
-  if (prior && Event::decode(history_->rows[*prior].input).book!=q) {
+  const auto& rows=quote_rows_[root.feed];
+  const U prior=q.sequence && q.sequence<=rows.size() ? rows[q.sequence-1] : 0;
+  if (prior && Event::decode(history_->rows[prior-1].input).book!=q) {
     isolated_=true;
     return Step::Isolated;
   }
@@ -384,7 +468,9 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
     r[46]=generation_;
     r[47]=lanes_[e.lane]->slot;
   }
-  history_->rows.push_back({e.encode(),r});
+  auto& row=history_->rows.emplace_back(); // value-initialize canonical padding
+  e.encode(row.input);
+  row.result=r;
   writer_->publish(history_->rows);
   return true;
 }
@@ -452,10 +538,12 @@ Step Group::transition(const Event& e,Fact& out) {
   if ((selected && e.generation!=c.promotion->manifest.generation) ||
       (!selected && e.generation)) return Step::Refused;
   if (e.lane!=(root.opened ? root.extra+root.opened-1 : l.root)) return Step::Refused;
-  const runtime::FixedIndexV1<4>::Key key{q.source.feed,q.source.partition,q.source.epoch,q.sequence};
-  if (const auto prior=quotes_.find(key)) {
-    if (Event::decode(history_->rows[*prior].input).book!=q) return Step::Isolated;
-  } else if (!quotes_.insert(key,history_->rows.size())) return Step::Isolated;
+  auto& rows=quote_rows_[root.feed];
+  if (q.source!=c.strategy.source || !q.sequence || q.sequence>rows.size()) return Step::Isolated;
+  auto& prior=rows[q.sequence-1];
+  if (prior) {
+    if (Event::decode(history_->rows[prior-1].input).book!=q) return Step::Isolated;
+  } else prior=history_->rows.size()+1;
   auto decision=root.evaluator->evaluate(q,e.evaluated);
   using Q=strategy_sim::QuoteDecisionStatusV1;
   if (decision.status==Q::ReplayCandidate || decision.status==Q::ReplayNoSignal) return Step::Replay;
