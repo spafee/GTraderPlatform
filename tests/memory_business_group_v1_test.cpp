@@ -988,12 +988,51 @@ void same_quote(const Path& dir) {
     assert(group->report(0,p.scope,report,109+report.source_sequence)==Step::Reported);
   }
   assert(group->account_reserved(10)==6 && group->position(10,7,99)==10);
-  assert(endpoint.revoke(*channel) && group->finish());
+  assert(endpoint.revoke(*channel));
+  const auto archive=group->finish();
+  assert(archive);
   auto proof=endpoint.history();
   assert(proof);
   const auto check=group->compare_counter_facts(std::span{&*proof,1});
   assert(check.complete && check.compared==6);
   assert(proof->cut.reserved==0 && proof->cut.position==10 && proof->cut.orders==2);
+  using Replay=Group::Replay;
+  const auto ordinal=archive->cut.attempted;
+  auto replay=Replay::open(c,dir/"same-quote",*archive);
+  Replay::AccountCut account{{c.group,10,p.reference.currency,10000,100,2},
+      {ordinal,10,6,9980,8368,1000,600,20,12},10};
+  Replay::PositionCut pos{10,7,99,10};
+  std::array orders{
+      Replay::OrderCut{10,7,99,903,803,201,{0,8,0,792,0,8,true,false,false,false,false,0}},
+      Replay::OrderCut{10,7,99,902,802,100,{0,2,6,198,950,2,true,false,true,false,false,0}}};
+  Replay::Reconciliation closing{*archive,c.group.generation,20241128,
+      {&account,1},{&pos,1},orders,{&*proof,1}};
+  assert(replay && !replay->reconcile(closing).complete);
+  replay->advance(UINT64_MAX);
+  assert(replay->complete() && replay->reconcile(closing).complete);
+  auto bad=closing;
+  ++bad.generation;
+  assert(!replay->reconcile(bad).complete);
+  bad=closing;
+  bad.orders=bad.orders.first(1);
+  assert(!replay->reconcile(bad).complete);
+  bad=closing;
+  bad.receivers={};
+  assert(!replay->reconcile(bad).complete);
+  for (auto field:{&orders[0].reservation,&orders[1].intent,&orders[1].balance.external,
+                   &account.cash.archive_ordinal,&account.cash.frozen_margin,&account.cash.available,
+                   &account.cash.frozen_commission,&account.available_lots,&closing.trading_day,
+                   &closing.origin.file.crc32,&closing.origin.file.length,&closing.origin.cut.first_loss}) {
+    ++*field;
+    assert(!replay->reconcile(closing).complete);
+    --*field;
+  }
+  ++pos.lots;
+  assert(!replay->reconcile(closing).complete);
+  --pos.lots;
+  assert(replay->reconcile(closing).complete);
+  orders[1]=orders[0];
+  assert(!replay->reconcile(closing).complete);
   const std::array duplicate{*proof,*proof};
   assert(!group->compare_counter_facts(duplicate).complete);
 
@@ -1577,6 +1616,47 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   std::printf("verified_rows=%zu seal_ms=%zu replay_and_reseal_ms=%zu\n",
       size_t(seal->cut.attempted),size_t(ns(sealed-end)/1000000),size_t(ns(Clock::now()-sealed)/1000000));
   std::fflush(stdout);
+  if constexpr (Mixed) {
+    // Independent post-run validation. The timed owner and its preallocated
+    // lanes must be released before building the second replay image.
+    group.reset();
+    using Replay=Group::Replay;
+    std::vector<Replay::AccountCut> cash;
+    std::vector<Replay::PositionCut> positions;
+    std::vector<Replay::OrderCut> orders;
+    orders.reserve(count);
+    constexpr U opening=100000000,filled=count/accounts;
+    for (U a=0;a<accounts;++a) {
+      cash.push_back({{c.group,10+a,prototype.reference.currency,opening,100,2},
+          {seal->cut.attempted,filled,0,opening-2*filled,opening-102*filled,100*filled,0,2*filled,0},
+          depth/accounts});
+      for (U k=0;k<contracts;++k) {
+        const auto lots=std::int64_t(per_route*strategies);
+        positions.push_back({10+a,7,99+k,(a+k)%2 ? -lots : lots});
+      }
+    }
+    for (const auto& history:reversed) {
+      for (const auto& fact:history.facts()) {
+        if (fact.kind!=Kind::Fill) continue;
+        const auto& plan=fact.plan;
+        orders.push_back({plan.account_id,7,plan.instrument_id,plan.order_id,plan.reservation_id,
+            plan.intent_id,{0,1,0,99,0,plan.side==Side::Buy ? 1 : -1,true,false,false,false,false,0}});
+      }
+    }
+    assert(orders.size()==count);
+    auto image=Replay::open(c,dir/"daily-copy",*second_seal);
+    assert(image);
+    image->advance(UINT64_MAX);
+    Replay::Reconciliation proof{*seal,c.group.generation+3,close ? 20241129u : 20241128u,
+                                 cash,positions,orders,reversed};
+    const auto checked_image=image->reconcile(proof);
+    assert(checked_image.complete && checked_image.compared==count*2);
+    // Preserve total lots and cash while swapping two order owners.
+    std::swap(orders.front().account,orders.back().account);
+    assert(orders.front().account!=orders.back().account && !image->reconcile(proof).complete);
+    std::printf("verified_accounts=%zu verified_positions=%zu verified_orders=%zu verified_receipts=%zu\n",
+        cash.size(),positions.size(),orders.size(),reversed.size());
+  }
   return passed;
 }
 
@@ -1649,11 +1729,29 @@ void wedged_primary(const Path& dir) {
   assert(receiver.try_report(scope,fill)==CounterDispatchV1::Applied);
   assert(recovered->report(0,scope,fill,109)==Step::Reported &&
          recovered->report(0,scope,fill,109)==Step::Replay &&
-         recovered->account_reserved(10)==6 && recovered->finish());
+         recovered->account_reserved(10)==6);
+  const auto reconciled=recovered->finish();
+  assert(reconciled);
   assert(!recovered->compare_counter_facts(std::span{&*history,1}).complete);
   const auto current=receiver.history();
   assert(current && current->cut.reserved==6 && current->cut.position==2 &&
          recovered->compare_counter_facts(std::span{&*current,1}).complete);
+  using Replay=Group::Replay;
+  auto replay=Replay::open(c,dir/"reconciled",*reconciled);
+  assert(replay);
+  replay->advance(UINT64_MAX);
+  Replay::AccountCut account{{c.group,10,c.partitions.front().reference.currency,10000,100,2},
+      {reconciled->cut.attempted,2,6,9996,9184,200,600,4,12},2};
+  Replay::PositionCut position{10,7,99,2};
+  Replay::OrderCut order{10,7,99,902,802,100,{0,2,6,198,0,2,true,false,false,false,false,0}};
+  Replay::Reconciliation evidence{*reconciled,c.group.generation,20241128,
+      {&account,1},{&position,1},{&order,1},{&*history,1}};
+  assert(!replay->reconcile(evidence).complete);
+  evidence.receivers={&*current,1};
+  const auto verified=replay->reconcile(evidence);
+  assert(verified.complete && verified.compared==2);
+  evidence.origin=receipt.seal;
+  assert(!replay->reconcile(evidence).complete);
 }
 
 void restart(const Path& dir) {

@@ -256,6 +256,10 @@ public:
   };
   [[nodiscard]] CounterComparison compare_counter_facts(
       std::span<const FencedCounterV1::History> histories) const;
+private:
+  [[nodiscard]] CounterComparison compare_counter_image(
+      std::span<const FencedCounterV1::History>) const;
+public:
   // Stops this owner permanently. Copies share a single takeover right
   // and retain the account reservation until transfer or last release.
   [[nodiscard]] std::optional<Cut> checkpoint();
@@ -308,6 +312,26 @@ public:
     bool operator==(const Cash&) const=default;
   };
   [[nodiscard]] std::optional<Cash> funds(const Funding&) const;
+
+  // Cold independent end-of-cut evidence. No missing or duplicate accounts,
+  // instruments or issued orders, including terminal orders and idle books.
+  struct AccountCut { Funding terms; Cash cash; Word available_lots; };
+  struct PositionCut { Word account,venue,instrument; std::int64_t lots; };
+  struct OrderCut {
+    Word account,venue,instrument,order,reservation,intent;
+    BusinessBalanceV1 balance;
+  };
+  struct Reconciliation {
+    runtime::ReplaySealV1 origin;
+    Word generation,trading_day;
+    std::span<const AccountCut> accounts;
+    std::span<const PositionCut> positions;
+    std::span<const OrderCut> orders;
+    std::span<const FencedCounterV1::History> receivers;
+  };
+  // A comparison only. The controller must authenticate the evidence and
+  // check live receiver cuts again before any change of grant.
+  [[nodiscard]] CounterComparison reconcile(const Reconciliation&) const;
   [[nodiscard]] runtime::ReplayDifferenceV1 difference() const;
   [[nodiscard]] bool complete() const;
 };

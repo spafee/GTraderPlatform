@@ -8,9 +8,14 @@ using Group=MemoryBusinessGroupV1;
 using Replay=Group::Replay;
 
 Group::CounterComparison Group::compare_counter_facts(
+    std::span<const FencedCounterV1::History> histories) const {
+  if (runtime::HotPathIoScopeV1::active() || !on_owner() || !stopped_) return {};
+  return compare_counter_image(histories);
+}
+
+Group::CounterComparison Group::compare_counter_image(
     std::span<const FencedCounterV1::History> histories) const try {
-  if (runtime::HotPathIoScopeV1::active() || !on_owner() || isolated_ ||
-      !stopped_ || histories.size()>strategies_) return {};
+  if (isolated_ || histories.size()>strategies_) return {};
   const auto key=[](const MemoryScopeV1& s) {
     return std::array<Word,13>{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
         s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,s.feed_partition,
@@ -105,6 +110,7 @@ struct Replay::Domain {
   std::unique_ptr<runtime::OwnerReplayV1<Word,Word>> timeline;
   std::optional<SettlementEvent> observation;
   Word pins{};
+  runtime::ReplaySealV1 archive{};
   std::vector<Word> filled;
 
   bool apply(const runtime::EventEnvelopeV1& envelope,Word index,runtime::BusinessClockV1 clock) {
@@ -181,6 +187,7 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   if (!original->restore(path,seal,nullptr) || original->history_->rows.empty()) return {};
   auto result=std::unique_ptr<Replay>(new Replay);
   auto& d=*result->domain_;
+  d.archive=seal;
   d.pins=original->writer_->pins.size();
   d.image.reserve(original->history_->rows.size());
   for (Word i=0;i<original->history_->rows.size();++i)
@@ -236,6 +243,14 @@ std::optional<Group::SettlementEvent> Replay::current() const {
   if (!d.owner->on_owner() || d.timeline->difference()) return {};
   return d.observation;
 }
+static std::optional<Replay::Cash> projected_cash(const Replay::Funding& terms,U ordinal,
+                                                  U lots,U working) {
+  const auto result=detail::counter_cash({terms.opening_balance,terms.margin_per_lot,terms.fee_per_lot},
+                                       lots,working,detail::PendingFees::ReserveWorking);
+  if (!result) return {};
+  return Replay::Cash{ordinal,lots,working,result->balance,result->available,
+              result->used,result->frozen,result->commission,result->frozen_commission};
+}
 std::optional<Replay::Cash> Replay::funds(const Funding& terms) const {
   const auto& d=*domain_;
   if (!d.owner->on_owner() || !d.observation || d.timeline->difference() ||
@@ -245,13 +260,63 @@ std::optional<Replay::Cash> Replay::funds(const Funding& terms) const {
   for (const auto& route:d.owner->history_->config.partitions)
     if (route.scope.account_id==terms.account && route.reference.currency!=terms.currency)
       return {};
-  const auto lots=d.filled[*account],working=d.owner->reserved_[*account];
-  const auto result=detail::counter_cash({terms.opening_balance,terms.margin_per_lot,terms.fee_per_lot},
-                                       lots,working,detail::PendingFees::ReserveWorking);
-  if (!result) return {};
-  return Cash{d.observation->archive_ordinal,lots,working,result->balance,result->available,
-              result->used,result->frozen,result->commission,result->frozen_commission};
+  return projected_cash(terms,d.observation->archive_ordinal,d.filled[*account],d.owner->reserved_[*account]);
 }
+
+Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const try {
+  if (runtime::HotPathIoScopeV1::active() || !complete() || difference()) return {};
+  const auto& d=*domain_;
+  const auto& owner=*d.owner;
+  const auto& origin=proof.origin;
+  // Device and inode are local to each replica. The immutable logical
+  // prefix must agree even if the two files live on different hosts.
+  if (!d.observation || origin.manifest!=d.archive.manifest ||
+      origin.cut.scope!=d.observation->group || origin.cut.first_loss ||
+      origin.file.length!=origin.file.file_size || origin.file.length!=d.archive.file.length ||
+      origin.file.crc32!=d.archive.file.crc32 ||
+      origin.cut.attempted!=d.observation->archive_ordinal ||
+      proof.generation!=d.observation->generation || proof.trading_day!=d.observation->trading_day ||
+      proof.accounts.size()!=owner.accounts_.size() ||
+      proof.positions.size()!=owner.instruments_.size() ||
+      proof.orders.size()>owner.lanes_.size()) return {};
+  std::vector<const AccountCut*> accounts(proof.accounts.size());
+  for (const auto& account:proof.accounts) {
+    const auto& terms=account.terms;
+    const auto index=owner.accounts_.find({terms.account});
+    if (!index || accounts[*index] || terms.group!=origin.cut.scope || !terms.currency.valid())
+      return {};
+    accounts[*index]=&account;
+    if (projected_cash(terms,origin.cut.attempted,d.filled[*index],owner.reserved_[*index])
+        !=account.cash) return {};
+  }
+  for (const auto& route:owner.history_->config.partitions) {
+    const auto index=owner.accounts_.find({route.scope.account_id});
+    if (!index || !accounts[*index] ||
+        route.reference.currency!=accounts[*index]->terms.currency ||
+        owner.reserved_[*index]>route.limit ||
+        accounts[*index]->available_lots!=route.limit-owner.reserved_[*index]) return {};
+  }
+  std::vector<bool> instruments(proof.positions.size()),orders(owner.lanes_.size());
+  for (const auto& position:proof.positions) {
+    const auto index=owner.instruments_.find({position.account,position.venue,position.instrument});
+    if (!index || instruments[*index] || owner.positions_[*index]!=position.lots) return {};
+    instruments[*index]=true;
+  }
+  Word issued=0;
+  for (Word root=0;root<owner.strategies_;++root) issued+=owner.lanes_[root]->opened;
+  if (proof.orders.size()!=issued) return {};
+  for (const auto& item:proof.orders) {
+    const auto lane=owner.find_order(item.order);
+    if (!lane || orders[*lane]) return {};
+    const auto& partition=*owner.lanes_[*lane];
+    const auto& scope=partition.cfg.scope;
+    if (scope.account_id!=item.account || scope.venue_id!=item.venue ||
+        scope.instrument_id!=item.instrument || partition.reservation!=item.reservation ||
+        partition.plan.intent_id!=item.intent || owner.balance(*lane)!=item.balance) return {};
+    orders[*lane]=true;
+  }
+  return owner.compare_counter_image(proof.receivers);
+} catch (const std::bad_alloc&) { return {}; }
 
 runtime::ReplayDifferenceV1 Replay::difference() const {
   if (!domain_->owner->on_owner()) return {0,"thread"};
