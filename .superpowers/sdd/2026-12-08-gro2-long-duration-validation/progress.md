@@ -1,5 +1,7 @@
 # SDD ledger — plan: docs/superpowers/plans/2026-12-08-gro2-long-duration-validation.md
 
+> **历史记录，停止执行。** GRO1、GRO2 外发和专属验收已退役。下列步骤、命令及未勾选事项仅供追溯。参见[当前架构](../../../docs/architecture/CURRENT.md)和[交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)。
+
 Base: `71f5779530fe741273d817c5cdc6ecb23031f32b`; execution branch: `codex/gro2-long-duration-soak-20261208`.
 
 Plan and linked design spec reviewed. The design records offline-only scope, required persistent worker identity, bounded owner-loop batches, measurements, and recovery checks. No plan tasks are complete. No production edits yet; TDD applies to each behavior change.

@@ -1,5 +1,7 @@
 # Source-Bound GRC2 Outbox for Simulated Gateway
 
+> **历史记录，停止执行。** GRO1、GRO2 外发和专属验收已退役。下列步骤、命令及未勾选事项仅供追溯。参见[当前架构](../../architecture/CURRENT.md)和[交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)。
+
 Status: implementation design for Issue #73, offline simulation only. It
 implements step 4 of `2026-11-29-execution-projection-reconciliation-design.md`
 for one active Ingress source. It grants no real venue or production send

@@ -1,5 +1,7 @@
 # GRO2 Writer Retirement Implementation Plan
 
+> **历史记录，停止执行。** GRO1、GRO2 外发和专属验收已退役。下列步骤、命令及未勾选事项仅供追溯。参见[当前架构](../../architecture/CURRENT.md)和[交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)。
+
 **Goal** Retire the original GRO2 writer at an exactly verified split cut
 and arbitrate successor admission across local process exits.
 

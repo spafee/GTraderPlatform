@@ -1,5 +1,7 @@
 # Crossing GRO2 Single Owner Implementation Plan
 
+> **历史记录，停止执行。** GRO1、GRO2 外发和专属验收已退役。下列步骤、命令及未勾选事项仅供追溯。参见[当前架构](../../architecture/CURRENT.md)和[交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Route a Crossing residual through GRO2 using its original OMS hold, with one durable route owner across GRO1/GRO2 and fail-closed economic recovery.
