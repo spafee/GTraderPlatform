@@ -105,10 +105,11 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receipt(
   return {};
 }
 
-std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive(
+template<class Validate>
+std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive_impl(
     runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
     const std::filesystem::path& path,U budget,Deadline deadline,
-    runtime::AuthenticatedTcpSenderV1* return_channel) try {
+    runtime::AuthenticatedTcpSenderV1* return_channel,Validate validate) try {
   const auto scope=config.group;
   if (runtime::HotPathIoScopeV1::active() || !budget || !business::manifest(scope).valid() ||
       path.native().find('\0')!=std::string::npos || Clock::now()>=deadline) return {};
@@ -160,7 +161,7 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive(
     const auto local=runtime::verified_file_cut_v1(path,options);
     if (!local || local->crc32!=crc) return {};
     runtime::ReplaySealV1 seal{business::manifest(scope),{scope,rows,0},*local};
-    if (!MemoryBusinessGroupV1::Replay::open(config,path,seal)) return {};
+    if (!validate(seal) || runtime::verified_file_cut_v1(path,options)!=local) return {};
     if (return_channel) {
       auto out=std::span{reply}.subspan(40);
       runtime::detail::put_be(out,local->device);
@@ -172,4 +173,43 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive(
   }
   return {};
 } catch (const std::bad_alloc&) { return {}; }
+
+std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive(
+    runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
+    const std::filesystem::path& path,U budget,Deadline deadline,
+    runtime::AuthenticatedTcpSenderV1* return_channel) {
+  return receive_impl(receiver,config,path,budget,deadline,return_channel,[&](const auto& seal) {
+    return MemoryBusinessGroupV1::Replay::open(config,path,seal);
+  });
+}
+
+std::optional<MemoryArchiveRelayV1::Snapshot> MemoryArchiveRelayV1::receive_snapshot(
+    runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
+    const std::filesystem::path& path,U budget,Deadline deadline,
+    runtime::AuthenticatedTcpSenderV1* return_channel) {
+  std::unique_ptr<MemoryBusinessGroupV1::Replay> image;
+  const auto seal=receive_impl(receiver,config,path,budget,deadline,return_channel,[&](const auto& cut) {
+    image=MemoryBusinessGroupV1::Replay::open(config,path,cut);
+    if (!image) return false;
+    image->advance(UINT64_MAX);
+    return image->complete();
+  });
+  if (!seal) return {};
+  return Snapshot{*seal,std::move(image)};
+}
+
+std::optional<MemoryArchiveRelayV1::Reports> MemoryArchiveRelayV1::receive_reports(
+    runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
+    std::unique_ptr<MemoryBusinessGroupV1::Replay> snapshot,const std::filesystem::path& path,
+    const std::filesystem::path& next,U budget,Deadline deadline,
+    runtime::AuthenticatedTcpSenderV1* return_channel) {
+  if (!snapshot || !snapshot->can_resume(config) || next.empty() || next==path) return {};
+  std::unique_ptr<MemoryBusinessGroupV1> group;
+  const auto seal=receive_impl(receiver,config,path,budget,deadline,return_channel,[&](const auto& cut) {
+    group=MemoryBusinessGroupV1::Replay::resume_reports(std::move(snapshot),path,cut,next);
+    return bool(group);
+  });
+  if (!seal) return {};
+  return Reports{*seal,std::move(group)};
+}
 }

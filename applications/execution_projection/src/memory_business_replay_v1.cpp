@@ -221,6 +221,15 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   return result;
 } catch (...) { return {}; }
 
+bool Replay::can_resume(const BusinessGroupConfigV1& config) const {
+  if (runtime::HotPathIoScopeV1::active() || !complete()) return false;
+  // Business identity omits local memory limits and scheduling hints.
+  // A retained owner cannot adopt a different local startup contract.
+  const auto& prior=domain_->source->config;
+  return prior==config && prior.memory_budget_bytes==config.memory_budget_bytes &&
+      prior.prefault_rows==config.prefault_rows && prior.coalesce_archive==config.coalesce_archive;
+}
+
 std::unique_ptr<Group> Replay::resume_reports(std::unique_ptr<Replay> snapshot,
     const std::filesystem::path& final_archive,const runtime::ReplaySealV1& final_seal,
     const std::filesystem::path& next) try {

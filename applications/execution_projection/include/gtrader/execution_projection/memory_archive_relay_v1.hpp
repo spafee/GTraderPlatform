@@ -42,5 +42,31 @@ public:
       runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
       const std::filesystem::path&,U byte_budget,Deadline,
       runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
+  // Retain the validated replay on the receiving thread. The returned
+  // image can reconcile or resume reports, never acquire sending rights.
+  struct Snapshot {
+    runtime::ReplaySealV1 seal;
+    std::unique_ptr<MemoryBusinessGroupV1::Replay> image;
+  };
+  [[nodiscard]] static std::optional<Snapshot> receive_snapshot(
+      runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
+      const std::filesystem::path&,U byte_budget,Deadline,
+      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
+  // Consume a completed image on its owner. Match the entire prefix before
+  // applying later reports. A receipt certifies the received file only.
+  struct Reports {
+    runtime::ReplaySealV1 seal;
+    std::unique_ptr<MemoryBusinessGroupV1> group;
+  };
+  [[nodiscard]] static std::optional<Reports> receive_reports(
+      runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
+      std::unique_ptr<MemoryBusinessGroupV1::Replay>,const std::filesystem::path& received,
+      const std::filesystem::path& next,U byte_budget,Deadline,
+      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
+private:
+  template<class Validate>
+  static std::optional<runtime::ReplaySealV1> receive_impl(
+      runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
+      const std::filesystem::path&,U,Deadline,runtime::AuthenticatedTcpSenderV1*,Validate);
 };
 }
