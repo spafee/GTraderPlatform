@@ -442,9 +442,15 @@ void failures(const Path& dir) {
   assert(group->finish());
   auto fail=[](void*,int) noexcept {return -1;};
   group=Group::start(c,dir/"fault",{nullptr,nullptr,fail});
+  assert(group && group->start_replica(dir/"independent"));
   assert(group && group->quote(0,q,105,105)==Step::Reserved);
   assert(group->submit(0,106,request)==Step::Submitted);
-  assert(!group->finish() && group->balance(0)->reserved==8 && group->checkpoint());
+  assert(group->request_archive_stop());
+  const auto independent=group->finish_replica();
+  assert(independent && !group->finish() && group->balance(0)->reserved==8 && group->checkpoint());
+  auto secondary=Group::reopen(c,dir/"independent",*independent,dir/"independent-copy");
+  assert(secondary && secondary->balance(0)->reserved==8 && !secondary->checkpoint());
+  assert(secondary->submit(0,107,request)==Step::Replay && request==Fact{} && secondary->finish());
   const auto failed=group->archive_progress();
   const auto diagnostic=group->archive_diagnostic();
   assert(failed.local.state==runtime::AsyncArchiveWorkerV1::State::Failed &&
@@ -839,7 +845,10 @@ void rolling(const Path& dir) {
   Stall stall;
   auto group=Group::start(c,dir/"rolling",{&stall,nullptr,Stall::sync});
   assert(group && stall.reached.try_acquire_for(10s));
-  assert(group);
+  Stall replica;
+  assert(!group->replica_progress() && group->start_replica(dir/"mirror",{&replica,nullptr,Stall::sync}));
+  assert(replica.reached.try_acquire_for(10s));
+  assert(!group->start_replica(dir/"duplicate-mirror") && !group->finish_replica());
   test::MemoryFixture f;
   Fact old{},out{};
   test::owner_allocations=test::owner_deallocations=0;
@@ -876,6 +885,16 @@ void rolling(const Path& dir) {
   const auto cut=group->checkpoint();
   auto seal=group->finish();
   assert(seal && cut && group->archive_progress().reclaimed_payload_bytes);
+  const auto lag=group->replica_progress();
+  assert(lag && lag->published==seal->cut.attempted && !lag->local.confirmed && !lag->local.verified);
+  replica.go.release();
+  auto mirror=group->finish_replica();
+  assert(mirror && mirror->cut.attempted==seal->cut.attempted &&
+         mirror->file.crc32==seal->file.crc32 && mirror->file.inode!=seal->file.inode);
+  assert(group->replica_progress()->local.verified==lag->published);
+  assert(!Group::reopen(c,dir/"mirror",*seal,dir/"wrong-inode"));
+  auto audit=Group::reopen(c,dir/"mirror",*mirror,dir/"mirror-audit");
+  assert(audit && audit->position(10,7,99)==2048 && !audit->checkpoint() && audit->finish());
   group.reset();
   auto recovered=Group::recover(c,*cut,dir/"rolling",*seal,dir/"rolling-recovered");
   assert(recovered && recovered->report(0,p.scope,old,362)==Step::Replay);

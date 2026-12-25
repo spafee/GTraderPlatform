@@ -59,8 +59,9 @@ public:
     return {s,count,s==State::Drained ? count : 0};
   }
   [[nodiscard]] bool closing() const noexcept { return closing_.load(std::memory_order_acquire); }
+  void request_stop() noexcept { closing_.store(true,std::memory_order_release); }
   void join() noexcept {
-    closing_.store(true,std::memory_order_release);
+    request_stop();
     if (worker_.joinable()) worker_.join();
   }
 private:

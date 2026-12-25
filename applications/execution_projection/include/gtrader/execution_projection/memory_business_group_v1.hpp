@@ -143,7 +143,7 @@ class MemoryBusinessGroupV1 final {
   Step receive(const Event&);
   Step revise(const Event&);
   bool publish(const Event&,Step,const Fact&);
-  bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1);
+  bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1,bool replica=false);
 public:
   // A read-only settlement view. A match carries both legs at one ordinal.
   // Notional is in tick-lots, not a converted currency or a cash balance.
@@ -187,6 +187,15 @@ public:
   [[nodiscard]] bool restart_archive(const std::filesystem::path&,
       runtime::JournalCommitIoV1 io={});
   [[nodiscard]] std::optional<runtime::ArchiveDiagnosticV1> archive_diagnostic() const noexcept;
+  // Independent destination, optionally on separately provisioned storage.
+  // A second local file is not proof of an independent failure domain.
+  [[nodiscard]] bool start_replica(const std::filesystem::path&,
+      runtime::JournalCommitIoV1 io={});
+  [[nodiscard]] std::optional<ArchiveProgress> replica_progress() const noexcept;
+  // Permanently freeze the owner and signal both sinks without waiting for I/O.
+  // Destruction still joins. A wedged device requires process supervision.
+  [[nodiscard]] bool request_archive_stop() noexcept;
+  [[nodiscard]] std::optional<runtime::ReplaySealV1> finish_replica();
   // An order handle survives reuse of its physical slot and generation change.
   struct Slot { Word index,generation; };
   [[nodiscard]] std::optional<Slot> active_slot(Word lane) const;

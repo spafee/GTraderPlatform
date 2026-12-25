@@ -116,15 +116,19 @@ struct MemoryBusinessGroupV1::Writer {
   };
   // Cold coordination only. The producer uses only published, never this lock.
   mutable std::mutex monitoring;
-  std::shared_ptr<Attempt> active;
-  std::shared_ptr<Attempt> snapshot() const {
+  std::shared_ptr<Attempt> active,replica;
+  std::shared_ptr<Attempt> snapshot(bool mirror=false) const {
     std::lock_guard lock(monitoring);
-    return active;
+    return mirror ? replica : active;
   }
   void publish(const business::HistoryRows& rows) {
     published.store(rows.size(),std::memory_order_release);
   }
-  ~Writer() { if (active) active->worker.join(); }
+  ~Writer() {
+    if (replica) replica->worker.request_stop();
+    if (active) active->worker.join();
+    if (replica) replica->worker.join();
+  }
 };
 
 struct MemoryBusinessGroupV1::Partition {
