@@ -4,7 +4,10 @@
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <future>
+#include <semaphore>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 namespace gtrader::test {
 extern thread_local bool count_owner_allocations;
@@ -126,10 +129,221 @@ static void pressure(const Path& dir) {
   assert(seal && !s->rebuild(first.segment,dir/"unsent",*seal,seal->cut.attempted,dir/"copy"));
   assert(s->withdraw(second,111)==B::Withdrawn && !s->exposure(10)->held);
 }
+struct Stall {
+  std::binary_semaphore reached{0},resume{0};
+  bool first=true;
+  static int sync(void* ctx,int fd) noexcept {
+    auto& gate=*static_cast<Stall*>(ctx);
+    if (gate.first) {
+      gate.first=false;
+      gate.reached.release();
+      assert(gate.resume.try_acquire_for(std::chrono::seconds(20)));
+    }
+    return fsync(fd);
+  }
+};
+static void backlog(const Path& dir) {
+  test::MemoryFixture f;
+  Config c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      f.strategy,f.reference,902,1,802,602,16,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=6;
+  c.partitions.push_back(p);
+  c.active_slots=4;
+  c.memory_budget_bytes=1<<20;
+  using R=MemoryBusinessGroupV1::Replay;
+  R::Funding terms{c.group,10,p.reference.currency,2000,100,2};
+  auto start=[&](const char* name,S::Limits limits,runtime::JournalCommitIoV1 io={}) {
+    return S::start(c,grant(c,1,90),limits,{&terms,1},dir/name,io);
+  };
+  assert(!start("invalid",{3,1<<25,18,10,3,3}));
+  auto budget=start("measure",{3,1<<25,18,10});
+  const auto bytes=budget->monitor(0,10)->next_bytes;
+  budget.reset();
+  auto limited=start("tight",{3,2*bytes-1,18,10});
+  auto low=limited->monitor(0,10).value();
+  assert(low.free_bytes && !low.fits_next && low.alarm==S::Alarm::Exhausted);
+  limited.reset();
+  // Same number of valid rows and identical scope, different owner timestamps.
+  S::Handle h{},held{},other{};
+  Fact order{},unused{};
+  auto foreign=start("foreign",{3,1<<25,18,10});
+  assert(foreign->quote(0,f.quote(1),103,103,h)==B::Reserved);
+  assert(foreign->submit(h,104,order)==B::Submitted);
+  auto wrong=std::async(std::launch::async,[&dir,src=foreign->source(h.segment).value()]{
+    return src.copy(dir/"other");
+  }).get();
+  assert(wrong);
+  foreign.reset();
+  {
+    c.memory_budget_bytes=0;
+    Stall blocked;
+    auto session=start("hysteresis",{3,1<<25,18,10,3,1},{&blocked,nullptr,Stall::sync});
+    assert(session && session->quote(0,f.quote(1),105,105,h)==B::Reserved);
+    assert(blocked.reached.try_acquire_for(std::chrono::seconds(10)));
+    auto pin=session->source(h.segment).value();
+    std::async(std::launch::async,[&] {
+      auto seal=pin.copy(dir/"one-row").value();
+      R::BudgetPool pool(1<<20);
+      assert(!pin.verify(dir/"one-row",seal,seal.cut.attempted,pool));
+      assert(pin.verify(dir/"one-row",seal,seal.cut.attempted,pool,1<<20));
+    }).get();
+    assert(session->submit(h,106,order)==B::Submitted);
+    assert(session->quote(0,f.quote(2),107,107,held)==B::Reserved);
+    auto sample=session->sample(0,10,200).value();
+    assert(sample.pending_business==2 && sample.protecting);
+    assert(session->submit(held,108,unused)==B::Refused);
+    blocked.resume.release();
+    for (int i=0;i<5000 && session->window(h.segment)->primary_gap;++i) usleep(1000);
+    assert(!session->sample(0,10,300)->protecting);
+    assert(session->submit(held,109,unused)==B::Submitted);
+    c.memory_budget_bytes=1<<20;
+  }
+  Stall gate;
+  auto s=start("paused",{3,1<<25,18,10,3,1,150},{&gate,nullptr,Stall::sync});
+  assert(s && !s->sample(0,10,100)->protecting);
+  assert(s->quote(0,f.quote(1),105,105,h)==B::Reserved);
+  assert(s->submit(h,106,order)==B::Submitted);
+  assert(gate.reached.try_acquire_for(std::chrono::seconds(10)));
+  auto src=s->source(h.segment).value();
+  auto forecast=s->sample(0,UINT64_MAX,300).value();
+  assert(forecast.pending_business==2 && forecast.estimated_ns_to_high==100 &&
+         forecast.alarm==S::Alarm::Lagging && !s->sample(0,0,299));
+  auto saved=std::async(std::launch::async,[&]{
+    R::BudgetPool pool(c.memory_budget_bytes);
+    auto seal=src.copy(dir/"earlier").value();
+    assert(!src.verify(dir/"other",*wrong,seal.cut.attempted,pool));
+    return seal;
+  }).get();
+  assert(!s->window(h.segment)->verified_copy);
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!s->sample(0,10,400) && !s->window(h.segment));
+    assert(s->quote(0,f.quote(2),107,107,held)==B::Reserved);
+    assert(s->submit(held,108,unused)==B::Refused && unused==Fact{});
+    assert(s->quote(0,f.quote(3),108,108,other)==B::Observed);
+    assert(s->withdraw(held,109)==B::Withdrawn);
+    Fact fill{0,MemoryRouteKindV1::Fill,order.plan,1,2,701,501,0,4,99};
+    assert(s->report(h,p.scope,fill,110)==B::Reported);
+  }
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  assert(s->sample(0,10,400)->alarm==S::Alarm::Protecting && s->position(10,7,99)==4);
+  const U through=s->window(h.segment)->published;
+  auto snapshot=std::async(std::launch::async,[&] {
+    R::BudgetPool pool(c.memory_budget_bytes),small(1);
+    assert(!src.verify(dir/"earlier",saved,through,pool));
+    assert(!src.verify(dir/"earlier",saved,saved.cut.attempted,pool));
+    auto seal=src.copy(dir/"complete").value();
+    auto lost=seal;
+    lost.cut.first_loss=1;
+    assert(!src.verify(dir/"complete",lost,through,pool));
+    assert(!src.verify(dir/"complete",seal,through,small));
+    auto truncated=src.copy(dir/"truncated").value();
+    std::filesystem::resize_file(dir/"truncated",truncated.file.length-1);
+    assert(!src.verify(dir/"truncated",truncated,through,pool));
+    auto valid=src.verify(dir/"complete",seal,through,pool);
+    assert(valid && valid->complete() && !pool.available());
+    return seal;
+  }).get();
+  auto w=s->window(h.segment).value();
+  assert(w.published==snapshot.cut.attempted && w.primary_gap && !w.unverified_rows &&
+         w.unacknowledged_rows==w.published && !w.receiver_ack);
+  assert(!s->sample(0,10,500)->protecting);
+  assert(s->quote(0,f.quote(4),111,111,other)==B::Reserved);
+  assert(s->window(h.segment)->unverified_rows==1);
+  gate.resume.release();
+  for (int i=0;i<5000 && s->window(h.segment)->primary_gap;++i) usleep(1000);
+  assert(!s->window(h.segment)->primary_gap);
+}
+// The controller and simulated counter outlive the owner process. The owner
+// exits without closing its primary archive. No real endpoint is involved.
+static void owner_loss(const Path& dir) {
+  using R=MemoryBusinessGroupV1::Replay;
+  test::MemoryFixture f;
+  Config c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      f.strategy,f.reference,902,1,802,602,8,91,43,1,{}};
+  p.strategy.max_sequence=p.order_capacity=2;
+  c.partitions.push_back(p);
+  c.active_slots=2;
+  c.memory_budget_bytes=1<<20;
+  R::Funding funding{c.group,10,p.reference.currency,2000,100,2};
+  struct Evidence { Fact command; runtime::ReplaySealV1 earlier,final; };
+  static_assert(std::is_trivially_copyable_v<Evidence>);
+  int pipefd[2],hold[2];
+  assert(pipe(pipefd)==0 && pipe(hold)==0);
+  auto child=fork();
+  assert(child>=0);
+  if (!child) {
+    close(pipefd[0]);
+    close(hold[1]);
+    Stall gate;
+    auto owner=S::start(c,grant(c,1,90),{3,1<<25,18,10},{&funding,1},
+                        dir/"abandoned",{&gate,nullptr,Stall::sync});
+    S::Handle h{};
+    Evidence evidence{};
+    assert(owner && owner->quote(0,f.quote(1),105,105,h)==B::Reserved);
+    auto source=owner->source(h.segment).value();
+    auto save=[&](const char* file) {
+      return std::async(std::launch::async,[&]{return source.copy(dir/file);}).get().value();
+    };
+    evidence.earlier=save("before-dispatch");
+    assert(owner->submit(h,106,evidence.command)==B::Submitted);
+    evidence.final=save("after-dispatch");
+    assert(evidence.final.cut.attempted==source.progress().published);
+    assert(write(pipefd[1],&evidence,sizeof evidence)==ssize_t(sizeof evidence));
+    char ch;
+    // EOF means the controller exited before injecting the planned fault.
+    _exit(read(hold[0],&ch,1)==0 ? 1 : 2);
+  }
+  close(pipefd[1]);
+  close(hold[0]);
+  Evidence e{};
+  assert(read(pipefd[0],&e,sizeof e)==ssize_t(sizeof e));
+  close(pipefd[0]);
+  FencedCounterV1 venue(p.scope,p.limit,2,8);
+  auto channel=venue.activate(*venue.cut(),1,0,1);
+  assert(channel && venue.try_command(*channel,1,p.scope,e.command,{100,101,105,10},106)
+                    ==CounterDispatchV1::Applied);
+  assert(kill(child,SIGKILL)==0);
+  int status{};
+  assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  close(hold[1]);
+  assert(venue.revoke(*channel));
+  auto facts=venue.history().value();
+  R::AccountCut account{funding,{e.final.cut.attempted,0,4,2000,1592,0,400,0,8},4};
+  R::OrderCut order{10,7,99,902,802,100,{0,0,4,0,0,0,true,false,false,false,false,0}};
+  R::PositionCut pos{10,7,99,0};
+  R::Reconciliation proof{e.final,c.group.generation,p.scope.trading_day,
+      {&account,1},{&pos,1},{&order,1},{&facts,1}};
+  std::array receivers{&venue};
+  R::BudgetPool pool(1<<22);
+  std::optional<runtime::ReplaySealV1> tip;
+  auto inspect=[&](const char* name,const auto& seal) {
+    return S::inspect_after_loss(c,dir/name,seal,proof,receivers,[&]{return tip;},pool,18,65536);
+  };
+  assert(!inspect("after-dispatch",e.final));
+  tip=e.final;
+  assert(!inspect("before-dispatch",e.earlier));
+  ++account.cash.available;
+  assert(!inspect("after-dispatch",e.final));
+  --account.cash.available;
+  auto view=inspect("after-dispatch",e.final);
+  assert(view && view->cut->external_facts==1 && view->cut->accounts[0].cash.working_lots==4);
+  Fact late{0,MemoryRouteKindV1::Fill,e.command.plan,1,2,701,501,0,4,99};
+  assert(venue.try_report(p.scope,late)==CounterDispatchV1::Applied);
+  assert(!inspect("after-dispatch",e.final));
+  assert(venue.cut()->orders==1);
+}
 int main() {
   char tmp[]="/tmp/continuous-XXXXXX";
   const Path path=mkdtemp(tmp);
+  owner_loss(path);
   exercise(path);
   pressure(path);
+  backlog(path);
   std::filesystem::remove_all(path);
 }

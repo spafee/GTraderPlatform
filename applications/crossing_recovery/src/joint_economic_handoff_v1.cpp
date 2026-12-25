@@ -21,9 +21,6 @@ std::optional<ProofCut> verified_cut(
     const std::vector<const execution::ExecutionIngressJournal*>& sources) {
   if (oms.read_only() || !risk.healthy() || !oms.healthy() || !manifest.matches(registry) ||
       sources.size()!=manifest.required().size()) return std::nullopt;
-  const auto choices=oms.crossing_external_choices();
-  // Historical route evidence cannot authorize joint publication.
-  if (!choices || !choices->empty()) return std::nullopt;
   const auto risk_cut=risk.journal_position();
   const auto oms_cut=oms.journal_position();
   const auto migrate=risk.legacy_migration_enabled();

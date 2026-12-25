@@ -1,5 +1,5 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
-#include <gtrader/settlement/durable_settlement_inbox_v1.hpp>
+#include <gtrader/legacy_archive/durable_settlement_inbox_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG

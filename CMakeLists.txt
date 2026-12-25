@@ -461,6 +461,7 @@ add_library(gtrader_oms_durable STATIC
   applications/oms/src/durable_reservation_ledger.cpp)
 target_include_directories(gtrader_oms_durable PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
+target_include_directories(gtrader_oms_durable PRIVATE applications/legacy_archive/oms/include)
 target_link_libraries(gtrader_oms_durable PUBLIC gtrader_contracts
   PRIVATE GTraderRuntime::runtime)
 target_link_libraries(gtrader_execution_flow PUBLIC gtrader_oms_durable)
@@ -918,6 +919,7 @@ if(BUILD_TESTING)
   add_test(NAME gateway_claim_queue_v1 COMMAND gtrader_gateway_claim_queue_v1_test)
   add_executable(gtrader_crossing_external_residual_test
     tests/crossing_external_residual_test.cpp)
+  target_include_directories(gtrader_crossing_external_residual_test PRIVATE applications/legacy_archive/oms/include)
   target_link_libraries(gtrader_crossing_external_residual_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection
     gtrader_settlement_handoff gtrader_crossing_recovery)
@@ -988,7 +990,7 @@ if(BUILD_TESTING)
     COMMAND gtrader_settlement_handoff_v1_test)
   add_executable(gtrader_settlement_inbox_v1_test
     tests/settlement_inbox_v1_test.cpp
-    applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp)
+    applications/legacy_archive/src/durable_settlement_inbox_v1.cpp)
   target_link_libraries(gtrader_settlement_inbox_v1_test PRIVATE
     gtrader_settlement_handoff gtrader_execution_projection_sim gtrader_legacy_archive)
   add_test(NAME settlement_inbox_v1
@@ -1380,6 +1382,7 @@ if(BUILD_TESTING)
   add_test(NAME simulated_execution_flow_v1 COMMAND gtrader_execution_flow_test)
 
   add_executable(gtrader_oms_durable_test tests/oms_durable_test.cpp)
+  target_include_directories(gtrader_oms_durable_test PRIVATE applications/legacy_archive/oms/include)
   target_link_libraries(gtrader_oms_durable_test PRIVATE gtrader_execution_flow)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_oms_durable_test PRIVATE

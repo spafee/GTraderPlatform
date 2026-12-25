@@ -1,3 +1,4 @@
+#include <gtrader/legacy_archive/oms_archive_v1.hpp>
 #include <gtrader/crossing/crossing.hpp>
 #include <gtrader/ems/durable_internal_pair_route_owner_v1.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
@@ -322,9 +323,9 @@ int main(int argc,char* argv[]) {
            oms::Status::NoCapacity);
     assert(oms.reserve_external(6,1,1001,1,6001,20)==
            oms::Status::IdempotencyConflict);
-    for (auto kind:{oms::ExternalRouteKindV1::Gro1,oms::ExternalRouteKindV1::Gro2}) {
-      assert(oms.reserve_crossing_external(7,1,1001,1,6002,20,kind,70)==oms::Status::Invalid);
-      assert(!oms.external_route_choice(1,6002) && !oms.snapshot_hold(1,6002));
+    for (auto kind:oms::OmsArchiveV1::kinds) {
+      assert(oms::OmsArchiveV1::reserve_crossing_external(oms,7,1,1001,1,6002,20,kind,70)==oms::Status::Invalid);
+      assert(!oms::OmsArchiveV1::external_route_choice(oms,1,6002) && !oms.snapshot_hold(1,6002));
     }
     const auto before=oms.snapshot(1,1001);
     assert(before && before->internal==30 && before->external==0 &&

@@ -1,4 +1,4 @@
-#include <gtrader/settlement/durable_settlement_inbox_v1.hpp>
+#include <gtrader/legacy_archive/durable_settlement_inbox_v1.hpp>
 #include <gtrader/legacy_archive/causal_settlement_evidence_v1.hpp>
 
 #include <algorithm>
