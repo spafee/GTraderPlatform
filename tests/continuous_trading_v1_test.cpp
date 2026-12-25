@@ -296,8 +296,8 @@ static void owner_loss(const Path& dir) {
     assert(evidence.final.cut.attempted==source.progress().published);
     assert(write(pipefd[1],&evidence,sizeof evidence)==ssize_t(sizeof evidence));
     char ch;
-    (void)read(hold[0],&ch,1);
-    _exit(1);
+    // EOF means the controller exited before injecting the planned fault.
+    _exit(read(hold[0],&ch,1)==0 ? 1 : 2);
   }
   close(pipefd[1]);
   close(hold[0]);
@@ -309,9 +309,9 @@ static void owner_loss(const Path& dir) {
   assert(channel && venue.try_command(*channel,1,p.scope,e.command,{100,101,105,10},106)
                     ==CounterDispatchV1::Applied);
   assert(kill(child,SIGKILL)==0);
-  close(hold[1]);
   int status{};
   assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  close(hold[1]);
   assert(venue.revoke(*channel));
   auto facts=venue.history().value();
   R::AccountCut account{funding,{e.final.cut.attempted,0,4,2000,1592,0,400,0,8},4};
