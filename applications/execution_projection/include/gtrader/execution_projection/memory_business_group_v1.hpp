@@ -271,6 +271,20 @@ public:
   [[nodiscard]] bool warm_to(Word business_ordinal);
   void advance(Word elapsed_ns,std::uint32_t speed=1);
   [[nodiscard]] std::optional<SettlementEvent> current() const;
+  // Gross open-only simulation, one currency and a flat per-lot tariff
+  // across the account. Caller supplies independent opening funds and rates.
+  struct Funding {
+    runtime::ReplayScopeV1 group;
+    Word account;
+    contracts::CurrencyV1 currency;
+    Word opening_balance,margin_per_lot,fee_per_lot;
+  };
+  struct Cash {
+    Word archive_ordinal,filled_lots,working_lots;
+    Word balance,available,used_margin,frozen_margin,commission,frozen_commission;
+    bool operator==(const Cash&) const=default;
+  };
+  [[nodiscard]] std::optional<Cash> funds(const Funding&) const;
   [[nodiscard]] runtime::ReplayDifferenceV1 difference() const;
   [[nodiscard]] bool complete() const;
 };

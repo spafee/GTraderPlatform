@@ -1,4 +1,5 @@
 #include "memory_business_internal.hpp"
+#include "counter_cash_v1.hpp"
 
 namespace gtrader::execution_projection {
 using namespace business;
@@ -13,6 +14,7 @@ struct Replay::Domain {
   std::unique_ptr<runtime::OwnerReplayV1<Word,Word>> timeline;
   std::optional<SettlementEvent> observation;
   Word pins{};
+  std::vector<Word> filled;
 
   bool apply(const runtime::EventEnvelopeV1& envelope,Word index,runtime::BusinessClockV1 clock) {
     observation.reset();
@@ -20,6 +22,13 @@ struct Replay::Domain {
     const auto event=Event::decode(saved.input);
     if (event.now!=clock.now_ns() || envelope.event_id!=pins+index+1 ||
         owner->history_->rows.size()!=index) return false;
+    // Inputs have passed private replay and exact byte comparison at open.
+    const auto executed=[&](Word lane) {
+      const auto& view=owner->lanes_[lane]->view;
+      return view.internal+view.external;
+    };
+    const auto first_before=executed(event.lane);
+    const auto peer_before=event.op==Op::Pair ? executed(event.peer) : 0;
     const auto result=owner->turn(event);
     if (owner->history_->rows.size()!=index+1) return false;
     SettlementEvent next{owner->history_->config.group,envelope.event_id,event.now,
@@ -43,6 +52,15 @@ struct Replay::Domain {
       next.peer=leg(event.peer);
       if (!next.peer) return false;
     }
+    const auto update=[&](Word lane,Word before) {
+      auto& gross=filled[owner->lanes_[lane]->account];
+      const auto after=executed(lane);
+      if (gross<before || after>UINT64_MAX-(gross-before)) return false;
+      gross=gross-before+after;
+      return true;
+    };
+    if (!update(event.lane,first_before) || (event.op==Op::Pair && !update(event.peer,peer_before)))
+      return false;
     observation=next;
     return true;
   }
@@ -92,6 +110,7 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   if (d.timeline->difference()) return {};
   d.owner.reset(new Group(config));
   if (!d.owner->initialize()) return {};
+  d.filled.resize(d.owner->reserved_.size());
   return result;
 } catch (...) { return {}; }
 
@@ -126,6 +145,23 @@ std::optional<Group::SettlementEvent> Replay::current() const {
   if (!d.owner->on_owner() || d.timeline->difference()) return {};
   return d.observation;
 }
+std::optional<Replay::Cash> Replay::funds(const Funding& terms) const {
+  const auto& d=*domain_;
+  if (!d.owner->on_owner() || !d.observation || d.timeline->difference() ||
+      terms.group!=d.observation->group || !terms.currency.valid()) return {};
+  const auto account=d.owner->accounts_.find({terms.account});
+  if (!account) return {};
+  for (const auto& route:d.owner->history_->config.partitions)
+    if (route.scope.account_id==terms.account && route.reference.currency!=terms.currency)
+      return {};
+  const auto lots=d.filled[*account],working=d.owner->reserved_[*account];
+  const auto result=detail::counter_cash({terms.opening_balance,terms.margin_per_lot,terms.fee_per_lot},
+                                       lots,working,detail::PendingFees::ReserveWorking);
+  if (!result) return {};
+  return Cash{d.observation->archive_ordinal,lots,working,result->balance,result->available,
+              result->used,result->frozen,result->commission,result->frozen_commission};
+}
+
 runtime::ReplayDifferenceV1 Replay::difference() const {
   if (!domain_->owner->on_owner()) return {0,"thread"};
   return domain_->timeline->difference();

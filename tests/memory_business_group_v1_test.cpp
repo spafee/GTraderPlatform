@@ -310,11 +310,17 @@ void scenario(const Path& dir) {
   assert(!replay->current());
   const auto first=replay->step();
   assert(first && first->step==Step::Reserved && first->primary->account_reserved==8);
+  Group::Replay::Funding terms{c.group,10,c.partitions[0].reference.currency,10000,100,2};
+  assert((replay->funds(terms)==Group::Replay::Cash{first->archive_ordinal,0,8,10000,9184,0,800,0,16}));
   assert(replay->warm_to(3));
   const auto match=replay->step();
   assert(match && match->step==Step::Matched && match->primary && match->peer &&
       match->primary->balance.position==4 && match->peer->balance.position==-4 &&
       match->primary->balance.notional_ticks==396 && match->peer->balance.notional_ticks==396);
+  assert((replay->funds(terms)==Group::Replay::Cash{match->archive_ordinal,4,4,9992,9184,400,400,8,8}));
+  terms.account=20;
+  assert((replay->funds(terms)==Group::Replay::Cash{match->archive_ordinal,4,0,9992,9592,400,0,8,0}));
+  terms.account=10;
   replay->advance(7);
   const auto close=replay->current();
   assert(close && close->step==Step::DayClosed && !close->primary &&
@@ -327,6 +333,16 @@ void scenario(const Path& dir) {
   assert(final && final->step==Step::Corrected && final->primary->balance==*end &&
       final->archive_ordinal==complete->cut.attempted && final->primary->available_lots==5 &&
       replay->complete() && !replay->difference() && !replay->step());
+  assert((replay->funds(terms)==Group::Replay::Cash{final->archive_ordinal,5,3,9990,9184,500,300,10,6}));
+  auto invalid=terms;
+  invalid.currency.code="EUR";
+  assert(!replay->funds(invalid));
+  invalid=terms;
+  invalid.margin_per_lot=UINT64_MAX;
+  assert(!replay->funds(invalid));
+  invalid=terms;
+  ++invalid.group.generation;
+  assert(!replay->funds(invalid));
   assert(!Group::Replay::resume_reports(std::move(replay),dir/"group",*prefix,dir/"short-tail"));
   auto snapshot=Group::Replay::open(c,dir/"group",*prefix);
   assert(snapshot && snapshot->step());
