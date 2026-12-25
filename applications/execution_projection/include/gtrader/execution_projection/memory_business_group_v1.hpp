@@ -362,6 +362,21 @@ public:
   // two adjacent lines. Corrections update the effective values in place.
   [[nodiscard]] std::optional<std::vector<settlement::SettlementExecutionLineV1>>
       settlement_lines() const;
+  // Immutable cold handoff. No spans into controller input and no dispatch,
+  // journal or settlement acknowledgment authority are carried across.
+  struct JointHandoff {
+    Word consumer,projection_version,generation,trading_day,external_facts;
+    runtime::ReplaySealV1 origin,local;
+    std::vector<AccountCut> accounts;
+    std::vector<PositionCut> positions;
+    std::vector<OrderCut> orders;
+    std::vector<FencedCounterV1::Cut> receivers;
+    std::vector<settlement::SettlementExecutionLineV1> lines;
+  };
+  // Receivers must remain alive throughout this call, in evidence order.
+  [[nodiscard]] std::unique_ptr<const JointHandoff> handoff(
+      Word consumer,Word projection_version,const std::filesystem::path& local,
+      const Reconciliation&,std::span<FencedCounterV1* const>) const;
   [[nodiscard]] runtime::ReplayDifferenceV1 difference() const;
   [[nodiscard]] bool complete() const;
 };

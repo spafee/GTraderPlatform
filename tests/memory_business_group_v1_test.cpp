@@ -1284,7 +1284,26 @@ void same_quote(const Path& dir) {
   assert(!replay->reconcile(closing).complete);
   --pos.lots;
   assert(replay->reconcile(closing).complete);
+  std::array ends{&endpoint};
+  const auto deliver=[&] { return replay->handoff(18,1,dir/"same-quote",closing,ends); };
+  assert(!replay->handoff(0,1,dir/"same-quote",closing,ends) &&
+         !replay->handoff(18,0,dir/"same-quote",closing,ends) &&
+         !replay->handoff(18,1,dir/"same-quote",bad,ends));
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!deliver());
+  }
+  std::filesystem::copy_file(dir/"same-quote",dir/"same-bytes");
+  assert(!replay->handoff(18,1,dir/"same-bytes",closing,ends));
+  auto package=deliver();
+  assert(package && package->consumer==18 && package->projection_version==1 &&
+         package->external_facts==6 && package->receivers.front()==proof->cut &&
+         package->lines.size()==2 && package->lines[1].original.execution_id==602 &&
+         package->accounts.front().cash==account.cash && package->positions.front().lots==10);
+  auto rotated=endpoint.activate(proof->cut,2,1,120);
+  assert(rotated && !deliver() && endpoint.revoke(*rotated) && !deliver());
   orders[1]=orders[0];
+  assert(package->orders[1].order==902 && package->orders[1].balance.reserved==6);
   assert(!replay->reconcile(closing).complete);
   const std::array duplicate{*proof,*proof};
   assert(!group->compare_counter_facts(duplicate).complete);
@@ -1695,13 +1714,13 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   bool passed=false;
   const auto ns=[](auto t) {return U(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());};
   test::MemoryFixture fixture;
+  std::array<std::unique_ptr<FencedCounterV1>,routes> venues;
   {
     // The receiving endpoint, not the order payload, owns each channel.
     // Slot generation rollover never creates a new receiver term.
     const U term=c.group.generation;
     using Receiver=FencedCounterV1;
     using Dispatch=CounterDispatchV1;
-    std::array<std::unique_ptr<Receiver>,routes> venues;
     std::array<std::optional<Receiver::Channel>,routes> grants;
     for (U r=0;r<routes;++r) {
       venues[r]=std::make_unique<Receiver>(c.partitions[r].scope,depth/accounts,
@@ -1996,12 +2015,16 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     image->advance(UINT64_MAX);
     Replay::Reconciliation proof{*seal,c.group.generation+3,close ? 20241129u : 20241128u,
                                  cash,positions,orders,reversed};
-    const auto checked_image=image->reconcile(proof);
-    assert(checked_image.complete && checked_image.compared==count*2);
+    std::array<FencedCounterV1*,routes> endpoints{};
+    for (U r=0;r<routes;++r) endpoints[r]=venues[routes-r-1].get();
+    const auto package=image->handoff(18,1,dir/"daily-copy",proof,endpoints);
+    assert(package && package->external_facts==count*2 && package->lines.size()==count &&
+           package->orders.size()==count && package->accounts.size()==accounts &&
+           package->positions.size()==accounts*contracts && package->receivers.size()==routes &&
+           package->origin.file==seal->file && package->local.file==second_seal->file);
     // Check ordered settlement output against independent receiver histories.
     // A matching account total alone would miss swapped fill identities.
-    const auto lines=image->settlement_lines();
-    assert(lines && lines->size()==count);
+    const auto& lines=package->lines;
     std::array<U,routes> cursor{};
     for (U i=0;i<count;++i) {
       const auto r=i%routes;
@@ -2011,7 +2034,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       assert(j<facts.size());
       const auto& f=facts[j++];
       const auto& scope=c.partitions[r].scope;
-      const auto& line=(*lines)[i];
+      const auto& line=lines[i];
       const auto& original=line.original;
       assert(f.kind==Kind::Fill && original.execution_id==f.execution_id &&
              original.envelope.event_id==f.event_id && original.envelope.producer_sequence==f.source_sequence &&
@@ -2025,7 +2048,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
              line.effective_lots==f.lots && line.effective_price_ticks==f.price_ticks && !line.correction);
     }
     for (U r=0;r<routes;++r) assert(cursor[r]==receipts[r].facts().size());
-    std::printf("verified_settlement_lines=%zu\n",lines->size());
+    std::printf("verified_settlement_lines=%zu\n",lines.size());
     // Preserve total lots and cash while swapping two order owners.
     std::swap(orders.front().account,orders.back().account);
     assert(orders.front().account!=orders.back().account && !image->reconcile(proof).complete);

@@ -426,6 +426,46 @@ Replay::settlement_lines() const try {
   return lines;
 } catch (const std::bad_alloc&) { return {}; }
 
+std::unique_ptr<const Replay::JointHandoff> Replay::handoff(
+    Word consumer,Word version,const std::filesystem::path& local,
+    const Reconciliation& proof,std::span<FencedCounterV1* const> receivers) const try {
+  if (runtime::HotPathIoScopeV1::active() || !consumer || !version || local.empty() ||
+      !complete() || receivers.empty() || receivers.size()!=proof.receivers.size()) return {};
+  const auto& archive=domain_->archive;
+  // A caller may have kept the image open across a change in the live cut.
+  // Recheck the actual local file and the original revoked endpoints on
+  // both sides of projection. Only the local seal names this replica.
+  const auto stable=[&] {
+    for (Word i=0;i<receivers.size();++i)
+      if (!receivers[i] || receivers[i]->cut()!=proof.receivers[i].cut) return false;
+    runtime::VerifiedFileCutOptionsV1 options{};
+    const auto& f=archive.file;
+    options.expected_identity_and_size=std::array{f.device,f.inode,f.file_size};
+    return runtime::verified_file_cut_v1(local,options)==f;
+  };
+  const auto compared=reconcile(proof);
+  if (!compared.complete || !stable()) return {};
+  auto lines=settlement_lines();
+  if (!lines) return {};
+  auto result=std::make_unique<JointHandoff>();
+  result->consumer=consumer;
+  result->projection_version=version;
+  result->generation=proof.generation;
+  result->trading_day=proof.trading_day;
+  result->external_facts=compared.compared;
+  result->origin=proof.origin;
+  result->local=archive;
+  result->accounts.assign(proof.accounts.begin(),proof.accounts.end());
+  result->positions.assign(proof.positions.begin(),proof.positions.end());
+  result->orders.assign(proof.orders.begin(),proof.orders.end());
+  result->receivers.reserve(receivers.size());
+  for (const auto& receipt:proof.receivers) result->receivers.push_back(receipt.cut);
+  result->lines=std::move(*lines);
+  if (!stable()) return {};
+  return result;
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+
 runtime::ReplayDifferenceV1 Replay::difference() const {
   if (!domain_->owner->on_owner()) return {0,"thread"};
   return domain_->timeline->difference();
