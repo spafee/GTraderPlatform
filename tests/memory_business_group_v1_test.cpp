@@ -2038,7 +2038,7 @@ void configure_latency_thread(int index) {
 }
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
-template<bool Mixed>
+template<bool Mixed,bool Recovery=false>
 bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool close=false,bool lag=false) {
   using U=std::uint64_t;
   using Clock=std::chrono::steady_clock;
@@ -2132,7 +2132,11 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   std::vector<FencedCounterV1::History> receipts;
   receipts.reserve(routes);
   std::vector<U> arrivals(count),elapsed(count),input(count),accepted(count);
-  std::array<Fact,depth> pending{};
+  std::array<Fact,depth> pending{},stale{};
+  std::array<U,depth> old_lanes{};
+  std::array<U,depth> last_checked{};
+  U duplicate_count=0;
+  static_assert(!Recovery || (Mixed && depth==routes));
   using Status=runtime::QueueStatusV1;
   Group::QuoteInbox inbox(count);
   assert(inbox.bind_consumer()==Status::Ok);
@@ -2196,8 +2200,15 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       const auto& p=c.partitions[r];
       Fact report{0,Kind::Fill,order.plan,ordinal+1,ordinal+2,700000+ordinal,900000+i,0,1,99};
       auto lane=group->find_order(order.plan.order_id);
+      if constexpr (Recovery) if (i<depth)
+        assert(lane && group->active_slot(*lane) && group->active_slot(*lane)->index==i);
       assert(lane && lane==group->order_lane(r,ordinal) && venues[r]->try_report(p.scope,report)==Dispatch::Applied &&
           group->report(*lane,p.scope,report,instant()+2)==Step::Reported);
+      if constexpr (Recovery) if (i<depth) {
+        // The first wave acquired fresh slots in issue order.
+        stale[i]=report;
+        old_lanes[i]=*lane;
+      }
       reported[i]=instant();
     };
     test::owner_allocations=test::owner_deallocations=0;
@@ -2229,6 +2240,22 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       assert(venues[r]->try_command(*grants[r],term,p.scope,order,timing,instant()+2)==Dispatch::Applied);
       accepted[i]=instant();
       before_submit[i]=dispatch;
+      // Replay the first occupant's fill while its physical slot is live
+      // again. Cover each slot exactly once in each successor generation.
+      if constexpr (Recovery) if (i>=c.generation_orders && i%c.generation_orders<depth) {
+        const auto slot=group->active_slot(*lane);
+        assert(slot && slot->index<depth && slot->generation==c.group.generation+i/c.generation_orders);
+        const U j=slot->index;
+        assert(last_checked[j]!=slot->generation);
+        last_checked[j]=slot->generation;
+        const auto held=group->account_reserved(p.scope.account_id);
+        assert(!group->active_slot(old_lanes[j]) && group->active_count()==depth);
+        assert(group->report(old_lanes[j],c.partitions[j%routes].scope,stale[j],instant()+2)==Step::Replay);
+        const auto after=group->active_slot(*lane);
+        assert(after && after->index==j && after->generation==slot->generation &&
+               group->account_reserved(p.scope.account_id)==held && group->active_count()==depth);
+        ++duplicate_count;
+      }
       assert(order.plan.intent_id==p.strategy.intent_id_base+ordinal+1 &&
           order.plan.account_id==p.scope.account_id && order.plan.instrument_id==p.scope.instrument_id &&
           order.plan.side==p.strategy.side && order.plan.limit_price_ticks==p.strategy.threshold_ticks);
@@ -2372,10 +2399,12 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   }
   if (monitor.joinable()) monitor.join();
   const auto end=Clock::now();
+  std::optional<runtime::ReplaySealV1> replica_cut;
   auto seal=group->finish();
   assert(seal);
   if constexpr (Mixed) {
     const auto mirror=group->finish_replica();
+    if constexpr (Recovery) replica_cut=mirror;
     assert(mirror && mirror->manifest==seal->manifest && mirror->cut.attempted==seal->cut.attempted &&
            mirror->file.length==seal->file.length && mirror->file.crc32==seal->file.crc32 &&
            mirror->file.inode!=seal->file.inode && group->replica_progress()->local.verified==seal->cut.attempted);
@@ -2507,7 +2536,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     for (U r=0;r<routes;++r) assert(cursor[r]==receipts[r].facts().size());
     std::printf("verified_settlement_lines=%zu\n",lines.size());
-    if (!lag && !close) {
+    if (Recovery || (!lag && !close)) {
       // Outside the timed workload. Exercise the complete snapshot with a
       // receiver restart between submission and independent confirmation.
       auto delivery=Delivery::prepare(*image,18,1,dir/"daily-copy",proof,endpoints);
@@ -2520,6 +2549,42 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       TestConsumer recovered(downstream,delivery->key());
       assert(delivery->resolve(recovered)==Delivery::Status::Confirmed && !recovered.submits);
       assert(delivery->payload_bytes()==std::filesystem::file_size(downstream/"committed"));
+      if constexpr (Recovery) {
+        const U bytes=delivery->payload_bytes();
+        delivery.reset();
+        image.reset();
+        assert(replica_cut);
+        const auto t0=Clock::now();
+        image=Replay::open(c,dir/"daily-replica",*replica_cut);
+        assert(image);
+        image->advance(UINT64_MAX);
+        assert(image->complete() && image->reconcile(proof).complete);
+        const auto t1=Clock::now();
+        auto backup=Delivery::prepare(*image,18,1,dir/"daily-replica",proof,endpoints,bytes);
+        assert(backup && backup->payload_bytes()==bytes);
+        TestConsumer restored(downstream,backup->key());
+        assert(backup->submit_once(restored,dir)==Delivery::Status::Unknown && !restored.submits);
+        assert(backup->resolve(restored)==Delivery::Status::Confirmed && !restored.submits);
+        ++cash[0].cash.commission;
+        assert(!image->reconcile(proof).complete);
+        --cash[0].cash.commission;
+        assert(duplicate_count==3*depth);
+        // A fresh controller cannot rely on the first controller's local
+        // marker. Only the simulated downstream can deduplicate this request.
+        backup.reset();
+        auto clean=Delivery::prepare(*image,18,1,dir/"daily-replica",proof,endpoints,bytes);
+        const auto independent=dir/"independent";
+        assert(clean && std::filesystem::create_directory(independent));
+        const auto prior=runtime::verified_file_cut_v1(downstream/"committed");
+        TestConsumer peer(downstream,clean->key());
+        assert(prior && clean->submit_once(peer,independent)==Delivery::Status::Unknown &&
+               peer.submits==1 && clean->resolve(peer)==Delivery::Status::Confirmed &&
+               runtime::verified_file_cut_v1(downstream/"committed")==prior);
+        std::printf("duplicate_reports=%zu independent_requests=%d committed_unchanged=1\n",
+          size_t(duplicate_count),peer.submits);
+        std::printf("verified_replica_bytes=%zu full_replay_ms=%zu verify_both_controllers_ms=%zu shared_marker_submits=%d\n",
+          size_t(bytes),size_t(ns(t1-t0)/1000000),size_t(ns(Clock::now()-t1)/1000000),restored.submits);
+      }
       std::printf("downstream_confirmed_orders=%zu downstream_bytes=%zu\n",orders.size(),
           size_t(std::filesystem::file_size(downstream/"committed")));
     }
@@ -2676,11 +2741,15 @@ int main(int argc,char** argv) {
   const bool functional=argc==3 && std::string_view(argv[2])=="--functional-only";
   const bool soak=argc==2 && std::string_view(argv[1])=="--soak-24h";
   const bool rollover_run=argc==2 && std::string_view(argv[1])=="--peak-rollover";
+  const bool recovery=(argc==2 || functional) && std::string_view(argv[1])=="--generation-recovery";
   const bool lag=(argc==2 || functional) && std::string_view(argv[1])=="--lag-capacity";
-  if (lag || soak || rollover_run || ((argc==2 || functional) && (std::string_view(argv[1])=="--daily-capacity" ||
+  if (recovery || lag || soak || rollover_run || ((argc==2 || functional) && (std::string_view(argv[1])=="--daily-capacity" ||
                   std::string_view(argv[1])=="--multi-capacity"))) {
-    const bool passed=lag || soak || rollover_run || std::string_view(argv[1])=="--multi-capacity" ?
-        daily_capacity<true>(root,4000,soak,soak || rollover_run,lag) : daily_capacity<false>(root,4000);
+    bool passed;
+    if (recovery) passed=daily_capacity<true,true>(root,4000,false,true,true);
+    else if (lag || soak || rollover_run || std::string_view(argv[1])=="--multi-capacity")
+      passed=daily_capacity<true>(root,4000,soak,soak || rollover_run,lag);
+    else passed=daily_capacity<false>(root,4000);
     std::filesystem::remove_all(root);
     std::printf("functional=passed performance=%s enforce_performance=%d\n",
         passed ? "passed" : "missed",!functional);
