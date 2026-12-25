@@ -1,5 +1,6 @@
 #include "memory_business_internal.hpp"
 #include "counter_cash_v1.hpp"
+#include <algorithm>
 #include <map>
 #include <gtrader/gateway_sim/simulated_fill_v1.hpp>
 
@@ -7,6 +8,14 @@ namespace gtrader::execution_projection {
 using namespace business;
 using Group=MemoryBusinessGroupV1;
 using Replay=Group::Replay;
+
+namespace {
+auto receiver_identity(const MemoryScopeV1& s) {
+  return std::array<std::uint64_t,13>{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,
+      s.venue_session_id,s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,
+      s.feed_id,s.feed_partition,s.feed_epoch};
+}
+}
 
 Group::CounterComparison Group::compare_counter_facts(
     std::span<const FencedCounterV1::History> histories) const {
@@ -17,21 +26,16 @@ Group::CounterComparison Group::compare_counter_facts(
 Group::CounterComparison Group::compare_counter_image(
     std::span<const FencedCounterV1::History> histories) const try {
   if (isolated_ || histories.size()>strategies_) return {};
-  const auto key=[](const MemoryScopeV1& s) {
-    return std::array<Word,13>{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
-        s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,s.feed_partition,
-        s.feed_epoch};
-  };
   std::map<std::array<Word,13>,Word> receivers;
   for (Word i=0;i<histories.size();++i) {
     const auto& cut=histories[i].cut;
-    if (!cut.term || cut.isolated || !receivers.emplace(key(cut.scope),i).second) return {};
+    if (!cut.term || cut.isolated || !receivers.emplace(receiver_identity(cut.scope),i).second) return {};
   }
   // Every configured scope, including idle ones, needs exactly one receipt.
   std::vector<Word> receiver(strategies_),next(histories.size());
   std::vector<bool> used(histories.size());
   for (Word r=0;r<strategies_;++r) {
-    const auto found=receivers.find(key(history_->config.partitions[r].scope));
+    const auto found=receivers.find(receiver_identity(history_->config.partitions[r].scope));
     if (found==receivers.end()) return {};
     receiver[r]=found->second;
     used[found->second]=true;
@@ -455,7 +459,15 @@ Replay::settlement_lines() const try {
 
 std::unique_ptr<const Replay::JointHandoff> Replay::handoff(
     Word consumer,Word version,const std::filesystem::path& local,
-    const Reconciliation& proof,std::span<FencedCounterV1* const> receivers) const try {
+    const Reconciliation& proof,std::span<FencedCounterV1* const> receivers) const {
+  return ordered_handoff(consumer,version,local,proof,receivers,HandoffOrder::Evidence);
+}
+
+std::unique_ptr<const Replay::JointHandoff> Replay::ordered_handoff(
+    Word consumer,Word version,const std::filesystem::path& local,
+    const Reconciliation& proof,std::span<FencedCounterV1* const> receivers,
+    HandoffOrder order) const try {
+  if (order!=HandoffOrder::Identity && order!=HandoffOrder::Evidence) return {};
   if (runtime::HotPathIoScopeV1::active() || !consumer || !version || local.empty() ||
       !complete() || receivers.empty() || receivers.size()!=proof.receivers.size()) return {};
   const auto& archive=domain_->archive;
@@ -486,7 +498,22 @@ std::unique_ptr<const Replay::JointHandoff> Replay::handoff(
   result->positions.assign(proof.positions.begin(),proof.positions.end());
   result->orders.assign(proof.orders.begin(),proof.orders.end());
   result->receivers.reserve(receivers.size());
-  for (const auto& receipt:proof.receivers) result->receivers.push_back(receipt.cut);
+  // Reconciliation has already checked uniqueness of these three keys.
+  // Keep proof and live endpoints paired in their original order for stable().
+  if (order==HandoffOrder::Identity) {
+    std::ranges::sort(result->positions,{},[](const PositionCut& p) {
+      return std::array{p.account,p.venue,p.instrument};
+    });
+    std::ranges::sort(result->orders,{},&OrderCut::order);
+    // A receiver cut is immutable. Reorder references, never the cuts.
+    std::vector<const FencedCounterV1::Cut*> cuts;
+    cuts.reserve(receivers.size());
+    for (const auto& receipt:proof.receivers) cuts.push_back(&receipt.cut);
+    std::ranges::sort(cuts,{},[](const auto* cut) { return receiver_identity(cut->scope); });
+    for (const auto* cut:cuts) result->receivers.push_back(*cut);
+  } else {
+    for (const auto& receipt:proof.receivers) result->receivers.push_back(receipt.cut);
+  }
   result->lines=std::move(*lines);
   if (!stable()) return {};
   return result;

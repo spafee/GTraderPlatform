@@ -38,6 +38,12 @@ public:
       const Replay&,Word consumer,Word version,const std::filesystem::path& local,
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
       Word max_retained_payload_bytes=UINT64_MAX);
+  // Exact historical evidence order, for independent lookup only.
+  // Once confirmed this snapshot can anchor the next ordered delivery.
+  [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare_legacy_lookup(
+      const Replay&,Word consumer,Word version,const std::filesystem::path& local,
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      Word max_retained_payload_bytes=UINT64_MAX);
   [[nodiscard]] std::unique_ptr<MemorySettlementDeliveryV1> prepare_next(
       const Replay&,const std::filesystem::path& local,const Replay::Reconciliation&,
       std::span<FencedCounterV1* const>) const;
@@ -59,6 +65,10 @@ public:
                                    runtime::JournalCommitIoV1 io={}) noexcept;
   [[nodiscard]] Status resolve(Consumer&) noexcept;
 private:
+  [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare_ordered(
+      const Replay&,Word consumer,Word version,const std::filesystem::path& local,
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      Word max_retained_payload_bytes,Replay::HandoffOrder);
   MemorySettlementDeliveryV1(const Replay::JointHandoff&,Word max_bytes);
   Word max_bytes_;
   std::shared_ptr<Receipt> candidate_;

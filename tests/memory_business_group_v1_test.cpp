@@ -1421,6 +1421,40 @@ void verify_mixed_receipt(const Path& dir,Group::Replay& replay,
   auto retry=prepare_mixed();
   assert(retry && retry->submit_once(reopened,marker)==Status::Unknown &&
          retry->resolve(reopened)==Status::Confirmed && !reopened.submits);
+  // Independent lookups need not enumerate sets in the same order.
+  auto permuted=closing;
+  std::array positions{closing.positions[1],closing.positions[0]};
+  std::array orders{closing.orders[1],closing.orders[0]};
+  std::array histories{closing.receivers[1],closing.receivers[0]};
+  std::array reversed{endpoints[1],endpoints[0]};
+  const auto restore=[&] {
+    return Delivery::prepare(replay,18,1,dir/"continued",permuted,reversed,bytes);
+  };
+  permuted.receivers=histories;
+  assert(replay.reconcile(permuted).complete);
+  assert(!Delivery::prepare(replay,18,1,dir/"continued",permuted,endpoints));
+  const auto check=[&] {
+    auto item=restore();
+    assert(item && item->resolve(reopened)==Status::Confirmed && !reopened.submits);
+  };
+  check();
+  permuted.positions=positions;
+  check();
+  permuted.orders=orders;
+  check();
+  assert(orders[0].order==903 && positions[0].account==20 && reversed[0]==endpoints[1]);
+  ++orders[0].intent;
+  assert(!restore());
+  --orders[0].intent;
+  reopened.wrong_payload=true;
+  auto conflict=restore();
+  assert(conflict && conflict->resolve(reopened)==Status::Conflict && !reopened.submits);
+  reopened.wrong_payload=false;
+  std::array funding{closing.accounts[1],closing.accounts[0]};
+  permuted.accounts=funding;
+  auto reordered_funding=restore();
+  assert(reordered_funding && reordered_funding->resolve(reopened)==Status::Conflict &&
+         !reopened.submits);
 }
 
 void same_quote(const Path& dir) {
@@ -1628,6 +1662,32 @@ void same_quote(const Path& dir) {
   assert(!first_delivery->prepare_next(*replay,dir/"same-quote",closing,ends));
   // A day-close changes the cut but not the encoded payload length.
   const auto two=first_delivery->payload_bytes()*2;
+  // Reproduce the V1 wire layout with just the two 18-word order records
+  // reversed. Keep the entire rest of the committed snapshot unchanged.
+  auto old=restarted.lookup(first_delivery->key());
+  assert(old);
+  auto& body=old->committed;
+  const std::array<std::uint64_t,6> first_key{10,7,99,902,802,100};
+  const std::array<std::uint64_t,6> second_key{10,7,99,903,803,201};
+  auto row=std::search(body.begin(),body.end(),first_key.begin(),first_key.end());
+  assert(body.end()-row>=36 && std::equal(second_key.begin(),second_key.end(),row+18));
+  std::swap_ranges(row,row+18,row+18);
+  const auto prior=dir/"prior-receipt";
+  assert(std::filesystem::create_directory(prior));
+  TestConsumer writer(prior,first_delivery->key());
+  assert(writer.submit(*old,nullptr)==Delivery::Attempt::Submitted);
+  TestConsumer reader(prior,first_delivery->key());
+  const auto before=runtime::verified_file_cut_v1(prior/"committed");
+  auto current=prepare();
+  assert(before && current && current->resolve(reader)==D::Conflict);
+  auto lookup=Delivery::prepare_legacy_lookup(*replay,18,1,dir/"same-quote",closing,ends,two);
+  assert(lookup && lookup->submit_once(reader,prior)==D::Unknown &&
+         lookup->resolve(reader)==D::Confirmed && !reader.submits &&
+         runtime::verified_file_cut_v1(prior/"committed")==before);
+  reader.wrong_payload=true;
+  auto changed_legacy=Delivery::prepare_legacy_lookup(*replay,18,1,dir/"same-quote",closing,ends);
+  assert(changed_legacy && changed_legacy->resolve(reader)==D::Conflict && !reader.submits);
+  reader.wrong_payload=false;
   const auto limited=[&](std::uint64_t ceiling) {
     auto item=Delivery::prepare(*replay,18,1,dir/"same-quote",closing,ends,ceiling);
     assert(item && item->resolve(restarted)==D::Confirmed);
@@ -1657,6 +1717,21 @@ void same_quote(const Path& dir) {
     auto exact=exact_budget->prepare_next(*image,path,next_proof,ends);
     assert(exact && exact->retained_payload_bytes()==two &&
            exact->payload_bytes()==first_delivery->payload_bytes());
+    if (!extra && !established) {
+      // The consumer compares the complete prior in its historical order.
+      // A canonical prior with the very same key must fail that comparison.
+      auto stale=lookup->prepare_next(*image,path,next_proof,ends);
+      const auto stale_marker=dir/"stale-upgrade";
+      assert(std::filesystem::create_directory(stale_marker));
+      assert(stale && stale->submit_once(restarted,stale_marker)==D::Conflict &&
+             runtime::verified_file_cut_v1(downstream/"committed")==identity);
+      auto upgrade=lookup->prepare_next(*image,path,next_proof,ends);
+      assert(upgrade && upgrade->retained_payload_bytes()==two &&
+             upgrade->submit_once(reader,prior)==D::Unknown && reader.submits==1 &&
+             upgrade->resolve(reader)==D::Confirmed);
+      auto canonical=Delivery::prepare(*image,18,1,path,next_proof,ends);
+      assert(canonical && canonical->resolve(reader)==D::Confirmed && reader.submits==1);
+    }
     auto result=first_delivery->prepare_next(*image,path,next_proof,ends);
     assert(result);
     if (established) {
