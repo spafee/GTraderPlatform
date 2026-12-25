@@ -1,5 +1,9 @@
 # GTraderPlatform
 
+> 全项目所有现有及新增功能的性能验收只看 GitHub Actions 托管 Ubuntu Release。macOS、.4、.5 和其他环境仅提供性能诊断，不参与通过或否决。见[统一验收规则](docs/architecture/CURRENT.md#全项目性能验收)。
+
+> [ADR 0039](docs/architecture/ADR-0039-MEMORY-CONVERGENCE.md) 规定归档进度、历史兼容隔离及双平台功能与 Ubuntu 性能验收。
+
 > [ADR 0038](docs/architecture/ADR-0038-ORDER-CAPACITY.md) 更新容量约束，默认 50 万个活跃槽位。旧的固定事件上限已取消。
 
 > [ADR 0037](docs/architecture/ADR-0037-CONTINUOUS-MEMORY.md) 支持多账户、多策略、多合约连续接单，同一账户共享预占额度。
@@ -7,6 +11,8 @@
 > [ADR 0036](docs/architecture/ADR-0036-MEMORY-BUSINESS-GROUP.md) 更新插件、交叉撮合余量、跨日更正与分组恢复的离线迁移范围。旧账本仍然隔离。
 
 > 全内存交易为唯一目标。订单和回报统一异步持久化，GRO1、GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](docs/architecture/ADR-0034-MEMORY-ONLY-EXECUTION.md) 和 [ADR 0035](docs/architecture/ADR-0035-RETIRE-GRO1.md)。
+
+**任务入口**　[当前架构、优先级与交付条件](docs/architecture/CURRENT.md) · [GitHub 架构交接 #337](https://github.com/spafee/GTraderPlatform/issues/337) · [协作约定](AGENTS.md)
 
 Global Trading Platform · 全球统一交易平台
 

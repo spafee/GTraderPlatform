@@ -80,6 +80,27 @@ int main(int argc,char** argv) {
       assert(first.submit(*receiver,*writer,11,"isolated")==Result::Unavailable);
       assert(!first.grant_receiver(1,103,1003));
       assert(!first.identity());
+      // A process starting from the pre-partition file still needs a
+      // linearizable authority read. Neither local token is a fresh grant.
+      const auto old=SimulatedQuorumIdentityFileV1::read(first_path);
+      assert(old);
+      SimulatedQuorumFenceV1 isolated(t1,*old,persist(first_path));
+      assert(!isolated.recover());
+      assert(!isolated.grant_receiver(1,103,1003));
+      assert(!isolated.grant_writer(1,202,2002));
+      assert(isolated.submit(*receiver,*writer,11,"restart")==Result::Unavailable);
+      // The majority can independently reopen and replay the confirmed
+      // operation before any links have been restored.
+      const auto latest=SimulatedQuorumIdentityFileV1::read(child_path);
+      assert(latest);
+      SimulatedQuorumFenceV1 live(t2,*latest,persist(child_path));
+      assert(live.recover());
+      const auto replay=live.grant_receiver(1,102,1002);
+      assert(replay && replay->term==2 && replay->owner_id==102);
+      const auto effects=live.effect_snapshot(1);
+      assert(effects && effects->size()==2);
+      assert(live.submit(*replay,*writer,10,"two")==Result::Replay);
+      assert(live.submit(*receiver,*writer,11,"old")==Result::Fenced);
     } else {
       assert(second.submit(*promoted,*writer,11,"unconfirmed")==Result::Unavailable);
       assert(!second.grant_receiver(2,103,1003));

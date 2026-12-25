@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/async_archive_worker_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
 #include <gtrader/runtime/owner_replay_v1.hpp>
 #include <gtrader/runtime/verified_file_cut_v1.hpp>
@@ -59,6 +59,8 @@ bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&);
 ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&);
+ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
+    std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*);
 bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
 } // namespace detail
@@ -116,7 +118,7 @@ template<class Input,class Observation,class Codec>
   if (HotPathIoScopeV1::active() || recorder.on_owner_thread())
     return {ArchiveStatusV1::Forbidden};
   if (manifest.domain!=Layout::domain || manifest.schema!=Layout::schema ||
-      !manifest.valid() || !recorder.bind_archive()) return {};
+      !manifest.valid() || manifest.scope!=recorder.scope() || !recorder.bind_archive()) return {};
   try {
     auto result=detail::write_archive_v1(path,manifest,Layout::width,
         [&](detail::ArchiveRowV1& out,ReplayCutV1& cut) {

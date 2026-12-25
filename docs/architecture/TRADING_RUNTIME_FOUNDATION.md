@@ -1,6 +1,8 @@
 # 公共 C++ Trading Runtime 基础架构
 
-> 全内存交易为唯一目标。订单和回报统一异步持久化，GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+> 开发、评审与验收先看[当前架构与派工](CURRENT.md)及[交接总单 #337](https://github.com/spafee/GTraderPlatform/issues/337)。旧实现与旧指标仅供追溯。
+
+> 全内存交易为唯一目标。订单和回报统一异步持久化，GRO1、GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md) 和 [0035](ADR-0035-RETIRE-GRO1.md)。
 
 Runtime 提供进程内、可复用的运行机制。业务应用定义事件含义、状态转移和持久化确认规则。依赖从业务应用指向 Runtime，Runtime 的公开接口只引用 Runtime 类型和 C++ 标准库。
 

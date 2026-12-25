@@ -65,10 +65,15 @@ public:
   };
 
   FencedCounterV1(MemoryScopeV1 scope,Word max_lots,std::size_t orders,std::size_t facts);
+  // Opt in to same-tick fan-out for disjoint prevalidated intent ranges.
+  FencedCounterV1(MemoryScopeV1 scope,Word max_lots,std::size_t orders,std::size_t facts,
+                  std::span<const GroupIntentRangeV1> ranges);
 
   // Cold control only. A failed revoke does not establish isolation. A
   // report arriving after cut() invalidates that comparison before activate.
   [[nodiscard]] bool revoke(const Channel& prior) noexcept;
+  // Diagnostic only. A live observation is never an activation cut.
+  [[nodiscard]] std::optional<Word> active_reserved(const Channel&) noexcept;
   [[nodiscard]] std::optional<Cut> cut() noexcept;
   [[nodiscard]] std::optional<History> history() noexcept;
   // Both coordinates of the authoritative feed cutoff are required.
@@ -93,6 +98,11 @@ public:
                                              const MemoryRouteFactV1& report) noexcept;
 private:
   friend class LeasedCounterV1;
+  friend class MemoryBusinessGroupV1;
+  // The caller has checked the complete, disjoint scope set and the owner.
+  static std::vector<Channel> activate_group(std::span<const History>,
+      std::span<FencedCounterV1* const>,Word,Word);
+  Channel install(Word,Word,Word,Word) noexcept;
   // A restarted lease consumes only the reconciled owner's queue.
   [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,Word now_ns,
       MemoryRouteFactV1&,Word& reference) noexcept;
@@ -116,7 +126,7 @@ private:
   // term can advance last_quote_ without spending another slot.
   Word sparse_floor_{};
   // Minimum time for the next grant, never the current queue's cutoff.
-  Word last_feed_ns_{};
+  Word last_feed_ns_{},tick_receive_ns_{},tick_exchange_ns_{};
   bool active_{},isolated_{};
   [[nodiscard]] bool current(const Channel& channel) const noexcept;
   [[nodiscard]] CounterDispatchV1 append(const MemoryRouteFactV1& fact) noexcept;

@@ -11,47 +11,37 @@ AsyncMemoryWriterV1::AsyncMemoryWriterV1(InMemoryExecutionV1& owner,
   const auto scope=owner.protected_scope();
   if (!scope || !owner.on_owner_thread() || !owner.session_->running ||
       runtime::HotPathIoScopeV1::active()) {
-    state_.store(State::Failed);
+    worker_.fail();
     return;
   }
-  worker_=std::thread([this,&owner,path=std::move(path),scope=*scope,mode,io] {
-    try {
-      MemorySidecarV1 file(path,scope,mode,io);
-      while (file.healthy()) {
-        // Acquire before observing an empty queue so a concurrent close
-        // cannot hide the last publication behind an earlier empty poll.
-        const bool closing=closing_.load(std::memory_order_acquire);
-        const auto step=file.consume_batch(owner,MemorySidecarV1::max_batch);
-        if (step==MemorySidecarStepV1::Failed || step==MemorySidecarStepV1::Unavailable)
-          break;
-        state_.store(State::Running,std::memory_order_release);
-        if (step==MemorySidecarStepV1::Stored) continue;
-        if (closing) {
-          const auto rows=file.facts();
-          if (file.healthy() && !owner.pending() && rows.size()==owner.delivered()) {
-            state_.store(State::Drained,std::memory_order_release);
-            return;
-          }
-          break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  worker_.start([&owner,path=std::move(path),scope=*scope,mode,io](auto& worker) {
+    MemorySidecarV1 file(path,scope,mode,io);
+    std::uint64_t confirmed=0;
+    while (file.healthy()) {
+      // Observe close before polling, so it cannot hide the final publication.
+      const bool closing=worker.closing();
+      const auto step=file.consume_batch(owner,MemorySidecarV1::max_batch);
+      if (step==MemorySidecarStepV1::Failed || step==MemorySidecarStepV1::Unavailable)
+        return false;
+      const auto delivered=owner.delivered();
+      if (!worker.confirm(confirmed,delivered)) return false;
+      confirmed=delivered;
+      if (step==MemorySidecarStepV1::Stored) continue;
+      if (closing) {
+        const auto rows=file.facts();
+        return file.healthy() && !owner.pending() && rows.size()==confirmed;
       }
-    } catch (...) {
-      // Never unwind a storage failure through the trading thread.
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    state_.store(State::Failed,std::memory_order_release);
+    return false;
   });
 }
 
 bool AsyncMemoryWriterV1::finish() noexcept {
   if (runtime::HotPathIoScopeV1::active()) return false;
-  closing_.store(true,std::memory_order_release);
-  if (worker_.joinable()) worker_.join();
+  worker_.join();
   return state()==State::Drained;
 }
 
-AsyncMemoryWriterV1::~AsyncMemoryWriterV1() {
-  closing_.store(true,std::memory_order_release);
-  if (worker_.joinable()) worker_.join();
-}
+AsyncMemoryWriterV1::~AsyncMemoryWriterV1()=default;
 } // namespace gtrader::execution_projection

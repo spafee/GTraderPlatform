@@ -74,6 +74,11 @@ bool unpack(std::span<const Byte> frame,const ReplayManifestV1& m,ArchiveRowV1& 
 ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
     std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
     ArchiveDiagnosticV1& diagnostic) {
+  return write_archive_v1(path,m,width,next,io,diagnostic,nullptr);
+}
+ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
+    std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker) {
   if (HotPathIoScopeV1::active()) return {Status::Forbidden};
   if (!width || width>max_words || !m.valid() || path.empty() ||
       path.native().find('\0')!=std::string::npos) return {};
@@ -115,6 +120,7 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
         return {Status::Unknown};
       }
       diagnostic.confirmed_through=count;
+      if (worker && !worker->confirm(confirmed,count)) return {Status::Unknown};
       crc.update(batch);
       bytes+=batch.size();
     }

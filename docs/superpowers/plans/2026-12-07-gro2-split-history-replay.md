@@ -1,5 +1,7 @@
 # GRO2 Split History Replay Implementation Plan
 
+> **历史记录，停止执行。** GRO1、GRO2 外发和专属验收已退役。下列步骤、命令及未勾选事项仅供追溯。参见[当前架构](../../architecture/CURRENT.md)和[交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)。
+
 **Goal** Recover the same logical Ready and Unknown evidence from a verified
 sealed prefix and a bounded continuation snapshot, including a pair split
 across the boundary.

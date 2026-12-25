@@ -125,16 +125,30 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
   return e;
 }
 
-bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
+bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io,bool replica) {
   if (path.empty()) return false;
   auto& w=*writer_;
-  w.thread=std::thread([&w,path,scope=history_->config.group,io,
-                        coalesce=history_->config.coalesce_archive] {
+  const auto prior=w.snapshot(replica);
+  if (prior && prior->number==UINT64_MAX) return false;
+  auto attempt=std::make_shared<Writer::Attempt>(prior ? prior->number+1 : 1);
+  w.launch(*attempt,*history_,path,io,replica);
+  {
+    std::lock_guard lock(w.monitoring);
+    (replica ? w.replica : w.active)=std::move(attempt);
+  }
+  return true;
+}
+
+void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem::path& path,
+                           runtime::JournalCommitIoV1 io,bool mirror,std::optional<Word> through) {
+  sink.worker.start([&w=*this,&sink,&rows=history.rows,path,scope=history.config.group,io,mirror,
+                     through,coalesce=history.config.coalesce_archive](auto& worker) {
+    if (through) worker.request_stop();
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
     U cursor=0;
-    const auto row=[&](U i)->const Row& {
-      return i<w.pins.size() ? w.pins[i] : w.first[i-w.pins.size()];
+    const auto row=[&](U i)->Row {
+      return i<w.pins.size() ? w.pins[i] : rows[i-w.pins.size()];
     };
     const auto render=[&](Record& out,U i) {
       const auto& src=row(i);
@@ -148,22 +162,27 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
       out.payload.assign(words.begin(),words.end());
     };
     try {
-      // Read only published rows via their stable addresses. The owner
-      // never touches a published row or waits for this worker.
+      // Never retire a partial or unsynced block. Reading the worker's
+      // confirmed prefix here excludes the currently staged batch.
+      const auto compact=[&] {
+        const auto synced=worker.progress().confirmed;
+        if (!mirror && synced>w.pins.size()) rows.retire(synced-w.pins.size());
+      };
       bool caught_up=false;
       U count=w.pins.size();
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
+            if (cursor%64==0 || cursor==count) compact();
             // Drain the acquired immutable prefix before reading the owner cursor again.
             if (cursor<count) { render(out,cursor++); return Poll::Row; }
             // Returning Empty flushes all staged records. Only on the next
             // poll can the worker wait to coalesce a new burst. Never delay a
             // nonempty batch or a backlog, and bypass the wait on shutdown.
-            if (coalesce && caught_up && !w.stop.load(std::memory_order_acquire))
+            if (coalesce && caught_up && !worker.closing())
               std::this_thread::sleep_for(std::chrono::milliseconds{2});
             caught_up=false;
-            const bool done=w.stop.load(std::memory_order_acquire);
-            count=w.pins.size()+w.published.load(std::memory_order_acquire);
+            const bool done=through.has_value() || worker.closing();
+            count=w.pins.size()+(through ? *through : w.published.load(std::memory_order_acquire));
             if (cursor==count) {
               if (!done) { caught_up=true; return Poll::Empty; }
               cut={scope,count,0};
@@ -171,8 +190,9 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
             }
             render(out,cursor++);
             return Poll::Row;
-          },io);
-      if (!result.seal) { w.result=result; return; }
+          },io,sink.diagnostic,&worker);
+      if (!result.seal) { sink.result=result; return false; }
+      compact();
       Record expected;
       U verified=0;
       if (runtime::detail::read_archive_v1(path,*result.seal,Codec::width,[&](const Record& got){
@@ -185,35 +205,127 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
             e.producer_sequence==verified && e.producer_id==scope.generation &&
             e.correlation_id==expected.event.correlation_id &&
             e.causation_id==expected.event.causation_id && got.payload==expected.payload;
-      }) && verified==cursor) w.result=result;
-    } catch (...) { w.result.status=runtime::ArchiveStatusV1::Unknown; }
+      }) && verified==cursor) sink.result=result;
+    } catch (...) { sink.result.status=runtime::ArchiveStatusV1::Unknown; }
+    return sink.result.seal.has_value();
   });
-  return true;
 }
+
+std::optional<runtime::ReplaySealV1> Group::copy_prefix(
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const try {
+  if (runtime::HotPathIoScopeV1::active() || !in_process() || on_owner() ||
+      path.empty() || isolated_ || writer_->copying.test_and_set()) return {};
+  struct Release {
+    std::atomic_flag& flag;
+    ~Release() { flag.clear(); }
+  } release{writer_->copying};
+  const auto through=writer_->published.load(std::memory_order_acquire);
+  if (!through) return {};
+  Writer::Attempt copy(1);
+  writer_->launch(copy,*history_,path,io,true,through);
+  copy.worker.join();
+  if (isolated_ || copy.worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained ||
+      !copy.result.seal || copy.result.seal->cut.attempted!=writer_->pins.size()+through) return {};
+  return copy.result.seal;
+} catch (...) { return {}; }
+
+bool Group::restart_archive(const std::filesystem::path& fresh,runtime::JournalCommitIoV1 io) try {
+  if (!on_owner() || runtime::HotPathIoScopeV1::active() || isolated_ || stopped_ || fresh.empty())
+    return false;
+  const auto last=writer_->snapshot();
+  if (last->worker.state()!=runtime::AsyncArchiveWorkerV1::State::Failed) return false;
+  last->worker.join();
+  return start_writer(fresh,io);
+} catch (...) { return false; }
 
 std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
     const std::filesystem::path& path,runtime::JournalCommitIoV1 io) try {
   if (runtime::HotPathIoScopeV1::active()) return {};
   auto g=std::unique_ptr<Group>(new Group(std::move(config)));
-  if (!g->initialize() || !g->start_writer(path,io)) return {};
+  if (!g->claim_accounts() || !g->initialize() || !g->start_writer(path,io)) return {};
   return g;
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }
   catch (const std::system_error&) { return {}; }
 
+Group::Word Group::Cut::history_bytes() const noexcept {
+  return rows_ ? rows_->rows.retained_bound() : 0;
+}
+
 std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
       history_->rows.empty() || reports_only_ || cut_taken_) return {};
-  Cut cut(history_);
+  Cut cut(history_,claims_);
+  if (!reserve_handoff()) return {};
   stopped_=cut_taken_=true;
+  history_->rows.freeze();
+  cut.transfer_->reservation=std::move(reservation_);
   return cut;
 }
 
-std::optional<runtime::ReplaySealV1> Group::finish() {
-  if (!on_owner() || runtime::HotPathIoScopeV1::active()) return {};
+Group::ArchiveProgress Group::archive_progress() const noexcept {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  const auto attempt=writer_->snapshot();
+  const auto local=attempt->worker.progress();
+  return {writer_->pins.size()+writer_->published.load(std::memory_order_acquire),local,
+          history_->rows.reclaimed(),attempt->number};
+}
+
+std::optional<runtime::ArchiveDiagnosticV1> Group::archive_diagnostic() const noexcept {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  const auto attempt=writer_->snapshot();
+  const auto state=attempt->worker.state();
+  using State=runtime::AsyncArchiveWorkerV1::State;
+  if (state!=State::Failed && state!=State::Drained) return {};
+  return attempt->diagnostic;
+}
+
+bool Group::start_replica(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) try {
+  if (!on_owner() || runtime::HotPathIoScopeV1::active() || stopped_ || isolated_ || path.empty())
+    return false;
+  if (auto mirror=writer_->snapshot(true)) {
+    if (mirror->worker.state()!=runtime::AsyncArchiveWorkerV1::State::Failed) return false;
+    mirror->worker.join();
+  }
+  return start_writer(path,io,true);
+} catch (...) { return false; }
+
+std::optional<Group::ArchiveProgress> Group::replica_progress() const noexcept {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  const auto mirror=writer_->snapshot(true);
+  if (!mirror) return {};
+  const auto local=mirror->worker.progress();
+  return ArchiveProgress{writer_->pins.size()+writer_->published.load(std::memory_order_acquire),
+                         local,history_->rows.reclaimed(),mirror->number};
+}
+
+bool Group::request_archive_stop() noexcept {
+  if (!on_owner() || runtime::HotPathIoScopeV1::active()) return false;
   stopped_=true;
-  writer_->join();
-  return isolated_ ? std::nullopt : writer_->result.seal;
+  release_accounts();
+  writer_->snapshot()->worker.request_stop();
+  if (auto mirror=writer_->snapshot(true)) mirror->worker.request_stop();
+  return true;
+}
+
+std::optional<runtime::ReplaySealV1> Group::finish_replica() {
+  if (!on_owner() || runtime::HotPathIoScopeV1::active() || !stopped_) return {};
+  const auto mirror=writer_->snapshot(true);
+  if (!mirror) return {};
+  mirror->worker.join();
+  if (isolated_ || mirror->worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained)
+    return {};
+  return mirror->result.seal;
+}
+
+std::optional<runtime::ReplaySealV1> Group::finish() {
+  if (!request_archive_stop()) return {};
+  const auto attempt=writer_->snapshot();
+  attempt->worker.join();
+  history_->rows.freeze();
+  if (isolated_ || attempt->worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained)
+    return {};
+  return attempt->result.seal;
 }
 
 bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
@@ -221,10 +333,16 @@ bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV
   const auto& config=history_->config;
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group) ||
-      (evidence && evidence->rows.capacity()>(budget.ceiling-budget.bytes)/sizeof(Row))) return false;
-  if (!initialize()) return false;
+      (evidence && evidence->rows.retained_bound()>budget.ceiling-budget.bytes)) return false;
+  if (!writer_ && !initialize()) return false;
+  // A complete private replay may already hold the initial state. Require
+  // the same immutable pins and every prefix row, even across equal times.
+  const auto snapshot=history_->rows.size();
+  if (snapshot && (evidence || recovered_ || isolated_ || stopped_ ||
+                   writer_->snapshot() || !on_owner())) return false;
   const auto& pins=writer_->pins;
-  if (seal.cut.attempted<pins.size() || seal.cut.attempted-pins.size()>budget.events ||
+  if (seal.cut.attempted<pins.size() || seal.cut.attempted-pins.size()<snapshot ||
+      seal.cut.attempted-pins.size()>budget.events ||
       (evidence && seal.cut.attempted-pins.size()>evidence->rows.size())) return false;
   const auto replay=[&](const Row& row) {
     const auto old=history_->rows.size();
@@ -245,7 +363,8 @@ bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV
     } else {
       if (r.event.correlation_id!=row.input[1]+1 || r.event.causation_id!=row.input[0] ||
           r.owner_ns!=row.input[2] || (evidence && evidence->rows[n-pins.size()]!=row) ||
-          !replay(row)) return false;
+          (n-pins.size()<snapshot ? history_->rows[n-pins.size()]!=row : !replay(row)))
+        return false;
     }
     ++n;
     return true;
@@ -262,10 +381,22 @@ std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
     const Cut& evidence,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
     const std::filesystem::path& next) try {
   if (runtime::HotPathIoScopeV1::active() || next.empty() || !evidence.rows_ ||
-      config!=evidence.rows_->config || evidence.consumed_->load()) return {};
+      config!=evidence.rows_->config || evidence.transfer_->consumed.load()) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (!group->restore(prefix,seal,evidence.rows_.get()) || evidence.consumed_->exchange(true) ||
-      !group->start_writer(next,{})) return {};
+  if (evidence.origin_!=group->claims_ || !group->on_owner() ||
+      !group->restore(prefix,seal,evidence.rows_.get()) ||
+      evidence.transfer_->consumed.exchange(true)) return {};
+  // The winning attempt excludes all copies of this cut. Keep the
+  // reservation on the cut until the last fallible startup step succeeds.
+  // A failed attempt must neither release the accounts nor burn the cut.
+  struct LaunchGuard {
+    std::atomic<bool>& consumed;
+    bool committed{};
+    ~LaunchGuard() { if (!committed) consumed.store(false); }
+  } launch{evidence.transfer_->consumed};
+  if (!evidence.transfer_->reservation || !group->start_writer(next,{})) return {};
+  group->reservation_=std::move(evidence.transfer_->reservation);
+  launch.committed=true;
   return group;
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }

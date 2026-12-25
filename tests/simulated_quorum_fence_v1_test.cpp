@@ -11,12 +11,15 @@ using namespace gtrader::runtime;
 
 class LoseNextWriteReply final : public QuorumTxnTransportV1 {
   QuorumTxnTransportV1& next_;
-  bool lose_{};
+  bool lose_{},disconnected_{};
 public:
   explicit LoseNextWriteReply(QuorumTxnTransportV1& next):next_(next) {}
+  void disconnect(bool down) { disconnected_=down; }
+  bool armed() const { return lose_; }
   void arm() { lose_=true; }
   std::optional<QuorumTxnReplyV1> transact(
       const QuorumTxnRequestV1& request) override {
+    if (disconnected_) return {};
     auto result=next_.transact(request);
     if (lose_ && result && result->succeeded &&
         !request.success.empty() &&
@@ -28,6 +31,7 @@ public:
   }
   std::optional<QuorumRangeReplyV1> range(
       const QuorumRangeRequestV1& request) override {
+    if (disconnected_) return {};
     return next_.range(request);
   }
 };
@@ -151,7 +155,66 @@ public:
   }
 };
 
+// Independent transport failures around a single deterministic authority.
+// This does not measure host failover or emulate an actual quorum election.
+static void disconnected_restart() {
+  using R=SimulatedFenceSubmitV1;
+  InMemoryQuorumTxnStoreV1 store(5001);
+  LoseNextWriteReply minority(store),majority(store);
+  SimulatedQuorumFenceV1 first(minority,{71,72,73},"cut",5001,991);
+  assert(first.initialize());
+  const auto r=first.grant_receiver(0,101,1001);
+  const auto w=first.grant_writer(0,201,2001);
+  assert(r && w && first.effect_snapshot(1));
+  assert(first.submit(*r,*w,9,"one")==R::Applied);
+  auto prior=first.identity();
+  assert(prior);
+  minority.disconnect(true);
+  SimulatedQuorumFenceV1 second(majority,*prior);
+  assert(second.recover());
+  // The successor restarts from the old cut after losing the grant reply.
+  majority.arm();
+  assert(!second.grant_receiver(1,102,1002) && !majority.armed());
+  SimulatedQuorumFenceV1 reopened(majority,*prior);
+  assert(reopened.recover());
+  auto rn=reopened.grant_receiver(1,102,1002);
+  assert(rn && rn->term==2 && reopened.effect_snapshot(1));
+  // Lose a second reply after the new receiver applied the effect.
+  majority.arm();
+  assert(reopened.submit(*rn,*w,10,"two")==R::Unavailable && !majority.armed());
+  assert(first.submit(*r,*w,11,"isolated")==R::Unavailable);
+  // Neither a live minority nor a fresh process may turn the saved
+  // identity into a local grant while the authority is unreachable.
+  SimulatedQuorumFenceV1 isolated(minority,*prior);
+  assert(!isolated.recover() && !isolated.grant_receiver(1,103,1003) &&
+         !isolated.grant_writer(1,202,2002));
+  assert(isolated.submit(*r,*w,11,"restart")==R::Unavailable);
+  SimulatedQuorumFenceV1 live(majority,*prior);
+  assert(live.recover());
+  auto effects=live.effect_snapshot(1);
+  assert(effects && effects->size()==2);
+  assert(live.submit(*rn,*w,10,"two")==R::Replay);
+  assert(live.submit(*r,*w,11,"old")==R::Fenced);
+  auto wn=live.grant_writer(1,202,2002);
+  assert(wn && wn->term==2 && live.effect_snapshot(1));
+  minority.disconnect(false);
+  // A lost write reply permits a fresh authority read. A failed
+  // authority read latches the other actor closed until reconstruction.
+  assert(first.recover() && !isolated.recover());
+  assert(first.submit(*r,*w,11,"old")==R::Fenced);
+  assert(isolated.submit(*rn,*wn,11,"restart")==R::Unavailable);
+  SimulatedQuorumFenceV1 joined(minority,*prior);
+  assert(joined.recover() && joined.effect_snapshot(1));
+  assert(joined.submit(*r,*wn,11,"old-receiver")==R::Fenced);
+  assert(joined.submit(*rn,*w,11,"old-writer")==R::Fenced);
+  assert(live.submit(*rn,*wn,11,"three")==R::Applied);
+  auto final=joined.effect_snapshot(1);
+  assert(final && final->size()==3 && (*final)[0].value=="one" &&
+         (*final)[1].value=="two" && (*final)[2].value=="three");
+}
+
 int main() {
+  disconnected_restart();
   const SimulatedFenceScopeV1 scope{71,72,73};
   InMemoryQuorumTxnStoreV1 store(5001);
   SimulatedQuorumFenceV1 receiver_a(store,scope,"case-1",5001,991);

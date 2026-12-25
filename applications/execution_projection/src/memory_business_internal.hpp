@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <bit>
+#include <mutex>
 
 namespace gtrader::execution_projection {
 namespace business {
@@ -12,6 +13,56 @@ struct Row {
   Input input;
   Result result;
   bool operator==(const Row&) const=default;
+};
+// One owner appends to a preallocated directory. Only the archive worker
+// compacts closed blocks. Readers never retain pointers across calls.
+class HistoryRows final {
+public:
+  static constexpr std::size_t block_size=512;
+private:
+  struct Packed {
+    std::array<std::uint32_t,block_size> offsets;
+    std::vector<U> words;
+    Row read(std::size_t) const noexcept;
+  };
+  struct Block {
+    std::unique_ptr<Row[]> raw;
+    std::unique_ptr<Packed> image;
+    std::atomic<const Packed*> published{};
+    mutable std::atomic<std::size_t> readers{};
+  };
+  std::unique_ptr<Block[]> blocks_;
+  std::size_t capacity_{},used_{},retired_{};
+  std::atomic<U> reclaimed_{};
+  std::size_t unused_rows_{};
+  bool frozen_{};
+public:
+  static constexpr U metadata=sizeof(Block)+2*sizeof(void*);
+  void reserve(std::size_t capacity);
+  std::size_t size() const noexcept { return used_; }
+  std::size_t capacity() const noexcept { return capacity_; }
+  bool empty() const noexcept { return !used_; }
+  Row operator[](std::size_t i) const noexcept;
+  Row back() const noexcept { return (*this)[used_-1]; }
+  Row& emplace_back() noexcept {
+    const auto i=used_++;
+    auto& row=blocks_[i/block_size].raw[i%block_size];
+    row={};
+    return row;
+  }
+  // Cold initialization or owner-only warmup of unpublished slots.
+  void resize(std::size_t n) noexcept {
+    while (used_<n) emplace_back();
+    used_=n;
+  }
+  void clear() noexcept { used_=0; }
+  void retire(std::size_t confirmed) noexcept;
+  // Permanent owner stop only. An in-flight reader can see at most the
+  // published prefix. No writer ever compacts an unpublished block.
+  void freeze() noexcept;
+  U unused_bytes() const noexcept { return unused_rows_*sizeof(Row); }
+  U retained_bound() const noexcept;
+  U reclaimed() const noexcept { return reclaimed_.load(std::memory_order_acquire); }
 };
 std::vector<Row> header(const BusinessGroupConfigV1&);
 struct Budget {
@@ -53,7 +104,7 @@ struct MemoryBusinessGroupV1::Event {
 
 struct MemoryBusinessGroupV1::History {
   BusinessGroupConfigV1 config;
-  std::vector<business::Row> rows;
+  business::HistoryRows rows;
   // Owner-only high-water mark. Not logical size or a publication cursor.
   std::size_t warmed{};
   explicit History(BusinessGroupConfigV1 value):config(std::move(value)) {}
@@ -61,20 +112,32 @@ struct MemoryBusinessGroupV1::History {
 
 struct MemoryBusinessGroupV1::Writer {
   std::vector<business::Row> pins;
-  // The append-only arena is reserved before publication, never relocated.
-  const business::Row* first{};
+  // Publication never depends on the storage cursor.
   std::atomic<Word> published{};
-  std::atomic<bool> stop{};
-  std::thread thread;
-  runtime::ArchiveResultV1 result;
-  void publish(const std::vector<business::Row>& rows) {
-    if (rows.size()==1) first=rows.data();
+  struct Attempt {
+    explicit Attempt(Word n):number(n) {}
+    const Word number;
+    runtime::ArchiveDiagnosticV1 diagnostic;
+    runtime::ArchiveResultV1 result;
+    runtime::AsyncArchiveWorkerV1 worker;
+  };
+  // Cold coordination only. The producer uses only published, never this lock.
+  mutable std::mutex monitoring;
+  std::shared_ptr<Attempt> active,replica;
+  std::atomic_flag copying{};
+  void launch(Attempt&,History&,const std::filesystem::path&,runtime::JournalCommitIoV1,
+              bool mirror,std::optional<Word> through={});
+  std::shared_ptr<Attempt> snapshot(bool mirror=false) const {
+    std::lock_guard lock(monitoring);
+    return mirror ? replica : active;
+  }
+  void publish(const business::HistoryRows& rows) {
     published.store(rows.size(),std::memory_order_release);
   }
-  ~Writer() { join(); }
-  void join() {
-    stop.store(true,std::memory_order_release);
-    if (thread.joinable()) thread.join();
+  ~Writer() {
+    if (replica) replica->worker.request_stop();
+    if (active) active->worker.join();
+    if (replica) replica->worker.join();
   }
 };
 

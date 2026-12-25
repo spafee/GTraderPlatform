@@ -1,7 +1,9 @@
 #pragma once
 
 #include <gtrader/crossing/crossing.hpp>
+#include <gtrader/execution/settlement_line_v1.hpp>
 #include <gtrader/execution_projection/system_config_v1.hpp>
+#include <gtrader/execution_projection/fenced_counter_v1.hpp>
 #include <gtrader/runtime/owner_archive_v1.hpp>
 #include <gtrader/strategy_sim/common_quote_signal_plugin_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
@@ -130,33 +132,107 @@ class MemoryBusinessGroupV1 final {
   // also share its sequence-to-original-row table (zero means unseen).
   std::vector<std::vector<Word>> quote_rows_;
   Word strategies_{};
+  struct Claims;
+  Claims* claims_{};
+  struct Reservation;
+  std::shared_ptr<Reservation> reservation_;
+  bool claim_accounts();
+  bool reserve_handoff();
+  void release_accounts() noexcept;
   std::thread::id owner_=std::this_thread::get_id();
-  Word now_{},pair_sequence_{},day_{};
-  bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
+  Word takeover_barrier_{},now_{},pair_sequence_{},day_{},planned_bytes_{},ceiling_bytes_{};
+  std::atomic<bool> isolated_{};
+  bool closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
   bool restore(const std::filesystem::path&,const runtime::ReplaySealV1&,const History*);
-  bool on_owner() const noexcept { return owner_==std::this_thread::get_id(); }
+  bool in_process() const noexcept;
+  bool on_owner() const noexcept;
   Step turn(const Event&,Fact* output=nullptr);
   Step transition(const Event&,Fact&);
   Step match(const Event&);
   Step receive(const Event&);
   Step revise(const Event&);
   bool publish(const Event&,Step,const Fact&);
-  bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1);
+  bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1,bool replica=false);
 public:
+  // A read-only settlement view. A match carries both legs at one ordinal.
+  // Notional is in tick-lots, not a converted currency or a cash balance.
+  struct SettlementLeg {
+    Word account,venue,instrument,order,reservation;
+    Word account_reserved,available_lots;
+    std::int64_t instrument_position;
+    BusinessBalanceV1 balance;
+    bool operator==(const SettlementLeg&) const=default;
+  };
+  struct SettlementEvent {
+    runtime::ReplayScopeV1 group;
+    Word archive_ordinal,owner_ns,generation,trading_day;
+    BusinessStepV1 step;
+    std::optional<SettlementLeg> primary,peer;
+    bool operator==(const SettlementEvent&) const=default;
+  };
+  class Replay;
+  struct Authorization;
+  // Trusted cold controller only. Requires a transferred account reservation,
+  // independent end-of-cut proof and the original revoked final receivers.
+  [[nodiscard]] std::vector<FencedCounterV1::Channel> reauthorize(
+      const Replay&,const Authorization&);
   // A complete immutable snapshot, captured with the owner quiescent. Retain
   // this separately from the archive. A partial local file is never a cut.
   class Cut {
     friend class MemoryBusinessGroupV1;
     std::shared_ptr<const History> rows_;
-    std::shared_ptr<std::atomic<bool>> consumed_;
-    explicit Cut(std::shared_ptr<const History> rows)
-        :rows_(std::move(rows)),consumed_(std::make_shared<std::atomic<bool>>()) {}
+    struct Transfer {
+      std::atomic<bool> consumed{};
+      std::shared_ptr<Reservation> reservation;
+    };
+    std::shared_ptr<Transfer> transfer_;
+    Claims* origin_;
+    explicit Cut(std::shared_ptr<const History> rows,Claims* origin)
+        :rows_(std::move(rows)),transfer_(std::make_shared<Transfer>()),origin_(origin) {}
+  public:
+    // Upper bound for the retained history pages, directory and scratch.
+    [[nodiscard]] Word history_bytes() const noexcept;
   };
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   ~MemoryBusinessGroupV1();
+  // Owner-only diagnostics. Unlike archive progress these need no file
+  // or worker access. Capacity is per strategy, slots and rows are shared.
+  struct Capacity {
+    Word slot_limit,active_slots,order_limit,issued,quote_limit,observed;
+    Word row_limit,published_rows,planned_bytes,ceiling_bytes;
+    Word unused_bytes_released,retained_history_bound;
+  };
+  [[nodiscard]] std::optional<Capacity> capacity(Word strategy) const noexcept;
+  // Archive ordinals include the immutable configuration prefix.
+  struct ArchiveProgress {
+    Word published;
+    runtime::AsyncArchiveWorkerV1::Progress local;
+    Word reclaimed_payload_bytes,attempt;
+  };
+  // Cold monitoring only. Attempt zero means no observation was available.
+  [[nodiscard]] ArchiveProgress archive_progress() const noexcept;
+  // Only after terminal failure. Starts a fresh exclusive archive from row
+  // one and follows live publications. Does not grant or change authority.
+  [[nodiscard]] bool restart_archive(const std::filesystem::path&,
+      runtime::JournalCommitIoV1 io={});
+  [[nodiscard]] std::optional<runtime::ArchiveDiagnosticV1> archive_diagnostic() const noexcept;
+  // Independent destination, optionally on separately provisioned storage.
+  // A second local file is not proof of an independent failure domain.
+  [[nodiscard]] bool start_replica(const std::filesystem::path&,
+      runtime::JournalCommitIoV1 io={});
+  [[nodiscard]] std::optional<ArchiveProgress> replica_progress() const noexcept;
+  // Called by a separate cold coordinator while the group remains alive.
+  // Synchronously seal exactly the published prefix sampled at entry.
+  // Never a claim that subsequent orders or reports are covered.
+  [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_prefix(
+      const std::filesystem::path&,runtime::JournalCommitIoV1 io={}) const;
+  // Permanently freeze the owner and signal both sinks without waiting for I/O.
+  // Destruction still joins. A wedged device requires process supervision.
+  [[nodiscard]] bool request_archive_stop() noexcept;
+  [[nodiscard]] std::optional<runtime::ReplaySealV1> finish_replica();
   // An order handle survives reuse of its physical slot and generation change.
   struct Slot { Word index,generation; };
   [[nodiscard]] std::optional<Slot> active_slot(Word lane) const;
@@ -195,7 +271,21 @@ public:
   [[nodiscard]] Step revoke(Word lane,Word now);
   [[nodiscard]] Step close_day(Word next_day,Word now);
   [[nodiscard]] std::optional<BusinessBalanceV1> balance(Word lane) const;
-  // Stops this owner permanently. Copies share a single takeover right.
+  // Cold comparison of all external commands and reports, in order per
+  // receiver. A match grants no authority and cannot certify internal-only
+  // events or corrections. Callers must still check each cut at activation.
+  struct CounterComparison {
+    Word compared{},first_conflict{};
+    bool complete{};
+  };
+  [[nodiscard]] CounterComparison compare_counter_facts(
+      std::span<const FencedCounterV1::History> histories) const;
+private:
+  [[nodiscard]] CounterComparison compare_counter_image(
+      std::span<const FencedCounterV1::History>) const;
+public:
+  // Stops this owner permanently. Copies share a single takeover right
+  // and retain the account reservation until transfer or last release.
   [[nodiscard]] std::optional<Cut> checkpoint();
   // After a process restart the controller supplies the independently
   // retained final seal. No new trading authority is reconstructed.
@@ -205,8 +295,106 @@ public:
   [[nodiscard]] std::optional<runtime::ReplaySealV1> finish();
   // Cold recovery after external fencing. Revalidate the sealed prefix and
   // reproduce the complete independent cut into a new archive, never in place.
+  // Failure before writer startup leaves the cut reserved for another attempt.
+  // Once started, asynchronous failures belong to the returned owner.
   static std::unique_ptr<MemoryBusinessGroupV1> recover(const BusinessGroupConfigV1&,
       const Cut&,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
       const std::filesystem::path& next);
+};
+// Offline private reconstruction. No writer, gateway, order command, cut
+// or external authority escapes. The archive is verified before opening.
+// step() yields every result in order. advance() is for paced inspection.
+class MemoryBusinessGroupV1::Replay final {
+  friend class MemoryBusinessGroupV1;
+  struct Domain;
+  std::unique_ptr<Domain> domain_;
+  Replay();
+public:
+  ~Replay();
+  Replay(const Replay&)=delete;
+  Replay& operator=(const Replay&)=delete;
+  static std::unique_ptr<Replay> open(const BusinessGroupConfigV1&,
+      const std::filesystem::path&,const runtime::ReplaySealV1&);
+  [[nodiscard]] bool can_resume(const BusinessGroupConfigV1&) const;
+  // A retained, immutable history only. No orders or sending authority.
+  class Prefix {
+    friend class Replay;
+    std::shared_ptr<const History> source_;
+  };
+  [[nodiscard]] Prefix verified_prefix() const;
+  [[nodiscard]] bool extends(const Prefix&) const;
+  // Consume a fully checked in-memory snapshot. The independent final file
+  // must cover that exact prefix. Apply only its suffix in the private owner.
+  // The new session accepts reports, never a new send or a takeover cut.
+  static std::unique_ptr<MemoryBusinessGroupV1> resume_reports(
+      std::unique_ptr<Replay> snapshot,const std::filesystem::path& final_archive,
+      const runtime::ReplaySealV1& final_seal,const std::filesystem::path& next);
+  [[nodiscard]] std::optional<SettlementEvent> step();
+  [[nodiscard]] bool warm_to(Word business_ordinal);
+  void advance(Word elapsed_ns,std::uint32_t speed=1);
+  [[nodiscard]] std::optional<SettlementEvent> current() const;
+  [[nodiscard]] Word source_history_bytes() const noexcept;
+  // Gross open-only simulation, one currency and a flat per-lot tariff
+  // across the account. Caller supplies independent opening funds and rates.
+  struct Funding {
+    runtime::ReplayScopeV1 group;
+    Word account;
+    contracts::CurrencyV1 currency;
+    Word opening_balance,margin_per_lot,fee_per_lot;
+  };
+  struct Cash {
+    Word archive_ordinal,filled_lots,working_lots;
+    Word balance,available,used_margin,frozen_margin,commission,frozen_commission;
+    bool operator==(const Cash&) const=default;
+  };
+  [[nodiscard]] std::optional<Cash> funds(const Funding&) const;
+
+  // Cold independent end-of-cut evidence. No missing or duplicate accounts,
+  // instruments or issued orders, including terminal orders and idle books.
+  struct AccountCut { Funding terms; Cash cash; Word available_lots; };
+  struct PositionCut { Word account,venue,instrument; std::int64_t lots; };
+  struct OrderCut {
+    Word account,venue,instrument,order,reservation,intent;
+    BusinessBalanceV1 balance;
+  };
+  struct Reconciliation {
+    runtime::ReplaySealV1 origin;
+    Word generation,trading_day;
+    std::span<const AccountCut> accounts;
+    std::span<const PositionCut> positions;
+    std::span<const OrderCut> orders;
+    std::span<const FencedCounterV1::History> receivers;
+  };
+  // A comparison only. The controller must authenticate the evidence and
+  // check live receiver cuts again before any change of grant.
+  [[nodiscard]] CounterComparison reconcile(const Reconciliation&) const;
+  // Cold projection in original execution order. A matched pair produces
+  // two adjacent lines. Corrections update the effective values in place.
+  [[nodiscard]] std::optional<std::vector<settlement::SettlementExecutionLineV1>>
+      settlement_lines() const;
+  // Immutable cold handoff. No spans into controller input and no dispatch,
+  // journal or settlement acknowledgment authority are carried across.
+  struct JointHandoff {
+    Word consumer,projection_version,generation,trading_day,external_facts;
+    runtime::ReplaySealV1 origin,local;
+    std::vector<AccountCut> accounts;
+    std::vector<PositionCut> positions;
+    std::vector<OrderCut> orders;
+    std::vector<FencedCounterV1::Cut> receivers;
+    std::vector<settlement::SettlementExecutionLineV1> lines;
+  };
+  // Receivers must remain alive throughout this call, in evidence order.
+  [[nodiscard]] std::unique_ptr<const JointHandoff> handoff(
+      Word consumer,Word projection_version,const std::filesystem::path& local,
+      const Reconciliation&,std::span<FencedCounterV1* const>) const;
+  [[nodiscard]] runtime::ReplayDifferenceV1 difference() const;
+  [[nodiscard]] bool complete() const;
+};
+// Receiver order matches proof.receivers. The new term and the feed/time
+// fence are issued independently by the trusted simulation controller.
+struct MemoryBusinessGroupV1::Authorization {
+  const Replay::Reconciliation& proof;
+  std::span<FencedCounterV1* const> receivers;
+  Word term,now_ns;
 };
 } // namespace gtrader::execution_projection

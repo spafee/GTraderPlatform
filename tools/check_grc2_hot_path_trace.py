@@ -30,6 +30,9 @@ REPORT_TIMELINE = (
     "protected_reports", "gateway_first_receive", "memory_gateway", "gateway_cancel_receive",
 )
 REPORT_IO = re.compile(r"^(write|fsync|fdatasync|close)\((\d+<[^>]+/((?:reports|gateway)\.msf)>)")
+BUSINESS_WINDOWS = ("business_orders", "business_reports")
+BUSINESS_IO = re.compile(r"^(write|fsync|fdatasync|close)\((\d+<[^>]+/((?:primary|replica)\.goa)>)")
+BUSINESS_WRITE = re.compile(r', "GOA1.*"(?:\.\.\.)?, (\d+)\) = (\d+)$')
 # Sidecar V1 data frame: 10 bytes of header, 23 words, 8 bytes of trailer.
 FULL_WRITE = re.compile(r', "MSF1.*", 202\) = 202$')
 STDERR_DESCRIPTOR = re.compile(r"^write\(2<[^>]*>, ")
@@ -46,8 +49,11 @@ def marker_line(kind, label):
 
 
 def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
-                      group_owner=None, reports=False):
-    timed = reports or group_owner is not None
+                      group_owner=None, reports=False, business=False):
+    timed = reports or business or group_owner is not None
+    if business:
+        expected_windows = BUSINESS_WINDOWS
+    storage_io = BUSINESS_IO if business else REPORT_IO
     repeating = scheduled and group_owner is None
     journal = "fills.gtw"
     if group_owner is not None:
@@ -64,7 +70,7 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
     completed = {role: [] for role in windows}
     intervals = {}
     sync_events = []
-    report_commits = []
+    storage_commits = []
     for path in paths:
         writes = {}
         role = None
@@ -79,16 +85,23 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
                     line = line[prefix.end():]
             if sync_pattern and sync_pattern.fullmatch(line):
                 sync_events.append((path, timestamp))
-            if reports and (io := REPORT_IO.match(line)):
+            if (reports or business) and (io := storage_io.match(line)):
                 operation, descriptor, name = io.groups()
                 # Only a complete data frame counts. An intervening close,
                 # another write or a failed sync invalidates the prior write.
                 written = writes.pop(descriptor, None)
-                if operation == "write" and FULL_WRITE.fullmatch(line, io.end()):
-                    writes[descriptor] = timestamp
+                if operation == "write":
+                    if business:
+                        match = BUSINESS_WRITE.fullmatch(line, io.end())
+                        # GOA1 carries 96 payload words plus 202 framing bytes.
+                        if (match and match[1] == match[2] and 0 < int(match[1]) <= 64 * 970
+                                and int(match[1]) % 970 == 0):
+                            writes[descriptor] = timestamp
+                    elif FULL_WRITE.fullmatch(line, io.end()):
+                        writes[descriptor] = timestamp
                 elif (operation == "fsync" and line[io.end():] == ") = 0"
                       and written is not None and timestamp is not None):
-                    report_commits.append((name, path, written, timestamp))
+                    storage_commits.append((name, path, written, timestamp))
             if "GTRADER_HOT_" in line:
                 if timed and timestamp is None:
                     raise TraceViolation(f"missing marker timestamp at {path}:{line_number}")
@@ -155,14 +168,24 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
             if not any(
                 file == name and path not in threads.values()
                 and written < intervals[first][0] and synced > intervals[last][1]
-                for file, path, written, synced in report_commits
+                for file, path, written, synced in storage_commits
             ):
                 raise TraceViolation(f"missing non-owner {name} write and fsync spanning {first} to {last}")
+    if business:
+        orders, fills = (intervals[label] for label in BUSINESS_WINDOWS)
+        if orders[1] > fills[0]:
+            raise TraceViolation("out-of-order business windows")
+        spanning = {name: set() for name in ("primary.goa", "replica.goa")}
+        for name, path, written, synced in storage_commits:
+            if path != threads["owner"] and written < orders[0] and synced > fills[1]:
+                spanning[name].add(path)
+        if not any(p != r for p in spanning["primary.goa"] for r in spanning["replica.goa"]):
+            raise TraceViolation("missing independent primary and replica commits spanning business windows")
     return len(completed["owner"])
 
 
 def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, memory=False,
-              reports=False, ingress=False):
+              reports=False, ingress=False, business=False):
     strace = shutil.which("strace")
     if not strace:
         raise TraceViolation("strace is required; no trace was run")
@@ -183,19 +206,19 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, m
         scheduled = scheduled or hosted or group_owner is not None
         command = [
             strace, "-ff", "-qq", "-s", "256", "-o", str(prefix),
-            "-e", "trace=all" if reports else
+            "-e", "trace=all" if reports or business else
             "trace=%file,%desc,futex,%network,%memory" if memory else
             "trace=%file,%desc,futex" if scheduled or ingress else "trace=%file,%desc",
             str(binary),
         ]
-        if reports or scheduled:
+        if reports or business or scheduled:
             command.insert(1, "-yy")
         if scheduled:
             if group_owner is not None:
                 command.append("owner-loop-group")
             else:
                 command.append("owner-loop-hosted" if hosted else "owner-loop")
-        if reports or group_owner is not None:
+        if reports or business or group_owner is not None:
             command.insert(1, "-ttt")
         result = subprocess.run(command, env=environment, capture_output=True,
                                 text=True, timeout=60)
@@ -206,7 +229,8 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, m
         owner = ("ingress_denied",) if ingress else ("memory_execution",) if memory else EXPECTED_WINDOWS
         return check_trace_files(sorted(prefix.parent.glob("trace.*")),
                                  expected_windows=owner,
-                                 scheduled=scheduled, group_owner=group_owner, reports=reports)
+                                 scheduled=scheduled, group_owner=group_owner, reports=reports,
+                                 business=business)
 
 
 def main():
@@ -216,6 +240,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--memory", action="store_true")
     mode.add_argument("--reports", action="store_true")
+    mode.add_argument("--business", action="store_true")
     mode.add_argument("--ingress", action="store_true")
     mode.add_argument("--scheduled", action="store_true")
     mode.add_argument("--hosted", action="store_true")
@@ -223,11 +248,13 @@ def main():
     args = parser.parse_args()
     try:
         windows = run_trace(args.binary, args.inject, args.scheduled, args.hosted,
-                            args.group_owner, args.memory, args.reports, args.ingress)
+                            args.group_owner, args.memory, args.reports, args.ingress, args.business)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"GRC2 hot-path trace failed: {error}", file=sys.stderr)
         return 1
-    if args.ingress:
+    if args.business:
+        print(f"Business trace passed with {windows} syscall-free windows during two pending archive syncs")
+    elif args.ingress:
         print(f"Ingress hot-path trace passed: {windows} owner window, zero traced file, descriptor or futex calls")
     elif args.reports:
         print(f"GRC2 hot-path trace passed: {windows} owner windows and 2 gateway windows, "

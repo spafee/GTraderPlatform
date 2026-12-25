@@ -38,13 +38,19 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   unset(GTRADER_INSTALLED_MEMORY_API CACHE)
   check_cxx_source_compiles([=[
     #include <gtrader/runtime/fixed_index_v1.hpp>
+    #include <gtrader/runtime/owner_archive_v1.hpp>
     #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
     int main() {
       using namespace gtrader::runtime;
       const BoundedSpscQueueV1<int> queue(1);
       FixedIndexV1<1> index(1);
       index.warm_next();
-      return queue.peek(0).value || !index.insert({1},0);
+      AsyncArchiveWorkerV1 worker;
+      worker.request_stop();
+      ArchiveDiagnosticV1 diagnostic;
+      // Link the exact SDK overload, including the progress cursor.
+      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker);
+      return queue.peek(0).value || !index.insert({1},0) || probe.seal.has_value();
     }
   ]=] GTRADER_INSTALLED_MEMORY_API)
   if(NOT GTRADER_MEMORY_SIM_ONLY)
@@ -59,7 +65,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with async archive progress, FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
@@ -137,8 +143,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_memory_business_sim STATIC
+  applications/execution_projection/src/memory_settlement_delivery_v1.cpp
+  applications/execution_projection/src/memory_archive_relay_v1.cpp
   applications/execution_projection/src/memory_business_group_v1.cpp
+  applications/execution_projection/src/memory_business_history_v1.cpp
   applications/execution_projection/src/memory_business_reports_v1.cpp
+  applications/execution_projection/src/memory_business_replay_v1.cpp
   applications/execution_projection/src/memory_business_archive_v1.cpp)
 target_link_libraries(gtrader_memory_business_sim PUBLIC gtrader_memory_execution_sim gtrader_crossing gtrader_trade_report_codec)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -161,7 +171,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_counter_recovery_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(BUILD_TESTING)
-  foreach(item IN ITEMS memory_business_group async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
+  foreach(item IN ITEMS memory_business_group memory_business_trace async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity system_config)
@@ -173,7 +183,7 @@ if(BUILD_TESTING)
       target_compile_definitions(gtrader_${item}_v1_test PRIVATE
         GTRADER_SYSTEM_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/system.conf")
     endif()
-    if(item STREQUAL "memory_business_group")
+    if(item MATCHES "^memory_business_(group|trace)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_business_sim)
     elseif(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
@@ -190,7 +200,7 @@ if(BUILD_TESTING)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
-    if(item MATCHES "^(memory_business_group|async_memory_writer|counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
+    if(item MATCHES "^(memory_business_group|memory_business_trace|async_memory_writer|counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
        item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()
@@ -258,6 +268,13 @@ if(BUILD_TESTING)
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
   add_test(NAME in_memory_execution_v1 COMMAND gtrader_in_memory_execution_v1_test)
+  add_test(NAME memory_business_dependencies_v1
+    COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+      "-DLIBRARY=$<TARGET_FILE:gtrader_memory_business_sim>"
+      "-DPROGRAM=$<TARGET_FILE:gtrader_memory_business_group_v1_test>"
+      "-DLINKS=$<TARGET_PROPERTY:gtrader_memory_business_sim,LINK_LIBRARIES>"
+      "-DINTERFACE=$<TARGET_PROPERTY:gtrader_memory_business_sim,INTERFACE_LINK_LIBRARIES>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_business_dependencies.cmake")
   add_test(NAME in_memory_execution_dependencies_v1
     COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
       "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
@@ -455,9 +472,14 @@ target_include_directories(gtrader_position_projection PUBLIC
 target_link_libraries(gtrader_position_projection PUBLIC
   gtrader_execution_ingress gtrader_execution_flow)
 # Wire compatibility for archived settlement evidence only. No WAL or sender.
-add_library(gtrader_archive_frames STATIC applications/ems/src/gro2_frame_v1.cpp)
-target_link_libraries(gtrader_archive_frames PUBLIC GTraderRuntime::runtime)
-target_include_directories(gtrader_archive_frames PUBLIC applications/ems/include)
+add_library(gtrader_legacy_archive STATIC
+  applications/legacy_archive/src/gro2_frame_v1.cpp
+  applications/legacy_archive/src/crossing_route_owner_v1.cpp)
+target_link_libraries(gtrader_legacy_archive PUBLIC GTraderRuntime::runtime)
+target_include_directories(gtrader_legacy_archive PUBLIC applications/legacy_archive/include)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_legacy_archive PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
 add_library(gtrader_settlement_handoff STATIC
   applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp
   applications/settlement_handoff/src/settlement_handoff_v1.cpp)
@@ -465,7 +487,7 @@ target_include_directories(gtrader_settlement_handoff PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/settlement_handoff/include")
 target_link_libraries(gtrader_settlement_handoff PUBLIC
   gtrader_position_projection gtrader_trading_sim PRIVATE
-  gtrader_execution_projection_sim gtrader_archive_frames)
+  gtrader_execution_projection_sim gtrader_legacy_archive)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_settlement_handoff PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -503,7 +525,6 @@ endif()
 
 add_library(gtrader_ems_sim STATIC
   applications/ems/src/route_planner_v1.cpp
-  applications/ems/src/crossing_route_owner_v1.cpp
   applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/ems/include")
@@ -632,9 +653,13 @@ endif()
 # Keep archive and historical simulation adapters out of the trading build.
 # Independent business libraries remain available to SDK consumers.
 if(NOT BUILD_TESTING)
-  set_target_properties(gtrader_archive_frames gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
+  set_target_properties(gtrader_legacy_archive gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
     gtrader_execution_projection_sim gtrader_settlement_handoff
-    gtrader_crossing_recovery gtrader_source_retirement_sim PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    gtrader_crossing_recovery gtrader_source_retirement_sim
+    gtrader_risk_sim gtrader_oms_durable gtrader_execution_ingress gtrader_execution_flow
+    gtrader_position_projection gtrader_fenced_ingress_sim gtrader_execution_fact_ledger
+    gtrader_strategy_sim gtrader_market_reference gtrader_strategy_rollout_ledger
+    PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
 if(BUILD_TESTING)
   add_executable(gtrader_trade_report_wire_test tests/trade_report_wire_test.cpp)
@@ -851,7 +876,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_crossing_route_owner_v1_test
     tests/crossing_route_owner_v1_test.cpp)
   target_link_libraries(gtrader_crossing_route_owner_v1_test PRIVATE
-    gtrader_ems_sim)
+    gtrader_legacy_archive)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_crossing_route_owner_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -861,7 +886,7 @@ if(BUILD_TESTING)
 
   add_executable(gtrader_archive_frame_v1_test
     tests/gro2_frame_v1_test.cpp)
-  target_link_libraries(gtrader_archive_frame_v1_test PRIVATE gtrader_archive_frames)
+  target_link_libraries(gtrader_archive_frame_v1_test PRIVATE gtrader_legacy_archive)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_archive_frame_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

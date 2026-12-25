@@ -1,7 +1,6 @@
 #pragma once
 
 #include <gtrader/execution_flow/source_manifest.hpp>
-#include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
@@ -14,8 +13,12 @@
 #include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace gtrader::execution_projection {
+
+using CausalCorrectionEvidenceV1=
+    std::vector<risk::DurableCorrectionPublicationEvidenceV1>;
 class OwnedIngressBridgeV1;
 
 // The verifier runs only on its owning storage thread. A production verifier

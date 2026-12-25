@@ -1,0 +1,503 @@
+#include "memory_business_internal.hpp"
+#include "counter_cash_v1.hpp"
+#include <map>
+#include <gtrader/gateway_sim/simulated_fill_v1.hpp>
+
+namespace gtrader::execution_projection {
+using namespace business;
+using Group=MemoryBusinessGroupV1;
+using Replay=Group::Replay;
+
+Group::CounterComparison Group::compare_counter_facts(
+    std::span<const FencedCounterV1::History> histories) const {
+  if (runtime::HotPathIoScopeV1::active() || !on_owner() || !stopped_) return {};
+  return compare_counter_image(histories);
+}
+
+Group::CounterComparison Group::compare_counter_image(
+    std::span<const FencedCounterV1::History> histories) const try {
+  if (isolated_ || histories.size()>strategies_) return {};
+  const auto key=[](const MemoryScopeV1& s) {
+    return std::array<Word,13>{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
+        s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,s.feed_partition,
+        s.feed_epoch};
+  };
+  std::map<std::array<Word,13>,Word> receivers;
+  for (Word i=0;i<histories.size();++i) {
+    const auto& cut=histories[i].cut;
+    if (!cut.term || cut.isolated || !receivers.emplace(key(cut.scope),i).second) return {};
+  }
+  // Every configured scope, including idle ones, needs exactly one receipt.
+  std::vector<Word> receiver(strategies_),next(histories.size());
+  std::vector<bool> used(histories.size());
+  for (Word r=0;r<strategies_;++r) {
+    const auto found=receivers.find(key(history_->config.partitions[r].scope));
+    if (found==receivers.end()) return {};
+    receiver[r]=found->second;
+    used[found->second]=true;
+  }
+  if (std::ranges::find(used,false)!=used.end()) return {};
+  // Reconstruct the raw venue view independently of internal matches,
+  // corrections and the owner's conservative hold for possible late fills.
+  struct Totals {
+    Word orders{},reserved{};
+    std::int64_t position{};
+  };
+  std::vector<Totals> totals(histories.size());
+  std::vector<Word> outstanding(lanes_.size());
+  CounterComparison result{};
+  for (Word i=0;i<history_->rows.size();++i) {
+    const auto row=history_->rows[i];
+    const auto op=Op(row.input[0]);
+    if (op!=Op::Submit && op!=Op::Cancel && op!=Op::Report) continue;
+    const auto route=receiver[lanes_[row.input[1]]->root];
+    const auto facts=histories[route].facts();
+    // One primary balance (11 words) follows the outcome, then the
+    // request. The input of an external report holds its original Fact.
+    const auto expected=op==Op::Report ? Event::decode(row.input).fact :
+        memory_route_from_words_v1(std::span{row.result}.subspan<12,23>());
+    auto& ordinal=next[route];
+    if (ordinal==facts.size() || facts[ordinal]!=expected) {
+      result.first_conflict=writer_->pins.size()+i+1;
+      return result;
+    }
+    auto& total=totals[route];
+    auto& open=outstanding[row.input[1]];
+    switch (expected.kind) {
+      case MemoryRouteKindV1::Submit:
+        ++total.orders;
+        open=expected.plan.lots;
+        total.reserved+=open;
+        break;
+      case MemoryRouteKindV1::Fill: {
+        const auto lots=std::int64_t(expected.lots);
+        total.position+=expected.plan.side==contracts::Side::Buy ? lots : -lots;
+        // Late fills after a cancellation cannot release a second hold.
+        if (open) {
+          open-=expected.lots;
+          total.reserved-=expected.lots;
+        }
+        break;
+      }
+      case MemoryRouteKindV1::Rejected:
+      case MemoryRouteKindV1::Cancelled:
+        total.reserved-=open;
+        open=0;
+        break;
+      case MemoryRouteKindV1::Accepted:
+      case MemoryRouteKindV1::CancelRequest:
+        break;
+    }
+    ++ordinal;
+    ++result.compared;
+  }
+  for (Word r=0;r<histories.size();++r) {
+    const auto& cut=histories[r].cut;
+    if (next[r]!=cut.facts || totals[r].orders!=cut.orders ||
+        totals[r].position!=cut.position || totals[r].reserved!=cut.reserved) {
+      result.first_conflict=writer_->pins.size()+history_->rows.size()+1;
+      return result;
+    }
+  }
+  result.complete=true;
+  return result;
+} catch (const std::bad_alloc&) { return {}; }
+
+// Indices refer only to our immutable, independently verified input image.
+// No historical Fact can be retrieved via the public cursor.
+struct Replay::Domain {
+  std::shared_ptr<const Group::History> source;
+  std::unique_ptr<Group> owner;
+  std::unique_ptr<runtime::OwnerReplayV1<Word,Word>> timeline;
+  std::optional<SettlementEvent> observation;
+  Word pins{};
+  runtime::ReplaySealV1 archive{};
+  std::vector<Word> filled;
+
+  bool apply(const runtime::EventEnvelopeV1& envelope,Word index,runtime::BusinessClockV1 clock) {
+    observation.reset();
+    const auto saved=source->rows[index];
+    const auto event=Event::decode(saved.input);
+    if (event.now!=clock.now_ns() || envelope.event_id!=pins+index+1 ||
+        owner->history_->rows.size()!=index) return false;
+    // Inputs have passed private replay and exact byte comparison at open.
+    const auto executed=[&](Word lane) {
+      const auto& view=owner->lanes_[lane]->view;
+      return view.internal+view.external;
+    };
+    const auto first_before=executed(event.lane);
+    const auto peer_before=event.op==Op::Pair ? executed(event.peer) : 0;
+    const auto result=owner->turn(event);
+    if (owner->history_->rows.size()!=index+1) return false;
+    SettlementEvent next{owner->history_->config.group,envelope.event_id,event.now,
+        owner->generation_,owner->day_,result,{},{}};
+    const auto leg=[&](Word lane)->std::optional<SettlementLeg> {
+      const auto& p=*owner->lanes_[lane];
+      const auto& s=p.cfg.scope;
+      const auto balance=owner->balance(lane);
+      const auto held=owner->account_reserved(s.account_id);
+      const auto position=owner->position(s.account_id,s.venue_id,s.instrument_id);
+      if (!balance || !held || *held>p.cfg.limit || !position) return {};
+      return SettlementLeg{s.account_id,s.venue_id,s.instrument_id,p.order,p.reservation,
+          *held,p.cfg.limit-*held,*position,*balance};
+    };
+    // Control events and no-signal observations do not book an order.
+    if (event.op!=Op::Close && event.op!=Op::Revoke && result!=Step::Observed) {
+      next.primary=leg(event.lane);
+      if (!next.primary) return false;
+    }
+    if (event.op==Op::Pair) {
+      next.peer=leg(event.peer);
+      if (!next.peer) return false;
+    }
+    const auto update=[&](Word lane,Word before) {
+      auto& gross=filled[owner->lanes_[lane]->account];
+      const auto after=executed(lane);
+      if (gross<before || after>UINT64_MAX-(gross-before)) return false;
+      gross=gross-before+after;
+      return true;
+    };
+    if (!update(event.lane,first_before) || (event.op==Op::Pair && !update(event.peer,peer_before)))
+      return false;
+    if ((index+1)%HistoryRows::block_size==0 && !runtime::HotPathIoScopeV1::active())
+      owner->history_->rows.retire(index+1);
+    observation=next;
+    return true;
+  }
+
+  std::string_view compare(Word index) const {
+    const auto& got=owner->history_->rows.back();
+    const auto expected=source->rows[index];
+    if (got.input!=expected.input) return "input";
+    if (got.result[0]!=expected.result[0]) return "step";
+    if (got.result!=expected.result) return "balance_or_request";
+    return {};
+  }
+};
+
+Replay::Replay():domain_(std::make_unique<Domain>()) {}
+Replay::~Replay()=default;
+
+std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
+    const std::filesystem::path& path,const runtime::ReplaySealV1& seal) try {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  Budget budget;
+  if (!budget.compute(config) || seal.manifest!=manifest(config.group)) return {};
+  // Reserve cursor records and validation maps before loading the archive.
+  // The two reconstructed owners are never alive together.
+  constexpr U cursor_bytes=640;
+  const auto spare=budget.ceiling-budget.bytes;
+  if (seal.cut.attempted>spare/cursor_bytes) return {};
+  auto original=std::unique_ptr<Group>(new Group(config));
+  if (!original->restore(path,seal,nullptr) || original->history_->rows.empty()) return {};
+  auto result=std::unique_ptr<Replay>(new Replay);
+  auto& d=*result->domain_;
+  d.archive=seal;
+  d.pins=original->writer_->pins.size();
+  // Transfer the verified pages, not another full uncompressed copy.
+  // The forward replay keeps its own writable tail for resume_reports.
+  original->history_->rows.freeze();
+  original->history_->rows.retire(original->history_->rows.size());
+  d.source=original->history_;
+  original.reset();
+  const auto& image=d.source->rows;
+  if (image.retained_bound()>spare-seal.cut.attempted*cursor_bytes) return {};
+  std::vector<runtime::OwnerRecordV1<Word,Word>> records;
+  records.reserve(image.size());
+  const auto scope=config.group;
+  for (Word i=0;i<image.size();++i) {
+    const auto input=image[i].input;
+    const auto id=d.pins+i+1;
+    runtime::EventEnvelopeV1 envelope{id,scope.tenant,scope.partition,scope.generation,
+                                     id,input[1]+1,input[0],1};
+    records.push_back({scope,envelope,i+1,input[2],input[2],i,i});
+  }
+  d.timeline=std::make_unique<runtime::OwnerReplayV1<Word,Word>>(
+      scope,runtime::ReplayCutV1{scope,image.size(),0},records);
+  if (d.timeline->difference()) return {};
+  d.owner.reset(new Group(config));
+  if (!d.owner->initialize()) return {};
+  d.filled.resize(d.owner->reserved_.size());
+  return result;
+} catch (...) { return {}; }
+
+Replay::Prefix Replay::verified_prefix() const {
+  Prefix result;
+  if (!runtime::HotPathIoScopeV1::active() && complete() && !difference())
+    result.source_=domain_->source;
+  return result;
+}
+
+bool Replay::extends(const Prefix& previous) const {
+  if (runtime::HotPathIoScopeV1::active() || !previous.source_ || !complete() || difference())
+    return false;
+  const auto& prior=*previous.source_;
+  const auto& next=*domain_->source;
+  if (next.config!=prior.config || next.rows.size()<=prior.rows.size()) return false;
+  for (Word i=0;i<prior.rows.size();++i)
+    if (next.rows[i]!=prior.rows[i]) return false;
+  return true;
+}
+
+bool Replay::can_resume(const BusinessGroupConfigV1& config) const {
+  if (runtime::HotPathIoScopeV1::active() || !complete()) return false;
+  // Business identity omits local memory limits and scheduling hints.
+  // A retained owner cannot adopt a different local startup contract.
+  const auto& prior=domain_->source->config;
+  return prior==config && prior.memory_budget_bytes==config.memory_budget_bytes &&
+      prior.prefault_rows==config.prefault_rows && prior.coalesce_archive==config.coalesce_archive;
+}
+
+std::unique_ptr<Group> Replay::resume_reports(std::unique_ptr<Replay> snapshot,
+    const std::filesystem::path& final_archive,const runtime::ReplaySealV1& final_seal,
+    const std::filesystem::path& next) try {
+  if (runtime::HotPathIoScopeV1::active() || !snapshot || !snapshot->complete() || next.empty())
+    return {};
+  auto owner=std::move(snapshot->domain_->owner);
+  snapshot.reset();
+  if (!owner->restore(final_archive,final_seal,nullptr)) return {};
+  owner->reports_only_=true;
+  if (!owner->start_writer(next,{})) return {};
+  return owner;
+} catch (...) { return {}; }
+
+std::optional<Group::SettlementEvent> Replay::step() {
+  auto& d=*domain_;
+  if (!d.owner->on_owner() || !d.timeline->step(d)) return {};
+  return d.observation;
+}
+bool Replay::warm_to(Word ordinal) {
+  auto& d=*domain_;
+  return d.owner->on_owner() && d.timeline->warm_to(d,ordinal);
+}
+void Replay::advance(Word elapsed,std::uint32_t speed) {
+  auto& d=*domain_;
+  if (d.owner->on_owner()) d.timeline->advance(d,elapsed,speed);
+}
+Group::Word Replay::source_history_bytes() const noexcept {
+  return domain_->owner->on_owner() ? domain_->source->rows.retained_bound() : 0;
+}
+
+std::optional<Group::SettlementEvent> Replay::current() const {
+  const auto& d=*domain_;
+  if (!d.owner->on_owner() || d.timeline->difference()) return {};
+  return d.observation;
+}
+static std::optional<Replay::Cash> projected_cash(const Replay::Funding& terms,U ordinal,
+                                                  U lots,U working) {
+  const auto result=detail::counter_cash({terms.opening_balance,terms.margin_per_lot,terms.fee_per_lot},
+                                       lots,working,detail::PendingFees::ReserveWorking);
+  if (!result) return {};
+  return Replay::Cash{ordinal,lots,working,result->balance,result->available,
+              result->used,result->frozen,result->commission,result->frozen_commission};
+}
+std::optional<Replay::Cash> Replay::funds(const Funding& terms) const {
+  const auto& d=*domain_;
+  if (!d.owner->on_owner() || !d.observation || d.timeline->difference() ||
+      terms.group!=d.observation->group || !terms.currency.valid()) return {};
+  const auto account=d.owner->accounts_.find({terms.account});
+  if (!account) return {};
+  for (const auto& route:d.owner->history_->config.partitions)
+    if (route.scope.account_id==terms.account && route.reference.currency!=terms.currency)
+      return {};
+  return projected_cash(terms,d.observation->archive_ordinal,d.filled[*account],d.owner->reserved_[*account]);
+}
+
+Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const try {
+  if (runtime::HotPathIoScopeV1::active() || !complete() || difference()) return {};
+  const auto& d=*domain_;
+  const auto& owner=*d.owner;
+  const auto& origin=proof.origin;
+  // Device and inode are local to each replica. The immutable logical
+  // prefix must agree even if the two files live on different hosts.
+  if (!d.observation || origin.manifest!=d.archive.manifest ||
+      origin.cut.scope!=d.observation->group || origin.cut.first_loss ||
+      origin.file.length!=origin.file.file_size || origin.file.length!=d.archive.file.length ||
+      origin.file.crc32!=d.archive.file.crc32 ||
+      origin.cut.attempted!=d.observation->archive_ordinal ||
+      proof.generation!=d.observation->generation || proof.trading_day!=d.observation->trading_day ||
+      proof.accounts.size()!=owner.accounts_.size() ||
+      proof.positions.size()!=owner.instruments_.size() ||
+      proof.orders.size()>owner.lanes_.size()) return {};
+  std::vector<const AccountCut*> accounts(proof.accounts.size());
+  for (const auto& account:proof.accounts) {
+    const auto& terms=account.terms;
+    const auto index=owner.accounts_.find({terms.account});
+    if (!index || accounts[*index] || terms.group!=origin.cut.scope || !terms.currency.valid())
+      return {};
+    accounts[*index]=&account;
+    if (projected_cash(terms,origin.cut.attempted,d.filled[*index],owner.reserved_[*index])
+        !=account.cash) return {};
+  }
+  for (const auto& route:owner.history_->config.partitions) {
+    const auto index=owner.accounts_.find({route.scope.account_id});
+    if (!index || !accounts[*index] ||
+        route.reference.currency!=accounts[*index]->terms.currency ||
+        owner.reserved_[*index]>route.limit ||
+        accounts[*index]->available_lots!=route.limit-owner.reserved_[*index]) return {};
+  }
+  std::vector<bool> instruments(proof.positions.size()),orders(owner.lanes_.size());
+  for (const auto& position:proof.positions) {
+    const auto index=owner.instruments_.find({position.account,position.venue,position.instrument});
+    if (!index || instruments[*index] || owner.positions_[*index]!=position.lots) return {};
+    instruments[*index]=true;
+  }
+  Word issued=0;
+  for (Word root=0;root<owner.strategies_;++root) issued+=owner.lanes_[root]->opened;
+  if (proof.orders.size()!=issued) return {};
+  for (const auto& item:proof.orders) {
+    const auto lane=owner.find_order(item.order);
+    if (!lane || orders[*lane]) return {};
+    const auto& partition=*owner.lanes_[*lane];
+    const auto& scope=partition.cfg.scope;
+    if (scope.account_id!=item.account || scope.venue_id!=item.venue ||
+        scope.instrument_id!=item.instrument || partition.reservation!=item.reservation ||
+        partition.plan.intent_id!=item.intent || owner.balance(*lane)!=item.balance) return {};
+    orders[*lane]=true;
+  }
+  return owner.compare_counter_image(proof.receivers);
+} catch (const std::bad_alloc&) { return {}; }
+
+std::vector<FencedCounterV1::Channel> Group::reauthorize(
+    const Replay& replay,const Authorization& grant) try {
+  if (runtime::HotPathIoScopeV1::active() || !on_owner() || !reservation_ ||
+      !recovered_ || reports_only_ || stopped_ || closed_ || isolated_ || active_count() ||
+      !grant.now_ns || grant.now_ns<now_ || !replay.complete() ||
+      !replay.reconcile(grant.proof).complete) return {};
+  // The replay may be from a different file. Require exact rows, including
+  // internal decisions that never reached a receiver, and no unresolved risk.
+  const auto& source=*replay.domain_->source;
+  if (source.config!=history_->config || source.rows.size()!=history_->rows.size() ||
+      std::ranges::any_of(reserved_,[](Word n){ return n!=0; })) return {};
+  for (Word i=0;i<source.rows.size();++i)
+    if (source.rows[i]!=history_->rows[i]) return {};
+  auto channels=FencedCounterV1::activate_group(grant.proof.receivers,grant.receivers,
+                                                grant.term,grant.now_ns);
+  if (!channels.empty()) {
+    now_=takeover_barrier_=grant.now_ns;
+    recovered_=false;
+  }
+  return channels;
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+
+std::optional<std::vector<settlement::SettlementExecutionLineV1>>
+Replay::settlement_lines() const try {
+  if (runtime::HotPathIoScopeV1::active() || !complete() || difference()) return {};
+  const auto& d=*domain_;
+  const auto& owner=*d.owner;
+  const auto& config=owner.history_->config;
+  using Line=settlement::SettlementExecutionLineV1;
+  std::vector<Line> lines;
+  std::map<execution::ExecutionTargetKeyV2,U> index;
+  const auto append=[&](const std::optional<execution::TradeReportV1>& fill,U epoch) {
+    if (!fill) return false;
+    const auto& f=*fill;
+    const execution::ExecutionTargetKeyV2 key{f.envelope.tenant_id,f.venue_id,
+                                             f.venue_session_id,f.execution_id};
+    if (!index.emplace(key,lines.size()).second) return false;
+    lines.push_back({f,epoch,f.quantity_lots,f.price_ticks,{}});
+    return true;
+  };
+  for (U i=0;i<d.source->rows.size();++i) {
+    const auto row=d.source->rows[i];
+    const auto op=Op(row.input[0]);
+    if (op!=Op::Pair && op!=Op::Report && op!=Op::Correction) continue;
+    const auto event=Group::Event::decode(row.input);
+    if (op==Op::Correction) {
+      const auto found=index.find(event.correction.target);
+      if (found==index.end() ||
+          !settlement::apply_settlement_correction_v1(lines[found->second],event.correction)) return {};
+    } else if (op==Op::Pair) {
+      const auto& pair=event.pair;
+      const auto leg=[&](U lane,const InternalFillV1& f) {
+        const auto& p=*owner.lanes_[lane];
+        auto plan=p.plan;
+        // The subsequent residual submit can have reduced the working plan.
+        plan.lots=p.cfg.strategy.lots;
+        plan.expected_venue_session_id=config.internal_session;
+        return append(gateway_sim::simulated_fill_v1(plan,
+            {plan.tenant_id,pair.producer,plan.instrument_id,pair.epoch},pair.sequence,
+            f.event,f.execution,config.internal_session,pair.lots,pair.price),pair.epoch);
+      };
+      if (!leg(event.lane,pair.buy) || !leg(event.peer,pair.sell)) return {};
+    } else if (event.fact.kind==MemoryRouteKindV1::Fill) {
+      const auto& f=event.fact;
+      const auto& s=owner.lanes_[event.lane]->cfg.scope;
+      if (!append(gateway_sim::simulated_fill_v1(f.plan,
+          {s.tenant_id,s.producer_id,s.partition_key,s.epoch},f.source_sequence,
+          f.event_id,f.execution_id,s.venue_session_id,f.lots,f.price_ticks),s.epoch)) return {};
+    }
+  }
+  // Reconcile the projected effective lines against each parent's final
+  // economic state, including reversed fills whose effective price is absent.
+  struct Total { U internal{},external{},notional{}; };
+  std::vector<Total> totals(owner.lanes_.size());
+  for (const auto& line:lines) {
+    const auto lane=owner.find_order(line.original.order_id);
+    if (!lane) return {};
+    auto& total=totals[*lane];
+    auto& lots=line.original.venue_session_id==config.internal_session ? total.internal : total.external;
+    const auto price=line.effective_price_ticks.value_or(0);
+    const U n=line.effective_lots;
+    if (n>UINT64_MAX-lots || (n && (price<=0 || U(price)>(UINT64_MAX-total.notional)/n))) return {};
+    lots+=n;
+    total.notional+=n*U(price);
+  }
+  for (U i=0;i<totals.size();++i) {
+    const auto& b=owner.lanes_[i]->view;
+    const auto& t=totals[i];
+    if (b.internal!=t.internal || b.external!=t.external || b.notional_ticks!=t.notional)
+      return {};
+  }
+  return lines;
+} catch (const std::bad_alloc&) { return {}; }
+
+std::unique_ptr<const Replay::JointHandoff> Replay::handoff(
+    Word consumer,Word version,const std::filesystem::path& local,
+    const Reconciliation& proof,std::span<FencedCounterV1* const> receivers) const try {
+  if (runtime::HotPathIoScopeV1::active() || !consumer || !version || local.empty() ||
+      !complete() || receivers.empty() || receivers.size()!=proof.receivers.size()) return {};
+  const auto& archive=domain_->archive;
+  // A caller may have kept the image open across a change in the live cut.
+  // Recheck the actual local file and the original revoked endpoints on
+  // both sides of projection. Only the local seal names this replica.
+  const auto stable=[&] {
+    for (Word i=0;i<receivers.size();++i)
+      if (!receivers[i] || receivers[i]->cut()!=proof.receivers[i].cut) return false;
+    runtime::VerifiedFileCutOptionsV1 options{};
+    const auto& f=archive.file;
+    options.expected_identity_and_size=std::array{f.device,f.inode,f.file_size};
+    return runtime::verified_file_cut_v1(local,options)==f;
+  };
+  const auto compared=reconcile(proof);
+  if (!compared.complete || !stable()) return {};
+  auto lines=settlement_lines();
+  if (!lines) return {};
+  auto result=std::make_unique<JointHandoff>();
+  result->consumer=consumer;
+  result->projection_version=version;
+  result->generation=proof.generation;
+  result->trading_day=proof.trading_day;
+  result->external_facts=compared.compared;
+  result->origin=proof.origin;
+  result->local=archive;
+  result->accounts.assign(proof.accounts.begin(),proof.accounts.end());
+  result->positions.assign(proof.positions.begin(),proof.positions.end());
+  result->orders.assign(proof.orders.begin(),proof.orders.end());
+  result->receivers.reserve(receivers.size());
+  for (const auto& receipt:proof.receivers) result->receivers.push_back(receipt.cut);
+  result->lines=std::move(*lines);
+  if (!stable()) return {};
+  return result;
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+
+runtime::ReplayDifferenceV1 Replay::difference() const {
+  if (!domain_->owner->on_owner()) return {0,"thread"};
+  return domain_->timeline->difference();
+}
+bool Replay::complete() const {
+  return domain_->owner->on_owner() && domain_->timeline->complete();
+}
+} // namespace gtrader::execution_projection

@@ -3,6 +3,7 @@
 #include <set>
 #include <map>
 #include <unistd.h>
+#include <pthread.h>
 
 namespace gtrader::execution_projection {
 using namespace business;
@@ -25,9 +26,105 @@ bool BusinessGroupConfigV1::operator==(const BusinessGroupConfigV1& o) const {
       internal_session==o.internal_session;
 }
 
+// Additional local exclusion for issuers sharing one process. File or
+// receiver fencing and an independent opening cut remain mandatory across
+// processes. The authority never derives from an archive or a generation.
+struct Group::Claims {
+  using Key=std::pair<Word,Word>;
+  std::mutex mutex;
+  struct Entry {
+    const Reservation* owner;
+    bool held;
+  };
+  std::map<Key,Entry> accounts;
+  inline static std::atomic<Claims*> current{};
+  static_assert(std::atomic<Claims*>::is_always_lock_free);
+
+  static Claims* instance() {
+    static const bool ready=::pthread_atfork(nullptr,nullptr,[] {
+      // Do not acquire a mutex copied from another process. Its owner
+      // thread may no longer exist. Inherited groups and cuts are stale.
+      current.store(nullptr,std::memory_order_relaxed);
+    })==0;
+    if (!ready) return nullptr;
+    if (auto* p=current.load()) return p;
+    auto fresh=std::make_unique<Claims>();
+    Claims* expected=nullptr;
+    // Process lifetime, including destruction of static group handles.
+    if (current.compare_exchange_strong(expected,fresh.get())) return fresh.release();
+    return expected;
+  }
+};
+
+// A stopped issuer may still request its checkpoint after joining the
+// writer. A later claimant permanently supersedes that permission, even
+// after it stops. Only live owners or pending transfers retain entries.
+struct Group::Reservation {
+  Claims* registry;
+  std::set<Claims::Key> keys;
+  explicit Reservation(Claims* owner):registry(owner) {}
+  ~Reservation() {
+    if (registry!=Claims::current.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(registry->mutex);
+    for (auto key:keys) {
+      const auto found=registry->accounts.find(key);
+      if (found!=registry->accounts.end() && found->second.owner==this)
+        registry->accounts.erase(found);
+    }
+  }
+};
+
 Group::MemoryBusinessGroupV1(BusinessGroupConfigV1 c)
-    :history_(std::make_shared<History>(std::move(c))) {}
-Group::~MemoryBusinessGroupV1()=default;
+    :history_(std::make_shared<History>(std::move(c))),claims_(Claims::instance()) {}
+Group::~MemoryBusinessGroupV1() { release_accounts(); }
+
+bool Group::in_process() const noexcept {
+  return claims_ && claims_==Claims::current.load(std::memory_order_relaxed);
+}
+
+bool Group::on_owner() const noexcept {
+  return in_process() && owner_==std::this_thread::get_id();
+}
+
+bool Group::claim_accounts() {
+  if (!on_owner() || reservation_) return false;
+  auto grant=std::make_shared<Reservation>(claims_);
+  for (const auto& p:history_->config.partitions)
+    grant->keys.emplace(p.scope.tenant_id,p.scope.account_id);
+  std::map<Claims::Key,Claims::Entry> pending;
+  for (auto key:grant->keys) pending.emplace(key,Claims::Entry{grant.get(),true});
+  std::lock_guard lock(claims_->mutex);
+  for (auto key:grant->keys) {
+    const auto prior=claims_->accounts.find(key);
+    if (prior!=claims_->accounts.end() && prior->second.held) return false;
+  }
+  // No allocation or partial replacement after checking the entire set.
+  claims_->accounts.merge(pending);
+  for (auto [key,value]:pending) claims_->accounts.at(key)=value;
+  reservation_=std::move(grant);
+  return true;
+}
+
+bool Group::reserve_handoff() {
+  if (!on_owner() || !reservation_) return false;
+  std::lock_guard lock(claims_->mutex);
+  for (auto key:reservation_->keys) {
+    const auto prior=claims_->accounts.find(key);
+    if (prior==claims_->accounts.end() || prior->second.owner!=reservation_.get()) return false;
+  }
+  for (auto key:reservation_->keys) claims_->accounts.at(key).held=true;
+  return true;
+}
+
+void Group::release_accounts() noexcept {
+  if (!reservation_ || claims_!=Claims::current.load(std::memory_order_relaxed)) return;
+  std::lock_guard lock(claims_->mutex);
+  for (auto key:reservation_->keys) {
+    const auto found=claims_->accounts.find(key);
+    if (found!=claims_->accounts.end() && found->second.owner==reservation_.get())
+      found->second.held=false;
+  }
+}
 
 // Checked product-and-sum before any size-dependent allocation. Include
 // retained evidence, AVL nodes, OMS executions, receipts and active state.
@@ -54,6 +151,8 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
       !add(events,quotes,1) || !add(events,reports,1) || !add(events,corrections,1) ||
       !add(events,slots,3) || !add(events,c.partitions.size(),1) || !add(events,1,1) ||
       !add(bytes,c.active_slots,192) || !add(bytes,events,sizeof(Row)) ||
+      !add(bytes,(events-1)/HistoryRows::block_size+1,HistoryRows::metadata) ||
+      !add(bytes,std::min<U>(events,HistoryRows::block_size),sizeof(Row)) ||
       !add(bytes,slots,2048) || !add(bytes,quotes,144) ||
       !add(bytes,fills,1280) || !add(bytes,reports+corrections,128) ||
       !add(bytes,corrections,64) || !add(bytes,c.partitions.size(),16384) ||
@@ -67,10 +166,13 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
 }
 
 bool Group::initialize() {
+  if (!on_owner()) return false;
   const auto& c=history_->config;
   const auto count=c.partitions.size();
   Budget budget;
   if (!budget.compute(c)) return false;
+  planned_bytes_=budget.bytes;
+  ceiling_bytes_=budget.ceiling;
   generation_=c.group.generation;
   window_=c.generation_orders ? c.generation_orders : c.active_slots;
   segments_.reserve((budget.slots-1)/window_+1);
@@ -223,6 +325,17 @@ std::optional<Group::Generation> Group::generation_state(Word id) const {
   return Generation{segment.start,segment.admitted,segment.active};
 }
 
+std::optional<Group::Capacity> Group::capacity(Word strategy) const noexcept {
+  if (!on_owner() || strategy>=strategies_) return {};
+  const auto& root=*lanes_[strategy];
+  const auto& cfg=root.cfg;
+  const auto& rows=history_->rows;
+  return Capacity{slot_capacity(),active_count(),
+      cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence,root.opened,
+      cfg.strategy.max_sequence,root.evaluator->seen_count(),rows.capacity(),rows.size(),
+      planned_bytes_,ceiling_bytes_,rows.unused_bytes(),rows.retained_bound()};
+}
+
 U Group::slot_capacity() const {
   return on_owner() ? history_->config.active_slots : 0;
 }
@@ -369,6 +482,8 @@ Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* 
     return Step::Isolated;
   }
   if (prior && q.sequence<=root.evaluator->seen_count()) return Step::Replay;
+  if (takeover_barrier_ && (q.exchange_time_ns<takeover_barrier_ ||
+                            q.receive_time_ns<=takeover_barrier_)) return Step::Refused;
   if (q.sequence>cfg.strategy.max_sequence) return Step::Refused;
   if (root.opened>=(cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence))
     return Step::Refused;

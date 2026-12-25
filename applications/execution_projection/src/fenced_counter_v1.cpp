@@ -3,6 +3,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
+#include <deque>
 
 namespace gtrader::execution_projection {
 namespace {
@@ -42,7 +43,12 @@ struct FencedCounterV1::Turn {
 
 FencedCounterV1::FencedCounterV1(MemoryScopeV1 scope,Word max_lots,
                                  std::size_t orders,std::size_t facts)
-    :venue_(scope,max_lots,orders,facts),receiver_(next_receiver()) {
+    :FencedCounterV1(scope,max_lots,orders,facts,{}) {}
+
+FencedCounterV1::FencedCounterV1(MemoryScopeV1 scope,Word max_lots,
+                                 std::size_t orders,std::size_t facts,
+                                 std::span<const GroupIntentRangeV1> ranges)
+    :venue_(scope,max_lots,orders,facts,{},ranges),receiver_(venue_.orders_.empty() ? 0 : next_receiver()) {
   window_.cancelled_at.resize(venue_.orders_.size());
 }
 
@@ -56,6 +62,12 @@ FencedCounterV1::Cut::Cut(const FencedCounterV1& end) noexcept
      receiver_ns(end.venue_.receiver_ns_),orders(end.venue_.order_count_),facts(end.venue_.fact_count_),
      position(end.venue_.position_),reserved(end.venue_.reserved_),
      isolated(end.isolated_),receiver_(end.receiver_) {}
+
+std::optional<std::uint64_t> FencedCounterV1::active_reserved(const Channel& channel) noexcept {
+  Turn turn(venue_);
+  if (!turn || !current(channel) || isolated_) return {};
+  return venue_.reserved_;
+}
 
 bool FencedCounterV1::revoke(const Channel& prior) noexcept {
   if (runtime::HotPathIoScopeV1::active()) return false;
@@ -128,6 +140,38 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate_impl(
     guard_=std::move(guard);
     first_order_=first_order;
   }
+  return install(next_term,last_quote,quote_barrier,receiver_barrier_ns);
+}
+
+// Process-local direct receivers only. Hold every turn through the final
+// mutation. Failure, including a competing report or controller, leaves all
+// terms unchanged. Allocation and validation precede the first install.
+std::vector<FencedCounterV1::Channel> FencedCounterV1::activate_group(
+    std::span<const History> cuts,std::span<FencedCounterV1* const> receivers,
+    Word next_term,Word now) {
+  if (runtime::HotPathIoScopeV1::active() || cuts.empty() || cuts.size()!=receivers.size())
+    return {};
+  std::vector<Channel> channels;
+  channels.reserve(cuts.size());
+  std::deque<Turn> turns;
+  for (std::size_t i=0;i<cuts.size();++i) {
+    auto* end=receivers[i];
+    const auto& cut=cuts[i].cut;
+    if (!end || !cut.term || next_term<=cut.term || cut.reserved || cut.isolated ||
+        !cut.quote_barrier || now<cut.receiver_ns || now<cut.quote_barrier) return {};
+    turns.emplace_back(end->venue_);
+    if (!turns.back() || end->active_ || end->guard_ || end->venue_.gateway_ ||
+        end->window_.held || cut!=Cut(*end)) return {};
+  }
+  for (std::size_t i=0;i<cuts.size();++i) {
+    const auto& cut=cuts[i].cut;
+    channels.push_back(receivers[i]->install(next_term,cut.last_quote,now,now));
+  }
+  return channels;
+}
+
+FencedCounterV1::Channel FencedCounterV1::install(Word next_term,Word last_quote,
+    Word quote_barrier,Word receiver_barrier_ns) noexcept {
   // A verified, unchanged cut ends the late-fill window for cancellations
   // already confirmed. Revocation or a failed activation alone cannot.
   window_.held-=window_.late;
@@ -172,12 +216,19 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
     return append(command);
   }
   if (command.kind!=Kind::Submit) return Dispatch::Rejected;
+  // Never extend a tick across terms. The venue validates disjoint intent
+  // ranges and enforces one submit per intent even on a shared tick.
+  const bool sibling=!venue_.group_intents_.empty() && !recorded && !range &&
+      command.quote_sequence==last_quote_ && last_quote_>sparse_floor_ &&
+      timing.receive_ns==tick_receive_ns_ && timing.exchange_ns==tick_exchange_ns_;
   if (command.quote_sequence<=last_quote_) {
     const auto prior=venue_.events_[0].find({command.event_id});
     if (prior && venue_.facts_[*prior]==command && (!recorded || *recorded==reference))
       return Dispatch::Replay;
-    isolated_=true;
-    return Dispatch::Rejected;
+    if (!sibling) {
+      isolated_=true;
+      return Dispatch::Rejected;
+    }
   }
   // Inside the same turn as append/revoke. The old channel cannot use a
   // successor's term. Exact repeats and protective cancels need no new risk.
@@ -209,6 +260,8 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   if (result==Dispatch::Applied) {
     last_quote_=command.quote_sequence;
     last_feed_ns_=std::max(last_feed_ns_,timing.receive_ns);
+    tick_receive_ns_=timing.receive_ns;
+    tick_exchange_ns_=timing.exchange_ns;
     if (recorded) *recorded=reference;
   }
   return result;

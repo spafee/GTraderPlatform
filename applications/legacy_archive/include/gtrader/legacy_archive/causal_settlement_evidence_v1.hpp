@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/ems/gro2_frame_v1.hpp>
+#include <gtrader/legacy_archive/gro2_frame_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
@@ -34,8 +34,7 @@ struct CausalSettlementFillEvidenceV1 {
   Grc2SettlementRouteEvidenceV1 route;
 };
 
-using CausalCorrectionEvidenceV1=
-    std::vector<risk::DurableCorrectionPublicationEvidenceV1>;
+
 
 struct CausalSettlementPositionV1 {
   std::uint64_t tenant_id{},account_id{},instrument_id{};
@@ -52,7 +51,7 @@ class CausalSettlementEvidenceBatchV1 {
   std::filesystem::path manifest_path_,registry_path_;
   std::vector<execution::IngressClassifiedPrefixCutV1> prefixes_;
   std::vector<CausalSettlementFillEvidenceV1> fills_;
-  std::shared_ptr<const CausalCorrectionEvidenceV1> corrections_;
+  std::shared_ptr<const std::vector<risk::DurableCorrectionPublicationEvidenceV1>> corrections_;
   std::vector<CausalSettlementPositionV1> positions_;
   CausalSettlementEvidenceBatchV1()=default;
 

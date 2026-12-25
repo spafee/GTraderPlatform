@@ -98,6 +98,8 @@ public:
     cut_.first_loss=n;
     return false;
   }
+  // Immutable after construction. The owner may still be advancing the cut.
+  [[nodiscard]] ReplayScopeV1 scope() const noexcept { return cut_.scope; }
   [[nodiscard]] ReplayCutV1 cut() const noexcept {
     auto result=cut_;
     if (wrong_owner_.load(std::memory_order_relaxed)) result.first_loss=1;
