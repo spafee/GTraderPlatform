@@ -98,6 +98,11 @@ public:
                                              const MemoryRouteFactV1& report) noexcept;
 private:
   friend class LeasedCounterV1;
+  friend class MemoryBusinessGroupV1;
+  // The caller has checked the complete, disjoint scope set and the owner.
+  static std::vector<Channel> activate_group(std::span<const History>,
+      std::span<FencedCounterV1* const>,Word,Word);
+  Channel install(Word,Word,Word,Word) noexcept;
   // A restarted lease consumes only the reconciled owner's queue.
   [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,Word now_ns,
       MemoryRouteFactV1&,Word& reference) noexcept;

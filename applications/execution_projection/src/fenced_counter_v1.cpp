@@ -3,6 +3,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
+#include <deque>
 
 namespace gtrader::execution_projection {
 namespace {
@@ -139,6 +140,38 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate_impl(
     guard_=std::move(guard);
     first_order_=first_order;
   }
+  return install(next_term,last_quote,quote_barrier,receiver_barrier_ns);
+}
+
+// Process-local direct receivers only. Hold every turn through the final
+// mutation. Failure, including a competing report or controller, leaves all
+// terms unchanged. Allocation and validation precede the first install.
+std::vector<FencedCounterV1::Channel> FencedCounterV1::activate_group(
+    std::span<const History> cuts,std::span<FencedCounterV1* const> receivers,
+    Word next_term,Word now) {
+  if (runtime::HotPathIoScopeV1::active() || cuts.empty() || cuts.size()!=receivers.size())
+    return {};
+  std::vector<Channel> channels;
+  channels.reserve(cuts.size());
+  std::deque<Turn> turns;
+  for (std::size_t i=0;i<cuts.size();++i) {
+    auto* end=receivers[i];
+    const auto& cut=cuts[i].cut;
+    if (!end || !cut.term || next_term<=cut.term || cut.reserved || cut.isolated ||
+        !cut.quote_barrier || now<cut.receiver_ns || now<cut.quote_barrier) return {};
+    turns.emplace_back(end->venue_);
+    if (!turns.back() || end->active_ || end->guard_ || end->venue_.gateway_ ||
+        end->window_.held || cut!=Cut(*end)) return {};
+  }
+  for (std::size_t i=0;i<cuts.size();++i) {
+    const auto& cut=cuts[i].cut;
+    channels.push_back(receivers[i]->install(next_term,cut.last_quote,now,now));
+  }
+  return channels;
+}
+
+FencedCounterV1::Channel FencedCounterV1::install(Word next_term,Word last_quote,
+    Word quote_barrier,Word receiver_barrier_ns) noexcept {
   // A verified, unchanged cut ends the late-fill window for cancellations
   // already confirmed. Revocation or a failed activation alone cannot.
   window_.held-=window_.late;

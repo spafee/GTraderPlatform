@@ -960,6 +960,127 @@ void continuous(const Path& dir) {
       group->position(10,7,99)==8 && group->finish());
 }
 
+void group_takeover(const Path& dir,bool pending) {
+  using End=FencedCounterV1;
+  using Dispatch=CounterDispatchV1;
+  using Replay=Group::Replay;
+  const auto c=config();
+  const auto& a=c.partitions[0];
+  const auto& b=c.partitions[1];
+  End primary(a.scope,8,4,64),idle(b.scope,8,4,64);
+  auto first=primary.activate(*primary.cut(),1,0,1);
+  auto second=idle.activate(*idle.cut(),1,0,1);
+  const auto file=dir/(pending ? "pending" : "filled");
+  auto old=Group::start(c,file);
+  test::MemoryFixture fixture;
+  Fact submit{};
+  assert(first && second && old && old->quote(0,fixture.quote(1),105,105)==Step::Reserved);
+  assert(old->submit(0,106,submit)==Step::Submitted &&
+         primary.try_command(*first,1,a.scope,submit,{100,101,105,10},106)==Dispatch::Applied);
+  if (!pending) {
+    Fact fill{0,Kind::Fill,submit.plan,1,2,701,501,0,8,99};
+    assert(primary.try_report(a.scope,fill)==Dispatch::Applied &&
+           old->report(0,a.scope,fill,107)==Step::Reported);
+  }
+  const auto start=std::chrono::steady_clock::now();
+  const auto transfer=old->checkpoint();
+  const auto archive=old->finish();
+  assert(transfer && archive && primary.revoke(*first) && idle.revoke(*second));
+  auto owner=Group::recover(c,*transfer,file,*archive,file.string()+".next");
+  auto replay=Replay::open(c,file,*archive);
+  assert(owner && replay);
+  replay->advance(UINT64_MAX);
+  const auto n=archive->cut.attempted;
+  using U=std::uint64_t;
+  const U filled=pending ? 0 : 8,held=8-filled;
+  std::array cash{
+      Replay::AccountCut{{c.group,10,a.reference.currency,10000,100,2},
+        {n,filled,held,10000-2*filled,9184,100*filled,100*held,2*filled,2*held},filled},
+      Replay::AccountCut{{c.group,20,b.reference.currency,10000,100,2},
+        {n,0,0,10000,10000,0,0,0,0},8}};
+  std::array positions{Replay::PositionCut{10,7,99,std::int64_t(filled)},Replay::PositionCut{20,7,99,0}};
+  Replay::OrderCut order{10,7,99,902,802,100,
+      {0,filled,held,99*filled,0,std::int64_t(filled),true,false,false,false,false,0}};
+  std::array histories{*primary.history(),*idle.history()};
+  Replay::Reconciliation proof{*archive,c.group.generation,20241128,cash,positions,{&order,1},histories};
+  std::array ends{&primary,&idle};
+  Group::Authorization grant{proof,ends,3,110};
+  assert(replay->reconcile(proof).complete);
+  if (pending) {
+    assert(owner->reauthorize(*replay,grant).empty() && owner->account_reserved(10)==8 &&
+           primary.cut()==histories[0].cut && idle.cut()==histories[1].cut);
+    assert(owner->finish());
+    return;
+  }
+  // The last endpoint changes after comparison. The first must stay revoked
+  // at its old term, even though its cut remains valid throughout.
+  auto interim=idle.activate(histories[1].cut,2,0,108);
+  assert(interim && idle.revoke(*interim) && owner->reauthorize(*replay,grant).empty() &&
+         primary.cut()==histories[0].cut && idle.cut()->term==2);
+  std::array current{*primary.history(),*idle.history()};
+  proof.receivers=current;
+  auto reader=Group::reopen(c,file,*archive,file.string()+".reader");
+  assert(reader && reader->reauthorize(*replay,grant).empty() && reader->finish());
+  ++cash[1].available_lots;
+  assert(owner->reauthorize(*replay,grant).empty());
+  --cash[1].available_lots;
+  std::swap(ends[0],ends[1]);
+  assert(owner->reauthorize(*replay,grant).empty());
+  std::swap(ends[0],ends[1]);
+  grant.term=2;
+  assert(owner->reauthorize(*replay,grant).empty() && primary.cut()==current[0].cut);
+  grant.term=3;
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(owner->reauthorize(*replay,grant).empty());
+  }
+  // Keep the retired connection alive throughout the handoff. Its next
+  // packet may encounter a busy turn but may never acquire the new term.
+  std::atomic<bool> done{},attempted{};
+  std::thread stale([&] {
+    do {
+      auto result=primary.try_command(*first,3,a.scope,submit,{100,101,105,10},110);
+      assert(result==Dispatch::Fenced || result==Dispatch::Busy);
+      attempted.store(true);
+      std::this_thread::yield();
+    } while (!done.load());
+  });
+  while (!attempted.load()) std::this_thread::yield();
+  std::vector<End::Channel> channels;
+  const auto deadline=std::chrono::steady_clock::now()+5s;
+  do {
+    assert(std::chrono::steady_clock::now()<deadline);
+    channels=owner->reauthorize(*replay,grant);
+  } while (channels.empty());
+  done.store(true);
+  stale.join();
+  assert(channels.size()==2 && owner->reauthorize(*replay,grant).empty());
+  assert(old->quote(0,fixture.quote(2),111,111)==Step::Refused);
+  auto q=fixture.quote(2);
+  assert(owner->quote(0,q,111,111)==Step::Refused);
+  q.exchange_time_ns=111;
+  q.receive_time_ns=112;
+  assert(owner->quote(0,q,113,113)==Step::Reserved);
+  Fact next{};
+  auto lane=owner->order_lane(0,1);
+  assert(lane && owner->submit(*lane,114,next)==Step::Submitted);
+  const MemoryDispatchTimeV1 time{111,112,113,10};
+  assert(primary.try_command(*first,3,a.scope,next,time,114)==Dispatch::Fenced &&
+         idle.try_command(*second,3,b.scope,next,time,114)==Dispatch::Fenced &&
+         primary.try_command(channels[0],3,a.scope,next,time,114)==Dispatch::Applied);
+  const auto received=std::chrono::steady_clock::now();
+  assert(primary.try_command(channels[0],3,a.scope,next,time,114)==Dispatch::Replay &&
+         primary.revoke(channels[0]) && idle.revoke(channels[1]));
+  std::array final{*primary.history(),*idle.history()};
+  auto seal=owner->finish();
+  assert(seal && final[0].cut.orders==2 && final[0].cut.reserved==8 &&
+         owner->compare_counter_facts(final).complete);
+  auto check=Group::reopen(c,file.string()+".next",*seal,file.string()+".verify");
+  assert(check && check->account_reserved(10)==8 && check->finish());
+  std::printf("local_cooperative_handoff_to_new_accept_us=%lld\n",
+      static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(received-start).count()));
+}
+
 void independent_counters(const Path& dir) {
   auto c=config();
   auto& a=c.partitions[0];
@@ -2072,6 +2193,8 @@ int main(int argc,char** argv) {
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);
   independent_counters(root);
+  group_takeover(root,true);
+  group_takeover(root,false);
   many_accounts(root);
   shared_feed_boundaries(root);
   same_quote(root);

@@ -482,6 +482,8 @@ Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* 
     return Step::Isolated;
   }
   if (prior && q.sequence<=root.evaluator->seen_count()) return Step::Replay;
+  if (takeover_barrier_ && (q.exchange_time_ns<takeover_barrier_ ||
+                            q.receive_time_ns<=takeover_barrier_)) return Step::Refused;
   if (q.sequence>cfg.strategy.max_sequence) return Step::Refused;
   if (root.opened>=(cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence))
     return Step::Refused;

@@ -140,7 +140,7 @@ class MemoryBusinessGroupV1 final {
   bool reserve_handoff();
   void release_accounts() noexcept;
   std::thread::id owner_=std::this_thread::get_id();
-  Word now_{},pair_sequence_{},day_{},planned_bytes_{},ceiling_bytes_{};
+  Word takeover_barrier_{},now_{},pair_sequence_{},day_{},planned_bytes_{},ceiling_bytes_{};
   std::atomic<bool> isolated_{};
   bool closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
@@ -173,6 +173,11 @@ public:
     bool operator==(const SettlementEvent&) const=default;
   };
   class Replay;
+  struct Authorization;
+  // Trusted cold controller only. Requires a transferred account reservation,
+  // independent end-of-cut proof and the original revoked final receivers.
+  [[nodiscard]] std::vector<FencedCounterV1::Channel> reauthorize(
+      const Replay&,const Authorization&);
   // A complete immutable snapshot, captured with the owner quiescent. Retain
   // this separately from the archive. A partial local file is never a cut.
   class Cut {
@@ -298,6 +303,7 @@ public:
 // or external authority escapes. The archive is verified before opening.
 // step() yields every result in order. advance() is for paced inspection.
 class MemoryBusinessGroupV1::Replay final {
+  friend class MemoryBusinessGroupV1;
   struct Domain;
   std::unique_ptr<Domain> domain_;
   Replay();
@@ -358,5 +364,12 @@ public:
       settlement_lines() const;
   [[nodiscard]] runtime::ReplayDifferenceV1 difference() const;
   [[nodiscard]] bool complete() const;
+};
+// Receiver order matches proof.receivers. The new term and the feed/time
+// fence are issued independently by the trusted simulation controller.
+struct MemoryBusinessGroupV1::Authorization {
+  const Replay::Reconciliation& proof;
+  std::span<FencedCounterV1* const> receivers;
+  Word term,now_ns;
 };
 } // namespace gtrader::execution_projection
