@@ -101,12 +101,27 @@ Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h,Word max_byte
 
 std::unique_ptr<Delivery> Delivery::prepare(const Replay& replay,Word consumer,Word version,
     const std::filesystem::path& local,const Replay::Reconciliation& proof,
-    std::span<FencedCounterV1* const> receivers,Word max_bytes) try {
+    std::span<FencedCounterV1* const> receivers,Word max_bytes) {
+  return prepare_ordered(replay,consumer,version,local,proof,receivers,max_bytes,
+                         Replay::HandoffOrder::Identity);
+}
+
+std::unique_ptr<Delivery> Delivery::prepare_legacy_lookup(const Replay& replay,Word consumer,Word version,
+    const std::filesystem::path& local,const Replay::Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers,Word max_bytes) {
+  return prepare_ordered(replay,consumer,version,local,proof,receivers,max_bytes,
+                         Replay::HandoffOrder::Evidence);
+}
+
+std::unique_ptr<Delivery> Delivery::prepare_ordered(const Replay& replay,Word consumer,Word version,
+    const std::filesystem::path& local,const Replay::Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers,Word max_bytes,Replay::HandoffOrder order) try {
   if (!max_bytes) return {};
-  auto h=replay.handoff(consumer,version,local,proof,receivers);
+  auto h=replay.ordered_handoff(consumer,version,local,proof,receivers,order);
   if (!h) return {};
   auto delivery=std::unique_ptr<Delivery>(new Delivery(*h,max_bytes));
   delivery->prefix_=replay.verified_prefix();
+  if (order==Replay::HandoffOrder::Evidence) delivery->status_=Status::Unknown;
   return delivery;
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }

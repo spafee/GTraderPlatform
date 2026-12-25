@@ -1421,6 +1421,67 @@ void verify_mixed_receipt(const Path& dir,Group::Replay& replay,
   auto retry=prepare_mixed();
   assert(retry && retry->submit_once(reopened,marker)==Status::Unknown &&
          retry->resolve(reopened)==Status::Confirmed && !reopened.submits);
+  // Independent lookups need not enumerate sets in the same order.
+  auto permuted=closing;
+  std::array positions{closing.positions[1],closing.positions[0]};
+  std::array orders{closing.orders[1],closing.orders[0]};
+  std::array histories{closing.receivers[1],closing.receivers[0]};
+  std::array reversed{endpoints[1],endpoints[0]};
+  const auto restore=[&] {
+    return Delivery::prepare(replay,18,1,dir/"continued",permuted,reversed,bytes);
+  };
+  permuted.receivers=histories;
+  assert(replay.reconcile(permuted).complete);
+  assert(!Delivery::prepare(replay,18,1,dir/"continued",permuted,endpoints));
+  const auto check=[&] {
+    auto item=restore();
+    assert(item && item->resolve(reopened)==Status::Confirmed && !reopened.submits);
+  };
+  check();
+  permuted.positions=positions;
+  check();
+  permuted.orders=orders;
+  check();
+  assert(orders[0].order==903 && positions[0].account==20 && reversed[0]==endpoints[1]);
+  ++orders[0].intent;
+  assert(!restore());
+  --orders[0].intent;
+  reopened.wrong_payload=true;
+  auto conflict=restore();
+  assert(conflict && conflict->resolve(reopened)==Status::Conflict && !reopened.submits);
+  reopened.wrong_payload=false;
+  std::array funding{closing.accounts[1],closing.accounts[0]};
+  permuted.accounts=funding;
+  auto reordered_funding=restore();
+  assert(reordered_funding && reordered_funding->resolve(reopened)==Status::Conflict &&
+         !reopened.submits);
+  // Reproduce the V1 wire layout with just the two 18-word order records
+  // reversed. Keep the entire rest of the committed snapshot unchanged.
+  auto old=ledger.lookup(mixed->key());
+  assert(old);
+  auto& body=old->committed;
+  const std::array<std::uint64_t,6> first{10,7,99,902,802,100};
+  const std::array<std::uint64_t,6> second{20,7,99,903,803,201};
+  auto row=std::search(body.begin(),body.end(),first.begin(),first.end());
+  assert(body.end()-row>=36 && std::equal(second.begin(),second.end(),row+18));
+  std::swap_ranges(row,row+18,row+18);
+  const auto prior=dir/"prior-receipt";
+  assert(std::filesystem::create_directory(prior));
+  TestConsumer writer(prior,mixed->key());
+  assert(writer.submit(*old,nullptr)==Delivery::Attempt::Submitted);
+  TestConsumer reader(prior,mixed->key());
+  const auto before=runtime::verified_file_cut_v1(prior/"committed");
+  auto current=prepare_mixed();
+  assert(before && current && current->resolve(reader)==Status::Conflict);
+  auto historical=closing;
+  historical.orders=orders;
+  auto lookup=Delivery::prepare_legacy_lookup(replay,18,1,dir/"continued",historical,endpoints,bytes);
+  assert(lookup && lookup->submit_once(reader,prior)==Status::Unknown &&
+         lookup->resolve(reader)==Status::Confirmed && !reader.submits &&
+         runtime::verified_file_cut_v1(prior/"committed")==before);
+  reader.wrong_payload=true;
+  auto divergent=Delivery::prepare_legacy_lookup(replay,18,1,dir/"continued",historical,endpoints);
+  assert(divergent && divergent->resolve(reader)==Status::Conflict && !reader.submits);
 }
 
 void same_quote(const Path& dir) {
