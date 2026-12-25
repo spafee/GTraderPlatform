@@ -42,7 +42,12 @@ struct FencedCounterV1::Turn {
 
 FencedCounterV1::FencedCounterV1(MemoryScopeV1 scope,Word max_lots,
                                  std::size_t orders,std::size_t facts)
-    :venue_(scope,max_lots,orders,facts),receiver_(next_receiver()) {
+    :FencedCounterV1(scope,max_lots,orders,facts,{}) {}
+
+FencedCounterV1::FencedCounterV1(MemoryScopeV1 scope,Word max_lots,
+                                 std::size_t orders,std::size_t facts,
+                                 std::span<const GroupIntentRangeV1> ranges)
+    :venue_(scope,max_lots,orders,facts,{},ranges),receiver_(venue_.orders_.empty() ? 0 : next_receiver()) {
   window_.cancelled_at.resize(venue_.orders_.size());
 }
 
@@ -178,12 +183,19 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
     return append(command);
   }
   if (command.kind!=Kind::Submit) return Dispatch::Rejected;
+  // Never extend a tick across terms. The venue validates disjoint intent
+  // ranges and enforces one submit per intent even on a shared tick.
+  const bool sibling=!venue_.group_intents_.empty() && !recorded && !range &&
+      command.quote_sequence==last_quote_ && last_quote_>sparse_floor_ &&
+      timing.receive_ns==tick_receive_ns_ && timing.exchange_ns==tick_exchange_ns_;
   if (command.quote_sequence<=last_quote_) {
     const auto prior=venue_.events_[0].find({command.event_id});
     if (prior && venue_.facts_[*prior]==command && (!recorded || *recorded==reference))
       return Dispatch::Replay;
-    isolated_=true;
-    return Dispatch::Rejected;
+    if (!sibling) {
+      isolated_=true;
+      return Dispatch::Rejected;
+    }
   }
   // Inside the same turn as append/revoke. The old channel cannot use a
   // successor's term. Exact repeats and protective cancels need no new risk.
@@ -215,6 +227,8 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   if (result==Dispatch::Applied) {
     last_quote_=command.quote_sequence;
     last_feed_ns_=std::max(last_feed_ns_,timing.receive_ns);
+    tick_receive_ns_=timing.receive_ns;
+    tick_exchange_ns_=timing.exchange_ns;
     if (recorded) *recorded=reference;
   }
   return result;

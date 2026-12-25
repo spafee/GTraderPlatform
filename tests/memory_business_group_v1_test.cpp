@@ -816,7 +816,50 @@ void same_quote(const Path& dir) {
   Fact fill{0,Kind::Fill,b.plan,1,2,801,601,0,8,99};
   assert(venue.record(p.scope,fill) && group->report(1,p.scope,fill,107)==Step::Reported);
   assert(group->position(10,7,99)==8 && group->account_reserved(10)==8);
-  assert(group->finish());
+  FencedCounterV1 endpoint(p.scope,16,2,32,ranges);
+  auto channel=endpoint.activate(*endpoint.cut(),1,0,1);
+  assert(channel);
+  const auto send=[&](const Fact& fact) {
+    return endpoint.try_command(*channel,1,p.scope,fact,{100,101,105,10},106);
+  };
+  assert(send(a)==CounterDispatchV1::Applied && send(b)==CounterDispatchV1::Applied);
+  assert(send(b)==CounterDispatchV1::Replay);
+  assert(endpoint.try_report(p.scope,fill)==CounterDispatchV1::Applied);
+  Fact cancel{};
+  assert(group->cancel(0,950,108,cancel)==Step::CancelRequested);
+  assert(endpoint.try_command(*channel,1,p.scope,cancel,{},108)==CounterDispatchV1::Applied);
+  Fact cancelled{0,Kind::Cancelled,a.plan,1,3,802,0,950,8};
+  Fact late{0,Kind::Fill,a.plan,1,4,803,602,0,2,99};
+  for (const auto& report:{cancelled,late}) {
+    assert(endpoint.try_report(p.scope,report)==CounterDispatchV1::Applied);
+    assert(group->report(0,p.scope,report,109+report.source_sequence)==Step::Reported);
+  }
+  assert(group->account_reserved(10)==6 && group->position(10,7,99)==10);
+  assert(endpoint.revoke(*channel) && group->finish());
+  auto proof=endpoint.history();
+  assert(proof);
+  const auto check=group->compare_counter_facts(std::span{&*proof,1});
+  assert(check.complete && check.compared==6);
+  assert(proof->cut.reserved==0 && proof->cut.position==10 && proof->cut.orders==2);
+  const std::array duplicate{*proof,*proof};
+  assert(!group->compare_counter_facts(duplicate).complete);
+
+  for (int mode=0;mode<3;++mode) {
+    FencedCounterV1 conflict(p.scope,16,2,32,ranges);
+    auto active=conflict.activate(*conflict.cut(),1,0,1);
+    assert(active && conflict.try_command(*active,1,p.scope,a,{100,101,105,10},106)==CounterDispatchV1::Applied);
+    auto timing=MemoryDispatchTimeV1{100,101,105,10};
+    if (mode==0) ++timing.receive_ns;
+    if (mode==1) --timing.exchange_ns;
+    assert(conflict.try_command(*active,1,p.scope,mode==2 ? wrong : b,timing,106)==CounterDispatchV1::Rejected);
+    assert(conflict.revoke(*active) && conflict.cut()->orders==1 && conflict.cut()->isolated);
+  }
+  FencedCounterV1 takeover(p.scope,16,2,32,ranges);
+  auto first=takeover.activate(*takeover.cut(),1,0,1);
+  assert(first && takeover.try_command(*first,1,p.scope,a,{100,101,105,10},106)==CounterDispatchV1::Applied);
+  assert(takeover.revoke(*first));
+  auto next=takeover.activate(*takeover.cut(),2,1,101);
+  assert(next && takeover.try_command(*next,2,p.scope,b,{100,101,105,10},106)==CounterDispatchV1::Rejected);
 }
 
 void withdrawal(const Path& dir) {
@@ -1372,7 +1415,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   assert(group->submit(0,UINT64_MAX,out)==(close ? Step::Refused : Step::Replay) && out==Fact{});
   auto second_seal=group->finish();
   assert(second_seal && second_seal->cut.attempted==seal->cut.attempted);
-  const auto checked=group->compare_counter_facts(receipts);
+  std::vector<FencedCounterV1::History> reversed(receipts.rbegin(),receipts.rend());
+  const auto checked=group->compare_counter_facts(reversed);
   assert(checked.complete && checked.compared==count*2);
   std::printf("verified_external_facts=%zu\n",size_t(checked.compared));
   const auto progress=group->archive_progress();

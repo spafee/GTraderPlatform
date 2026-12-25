@@ -1,6 +1,6 @@
 #include "memory_business_internal.hpp"
 #include "counter_cash_v1.hpp"
-#include <set>
+#include <map>
 
 namespace gtrader::execution_projection {
 using namespace business;
@@ -10,26 +10,41 @@ using Replay=Group::Replay;
 Group::CounterComparison Group::compare_counter_facts(
     std::span<const FencedCounterV1::History> histories) const try {
   if (runtime::HotPathIoScopeV1::active() || !on_owner() || isolated_ ||
-      !stopped_ || histories.size()!=strategies_) return {};
-  const auto& partitions=history_->config.partitions;
-  std::vector<Word> next(strategies_);
-  std::set<std::array<Word,13>> scopes;
-  for (Word r=0;r<strategies_;++r) {
-    const auto& cut=histories[r].cut;
-    if (cut.scope!=partitions[r].scope || !cut.term || cut.isolated) return {};
-    // Shared receiver scopes require a single externally ordered stream,
-    // not multiple independent copies of the same receipt.
-    const auto& s=cut.scope;
-    if (!scopes.insert({s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
+      !stopped_ || histories.size()>strategies_) return {};
+  const auto key=[](const MemoryScopeV1& s) {
+    return std::array<Word,13>{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
         s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,s.feed_partition,
-        s.feed_epoch}).second) return {};
+        s.feed_epoch};
+  };
+  std::map<std::array<Word,13>,Word> receivers;
+  for (Word i=0;i<histories.size();++i) {
+    const auto& cut=histories[i].cut;
+    if (!cut.term || cut.isolated || !receivers.emplace(key(cut.scope),i).second) return {};
   }
+  // Every configured scope, including idle ones, needs exactly one receipt.
+  std::vector<Word> receiver(strategies_),next(histories.size());
+  std::vector<bool> used(histories.size());
+  for (Word r=0;r<strategies_;++r) {
+    const auto found=receivers.find(key(history_->config.partitions[r].scope));
+    if (found==receivers.end()) return {};
+    receiver[r]=found->second;
+    used[found->second]=true;
+  }
+  if (std::ranges::find(used,false)!=used.end()) return {};
+  // Reconstruct the raw venue view independently of internal matches,
+  // corrections and the owner's conservative hold for possible late fills.
+  struct Totals {
+    Word orders{},reserved{};
+    std::int64_t position{};
+  };
+  std::vector<Totals> totals(histories.size());
+  std::vector<Word> outstanding(lanes_.size());
   CounterComparison result{};
   for (Word i=0;i<history_->rows.size();++i) {
     const auto row=history_->rows[i];
     const auto op=Op(row.input[0]);
     if (op!=Op::Submit && op!=Op::Cancel && op!=Op::Report) continue;
-    const auto route=lanes_[row.input[1]]->root;
+    const auto route=receiver[lanes_[row.input[1]]->root];
     const auto facts=histories[route].facts();
     // One primary balance (11 words) follows the outcome, then the
     // request. The input of an external report holds its original Fact.
@@ -40,11 +55,40 @@ Group::CounterComparison Group::compare_counter_facts(
       result.first_conflict=writer_->pins.size()+i+1;
       return result;
     }
+    auto& total=totals[route];
+    auto& open=outstanding[row.input[1]];
+    switch (expected.kind) {
+      case MemoryRouteKindV1::Submit:
+        ++total.orders;
+        open=expected.plan.lots;
+        total.reserved+=open;
+        break;
+      case MemoryRouteKindV1::Fill: {
+        const auto lots=std::int64_t(expected.lots);
+        total.position+=expected.plan.side==contracts::Side::Buy ? lots : -lots;
+        // Late fills after a cancellation cannot release a second hold.
+        if (open) {
+          open-=expected.lots;
+          total.reserved-=expected.lots;
+        }
+        break;
+      }
+      case MemoryRouteKindV1::Rejected:
+      case MemoryRouteKindV1::Cancelled:
+        total.reserved-=open;
+        open=0;
+        break;
+      case MemoryRouteKindV1::Accepted:
+      case MemoryRouteKindV1::CancelRequest:
+        break;
+    }
     ++ordinal;
     ++result.compared;
   }
-  for (Word r=0;r<strategies_;++r) {
-    if (next[r]!=histories[r].facts().size()) {
+  for (Word r=0;r<histories.size();++r) {
+    const auto& cut=histories[r].cut;
+    if (next[r]!=cut.facts || totals[r].orders!=cut.orders ||
+        totals[r].position!=cut.position || totals[r].reserved!=cut.reserved) {
       result.first_conflict=writer_->pins.size()+history_->rows.size()+1;
       return result;
     }
