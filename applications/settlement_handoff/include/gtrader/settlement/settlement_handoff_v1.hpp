@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/execution/settlement_line_v1.hpp>
+
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 
 #include <array>
@@ -8,16 +10,6 @@
 #include <vector>
 
 namespace gtrader::settlement {
-
-// A local read value, not a clearing message or an external ACK.
-struct SettlementExecutionLineV1 {
-  execution::TradeReportV1 original{};
-  std::uint64_t source_epoch{};
-  std::uint64_t effective_lots{};
-  // Empty after Reverse; the original immutable price remains in original.
-  std::optional<std::int64_t> effective_price_ticks;
-  std::optional<execution::ExecutionCorrectionV2> correction;
-};
 
 class SettlementFactHandoffV1 {
   positions::PositionCheckpointSnapshotV2 position_snapshot_;

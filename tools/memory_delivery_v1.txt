@@ -4,6 +4,7 @@ applications/crossing/src/crossing.cpp
 applications/ems/include/gtrader/ems/route_plan_v1.hpp
 applications/execution_facts/include/gtrader/execution/correction_v2.hpp
 applications/execution_facts/include/gtrader/execution/fact_ledger.hpp
+applications/execution_facts/include/gtrader/execution/settlement_line_v1.hpp
 applications/execution_ingress/include/gtrader/execution/ingress_stream_v1.hpp
 applications/execution_ingress/include/gtrader/execution/trade_report_message_v1.hpp
 applications/execution_ingress/src/trade_report_message_v1.cpp

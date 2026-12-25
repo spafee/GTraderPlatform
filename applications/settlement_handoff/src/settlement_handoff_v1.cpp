@@ -71,24 +71,7 @@ std::optional<SettlementFactHandoffV1> SettlementFactHandoffV1::read(
     const auto found=records.find(key(correction));
     if (found==records.end() || found->second.correction)
       return std::nullopt;
-    auto& line=found->second;
-    const auto& original=line.original;
-    if (correction.target_source_key.tie()!=
-        execution::SourceEventKeyV2{original.envelope.tenant_id,
-            original.envelope.producer_id,original.envelope.partition_key,
-            line.source_epoch,original.envelope.event_id}.tie())
-      return std::nullopt;
-    if (correction.kind==execution::CorrectionKindV2::Reverse) {
-      line.effective_lots=0;
-      line.effective_price_ticks.reset();
-    } else if (correction.kind==execution::CorrectionKindV2::Replace &&
-               correction.replacement) {
-      line.effective_lots=correction.replacement->quantity_lots;
-      line.effective_price_ticks=correction.replacement->price_ticks;
-    } else {
-      return std::nullopt;
-    }
-    line.correction=correction;
+    if (!apply_settlement_correction_v1(found->second,correction)) return std::nullopt;
   }
 
   std::map<PositionKey,std::int64_t> totals;

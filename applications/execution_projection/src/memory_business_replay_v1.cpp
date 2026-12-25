@@ -1,6 +1,7 @@
 #include "memory_business_internal.hpp"
 #include "counter_cash_v1.hpp"
 #include <map>
+#include <gtrader/gateway_sim/simulated_fill_v1.hpp>
 
 namespace gtrader::execution_projection {
 using namespace business;
@@ -316,6 +317,77 @@ Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const tr
     orders[*lane]=true;
   }
   return owner.compare_counter_image(proof.receivers);
+} catch (const std::bad_alloc&) { return {}; }
+
+std::optional<std::vector<settlement::SettlementExecutionLineV1>>
+Replay::settlement_lines() const try {
+  if (runtime::HotPathIoScopeV1::active() || !complete() || difference()) return {};
+  const auto& d=*domain_;
+  const auto& owner=*d.owner;
+  const auto& config=owner.history_->config;
+  using Line=settlement::SettlementExecutionLineV1;
+  std::vector<Line> lines;
+  std::map<execution::ExecutionTargetKeyV2,U> index;
+  const auto append=[&](const std::optional<execution::TradeReportV1>& fill,U epoch) {
+    if (!fill) return false;
+    const auto& f=*fill;
+    const execution::ExecutionTargetKeyV2 key{f.envelope.tenant_id,f.venue_id,
+                                             f.venue_session_id,f.execution_id};
+    if (!index.emplace(key,lines.size()).second) return false;
+    lines.push_back({f,epoch,f.quantity_lots,f.price_ticks,{}});
+    return true;
+  };
+  for (const auto& row:d.image) {
+    const auto op=Op(row.input[0]);
+    if (op!=Op::Pair && op!=Op::Report && op!=Op::Correction) continue;
+    const auto event=Group::Event::decode(row.input);
+    if (op==Op::Correction) {
+      const auto found=index.find(event.correction.target);
+      if (found==index.end() ||
+          !settlement::apply_settlement_correction_v1(lines[found->second],event.correction)) return {};
+    } else if (op==Op::Pair) {
+      const auto& pair=event.pair;
+      const auto leg=[&](U lane,const InternalFillV1& f) {
+        const auto& p=*owner.lanes_[lane];
+        auto plan=p.plan;
+        // The subsequent residual submit can have reduced the working plan.
+        plan.lots=p.cfg.strategy.lots;
+        plan.expected_venue_session_id=config.internal_session;
+        return append(gateway_sim::simulated_fill_v1(plan,
+            {plan.tenant_id,pair.producer,plan.instrument_id,pair.epoch},pair.sequence,
+            f.event,f.execution,config.internal_session,pair.lots,pair.price),pair.epoch);
+      };
+      if (!leg(event.lane,pair.buy) || !leg(event.peer,pair.sell)) return {};
+    } else if (event.fact.kind==MemoryRouteKindV1::Fill) {
+      const auto& f=event.fact;
+      const auto& s=owner.lanes_[event.lane]->cfg.scope;
+      if (!append(gateway_sim::simulated_fill_v1(f.plan,
+          {s.tenant_id,s.producer_id,s.partition_key,s.epoch},f.source_sequence,
+          f.event_id,f.execution_id,s.venue_session_id,f.lots,f.price_ticks),s.epoch)) return {};
+    }
+  }
+  // Reconcile the projected effective lines against each parent's final
+  // economic state, including reversed fills whose effective price is absent.
+  struct Total { U internal{},external{},notional{}; };
+  std::vector<Total> totals(owner.lanes_.size());
+  for (const auto& line:lines) {
+    const auto lane=owner.find_order(line.original.order_id);
+    if (!lane) return {};
+    auto& total=totals[*lane];
+    auto& lots=line.original.venue_session_id==config.internal_session ? total.internal : total.external;
+    const auto price=line.effective_price_ticks.value_or(0);
+    const U n=line.effective_lots;
+    if (n>UINT64_MAX-lots || (n && (price<=0 || U(price)>(UINT64_MAX-total.notional)/n))) return {};
+    lots+=n;
+    total.notional+=n*U(price);
+  }
+  for (U i=0;i<totals.size();++i) {
+    const auto& b=owner.lanes_[i]->view;
+    const auto& t=totals[i];
+    if (b.internal!=t.internal || b.external!=t.external || b.notional_ticks!=t.notional)
+      return {};
+  }
+  return lines;
 } catch (const std::bad_alloc&) { return {}; }
 
 runtime::ReplayDifferenceV1 Replay::difference() const {

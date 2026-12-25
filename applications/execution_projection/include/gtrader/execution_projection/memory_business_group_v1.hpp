@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/crossing/crossing.hpp>
+#include <gtrader/execution/settlement_line_v1.hpp>
 #include <gtrader/execution_projection/system_config_v1.hpp>
 #include <gtrader/execution_projection/fenced_counter_v1.hpp>
 #include <gtrader/runtime/owner_archive_v1.hpp>
@@ -332,6 +333,10 @@ public:
   // A comparison only. The controller must authenticate the evidence and
   // check live receiver cuts again before any change of grant.
   [[nodiscard]] CounterComparison reconcile(const Reconciliation&) const;
+  // Cold projection in original execution order. A matched pair produces
+  // two adjacent lines. Corrections update the effective values in place.
+  [[nodiscard]] std::optional<std::vector<settlement::SettlementExecutionLineV1>>
+      settlement_lines() const;
   [[nodiscard]] runtime::ReplayDifferenceV1 difference() const;
   [[nodiscard]] bool complete() const;
 };

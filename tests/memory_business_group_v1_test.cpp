@@ -312,7 +312,7 @@ void scenario(const Path& dir) {
   assert(!Group::Replay::open(wrong,dir/"continued",*complete));
   assert(!Group::Replay::open(c,dir/"continued",*prefix));
   auto replay=Group::Replay::open(c,dir/"continued",*complete);
-  assert(replay && !replay->current());
+  assert(replay && !replay->current() && !replay->settlement_lines());
   replay->advance(1000,0);
   assert(!replay->current());
   const auto first=replay->step();
@@ -341,6 +341,40 @@ void scenario(const Path& dir) {
       final->archive_ordinal==complete->cut.attempted && final->primary->available_lots==5 &&
       replay->complete() && !replay->difference() && !replay->step());
   assert((replay->funds(terms)==Group::Replay::Cash{final->archive_ordinal,5,3,9990,9184,500,300,10,6}));
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!replay->settlement_lines());
+  }
+  const auto lines=replay->settlement_lines();
+  assert(lines && lines->size()==4);
+  const auto& buy=lines->at(0);
+  const auto& sell=lines->at(1);
+  assert(buy.original.execution_id==700 && sell.original.execution_id==701 &&
+         buy.original.venue_session_id==c.internal_session &&
+         sell.original.venue_session_id==c.internal_session &&
+         buy.original.account_id==10 && sell.original.account_id==20 &&
+         buy.source_epoch==pair.epoch && sell.source_epoch==pair.epoch &&
+         buy.effective_lots==4 && sell.effective_lots==4 &&
+         buy.effective_price_ticks==99 && sell.effective_price_ticks==99);
+  const auto& reversed=lines->at(2);
+  assert(reversed.original.execution_id==501 && reversed.original.quantity_lots==2 &&
+         reversed.original.price_ticks==99 && reversed.source_epoch==scope.epoch &&
+         reversed.correction && reversed.correction->tie()==reverse.tie() &&
+         !reversed.effective_price_ticks && reversed.effective_lots==0);
+  const auto& late_line=lines->at(3);
+  assert(late_line.original.execution_id==502 && late_line.effective_price_ticks==98 &&
+         late_line.effective_lots==1 && !late_line.correction);
+  auto changed=late_line;
+  assert(!settlement::apply_settlement_correction_v1(changed,replace));
+  changed=reversed;
+  changed.correction.reset();
+  auto other_account=replace;
+  ++other_account.replacement->account_id;
+  assert(!settlement::apply_settlement_correction_v1(changed,other_account) &&
+         !changed.correction && !settlement::apply_settlement_correction_v1(changed,reverse));
+  assert(settlement::apply_settlement_correction_v1(changed,replace) &&
+         changed.effective_price_ticks==97 && changed.effective_lots==1 &&
+         !settlement::apply_settlement_correction_v1(changed,replace));
   auto invalid=terms;
   invalid.currency.code="EUR";
   assert(!replay->funds(invalid));
