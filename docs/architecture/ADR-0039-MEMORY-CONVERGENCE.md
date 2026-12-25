@@ -14,24 +14,9 @@
 
 ## 验收
 
-性能验收仅以指定 Ubuntu 主机 .4 和 .5 的 Release 实测为准。两台分别对同一提交、同一负载和阈值完成全部适用性能项，两台均通过即为通过。缺少任一台结果时待验，任一实测不达标时不通过。不得跨机拼接场景或平均分位数。逐机保留主机标识、提交 SHA、构建配置、命令、完整输出与退出状态。候选与合后主干分别记录。
+性能验收仅以 GitHub Actions 托管的 `ubuntu-24.04` Release 为准。对应提交在 [C++ 工作流](../../.github/workflows/cpp.yml) 的强制性能步骤通过即为性能达标。先验证满池，再执行单路、多路、主归档停写及跨代恢复四轮各 20 万笔，沿用 ADR 0038 的速率、耗时和三项 P99 门槛。记录实际提交、运行链接和完整结果。未执行、取消、跳过或关闭性能检查均不能判通过。候选与合后主干分别记录。
 
-两台各自使用干净的 Release 构建目录，在仓库根目录执行以下离线峰值验收。沿用 ADR 0038 的速率、耗时与三项 P99 门槛，全天长稳另验。
-
-```bash
-set -e
-cmake -S . -B build-perf -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build-perf --target gtrader_memory_business_group_v1_test --parallel 4
-exe=build-perf/gtrader_memory_business_group_v1_test
-"$exe" --fill-pool
-result=0
-for mode in --multi-capacity --daily-capacity --lag-capacity --generation-recovery; do
-  "$exe" "$mode" || result=1
-done
-exit "$result"
-```
-
-macOS 和 GitHub 托管 Ubuntu 执行 Debug 与 Release 功能验证。托管 CI 在 Release 满池后为四轮各 20 万笔负载传入 `--functional-only`，时延与吞吐只供诊断。两台指定主机的性能判定无需等待 macOS 或托管 CI。功能错误仍阻断功能验收，性能通过不代替全天、异机接管或其他交付要求。
+macOS 和 GitHub 托管 Ubuntu 保留 Debug 与 Release 功能回归。macOS 在四轮负载中传入 `--functional-only`，功能错误仍会使该作业失败。macOS、.4 和 .5 的性能结果仅供诊断，均不影响性能判定。全天长稳、异机接管、正确性和评审另验。
 
 核心交易 B→C 按已有的模拟提交调用前时间分两段。前段含报价评估、风险预占及寻找订单槽，后段含 submit 和生成外发请求。D 之后才将中间时间存入预分配数组。仅对总时延超过 10 µs 的样本分类。bc_quote_only、bc_submit_only、bc_both、bc_combined 分别表示仅前段、仅后段、两段各自超过 10 µs、两段各自未超但合计超过。四类互斥。bc_worst_index 从零开始，前后两项耗时取自同一笔最大值样本。验收仍对原始全量 B→C 排序，禁止相减两个分位数或剔除被抢占的样本。
 
