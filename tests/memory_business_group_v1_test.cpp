@@ -164,8 +164,12 @@ void transport(const Path& dir,std::string_view mode) {
           assert(port.release_received());
           break;
         }
-        assert((frame.status==Status::Pending || frame.status==Status::WouldBlock) &&
-               std::chrono::steady_clock::now()<deadline);
+        const bool pending=frame.status==Status::Pending || frame.status==Status::WouldBlock;
+        const bool in_time=std::chrono::steady_clock::now()<deadline;
+        if (!pending || !in_time)
+          std::fprintf(stderr,"transport=%.*s receive_status=%u expected_step=%u in_time=%d errno=%d\n",
+              int(mode.size()),mode.data(),unsigned(frame.status),unsigned(expected),in_time,errno);
+        assert(pending && in_time);
         std::this_thread::yield();
       }
     }
@@ -372,6 +376,48 @@ void scenario(const Path& dir) {
   std::filesystem::resize_file(dir/"continued",complete->file.length-1);
   assert(!Group::reopen(c,dir/"continued",*complete,dir/"corrupt"));
   assert(!Group::Replay::open(c,dir/"continued",*complete));
+}
+
+void exclusive_accounts(const Path& dir) {
+  auto c=config();
+  c.active_slots=4;
+  auto active=Group::start(c,dir/"exclusive");
+  assert(active);
+  auto competing=c;
+  ++competing.group.partition;
+  ++competing.group.generation;
+  auto& p=competing.partitions.front();
+  p.scope.account_id=p.strategy.account=p.reference.book.account_id=5;
+  // Acquiring the first account must roll back if the second is busy.
+  assert(!Group::start(competing,dir/"duplicate-account"));
+  assert(!std::filesystem::exists(dir/"duplicate-account"));
+  competing.partitions.resize(1);
+  auto separate=Group::start(competing,dir/"disjoint");
+  assert(separate && separate->finish());
+  std::thread concurrent([&] {
+    assert(!Group::start(c,dir/"duplicate-thread"));
+  });
+  concurrent.join();
+  const auto q=test::MemoryFixture{}.quote(1);
+  assert(active->quote(0,q,105,105)==Step::Reserved);
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    Fact command{};
+    _exit(active->submit(0,106,command)==Step::Refused && command==Fact{} ? 0 : 1);
+  }
+  int code{};
+  assert(::waitpid(child,&code,0)==child && WIFEXITED(code) && WEXITSTATUS(code)==0);
+  Fact order{};
+  assert(active->submit(0,106,order)==Step::Submitted);
+  auto cut=active->checkpoint();
+  auto seal=active->finish();
+  assert(cut && seal);
+  auto handoff=Group::recover(c,*cut,dir/"exclusive",*seal,dir/"taken");
+  assert(handoff && !Group::start(c,dir/"duplicate-recovery"));
+  auto reader=Group::reopen(c,dir/"exclusive",*seal,dir/"read-only-account");
+  assert(reader && !reader->checkpoint() && reader->finish());
+  assert(handoff->finish());
 }
 
 void archive_catchup(const Path& dir) {
@@ -1359,6 +1405,7 @@ int main(int argc,char** argv) {
   rolling(root);
   restart(root);
   scenario(root);
+  exclusive_accounts(root);
   archive_catchup(root);
   failures(root);
   std::filesystem::remove_all(root);

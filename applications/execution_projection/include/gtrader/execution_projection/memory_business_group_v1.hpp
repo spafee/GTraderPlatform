@@ -130,13 +130,18 @@ class MemoryBusinessGroupV1 final {
   // also share its sequence-to-original-row table (zero means unseen).
   std::vector<std::vector<Word>> quote_rows_;
   Word strategies_{};
+  struct Claims;
+  Claims* claims_{};
+  bool issuing_{};
+  bool claim_accounts();
+  void release_accounts() noexcept;
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
   bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
   bool restore(const std::filesystem::path&,const runtime::ReplaySealV1&,const History*);
-  bool on_owner() const noexcept { return owner_==std::this_thread::get_id(); }
+  bool on_owner() const noexcept;
   Step turn(const Event&,Fact* output=nullptr);
   Step transition(const Event&,Fact&);
   Step match(const Event&);
@@ -168,8 +173,9 @@ public:
     friend class MemoryBusinessGroupV1;
     std::shared_ptr<const History> rows_;
     std::shared_ptr<std::atomic<bool>> consumed_;
-    explicit Cut(std::shared_ptr<const History> rows)
-        :rows_(std::move(rows)),consumed_(std::make_shared<std::atomic<bool>>()) {}
+    Claims* origin_;
+    explicit Cut(std::shared_ptr<const History> rows,Claims* origin)
+        :rows_(std::move(rows)),consumed_(std::make_shared<std::atomic<bool>>()),origin_(origin) {}
   };
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});

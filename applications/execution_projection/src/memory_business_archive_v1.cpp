@@ -218,7 +218,7 @@ std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
     const std::filesystem::path& path,runtime::JournalCommitIoV1 io) try {
   if (runtime::HotPathIoScopeV1::active()) return {};
   auto g=std::unique_ptr<Group>(new Group(std::move(config)));
-  if (!g->initialize() || !g->start_writer(path,io)) return {};
+  if (!g->claim_accounts() || !g->initialize() || !g->start_writer(path,io)) return {};
   return g;
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }
@@ -227,8 +227,9 @@ std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
 std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
       history_->rows.empty() || reports_only_ || cut_taken_) return {};
-  Cut cut(history_);
+  Cut cut(history_,claims_);
   stopped_=cut_taken_=true;
+  release_accounts();
   return cut;
 }
 
@@ -271,6 +272,7 @@ std::optional<Group::ArchiveProgress> Group::replica_progress() const noexcept {
 bool Group::request_archive_stop() noexcept {
   if (!on_owner() || runtime::HotPathIoScopeV1::active()) return false;
   stopped_=true;
+  release_accounts();
   writer_->snapshot()->worker.request_stop();
   if (auto mirror=writer_->snapshot(true)) mirror->worker.request_stop();
   return true;
@@ -350,7 +352,8 @@ std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
   if (runtime::HotPathIoScopeV1::active() || next.empty() || !evidence.rows_ ||
       config!=evidence.rows_->config || evidence.consumed_->load()) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (!group->restore(prefix,seal,evidence.rows_.get()) || evidence.consumed_->exchange(true) ||
+  if (evidence.origin_!=group->claims_ || !group->claim_accounts() ||
+      !group->restore(prefix,seal,evidence.rows_.get()) || evidence.consumed_->exchange(true) ||
       !group->start_writer(next,{})) return {};
   return group;
 } catch (const std::bad_alloc&) { return {}; }

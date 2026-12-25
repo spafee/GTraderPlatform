@@ -3,6 +3,7 @@
 #include <set>
 #include <map>
 #include <unistd.h>
+#include <pthread.h>
 
 namespace gtrader::execution_projection {
 using namespace business;
@@ -25,9 +26,60 @@ bool BusinessGroupConfigV1::operator==(const BusinessGroupConfigV1& o) const {
       internal_session==o.internal_session;
 }
 
+// Additional local exclusion for issuers sharing one process. File or
+// receiver fencing and an independent opening cut remain mandatory across
+// processes. The authority never derives from an archive or a generation.
+struct Group::Claims {
+  using Key=std::pair<Word,Word>;
+  std::mutex mutex;
+  std::set<Key> accounts;
+  inline static std::atomic<Claims*> current{};
+  static_assert(std::atomic<Claims*>::is_always_lock_free);
+
+  static Claims* instance() {
+    static const bool ready=::pthread_atfork(nullptr,nullptr,[] {
+      // Do not acquire a mutex copied from another process. Its owner
+      // thread may no longer exist. Inherited groups and cuts are stale.
+      current.store(nullptr,std::memory_order_relaxed);
+    })==0;
+    if (!ready) return nullptr;
+    if (auto* p=current.load()) return p;
+    auto fresh=std::make_unique<Claims>();
+    Claims* expected=nullptr;
+    // Process lifetime, including destruction of static group handles.
+    if (current.compare_exchange_strong(expected,fresh.get())) return fresh.release();
+    return expected;
+  }
+};
+
 Group::MemoryBusinessGroupV1(BusinessGroupConfigV1 c)
-    :history_(std::make_shared<History>(std::move(c))) {}
-Group::~MemoryBusinessGroupV1()=default;
+    :history_(std::make_shared<History>(std::move(c))),claims_(Claims::instance()) {}
+Group::~MemoryBusinessGroupV1() { release_accounts(); }
+
+bool Group::on_owner() const noexcept {
+  return claims_ && claims_==Claims::current.load(std::memory_order_relaxed) &&
+      owner_==std::this_thread::get_id();
+}
+
+bool Group::claim_accounts() {
+  if (!on_owner() || issuing_) return false;
+  std::set<Claims::Key> request;
+  for (const auto& p:history_->config.partitions)
+    request.emplace(p.scope.tenant_id,p.scope.account_id);
+  std::lock_guard lock(claims_->mutex);
+  for (auto key:request) if (claims_->accounts.contains(key)) return false;
+  claims_->accounts.merge(request);
+  issuing_=true;
+  return true;
+}
+
+void Group::release_accounts() noexcept {
+  if (!issuing_ || claims_!=Claims::current.load(std::memory_order_relaxed)) return;
+  std::lock_guard lock(claims_->mutex);
+  for (const auto& p:history_->config.partitions)
+    claims_->accounts.erase({p.scope.tenant_id,p.scope.account_id});
+  issuing_=false;
+}
 
 // Checked product-and-sum before any size-dependent allocation. Include
 // retained evidence, AVL nodes, OMS executions, receipts and active state.
@@ -69,6 +121,7 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
 }
 
 bool Group::initialize() {
+  if (!on_owner()) return false;
   const auto& c=history_->config;
   const auto count=c.partitions.size();
   Budget budget;
