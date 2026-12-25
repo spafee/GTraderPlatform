@@ -409,6 +409,7 @@ public:
     std::vector<FencedCounterV1::History> ingress;
     std::vector<Money> amounts;
   };
+  [[nodiscard]] Word projection_scratch() const noexcept;
   [[nodiscard]] std::unique_ptr<const Projection> project(
       Word consumer,const std::filesystem::path&,const Reconciliation&,
       std::span<FencedCounterV1* const>) const;

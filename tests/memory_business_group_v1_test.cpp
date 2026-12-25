@@ -693,11 +693,13 @@ void archive_relay(const Path& dir) {
       assert(!Relay::receive(receiver,expected,prefix/"received",1<<20,{}));
       assert(!std::filesystem::exists(prefix/"received"));
       if (mode!=0) {
+        expected.memory_budget_bytes=64ULL<<20;
+        Group::Replay::BudgetPool relay_pool(expected.memory_budget_bytes);
         auto ready=Relay::receive_snapshot(receiver,expected,prefix/"received",1<<20,deadline,
-                                           mode==4 ? nullptr : &response);
+                                           mode==4 ? nullptr : &response,&relay_pool);
         assert(bool(ready)==(mode==4 || mode>=6));
         if (!ready) ::_exit(0);
-        assert(ready->image && ready->image->complete());
+        assert(ready->image && ready->image->complete() && !relay_pool.available());
         auto wrong=expected;
         ++wrong.partitions.back().limit;
         assert(!ready->image->can_resume(wrong) && ready->image->can_resume(expected));
@@ -1413,7 +1415,8 @@ void verify_mixed_receipt(const Path& dir,Group::Replay& replay,
                           const Group::Replay::Reconciliation& closing,
                           std::span<FencedCounterV1* const> endpoints) {
   const auto prepare_mixed=[&] {
-    return Delivery::prepare(replay,18,1,dir/"continued",closing,endpoints);
+    return Delivery::prepare(replay,18,1,dir/"continued",closing,endpoints,UINT64_MAX,
+                             [seal=closing.origin]{ return seal; });
   };
   {
     using Replay=Group::Replay;
@@ -1445,6 +1448,11 @@ void verify_mixed_receipt(const Path& dir,Group::Replay& replay,
     tip->cut.first_loss=1;
     assert(!make());
     tip=closing.origin;
+    const auto needed=65536+closing.origin.cut.attempted*2048+replay.projection_scratch();
+    assert(needed>65536 && needed<pool.available());
+    auto tight=pool.reserve(pool.available()-needed+1);
+    assert(tight && !make() && pool.available()==needed-1);
+    tight.reset();
     auto held=pool.reserve(pool.available());
     assert(held && !make() && !pool.available());
     held.reset();
@@ -1645,7 +1653,8 @@ void same_quote(const Path& dir) {
          package->lines.size()==2 && package->lines[1].original.execution_id==602 &&
          package->accounts.front().cash==account.cash && package->positions.front().lots==10);
   const auto prepare=[&](unsigned version=1) {
-    return Delivery::prepare(*replay,18,version,dir/"same-quote",closing,ends);
+    return Delivery::prepare(*replay,18,version,dir/"same-quote",closing,ends,UINT64_MAX,
+                             [archive]{ return archive; });
   };
   using D=Delivery::Status;
   auto first_delivery=prepare();
@@ -1655,6 +1664,22 @@ void same_quote(const Path& dir) {
   const auto intents=dir/"sender-intents",refusal=dir/"rejected-intents";
   assert(std::filesystem::create_directory(intents) && std::filesystem::create_directory(refusal));
   TestConsumer target(downstream,first_delivery->key());
+  auto untrusted=Delivery::prepare(*replay,18,1,dir/"same-quote",closing,ends);
+  assert(untrusted && untrusted->submit_once(target,intents)==D::Forbidden && !target.submits);
+  Replay::BudgetPool cold(1<<20);
+  const auto initial=[&] {
+    return Delivery::prepare_current(*replay,20,dir/"same-quote",closing,ends,
+                                     [archive]{ return archive; },cold,65536);
+  };
+  const auto older=dir/"missed-ack";
+  assert(std::filesystem::create_directory(older));
+  auto pending=initial();
+  assert(pending);
+  TestConsumer booked(older,pending->key());
+  booked.lose_reply=true;
+  assert(pending->submit_once(booked,older)==D::Unknown && booked.submits==1);
+  pending.reset();
+  assert(cold.available()==(1<<20));
   {
     runtime::HotPathIoScopeV1 hot;
     assert(!prepare() && first_delivery->submit_once(target,intents)==D::Forbidden &&
@@ -1793,13 +1818,31 @@ void same_quote(const Path& dir) {
     next_proof.trading_day=20241129;
     account.cash.archive_ordinal=seal->cut.attempted;
     orders[1].balance.revoked=extra;
-    assert(!inspect->prepare_next(*image,path,next_proof,ends));
-    assert(!short_budget->prepare_next(*image,path,next_proof,ends) &&
+    assert(!inspect->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; }));
+    assert(!short_budget->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; }) &&
            short_budget->status()==D::Confirmed);
-    auto exact=exact_budget->prepare_next(*image,path,next_proof,ends);
+    auto exact=exact_budget->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; });
     assert(exact && exact->retained_payload_bytes()==two &&
            exact->payload_bytes()==first_delivery->payload_bytes());
     if (!extra && !established) {
+      auto historical_account=account;
+      historical_account.cash.archive_ordinal=ordinal;
+      auto historical=closing;
+      historical.accounts={&historical_account,1};
+      const auto advanced_tip=[seal]{ return seal; };
+      assert(!Delivery::prepare_current(*replay,20,dir/"same-quote",historical,ends,
+                                        advanced_tip,cold,65536));
+      auto old_v2=Delivery::prepare_lookup(*replay,20,dir/"same-quote",historical,ends,cold,65536);
+      TestConsumer fresh(older,booked.expected);
+      assert(old_v2 && old_v2->submit_once(fresh,older)==D::Unknown && !fresh.submits &&
+             old_v2->resolve(fresh)==D::Confirmed);
+      auto new_v2=Delivery::prepare_current(*image,20,path,next_proof,ends,advanced_tip,
+                                            cold,65536,old_v2.get());
+      old_v2.reset();
+      assert(new_v2 && new_v2->submit_once(fresh,older)==D::Unknown &&
+             new_v2->resolve(fresh)==D::Confirmed && fresh.submits==1);
+      new_v2.reset();
+      assert(cold.available()==(1<<20));
       // Upgrade a verified v1 predecessor with a fresh independent cutoff.
       Replay::BudgetPool pool(1<<20);
       auto upgrade_root=dir/"v2-upgrade";
@@ -1816,36 +1859,36 @@ void same_quote(const Path& dir) {
       };
       assert(!current(inspect.get()));
       auto upgraded=current(first_delivery.get());
-      assert(upgraded && !upgraded->prepare_next(*image,path,next_proof,ends));
+      assert(upgraded && !upgraded->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; }));
       assert(upgraded->submit_once(target,upgrade_root)==D::Unknown &&
              upgraded->resolve(target)==D::Confirmed && target.submits==1);
       assert(!current(upgraded.get()));
       // The consumer compares the complete prior in its historical order.
       // A canonical prior with the very same key must fail that comparison.
-      auto stale=lookup->prepare_next(*image,path,next_proof,ends);
+      auto stale=lookup->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; });
       const auto stale_marker=dir/"stale-upgrade";
       assert(std::filesystem::create_directory(stale_marker));
       assert(stale && stale->submit_once(restarted,stale_marker)==D::Conflict &&
              runtime::verified_file_cut_v1(downstream/"committed")==identity);
-      auto upgrade=lookup->prepare_next(*image,path,next_proof,ends);
+      auto upgrade=lookup->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; });
       assert(upgrade && upgrade->retained_payload_bytes()==two &&
              upgrade->submit_once(reader,prior)==D::Unknown && reader.submits==1 &&
              upgrade->resolve(reader)==D::Confirmed);
       auto canonical=Delivery::prepare(*image,18,1,path,next_proof,ends);
       assert(canonical && canonical->resolve(reader)==D::Confirmed && reader.submits==1);
     }
-    auto result=first_delivery->prepare_next(*image,path,next_proof,ends);
+    auto result=first_delivery->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; });
     assert(result);
     if (established) {
       // Same first cut and a longer valid continuation, but its day-close
       // occurred at a different owner time from the confirmed second cut.
-      assert(!established->prepare_next(*image,path,next_proof,ends));
+      assert(!established->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; }));
     }
     ++account.terms.opening_balance;
     ++account.cash.balance;
     ++account.cash.available;
     assert(image->reconcile(next_proof).complete);
-    assert(!first_delivery->prepare_next(*image,path,next_proof,ends));
+    assert(!first_delivery->prepare_next(*image,path,next_proof,ends,[seal]{ return seal; }));
     --account.terms.opening_balance;
     --account.cash.balance;
     --account.cash.available;
@@ -2677,7 +2720,11 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       }
     }
     assert(orders.size()==count);
-    auto image=Replay::open(c,dir/"daily-copy",*second_seal);
+    auto cold_config=c;
+    cold_config.memory_budget_bytes=8ULL<<30;
+    Replay::BudgetPool pool(cold_config.memory_budget_bytes+(2ULL<<30));
+    auto image=Replay::open(cold_config,dir/"daily-copy",*second_seal,&pool);
+    assert(pool.available()==(2ULL<<30));
     assert(image && image->source_history_bytes()<capacity->published_rows*96*sizeof(U));
     std::printf("replay_source_history_bound=%zu\n",size_t(image->source_history_bytes()));
     image->advance(UINT64_MAX);
@@ -2720,7 +2767,6 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     if (Recovery || (!lag && !close)) {
       // Outside the timed workload. Exercise the complete snapshot with a
       // receiver restart between submission and independent confirmation.
-      Replay::BudgetPool pool(2ULL<<30);
       const auto latest=[&] { return seal; };
       auto delivery=Delivery::prepare_current(*image,18,dir/"daily-copy",proof,endpoints,
                                               latest,pool,256ULL<<20);
@@ -2740,7 +2786,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         image.reset();
         assert(replica_cut);
         const auto t0=Clock::now();
-        image=Replay::open(c,dir/"daily-replica",*replica_cut);
+        assert(pool.available()==(10ULL<<30));
+        image=Replay::open(cold_config,dir/"daily-replica",*replica_cut,&pool);
         assert(image);
         image->advance(UINT64_MAX);
         assert(image->complete() && image->reconcile(proof).complete);

@@ -1,15 +1,19 @@
 # 当前架构与派工
 
-2026-12-25 基线。适用于业务、Runtime、网关、测试、文档和自动化。动态进度以[架构交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)及对应提交为准。历史 ADR、已关闭任务和旧分支只提供背景。改变下列方向须有新的明确架构决定，并同步更新本页及交接总单。
+唯一派工入口为 [#337](https://github.com/spafee/GTraderPlatform/issues/337)。每次开发从最新 main 读取本页和对应子单的顶部状态。旧报告、历史勾选框和堆叠 PR 不作为新任务。变更架构需同步本页、交接单及验收规则。
 
 ## 当前状态
 
-| 范围 | 已有证据 | 仍待验证 |
+全内存交易和异步持久化已在主干实施。#448–#453 完成路由退役、业务组与容量改造。#465 集成 #454、#455 和 #458–#467，#468 修复跨版本回执顺序。代码基线可从 [be883b1f](https://github.com/spafee/GTraderPlatform/commit/be883b1f) 追溯。#447 只提取仍适用的独立差异。禁止合回旧外发、同步存储门禁或双轨回退。
+
+| 工作项 | 当前架构及责任 | 入口 |
 | --- | --- | --- |
-| main 基线 `4d1f7b77` | #448、#449 已退役 GRO2、GRO1 外发。#450、#451 迁移部分插件、撮合余量、分组与连续交易。#452 引入可配置订单槽复用，#453 增加多路测时 | 旧场景逐项等价、跨代未决、持续资源边界与全天运行 |
-| [候选 #454](https://github.com/spafee/GTraderPlatform/pull/454) | 统一后台归档生命周期、故障追平、快照续演、接收端核账、历史依赖隔离。按 PR 的具体提交查看结果 | 仍需最终树回归、真实故障域实验、独立评审。未合入前不得假定 main 已提供这些接口 |
-| 联合验收 | [#460](https://github.com/spafee/GTraderPlatform/pull/460) 汇总 #454、#455、#458、#459。后续验收须包含 #461 排队诊断、#462 跨代日切、#463 交接失败保护和 #464 的托管 Ubuntu 性能规则 | 按 [#396](https://github.com/spafee/GTraderPlatform/issues/396) 核对实际提交及评审。缺少 #463 的旧提交在归档线程启动前分配失败时会提前释放账户预留，禁止直接合入 |
-| 其他候选 | #447 只提取仍适用的调度、分区重建和异机测试 | 按当前事件模型重做验证。#446 的 GRO2 七段统计不再开发 |
+| 1、2、7 | 文档与派工统一。按业务语义核销旧案例，历史线格式只用于三个指定测试 | [迁移清单](RETIREMENT-MATRIX.md) · [#396](https://github.com/spafee/GTraderPlatform/issues/396) · [#457](https://github.com/spafee/GTraderPlatform/issues/457) |
+| 3、6 | 原始记录保留。归档故障从可信前缀追平。冷端严格比较独立截止，传输已验证的后缀，按恢复任务共享预算 | [恢复契约](ADR-0039-MEMORY-CONVERGENCE.md) · [#398](https://github.com/spafee/GTraderPlatform/issues/398) |
+| 4、5 | OMS、Risk、Ingress、Correction、Settlement 从同一已核验截止读取。新离线结算使用 prepare_current，旧回执按原格式核验 | [货币金额和确认](MEMORY-SETTLEMENT-CONSUMER.md) · [#456](https://github.com/spafee/GTraderPlatform/issues/456) |
+| 8、9、10 | Linux 具备条件后依次验收 CPU、磁盘和网络硬隔离，至少 86400 秒运行和三独立故障域接管 | [#397](https://github.com/spafee/GTraderPlatform/issues/397) · [#399](https://github.com/spafee/GTraderPlatform/issues/399) |
+
+所有结论仅限离线模拟。无法证明独立截止、恢复完整性或发送权时保护未决，不放行新增风险。生产接入须另行评审。
 
 架构依据见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)、[0035](ADR-0035-RETIRE-GRO1.md)、[0036](ADR-0036-MEMORY-BUSINESS-GROUP.md)、[0037](ADR-0037-CONTINUOUS-MEMORY.md)、[0038](ADR-0038-ORDER-CAPACITY.md) 和 [0039](ADR-0039-MEMORY-CONVERGENCE.md)。下图表示目标职责，跨主机接管仍在验证。
 

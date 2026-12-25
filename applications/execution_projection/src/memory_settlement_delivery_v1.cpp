@@ -96,7 +96,7 @@ void encode_receipt(const MemoryBusinessGroupV1::Replay::JointHandoff& h,
 
 Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h,Word max_bytes,
                                                           const Replay::Projection* projection)
-    : max_bytes_(max_bytes),candidate_(std::make_shared<Receipt>()),version_(h.projection_version) {
+    : origin_(h.origin),max_bytes_(max_bytes),candidate_(std::make_shared<Receipt>()),version_(h.projection_version) {
   candidate_->key={h.consumer,h.origin.cut.scope,h.origin.cut.attempted};
   auto& body=candidate_->committed;
   const auto limit=std::min<Word>(max_bytes/sizeof(Word),body.max_size());
@@ -115,9 +115,11 @@ Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h,Word max_byte
 
 std::unique_ptr<Delivery> Delivery::prepare(const Replay& replay,Word consumer,Word version,
     const std::filesystem::path& local,const Replay::Reconciliation& proof,
-    std::span<FencedCounterV1* const> receivers,Word max_bytes) {
-  return prepare_ordered(replay,consumer,version,local,proof,receivers,max_bytes,
+    std::span<FencedCounterV1* const> receivers,Word max_bytes,Latest latest) {
+  auto item=prepare_ordered(replay,consumer,version,local,proof,receivers,max_bytes,
                          Replay::HandoffOrder::Identity);
+  if (item) item->latest_=std::move(latest);
+  return item;
 }
 
 std::unique_ptr<Delivery> Delivery::prepare_legacy_lookup(const Replay& replay,Word consumer,Word version,
@@ -151,15 +153,29 @@ bool at_tip(const Delivery::Latest& latest,const runtime::ReplaySealV1& origin) 
 }
 
 bool Delivery::current() const noexcept {
-  return !projection_ || at_tip(latest_,projection_->cut->origin);
+  return latest_ && at_tip(latest_,origin_);
 }
 
 std::unique_ptr<Delivery> Delivery::prepare_current(const Replay& replay,Word consumer,
     const std::filesystem::path& local,const Replay::Reconciliation& proof,
     std::span<FencedCounterV1* const> receivers,Latest latest,const Replay::BudgetPool& pool,
+    Word max_bytes,const Delivery* previous) {
+  if (!latest) return {};
+  return projected(replay,consumer,local,proof,receivers,std::move(latest),pool,max_bytes,previous);
+}
+
+std::unique_ptr<Delivery> Delivery::prepare_lookup(const Replay& replay,Word consumer,
+    const std::filesystem::path& local,const Replay::Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers,const Replay::BudgetPool& pool,Word max_bytes) {
+  return projected(replay,consumer,local,proof,receivers,{},pool,max_bytes,nullptr);
+}
+
+std::unique_ptr<Delivery> Delivery::projected(const Replay& replay,Word consumer,
+    const std::filesystem::path& local,const Replay::Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers,Latest latest,const Replay::BudgetPool& pool,
     Word max_bytes,const Delivery* previous) try {
-  if (runtime::HotPathIoScopeV1::active() || !max_bytes || !latest ||
-      !at_tip(latest,proof.origin)) return {};
+  if (runtime::HotPathIoScopeV1::active() || !max_bytes ||
+      (latest && !at_tip(latest,proof.origin))) return {};
   if (previous && (previous->key().consumer!=consumer ||
       !previous->continues(replay,proof))) return {};
   // Reserve the encoding plus scratch and retained projections before building
@@ -167,7 +183,15 @@ std::unique_ptr<Delivery> Delivery::prepare_current(const Replay& replay,Word co
   // and the replay owner separately. This is admission accounting, not RSS.
   constexpr Word row_charge=2048;
   if (proof.origin.cut.attempted>(UINT64_MAX-max_bytes)/row_charge) return {};
-  auto lease=pool.reserve(max_bytes+proof.origin.cut.attempted*row_charge);
+  Word charge=max_bytes+proof.origin.cut.attempted*row_charge;
+  const auto scratch=replay.projection_scratch();
+  if (scratch>UINT64_MAX-charge) return {};
+  charge+=scratch;
+  if (previous && !previous->reservation_) {
+    if (previous->payload_bytes()>UINT64_MAX-charge) return {};
+    charge+=previous->payload_bytes();
+  }
+  auto lease=pool.reserve(charge);
   if (!lease) return {};
   auto projection=replay.project(consumer,local,proof,receivers);
   if (!projection) return {};
@@ -180,7 +204,8 @@ std::unique_ptr<Delivery> Delivery::prepare_current(const Replay& replay,Word co
     item->prior_=previous->candidate_;
     item->prior_reservation_=previous->reservation_;
   }
-  if (!item->current()) return {};
+  if (!item->latest_) item->status_=Status::Unknown;
+  else if (!item->current()) return {};
   return item;
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }
@@ -203,9 +228,9 @@ bool Delivery::continues(const Replay& replay,const Replay::Reconciliation& proo
 
 std::unique_ptr<Delivery> Delivery::prepare_next(
     const Replay& replay,const std::filesystem::path& local,const Replay::Reconciliation& proof,
-    std::span<FencedCounterV1* const> receivers) const {
+    std::span<FencedCounterV1* const> receivers,Latest latest) const {
   if (projection_ || !continues(replay,proof)) return {};
-  auto next=prepare(replay,key().consumer,version_,local,proof,receivers,max_bytes_-payload_bytes());
+  auto next=prepare(replay,key().consumer,version_,local,proof,receivers,max_bytes_-payload_bytes(),std::move(latest));
   if (next) {
     next->max_bytes_=max_bytes_;
     next->prior_=candidate_;

@@ -246,19 +246,21 @@ std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive_impl(
 std::optional<runtime::ReplaySealV1> MemoryArchiveRelayV1::receive(
     runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
     const std::filesystem::path& path,U budget,Deadline deadline,
-    runtime::AuthenticatedTcpSenderV1* return_channel) {
+    runtime::AuthenticatedTcpSenderV1* return_channel,
+    const MemoryBusinessGroupV1::Replay::BudgetPool* pool) {
   return receive_impl(receiver,config,path,budget,deadline,return_channel,[&](const auto& seal) {
-    return MemoryBusinessGroupV1::Replay::open(config,path,seal);
+    return MemoryBusinessGroupV1::Replay::open(config,path,seal,pool);
   });
 }
 
 std::optional<MemoryArchiveRelayV1::Snapshot> MemoryArchiveRelayV1::receive_snapshot(
     runtime::AuthenticatedTcpReceiverV1& receiver,const BusinessGroupConfigV1& config,
     const std::filesystem::path& path,U budget,Deadline deadline,
-    runtime::AuthenticatedTcpSenderV1* return_channel) {
+    runtime::AuthenticatedTcpSenderV1* return_channel,
+    const MemoryBusinessGroupV1::Replay::BudgetPool* pool) {
   std::unique_ptr<MemoryBusinessGroupV1::Replay> image;
   const auto seal=receive_impl(receiver,config,path,budget,deadline,return_channel,[&](const auto& cut) {
-    image=MemoryBusinessGroupV1::Replay::open(config,path,cut);
+    image=MemoryBusinessGroupV1::Replay::open(config,path,cut,pool);
     if (!image) return false;
     image->advance(UINT64_MAX);
     return image->complete();

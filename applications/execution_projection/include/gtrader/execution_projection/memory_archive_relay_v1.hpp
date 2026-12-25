@@ -41,7 +41,8 @@ public:
   [[nodiscard]] static std::optional<runtime::ReplaySealV1> receive(
       runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
       const std::filesystem::path&,U byte_budget,Deadline,
-      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
+      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr,
+      const MemoryBusinessGroupV1::Replay::BudgetPool* pool=nullptr);
   // Retain the validated replay on the receiving thread. The returned
   // image can reconcile or resume reports, never acquire sending rights.
   struct Snapshot {
@@ -51,7 +52,8 @@ public:
   [[nodiscard]] static std::optional<Snapshot> receive_snapshot(
       runtime::AuthenticatedTcpReceiverV1&,const BusinessGroupConfigV1&,
       const std::filesystem::path&,U byte_budget,Deadline,
-      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr);
+      runtime::AuthenticatedTcpSenderV1* return_channel=nullptr,
+      const MemoryBusinessGroupV1::Replay::BudgetPool* pool=nullptr);
   // Consume a completed image on its owner. Match the entire prefix before
   // applying later reports. A receipt certifies the received file only.
   // A previously acknowledged immutable file on this host. The sender

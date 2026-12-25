@@ -503,6 +503,14 @@ std::optional<Group::Word> Replay::turnover(Word ticks,const contracts::Instrume
   return result;
 }
 
+Group::Word Replay::projection_scratch() const noexcept {
+  // Reconciliation uses a pending count, order bitmap and lane totals
+  // even when most slots have never been issued.
+  if (!domain_->owner->on_owner()) return UINT64_MAX;
+  const auto n=domain_->owner->lanes_.size();
+  return n>UINT64_MAX/64 ? UINT64_MAX : n*64;
+}
+
 std::unique_ptr<const Replay::Projection> Replay::project(Word consumer,
     const std::filesystem::path& local,const Reconciliation& proof,
     std::span<FencedCounterV1* const> receivers) const try {
