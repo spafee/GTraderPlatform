@@ -177,6 +177,27 @@ void interrupted(const Path& dir) {
   }
 }
 
+void rejected_scope_preserves_queue(const Path& path) {
+  Recorder recorder(scenario.scope,2);
+  assert(publish(recorder,1,101));
+  std::atomic<bool> stopped{true};
+  auto stale=scenario;
+  ++stale.scope.generation;
+  std::thread worker([&] {
+    assert(archive_owner_v1(path,stale,recorder,stopped,Codec{}).status==Status::Invalid);
+    assert(!std::filesystem::exists(path));
+    // Keep this thread alive so a reused thread id cannot mask a leaked binding.
+    std::thread retry([&] {
+      const auto result=archive_owner_v1(path,scenario,recorder,stopped,Codec{});
+      assert(result.seal && result.seal->cut.attempted==1);
+      const auto rows=load_owner_archive_v1<U,U>(path,scenario,*result.seal,Codec{});
+      assert(rows && rows->size()==1 && rows->front().ordinal==1);
+    });
+    retry.join();
+  });
+  worker.join();
+}
+
 void damaged(const Path& path) {
   Recorder recorder(scenario.scope,8);
   for (U i=1;i<=8;++i) assert(publish(recorder,i,100+i));
@@ -291,6 +312,7 @@ int main() {
   exercise(dir/"good",false);
   exercise(dir/"full",true);
   interrupted(dir);
+  rejected_scope_preserves_queue(dir/"retry");
   damaged(dir/"damaged");
   faults(dir);
   std::filesystem::remove_all(dir);
