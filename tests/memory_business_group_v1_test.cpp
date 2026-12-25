@@ -10,7 +10,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
+#include <gtrader/execution_projection/system_config_v1.hpp>
 #include <chrono>
+#include <cstdio>
+#include <algorithm>
 #include <semaphore>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -622,6 +625,116 @@ void rolling(const Path& dir) {
   assert(group->finish());
 }
 
+// An independent producer publishes actual input timestamps, with no
+// dependency on the owner, simulated counter, archive or completion count.
+void daily_capacity(const Path& dir,std::uint64_t rate) {
+  using U=std::uint64_t;
+  using Clock=std::chrono::steady_clock;
+  constexpr U count=200000,depth=32,second=1000000000;
+  const auto cfg=SystemConfigV1::load(GTRADER_SYSTEM_CONFIG);
+  assert(cfg && cfg->daily_order_slots==500000);
+  auto c=config();
+  c.partitions.resize(1);
+  c.active_slots=cfg->daily_order_slots;
+  c.generation_orders=50000;
+  auto& p=c.partitions.front();
+  p.strategy.max_sequence=p.order_capacity=c.active_slots;
+  p.strategy.lots=p.correction_capacity=1;
+  p.strategy.max_age_ns=second*5;
+  p.limit=depth;
+  const auto file=dir/"daily";
+  auto group=Group::start(c,file);
+  assert(group && group->slot_capacity()==500000);
+  std::vector<U> arrivals(count),elapsed(count),input(count),accepted(count);
+  std::array<Fact,depth> pending{};
+  std::atomic<U> ready{};
+  const auto ns=[](auto t) {return U(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());};
+  test::MemoryFixture fixture;
+  {
+    SimulatedCounterV1 venue(p.scope,depth,count,2*count);
+    auto start=Clock::now()+100ms;
+    const auto instant=[&] {return ns(Clock::now()-start);};
+    std::thread producer([&] {
+      for (U i=0;i<count;++i) {
+        const auto target=start+std::chrono::nanoseconds(i*second/rate);
+        std::this_thread::sleep_until(target);
+        arrivals[i]=instant();
+        ready.store(i+1,std::memory_order_release);
+      }
+    });
+    const auto fill=[&](U i) {
+      const auto& order=pending[i%depth];
+      Fact report{0,Kind::Fill,order.plan,i+1,i+2,700000+i,900000+i,0,1,99};
+      auto lane=group->find_order(order.plan.order_id);
+      assert(lane && venue.record(p.scope,report) &&
+          group->report(*lane,p.scope,report,instant()+1)==Step::Reported);
+    };
+    test::owner_allocations=test::owner_deallocations=0;
+    test::count_owner_allocations=true;
+    U peak_queue=0;
+    for (U i=0;i<count;++i) {
+      while (ready.load(std::memory_order_acquire)<=i) std::this_thread::yield();
+      peak_queue=std::max(peak_queue,ready.load(std::memory_order_acquire)-i);
+      if (i>=depth) fill(i-depth);
+      auto q=fixture.quote(i+1);
+      q.exchange_time_ns=q.receive_time_ns=arrivals[i]+1;
+      input[i]=instant();
+      assert(group->quote(0,q,input[i]+1,input[i]+1)==Step::Reserved);
+      const auto lane=group->order_lane(0,i);
+      auto& order=pending[i%depth];
+      assert(lane && group->submit(*lane,instant()+1,order)==Step::Submitted &&
+          venue.record(p.scope,order));
+      accepted[i]=instant();
+      elapsed[i]=accepted[i]-arrivals[i];
+    }
+    for (U i=count-depth;i<count;++i) fill(i);
+    test::count_owner_allocations=false;
+    producer.join();
+    assert(!test::owner_allocations && !test::owner_deallocations &&
+        venue.orders().size()==count && venue.facts().size()==count*2 &&
+        venue.position_lots()==std::int64_t(count) && !venue.reserved_lots() &&
+        group->position(10,7,99)==std::int64_t(count) && group->account_reserved(10)==0 &&
+        group->active_count()==0 && group->generation()==c.group.generation+3);
+    std::sort(elapsed.begin(),elapsed.end());
+    const auto peak=[](const auto& values) {
+      U best=0,left=0;
+      for (U right=0;right<values.size();++right) {
+        while (values[right]-values[left]>=1000000000) ++left;
+        best=std::max(best,right-left+1);
+      }
+      return best;
+    };
+    std::printf("orders=%zu slots=%zu depth=32 generations=4 rate=%zu arrival_ns=%zu accepted_ns=%zu "
+                "peak_arrivals=%zu peak_inputs=%zu peak_accepted=%zu peak_queue=%zu "
+                "p50_ns=%zu p99_ns=%zu max_ns=%zu over_1ms=%zu drain_ns=%zu\n",
+        size_t(count),size_t(c.active_slots),size_t(rate),size_t(arrivals.back()),size_t(accepted.back()),
+        size_t(peak(arrivals)),size_t(peak(input)),size_t(peak(accepted)),size_t(peak_queue),
+        size_t(elapsed[count/2]),size_t(elapsed[count*99/100]),size_t(elapsed.back()),
+        size_t(elapsed.end()-std::lower_bound(elapsed.begin(),elapsed.end(),1000000)),
+        size_t(accepted.back()-arrivals.back()));
+    std::fflush(stdout);
+    assert(peak(accepted)>=4000 && accepted.back()<count*second/rate+second);
+  }
+  const auto end=Clock::now();
+  auto seal=group->finish();
+  assert(seal);
+  group.reset();
+  const auto sealed=Clock::now();
+  group=Group::reopen(c,file,*seal,dir/"daily-copy");
+  assert(group && group->position(10,7,99)==std::int64_t(count) &&
+      group->account_reserved(10)==0 && group->generation()==c.group.generation+3);
+  Fact out{};
+  for (U i=0;i<count;++i) {
+    const auto lane=group->order_lane(0,i);
+    assert(lane && group->balance(*lane)->external==1 && !group->active_slot(*lane));
+  }
+  assert(group->submit(0,UINT64_MAX,out)==Step::Replay && out==Fact{});
+  auto second_seal=group->finish();
+  assert(second_seal && second_seal->cut.attempted==seal->cut.attempted);
+  std::printf("verified_rows=%zu seal_ms=%zu replay_and_reseal_ms=%zu\n",
+      size_t(seal->cut.attempted),size_t(ns(sealed-end)/1000000),size_t(ns(Clock::now()-sealed)/1000000));
+}
+
 void restart(const Path& dir) {
   auto c=config();
   int receipt[2]{};
@@ -661,9 +774,15 @@ void restart(const Path& dir) {
 }
 
 }
-int main() {
+int main(int argc,char** argv) {
   char root[]="/tmp/gtrader-group-XXXXXX";
   assert(::mkdtemp(root));
+  if (argc==2 && std::string_view(argv[1])=="--daily-capacity") {
+    daily_capacity(root,4000);
+    std::filesystem::remove_all(root);
+    return 0;
+  }
+  assert(argc==1);
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);
   independent_counters(root);

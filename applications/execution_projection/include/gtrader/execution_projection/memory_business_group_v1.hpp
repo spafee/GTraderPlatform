@@ -33,6 +33,12 @@ struct BusinessGroupConfigV1 {
   crossing::ReferencePriceV1 price;
   // Internal executions are a distinct, independently confirmed stream.
   std::uint64_t internal_producer{},internal_epoch{},internal_session{};
+  // Physical working slots are independent of retained identities.
+  std::uint64_t active_slots{default_daily_order_slots_v1};
+  // Zero selects one generation per pool's worth of admissions.
+  std::uint64_t generation_orders{};
+  // Optional cold resource ceiling. Zero uses physical memory.
+  std::uint64_t memory_budget_bytes{};
   bool operator==(const BusinessGroupConfigV1&) const;
 };
 
@@ -70,6 +76,16 @@ class MemoryBusinessGroupV1 final {
   using Correction=execution::ExecutionCorrectionV2;
   using Evidence=strategy_sim::CommonQuoteSignalEvidenceV1;
   struct Partition;
+  struct Work {
+    contracts::ExecutionIntentV1 intent;
+    MemoryDispatchTimeV1 expiry;
+    Word lane,generation;
+  };
+  std::vector<Work> work_;
+  std::vector<Word> free_;
+  Word admitted_{},window_{},generation_{};
+  struct Fill { Word lane,lots,price; };
+  std::vector<Fill> fills_;
   struct Event;
   struct History;
   struct Writer;
@@ -89,7 +105,6 @@ class MemoryBusinessGroupV1 final {
   std::thread::id owner_=std::this_thread::get_id();
   Word now_{},pair_sequence_{},day_{};
   bool isolated_{},closed_{},stopped_{},recovered_{},reports_only_{},cut_taken_{};
-  std::size_t header_rows_{};
   explicit MemoryBusinessGroupV1(BusinessGroupConfigV1);
   bool initialize();
   bool replay(const History&);
@@ -116,6 +131,12 @@ public:
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   ~MemoryBusinessGroupV1();
+  // An order handle survives reuse of its physical slot and generation change.
+  struct Slot { Word index,generation; };
+  [[nodiscard]] std::optional<Slot> active_slot(Word lane) const;
+  [[nodiscard]] Word generation() const { return on_owner() ? generation_ : 0; }
+  [[nodiscard]] Word active_count() const { return on_owner() ? work_.size()-free_.size() : 0; }
+  [[nodiscard]] Word slot_capacity() const;
   // Strategy indices are stable. Order operations take the returned order lane.
   // The first parent retains the strategy index for compatibility.
   [[nodiscard]] std::optional<Word> order_lane(Word strategy,Word ordinal) const;

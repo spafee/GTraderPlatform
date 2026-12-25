@@ -24,7 +24,8 @@ int main() {
   assert(parse(" daily_order_slots = 750000 # custom\r\n")->daily_order_slots==750000);
   assert(parse("daily_order_slots=1")->daily_order_slots==1);
   assert(parse("daily_order_slots=1000000")->daily_order_slots==1000000);
-  for (auto text:{"daily_order_slots=0","daily_order_slots=-1","daily_order_slots=1000001",
+  assert(parse("daily_order_slots=1000001")->daily_order_slots==1000001);
+  for (auto text:{"daily_order_slots=0","daily_order_slots=-1","daily_order_slots=18446744073709551615",
                   "daily_order_slots=18446744073709551616","daily_order_slots=42x","daily_order_slots=",
                   "daily_order_slots=1\ndaily_order_slots=2","daily_order_slot=10"})
     assert(!parse(text));

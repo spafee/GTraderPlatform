@@ -55,6 +55,8 @@ std::vector<Row> business::header(const BusinessGroupConfigV1& c) {
     put(0x4d424732,c.partitions.size());
     for (const auto& p:c.partitions) put(p.order_capacity);
   }
+  if (c.active_slots!=default_daily_order_slots_v1 || c.generation_orders || c.memory_budget_bytes)
+    put(0x4d424733,c.active_slots,c.generation_orders,c.memory_budget_bytes);
   std::vector<Row> rows;
   for (std::size_t offset=0;offset<words.size();offset+=Codec::width-2) {
     std::array<U,Codec::width> block{words.size(),offset};
@@ -125,10 +127,56 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
 }
 
 bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
-  if (path.empty() || writer_->recorder.cut().first_loss) return false;
+  if (path.empty()) return false;
   auto& w=*writer_;
   w.thread=std::thread([&w,path,scope=history_->config.group,io] {
-    w.result=runtime::archive_owner_v1(path,manifest(scope),w.recorder,w.stop,Codec{},io);
+    using Poll=runtime::detail::ArchivePollV1;
+    using Record=runtime::detail::ArchiveRowV1;
+    U cursor=0;
+    const auto row=[&](U i)->const Row& {
+      return i<w.pins.size() ? w.pins[i] : w.first[i-w.pins.size()];
+    };
+    const auto render=[&](Record& out,U i) {
+      const auto& src=row(i);
+      const auto& input=src.input;
+      const bool pin=i<w.pins.size();
+      out.ordinal=i+1;
+      out.event={i+1,scope.tenant,scope.partition,scope.generation,i+1,
+                 pin ? 0 : input[1]+1,pin ? 0 : input[0],1};
+      out.source_ns=out.owner_ns=pin ? 0 : input[2];
+      auto words=Codec{}.encode(input,src.result);
+      out.payload.assign(words.begin(),words.end());
+    };
+    try {
+      // Read only published rows via their stable addresses. The owner
+      // never touches a published row or waits for this worker.
+      auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
+          [&](Record& out,runtime::ReplayCutV1& cut) {
+            const bool done=w.stop.load(std::memory_order_acquire);
+            const U count=w.pins.size()+w.published.load(std::memory_order_acquire);
+            if (cursor==count) {
+              if (!done) return Poll::Empty;
+              cut={scope,count,0};
+              return Poll::Finished;
+            }
+            render(out,cursor++);
+            return Poll::Row;
+          },io);
+      if (!result.seal) { w.result=result; return; }
+      Record expected;
+      U verified=0;
+      if (runtime::detail::read_archive_v1(path,*result.seal,Codec::width,[&](const Record& got){
+        if (verified==cursor) return false;
+        render(expected,verified++);
+        const auto& e=got.event;
+        return got.ordinal==expected.ordinal && got.source_ns==expected.source_ns &&
+            got.owner_ns==expected.owner_ns && e.valid() && e.tenant_id==scope.tenant &&
+            e.partition_key==scope.partition && e.event_id==verified &&
+            e.producer_sequence==verified && e.producer_id==scope.generation &&
+            e.correlation_id==expected.event.correlation_id &&
+            e.causation_id==expected.event.causation_id && got.payload==expected.payload;
+      }) && verified==cursor) w.result=result;
+    } catch (...) { w.result.status=runtime::ArchiveStatusV1::Unknown; }
   });
   return true;
 }
@@ -158,28 +206,31 @@ std::optional<runtime::ReplaySealV1> Group::finish() {
 
 std::shared_ptr<Group::History> Group::load(const BusinessGroupConfigV1& config,
     const std::filesystem::path& path,const runtime::ReplaySealV1& seal) {
-  if (runtime::HotPathIoScopeV1::active() || config.partitions.size()>262144 ||
-      config.policy.permitted_pairs.size()>1024) return {};
+  Budget budget;
+  if (runtime::HotPathIoScopeV1::active() || !budget.compute(config) ||
+      seal.manifest!=manifest(config.group)) return {};
   const auto pins=header(config);
-  if (seal.cut.attempted>262144+pins.size()) return {};
-  const auto stored=runtime::load_owner_archive_v1<Input,Result>(
-      path,manifest(config.group),seal,Codec{});
-  if (!stored) return {};
-  if (stored->size()<pins.size()) return {};
+  if (seal.cut.attempted<pins.size() || seal.cut.attempted-pins.size()>budget.events) return {};
   auto data=std::make_shared<History>(config);
-  for (std::size_t n=0;n<stored->size();++n) {
-    const auto& r=(*stored)[n];
-    if (r.event.event_id!=n+1 || r.event.producer_sequence!=n+1 ||
-        r.event.producer_id!=config.group.generation || r.source_ns!=r.owner_ns) return {};
+  data->rows.reserve(seal.cut.attempted-pins.size());
+  U n=0;
+  if (!runtime::detail::read_archive_v1(path,seal,Codec::width,[&](const auto& r) {
+    Row row{};
+    if (!Codec{}.decode(r.payload,row.input,row.result) ||
+        r.ordinal!=n+1 || !r.event.valid() || r.event.tenant_id!=config.group.tenant ||
+        r.event.partition_key!=config.group.partition ||
+        r.event.event_id!=n+1 || r.event.producer_sequence!=n+1 ||
+        r.event.producer_id!=config.group.generation || r.source_ns!=r.owner_ns) return false;
     if (n<pins.size()) {
-      if (r.input!=pins[n].input || r.expected!=pins[n].result || r.event.correlation_id ||
-          r.event.causation_id || r.owner_ns) return {};
+      if (row!=pins[n] || r.event.correlation_id || r.event.causation_id || r.owner_ns) return false;
     } else {
-      if (r.event.correlation_id!=r.input[1]+1 || r.event.causation_id!=r.input[0] ||
-          r.owner_ns!=r.input[2]) return {};
-      data->rows.push_back({r.input,r.expected});
+      if (r.event.correlation_id!=row.input[1]+1 || r.event.causation_id!=row.input[0] ||
+          r.owner_ns!=row.input[2]) return false;
+      data->rows.push_back(row);
     }
-  }
+    ++n;
+    return true;
+  }) || n!=seal.cut.attempted) return {};
   return data;
 }
 
