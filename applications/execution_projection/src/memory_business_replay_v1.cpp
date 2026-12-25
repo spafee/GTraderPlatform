@@ -2,6 +2,7 @@
 #include "counter_cash_v1.hpp"
 #include <algorithm>
 #include <map>
+#include <numeric>
 #include <gtrader/gateway_sim/simulated_fill_v1.hpp>
 
 namespace gtrader::execution_projection {
@@ -182,8 +183,18 @@ struct Replay::Domain {
 Replay::Replay():domain_(std::make_unique<Domain>()) {}
 Replay::~Replay()=default;
 
+std::shared_ptr<const void> Replay::BudgetPool::reserve(Word bytes) const {
+  if (!bytes || runtime::HotPathIoScopeV1::active()) return {};
+  auto left=available();
+  do {
+    if (bytes>left) return {};
+  } while (!free_->compare_exchange_weak(left,left-bytes));
+  // shared_ptr invokes this deleter even if allocating its control block fails.
+  return {free_.get(),[credit=free_,bytes](auto*) { credit->fetch_add(bytes); }};
+}
+
 std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
-    const std::filesystem::path& path,const runtime::ReplaySealV1& seal) try {
+    const std::filesystem::path& path,const runtime::ReplaySealV1& seal,const BudgetPool* pool) try {
   if (runtime::HotPathIoScopeV1::active()) return {};
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group)) return {};
@@ -192,6 +203,10 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   constexpr U cursor_bytes=640;
   const auto spare=budget.ceiling-budget.bytes;
   if (seal.cut.attempted>spare/cursor_bytes) return {};
+  std::shared_ptr<const void> reservation;
+  if (pool) {
+    if (!config.memory_budget_bytes || !(reservation=pool->reserve(config.memory_budget_bytes))) return {};
+  }
   auto original=std::unique_ptr<Group>(new Group(config));
   if (!original->restore(path,seal,nullptr) || original->history_->rows.empty()) return {};
   auto result=std::unique_ptr<Replay>(new Replay);
@@ -202,6 +217,7 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   // The forward replay keeps its own writable tail for resume_reports.
   original->history_->rows.freeze();
   original->history_->rows.retire(original->history_->rows.size());
+  original->history_->recovery_reservation=reservation;
   d.source=original->history_;
   original.reset();
   const auto& image=d.source->rows;
@@ -221,6 +237,7 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   if (d.timeline->difference()) return {};
   d.owner.reset(new Group(config));
   if (!d.owner->initialize()) return {};
+  d.owner->history_->recovery_reservation=reservation;
   d.filled.resize(d.owner->reserved_.size());
   return result;
 } catch (...) { return {}; }
@@ -456,6 +473,89 @@ Replay::settlement_lines() const try {
   }
   return lines;
 } catch (const std::bad_alloc&) { return {}; }
+
+std::optional<Group::Word> Replay::turnover(Word ticks,const contracts::InstrumentV1& i,
+                                             const contracts::CurrencyV1& currency) noexcept {
+  if (!i.valid() || !currency.valid() || i.quote_currency_id!=currency.id) return {};
+  if (!ticks) return 0;
+  std::array factors{ticks,Word(i.price_tick.coefficient),Word(i.lot_size.coefficient),
+                     Word(i.contract_multiplier.coefficient)};
+  const int scale=i.price_tick.scale+i.lot_size.scale+i.contract_multiplier.scale-currency.minor_units;
+  // Cancel decimal denominators before multiplying, even across factors.
+  for (int n=0;n<scale;++n) {
+    Word divisor=10;
+    for (auto& factor:factors) {
+      const auto common=std::gcd(divisor,factor);
+      factor/=common;
+      divisor/=common;
+    }
+    if (divisor!=1) return {};
+  }
+  Word result=1;
+  for (auto factor:factors) {
+    if (result>UINT64_MAX/factor) return {};
+    result*=factor;
+  }
+  for (int n=scale;n<0;++n) {
+    if (result>UINT64_MAX/10) return {};
+    result*=10;
+  }
+  return result;
+}
+
+Group::Word Replay::projection_scratch() const noexcept {
+  // Reconciliation uses a pending count, order bitmap and lane totals
+  // even when most slots have never been issued.
+  if (!domain_->owner->on_owner()) return UINT64_MAX;
+  const auto n=domain_->owner->lanes_.size();
+  return n>UINT64_MAX/64 ? UINT64_MAX : n*64;
+}
+
+std::unique_ptr<const Replay::Projection> Replay::project(Word consumer,
+    const std::filesystem::path& local,const Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers) const try {
+  auto cut=ordered_handoff(consumer,2,local,proof,receivers,HandoffOrder::Identity);
+  if (!cut) return {};
+  auto result=std::make_unique<Projection>();
+  result->ingress.reserve(proof.receivers.size());
+  // Histories have immutable cuts. Sort indices, not the histories.
+  std::vector<Word> indices(proof.receivers.size());
+  std::iota(indices.begin(),indices.end(),Word{});
+  std::ranges::sort(indices,{},[&](Word index) {
+    return receiver_identity(proof.receivers[index].cut.scope);
+  });
+  for (auto i:indices) result->ingress.push_back(proof.receivers[i]);
+  const auto& owner=*domain_->owner;
+  struct Totals { const AccountCut* account{}; Word filled{},working{},gross{}; };
+  std::vector<Totals> totals(cut->accounts.size());
+  for (const auto& a:cut->accounts) totals[*owner.accounts_.find({a.terms.account})].account=&a;
+  result->amounts.reserve(cut->orders.size());
+  for (const auto& o:cut->orders) {
+    const auto lane=owner.find_order(o.order);
+    if (!lane) return {};
+    const auto& reference=owner.lanes_[*lane]->cfg.reference;
+    const auto gross=turnover(o.balance.notional_ticks,reference.instrument,reference.currency);
+    auto& t=totals[*owner.accounts_.find({o.account})];
+    const auto& a=*t.account;
+    if (!gross || *gross>UINT64_MAX-t.gross || o.balance.internal>UINT64_MAX-o.balance.external)
+      return {};
+    const auto filled=o.balance.internal+o.balance.external;
+    const auto working=o.balance.reserved;
+    if (filled>a.cash.filled_lots-t.filled || working>a.cash.working_lots-t.working) return {};
+    t.filled+=filled;
+    t.working+=working;
+    t.gross+=*gross;
+    // Account reconciliation already bounded aggregate products by funding.
+    const auto& f=a.terms;
+    result->amounts.push_back({o.order,o.account,f.currency.id,*gross,filled*f.fee_per_lot,
+        filled*f.margin_per_lot,working*f.margin_per_lot,working*f.fee_per_lot});
+  }
+  for (const auto& t:totals)
+    if (t.filled!=t.account->cash.filled_lots || t.working!=t.account->cash.working_lots) return {};
+  result->cut=std::move(cut);
+  return result;
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
 
 std::unique_ptr<const Replay::JointHandoff> Replay::handoff(
     Word consumer,Word version,const std::filesystem::path& local,

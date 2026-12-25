@@ -2,6 +2,7 @@
 
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
+#include <functional>
 
 namespace gtrader::execution_projection {
 
@@ -34,10 +35,24 @@ public:
     virtual std::optional<Receipt> lookup(const Key&)=0;
   };
 
+  // Trusted independent published tip, not derived from the local replay.
+  // Return no seal when the source is unavailable or has an unresolved gap.
+  using Latest=std::function<std::optional<runtime::ReplaySealV1>()>;
+  [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare_current(
+      const Replay&,Word consumer,const std::filesystem::path& local,
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      Latest,const Replay::BudgetPool&,Word max_payload_bytes,
+      const MemorySettlementDeliveryV1* previous=nullptr);
+  // Rebuild the exact historical format 2 receipt for lookup only.
+  [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare_lookup(
+      const Replay&,Word consumer,const std::filesystem::path& local,
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      const Replay::BudgetPool&,Word max_payload_bytes);
+  [[nodiscard]] const Replay::Projection* projection() const noexcept { return projection_.get(); }
   [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare(
       const Replay&,Word consumer,Word version,const std::filesystem::path& local,
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
-      Word max_retained_payload_bytes=UINT64_MAX);
+      Word max_retained_payload_bytes=UINT64_MAX,Latest latest={});
   // Exact historical evidence order, for independent lookup only.
   // Once confirmed this snapshot can anchor the next ordered delivery.
   [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare_legacy_lookup(
@@ -46,7 +61,7 @@ public:
       Word max_retained_payload_bytes=UINT64_MAX);
   [[nodiscard]] std::unique_ptr<MemorySettlementDeliveryV1> prepare_next(
       const Replay&,const std::filesystem::path& local,const Replay::Reconciliation&,
-      std::span<FencedCounterV1* const>) const;
+      std::span<FencedCounterV1* const>,Latest latest={}) const;
   MemorySettlementDeliveryV1(const MemorySettlementDeliveryV1&)=delete;
   [[nodiscard]] const Key& key() const noexcept { return candidate_->key; }
   // Logical receipt bytes only. The next delivery shares this receipt
@@ -69,7 +84,18 @@ private:
       const Replay&,Word consumer,Word version,const std::filesystem::path& local,
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
       Word max_retained_payload_bytes,Replay::HandoffOrder);
-  MemorySettlementDeliveryV1(const Replay::JointHandoff&,Word max_bytes);
+  MemorySettlementDeliveryV1(const Replay::JointHandoff&,Word max_bytes,
+      const Replay::Projection* projection=nullptr);
+  bool continues(const Replay&,const Replay::Reconciliation&) const;
+  bool current() const noexcept;
+  std::shared_ptr<const void> reservation_,prior_reservation_;
+  std::unique_ptr<const Replay::Projection> projection_;
+  runtime::ReplaySealV1 origin_;
+  Latest latest_;
+  static std::unique_ptr<MemorySettlementDeliveryV1> projected(
+      const Replay&,Word,const std::filesystem::path&,const Replay::Reconciliation&,
+      std::span<FencedCounterV1* const>,Latest,const Replay::BudgetPool&,Word,
+      const MemorySettlementDeliveryV1*);
   Word max_bytes_;
   std::shared_ptr<Receipt> candidate_;
   std::shared_ptr<const Receipt> prior_;
