@@ -267,16 +267,14 @@ runtime::QueueStatusV1 Group::poll_quote(Word strategy,QuoteInbox& inbox,std::si
   auto status=inbox.front().status;
   if (status!=Status::Empty || !spins) return status;
   warm_next(strategy);
-  for (std::size_t n=0;n<spins;++n) {
-    status=inbox.front().status;
-    if (status!=Status::Empty) break;
+  // Check the consumer binding only at the boundaries. Between checks,
+  // touch only the head/tail cache lines and leave published slots alone.
+  for (std::size_t n=0;n<spins && !inbox.pending();++n) {
 #if defined(__x86_64__)
     __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    __asm__ volatile("yield");
 #endif
   }
-  return status;
+  return inbox.front().status;
 }
 
 void Group::warm_next(Word strategy) noexcept {

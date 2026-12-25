@@ -756,8 +756,9 @@ void fill_pool(const Path& dir) {
 // Dedicated cores for the timed run only. No privileged real-time policy.
 void configure_latency_thread(int index) {
 #if defined(__APPLE__)
-  const int rc=pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
-  std::printf("thread=%d qos_result=%d\n",index,rc);
+  const auto qos=index ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE;
+  const int rc=pthread_set_qos_class_self_np(qos,0);
+  std::printf("thread=%d qos=%u qos_result=%d\n",index,unsigned(qos),rc);
 #elif defined(__linux__)
   cpu_set_t allowed;
   if (sched_getaffinity(0,sizeof(allowed),&allowed) || CPU_COUNT(&allowed)<3) {
@@ -777,14 +778,6 @@ void configure_latency_thread(int index) {
   (void)index;
 #endif
 }
-inline void relax_cpu() {
-#if defined(__x86_64__)
-  __builtin_ia32_pause();
-#elif defined(__aarch64__)
-  __asm__ volatile("yield");
-#endif
-}
-
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
 bool daily_capacity(const Path& dir,std::uint64_t rate) {
@@ -829,8 +822,14 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
         auto q=fixture.quote(i+1);
         scheduled[i]=i*second/rate;
         const auto target=start+std::chrono::nanoseconds(scheduled[i]);
+#if defined(__linux__)
         std::this_thread::sleep_until(target-100us);
-        while (Clock::now()<target) relax_cpu();
+#endif
+        while (Clock::now()<target) {
+#if defined(__x86_64__)
+          __builtin_ia32_pause();
+#endif
+        }
         arrivals[i]=instant();
         q.exchange_time_ns=q.receive_time_ns=arrivals[i]+1;
         assert(inbox.try_emplace(q)==Status::Ok);
@@ -849,7 +848,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     U peak_queue=0;
     for (U i=0;i<count;++i) {
       Status status;
-      do { status=group->poll_quote(0,inbox,4096); } while (status==Status::Empty);
+      do { status=group->poll_quote(0,inbox,512); } while (status==Status::Empty);
       assert(status==Status::Ok);
       peak_queue=std::max(peak_queue,U(inbox.pending()));
       const auto tick=inbox.try_take();
