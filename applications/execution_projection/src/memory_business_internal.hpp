@@ -15,7 +15,7 @@ struct Row {
 };
 std::vector<Row> header(const BusinessGroupConfigV1&);
 struct Budget {
-  U slots{},quotes{},fills{},corrections{},reports{},events{},bytes{};
+  U slots{},quotes{},fills{},corrections{},reports{},events{},bytes{},ceiling{};
   bool compute(const BusinessGroupConfigV1&);
 };
 struct Codec {

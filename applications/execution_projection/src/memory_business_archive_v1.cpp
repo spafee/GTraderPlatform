@@ -55,8 +55,8 @@ std::vector<Row> business::header(const BusinessGroupConfigV1& c) {
     put(0x4d424732,c.partitions.size());
     for (const auto& p:c.partitions) put(p.order_capacity);
   }
-  if (c.active_slots!=default_daily_order_slots_v1 || c.generation_orders || c.memory_budget_bytes)
-    put(0x4d424733,c.active_slots,c.generation_orders,c.memory_budget_bytes);
+  if (c.active_slots!=default_daily_order_slots_v1 || c.generation_orders)
+    put(0x4d424733,c.active_slots,c.generation_orders);
   std::vector<Row> rows;
   for (std::size_t offset=0;offset<words.size();offset+=Codec::width-2) {
     std::array<U,Codec::width> block{words.size(),offset};
@@ -182,17 +182,19 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
 }
 
 std::unique_ptr<Group> Group::start(BusinessGroupConfigV1 config,
-    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) try {
   if (runtime::HotPathIoScopeV1::active()) return {};
   auto g=std::unique_ptr<Group>(new Group(std::move(config)));
   if (!g->initialize() || !g->start_writer(path,io)) return {};
   return g;
-}
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+  catch (const std::system_error&) { return {}; }
 
 std::optional<Group::Cut> Group::checkpoint() {
   if (!on_owner() || isolated_ || runtime::HotPathIoScopeV1::active() ||
       history_->rows.empty() || reports_only_ || cut_taken_) return {};
-  Cut cut(std::make_shared<const History>(*history_));
+  Cut cut(history_);
   stopped_=cut_taken_=true;
   return cut;
 }
@@ -204,15 +206,22 @@ std::optional<runtime::ReplaySealV1> Group::finish() {
   return isolated_ ? std::nullopt : writer_->result.seal;
 }
 
-std::shared_ptr<Group::History> Group::load(const BusinessGroupConfigV1& config,
-    const std::filesystem::path& path,const runtime::ReplaySealV1& seal) {
+bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
+                    const History* evidence) {
+  const auto& config=history_->config;
   Budget budget;
-  if (runtime::HotPathIoScopeV1::active() || !budget.compute(config) ||
-      seal.manifest!=manifest(config.group)) return {};
-  const auto pins=header(config);
-  if (seal.cut.attempted<pins.size() || seal.cut.attempted-pins.size()>budget.events) return {};
-  auto data=std::make_shared<History>(config);
-  data->rows.reserve(seal.cut.attempted-pins.size());
+  if (!budget.compute(config) || seal.manifest!=manifest(config.group) ||
+      (evidence && evidence->rows.size()>(budget.ceiling-budget.bytes)/sizeof(Row))) return false;
+  if (!initialize()) return false;
+  const auto& pins=writer_->pins;
+  if (seal.cut.attempted<pins.size() || seal.cut.attempted-pins.size()>budget.events ||
+      (evidence && seal.cut.attempted-pins.size()>evidence->rows.size())) return false;
+  const auto replay=[&](const Row& row) {
+    const auto old=history_->rows.size();
+    // Replay is private. Never deliver a historical request to the counter.
+    (void)turn(Event::decode(row.input));
+    return history_->rows.size()==old+1 && history_->rows.back()==row;
+  };
   U n=0;
   if (!runtime::detail::read_archive_v1(path,seal,Codec::width,[&](const auto& r) {
     Row row{};
@@ -225,22 +234,15 @@ std::shared_ptr<Group::History> Group::load(const BusinessGroupConfigV1& config,
       if (row!=pins[n] || r.event.correlation_id || r.event.causation_id || r.owner_ns) return false;
     } else {
       if (r.event.correlation_id!=row.input[1]+1 || r.event.causation_id!=row.input[0] ||
-          r.owner_ns!=row.input[2]) return false;
-      data->rows.push_back(row);
+          r.owner_ns!=row.input[2] || (evidence && evidence->rows[n-pins.size()]!=row) ||
+          !replay(row)) return false;
     }
     ++n;
     return true;
-  }) || n!=seal.cut.attempted) return {};
-  return data;
-}
-
-bool Group::replay(const History& independent) {
-  if (!initialize()) return false;
-  for (const auto& row:independent.rows) {
-    const auto n=history_->rows.size();
-    // Outputs are observations only. Never deliver from a recovered turn.
-    (void)turn(Event::decode(row.input));
-    if (history_->rows.size()!=n+1 || history_->rows.back()!=row) return false;
+  }) || n!=seal.cut.attempted) return false;
+  if (evidence) {
+    for (U k=n-pins.size();k<evidence->rows.size();++k)
+      if (!replay(evidence->rows[k])) return false;
   }
   recovered_=true;
   return true;
@@ -248,26 +250,26 @@ bool Group::replay(const History& independent) {
 
 std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
     const Cut& evidence,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
-    const std::filesystem::path& next) {
+    const std::filesystem::path& next) try {
   if (runtime::HotPathIoScopeV1::active() || next.empty() || !evidence.rows_ ||
       config!=evidence.rows_->config || evidence.consumed_->load()) return {};
-  auto stored=load(config,prefix,seal);
-  if (!stored || stored->rows.size()>evidence.rows_->rows.size() ||
-      !std::equal(stored->rows.begin(),stored->rows.end(),evidence.rows_->rows.begin())) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (!group->replay(*evidence.rows_) || evidence.consumed_->exchange(true) ||
+  if (!group->restore(prefix,seal,evidence.rows_.get()) || evidence.consumed_->exchange(true) ||
       !group->start_writer(next,{})) return {};
   return group;
-}
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+  catch (const std::system_error&) { return {}; }
 
 std::unique_ptr<Group> Group::reopen(const BusinessGroupConfigV1& config,
     const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
-    const std::filesystem::path& next) {
-  auto verified=load(config,prefix,seal);
-  if (!verified) return {};
+    const std::filesystem::path& next) try {
+  if (runtime::HotPathIoScopeV1::active() || next.empty()) return {};
   auto group=std::unique_ptr<Group>(new Group(config));
-  if (!group->replay(*verified) || !group->start_writer(next,{})) return {};
+  if (!group->restore(prefix,seal,nullptr) || !group->start_writer(next,{})) return {};
   group->reports_only_=true;
   return group;
-}
+} catch (const std::bad_alloc&) { return {}; }
+  catch (const std::length_error&) { return {}; }
+  catch (const std::system_error&) { return {}; }
 } // namespace gtrader::execution_projection

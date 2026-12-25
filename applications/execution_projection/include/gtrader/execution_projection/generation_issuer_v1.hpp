@@ -79,8 +79,8 @@ public:
     std::vector<Word> working;
     bool operator==(const Checkpoint&) const=default;
   };
-  static constexpr std::size_t max_working=8;
 private:
+  std::size_t max_working{};
   const Evidence evidence_;
   std::optional<Fence> log_;
   Word segment_{};
@@ -129,6 +129,8 @@ private:
                  p.first_plan,p.first_intent,p.first_order,p.first_reservation,p.first_submit,
                  p.first_fill,Word(p.limit_ticks),Word(p.fill_ticks)})
       key+=" "+std::to_string(v);
+    if (p.working_capacity!=default_daily_order_slots_v1)
+      key+=" working "+std::to_string(p.working_capacity);
     if (p.opening.cut_id) {
       key+=" overnight-2";
       for (Word v:{p.opening.cut_id,p.opening.previous_day,p.opening.position,p.opening.reserved,
@@ -320,7 +322,10 @@ public:
     // Reserve disjoint event IDs for accepted orders before any grant.
     if (evidence!=Evidence::Archive && (!p.limit || p.first_fill>UINT64_MAX-p.event_span() ||
         p.first_fill+p.event_span()>UINT64_MAX-(p.event_span()-1))) return;
-    working_.reserve(max_working);
+    if (!p.working_capacity || !p.slots || !p.limit) return;
+    max_working=std::min(p.working_capacity,1+(p.limit-1)/p.slots);
+    if (max_working>working_.max_size()) return;
+    try { working_.reserve(max_working); } catch (const std::bad_alloc&) { return; }
     if ((mode!=Open::Bootstrap && mode!=Open::Continue && mode!=Open::Takeover) ||
         !manager || (mode==Open::Bootstrap && cp) || (mode==Open::Continue && !cp) ||
         ((mode==Open::Takeover)!=(expected!=0)) || (cp && !restore_cut(*cp))) return;

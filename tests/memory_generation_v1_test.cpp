@@ -543,18 +543,19 @@ void delivered_windows() {
   assert(std::filesystem::file_size(log)==damaged);
   std::filesystem::remove_all(root);
 }
-// The ninth working order cannot force the live table to grow. Closing a
+// The seventeenth working order cannot force the live table to grow. Closing a
 // non-head entry restores exactly one free slot, without refunding its cost.
 void working_limit() {
   char directory[]="/tmp/gt-issuer-limit-XXXXXX";
   assert(::mkdtemp(directory));
   const Path root(directory),log=root/"issuer";
-  const Supervisor::Policy policy{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
-      9,1,99,10,1,86,100,902,802,301,1000000,100,99};
+  Supervisor::Policy policy{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      17,1,187,10,1,86,100,902,802,301,1000000,100,99};
+  policy.working_capacity=16;
   quota(root/"uncapped",policy.scope,false);
   Issuer issuer(log,policy,Open::Bootstrap,0,7);
   std::vector<Window> windows;
-  for (Word i=0;i<Issuer::max_working;++i) {
+  for (Word i=0;i<policy.working_capacity;++i) {
     const auto w=issuer.issue();
     assert(w);
     windows.push_back(*w);
@@ -565,23 +566,23 @@ void working_limit() {
       MemorySidecarV1 out(file,w->scope,Mode::CreateNew);
       assert(out.append(rows.front()));
     }
-    assert(issuer.reconcile({*w,0,99-11*(i+1),i+1,true,true},true,rows,file));
+    assert(issuer.reconcile({*w,0,187-11*(i+1),i+1,true,true},true,rows,file));
   }
   const auto revision=issuer.revision();
   const auto earlier_size=std::filesystem::file_size(log);
   Issuer next(log,policy,Open::Takeover,revision,8);
-  assert(next.ready() && next.available()==11 && next.reserved()==8 && !next.issue());
+  assert(next.ready() && next.available()==11 && next.reserved()==16 && !next.issue());
   const auto& w=windows[4];
   auto rows=observed(w);
   {
     MemorySidecarV1 out(root/"4",w.scope,Mode::RecoverExisting);
     assert(out.append(rows.back()));
   }
-  assert(next.close_working({w,1,11,7,true,true},rows,root/"4"));
+  assert(next.close_working({w,1,11,15,true,true},rows,root/"4"));
   const auto last=next.issue();
-  assert(last && last->base==8 && !next.available());
+  assert(last && last->base==16 && !next.available());
   Issuer recovered(log,policy,Open::Takeover,revision+2,9);
-  assert(recovered.ready() && !recovered.issue() && recovered.reserved()==7 &&
+  assert(recovered.ready() && !recovered.issue() && recovered.reserved()==15 &&
          recovered.position()==1 && recovered.available()==0);
   // Even a correctly framed older local prefix conflicts with a surviving
   // independent revision. The log is disposable and never used for trading.

@@ -14,7 +14,6 @@ using Side=contracts::Side;
 
 bool BusinessGroupConfigV1::operator==(const BusinessGroupConfigV1& o) const {
   return active_slots==o.active_slots && generation_orders==o.generation_orders &&
-      memory_budget_bytes==o.memory_budget_bytes &&
       group==o.group && partitions==o.partitions && policy.version==o.policy.version &&
       std::ranges::equal(policy.permitted_pairs,o.policy.permitted_pairs,[](const auto& a,const auto& b){
         return a.tenant_id==b.tenant_id && a.account_a==b.account_a && a.account_b==b.account_b &&
@@ -27,7 +26,7 @@ bool BusinessGroupConfigV1::operator==(const BusinessGroupConfigV1& o) const {
 }
 
 Group::MemoryBusinessGroupV1(BusinessGroupConfigV1 c)
-    :history_(std::make_unique<History>(std::move(c))) {}
+    :history_(std::make_shared<History>(std::move(c))) {}
 Group::~MemoryBusinessGroupV1()=default;
 
 // Checked product-and-sum before any size-dependent allocation. Include
@@ -61,11 +60,9 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
       !add(bytes,c.policy.permitted_pairs.size(),128)) return false;
   const U window=c.generation_orders ? c.generation_orders : c.active_slots;
   if ((slots-1)/window>UINT64_MAX-c.group.generation) return false;
-  U ceiling=c.memory_budget_bytes;
-  if (!ceiling) {
-    const auto pages=::sysconf(_SC_PHYS_PAGES),size=::sysconf(_SC_PAGESIZE);
-    if (pages<=0 || size<=0 || !add(ceiling,pages,size)) return false;
-  }
+  const auto pages=::sysconf(_SC_PHYS_PAGES),size=::sysconf(_SC_PAGESIZE);
+  if (pages<=0 || size<=0 || !add(ceiling,pages,size)) return false;
+  if (c.memory_budget_bytes) ceiling=std::min(ceiling,c.memory_budget_bytes);
   return bytes<=ceiling;
 }
 
@@ -76,6 +73,7 @@ bool Group::initialize() {
   if (!budget.compute(c)) return false;
   generation_=c.group.generation;
   window_=c.generation_orders ? c.generation_orders : c.active_slots;
+  segments_.reserve((budget.slots-1)/window_+1);
   work_.reserve(c.active_slots);
   free_.reserve(c.active_slots);
   fills_.reserve(budget.fills);
@@ -198,6 +196,14 @@ bool Group::initialize() {
   return true;
 }
 
+std::optional<Group::Generation> Group::generation_state(Word id) const {
+  if (!on_owner()) return {};
+  const U first=history_->config.group.generation;
+  if (id<first || id-first>=segments_.size()) return {};
+  const auto& segment=segments_[id-first];
+  return Generation{segment.start,segment.admitted,segment.active};
+}
+
 U Group::slot_capacity() const {
   return on_owner() ? history_->config.active_slots : 0;
 }
@@ -279,6 +285,7 @@ Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* 
     return Step::Isolated;
   }
   if (prior && q.sequence<=root.evaluator->seen_count()) return Step::Replay;
+  if (q.sequence>cfg.strategy.max_sequence) return Step::Refused;
   if (root.opened>=(cfg.order_capacity ? cfg.order_capacity : cfg.strategy.max_sequence))
     return Step::Refused;
   return turn(e);
@@ -356,6 +363,9 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
       return false;
     if (l.slot!=UINT64_MAX && !b->reserved) {
       if (work_[l.slot].lane!=i) return false;
+      auto& segment=segments_[work_[l.slot].generation-history_->config.group.generation];
+      if (!segment.active) return false;
+      --segment.active;
       work_[l.slot].lane=UINT64_MAX;
       free_.push_back(l.slot);
       l.slot=UINT64_MAX;
@@ -464,8 +474,12 @@ Step Group::transition(const Event& e,Fact& out) {
   if (prepared.status()!=RiskOmsStatusV1::Ready || !prepared.prospective_token() ||
       l.oms.apply(prepared).status!=RiskOmsStatusV1::Applied) return Step::Isolated;
   ++root.opened;
-  generation_=history_->config.group.generation+admitted_/window_;
-  ++admitted_;
+  if (segments_.empty() || segments_.back().admitted==window_) {
+    generation_=history_->config.group.generation+segments_.size();
+    segments_.push_back({history_->rows.size()+1,0,0});
+  }
+  ++segments_.back().admitted;
+  ++segments_.back().active;
   Work work{*decision.intent,expiry,e.lane,generation_};
   work.intent.risk_admission_token=*prepared.prospective_token();
   if (free_.empty()) {

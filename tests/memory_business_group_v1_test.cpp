@@ -591,6 +591,71 @@ void withdrawal(const Path& dir) {
   assert(group->quote(1,f.quote(1),105,105)==Step::Isolated && !group->finish());
 }
 
+void rollover(const Path& dir) {
+  auto c=config();
+  c.partitions.resize(1);
+  auto& p=c.partitions[0];
+  p.limit=32;
+  p.strategy.max_sequence=5;
+  c.active_slots=2;
+  c.generation_orders=2;
+  auto bad=c;
+  bad.memory_budget_bytes=1;
+  assert(!Group::start(bad,dir/"budget"));
+  bad=c;
+  bad.group.generation=UINT64_MAX;
+  assert(!Group::start(bad,dir/"overflow-generation"));
+  bad=c;
+  bad.partitions[0].strategy.max_sequence=UINT64_MAX;
+  assert(!Group::start(bad,dir/"overflow-history"));
+  auto group=Group::start(c,dir/"reuse");
+  test::MemoryFixture f;
+  assert(group && group->slot_capacity()==2);
+  auto generation=c.group.generation;
+  Fact a{},b{},out{};
+  assert(group->quote(0,f.quote(1),105,105)==Step::Reserved);
+  assert(group->submit(0,105,a)==Step::Submitted);
+  const auto original=group->active_slot(0);
+  assert(original && original->generation==generation);
+  assert(group->quote(0,f.quote(2),106,106)==Step::Reserved);
+  auto previous=*group->order_lane(0,1);
+  assert(group->submit(previous,106,b)==Step::Submitted);
+  assert(group->quote(0,f.quote(3),107,107)==Step::Observed && group->active_count()==2);
+  Fact done{0,Kind::Fill,a.plan,1,2,702,501,0,8,99};
+  assert(group->report(0,p.scope,done,107)==Step::Reported && !group->active_slot(0));
+  assert(group->quote(0,f.quote(4),108,108)==Step::Reserved);
+  auto latest=*group->order_lane(0,2);
+  auto current=group->active_slot(latest);
+  assert(current && current->index==original->index && current->generation==generation+1);
+  assert(group->generation_state(generation)->active==1 &&
+         group->generation_state(generation+1)->orders==1);
+  assert(group->submit(0,108,out)==Step::Replay && out==Fact{});
+  assert(group->report(0,p.scope,done,108)==Step::Replay);
+  assert(group->submit(latest,108,out)==Step::Submitted && out.plan!=a.plan);
+  execution::ExecutionCorrectionV2 reverse{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
+      execution::CorrectionKindV2::Reverse,{1,91,7,43,901},{1,90,7,42,702},{}};
+  assert(group->correct(0,reverse,109)==Step::Corrected);
+  assert(group->account_reserved(10)==24 && group->balance(latest)->reserved==8 &&
+      !group->active_slot(0) && group->active_count()==2);
+  assert(group->quote(0,f.quote(5),109,109)==Step::Observed);
+  assert(group->quote(0,f.quote(6),110,110)==Step::Refused);
+  Fact late{0,Kind::Fill,b.plan,2,3,703,502,0,8,99};
+  assert(group->report(previous,p.scope,late,110)==Step::Reported);
+  assert(group->generation_state(generation)->active==0 && group->active_count()==1);
+  assert(group->account_reserved(10)==16 && group->position(10,7,99)==8);
+  auto seal=group->finish();
+  assert(seal);
+  group.reset();
+  bad=c;
+  ++bad.active_slots;
+  assert(!Group::reopen(bad,dir/"reuse",*seal,dir/"wrong-slots"));
+  c.memory_budget_bytes=64*1024*1024;
+  group=Group::reopen(c,dir/"reuse",*seal,dir/"reuse-replay");
+  assert(group && group->generation()==generation+1 && group->active_count()==1 &&
+      group->active_slot(latest)->index==original->index && group->account_reserved(10)==16);
+  assert(group->finish());
+}
+
 void rolling(const Path& dir) {
   auto c=config();
   c.partitions.resize(1);
@@ -625,6 +690,45 @@ void rolling(const Path& dir) {
   assert(group->finish());
 }
 
+void fill_pool(const Path& dir) {
+  using U=std::uint64_t;
+  constexpr U count=500000;
+  auto c=config();
+  c.partitions.resize(1);
+  auto& p=c.partitions.front();
+  p.strategy.max_sequence=count+2;
+  p.strategy.lots=p.correction_capacity=1;
+  p.limit=count+1;
+  test::MemoryFixture f;
+  auto group=Group::start(c,dir/"full");
+  assert(group && group->slot_capacity()==count);
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  for (U n=1;n<=count;++n) {
+    assert(group->quote(0,f.quote(n),104+n,104+n)==Step::Reserved);
+    auto lane=group->order_lane(0,n-1);
+    assert(lane && group->active_slot(*lane)->index==n-1);
+  }
+  assert(group->active_count()==count && group->account_reserved(10)==count);
+  assert(group->quote(0,f.quote(count+1),105+count,105+count)==Step::Observed);
+  assert(group->withdraw(0,105+count)==Step::Withdrawn);
+  assert(group->quote(0,f.quote(count+2),106+count,106+count)==Step::Reserved);
+  const auto next=group->order_lane(0,count);
+  assert(next && *next!=0 && !group->active_slot(0) &&
+      group->active_slot(*next)->index==0 && group->active_count()==count &&
+      group->generation_state(c.group.generation)->active==count-1 &&
+      group->generation_state(c.group.generation+1)->active==1);
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  auto seal=group->finish();
+  assert(seal);
+  group.reset();
+  group=Group::reopen(c,dir/"full",*seal,dir/"full-reopen");
+  assert(group && group->active_count()==count && group->account_reserved(10)==count &&
+      !group->active_slot(0) && group->active_slot(*next)->index==0 && group->finish());
+  std::puts("live=500000 refused_overflow=1 withdrawn=1 reused=1 reopened=500000");
+}
+
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
 void daily_capacity(const Path& dir,std::uint64_t rate) {
@@ -635,7 +739,7 @@ void daily_capacity(const Path& dir,std::uint64_t rate) {
   assert(cfg && cfg->daily_order_slots==500000);
   auto c=config();
   c.partitions.resize(1);
-  c.active_slots=cfg->daily_order_slots;
+  c.configure_slots(*cfg);
   c.generation_orders=50000;
   auto& p=c.partitions.front();
   p.strategy.max_sequence=p.order_capacity=c.active_slots;
@@ -777,6 +881,11 @@ void restart(const Path& dir) {
 int main(int argc,char** argv) {
   char root[]="/tmp/gtrader-group-XXXXXX";
   assert(::mkdtemp(root));
+  if (argc==2 && std::string_view(argv[1])=="--fill-pool") {
+    fill_pool(root);
+    std::filesystem::remove_all(root);
+    return 0;
+  }
   if (argc==2 && std::string_view(argv[1])=="--daily-capacity") {
     daily_capacity(root,4000);
     std::filesystem::remove_all(root);
@@ -790,6 +899,7 @@ int main(int argc,char** argv) {
   same_quote(root);
   withdrawal(root);
   overlap(root);
+  rollover(root);
   rolling(root);
   restart(root);
   scenario(root);
