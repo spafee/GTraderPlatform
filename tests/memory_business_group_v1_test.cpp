@@ -5,6 +5,7 @@
 #include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <fstream>
 #include <gtrader/execution_projection/memory_archive_relay_v1.hpp>
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
@@ -1269,7 +1270,7 @@ void shared_feed_boundaries(const Path& dir) {
   assert(group->quote(0,second,106,106)==Step::Isolated && !group->finish());
 }
 
-// One independently pinned, immutable downstream cut. The offline receiver
+// One independently pinned consumer and source scope. The offline receiver
 // publishes a synced file before returning, never appends economic deltas.
 using Delivery=MemorySettlementDeliveryV1;
 struct TestConsumer final : Delivery::Consumer {
@@ -1281,7 +1282,7 @@ struct TestConsumer final : Delivery::Consumer {
   TestConsumer(Path dir,Delivery::Key key):root(std::move(dir)),expected(key) {}
   std::optional<Delivery::Receipt> lookup(const Delivery::Key& key) override {
     ++queries;
-    if (offline || key!=expected) return {};
+    if (offline || key.scope!=expected.scope || key.consumer!=expected.consumer) return {};
     std::ifstream in(root/"committed",std::ios::binary|std::ios::ate);
     if (!in) return {};
     const auto n=std::streamoff(in.tellg());
@@ -1289,23 +1290,37 @@ struct TestConsumer final : Delivery::Consumer {
     Delivery::Receipt r{expected,std::vector<U>(std::size_t(n)/8)};
     in.seekg(0);
     assert(in.read(reinterpret_cast<char*>(r.committed.data()),n));
+    const auto& v=r.committed;
+    assert(v.size()>=7 && v[0]==1);
+    r.key={v[1],{v[2],v[3],v[4],v[5]},v[6]};
     if (wrong_key) ++r.key.ordinal;
     if (wrong_payload) ++r.committed.back();
     return r;
   }
-  Delivery::Attempt submit(const Delivery::Key& key,std::span<const U> body) override {
+  Delivery::Attempt submit(const Delivery::Receipt& candidate,const Delivery::Receipt* prior) override {
     using A=Delivery::Attempt;
+    const auto& key=candidate.key;
+    const std::span<const U> body=candidate.committed;
     ++submits;
-    if (key!=expected || reject) return A::Rejected;
+    if (key.scope!=expected.scope || key.consumer!=expected.consumer || reject) return A::Rejected;
     if (offline) return A::Unknown;
-    if (auto prior=lookup(key))
-      return std::ranges::equal(prior->committed,body) ? A::Submitted : A::Conflict;
+    struct Guard { int fd; ~Guard() { ::close(fd); } };
+    Guard lock{::open((root/"lock").c_str(),O_RDWR|O_CREAT,0600)};
+    assert(lock.fd>=0 && !::flock(lock.fd,LOCK_EX));
+    if (auto current=lookup(key)) {
+      if (current->key==key)
+        return current->committed==candidate.committed ? A::Submitted : A::Conflict;
+      if (!prior || prior->key!=current->key || prior->committed!=current->committed ||
+          key.ordinal<=current->key.ordinal) return A::Conflict;
+    } else if (prior || key!=expected || std::filesystem::exists(root/"committed")) {
+      return A::Conflict;
+    }
     const auto staged=root/"pending";
     const int fd=::open(staged.c_str(),O_CREAT|O_EXCL|O_WRONLY,0600);
     assert(fd>=0);
     const auto bytes=std::span{reinterpret_cast<const std::uint8_t*>(body.data()),body.size_bytes()};
     assert(runtime::journal_commit_bytes_v1(fd,bytes)==runtime::JournalCommitStatusV1::Durable);
-    assert(!::close(fd) && !::link(staged.c_str(),(root/"committed").c_str()) && !::unlink(staged.c_str()));
+    assert(!::close(fd) && !::rename(staged.c_str(),(root/"committed").c_str()));
     const int dir=::open(root.c_str(),O_RDONLY|O_DIRECTORY);
     assert(dir>=0 && !::fsync(dir) && !::close(dir));
     if (lose_reply) throw 1;
@@ -1484,6 +1499,95 @@ void same_quote(const Path& dir) {
            mismatch->submit_once(restarted)==D::Conflict);
   }
   assert(restarted.submits==2);
+  restarted.wrong_key=restarted.wrong_payload=false;
+  assert(!first_delivery->prepare_next(*replay,dir/"same-quote",closing,ends));
+  // Two independent successors start from the same confirmed receipt.
+  // The second extends a stale base even though its ordinal is larger.
+  auto successor=[&](bool extra,const Delivery* established=nullptr) {
+    const auto path=dir/(established ? "different-history" : extra ? "later-fork" : "next-day");
+    auto restored=Group::reopen(c,dir/"same-quote",*archive,path);
+    assert(restored && restored->close_day(20241129,established ? 119 : 120)==Step::DayClosed);
+    if (extra) assert(restored->revoke(0,121)==Step::Revoked);
+    auto seal=restored->finish();
+    assert(seal);
+    auto image=Replay::open(c,path,*seal);
+    assert(image);
+    image->advance(UINT64_MAX);
+    auto next_proof=closing;
+    next_proof.origin=*seal;
+    next_proof.trading_day=20241129;
+    account.cash.archive_ordinal=seal->cut.attempted;
+    orders[1].balance.revoked=extra;
+    assert(!inspect->prepare_next(*image,path,next_proof,ends));
+    auto result=first_delivery->prepare_next(*image,path,next_proof,ends);
+    assert(result);
+    if (established) {
+      // Same first cut and a longer valid continuation, but its day-close
+      // occurred at a different owner time from the confirmed second cut.
+      assert(!established->prepare_next(*image,path,next_proof,ends));
+    }
+    ++account.terms.opening_balance;
+    ++account.cash.balance;
+    ++account.cash.available;
+    assert(image->reconcile(next_proof).complete);
+    assert(!first_delivery->prepare_next(*image,path,next_proof,ends));
+    --account.terms.opening_balance;
+    --account.cash.balance;
+    --account.cash.available;
+    account.cash.archive_ordinal=ordinal;
+    orders[1].balance.revoked=false;
+    return result;
+  };
+  auto later=successor(true),tomorrow=successor(false);
+  assert(tomorrow->key().ordinal==ordinal+1 && later->key().ordinal==ordinal+2);
+  // Release two processes against the same prior receipt. Each opens its
+  // own lock descriptor. Exactly one can publish, regardless of scheduling.
+  const auto race=dir/"settlement-race";
+  assert(std::filesystem::create_directory(race) &&
+         std::filesystem::copy_file(downstream/"committed",race/"committed"));
+  int gate[2]{};
+  assert(!::pipe(gate));
+  std::array<pid_t,2> writers{};
+  for (unsigned i=0;i<writers.size();++i) {
+    writers[i]=::fork();
+    assert(writers[i]>=0);
+    if (!writers[i]) {
+      ::close(gate[1]);
+      char go{};
+      assert(::read(gate[0],&go,1)==1);
+      TestConsumer external(race,first_delivery->key());
+      auto& candidate=i ? *later : *tomorrow;
+      const auto result=candidate.submit_once(external);
+      if (result==D::Conflict) ::_exit(11);
+      assert(result==D::Unknown && candidate.resolve(external)==D::Confirmed);
+      ::_exit(10);
+    }
+  }
+  ::close(gate[0]);
+  assert(::write(gate[1],"xx",2)==2);
+  ::close(gate[1]);
+  unsigned winners=0;
+  TestConsumer observed(race,first_delivery->key());
+  const auto verify_winner=[&](unsigned i) {
+    int code{};
+    assert(::waitpid(writers[i],&code,0)==writers[i] && WIFEXITED(code));
+    if (WEXITSTATUS(code)==10) {
+      ++winners;
+      const auto stored=observed.lookup(first_delivery->key());
+      assert(stored && stored->key==(i ? later->key() : tomorrow->key()));
+    } else assert(WEXITSTATUS(code)==11);
+  };
+  verify_winner(0);
+  verify_winner(1);
+  assert(winners==1);
+  assert(tomorrow->submit_once(restarted)==D::Unknown && tomorrow->resolve(restarted)==D::Confirmed);
+  assert(successor(true,tomorrow.get()));
+  const auto advanced=runtime::verified_file_cut_v1(downstream/"committed");
+  assert(advanced && advanced!=identity);
+  assert(later->submit_once(restarted)==D::Conflict);
+  auto stale=prepare();
+  assert(stale && stale->submit_once(restarted)==D::Conflict);
+  assert(runtime::verified_file_cut_v1(downstream/"committed")==advanced);
   auto rotated=endpoint.activate(proof->cut,2,1,120);
   assert(!prepare());
   assert(rotated && !deliver() && endpoint.revoke(*rotated) && !deliver());

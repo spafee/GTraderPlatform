@@ -314,6 +314,13 @@ public:
   static std::unique_ptr<Replay> open(const BusinessGroupConfigV1&,
       const std::filesystem::path&,const runtime::ReplaySealV1&);
   [[nodiscard]] bool can_resume(const BusinessGroupConfigV1&) const;
+  // A retained, immutable history only. No orders or sending authority.
+  class Prefix {
+    friend class Replay;
+    std::shared_ptr<const History> source_;
+  };
+  [[nodiscard]] Prefix verified_prefix() const;
+  [[nodiscard]] bool extends(const Prefix&) const;
   // Consume a fully checked in-memory snapshot. The independent final file
   // must cover that exact prefix. Apply only its suffix in the private owner.
   // The new session accepts reports, never a new send or a takeover cut.

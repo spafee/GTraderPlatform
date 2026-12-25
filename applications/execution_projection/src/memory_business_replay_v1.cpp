@@ -221,6 +221,24 @@ std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
   return result;
 } catch (...) { return {}; }
 
+Replay::Prefix Replay::verified_prefix() const {
+  Prefix result;
+  if (!runtime::HotPathIoScopeV1::active() && complete() && !difference())
+    result.source_=domain_->source;
+  return result;
+}
+
+bool Replay::extends(const Prefix& previous) const {
+  if (runtime::HotPathIoScopeV1::active() || !previous.source_ || !complete() || difference())
+    return false;
+  const auto& prior=*previous.source_;
+  const auto& next=*domain_->source;
+  if (next.config!=prior.config || next.rows.size()<=prior.rows.size()) return false;
+  for (Word i=0;i<prior.rows.size();++i)
+    if (next.rows[i]!=prior.rows[i]) return false;
+  return true;
+}
+
 bool Replay::can_resume(const BusinessGroupConfigV1& config) const {
   if (runtime::HotPathIoScopeV1::active() || !complete()) return false;
   // Business identity omits local memory limits and scheduling hints.

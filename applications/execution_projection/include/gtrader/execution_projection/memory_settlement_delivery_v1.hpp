@@ -26,7 +26,9 @@ public:
     virtual ~Consumer()=default;
     // Atomically persist a full snapshot and its key, never additive fills.
     // Identical retries have no effect. Reject divergent or stale snapshots.
-    virtual Attempt submit(const Key&,std::span<const Word>)=0;
+    // A null prior permits creation only. For an update compare both the
+    // prior key and its entire committed payload in the same transaction.
+    virtual Attempt submit(const Receipt& candidate,const Receipt* prior)=0;
     // Read committed consumer state only. Missing evidence is not rejection.
     virtual std::optional<Receipt> lookup(const Key&)=0;
   };
@@ -34,16 +36,22 @@ public:
   [[nodiscard]] static std::unique_ptr<MemorySettlementDeliveryV1> prepare(
       const Replay&,Word consumer,Word version,const std::filesystem::path& local,
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>);
+  [[nodiscard]] std::unique_ptr<MemorySettlementDeliveryV1> prepare_next(
+      const Replay&,const std::filesystem::path& local,const Replay::Reconciliation&,
+      std::span<FencedCounterV1* const>) const;
   MemorySettlementDeliveryV1(const MemorySettlementDeliveryV1&)=delete;
-  [[nodiscard]] const Key& key() const noexcept { return key_; }
+  [[nodiscard]] const Key& key() const noexcept { return candidate_->key; }
   [[nodiscard]] Status status() const noexcept { return status_; }
   // On restart use resolve, never infer permission to post from a missing ACK.
   [[nodiscard]] Status submit_once(Consumer&) noexcept;
   [[nodiscard]] Status resolve(Consumer&) noexcept;
 private:
   explicit MemorySettlementDeliveryV1(const Replay::JointHandoff&);
-  Key key_;
-  std::vector<Word> payload_;
+  std::shared_ptr<Receipt> candidate_;
+  std::shared_ptr<const Receipt> prior_;
+  Replay::Prefix prefix_;
+  Word version_;
+  std::vector<Replay::Funding> funding_;
   Status status_{Status::Ready};
   bool busy_{};
 };

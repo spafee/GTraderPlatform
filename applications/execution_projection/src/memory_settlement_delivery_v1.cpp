@@ -7,18 +7,20 @@ using Delivery=MemorySettlementDeliveryV1;
 // Ordered logical words, never raw object memory. Device/inode and the
 // process-local receiver handle are provenance, not economic identities.
 Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h)
-    : key_{h.consumer,h.origin.cut.scope,h.origin.cut.attempted} {
+    : candidate_(std::make_shared<Receipt>()),version_(h.projection_version) {
+  candidate_->key={h.consumer,h.origin.cut.scope,h.origin.cut.attempted};
   const auto put=[&](auto... fields) {
-    (payload_.push_back(static_cast<Word>(fields)),...);
+    (candidate_->committed.push_back(static_cast<Word>(fields)),...);
   };
-  const auto& s=key_.scope;
+  const auto& s=key().scope;
   const auto& m=h.origin.manifest;
-  put(1,h.consumer,s.tenant,s.partition,s.generation,s.revision,key_.ordinal,
+  put(1,h.consumer,s.tenant,s.partition,s.generation,s.revision,key().ordinal,
       m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
       h.origin.file.length,h.origin.file.crc32,h.projection_version,h.generation,
       h.trading_day,h.external_facts,h.accounts.size());
   for (const auto& a:h.accounts) {
     const auto& f=a.terms;
+    funding_.push_back(f);
     const auto& c=f.currency;
     put(f.account,c.id,c.revision,c.minor_units,c.code.size());
     for (unsigned char ch:c.code) put(ch);
@@ -77,8 +79,30 @@ std::unique_ptr<Delivery> Delivery::prepare(const Replay& replay,Word consumer,W
     std::span<FencedCounterV1* const> receivers) try {
   auto h=replay.handoff(consumer,version,local,proof,receivers);
   if (!h) return {};
-  return std::unique_ptr<Delivery>(new Delivery(*h));
+  auto delivery=std::unique_ptr<Delivery>(new Delivery(*h));
+  delivery->prefix_=replay.verified_prefix();
+  return delivery;
 } catch (const std::bad_alloc&) { return {}; }
+
+std::unique_ptr<Delivery> Delivery::prepare_next(
+    const Replay& replay,const std::filesystem::path& local,const Replay::Reconciliation& proof,
+    std::span<FencedCounterV1* const> receivers) const {
+  if (runtime::HotPathIoScopeV1::active() || status_!=Status::Confirmed || !replay.extends(prefix_) ||
+      proof.origin.cut.scope!=key().scope || proof.origin.cut.attempted<=key().ordinal ||
+      proof.accounts.size()!=funding_.size()) return {};
+  // Terms stay fixed across a cumulative projection. A new tariff needs
+  // an explicit rebase, not a silent rewrite of the prior balances.
+  for (std::size_t i=0;i<funding_.size();++i) {
+    const auto& a=funding_[i];
+    const auto& b=proof.accounts[i].terms;
+    if (a.group!=b.group || a.account!=b.account || a.currency!=b.currency ||
+        a.opening_balance!=b.opening_balance || a.margin_per_lot!=b.margin_per_lot ||
+        a.fee_per_lot!=b.fee_per_lot) return {};
+  }
+  auto next=prepare(replay,key().consumer,version_,local,proof,receivers);
+  if (next) next->prior_=candidate_;
+  return next;
+}
 
 Delivery::Status Delivery::submit_once(Consumer& sink) noexcept {
   if (runtime::HotPathIoScopeV1::active() || busy_) return Status::Forbidden;
@@ -86,7 +110,7 @@ Delivery::Status Delivery::submit_once(Consumer& sink) noexcept {
   status_=Status::Unknown;
   busy_=true;
   try {
-    const auto attempt=sink.submit(key_,payload_);
+    const auto attempt=sink.submit(*candidate_,prior_.get());
     if (attempt==Attempt::Rejected) status_=Status::Rejected;
     if (attempt==Attempt::Conflict) status_=Status::Conflict;
   } catch (...) { /* Ambiguous delivery. Only an independent lookup can resolve it. */ }
@@ -100,8 +124,8 @@ Delivery::Status Delivery::resolve(Consumer& sink) noexcept {
   status_=Status::Unknown;
   busy_=true;
   try {
-    if (const auto receipt=sink.lookup(key_))
-      status_=receipt->key==key_ && receipt->committed==payload_ ?
+    if (const auto receipt=sink.lookup(key()))
+      status_=receipt->key==key() && receipt->committed==candidate_->committed ?
           Status::Confirmed : Status::Conflict;
   } catch (...) { /* Leave unresolved. */ }
   busy_=false;
