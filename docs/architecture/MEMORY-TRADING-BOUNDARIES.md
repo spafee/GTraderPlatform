@@ -1,5 +1,7 @@
 # 全内存交易、旁路写入与接管
 
+> 开发、评审与验收先看[当前架构与派工](CURRENT.md)及[交接总单 #337](https://github.com/spafee/GTraderPlatform/issues/337)。旧实现与旧指标仅供追溯。
+
 [交接 #337](https://github.com/spafee/GTraderPlatform/issues/337) · [离线验证与复现](../verification/2026-12-19-memory-platform/README.md) · [前序内存对照](https://github.com/spafee/GTraderPlatform/blob/60c0cbf700d5ebb53170583a13cac0856d434da7/docs/verification/2026-12-18-simplify/README.md)
 
 ## 交易时只使用内存
