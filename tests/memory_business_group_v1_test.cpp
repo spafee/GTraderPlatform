@@ -433,8 +433,20 @@ void continuous(const Path& dir) {
   assert(group && group->account_reserved(10)==8 && group->position(10,7,100)==4 &&
       group->position(10,7,99)==4 && group->order_lane(0,1)==second);
   assert(group->report(1,other.scope,other_fill,111)==Step::Replay);
+  assert(group->report(0,base.scope,fill,111)==Step::Replay);
+  assert(group->correct(0,reverse,111)==Step::Replay);
   assert(group->quote(0,f.quote(3),111,111)==Step::Refused);
   assert(group->finish());
+  group=Group::reopen(c,dir/"multi",*seal,dir/"multi-conflict");
+  assert(group);
+  // A new fill on a still-open third lane may not reuse the first
+  // lane's event ID in the same source namespace.
+  Fact conflict{0,Kind::Fill,out.plan,3,latest.source_sequence+1,fill.event_id,504,0,4,99};
+  assert(group->report(2,third.scope,conflict,112)==Step::Isolated && !group->finish());
+  group=Group::reopen(c,dir/"multi",*seal,dir/"multi-distinct");
+  conflict.event_id=705;
+  assert(group && group->report(2,third.scope,conflict,112)==Step::Reported &&
+      group->position(10,7,99)==8 && group->finish());
 }
 
 void independent_counters(const Path& dir) {

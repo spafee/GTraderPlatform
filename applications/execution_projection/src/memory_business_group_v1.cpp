@@ -85,12 +85,14 @@ bool Group::initialize() {
   std::map<U,U> limits,intents;
   struct Feed { U index,venue,instrument,capacity; };
   std::map<std::tuple<U,U,U>,Feed> feeds;
-  std::map<std::tuple<U,U,U>,std::pair<U,bool>> streams;
+  std::map<std::tuple<U,U,U>,U> streams;
+  struct StreamBudget { bool correction; U capacity; };
+  std::vector<StreamBudget> stream_budgets;
   auto stream=[&](U producer,U partition,U epoch,bool correction)->std::optional<U> {
-    const auto [it,fresh]=streams.try_emplace({producer,partition,epoch},streams.size(),correction);
-    if (fresh) source_next_.push_back(correction ? 1 : 2);
-    if (it->second.second!=correction) return {};
-    return it->second.first;
+    const auto [it,fresh]=streams.try_emplace({producer,partition,epoch},streams.size());
+    if (fresh) stream_budgets.push_back({correction,0});
+    if (stream_budgets[it->second].correction!=correction) return {};
+    return it->second;
   };
   accounts_=runtime::FixedIndexV1<1>(count);
   instruments_=runtime::FixedIndexV1<3>(count);
@@ -148,6 +150,9 @@ bool Group::initialize() {
     const auto corrections=stream(p.correction_producer,s.partition_key,p.correction_epoch,true);
     if (!reports || !corrections) return false;
     const auto parents=p.order_capacity ? p.order_capacity : p.strategy.max_sequence;
+    // These sums are subsets of the checked totals in Budget::compute.
+    stream_budgets[*reports].capacity+=parents*(p.strategy.lots*(1+p.correction_capacity)+2);
+    stream_budgets[*corrections].capacity+=parents*p.correction_capacity;
     const auto first_extra=extra;
     std::shared_ptr<Partition::Book> book;
     for (U n=0;n<parents;++n) {
@@ -193,8 +198,9 @@ bool Group::initialize() {
       lanes_[lane]=std::move(l);
     }
   }
-  source_sequences_=runtime::FixedIndexV1<2>(budget.reports+budget.corrections);
-  source_events_=runtime::FixedIndexV1<2>(budget.reports+budget.corrections);
+  sources_.reserve(streams.size());
+  for (const auto& stream_budget:stream_budgets)
+    sources_.emplace_back(stream_budget.correction ? 1 : 2,stream_budget.capacity);
   executions_=runtime::FixedIndexV1<3>(budget.fills);
   corrections_=runtime::FixedIndexV1<3>(budget.corrections);
   acknowledgements_=runtime::FixedIndexV1<3>(slots);
@@ -203,7 +209,6 @@ bool Group::initialize() {
   pairs_.resize(slots);
   history_->rows.reserve(budget.events);
   history_->rows.resize(std::min(c.prefault_rows,budget.events));
-  history_->warmed=history_->rows.size();
   history_->rows.clear();
   writer_=std::make_unique<Writer>();
   writer_->pins=header(c);

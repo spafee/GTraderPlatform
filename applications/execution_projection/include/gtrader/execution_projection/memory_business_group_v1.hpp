@@ -104,9 +104,28 @@ class MemoryBusinessGroupV1 final {
   std::vector<Word> pairs_;
   runtime::FixedIndexV1<1> accounts_,orders_;
   runtime::FixedIndexV1<3> instruments_;
-  std::vector<Word> reserved_,source_next_;
+  std::vector<Word> reserved_;
   std::vector<std::int64_t> positions_;
-  runtime::FixedIndexV1<2> source_sequences_,source_events_;
+  // One contiguous history per (producer, partition, epoch), shared by
+  // every order on that source. Reports start at 2, corrections at 1.
+  struct SourceHistory {
+    Word first;
+    std::vector<Word> rows;
+    runtime::FixedIndexV1<1> events;
+    SourceHistory(Word start,Word capacity):first(start),rows(capacity),events(capacity) {}
+    [[nodiscard]] Word next() const noexcept { return first+events.size(); }
+    [[nodiscard]] std::optional<Word> prior(Word sequence) const noexcept {
+      if (sequence<first || sequence>=next()) return {};
+      return rows[sequence-first];
+    }
+    [[nodiscard]] bool append(Word id,Word row) noexcept {
+      const auto slot=events.size();
+      if (!events.insert({id},slot)) return false;
+      rows[slot]=row;
+      return true;
+    }
+  };
+  std::vector<SourceHistory> sources_;
   // Feed identities are pinned at startup. Strategies sharing a feed must
   // also share its sequence-to-original-row table (zero means unseen).
   std::vector<std::vector<Word>> quote_rows_;
