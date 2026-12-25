@@ -146,3 +146,14 @@ Replay::handoff 面向原 JointEconomicHandoffV1 的读取场景。只在冷路�
 python3 -B tests/counter_host_loss_v1_test.py --rounds 3 \
   build/gtrader_counter_cold_takeover_v1 build/gtrader_fenced_counter_v1_test
 ```
+
+## 多账户交易线程系统调用检查
+
+memory_business_trace_v1 在两个不同的后台线程分别写入主归档和副本。两次首次同步都暂停到报单与回报处理结束。交易窗口覆盖共享行情、双账户内部成交、剩余外发、模拟柜台接单、跨代槽位复用、未发撤回、部分成交、撤余、跨日迟到成交与更正。两个窗口各自禁止系统调用，窗口外的跟踪标志写入和协调等待不计入。另检查交易线程没有分配或释放堆内存。
+
+Linux CI 对仓库构建和独立安装交付物分别执行以下命令。注入控制必须准确报告 business_orders 中打开 /dev/null，跟踪工具缺失或无关进程错误均不算命中。正常样本要求两个独立后台线程分别在第一个窗口前完成整批 GOA1 写入，在第二个窗口后对同一文件描述符成功同步。仅业务断言通过不能代替 Linux 系统调用证据。
+
+```sh
+python3 -B tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_business_trace_v1_test --business --inject
+python3 -B tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_business_trace_v1_test --business
+```

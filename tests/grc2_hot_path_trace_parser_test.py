@@ -44,13 +44,38 @@ GATEWAY_SYNC = "103.300000 fsync(6</tmp/test/gateway.msf>) = 0\n"
 
 class TraceParserTest(unittest.TestCase):
     def check(self, owner, worker="", expected=WINDOWS, scheduled=False, group_owner=None,
-              reports=False, extra=()):
+              reports=False, extra=(), business=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for tid, trace in enumerate((owner, worker, *extra), 100):
                 (root / f"trace.{tid}").write_text(trace)
             return check_trace_files(sorted(root.glob("trace.*")), expected,
-                                     scheduled=scheduled, group_owner=group_owner, reports=reports)
+                                     scheduled=scheduled, group_owner=group_owner, reports=reports,
+                                     business=business)
+
+    def test_business_requires_two_distinct_writers_across_both_windows(self):
+        orders = window("business_orders", 110, 111)
+        reports = window("business_reports", 112, 113)
+        business = orders + reports
+        primary = ('109.100000 write(7</tmp/run/primary.goa>, "GOA1\\1\\0"..., 1940) = 1940\n'
+                   '114.100000 fsync(7</tmp/run/primary.goa>) = 0\n')
+        replica = primary.replace("primary", "replica")
+        self.assertEqual(self.check(business, primary, extra=(replica,), business=True), 2)
+        for a, b, c in (
+                (business, primary, ""), (business, primary + replica, ""),
+                (business, primary, replica.replace("114.", "112.")),
+                (business, primary, replica.replace("109.", "111.")),
+                (business, primary, replica.replace("= 1940", "= 969")),
+                (business, primary, replica.replace("1940", "1941")),
+                (business, primary, replica.replace("= 0", "= -1 EIO")),
+                (business, primary, replica.replace("fsync(7", "fsync(8")),
+                (business, primary, replica.replace("GOA1", "OTHER")),
+                (business, primary, replica.replace("114.", "110.600000 close(7</tmp/run/replica.goa>) = 0\n114.")),
+                (business.replace("111.200000", "110.500000 futex(1, 2) = 0\n111.200000"), primary, replica),
+                (business.replace("113.200000", "112.500000 openat(2) = 5\n113.200000"), primary, replica),
+                (reports + orders, primary, replica)):
+            with self.subTest(a=a, b=b, c=c), self.assertRaises(TraceViolation):
+                self.check(a, b, extra=(c,), business=True)
 
     def test_worker_storage_is_separate(self):
         self.assertEqual(

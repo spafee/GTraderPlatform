@@ -100,6 +100,18 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window memory_execution.*open(at|at2)?\(.*"/dev/null"' memory-injected-trace.log
           python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_async_memory_writer_v1_test --memory
+      - name: Trace multi-account trading during pending primary and replica syncs
+        if: runner.os == 'Linux'
+        run: |
+          for dir in build "$RUNNER_TEMP/memory-delivery/build"; do
+            binary="$dir/gtrader_memory_business_trace_v1_test"
+            if python3 -B tools/check_grc2_hot_path_trace.py --binary "$binary" --business --inject > business-trace-negative.log 2>&1; then
+              cat business-trace-negative.log
+              exit 1
+            fi
+            grep -E 'forbidden syscall in owner window business_orders.*open(at|at2)?\(.*"/dev/null"' business-trace-negative.log
+            python3 -B tools/check_grc2_hot_path_trace.py --binary "$binary" --business
+          done
       - name: Trace rejected ingress storage calls on the hot path
         if: runner.os == 'Linux'
         run: |
