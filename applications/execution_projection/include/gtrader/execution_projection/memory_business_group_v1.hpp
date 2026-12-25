@@ -295,6 +295,8 @@ public:
   [[nodiscard]] std::optional<runtime::ReplaySealV1> finish();
   // Cold recovery after external fencing. Revalidate the sealed prefix and
   // reproduce the complete independent cut into a new archive, never in place.
+  // Failure before writer startup leaves the cut reserved for another attempt.
+  // Once started, asynchronous failures belong to the returned owner.
   static std::unique_ptr<MemoryBusinessGroupV1> recover(const BusinessGroupConfigV1&,
       const Cut&,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
       const std::filesystem::path& next);

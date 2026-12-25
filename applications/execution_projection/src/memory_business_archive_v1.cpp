@@ -386,8 +386,17 @@ std::unique_ptr<Group> Group::recover(const BusinessGroupConfigV1& config,
   if (evidence.origin_!=group->claims_ || !group->on_owner() ||
       !group->restore(prefix,seal,evidence.rows_.get()) ||
       evidence.transfer_->consumed.exchange(true)) return {};
+  // The winning attempt excludes all copies of this cut. Keep the
+  // reservation on the cut until the last fallible startup step succeeds.
+  // A failed attempt must neither release the accounts nor burn the cut.
+  struct LaunchGuard {
+    std::atomic<bool>& consumed;
+    bool committed{};
+    ~LaunchGuard() { if (!committed) consumed.store(false); }
+  } launch{evidence.transfer_->consumed};
+  if (!evidence.transfer_->reservation || !group->start_writer(next,{})) return {};
   group->reservation_=std::move(evidence.transfer_->reservation);
-  if (!group->reservation_ || !group->start_writer(next,{})) return {};
+  launch.committed=true;
   return group;
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }

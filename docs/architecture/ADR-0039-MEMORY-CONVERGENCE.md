@@ -163,3 +163,11 @@ Linux CI 对仓库构建和独立安装交付物分别执行以下命令。注�
 python3 -B tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_business_trace_v1_test --business --inject
 python3 -B tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_business_trace_v1_test --business
 ```
+
+## 交接期间归档线程创建失败
+
+进程内协作交接时，所有 Cut 副本共享一次接管权。接管者独占恢复尝试，直到新归档线程启动成功才转移整组账户预留。同步分配失败或线程创建失败时，仍持有 Cut 的控制器可在核对原封印后重试。此时其他业务组不得占用其中任何账户。最后一份未接管的 Cut 主动释放后沿用原有释放规则。
+
+启动成功后的后台写入失败由新所有者负责，不能用旧 Cut 再启动一个所有者。恢复时仍须保留在途冻结，并另行核对柜台和授权。该机制只处理原进程仍存活的交接，不提供丢机后的发送权。
+
+业务组回归在归档线程复制目标路径时注入一次内存分配失败，检查整组及单账户冲突、另一份 Cut 重试、原委托冻结与在途数量，以及成功后拒绝重复接管。
