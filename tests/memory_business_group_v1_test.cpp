@@ -2119,7 +2119,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   using Status=runtime::QueueStatusV1;
   Group::QuoteInbox inbox(count);
   assert(inbox.bind_consumer()==Status::Ok);
-  std::vector<U> submitted(count),scheduled(count),reported(count);
+  std::vector<U> submitted(count),scheduled(count),reported(count),before_submit(count);
   bool passed=false;
   const auto ns=[](auto t) {return U(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());};
   test::MemoryFixture fixture;
@@ -2169,6 +2169,10 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       }
     });
     configure_latency_thread(0);
+#if defined(__linux__)
+    struct rusage owner_start{},owner_end{};
+    assert(!getrusage(RUSAGE_THREAD,&owner_start));
+#endif
     const auto fill=[&](U i) {
       const auto& order=pending[i%depth];
       const U r=i%routes,ordinal=i/routes;
@@ -2198,12 +2202,16 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       assert(group->quote(r,q,input[i]+2,input[i]+2)==Step::Reserved);
       const auto lane=group->order_lane(r,ordinal);
       auto& order=pending[i%depth];
-      assert(lane && group->submit(*lane,instant()+2,order)==Step::Submitted);
+      // Reuse the existing submit clock. Store only after D, without
+      // taking an extra timestamp or moving either acceptance boundary.
+      const auto dispatch=instant();
+      assert(lane && group->submit(*lane,dispatch+2,order)==Step::Submitted);
       submitted[i]=instant();
       const MemoryDispatchTimeV1 timing{q.exchange_time_ns,q.receive_time_ns,input[i]+2,
                                         p.strategy.max_age_ns};
       assert(venues[r]->try_command(*grants[r],term,p.scope,order,timing,instant()+2)==Dispatch::Applied);
       accepted[i]=instant();
+      before_submit[i]=dispatch;
       assert(order.plan.intent_id==p.strategy.intent_id_base+ordinal+1 &&
           order.plan.account_id==p.scope.account_id && order.plan.instrument_id==p.scope.instrument_id &&
           order.plan.side==p.strategy.side && order.plan.limit_price_ticks==p.strategy.threshold_ticks);
@@ -2222,6 +2230,12 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     for (U i=count-depth+1;i<count;++i) fill(i);
     test::count_owner_allocations=false;
+#if defined(__linux__)
+    assert(!getrusage(RUSAGE_THREAD,&owner_end));
+    std::printf("owner_minor=%ld owner_major=%ld owner_preemptions=%ld owner_voluntary=%ld\n",
+        owner_end.ru_minflt-owner_start.ru_minflt,owner_end.ru_majflt-owner_start.ru_majflt,
+        owner_end.ru_nivcsw-owner_start.ru_nivcsw,owner_end.ru_nvcsw-owner_start.ru_nvcsw);
+#endif
     producer.join();
     assert(!test::owner_allocations && !test::owner_deallocations &&
         group->active_count()==0 && group->generation()==c.group.generation+3);
@@ -2281,6 +2295,24 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     const U counter=stage("AD",arrivals,accepted);
     stage("scheduled-D",scheduled,accepted);
     stage("D-report",accepted,reported);
+    // Attribute each slow sample by its own split, never by subtracting
+    // aggregate percentiles. Both halves remain in the full BC gate.
+    U slow_quote=0,slow_submit=0,slow_both=0,slow_combined=0,worst=0;
+    for (U i=0;i<count;++i) {
+      assert(input[i]<=before_submit[i] && before_submit[i]<=submitted[i]);
+      if (submitted[i]-input[i]>submitted[worst]-input[worst]) worst=i;
+      if (submitted[i]-input[i]<=10000) continue;
+      const bool quote=before_submit[i]-input[i]>10000;
+      const bool submit=submitted[i]-before_submit[i]>10000;
+      if (quote && submit) ++slow_both;
+      else if (quote) ++slow_quote;
+      else if (submit) ++slow_submit;
+      else ++slow_combined;
+    }
+    std::printf("bc_quote_only=%zu bc_submit_only=%zu bc_both=%zu bc_combined=%zu "
+                "bc_worst_index=%zu bc_worst_quote_ns=%zu bc_worst_submit_ns=%zu\n",
+        size_t(slow_quote),size_t(slow_submit),size_t(slow_both),size_t(slow_combined),
+        size_t(worst),size_t(before_submit[worst]-input[worst]),size_t(submitted[worst]-before_submit[worst]));
     if constexpr (Mixed) {
       // Report each binding too, so a slow subset cannot disappear in an aggregate.
       std::vector<U> samples(per_route);
