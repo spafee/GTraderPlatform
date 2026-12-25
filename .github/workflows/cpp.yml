@@ -34,6 +34,8 @@ jobs:
           python3 -B tests/check_owner_replay_v1_test.py
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Verify simulated host loss coverage and report raw timings
+        run: python3 -B tools/check_host_loss_evidence.py build/Testing/Temporary/LastTest.log '${{ matrix.os }}' '${{ matrix.build_type }}'
       - name: Verify operator owned plugin promotion fixture
         run: |
           sudo -n build/runtime/gtrader_plugin_promotion_deployment_v1_test \
