@@ -1,5 +1,7 @@
 # Crossing residual through GRO2: single quantity owner
 
+> **历史记录，停止执行。** GRO1、GRO2 外发和专属验收已退役。下列步骤、命令及未勾选事项仅供追溯。参见[当前架构](../../architecture/CURRENT.md)和[交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)。
+
 **Status:** implementation under verification, offline simulation only
 **Issue:** #5
 **Base:** PR #207 `6013d7878ce487f12f720c52fa11caf9a7f55453`

@@ -10,6 +10,8 @@
 
 > 全内存交易为唯一目标。订单和回报统一异步持久化，GRO1、GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](docs/architecture/ADR-0034-MEMORY-ONLY-EXECUTION.md) 和 [ADR 0035](docs/architecture/ADR-0035-RETIRE-GRO1.md)。
 
+**任务入口**　[当前架构、优先级与交付条件](docs/architecture/CURRENT.md) · [GitHub 架构交接 #337](https://github.com/spafee/GTraderPlatform/issues/337) · [协作约定](AGENTS.md)
+
 Global Trading Platform · 全球统一交易平台
 
 > 项目阶段：架构与原型集成阶段。此仓库尚不代表已具备真实交易或生产部署能力。

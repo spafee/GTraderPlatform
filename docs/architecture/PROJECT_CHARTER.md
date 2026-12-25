@@ -1,6 +1,8 @@
 # GTraderPlatform 项目总纲
 
-> 全内存交易为唯一目标。订单和回报统一异步持久化，GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)。
+> 开发、评审与验收先看[当前架构与派工](CURRENT.md)及[交接总单 #337](https://github.com/spafee/GTraderPlatform/issues/337)。旧实现与旧指标仅供追溯。
+
+> 全内存交易为唯一目标。订单和回报统一异步持久化，GRO1、GRO2 外发与滚动吞吐专项已退役。见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md) 和 [0035](ADR-0035-RETIRE-GRO1.md)。
 
 状态：初稿（待设计评审）
 

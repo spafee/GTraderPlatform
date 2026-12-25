@@ -1,5 +1,7 @@
 # GRO2 exact prefix verification in batches
 
+> **历史记录，停止执行。** GRO1、GRO2 外发和专属验收已退役。下列步骤、命令及未勾选事项仅供追溯。参见[当前架构](../../architecture/CURRENT.md)和[交接 #337](https://github.com/spafee/GTraderPlatform/issues/337)。
+
 Issue #4 requires detecting modifications anywhere in the old GRO2 prefix
 before issuing a durable Ready or Unknown acknowledgement. A local Release
 sample with 32,000 frames spent about 111 ms in one prefix verification
