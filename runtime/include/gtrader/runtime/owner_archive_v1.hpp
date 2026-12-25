@@ -118,7 +118,7 @@ template<class Input,class Observation,class Codec>
   if (HotPathIoScopeV1::active() || recorder.on_owner_thread())
     return {ArchiveStatusV1::Forbidden};
   if (manifest.domain!=Layout::domain || manifest.schema!=Layout::schema ||
-      !manifest.valid() || !recorder.bind_archive()) return {};
+      !manifest.valid() || manifest.scope!=recorder.scope() || !recorder.bind_archive()) return {};
   try {
     auto result=detail::write_archive_v1(path,manifest,Layout::width,
         [&](detail::ArchiveRowV1& out,ReplayCutV1& cut) {
