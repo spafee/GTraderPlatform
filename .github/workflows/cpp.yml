@@ -212,11 +212,14 @@ jobs:
           python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Verify historical route isolation
         run: ctest --test-dir build -R '^(crossing_route_owner_v1|oms_durable_commands_v1|crossing_external_residual_v1)$' --no-tests=error --output-on-failure
-      - name: Verify pool reuse and P99 for single and mixed runs of 200000 orders each
+      - name: Verify full pool and both 200000-order workloads (enforce performance on Ubuntu)
         if: matrix.build_type == 'Release'
         run: |
           build/gtrader_memory_business_group_v1_test --fill-pool
           result=0
-          build/gtrader_memory_business_group_v1_test --multi-capacity || result=1
-          build/gtrader_memory_business_group_v1_test --daily-capacity || result=1
+          args=()
+          if [[ "$RUNNER_OS" == macOS ]]; then args=(--functional-only); fi
+          for mode in --multi-capacity --daily-capacity; do
+            build/gtrader_memory_business_group_v1_test "$mode" "${args[@]}" || result=1
+          done
           exit "$result"

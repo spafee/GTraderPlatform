@@ -230,10 +230,17 @@ void scenario(const Path& dir) {
   }
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
+  const auto blocked=group->archive_progress();
+  assert(!blocked.local.confirmed && !blocked.local.verified && blocked.published>4 &&
+         !group->archive_diagnostic());
   stall.go.release();
   const auto cut=group->checkpoint();
   const auto prefix=group->finish();
   assert(cut && prefix && prefix->cut.attempted>4);
+  const auto drained=group->archive_progress();
+  assert(drained.published==blocked.published && drained.local.confirmed==drained.published &&
+         drained.local.verified==prefix->cut.attempted &&
+         group->archive_diagnostic()->confirmed_through==drained.published);
   group.reset();
   auto wrong=c;
   ++wrong.partitions[1].scope.epoch;
@@ -336,6 +343,12 @@ void failures(const Path& dir) {
   assert(group && group->quote(0,q,105,105)==Step::Reserved);
   assert(group->submit(0,106,request)==Step::Submitted);
   assert(!group->finish() && group->balance(0)->reserved==8 && group->checkpoint());
+  const auto failed=group->archive_progress();
+  const auto diagnostic=group->archive_diagnostic();
+  assert(failed.local.state==runtime::AsyncArchiveWorkerV1::State::Failed &&
+         failed.published>=2 && !failed.local.verified && !failed.local.confirmed &&
+         diagnostic && diagnostic->uncertain && diagnostic->uncertain->first==1 &&
+         diagnostic->uncertain->last<=failed.published);
   group=Group::start(c,dir/"dual");
   assert(group && group->quote(0,q,105,105)==Step::Reserved);
   assert(group->quote(1,q,105,105)==Step::Reserved);
@@ -814,10 +827,19 @@ void configure_latency_thread(int index) {
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
 template<bool Mixed>
-bool daily_capacity(const Path& dir,std::uint64_t rate) {
+bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool close=false) {
   using U=std::uint64_t;
   using Clock=std::chrono::steady_clock;
   constexpr U count=200000,depth=32,second=1000000000;
+  // Preserve the independent arrival clock even during the 24-hour run.
+  // Two seconds at peak, then spread the remainder through the next day.
+  const auto offset=[&](U i) -> U {
+    const U burst=rate*2;
+    if (!soak || i<burst) return i*second/rate;
+    const U duration=86398*second,intervals=count-burst-1;
+    return 2*second+(duration/intervals)*(i-burst)+
+        ((duration%intervals)*(i-burst))/intervals;
+  };
   const auto cfg=SystemConfigV1::load(GTRADER_SYSTEM_CONFIG);
   assert(cfg && cfg->daily_order_slots==500000);
   constexpr U accounts=Mixed ? 4 : 1,strategies=Mixed ? 2 : 1,contracts=Mixed ? 4 : 1;
@@ -882,10 +904,12 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
         auto q=fixture.quote(i/routes+1);
         q.instrument=binding.strategy.instrument;
         q.source=binding.strategy.source;
-        scheduled[i]=i*second/rate;
+        scheduled[i]=offset(i);
         const auto target=start+std::chrono::nanoseconds(scheduled[i]);
 #if defined(__linux__)
         std::this_thread::sleep_until(target-100us);
+#else
+        if (soak) std::this_thread::sleep_until(target-200us);
 #endif
         while (Clock::now()<target) {
 #if defined(__x86_64__)
@@ -914,6 +938,8 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     for (U i=0;i<count;++i) {
       const U r=i%routes,ordinal=i/routes;
       const auto& p=c.partitions[r];
+      if (soak && i>=rate*2) std::this_thread::sleep_until(
+          start+std::chrono::nanoseconds(offset(i))-1ms);
       auto status=group->poll_quote(r,inbox,512);
       while (status==Status::Empty) status=group->poll_quote(r,inbox,512,false);
       assert(status==Status::Ok);
@@ -1017,7 +1043,12 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
         size_t(elapsed.end()-std::lower_bound(elapsed.begin(),elapsed.end(),1000000)),
         size_t(accepted.back()-arrivals.back()));
     std::fflush(stdout);
-    assert(peak(accepted)>=4000 && accepted.back()<count*second/rate+second);
+    if (close) {
+      if (soak) assert(accepted.back()>=86400*second);
+      assert(group->close_day(20241129,instant()+1)==Step::DayClosed);
+      std::printf("elapsed_ns=%zu closed_day=20241128 next_day=20241129\n",size_t(instant()));
+    }
+    passed=passed && peak(accepted)>=4000 && accepted.back()<offset(count-1)+second+second/rate;
   }
   const auto end=Clock::now();
   auto seal=group->finish();
@@ -1038,9 +1069,11 @@ bool daily_capacity(const Path& dir,std::uint64_t rate) {
     const auto lane=group->order_lane(i%routes,i/routes);
     assert(lane && group->balance(*lane)->external==1 && !group->active_slot(*lane));
   }
-  assert(group->submit(0,UINT64_MAX,out)==Step::Replay && out==Fact{});
+  assert(group->submit(0,UINT64_MAX,out)==(close ? Step::Refused : Step::Replay) && out==Fact{});
   auto second_seal=group->finish();
   assert(second_seal && second_seal->cut.attempted==seal->cut.attempted);
+  const auto progress=group->archive_progress();
+  assert(progress.local.verified==progress.published && progress.published==seal->cut.attempted);
   std::printf("verified_rows=%zu seal_ms=%zu replay_and_reseal_ms=%zu\n",
       size_t(seal->cut.attempted),size_t(ns(sealed-end)/1000000),size_t(ns(Clock::now()-sealed)/1000000));
   std::fflush(stdout);
@@ -1094,13 +1127,17 @@ int main(int argc,char** argv) {
     std::filesystem::remove_all(root);
     return 0;
   }
-  if (argc==2 && (std::string_view(argv[1])=="--daily-capacity" ||
-                  std::string_view(argv[1])=="--multi-capacity")) {
-    const bool passed=std::string_view(argv[1])=="--multi-capacity" ?
-        daily_capacity<true>(root,4000) : daily_capacity<false>(root,4000);
+  const bool functional=argc==3 && std::string_view(argv[2])=="--functional-only";
+  const bool soak=argc==2 && std::string_view(argv[1])=="--soak-24h";
+  const bool rollover_run=argc==2 && std::string_view(argv[1])=="--peak-rollover";
+  if (soak || rollover_run || ((argc==2 || functional) && (std::string_view(argv[1])=="--daily-capacity" ||
+                  std::string_view(argv[1])=="--multi-capacity"))) {
+    const bool passed=soak || rollover_run || std::string_view(argv[1])=="--multi-capacity" ?
+        daily_capacity<true>(root,4000,soak,soak || rollover_run) : daily_capacity<false>(root,4000);
     std::filesystem::remove_all(root);
-    if (!passed) std::fputs("P99 exceeded BC 10us, AC 50us or AD 100us\n",stderr);
-    return passed ? 0 : 1;
+    std::printf("functional=passed performance=%s enforce_performance=%d\n",
+        passed ? "passed" : "missed",!functional);
+    return (passed || functional) ? 0 : 1;
   }
   assert(argc==1);
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);

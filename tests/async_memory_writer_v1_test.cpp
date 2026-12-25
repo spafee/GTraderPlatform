@@ -79,8 +79,11 @@ void exercise(const std::filesystem::path& path,bool fail) {
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
   assert(owner.delivered()==0 && owner.pending()==f.count && owner.reserved_lots()==256);
+  assert(!writer.progress().confirmed && !writer.progress().verified);
   pause.resume.release();
   assert(writer.finish()==!fail);
+  const auto progress=writer.progress();
+  assert(progress.confirmed==(fail ? 0 : f.count) && progress.verified==progress.confirmed);
   if (fail) {
     assert(writer.state()==State::Failed && owner.sidecar_failed() &&
            !owner.delivered() && owner.pending()==f.count && owner.reserved_lots()==256);
@@ -108,6 +111,17 @@ void exercise(const std::filesystem::path& path,bool fail) {
 }
 }
 int main() {
+  for (bool gap:{false,true}) {
+    runtime::AsyncArchiveWorkerV1 worker;
+    worker.start([gap](auto& sink) {
+      assert(sink.confirm(0,4));
+      assert(!sink.confirm(gap ? 5 : 4,gap ? 6 : 3));
+      return true;
+    });
+    worker.join();
+    const auto p=worker.progress();
+    assert(p.state==State::Failed && p.confirmed==4 && !p.verified);
+  }
   char root[]="/tmp/gtrader-async-XXXXXX";
   assert(::mkdtemp(root));
   exercise(std::filesystem::path(root)/"normal",false);

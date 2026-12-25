@@ -64,18 +64,14 @@ struct MemoryBusinessGroupV1::Writer {
   // The append-only arena is reserved before publication, never relocated.
   const business::Row* first{};
   std::atomic<Word> published{};
-  std::atomic<bool> stop{};
-  std::thread thread;
+  runtime::ArchiveDiagnosticV1 diagnostic;
   runtime::ArchiveResultV1 result;
+  runtime::AsyncArchiveWorkerV1 worker;
   void publish(const std::vector<business::Row>& rows) {
     if (rows.size()==1) first=rows.data();
     published.store(rows.size(),std::memory_order_release);
   }
-  ~Writer() { join(); }
-  void join() {
-    stop.store(true,std::memory_order_release);
-    if (thread.joinable()) thread.join();
-  }
+  void join() { worker.join(); }
 };
 
 struct MemoryBusinessGroupV1::Partition {

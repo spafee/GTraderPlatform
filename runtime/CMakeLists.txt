@@ -175,6 +175,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/verified_file_cut_v1.hpp
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
+    include/gtrader/runtime/async_archive_worker_v1.hpp
     include/gtrader/runtime/owner_archive_v1.hpp
     include/gtrader/runtime/replay_source_v1.hpp
     include/gtrader/runtime/replay_snapshot_v1.hpp

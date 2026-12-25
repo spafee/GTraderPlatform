@@ -157,6 +157,13 @@ public:
   static std::unique_ptr<MemoryBusinessGroupV1> start(BusinessGroupConfigV1,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   ~MemoryBusinessGroupV1();
+  // Archive ordinals include the immutable configuration prefix.
+  struct ArchiveProgress {
+    Word published;
+    runtime::AsyncArchiveWorkerV1::Progress local;
+  };
+  [[nodiscard]] ArchiveProgress archive_progress() const noexcept;
+  [[nodiscard]] std::optional<runtime::ArchiveDiagnosticV1> archive_diagnostic() const noexcept;
   // An order handle survives reuse of its physical slot and generation change.
   struct Slot { Word index,generation; };
   [[nodiscard]] std::optional<Slot> active_slot(Word lane) const;

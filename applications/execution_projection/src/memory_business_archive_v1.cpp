@@ -128,8 +128,8 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
 bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
   if (path.empty()) return false;
   auto& w=*writer_;
-  w.thread=std::thread([&w,path,scope=history_->config.group,io,
-                        coalesce=history_->config.coalesce_archive] {
+  w.worker.start([&w,path,scope=history_->config.group,io,
+                        coalesce=history_->config.coalesce_archive](auto& worker) {
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
     U cursor=0;
@@ -159,10 +159,10 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
             // Returning Empty flushes all staged records. Only on the next
             // poll can the worker wait to coalesce a new burst. Never delay a
             // nonempty batch or a backlog, and bypass the wait on shutdown.
-            if (coalesce && caught_up && !w.stop.load(std::memory_order_acquire))
+            if (coalesce && caught_up && !worker.closing())
               std::this_thread::sleep_for(std::chrono::milliseconds{2});
             caught_up=false;
-            const bool done=w.stop.load(std::memory_order_acquire);
+            const bool done=worker.closing();
             count=w.pins.size()+w.published.load(std::memory_order_acquire);
             if (cursor==count) {
               if (!done) { caught_up=true; return Poll::Empty; }
@@ -171,8 +171,8 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
             }
             render(out,cursor++);
             return Poll::Row;
-          },io);
-      if (!result.seal) { w.result=result; return; }
+          },io,w.diagnostic,&worker);
+      if (!result.seal) { w.result=result; return false; }
       Record expected;
       U verified=0;
       if (runtime::detail::read_archive_v1(path,*result.seal,Codec::width,[&](const Record& got){
@@ -187,6 +187,7 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
             e.causation_id==expected.event.causation_id && got.payload==expected.payload;
       }) && verified==cursor) w.result=result;
     } catch (...) { w.result.status=runtime::ArchiveStatusV1::Unknown; }
+    return w.result.seal.has_value();
   });
   return true;
 }
@@ -209,11 +210,25 @@ std::optional<Group::Cut> Group::checkpoint() {
   return cut;
 }
 
+Group::ArchiveProgress Group::archive_progress() const noexcept {
+  const auto local=writer_->worker.progress();
+  return {writer_->pins.size()+writer_->published.load(std::memory_order_acquire),local};
+}
+
+std::optional<runtime::ArchiveDiagnosticV1> Group::archive_diagnostic() const noexcept {
+  const auto state=writer_->worker.state();
+  using State=runtime::AsyncArchiveWorkerV1::State;
+  if (state!=State::Failed && state!=State::Drained) return {};
+  return writer_->diagnostic;
+}
+
 std::optional<runtime::ReplaySealV1> Group::finish() {
   if (!on_owner() || runtime::HotPathIoScopeV1::active()) return {};
   stopped_=true;
   writer_->join();
-  return isolated_ ? std::nullopt : writer_->result.seal;
+  if (isolated_ || writer_->worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained)
+    return {};
+  return writer_->result.seal;
 }
 
 bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
