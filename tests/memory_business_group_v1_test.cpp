@@ -1877,6 +1877,34 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
                                  cash,positions,orders,reversed};
     const auto checked_image=image->reconcile(proof);
     assert(checked_image.complete && checked_image.compared==count*2);
+    // Check ordered settlement output against independent receiver histories.
+    // A matching account total alone would miss swapped fill identities.
+    const auto lines=image->settlement_lines();
+    assert(lines && lines->size()==count);
+    std::array<U,routes> cursor{};
+    for (U i=0;i<count;++i) {
+      const auto r=i%routes;
+      const auto facts=receipts[r].facts();
+      auto& j=cursor[r];
+      while (j<facts.size() && facts[j].kind==Kind::Submit) ++j;
+      assert(j<facts.size());
+      const auto& f=facts[j++];
+      const auto& scope=c.partitions[r].scope;
+      const auto& line=(*lines)[i];
+      const auto& original=line.original;
+      assert(f.kind==Kind::Fill && original.execution_id==f.execution_id &&
+             original.envelope.event_id==f.event_id && original.envelope.producer_sequence==f.source_sequence &&
+             original.envelope.tenant_id==scope.tenant_id && original.envelope.producer_id==scope.producer_id &&
+             original.envelope.partition_key==scope.partition_key && line.source_epoch==scope.epoch &&
+             original.venue_session_id==scope.venue_session_id && original.order_id==f.plan.order_id &&
+             original.instrument_id==f.plan.instrument_id && original.account_id==f.plan.account_id &&
+             original.order_revision==f.plan.order_revision && original.venue_id==f.plan.venue_id &&
+             original.envelope.correlation_id==f.plan.plan_id && original.envelope.causation_id==f.plan.plan_id &&
+             original.side==f.plan.side && original.quantity_lots==f.lots && original.price_ticks==f.price_ticks &&
+             line.effective_lots==f.lots && line.effective_price_ticks==f.price_ticks && !line.correction);
+    }
+    for (U r=0;r<routes;++r) assert(cursor[r]==receipts[r].facts().size());
+    std::printf("verified_settlement_lines=%zu\n",lines->size());
     // Preserve total lots and cash while swapping two order owners.
     std::swap(orders.front().account,orders.back().account);
     assert(orders.front().account!=orders.back().account && !image->reconcile(proof).complete);
