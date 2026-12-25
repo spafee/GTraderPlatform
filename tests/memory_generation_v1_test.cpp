@@ -563,7 +563,15 @@ void large_checkpoint() {
     assert(issuer.reconcile({*w,0,3300-11*i,i+1,true,true},true,rows,file));
   }
   auto cp=issuer.checkpoint();
-  assert(cp && cp->working.size()==300 && issuer.retire(*cp));
+  assert(cp && cp->working.size()==300);
+  std::array<std::uint8_t,32> digest{};
+  const std::array<std::uint8_t,1> sample{1};
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(sample,digest)) {
+    assert(!issuer.retire(*cp) && issuer.ready() && issuer.checkpoint()==cp);
+    std::filesystem::remove_all(root);
+    return;
+  }
+  assert(issuer.retire(*cp));
   auto wrong=*cp;
   ++wrong.available;
   assert(!Issuer(log,policy,Open::Continue,0,2,&wrong).ready());

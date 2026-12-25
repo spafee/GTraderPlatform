@@ -6,6 +6,6 @@
 
 有序事件在预分配内存中发布，独立线程异步分批封存。外发不依赖存储确认。旧版归档只按兼容配置重开。回退前隔离所有者并保存未决与封印，禁止旧程序接管新代或重发。进程重启仍按 ADR 0036 隔离，连续换代不授予跨主机发送权。
 
-通过 configure_slots 从 SystemConfigV1 读取 daily_order_slots，或直接配置 active_slots。generation_orders 为零时按活跃池大小换代。memory_budget_bytes 可进一步限制可用内存。换代不会释放历史记录，部署前须按完整运行期配置每个策略的 order_capacity 和行情范围。旧签发器的大型检查点以规范内容的 SHA-256 摘要绑定交接凭据。
+通过 configure_slots 从 SystemConfigV1 读取 daily_order_slots，或直接配置 active_slots。generation_orders 为零时按活跃池大小换代。memory_budget_bytes 可进一步限制可用内存。换代不会释放历史记录，部署前须按完整运行期配置每个策略的 order_capacity 和行情范围。旧签发器的大型检查点以规范内容的 SHA-256 摘要绑定交接凭据。未启用摘要后端时拒绝大型检查点交接，保留原签发器。
 
 Release 下运行 gtrader_memory_business_group_v1_test --fill-pool 验证满池拒绝、撤回、复用与重开。另运行 --daily-capacity 以每秒 4000 笔输入 20 万笔，检查成交、跨代、封存和回放。两项分别测量并发容量与日委托量，持续运行稳定性仍需单独验证。
