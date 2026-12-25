@@ -1,4 +1,4 @@
-#include <gtrader/ems/gro2_frame_v1.hpp>
+#include <gtrader/legacy_archive/gro2_frame_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <algorithm>

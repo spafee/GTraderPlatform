@@ -1,5 +1,7 @@
 # GTraderPlatform
 
+> [ADR 0039](docs/architecture/ADR-0039-MEMORY-CONVERGENCE.md) 规定归档进度、历史兼容隔离及双平台功能与 Ubuntu 性能验收。
+
 > [ADR 0038](docs/architecture/ADR-0038-ORDER-CAPACITY.md) 更新容量约束，默认 50 万个活跃槽位。旧的固定事件上限已取消。
 
 > [ADR 0037](docs/architecture/ADR-0037-CONTINUOUS-MEMORY.md) 支持多账户、多策略、多合约连续接单，同一账户共享预占额度。

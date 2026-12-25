@@ -19,6 +19,18 @@ def check():
                      if path.suffix in (".hpp", ".cpp", ".py", ".cmake", ".yml")
                      or path.name == "CMakeLists.txt")
     violations = []
+    # Only the archived settlement parser can import historical wire types.
+    # The OMS ledger keeps numeric tags to reject historical reservations.
+    allowed = {"applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp",
+               "applications/oms/include/gtrader/oms/reservation_ledger.hpp"}
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if not rel.startswith(("applications/", "runtime/")) or rel.startswith(
+                "applications/legacy_archive/") or rel in allowed:
+            continue
+        for i, line in enumerate(path.read_text().splitlines(), 1):
+            if re.search(r"legacy_archive/|Gro[12]|CrossingRouteOwnerV1", line):
+                violations.append(f"{rel}:{i}: historical dependency: {line.strip()}")
     for path in files:
         for index, line in enumerate([path.name, *path.read_text().splitlines()]):
             if RETIRED.search(line):

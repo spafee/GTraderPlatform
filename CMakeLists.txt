@@ -258,6 +258,13 @@ if(BUILD_TESTING)
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
   add_test(NAME in_memory_execution_v1 COMMAND gtrader_in_memory_execution_v1_test)
+  add_test(NAME memory_business_dependencies_v1
+    COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+      "-DLIBRARY=$<TARGET_FILE:gtrader_memory_business_sim>"
+      "-DPROGRAM=$<TARGET_FILE:gtrader_memory_business_group_v1_test>"
+      "-DLINKS=$<TARGET_PROPERTY:gtrader_memory_business_sim,LINK_LIBRARIES>"
+      "-DINTERFACE=$<TARGET_PROPERTY:gtrader_memory_business_sim,INTERFACE_LINK_LIBRARIES>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_business_dependencies.cmake")
   add_test(NAME in_memory_execution_dependencies_v1
     COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
       "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
@@ -455,9 +462,14 @@ target_include_directories(gtrader_position_projection PUBLIC
 target_link_libraries(gtrader_position_projection PUBLIC
   gtrader_execution_ingress gtrader_execution_flow)
 # Wire compatibility for archived settlement evidence only. No WAL or sender.
-add_library(gtrader_archive_frames STATIC applications/ems/src/gro2_frame_v1.cpp)
-target_link_libraries(gtrader_archive_frames PUBLIC GTraderRuntime::runtime)
-target_include_directories(gtrader_archive_frames PUBLIC applications/ems/include)
+add_library(gtrader_legacy_archive STATIC
+  applications/legacy_archive/src/gro2_frame_v1.cpp
+  applications/legacy_archive/src/crossing_route_owner_v1.cpp)
+target_link_libraries(gtrader_legacy_archive PUBLIC GTraderRuntime::runtime)
+target_include_directories(gtrader_legacy_archive PUBLIC applications/legacy_archive/include)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_legacy_archive PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
 add_library(gtrader_settlement_handoff STATIC
   applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp
   applications/settlement_handoff/src/settlement_handoff_v1.cpp)
@@ -465,7 +477,7 @@ target_include_directories(gtrader_settlement_handoff PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/settlement_handoff/include")
 target_link_libraries(gtrader_settlement_handoff PUBLIC
   gtrader_position_projection gtrader_trading_sim PRIVATE
-  gtrader_execution_projection_sim gtrader_archive_frames)
+  gtrader_execution_projection_sim gtrader_legacy_archive)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_settlement_handoff PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -503,7 +515,6 @@ endif()
 
 add_library(gtrader_ems_sim STATIC
   applications/ems/src/route_planner_v1.cpp
-  applications/ems/src/crossing_route_owner_v1.cpp
   applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/ems/include")
@@ -632,7 +643,7 @@ endif()
 # Keep archive and historical simulation adapters out of the trading build.
 # Independent business libraries remain available to SDK consumers.
 if(NOT BUILD_TESTING)
-  set_target_properties(gtrader_archive_frames gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
+  set_target_properties(gtrader_legacy_archive gtrader_trading_sim gtrader_ems_sim gtrader_gateway_sim
     gtrader_execution_projection_sim gtrader_settlement_handoff
     gtrader_crossing_recovery gtrader_source_retirement_sim PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
@@ -851,7 +862,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_crossing_route_owner_v1_test
     tests/crossing_route_owner_v1_test.cpp)
   target_link_libraries(gtrader_crossing_route_owner_v1_test PRIVATE
-    gtrader_ems_sim)
+    gtrader_legacy_archive)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_crossing_route_owner_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -861,7 +872,7 @@ if(BUILD_TESTING)
 
   add_executable(gtrader_archive_frame_v1_test
     tests/gro2_frame_v1_test.cpp)
-  target_link_libraries(gtrader_archive_frame_v1_test PRIVATE gtrader_archive_frames)
+  target_link_libraries(gtrader_archive_frame_v1_test PRIVATE gtrader_legacy_archive)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_archive_frame_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

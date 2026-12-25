@@ -86,6 +86,7 @@ tests/in_memory_execution_dependencies.cmake
 tests/in_memory_execution_fixture.hpp
 tests/in_memory_execution_v1_test.cpp
 tests/leased_counter_v1_test.cpp
+tests/memory_business_dependencies.cmake
 tests/memory_business_group_v1_test.cpp
 tests/memory_gateway_restart_v1_test.cpp
 tests/memory_gateway_v1_test.cpp

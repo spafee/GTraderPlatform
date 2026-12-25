@@ -19,6 +19,7 @@ EXTRA_TESTS = {
     "counter_decimal_takeover_v1", "counter_dense_allocation_takeover_v1",
     "memory_pooled_scale_v1", "memory_bounded_scale_v1",
     "in_memory_execution_dependencies_v1", "memory_sidecar_dependencies_v1",
+    "memory_business_dependencies_v1",
 }
 
 
@@ -69,7 +70,7 @@ def main() -> None:
     if f"build_configuration={args.config}" not in identity.splitlines():
         parser.error("installed Runtime configuration does not match --config")
     if args.with_replay:
-        for name in ("owner_archive_v1.hpp", "owner_replay_v1.hpp", "replay_source_v1.hpp",
+        for name in ("async_archive_worker_v1.hpp", "owner_archive_v1.hpp", "owner_replay_v1.hpp", "replay_source_v1.hpp",
                      "replay_snapshot_v1.hpp", "replay_join_v1.hpp", "fixed_index_v1.hpp",
                      "bounded_spsc_queue_v1.hpp"):
             rel = Path("include/gtrader/runtime") / name
