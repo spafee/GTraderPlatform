@@ -163,3 +163,11 @@ Linux CI 对仓库构建和独立安装交付物分别执行以下命令。注�
 python3 -B tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_business_trace_v1_test --business --inject
 python3 -B tools/check_grc2_hot_path_trace.py --binary build/gtrader_memory_business_trace_v1_test --business
 ```
+
+## A→B 慢样本诊断
+
+在 Linux 使用 `python3 -B tools/observe_business_queue.py build/gtrader_memory_business_group_v1_test multi` 和同一命令的 `lag` 模式分别跑独立的正常、主归档暂停样本。两者保留全部 P99 门槛。标准负载结束后另跑，观测进程本身也占调度资源。不能把观测轮的归因套用到其他轮次。
+
+程序在全部订单完成后，使用已有时间戳输出 A→B 至少 1 ms 的逐笔记录，检查条数、顺序和最大值。把每笔 [A, B] 按上一笔 B、上一笔 D、上一轮最后一笔回报处理结束时刻切开，早于 A 的界线都取 A。四个片段依次为等待前一笔开始、前一笔处理、接单后核验和处理旧回报、最后一个已记录时刻至本笔 B。32 笔在途时，第 i 笔前一轮处理的是 i−32 的回报，首 32 笔的回报分界取上一笔 D。最后一段可能含调度等待、生产者发布、轮询和校验，不能直接记作线程被抢占。多个慢样本可共用一段等待，不能把逐笔等待累加当停顿总时长。
+
+观察进程每约 2 ms 读取交易线程 schedstat 第二列，输出与最后一段重叠的最大等待增量及其完整采样区间。采样起点取前一次读取前，终点取本次读取后，均相对同一 Linux 单调时钟。计数器不可用或采样缺口保留未知。主归档恢复到追平的窗口与前缀复制窗口可能重叠，两个计数不能相加。重叠仅用于定位时间范围，不证明因果。
