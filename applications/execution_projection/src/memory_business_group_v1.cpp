@@ -302,9 +302,21 @@ void Group::warm_next(Word strategy) noexcept {
   const auto& next=*lanes_[root.opened ? root.extra+root.opened-1 : strategy];
   auto& oms=next.oms;
   const auto touch=[](const auto& value) {
-    (void)*reinterpret_cast<const volatile unsigned char*>(&value);
+    const auto bytes=std::as_bytes(std::span{&value,1});
+    (void)*static_cast<const volatile std::byte*>(bytes.data());
+#if defined(__GNUC__) || defined(__clang__)
+    for (std::size_t i=0;i<bytes.size();i+=64) __builtin_prefetch(bytes.data()+i);
+    __builtin_prefetch(&bytes.back());
+#endif
   };
-  touch(next.view);
+  touch(next);
+  touch(*root.evaluator);
+  touch(next.cfg.strategy);
+  if (!free_.empty()) touch(work_[free_.back()]);
+  const auto& s=next.cfg.scope;
+  const std::array<Word,3> key{s.tenant_id,s.account_id,s.instrument_id};
+  if (const auto limit=oms.limit_index_.find(key)) touch(oms.limits_[*limit]);
+  if (const auto pos=oms.position_index_.find(key)) touch(oms.positions_[*pos]);
   if (const auto slot=oms.order_index_.find({next.cfg.scope.tenant_id,next.order}))
     touch(oms.orders_[*slot]);
   if (oms.hold_index_.size()<oms.holds_.size()) touch(oms.holds_[oms.hold_index_.size()]);
@@ -456,7 +468,9 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
     r[46]=generation_;
     r[47]=lanes_[e.lane]->slot;
   }
-  history_->rows.push_back({e.encode(),r});
+  auto& row=history_->rows.emplace_back(); // value-initialize canonical padding
+  e.encode(row.input);
+  row.result=r;
   writer_->publish(history_->rows);
   return true;
 }

@@ -45,6 +45,13 @@ public:
   // Single-owner idle hint. Touch a preallocated node without changing it.
   void warm_next() noexcept {
     if (size()==capacity()) return;
+    const auto touch=[&](std::size_t i) {
+      (void)*static_cast<const volatile std::uint64_t*>(&nodes_[i].key.back());
+    };
+    if (dense_) touch(0);
+    if (dense_>1) touch(1);
+    if (dense_>2) touch(dense_-1);
+    touch(used_);
     (void)*static_cast<volatile int*>(&nodes_[used_].height);
   }
 

@@ -47,7 +47,7 @@ struct MemoryBusinessGroupV1::Event {
   InternalPairV1 pair{};
   Fact fact{};
   Correction correction{};
-  business::Input encode() const noexcept;
+  void encode(business::Input& zeroed) const noexcept;
   static Event decode(const business::Input&) noexcept;
 };
 
