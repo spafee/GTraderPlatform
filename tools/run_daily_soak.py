@@ -48,6 +48,62 @@ def memory():
     return fields
 
 
+def business_metrics(data):
+    """Validate a complete business-group run independently of its exit code."""
+    totals, stages, routes, threads = {}, {}, {}, {}
+    for line in data.splitlines():
+        row = {}
+        for field in line.split():
+            name, raw = field.split("=")
+            if name in row:
+                raise ValueError("duplicate metric " + name)
+            row[name] = int(raw) if raw.isdecimal() else raw
+        category = next((key for key in ("stage", "route", "thread") if key in row), None)
+        if category:
+            table = {"stage": stages, "route": routes, "thread": threads}[category]
+            index = row.pop(category)
+            if index in table:
+                raise ValueError("duplicate " + category)
+            table[index] = row
+        elif totals.keys() & row.keys():
+            raise ValueError("duplicate run totals")
+        else:
+            totals.update(row)
+    expected = dict(accounts=4, strategies_per_account=2, contracts=4, routes=32,
+                    orders_per_route=6250, orders=200000, slots=500000, generations=4,
+                    rate=4000, closed_day=20241128, next_day=20241129,
+                    verified_external_facts=400000, verified_settlement_lines=200000,
+                    verified_accounts=4, verified_positions=16, verified_orders=200000,
+                    verified_receipts=32, functional="passed", performance="passed",
+                    enforce_performance=1)
+    for key, value in expected.items():
+        if totals.get(key) != value:
+            raise ValueError("missing or incorrect " + key)
+    day = 86400 * 10**9
+    if not (day <= totals["arrival_ns"] <= totals["accepted_ns"] < day + 1000250000
+            and totals["elapsed_ns"] >= totals["accepted_ns"] and totals["peak_accepted"] >= 4000
+            and totals["replica_rows"] == totals["verified_rows"] == totals["history_rows"] + 27
+            and totals["history_rows"] == 600001 and totals["replica_bytes"] > 0
+            and 0 < totals["planned_bytes"] <= totals["ceiling_bytes"]
+            and totals["maxrss"] > 0 and min(totals["minor"], totals["major"]) >= 0):
+        raise ValueError("duration, rate, archive or memory mismatch")
+    if set(routes) != set(range(32)):
+        raise ValueError("missing route")
+    for i, row in routes.items():
+        if (row["n"], row["account"], row["strategy"], row["contract"]) != (
+                6250, 10 + i % 4, i // 16, 99 + i // 4 % 4):
+            raise ValueError("wrong binding")
+        if min(row["BC_ns"], row["AC_ns"], row["AD_ns"]) < 0:
+            raise ValueError("invalid route timing")
+    if set(stages) != {"scheduled-A", "AB", "BC", "AC", "CD", "AD", "scheduled-D", "D-report"}:
+        raise ValueError("missing timing stage")
+    for name, row in stages.items():
+        if (row["n"] != 200000 or not 0 <= row["p50_ns"] <= row["p99_ns"] <= row["p999_ns"] <= row["max_ns"]
+                or row["p99_ns"] > {"BC": 10000, "AC": 50000, "AD": 100000}.get(name, row["max_ns"])):
+            raise ValueError("timing mismatch " + name)
+    return dict(totals=totals, stages=stages, bindings=routes, threads=threads)
+
+
 def run(binary, config, summary):
     # The operator also checks the effective cgroup limits before launch.
     initial = memory()
@@ -66,10 +122,15 @@ def run(binary, config, summary):
         os.replace(out.name, summary)
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
+    # The mixed workload reserves over 6 GiB before replay and SDK overhead.
+    business = config is None
+    limit = (12 if business else 4) << 30
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     os.nice(10)
     with tempfile.TemporaryDirectory(dir=summary.parent) as work, tempfile.TemporaryFile() as metrics:
-        child = subprocess.Popen([binary, "--daily-soak", config], cwd=work,
+        command = [binary, "--soak-24h"] if business else [binary, "--daily-soak", config]
+        report.update(workload="business" if business else "session", binary=str(binary))
+        child = subprocess.Popen(command, cwd=work,
                                  stdout=metrics, stderr=subprocess.STDOUT)
         report.update(state="running", pid=child.pid)
         last = -60
@@ -112,6 +173,20 @@ def run(binary, config, summary):
             if report["state"] == "running":
                 report["state"] = "failed" if child.returncode else "verifying"
             publish()
+        if business:
+            metrics.seek(0)
+            data = metrics.read().decode(errors="replace")
+            report["output"] = data
+            try:
+                report["business"] = business_metrics(data)
+                if report["elapsed_seconds"] < 86400:
+                    raise ValueError("supervisor observed less than 24 hours")
+            except (KeyError, TypeError, ValueError) as exc:
+                report["validation_error"] = str(exc)
+            if report["state"] == "verifying":
+                report["state"] = "failed" if "validation_error" in report else "passed"
+            publish()
+            return int(report["state"] != "passed")
         if report["state"] != "verifying":
             return 1
         metrics.seek(0)
@@ -133,8 +208,12 @@ def run(binary, config, summary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("config", type=Path)
+    parser.add_argument("--business", action="store_true", help="group workload with built-in config")
+    parser.add_argument("config", type=Path, nargs="?")
     parser.add_argument("summary", type=Path)
     args = parser.parse_args()
-    raise SystemExit(run(args.binary.resolve(strict=True), args.config.resolve(strict=True),
+    if args.business != (args.config is None):
+        parser.error("supply a session config or select --business without a config")
+    config = None if args.business else args.config.resolve(strict=True)
+    raise SystemExit(run(args.binary.resolve(strict=True), config,
                          args.summary.absolute()))

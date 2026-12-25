@@ -12,7 +12,7 @@ import run_daily_soak as soak
 
 class GuardTest(unittest.TestCase):
     def supervise(self, free, available, seconds, rc=0, count=200000, reopened=1,
-                  position=199999, working=1):
+                  position=199999, working=1, business=None):
         initial = dict(MemTotal=65536, MemAvailable=32000, MemFree=8192)
         current = dict(MemAvailable=available, MemFree=free)
         child = Mock(pid=123, returncode=rc)
@@ -20,7 +20,11 @@ class GuardTest(unittest.TestCase):
         child.wait.return_value = rc
 
         def launch(*args, stdout, **kwargs):
-            stdout.write(f"completed=200000 pending=400000\ncount={count} reopened={reopened} position={position} working={working}\n".encode())
+            if business is not None:
+                self.assertEqual(args[0], [Path("unused"), "--soak-24h"])
+                stdout.write(business.encode())
+            else:
+                stdout.write(f"completed=200000 pending=400000\ncount={count} reopened={reopened} position={position} working={working}\n".encode())
             stdout.flush()
             return child
 
@@ -33,10 +37,47 @@ class GuardTest(unittest.TestCase):
             clock.strftime.return_value = "test"
             soak.resource.getrusage.return_value.ru_maxrss = 1234
             summary = Path(root) / "summary.json"
-            status = soak.run(Path("unused"), Path("unused"), summary)
+            status = soak.run(Path("unused"), None if business is not None else Path("unused"), summary)
             report = json.loads(summary.read_text())
             self.assertEqual(status == 0, report["state"] == "passed")
             return report
+
+    def test_business_day(self):
+        # Synthetic boundary data for the parser only, never a duration sample.
+        rows = [
+            "accounts=4 strategies_per_account=2 contracts=4 routes=32 orders_per_route=6250",
+            "orders=200000 slots=500000 generations=4 rate=4000 peak_accepted=4000",
+            "closed_day=20241128 next_day=20241129 history_rows=600001",
+            "verified_external_facts=400000 verified_settlement_lines=200000",
+            "verified_accounts=4 verified_positions=16 verified_orders=200000 verified_receipts=32",
+            "arrival_ns=86400000000000 accepted_ns=86400000000001 elapsed_ns=86400000000002",
+            "replica_rows=600028 verified_rows=600028 replica_bytes=582027160",
+            "planned_bytes=6281364896 ceiling_bytes=8589934592 maxrss=10000 minor=3 major=0",
+            "functional=passed performance=passed enforce_performance=1",
+        ]
+        for name in ("scheduled-A", "AB", "BC", "AC", "CD", "AD", "scheduled-D", "D-report"):
+            rows.append(f"stage={name} n=200000 p50_ns=1000 p99_ns=10000 p999_ns=20000 max_ns=30000")
+        for i in range(32):
+            rows.append(f"route={i} account={10+i%4} strategy={i//16} contract={99+i//4%4} "
+                        "n=6250 BC_ns=1 AC_ns=2 AD_ns=3")
+        valid = "\n".join(rows)
+        report = self.supervise(3072, 8192, 86400, business=valid)
+        self.assertEqual(report["state"], "passed")
+        self.assertEqual(len(report["business"]["bindings"]), 32)
+        for old, new in (("route=31", "route=30"), ("strategy=1", "strategy=0"),
+                         ("enforce_performance=1", "enforce_performance=0"),
+                         ("p99_ns=10000", "p99_ns=10001"), ("stage=AC", "stage=XX"),
+                         ("arrival_ns=86400000000000", "arrival_ns=50000000000"),
+                         ("verified_settlement_lines=200000", ""),
+                         ("replica_rows=600028", "replica_rows=600027"),
+                         ("peak_accepted=4000", "peak_accepted=3999")):
+            with self.subTest(old=old):
+                with self.assertRaises((KeyError, ValueError)):
+                    soak.business_metrics(valid.replace(old, new))
+        self.assertEqual(self.supervise(3072, 8192, 86399, business=valid)["state"], "failed")
+        self.assertEqual(self.supervise(3072, 8192, 86400, rc=1, business=valid)["state"], "failed")
+        self.assertEqual(self.supervise(3071, 8192, 86400, business=valid)["state"], "guard_stop")
+        self.assertEqual(self.supervise(3072, 8192, 86400, business="")["state"], "failed")
 
     def test_low_free(self):
         r = self.supervise(3071, 23060, 22734, -9)
