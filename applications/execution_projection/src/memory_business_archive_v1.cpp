@@ -211,7 +211,7 @@ bool Group::restore(const std::filesystem::path& path,const runtime::ReplaySealV
   const auto& config=history_->config;
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group) ||
-      (evidence && evidence->rows.size()>(budget.ceiling-budget.bytes)/sizeof(Row))) return false;
+      (evidence && evidence->rows.capacity()>(budget.ceiling-budget.bytes)/sizeof(Row))) return false;
   if (!initialize()) return false;
   const auto& pins=writer_->pins;
   if (seal.cut.attempted<pins.size() || seal.cut.attempted-pins.size()>budget.events ||

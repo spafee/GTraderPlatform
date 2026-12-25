@@ -36,8 +36,9 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
     :scope_(scope),stream_(stream),venue_session_id_(venue_session_id),
      evaluator_(strategy,std::move(reference)),
      state_(trading_sim::PreallocatedRiskOmsV1::ReplayCapacity{
-         replay_lots(protection,strategy.lots),protection ? maximum_daily_order_slots_v1 : 65536,
-         protection ? generation_lots : 65536},
+         replay_lots(protection,strategy.lots),
+         protection ? maximum_daily_order_slots_v1 : std::max(orders.size(),slots.size()),
+         protection ? generation_lots : slots.size()},
          1,orders.size(),slots.size(),slots.size(),slots.size(),1,
          protection ? (fits(slots.size(),strategy.lots,protection->retained_slots) ?
              slots.size()*strategy.lots : 0) : slots.size(),1),

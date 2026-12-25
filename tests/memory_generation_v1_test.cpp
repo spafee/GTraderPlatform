@@ -543,6 +543,36 @@ void delivered_windows() {
   assert(std::filesystem::file_size(log)==damaged);
   std::filesystem::remove_all(root);
 }
+void large_checkpoint() {
+  char directory[]="/tmp/gt-large-cut-XXXXXX";
+  assert(::mkdtemp(directory));
+  const Path root(directory),log=root/"issuer";
+  const Supervisor::Policy policy{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      301,1,3311,10,1,86,100,902,802,301,1000000,100,99};
+  Issuer issuer(log,policy,Open::Bootstrap,0,1);
+  for (Word i=0;i<300;++i) {
+    auto w=issuer.issue();
+    assert(w);
+    auto rows=observed(*w);
+    rows.pop_back();
+    const auto file=root/std::to_string(i);
+    {
+      MemorySidecarV1 store(file,w->scope,Mode::CreateNew);
+      assert(store.append(rows.front()));
+    }
+    assert(issuer.reconcile({*w,0,3300-11*i,i+1,true,true},true,rows,file));
+  }
+  auto cp=issuer.checkpoint();
+  assert(cp && cp->working.size()==300 && issuer.retire(*cp));
+  auto wrong=*cp;
+  ++wrong.available;
+  assert(!Issuer(log,policy,Open::Continue,0,2,&wrong).ready());
+  Issuer next(log,policy,Open::Continue,0,3,&*cp);
+  assert(next.ready() && next.reserved()==300);
+  Issuer takeover(log,policy,Open::Takeover,next.revision(),4,&*cp);
+  assert(takeover.ready() && takeover.reserved()==300 && takeover.issue());
+  std::filesystem::remove_all(root);
+}
 // The seventeenth working order cannot force the live table to grow. Closing a
 // non-head entry restores exactly one free slot, without refunding its cost.
 void working_limit() {
@@ -2272,6 +2302,7 @@ int main(int argc,char** argv) {
     run(8,5,false,true);
     managers(4,false);
     delivered_windows();
+    large_checkpoint();
     working_limit();
     rotate(4,false);
     offline_day(8,6,0);
