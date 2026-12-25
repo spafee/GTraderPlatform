@@ -150,8 +150,10 @@ void transport(const Path& dir,std::string_view mode) {
   assert(owner && quote && owner->ingest(0,scope,*quote,105)==Step::Reserved);
   Fact out{};
   assert(owner->submit(0,106,out)==Step::Submitted);
-  assert(::write(plans[1],&out.plan,sizeof out.plan)==sizeof out.plan);
-  ::close(plans[1]);
+  const auto release_sender=[&] {
+    assert(::write(plans[1],&out.plan,sizeof out.plan)==sizeof out.plan);
+    ::close(plans[1]);
+  };
   const auto receive=[&](auto& port) {
     for (auto expected:{Step::Refused,Step::Reported,Step::Replay}) {
       for (;;) {
@@ -178,12 +180,17 @@ void transport(const Path& dir,std::string_view mode) {
     }
   };
   if (auth) {
+    release_sender(); // The peer waits for the handshake before sending.
     auto session=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
     assert(session);
     runtime::AuthenticatedTcpReceiverV1 receiver(std::move(session));
     receive(receiver);
   } else {
+    // On macOS getpeername on a UNIX stream fails after the last peer
+    // closes, even when all frames remain readable. Adopt before dispatch.
     runtime::StreamMessagePortV1 receiver(sockets[1]);
+    assert(receiver.valid());
+    release_sender();
     receive(receiver);
   }
   int status{};
