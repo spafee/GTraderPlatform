@@ -2,6 +2,10 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
+#include <gtrader/runtime/journal_commit_v1.hpp>
+#include <fcntl.h>
+#include <fstream>
 #include <gtrader/execution_projection/memory_archive_relay_v1.hpp>
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <gtrader/execution/trade_report_message_v1.hpp>
@@ -1265,6 +1269,50 @@ void shared_feed_boundaries(const Path& dir) {
   assert(group->quote(0,second,106,106)==Step::Isolated && !group->finish());
 }
 
+// One independently pinned, immutable downstream cut. The offline receiver
+// publishes a synced file before returning, never appends economic deltas.
+using Delivery=MemorySettlementDeliveryV1;
+struct TestConsumer final : Delivery::Consumer {
+  using U=std::uint64_t;
+  Path root;
+  Delivery::Key expected;
+  int submits{},queries{};
+  bool reject{},offline{},lose_reply{},wrong_key{},wrong_payload{};
+  TestConsumer(Path dir,Delivery::Key key):root(std::move(dir)),expected(key) {}
+  std::optional<Delivery::Receipt> lookup(const Delivery::Key& key) override {
+    ++queries;
+    if (offline || key!=expected) return {};
+    std::ifstream in(root/"committed",std::ios::binary|std::ios::ate);
+    if (!in) return {};
+    const auto n=std::streamoff(in.tellg());
+    assert(n>0 && n%8==0);
+    Delivery::Receipt r{expected,std::vector<U>(std::size_t(n)/8)};
+    in.seekg(0);
+    assert(in.read(reinterpret_cast<char*>(r.committed.data()),n));
+    if (wrong_key) ++r.key.ordinal;
+    if (wrong_payload) ++r.committed.back();
+    return r;
+  }
+  Delivery::Attempt submit(const Delivery::Key& key,std::span<const U> body) override {
+    using A=Delivery::Attempt;
+    ++submits;
+    if (key!=expected || reject) return A::Rejected;
+    if (offline) return A::Unknown;
+    if (auto prior=lookup(key))
+      return std::ranges::equal(prior->committed,body) ? A::Submitted : A::Conflict;
+    const auto staged=root/"pending";
+    const int fd=::open(staged.c_str(),O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd>=0);
+    const auto bytes=std::span{reinterpret_cast<const std::uint8_t*>(body.data()),body.size_bytes()};
+    assert(runtime::journal_commit_bytes_v1(fd,bytes)==runtime::JournalCommitStatusV1::Durable);
+    assert(!::close(fd) && !::link(staged.c_str(),(root/"committed").c_str()) && !::unlink(staged.c_str()));
+    const int dir=::open(root.c_str(),O_RDONLY|O_DIRECTORY);
+    assert(dir>=0 && !::fsync(dir) && !::close(dir));
+    if (lose_reply) throw 1;
+    return A::Submitted;
+  }
+};
+
 void same_quote(const Path& dir) {
   auto c=config();
   auto& p=c.partitions[0];
@@ -1370,7 +1418,74 @@ void same_quote(const Path& dir) {
          package->external_facts==6 && package->receivers.front()==proof->cut &&
          package->lines.size()==2 && package->lines[1].original.execution_id==602 &&
          package->accounts.front().cash==account.cash && package->positions.front().lots==10);
+  const auto prepare=[&](unsigned version=1) {
+    return Delivery::prepare(*replay,18,version,dir/"same-quote",closing,ends);
+  };
+  using D=Delivery::Status;
+  auto first_delivery=prepare();
+  assert(first_delivery && first_delivery->key().ordinal==ordinal);
+  const auto downstream=dir/"settlement";
+  assert(std::filesystem::create_directory(downstream));
+  TestConsumer target(downstream,first_delivery->key());
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!prepare() && first_delivery->submit_once(target)==D::Forbidden &&
+           first_delivery->resolve(target)==D::Forbidden);
+  }
+  assert(!target.submits && !target.queries);
+  target.reject=true;
+  auto refused=prepare();
+  assert(refused && refused->submit_once(target)==D::Rejected);
+  target.reject=false;
+  assert(refused->submit_once(target)==D::Rejected && target.submits==1);
+  auto inspect=prepare();
+  assert(inspect && inspect->resolve(target)==D::Unknown &&
+         inspect->submit_once(target)==D::Unknown && target.submits==1);
+  // Simulate the consumer committing and losing its reply before restart.
+  target.lose_reply=true;
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    assert(first_delivery->submit_once(target)==D::Unknown && target.submits==2);
+    assert(first_delivery->submit_once(target)==D::Unknown && target.submits==2);
+    ::_exit(0);
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  TestConsumer restarted(downstream,first_delivery->key());
+  restarted.offline=true;
+  assert(first_delivery->resolve(restarted)==D::Unknown &&
+         first_delivery->submit_once(restarted)==D::Unknown && !restarted.submits);
+  restarted.offline=false;
+  assert(first_delivery->resolve(restarted)==D::Confirmed && !restarted.submits);
+  const auto identity=runtime::verified_file_cut_v1(downstream/"committed");
+  assert(identity);
+  auto repeated_delivery=prepare(),divergent=prepare(2);
+  assert(repeated_delivery && repeated_delivery->submit_once(restarted)==D::Unknown &&
+         repeated_delivery->resolve(restarted)==D::Confirmed);
+  assert(divergent && divergent->key()==repeated_delivery->key() &&
+         divergent->submit_once(restarted)==D::Conflict);
+  // Same account, same execution facts, different independently consistent
+  // opening funds. A matching order total cannot acknowledge this payload.
+  ++account.terms.opening_balance;
+  ++account.cash.balance;
+  ++account.cash.available;
+  auto repriced=prepare();
+  assert(repriced && repriced->resolve(restarted)==D::Conflict);
+  --account.terms.opening_balance;
+  --account.cash.balance;
+  --account.cash.available;
+  assert(runtime::verified_file_cut_v1(downstream/"committed")==identity);
+  for (bool key:{true,false}) {
+    auto mismatch=prepare();
+    restarted.wrong_key=key;
+    restarted.wrong_payload=!key;
+    assert(mismatch && mismatch->resolve(restarted)==D::Conflict &&
+           mismatch->submit_once(restarted)==D::Conflict);
+  }
+  assert(restarted.submits==2);
   auto rotated=endpoint.activate(proof->cut,2,1,120);
+  assert(!prepare());
   assert(rotated && !deliver() && endpoint.revoke(*rotated) && !deliver());
   orders[1]=orders[0];
   assert(package->orders[1].order==902 && package->orders[1].balance.reserved==6);
@@ -2119,6 +2234,21 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     for (U r=0;r<routes;++r) assert(cursor[r]==receipts[r].facts().size());
     std::printf("verified_settlement_lines=%zu\n",lines.size());
+    if (!lag && !close) {
+      // Outside the timed workload. Exercise the complete snapshot with a
+      // receiver restart between submission and independent confirmation.
+      auto delivery=Delivery::prepare(*image,18,1,dir/"daily-copy",proof,endpoints);
+      const auto downstream=dir/"downstream";
+      assert(delivery && std::filesystem::create_directory(downstream));
+      {
+        TestConsumer consumer(downstream,delivery->key());
+        assert(delivery->submit_once(consumer)==Delivery::Status::Unknown);
+      }
+      TestConsumer recovered(downstream,delivery->key());
+      assert(delivery->resolve(recovered)==Delivery::Status::Confirmed && !recovered.submits);
+      std::printf("downstream_confirmed_orders=%zu downstream_bytes=%zu\n",orders.size(),
+          size_t(std::filesystem::file_size(downstream/"committed")));
+    }
     // Preserve total lots and cash while swapping two order owners.
     std::swap(orders.front().account,orders.back().account);
     assert(orders.front().account!=orders.back().account && !image->reconcile(proof).complete);

@@ -143,6 +143,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_memory_business_sim STATIC
+  applications/execution_projection/src/memory_settlement_delivery_v1.cpp
   applications/execution_projection/src/memory_archive_relay_v1.cpp
   applications/execution_projection/src/memory_business_group_v1.cpp
   applications/execution_projection/src/memory_business_history_v1.cpp

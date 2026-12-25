@@ -20,6 +20,7 @@ applications/execution_projection/include/gtrader/execution_projection/memory_ar
 applications/execution_projection/include/gtrader/execution_projection/memory_business_group_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_generation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_route_fact_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/memory_settlement_delivery_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_sidecar_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/order_carry_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/protected_backlog_v1.hpp
@@ -44,6 +45,7 @@ applications/execution_projection/src/memory_business_reports_v1.cpp
 applications/execution_projection/src/memory_gateway_v1.cpp
 applications/execution_projection/src/memory_gateway_v1.hpp
 applications/execution_projection/src/memory_reports_v1.cpp
+applications/execution_projection/src/memory_settlement_delivery_v1.cpp
 applications/execution_projection/src/memory_sidecar_v1.cpp
 applications/execution_projection/src/simulated_counter_v1.cpp
 applications/gateway_sim/include/gtrader/gateway_sim/simulated_fill_v1.hpp
