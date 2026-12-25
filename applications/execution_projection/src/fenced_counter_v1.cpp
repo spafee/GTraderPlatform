@@ -57,6 +57,12 @@ FencedCounterV1::Cut::Cut(const FencedCounterV1& end) noexcept
      position(end.venue_.position_),reserved(end.venue_.reserved_),
      isolated(end.isolated_),receiver_(end.receiver_) {}
 
+std::optional<std::uint64_t> FencedCounterV1::active_reserved(const Channel& channel) noexcept {
+  Turn turn(venue_);
+  if (!turn || !current(channel) || isolated_) return {};
+  return venue_.reserved_;
+}
+
 bool FencedCounterV1::revoke(const Channel& prior) noexcept {
   if (runtime::HotPathIoScopeV1::active()) return false;
   Turn turn(venue_);

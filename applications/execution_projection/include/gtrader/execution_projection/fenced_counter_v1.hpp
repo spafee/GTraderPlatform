@@ -69,6 +69,8 @@ public:
   // Cold control only. A failed revoke does not establish isolation. A
   // report arriving after cut() invalidates that comparison before activate.
   [[nodiscard]] bool revoke(const Channel& prior) noexcept;
+  // Diagnostic only. A live observation is never an activation cut.
+  [[nodiscard]] std::optional<Word> active_reserved(const Channel&) noexcept;
   [[nodiscard]] std::optional<Cut> cut() noexcept;
   [[nodiscard]] std::optional<History> history() noexcept;
   // Both coordinates of the authoritative feed cutoff are required.
