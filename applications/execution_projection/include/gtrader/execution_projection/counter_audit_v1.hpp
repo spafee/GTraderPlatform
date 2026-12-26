@@ -23,6 +23,13 @@ public:
   struct Segment {
     BusinessGroupConfigV1 config;
     Archive archive;
+    // Independently approved day-bucket changes on the successor.
+    std::span<const Offset> offsets{};
+  };
+  struct Retirement {
+    // Independently retained keys of confirmed settlements in prefix order.
+    std::span<const MemorySettlementDeliveryV1::Key> receipts;
+    std::span<const RollingAccountsV1::Mark> marks;
   };
   struct Result {
     U ordinal{},segment{},published{},account{},venue{},instrument{},day{},order{},fills{};
@@ -45,6 +52,7 @@ private:
   static std::optional<Step> expected(Action a) {
     switch (a) {
       case Action::Reserve: return Step::Reserved;
+      case Action::Withdraw: return Step::Withdrawn;
       case Action::Submit: return Step::Submitted;
       case Action::Cancel: return Step::CancelRequested;
       case Action::Accepted: case Action::Rejected: case Action::Cancelled:
@@ -72,7 +80,8 @@ private:
       const auto& order=state.orders.at({e.segment,e.order});
       if (b.internal || b.external!=order.filled || b.notional_ticks!=order.notional_ticks)
         return "order_economics";
-      if ((e.action==Action::Submit && !b.sent) || (e.action==Action::Accepted && !b.accepted) ||
+      if ((e.action==Action::Withdraw && (b.withdrawn!=e.lots || b.reserved || b.sent)) ||
+          (e.action==Action::Submit && !b.sent) || (e.action==Action::Accepted && !b.accepted) ||
           (e.action==Action::Rejected && !b.rejected) ||
           (e.action==Action::Cancelled && !b.cancelled) ||
           ((e.action==Action::Cancel || e.action==Action::Cancelled) && e.cancel!=b.cancel_id))
@@ -121,7 +130,8 @@ private:
 public:
   static Result inspect(runtime::ReplayManifestV1 manifest,const Archive& journal,
       std::span<const Segment> segments,std::span<const CounterRoutesV1::Route> routes,
-      std::span<const Replay::Funding> funding,const Replay::BudgetPool& pool,U max_records) try {
+      std::span<const Replay::Funding> funding,const Replay::BudgetPool& pool,U max_records,
+      std::span<const Retirement> retirements={}) try {
     Result out;
     auto fail=[&](Text field) { out.difference=field; return out; };
     if (runtime::HotPathIoScopeV1::active() || !valid(journal) || journal.published>max_records ||
@@ -142,7 +152,8 @@ public:
     for (const auto& seg:segments) {
       const auto& a=seg.archive;
       const auto& c=seg.config;
-      if (!valid(a) || a.seal.cut.scope!=c.group || c.partitions.size()!=routes.size() ||
+      if ((!seg.offsets.empty() && seg.offsets.size()!=routes.size()) ||
+          !valid(a) || a.seal.cut.scope!=c.group || c.partitions.size()!=routes.size() ||
           c.group.tenant!=manifest.scope.tenant || c.group.partition!=manifest.scope.partition ||
           c.group.revision!=manifest.scope.revision) return fail("owner_cut");
       if (c.group.generation==manifest.scope.generation)
@@ -152,6 +163,7 @@ public:
       if (!reader || !cursors.emplace(c.group.generation,Cursor{&seg,std::move(reader),0,{},{}}).second)
         return fail("owner_archive");
     }
+    std::size_t retiring=0,receipt=0;
     for (const auto& row:*rows) {
       const auto& e=row.input;
       const auto& s=e.scope;
@@ -166,10 +178,37 @@ public:
       const auto& p=cursor.segment->config.partitions[e.route];
       const auto& approved=routes[e.route];
       const auto& f=terms.at(s.account_id);
+      const auto offsets=cursor.segment->offsets;
+      const auto offset=offsets.empty()?approved.offset:offsets[e.route];
       if (p.scope!=s || p.reference!=approved.binding.reference || approved.binding.vendor!=e.vendor ||
           f.currency!=p.reference.currency || (e.action==Action::Reserve &&
-          (approved.offset!=e.offset || p.strategy.lots!=e.lots || p.strategy.side!=e.side)))
+          (offset!=e.offset || p.strategy.lots!=e.lots || p.strategy.side!=e.side)))
         return fail("binding");
+      if (e.action==Action::Receipt || e.action==Action::Retire) {
+        if (retiring>=retirements.size()) return fail("missing_retirement");
+        const auto& proof=retirements[retiring];
+        if (e.action==Action::Receipt) {
+          if (receipt>=proof.receipts.size() || e.sequence!=proof.receipts.size() ||
+              proof.receipts[receipt]!=MemorySettlementDeliveryV1::Key{
+                  e.request,cursor.segment->config.group,e.published} ||
+              e.published!=cursor.segment->archive.published) return fail("receipt_key");
+          ++receipt;
+        } else {
+          if (receipt!=proof.receipts.size() || e.sequence!=routes.size())
+            return fail("receipt_coverage");
+          auto verified=e;
+          counter_units_v1(verified,p.reference);
+          if (e!=verified || std::ranges::count_if(proof.marks,[&](const auto& m) {
+                return m.instrument==p.reference.instrument;
+              })!=1 || std::ranges::none_of(proof.marks,[&](const auto& m) {
+                return m.instrument==p.reference.instrument && m.price_ticks==e.ticks;
+              })) return fail("settlement_mark");
+          if (e.route+1==routes.size()) {
+            ++retiring;
+            receipt=0;
+          }
+        }
+      }
       if (e.action==Action::Bind) {
         if (!bound.emplace(e.segment,e.route).second || e.initial!=approved.initial ||
             e.opening!=f.opening_balance || e.margin!=f.margin_per_lot || e.fee!=f.fee_per_lot ||
@@ -192,13 +231,17 @@ public:
       Amount net=0;
       for (const auto& [id,c]:cursors) {
         if (!c.reader->current()) continue;
-        auto segment_terms=f;
-        segment_terms.group=c.segment->config.group;
-        auto cash=c.reader->funds(segment_terms);
-        if (!cash || cash->filled_lots>UINT64_MAX-filled || cash->working_lots>UINT64_MAX-held)
-          return fail("owner_funds");
-        filled+=cash->filled_lots;
-        held+=cash->working_lots;
+        // Retired cash has moved to the marked opening book. Contract
+        // quantities still include all earlier executions, exactly once.
+        if (id>domain.state().retired_through) {
+          auto segment_terms=f;
+          segment_terms.group=c.segment->config.group;
+          auto cash=c.reader->funds(segment_terms);
+          if (!cash || cash->filled_lots>UINT64_MAX-filled || cash->working_lots>UINT64_MAX-held)
+            return fail("owner_funds");
+          filled+=cash->filled_lots;
+          held+=cash->working_lots;
+        }
         const auto n=positions[{id,s.account_id,s.venue_id,s.instrument_id}];
         if ((n<0 && net<INT64_MIN-n) || (n>0 && net>INT64_MAX-n)) return fail("position_range");
         net+=n;
@@ -206,6 +249,7 @@ public:
       if (row.expected.filled!=filled || row.expected.held!=held) return fail("account_lots");
       if (row.expected.position!=net) return fail("net_position");
     }
+    if (retiring!=retirements.size() || receipt) return fail("retirement_coverage");
     if (!domain.state().notices_matched()) return fail("unresolved_notice");
     if (!session.complete() || bound.size()!=segments.size()*routes.size()) return fail("coverage");
     for (auto& [id,c]:cursors) {

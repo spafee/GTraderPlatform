@@ -4,6 +4,27 @@
 
 namespace gtrader::execution_projection::counter {
 
+// Independent per-binding row budgets, renewed only by a new segment.
+// A zero setting preserves the original defaults. Neither pool can borrow
+// space from working orders or from the ledger reserved for executions.
+struct CounterHistoryBudgetV1 {
+  std::size_t amendments{},fix_statuses{};
+  std::optional<CounterHistoryBudgetV1> resolve(Vendor vendor,std::size_t orders,
+                                                std::size_t executions) const noexcept {
+    constexpr auto states=std::size_t(State::CancelPending)+1;
+    constexpr auto notices=std::size_t(AmendState::Rejected)+1;
+    if (orders>(SIZE_MAX-executions)/states ||
+        (vendor!=Vendor::Fix && fix_statuses)) return {};
+    const auto changes=amendments ? amendments : 4*orders;
+    const auto statuses=vendor!=Vendor::Fix ? 0 : fix_statuses ? fix_statuses : 8*orders;
+    // FIX status keys contain the fill storage extent, the ordinary order
+    // state namespace and the modification row/state pair, in that order.
+    if (changes>(SIZE_MAX-executions-states*orders)/notices ||
+        statuses>SIZE_MAX-executions || (vendor==Vendor::Fix && statuses<2*orders)) return {};
+    return CounterHistoryBudgetV1{changes,statuses};
+  }
+};
+
 // One append-only table per enabled binding. Only its single owner writes.
 // A fill keeps the index of the version under which it was first booked.
 // Index zero denotes the immutable original submission.
@@ -26,10 +47,11 @@ class CounterAmendBookV1 final {
   runtime::FixedIndexV1<7> aliases_;
   runtime::FixedIndexV1<11> systems_;
 public:
-  explicit CounterAmendBookV1(std::size_t orders)
-      :cursors_(orders),history_(orders*4),requests_(history_.size()),aliases_(history_.size()),
+  CounterAmendBookV1(std::size_t orders,std::size_t changes)
+      :cursors_(orders),history_(changes),requests_(history_.size()),aliases_(history_.size()),
        systems_(history_.size()) {}
-  bool outstanding() const { return outstanding_!=0; }
+  std::size_t outstanding() const noexcept { return outstanding_; }
+  std::size_t remaining() const noexcept { return history_.size()-requests_.size(); }
   bool room() const { return requests_.size()<history_.size(); }
   U version(std::size_t n) const { return cursors_[n].version; }
   U revision(std::size_t n) const {

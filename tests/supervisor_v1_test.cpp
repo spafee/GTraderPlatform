@@ -14,6 +14,14 @@ using Fact=MemoryRouteFactV1;
 using Config=BusinessGroupConfigV1;
 #include "../applications/continuous_sim/supervisor_v1.hpp"
 int main() {
+  using Cause=SupervisorV1::Cause;
+  SupervisorV1::Measurement measurement;
+  measurement.sample(2,10);
+  measurement.sample(5,14);
+  measurement.sample(0,20);
+  measurement.sample(1,25);
+  assert(measurement.samples==3 && measurement.events==2 && measurement.duration_ns==10 &&
+         measurement.peak==5 && measurement.last_recovery_ns==10 && measurement.active);
   char tmp[]="/tmp/supervisor-XXXXXX";
   const Path dir=mkdtemp(tmp);
   using R=MemoryBusinessGroupV1::Replay;
@@ -33,6 +41,10 @@ int main() {
     auto s=S::start(c,grant,limits,{&funding,1},dir/"low");
     SupervisorV1 watch(*s,dir,{1,100,100,1,UINT64_MAX});
     assert(watch.poll(true) && watch.blocked() && watch.warnings());
+    assert(watch.reason(Cause::Disk).events==1 && !watch.reason(Cause::Writer).samples);
+    watch.telemetry_drops(3);
+    assert(watch.poll(true) && watch.poll(true) && watch.reason(Cause::Telemetry).peak==3 &&
+           watch.reason(Cause::Telemetry).samples==1 && watch.reason(Cause::Disk).events==1);
     assert(s->quote(0,f.quote(1),105,105,h)!=B::Reserved);
   }
   FencedCounterV1 venue(p.scope,p.limit,4,16);
@@ -71,7 +83,8 @@ int main() {
     std::filesystem::remove(dir/"transient");
     until([&]{auto w=s->window(h.segment).value();
       return w.copy_lost && !w.verified_copy && w.backup_confirmed==w.published;});
-    assert(watch.switches()==1);
+    assert(watch.switches()==1 && watch.reason(Cause::Writer).events &&
+           watch.reason(Cause::Standby).events && !watch.reason(Cause::Disk).events);
   }
   R::AccountCut account{funding,{seal.cut.attempted,4,0,1992,1592,400,0,8,0},8};
   R::OrderCut order{10,7,99,902,802,100,{0,4,0,396,0,4,true,false,false,false,false,0}};

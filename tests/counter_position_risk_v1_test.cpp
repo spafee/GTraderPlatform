@@ -244,6 +244,34 @@ void thirty_five_fills() {
   assert(!r.frozen());
 }
 
+void competing_closes() {
+  constexpr U lanes=64,rounds=64,n=lanes*rounds;
+  const auto b=binding();
+  std::array<Scope,lanes> scopes;
+  for (U i=0;i<lanes;++i) {
+    scopes[i]=b.scope;
+    scopes[i].partition_key+=i;
+    scopes[i].feed_partition+=i;
+  }
+  Risk risk(b,{n/2,n/2,0,0},n+2,n+2,std::span(scopes).subspan(1));
+  const auto close=[&](U id) {
+    return RequestData{scopes[(id-1)%lanes],Side::Sell,
+                       id%2 ? Offset::CloseToday : Offset::CloseYesterday,id,1};
+  };
+  for (U i=1;i<=n;++i) assert(close(i).reserve(risk));
+  auto& inventory=risk.position(Direction::Long);
+  assert(!inventory.available() && !close(n+1).reserve(risk) && !close(n+2).reserve(risk));
+  auto a=close(1),z=close(2);
+  assert(risk.apply(a.report(Kind::Accepted,2)) && risk.apply(a.report(Kind::Cancelled,3,1)));
+  assert(risk.apply(z.report(Kind::Rejected,2)) && !inventory.available());
+  assert(!risk.confirm(z.scope,7,1,{103,0,3,true,true}));
+  assert(risk.confirm(a.scope,7,1,{103,0,3,true,true}));
+  assert(!close(n+2).reserve(risk) && close(n+1).reserve(risk));
+  assert(risk.confirm(a.scope,7,1,{103,0,3,true,true}) && !inventory.available());
+  assert(risk.confirm(z.scope,7,2,{202,0,2,true,true}) && close(n+2).reserve(risk));
+  assert(!inventory.available() && !risk.frozen());
+}
+
 void conflicting_replay() {
   auto b=binding();
   Risk r(b,{},3,8);
@@ -266,5 +294,6 @@ int main() {
   correction_after_reuse();
   wrong_issuer_and_invalid_capacity();
   thirty_five_fills();
+  competing_closes();
   conflicting_replay();
 }

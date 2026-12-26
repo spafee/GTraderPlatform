@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace gtrader::runtime {
 
@@ -65,6 +66,42 @@ bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
 } // namespace detail
 
+// A stronger contract for logs that assign one new identity and source
+// slot per delivery. The one-based physical ordinal proves both globally,
+// including across batch boundaries. Use the indexed loader for redeliveries.
+// Stage into an isolated candidate only. A false return discards that entire
+// candidate, even when the final stability check failed after the last row.
+template<class Input,class Observation,class Codec,class Stage>
+[[nodiscard]] bool scan_ordinal_archive_v1(const std::filesystem::path& path,
+    ReplayManifestV1 requested,const ReplaySealV1& seal,Codec codec,
+    std::uint64_t max_records,Stage&& stage,ArchiveDiagnosticV1& diagnostic) noexcept {
+  diagnostic={};
+  if (HotPathIoScopeV1::active() || !requested.valid() || requested!=seal.manifest ||
+      requested.domain!=Codec::domain || requested.schema!=Codec::schema ||
+      seal.cut.attempted>max_records) return false;
+  std::uint64_t last=0;
+  ReplayDifferenceV1 problem{};
+  try {
+    const bool ok=detail::read_archive_v1(path,seal,Codec::width,[&](const detail::ArchiveRowV1& r) {
+      const auto& e=r.event;
+      const auto reject=[&](std::string_view name) { problem={r.ordinal,name};return false; };
+      if (!e.valid() || e.tenant_id!=requested.scope.tenant ||
+          e.partition_key!=requested.scope.partition) return reject("envelope");
+      if (e.event_id!=r.ordinal || e.producer_sequence!=r.ordinal) return reject("identity");
+      if (r.owner_ns<last) return reject("owner_ns");
+      last=r.owner_ns;
+      OwnerRecordV1<Input,Observation> row{requested.scope,e,r.ordinal,r.source_ns,r.owner_ns,{},{}};
+      if (!codec.decode(r.payload,row.input,row.expected) ||
+          !std::ranges::equal(codec.encode(row.input,row.expected),r.payload)) return reject("payload");
+      if constexpr (requires {row.input.matches_source(e,r.source_ns);})
+        if (!row.input.matches_source(e,r.source_ns)) return reject("source");
+      return stage(std::as_const(row)) || reject("transition");
+    },diagnostic);
+    if (problem) diagnostic.first=problem;
+    return ok;
+  } catch (...) { return false; }
+}
+
 // The seal must come from the independent completed run. Never infer the
 // end of an archive from the last readable frame. No partial rows escape.
 template<class Input,class Observation,class Codec>
@@ -111,7 +148,7 @@ template<class Input,class Observation,class Codec>
 [[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
     ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
     const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
-    ArchiveDiagnosticV1& diagnostic) noexcept {
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress=nullptr) noexcept {
   using Layout=std::remove_cvref_t<Codec>;
   using Poll=detail::ArchivePollV1;
   diagnostic={};
@@ -147,12 +184,20 @@ template<class Input,class Observation,class Codec>
           }
           out.payload.assign(words.begin(),words.end());
           return Poll::Row;
-        },io,diagnostic);
+        },io,diagnostic,progress);
     // After quiescence, validate the complete cold stream, including
     // duplicate identities and source slots, before releasing any seal.
     ArchiveDiagnosticV1 cold;
-    if (result.seal && !load_owner_archive_v1<Input,Observation>(
-            path,manifest,*result.seal,Layout(codec),cold)) {
+    const auto valid=[&] {
+      if constexpr (requires {requires Layout::ordinal_envelope;}) {
+        return scan_ordinal_archive_v1<Input,Observation>(path,manifest,*result.seal,
+            Layout(codec),UINT64_MAX,[](const auto&){return true;},cold);
+      } else {
+        return bool(load_owner_archive_v1<Input,Observation>(
+            path,manifest,*result.seal,Layout(codec),cold));
+      }
+    };
+    if (result.seal && !valid()) {
       diagnostic.first=cold.first;
       diagnostic.missing=cold.missing;
       return {};

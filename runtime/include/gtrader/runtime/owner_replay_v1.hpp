@@ -108,6 +108,8 @@ public:
   [[nodiscard]] bool on_owner_thread() const noexcept {
     return owner_==std::this_thread::get_id();
   }
+  void warm_producer(std::size_t count) const noexcept { queue_.warm_producer(count); }
+  [[nodiscard]] std::size_t pending() const noexcept { return queue_.pending(); }
   [[nodiscard]] bool bind_archive() noexcept {
     return queue_.bind_consumer()==QueueStatusV1::Ok;
   }

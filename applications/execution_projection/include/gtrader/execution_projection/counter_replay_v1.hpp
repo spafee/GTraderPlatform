@@ -3,6 +3,7 @@
 #include <gtrader/execution_projection/counter_evidence_v1.hpp>
 #include <gtrader/runtime/replay_snapshot_v1.hpp>
 #include <map>
+#include <numeric>
 #include <set>
 #include <string>
 #include <tuple>
@@ -12,6 +13,7 @@ namespace gtrader::execution_projection::counter {
 // Cold comparison only. No owner, gateway, permission, ticket issuer or
 // callback is retained. The expected view is visible only to compare().
 class CounterReplayV1 final {
+  friend class CounterCheckpointV1;
   using Action=CounterActionV1;
   using Origin=CounterOriginV1;
   using Event=CounterEventV1;
@@ -21,8 +23,13 @@ class CounterReplayV1 final {
   using Triple=std::array<U,3>;
   using NativeState=gtrader::execution_projection::counter::State;
   using NoticeKey=std::tuple<U,U,std::string>; // segment, bound route, native id
+  struct Totals {
+    __int128_t quantity{},notional{};
+    U filled{};
+    bool operator==(const Totals&) const=default;
+  };
   struct Wallet {
-    U opening{},margin{},fee{},admitted{},filled{};
+    U opening{},margin{},fee{},admitted{},filled{},base{};
     bool operator==(const Wallet&) const=default;
   };
   struct Contract {
@@ -70,8 +77,9 @@ class CounterReplayV1 final {
     Amount limit{};
     Id reference,system;
     char server{};
-    bool prior_first{},rejected{},cancelled{},was_full{};
+    bool prior_first{},rejected{},cancelled{},was_full{},withdrawn{};
     Risk::Finality proof{};
+    bool terminal{};
     bool operator==(const Order&) const=default;
   };
   struct Fill {
@@ -86,10 +94,16 @@ public:
   // All keys are logical identities. In particular, the same external
   // reference in a different session cannot consume a prior reservation.
   struct State {
-    U day{},segment{};
+    U day{},segment{},retired_through{},consumer{};
+    // Nonempty only inside a batch of receipt keys followed by market marks.
+    // A partial batch is never a complete cut, even at a record boundary.
+    std::vector<CounterEventV1> pending;
     CounterViewV1 view{};
     std::map<U,Wallet> accounts;
     std::map<Triple,Contract> contracts;
+    // Re-marking uses all confirmed fills, even after their segment-scoped
+    // deduplication keys have been retired.
+    std::map<Triple,Totals> settled;
     std::map<Key,Stream> routes;
     std::map<Key,Order> orders;
     std::map<Triple,Fill> fills;
@@ -114,15 +128,16 @@ public:
     std::set<std::tuple<U,Vendor,U,U,Action,char,std::string>> native;
     // Delayed trades and cumulative statuses may precede the booking.
     // Verify the completed cut, never require adjacency of the two rows.
-    bool notices_matched(U account=0) const {
-      if (unresolved_for(account)) return false;
+    bool notices_matched(U account=0,U through=UINT64_MAX) const {
+      if (unresolved_for(account) || (through==UINT64_MAX && !pending.empty())) return false;
       for (const auto& [key,t]:trades) {
+        if (std::get<0>(key)>through) continue;
         if (account && routes.at({std::get<0>(key),std::get<1>(key)}).scope.account_id!=account)
           continue;
         if (!t.booked || !t.deliveries) return false;
       }
       for (const auto& [key,o]:orders) {
-        if (!o.reference || (account && routes.at({key[0],o.route}).scope.account_id!=account)) continue;
+        if (key[0]>through || !o.reference || (account && routes.at({key[0],o.route}).scope.account_id!=account)) continue;
         const auto& n=o.raw;
         if (o.pending_amend || !n.seen || (!n.accepted && !n.rejected) || n.rejected!=o.rejected ||
             n.accepted==o.rejected || n.system!=o.system || n.server!=o.server ||
@@ -136,6 +151,7 @@ public:
 
 private:
   State state_;
+  const U revision_;
   static Triple instrument(const Scope& s) { return {s.account_id,s.venue_id,s.instrument_id}; }
   static bool valid(const Risk::Buckets& b) {
     return b.frozen_today<=b.today && b.frozen_yesterday<=b.yesterday &&
@@ -167,7 +183,7 @@ private:
       state_.day=e.day;
     }
     state_.segment=e.segment;
-    auto& w=state_.accounts.try_emplace(s.account_id,Wallet{e.opening,e.margin,e.fee}).first->second;
+    auto& w=state_.accounts.try_emplace(s.account_id,Wallet{e.opening,e.margin,e.fee,0,0,e.opening}).first->second;
     auto& c=state_.contracts.try_emplace(instrument(s),Contract{
         n,{n.long_today,n.long_yesterday},{n.short_today,n.short_yesterday}}).first->second;
     return w.opening==e.opening && w.margin==e.margin && w.fee==e.fee &&
@@ -224,8 +240,8 @@ private:
         (e.side!=Side::Buy && e.side!=Side::Sell) || !capabilities(e.vendor).supports(e.offset))
       return false;
     auto& w=state_.accounts.at(e.scope.account_id);
-    if (!adjust(w.admitted,0,e.lots) || w.admitted>w.opening/w.margin ||
-        (w.fee && w.admitted>(w.opening-w.admitted*w.margin)/w.fee)) return false;
+    if (!adjust(w.admitted,0,e.lots) || w.admitted>w.base/w.margin ||
+        (w.fee && w.admitted>(w.base-w.admitted*w.margin)/w.fee)) return false;
     auto [it,inserted]=state_.orders.try_emplace(Key{e.segment,e.order});
     if (!inserted) return false;
     auto& o=it->second;
@@ -271,6 +287,7 @@ private:
         !state_.corrections.insert({e.segment,e.scope.venue_id,e.scope.venue_session_id,e.correction}).second ||
         !state_.change_events.insert({e.segment,e.route,e.event}).second) return false;
     ++stream.changes;
+    o.terminal=false;
     return stream.producer==e.producer && stream.epoch==e.epoch && trade(e,o,it->second);
   }
   // A notice can be duplicated after a correction. Compare it against the
@@ -459,9 +476,16 @@ private:
     auto it=state_.orders.find({e.segment,e.order});
     if (it==state_.orders.end() || it->second.route!=e.route) return false;
     auto& o=it->second;
+    if (o.withdrawn) return false;
     if ((e.side!=Side{} && e.side!=o.side) || (e.offset!=Offset::Unknown && e.offset!=o.offset))
       return false;
     switch (e.action) {
+      case Action::Withdraw: {
+        if (e.origin!=Origin::Owner || o.reference || o.filled || e.lots!=o.lots ||
+            !update(e,o,0,0)) return false;
+        o.withdrawn=true;
+        return adjust(state_.accounts.at(e.scope.account_id).admitted,o.lots,0);
+      }
       case Action::Submit:
         if (e.origin!=Origin::Owner || e.segment!=state_.segment || o.reference ||
             e.lots!=o.lots || e.ticks<=0 || !e.event || !claim(e,Action::Submit,e.reference) ||
@@ -487,6 +511,10 @@ private:
         if (e.origin!=Origin::Owner || o.pending_amend || (!o.rejected && !o.cancelled && !o.was_full) ||
             !p.absent || !p.late_window_closed || p.filled!=o.filled ||
             p.last_event!=o.last_event || p.cut<o.last_sequence) return false;
+        if (e.state>1 || (e.state && (e.reference!=o.live_reference || e.system!=o.system ||
+            e.server!=o.server || e.execution!=o.native_system || e.revision!=o.amend_revision ||
+            e.lots!=o.live_lots || e.ticks!=o.live_limit))) return false;
+        if (e.state) o.terminal=true;
         if (p==o.proof) return true;
         if (p.cut<=o.proof.cut || !update(e,o,o.filled,o.filled)) return false;
         o.proof=p;
@@ -498,25 +526,157 @@ private:
       default: return false;
     }
   }
+  // All prior effective fills are available in the cold audit domain.
+  // Recompute marked P&L from signed quantities and execution notionals,
+  // independently of the live FIFO book, then compare the post-cut base.
+  static bool mark(const Event& row,const Totals& t,__int128_t& equity,U margin,U fee) {
+    __int128_t amount;
+    if (__builtin_mul_overflow(t.quantity,__int128_t(row.ticks),&amount) ||
+        __builtin_sub_overflow(amount,t.notional,&amount)) return false;
+    // Cancel all decimal divisors before multiplying the three factors.
+    // No rounding of account money is permitted at this boundary.
+    std::array factors{row.margin,row.fee,row.lots};
+    for (U n=9;n<row.state;++n) {
+      U divisor=10;
+      for (auto& f:factors) {
+        const U d=std::gcd(f,divisor);
+        f/=d;
+        divisor/=d;
+      }
+      if (amount%divisor) return false;
+      amount/=divisor;
+    }
+    for (U f:factors) if (__builtin_mul_overflow(amount,f,&amount)) return false;
+    for (U n=row.state;n<9;++n) if (__builtin_mul_overflow(amount,10,&amount)) return false;
+    if (t.quantity>INT64_MAX || t.quantity< -INT64_MAX) return false;
+    const auto collateral=(t.quantity<0 ? -t.quantity : t.quantity)*margin;
+    const auto costs=__uint128_t(t.filled)*fee;
+    return costs<=INT64_MAX && !__builtin_add_overflow(equity,amount,&equity) &&
+        !__builtin_sub_overflow(equity,collateral,&equity) &&
+        !__builtin_sub_overflow(equity,__int128_t(costs),&equity);
+  }
+  bool replace(U through,U count) {
+    if (!state_.notices_matched(0,through)) return false;
+    auto totals=state_.settled;
+    auto wallets=state_.accounts;
+    for (const auto& [key,o]:state_.orders) {
+      if (key[0]>through || o.withdrawn) continue;
+      if (!o.reference || (o.filled!=o.lots &&
+          (!o.terminal || !o.proof.cut || o.proof.filled!=o.filled || o.proof.last_event!=o.last_event))) return false;
+      const auto& s=state_.routes.at({key[0],o.route}).scope;
+      auto& t=totals[instrument(s)];
+      const __int128_t sign=o.side==Side::Buy ? 1 : -1;
+      if (!adjust(t.filled,0,o.filled) ||
+          __builtin_add_overflow(t.quantity,sign*o.filled,&t.quantity) ||
+          __builtin_add_overflow(t.notional,sign*o.notional_ticks,&t.notional)) return false;
+      if (key[0]>state_.retired_through) {
+        auto& w=wallets.at(s.account_id);
+        if (!adjust(w.admitted,o.lots,0) || !adjust(w.filled,o.filled,0)) return false;
+      }
+    }
+    std::map<Triple,const Event*> instruments;
+    std::map<U,__int128_t> equity;
+    for (const auto& [id,w]:wallets) equity[id]=w.opening;
+    for (const auto& row:std::span(state_.pending).subspan(count)) {
+      const auto k=instrument(row.scope);
+      auto& w=wallets.at(k[0]);
+      const auto [at,inserted]=instruments.emplace(k,&row);
+      if (!inserted) {
+        const auto& prior=*at->second;
+        if (prior.ticks!=row.ticks || prior.margin!=row.margin || prior.fee!=row.fee ||
+            prior.lots!=row.lots || prior.state!=row.state || prior.revision!=row.revision)
+          return false;
+      } else if (!mark(row,totals[k],equity.at(k[0]),w.margin,w.fee)) return false;
+    }
+    if (instruments.size()!=state_.contracts.size()) return false;
+    for (const auto& row:std::span(state_.pending).subspan(count)) {
+      const auto id=row.scope.account_id;
+      const auto amount=equity.at(id);
+      if (amount<INT64_MIN || amount>INT64_MAX || row.opening!=(amount>0 ? U(amount) : 0))
+        return false;
+      auto& w=wallets.at(id);
+      w.base=row.opening;
+      if (w.filled>w.admitted || w.admitted>w.base/w.margin ||
+          (w.fee && w.admitted>(w.base-w.admitted*w.margin)/w.fee)) return false;
+    }
+    // All these indices sort first by segment. apply() rejects every
+    // subsequent event at or below the watermark, including duplicates.
+    // Keep live reservations, unresolved accounts, and contract buckets.
+    const auto discard=[through](auto& index) {
+      auto last=index.begin();
+      for (;last!=index.end();++last) {
+        if constexpr (requires {last->first;}) {
+          if (std::get<0>(last->first)>through) break;
+        } else if (std::get<0>(*last)>through) break;
+      }
+      index.erase(index.begin(),last);
+    };
+    discard(state_.orders);discard(state_.fills);discard(state_.routes);
+    discard(state_.commands);discard(state_.events);discard(state_.actions);
+    discard(state_.execution_routes);discard(state_.change_events);discard(state_.corrections);
+    discard(state_.references);discard(state_.trades);discard(state_.reports);
+    discard(state_.sources);discard(state_.native);
+    state_.settled.swap(totals);
+    state_.accounts.swap(wallets);
+    state_.retired_through=through;
+    state_.consumer=state_.pending.front().request;
+    state_.pending.clear();
+    return true;
+  }
+  bool checkpoint(const Event& e) {
+    const auto it=state_.routes.find({e.segment,e.route});
+    auto& batch=state_.pending;
+    if (it==state_.routes.end() || it->second.scope!=e.scope || it->second.vendor!=e.vendor ||
+        e.origin!=Origin::Owner || e.day!=state_.day || !e.request || e.connection || e.order ||
+        !e.published || !e.sequence || e.target>=state_.segment ||
+        (state_.consumer && state_.consumer!=e.request) ||
+        (!batch.empty() && (e.target!=batch.front().target || e.request!=batch.front().request)))
+      return false;
+    if (e.action==Action::Receipt) {
+      const U prior=batch.empty() ? state_.retired_through : batch.back().segment;
+      const auto next=state_.routes.upper_bound({prior,UINT64_MAX});
+      if (e.route || e.revision!=revision_ || e.predecessor!=prior ||
+          next==state_.routes.end() || e.segment!=next->first[0] || e.segment>e.target ||
+          (!batch.empty() && batch.front().sequence!=e.sequence) || batch.size()>=e.sequence ||
+          (batch.size()+1==e.sequence)!=(e.segment==e.target)) return false;
+      batch.push_back(e);
+    } else {
+      if (batch.empty() || batch.front().sequence>batch.size() || e.segment!=state_.segment ||
+          e.route!=batch.size()-batch.front().sequence || !e.revision || e.route>=e.sequence ||
+          e.ticks<=0 || !e.margin || !e.fee || !e.lots || e.state>36 ||
+          (e.route && (e.sequence!=batch.back().sequence || e.published!=batch.back().published)) ||
+          (e.route+1==e.sequence)==state_.routes.contains({e.segment,e.route+1})) return false;
+      batch.push_back(e);
+      if (e.route+1==e.sequence) return replace(e.target,batch.front().sequence) && observe(e);
+    }
+    state_.view={};
+    return true;
+  }
   bool observe(const Event& e) {
     const auto& w=state_.accounts.at(e.scope.account_id);
     const auto& c=state_.contracts.at(instrument(e.scope));
+    if (w.filled>w.admitted || w.admitted>w.base/w.margin ||
+        (w.fee && w.admitted>(w.base-w.admitted*w.margin)/w.fee)) return false;
     const U held=w.admitted-w.filled;
     const U net=c.buys>=c.sells ? c.buys-c.sells : c.sells-c.buys;
     if (net>INT64_MAX) return false;
     state_.view={held,w.filled,w.filled*w.fee,w.filled*w.margin,held*w.margin,held*w.fee,
-        w.opening-w.admitted*w.margin-w.admitted*w.fee,c.buys>=c.sells ? Amount(net) : -Amount(net),
+        w.base-w.admitted*w.margin-w.admitted*w.fee,c.buys>=c.sells ? Amount(net) : -Amount(net),
         c.longs,c.shorts};
     return true;
   }
 
 public:
-  CounterReplayV1(runtime::ReplayManifestV1,State initial):state_(std::move(initial)) {}
+  CounterReplayV1(runtime::ReplayManifestV1 m,State initial)
+      :state_(std::move(initial)),revision_(m.scope.revision) {}
   const State& state() const { return state_; }
 
   bool apply(runtime::EventEnvelopeV1 envelope,const Event& e,runtime::BusinessClockV1) {
     if (e.scope.tenant_id!=envelope.tenant_id || !e.segment ||
         e.origin<Origin::Owner || e.origin>Origin::Query) return false;
+    if (e.segment<=state_.retired_through) return false;
+    if (e.action==Action::Receipt || e.action==Action::Retire) return checkpoint(e);
+    if (!state_.pending.empty()) return false;
     if (e.action==Action::Bind) return bind(e) && observe(e);
     auto it=state_.routes.find({e.segment,e.route});
     return it!=state_.routes.end() && it->second.scope==e.scope && it->second.vendor==e.vendor &&

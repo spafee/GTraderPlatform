@@ -27,7 +27,8 @@ struct Lane {
   U now{100};
   static constexpr U connection=11;
 
-  Lane(const Path& dir,bool allow=true,std::shared_ptr<ICounterEvidenceV1> journal={}) {
+  Lane(const Path& dir,bool allow=true,std::shared_ptr<ICounterEvidenceV1> journal={},CounterHistoryBudgetV1 history={}) {
+    route.history=history;
     config.active_slots=2;
     config.partitions.push_back(route_partition(route.binding,0,2));
     routes=CounterRoutesV1::start(config,{config.group,20241128,1,90},{3,1ULL<<30,18,100},
@@ -171,6 +172,30 @@ void lifecycle(const Path& root) {
   lane.exposure(2);
 }
 
+// Preserve headroom for ordinary reports and protective cancels even when
+// the shared FIX status budget (distinct from amendment history) runs low.
+void status_budget(const Path& root) {
+  {
+    Lane lane(root/"budget",true,{}, {20,6});
+    assert(lane.g->remaining_history().amendments==20);
+    assert(lane.g->remaining_history().fix_statuses==4);
+    const auto before=std::string(lane.g->protocol().outbound());
+    assert(lane.request()==Result::Refused && lane.g->protocol().outbound()==before);
+    assert(lane.g->cancel(lane.a,801,++lane.now)==Step::CancelRequested);
+    assert(lane.fixture.cancelled(*lane.g,1,801,1,++lane.now)==Outcome::Applied);
+    assert(lane.g->remaining_history().fix_statuses==3);
+    assert(lane.fixture.fill(*lane.g,2,901,4,++lane.now)==Outcome::Applied);
+    lane.exposure(5);
+  }
+  {
+    Lane lane(root/"expanded",true,{}, {1,40});
+    assert(lane.request()==Result::Requested && lane.ack()==Result::Accepted);
+    const auto left=lane.g->remaining_history();
+    assert(!left.amendments && left.fix_statuses==37);
+    assert(lane.g->amend({lane.b,702,1,3,99,Id("R2")},++lane.now)==Result::Refused);
+  }
+}
+
 void isolation(const Path& root) {
   {
     Lane disabled(root/"disabled",false);
@@ -207,6 +232,7 @@ int main() {
   char root[]="/tmp/fix-amend-route-XXXXXX";
   assert(mkdtemp(root));
   lifecycle(root);
+  status_budget(root);
   isolation(root);
   std::filesystem::remove_all(root);
 }

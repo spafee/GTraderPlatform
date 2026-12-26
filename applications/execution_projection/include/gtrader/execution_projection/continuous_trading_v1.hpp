@@ -5,7 +5,7 @@
 
 namespace gtrader::execution_projection {
 
-namespace counter { template<class> class ContinuousCounterV1; }
+namespace counter { class CounterRoutesV1; template<class> class ContinuousCounterV1; }
 
 // One owner, bounded live segments. Only the trusted controller can arm
 // a fresh scope. Quotes, archives and callbacks cannot issue permits.
@@ -76,17 +76,20 @@ public:
   static std::unique_ptr<ContinuousTradingV1> start(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
       runtime::JournalCommitIoV1 io={});
-  // One-account single-contract simulator with versioned per-segment
-  // reservation terms. A daily owner cannot switch back to the flat tariff.
+  // One funding envelope per account, one tariff per account/venue/contract.
+  // The legacy overload is valid for exactly one unambiguous contract.
   using Tariff=RollingAccountsV1::Tariff;
   static std::unique_ptr<ContinuousTradingV1> start_daily(BusinessGroupConfigV1,Permit,
       Limits,const Replay::Funding&,const Tariff&,const std::filesystem::path&);
+  static std::unique_ptr<ContinuousTradingV1> start_daily(BusinessGroupConfigV1,Permit,
+      Limits,std::span<const Replay::Funding>,std::span<const Tariff>,const std::filesystem::path&);
   // Generate non-overlapping identity ranges. A controller must separately
   // approve the resulting source epochs, receiver sessions and time barrier.
   static std::optional<BusinessGroupConfigV1> successor(const BusinessGroupConfigV1&,U day);
   static std::unique_ptr<Prepared> prepare(BusinessGroupConfigV1,Permit,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
   bool arm(Prepared&,const Tariff* tariff=nullptr);
+  bool arm(Prepared&,std::span<const Tariff>);
   bool disarm(U now);
   [[nodiscard]] bool advance(U now);
   [[nodiscard]] runtime::QueueStatusV1 poll_quote(U binding,Group::QuoteInbox& inbox,
@@ -182,6 +185,9 @@ public:
   [[nodiscard]] static bool prepare_retirement(Retirement&,
       std::span<const MemorySettlementDeliveryV1* const>,std::span<const RollingAccountsV1::Mark>,
       const RollingAccountsV1::DayEnd* daily=nullptr);
+  [[nodiscard]] static bool prepare_retirement(Retirement&,
+      std::span<const MemorySettlementDeliveryV1* const>,std::span<const RollingAccountsV1::Mark>,
+      std::span<const RollingAccountsV1::DayEnd>);
   [[nodiscard]] bool publish_retirement(Retirement&);
   // The owner captures only an immutable reference. All suffix traversal,
   // arithmetic, allocation and reclamation run on the cold settlement worker.
@@ -189,10 +195,16 @@ public:
   class Revision {
     friend class ContinuousTradingV1;
     std::shared_ptr<const RollingAccountsV1> prior_,replacement_;
-    U available_{};
-    // Preallocated on the calculator, filled from bounded live counters by
-    // the owner. Never copy live orders or allocate during publication.
-    std::vector<U> protected_today_;
+    // The worker allocates these before the owner checks live changes.
+    struct Change {
+      RollingAccountsV1::Key key;
+      std::int64_t prior,corrected;
+      U index{};
+      std::vector<U> protected_today{};
+    };
+    struct Credit { U account,available,index{}; };
+    std::vector<Change> changes_;
+    std::vector<Credit> credits_;
     U slots_{};
     bool pending_{},attempted_{},published_{},position_conflict_{};
   public:
@@ -218,11 +230,26 @@ public:
 private:
   static std::unique_ptr<ContinuousTradingV1> bootstrap(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
-      runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*);
+      runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*,
+      std::span<const Tariff> tariffs={});
   struct DailySegment {
-    Tariff tariff;
-    U gross{},protected_today{};
+    struct Instrument {
+      Tariff tariff;
+      U gross{},held{},protected_today{};
+    };
+    struct Account {
+      U margin{},fee{};
+      Exposure risk{};
+    };
+    std::vector<Instrument> instruments;
+    std::vector<Account> accounts;
+    [[nodiscard]] U bytes() const {
+      return instruments.capacity()*sizeof(Instrument)+accounts.capacity()*sizeof(Account);
+    }
+    bool adjust(U account,U instrument,U old_filled,U old_held,U filled,U held);
   };
+  static bool bind_daily(DailySegment&,const Group&,std::span<const Tariff>,U day,
+                         const DailySegment* prior,U prior_day);
   struct Segment {
     std::shared_ptr<Group> group;
     Permit permit{};
@@ -264,9 +291,15 @@ private:
   const Group& active() const { return *live_.back().group; }
   Group* find(U) const;
   template<class> friend class counter::ContinuousCounterV1;
+  friend class counter::CounterRoutesV1;
+  // Only the attached counter controller can attest terminal order versions.
+  // Neither a settlement receipt nor an archive alone can release a hold.
+  struct TerminalHold { U generation,account,lots; };
+  [[nodiscard]] std::unique_ptr<Retirement> capture_terminal(
+      U through,std::span<const TerminalHold> terminal) const;
   bool tick(U);
   bool safe() const;
-  bool protect_offsets(Revision&,U,std::int64_t,std::int64_t) const;
+  bool protect_offsets(Revision::Change&,U) const;
   Step record(Step);
   template<class Action> Step change(Handle,U,Action);
 };
@@ -278,6 +311,10 @@ public:
   [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
     return replacement_ && !published_ ? replacement_->statement() : std::nullopt;
   }
+  [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement(
+      const RollingAccountsV1::Key& key) const noexcept {
+    return replacement_ && !published_ ? replacement_->statement(key) : std::nullopt;
+  }
 private:
   Retirement()=default;
   Retirement(const Retirement&)=delete;
@@ -286,6 +323,7 @@ private:
     std::weak_ptr<const Group::History> history;
     U rows,fills;
     std::optional<DailySegment> daily{};
+    std::vector<U> terminal{};
   };
   struct Pin {
     // Keep the segment charged until preparation has released these pins.

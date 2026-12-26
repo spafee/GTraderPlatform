@@ -2,69 +2,10 @@
 #include "scene_v2.hpp"
 #include "supervisor_v1.hpp"
 
-#if defined(__linux__)
-#include <sched.h>
-#endif
+#include "placement_v1.hpp"
 
 namespace {
-// Preserve the inherited mask. In the capacity run only, keep the busy
-// polling order loop off the CPUs used by asynchronous workers. This is
-// user-space affinity within the runner, not resource isolation.
-class Placement final {
-#if defined(__linux__)
-  cpu_set_t inherited_{},owner_{},producer_{},workers_{};
-  bool changed_{};
-#endif
-public:
-  explicit Placement(bool enabled) {
-#if defined(__linux__)
-    if (!enabled || sched_getaffinity(0,sizeof(inherited_),&inherited_) ||
-        CPU_COUNT(&inherited_)<2) return;
-    workers_=inherited_;
-    // Leave the lowest CPUs for control and I/O. Give the producer its
-    // own CPU when at least two workers can still run concurrently.
-    for (int i=CPU_SETSIZE-1;i>=0;--i) if (CPU_ISSET(i,&inherited_)) {
-      if (!CPU_COUNT(&owner_)) {
-        CPU_SET(i,&owner_);
-        CPU_CLR(i,&workers_);
-      } else {
-        if (CPU_COUNT(&workers_)>=3) {
-          CPU_SET(i,&producer_);
-          CPU_CLR(i,&workers_);
-        }
-        break;
-      }
-    }
-    changed_=sched_setaffinity(0,sizeof(workers_),&workers_)==0;
-    std::cout<<"allowed_cpus="<<CPU_COUNT(&inherited_)<<" placement="<<changed_
-             <<" dedicated_feed="<<(changed_ && CPU_COUNT(&producer_))<<'\n';
-#else
-    (void)enabled;
-#endif
-  }
-  // Set the inherited mask immediately before creating the feed thread.
-  void producer() const {
-#if defined(__linux__)
-    if (changed_ && CPU_COUNT(&producer_))
-      require(!sched_setaffinity(0,sizeof(producer_),&producer_),"publisher placement");
-#endif
-  }
-  void enter() const {
-#if defined(__linux__)
-    if (changed_) require(!sched_setaffinity(0,sizeof(owner_),&owner_),"order placement");
-#endif
-  }
-  void leave() const {
-#if defined(__linux__)
-    if (changed_) require(!sched_setaffinity(0,sizeof(workers_),&workers_),"worker placement");
-#endif
-  }
-  ~Placement() {
-#if defined(__linux__)
-    if (changed_) (void)sched_setaffinity(0,sizeof(inherited_),&inherited_);
-#endif
-  }
-};
+using gtrader::continuous_sim::Placement;
 U elapsed_ns() {
   return U(std::chrono::duration_cast<std::chrono::nanoseconds>(
       Clock::now().time_since_epoch()).count());

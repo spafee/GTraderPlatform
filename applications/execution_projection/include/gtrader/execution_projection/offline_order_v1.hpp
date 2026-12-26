@@ -97,6 +97,7 @@ public:
   explicit ExecutionLedgerV1(std::size_t fills,std::size_t statuses=0)
       :index_(fills>SIZE_MAX-statuses ? throw std::length_error("execution budget") : fills+statuses),entries_(fills),statuses_(statuses) {}
   std::size_t remaining() const { return entries_.size()-reserved_; }
+  std::size_t status_room() const noexcept { return statuses_; }
   bool reserve(U lots) {
     if (lots>remaining()) return false;
     reserved_+=lots;

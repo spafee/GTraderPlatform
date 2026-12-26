@@ -49,7 +49,7 @@ private:
     ems::RoutePlanV1 plan{};
     U quote{},ack{},ack_seq{},cancel{},cancel_seq{},cancel_id{},cancel_qty{};
     U last_event{},last_seq{},released{},fill_count{};
-    bool rejected{},was_full{};
+    bool rejected{},was_full{},terminal{};
     Finality proof{};
     bool opening() const { return offset==Offset::Open; }
     Direction inventory() const {
@@ -84,6 +84,10 @@ private:
   // One possible execution per lot is protected at admission. Historical
   // rows never rotate while this owner can receive corrections.
   std::size_t booked_{};
+  // Private to this segment. Accumulate only explicitly reconciled suffixes.
+  // Cash remains reserved until the independent business settlement is
+  // confirmed and the owner atomically replaces this entire segment.
+  U terminal_lots_{};
 
 
   // Reserved storage has no live object at size(). Construct a blank
@@ -365,9 +369,15 @@ private:
         n>o.lots-(o.filled-original.effective) || booked_==event_index_.capacity())
       return fail();
     const U filled=o.filled-original.effective+n;
+    const auto old_remainder=o.lots-o.filled;
     if (!change(o,filled,std::min(o.released,o.lots-filled),preview)) return fail();
     if (preview) return true;
     if (!event_index_.insert(key,events_.size())) return fail();
+    // Even a price-only correction advances the independent cutoff.
+    if (o.terminal) {
+      terminal_lots_-=old_remainder;
+      o.terminal=false;
+    }
     original.revision=c.revision;
     original.effective=n;
     o.last_event=c.source_event_id;

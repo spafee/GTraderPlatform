@@ -24,6 +24,7 @@ struct Session {
   CounterRoutesV1::Route route{binding,4,4};
   CounterAuditFixtureV1 evidence;
   std::unique_ptr<CounterRoutesV1> group;
+  CounterRoutesV1::Lease lease;
   Route::Bridge* g;
   Ticket t;
   Amend a{};
@@ -32,13 +33,14 @@ struct Session {
     assert(std::filesystem::create_directories(path));
     return path;
   }
-  Session(const Path& path,bool grant=true):evidence(cfg.group,prepare(path)) {
+  Session(const Path& path,bool grant=true,std::size_t changes=0):evidence(cfg.group,prepare(path)) {
+    route.history.amendments=changes;
     cfg.active_slots=1;
     cfg.memory_budget_bytes=1ULL<<23;
     group=CounterRoutesV1::start(cfg,{cfg.group,20241128,1,90},{2,1ULL<<27,18,8},
-        {&funding,1},path/"primary",{&route,1},1,evidence.journal);
+        {&funding,1},path/"primary",{&route,1},2,evidence.journal);
     assert(group);
-    g=group->attach<IbkrProtocol>(0);
+    g=group->borrow<IbkrProtocol>(lease,0);
     assert(g && f.start(*g,binding,7,11,701,grant));
     assert(f.depth(*g,{11,1,103,104},105,105,t)==Step::Reserved);
     assert(f.submit(*g,t,1,106)==Step::Submitted && f.received(*g,1));
@@ -133,6 +135,138 @@ void reduced(const Path& path) {
   s.check(1);
 }
 
+// The independent receiver tracks original business quantities. A native
+// reduction changes neither its old ledger nor the immutable receipt. Cash
+// is released only when BOTH that cut and the scoped final order agree.
+void settled_reduction(const Path& path) {
+  using Kind=MemoryRouteKindV1;
+  using Replay=MemoryBusinessGroupV1::Replay;
+  using D=MemorySettlementDeliveryV1;
+  using Proof=Route::Bridge::TerminalProof;
+  Session s(path,true,3);
+  auto& group=*s.group;
+  const auto& owner=group.owner();
+  assert(s.request()==R::Requested && s.g->amend_report(11,s.ack(0),++s.now)==R::Accepted);
+  auto previous=s.ack(0);
+  s.a={s.t,902,2,2,97,s.a.reference};
+  assert(s.request()==R::Requested);
+  assert(s.g->amend_report(11,{902,previous.order,105},++s.now)==R::Rejected);
+  s.a={s.t,903,2,3,99,s.a.reference};
+  assert(s.request()==R::Requested && s.g->amend_report(11,s.ack(0),++s.now)==R::Accepted);
+  assert(!s.g->remaining_history().amendments);
+  auto next=ContinuousTradingV1::successor(s.cfg,20241129).value();
+  auto prepared=group.prepare(next,{next.group,20241129,2,120},path/"second");
+  assert(prepared && group.stage<IbkrProtocol>(*prepared,0,true) && group.arm(*prepared));
+  auto* fresh=group.attach<IbkrProtocol>(0,next.group.generation);
+  auto b=s.binding;
+  b.scope=next.partitions.front().scope;
+  Route f;
+  assert(fresh && f.start(*fresh,b,next.group.generation,12,801,true));
+  assert(fresh->remaining_history().amendments==3 && group.advance(120));
+  // Old-day execution arrives after the new session is already in force.
+  assert(s.f.fill(*s.g,1,101,3,121)==Outcome::Applied);
+  assert(fresh->positions().position(Direction::Long).yesterday==3);
+  const Proof proof{s.binding.scope,7,902,11,Id("000001"),Id("1"),0,3,3,99,{702,3,3,true,true}};
+  const auto invalid=[&](auto mutate) {
+    auto altered=proof;
+    mutate(altered);
+    assert(!s.g->confirm_terminal(s.t,altered));
+  };
+  invalid([](Proof& p){++p.scope.trading_day;});
+  invalid([](Proof& p){++p.scope.account_id;});
+  invalid([](Proof& p){++p.segment;});
+  invalid([](Proof& p){++p.order;});
+  invalid([](Proof& p){++p.connection;});
+  invalid([](Proof& p){p.system=Id("2");});
+  invalid([](Proof& p){p.reference=Id("1");});
+  invalid([](Proof& p){--p.revision;});
+  invalid([](Proof& p){--p.lots;});
+  invalid([](Proof& p){--p.limit_ticks;});
+  invalid([](Proof& p){p.finality.late_window_closed=false;});
+  invalid([](Proof& p){--p.finality.cut;});
+  assert(fresh->positions().position(Direction::Long).pending_open==1);
+  assert(s.g->confirm(s.t,proof.finality) && !group.capture_retirement(7));
+  assert(!fresh->positions().position(Direction::Long).pending_open);
+  assert(!fresh->confirm_terminal(s.t,proof));
+  assert(s.g->confirm_terminal(s.t,proof));
+  const U ordinal=s.evidence.journal->cut().attempted;
+  assert(s.g->confirm_terminal(s.t,proof) && s.evidence.journal->cut().attempted==ordinal);
+  assert(owner.exposure(10)->held==1 && owner.exposure(10)->available==90000-408);
+  auto ticket=group.capture_retirement(7);
+  assert(ticket && !group.publish_retirement(*ticket));
+  const auto& p=s.cfg.partitions.front();
+  auto delivery=std::async(std::launch::async,[&,source=owner.source(7).value()] {
+    const auto tip=source.progress().published;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while (source.progress().local.confirmed<tip) {
+      assert(std::chrono::steady_clock::now()<deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto copy=source.copy(path/"copy"),origin=source.copy(path/"origin");
+    assert(origin && copy);
+    Replay::BudgetPool pool(1ULL<<28);
+    auto replay=source.verify(path/"copy",*copy,tip,pool,1ULL<<27);
+    assert(replay && replay->complete());
+    FencedCounterV1 receiver(p.scope,p.limit,1,8);
+    auto connection=receiver.activate(receiver.cut().value(),1,0,1).value();
+    const gtrader::ems::RoutePlanV1 plan{602,100,1,10,902,1,802,7,99,4,802,Side::Buy,100,31};
+    assert(receiver.try_command(connection,1,p.scope,{0,Kind::Submit,plan,1,0,602,0,0,4},
+                 {103,104,105,10},106)==CounterDispatchV1::Applied);
+    assert(receiver.try_report(p.scope,{0,Kind::Accepted,plan,1,2,701})==CounterDispatchV1::Applied);
+    assert(receiver.try_report(p.scope,{0,Kind::Fill,plan,1,3,702,702,0,3,99})==CounterDispatchV1::Applied);
+    assert(receiver.revoke(connection));
+    auto history=receiver.history().value();
+    FencedCounterV1* peer=&receiver;
+    const Replay::AccountCut account{s.funding,{tip,3,1,89994,89592,300,100,6,2},3};
+    const Replay::PositionCut position{10,7,99,3};
+    const Replay::OrderCut order{10,7,99,902,802,100,{0,3,1,297,0,3,true,true}};
+    const Replay::Reconciliation cut{*origin,7,20241128,{&account,1},{&position,1},
+                                      {&order,1},{&history,1}};
+    assert(replay->reconcile(cut).complete);
+    return D::prepare_current(*replay,18,path/"copy",cut,{&peer,1},
+                              [origin]{return origin;},pool,1ULL<<20);
+  }).get();
+  assert(delivery);
+  struct Receiver final:D::Consumer {
+    std::optional<D::Receipt> saved;
+    D::Attempt submit(const D::Receipt& item,const D::Receipt* prior) override {
+      assert(!saved && !prior);
+      saved=item;
+      return D::Attempt::Unknown;
+    }
+    std::optional<D::Receipt> lookup(const D::Key&) override {return saved;}
+  } sink;
+  const RollingAccountsV1::Mark mark{p.reference.instrument,99};
+  assert(delivery->submit_once(sink,path)==D::Status::Unknown && !ticket->prepare(*delivery,{&mark,1}));
+  assert(!group.publish_retirement(*ticket) && owner.exposure(10)->held==1);
+  assert(delivery->resolve(sink)==D::Status::Confirmed);
+  ticket=group.capture_retirement(7);
+  assert(ticket && ticket->prepare(*delivery,{&mark,1}));
+  assert(!group.publish_retirement(*ticket)); // adapter still leased
+  s.g=nullptr;
+  s.lease={};
+  assert(group.publish_retirement(*ticket) && !group.publish_retirement(*ticket));
+  assert(group.retained()==1 && !owner.exposure(10)->held && !owner.exposure(10)->filled);
+  assert(owner.exposure(10)->available==89694 && owner.position(10,7,99)==3);
+  assert(delivery->projection()->cut->accounts.front().cash.working_lots==1);
+  assert(!owner.status(0)->active && owner.status(0)->available_slots==1);
+  Ticket t{};
+  assert(f.depth(*fresh,{12,1,122,123},124,124,t)==Step::Reserved);
+  assert(f.submit(*fresh,t,2,125)==Step::Submitted && f.accept(*fresh,2,126)==Outcome::Applied);
+  assert(fresh->amend({t,901,1,3,99,Id("000002")},127)==R::Requested);
+  assert(fresh->remaining_history().amendments==2);
+  const auto saved=s.evidence.journal->finish();
+  assert(saved.seal);
+  auto input=runtime::ReplaySourceV1<CounterEventV1,CounterViewV1>::load(
+      s.evidence.path,*saved.seal,CounterCodecV1{});
+  assert(input);
+  CounterReplaySessionV1 replay(s.evidence.manifest,{},*input);
+  replay.advance(UINT64_MAX);
+  const auto restored=replay.state();
+  assert(replay.complete() && restored && restored->retired_through==7);
+  assert(restored->view.held==4 && restored->view.available==89694-408);
+}
+
 void correction(const Path& path) {
   Session s(path);
   auto& g=*s.g;
@@ -152,10 +286,12 @@ void correction(const Path& path) {
   s.check(1);
 }
 
-void budget(const Path& path) {
-  Session s(path);
+void budget(const Path& path,std::size_t requested=0) {
+  Session s(path,true,requested);
   auto& g=*s.g;
-  for (U i=1;i<=4;++i) {
+  const U count=requested?requested:4;
+  assert(g.remaining_history().amendments==count);
+  for (U i=1;i<=count;++i) {
     s.a.revision=i;
     s.a.id=900+i;
     s.a.limit_ticks=i%2 ? 98 : 99;
@@ -163,8 +299,9 @@ void budget(const Path& path) {
     assert(g.amend_report(11,s.ack(0),++s.now)==R::Accepted);
   }
   assert(s.request()==R::Replay);
-  s.a={s.t,905,5,2,97,s.a.reference};
-  assert(s.request()==R::Refused && g.working(s.t)->revision==5);
+  s.a={s.t,901+count,count+1,2,97,s.a.reference};
+  assert(!g.remaining_history().amendments);
+  assert(s.request()==R::Refused && g.working(s.t)->revision==count+1);
   assert(g.cancel(s.t,999,++s.now)==Step::CancelRequested);
 }
 
@@ -233,8 +370,11 @@ int main() {
   shared_ids();
   lifecycle(dir/"lifecycle");
   budget(dir/"budget");
+  budget(dir/"small",1);
+  budget(dir/"large",31);
   correction(dir/"correction");
   reduced(dir/"reduced");
+  settled_reduction(dir/"settled");
   uncertainty(dir/"lost",false);
   uncertainty(dir/"late",true);
   conflicts(dir/"conflicts");

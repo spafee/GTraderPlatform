@@ -10,13 +10,14 @@ namespace gtrader::execution_projection::counter {
 // GOA1 supplies the framing and checksums. These words describe only the
 // counter boundary. IDs carry an explicit length and ten big-endian words.
 struct CounterCodecV1 {
+  static constexpr bool ordinal_envelope=true;
   static constexpr U domain=0x434a5631,schema=1;
   static constexpr std::size_t width=28+3*11+24+4+18;
   using Words=std::array<U,width>;
   using Risk=CounterPositionRiskV1;
 
   static bool valid(const CounterEventV1& e) noexcept {
-    return e.action>=CounterActionV1::Bind && e.action<=CounterActionV1::AmendNotice &&
+    return e.action>=CounterActionV1::Bind && e.action<=CounterActionV1::Retire &&
         (e.action!=CounterActionV1::AmendNotice || e.state<=U(AmendState::Rejected)) &&
         e.origin>=CounterOriginV1::Owner && e.origin<=CounterOriginV1::Query &&
         U(e.vendor)<=U(Vendor::Fix) && U(e.offset)<=U(Offset::Net) &&
@@ -130,35 +131,53 @@ class CounterJournalV1 final:public ICounterEvidenceV1 {
   std::atomic<bool> stopped_{false};
   runtime::ArchiveDiagnosticV1 pending_,diagnostic_;
   runtime::ArchiveResultV1 result_;
-  std::thread writer_;
+  runtime::AsyncArchiveWorkerV1 writer_;
+  const std::size_t capacity_;
   U last_{1};
   bool rejected_{};
 
   void stop() {
+    writer_.request_stop();
     stopped_.store(true,std::memory_order_release);
-    if (writer_.joinable()) {
-      writer_.join();
-      diagnostic_=pending_;
-    }
+    writer_.join();
+    diagnostic_=pending_;
   }
 public:
   CounterJournalV1(runtime::ReplayManifestV1 manifest,std::size_t capacity,
                    std::filesystem::path path,runtime::JournalCommitIoV1 io={})
-      :recorder_(manifest.scope,capacity) {
+      :recorder_(manifest.scope,capacity),capacity_(capacity) {
     if (runtime::HotPathIoScopeV1::active() || !manifest.valid() || !capacity ||
         manifest.domain!=CounterCodecV1::domain || manifest.schema!=CounterCodecV1::schema ||
         path.empty()) {
       stopped_.store(true);
+      writer_.fail();
       return;
     }
-    writer_=std::thread([this,manifest,path=std::move(path),io] {
-      result_=runtime::archive_owner_v1(path,manifest,recorder_,stopped_,CounterCodecV1{},io,pending_);
+    writer_.start([this,manifest,path=std::move(path),io](auto& worker) {
+      if (!worker.confirm(0,0)) return false;
+      result_=runtime::archive_owner_v1(path,manifest,recorder_,stopped_,CounterCodecV1{},io,
+                                        pending_,&worker);
+      return result_.status==runtime::ArchiveStatusV1::Sealed;
     });
   }
   ~CounterJournalV1() override { stop(); }
 
+  // Reserve and submit are adjacent in the common path. Keep the next
+  // two slots resident without changing callbacks, timestamps or ordering.
+  void warm_next() const noexcept override { recorder_.warm_producer(2); }
+  [[nodiscard]] auto progress() const noexcept { return writer_.progress(); }
+  [[nodiscard]] bool failed() const noexcept override {
+    return writer_.state()==runtime::AsyncArchiveWorkerV1::State::Failed;
+  }
+  [[nodiscard]] bool can_checkpoint(U n) const noexcept override {
+    if (!recorder_.on_owner_thread() || !n || n>capacity_ || rejected_ || failed() ||
+        stopped_.load(std::memory_order_acquire)) return false;
+    const auto cut=recorder_.cut();
+    // The only concurrent access can remove records, never consume space.
+    return !cut.first_loss && n<=UINT64_MAX-cut.attempted && recorder_.pending()<=capacity_-n;
+  }
   bool append(const CounterEventV1& e,const CounterViewV1& v,U now) noexcept override {
-    if (stopped_.load(std::memory_order_acquire)) return false;
+    if (stopped_.load(std::memory_order_acquire) || failed()) return false;
     // The recorder latches cross-thread writes without touching its owner cursor.
     if (!recorder_.on_owner_thread()) return recorder_.record({},0,0,e,v);
     if (rejected_) return false;

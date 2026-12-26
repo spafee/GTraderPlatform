@@ -1,0 +1,258 @@
+#pragma once
+#include <gtrader/execution_projection/counter_journal_v1.hpp>
+#include <gtrader/execution_projection/counter_replay_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace gtrader::execution_projection::counter {
+
+// Cold, read-only recovery. A receipt must be retained outside the checkpoint
+// file. Neither the receipt nor the returned audit state carries a send grant.
+class CounterCheckpointV1 final {
+  using Path=std::filesystem::path;
+  using Domain=CounterReplayV1;
+  using Risk=CounterPositionRiskV1;
+  using Seal=runtime::ReplaySealV1;
+  using File=runtime::VerifiedFileCutV1;
+  using Bytes=std::vector<std::uint8_t>;
+public:
+  struct Budget { U records,checkpoint_bytes; };
+  struct Receipt {
+    U ordinal{};
+    File checkpoint{};
+  };
+  struct Result {
+    Domain::State state;
+    U transitions{};
+    runtime::ReplayDifferenceV1 difference{};
+    bool complete{};
+  };
+private:
+  struct Descriptor {
+    int fd;
+    ~Descriptor() { if (fd>=0) ::close(fd); }
+    bool matches(const File& f) const {
+      struct stat st{};
+      return fd>=0 && !::fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>=0 &&
+          U(st.st_dev)==f.device && U(st.st_ino)==f.inode && U(st.st_size)==f.file_size;
+    }
+  };
+  // Explicit, canonical big endian values. Do not persist object layouts,
+  // handles, enum widths, padding or addresses. Every collection is bounded
+  // by bytes remaining, and must have unique keys.
+  struct Invalid {};
+  template<bool Read> struct Archive {
+    Bytes& bytes;
+    U budget,pos{};
+    void require(bool ok) const { if (!ok) throw Invalid{}; }
+    U word(U value) {
+      require(pos<=budget && budget-pos>=8);
+      if constexpr (Read) {
+        value=0;
+        for (unsigned i=0;i<8;++i) value=(value<<8)|bytes[pos++];
+      } else {
+        for (unsigned i=0;i<8;++i) bytes.push_back(std::uint8_t(value>>(56-i*8)));
+        pos+=8;
+      }
+      return value;
+    }
+    void pin(U expected) { require(word(expected)==expected); }
+    template<class... T> void fields(T&... v) { (one(v),...); }
+    template<class Value> void one(Value& x) {
+      using T=std::remove_cv_t<Value>;
+      if constexpr (std::is_same_v<T,__int128_t>) {
+        if constexpr (Read) {
+          const auto hi=__uint128_t(word(0))<<64;
+          x=std::bit_cast<__int128_t>(hi|word(0));
+        } else {
+          word(U(__uint128_t(x)>>64));
+          word(U(x));
+        }
+      } else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+        if constexpr (Read) {
+          const U n=word(0);
+          x=static_cast<T>(n);
+          require(U(x)==n);
+        } else word(U(x));
+      } else if constexpr (std::is_same_v<T,Id> || std::is_same_v<T,std::string>) {
+        if constexpr (Read) {
+          const auto n=word(0);
+          require(n<=80 && n<=budget-pos);
+          Text text(reinterpret_cast<const char*>(bytes.data()+pos),n);
+          require(text.find('\0')==Text::npos);
+          x=T(text);
+          pos+=n;
+        } else {
+          Text text;
+          if constexpr (std::is_same_v<T,Id>) text=x.view();
+          else text=x;
+          require(text.size()<=80 && text.find('\0')==Text::npos);
+          word(text.size());
+          require(text.size()<=budget-pos);
+          bytes.insert(bytes.end(),text.begin(),text.end());
+          pos+=text.size();
+        }
+      } else if constexpr (requires {typename T::key_type;}) {
+        if constexpr (Read) {
+          auto n=word(0);
+          require(n<=(budget-pos)/8);
+          while (n--) {
+            typename T::key_type k{};
+            one(k);
+            if (!x.empty()) require(x.key_comp()(key(*x.rbegin()),k));
+            if constexpr (requires {typename T::mapped_type;}) {
+              typename T::mapped_type v{};
+              one(v);
+              x.emplace_hint(x.end(),std::move(k),std::move(v));
+            } else x.emplace_hint(x.end(),std::move(k));
+          }
+        } else {
+          word(x.size());
+          for (const auto& e:x) one(e);
+        }
+      } else if constexpr (requires {std::tuple_size<T>::value;}) {
+        std::apply([this](auto&... items){this->fields(items...);},x);
+      } else if constexpr (std::is_same_v<T,Scope>) {
+        fields(x.tenant_id,x.account_id,x.venue_id,x.instrument_id,x.venue_session_id,x.producer_id,
+               x.partition_key,x.epoch,x.trading_day,x.book_id,x.feed_id,x.feed_partition,x.feed_epoch);
+      } else if constexpr (std::is_same_v<T,Risk::Initial>) {
+        fields(x.long_today,x.long_yesterday,x.short_today,x.short_yesterday,x.close_rule);
+      } else if constexpr (std::is_same_v<T,Risk::Buckets>) {
+        fields(x.today,x.yesterday,x.frozen_today,x.frozen_yesterday,x.pending_open);
+      } else if constexpr (std::is_same_v<T,Risk::Finality>) {
+        fields(x.last_event,x.filled,x.cut,x.absent,x.late_window_closed);
+      } else if constexpr (std::is_same_v<T,CounterViewV1>) {
+        fields(x.held,x.filled,x.commission,x.used_margin,x.frozen_margin,x.frozen_fees,
+               x.available,x.position,x.longs,x.shorts);
+      } else if constexpr (std::is_same_v<T,Domain::Wallet>) {
+        fields(x.opening,x.margin,x.fee,x.admitted,x.filled,x.base);
+      } else if constexpr (std::is_same_v<T,Domain::Totals>) {
+        fields(x.quantity,x.notional,x.filled);
+      } else if constexpr (std::is_same_v<T,Domain::Contract>) {
+        fields(x.initial,x.longs,x.shorts,x.buys,x.sells);
+      } else if constexpr (std::is_same_v<T,Domain::Stream>) {
+        fields(x.scope,x.vendor,x.producer,x.epoch,x.reports,x.last_event,x.changes,x.connection,x.disconnected);
+      } else if constexpr (std::is_same_v<T,Domain::OrderNotices>) {
+        fields(x.system,x.server,x.front,x.session,x.highest,x.cancelled_at,x.seen,x.accepted,x.rejected,x.cancelled);
+      } else if constexpr (std::is_same_v<T,Domain::TradeNotices>) {
+        fields(x.reference,x.system,x.server,x.side,x.offset,x.lots,x.cumulative,x.ticks,x.deliveries,x.booked);
+      } else if constexpr (std::is_same_v<T,Domain::Order>) {
+        fields(x.route,x.day,x.lots,x.today,x.filled,x.protected_end,x.notional_ticks,x.last_event,
+               x.last_sequence,x.cancel,x.highest,x.cancelled_at,x.live_reference,x.pending_reference,
+               x.native_system,x.live_lots,x.amend_revision,x.pending_amend,x.pending_lots,x.live_limit,
+               x.pending_limit,x.uncertain,x.amend_allowed,x.amend_seen,x.raw,x.side,x.offset,x.limit,
+               x.reference,x.system,x.server,x.prior_first,x.rejected,x.cancelled,x.was_full,x.proof,x.withdrawn,x.terminal);
+      } else if constexpr (std::is_same_v<T,Domain::Fill>) {
+        fields(x.order,x.execution,x.original,x.effective,x.revision,x.price,x.effective_price,x.limit);
+      } else static_assert(sizeof(T)==0,"missing checkpoint field codec");
+    }
+    template<class T> static const auto& key(const T& x) {
+      if constexpr (requires {x.first;}) return x.first;
+      else return x;
+    }
+    template<class State> void image(const Seal& seal,U ordinal,State& s) {
+      const auto& m=seal.manifest;
+      const auto& f=seal.file;
+      pin(0x47434331); // GCC1
+      pin(1);
+      for (U v:std::array<U,19>{m.scope.tenant,m.scope.partition,m.scope.generation,m.scope.revision,
+          m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
+          seal.cut.attempted,f.device,f.inode,f.file_size,f.length,f.crc32,ordinal}) pin(v);
+      require(s.pending.empty());
+      fields(s.day,s.segment,s.view,s.accounts,s.contracts,s.settled,s.routes,s.orders,s.fills,s.commands,
+             s.events,s.actions,s.execution_routes,s.change_events,s.corrections,s.references,
+             s.trades,s.reports,s.unresolved,s.unresolved_accounts,s.sources,s.native,
+             s.retired_through,s.consumer);
+      if constexpr (Read) require(pos==bytes.size());
+    }
+  };
+  static bool save(const Path& path,const Seal& seal,U n,const Domain::State& state,
+                   Budget budget,Receipt& receipt) {
+    if (path.empty() || path.native().find('\0')!=std::string::npos) return false;
+    Bytes bytes;
+    Archive<false>{bytes,budget.checkpoint_bytes}.image(seal,n,state);
+    Descriptor file{::open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};
+    if (file.fd<0 || runtime::journal_commit_bytes_v1(file.fd,bytes)!=
+        runtime::JournalCommitStatusV1::Durable) return false;
+    const auto f=runtime::verified_file_cut_v1(path);
+    if (!f || !file.matches(*f) || f->length!=bytes.size() ||
+        f->crc32!=runtime::journal_crc32_v1(bytes) || ::close(std::exchange(file.fd,-1))) return false;
+    receipt={n,*f};
+    return true;
+  }
+  static bool load(const Path& path,const Receipt& receipt,const Seal& seal,
+                   Budget budget,Domain::State& state) {
+    const auto& file=receipt.checkpoint;
+    if (!receipt.ordinal || receipt.ordinal>seal.cut.attempted || !file.length ||
+        file.length!=file.file_size || file.length>budget.checkpoint_bytes ||
+        runtime::verified_file_cut_v1(path)!=file) return false;
+    Descriptor input{::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY)};
+    if (!input.matches(file)) return false;
+    Bytes bytes(file.length);
+    if (!runtime::journal_read_exact_v1(input.fd,0,bytes.data(),bytes.size()) ||
+        runtime::journal_crc32_v1(bytes)!=file.crc32 || !input.matches(file) ||
+        runtime::verified_file_cut_v1(path)!=file) return false;
+    Archive<true>{bytes,file.length}.image(seal,receipt.ordinal,state);
+    return true;
+  }
+  static Result replay(const Path& log,runtime::ReplayManifestV1 requested,const Seal& seal,
+                       Budget budget,U after,U until,Domain::State initial) {
+    Result result;
+    Domain domain(requested,std::move(initial));
+    runtime::ArchiveDiagnosticV1 diagnostic{};
+    runtime::ReplayDifferenceV1 first{};
+    U now=0;
+    runtime::BusinessClockV1 clock{&now,[](const void* p) noexcept {return *static_cast<const U*>(p);}};
+    const bool ok=runtime::scan_ordinal_archive_v1<CounterEventV1,CounterViewV1>(
+        log,requested,seal,CounterCodecV1{},budget.records,[&](const auto& row) {
+      const auto& e=row.event;
+      if (e.producer_id!=requested.scope.generation || e.correlation_id!=row.input.order ||
+          e.causation_id!=U(row.input.action) || row.source_ns!=row.owner_ns) return false;
+      if (row.ordinal<=after || row.ordinal>until) return true;
+      now=row.owner_ns;
+      if (!domain.apply(e,row.input,clock)) return false;
+      const auto field=domain.compare(row.expected);
+      if (!field.empty()) { first={row.ordinal,field};return false; }
+      ++result.transitions;
+      return true;
+    },diagnostic);
+    if (!ok || result.transitions!=until-after || !domain.state().pending.empty()) {
+      result.difference=first ? first : diagnostic.first;
+      if (!result.difference) result.difference={until,"incomplete_cut"};
+      return result;
+    }
+    result.complete=true;
+    result.state=std::move(domain.state_);
+    return result;
+  }
+public:
+  // Materialize only from a sealed, independently pinned source. Interior
+  // settlement batches never produce a checkpoint. Non-final orders retain
+  // their exact reservation and all native duplicate/correction keys.
+  static std::optional<Receipt> create(const Path& log,runtime::ReplayManifestV1 requested,
+      const Seal& seal,U ordinal,const Path& path,Budget budget) noexcept try {
+    if (runtime::HotPathIoScopeV1::active() || requested.experiment ||
+        !ordinal || ordinal>seal.cut.attempted || !budget.checkpoint_bytes) return {};
+    auto result=replay(log,requested,seal,budget,0,ordinal,{});
+    Receipt receipt;
+    if (!result.complete || !save(path,seal,ordinal,result.state,budget,receipt)) return {};
+    return receipt;
+  } catch (...) { return {}; }
+
+  // Revalidate file identity and physical coverage throughout. Only the
+  // suffix executes domain transitions. Never publish partial state.
+  static Result recover(const Path& log,runtime::ReplayManifestV1 requested,const Seal& seal,
+      Budget budget,const Path& path={},const Receipt* receipt=nullptr) noexcept try {
+    if (runtime::HotPathIoScopeV1::active() || requested.experiment ||
+        requested!=seal.manifest || !requested.valid() || seal.cut.attempted>budget.records ||
+        bool(receipt)==path.empty()) return {};
+    Domain::State state;
+    if (receipt && !load(path,*receipt,seal,budget,state)) return {};
+    return replay(log,requested,seal,budget,receipt ? receipt->ordinal : 0,
+                  seal.cut.attempted,std::move(state));
+  } catch (...) { return {}; }
+};
+}

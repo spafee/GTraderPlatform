@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <thread>
 #include <chrono>
@@ -28,6 +30,28 @@ class SupervisorV1 final {
   using Path=std::filesystem::path;
   using Tickets=std::vector<std::weak_ptr<const Session::Evidence>>;
 public:
+  // Causes can overlap. Samples count polls, events count rising edges,
+  // duration is the observed interval, and peak is in the cause's own units.
+  enum class Cause { Backlog, Stalled, Writer, Standby, Capacity, Disk, Protection,
+                     Isolated, CopyLost, Telemetry, Count };
+  static constexpr std::array<std::string_view,std::size_t(Cause::Count)> names{
+      "backlog","stalled","writer_failed","standby","capacity","disk",
+      "protected","isolated","copy_lost","telemetry_dropped"};
+  struct Measurement {
+    U samples{},events{},duration_ns{},peak{},last{},last_recovery_ns{},since{};
+    bool active{};
+    void sample(U value,U at) noexcept {
+      if (active) duration_ns+=at-last;
+      if (value) {
+        ++samples;
+        if (!active) { ++events;since=at; }
+        peak=std::max(peak,value);
+      } else if (active) last_recovery_ns=at-since;
+      active=value!=0;
+      last=at;
+    }
+  };
+  using Counts=std::array<U,names.size()>;
   struct Policy {
     U sample_ms=10,silence_ms=5000,stall_ms=200,retries=2,min_disk=64ULL<<20;
   };
@@ -42,7 +66,8 @@ private:
   std::atomic<bool> pressure_{true};
   std::mutex mutex_;
   Tickets tickets_;
-  U switches_{},failures_{},warnings_{};
+  U switches_{},failures_{},warnings_{},drops_{},previous_drops_{};
+  std::array<Measurement,names.size()> reasons_{};
   ServiceThreadV1 worker_;
   static U now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -104,6 +129,13 @@ public:
     return Session::resume(config,file,seal,proof,receivers,std::move(latest),pool,restart,channels);
   } catch (...) { return {}; }
   bool blocked() const { return blocked_->load(); }
+  const Measurement& reason(Cause c) const { return reasons_.at(std::size_t(c)); }
+  Counts events() const {
+    Counts result{};
+    for (std::size_t i=0;i<result.size();++i) result[i]=reasons_[i].events;
+    return result;
+  }
+  void telemetry_drops(U total) { drops_=total; }
   U switches() const { return switches_; }
   U failures() const { return failures_; }
   U warnings() const { return warnings_; }
@@ -119,6 +151,16 @@ public:
     auto m=session_.sample(0,1,t);
     if (!m) { *blocked_=true;return false; }
     if (m->alarm!=Session::Alarm::Healthy || !m->fits_next || m->protecting || pressure_) ++warnings_;
+    Counts values{};
+    auto set=[&](Cause c,U value) { values[std::size_t(c)]=value; };
+    set(Cause::Backlog,m->backlog);
+    set(Cause::Writer,m->failed_writers);
+    set(Cause::Capacity,!m->fits_next || m->alarm==Session::Alarm::Exhausted);
+    set(Cause::Disk,pressure_.load());
+    set(Cause::Protection,m->protecting);
+    set(Cause::Isolated,m->alarm==Session::Alarm::Isolated);
+    set(Cause::Telemetry,drops_>=previous_drops_ ? drops_-previous_drops_ : drops_);
+    previous_drops_=drops_;
     auto windows=session_.windows();
     std::erase_if(trends_,[&](const auto& entry){
       return std::none_of(windows.begin(),windows.end(),
@@ -129,6 +171,10 @@ public:
       if (!a.since || !w.primary_gap || a.rows!=w.primary_confirmed) {
         a.rows=w.primary_confirmed;a.since=t;
       }
+      if (w.primary_gap && !w.failed && (t-a.since)/1000000>=policy_.stall_ms)
+        ++values[std::size_t(Cause::Stalled)];
+      if (w.backup_attempt && !w.backup_failed) ++values[std::size_t(Cause::Standby)];
+      if (w.copy_lost) ++values[std::size_t(Cause::CopyLost)];
       if ((!w.failed && (t-a.since)/1000000<policy_.stall_ms) ||
           (w.backup_attempt && !w.backup_failed) || a.tries>=policy_.retries || pressure_) continue;
       auto file=dir_/("standby-"+std::to_string(w.segment)+"-"+std::to_string(++a.tries));
@@ -136,6 +182,7 @@ public:
       else ++failures_;
       a.since=t;
     }
+    for (std::size_t i=0;i<values.size();++i) reasons_[i].sample(values[i],t);
     auto tickets=session_.audits();
     { std::lock_guard lock(mutex_);tickets_.swap(tickets); }
     heartbeat_=t;

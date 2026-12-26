@@ -89,6 +89,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
   const Binding binding_;
   IReportSink& sink_;
   Protocol protocol_{};
+  const CounterHistoryBudgetV1 history_;
   std::unique_ptr<Slot[]> slots_;
   const std::size_t capacity_;
   std::size_t used_{};
@@ -175,10 +176,12 @@ class OfflineGatewayV1 final:public ICounterGateway {
     return Outcome::Applied;
   }
 public:
-  OfflineGatewayV1(Binding binding,IReportSink& sink,std::size_t orders,std::size_t rows,std::size_t fills,std::size_t early=16,std::size_t corrections=0)
-      :binding_(std::move(binding)),sink_(sink),slots_(std::make_unique<Slot[]>(orders)),
+  OfflineGatewayV1(Binding binding,IReportSink& sink,std::size_t orders,std::size_t rows,std::size_t fills,std::size_t early=16,
+                   std::size_t corrections=0,CounterHistoryBudgetV1 history={})
+      :binding_(std::move(binding)),sink_(sink),
+       history_(history.resolve(Protocol::vendor,orders,fills).value()),slots_(std::make_unique<Slot[]>(orders)),
        capacity_(orders),tickets_(orders),plans_(orders),reservations_(orders),cancels_(orders),
-       references_(orders),systems_(orders),executions_(fills,Protocol::vendor==Vendor::Fix ? orders*8 : 0),
+       references_(orders),systems_(orders),executions_(fills,history_.fix_statuses),
        max_early_(std::min(fills,early)),max_rows_(rows) {
     // Extra execution space is separate from the admission budget. One
     // downward correction can add one independent historical fill row.
@@ -243,9 +246,9 @@ public:
         grant.connection!=connection_ || !grant.segment || !grant.first_event) return false;
     if (grant.atomic_amend) {
       if constexpr (!requires { protocol_.amend(binding_,AmendCommand{}); }) return false;
-      if (!capabilities(binding_.vendor).amend || capacity_>SIZE_MAX/25) return false;
+      if (!capabilities(binding_.vendor).amend) return false;
       amendments_=spare_amendments_ ? std::move(spare_amendments_) :
-          std::make_unique<CounterAmendBookV1>(capacity_);
+          std::make_unique<CounterAmendBookV1>(capacity_,history_.amendments);
     }
     issuer_=next_ticket_issuer();
     if (!issuer_) return fail();

@@ -307,7 +307,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   SettlementWorker settlement(dir,s,storage,first,marks);
   U retired=0,rotation_wait=0,retire_ns=0;
   auto sample=[&] {
-    metrics.sample(session->monitor(0,1).value(),watch.switches(),watch.failures(),watch.warnings());
+    metrics.sample(session->monitor(0,1).value(),watch.switches(),watch.failures(),watch.warnings(),watch.events());
   };
   auto accounts=[&] {
     for (U a=0;a<s.accounts;++a) {
@@ -335,6 +335,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
       if (driving) placement.enter();
       return started;
     };
+    watch.telemetry_drops(metrics.dropped());
     require(watch.poll(false,standby),"supervisor");
     session->poll_drains();
     sample();
@@ -469,6 +470,12 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
            <<" retired_before_last="<<retired_before_last<<" stored_before_last="<<stored_before_last
            <<" rotation_ns="<<rotation_wait<<" retire_ns="<<retire_ns
            <<" telemetry_complete="<<complete<<" dropped="<<metrics.dropped()<<'\n';
+  for (std::size_t i=0;i<SupervisorV1::names.size();++i) {
+    const auto& m=watch.reason(SupervisorV1::Cause(i));
+    std::cout<<"supervisor_cause="<<SupervisorV1::names[i]<<" samples="<<m.samples
+             <<" events="<<m.events<<" duration_ns="<<m.duration_ns<<" peak="<<m.peak
+             <<" last_recovery_ns="<<m.last_recovery_ns<<" active="<<m.active<<'\n';
+  }
   if (timed) require(term==s.segments && feed->validate(enforce,s),"application capacity");
 }
 void run_test() {

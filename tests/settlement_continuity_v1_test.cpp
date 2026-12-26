@@ -90,6 +90,155 @@ std::unique_ptr<D> settle(S::Source source,const Path& dir,const Config& config,
   return delivery;
 }
 
+// One owner, two independent accounts, two venues, and three economic
+// positions. Verify the same receipt and publication paths as single-day use.
+void portfolio(const Path& dir) {
+  require(std::filesystem::create_directory(dir),"portfolio directory");
+  auto c=initial();
+  c.memory_budget_bytes=1ULL<<23;
+  c.active_slots=8;
+  const auto base=c.partitions.front();
+  c.partitions.clear();
+  using Book=RollingAccountsV1;
+  constexpr U day=20241128;
+  const std::array<U,3> sizes{2,3,4};
+  const std::array<std::int64_t,3> prices{99,101,99};
+  for (U i=0;i<3;++i) {
+    auto p=base;
+    p.limit=15;
+    p.strategy.lots=sizes[i];
+    p.strategy.threshold_ticks=prices[i]+1;
+    p.strategy.intent_id_base+=10*i;
+    p.scope.account_id=p.strategy.account=p.reference.book.account_id=i==2?20:10;
+    p.scope.venue_id=p.strategy.venue=p.reference.instrument.venue_id=i==1?8:7;
+    p.scope.instrument_id=p.strategy.instrument=p.reference.instrument.instrument_id=i==1?101:99;
+    p.scope.feed_id=p.strategy.source.feed=20+i;
+    p.scope.partition_key+=i;
+    p.scope.venue_session_id+=i*10;
+    p.order+=i;
+    p.reservation+=i;
+    p.plan+=i;
+    c.partitions.push_back(p);
+  }
+  const auto unit=base.reference.currency;
+  const std::array funding{R::Funding{c.group,20,unit,opening,90,3},
+                           R::Funding{c.group,10,unit,opening,120,5}};
+  // Deliberately out of partition order. The last two keys share capital.
+  const std::array rates{S::Tariff{9,20,day,99,90,2,3,2,7,99},
+                         S::Tariff{7,10,day,101,120,4,5,3,8,101},
+                         S::Tariff{8,10,day,99,100,3,4,2,7,99}};
+  const S::Limits limits{4,1ULL<<29,18,32};
+  auto wrong=rates;
+  wrong[0]=wrong[1];
+  require(!S::start_daily(c,{c.group,day,1,100},limits,funding,wrong,dir/"invalid"),
+          "duplicate rate cannot stand in for missing account");
+  require(!std::filesystem::exists(dir/"invalid"),"invalid rates created an archive");
+  auto owner=S::start_daily(c,{c.group,day,1,100},limits,funding,rates,dir/"book");
+  require(bool(owner),"portfolio owner");
+  std::array<std::unique_ptr<FencedCounterV1>,3> venues;
+  std::vector<FencedCounterV1*> receivers;
+  std::vector<FencedCounterV1::History> histories;
+  std::vector<R::PositionCut> positions;
+  std::vector<R::OrderCut> orders;
+  auto quote=[&](const Config& config,U i,U now) {
+    const auto& p=config.partitions[i];
+    return strategy_sim::NormalizedTopOfBookV1{p.strategy.source,1,p.scope.venue_id,
+        p.scope.instrument_id,now+1,now+2,{2,1,std::uint32_t(p.scope.trading_day)},
+        prices[i]-1,prices[i],5,5};
+  };
+  for (U i=0;i<3;++i) {
+    const auto& p=c.partitions[i];
+    const auto& s=p.scope;
+    venues[i]=std::make_unique<FencedCounterV1>(s,p.limit,1,8);
+    auto& venue=*venues[i];
+    auto channel=venue.activate(*venue.cut(),1,0,1);
+    receivers.push_back(&venue);
+    const U now=100+i*10;
+    S::Handle h{};
+    Fact command{};
+    require(channel && owner->quote(i,quote(c,i,now),now+3,now+3,h)==B::Reserved &&
+        owner->submit(h,now+4,command)==B::Submitted &&
+        venue.try_command(*channel,1,s,command,{now+1,now+2,now+3,10},now+4)
+            ==CounterDispatchV1::Applied,"portfolio submission");
+    const auto& plan=command.plan;
+    const Fact fill{0,MemoryRouteKindV1::Fill,plan,1,2,701+i,501+i,0,sizes[i],prices[i]};
+    require(venue.try_report(s,fill)==CounterDispatchV1::Applied &&
+            owner->report(h,s,fill,now+5)==B::Reported && venue.revoke(*channel),
+            "portfolio fill");
+    histories.push_back(venue.history().value());
+    positions.push_back({s.account_id,s.venue_id,s.instrument_id,std::int64_t(sizes[i])});
+    orders.push_back({s.account_id,s.venue_id,s.instrument_id,plan.order_id,plan.reservation_id,
+        plan.intent_id,{0,sizes[i],0,U(prices[i])*sizes[i],0,std::int64_t(sizes[i]),true}});
+  }
+  require(owner->exposure(10)->available==opening-2*104-3*125 &&
+          owner->exposure(20)->available==opening-4*93,"per-contract reservation rates");
+  auto next=S::successor(c,day).value();
+  auto tail=S::prepare(next,{next.group,day,2,200},dir/"next");
+  auto newer=rates;
+  for (auto& t:newer) { ++t.day; t.version+=10; }
+  auto stale=newer;
+  stale[0].version=rates[0].version;
+  require(tail && !owner->arm(*tail,stale) && owner->arm(*tail,newer) && owner->advance(200),
+          "all keys roll at one approved cut");
+  const auto generation=c.group.generation;
+  auto ticket=owner->capture_retirement(generation);
+  require(bool(ticket),"portfolio retirement");
+  const auto rounding=Book::Rounding::HalfEven;
+  const std::array ends{Book::DayEnd{rates[2],80,1,rounding},Book::DayEnd{rates[1],90,1,rounding},
+                        Book::DayEnd{rates[0],70,1,rounding}};
+  const std::array marks{Book::Mark{base.reference.instrument,100},
+                         Book::Mark{c.partitions[1].reference.instrument,100}};
+  std::async(std::launch::async,[&,source=owner->source(generation).value()] {
+    auto copy=source.copy(dir/"local"),origin=source.copy(dir/"origin");
+    require(copy && origin,"portfolio copies");
+    const U tip=origin->cut.attempted;
+    R::BudgetPool pool(1ULL<<27);
+    auto replay=source.verify(dir/"local",*copy,tip,pool);
+    require(bool(replay),"verified portfolio replay");
+    replay->advance(UINT64_MAX);
+    const std::array accounts{R::AccountCut{funding[0],{tip,4,0,9988,9628,360,0,12,0},15},
+                              R::AccountCut{funding[1],{tip,5,0,9975,9375,600,0,25,0},15}};
+    const R::Reconciliation proof{*origin,generation,day,accounts,positions,orders,histories};
+    require(replay->reconcile(proof).complete,"portfolio raw proof");
+    auto delivery=D::prepare_current(*replay,18,dir/"local",proof,receivers,
+        [&]{return source.progress().published==tip?origin:std::nullopt;},pool,65536);
+    require(bool(delivery),"portfolio reconciliation");
+    const std::atomic<bool> stop{true};
+    Sink sink(dir);
+    require(submit_and_resolve(*delivery,sink,dir,stop)==D::Status::Confirmed,"portfolio receipt");
+    const D* ptr=delivery.get();
+    require(S::prepare_retirement(*ticket,{&ptr,1},marks,ends),"portfolio prepare");
+  }).get();
+  require(!ticket->statement() && ticket->statement({10,7,99})->available==9452 &&
+          ticket->statement({10,8,101})->balance==9882 &&
+          ticket->statement({20,7,99})->available==10112,"one capital balance per account");
+  S::Revision pending;
+  using Day=Book::RevisionDay;
+  const std::array update{Day{generation,7,ends[1],100,1},Day{generation,9,ends[2],100,2}};
+  require(owner->capture_revision(pending,ticket.get()) && S::prepare_revision(pending,0,update),
+          "multi-account adjustment");
+  S::Handle working{};
+  require(owner->quote(0,quote(next,0,200),203,203,working)==B::Reserved,
+          "new reservation after preparation");
+  require(owner->publish_revision(pending,ticket.get()) &&
+          owner->position(10,7,99)==2 && owner->position(10,8,101)==4 &&
+          owner->position(20,7,99)==6 && owner->exposure(10)->available==9362-208 &&
+          owner->exposure(10)->held==2 && owner->exposure(20)->available==9972,
+          "three positions and later reservation survive publication");
+  S::Revision conflict;
+  const std::array reduce{Day{generation,9,ends[2],100,1},Day{generation,8,ends[0],100,-1}};
+  require(owner->capture_revision(conflict) && S::prepare_revision(conflict,1,reduce) &&
+          !owner->publish_revision(conflict) && conflict.position_conflict() &&
+          owner->position(10,7,99)==2 && owner->position(20,7,99)==6 &&
+          owner->settled().revision()==1,"one conflicting account blocks entire publication");
+  S::Revision independent;
+  const std::array other{Day{generation,7,ends[1],100,-4}};
+  require(owner->capture_revision(independent) && S::prepare_revision(independent,1,other) &&
+          owner->publish_revision(independent) && owner->position(10,8,101)==0 &&
+          owner->exposure(10)->available==9722-208 && owner->exposure(10)->held==2,
+          "other contract holds remain frozen without blocking unrelated inventory");
+}
+
 void exercise(const Path& dir,bool late_correction,bool pressure);
 
 void check_live(const S& session,U fills,U held,U available,std::int64_t position) {
@@ -390,6 +539,7 @@ int main() try {
   char root[]="/tmp/settlement-continuity-XXXXXX";
   require(mkdtemp(root)!=nullptr,"test directory");
   try {
+    portfolio(Path(root)/"portfolio");
     exercise(Path(root)/"publish",false);
     exercise(Path(root)/"correct",true);
     daily(Path(root)/"daily",false);
