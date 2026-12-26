@@ -103,6 +103,9 @@ public:
   [[nodiscard]] std::optional<Status> status(U binding) const;
   [[nodiscard]] std::optional<Exposure> exposure(U account) const;
   [[nodiscard]] std::optional<std::int64_t> position(U account,U venue,U instrument) const;
+  // Owner-local published extent including configuration pins. No writer
+  // polling or durability claim on this path.
+  [[nodiscard]] U published(U segment) const noexcept;
   [[nodiscard]] std::optional<Source> source(U segment) const;
   enum class Alarm { Healthy, Lagging, Failed, Isolated, Exhausted, Protecting };
   struct Window {

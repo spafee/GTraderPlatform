@@ -1,0 +1,213 @@
+#pragma once
+
+#include <gtrader/execution_projection/counter_journal_v1.hpp>
+#include <gtrader/execution_projection/counter_replay_v1.hpp>
+#include <gtrader/execution_projection/counter_routes_v1.hpp>
+
+namespace gtrader::execution_projection::counter {
+
+// Cold join of two independently sealed histories. The caller must supply
+// the published tips from outside BOTH files. A match is an observation,
+// never a restoration of authority or a replacement for venue receipts.
+class CounterAuditV1 final {
+  using Replay=MemoryBusinessGroupV1::Replay;
+  using Action=CounterActionV1;
+  using Step=BusinessStepV1;
+  using Key=std::array<U,3>;
+public:
+  struct Archive {
+    std::filesystem::path path;
+    runtime::ReplaySealV1 seal;
+    U published{};
+  };
+  struct Segment {
+    BusinessGroupConfigV1 config;
+    Archive archive;
+  };
+  struct Result {
+    U ordinal{},segment{},published{},account{},venue{},instrument{},day{},order{},fills{};
+    Id reference,system,execution;
+    Text difference{"incomplete"};
+    bool matched() const { return difference.empty(); }
+  };
+private:
+  struct Cursor {
+    const Segment* segment;
+    std::unique_ptr<Replay> reader;
+    U through{};
+    std::vector<const CounterEventV1*> fills;
+    std::map<Key,const CounterEventV1*> changes;
+  };
+  static bool valid(const Archive& a) {
+    return a.published && a.published==a.seal.cut.attempted && !a.seal.cut.first_loss &&
+           !a.seal.manifest.experiment && a.seal.cut.scope==a.seal.manifest.scope;
+  }
+  static std::optional<Step> expected(Action a) {
+    switch (a) {
+      case Action::Reserve: return Step::Reserved;
+      case Action::Submit: return Step::Submitted;
+      case Action::Cancel: return Step::CancelRequested;
+      case Action::Accepted: case Action::Rejected: case Action::Cancelled:
+      case Action::Fill: return Step::Reported;
+      case Action::Correct: return Step::Corrected;
+      default: return {};
+    }
+  }
+  static Text economic(Cursor& c,const CounterRecordV1& row) {
+    const auto& e=row.input;
+    if (e.published<c.through || e.published>c.segment->archive.published) return "business_cut";
+    const auto op=expected(e.action);
+    bool matched=false;
+    while (c.through<e.published) {
+      auto turn=c.reader->step();
+      if (!turn || turn->archive_ordinal!=++c.through) return "business_gap";
+      if (turn->step==Step::Observed || turn->step==Step::Replay) continue;
+      if (!op || turn->step!=*op || c.through!=e.published || !turn->primary ||
+          turn->owner_ns!=row.owner_ns || turn->peer) return "business_step";
+      const auto& p=*turn->primary;
+      if (p.order!=e.order || p.account!=e.scope.account_id || p.venue!=e.scope.venue_id ||
+          p.instrument!=e.scope.instrument_id || turn->trading_day!=e.scope.trading_day)
+        return "order_identity";
+      const auto& b=p.balance;
+      if ((e.action==Action::Submit && !b.sent) || (e.action==Action::Accepted && !b.accepted) ||
+          (e.action==Action::Rejected && !b.rejected) ||
+          (e.action==Action::Cancelled && !b.cancelled) ||
+          ((e.action==Action::Cancel || e.action==Action::Cancelled) && e.cancel!=b.cancel_id))
+        return "order_status";
+      matched=true;
+    }
+    if (op && !matched) return "missing_business_step";
+    if (e.action==Action::Fill) c.fills.push_back(&e);
+    if (e.action==Action::Correct)
+      c.changes[{e.scope.venue_id,e.scope.venue_session_id,e.target}]=&e;
+    return {};
+  }
+  static Text settlement(const Cursor& c) {
+    const auto lines=c.reader->settlement_lines();
+    if (!lines || lines->size()!=c.fills.size()) return "settlement_count";
+    U revised=0;
+    for (std::size_t i=0;i<lines->size();++i) {
+      const auto& line=(*lines)[i];
+      const auto& t=line.original;
+      const auto& f=*c.fills[i];
+      const auto& s=f.scope;
+      if (t.account_id!=s.account_id || t.instrument_id!=s.instrument_id ||
+          t.venue_id!=s.venue_id || t.venue_session_id!=s.venue_session_id ||
+          t.envelope.producer_id!=s.producer_id || t.envelope.partition_key!=s.partition_key ||
+          t.envelope.producer_sequence!=f.sequence || t.envelope.event_id!=f.event ||
+          t.execution_id!=f.event || line.source_epoch!=s.epoch ||
+          t.order_id!=f.order || t.side!=f.side || t.quantity_lots!=f.lots || t.price_ticks!=f.ticks)
+        return "settlement_original";
+      const auto change=c.changes.find({s.venue_id,s.venue_session_id,f.event});
+      const auto* current=&f;
+      if (change!=c.changes.end()) {
+        current=change->second;
+        ++revised;
+        if (!line.correction || line.correction->source_event_id!=current->event ||
+            line.correction->correction_id!=current->correction ||
+            line.correction->revision!=current->revision || current->execution!=f.execution ||
+            line.correction->producer_id!=current->producer || line.correction->source_epoch!=current->epoch ||
+            line.correction->producer_sequence!=current->sequence) return "settlement_revision";
+      } else if (line.correction) return "settlement_extra_revision";
+      if (line.effective_lots!=current->lots ||
+          line.effective_price_ticks!=(current->lots ? std::optional{current->ticks} : std::nullopt))
+        return "settlement_effective";
+    }
+    return revised==c.changes.size() ? Text{} : "settlement_missing_revision";
+  }
+public:
+  static Result inspect(runtime::ReplayManifestV1 manifest,const Archive& journal,
+      std::span<const Segment> segments,std::span<const CounterRoutesV1::Route> routes,
+      std::span<const Replay::Funding> funding,const Replay::BudgetPool& pool,U max_records) try {
+    Result out;
+    auto fail=[&](Text field) { out.difference=field; return out; };
+    if (runtime::HotPathIoScopeV1::active() || !valid(journal) || journal.published>max_records ||
+        manifest!=journal.seal.manifest || segments.empty() || routes.empty() ||
+        segments.front().config.group!=manifest.scope) return fail("counter_cut");
+    const auto rows=runtime::load_owner_archive_v1<CounterEventV1,CounterViewV1>(
+        journal.path,manifest,journal.seal,CounterCodecV1{});
+    if (!rows) return fail("counter_archive");
+    CounterReplaySessionV1 session(manifest,{},journal.seal.cut,*rows);
+    std::map<U,Cursor> cursors;
+    std::map<U,Replay::Funding> terms;
+    for (const auto& f:funding)
+      if (f.group!=manifest.scope || !terms.emplace(f.account,f).second) return fail("funding");
+    std::set<std::pair<U,U>> bound;
+    std::map<std::array<U,4>,Amount> positions;
+    for (const auto& seg:segments) {
+      const auto& a=seg.archive;
+      const auto& c=seg.config;
+      if (!valid(a) || a.seal.cut.scope!=c.group || c.partitions.size()!=routes.size() ||
+          c.group.tenant!=manifest.scope.tenant || c.group.partition!=manifest.scope.partition ||
+          c.group.revision!=manifest.scope.revision) return fail("owner_cut");
+      if (c.group.generation==manifest.scope.generation)
+        for (std::size_t i=0;i<routes.size();++i)
+          if (c.partitions[i].scope!=routes[i].binding.scope) return fail("original_scope");
+      auto reader=Replay::open(c,a.path,a.seal,&pool);
+      if (!reader || !cursors.emplace(c.group.generation,Cursor{&seg,std::move(reader),0,{},{}}).second)
+        return fail("owner_archive");
+    }
+    for (const auto& row:*rows) {
+      const auto& e=row.input;
+      const auto& s=e.scope;
+      out.ordinal=row.ordinal; out.segment=e.segment; out.published=e.published;
+      out.account=s.account_id; out.venue=s.venue_id; out.instrument=s.instrument_id;
+      out.day=s.trading_day; out.order=e.order;
+      out.reference=e.reference; out.system=e.system; out.execution=e.execution;
+      const auto it=cursors.find(e.segment);
+      if (it==cursors.end() || e.route>=routes.size() || !terms.contains(s.account_id))
+        return fail("scope");
+      auto& cursor=it->second;
+      const auto& p=cursor.segment->config.partitions[e.route];
+      const auto& approved=routes[e.route];
+      const auto& f=terms.at(s.account_id);
+      if (p.scope!=s || p.reference!=approved.binding.reference || approved.binding.vendor!=e.vendor ||
+          f.currency!=p.reference.currency || (e.action==Action::Reserve &&
+          (approved.offset!=e.offset || p.strategy.lots!=e.lots || p.strategy.side!=e.side)))
+        return fail("binding");
+      if (e.action==Action::Bind) {
+        if (!bound.emplace(e.segment,e.route).second || e.initial!=approved.initial ||
+            e.opening!=f.opening_balance || e.margin!=f.margin_per_lot || e.fee!=f.fee_per_lot ||
+            e.producer!=p.correction_producer || e.epoch!=p.correction_epoch) return fail("initial");
+        if (!cursor.through) cursor.through=e.published;
+      }
+      if (!bound.contains({e.segment,e.route})) return fail("missing_bind");
+      if (!session.step()) return fail(session.difference().field);
+      if (auto field=economic(cursor,row); !field.empty()) return fail(field);
+      if (e.action==Action::Fill) ++out.fills;
+      if (!expected(e.action)) continue;
+      const auto state=cursor.reader->current();
+      if (!state || !state->primary) return fail("missing_leg");
+      positions[{e.segment,s.account_id,s.venue_id,s.instrument_id}]=state->primary->instrument_position;
+      U filled=0,held=0;
+      Amount net=0;
+      for (const auto& [id,c]:cursors) {
+        if (!c.reader->current()) continue;
+        auto segment_terms=f;
+        segment_terms.group=c.segment->config.group;
+        auto cash=c.reader->funds(segment_terms);
+        if (!cash || cash->filled_lots>UINT64_MAX-filled || cash->working_lots>UINT64_MAX-held)
+          return fail("owner_funds");
+        filled+=cash->filled_lots;
+        held+=cash->working_lots;
+        const auto n=positions[{id,s.account_id,s.venue_id,s.instrument_id}];
+        if ((n<0 && net<INT64_MIN-n) || (n>0 && net>INT64_MAX-n)) return fail("position_range");
+        net+=n;
+      }
+      if (row.expected.filled!=filled || row.expected.held!=held) return fail("account_lots");
+      if (row.expected.position!=net) return fail("net_position");
+    }
+    if (!session.complete() || bound.size()!=segments.size()*routes.size()) return fail("coverage");
+    for (auto& [id,c]:cursors) {
+      out.segment=id;
+      while (auto turn=c.reader->step()) {
+        if (turn->step!=Step::Replay && turn->step!=Step::Observed) return fail("unpaired_owner");
+      }
+      if (!c.reader->complete() || c.reader->difference()) return fail("business_tail");
+      if (auto field=settlement(c); !field.empty()) return fail(field);
+    }
+    out.difference={};
+    return out;
+  } catch (...) { return {}; }
+};
+}

@@ -35,6 +35,10 @@ struct IQueryGateway {
 };
 struct IReportSink {
   virtual ~IReportSink()=default;
+  // Observe valid decoded notifications before deduplication or deferral.
+  // Observation cannot acknowledge a trade or authorize order entry.
+  virtual void notice(const Order&) {}
+  virtual void notice(const Trade&) {}
   // Only positive acknowledgement by the original owner advances the stream.
   virtual bool apply(const Report&)=0;
 };

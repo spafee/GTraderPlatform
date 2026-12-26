@@ -277,11 +277,34 @@ jobs:
             python3 -B tools/observe_business_queue.py build/gtrader_memory_business_group_v1_test "$mode" || result=1
           done
           exit "$result"
-      - name: Measure concurrent counter routes with independent input
-        if: always() && !cancelled() && matrix.build_type == 'Release'
+
+  counter-acceptance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
         run: |
-          case "$GTRADER_ENFORCE_PERFORMANCE" in
-            1) build/gtrader_counter_routes_load_v1 --application-capacity ;;
-            0) build/gtrader_counter_routes_load_v1 --application-capacity --functional-only ;;
-            *) exit 1 ;;
-          esac
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+      - name: Prepare versioned offline counter data types
+        run: |
+          sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+      - name: Build the five protocols and offline counter audits
+        run: |
+          cmake --build build --parallel 2 --target \
+            gtrader_counter_routes_load_v1 gtrader_five_counters_v1_test \
+            gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
+            gtrader_CTP_offline_test gtrader_TAP_offline_test \
+            gtrader_counter_cut_v1_test gtrader_counter_replay_v1_test \
+            gtrader_counter_guard_v1_test gtrader_counter_journal_v1_test
+      - name: Verify counter protocols, ownership, close risk and replay
+        run: |
+          ctest --test-dir build -V --no-tests=error \
+            -R '^(counter_routes_load_v1|five_counters_v1|CTP_offline|TAP_offline|counter_(shared_close|rotation|cut|guard|journal|replay)_v1)$'
+      - name: Measure the five offline counter protocols with independent input
+        run: |
+          set -o pipefail
+          build/gtrader_counter_routes_load_v1 --application-capacity | tee "$RUNNER_TEMP/counter-results"
+          grep -F 'counter_protocols=5 routes=5 samples=200000 slots=500000' "$RUNNER_TEMP/counter-results"

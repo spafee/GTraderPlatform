@@ -404,6 +404,7 @@ public:
     auto r=protocol_.decode(binding_,native);
     if (!r || !r->reference || r->reference.view().size()>50 || r->system.view().size()>80)
       return isolate();
+    sink_.notice(*r);
     auto index=references_.find(key<7>(r->reference.view()));
     if (!index) return isolate();
     if (r->report_id && !executions_.status(r->report_id.view(),
@@ -432,6 +433,7 @@ public:
     auto r=protocol_.decode(binding_,native);
     if (!r || !r->system || !r->execution || r->system.view().size()>80 ||
         r->execution.view().size()>80) return isolate();
+    sink_.notice(*r);
     const auto index=systems_.find(key<11>(r->system.view(),r->server));
     if (!index || !slots_[*index].acknowledged()) {
       if (!used_ || (r->reference && (r->reference.view().size()>50 ||

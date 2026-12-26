@@ -4,8 +4,10 @@
 #include "in_memory_execution_fixture.hpp"
 #include "cqg_protocol_fixture_v1.hpp"
 #include "ibkr_protocol_fixture_v1.hpp"
-#include <gtrader/execution_projection/counter_routes_v1.hpp>
+#include "counter_audit_fixture_v1.hpp"
 #include <cstdlib>
+#include <semaphore>
+#include <unistd.h>
 using namespace gtrader::execution_projection;
 using namespace gtrader::execution_projection::counter;
 using Step=BusinessStepV1;
@@ -48,8 +50,9 @@ static void exercise(const std::filesystem::path& root) {
   const MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,p.reference.currency,90000,100,2};
   std::array<Routes::Route,2> routes{{{b,4,8},{b,4,8}}};
   routes[1].binding.scope=p.scope;
+  CounterAuditFixtureV1 proof_file(c.group,root);
   auto start=[&](const auto& r) {
-    return Routes::start(c,{c.group,20241128,1,90},{3,1ULL<<30,18,100},{&terms,1},root/"1",r);
+    return Routes::start(c,{c.group,20241128,1,90},{3,1ULL<<30,18,100},{&terms,1},root/"1",r,2,proof_file.journal);
   };
   auto bad=routes;
   bad[1].initial.long_today=1;
@@ -80,6 +83,7 @@ static void exercise(const std::filesystem::path& root) {
   auto* fresh=group->attach<CqgProtocol>(0,next.group.generation);
   assert(fresh);
   ready(*fresh,next,0,701);
+  assert(!fresh->query({Query::Funds,11,2}));
   assert(quote(*fresh,1,118,v)==Step::Refused && !group->advance(119));
   assert(quote(*z,2,120,v)==Step::Refused && group->advance(120));
   const auto& gross=fresh->positions().position(Direction::Long);
@@ -99,10 +103,121 @@ static void exercise(const std::filesystem::path& root) {
   const auto cash=group->owner().exposure(10);
   assert(cash && cash->filled==9 && cash->held==3 && cash->commission==18);
   assert(group->owner().position(10,7,99)==9);
+  const std::array configs{c,next};
+  proof_file.verify(group->owner(),configs,routes,{&terms,1},4);
 }
+// The recorder thread is parked in sync. Bind has left the two-row queue.
+// Reserve and Submit fit exactly. Working overflows, yet the owner must
+// still receive the original report, process an authorized cancel and fill.
+static void pressure(const std::filesystem::path& root) {
+  struct Gate {
+    std::binary_semaphore entered{0},resume{0};
+    bool paused{};
+    static int sync(void* context,int fd) noexcept {
+      auto& g=*static_cast<Gate*>(context);
+      assert(!gtrader::runtime::HotPathIoScopeV1::active());
+      if (!g.paused) {
+        g.paused=true;
+        g.entered.release();
+        assert(g.resume.try_acquire_for(std::chrono::seconds(30)));
+      }
+      return ::fsync(fd);
+    }
+  } gate;
+  auto b=F::binding();
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                         902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=c.active_slots=2;
+  c.partitions.push_back(p);
+  MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
+  gtrader::runtime::ReplayManifestV1 m{c.group,CounterCodecV1::domain,1,1,1,1,1,0,false};
+  auto log=std::make_shared<CounterJournalV1>(m,2,root/"blocked",
+      gtrader::runtime::JournalCommitIoV1{&gate,nullptr,Gate::sync});
+  Routes::Route route{b,4,8};
+  auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
+                           root/"owner",{&route,1},1,log);
+  assert(group && gate.entered.try_acquire_for(std::chrono::seconds(30)));
+  auto* a=group->attach<CqgProtocol>(0);
+  assert(a);
+  ready(*a,c,0,701);
+  {
+    gtrader::runtime::HotPathIoScopeV1 hot;
+    Ticket t{},blocked{};
+    assert(quote(*a,1,105,t)==Step::Reserved);
+    assert(a->submit(t,Id("000001"),106)==Step::Submitted && !group->evidence_lost());
+    assert(a->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
+    assert(group->evidence_lost() && log->cut().first_loss==4);
+    assert(quote(*a,2,109,blocked)==Step::Observed && !blocked.order);
+    assert(a->cancel(t,802,110)==Step::CancelRequested);
+    assert(a->trade(11,F::trade("000001","1001","000001",1),111)==Outcome::Applied);
+    assert(group->owner().exposure(10)->held==3 && group->owner().position(10,7,99)==1);
+  }
+  gate.resume.release();
+  assert(!log->finish().seal && log->diagnostic().missing && log->diagnostic().missing->first==4);
+}
+
+static void contracts(const std::filesystem::path& root) {
+  auto b=F::binding();
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                         902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=2;
+  c.active_slots=4;
+  c.partitions.push_back(p);
+  ++p.order; ++p.plan; ++p.reservation; ++p.scope.partition_key;
+  p.scope.feed_partition=p.strategy.source.partition=4;
+  p.strategy.intent_id_base=300;
+  p.scope.instrument_id=p.reference.instrument.instrument_id=p.strategy.instrument=100;
+  c.partitions.push_back(p);
+  auto other=b;
+  other.scope=p.scope;
+  other.reference=p.reference;
+  other.contract=Id("F.US.EPH25");
+  MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
+  std::array<Routes::Route,2> routes{{{b,4,8},{other,4,8}}};
+  auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
+                           root/"contracts",routes,1);
+  assert(group);
+  auto* a=group->attach<CqgProtocol>(0);
+  auto* z=group->attach<CqgProtocol>(1);
+  assert(a && z && &a->positions()!=&z->positions());
+  ready(*a,c,0,701);
+  auto login=F::login();
+  login.symbol=other.contract;
+  login.contract_id=43;
+  auto meta=F::instrument();
+  meta.contract_symbol=other.contract;
+  meta.contract_id=43;
+  Request r{Query::Instrument,11,1};
+  assert(z->connect(11) && z->login(11,login) && z->query(r) && z->page({r,true,0},&meta));
+  assert(z->activate({p.scope,7,11,801,true}) && z->subscribe());
+  Ticket t{},u{};
+  auto q=F::depth();
+  q.contract_id=43;
+  assert(quote(*a,1,105,t)==Step::Reserved && a->submit(t,Id("000001"),106)==Step::Submitted);
+  assert(z->depth({11,1,105,106},q,107,107,u)==Step::Reserved);
+  assert(z->submit(u,Id("000002"),108)==Step::Submitted);
+  assert(group->owner().exposure(10)->held==8);
+  auto o=F::order("000002","1002",State::Working,0);
+  o.contract_id=43;
+  assert(z->order(11,o,109)==Outcome::Applied);
+  auto fill=F::trade("000002","1002","000001",4);
+  fill.contract_id=43;
+  assert(z->trade(11,fill,110)==Outcome::Applied);
+  assert(group->owner().position(10,7,99)==0 && group->owner().position(10,7,100)==4);
+  assert(group->owner().exposure(10)->held==4);
+  Request funds{Query::Funds,11,2};
+  assert(a->query(funds) && !a->end({funds,true,31}));
+  Ticket denied{};
+  assert(z->depth({11,2,111,112},q,113,113,denied)==Step::Observed && !denied.order);
+}
+
 int main() {
   char tmp[]="/tmp/counter-rotation-XXXXXX";
   assert(mkdtemp(tmp));
   exercise(tmp);
+  contracts(tmp);
+  pressure(tmp);
   std::filesystem::remove_all(tmp);
 }

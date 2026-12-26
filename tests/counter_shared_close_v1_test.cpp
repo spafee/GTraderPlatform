@@ -3,7 +3,7 @@
 #endif
 #include "in_memory_execution_fixture.hpp"
 #include "ctp_protocol_fixture_v1.hpp"
-#include <gtrader/execution_projection/counter_routes_v1.hpp>
+#include "counter_audit_fixture_v1.hpp"
 #include <cstdlib>
 
 namespace {
@@ -45,8 +45,10 @@ void exercise(const std::filesystem::path& archive,Offset offset) {
   const Risk::Initial opening{3,2,6,6};
   std::array<CounterRoutesV1::Route,2> routes{{{b,4,8,offset,opening},{b,4,8,offset,opening}}};
   routes[1].binding.scope=p.scope;
+  std::filesystem::create_directories(archive);
+  CounterAuditFixtureV1 log(c.group,archive);
   auto group=CounterRoutesV1::start(c,{c.group,20241128,1,90},{3,1ULL<<30,18,100},
-                                   {&terms,1},archive,routes);
+                                   {&terms,1},archive/"primary",routes,1,log.journal);
   assert(group);
   auto* a=group->attach<CtpProtocol>(0);
   auto* z=group->attach<CtpProtocol>(1);
@@ -112,6 +114,7 @@ void exercise(const std::filesystem::path& archive,Offset offset) {
   check(4,4);
   const auto cash=group->owner().exposure(10);
   assert(cash && cash->held==6 && cash->filled==2 && cash->commission==4);
+  log.verify(group->owner(),{&c,1},routes,{&terms,1},2);
 }
 }
 

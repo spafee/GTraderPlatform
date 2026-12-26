@@ -40,6 +40,18 @@ private:
     }
   };
   std::shared_ptr<Owner> owner_;
+  std::shared_ptr<CounterCaptureV1> capture_;
+  std::map<U,Funding> terms_;
+  void bind(U now) {
+    if (!capture_) return;
+    const auto& c=segments_[active_]->config;
+    capture_->day=c.partitions.front().scope.trading_day;
+    for (std::size_t i=0;i<routes_.size();++i) {
+      const auto& s=c.partitions[i].scope;
+      capture_->bind(*owner_,*inventory_[book_[i]].risk,terms_.at(s.account_id),
+          routes_[i].initial,i,c.group.generation,routes_[i].binding.vendor,c.partitions[i],now);
+    }
+  }
   std::vector<Route> routes_;
   std::vector<std::unique_ptr<Segment>> segments_;
   std::vector<Inventory> inventory_;
@@ -127,7 +139,8 @@ private:
 public:
   static std::unique_ptr<CounterRoutesV1> start(Config c,Owner::Permit permit,
       Owner::Limits limits,std::span<const Funding> funds,const std::filesystem::path& path,
-      std::span<const Route> routes,std::size_t retained=0) try {
+      std::span<const Route> routes,std::size_t retained=0,
+      std::shared_ptr<ICounterEvidenceV1> evidence={}) try {
     if (runtime::HotPathIoScopeV1::active() || routes.empty() || routes.size()!=c.partitions.size() ||
         !limits.segments || retained>limits.segments || permit.scope!=c.group) return {};
     auto r=std::unique_ptr<CounterRoutesV1>(new CounterRoutesV1);
@@ -137,12 +150,19 @@ public:
     r->segments_.reserve(r->retained_);
     r->segments_.push_back(std::make_unique<Segment>(c));
     if (!r->sessions(*r->segments_.front())) return {};
-    r->segments_.front()->gate.active=true;
+    r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
     r->owner_=Owner::start(std::move(c),permit,limits,funds,path);
     if (!r->owner_) return {};
+    if (evidence) {
+      for (const auto& f:funds) r->terms_.emplace(f.account,f);
+      r->capture_=std::make_shared<CounterCaptureV1>(std::move(evidence),permit.day);
+      r->bind(permit.valid_from_ns);
+      if (r->capture_->lost()) return {};
+    }
     return r;
   } catch (...) { return {}; }
 
+  bool evidence_lost() const { return capture_ && capture_->lost(); }
   const Owner& owner() const { return *owner_; }
   void warm_next(std::size_t index) noexcept {
     if (index<routes_.size()) owner_->warm_next(index);
@@ -167,6 +187,7 @@ public:
       orders(p)*p.correction_capacity));
     adapter->segment_gate_=&s->gate;
     adapter->index_=index;
+    adapter->capture_=capture_;
     adapter->account_stop_=&stops_.at(p.scope.account_id);
     adapter->shared_ids_=s->ids[index].get();
     auto* result=adapter.get();
@@ -215,7 +236,8 @@ public:
       risk.strategies_.swap(next.scopes);
       swap(risk.strategy_index_,next.index);
     }
-    s.gate.active=true;
+    s.gate.active=s.gate.bound=true;
+    bind(now);
     return true;
   }
 };

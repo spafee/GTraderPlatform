@@ -2,7 +2,7 @@
 #undef NDEBUG
 #endif
 #include "counter_routes_fixture_v1.hpp"
-#include <gtrader/execution_projection/counter_routes_v1.hpp>
+#include "counter_audit_fixture_v1.hpp"
 #include <cassert>
 #include <filesystem>
 #include <future>
@@ -169,8 +169,9 @@ void run(const Path& dir) {
     funding.push_back({config.group,b.scope.account_id,b.reference.currency,90000+1000*i,100+i,2+i});
     routes.push_back({b,4,0});
   });
+  CounterAuditFixtureV1 proof_file(config.group,dir);
   auto shared=CounterRoutesV1::start(config,{config.group,20241128,1,90},
-      {3,1ULL<<30,18,100},funding,dir/"orders",routes);
+      {3,1ULL<<30,18,100},funding,dir/"orders",routes,1,proof_file.journal);
   assert(shared);
   const auto& owner=shared->owner();
   each([&]<class F>(Lane<F>& lane){
@@ -242,6 +243,7 @@ void run(const Path& dir) {
     assert(lane.bridge->confirm(lane.a,proof) && lane.bridge->confirm(lane.a,proof));
   });
   all(5,3,1);
+  proof_file.verify(owner,{&config,1},routes,funding,count*3);
 }
 }
 int main() {
