@@ -31,7 +31,7 @@ struct Update {
 };
 
 class OfflineOrderV1 {
-  struct Execution { char id[21]{}; U lots{}; std::int64_t ticks{}; };
+  struct Execution { char id[81]{}; U lots{}; std::int64_t ticks{}; };
   std::array<Execution,32> executions_{};
   std::size_t count_{};
   U last_{},cancel_{},filled_{};
@@ -48,7 +48,7 @@ protected:
   MemoryScopeV1 scope_{};
   Fact order_{};
   double tick_{};
-  char system_[21]{};
+  char system_[81]{};
   bool begin(const MemoryScopeV1& s,const Fact& f,double tick) {
     if (frozen_ || order_.event_id || !s.account_id || !s.venue_session_id ||
         !s.trading_day || !s.instrument_id || !s.tenant_id || !s.venue_id ||
@@ -71,6 +71,7 @@ protected:
   }
   bool cancelling(Text id) const { return cancel_ && !cancelled_ && id==read(system_); }
   bool ready() const { return order_.event_id && !frozen_; }
+  U cancel_id() const { return cancel_; }
   U matched() const { return filled_; }
   Update working(Text id,U cumulative,Stamp stamp) {
     // A cumulative notification cannot create an execution. Require
@@ -106,15 +107,21 @@ protected:
         std::abs(units-std::round(units))>0.000001) return freeze();
     return fill_ticks(id,trade,lots,std::llround(units),stamp);
   }
-  Update fill_ticks(Text id,Text trade,U lots,std::int64_t ticks,Stamp stamp) {
+  Update fill_ticks(Text id,Text trade,U lots,std::int64_t ticks,Stamp stamp,U cumulative=0) {
     if (!ready() || !accepted_ || id!=read(system_) || trade.empty() || !lots ||
         ticks<=0 || ticks>1'000'000'000) return freeze();
+    // A replayed fill must match the cumulative quantity at the original
+    // execution, even if more fills have already arrived for the order.
+    U prefix{};
     for (std::size_t i=0;i<count_;++i) {
       const auto& e=executions_[i];
+      prefix+=e.lots;
       if (read(e.id)==trade)
-        return e.lots==lots && e.ticks==ticks ? Update{Result::Duplicate} : freeze();
+        return e.lots==lots && e.ticks==ticks && (!cumulative || cumulative==prefix)
+            ? Update{Result::Duplicate} : freeze();
     }
-    if (cancelled_ || count_==executions_.size() || lots>order_.lots-filled_) return freeze();
+    if (cancelled_ || count_==executions_.size() || lots>order_.lots-filled_ ||
+        (cumulative && cumulative!=filled_+lots)) return freeze();
     auto& e=executions_[count_++];
     if (!put(e.id,trade)) return freeze();
     e.lots=lots;

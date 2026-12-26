@@ -45,6 +45,9 @@ public:
   void disconnect() { gateway_.disconnect(); }
   bool login(U connection,const typename Protocol::Login& l) { return gateway_.login(connection,l); }
   bool activate(const Permit& p) { return p.segment==segment_ && gateway_.instrument_ready() && gateway_.activate(p); }
+  SessionEvent admin(U connection,Text bytes) requires requires(Protocol& p) { p.admin(bytes); } {
+    return gateway_.admin(connection,bytes);
+  }
   bool subscribe() override { return gateway_.subscribe(); }
   bool unsubscribe() override { return gateway_.unsubscribe(); }
   const Quote* latest() const override { return gateway_.latest(); }

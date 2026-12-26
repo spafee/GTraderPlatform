@@ -1,0 +1,208 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstring>
+#include <string_view>
+
+namespace gtrader::execution_projection::counter::fix {
+
+// Offline FIX.4.4 tag-value profile, one complete ASCII message at a time.
+// No encoded/binary fields. Session and application dictionaries are external.
+inline constexpr std::size_t max_bytes=4096,max_fields=96;
+struct Field {
+  unsigned tag{};
+  std::string_view value;
+};
+
+namespace detail {
+using Text=std::string_view;
+inline constexpr char soh='\x01';
+inline constexpr Text prefix="8=FIX.4.4\x01" "9=";
+
+inline bool decimal(Text value,unsigned& n) {
+  if (value.empty()) return false;
+  auto end=value.data()+value.size();
+  auto result=std::from_chars(value.data(),end,n);
+  return result.ec==std::errc{} && result.ptr==end;
+}
+inline unsigned checksum(Text bytes) {
+  unsigned sum{};
+  for (unsigned char c:bytes) sum+=c;
+  return sum%256;
+}
+inline bool message_type(Text t) {
+  return !t.empty() && t.size()<=8 && std::all_of(t.begin(),t.end(),[](char c) {
+    return (c>='0' && c<='9') || (c>='A' && c<='Z') || (c>='a' && c<='z');
+  });
+}
+
+// Common encoder / decoder constraints. Only one bid and one offer may
+// repeat in the MD request (V) or the full-refresh snapshot (W). The
+// optional groups must be contiguous, in order and exactly match the count.
+class Body {
+  std::array<unsigned,max_fields-4> tags_{};
+  std::size_t used_{};
+  unsigned expected_{},left_{},sides_{};
+  char md_{};
+public:
+  void start(Text type) {
+    used_=expected_=left_=sides_=0;
+    md_=type=="V" ? 'V' : type=="W" ? 'W' : 0;
+  }
+  bool complete() const { return !expected_; }
+  bool append(unsigned tag,Text value) {
+    if (!tag || used_==tags_.size() || value.empty() ||
+        !std::all_of(value.begin(),value.end(),[](unsigned char c){return c>=32 && c<=126;}))
+      return false;
+    if (expected_) {
+      if (tag!=expected_) return false;
+      if (tag==269) {
+        const unsigned bit=value=="0" ? 1 : value=="1" ? 2 : 0;
+        if (!bit || (sides_&bit)) return false;
+        sides_|=bit;
+      }
+      if (md_=='W' && tag!=271) ++expected_;
+      else expected_=--left_ ? 269 : 0;
+    } else {
+      switch (tag) {
+        case 8: case 9: case 35: case 10:
+        case 269: case 270: case 271:
+        // Binary length/data pairs are outside this text-only profile.
+        case 89: case 90: case 91: case 93: case 95: case 96:
+        case 212: case 213: case 445: case 446:
+        case 618: case 619: case 621: case 622: return false;
+        case 267: case 268:
+          if (md_!=(tag==267 ? 'V' : 'W') || !decimal(value,left_) || !left_ || left_>2)
+            return false;
+          expected_=269;
+          break;
+        default: if (tag>=348 && tag<=365) return false;
+      }
+      for (std::size_t i=0;i<used_;++i) if (tags_[i]==tag) return false;
+    }
+    tags_[used_++]=tag;
+    return true;
+  }
+};
+}
+
+// A view borrows the caller's immutable input. Invalid frames expose no
+// prefix, even when only the final checksum is corrupt.
+class View {
+  std::array<Field,max_fields> fields_{};
+  std::size_t size_{};
+  bool parse(std::string_view bytes) {
+    if (bytes.size()>max_bytes || !bytes.starts_with(detail::prefix)) return false;
+    auto rest=bytes;
+    unsigned length{};
+    detail::Body body;
+    while (!rest.empty() && size_<max_fields) {
+      const auto end=rest.find(detail::soh);
+      if (end==std::string_view::npos) return false;
+      const auto pair=rest.substr(0,end);
+      const auto eq=pair.find('=');
+      unsigned tag{};
+      if (eq==std::string_view::npos || !eq || pair.front()=='0' ||
+          !detail::decimal(pair.substr(0,eq),tag)) return false;
+      auto value=pair.substr(eq+1);
+      const auto offset=bytes.size()-rest.size();
+      rest.remove_prefix(end+1);
+      fields_[size_++]={tag,value};
+      if (size_==1) continue; // prefix already checked
+      if (size_==2) {
+        if (!detail::decimal(value,length) || rest.size()<7 || length!=rest.size()-7)
+          return false;
+      } else if (size_==3) {
+        if (tag!=35 || !detail::message_type(value)) return false;
+        body.start(value);
+      } else if (tag==10) {
+        unsigned sum{};
+        return rest.empty() && body.complete() && value.size()==3 &&
+               detail::decimal(value,sum) && sum==detail::checksum(bytes.substr(0,offset));
+      } else if (!body.append(tag,value)) return false;
+    }
+    return false;
+  }
+public:
+  explicit View(std::string_view bytes) { if (!parse(bytes)) size_=0; }
+  bool valid() const { return size_!=0; }
+  std::size_t size() const { return size_; }
+  Field at(std::size_t i) const { return i<size_ ? fields_[i] : Field{}; }
+  std::size_t count(unsigned tag) const {
+    std::size_t n{};
+    for (std::size_t i=0;i<size_;++i) n+=fields_[i].tag==tag;
+    return n;
+  }
+  std::string_view get(unsigned tag) const {
+    std::string_view found;
+    for (std::size_t i=0;i<size_;++i) if (fields_[i].tag==tag) {
+      if (!found.empty()) return {};
+      found=fields_[i].value;
+    }
+    return found;
+  }
+};
+
+class Frame {
+  // Leave space to prepend the final length without moving the body.
+  static constexpr std::size_t begin=detail::prefix.size()+4+1;
+  static constexpr std::size_t trailer=7;
+  static_assert(max_bytes<10000);
+  std::array<char,max_bytes> bytes_{};
+  detail::Body body_;
+  std::size_t pos_{},first_{};
+  bool building_{},complete_{};
+  bool fail() { building_=complete_=false; return false; }
+  bool field(unsigned tag,std::string_view value) {
+    auto* start=bytes_.data();
+    auto converted=std::to_chars(start+pos_,start+max_bytes-trailer,tag);
+    if (converted.ec!=std::errc{}) return fail();
+    pos_=std::size_t(converted.ptr-start);
+    if (value.size()+2>max_bytes-trailer-pos_) return fail();
+    bytes_[pos_++]='=';
+    std::memmove(start+pos_,value.data(),value.size());
+    pos_+=value.size();
+    bytes_[pos_++]=detail::soh;
+    return true;
+  }
+public:
+  bool start(std::string_view type) {
+    if (!detail::message_type(type)) return fail();
+    pos_=begin;
+    building_=true;
+    complete_=false;
+    body_.start(type);
+    return field(35,type);
+  }
+  bool add(unsigned tag,std::string_view value) {
+    if (!building_ || value.size()>max_bytes || !body_.append(tag,value)) return fail();
+    return field(tag,value);
+  }
+  bool finish() {
+    if (!building_ || !body_.complete()) return fail();
+    char digits[4];
+    auto length=std::to_chars(digits,digits+4,pos_-begin);
+    if (length.ec!=std::errc{}) return fail();
+    auto n=std::size_t(length.ptr-digits);
+    first_=4-n;
+    auto* start=bytes_.data()+first_;
+    std::memcpy(start,detail::prefix.data(),detail::prefix.size());
+    std::memcpy(start+detail::prefix.size(),digits,n);
+    bytes_[begin-1]=detail::soh;
+    auto sum=detail::checksum({start,pos_-first_});
+    const char tail[trailer]={'1','0','=',char('0'+sum/100),char('0'+sum/10%10),
+                              char('0'+sum%10),detail::soh};
+    std::memcpy(bytes_.data()+pos_,tail,trailer);
+    pos_+=trailer;
+    building_=false;
+    complete_=true;
+    return true;
+  }
+  std::string_view view() const {
+    return complete_ ? std::string_view(bytes_.data()+first_,pos_-first_) : std::string_view{};
+  }
+};
+}
