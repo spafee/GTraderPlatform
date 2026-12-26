@@ -102,14 +102,17 @@ struct MixedLoad {
   std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
                              Audit::Archive* saved=nullptr) const {
     require(std::filesystem::create_directory(dir),"settlement directory");
+    const auto begun=elapsed_ns();
     const auto tip=source.progress().published;
     const auto deadline=Clock::now()+60s;
     while (source.progress().local.confirmed<tip) {
       require(Clock::now()<deadline,"writer timeout");
       std::this_thread::sleep_for(1ms);
     }
+    const auto drained=elapsed_ns();
     auto copy=source.copy(dir/"copy");
     require(copy && copy->cut.attempted==tip,"copy seal");
+    const auto copied=elapsed_ns();
     auto independent=std::async(std::launch::async,[&]{return source.copy(dir/"origin");});
     R::BudgetPool pool(scene.memory());
     auto replay=source.verify(dir/"copy",*copy,tip,pool);
@@ -136,6 +139,7 @@ struct MixedLoad {
       orders.insert(orders.end(),peer.orders.begin(),peer.orders.end());
     }
     auto origin=independent.get();
+    const auto compared=elapsed_ns();
     require(origin && origin->cut.attempted==tip,"independent seal");
     R::Reconciliation proof{*origin,c.group.generation,c.partitions.front().scope.trading_day,
                             accounts,positions,orders,evidence};
@@ -154,6 +158,10 @@ struct MixedLoad {
                                                     funds.front().opening_balance),
             "per-market daily ledger");
     if (saved) *saved={dir/"copy",*copy,tip};
+    else std::cout<<"settlement_generation="<<c.group.generation<<" rows="<<tip
+                  <<" drain_ns="<<drained-begun<<" copy_ns="<<copied-drained
+                  <<" replay_and_origin_ns="<<compared-copied
+                  <<" reconciliation_ns="<<elapsed_ns()-compared<<std::endl;
     return item;
   }
   template<class F>

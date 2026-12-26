@@ -228,6 +228,41 @@ struct Stall {
   }
 };
 
+void immutable_copy_batch(const Path& dir) {
+  auto c=config();
+  c.active_slots=64;
+  c.partitions[0].limit=64*8;
+  auto group=Group::start(c,dir/"immutable-source");
+  assert(group);
+  for (std::uint64_t i=1;i<=64;++i) {
+    Fact pending{};
+    const auto now=104+i;
+    assert(group->quote(0,test::MemoryFixture{}.quote(i),now,now)==Step::Reserved);
+    const auto lane=group->order_lane(0,i-1);
+    assert(lane && group->submit(*lane,now+1,pending)==Step::Submitted);
+  }
+  const auto path=dir/"immutable-copy";
+  unsigned syncs=0;
+  const auto sync=[](void* ctx,int fd) noexcept {
+    ++*static_cast<unsigned*>(ctx);
+    return ::fsync(fd);
+  };
+  const auto seal=std::async(std::launch::async,[&] {
+    return group->copy_prefix(path,{&syncs,nullptr,sync});
+  }).get();
+  assert(seal && seal->cut.attempted>128 && seal->cut.attempted<=512);
+  assert(syncs==1);
+  auto copy=Group::Replay::open(c,path,*seal);
+  assert(copy);
+  copy->advance(UINT64_MAX);
+  assert(copy->complete() && !copy->difference());
+  const auto primary=group->finish();
+  assert(primary && primary->cut.attempted==seal->cut.attempted);
+  std::ifstream a(path,std::ios::binary),b(dir/"immutable-source",std::ios::binary);
+  using It=std::istreambuf_iterator<char>;
+  assert(a && b && std::equal(It(a),It{},It(b),It{}));
+}
+
 void live_prefix(const Path& dir) {
   auto c=config();
   c.active_slots=2;
@@ -3415,6 +3450,7 @@ int main(int argc,char** argv) {
   rolling(root);
   wedged_primary(root);
   restart(root);
+  immutable_copy_batch(root);
   live_prefix(root);
   scenario(root);
   exclusive_accounts(root);
