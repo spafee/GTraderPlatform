@@ -107,6 +107,11 @@ private:
       last=&r;
       switch (e.action) {
         case Action::Bind: bind=&r; return true;
+        case Action::Withdraw:
+          // A never-transmitted local ticket has no external order to
+          // search for. A query returning it will still fail the native ID join.
+          return (parent(e.order).withdrawn && orders.erase(e.order)==1) ||
+                 fail("order.withdrawal",Status::Unknown);
         case Action::OrderNotice: case Action::TradeNotice:
           if (e.action==Action::OrderNotice &&
               (e.front!=result.window.front || e.session!=result.window.session))

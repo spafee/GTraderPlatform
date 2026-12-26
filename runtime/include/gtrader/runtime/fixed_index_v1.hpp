@@ -39,6 +39,8 @@ public:
     std::swap(a.dense_,b.dense_);
   }
 
+  // Maximum representable node count, before attempting any allocation.
+  [[nodiscard]] static std::size_t max_capacity() noexcept { return std::vector<Node>{}.max_size(); }
   [[nodiscard]] std::size_t capacity() const noexcept { return nodes_.size(); }
   [[nodiscard]] std::size_t size() const noexcept { return used_; }
 

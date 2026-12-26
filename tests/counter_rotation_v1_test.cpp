@@ -98,6 +98,11 @@ static void exercise(const std::filesystem::path& root) {
   assert(fresh->order(11,F::order("000001","1001",State::Working,0),127)==Outcome::Applied);
   assert(fresh->trade(11,F::trade("000001","1001","000123",1),128)==Outcome::Applied);
   assert(gross.yesterday==8 && gross.today==1 && gross.pending_open==3);
+  // The local withdrawal is represented exactly once in both streams.
+  Ticket local{};
+  assert(quote(*fresh,2,129,local)==Step::Reserved);
+  assert(fresh->withdraw_unsent(local,129)==Step::Withdrawn);
+  assert(fresh->withdraw_unsent(local,129)==Step::Replay);
   a->disconnect();
   assert(!a->activate({b.scope,7,11,701,true}) && a->cancel(t,901,130)==Step::Refused);
   const auto cash=group->owner().exposure(10);
@@ -109,10 +114,10 @@ static void exercise(const std::filesystem::path& root) {
 // The recorder thread is parked in sync. Bind has left the two-row queue.
 // Reserve and Submit fit exactly. Working overflows, yet the owner must
 // still receive the original report, process an authorized cancel and fill.
-static void pressure(const std::filesystem::path& root) {
+static void pressure(const std::filesystem::path& root,bool fail_sync) {
   struct Gate {
     std::binary_semaphore entered{0},resume{0};
-    bool paused{};
+    bool paused{},fail{};
     static int sync(void* context,int fd) noexcept {
       auto& g=*static_cast<Gate*>(context);
       assert(!gtrader::runtime::HotPathIoScopeV1::active());
@@ -121,9 +126,11 @@ static void pressure(const std::filesystem::path& root) {
         g.entered.release();
         assert(g.resume.try_acquire_for(std::chrono::seconds(30)));
       }
+      if (g.fail) { errno=EIO; return -1; }
       return ::fsync(fd);
     }
   } gate;
+  gate.fail=fail_sync;
   auto b=F::binding();
   BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
   BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
@@ -132,7 +139,7 @@ static void pressure(const std::filesystem::path& root) {
   c.partitions.push_back(p);
   MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
   gtrader::runtime::ReplayManifestV1 m{c.group,CounterCodecV1::domain,1,1,1,1,1,0,false};
-  auto log=std::make_shared<CounterJournalV1>(m,2,root/"blocked",
+  auto log=std::make_shared<CounterJournalV1>(m,fail_sync ? 64 : 2,root/"blocked",
       gtrader::runtime::JournalCommitIoV1{&gate,nullptr,Gate::sync});
   Routes::Route route{b,4,8};
   auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
@@ -146,15 +153,64 @@ static void pressure(const std::filesystem::path& root) {
     Ticket t{},blocked{};
     assert(quote(*a,1,105,t)==Step::Reserved);
     assert(a->submit(t,Id("000001"),106)==Step::Submitted && !group->evidence_lost());
+    if (fail_sync) {
+      // The spare 62 slots must not mask a failed asynchronous writer.
+      gate.resume.release();
+      const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+      while (!log->failed() && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
+      assert(log->failed() && !log->cut().first_loss && group->evidence_lost());
+    }
     assert(a->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
-    assert(group->evidence_lost() && log->cut().first_loss==4);
+    assert(group->evidence_lost() && log->cut().first_loss==(fail_sync ? 0U : 4U));
     assert(quote(*a,2,109,blocked)==Step::Observed && !blocked.order);
     assert(a->cancel(t,802,110)==Step::CancelRequested);
     assert(a->trade(11,F::trade("000001","1001","000001",1),111)==Outcome::Applied);
     assert(group->owner().exposure(10)->held==3 && group->owner().position(10,7,99)==1);
   }
+  if (fail_sync) {
+    assert(!log->finish().seal && log->diagnostic().uncertain &&
+           log->diagnostic().uncertain->first==1 && !log->diagnostic().confirmed_through);
+    return;
+  }
   gate.resume.release();
   assert(!log->finish().seal && log->diagnostic().missing && log->diagnostic().missing->first==4);
+}
+
+// An early, successful seal between reservation and submission is a
+// read-only cut. Never send the reserved order or release its protection.
+static void sealed_before_submit(const std::filesystem::path& root) {
+  const auto b=F::binding();
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                         902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=c.active_slots=2;
+  c.partitions.push_back(p);
+  MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
+  CounterAuditFixtureV1 evidence(c.group,root);
+  Routes::Route route{b,4,8};
+  auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
+                           root/"owner",{&route,1},1,evidence.journal);
+  assert(group);
+  auto* a=group->attach<CqgProtocol>(0);
+  assert(a);
+  ready(*a,c,0,701);
+  Ticket unsent{},blocked{};
+  assert(evidence.journal->writable() && quote(*a,1,105,unsent)==Step::Reserved);
+  const auto before=group->owner().published(unsent.segment);
+  const auto sealed=evidence.journal->finish();
+  assert(sealed.seal && !evidence.journal->failed() && !evidence.journal->writable());
+  assert(!group->evidence_lost() && sealed.seal->cut.attempted==2);
+  {
+    gtrader::runtime::HotPathIoScopeV1 hot;
+    assert(a->submit(unsent,Id("000001"),106)==Step::Refused);
+    assert(a->withdraw_unsent(unsent,107)==Step::Refused);
+    assert(group->owner().published(unsent.segment)==before);
+    assert(quote(*a,2,109,blocked)==Step::Observed && !blocked.order);
+  }
+  const auto cash=group->owner().exposure(10);
+  assert(cash && cash->held==4 && !cash->filled && cash->available==90000-4*102);
+  assert(a->positions().position(Direction::Long).pending_open==4);
+  assert(!group->evidence_lost() && evidence.journal->cut().attempted==sealed.seal->cut.attempted);
 }
 
 static void contracts(const std::filesystem::path& root) {
@@ -303,6 +359,12 @@ int main() {
   shared_ibkr(std::filesystem::path(tmp)/"ibkr");
   exercise(tmp);
   contracts(tmp);
-  pressure(tmp);
+  pressure(tmp,false);
+  auto full=std::filesystem::path(tmp)/"sync-failed";
+  assert(std::filesystem::create_directory(full));
+  pressure(full,true);
+  const auto sealed=std::filesystem::path(tmp)/"sealed";
+  assert(std::filesystem::create_directory(sealed));
+  sealed_before_submit(sealed);
   std::filesystem::remove_all(tmp);
 }

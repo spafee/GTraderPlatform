@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include "../applications/continuous_sim/placement_v1.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <future>
 #include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
@@ -1111,7 +1112,7 @@ void continuous(const Path& dir) {
   other.scope.instrument_id=other.strategy.instrument=other.reference.instrument.instrument_id=100;
   auto third=base;
   third.strategy.intent_id_base=500;
-  third.order+=2;
+  third.order+=17; // leave holes below the generated range
   third.plan+=2;
   third.reservation+=2;
   c.partitions={base,other,third};
@@ -1129,6 +1130,8 @@ void continuous(const Path& dir) {
   assert(!Group::start(bad,dir/"ambiguous-feed"));
   auto group=Group::start(c,dir/"multi");
   assert(group && !group->find_order(base.order));
+  assert(!group->find_order(base.order+2) && !group->find_order(third.order+1) &&
+         !group->find_order(UINT64_MAX));
   test::MemoryFixture f;
   auto q=f.quote(1),q2=q;
   q2.instrument=100;
@@ -1148,7 +1151,9 @@ void continuous(const Path& dir) {
   assert(group->quote(0,f.quote(2),106,106)==Step::Reserved);
   auto second=group->order_lane(0,1);
   assert(second && *second!=0 && group->submit(*second,106,d)==Step::Submitted);
-  assert(group->find_order(d.plan.order_id)==second && group->find_order(a.plan.order_id)==0);
+  assert(d.plan.order_id==third.order+1 && group->find_order(d.plan.order_id)==second &&
+         group->find_order(a.plan.order_id)==0 && group->find_order(b.plan.order_id)==1);
+  assert(!group->find_order(d.plan.order_id+1) && !group->find_order(third.order+10));
   assert(a.plan.plan_id!=d.plan.plan_id && a.plan.risk_token!=d.plan.risk_token);
   assert(group->report(0,base.scope,fill,107)==Step::Replay);
   execution::ExecutionCorrectionV2 reverse{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
@@ -2403,21 +2408,6 @@ void configure_latency_thread(int index) {
   const auto qos=QOS_CLASS_USER_INTERACTIVE;
   const int rc=pthread_set_qos_class_self_np(qos,0);
   std::printf("thread=%d qos=%u qos_result=%d\n",index,unsigned(qos),rc);
-#elif defined(__linux__)
-  cpu_set_t allowed;
-  if (sched_getaffinity(0,sizeof(allowed),&allowed) || CPU_COUNT(&allowed)<3) {
-    std::printf("thread=%d affinity=unavailable_or_less_than_three_cpus\n",index);
-  } else {
-    int n=0;
-    for (int i=0;i<CPU_SETSIZE;++i) if (CPU_ISSET(i,&allowed) && n++==index) {
-      cpu_set_t chosen;
-      CPU_ZERO(&chosen);
-      CPU_SET(i,&chosen);
-      const int rc=sched_setaffinity(0,sizeof(chosen),&chosen);
-      std::printf("thread=%d cpu=%d affinity_result=%d\n",index,i,rc);
-      break;
-    }
-  }
 #else
   (void)index;
 #endif
@@ -2429,6 +2419,10 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   using U=std::uint64_t;
   using Clock=std::chrono::steady_clock;
   constexpr U count=200000,depth=32,second=1000000000;
+  // Workers inherit the background mask before any archive starts. Both
+  // standard and controller measurements use the same placement as the
+  // continuous application, leaving every arrival and its timestamps intact.
+  continuous_sim::Placement placement(!soak);
   // Preserve the independent arrival clock even during the 24-hour run.
   // Two seconds at peak, then spread the remainder through the next day.
   const auto offset=[&](U i) -> U {
@@ -2500,6 +2494,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   const auto instant=[&] {return ns(Clock::now()-start);};
   constexpr U day_gap=120*second;
   const auto publish=[&](const BusinessGroupConfigV1* configs) {
+    placement.producer();
     configure_latency_thread(1);
     assert(inbox.bind_producer()==Status::Ok);
     for (U i=0;i<count;++i) {
@@ -2513,7 +2508,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       scheduled[i]=offset(i);
       const auto target=start+std::chrono::nanoseconds(scheduled[i]);
 #if defined(__linux__)
-      std::this_thread::sleep_until(target-100us);
+      if (!placement.dedicated_feed() || rate<4000) std::this_thread::sleep_until(target-100us);
 #else
       if (soak) std::this_thread::sleep_until(target-200us);
 #endif
@@ -2553,11 +2548,15 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     stage("D-report",accepted,reported);
     // Attribute each slow sample by its own split, never by subtracting
     // aggregate percentiles. Both halves remain in the full BC gate.
+    std::array<U,20> population{},over{};
     U slow_quote=0,slow_submit=0,slow_both=0,slow_combined=0,worst=0;
     for (U i=0;i<count;++i) {
       assert(input[i]<=before_submit[i] && before_submit[i]<=submitted[i]);
       if (submitted[i]-input[i]>submitted[worst]-input[worst]) worst=i;
+      const auto phase=((ns(start.time_since_epoch())+input[i])%1000000)/50000;
+      ++population[phase];
       if (submitted[i]-input[i]<=10000) continue;
+      ++over[phase];
       const bool quote=before_submit[i]-input[i]>10000;
       const bool submit=submitted[i]-before_submit[i]>10000;
       if (quote && submit) ++slow_both;
@@ -2565,6 +2564,10 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       else if (submit) ++slow_submit;
       else ++slow_combined;
     }
+    std::printf("business_core_over_10us_by_phase_50us=");
+    for (U i=0;i<population.size();++i)
+      std::printf("%s%zu/%zu",i ? "," : "",size_t(over[i]),size_t(population[i]));
+    std::puts("");
     std::printf("bc_quote_only=%zu bc_submit_only=%zu bc_both=%zu bc_combined=%zu "
                 "bc_worst_index=%zu bc_worst_quote_ns=%zu bc_worst_submit_ns=%zu\n",
         size_t(slow_quote),size_t(slow_submit),size_t(slow_both),size_t(slow_combined),
@@ -2642,6 +2645,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     assert(!getrusage(RUSAGE_SELF,&before));
     start=Clock::now()+100ms;
     std::thread producer([&] { publish(configs.data()); });
+    placement.enter();
     configure_latency_thread(0);
     // Only business timestamps cross midnight. A-D always use real elapsed
     // time. The producer never waits for the previous day's final report.
@@ -2743,6 +2747,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         size_t(days),size_t(samples),size_t(max_pending),size_t(target),size_t(duplicate_count),
         size_t(session->status(0)->planned_bytes),after.ru_minflt-before.ru_minflt,
         after.ru_majflt-before.ru_majflt,after.ru_nivcsw-before.ru_nivcsw,after.ru_maxrss);
+    placement.leave();
     measure(peak_queue);
     const auto deadline=Clock::now()+120s;
     std::array<runtime::ReplaySealV1,days> seals;
@@ -2862,6 +2867,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     assert(!getrusage(RUSAGE_SELF,&before));
     start=Clock::now()+100ms;
     std::thread producer([&]{ publish(&c); });
+    placement.enter();
     configure_latency_thread(0);
 #if defined(__linux__)
     struct rusage owner_start{},owner_end{};
@@ -2990,6 +2996,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         after.ru_minflt-before.ru_minflt,after.ru_majflt-before.ru_majflt,
         after.ru_nivcsw-before.ru_nivcsw,after.ru_maxrss);
     assert(!inbox.pending());
+    placement.leave();
     measure(peak_queue);
     if (close) {
       if (soak) assert(accepted.back()>=86400*second);

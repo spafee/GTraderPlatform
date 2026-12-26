@@ -219,6 +219,27 @@ public:
     return status;
   }
 
+  // Optional producer-side hint during idle polling. Prefetch only vacant
+  // slots, without reading their payload or reserving any queue capacity.
+  void warm_producer(std::size_t count) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    if (!valid_ || !on_producer() || reserved_) return;
+    const auto space=slots_.size()-pending();
+    if (count>space) count=space;
+    auto index=static_cast<std::size_t>(tail_.load(std::memory_order_relaxed))%slots_.size();
+    for (std::size_t n=0;n<count;++n) {
+      const auto& slot=slots_[index];
+      const auto* start=reinterpret_cast<const unsigned char*>(&slot);
+      for (std::size_t offset=0;offset<sizeof(slot);offset+=64)
+        __builtin_prefetch(start+offset,1);
+      __builtin_prefetch(start+sizeof(slot)-1,1);
+      if (++index==slots_.size()) index=0;
+    }
+#else
+    (void)count;
+#endif
+  }
+
   [[nodiscard]] std::size_t pending() const noexcept {
     if (!valid_) return 0;
     const auto head=head_.load(std::memory_order_acquire);

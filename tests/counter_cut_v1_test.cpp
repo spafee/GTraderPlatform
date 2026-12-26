@@ -252,6 +252,39 @@ void notices(const Path& path,const Files& files) {
   }).status==Cut::Status::Unknown);
 }
 
+void withdrawn(const BusinessGroupConfigV1& c,const Path& path) {
+  assert(std::filesystem::create_directory(path));
+  auto log=std::make_shared<CounterJournalV1>(manifest,8,path/"events");
+  CounterRoutesV1::Route route{binding,4,4};
+  auto group=CounterRoutesV1::start(c,{scope,20241128,1,90},{2,1ULL<<27,18,8},
+      {&funding,1},path/"primary",{&route,1},1,log);
+  assert(group);
+  auto* g=group->attach<IbkrProtocol>(0);
+  RouteFixtureV1<F> f;
+  Ticket t;
+  assert(g && f.start(*g,binding,7,11,701));
+  assert(f.depth(*g,{11,1,103,104},105,105,t)==Step::Reserved);
+  assert(g->withdraw_unsent(t,106)==Step::Withdrawn && g->withdraw_unsent(t,107)==Step::Replay);
+  auto seal=log->finish().seal.value();
+  assert(seal.cut.attempted==3 && group->owner().published(7)==3);
+  Cut::Anchor pin{binding,window,seal,8,requests};
+  pin.window.published=pin.window.through=3;
+  Independent independent;
+  auto& answers=independent.answers;
+  for (auto& answer:answers) answer.window=pin.window;
+  for (U i=0;i<2;++i) {
+    answers[i].rows={};
+    answers[i].count=0;
+  }
+  std::get<Position>(independent.data[2].front()).lots=0;
+  std::get<Funds>(independent.data[3].front()).available=90000;
+  assert(Cut::compare(pin,path/"events",answers).status==Cut::Status::Matched);
+  answers[0].rows=independent.data[0];
+  answers[0].count=1;
+  const auto extra=Cut::compare(pin,path/"events",answers);
+  assert(extra.status==Cut::Status::Unknown && extra.first.field=="order.reference");
+}
+
 void isolation(const BusinessGroupConfigV1& c,const Path& path) {
   assert(std::filesystem::create_directory(path));
   const auto files=produce(c,path,Run::Isolation);
@@ -459,6 +492,7 @@ int main() {
   restart(c,files,path);
   read_only(c,Path(path)/"read-only");
   isolation(c,Path(path)/"isolation");
+  withdrawn(c,Path(path)/"withdrawn");
   correction(c,Path(path)/"correction");
   std::filesystem::remove_all(path);
 }

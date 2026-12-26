@@ -296,7 +296,7 @@ jobs:
       - name: Build the five protocols and offline counter audits
         run: |
           cmake --build build --parallel 2 --target \
-            gtrader_counter_routes_load_v1 gtrader_five_counters_v1_test \
+            gtrader_counter_routes_load_v1 gtrader_counter_contention_v1_test gtrader_five_counters_v1_test \
             gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
             gtrader_CTP_offline_test gtrader_TAP_offline_test \
             gtrader_counter_account_cut_v1_test gtrader_counter_amend_v1_test \
@@ -307,7 +307,7 @@ jobs:
         id: counters
         run: |
           ctest --test-dir build -V --no-tests=error \
-            -R '^(counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
+            -R '^(counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(contention|shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
       - name: Measure the five offline counter protocols with independent input
         run: |
           set -o pipefail
@@ -331,5 +331,9 @@ jobs:
           set -euo pipefail
           results="$RUNNER_TEMP/mixed-results"
           build/gtrader_counter_routes_load_v1 --mixed --application-capacity | tee "$results"
+          grep -F 'native_replay=matched' "$results"
           grep -F 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results"
           grep -F 'application_functional=passed performance=passed enforce_performance=1' "$results"
+      - name: Exercise shared account and instrument contention at high outstanding depth
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: build/gtrader_counter_contention_v1_test --application-capacity

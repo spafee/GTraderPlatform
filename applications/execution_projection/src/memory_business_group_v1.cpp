@@ -241,7 +241,10 @@ bool Group::initialize() {
   quote_rows_.resize(feeds.size());
   for (const auto& item:feeds) quote_rows_[item.second.index].resize(item.second.capacity);
   lanes_.resize(slots);
-  orders_=runtime::FixedIndexV1<1>(slots);
+  // Only user-provided first IDs can be sparse. Generated IDs and their
+  // permanent history lanes advance together, independent of slot reuse.
+  last_configured_order_=next_order;
+  orders_=runtime::FixedIndexV1<1>(count);
   cancel_ids_=runtime::FixedIndexV1<1>(2*slots);
   U extra=count;
   U warm_quotes=c.prefault_rows/3;
@@ -289,7 +292,7 @@ bool Group::initialize() {
         if (!l->evaluator->preallocate_history({},warm)) return false;
         warm_quotes-=warm;
       }
-      if (!orders_.insert({p.order},lane) || !cancel_ids_.insert({p.plan},0) ||
+      if ((!n && !orders_.insert({p.order},lane)) || !cancel_ids_.insert({p.plan},0) ||
           !l->oms.preload_order({s.tenant_id,p.order,p.revision,s.account_id,s.venue_id,
                                  s.instrument_id,p.strategy.lots,p.strategy.side}) || ((!n || n+1==parents) && !l->oms.seal())) return false;
       if (!n || n+1==parents) {
@@ -354,6 +357,14 @@ std::optional<U> Group::order_lane(Word strategy,Word ordinal) const {
 
 std::optional<U> Group::find_order(Word id) const {
   if (!on_owner()) return {};
+  if (id>last_configured_order_) {
+    const auto offset=id-last_configured_order_-1;
+    if (offset>=lanes_.size()-strategies_) return {};
+    const auto lane=strategies_+offset;
+    const auto& entry=*lanes_[lane];
+    if (entry.order!=id || !entry.plan.intent_id) return {};
+    return lane;
+  }
   const auto lane=orders_.find({id});
   if (!lane || !lanes_[*lane]->plan.intent_id) return {};
   return *lane;

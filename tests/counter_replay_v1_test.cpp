@@ -2,7 +2,11 @@
 #undef NDEBUG
 #endif
 #include <gtrader/execution_projection/counter_replay_v1.hpp>
+#include <gtrader/execution_projection/counter_checkpoint_v1.hpp>
 #include <cassert>
+#include <fstream>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <type_traits>
 
 namespace {
@@ -289,6 +293,97 @@ bool matched(const Rows& rows) {
   return session.state()->notices_matched();
 }
 
+// Revalue an older fill across two successive receipts. The second
+// segment retains an untransmitted order at the first switch and withdraws
+// it after a barrier. Neither posting may lose or duplicate a reservation.
+void handoff() {
+  Rows r;
+  const auto initial=bind();
+  const auto locked=expect(4,0,0,{2,1,0,0,4},{3,2});
+  record(r,initial,expect(0,0,0,{2,1},{3,2}),10);
+  auto a=order(initial,Action::Reserve,120,Side::Buy,Offset::Open);
+  a.lots=4;
+  record(r,a,locked,11);
+  a.action=Action::Submit;
+  a.reference=Id("001"); a.event=602; a.ticks=100;
+  record(r,a,locked,12);
+  const auto accepted=report(a,Action::Accepted,2,700);
+  auto ack=accepted;
+  ack.action=Action::OrderNotice;
+  ack.order=0; ack.state=U(State::Working); ack.lots=4; ack.ticks=100;
+  record(r,ack,locked,13);
+  record(r,accepted,locked,13);
+  auto trade=report(a,Action::Fill,3,700,4);
+  trade.execution=Id("E1"); trade.ticks=99;
+  auto raw=trade;
+  raw.action=Action::TradeNotice;
+  raw.order=0;
+  record(r,raw,locked,14);
+  record(r,trade,expect(4,4,4,{6,1},{3,2}),14);
+  const auto next=bind(8);
+  record(r,next,expect(4,4,4,{0,7},{0,5}),20);
+  auto b=order(next,Action::Reserve,121,Side::Buy,Offset::Open);
+  b.lots=2;
+  record(r,b,expect(6,4,4,{0,7,0,0,2},{0,5}),21);
+  Event receipt{};
+  receipt.action=Action::Receipt;
+  receipt.scope=initial.scope; receipt.vendor=initial.vendor;
+  receipt.segment=receipt.target=7; receipt.published=6;
+  receipt.day=next.day; receipt.revision=group.revision; receipt.sequence=1;
+  receipt.request=18;
+  record(r,receipt,{},21);
+  assert(!matched(r)); // half of a checkpoint
+  Event mark{};
+  mark.action=Action::Retire;
+  mark.scope=next.scope; mark.vendor=next.vendor;
+  mark.segment=8; mark.day=next.day; mark.target=7; mark.sequence=1;
+  mark.revision=1; mark.request=18; mark.published=3;
+  mark.margin=20; mark.fee=1; mark.lots=1; mark.state=10; // two minor units/tick
+  mark.opening=4608; mark.ticks=101;
+  auto live=expect(2,0,4,{0,7,0,0,2},{0,5});
+  live.available=4608-204;
+  record(r,mark,live,21);
+  assert(matched(r));
+  const auto newer=bind(9);
+  record(r,newer,live,22);
+  auto unheld=expect(0,0,4,{0,7},{0,5});
+  unheld.available=4608;
+  b.action=Action::Withdraw;
+  record(r,b,unheld,23);
+  receipt.predecessor=7; receipt.scope=next.scope;
+  receipt.segment=receipt.target=8;
+  record(r,receipt,{},23);
+  mark.scope=newer.scope; mark.target=8; mark.segment=9;
+  mark.ticks=98; mark.opening=unheld.available=4584;
+  record(r,mark,unheld,23);
+  Session full(inputs,{},cut(r),r);
+  full.advance(UINT64_MAX);
+  assert(full.complete() && full.state()->notices_matched() &&
+         full.state()->retired_through==8 && full.state()->consumer==18 &&
+         full.state()->accounts.at(10).base==4584 && full.state()->orders.empty() &&
+         full.state()->fills.empty() && full.state()->references.empty() &&
+         full.state()->routes.size()==1 && full.state()->settled.at({10,7,99}).filled==4);
+  auto stale=r;
+  record(stale,raw,unheld,24);
+  rejected(stale,16);
+  auto bad=[&](U ordinal,auto corrupt) {
+    auto wrong=r;
+    corrupt(wrong[ordinal-1].input);
+    rejected(wrong,ordinal);
+  };
+  bad(10,[](Event& e){++e.revision;});
+  bad(10,[](Event& e){++e.predecessor;});
+  bad(10,[](Event& e){++e.sequence;});
+  bad(11,[](Event& e){++e.ticks;});
+  bad(11,[](Event& e){++e.opening;});
+  bad(11,[](Event& e){++e.margin;});
+  bad(11,[](Event& e){++e.request;});
+  bad(11,[](Event& e){++e.sequence;});
+  bad(13,[](Event& e){--e.lots;});
+  bad(14,[](Event& e){e.predecessor=0;});
+  bad(15,[](Event& e){++e.opening;});
+}
+
 void notices() {
   auto b=bind();
   b.vendor=Vendor::Tap;
@@ -472,13 +567,106 @@ void strategies() {
   bad[10].input.lots=INT32_MAX;
   rejected(bad,11);
 }
+
+using Checkpoint=CounterCheckpointV1;
+using Path=std::filesystem::path;
+constexpr rt::ReplayManifestV1 native{group,CounterCodecV1::domain,CounterCodecV1::schema,1,2,3,4,5};
+constexpr Checkpoint::Budget budget{64,1<<20};
+constexpr U through=20,base=12;
+
+void subprocess(const Path& dir) {
+  rt::ReplaySealV1 seal{native,{group,through,0},{}};
+  Checkpoint::Receipt receipt;
+  auto& f=seal.file;
+  auto& c=receipt.checkpoint;
+  std::ifstream src(dir/"pins");
+  assert(src>>f.device>>f.inode>>f.length>>f.crc32>>f.file_size
+            >>receipt.ordinal>>c.device>>c.inode>>c.length>>c.crc32>>c.file_size);
+  assert(!std::filesystem::exists(dir/"log"));
+  auto result=Checkpoint::recover(dir/"tail",native,seal,budget,dir/"image",&receipt);
+  assert(result.complete && !result.difference && result.transitions==through-base);
+
+  auto rows=lifecycle(false);
+  Session expected(inputs,{},{group,through,0},std::span{rows}.first(through));
+  expected.advance(UINT64_MAX);
+  assert(expected.complete() && result.state==*expected.state());
 }
-int main() {
+void checkpoint(const char* self) {
+  char tmp[]="/tmp/counter-restart-XXXXXX";
+  const Path dir=mkdtemp(tmp);
+  const auto file=dir/"log",image=dir/"image";
+  auto rows=lifecycle(false);
+  CounterJournalV1 journal(native,64,file);
+  for (U i=0;i<through;++i) assert(journal.append(rows[i].input,rows[i].expected,rows[i].owner_ns));
+  const auto seal=journal.finish().seal.value();
+  const auto tail=dir/"tail";
+  const auto receipt=Checkpoint::create(file,native,seal,base,image,budget,tail).value();
+  assert(!Checkpoint::recover(file,native,seal,budget,image,&receipt).complete);
+  auto full=Checkpoint::recover(file,native,seal,budget);
+  auto restored=Checkpoint::recover(tail,native,seal,budget,image,&receipt);
+  assert(full.complete && restored.complete && full.transitions==through && full.state==restored.state);
+  assert(std::filesystem::file_size(tail)*through==seal.file.length*(through-base));
+  std::filesystem::rename(file,dir/"cold");
+  const auto& f=seal.file;
+  const auto& c=receipt.checkpoint;
+  {
+    std::ofstream dest(dir/"pins");
+    dest<<f.device<<' '<<f.inode<<' '<<f.length<<' '<<f.crc32<<' '<<f.file_size<<' '
+        <<receipt.ordinal<<' '<<c.device<<' '<<c.inode<<' '<<c.length<<' '<<c.crc32<<' '<<c.file_size;
+    assert(dest);
+  }
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    ::execl(self,self,"--restore",dir.c_str(),static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  std::filesystem::rename(dir/"cold",file);
+  assert(!Checkpoint::create(file,native,seal,base,image,budget));
+  assert(!Checkpoint::create(file,native,seal,base,dir/"tiny",{64,32}));
+  auto stale=receipt;
+  --stale.ordinal;
+  assert(!Checkpoint::recover(tail,native,seal,budget,image,&stale).complete);
+  assert(!Checkpoint::recover(tail,native,seal,{through-1,1<<20},image,&receipt).complete);
+  auto wrong=native;
+  ++wrong.scope.generation;
+  assert(!Checkpoint::recover(tail,wrong,seal,budget,image,&receipt).complete);
+  {
+    rt::HotPathIoScopeV1 hot;
+    assert(!Checkpoint::recover(tail,native,seal,budget,image,&receipt).complete);
+    assert(!Checkpoint::create(file,native,seal,base,dir/"hot",budget));
+  }
+  const auto length=std::filesystem::file_size(tail);
+  {
+    std::fstream data(tail,std::ios::binary|std::ios::in|std::ios::out);
+    data.put('X');
+  }
+  auto corrupted=Checkpoint::recover(tail,native,seal,budget,image,&receipt);
+  assert(!corrupted.complete && corrupted.difference.ordinal==base+1 && corrupted.state.orders.empty());
+  std::filesystem::resize_file(tail,length-1);
+  assert(!Checkpoint::recover(tail,native,seal,budget,image,&receipt).complete);
+  const auto second=dir/"standalone";
+  const auto original=Checkpoint::create(file,native,seal,base,second,budget).value();
+  assert(Checkpoint::recover(file,native,seal,budget,second,&original).state==full.state);
+  std::filesystem::resize_file(second,original.checkpoint.length-1);
+  assert(!Checkpoint::recover(file,native,seal,budget,second,&original).complete);
+  std::filesystem::resize_file(file,f.length-1);
+  auto failed=Checkpoint::recover(file,native,seal,budget);
+  assert(!failed.complete && failed.state.orders.empty());
+  std::filesystem::remove_all(dir);
+}
+}
+int main(int argc,char** argv) {
+  if (argc==3 && std::string_view(argv[1])=="--restore") { subprocess(argv[2]);return 0; }
+  checkpoint(argv[0]);
   const auto fill_first=lifecycle(false),cancel_first=lifecycle(true);
   paced(fill_first);
   paced(cancel_first);
   differences(fill_first,cancel_first);
   strategies();
   notices();
+  handoff();
   distinct_venues();
 }

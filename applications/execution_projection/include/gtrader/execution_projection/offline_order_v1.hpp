@@ -97,6 +97,7 @@ public:
   explicit ExecutionLedgerV1(std::size_t fills,std::size_t statuses=0)
       :index_(fills>SIZE_MAX-statuses ? throw std::length_error("execution budget") : fills+statuses),entries_(fills),statuses_(statuses) {}
   std::size_t remaining() const { return entries_.size()-reserved_; }
+  std::size_t status_room() const noexcept { return statuses_; }
   bool reserve(U lots) {
     if (lots>remaining()) return false;
     reserved_+=lots;
@@ -104,11 +105,11 @@ public:
   }
   // Non-fill FIX reports share ExecID with fills, but cannot consume
   // their reserved capacity. A status belongs to just one order and state.
-  bool status(Text id,std::size_t owner) {
+  bool status(Text id,std::size_t owner,std::size_t reserved=0) {
     if (!valid(id) || owner>SIZE_MAX-entries_.size()) return false;
     const auto k=key(id);
     const auto n=entries_.size()+owner;
-    if (statuses_ && index_.insert(k,n)) {
+    if (statuses_>reserved && index_.insert(k,n)) {
       --statuses_;
       return true;
     }

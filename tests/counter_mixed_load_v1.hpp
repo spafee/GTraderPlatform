@@ -35,6 +35,9 @@ struct MixedLoad {
       }
     }
   }
+  runtime::ReplayManifestV1 manifest() const {
+    return {first.group,api::CounterCodecV1::domain,api::CounterCodecV1::schema,1,2,3,4,5};
+  }
   U event(U i) const { return 701+i*7*scene.rounds; }
   api::Offset offset(U i,U term) const {
     return routes[i].offset==api::Offset::CloseToday && term>segments/2 ?
@@ -95,7 +98,9 @@ struct MixedLoad {
     for (const auto& p:first.partitions) result.push_back({p.reference.instrument,99});
     return result;
   }
-  std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir) const {
+  using Audit=api::CounterAuditV1;
+  std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
+                             Audit::Archive* saved=nullptr) const {
     require(std::filesystem::create_directory(dir),"settlement directory");
     const auto tip=source.progress().published;
     const auto deadline=Clock::now()+60s;
@@ -126,7 +131,7 @@ struct MixedLoad {
       const auto n=scene.rounds*lots;
       auto f=funds[k];
       f.group=c.group;
-      accounts.push_back({f,{tip,n,0,capital-2*n,capital-102*n,100*n,0,2*n,0},p.limit});
+      accounts.push_back({f,{tip,n,0,f.opening_balance-2*n,f.opening_balance-102*n,100*n,0,2*n,0},p.limit});
       positions.push_back({s.account_id,s.venue_id,s.instrument_id,std::int64_t(n)});
       orders.insert(orders.end(),peer.orders.begin(),peer.orders.end());
     }
@@ -145,6 +150,10 @@ struct MixedLoad {
     Sink sink(dir,budget);
     (void)item->submit_once(sink,dir);
     require(item->resolve(sink)==D::Status::Confirmed,"settlement confirmation");
+    require(gtrader::test::verify_counter_daily_v1(*item->projection(),c,scene.rounds*lots,
+                                                    funds.front().opening_balance),
+            "per-market daily ledger");
+    if (saved) *saved={dir/"copy",*copy,tip};
     return item;
   }
   template<class F>
@@ -238,8 +247,12 @@ struct MixedLoad {
     }
     for (U session=1;session<=10;++session)
       require(*numbers.bind({1,10,3,session},0)==100+session,"native high water");
+    // Leave exactly one new order's credit after two filled segments.
+    // One adverse tick on either end of the route list then consumes it.
+    for (auto& f:funds) f.opening_balance=102*lots*(2*scene.rounds+1);
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),16384,path/"crossed-journal");
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,scene.memory(),18,samples.size()},funds,path/"primary1",routes,3);
+        {3,scene.memory(),18,samples.size()},funds,path/"primary1",routes,3,log);
     require(bool(group),"crossed start");
     const auto second=S::successor(first,scene.day).value();
     const auto third=S::successor(second,scene.day).value();
@@ -299,25 +312,33 @@ struct MixedLoad {
     auto single=group->capture_retirement(first.group.generation);
     auto joint=group->capture_retirement(second.group.generation);
     auto wrong=group->capture_retirement(second.group.generation);
-    require(single && joint && wrong,"crossed capture");
+    auto first_loss=group->capture_retirement(second.group.generation);
+    auto last_loss=group->capture_retirement(second.group.generation);
+    require(single && joint && wrong && first_loss && last_loss,"crossed capture");
+    std::array<Audit::Segment,4> history{{{first,{}},{second,{}},{third,{}},{fourth,{}}}};
+    std::array<D::Key,2> keys{};
     std::async(std::launch::async,[&,a=group->owner().source(first.group.generation).value(),
                                    b=group->owner().source(second.group.generation).value()] {
-      auto one=receipt(a,first,std::move(old_peers),path/"joined1");
-      auto two=receipt(b,second,std::move(new_peers),path/"joined2");
+      auto one=receipt(a,first,std::move(old_peers),path/"joined1",&history[0].archive);
+      auto two=receipt(b,second,std::move(new_peers),path/"joined2",&history[1].archive);
+      keys={one->key(),two->key()};
       const D* ordered[]{one.get(),two.get()};
       const D* swapped[]{two.get(),one.get()};
       const auto prices=marks();
       require(!wrong->prepare(swapped,prices) && single->prepare(*one,prices) &&
               joint->prepare(ordered,prices),"crossed ordering");
+      auto adverse=prices;
+      --adverse.front().price_ticks;
+      require(first_loss->prepare(ordered,adverse),"prepare loss on first route");
+      adverse=prices;
+      --adverse.back().price_ticks;
+      require(last_loss->prepare(ordered,adverse),"prepare loss on last route");
     }).get();
     old_pins={};
     require(!group->publish_retirement(*single) && !group->publish_retirement(*joint),
             "out of order or pinned retirement");
     new_pins={};
-    require(group->publish_retirement(*joint) && !group->publish_retirement(*joint) &&
-            group->retained()==1,"crossed settlement");
-    std::async(std::launch::async,[&]{ single.reset(); joint.reset(); wrong.reset(); }).get();
-
+    // Reservations arrive after all three candidates were prepared.
     Routes::Lease pin;
     auto* g=group->borrow<api::IbkrProtocol>(pin,0);
     api::RouteFixtureV1<api::IbkrFixture> f;
@@ -327,6 +348,35 @@ struct MixedLoad {
     const U t=scene.start(3)+10;
     require(g && f.start(*g,binding,third.group.generation,11,event(0)) &&
             f.depth(*g,{11,1,t-2,t-1},t,t,unsent)==B::Reserved,"reserve before barrier");
+    std::visit([&](auto& lane) {
+      constexpr U k=route_count-1;
+      using Fixture=typename std::decay_t<decltype(lane)>::Fixture;
+      Routes::Lease tail;
+      auto* last_route=group->borrow<typename Fixture::Protocol>(tail,k);
+      auto b=routes[k].binding;
+      b.scope=third.partitions[k].scope;
+      api::Ticket held{};
+      require(last_route && lane.fixture.start(*last_route,b,third.group.generation,11+k,event(k)) &&
+              lane.fixture.depth(*last_route,{11+k,1,t,t+1},t+2,t+2,held)==B::Reserved,
+              "last route late reservation");
+      const auto before=log->cut().attempted;
+      for (auto* candidate:{first_loss.get(),last_loss.get()}) {
+        require(!group->publish_retirement(*candidate) && group->retained()==3 &&
+                group->owner().settled().accounts().empty() && !group->evidence_lost() &&
+                log->cut().attempted==before,"insufficient live credit must not publish any checkpoint row");
+        for (U id:{binding.scope.account_id,b.scope.account_id}) {
+          const auto x=group->owner().exposure(id);
+          require(x && x->held==lots && x->filled==2*scene.rounds*lots && x->available==0,
+                  "both reservations and original fills stay intact");
+        }
+      }
+      require(last_route->withdraw_unsent(held,t+3)==B::Withdrawn,"release last local reservation");
+    },newer.lanes.back());
+    require(group->publish_retirement(*joint) && !group->publish_retirement(*joint) &&
+            group->retained()==1,"crossed settlement");
+    std::async(std::launch::async,[&]{
+      single.reset(); joint.reset(); wrong.reset(); first_loss.reset(); last_loss.reset();
+    }).get();
     step(fourth,4);
     const U now=scene.start(4)+1;
     require(f.submit(*g,unsent,80000,now)==B::Refused &&
@@ -335,12 +385,60 @@ struct MixedLoad {
             !g->positions().position(api::Direction::Long).pending_open &&
             !group->owner().exposure(binding.scope.account_id)->held &&
             !group->owner().status(0)->active,"withdraw after barrier");
+    // Give the next day a real business row so the audit joins four
+    // non-empty archive prefixes, including two already reclaimed owners.
+    Routes::Lease after;
+    auto* fresh=group->borrow<api::IbkrProtocol>(after,0);
+    binding.scope=fourth.partitions[0].scope;
+    api::Ticket local{};
+    require(fresh && f.start(*fresh,binding,fourth.group.generation,11,event(0)) &&
+            f.depth(*fresh,{11,1,now+1,now+2},now+3,now+3,local)==B::Reserved &&
+            fresh->withdraw_unsent(local,now+4)==B::Withdrawn,"withdraw after publication");
+    const auto raw=log->finish();
+    require(raw.seal && !group->evidence_lost(),"crossed notification seal");
+    const auto check=api::CounterCheckpointV1::recover(path/"crossed-journal",manifest(),*raw.seal,
+                                                       {16384,1<<24});
+    if (!check.complete) std::cerr<<"crossed difference "<<check.difference.ordinal<<' '
+                                  <<check.difference.field<<'\n';
+    require(check.complete && check.state.notices_matched() && check.state.retired_through==second.group.generation &&
+            check.state.view.held==0 && !check.state.view.longs.pending_open,
+            "crossed and withdrawn notification replay");
+    for (U i=2;i<history.size();++i) {
+      const auto generation=history[i].config.group.generation;
+      const auto tip=group->owner().published(generation);
+      const auto file=path/("active"+std::to_string(i));
+      const auto copy=std::async(std::launch::async,[&,src=group->owner().source(generation).value()] {
+        return src.copy(file);
+      }).get();
+      require(copy && copy->cut.attempted==tip,"active segment evidence");
+      history[i].archive={file,*copy,tip};
+    }
+    R::BudgetPool pool(scene.memory());
+    auto prices=marks();
+    const Audit::Archive journal{path/"crossed-journal",*raw.seal,log->cut().attempted};
+    const Audit::Retirement witness{keys,prices};
+    const auto inspect=[&](bool supply=true) {
+      return Audit::inspect(manifest(),journal,history,routes,funds,pool,16384,
+                            {&witness,supply ? 1U : 0U});
+    };
+    const auto result=inspect();
+    if (!result.matched()) std::cerr<<"joined difference "<<result.ordinal<<' '
+                                   <<result.segment<<' '<<result.difference<<'\n';
+    require(result.matched() && inspect(false).difference=="missing_retirement","joined recovery");
+    std::swap(keys[0],keys[1]);
+    require(inspect().difference=="receipt_key","independent receipt order");
+    std::swap(keys[0],keys[1]);
+    ++prices[0].price_ticks;
+    require(inspect().difference=="settlement_mark","independent mark");
   }
 
   bool run(const Path& path,bool full,bool enforce) {
     Placement placement(full);
+    const U journal_capacity=full ? 65536 : 16384;
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native");
+    U checkpoint_at=0,peak_native_gap=0;
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,scene.memory(),18,samples.size()},funds,path/"1",routes,3);
+        {3,scene.memory(),18,samples.size()},funds,path/"1",routes,3,log);
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
@@ -368,6 +466,7 @@ struct MixedLoad {
         require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
                 "exactly one retirement");
         ++confirmed;
+        if (confirmed==1) checkpoint_at=log->cut().attempted;
         cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
       }
       if (!waiting || settlement.valid()) return;
@@ -429,7 +528,7 @@ struct MixedLoad {
       }
       if (term==1) {
         placement.producer();
-        feed.publish(full?scene.interval_us:0);
+        feed.publish(full?scene.interval_us:0,placement.dedicated_feed());
       }
       placement.enter();
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
@@ -463,6 +562,9 @@ struct MixedLoad {
           const auto m=group->owner().monitor(0,scene.count());
           require(m && !m->failed_writers && !m->protecting,"mixed writer health");
           peak_lag=std::max(peak_lag,m->backlog);
+          const auto progress=log->progress();
+          peak_native_gap=std::max(peak_native_gap,log->cut().attempted-progress.confirmed);
+          require(!log->failed() && !group->evidence_lost(),"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
         runtime::HotPathIoScopeV1 hot;
@@ -566,6 +668,52 @@ struct MixedLoad {
     }).get();
     require(confirmed==segments-1 && group->retained()==1 && partial && duplicates && amended && cancelled && rejected==1 && reversed==1,
             "mixed coverage");
+    // End capture only after the final settlement publication. Cold audit
+    // must agree with the live last segment, including the two unresolved orders.
+    const auto raw=log->finish();
+    require(!group->evidence_lost() && raw.seal && checkpoint_at &&
+            raw.seal->cut.attempted==log->progress().verified,"native capture seal");
+    using Check=api::CounterCheckpointV1;
+    const Check::Budget limits{samples.size()*32,512ULL<<20};
+    const auto file=path/"checkpoint";
+    const auto started=elapsed_ns();
+    const auto image=Check::create(path/"native",manifest(),*raw.seal,checkpoint_at,file,limits);
+    require(bool(image),"mixed checkpoint");
+    const auto resume=elapsed_ns();
+    const auto restored=Check::recover(path/"native",manifest(),*raw.seal,limits,file,&*image);
+    if (!restored.complete) std::cerr<<"native difference "<<restored.difference.ordinal<<' '
+                                    <<restored.difference.field<<'\n';
+    require(restored.complete && restored.state.notices_matched() &&
+            restored.transitions+checkpoint_at==log->cut().attempted &&
+            restored.state.retired_through+1==current.group.generation &&
+            restored.state.consumer==18 && restored.state.orders.size()==scene.count() &&
+            restored.state.routes.size()==route_count &&
+            restored.state.settled.size()==route_count,"native retirement prefix");
+    for (U k=0;k<route_count;++k) {
+      const auto& s=current.partitions[k].scope;
+      const auto live=owner.exposure(s.account_id).value();
+      const auto& cash=restored.state.accounts.at(s.account_id);
+      const auto& pos=restored.state.contracts.at({s.account_id,s.venue_id,s.instrument_id});
+      require(cash.admitted-cash.filled==live.held && cash.filled==live.filled &&
+              cash.base==live.available+cash.admitted*(cash.margin+cash.fee) &&
+              cash.margin*live.held==live.frozen_margin && cash.fee*live.held==live.frozen_fees &&
+              cash.fee*cash.filled==live.commission &&
+              owner.position(s.account_id,s.venue_id,s.instrument_id)==
+                  std::int64_t(pos.buys)-std::int64_t(pos.sells),"recovered account economics");
+      std::visit([&](auto& lane) {
+        const auto& risk=lane.gateway->positions();
+        require(pos.longs==risk.position(api::Direction::Long) &&
+                pos.shorts==risk.position(api::Direction::Short),"native pending offsets");
+      },w.lanes[k]);
+    }
+    if (!full) {
+      auto baseline=Check::recover(path/"native",manifest(),*raw.seal,limits);
+      require(baseline.complete && baseline.state==restored.state,"mixed snapshot equivalence");
+    }
+    std::cout<<"native_verified="<<raw.seal->cut.attempted<<" checkpoint_at="<<checkpoint_at
+             <<" checkpoint_bytes="<<image->checkpoint.length<<" checkpoint_ns="<<resume-started
+             <<" resume_ns="<<elapsed_ns()-resume<<" native_peak_gap="<<peak_native_gap
+             <<" native_replay=matched"<<std::endl;
     std::cout<<"mixed_peak_switch_ns="<<peak_switch<<" mixed_peak_service_ns="<<peak_wait
              <<" mixed_peak_backlog="<<peak_lag<<" mixed_active_sampled="<<peak_active
              <<" peak_rss_bytes="<<peak_rss()<<std::endl;
