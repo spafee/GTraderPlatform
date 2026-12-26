@@ -68,4 +68,4 @@ go build -trimpath -ldflags="-s -w" -o "$MANAGER_TEST_BINARY" .
 MANAGER_CAPACITY_TEST=1 MANAGER_REPORT_LOAD_TEST=1 go test -v -count=1 -run '^Test(MillionReport|ProcessWorker|ReportStreamVolume)$' .
 ```
 
-TestMillionReport 生成 10,000 户连续 100 天的独立历史行，核对 4 个月的户数、样本数、权益和盈亏，逐行比较汇总与预聚合结果，再检查百万行明细首尾两页。查询受服务端 15 秒上下文及 14 秒 SQL 语句上限约束。TestProcessWorker 在临时 schema 运行迁移和单独的 worker 可执行程序，验证实际创建并下载工作簿。TestReportStreamVolume 另生成 25,000 行明细，下载 Excel 后重新打开并核对数据行数。托管 Ubuntu Release 作业单列这些数据。该测试未覆盖并发多租户吞吐、全天持续压力、跨故障域接管或生产交易性能。
+TestMillionReport 生成 10,000 户连续 100 天的独立历史行，核对 4 个月的户数、样本数、权益和盈亏，核对刷新前后的来源版本并逐行比较汇总与预聚合结果，再核对百万行明细首尾两页的日期和账户顺序。查询受服务端 15 秒上下文及 14 秒 SQL 语句上限约束。TestProcessWorker 在临时 schema 运行迁移和单独的 worker 可执行程序，验证实际创建并下载工作簿。TestReportStreamVolume 另生成 25,000 行明细，下载 Excel 后重新打开并核对数据行数。仅托管 Ubuntu Release 容量作业设置 GTRADER_ENFORCE_PERFORMANCE=1，单列提交、原始耗时与行数。当前管理应用无额外的吞吐或分位延迟门槛。协议超时和数据一致性检查适用于所有运行环境。该测试未覆盖并发多租户吞吐、全天持续压力、跨故障域接管或生产交易性能。

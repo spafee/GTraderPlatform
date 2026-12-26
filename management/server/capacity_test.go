@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Explicit opt-in. A normal laptop run is diagnostic only. Performance
@@ -14,6 +16,11 @@ import (
 func TestMillionReport(t *testing.T) {
 	if os.Getenv("MANAGER_CAPACITY_TEST") != "1" {
 		t.Skip("set MANAGER_CAPACITY_TEST=1 on an isolated database")
+	}
+	if os.Getenv("GTRADER_ENFORCE_PERFORMANCE") == "1" {
+		t.Log("Ubuntu Release measurement, existing report deadlines apply")
+	} else {
+		t.Log("diagnostic measurement only")
 	}
 	db := testDB(t)
 	ctx := t.Context()
@@ -39,6 +46,31 @@ func TestMillionReport(t *testing.T) {
 		t.Logf("%s: rows=%d, page=%d, bytes=%d, elapsed=%v", name, result.Total, len(result.Items), w.Body.Len(), time.Since(start))
 		return result
 	}
+	checkPlan := func(prepared bool) {
+		t.Helper()
+		err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+			p, _, err := reportPrincipal(ctx, tx, "admin")
+			if err != nil {
+				return err
+			}
+			k, err := query.validate(p)
+			if err != nil {
+				return err
+			}
+			snap, err := reportSnapshot(ctx, tx, p, k, query)
+			if err != nil {
+				return err
+			}
+			if snap.prepared != prepared {
+				t.Errorf("incorrect monthly source, prepared=%t", snap.prepared)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkPlan(false)
 	raw := load("raw", reportRequest{Query: query})
 	if raw.Total != 4 || len(raw.Items) != 4 {
 		t.Fatal(raw.Total)
@@ -53,6 +85,7 @@ func TestMillionReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("monthly refresh", time.Since(start))
+	checkPlan(true)
 	prepared := load("monthly materialized", reportRequest{Query: query})
 	if !reflect.DeepEqual(raw.Items, prepared.Items) {
 		t.Fatalf("monthly differs %v %v", raw.Items, prepared.Items)
@@ -62,6 +95,15 @@ func TestMillionReport(t *testing.T) {
 		d := load("detail "+strconv.Itoa(n), reportRequest{Query: query, Page: n, Size: 100})
 		if d.Total != 1000000 || len(d.Items) != 100 {
 			t.Fatal(d.Total, len(d.Items))
+		}
+		day, first := "2025-01-01", 75000001
+		if n == 10000 {
+			day, first = "2025-04-10", 75009901
+		}
+		for i, row := range d.Items {
+			if row["day"] != day || row["account"] != strconv.Itoa(first+i) {
+				t.Fatalf("unexpected row at page %d index %d: %v", n, i, row)
+			}
 		}
 	}
 }

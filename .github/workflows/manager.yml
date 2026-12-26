@@ -88,6 +88,7 @@ jobs:
         working-directory: management/server
         env:
           TEST_DATABASE_URL: postgres://manager:ephemeral-test-only@127.0.0.1:5432/manager_test?sslmode=disable
+          GTRADER_ENFORCE_PERFORMANCE: '1'
           MANAGER_CAPACITY_TEST: '1'
           MANAGER_REPORT_LOAD_TEST: '1'
         run: |
@@ -98,7 +99,12 @@ jobs:
           grep -q '^--- PASS: TestMillionReport' "$RUNNER_TEMP/measurements.log"
           grep -q '^--- PASS: TestProcessWorker' "$RUNNER_TEMP/measurements.log"
           grep -q '^--- PASS: TestReportStreamVolume' "$RUNNER_TEMP/measurements.log"
-          tail -20 "$RUNNER_TEMP/measurements.log" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Ubuntu Release · $(git rev-parse HEAD)"
+            echo '```text'
+            cat "$RUNNER_TEMP/measurements.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   compose:
     name: Private Compose smoke test
