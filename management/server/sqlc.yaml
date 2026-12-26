@@ -1,0 +1,11 @@
+version: "2"
+sql:
+  - engine: postgresql
+    schema: telemetry.sql
+    queries: queries
+    gen:
+      go:
+        package: runtimequery
+        out: internal/runtimequery
+        sql_package: pgx/v5
+        omit_unused_structs: true

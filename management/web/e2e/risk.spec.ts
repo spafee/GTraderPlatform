@@ -1,0 +1,73 @@
+import { expect, test } from '@playwright/test'
+import { login } from './login'
+
+test('sample observations, management-only approval and a distinct shared scope', async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await login(page, 'admin')
+  const role = '风险独立复核测试',
+    group = '风险独立测试组',
+    username = 'riskbrowser',
+    password = 'Risk-Example123'
+  const headers = { 'X-GTrader-Request': '1' }
+  for (const [kind, body] of [
+    [
+      'roles',
+      { name: role, permissions: ['accounts.read', 'trades.read', 'funds.read', 'risk.read', 'review'] },
+    ],
+    ['groups', { name: group, role, accounts: ['8001001'] }],
+    ['users', { username, password, group, enabled: true }],
+  ] as const) {
+    const saved = await page.request.post('/api/access/' + kind, {
+      headers,
+      data: { ...body, reason: '离线风险验证' },
+    })
+    expect(saved.status()).toBe(200)
+  }
+  await page.goto('/#/risk-control?account=8001001')
+  const table = page.getByRole('table', { name: '风险观察指标' })
+  await expect(table.getByRole('row').filter({ hasText: '日内最大亏损' })).toContainText('8,000.00')
+  await expect(table.getByRole('row').filter({ hasText: '日内最大回撤' })).toContainText('20,000.00')
+  const quantity = table.getByRole('row').filter({ hasText: '单笔最大数量' })
+  await expect(quantity).toContainText('4 手')
+  await quantity.getByRole('button', { name: '设限' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('上限（手）').fill('3')
+  await dialog.getByLabel('申请原因').fill('独立处置限额演练')
+  await dialog.getByRole('button', { name: '核对申请' }).click()
+  await dialog.getByRole('button', { name: '确认提交' }).click()
+  const cases = page.getByRole('table', { name: '风险申请' })
+  await expect(cases).toContainText('待复核')
+  await cases.getByRole('button', { name: '详情' }).first().click()
+  await expect(dialog).toContainText('不能复核本人的申请')
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+  const reviewer = await browser.newPage({ baseURL })
+  try {
+    const signed = await reviewer.request.post('/api/login', { headers, data: { username, password } })
+    expect(signed.status()).toBe(200)
+    await reviewer.goto('/#/risk-control?account=8001001')
+    await reviewer.getByRole('button', { name: '申请与复核' }).click()
+    await reviewer.getByRole('button', { name: '复核', exact: true }).first().click()
+    await reviewer.getByLabel('复核意见').fill('仅作观察')
+    await reviewer.getByRole('button', { name: '通过管理复核' }).click()
+    await reviewer.getByRole('button', { name: '确认提交' }).click()
+    const requests = reviewer.getByRole('table', { name: '风险申请' })
+    await expect(requests).toContainText('管理复核通过')
+    await expect(requests).toContainText('冻结')
+    await expect(requests).toContainText('未接通')
+    await reviewer.getByRole('button', { name: '风险指标' }).click()
+    await expect(reviewer.getByRole('row').filter({ hasText: '单笔最大数量' })).toContainText('越限')
+    await expect(reviewer.getByRole('button', { name: '处置申请' })).toHaveCount(0)
+  } finally {
+    await reviewer.close()
+  }
+  await page.getByRole('button', { name: '风险指标' }).click()
+  await page.getByLabel('风险范围').selectOption('group')
+  await page.getByLabel('选择风险账户组').selectOption('自营交易')
+  await expect(table.getByRole('row').filter({ hasText: '日内最大亏损' })).toContainText('不可用')
+  await expect(table.getByRole('row').filter({ hasText: '单笔最大数量' })).toContainText('不可用')
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})

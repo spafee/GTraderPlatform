@@ -1,0 +1,131 @@
+name: Manager offline checks
+on:
+  pull_request:
+    paths:
+      - 'management/**'
+      - '.github/workflows/manager.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'management/**'
+      - '.github/workflows/manager.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  manager:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: manager_test
+          POSTGRES_USER: manager
+          POSTGRES_PASSWORD: ephemeral-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U manager -d manager_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: management/web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: management/server/go.mod
+          cache-dependency-path: management/server/go.sum
+      - name: Build and test Vue client
+        working-directory: management/web
+        run: |
+          npm ci
+          npm run build
+          npm test
+          ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Verify Go service and run isolated PostgreSQL and browser checks
+        working-directory: management/server
+        env:
+          TEST_DATABASE_URL: postgres://manager:ephemeral-test-only@127.0.0.1:5432/manager_test?sslmode=disable
+          MANAGER_BROWSER_TESTS: '1'
+        run: |
+          cmake -S ../platform -B "$RUNNER_TEMP/manager-core" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/manager-core" --target manager_offline_source --parallel 2
+          export MANAGER_TEST_SOURCE="$RUNNER_TEMP/manager-core/manager_offline_source"
+          export MANAGER_TEST_BRIDGE="$RUNNER_TEMP/manager-bridge"
+          go build -o "$MANAGER_TEST_BRIDGE" ./cmd/offline-bridge
+          go mod verify
+          go vet ./...
+          go test -timeout 18m -v -race -count=1 ./...
+
+  capacity:
+    name: Manager Release million-row acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: manager_test
+          POSTGRES_USER: manager
+          POSTGRES_PASSWORD: ephemeral-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U manager -d manager_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: management/server/go.mod
+          cache-dependency-path: management/server/go.sum
+      - name: Release, isolated worker and 1,000,000 historical observations
+        working-directory: management/server
+        env:
+          TEST_DATABASE_URL: postgres://manager:ephemeral-test-only@127.0.0.1:5432/manager_test?sslmode=disable
+          GTRADER_ENFORCE_PERFORMANCE: '1'
+          MANAGER_CAPACITY_TEST: '1'
+          MANAGER_REPORT_LOAD_TEST: '1'
+        run: |
+          set -euo pipefail
+          export MANAGER_TEST_BINARY="$RUNNER_TEMP/manager"
+          go build -trimpath -ldflags="-s -w" -o "$MANAGER_TEST_BINARY" .
+          go test -v -count=1 -run '^Test(MillionReport|ProcessWorker|ReportStreamVolume)$' . | tee "$RUNNER_TEMP/measurements.log"
+          grep -q '^--- PASS: TestMillionReport' "$RUNNER_TEMP/measurements.log"
+          grep -q '^--- PASS: TestProcessWorker' "$RUNNER_TEMP/measurements.log"
+          grep -q '^--- PASS: TestReportStreamVolume' "$RUNNER_TEMP/measurements.log"
+          {
+            echo "### Ubuntu Release · $(git rev-parse HEAD)"
+            echo '```text'
+            cat "$RUNNER_TEMP/measurements.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  compose:
+    name: Private Compose smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated API and worker and test startup
+        working-directory: management/deploy
+        run: |
+          set -euo pipefail
+          export MANAGER_DB_PASSWORD="$(openssl rand -hex 20)"
+          export MANAGER_ADMIN_PASSWORD="$(openssl rand -hex 20)"
+          export MANAGER_VIEWER_PASSWORD="$(openssl rand -hex 20)"
+          export MANAGER_PORT=18080
+          docker compose config -q
+          docker compose build api
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --no-build
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 2 http://127.0.0.1:18080/ > "$RUNNER_TEMP/index.html"
+          grep -q 'id="app"' "$RUNNER_TEMP/index.html"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/me)" = 401
+          docker compose ps --status running --services | grep -qx worker
+          python3 check_worker.py

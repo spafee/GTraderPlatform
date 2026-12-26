@@ -1,0 +1,119 @@
+.recon {
+  color: var(--text);
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.recon :is(table) {
+  border-spacing: 0;
+  width: 100%;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.recon :is(td, th) {
+  border-bottom: 1px solid var(--line);
+  padding: 2px 12px;
+  height: 37px;
+}
+.recon th {
+  background: var(--soft);
+  color: var(--muted);
+  font-weight: 500;
+}
+.recon tbody tr:hover {
+  background: var(--soft);
+}
+.recon .figures :is(th, td) {
+  text-align: right;
+}
+.recon .figures :is(th, td):first-child {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  background: var(--paper);
+  border-right: 1px solid var(--line);
+}
+.recon .figures th:first-child {
+  background: var(--soft);
+}
+.recon .hint {
+  padding: 10px var(--pad);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.recon .bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.recon .phead {
+  padding-block: 10px;
+}
+.recon .block {
+  background: var(--soft);
+  padding: 12px;
+  border-radius: 8px;
+  line-height: 1.7;
+  margin: 10px 0;
+}
+.recon h2,
+.recon h3,
+.recon strong {
+  color: var(--ink);
+}
+.recon .block p + p {
+  margin-top: 6px;
+}
+.recon .right {
+  text-align: right;
+}
+.recon .filter,
+.recon .money-input {
+  height: 32px;
+  max-width: 100%;
+  border: 1px solid #d9e1ec;
+  background: var(--paper);
+  border-radius: 6px;
+  padding: 4px 7px;
+  color: var(--ink);
+}
+.recon .money-input {
+  width: 126px;
+  text-align: right;
+  height: 29px;
+}
+.recon .warn,
+.recon .negative {
+  overflow-wrap: anywhere;
+}
+.recon .sub {
+  margin: 12px 0;
+}
+.recon .key {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.recon .key strong {
+  margin-left: 6px;
+  font-weight: 600;
+}
+.recon .action {
+  margin-top: 14px;
+  justify-content: flex-end;
+}
+.recon .table-title {
+  margin: 16px 0 7px;
+}
+@media (max-width: 520px) {
+  .recon .key {
+    gap: 6px 14px;
+  }
+  .recon .grow {
+    display: none;
+  }
+}

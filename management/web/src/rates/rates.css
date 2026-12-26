@@ -1,0 +1,96 @@
+.rate-ui {
+  --r: var(--line);
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rate-ui .rgrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.rate-ui label {
+  display: grid;
+  gap: 5px;
+  color: var(--text);
+  min-width: 0;
+}
+.rate-ui :is(input, select, textarea) {
+  appearance: auto;
+  background: var(--paper);
+  border: 1px solid #d9e1ec;
+  color: var(--ink);
+  border-radius: 7px;
+  min-height: 33px;
+  font: inherit;
+  padding: 5px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.rate-ui label :is(input, select) {
+  width: 100%;
+  box-sizing: border-box;
+}
+.rate-ui :is(input, select):disabled {
+  color: var(--muted);
+  background: var(--soft);
+}
+.rate-ui table {
+  border-spacing: 0;
+  width: 100%;
+  text-align: left;
+  white-space: nowrap;
+}
+.rate-ui :is(th, td) {
+  padding: 2px 12px;
+  border-bottom: 1px solid var(--line);
+  height: 37px;
+}
+.rate-ui th {
+  background: var(--soft);
+  color: var(--muted);
+  font-weight: 500;
+}
+.rate-ui tbody tr:hover {
+  background: var(--soft);
+}
+.rate-ui .rbar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.rate-ui p {
+  margin: 10px 0;
+}
+.rate-ui .reason {
+  margin: 15px 0;
+}
+.rate-ui .note {
+  padding: 12px var(--pad);
+  color: var(--muted);
+  margin: 0;
+  line-height: 1.65;
+}
+.rate-ui .summary {
+  background: var(--soft);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 10px 0;
+}
+.rate-ui .summary p {
+  margin: 5px 0;
+}
+.rate-ui .rhead {
+  font-weight: 600;
+  color: var(--ink);
+  font-size: 14px;
+}
+@media (max-width: 660px) {
+  .rate-ui .rgrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rate-ui .rbar > * {
+    max-width: 100%;
+  }
+}

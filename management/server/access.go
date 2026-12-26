@@ -1,0 +1,358 @@
+package main
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/crypto/bcrypt"
+)
+
+//go:embed access.sql
+var accessSchema string
+
+var usernamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,31}$`)
+
+var accessRequires = map[string]string{
+	"risk.read": "trades.read", "risk.write": "risk.read", "risk.liquidate": "risk.read", "platform.run": "monitor.read",
+	"mandates.read": "accounts.read", "rates.read": "accounts.read", "mandates.write": "mandates.read", "rates.write": "rates.read",
+	"accounts.write": "accounts.read", "accounts.export": "accounts.read", "trades.read": "accounts.read",
+	"funds.read": "accounts.read", "funds.write": "funds.read", "funds.export": "funds.read",
+	"reference.export": "reference.read", "reference.write": "reference.read", "system.write": "reference.read",
+	"settlement.write": "settlement.read", "settlement.export": "settlement.read", "report.export": "report.read",
+}
+
+func registerAccess(r *gin.RouterGroup, a *sessions) {
+	admin := r.Group("/access", requireAdmin)
+	admin.GET("", a.accessOverview)
+	admin.POST("/revoke", a.revoke)
+	for _, kind := range []string{"users", "roles", "groups"} {
+		save := func(c *gin.Context) { a.saveAccess(c, kind) }
+		admin.POST("/"+kind, save)
+		admin.PUT("/"+kind, save)
+	}
+}
+
+// Whitelisted projections are shared by overview and before/after audit. Never
+// serialize request bodies or database credential columns into either output.
+const (
+	roleView  = `SELECT name,permissions,version FROM manager_roles`
+	groupView = `SELECT name,role_name AS role,all_accounts AS "allAccounts",account_groups AS groups,account_ids AS accounts,version FROM manager_user_groups`
+	userView  = `SELECT username,group_name AS "group",enabled,false AS builtin,version FROM manager_users`
+)
+
+type sessionInfo struct {
+	Username  string    `json:"username"`
+	StartedAt time.Time `json:"startedAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	Current   bool      `json:"current"`
+}
+
+func (a *sessions) accessOverview(c *gin.Context) {
+	var roles, groups, users json.RawMessage
+	err := a.db.QueryRow(c.Request.Context(), `
+        WITH role_list AS (`+roleView+`), group_list AS (`+groupView+`),
+        user_list AS (`+userView+` UNION ALL VALUES ('admin','',true,true,0),('viewer','',true,true,0))
+        SELECT coalesce((SELECT jsonb_agg(r ORDER BY name) FROM role_list r),'[]'),
+               coalesce((SELECT jsonb_agg(g ORDER BY name) FROM group_list g),'[]'),
+               (SELECT jsonb_agg(u ORDER BY builtin DESC,username) FROM user_list u)`).Scan(&roles, &groups, &users)
+	if err != nil {
+		internal(c, err)
+		return
+	}
+	current, _ := c.Cookie(cookieName)
+	list := []sessionInfo{}
+	a.mu.Lock()
+	for id, s := range a.active {
+		if time.Now().Before(s.expires) {
+			list = append(list, sessionInfo{s.username, s.started, s.expires, current == id})
+		}
+	}
+	a.mu.Unlock()
+	slices.SortFunc(list, func(a, b sessionInfo) int { return b.StartedAt.Compare(a.StartedAt) })
+	c.JSON(200, gin.H{"roles": roles, "groups": groups, "users": users, "permissions": accessPermissions, "sessions": list})
+}
+
+func (a *sessions) revoke(c *gin.Context) {
+	var req struct {
+		Username string `json:"username"`
+		Reason   string `json:"reason"`
+	}
+	if !readBody(c, &req) {
+		return
+	}
+	req.Reason = strings.TrimSpace(req.Reason)
+	if !usernamePattern.MatchString(req.Username) || req.Username == "admin" || !validText(req.Reason, 200) {
+		fail(c, 400, "请指定其他用户并填写下线原因")
+		return
+	}
+	ctx := c.Request.Context()
+	if req.Username != "viewer" {
+		var exists bool
+		if err := a.db.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_users WHERE username=$1)", req.Username).Scan(&exists); err != nil {
+			internal(c, err)
+			return
+		}
+		if !exists {
+			fail(c, 404, "用户不存在")
+			return
+		}
+	}
+	if err := record(ctx, a.db, actor(c).Username, "强制下线", req.Username, req.Reason, nil); err != nil {
+		internal(c, err)
+		return
+	}
+	a.invalidate("users", req.Username)
+	c.JSON(200, gin.H{"ok": true})
+}
+
+func (a *sessions) invalidate(kind, name string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for token, s := range a.active {
+		if (kind == "users" && s.username == name) || (kind == "roles" && s.role == name) || (kind == "groups" && s.group == name) {
+			delete(a.active, token)
+		}
+	}
+}
+
+type accessChange struct {
+	Name        string   `json:"name"`
+	Permissions []string `json:"permissions"`
+	Role        string   `json:"role"`
+	AllAccounts bool     `json:"allAccounts"`
+	Groups      []string `json:"groups"`
+	Accounts    []string `json:"accounts"`
+	Username    string   `json:"username"`
+	Password    string   `json:"password"`
+	Enabled     *bool    `json:"enabled"`
+	Group       string   `json:"group"`
+	Version     int64    `json:"version"`
+	Reason      string   `json:"reason"`
+}
+
+func accessName(s string) bool {
+	return validText(s, 40) && s == strings.TrimSpace(s) && s != "admin" && s != "viewer" && s != "operator"
+}
+
+func uniqueValid(items []string, valid func(string) bool) bool {
+	seen := map[string]bool{}
+	for _, s := range items {
+		if seen[s] || !valid(s) {
+			return false
+		}
+		seen[s] = true
+	}
+	return true
+}
+
+func accessPasswordValid(s string) bool {
+	return utf8.RuneCountInString(s) >= 12 && len(s) <= 72 &&
+		strings.IndexFunc(s, unicode.IsLetter) >= 0 && strings.IndexFunc(s, unicode.IsDigit) >= 0 &&
+		strings.IndexFunc(s, unicode.IsSpace) < 0 && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func (in *accessChange) validate(kind string) string {
+	in.Reason = strings.TrimSpace(in.Reason)
+	if !validText(in.Reason, 200) {
+		return "请填写 1–200 字操作原因"
+	}
+	hasUser := in.Username != "" || in.Password != "" || in.Enabled != nil || in.Group != ""
+	hasScope := in.Role != "" || in.AllAccounts || in.Groups != nil || in.Accounts != nil
+	switch kind {
+	case "roles":
+		if hasUser || hasScope || !accessName(in.Name) || len(in.Permissions) == 0 ||
+			!uniqueValid(in.Permissions, func(s string) bool { return slices.Contains(accessPermissions, s) }) {
+			return "请核对角色名称和权限列表"
+		}
+		if slices.Contains(in.Permissions, "risk.read") && !slices.Contains(in.Permissions, "funds.read") {
+			return "风险查询需要资金查询权限"
+		}
+		for _, p := range in.Permissions {
+			if dep, ok := accessRequires[p]; ok && !slices.Contains(in.Permissions, dep) {
+				return p + " 需要 " + dep
+			}
+		}
+	case "groups":
+		if hasUser || in.Permissions != nil || !accessName(in.Name) || !accessName(in.Role) {
+			return "请核对用户组名称和角色"
+		}
+		if in.AllAccounts != (len(in.Groups)+len(in.Accounts) == 0) || !uniqueValid(in.Groups, validGroup) || !uniqueValid(in.Accounts, idPattern.MatchString) {
+			return "请选择全部账户或指定有效的账户组、账户编号"
+		}
+		if in.Groups == nil {
+			in.Groups = []string{}
+		}
+		if in.Accounts == nil {
+			in.Accounts = []string{}
+		}
+	case "users":
+		if hasScope || in.Name != "" || in.Permissions != nil || !accessName(in.Username) || !usernamePattern.MatchString(in.Username) || !accessName(in.Group) || in.Enabled == nil {
+			return "请核对用户名、用户组和启用状态"
+		}
+		if (in.Version == 0 || in.Password != "") && !accessPasswordValid(in.Password) {
+			return "密码至少 12 个字符且不超过 72 字节，应包含字母和数字，不含空白或控制字符"
+		}
+	}
+	return ""
+}
+
+var errAccessScope = errors.New("audit scope")
+var errAccessParent = errors.New("missing parent or account")
+
+func (a *sessions) saveAccess(c *gin.Context, kind string) {
+	var in accessChange
+	if !readBody(c, &in) {
+		return
+	}
+	if in.Version < 0 || (in.Version == 0) != (c.Request.Method == http.MethodPost) {
+		fail(c, 400, "请核对操作和版本")
+		return
+	}
+	if msg := in.validate(kind); msg != "" {
+		fail(c, 400, msg)
+		return
+	}
+	var hash []byte
+	if in.Password != "" {
+		var err error
+		hash, err = bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+		if err != nil {
+			internal(c, err)
+			return
+		}
+		in.Password = ""
+	}
+	key := in.Name
+	if kind == "users" {
+		key = in.Username
+	}
+	a.edit.Lock()
+	defer a.edit.Unlock()
+	ctx := c.Request.Context()
+	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+		// Serialize infrequent authorization edits across all three tables so
+		// simultaneous role and scope changes cannot bypass their joint checks.
+		if _, err := tx.Exec(ctx, "LOCK TABLE manager_roles,manager_user_groups,manager_users IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+			return err
+		}
+		return in.save(ctx, tx, actor(c).Username, kind, key, hash)
+	})
+	var pg *pgconn.PgError
+	switch {
+	case errors.Is(err, errAccessScope):
+		fail(c, 400, "操作日志权限需要全部账户范围")
+	case errors.Is(err, errAccessParent) || errors.As(err, &pg) && pg.Code == "23503":
+		fail(c, 400, "角色、用户组、账户组或指定账户不存在")
+	case errors.Is(err, errVersion) || errors.As(err, &pg) && pg.Code == "23505":
+		fail(c, 409, "记录已存在或版本已变更，请刷新核对")
+	case err != nil:
+		internal(c, err)
+	default:
+		a.invalidate(kind, key)
+		c.JSON(200, gin.H{"ok": true})
+	}
+}
+
+func (in *accessChange) save(ctx context.Context, tx pgx.Tx, admin, kind, key string, hash []byte) error {
+	var action, view, stmt string
+	var args []any
+	creating := in.Version == 0
+	field := "name"
+	switch kind {
+	case "roles":
+		if slices.Contains(in.Permissions, "audit.read") {
+			var restricted bool
+			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_user_groups WHERE role_name=$1 AND NOT all_accounts)", key).Scan(&restricted)
+			if err != nil {
+				return err
+			}
+			if restricted {
+				return errAccessScope
+			}
+		}
+		action, view = "角色", roleView
+		args = []any{key, in.Permissions}
+		if creating {
+			stmt = "INSERT INTO manager_roles(name,permissions) VALUES($1,$2)"
+		} else {
+			stmt = "UPDATE manager_roles SET permissions=$2,version=version+1 WHERE name=$1"
+		}
+	case "groups":
+		var auditAccess bool
+		var count, groupCount int
+		err := tx.QueryRow(ctx, `
+            SELECT 'audit.read'=ANY(permissions),
+                   (SELECT count(*) FROM manager_accounts WHERE id=ANY($2::text[])),
+                   (SELECT count(*) FROM manager_account_groups WHERE name=ANY($3::text[]))
+            FROM manager_roles WHERE name=$1`, in.Role, in.Accounts, in.Groups).Scan(&auditAccess, &count, &groupCount)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errAccessParent
+		}
+		if err != nil {
+			return err
+		}
+		if count != len(in.Accounts) || groupCount != len(in.Groups) {
+			return errAccessParent
+		}
+		if auditAccess && !in.AllAccounts {
+			return errAccessScope
+		}
+		action, view = "用户组", groupView
+		args = []any{key, in.Role, in.AllAccounts, in.Groups, in.Accounts}
+		if creating {
+			stmt = "INSERT INTO manager_user_groups(name,role_name,all_accounts,account_groups,account_ids) VALUES($1,$2,$3,$4,$5)"
+		} else {
+			stmt = `UPDATE manager_user_groups SET role_name=$2,all_accounts=$3,account_groups=$4,
+                account_ids=$5,version=version+1 WHERE name=$1`
+		}
+	case "users":
+		action, view, field = "管理用户", userView, "username"
+		args = []any{key, in.Group, *in.Enabled, hash}
+		if creating {
+			stmt = "INSERT INTO manager_users(username,group_name,enabled,password_hash) VALUES($1,$2,$3,$4)"
+		} else {
+			if hash != nil {
+				action += "并重置密码"
+			}
+			stmt = `UPDATE manager_users SET group_name=$2,enabled=$3,password_hash=coalesce($4,password_hash),
+                version=version+1 WHERE username=$1`
+		}
+	}
+	snapshot := "SELECT to_jsonb(v),version FROM (" + view + ") v WHERE " + field + "=$1"
+	var before, after json.RawMessage
+	var version int64
+	if creating {
+		action = "新增" + action
+	} else {
+		action = "修改" + action
+		err := tx.QueryRow(ctx, snapshot, key).Scan(&before, &version)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errVersion
+		}
+		if err != nil {
+			return err
+		}
+		if version != in.Version {
+			return errVersion
+		}
+	}
+	if _, err := tx.Exec(ctx, stmt, args...); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, snapshot, key).Scan(&after, &version); err != nil {
+		return err
+	}
+	return audit(ctx, tx, admin, action, key, in.Reason, before, after)
+}
