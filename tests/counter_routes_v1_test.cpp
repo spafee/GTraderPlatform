@@ -2,7 +2,8 @@
 #undef NDEBUG
 #endif
 #include "counter_routes_fixture_v1.hpp"
-#include <gtrader/execution_projection/counter_routes_v1.hpp>
+#include "counter_audit_fixture_v1.hpp"
+#include <gtrader/execution_projection/counter_cut_v1.hpp>
 #include <cassert>
 #include <filesystem>
 #include <future>
@@ -150,6 +151,57 @@ void audit(const ContinuousTradingV1::Source& source,const Path& dir,
   assert(!replay->reconcile(proof).complete);
 }
 
+// Script the independent normalized account answers directly from the
+// scenario. Never use the live bridge, journal rows or replay as the oracle.
+void account_answers(const CounterAuditFixtureV1& files,const gtrader::runtime::ReplaySealV1& seal,
+                     const Binding& b,const Replay::Funding& funding,U index,U count) {
+  using Cut=CounterCutV1;
+  const bool ctp=b.vendor==Vendor::Ctp,tap=b.vendor==Vendor::Tap,ib=b.vendor==Vendor::Ibkr;
+  const int front=ctp ? 3 : 0,session=ctp ? 4 : 0;
+  const char server=tap ? 'S' : 0;
+  const Id a("000001"),z("000002"),sa=ib ? Id("1") : a,sz=ib ? Id("2") : z;
+  const U conn=71+index;
+  const Cut::Window window{files.manifest.scope,7,index,1,11+index,conn,13*count,
+                           8001,23*count,front,session};
+  const Cut::Anchor pin{b,window,seal,512,{21,22,23,24}};
+  std::array<Row,2> orders{
+    Order{a,sa,server,Side::Buy,Offset::Open,State::Cancelled,100,4,2,front,session},
+    Order{z,sz,server,Side::Buy,Offset::Open,State::Partial,100,4,3,front,session}};
+  std::array<Row,3> trades{
+    Trade{tap ? Id{} : a,sa,Id("000123"),server,Side::Buy,Offset::Open,99,1},
+    Trade{tap ? Id{} : z,sz,Id("000124"),server,Side::Buy,Offset::Open,98,3},
+    Trade{tap ? Id{} : a,sa,Id("000125"),server,Side::Buy,Offset::Open,99,1}};
+  Position p{};
+  p.direction=Direction::Long;
+  p.lots=5;
+  if (ctp || tap) p.today=5;
+  const std::array<Row,1> positions{p};
+  Funds funds{};
+  funds.currency=Id(b.reference.currency.code);
+  funds.group=b.currency_group;
+  funds.available=expected(funding,0,5,3).available;
+  const std::array<Row,1> cash{funds};
+  std::array<Cut::Answer,4> answers{{
+    {b,window,{{Query::Order,conn,21},true,0},2,true,orders},
+    {b,window,{{Query::Trade,conn,22},true,0},3,true,trades},
+    {b,window,{{Query::Position,conn,23},true,0},1,true,positions},
+    {b,window,{{Query::Funds,conn,24},true,0},1,true,cash}}};
+  auto read=[&]{return Cut::compare(pin,files.path,answers);};
+  const auto ok=read();
+  if (ok.status!=Cut::Status::Matched)
+    std::fprintf(stderr,"account %llu difference %.*s at %llu\n",(unsigned long long)index,
+                 int(ok.first.field.size()),ok.first.field.data(),(unsigned long long)ok.first.ordinal);
+  assert(ok.status==Cut::Status::Matched && ok.independent_rows==7 && !ok.query_evidence);
+  // Restoring the pre-correction price alone must fail even if cash matches.
+  ++std::get<Trade>(trades[1]).price_ticks;
+  auto stale=read();
+  assert(stale.status==Cut::Status::Conflict && stale.first.field=="trade.price" &&
+         stale.row==2 && stale.first.ordinal);
+  --std::get<Trade>(trades[1]).price_ticks;
+  ++answers[1].window.route;
+  assert(read().status==Cut::Status::Unknown);
+}
+
 void run(const Path& dir) {
   std::tuple<Lane<IbkrFixture>,Lane<CqgFixture>,Lane<FixRouteFixture>
 #ifdef GTRADER_COUNTER_ALL_NATIVE
@@ -169,10 +221,13 @@ void run(const Path& dir) {
     funding.push_back({config.group,b.scope.account_id,b.reference.currency,90000+1000*i,100+i,2+i});
     routes.push_back({b,4,0});
   });
+  CounterAuditFixtureV1 proof_file(config.group,dir);
   auto shared=CounterRoutesV1::start(config,{config.group,20241128,1,90},
-      {3,1ULL<<30,18,100},funding,dir/"orders",routes);
+      {3,1ULL<<30,18,100},funding,dir/"orders",routes,1,proof_file.journal);
   assert(shared);
   const auto& owner=shared->owner();
+  shared->warm_next(0); // not yet attached
+  shared->warm_next(count);
   each([&]<class F>(Lane<F>& lane){
     const auto i=lane.index;
     lane.bridge=shared->attach<typename F::Protocol>(i);
@@ -190,12 +245,17 @@ void run(const Path& dir) {
     for (U seq:{1u,2u}) each([&](auto& lane){
       auto& t=seq==1 ? lane.a : lane.b;
       auto& g=*lane.bridge;
+      const auto before=owner.published(config.group.generation);
+      shared->warm_next(lane.index);
+      shared->warm_next(lane.index);
+      assert(owner.published(config.group.generation)==before && !t.order);
       now+=3;
       assert(lane.fixture.depth(g,{11+lane.index,seq,now-2,now-1},now,now,t)==Step::Reserved);
       assert(t.order==config.partitions[lane.index].order+(seq==2 ? count : 0));
       assert(lane.fixture.submit(g,t,seq,++now)==Step::Submitted && lane.fixture.received(g,seq));
     });
     assert(!owner.status(0)->available_slots);
+    for (U i=0;i<count;++i) shared->warm_next(i); // all order slots occupied
     all(0,8,8);
     // Identical native references and trade ids cannot authorize a foreign ticket.
     auto& other=*std::get<1>(lanes).bridge;
@@ -241,6 +301,9 @@ void run(const Path& dir) {
     proof.late_window_closed=true;
     assert(lane.bridge->confirm(lane.a,proof) && lane.bridge->confirm(lane.a,proof));
   });
+  all(5,3,1);
+  const auto seal=proof_file.verify(owner,{&config,1},routes,funding,count*3);
+  for (U i=0;i<count;++i) account_answers(proof_file,seal,routes[i].binding,funding[i],i,count);
   all(5,3,1);
 }
 }

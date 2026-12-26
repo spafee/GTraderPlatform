@@ -243,6 +243,11 @@ Group* Session::find(U segment) const {
   return nullptr;
 }
 
+U Session::published(U segment) const noexcept {
+  const auto* g=find(segment);
+  return g ? g->writer_->pins.size()+g->history_->rows.size() : 0;
+}
+
 Step Session::record(Step result) {
   if (result==Step::Isolated) isolated_=true;
   if (result==Step::Refused && denials_<UINT64_MAX) ++denials_;

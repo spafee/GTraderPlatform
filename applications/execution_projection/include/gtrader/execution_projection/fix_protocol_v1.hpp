@@ -156,6 +156,11 @@ public:
     if (ok) request_=r;
     return ok;
   }
+  static bool valid_reference(const Id& ref) {
+    return reference(ref.view()) && std::ranges::all_of(ref.view(),[](unsigned char c){
+      return c>=32 && c<=126;
+    });
+  }
   bool insert(const Binding& b,const Submit& s) {
     const auto& p=s.command.plan;
     if (s.offset!=Offset::Open || !reference(s.reference.view()) ||

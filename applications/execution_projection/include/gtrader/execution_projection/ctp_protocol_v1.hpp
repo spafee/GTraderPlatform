@@ -117,6 +117,14 @@ private:
   }
 
 public:
+  std::array<U,4> number_scope(U account) const {
+    return {U(vendor),account,U(front_),U(session_)};
+  }
+  U last_number() const { return maximum_; }
+  U candidate_number(const Id& ref) const {
+    const auto id=reference(ref.view());
+    return id && *id>maximum_ ? *id : 0;
+  }
   bool login(const Binding& b,const Login& l) {
     using offline::read;
     front_=session_=action_sequence_=0;

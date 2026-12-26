@@ -71,6 +71,7 @@ void identities(const std::filesystem::path& dir) {
   auto z=start<CqgFixture>(dir/"B",11,tb);
   assert(ta.segment==tb.segment && ta.order==tb.order && ta!=tb);
   assert(z->submit(ta,Id("000002"),106)==Step::Refused);
+  assert(z->submit(tb,Id("C-000002"),106)==Step::Refused);
   assert(z->submit(tb,Id("000002"),106)==Step::Submitted);
   assert(z->order(11,CqgFixture::order("000002","1002",State::Working,0),107)==Outcome::Applied);
   assert(z->cancel(ta,801,108)==Step::Refused);
@@ -94,6 +95,51 @@ void query_failure(const std::filesystem::path& dir) {
   assert(a->trade(11,trade,112)==Outcome::Duplicate);
   assert(a->owner().position(10,7,99)==1 && a->owner().exposure(10)->held==3);
 }
+void pending_cancel(const std::filesystem::path& dir) {
+  using F=IbkrFixture;
+  Ticket t{};
+  auto a=start<F>(dir/"pending",10,t);
+  assert(a->submit(t,Id("000001"),106)==Step::Submitted);
+  const auto before=a->owner().published(t.segment);
+  assert(a->cancel(t,801,106)==Step::Refused && a->owner().published(t.segment)==before);
+  // PendingSubmit may already carry an external system ID. The venue
+  // still has not acknowledged the submission.
+  assert(a->order(11,F::order("000001","1001",State::Pending,0),107)==Outcome::Pending);
+  assert(a->cancel(t,801,108)==Step::Refused);
+  assert(a->stage()==Stage::Ready && !a->protocol().action.order_id &&
+         a->owner().published(t.segment)==before && a->owner().exposure(10)->held==4);
+  assert(a->order(11,F::order("000001","1001",State::Working,0),109)==Outcome::Applied);
+  assert(a->cancel(t,801,110)==Step::CancelRequested);
+  F::check_cancel(a->protocol(),"1001");
+  assert(a->cancel(t,801,111)==Step::Replay);
+  assert(a->cancel(t,802,111)==Step::Refused);
+  assert(a->order(11,F::order("000001","1001",State::Cancelled,1),112)==Outcome::Pending);
+  assert(a->cancel(t,801,112)==Step::Replay);
+  assert(a->trade(11,F::trade("000001","1001","000123",1),113)==Outcome::Applied);
+  assert(a->owner().position(10,7,99)==1 && a->owner().exposure(10)->held==3);
+  assert(a->order(11,F::order("000001","1001",State::Cancelled,1),114)==Outcome::Duplicate);
+  assert(a->cancel(t,801,115)==Step::Refused);
+}
+// A new fill after independently certified finality contradicts the
+// cut. Do not let either economic projection absorb it on its own.
+void after_finality(const std::filesystem::path& dir) {
+  using F=IbkrFixture;
+  Ticket t{};
+  auto a=start<F>(dir/"final",10,t);
+  assert(a->submit(t,Id("000001"),106)==Step::Submitted);
+  assert(a->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
+  const auto trade=F::trade("000001","1001","000123",1);
+  assert(a->trade(11,trade,108)==Outcome::Applied);
+  assert(a->cancel(t,801,109)==Step::CancelRequested);
+  assert(a->order(11,F::order("000001","1001",State::Cancelled,1),110)==Outcome::Applied);
+  assert(a->confirm(t,{10002,1,4,true,true}));
+  const auto through=a->owner().published(t.segment);
+  assert(a->trade(11,trade,111)==Outcome::Duplicate);
+  assert(a->trade(11,F::trade("000001","1001","000124",1),112)==Outcome::Frozen);
+  assert(a->owner().published(t.segment)==through && a->owner().position(10,7,99)==1);
+  assert(a->owner().exposure(10)->held==3 && a->owner().exposure(10)->filled==1);
+  assert(a->positions().position(Direction::Long).today==1 && a->stage()==Stage::Frozen);
+}
 void deferred(const std::filesystem::path& dir) {
   Ticket t{};
   auto a=start<IbkrFixture>(dir/"reorder",10,t);
@@ -113,6 +159,28 @@ void deferred(const std::filesystem::path& dir) {
   assert(a->owner().position(10,7,99)==3 && a->owner().exposure(10)->held==1);
   assert(a->restriction()==Restriction::UnmatchedReport);
 }
+void deferred_cancel(const std::filesystem::path& dir) {
+  using F=IbkrFixture;
+  for (auto state:{State::Partial,State::Filled,State::Cancelled,State::CancelPending}) {
+    Ticket t{};
+    auto a=start<F>(dir/std::to_string(U(state)),10,t);
+    assert(a->submit(t,Id("000001"),106)==Step::Submitted);
+    assert(a->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
+    auto status=F::order("000001","1001",state,state==State::Filled ? 4 : 1);
+    assert(a->order(11,status,108)==Outcome::Pending);
+    if (state==State::Partial) {
+      assert(a->cancel(t,801,109)==Step::CancelRequested);
+      assert(a->trade(11,F::trade("000001","1001","000123",1),110)==Outcome::Applied);
+      assert(a->owner().position(10,7,99)==1 && a->owner().exposure(10)->held==3);
+      continue;
+    }
+    // A new cancellation cannot explain a terminal or cancelling notice
+    // already received before its individual trades.
+    const auto before=a->owner().published(t.segment);
+    assert(a->cancel(t,801,109)==Step::Refused && !a->protocol().action.order_id);
+    assert(a->owner().published(t.segment)==before && a->owner().exposure(10)->held==4);
+  }
+}
 void error_response() {
   Counter sink;
   auto b=CqgFixture::binding();
@@ -122,7 +190,8 @@ void error_response() {
   s.ticket=g.identify(s.ticket.order);
   auto c=CqgFixture::cancellation();
   c.ticket=s.ticket;
-  assert(g.submit(s) && g.order(11,CqgFixture::order("000001","1001",State::Working,0))==Outcome::Applied);
+  assert(g.submit(s) && !g.cancel(c) && g.stage()==Stage::Ready);
+  assert(g.order(11,CqgFixture::order("000001","1001",State::Working,0))==Outcome::Applied);
   assert(g.cancel(c));
   NativeActionError error{b.vendor,b.scope,11,b.investor,s.reference,c.command.kind,801,21,93};
   assert(g.action_error(error)==Outcome::Pending && g.restriction()==Restriction::UncertainAction);
@@ -151,6 +220,7 @@ void corrections(const std::filesystem::path& dir) {
   assert(a->correct(t,"000123",undo,109)==Step::Replay);
   assert(!long_side.today && long_side.pending_open==4);
   assert(a->trade(11,fill,110)==Outcome::Duplicate && !long_side.today);
+  assert(a->cancel(t,801,110)==Step::CancelRequested);
   assert(a->trade(11,IbkrFixture::trade("000001","1001","000124",4),111)==Outcome::Applied);
   assert(long_side.today==4 && long_side.pending_open==0 && a->owner().position(10,7,99)==4);
 }
@@ -161,7 +231,10 @@ int main() {
   identities(root/"identity");
   query_failure(root/"query");
   capacity();
+  pending_cancel(root);
+  after_finality(root);
   deferred(root);
+  deferred_cancel(root);
   corrections(root);
   error_response();
   std::filesystem::remove_all(root);

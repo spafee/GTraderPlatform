@@ -2,6 +2,8 @@
 #include <gtrader/execution_projection/memory_route_fact_v1.hpp>
 #include <algorithm>
 #include <gtrader/runtime/fixed_index_v1.hpp>
+#include <array>
+#include <bit>
 #include <cstring>
 #include <vector>
 #include <stdexcept>
@@ -23,6 +25,35 @@ template<std::size_t N> bool put(char (&field)[N],Text value) {
   std::copy(value.begin(),value.end(),field);
   field[value.size()]=0;
   return true;
+}
+
+// Callers validate NUL-free IDs. Keep the first byte of text in the low
+// byte on every host. Zero there reserves a disjoint namespace for decimal
+// IDs: equal width and server let FixedIndexV1 address a consecutive run
+// by its last word, while width preserves every leading zero.
+template<std::size_t N> std::array<U,N> native_id_key(Text id,char server=0) noexcept {
+  static_assert(N>=2);
+  std::array<U,N> k{};
+  if (id.empty() || id.size()>=N*sizeof(U)) return k;
+  const U host=static_cast<unsigned char>(server);
+  if (id.size()<=18) {
+    U number=0;
+    std::size_t n=0;
+    for (;n<id.size() && id[n]>='0' && id[n]<='9';++n)
+      number=number*10+U(id[n]-'0');
+    if (n==id.size()) {
+      k.front()=(U(n)<<56)|(host<<48);
+      k.back()=number;
+      return k;
+    }
+  }
+  if constexpr (std::endian::native==std::endian::little)
+    std::memcpy(k.data(),id.data(),id.size());
+  else
+    for (std::size_t i=0;i<id.size();++i)
+      k[i/8]|=U(static_cast<unsigned char>(id[i]))<<(8*(i%8));
+  k.back()|=host<<56;
+  return k;
 }
 
 // One owner, one order, one lifetime. Caller provides the independent
@@ -49,9 +80,7 @@ private:
   std::vector<Record> entries_;
   std::size_t reserved_{},used_{},statuses_{};
   static std::array<U,11> key(Text id) {
-    std::array<U,11> k{};
-    std::memcpy(k.data(),id.data(),id.size());
-    return k;
+    return native_id_key<11>(id);
   }
   static bool valid(Text id) {
     return !id.empty() && id.size()<=80 && id.find('\0')==Text::npos;

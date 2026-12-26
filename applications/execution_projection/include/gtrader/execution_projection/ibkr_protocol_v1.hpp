@@ -147,6 +147,14 @@ private:
     return negative ? -value : value;
   }
 public:
+  std::array<U,4> number_scope(U account) const {
+    return {U(vendor),account,U(session_.client_id),0};
+  }
+  U last_number() const { return U(last_id_); }
+  U candidate_number(const Id& ref) const {
+    const int id=number(ref);
+    return id>last_id_ ? U(id) : 0;
+  }
   bool login(const Binding& b,const Login& l) {
     session_={};
     subscription_request={};

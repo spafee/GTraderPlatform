@@ -93,6 +93,11 @@ public:
 // prefix, even when only the final checksum is corrupt.
 class View {
   std::array<Field,max_fields> fields_{};
+  // The validated profile permits repetitions only starting at 269.
+  // Index common single-valued tags once. Keep the entire ordered group
+  // and all bilateral extensions in fields_ for the general lookup path.
+  static_assert(max_fields<=255);
+  std::array<unsigned char,269> first_{};
   std::size_t size_{};
   bool parse(std::string_view bytes) {
     if (bytes.size()>max_bytes || !bytes.starts_with(detail::prefix)) return false;
@@ -111,6 +116,7 @@ class View {
       const auto offset=bytes.size()-rest.size();
       rest.remove_prefix(end+1);
       fields_[size_++]={tag,value};
+      if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
       if (size_==1) continue; // prefix already checked
       if (size_==2) {
         if (!detail::decimal(value,length) || rest.size()<7 || length!=rest.size()-7)
@@ -132,11 +138,16 @@ public:
   std::size_t size() const { return size_; }
   Field at(std::size_t i) const { return i<size_ ? fields_[i] : Field{}; }
   std::size_t count(unsigned tag) const {
+    if (tag<first_.size()) return valid() && first_[tag];
     std::size_t n{};
     for (std::size_t i=0;i<size_;++i) n+=fields_[i].tag==tag;
     return n;
   }
   std::string_view get(unsigned tag) const {
+    if (tag<first_.size()) {
+      if (!valid() || !first_[tag]) return {};
+      return fields_[first_[tag]-1].value;
+    }
     std::string_view found;
     for (std::size_t i=0;i<size_;++i) if (fields_[i].tag==tag) {
       if (!found.empty()) return {};

@@ -4,7 +4,6 @@
 #include <gtrader/runtime/fixed_index_v1.hpp>
 #include <gtrader/execution_projection/counter_native_events_v1.hpp>
 #include <atomic>
-#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -87,8 +86,8 @@ class OfflineGatewayV1 final:public ICounterGateway {
   std::unique_ptr<Slot[]> slots_;
   const std::size_t capacity_;
   std::size_t used_{};
-  // Never scan previous orders on a callback. Keys are lossless and
-  // zero-padded. External IDs retain up to 80 bytes plus server identity.
+  // Never scan previous orders on a callback. Lossless external keys
+  // retain up to 80 bytes plus server identity.
   runtime::FixedIndexV1<1> tickets_,plans_,reservations_,cancels_;
   runtime::FixedIndexV1<7> references_;
   runtime::FixedIndexV1<11> systems_;
@@ -97,10 +96,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
   U issuer_{};
   std::optional<Instrument> instrument_;
   template<std::size_t N> static std::array<U,N> key(Text id,char server=0) {
-    std::array<U,N> k{};
-    std::memcpy(k.data(),id.data(),id.size());
-    reinterpret_cast<unsigned char*>(k.data())[sizeof(k)-1]=static_cast<unsigned char>(server);
-    return k;
+    return offline::native_id_key<N>(id,server);
   }
   Stage stage_{Stage::Offline};
   bool read_only_{},subscribed_{},applying_{};
@@ -180,6 +176,21 @@ public:
   }
   OfflineGatewayV1(const OfflineGatewayV1&)=delete;
   OfflineGatewayV1& operator=(const OfflineGatewayV1&)=delete;
+  // Owner idle hint only. Slot[] is fully constructed at activation.
+  void warm_next() noexcept {
+    if (applying_ || used_>=capacity_) return;
+    const auto bytes=std::as_bytes(std::span{&slots_[used_],1});
+    (void)*static_cast<const volatile std::byte*>(bytes.data());
+#if defined(__GNUC__) || defined(__clang__)
+    for (std::size_t i=0;i<bytes.size();i+=64) __builtin_prefetch(bytes.data()+i);
+    __builtin_prefetch(&bytes.back());
+#endif
+    tickets_.warm_next();
+    plans_.warm_next();
+    reservations_.warm_next();
+    references_.warm_next();
+    systems_.warm_next();
+  }
   const Protocol& protocol() const { return protocol_; }
   const Binding& binding() const override { return binding_; }
   Stage stage() const override { return stage_; }
@@ -337,22 +348,53 @@ public:
 
   bool submit(const Submit& s) override {
     // Bare low-level fixtures never receive authority to consume positions.
-    return s.offset==Offset::Open && submit_reserved(s);
+    return s.offset==Offset::Open && !submitted(s.ticket) &&
+           unused(s.reference) && submit_reserved(s);
   }
 private:
   template<class> friend class ContinuousCounterV1;
+  // Check the venue identity before the owner records a cancellation.
+  // Pending notifications may already have a system ID. Conversely, an
+  // earlier Filled status can outlive a correction to the matched lots.
+  std::optional<std::size_t> cancel_slot(Ticket t,U id) const {
+    if (!id || !owns(t) || applying_) return {};
+    if constexpr (Protocol::vendor==Vendor::Ctp) {
+      if (id>INT32_MAX) return {};
+    }
+    const auto index=tickets_.find({t.order});
+    if (!index) return {};
+    const auto& slot=slots_[*index];
+    const auto& order=slot.accepted;
+    if (slot.request.ticket!=t || !slot.acknowledged() || slot.frozen() ||
+        !order.system || order.reference!=slot.request.reference ||
+        systems_.find(key<11>(order.system.view(),order.server))!=index ||
+        slot.matched()>=slot.request.command.lots) return {};
+    // Exact retries reach the owner's replay check, never another withdraw.
+    const auto prior=cancels_.find({id});
+    if (slot.cancel_id()) return slot.cancel_id()==id && prior==index ? index : std::nullopt;
+    // A partial cumulative report still leaves a working remainder. Wait
+    // for individual fills before interpreting a terminal or cancel status.
+    if (prior || (slot.deferred && slot.deferred->state!=State::Partial)) return {};
+    return index;
+  }
+  bool can_cancel(Ticket t,U id) const { return cancel_slot(t,id).has_value(); }
   bool revise(Ticket t,Text id,U next) {
     auto index=tickets_.find({t.order});
     return index && owns(t) && slots_[*index].revise(id,next);
   }
+  bool submitted(Ticket ticket) const { return tickets_.find({ticket.order}).has_value(); }
+  bool unused(const Id& ref) const {
+    return ref && ref.view().size()<=50 && !references_.find(key<7>(ref.view()));
+  }
+  // Both entry points preflight ticket and reference uniqueness on the
+  // same single-owner turn. No callback may interleave with admission.
   bool submit_reserved(const Submit& s) {
     const auto& f=s.command;
     if (stage_!=Stage::Ready || applying_ || halted_ ||
         (querying_ && query_.kind==Query::Instrument) || !supports(s.offset) ||
         !s.reference || !owns(s.ticket) || s.ticket.order!=f.plan.order_id || f.lots>fill_room() ||
         used_==capacity_) return false;
-    if (s.reference.view().size()>50 || tickets_.find({s.ticket.order}) ||
-        references_.find(key<7>(s.reference.view())) || plans_.find({f.plan.plan_id}) ||
+    if (s.reference.view().size()>50 || plans_.find({f.plan.plan_id}) ||
         reservations_.find({f.plan.reservation_id})) return false;
     auto& slot=slots_[used_];
     if (!slot.begin(binding_.scope,f,decimal(binding_.reference.instrument.price_tick),executions_) ||
@@ -366,9 +408,8 @@ private:
   }
 public:
   bool cancel(const Cancel& c) override {
-    if (!owns(c.ticket) || applying_) return false;
-    auto index=tickets_.find({c.ticket.order});
-    if (!index || c.ticket.segment!=segment_ || cancels_.find({c.command.event_id})) return false;
+    const auto index=cancel_slot(c.ticket,c.command.event_id);
+    if (!index) return false;
     auto& slot=slots_[*index];
     if (!slot.request_cancel(c.command)) return false;
     return (protocol_.withdraw(binding_,c,slot.accepted) &&
@@ -404,6 +445,7 @@ public:
     auto r=protocol_.decode(binding_,native);
     if (!r || !r->reference || r->reference.view().size()>50 || r->system.view().size()>80)
       return isolate();
+    sink_.notice(*r);
     auto index=references_.find(key<7>(r->reference.view()));
     if (!index) return isolate();
     if (r->report_id && !executions_.status(r->report_id.view(),
@@ -432,6 +474,7 @@ public:
     auto r=protocol_.decode(binding_,native);
     if (!r || !r->system || !r->execution || r->system.view().size()>80 ||
         r->execution.view().size()>80) return isolate();
+    sink_.notice(*r);
     const auto index=systems_.find(key<11>(r->system.view(),r->server));
     if (!index || !slots_[*index].acknowledged()) {
       if (!used_ || (r->reference && (r->reference.view().size()>50 ||

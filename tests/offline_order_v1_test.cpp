@@ -3,9 +3,54 @@
 #endif
 #include <gtrader/execution_projection/offline_order_v1.hpp>
 #include <cassert>
+#include <string>
 
 using namespace gtrader::execution_projection;
 using namespace offline;
+
+static void native_identity() {
+  const auto ref=native_id_key<7>("000001");
+  assert(ref.front()==(U{6}<<56) && ref.back()==1);
+  auto next=ref;
+  ++next.back();
+  assert(next==native_id_key<7>("000002"));
+  assert(ref!=native_id_key<7>("1"));
+  assert(native_id_key<7>(std::string(50,'9'))!=native_id_key<7>(std::string(49,'9')+"8"));
+
+  const std::string ids[]{"000001","000002","000003","000005","1","01","0","00",
+    "00000A"," 00001","00001 ","999999999999999999","0999999999999999999",
+    std::string(80,'9'),std::string(79,'9')+"8",std::string(80,char(0xff))};
+  constexpr auto count=std::size(ids);
+  assert(native_id_key<11>("0")!=native_id_key<11>({}));
+  assert(native_id_key<11>("999999999999999999").back()==999999999999999999ULL);
+  assert((native_id_key<11>("0999999999999999999").front()&255)=='0');
+  gtrader::runtime::FixedIndexV1<11> index{256*count};
+  for (U server=0;server<256;++server) {
+    auto k=native_id_key<11>("000001",char(server));
+    assert(k.front()==((U{6}<<56)|(server<<48)) && k.back()==1);
+    for (std::size_t i=0;i<count;++i)
+      assert(index.insert(native_id_key<11>(ids[i],char(server)),server*count+i));
+  }
+  for (U server=0;server<256;++server)
+    for (std::size_t i=0;i<count;++i)
+      assert(index.find(native_id_key<11>(ids[i],char(server)))==server*count+i);
+
+  ExecutionLedgerV1 ledger{count+1,1};
+  assert(ledger.reserve(count+1));
+  for (std::size_t i=0;i<count;++i)
+    assert(ledger.append(ids[i],{i+1,1,1,i+10,100}));
+  for (std::size_t i=0;i<count;++i) {
+    const auto* trade=ledger.find(ids[i]);
+    assert(trade && trade->order==i+1);
+    assert(!ledger.status(ids[i],0));
+  }
+  assert(ledger.status("001",0) && !ledger.find("001"));
+  assert(!ledger.append("001",{1,1,1,10,100}));
+  assert(!ledger.append({},{}));
+  assert(!ledger.append(Text("1\0",2),{}));
+  assert(!ledger.append(std::string(81,'9'),{}));
+}
+
 struct Probe:OfflineOrderV1 {
   ExecutionLedgerV1 ledger{40};
   MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
@@ -22,6 +67,7 @@ struct Probe:OfflineOrderV1 {
   }
 };
 int main() {
+  native_identity();
   Probe volume;
   volume.start();
   for (U i=0;i<40;++i) {
@@ -32,6 +78,9 @@ int main() {
   assert(volume.fill(" 01","tA",1,25.25,{43,52}).result==Result::Duplicate);
   assert(volume.fill(" 01","extra",1,25.25,{43,52}).result==Result::Frozen);
   assert(!volume.begin(volume.scope,volume.command,0.25,volume.ledger));
+  Probe echo;
+  echo.start();
+  assert(echo.working("01",0,{3,12}).result==Result::Frozen);
   Probe price;
   price.start();
   assert(price.fill(" 01","a",1,24.75,{3,12}).result==Result::Frozen);
