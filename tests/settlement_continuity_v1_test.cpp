@@ -90,6 +90,8 @@ std::unique_ptr<D> settle(S::Source source,const Path& dir,const Config& config,
   return delivery;
 }
 
+void exercise(const Path& dir,bool late_correction,bool pressure);
+
 void check_live(const S& session,U fills,U held,U available,std::int64_t position) {
   const auto cash=session.exposure(10);
   require(cash && cash->held==held && cash->filled==fills && cash->commission==2*fills &&
@@ -101,12 +103,17 @@ void check_live(const S& session,U fills,U held,U available,std::int64_t positio
 }
 
 void exercise(const Path& dir,bool late_correction) {
+  exercise(dir,late_correction,false);
+  exercise(dir.string()+"-pressure",late_correction,true);
+}
+
+void exercise(const Path& dir,bool late_correction,bool pressure) {
   require(std::filesystem::create_directory(dir),"private directory");
   auto config=initial();
   auto& p=config.partitions.front();
   p.order_capacity=p.strategy.max_sequence=2;
   const R::Funding funding{config.group,10,p.reference.currency,opening,100,2};
-  auto session=S::start(config,{config.group,20241128,1,100},{4,1ULL<<30,18,10},
+  auto session=S::start(config,{config.group,20241128,1,100},{pressure ? 2ULL : 4ULL,1ULL<<30,18,10},
                         {&funding,1},dir/"primary");
   require(bool(session),"session start");
   const auto next=S::successor(config,20241129).value();
@@ -143,17 +150,35 @@ void exercise(const Path& dir,bool late_correction) {
     background.get(); // surface an earlier verification failure
     throw std::runtime_error("receipt lookup never reached");
   }
+  // Hold the same prepared successor across receipt delay, publication and
+  // physical reclamation. A refused arm must consume neither permit nor bytes.
+  const auto third=S::successor(next,20241202).value();
+  auto pending=S::prepare(third,{third.group,20241202,3,300},dir/"third");
+  require(bool(pending),"prepare third day");
+  const auto full=[&] {
+    const auto prior_state=session->monitor(0,1).value();
+    require(!prior_state.free_segments && !prior_state.fits_next &&
+            prior_state.free_bytes>=prior_state.next_bytes && !session->arm(*pending),
+            "segment limit alone must block the third day");
+    const auto observed=session->monitor(0,1).value();
+    require(!observed.state.armed && observed.free_bytes==prior_state.free_bytes &&
+            observed.state.live_segments==prior_state.state.live_segments &&
+            observed.draining==prior_state.draining,"failed arm changed capacity");
+  };
+  if (pressure) full();
   const auto first=dispatch(*session,current,venue,*after,2,1,200);
   complete(*session,current,venue,first,205);
   check_live(*session,2,0,opening-204,2);
   require(session->settled().accounts().empty() && session->status(0)->live_segments==2,
           "unconfirmed day remains live");
+  if (pressure) full();
   consumer.resume.release();
   background.get();
 
   // This order did not exist at either capture or preparation.
   const auto second=dispatch(*session,current,venue,*after,2,2,210);
   require(!session->publish_retirement(*ticket),"reader pin must prevent reclamation");
+  if (pressure) full();
   pin.reset();
   require(!session->publish_retirement(*invalid),"failed preparation cannot publish");
   require(!std::async(std::launch::async,[&] {
@@ -189,11 +214,19 @@ void exercise(const Path& dir,bool late_correction) {
   const auto charged=session->monitor(0,1).value();
   require(charged.draining==1 && charged.free_segments==before_publish.free_segments &&
           charged.free_bytes==before_publish.free_bytes,"early credit return");
+  if (pressure) full();
   std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();}).get();
   session->poll_drains();
   const auto reclaimed=session->monitor(0,1).value();
   require(!reclaimed.draining && reclaimed.free_segments==charged.free_segments+1 &&
           reclaimed.free_bytes>charged.free_bytes,"background reclamation");
+  if (pressure) {
+    require(reclaimed.free_segments==1 && reclaimed.fits_next && session->arm(*pending),
+            "same successor must arm after actual reclamation");
+    const auto armed=session->monitor(0,1).value();
+    require(armed.state.armed && !armed.free_segments &&
+            armed.free_bytes==charged.free_bytes,"replacement charged exactly once");
+  }
   const auto& settled=session->settled().accounts().at(10);
   require(settled.opened_lots==1 && settled.used_margin==100 && settled.commission==2 &&
           settled.unrealized==-100 && settled.available==9798,"old day loss applied once");
