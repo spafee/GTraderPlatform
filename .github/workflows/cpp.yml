@@ -339,7 +339,12 @@ jobs:
               build/gtrader_counter_routes_load_v1 "${args[@]}" --application-capacity | tee "$results" || result=1
               grep -qF 'application_orders=200000 slots=500000' "$results" || result=1
               grep -qF 'application_functional=passed performance=passed enforce_performance=1' "$results" || result=1
-              if [[ "$mode" == mixed ]]; then
+              if [[ "$mode" == normal ]]; then
+                grep -qF 'counter_protocols=5 routes=5 samples=200000 slots=500000' "$results" || result=1
+                if grep -q '^amend_protocols=' "$results"; then result=1; fi
+              elif [[ "$mode" == amend ]]; then
+                grep -qF 'amend_protocols=5 routes=5 samples=200000 slots=500000 confirmed=200000 fills=200000' "$results" || result=1
+              else
                 grep -qF 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results" || result=1
               fi
             done

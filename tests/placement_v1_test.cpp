@@ -4,6 +4,7 @@
 #include "../applications/continuous_sim/placement_v1.hpp"
 #include <cassert>
 #include <vector>
+#include <thread>
 using namespace gtrader::continuous_sim;
 
 int main() {
@@ -26,10 +27,25 @@ int main() {
   {
     Placement live(true);
     assert(!sched_getaffinity(0,sizeof(workers),&workers));
+    const auto inherited=[] {
+      cpu_set_t child{};
+      std::thread worker([&] { assert(!sched_getaffinity(0,sizeof(child),&child)); });
+      worker.join();
+      return child;
+    };
+    const auto archive=inherited();
+    assert(CPU_EQUAL(&archive,&workers));
+    live.producer();
+    const auto feed=inherited();
     live.enter();
     assert(!sched_getaffinity(0,sizeof(owner),&owner));
     if (CPU_COUNT(&initial)>1) {
       assert(CPU_COUNT(&owner)==1 && CPU_COUNT(&workers)>0);
+      if (live.dedicated_feed()) {
+        assert(CPU_COUNT(&feed)==1);
+        for (int i=0;i<CPU_SETSIZE;++i) if (CPU_ISSET(i,&feed))
+          assert(CPU_ISSET(i,&initial) && !CPU_ISSET(i,&owner) && !CPU_ISSET(i,&workers));
+      } else assert(CPU_EQUAL(&feed,&workers));
       for (int i=0;i<CPU_SETSIZE;++i) if (CPU_ISSET(i,&owner))
         assert(!CPU_ISSET(i,&workers) && CPU_ISSET(i,&initial));
     }
