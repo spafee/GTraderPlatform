@@ -52,6 +52,7 @@ func refreshPendingHistory(ctx context.Context, db *pgxpool.Pool) error {
 }
 func operatorJobs() []scheduledJob {
 	return []scheduledJob{
+		{"market schedule", time.Second, 12 * time.Second, runMarketSchedules},
 		{"market calendar", 15 * time.Second, 10 * time.Second, runRollovers},
 		{"runtime projection", 5 * time.Second, 4 * time.Second, sampleRuntime},
 		{"monthly history", 5 * time.Minute, 90 * time.Second, refreshPendingHistory},

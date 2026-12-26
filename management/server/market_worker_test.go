@@ -1,0 +1,201 @@
+package main
+
+import (
+	"os"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"gtrader/manager/internal/marketwire"
+)
+
+func TestMarketIntentRecovery(t *testing.T) {
+	ctx := t.Context()
+	db := testDB(t)
+	startScheduleBridge(t)
+	a := clientFixture{t: t, r: testRouter(t, db)}
+	a.signIn("admin")
+	checker := releaseChecker(t, &a)
+	const m = "DCE"
+	const day = "2026-12-24"
+	manual := pointPlan{Mode: "manual"}
+	p := dayPlan{pointPlan{Mode: "timed", Clock: "09:00"}, manual, manual, pointPlan{Mode: "immediate"}}
+	apply := func(d string, enabled bool, base string, status int) string {
+		t.Helper()
+		a.call("POST", "market-schedule/plans", bulkBody(t, map[string]any{"market": m, "day": d, "scope": "daily", "plan": p, "enabled": enabled, "base": base, "reason": "时点版本测试"}), status)
+		if status != 200 {
+			return ""
+		}
+		snapshot := scheduleRead(&a, m)
+		for _, v := range snapshot.Versions {
+			if v.State == "pending" {
+				checker.call("POST", "market-schedule/plans/"+v.ID+"/review", rollApprove, 200)
+				return v.ID
+			}
+		}
+		t.Fatal("no proposal")
+		return ""
+	}
+	v := apply(day, true, "", 200)
+	apply(day, true, "", 409)
+	run := scheduleRead(&a, m).Runs[0]
+	action := func(c *clientFixture, step string, status int) {
+		t.Helper()
+		c.call("POST", "market-schedule/runs/"+run.ID+"/action", bulkBody(t, map[string]string{"action": step, "reason": "查证执行回执"}), status)
+	}
+	at := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	tick := func() {
+		t.Helper()
+		if err := tickMarket(ctx, db, m, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest := func() clockRun {
+		t.Helper()
+		for _, r := range scheduleRead(&a, m).Runs {
+			if r.ID == run.ID {
+				return r
+			}
+		}
+		t.Fatal("missing day")
+		return clockRun{}
+	}
+	// Multiple workers racing for one command can create only one receipt.
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Go(func() {
+			if err := tickMarket(ctx, db, m, at); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if r := latest(); r.Steps["cutoff"] != "done" || r.Version != v {
+		t.Fatal(r)
+	}
+	if _, e := db.Exec(ctx, `INSERT INTO manager_ops_calendar(market,day,state,daytype,note) VALUES('DCE','2026-12-29','open','special','测试')`); e != nil {
+		t.Fatal(e)
+	}
+	apply("2026-12-28", false, v, 200)
+	action(&a, "settle", 200)
+	// Commit the intent and let the owner apply it, then lose the response
+	// before the management database has recorded the outcome.
+	lose := func(step string) marketwire.Receipt {
+		t.Helper()
+		var cmd marketCommand
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			var err error
+			cmd, err = claimMarket(ctx, tx, m, at, true)
+			return err
+		}); err != nil || cmd.request.Action != step || cmd.request.Lookup {
+			t.Fatal("unexpected claim", cmd, err)
+		}
+		res, err := marketwire.Send(ctx, os.Getenv("MANAGER_MARKET_SOCKET"), cmd.request)
+		if err != nil || !res.Confirms(cmd.request.Key) {
+			t.Fatal("simulation did not execute", res, err)
+		}
+		tick()
+		if latest().Steps[step] != "running" {
+			t.Fatal("in-flight step not preserved")
+		}
+		if _, err = db.Exec(ctx, `UPDATE manager_market_intents SET started_at=clock_timestamp()-interval '1 minute' WHERE nonce=$1::text::uuid`, cmd.request.Nonce); err != nil {
+			t.Fatal(err)
+		}
+		tick()
+		if latest().Steps[step] != "frozen" {
+			t.Fatal("unconfirmed intent did not freeze")
+		}
+		tick()
+		if latest().Steps[step] != "frozen" {
+			t.Fatal("automatic replay")
+		}
+		return res
+	}
+	paid := lose("settle")
+	action(&a, "settle", 409)
+	action(&a, "roll", 200)
+	tick()
+	rolled := latest()
+	if rolled.ActiveDay != "2026-12-25" || rolled.Steps["roll"] != "done" {
+		t.Fatal("frozen settlement blocked roll", rolled)
+	}
+	action(&a, "resolve", 200)
+	tick()
+	r := latest()
+	if r.Evidence != paid.Evidence || r.ActiveDay != rolled.ActiveDay || r.Fills != rolled.Fills || !r.At["settle"].Equal(paid.At) {
+		t.Fatal("late receipt rewound owner", r)
+	}
+	action(&checker, "approve", 200)
+	delivered := lose("publish")
+	action(&a, "publish", 409)
+	action(&a, "resolve", 200)
+	tick()
+	r = latest()
+	if r.Steps["publish"] != "done" || !r.At["publish"].Equal(delivered.At) {
+		t.Fatal("missing initial publication", r)
+	}
+	var n int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM manager_market_intents WHERE response IS NOT NULL").Scan(&n); err != nil || n != 4 {
+		t.Fatal("expected exactly four confirmed intents", n, err)
+	}
+	if err := runMarketsAt(ctx, db, at.AddDate(0, 0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	next := scheduleRead(&a, m).Runs[0]
+	if next.Day != "2026-12-25" || next.Version != v || next.Steps["cutoff"] != "done" {
+		t.Fatal("future suspension affected prior day", next)
+	}
+	run = next
+	action(&a, "roll", 200)
+	tick()
+	tick()
+	if r = scheduleRead(&a, m).Runs[0]; r.Day != "2026-12-25" || r.ActiveDay != "2026-12-28" {
+		t.Fatal("suspension skipped", r)
+	}
+}
+
+func TestMarketReceiptIdentityAndOrder(t *testing.T) {
+	key := marketwire.Key{Market: "CFFEX", Day: "2026-12-24", Next: "2026-12-25", Version: "2", Action: "publish", Nonce: "0b8ac8da-7788-4e61-98ba-deb7b0a2e16a"}
+	res := marketwire.Receipt{Key: key, Generation: "9", Fills: "100", ActiveDay: key.Next, At: time.Now(), Code: "applied", Evidence: "first=8|cutoff=9|segments=2|lots=12|fee_cents=24|margin_cents=1200|mark_ticks=99"}
+	if !key.Valid() || !res.Confirms(key) {
+		t.Fatal("invalid test receipt")
+	}
+	for i := range 7 {
+		copy := res
+		switch i {
+		case 0:
+			copy.Market = "DCE"
+		case 1:
+			copy.Day = key.Next
+		case 2:
+			copy.Version = "7"
+		case 3:
+			copy.Generation = "7"
+		case 4:
+			copy.Nonce = ""
+		case 5:
+			copy.Evidence = ""
+		case 6:
+			copy.Code = "frozen"
+		}
+		if copy.Confirms(key) {
+			t.Fatal("accepted unrelated receipt", i)
+		}
+	}
+	var runs []clockRun
+	for i := range 3 {
+		runs = append(runs, clockRun{ID: strconv.Itoa(i), Plan: dayPlan{Publish: pointPlan{Mode: "immediate"}}, Evidence: "proof", Reviewer: "check", Steps: map[string]string{"cutoff": "done", "roll": "done", "settle": "done", "publish": "waiting"}})
+	}
+	runs = append(runs, clockRun{ID: "3", Steps: map[string]string{"cutoff": "queued"}})
+	opts := marketCandidates(runs, time.Now())
+	if len(opts) != 1 || opts[0].run.ID != "0" || opts[0].step != "publish" {
+		t.Fatal("capacity or FIFO", opts)
+	}
+	runs[0].Steps["publish"] = "done"
+	opts = marketCandidates(runs, time.Now())
+	if len(opts) != 2 || opts[0].step != "cutoff" || opts[1].run.ID != "1" {
+		t.Fatal("prior posting cannot follow blocked cutoff", opts)
+	}
+}

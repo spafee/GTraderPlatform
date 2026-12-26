@@ -7,6 +7,7 @@ import { useRead } from '../useRead'
 import { useLiveRefresh } from '../live'
 import BookLine from './BookLine.vue'
 import RollDialog from './RollDialog.vue'
+import SchedulePage from './SchedulePage.vue'
 import {
   states,
   dayTypes,
@@ -32,15 +33,18 @@ const independent = computed(() => market.value === 'SIMX')
 const current = shallowRef(1)
 const dialog = shallowRef<Dialog>()
 const samples = shallowRef<string[]>([])
-const url = computed(
-  () =>
-    '/api/rollover?' +
-    new URLSearchParams({
-      ...(focus.value ? { id: focus.value } : {}),
-      market: market.value,
-      page: String(current.value),
-      size: '10',
-    }),
+const scheduled = computed(() => !focus.value && route.query.schedule === '1')
+const schedulePage = shallowRef<InstanceType<typeof SchedulePage>>()
+const url = computed(() =>
+  scheduled.value
+    ? ''
+    : '/api/rollover?' +
+      new URLSearchParams({
+        ...(focus.value ? { id: focus.value } : {}),
+        market: market.value,
+        page: String(current.value),
+        size: '10',
+      }),
 )
 const { data, error, refresh } = useRead<Overview>(url, true)
 const basis = computed(() => data.value?.basis)
@@ -70,12 +74,13 @@ watch(market, () => {
 watch(focus, (id) => {
   if (id) market.value = 'SIMX'
 })
-watch([market, focus], () => {
+watch([market, focus, scheduled], () => {
   current.value = 1
   dialog.value = undefined
 })
 useLiveRefresh(() => {
-  if (!dialog.value) refresh()
+  if (scheduled.value) schedulePage.value?.reload()
+  else if (!dialog.value) refresh()
 })
 function close(changed: boolean) {
   if (changed && dialog.value?.mode === 'plan') resetFocus()
@@ -89,7 +94,22 @@ function reviewable(item: Plan) {
 </script>
 
 <template>
-  <div class="stack rolls">
+  <nav class="toolbar switcher" aria-label="交易日管理">
+    <router-link
+      to="/rollover"
+      :aria-current="scheduled ? 'false' : 'page'"
+      :class="['btn', { primary: !scheduled }]"
+      >日期与开账</router-link
+    >
+    <router-link
+      to="/rollover?schedule=1"
+      :aria-current="scheduled ? 'page' : 'false'"
+      :class="['btn', { primary: scheduled }]"
+      >分市场调度</router-link
+    >
+  </nav>
+  <SchedulePage v-if="scheduled" ref="schedulePage" :initial-market="market.replace(/^sample:/, '')" />
+  <div v-else class="stack rolls">
     <section class="panel">
       <div class="phead">
         <div class="toolbar">
@@ -292,6 +312,9 @@ function reviewable(item: Plan) {
 
 <style scoped>
 @import '../operations/table.css';
+.switcher {
+  margin-bottom: var(--gap);
+}
 .rolls {
   font-size: 13px;
   color: var(--text);

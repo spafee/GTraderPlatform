@@ -1,0 +1,364 @@
+<script setup lang="ts">
+import { computed, ref, shallowRef, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import { api, ApiError, errorText } from '../api'
+import {
+  allowed,
+  canReview,
+  display,
+  draftOf,
+  labels,
+  offsets,
+  points,
+  sameScope,
+  scopes,
+  validate,
+  versionStates,
+  type Access,
+  type Dialog,
+  type Market,
+  type Version,
+} from './schedule'
+
+const props = defineProps<{ dialog: Dialog; market: Market; versions: Version[]; access: Access }>()
+const emit = defineEmits<{ close: [changed: boolean] }>()
+// Preserve the reviewed market, base version and batch even if a refresh was in flight.
+const { dialog, market, versions } = props
+const item = dialog.kind === 'version' ? dialog.item : undefined
+const run = dialog.kind === 'run' ? dialog.item : undefined
+const title = item
+  ? '计划版本 #' + item.id
+  : dialog.kind === 'run'
+    ? labels[dialog.action] + ' · 批次 #' + dialog.item.id
+    : '申请调度计划'
+const allowedNow = computed(() => {
+  if (dialog.kind === 'new') return props.access.execute
+  if (dialog.kind === 'run') return allowed(dialog.item, dialog.action, props.access)
+  return props.access.review && canReview(dialog.item, props.access.username)
+})
+const daily = versions.find((v) => v.state === 'active' && v.scope === 'daily')
+const day = shallowRef(item?.day ?? run?.day ?? daily?.day ?? market.day)
+const scope = shallowRef<Version['scope']>(item?.scope ?? 'daily')
+const active = computed(() =>
+  versions.find((v) => v.state === 'active' && sameScope(v, scope.value, day.value)),
+)
+const pending = computed(() =>
+  versions.find((v) => v.state === 'pending' && sameScope(v, scope.value, day.value)),
+)
+const source = computed(() => active.value ?? daily)
+const enabled = shallowRef(item?.enabled ?? true)
+const plan = ref(draftOf(item?.plan ?? run?.plan ?? source.value?.plan))
+const reason = shallowRef('')
+const issue = shallowRef('')
+const busy = shallowRef(false)
+const blocked = shallowRef(false)
+const verifying = shallowRef('')
+const editing = computed(() => dialog.kind === 'new' && !verifying.value)
+const review = !!item || (dialog.kind === 'run' && dialog.action === 'approve')
+const reasonLabel = review ? '复核意见' : run ? '操作原因' : '申请原因'
+const timed = computed(() => points.some((key) => plan.value[key].mode === 'timed'))
+const validation = computed(() => {
+  if (dialog.kind !== 'new') return ''
+  if (!day.value) return '请选择交易日'
+  if (pending.value) return '已有同范围计划 #' + pending.value.id + ' 等待复核'
+  if (!enabled.value && !active.value?.enabled) return '当前没有可停用的同范围计划'
+  return enabled.value ? validate(plan.value) : ''
+})
+const valid = computed(
+  () => !!reason.value.trim() && !validation.value && !blocked.value && allowedNow.value,
+)
+watch([scope, active], () => {
+  if (dialog.kind !== 'new') return
+  plan.value = draftOf(source.value?.plan)
+  enabled.value = true
+})
+function verify(decision: string) {
+  if (!valid.value || busy.value) return
+  issue.value = ''
+  verifying.value = decision
+}
+async function save() {
+  if (!valid.value || busy.value || !verifying.value) return
+  let path = 'plans'
+  let body: Record<string, unknown>
+  if (dialog.kind === 'new') {
+    body = {
+      market: market.market,
+      scope: scope.value,
+      day: day.value,
+      enabled: enabled.value,
+      base: active.value?.id ?? '',
+      plan: enabled.value ? plan.value : active.value?.plan,
+    }
+  } else if (dialog.kind === 'version') {
+    path += '/' + encodeURIComponent(dialog.item.id) + '/review'
+    body = { decision: verifying.value }
+  } else {
+    path = 'runs/' + encodeURIComponent(dialog.item.id) + '/action'
+    body = { action: dialog.action }
+  }
+  busy.value = true
+  try {
+    const result = await api<{ ok: boolean }>('/api/market-schedule/' + path, {
+      method: 'POST',
+      body: JSON.stringify({ ...body, reason: reason.value.trim() }),
+    })
+    if (result?.ok !== true) throw new Error('未获得有效回执')
+    ElMessage.success(
+      run ? '操作已受理，请核对批次状态' : item ? '复核已提交' : '计划已提交，等待独立复核',
+    )
+    emit('close', true)
+  } catch (error) {
+    issue.value = errorText(error)
+    blocked.value = !(error instanceof ApiError && error.status === 400)
+    if (!blocked.value) verifying.value = ''
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <el-dialog
+    :model-value="true"
+    :title="title"
+    width="min(650px,94vw)"
+    top="5vh"
+    :show-close="!busy"
+    :close-on-click-modal="false"
+    :close-on-press-escape="!busy"
+    @close="emit('close', false)"
+  >
+    <div class="schedule-form">
+      <p>
+        <strong>{{ market.market }}</strong> · {{ run?.zone || item?.zone || market.zone }} ·
+        市场当地时间 · 独立模拟
+      </p>
+      <div v-if="editing" class="context">
+        <label
+          >适用范围
+          <select v-model="scope">
+            <option v-for="(name, key) in scopes" :key="key" :value="key">{{ name }}</option>
+          </select>
+        </label>
+        <label
+          >{{ scope === 'daily' ? '起始交易日' : '指定交易日' }}
+          <input v-model="day" type="date" />
+        </label>
+        <label
+          >变更
+          <select v-model="enabled">
+            <option :value="true">启用</option>
+            <option :value="false" :disabled="!active?.enabled">
+              {{ scope === 'daily' ? '停用' : '取消例外' }}
+            </option>
+          </select>
+        </label>
+      </div>
+      <p v-else-if="run">交易日 {{ day }} → {{ run.next || '不可用' }} · 计划 #{{ run.version }}</p>
+      <p v-else>
+        {{ scopes[scope] }} · {{ day }}{{ scope === 'daily' ? ' 起' : '' }} ·
+        <strong>{{ enabled ? '启用' : scope === 'daily' ? '停用' : '取消例外' }}</strong>
+      </p>
+      <template v-if="!run">
+        <p v-if="dialog.kind === 'new'" class="muted">
+          {{ active ? '原计划 #' + active.id : '新增计划' }} · 已启动的批次沿用原计划。
+        </p>
+        <p v-if="scope === 'daily' && (editing || allowedNow)" class="warn">
+          每日计划从起始交易日起适用。起始日前仍按当日适用的原版本执行。
+        </p>
+        <p v-else-if="scope === 'special' && (editing || allowedNow)" class="muted">
+          指定日优先于每日计划，取消例外后按每日计划执行。
+        </p>
+      </template>
+      <template v-if="enabled">
+        <div v-if="editing" class="timings">
+          <div v-for="key in points" :key="key" class="timing">
+            <label :for="'point-' + key">{{ labels[key] }}</label>
+            <select
+              :id="'point-' + key"
+              v-model="plan[key].mode"
+              @change="Object.assign(plan[key], { clock: '', offset: 0 })"
+            >
+              <option value="manual">人工</option>
+              <option value="timed">定时</option>
+              <option v-if="key === 'publish'" value="immediate">立即</option>
+            </select>
+            <template v-if="plan[key].mode === 'timed'">
+              <select v-model="plan[key].offset" :aria-label="labels[key] + '相对日期'">
+                <option v-for="(name, i) in offsets" :key="name" :value="i - 1">{{ name }}</option>
+              </select>
+              <input v-model="plan[key].clock" type="time" :aria-label="labels[key] + '时间'" />
+            </template>
+          </div>
+        </div>
+        <dl v-else class="summary">
+          <div v-for="key in points" :key="key">
+            <dt>{{ labels[key] }}</dt>
+            <dd>{{ display(plan[key]) }}</dd>
+          </div>
+        </dl>
+        <p v-if="timed && allowedNow && !run" class="warn">
+          相对日期按市场交易日的当地自然日计算。已过的定时时点可能在计划生效后立即执行。
+        </p>
+        <p
+          v-if="!run || (dialog.kind === 'run' && dialog.action === 'approve')"
+          :class="plan.publish.mode === 'immediate' ? 'warn' : 'muted'"
+        >
+          结算需独立复核，{{
+            plan.publish.mode === 'immediate'
+              ? '复核通过后立即上场。'
+              : plan.publish.mode === 'timed'
+                ? '通过且到期后上场。'
+                : '通过后由另一位操作员人工上场。'
+          }}
+        </p>
+      </template>
+      <p v-else-if="editing || allowedNow" class="warn">
+        {{ scope === 'daily' ? '将停用该市场的每日调度计划。' : '将取消该交易日的例外计划。' }}
+      </p>
+      <template v-if="item">
+        <p>
+          {{ versionStates[item.state] }} · {{ item.base ? '原计划 #' + item.base : '新增计划' }} ·
+          申请人 {{ item.proposer }}　{{ item.reason }}
+        </p>
+        <p v-if="item.reviewer">复核人 {{ item.reviewer }}　{{ item.decisionReason }}</p>
+        <p v-if="item.state === 'pending' && item.proposer === access.username" class="warn">
+          不能复核本人的申请
+        </p>
+      </template>
+      <template v-if="run">
+        <p>
+          申请人 {{ run.proposer }} · 结算执行人 {{ run.settler || '—' }} · 结算复核人
+          {{ run.reviewer || '—' }}
+        </p>
+        <p v-if="run.evidence">结算依据　{{ run.evidence }}</p>
+        <p v-if="run.detail">{{ run.detail }}</p>
+        <p v-if="dialog.kind === 'run' && dialog.action === 'resolve'" class="warn">
+          此次仅查询原执行结果，不重发指令。
+        </p>
+      </template>
+      <template v-if="allowedNow">
+        <label v-if="!verifying"
+          >{{ reasonLabel }}<input v-model="reason" maxlength="200" placeholder="必填，记入操作日志"
+        /></label>
+        <template v-else>
+          <p>{{ reasonLabel }}　{{ reason }}</p>
+          <strong class="warn"
+            >{{
+              verifying === 'approved'
+                ? '通过计划'
+                : verifying === 'rejected'
+                  ? '驳回计划'
+                  : dialog.kind === 'run'
+                    ? labels[dialog.action]
+                    : '提交计划申请'
+            }}
+            · 请核对市场、交易日和时点后确认。</strong
+          >
+        </template>
+      </template>
+      <p v-if="validation" class="warn" role="status">{{ validation }}</p>
+      <p v-if="issue" role="alert" class="negative">
+        {{ issue }}{{ blocked ? '。请关闭并刷新核对记录，勿重复提交。' : '' }}
+      </p>
+    </div>
+    <template #footer>
+      <div class="buttons">
+        <el-button :disabled="busy" @click="emit('close', false)">{{
+          !allowedNow || blocked ? '关闭' : '取消'
+        }}</el-button>
+        <template v-if="allowedNow && !blocked">
+          <template v-if="verifying">
+            <el-button :disabled="busy" @click="verifying = ''">返回修改</el-button>
+            <el-button type="primary" :disabled="!valid" :loading="busy" @click="save"
+              >确认提交</el-button
+            >
+          </template>
+          <template v-else-if="item">
+            <el-button :disabled="!valid" @click="verify('rejected')">驳回计划</el-button>
+            <el-button type="primary" :disabled="!valid" @click="verify('approved')">通过计划</el-button>
+          </template>
+          <el-button v-else type="primary" :disabled="!valid" @click="verify('submit')">{{
+            run ? '核对操作' : '核对申请'
+          }}</el-button>
+        </template>
+      </div>
+    </template>
+  </el-dialog>
+</template>
+<style scoped>
+.schedule-form {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  color: var(--text);
+}
+.context,
+.timing,
+.summary {
+  display: grid;
+  gap: 8px;
+  align-items: center;
+}
+.context {
+  grid-template-columns: 1fr 1.5fr 1fr;
+}
+label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+select,
+input {
+  width: 100%;
+  min-width: 0;
+  min-height: 35px;
+  border: 1px solid #d9e1ec;
+  border-radius: 7px;
+  padding: 0 8px;
+  background: var(--paper);
+  color: var(--ink);
+}
+.timing {
+  grid-template-columns: 1.2fr 1fr 1fr 1.2fr;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+}
+.timing:last-child {
+  border-bottom: 1px solid var(--line);
+}
+.summary {
+  margin: 0;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 10px;
+  background: var(--soft);
+  border-radius: 7px;
+}
+.summary dd {
+  margin: 4px 0 0;
+  color: var(--ink);
+  font-weight: 600;
+}
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.buttons .el-button {
+  margin: 0;
+}
+@media (max-width: 540px) {
+  .context,
+  .timing,
+  .summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .context label:nth-child(2) {
+    grid-column: span 2;
+    grid-row: 2;
+  }
+}
+</style>

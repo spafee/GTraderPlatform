@@ -54,10 +54,14 @@ jobs:
           MANAGER_BROWSER_TESTS: '1'
         run: |
           cmake -S ../platform -B "$RUNNER_TEMP/manager-core" -DCMAKE_BUILD_TYPE=Release
-          cmake --build "$RUNNER_TEMP/manager-core" --target manager_offline_source --parallel 2
+          cmake --build "$RUNNER_TEMP/manager-core" --target manager_offline_source manager_market_source --parallel 2
           export MANAGER_TEST_SOURCE="$RUNNER_TEMP/manager-core/manager_offline_source"
           export MANAGER_TEST_BRIDGE="$RUNNER_TEMP/manager-bridge"
           go build -o "$MANAGER_TEST_BRIDGE" ./cmd/offline-bridge
+          export MANAGER_MARKET_BRIDGE="$RUNNER_TEMP/market-bridge"
+          export MANAGER_MARKET_SOURCE="$RUNNER_TEMP/manager-core/manager_market_source"
+          go build -o "$MANAGER_MARKET_BRIDGE" ./cmd/market-bridge
+          python3 ../platform/test_market_source.py "$MANAGER_MARKET_SOURCE"
           go mod verify
           go vet ./...
           go test -timeout 18m -v -race -count=1 ./...

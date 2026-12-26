@@ -1,0 +1,223 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"gtrader/manager/internal/marketwire"
+)
+
+// Only the private, newly started supervisor may receive this fixture's commands.
+func startScheduleBridge(t *testing.T) {
+	t.Helper()
+	t.Setenv("MANAGER_MARKET_SOCKET", "")
+	source, bin := os.Getenv("MANAGER_MARKET_SOURCE"), os.Getenv("MANAGER_MARKET_BRIDGE")
+	if source == "" || bin == "" {
+		t.Skip("set MANAGER_MARKET_SOURCE and MANAGER_MARKET_BRIDGE for the offline market simulator")
+	}
+	if !filepath.IsAbs(source) || !filepath.IsAbs(bin) {
+		t.Fatal("market test executables require absolute paths")
+	}
+	dir := platformTestDir(t)
+	socket := filepath.Join(dir, "market.sock")
+	cmd := exec.Command(bin, "-store", dir, "-source", source)
+	cmd.Env = []string{"TZ=UTC", "LANG=C"}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() {
+		select {
+		case <-exited:
+			t.Errorf("market bridge exited unexpectedly: %v", cmd.ProcessState)
+		default:
+			_ = cmd.Process.Kill()
+			<-exited
+		}
+	})
+	deadline := time.After(10 * time.Second)
+	for !marketwire.Connected(socket) {
+		select {
+		case <-exited:
+			t.Fatal("market bridge stopped before readiness")
+		case <-deadline:
+			t.Fatal("private market socket unavailable")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Setenv("MANAGER_MARKET_SOCKET", socket)
+}
+
+type scheduleSnapshot struct {
+	Market    string
+	Connected bool
+	Versions  []clockVersion
+	Runs      []clockRun
+}
+
+func scheduleRead(s *clientFixture, market string) scheduleSnapshot {
+	s.t.Helper()
+	var out scheduleSnapshot
+	w := s.call("GET", "market-schedule?market="+market, "", 200)
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || !out.Connected || out.Market != market {
+		s.t.Fatalf("schedule %s: %v %.250s", market, err, w.Body)
+	}
+	for _, v := range out.Versions {
+		if v.Market != market {
+			s.t.Fatalf("foreign plan in %s: %+v", market, v)
+		}
+	}
+	for _, r := range out.Runs {
+		if r.Market != market {
+			s.t.Fatalf("foreign batch in %s: %+v", market, r)
+		}
+	}
+	return out
+}
+
+func TestMarketScheduleBridge(t *testing.T) {
+	db := testDB(t)
+	startScheduleBridge(t)
+	admin := clientFixture{t: t, r: testRouter(t, db)}
+	admin.call("GET", "market-schedule", "", 401)
+	admin.signIn("admin")
+	reviewer := releaseChecker(t, &admin)
+	const sh, ny = "SHFE", "SIMX"
+	const d24, d25, d28 = "2026-12-24", "2026-12-25", "2026-12-28"
+	plan := func(market, day, scope string, p dayPlan) string {
+		t.Helper()
+		body := bulkBody(t, map[string]any{"market": market, "day": day, "scope": scope, "plan": p,
+			"enabled": true, "base": "", "reason": "独立市场离线演练"})
+		reviewer.call("POST", "market-schedule/plans", body, 403)
+		admin.call("POST", "market-schedule/plans", body, 200)
+		for _, v := range scheduleRead(&reviewer, market).Versions {
+			if v.State == "pending" && v.Day == day && v.Scope == scope && v.Plan == p {
+				path := "market-schedule/plans/" + v.ID + "/review"
+				admin.call("POST", path, rollApprove, 403)
+				reviewer.call("POST", path, rollApprove, 200)
+				reviewer.call("POST", path, rollApprove, 409)
+				return v.ID
+			}
+		}
+		t.Fatalf("missing pending plan %s %s", market, day)
+		return ""
+	}
+	run := func(market, day string, done ...string) clockRun {
+		t.Helper()
+		for _, r := range scheduleRead(&admin, market).Runs {
+			if r.Day != day {
+				continue
+			}
+			want := map[string]string{"cutoff": "waiting", "roll": "waiting", "settle": "waiting", "publish": "waiting"}
+			for _, step := range done {
+				want[step] = "done"
+			}
+			for step, state := range want {
+				if r.Steps[step] != state {
+					t.Fatalf("%s %s expected %s=%s, got %+v", market, day, step, state, r)
+				}
+			}
+			return r
+		}
+		t.Fatalf("missing batch %s %s", market, day)
+		return clockRun{}
+	}
+	action := func(s *clientFixture, r clockRun, op string, status int) {
+		t.Helper()
+		s.call("POST", "market-schedule/runs/"+r.ID+"/action",
+			bulkBody(t, map[string]string{"action": op, "reason": "核对离线批次"}), status)
+	}
+	tick := func(market, instant string) {
+		t.Helper()
+		at, err := time.Parse(time.RFC3339, instant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = tickMarket(t.Context(), db, market, at); err != nil {
+			t.Fatalf("tick %s %s: %v", market, instant, err)
+		}
+	}
+	timed := func(hm string) pointPlan { return pointPlan{Mode: "timed", Clock: hm} }
+	manual := pointPlan{Mode: "manual"}
+	daily := plan(sh, d24, "daily", dayPlan{timed("15:00"), timed("15:10"), timed("15:05"), manual})
+	special := plan(sh, d25, "special", dayPlan{timed("10:00"), timed("10:05"), timed("10:10"), pointPlan{Mode: "immediate"}})
+	plan(ny, d24, "daily", dayPlan{manual, manual, manual, timed("14:30")})
+
+	// An approved, manually released batch can remain pending across rolls.
+	tick(sh, "2026-12-24T14:59:59+08:00")
+	if r := run(sh, d24); r.Version != daily || r.Next != d25 {
+		t.Fatalf("special plan replaced the wrong batch: %+v", r)
+	}
+	tick(sh, "2026-12-24T15:00:00+08:00")
+	run(sh, d24, "cutoff")
+	tick(sh, "2026-12-24T15:05:00+08:00")
+	first := run(sh, d24, "cutoff", "settle")
+	if first.Evidence == "" || first.Settler == "" || first.ActiveDay != d24 {
+		t.Fatalf("missing independent settlement evidence: %+v", first)
+	}
+	action(&admin, first, "publish", 409)
+	action(&admin, first, "approve", 403)
+	action(&reviewer, first, "approve", 200)
+	action(&reviewer, first, "publish", 403)
+	tick(sh, "2026-12-24T15:10:00+08:00")
+	if r := run(sh, d24, "cutoff", "settle", "roll"); r.ActiveDay != d25 || r.Reviewer != "releasecheck" {
+		t.Fatalf("roll lost the pending publication: %+v", r)
+	}
+
+	// A second owner uses New York wall time and can publish before its roll.
+	other := run(ny, d24)
+	action(&admin, other, "roll", 409)
+	action(&admin, other, "settle", 409)
+	for _, op := range []string{"cutoff", "settle"} {
+		action(&admin, other, op, 200)
+		tick(ny, "2026-12-24T14:00:00-05:00")
+	}
+	other = run(ny, d24, "cutoff", "settle")
+	action(&reviewer, other, "approve", 200)
+	action(&admin, other, "publish", 409)
+	tick(ny, "2026-12-24T14:29:59-05:00")
+	run(ny, d24, "cutoff", "settle")
+	tick(ny, "2026-12-24T14:30:00-05:00")
+	if r := run(ny, d24, "cutoff", "settle", "publish"); r.ActiveDay != d24 || r.Evidence != other.Evidence {
+		t.Fatalf("timed publication changed the active day or evidence: %+v", r)
+	}
+	action(&admin, other, "roll", 200)
+	tick(ny, "2026-12-24T14:31:00-05:00")
+	run(ny, d24, "cutoff", "settle", "publish", "roll")
+
+	// Roll a second time before publishing the first day's verified prefix.
+	tick(sh, "2026-12-25T10:00:00+08:00")
+	tick(sh, "2026-12-25T10:05:00+08:00")
+	if r := run(sh, d25, "cutoff", "roll"); r.Version != special || r.Next != d28 || r.ActiveDay != d28 {
+		t.Fatalf("special clocks or weekend roll lost: %+v", r)
+	}
+	tick(sh, "2026-12-25T10:10:00+08:00")
+	run(sh, d25, "cutoff", "roll")
+	run(sh, d24, "cutoff", "settle", "roll")
+	action(&admin, first, "publish", 200)
+	tick(sh, "2026-12-25T10:11:00+08:00")
+	published := run(sh, d24, "cutoff", "settle", "roll", "publish")
+	before, err1 := strconv.ParseUint(first.Fills, 10, 64)
+	after, err2 := strconv.ParseUint(published.Fills, 10, 64)
+	if err1 != nil || err2 != nil || before == 0 || after <= before || published.ActiveDay != d28 ||
+		published.Evidence != first.Evidence || published.Generation != first.Generation {
+		t.Fatalf("late publication rewound the market or changed the prefix: %+v -> %+v", first, published)
+	}
+	tick(sh, "2026-12-25T10:12:00+08:00")
+	tick(sh, "2026-12-25T10:13:00+08:00")
+	second := run(sh, d25, "cutoff", "roll", "settle")
+	if !strings.Contains(second.Evidence, "|segments=2|") || second.Generation == first.Generation {
+		t.Fatalf("post-cutoff tail missing from next settlement: %+v", second)
+	}
+	action(&reviewer, second, "approve", 200)
+	tick(sh, "2026-12-25T10:13:00+08:00")
+	run(sh, d25, "cutoff", "roll", "settle", "publish")
+}

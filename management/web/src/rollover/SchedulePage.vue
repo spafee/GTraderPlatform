@@ -1,0 +1,288 @@
+<script setup lang="ts">
+import { computed, shallowRef, watch } from 'vue'
+import { CalendarPlus, RefreshCw } from '@lucide/vue'
+import { useRead } from '../useRead'
+import { useSession } from '../session'
+import {
+  canReview,
+  display,
+  labels,
+  points,
+  runStatus,
+  scopes,
+  versionStates,
+  type Dialog,
+  type Snapshot,
+} from './schedule'
+import ScheduleDialog from './ScheduleDialog.vue'
+import ScheduleRun from './ScheduleRun.vue'
+
+const props = defineProps<{ initialMarket: string }>()
+const session = useSession()
+const market = shallowRef(props.initialMarket)
+const url = computed(() => '/api/market-schedule?' + new URLSearchParams({ market: market.value }))
+const { data, error, refresh } = useRead<Snapshot>(url, true)
+const dialog = shallowRef<Dialog>()
+const chosen = shallowRef('')
+const page = shallowRef(1)
+watch(market, () => {
+  chosen.value = ''
+  page.value = 1
+})
+const options = shallowRef<Snapshot['markets']>([])
+watch(data, (snapshot) => {
+  if (snapshot?.market === market.value && snapshot.markets?.length) options.value = snapshot.markets
+})
+const selected = computed(() => data.value?.markets?.find((m) => m.market === market.value))
+const valid = computed(() => {
+  const v = data.value
+  return (
+    !!v &&
+    !!selected.value &&
+    v.market === market.value &&
+    [...(v.versions ?? []), ...(v.runs ?? [])].every((e) => e.market === market.value)
+  )
+})
+const versions = computed(() => data.value?.versions ?? [])
+const runs = computed(() => data.value?.runs ?? [])
+const current = computed(() => runs.value.find((run) => run.id === chosen.value) ?? runs.value[0])
+const access = computed(() => ({
+  username: session.user?.username ?? '',
+  execute: session.can('settlement.write') && session.can('platform.run'),
+  review: session.can('review'),
+  connected: !!data.value?.connected,
+}))
+const plan = computed(
+  () =>
+    versions.value.find((v) => v.scope === 'daily' && v.state === 'active') ??
+    versions.value.find((v) => v.scope === 'special' && v.state === 'active' && v.enabled),
+)
+function close(changed: boolean) {
+  if (dialog.value?.kind === 'run') chosen.value = dialog.value.item.id
+  dialog.value = undefined
+  if (changed) page.value = 1
+  // Invalidate commands until the submission outcome has been re-read.
+  data.value = undefined
+  refresh()
+}
+function reload() {
+  if (!dialog.value) refresh()
+}
+defineExpose({ reload })
+</script>
+<template>
+  <div class="stack schedules">
+    <section class="panel">
+      <div class="phead">
+        <div class="toolbar">
+          <label for="schedule-market">调度市场</label>
+          <select id="schedule-market" v-model="market">
+            <option v-if="!options.some((m) => m.market === market)" :value="market">
+              {{ market }}
+            </option>
+            <option v-for="m in options" :key="m.market" :value="m.market">{{ m.market }}</option>
+          </select>
+          <el-button aria-label="刷新调度" :icon="RefreshCw" @click="reload" />
+          <template v-if="valid && data && selected">
+            <span>{{ selected.zone }}</span>
+            <span :class="data.connected ? 'positive' : 'warn'">{{
+              data.connected ? '独立模拟已接通' : '未连接模拟接口'
+            }}</span>
+          </template>
+        </div>
+        <el-button
+          v-if="access.execute"
+          type="primary"
+          :icon="CalendarPlus"
+          :disabled="!valid"
+          @click="dialog = { kind: 'new' }"
+          >申请计划</el-button
+        >
+      </div>
+      <template v-if="valid && selected && data">
+        <div class="basis">
+          <span
+            >日历参考 <b>{{ selected.day || '不可用' }}</b> →
+            <b>{{ selected.next || '不可用' }}</b></span
+          >
+          <span v-if="plan"
+            >最新{{ scopes[plan.scope] }}计划 #{{ plan.id }} · {{ plan.day
+            }}{{ plan.scope === 'daily' ? ' 起' : '' }} · {{ plan.enabled ? '启用' : '停用' }}</span
+          >
+          <span v-else>暂无已批准的启用计划</span>
+        </div>
+        <dl v-if="plan?.enabled" class="summary">
+          <div v-for="key in points" :key="key">
+            <dt>{{ labels[key] }}</dt>
+            <dd>{{ display(plan.plan[key]) }}</dd>
+          </div>
+        </dl>
+        <p v-if="data.warning" class="note warn" role="status">{{ data.warning }}</p>
+        <p class="note" :class="{ warn: !data.connected }">
+          {{
+            data.connected
+              ? '仅限离线模拟，已启动的批次沿用原计划。'
+              : '当前仅可维护计划，暂无模拟执行连接。'
+          }}
+        </p>
+      </template>
+      <p v-else class="empty" role="status">
+        {{ error || (data ? '市场数据不一致，已停止操作。请刷新核对。' : '正在读取调度计划…') }}
+      </p>
+    </section>
+    <template v-if="valid && data && selected">
+      <section class="panel">
+        <div class="phead">
+          <h2>执行批次<small>按市场当地时间显示</small></h2>
+          <select
+            v-if="current"
+            aria-label="执行批次"
+            :value="current.id"
+            @change="chosen = ($event.target as HTMLSelectElement).value"
+          >
+            <option v-for="run in runs" :key="run.id" :value="run.id">
+              {{ run.day }} · 批次 #{{ run.id }} · 计划 #{{ run.version }} · {{ runStatus(run) }}
+            </option>
+          </select>
+        </div>
+        <ScheduleRun
+          v-if="current"
+          :run="current"
+          :access="access"
+          @action="dialog = { kind: 'run', item: current, action: $event }"
+        />
+        <p v-else class="empty">暂无执行批次</p>
+      </section>
+      <section class="panel">
+        <div class="phead">
+          <h2>
+            计划版本<small>{{ market }} · {{ versions.length }} 条</small>
+          </h2>
+          <span class="muted">指定日优先，取消例外后按每日计划执行。</span>
+        </div>
+        <div class="scroll" tabindex="0">
+          <table aria-label="计划版本">
+            <thead>
+              <tr>
+                <th>版本</th>
+                <th>适用日期</th>
+                <th>状态</th>
+                <th v-for="key in points" :key="key">{{ labels[key] }}</th>
+                <th>申请人</th>
+                <th>复核人</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in versions.slice((page - 1) * 10, page * 10)" :key="item.id">
+                <td class="code">#{{ item.id }}</td>
+                <td>
+                  {{ scopes[item.scope] }} · {{ item.day }}{{ item.scope === 'daily' ? ' 起' : '' }}
+                </td>
+                <td :class="{ warn: item.state === 'pending', negative: item.state === 'rejected' }">
+                  {{ versionStates[item.state] }} ·
+                  {{ item.enabled ? '启用' : item.scope === 'daily' ? '停用' : '取消例外' }}
+                </td>
+                <td v-for="key in points" :key="key">
+                  {{ item.enabled ? display(item.plan[key]) : '—' }}
+                </td>
+                <td>{{ item.proposer }}</td>
+                <td>{{ item.reviewer || '—' }}</td>
+                <td>
+                  <button class="link" @click="dialog = { kind: 'version', item }">
+                    {{ access.review && canReview(item, access.username) ? '复核' : '详情' }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="!versions.length" class="empty">暂无计划版本</p>
+        <div v-if="versions.length > 10" class="pager">
+          <el-pagination
+            v-model:current-page="page"
+            :total="versions.length"
+            :page-size="10"
+            layout="prev,pager,next"
+            :pager-count="5"
+            size="small"
+          />
+        </div>
+      </section>
+      <ScheduleDialog
+        v-if="dialog"
+        :dialog="dialog"
+        :market="selected"
+        :versions="versions"
+        :access="access"
+        @close="close"
+      />
+    </template>
+  </div>
+</template>
+<style scoped>
+@import '../operations/table.css';
+.schedules {
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.phead {
+  padding-block: 10px;
+}
+select {
+  max-width: 100%;
+  min-height: 33px;
+  border: 1px solid #d9e1ec;
+  border-radius: 7px;
+  padding: 0 9px;
+  color: var(--ink);
+  background: var(--paper);
+}
+.basis,
+.summary {
+  display: flex;
+  gap: 6px 20px;
+  padding: 8px var(--pad);
+  flex-wrap: wrap;
+}
+.basis {
+  background: var(--soft);
+}
+.summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 8px 0;
+}
+.summary dd {
+  margin: 3px 0 0;
+  font-size: clamp(16px, 1.35vw, 22px);
+  color: var(--ink);
+  font-weight: 600;
+}
+.summary div:last-child dd {
+  color: var(--accent);
+}
+.note {
+  padding: 0 var(--pad) 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.basis + .note {
+  padding-top: 10px;
+}
+.scroll :is(td, th):last-child {
+  position: sticky;
+  right: 0;
+  background: var(--paper);
+  box-shadow: -1px 0 var(--line);
+}
+.scroll th:last-child {
+  background: var(--soft);
+}
+@media (max-width: 720px) {
+  .summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

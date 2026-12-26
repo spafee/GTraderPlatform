@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,7 +33,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema, marketScheduleSchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -109,6 +110,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerRelease(secured, a)
 	registerSettlement(secured, db)
 	registerRollover(secured, db)
+	registerMarketSchedule(secured, db)
 	registerPolicy(secured, db)
 	registerMonitor(secured, db)
 	registerReports(secured, db)
@@ -184,6 +186,13 @@ func run() error {
 		Handler:           router(db, auth, "../web/dist"),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+	}
+	if port := os.Getenv("MANAGER_LOCAL_PORT"); port != "" {
+		n, e := strconv.Atoi(port)
+		if e != nil || n < 1024 || n > 65535 || strconv.Itoa(n) != port {
+			return errors.New("invalid MANAGER_LOCAL_PORT")
+		}
+		srv.Addr = "127.0.0.1:" + port
 	}
 	if os.Getenv("MANAGER_CONTAINER") == "1" {
 		srv.Addr = "0.0.0.0:8080"

@@ -2,7 +2,7 @@
 
 ## 本地进程
 
-在独立测试库中按[启动说明](../README.md#本地启动)设置环境变量并构建 web/dist。Go 可执行程序的工作目录为 management/server。未配置 MANAGER_MODE 时，API 进程同时负责初始化、后台任务和心跳。服务只监听 127.0.0.1:8080。分进程时使用同一专用管理库，先初始化，再分别启动服务。
+在独立测试库中按[启动说明](../README.md#本地启动)设置环境变量并构建 web/dist。Go 可执行程序的工作目录为 management/server。未配置 MANAGER_MODE 时，API 进程同时负责初始化、后台任务和心跳。本地服务默认监听 127.0.0.1:8080，可用 MANAGER_LOCAL_PORT 指定 1024–65535 之间的本地端口。需要独立模拟进程时参阅[分市场调度](MARKET-SCHEDULE.md)。分进程时使用同一专用管理库，先初始化，再分别启动服务。
 
 ```sh
 cd management/server
