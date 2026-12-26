@@ -202,6 +202,7 @@ struct SettlementBatch {
 
 void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io={},
                 Policy policy={},bool timed=false,bool enforce=false) {
+  Placement placement(timed);
   Storage storage(dir,{s.memory(),2*s.budget(),64ULL<<20,2});
   auto sample_space=[&]{
     return storage.sample(s.slots*s.budget()+(12ULL<<20),s.budget(),s.slots);
@@ -228,7 +229,8 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   for (U k=0;k<s.contracts;++k) marks.push_back({c.partitions[k].reference.instrument,99});
   std::deque<SettlementBatch> backlog;
   std::future<bool> retention;
-  U retired=0;
+  U retired=0,rotation_wait=0,retire_ns=0;
+  std::shared_future<void> previous_copy;
   auto sample=[&] {
     metrics.sample(session->monitor(0,1).value(),watch.switches(),watch.failures(),watch.warnings());
   };
@@ -264,6 +266,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
       auto w=session->window(first+term-1).value();
       if (w.failed && w.backup_confirmed!=w.published) return;
     }
+    const auto retire_start=elapsed_ns();
     auto confirmed=batch.ready.get();
     std::vector<const D*> receipts;
     std::vector<U> stamps;
@@ -275,8 +278,10 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
     const bool drained=!session->monitor(0,1)->draining;
     require(batch.first==retired+1 && receipts.size()==batch.last-retired &&
             session->retire(receipts,first+batch.last-1,marks),"ordered retirement");
-    retention=std::async(std::launch::async,[&storage,first,drained,term=batch.first,
-                                             stamps=std::move(stamps)] {
+    retention=std::async(std::launch::async,[&storage,&placement,first,drained,term=batch.first,
+                                             stamps=std::move(stamps),keep=std::move(confirmed)]() mutable {
+      placement.leave();
+      keep.clear();
       if (drained && !storage.finish(first)) return false;
       for (U i=0;i<stamps.size();++i)
         if (!storage.retire(term+i,stamps[i])) return false;
@@ -284,12 +289,15 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
     });
     retired=batch.last;
     backlog.pop_front();
+    retire_ns+=elapsed_ns()-retire_start;
   };
   auto drain_until=[&](auto done) {
-    const auto deadline=Clock::now()+60s;
+    auto deadline=Clock::now()+60s;
+    auto before=retired;
     do {
       service();
       if (done()) return;
+      if (before!=retired) { before=retired;deadline=Clock::now()+60s; }
       require(Clock::now()<deadline,"segment control timeout");
       std::this_thread::sleep_for(100us);
     } while (true);
@@ -315,8 +323,11 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
       feed->publish(s.interval_us);
     }
     const bool overlap=s.overlap && term%2 && term!=s.segments;
+    placement.enter();
     drive(*session,*current,previous.get(),s,metrics,pressure,service,activity,*feed,
           timed?(term-1)*s.count():0,overlap);
+    placement.leave();
+    const auto boundary=elapsed_ns();
     const bool stop=interrupted || term==s.segments;
     if (stop && overlap)
       current->complete(*session,s,metrics,s.count()-1,s.start(term+1)-1,activity.reports);
@@ -338,18 +349,29 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
       };
       if (previous) seal(previous);
       seal(current);
+      std::promise<void> completion;
+      auto prior=previous_copy;
+      previous_copy=completion.get_future().share();
       backlog.push_back({begin,term,std::async(std::launch::async,
-          [batch=std::move(batch),s,dir]() mutable {
+          [batch=std::move(batch),s,dir,prior,completion=std::move(completion)]() mutable {
+        // Bound replay working sets and avoid parallel large-file checks
+        // overtaking the oldest pending pair.
+        // Destroy the promise on exit even if a read fails, so pending
+        // dependants observe a broken promise instead of waiting forever.
+        auto completed=std::move(completion);
+        if (prior.valid()) prior.get();
         std::vector<Confirmed> receipts;
         for (auto& [source,w]:batch) {
           receipts.push_back(reconcile_run(std::move(source),std::move(w->config),
               std::move(w->venues),s,dir/std::to_string(w->term)));
           w.reset();
         }
+        completed.set_value();
         return receipts;
       })});
     }
     current=std::move(following);
+    rotation_wait+=elapsed_ns()-boundary;
     if (stop) break;
     require(watch.poll(true),"boundary supervision");
   }
@@ -382,6 +404,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
            <<" retired="<<retired<<" warm="<<stats.warm<<" cold="<<stats.cold
            <<" switches="<<watch.switches()<<" failures="<<watch.failures()<<" warnings="<<watch.warnings()
            <<" primaries="<<stats.primaries<<" peak_bytes="<<stats.peak_bytes
+           <<" rotation_ns="<<rotation_wait<<" retire_ns="<<retire_ns
            <<" telemetry_complete="<<complete<<" dropped="<<metrics.dropped()<<'\n';
   if (timed) require(term==s.segments && feed->validate(enforce,s),"application capacity");
 }
@@ -421,8 +444,8 @@ void application_capacity(bool enforce) {
   const Path base=tmp;
   const auto path=base/"scenario";
   std::ofstream(path)<<"accounts=4\nstrategies=2\ncontracts=4\nrounds=625\nsegments=10\n"
-                        "slots=4\ninterval_us=250\nday=20241128\nnext_day=20241129\n"
-                        "depth=4\nmixed=1\noverlap=1\norder_slots=500000\nbudget_mib=12288\n";
+                        "slots=11\ninterval_us=250\nday=20241128\nnext_day=20241129\n"
+                        "depth=4\nmixed=1\noverlap=1\norder_slots=500000\nbudget_mib=24576\n";
   const auto s=Scenario::parse(path);
   require(std::filesystem::create_directory(base/"run") && s.capacity()==500000 &&
           s.count()*s.segments==200000,"capacity workload");

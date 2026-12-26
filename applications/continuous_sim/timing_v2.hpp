@@ -2,7 +2,52 @@
 #include "scene_v2.hpp"
 #include "supervisor_v1.hpp"
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 namespace {
+// Preserve the inherited mask. In the capacity run only, keep the busy
+// polling order loop off the CPUs used by asynchronous workers. This is
+// user-space affinity within the runner, not resource isolation.
+class Placement final {
+#if defined(__linux__)
+  cpu_set_t inherited_{},owner_{},workers_{};
+  bool changed_{};
+#endif
+public:
+  explicit Placement(bool enabled) {
+#if defined(__linux__)
+    if (!enabled || sched_getaffinity(0,sizeof(inherited_),&inherited_) ||
+        CPU_COUNT(&inherited_)<2) return;
+    workers_=inherited_;
+    for (int i=0;i<CPU_SETSIZE;++i) if (CPU_ISSET(i,&inherited_)) {
+      CPU_SET(i,&owner_);
+      CPU_CLR(i,&workers_);
+      break;
+    }
+    changed_=sched_setaffinity(0,sizeof(workers_),&workers_)==0;
+    std::cout<<"allowed_cpus="<<CPU_COUNT(&inherited_)<<" placement="<<changed_<<'\n';
+#else
+    (void)enabled;
+#endif
+  }
+  void enter() const {
+#if defined(__linux__)
+    if (changed_) require(!sched_setaffinity(0,sizeof(owner_),&owner_),"order placement");
+#endif
+  }
+  void leave() const {
+#if defined(__linux__)
+    if (changed_) require(!sched_setaffinity(0,sizeof(workers_),&workers_),"worker placement");
+#endif
+  }
+  ~Placement() {
+#if defined(__linux__)
+    if (changed_) (void)sched_setaffinity(0,sizeof(inherited_),&inherited_);
+#endif
+  }
+};
 U elapsed_ns() {
   return U(std::chrono::duration_cast<std::chrono::nanoseconds>(
       Clock::now().time_since_epoch()).count());
