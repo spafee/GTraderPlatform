@@ -5,9 +5,12 @@
 #include "counter_amend_native_load_v1.hpp"
 #include "../applications/continuous_sim/timing_v2.hpp"
 #include <gtrader/execution_projection/counter_routes_v1.hpp>
+#include <gtrader/execution_projection/counter_audit_v1.hpp>
+#include <gtrader/execution_projection/counter_checkpoint_v1.hpp>
 #include <cstdlib>
 #include <sys/resource.h>
 #include <variant>
+#include "counter_portfolio_oracle_v1.hpp"
 
 namespace {
 namespace api=gtrader::execution_projection::counter;
@@ -385,7 +388,7 @@ struct Workload {
     QuoteFeed feed(scenario,config,1,1);
     if (amendments) prepare_changes(*group,feed);
     placement.producer();
-    feed.publish(scenario.interval_us);
+    feed.publish(scenario.interval_us,placement.dedicated_feed());
     placement.enter();
     if (amendments) drive_changes(*group,feed);
     else drive(*group,feed);

@@ -154,9 +154,46 @@ void exercise(bool right_first) {
   partitions[1]=partitions[0];
   reject(turns,"partition");
 }
+void handoff() {
+  const ReplayScopeV1 next{1,7,13,9};
+  std::array a{Row{left,{1,1,7,30,1},1,0,10,4,{10,4,false}}};
+  std::array b{Row{right,{2,1,8,31,1,0,1},1,0,20,3,{20,7,false}}};
+  std::array c{Row{next,{3,1,7,30,2,0,1},1,0,5,2,{5,9,false}}};
+  std::array runs{Partition{next,{next,1,0},c},Partition{left,{left,1,0},a},
+                  Partition{right,{right,1,0},b}};
+  std::array plan{ReplayJoinTurnV1{1,ref(a[0])},ReplayJoinTurnV1{2,ref(b[0]),ref(a[0])},
+                  ReplayJoinTurnV1{3,ref(c[0]),ref(a[0])}};
+  std::array links{ReplayHandoffV1{left,next,1,3}};
+  Domain d;
+  Join good(runs,plan,links);
+  while (good.step(d)) {}
+  assert(good.complete() && d.applied==3 && d.state.net==9);
+  auto refuse=[&](std::span<const ReplayHandoffV1> log,std::string_view field) {
+    Domain untouched;
+    Join bad(runs,plan,log);
+    assert(bad.difference().field==field && !bad.step(untouched) && !untouched.applied);
+  };
+  refuse({},"handoff");
+  auto stale=links;
+  stale.front().successor.revision++;
+  refuse(stale,"handoff");
+  stale=links;
+  stale.front().through++;
+  refuse(stale,"handoff");
+  stale=links;
+  --stale.front().first_turn;
+  refuse(stale,"handoff_order");
+  c[0].event.producer_sequence=1;
+  refuse(links,"handoff_identity");
+  c[0].event.producer_sequence=2;
+  c[0].event.event_id=1;
+  plan[2].delivery=ref(c[0]);
+  refuse(links,"handoff_identity");
+}
 } // namespace
 
 int main() {
+  handoff();
   exercise(false);
   exercise(true);
 }

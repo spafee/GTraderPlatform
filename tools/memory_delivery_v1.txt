@@ -1,4 +1,5 @@
 CMakeLists.txt
+applications/continuous_sim/placement_v1.hpp
 applications/crossing/include/gtrader/crossing/crossing.hpp
 applications/crossing/src/crossing.cpp
 applications/ems/include/gtrader/ems/route_plan_v1.hpp
@@ -14,6 +15,7 @@ applications/execution_projection/include/gtrader/execution_projection/continuou
 applications/execution_projection/include/gtrader/execution_projection/counter_account_cut_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_amend_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_audit_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/counter_checkpoint_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_cut_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_evidence_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_gateway_v1.hpp
@@ -103,6 +105,7 @@ tests/counter_amend_v1_test.cpp
 tests/counter_audit_fixture_v1.hpp
 tests/counter_cold_takeover_v1.cpp
 tests/counter_cold_takeover_v1_test.py
+tests/counter_contention_v1_test.cpp
 tests/counter_cut_v1_test.cpp
 tests/counter_dense_recovery_v1_test.cpp
 tests/counter_guard_v1_test.cpp

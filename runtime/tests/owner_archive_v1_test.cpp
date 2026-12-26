@@ -28,6 +28,8 @@ struct Codec {
   }
 };
 
+struct Strict:Codec { static constexpr bool ordinal_envelope=true; };
+
 struct NoDecode:Codec {
   bool decode(std::span<const U>,U&,U&) const { std::abort(); }
 };
@@ -94,6 +96,18 @@ void exercise(const Path& path,bool overflow) {
   };
   auto rows=load(seal);
   assert(rows && rows->size()==129);
+  U seen=0;
+  ArchiveDiagnosticV1 scanned;
+  const auto scan=[&](U limit,U fail_at) {
+    seen=0;
+    return scan_ordinal_archive_v1<U,U>(path,scenario,seal,Codec{},limit,[&](const auto& row) {
+      assert(row.ordinal==++seen && row.expected==seen);
+      return seen!=fail_at;
+    },scanned);
+  };
+  assert(!scan(128,0) && !seen);
+  assert(!scan(129,65) && scanned.first.ordinal==65 && scanned.first.field=="transition");
+  assert(scan(129,0) && seen==129 && !scanned.first);
   for (U i=1;i<=129;++i) {
     const auto& row=rows->at(i-1);
     assert(row.ordinal==i && row.expected==i && row.source_ns==500-i);
@@ -175,6 +189,21 @@ void interrupted(const Path& dir) {
                                    fault==Time ? "owner_ns" : "producer_sequence"));
     }
   }
+}
+
+// A duplicate of row one in the next batch is legal in the general
+// redelivery format, but violates the stronger ordinal log contract.
+void strict_stream(const Path& path) {
+  Recorder recorder(scenario.scope,128);
+  for (U i=1;i<=64;++i) assert(publish(recorder,i,100+i));
+  assert(publish(recorder,1,165));
+  std::atomic<bool> stopped{true};
+  ArchiveDiagnosticV1 report;
+  std::thread worker([&] {
+    auto result=archive_owner_v1(path,scenario,recorder,stopped,Strict{},{},report);
+    assert(!result.seal && report.first.ordinal==65 && report.first.field=="identity");
+  });
+  worker.join();
 }
 
 void rejected_scope_preserves_queue(const Path& path) {
@@ -312,6 +341,7 @@ int main() {
   exercise(dir/"good",false);
   exercise(dir/"full",true);
   interrupted(dir);
+  strict_stream(dir/"wrong-id");
   rejected_scope_preserves_queue(dir/"retry");
   damaged(dir/"damaged");
   faults(dir);

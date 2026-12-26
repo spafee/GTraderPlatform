@@ -1,5 +1,6 @@
 #pragma once
 #include "policy_v2.hpp"
+#include "supervisor_v1.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <algorithm>
@@ -20,6 +21,7 @@ class TelemetryV2 final {
   using U=std::uint64_t;
   using Path=std::filesystem::path;
   using Config=execution_projection::BusinessGroupConfigV1;
+  using Supervisor=execution_projection::SupervisorV1;
   using Session=execution_projection::ContinuousTradingV1;
   using Fact=execution_projection::MemoryRouteFactV1;
   using Kind=execution_projection::MemoryRouteKindV1;
@@ -48,6 +50,7 @@ private:
     U switches{},failures{},warnings{},peak_backlog{},peak_pending{},peak_active{},peak_bytes{};
     U pending{},peak_queue{},elapsed_ns{};
     Totals totals{};
+    Supervisor::Counts alarm_events{};
   };
   using Payload=std::variant<Binding,Route,Revision,Funds,Position,Reject,Observation>;
   struct Record {
@@ -247,6 +250,9 @@ private:
        <<",\"failures\":"<<o.failures<<",\"warnings\":"<<o.warnings<<",\"refusals\":{";
     for (std::size_t i=0;i<reasons.size();++i)
       out<<(i ? "," : "")<<'"'<<reasons[i]<<"\":"<<t.rejects[i];
+    out<<"},\"alarm_events\":{";
+    for (std::size_t i=0;i<Supervisor::names.size();++i)
+      out<<(i ? "," : "")<<'"'<<Supervisor::names[i]<<"\":"<<o.alarm_events[i];
     out<<"},\"monitor\":";
     if (o.monitor) write_monitor(out,*o.monitor);
     else out<<"null";
@@ -370,9 +376,11 @@ public:
   void position(U account,U venue,U instrument,std::optional<std::int64_t> value) noexcept {
     send(Position{account,venue,instrument,value},generation_,day_);
   }
-  void sample(const Session::Monitor& m,U switches,U failures,U warnings) noexcept {
+  void sample(const Session::Monitor& m,U switches,U failures,U warnings,
+              Supervisor::Counts events={}) noexcept {
     auto& o=latest_;
     o.monitor=m;
+    o.alarm_events=events;
     o.switches=switches;
     o.failures=failures;
     o.warnings=warnings;

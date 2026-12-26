@@ -20,6 +20,7 @@ public:
     std::size_t query_rows{},fill_budget{};
     Offset offset{Offset::Open};
     Risk::Initial initial{};
+    CounterHistoryBudgetV1 history{};
   };
 private:
   struct Inventory {
@@ -61,6 +62,7 @@ private:
   std::vector<Inventory> inventory_;
   std::vector<std::size_t> book_;
   std::size_t active_{},retained_{};
+  U retired_through_{};
   std::map<U,unsigned char> stops_;
   CounterRoutesV1()=default;
   bool sessions(Segment& s) const {
@@ -71,18 +73,27 @@ private:
       const auto& scope=s.config.partitions[i].scope;
       keys[{b.vendor,scope.account_id,scope.venue_session_id}].push_back(i);
     }
+    const auto capacity=runtime::FixedIndexV1<11>::max_capacity();
     for (const auto& entry:keys) {
-      if (entry.second.size()==1) continue;
-      std::size_t total=0;
+      std::size_t total=0,refs=0;
+      CounterHistoryBudgetV1 budget{};
       for (auto i:entry.second) {
         const auto& p=s.config.partitions[i];
-        auto count=orders(p)*(2+p.correction_capacity)+routes_[i].fill_budget;
-        if (count>SIZE_MAX-total) return false;
-        total+=count;
+        const auto n=orders(p);
+        const auto& r=routes_[i];
+        if (!n || p.correction_capacity>(SIZE_MAX-r.fill_budget)/n) return false;
+        const auto fills=r.fill_budget+n*p.correction_capacity;
+        const auto h=r.history.resolve(r.binding.vendor,n,fills);
+        if (!h || h->amendments>capacity/3-budget.amendments ||
+            h->fix_statuses>capacity-budget.fix_statuses || fills+2*n>capacity-total) return false;
+        refs+=n;
+        budget.amendments+=h->amendments;
+        budget.fix_statuses+=h->fix_statuses;
+        total+=fills+2*n;
       }
+      if (entry.second.size()==1) continue;
       const bool fix=std::get<0>(entry.first)==Vendor::Fix;
-      if (fix && total>SIZE_MAX/4) return false;
-      auto ids=std::make_shared<CounterSessionIdsV1>(total,fix);
+      auto ids=std::make_shared<CounterSessionIdsV1>(total,fix,budget,refs);
       for (auto i:entry.second) s.ids[i]=ids;
     }
     return true;
@@ -105,7 +116,8 @@ private:
       const auto& s=b.scope;
       const auto n=orders(p);
       stops_.try_emplace(s.account_id,0);
-      if (!b.valid() || !route.query_rows || b.scope!=p.scope || b.reference!=p.reference ||
+      if (!b.valid() || !route.query_rows || route.query_rows>std::vector<Row>{}.max_size() ||
+          b.scope!=p.scope || b.reference!=p.reference ||
           !currencies.contains(s.account_id) || currencies.at(s.account_id)!=b.reference.currency ||
           !capabilities(b.vendor).supports(route.offset) || !p.strategy.lots || !n ||
           n>SIZE_MAX/p.strategy.lots || !streams.insert({s.producer_id,s.partition_key,s.epoch}).second ||
@@ -175,6 +187,7 @@ public:
   const Owner& owner() const { return *owner_; }
   void warm_next(std::size_t index) noexcept {
     if (std::this_thread::get_id()!=owner_thread_ || index>=routes_.size()) return;
+    if (capture_) capture_->warm_next();
     owner_->warm_next(index);
     const auto& adapter=segments_[active_]->adapters[index];
     if (adapter) adapter->warm_next();
@@ -203,7 +216,7 @@ private:
     return std::unique_ptr<ContinuousCounterV1<Protocol>>(new ContinuousCounterV1<Protocol>(
       owner_,std::move(r.binding),s->config.group.generation,orders(p),r.query_rows,
       r.fill_budget,p.strategy.lots,p.strategy.side,r.offset,s->risks[book_[index]],
-      orders(p)*p.correction_capacity));
+      orders(p)*p.correction_capacity,r.history));
   }
   template<class Protocol>
   ContinuousCounterV1<Protocol>* install(std::size_t index,U generation,Lease* lease) {
@@ -221,9 +234,10 @@ private:
     auto* adapter=spare ? dynamic_cast<ContinuousCounterV1<Protocol>*>(spare.get()) : nullptr;
     if (spare && !adapter) return nullptr;
     if (!adapter) {
-      auto created=build<Protocol>(s,index);
-      adapter=created.get();
-      spare=std::move(created);
+      try { spare=build<Protocol>(s,index); }
+      catch (const std::bad_alloc&) { return nullptr; }
+      catch (const std::length_error&) { return nullptr; }
+      adapter=static_cast<ContinuousCounterV1<Protocol>*>(spare.get());
     }
     adapter->segment_gate_=&s->gate;
     adapter->index_=index;
@@ -243,6 +257,9 @@ public:
     std::unique_ptr<Owner::Retirement> ticket_;
     std::vector<std::unique_ptr<Segment>> retired_;
     U first_{};
+    // Prepared from confirmed receipt keys and market marks only. These
+    // records describe one atomic replacement, never a new send permit.
+    std::vector<CounterEventV1> checkpoint_;
   public:
     // Cold worker. Destroy the ticket on that worker after publication.
     bool prepare(const MemorySettlementDeliveryV1& receipt,
@@ -252,16 +269,33 @@ public:
     }
     bool prepare(std::span<const MemorySettlementDeliveryV1* const> items,
                  std::span<const RollingAccountsV1::Mark> marks) {
-      return ticket_ && items.size()==retired_.size() &&
-          Owner::prepare_retirement(*ticket_,items,marks);
+      if (!ticket_ || items.size()!=retired_.size() ||
+          !Owner::prepare_retirement(*ticket_,items,marks)) return false;
+      if (checkpoint_.empty()) return true;
+      for (std::size_t i=0;i<items.size();++i) {
+        auto& row=checkpoint_[i];
+        const auto& key=items[i]->key();
+        row.request=key.consumer;
+        row.published=key.ordinal;
+        row.revision=key.scope.revision;
+      }
+      for (std::size_t i=items.size();i<checkpoint_.size();++i) {
+        auto& row=checkpoint_[i];
+        const auto mark=std::ranges::find_if(marks,[&](const auto& m){
+          return m.instrument.venue_id==row.scope.venue_id &&
+                 m.instrument.instrument_id==row.scope.instrument_id;
+        });
+        if (mark==marks.end()) return false;
+        row.ticks=mark->price_ticks;
+        row.request=items.front()->key().consumer;
+      }
+      return true;
     }
   };
   std::size_t retained() const { return segments_.size(); }
   std::unique_ptr<Retirement> capture_retirement(U generation) const {
-    // The optional native audit stream has no settlement checkpoint format.
-    // Never emit an unreplayable balance transition into that stream.
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
-        capture_ || !active_) return {};
+        evidence_lost() || !active_) return {};
     // If a late fill follows a successor fill the owner requires one
     // contiguous prefix and merges its fills by global execution order.
     for (std::size_t i=0;i<active_;++i) {
@@ -270,7 +304,46 @@ public:
       auto r=std::make_unique<Retirement>();
       r->first_=segments_.front()->config.group.generation;
       r->retired_.resize(i+1);
-      r->ticket_=owner_->capture_retirement(generation);
+      if (capture_) {
+        const auto count=i+1;
+        if (routes_.size()>SIZE_MAX-count) return {};
+        r->checkpoint_.resize(count+routes_.size());
+        U preceding=retired_through_;
+        for (U j=0;j<count;++j) {
+          const auto& c=segments_[j]->config;
+          auto& row=r->checkpoint_[j];
+          row.action=CounterActionV1::Receipt;
+          row.scope=c.partitions.front().scope;
+          row.vendor=routes_.front().binding.vendor;
+          row.segment=c.group.generation;
+          row.predecessor=preceding;
+          row.target=generation;
+          row.sequence=count;
+          preceding=row.segment;
+        }
+        for (U j=0;j<routes_.size();++j) {
+          const auto& b=routes_[j].binding;
+          auto& row=r->checkpoint_[count+j];
+          row.action=CounterActionV1::Retire;
+          row.scope=b.scope;
+          row.vendor=b.vendor;
+          row.route=j;
+          row.sequence=routes_.size();
+          row.target=generation;
+          counter_units_v1(row,b.reference);
+        }
+      }
+      // At most one counter per account/instrument and retained segment.
+      // Do not scan historical orders or trust a segment-level "done" flag.
+      std::vector<Owner::TerminalHold> confirmed;
+      for (std::size_t j=0;j<=i;++j) {
+        const auto& segment=*segments_[j];
+        for (const auto& risk:segment.risks)
+          if (risk->terminal_lots_)
+            confirmed.push_back({segment.config.group.generation,
+                                 risk->binding_.scope.account_id,risk->terminal_lots_});
+      }
+      r->ticket_=owner_->capture_terminal(generation,confirmed);
       if (!r->ticket_) return {};
       return r;
     }
@@ -290,7 +363,36 @@ public:
             return adapter && !adapter->settled_route();
           })) return false;
     }
-    if (!owner_->publish_retirement(*r.ticket_)) return false;
+    // Preflight the whole in-memory group. No other producer can consume
+    // these slots. A full queue leaves the prepared ticket retryable.
+    if (capture_) {
+      if (!capture_->can_checkpoint(r.checkpoint_.size())) return false;
+      for (U i=0;i<count;++i) {
+        const auto& row=r.checkpoint_[i];
+        if (!row.request || !row.published ||
+            row.published!=owner_->published(row.segment)) return false;
+      }
+    }
+    if (!owner_->publish_checked_retirement(*r.ticket_,bool(capture_))) return false;
+    if (capture_) {
+      const auto& c=segments_[active_]->config;
+      for (auto& row:r.checkpoint_) {
+        row.day=capture_->day;
+        if (row.action==CounterActionV1::Receipt) {
+          capture_->stage(row);
+          continue;
+        }
+        row.scope=c.partitions[row.route].scope;
+        row.segment=c.group.generation;
+        row.published=owner_->published(row.segment);
+        const auto available=owner_->settled().accounts().at(row.scope.account_id).available;
+        row.opening=available>0 ? U(available) : 0;
+        if (row.route+1==routes_.size())
+          capture_->append(*owner_,*segments_[active_]->risks[book_[row.route]],row,0);
+        else capture_->stage(row);
+      }
+      retired_through_=r.checkpoint_.back().target;
+    }
     for (std::size_t i=0;i<count;++i) {
       segments_[i]->gate.bound=false;
       r.retired_[i]=std::move(segments_[i]);
@@ -357,17 +459,16 @@ public:
   // Empty, disconnected protocol buffers only. A later owner login and
   // explicit permit are mandatory even when amendment storage was reserved.
   template<class Protocol>
-  bool stage(Prepared& next,std::size_t index,bool amendments=false) const {
+  bool stage(Prepared& next,std::size_t index,bool amendments=false) const try {
     if (runtime::HotPathIoScopeV1::active() || next.origin.lock()!=owner_ || !next.segment ||
         index>=routes_.size() || next.segment->staged[index] ||
         routes_[index].binding.vendor!=Protocol::vendor) return false;
     const auto n=orders(next.segment->config.partitions[index]);
-    if (amendments && n>SIZE_MAX/25) return false;
     auto adapter=build<Protocol>(next.segment.get(),index);
     if (amendments) adapter->prepare_amendments(n);
     next.segment->staged[index]=std::move(adapter);
     return true;
-  }
+  } catch (const std::bad_alloc&) { return false; }
   bool arm(Prepared& next) {
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
         next.origin.lock()!=owner_ || !next.segment || segments_.size()!=active_+1 ||

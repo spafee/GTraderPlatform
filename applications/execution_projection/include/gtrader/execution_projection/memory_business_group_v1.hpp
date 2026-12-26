@@ -107,6 +107,7 @@ class MemoryBusinessGroupV1 final {
   runtime::FixedIndexV1<1> pair_events_,pair_executions_,cancel_ids_;
   std::vector<Word> pairs_;
   runtime::FixedIndexV1<1> accounts_,orders_;
+  Word last_configured_order_{};
   runtime::FixedIndexV1<3> instruments_;
   std::vector<Word> reserved_;
   std::vector<std::int64_t> positions_;
