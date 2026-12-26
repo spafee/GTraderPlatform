@@ -80,7 +80,13 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
 ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
     std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
     ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker) {
+  return write_archive_v1(path,m,width,next,io,diagnostic,worker,ArchiveBatchV1::Standard);
+}
+ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
+    std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker,ArchiveBatchV1 limit) {
   if (HotPathIoScopeV1::active()) return {Status::Forbidden};
+  if (limit!=ArchiveBatchV1::Standard && limit!=ArchiveBatchV1::Burst) return {};
   if (!width || width>max_words || !m.valid() || path.empty() ||
       path.native().find('\0')!=std::string::npos) return {};
   File file{::open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};
@@ -94,7 +100,7 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
     batch.clear();
     const auto confirmed=count;
     auto result=ArchivePollV1::Empty;
-    for (unsigned n=0;n<64;++n) {
+    for (unsigned n=0;n<static_cast<unsigned>(limit);++n) {
       result=next(row,cut);
       if (result!=ArchivePollV1::Row) break;
       std::string_view violation;

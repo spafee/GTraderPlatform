@@ -102,14 +102,17 @@ struct MixedLoad {
   std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
                              Audit::Archive* saved=nullptr) const {
     require(std::filesystem::create_directory(dir),"settlement directory");
+    const auto begun=elapsed_ns();
     const auto tip=source.progress().published;
     const auto deadline=Clock::now()+60s;
     while (source.progress().local.confirmed<tip) {
       require(Clock::now()<deadline,"writer timeout");
       std::this_thread::sleep_for(1ms);
     }
+    const auto drained=elapsed_ns();
     auto copy=source.copy(dir/"copy");
     require(copy && copy->cut.attempted==tip,"copy seal");
+    const auto copied=elapsed_ns();
     auto independent=std::async(std::launch::async,[&]{return source.copy(dir/"origin");});
     R::BudgetPool pool(scene.memory());
     auto replay=source.verify(dir/"copy",*copy,tip,pool);
@@ -136,6 +139,7 @@ struct MixedLoad {
       orders.insert(orders.end(),peer.orders.begin(),peer.orders.end());
     }
     auto origin=independent.get();
+    const auto compared=elapsed_ns();
     require(origin && origin->cut.attempted==tip,"independent seal");
     R::Reconciliation proof{*origin,c.group.generation,c.partitions.front().scope.trading_day,
                             accounts,positions,orders,evidence};
@@ -154,6 +158,10 @@ struct MixedLoad {
                                                     funds.front().opening_balance),
             "per-market daily ledger");
     if (saved) *saved={dir/"copy",*copy,tip};
+    else std::cout<<"settlement_generation="<<c.group.generation<<" rows="<<tip
+                  <<" drain_ns="<<drained-begun<<" copy_ns="<<copied-drained
+                  <<" replay_and_origin_ns="<<compared-copied
+                  <<" reconciliation_ns="<<elapsed_ns()-compared<<std::endl;
     return item;
   }
   template<class F>
@@ -433,7 +441,9 @@ struct MixedLoad {
   }
 
   bool run(const Path& path,bool full,bool enforce) {
-    Placement placement(full);
+    // Keep execution and native journal writers runnable concurrently.
+    // A dedicated polling publisher must not wait for either writer.
+    Placement placement(full,2);
     const U journal_capacity=full ? 65536 : 16384;
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native");
     U checkpoint_at=0,peak_native_gap=0;
@@ -567,21 +577,42 @@ struct MixedLoad {
           require(!log->failed() && !group->evidence_lost(),"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
-        runtime::HotPathIoScopeV1 hot;
-        auto q=feed.tick(index);
-        q.venue=current.partitions[k].scope.venue_id;
-        q.trading_day=routes[k].binding.day(); q.trading_day.yyyymmdd=std::uint32_t(scene.trading_day(term));
-        auto& m=samples[index];
-        pending[i%window]=std::visit([&](auto& lane){return send(lane,q,term,m);},w.lanes[k]);
-        (*peers)[k].submit(current.partitions[k],term,q,m.order);
-        m.a=feed.record(index,m.b,m.c,m.d);
-        now=q.receive_time_ns;
-        if (i+1==window) {
-          const auto n=group->owner().status(0).value().active;
-          require(n==window,"mixed outstanding window");
-          peak_active=std::max(peak_active,n);
+        bool reporting=false;
+        try {
+          runtime::HotPathIoScopeV1 hot;
+          auto q=feed.tick(index);
+          q.venue=current.partitions[k].scope.venue_id;
+          q.trading_day=routes[k].binding.day(); q.trading_day.yyyymmdd=std::uint32_t(scene.trading_day(term));
+          auto& m=samples[index];
+          pending[i%window]=std::visit([&](auto& lane){return send(lane,q,term,m);},w.lanes[k]);
+          (*peers)[k].submit(current.partitions[k],term,q,m.order);
+          m.a=feed.record(index,m.b,m.c,m.d);
+          now=q.receive_time_ns;
+          if (i+1==window) {
+            const auto n=group->owner().status(0).value().active;
+            require(n==window,"mixed outstanding window");
+            peak_active=std::max(peak_active,n);
+          }
+          if (i+1>=window) {
+            reporting=true;
+            complete();
+          }
+        } catch (...) {
+          // Only inspect the cold snapshot after unwinding the hot path.
+          const auto snapshot=group->owner().monitor(0,scene.count());
+          const auto failed=reporting ? completed : i;
+          std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
+                   <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
+                   <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
+                   <<" native_attempted="<<log->cut().attempted
+                   <<" native_confirmed="<<log->progress().confirmed;
+          if (snapshot)
+            std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
+                     <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
+                     <<" failed_writers="<<snapshot->failed_writers;
+          std::cerr<<std::endl;
+          throw;
         }
-        if (i+1>=window) complete();
       }
       while (completed<scene.count()) {
         runtime::HotPathIoScopeV1 hot;

@@ -325,6 +325,40 @@ jobs:
           for vendor in IBKR CQG FIX CTP TAP; do
             grep -F "vendor=$vendor stage=AD n=40000 " "$results"
           done
+      - name: Repeat full counter workloads twice with independent pass criteria
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          result=0
+          for round in 1 2; do
+            for mode in normal amend mixed contention; do
+              args=()
+              program=build/gtrader_counter_routes_load_v1
+              if [[ "$mode" == contention ]]; then
+                program=build/gtrader_counter_contention_v1_test
+              elif [[ "$mode" != normal ]]; then
+                args=("--$mode")
+              fi
+              echo "repeat=$round workload=$mode"
+              results="$RUNNER_TEMP/$mode-$round"
+              "$program" "${args[@]}" --application-capacity | tee "$results" || result=1
+              grep -qF 'application_orders=200000 slots=500000' "$results" || result=1
+              grep -qF 'application_functional=passed performance=passed enforce_performance=1' "$results" || result=1
+              if [[ "$mode" == normal ]]; then
+                grep -qF 'counter_protocols=5 routes=5 samples=200000 slots=500000' "$results" || result=1
+                if grep -q '^amend_protocols=' "$results"; then result=1; fi
+              elif [[ "$mode" == amend ]]; then
+                grep -qF 'amend_protocols=5 routes=5 samples=200000 slots=500000 confirmed=200000 fills=200000' "$results" || result=1
+              elif [[ "$mode" == contention ]]; then
+                grep -qF 'counter_contention orders=200000 slots=500000' "$results" || result=1
+                grep -qF 'inflight_peak=1024 archive_gap_final=0 replay=matched' "$results" || result=1
+              else
+                grep -qF 'native_replay=matched' "$results" || result=1
+                grep -qF 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results" || result=1
+              fi
+            done
+          done
+          exit "$result"
       - name: Verify ten generations with simultaneous trading and settlement
         if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
         run: |

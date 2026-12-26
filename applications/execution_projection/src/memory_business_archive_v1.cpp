@@ -176,6 +176,10 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       };
       bool caught_up=false;
       U count=w.pins.size();
+      // A local immutable cut is already published in full. Amortize its
+      // syncs without changing the live confirmation window or relay frames.
+      const auto limit=through && !io.write ? runtime::ArchiveBatchV1::Burst
+                                           : runtime::ArchiveBatchV1::Standard;
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();
@@ -196,7 +200,7 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
             }
             render(out,cursor++);
             return Poll::Row;
-          },io,sink.diagnostic,&worker);
+          },io,sink.diagnostic,&worker,limit);
       if (!result.seal) { sink.result=result; return false; }
       compact();
       Record expected;

@@ -49,7 +49,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       worker.request_stop();
       ArchiveDiagnosticV1 diagnostic;
       // Link the exact SDK overload, including the progress cursor.
-      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker);
+      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker, ArchiveBatchV1::Burst);
       return queue.peek(0).value || !index.insert({1},0) || probe.seal.has_value();
     }
   ]=] GTRADER_INSTALLED_MEMORY_API)
@@ -65,7 +65,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with async archive progress, FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with ArchiveBatchV1::Burst, async archive progress, FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
@@ -179,6 +179,9 @@ if(NOT GTRADER_MEMORY_SIM_ONLY)
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_business_sim)
       add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
     endforeach()
+    add_executable(gtrader_placement_v1_test tests/placement_v1_test.cpp)
+    target_link_libraries(gtrader_placement_v1_test PRIVATE Threads::Threads)
+    add_test(NAME placement_v1 COMMAND gtrader_placement_v1_test)
     add_test(NAME continuous_sim COMMAND gtrader_continuous_sim --self-test)
   endif()
 endif()
