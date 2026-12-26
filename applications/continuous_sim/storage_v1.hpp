@@ -66,6 +66,7 @@ public:
 
   // Accidental corruption check over the exact encoded words read by the
   // confirmed consumer. Neither authentication nor an independent receipt.
+  static bool verify_receipt(const Path& dir,U expected) { return valid(dir,expected); }
   static U stamp(std::span<const U> words) {
     return extend(seed,words);
   }

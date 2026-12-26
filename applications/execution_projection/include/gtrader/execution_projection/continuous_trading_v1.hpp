@@ -48,7 +48,7 @@ public:
     friend class ContinuousTradingV1;
     std::unique_ptr<Group> group;
     Permit permit{};
-    std::vector<U> sequence;
+    std::shared_ptr<std::vector<U>> sequence;
   };
   // An opaque pin for the cold worker. No order entry through this handle.
   class Source {
@@ -86,6 +86,9 @@ public:
       std::size_t spins,bool warm=true) noexcept {
     return live_.back().group->poll_quote(binding,inbox,spins,warm);
   }
+  void warm_next(U binding) noexcept { live_.back().group->warm_next(binding); }
+  // Advisory only. Neither polls writers nor issues a reservation or grant.
+  [[nodiscard]] bool admission_room(U rows) const noexcept;
   [[nodiscard]] Step quote(U binding,const strategy_sim::NormalizedTopOfBookV1&,
       U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr);
   [[nodiscard]] Step submit(Handle,U now,Fact&);
@@ -156,13 +159,21 @@ public:
   bool rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
                U published_through,const std::filesystem::path& fresh);
   bool retry(U segment,const std::filesystem::path& fresh);
-  // Cold boundary. Only the oldest retired, fully settled segment may leave
-  // memory after independent finality and byte-exact history comparison.
+  // Transfer exclusive ownership of a ticket to the cold worker and back.
+  // Only capture and publish touch the owner. They never walk history, fills
+  // or FIFO layers. The caller retains the ticket for cold reclamation.
+  class Retirement;
+  [[nodiscard]] std::unique_ptr<Retirement> capture_retirement(U final_through) const;
+  [[nodiscard]] static bool prepare_retirement(Retirement&,
+      std::span<const MemorySettlementDeliveryV1* const>,std::span<const RollingAccountsV1::Mark>);
+  [[nodiscard]] bool publish_retirement(Retirement&);
+  // Synchronous convenience for offline, non-serving callers only.
   [[nodiscard]] bool retire(const MemorySettlementDeliveryV1&,U final_through,
                              std::span<const RollingAccountsV1::Mark>);
   [[nodiscard]] bool retire(std::span<const MemorySettlementDeliveryV1* const>,U final_through,
                              std::span<const RollingAccountsV1::Mark>);
-  [[nodiscard]] const RollingAccountsV1& settled() const noexcept { return book_; }
+  // Owner view valid until the next successful settlement publication.
+  [[nodiscard]] const RollingAccountsV1& settled() const noexcept { return *book_; }
 private:
   static std::unique_ptr<ContinuousTradingV1> bootstrap(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
@@ -170,7 +181,7 @@ private:
   struct Segment {
     std::shared_ptr<Group> group;
     Permit permit{};
-    std::vector<U> sequence;
+    std::shared_ptr<std::vector<U>> sequence;
     U sampled_rows{};
   };
   struct Capital {
@@ -178,28 +189,67 @@ private:
     U filled{},base_available{};
   };
   struct Position { U account,venue,instrument; std::int64_t carried; };
+  const std::thread::id owner_=std::this_thread::get_id();
   Limits limits_{};
   std::vector<Segment> live_;
   Segment next_;
   // Stopped writers remain charged until their final I/O finishes.
-  std::vector<std::shared_ptr<Group>> draining_;
+  struct Reclamation {};
+  struct Drain {
+    std::shared_ptr<Group> local;
+    std::weak_ptr<Reclamation> background;
+    U bytes;
+  };
+  std::vector<Drain> draining_;
   void collect();
   void drain(std::shared_ptr<Group>&);
   std::vector<Capital> capital_;
   std::vector<Position> positions_;
   std::vector<unsigned char> revoked_;
-  RollingAccountsV1 book_;
+  std::shared_ptr<const RollingAccountsV1> book_;
   U last_term_{},bytes_{},now_{},denials_{},sequence_{};
   std::shared_ptr<std::atomic<bool>> guard_;
   bool isolated_{},protecting_{};
   U last_ns_{},last_pending_{},last_active_{},last_oldest_{};
   bool protect();
   ContinuousTradingV1()=default;
+  ContinuousTradingV1(const ContinuousTradingV1&)=delete;
+  ContinuousTradingV1& operator=(const ContinuousTradingV1&)=delete;
   const Group& active() const { return *live_.back().group; }
   Group* find(U) const;
   bool tick(U);
   bool safe() const;
   Step record(Step);
   template<class Action> Step change(Handle,U,Action);
+};
+
+class ContinuousTradingV1::Retirement final {
+  friend class ContinuousTradingV1;
+  Retirement()=default;
+  Retirement(const Retirement&)=delete;
+  Retirement& operator=(const Retirement&)=delete;
+  struct Part {
+    std::weak_ptr<const Group::History> history;
+    U rows,fills;
+  };
+  struct Pin {
+    // Keep the segment charged until preparation has released these pins.
+    std::shared_ptr<const Group> group;
+    // Alias only the preallocated, immutable prefix, never vector metadata.
+    std::shared_ptr<const U[]> sequence;
+  };
+  // Destroyed last. Credits cannot be reused before the stopped writers
+  // have joined and the background worker has freed their segment storage.
+  std::shared_ptr<Reclamation> reclaim_;
+  std::vector<Segment> retired_;
+  std::vector<Part> parts_;
+  std::vector<Pin> pins_;
+  std::weak_ptr<const RollingAccountsV1> prior_;
+  std::shared_ptr<const RollingAccountsV1> replacement_;
+  std::vector<Position> positions_;
+  struct Adjustment { Replay::Funding terms; U deduct{},available{}; };
+  std::vector<Adjustment> adjustments_;
+  U consumer_{},last_fill_{};
+  bool attempted_{},published_{};
 };
 }

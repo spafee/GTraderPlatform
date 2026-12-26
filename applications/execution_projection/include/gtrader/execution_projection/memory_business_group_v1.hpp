@@ -385,6 +385,9 @@ public:
   // two adjacent lines. Corrections update the effective values in place.
   [[nodiscard]] std::optional<std::vector<settlement::SettlementExecutionLineV1>>
       settlement_lines() const;
+  // Continuous owner execution ids in settlement_lines order. Gaps can
+  // belong to overlapping generations. Callers must prove joint coverage.
+  [[nodiscard]] std::optional<std::vector<Word>> execution_sequence() const;
   // Immutable cold handoff. No spans into controller input and no dispatch,
   // journal or settlement acknowledgment authority are carried across.
   struct JointHandoff {

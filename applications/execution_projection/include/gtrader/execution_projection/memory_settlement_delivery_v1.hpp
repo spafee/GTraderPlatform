@@ -104,6 +104,6 @@ private:
   Word version_;
   std::vector<Replay::Funding> funding_;
   Status status_{Status::Ready};
-  bool busy_{};
+  bool busy_{},inspection_only_{};
 };
 }

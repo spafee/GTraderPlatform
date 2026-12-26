@@ -61,7 +61,7 @@ FencedCounterV1::Cut::Cut(const FencedCounterV1& end) noexcept
      quote_barrier(std::max(end.venue_.quote_barrier_,end.last_feed_ns_)),
      receiver_ns(end.venue_.receiver_ns_),orders(end.venue_.order_count_),facts(end.venue_.fact_count_),
      position(end.venue_.position_),reserved(end.venue_.reserved_),
-     isolated(end.isolated_),receiver_(end.receiver_) {}
+     isolated(end.isolated_),inspection_only(end.inspection_),receiver_(end.receiver_) {}
 
 std::optional<std::uint64_t> FencedCounterV1::active_reserved(const Channel& channel) noexcept {
   Turn turn(venue_);
@@ -87,6 +87,7 @@ bool FencedCounterV1::revoke(const Channel& prior) noexcept {
 
 std::optional<FencedCounterV1::Cut> FencedCounterV1::cut() noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
+  if (inspection_) return Cut(*this);
   Turn turn(venue_);
   if (!turn || !receiver_ || active_) return {};
   return Cut(*this);
@@ -97,11 +98,39 @@ FencedCounterV1::History::History(const FencedCounterV1& end) noexcept
 
 std::optional<FencedCounterV1::History> FencedCounterV1::history() noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
+  if (inspection_) return History(*this);
   Turn turn(venue_);
   if (!turn || !receiver_ || !term_ || active_ || isolated_ || venue_.gateway_) return {};
   // Pin the fixed allocation together with the cut. Only the cold caller
   // traverses its prefix, after releasing the turn to late reports.
   return History(*this);
+}
+
+std::unique_ptr<FencedCounterV1> FencedCounterV1::inspect_archive(
+    MemoryScopeV1 scope,Word limit,Word term,Word barrier,Word clock,
+    std::span<const Fact> facts) {
+  if (runtime::HotPathIoScopeV1::active() || !term || !barrier || !clock ||
+      clock<barrier || facts.empty()) return {};
+  const auto orders=std::ranges::count(facts,Kind::Submit,&Fact::kind);
+  if (!orders) return {};
+  auto result=std::make_unique<FencedCounterV1>(scope,limit,orders,facts.size());
+  if (!result->receiver_) return {};
+  auto& venue=result->venue_;
+  // All entry points that can change live state require an Open turn.
+  // Build the detached evidence privately, without installing a channel.
+  venue.state_.store(SimulatedCounterV1::State::Fenced);
+  result->inspection_=true;
+  result->term_=term;
+  venue.quote_barrier_=barrier;
+  venue.receiver_ns_=clock;
+  for (const auto& fact:facts) {
+    if (fact.kind==Kind::Submit) {
+      if (fact.quote_sequence<=result->last_quote_) return {};
+      result->last_quote_=fact.quote_sequence;
+    }
+    if (result->append(fact)!=Dispatch::Applied) return {};
+  }
+  return result;
 }
 
 std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
