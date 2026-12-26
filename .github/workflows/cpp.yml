@@ -297,12 +297,14 @@ jobs:
             gtrader_counter_routes_load_v1 gtrader_five_counters_v1_test \
             gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
             gtrader_CTP_offline_test gtrader_TAP_offline_test \
+            gtrader_counter_account_cut_v1_test gtrader_counter_amend_v1_test \
+            gtrader_fix_amend_v1_test gtrader_fix_amend_route_v1_test gtrader_native_amend_v1_test \
             gtrader_counter_cut_v1_test gtrader_counter_replay_v1_test \
             gtrader_counter_guard_v1_test gtrader_counter_journal_v1_test
       - name: Verify counter protocols, ownership, close risk and replay
         run: |
           ctest --test-dir build -V --no-tests=error \
-            -R '^(counter_routes_load_v1|five_counters_v1|CTP_offline|TAP_offline|counter_(shared_close|rotation|cut|guard|journal|replay)_v1)$'
+            -R '^(counter_routes_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
       - name: Measure the five offline counter protocols with independent input
         run: |
           set -o pipefail

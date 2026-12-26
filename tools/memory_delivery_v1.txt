@@ -11,6 +11,8 @@ applications/execution_ingress/src/trade_report_message_v1.cpp
 applications/execution_projection/include/gtrader/execution_projection/async_memory_writer_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/continuous_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/continuous_trading_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/counter_account_cut_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/counter_amend_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_audit_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_cut_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_evidence_v1.hpp
@@ -95,7 +97,9 @@ schemas/include/gtrader/contracts/market_reference_v1.hpp
 tests/async_memory_writer_v1_test.cpp
 tests/compact_quote_history_v1_test.cpp
 tests/continuous_trading_v1_test.cpp
+tests/counter_account_cut_v1_test.cpp
 tests/counter_allocation_takeover_v1_test.py
+tests/counter_amend_v1_test.cpp
 tests/counter_audit_fixture_v1.hpp
 tests/counter_cold_takeover_v1.cpp
 tests/counter_cold_takeover_v1_test.py
@@ -123,6 +127,8 @@ tests/cqg_counter_v1_test.cpp
 tests/cqg_protocol_fixture_v1.hpp
 tests/daily_soak_guard_test.py
 tests/fenced_counter_v1_test.cpp
+tests/fix_amend_route_v1_test.cpp
+tests/fix_amend_v1_test.cpp
 tests/fix_counter_v1_test.cpp
 tests/fix_frame_v1_test.cpp
 tests/fix_query_v1_test.cpp
@@ -152,6 +158,7 @@ tests/memory_sidecar_flow_v1_test.cpp
 tests/memory_sidecar_v1_test.cpp
 tests/memory_slot_handoff_v1_test.cpp
 tests/memory_thread_io.hpp
+tests/native_amend_v1_test.cpp
 tests/offline_order_v1_test.cpp
 tests/protected_backlog_v1_test.cpp
 tests/quote_capacity_v1_test.cpp

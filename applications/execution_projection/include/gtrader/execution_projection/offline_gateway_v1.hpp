@@ -1,5 +1,6 @@
 #pragma once
 #include <gtrader/execution_projection/counter_gateway_v1.hpp>
+#include <gtrader/execution_projection/counter_amend_v1.hpp>
 #include <gtrader/execution_projection/offline_order_v1.hpp>
 #include <gtrader/runtime/fixed_index_v1.hpp>
 #include <gtrader/execution_projection/counter_native_events_v1.hpp>
@@ -31,7 +32,12 @@ class OfflineGatewayV1 final:public ICounterGateway {
     using OfflineOrderV1::begin;
     using OfflineOrderV1::cancel_id;
     std::optional<NativeActionError> submit_error,cancel_error;
-    bool rejected{};
+    bool rejected{},completed{};
+    const Id& reference() const { return acknowledged() ? accepted.reference : request.reference; }
+    U lots() const { return acknowledged() ? accepted.lots : request.command.lots; }
+    Amount limit() const {
+      return acknowledged() ? accepted.limit_ticks : request.command.plan.limit_price_ticks;
+    }
     std::optional<Order> deferred;
     using OfflineOrderV1::acknowledged;
     using OfflineOrderV1::revise;
@@ -39,8 +45,8 @@ class OfflineGatewayV1 final:public ICounterGateway {
     using OfflineOrderV1::fill_ticks;
     using OfflineOrderV1::matched;
     offline::Update observe(const Order& r,offline::Stamp stamp) {
-      if ((r.cancel_id && r.cancel_id!=cancel_id()) || r.lots!=order_.lots || r.side!=order_.plan.side ||
-          r.limit_ticks!=order_.plan.limit_price_ticks || r.offset!=request.offset ||
+      if (r.native_system!=accepted.native_system || (r.cancel_id && r.cancel_id!=cancel_id()) || r.lots!=lots() || r.side!=order_.plan.side ||
+          r.limit_ticks!=limit() || r.offset!=request.offset || r.reference!=reference() ||
           r.filled>r.lots || (accepted.system && (r.system!=accepted.system ||
           r.server!=accepted.server))) return freeze();
       if (rejected && (r.state!=State::Rejected || r.system!=accepted.system ||
@@ -54,7 +60,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
       }
       switch (r.state) {
         case State::Pending:
-          if (accepted.state==State::Working || r.filled || matched()) return freeze();
+          if (acknowledged() || r.filled || matched()) return freeze();
           if (r.system) accepted=r;
           return {offline::Result::Pending};
         case State::Rejected:
@@ -92,6 +98,12 @@ class OfflineGatewayV1 final:public ICounterGateway {
   runtime::FixedIndexV1<7> references_;
   runtime::FixedIndexV1<11> systems_;
   offline::ExecutionLedgerV1 executions_;
+  std::unique_ptr<CounterAmendBookV1> amendments_;
+  bool pending(std::size_t n) const { return amendments_ && amendments_->pending(n); }
+  std::optional<std::size_t> resolve(const Id& ref) const {
+    auto i=references_.find(key<7>(ref.view()));
+    return i || !amendments_ ? i : amendments_->resolve(ref);
+  }
   Restriction restriction_{};
   U issuer_{};
   std::optional<Instrument> instrument_;
@@ -154,7 +166,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
     if (sequence_==UINT64_MAX || next_event_==UINT64_MAX) return isolate();
     const auto& s=slot.request;
     applying_=true;
-    const bool ok=sink_.apply({s.ticket,binding_.scope,update.fact,s.reference,
+    const bool ok=sink_.apply({s.ticket,binding_.scope,update.fact,slot.reference(),
                                slot.accepted.system,execution,slot.accepted.server,s.offset});
     applying_=false;
     if (!ok || !servicing()) return isolate();
@@ -229,6 +241,11 @@ public:
   bool activate(const Permit& grant) override {
     if (stage_!=Stage::Synchronizing || halted_ || querying_ || !grant.exclusive || grant.scope!=binding_.scope ||
         grant.connection!=connection_ || !grant.segment || !grant.first_event) return false;
+    if (grant.atomic_amend) {
+      if constexpr (!requires { protocol_.amend(binding_,AmendCommand{}); }) return false;
+      if (!capabilities(binding_.vendor).amend || capacity_>SIZE_MAX/25) return false;
+      amendments_=std::make_unique<CounterAmendBookV1>(capacity_);
+    }
     issuer_=next_ticket_issuer();
     if (!issuer_) return fail();
     segment_=grant.segment;
@@ -366,9 +383,9 @@ private:
     const auto& slot=slots_[*index];
     const auto& order=slot.accepted;
     if (slot.request.ticket!=t || !slot.acknowledged() || slot.frozen() ||
-        !order.system || order.reference!=slot.request.reference ||
+        !order.system || pending(*index) || slot.completed ||
         systems_.find(key<11>(order.system.view(),order.server))!=index ||
-        slot.matched()>=slot.request.command.lots) return {};
+        slot.matched()>=slot.lots()) return {};
     // Exact retries reach the owner's replay check, never another withdraw.
     const auto prior=cancels_.find({id});
     if (slot.cancel_id()) return slot.cancel_id()==id && prior==index ? index : std::nullopt;
@@ -380,11 +397,16 @@ private:
   bool can_cancel(Ticket t,U id) const { return cancel_slot(t,id).has_value(); }
   bool revise(Ticket t,Text id,U next) {
     auto index=tickets_.find({t.order});
-    return index && owns(t) && slots_[*index].revise(id,next);
+    if (!index || !owns(t)) return false;
+    auto& slot=slots_[*index];
+    if (!slot.revise(id,next) || slot.matched()>slot.lots()) return false;
+    slot.completed|=slot.matched()==slot.lots();
+    return true;
   }
   bool submitted(Ticket ticket) const { return tickets_.find({ticket.order}).has_value(); }
   bool unused(const Id& ref) const {
-    return ref && ref.view().size()<=50 && !references_.find(key<7>(ref.view()));
+    return ref && ref.view().size()<=50 && !resolve(ref) &&
+        (!amendments_ || !amendments_->reserved(ref));
   }
   // Both entry points preflight ticket and reference uniqueness on the
   // same single-owner turn. No callback may interleave with admission.
@@ -421,11 +443,11 @@ public:
     if (!servicing() || applying_ || e.vendor!=binding_.vendor || e.scope!=binding_.scope ||
         e.account!=binding_.investor || e.connection!=connection_ || !e.error ||
         !e.reference || e.reference.view().size()>50 || !e.request_id) return isolate();
-    const auto index=references_.find(key<7>(e.reference.view()));
+    const auto index=resolve(e.reference);
     if (!index) return isolate();
     auto& slot=slots_[*index];
     const bool submit=e.kind==MemoryRouteKindV1::Submit;
-    if ((!submit && e.kind!=MemoryRouteKindV1::CancelRequest) ||
+    if (e.reference!=slot.reference() || (!submit && e.kind!=MemoryRouteKindV1::CancelRequest) ||
         (submit ? slot.request.command.event_id : slot.cancel_id())!=e.request_id)
       return isolate();
     auto& prior=submit ? slot.submit_error : slot.cancel_error;
@@ -446,11 +468,12 @@ public:
     if (!r || !r->reference || r->reference.view().size()>50 || r->system.view().size()>80)
       return isolate();
     sink_.notice(*r);
-    auto index=references_.find(key<7>(r->reference.view()));
+    auto index=resolve(r->reference);
     if (!index) return isolate();
-    if (r->report_id && !executions_.status(r->report_id.view(),
-        capacity_*std::size_t(r->state)+*index)) return isolate();
+    if (r->report_id && (!sink_.status_id(r->report_id,slots_[*index].request.ticket.order) ||
+        !executions_.status(r->report_id.view(),capacity_*std::size_t(r->state)+*index))) return isolate();
     if (r->system) {
+      if (amendments_ && amendments_->known_system(r->system)) return isolate();
       auto k=key<11>(r->system.view(),r->server);
       const auto previous=systems_.find(k);
       if (previous ? *previous!=*index : !systems_.insert(k,*index)) return isolate();
@@ -464,7 +487,7 @@ public:
       if (i->reference && i->reference==r->reference &&
           (i->system!=r->system || i->server!=r->server)) return isolate();
       if (i->system!=r->system || i->server!=r->server) { ++i; continue; }
-      if (post_trade(slot,*i)==Outcome::Frozen) return Outcome::Frozen;
+      if (post_trade(*index,*i)==Outcome::Frozen) return Outcome::Frozen;
       i=early_.erase(i);
     }
     return outcome;
@@ -478,7 +501,7 @@ public:
     const auto index=systems_.find(key<11>(r->system.view(),r->server));
     if (!index || !slots_[*index].acknowledged()) {
       if (!used_ || (r->reference && (r->reference.view().size()>50 ||
-          !references_.find(key<7>(r->reference.view()))))) return isolate();
+          !resolve(r->reference)))) return isolate();
       for (const auto& old:early_) {
         if (old.execution==r->execution) return old==*r ? Outcome::Duplicate : isolate();
       }
@@ -487,19 +510,30 @@ public:
       restrict_new(Restriction::UnmatchedReport);
       return Outcome::Pending;
     }
-    return post_trade(slots_[*index],*r);
+    return post_trade(*index,*r);
   }
 private:
-  Outcome post_trade(Slot& slot,const Trade& trade) {
+  Outcome post_trade(std::size_t n,const Trade& trade) {
+    auto& slot=slots_[n];
     const auto* r=&trade;
-    if ((r->reference && slot.request.reference!=r->reference) ||
-        r->side!=slot.request.command.plan.side || r->offset!=slot.request.offset)
+    if (r->side!=slot.request.command.plan.side || r->offset!=slot.request.offset)
       return isolate();
-    if (r->terms && (!r->terms->cumulative || r->terms->original!=slot.request.command.lots ||
-        r->terms->limit!=slot.request.command.plan.limit_price_ticks)) return isolate();
+    const auto* previous=executions_.find(r->execution.view());
+    const auto version=previous ? previous->amendment : amendments_ ? amendments_->version(n) : 0;
+    const auto* change=version ? &amendments_->terms(version) : nullptr;
+    const auto& reference=change ? change->reference : slot.request.reference;
+    const U total=change ? change->lots : slot.request.command.lots;
+    const auto limit=change ? change->limit_ticks : slot.request.command.plan.limit_price_ticks;
+    if ((version ? amendments_->native_system(version)!=r->native_system : bool(r->native_system)) ||
+        (r->reference && reference!=r->reference) ||
+        (r->terms && (!r->terms->cumulative || r->terms->original!=total ||
+                      r->terms->limit!=limit)) ||
+        (!previous && (slot.matched()>total || r->lots>total-slot.matched() ||
+            !contracts::within_positive_limit_v1(r->side,limit,r->price_ticks)))) return isolate();
     const auto result=apply(slot,slot.fill_ticks(r->system.view(),r->execution.view(),r->lots,
-                 r->price_ticks,{sequence_,next_event_},r->terms ? r->terms->cumulative : 0),
+                 r->price_ticks,{sequence_,next_event_},r->terms ? r->terms->cumulative : 0,version),
                  r->execution);
+    if (result==Outcome::Applied) slot.completed|=slot.matched()==slot.lots();
     if (result!=Outcome::Applied || !slot.deferred || slot.matched()<slot.deferred->filled)
       return result;
     auto status=*slot.deferred;

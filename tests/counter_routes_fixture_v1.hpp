@@ -94,7 +94,7 @@ template<class F> struct RouteFixtureV1 {
     for (auto i=prefix.size()+6;i>prefix.size();seq/=10) digits[--i]=char('0'+seq%10);
     return Id(Text(digits,prefix.size()+6));
   }
-  bool start(Bridge& g,const Binding& b,U segment,U conn,U first_event) {
+  bool start(Bridge& g,const Binding& b,U segment,U conn,U first_event,bool atomic_amend=false) {
     connection=conn;
     account=b.investor;
     if (!g.connect(conn)) return false;
@@ -114,7 +114,7 @@ template<class F> struct RouteFixtureV1 {
     }
     auto rows=g.rows(r);
     return rows && rows->size()==1 && std::get<Instrument>(rows->front()).tradable &&
-           g.activate({b.scope,segment,conn,first_event,true}) && g.subscribe();
+           g.activate({b.scope,segment,conn,first_event,true,atomic_amend}) && g.subscribe();
   }
   BusinessStepV1 depth(Bridge& g,Clock c,U evaluated,U now,Ticket& t) const {
     if constexpr (vendor==Vendor::Fix) {

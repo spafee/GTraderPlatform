@@ -330,6 +330,22 @@ Step Session::submit(Handle h,U now,Fact& out) {
   return record(g->submit(*lane,now,out));
 }
 
+bool Session::authorize_amend(Handle h,const MemoryScopeV1& scope,U filled,U total,
+                              std::int64_t limit,U now) {
+  if (!tick(now) || !safe() || protect() || (next_.group && now>=next_.permit.valid_from_ns) ||
+      now<live_.back().permit.valid_from_ns) return false;
+  auto* g=find(h.segment);
+  if (g!=&active() || g->recovered_ || g->reports_only_) return false;
+  auto lane=g->find_order(h.order);
+  if (!lane || !g->active_slot(*lane)) return false;
+  const auto& p=*g->lanes_[*lane];
+  const auto& v=p.view;
+  return p.cfg.scope==scope && !revoked_[p.root] && exposure(scope.account_id) &&
+      v.sent && v.accepted && !v.cancel_id && !v.rejected && !v.cancelled && !v.revoked &&
+      v.external==filled && total>filled && total<=p.plan.lots &&
+      contracts::within_positive_limit_v1(p.plan.side,p.plan.limit_price_ticks,limit);
+}
+
 template<class Action>
 Step Session::change(Handle h,U now,Action action) {
   if (!tick(now)) return Step::Refused;

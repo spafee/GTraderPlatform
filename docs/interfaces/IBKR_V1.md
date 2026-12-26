@@ -9,8 +9,9 @@
 | 已连接、managedAccounts、nextValidId | 每个实例绑定单个正 clientId、一个受管账户和已解析的 FUT 合约。上游独立提供交易日、用户、空仓起点、单向开仓策略及独占许可。模拟用户与交易日不由 TWS 自动推导。重新连接不能恢复发送权。 |
 | reqContractDetails | 校验 conId、localSymbol、symbol、exchange、currency、minTick 和 multiplier。本场景要求固定最小价位、明确可交易状态。拒绝连续期货、组合及模糊合约。 |
 | tickByTickBidAsk | 同一订阅号的完整买卖一档快照。拒绝旧订阅、空量、价格越界和异常标志。 |
-| placeOrder、cancelOrder | 仅支持正价、整手、DAY、LMT。把十进制 orderRef 解析为本客户的 orderId，保留原串及前导零，要求不低于 nextValidId 且严格递增。撤单按原 orderId 定位，不用 permId 代替。 |
-| openOrder、orderStatus | 状态与已匹配的原始条款共同输入。以账户、clientId、orderId、orderRef、permId 和合约校验身份。只有同时得到明确的逐单拒绝信息时才把 Inactive 视为拒单。累计成交不生成逐笔成交。 |
+| placeOrder、cancelOrder | 仅支持正价、整手、DAY、LMT。把十进制 orderRef 解析为本客户的 orderId，保留原串及前导零。新单编号不低于 nextValidId 且严格递增。撤单按原 orderId 定位，不用 permId 代替。 |
+| [改单](NATIVE_AMEND_V1.md) | 用原账户、合约、clientId、orderId 和 orderRef 构造一条 placeOrder，保留方向和有效期。新总手数包含已成部分。具体规则见 [IBKR Modifying Orders](https://www.interactivebrokers.com/docs/tws-api/doc/orders/modify-order)。 |
+| openOrder、orderStatus | 状态和已配对的同一版本委托条款共同输入。以账户、clientId、orderId、orderRef、permId 和合约校验身份。只有同时得到明确的逐单拒绝信息时才把 Inactive 视为拒单。改单拒绝仅接受已确证关联的[错误 105](https://www.interactivebrokers.com/docs/tws-api/doc/error/codes)及原单仍有效的独立证据。累计成交不生成逐笔成交。 |
 | execDetails | BOT 与 SLD 分别表示买与卖。保留完整 execId。只接受本模型中的单腿初始版本和用例专用纯数字编号，更正、强平、组合或冲突保持冻结，待独立查证。 |
 | reqPositions | 有符号净仓转为方向和绝对手数。无今昨仓和冻结明细时保持缺失。空查询与尚未收到 positionEnd 分开。 |
 | reqAccountSummary | 仅读取已绑定币种的 AvailableFunds，按十进制文本准确转成最小货币单位。不可推断余额、净清算价值、购买力和可开手数。 |

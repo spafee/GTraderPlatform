@@ -43,29 +43,42 @@ class FixProtocol final:private fix::Session {
     return !p.error && p.request==request_ && request_.kind==expected &&
         inbound(v,type) && echo(v.get(tag),request_.id);
   }
-  static std::optional<Order> report(const Binding& b,const View& v,bool snapshot) {
+  struct Terms {
+    Side side;
+    Amount price;
+    U lots,done,left;
+  };
+  // Status and replace reports describe the whole order chain, never a
+  // fill. A matching cumulative quantity is not evidence of a new trade.
+  static std::optional<Terms> terms(const Binding& b,const View& v) {
     auto dir=direction(v.get(54));
     auto px=fix::price(b,v.get(44));
     auto qty=fix::number(v.get(38)),done=fix::number(v.get(14)),left=fix::number(v.get(151));
     auto avg=fix::scaled(v.get(6),9);
-    Text exec=v.get(150),status=v.get(39);
     if (!symbol(b,v) || !account(b,v) || fix::number(v.get(75))!=b.scope.trading_day ||
         v.get(40)!="2" || v.get(59)!="0" || v.get(77)!="O" || !id(v.get(17)) ||
         !dir || !px || !qty || !*qty || *qty>INT32_MAX || !done || *done>*qty || !left ||
-        !avg || (*done ? *avg<=0 : *avg!=0) || (snapshot ? exec!="I" : exec!=status) ||
-        v.count(32) || v.count(31) || v.count(19)) return {};
+        !avg || (*done ? *avg<=0 : *avg!=0) || v.count(32) || v.count(31) || v.count(19))
+      return {};
+    return Terms{*dir,*px,*qty,*done,*left};
+  }
+  static std::optional<Order> report(const Binding& b,const View& v,bool snapshot) {
+    auto t=terms(b,v);
+    Text exec=v.get(150),status=v.get(39);
+    if (!t || (snapshot ? exec!="I" : exec!=status)) return {};
+    const auto [dir,px,qty,done,left]=*t;
     State state{};
-    if (status=="A" && !*done) state=State::Pending;
-    else if (status=="0" && !*done) state=State::Working;
-    else if (status=="6" && *done<*qty) state=State::CancelPending;
-    else if (status=="4" && *done<*qty) state=State::Cancelled;
-    else if (status=="8" && !*done) state=State::Rejected;
-    else if (snapshot && status=="1" && *done && *done<*qty) state=State::Partial;
-    else if (snapshot && status=="2" && *done==*qty) state=State::Filled;
+    if (status=="A" && !done) state=State::Pending;
+    else if (status=="0" && !done) state=State::Working;
+    else if (status=="6" && done<qty) state=State::CancelPending;
+    else if (status=="4" && done<qty) state=State::Cancelled;
+    else if (status=="8" && !done) state=State::Rejected;
+    else if (snapshot && status=="1" && done && done<qty) state=State::Partial;
+    else if (snapshot && status=="2" && done==qty) state=State::Filled;
     else return {};
     const bool cancel=state==State::Cancelled || state==State::CancelPending;
     const bool closed=state==State::Cancelled || state==State::Rejected;
-    if (*left!=(closed ? 0 : *qty-*done)) return {};
+    if (left!=(closed ? 0 : qty-done)) return {};
     Text ref=v.get(11);
     U cancellation{};
     if (cancel) {
@@ -78,8 +91,35 @@ class FixProtocol final:private fix::Session {
     if (!reference(ref) || sys.empty()) return {};
     if (sys=="NONE" && (state==State::Pending || state==State::Rejected)) sys={};
     else if (!id(sys)) return {};
-    return Order{Id(ref),Id(sys),0,*dir,Offset::Open,state,*px,*qty,*done,
+    return Order{Id(ref),Id(sys),0,dir,Offset::Open,state,px,qty,done,
                  0,0,status.front(),exec.front(),cancellation,Id(v.get(17))};
+  }
+  // Do not accept a mix of rejection, execution, fill or query fields
+  // as proof of a replacement. Extensions require a new peer profile.
+  static bool amend_fields(const View& v,Text type) {
+    if (type!="8" && type!="9") return false;
+    for (std::size_t i=0;i<v.size();++i) {
+      switch (v.at(i).tag) {
+        case 8: case 9: case 35: case 49: case 56: case 34: case 52: case 10:
+        case 1: case 37: case 11: case 41: case 39: case 58: case 60: break;
+        case 434: case 102:
+          if (type!="9") return false;
+          break;
+        case 17: case 150: case 55: case 167: case 207: case 54: case 77: case 38:
+        case 40: case 44: case 59: case 15: case 75: case 14: case 151: case 6:
+          if (type!="8") return false;
+          break;
+        default: return false;
+      }
+    }
+    return true;
+  }
+  static std::optional<int> replace_rejection(const View& v) {
+    if (v.get(434)!="2" || (v.get(39)!="0" && v.get(39)!="1")) return {};
+    auto reason=fix::number(v.get(102));
+    if (!reason || (*reason!=0 && *reason!=2 && *reason!=3 && *reason!=5 &&
+                    *reason!=6 && *reason!=99)) return {};
+    return *reason ? int(*reason) : -1; // 0 is FIX Too Late, not success.
   }
 
 public:
@@ -92,6 +132,7 @@ public:
   using Session::expected_inbound;
   struct Depth { Text bytes; };
   struct NativeOrder { Text bytes; };
+  struct NativeAmend { Text bytes; };
   struct NativeTrade { Text bytes; };
   struct NativeInstrument { Text bytes; };
   struct NativeFunds { Text bytes; };
@@ -177,13 +218,53 @@ public:
     if (c.command.kind!=MemoryRouteKindV1::CancelRequest ||
         !valid_memory_route_fact_v1(c.command,b.scope,0,0) ||
         !reference(o.reference.view()) || !id(o.system.view()) ||
-        o.side!=c.command.plan.side || o.lots!=c.command.plan.lots) return false;
+        o.side!=c.command.plan.side || !o.lots || o.lots>c.command.plan.lots ||
+        o.lots>INT32_MAX || o.offset!=Offset::Open) return false;
     return build("F",[&](Frame& f,Text now) {
       return f.add(41,o.reference.view()) && f.add(37,o.system.view()) &&
         fix::add(f,11,c.command.cancel_request_id,"C") && f.add(1,b.investor.view()) &&
         instrument(b,f) && f.add(54,o.side==Side::Buy ? "1" : "2") &&
         f.add(60,now) && fix::add(f,38,o.lots);
     });
+  }
+  bool amend(const Binding& b,const AmendCommand& c) {
+    const auto& o=c.current;
+    if (!valid_amend_command(c) || o.offset!=Offset::Open || o.server ||
+        !valid_reference(o.reference) || !valid_reference(c.reference) ||
+        c.reference==o.reference || !id(o.system.view()) || o.lots>INT32_MAX ||
+        o.limit_ticks>1'000'000'000) return false;
+    return build("G",[&](Frame& f,Text now) {
+      return f.add(41,o.reference.view()) && f.add(37,o.system.view()) &&
+             f.add(11,c.reference.view()) && f.add(1,b.investor.view()) && instrument(b,f) &&
+             f.add(54,o.side==Side::Buy ? "1" : "2") && f.add(60,now) &&
+             fix::add(f,38,c.lots) && f.add(40,"2") && fix::add_price(f,b,c.limit_ticks) &&
+             f.add(15,b.reference.currency.code) && f.add(59,"0") && f.add(77,"O");
+    });
+  }
+  std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& row) {
+    View v(row.bytes);
+    const Text type=v.get(35),prev=v.get(41),next=v.get(11),system=v.get(37);
+    if (!inbound(v,type) || !amend_fields(v,type) ||
+        !reference(prev) || !reference(next) || prev==next ||
+        !id(system) || v.get(1)!=b.investor.view() ||
+        (v.count(60) && !fix::timestamp(v.get(60)))) return {};
+    // ClOrdID is a string. The gateway joins the exact old/new pair,
+    // OrderID and connection to the pending command, never parses an ID.
+    if (type=="9") {
+      auto reason=replace_rejection(v);
+      if (!reason) return {};
+      AmendReport r{0,Id(prev),Id(next),Id(system),0,AmendState::Rejected,0,0,0,*reason};
+      r.partial=v.get(39)=="1";
+      return r;
+    }
+    auto t=terms(b,v);
+    if (!t || !t->left || t->left!=t->lots-t->done) return {};
+    const bool pending=v.get(150)=="E" && v.get(39)=="E";
+    const bool accepted=v.get(150)=="5" && v.get(39)==(t->done ? "1" : "0");
+    if (!pending && !accepted) return {};
+    return AmendReport{0,Id(prev),Id(next),Id(system),0,
+        pending ? AmendState::Pending : AmendState::Accepted,
+        t->lots,t->done,t->price,0,Id(v.get(17)),t->side,Offset::Open};
   }
 
   std::optional<Book> decode(const Binding& b,const Depth& d) {
@@ -214,7 +295,7 @@ public:
     if (!inbound(v,"8") || v.count(584) || v.count(790) || !symbol(b,v) || !account(b,v) ||
         v.get(150)!="F" || v.get(40)!="2" || v.get(59)!="0" || v.get(77)!="O" ||
         !reference(v.get(11)) || !id(v.get(37)) || !id(v.get(17)) ||
-        fix::number(v.get(75))!=b.scope.trading_day || v.count(19)) return {};
+        fix::number(v.get(75))!=b.scope.trading_day || v.count(19) || v.count(41)) return {};
     auto dir=direction(v.get(54));
     auto lots=fix::number(v.get(32)),total=fix::number(v.get(38));
     auto done=fix::number(v.get(14)),left=fix::number(v.get(151));

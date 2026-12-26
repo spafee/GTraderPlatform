@@ -20,6 +20,13 @@ struct ITradeGateway {
   virtual bool submit(const Submit&)=0;
   virtual bool cancel(const Cancel&)=0;
 };
+// Deliberately owner-facing. Bare SDK adapters have no amendment authority.
+struct IAmendGateway {
+  virtual ~IAmendGateway()=default;
+  virtual AmendResult amend(const Amend&,U now)=0;
+  virtual AmendResult amend_unknown(Ticket,U id,U now)=0;
+  virtual std::optional<WorkingTerms> working(Ticket) const=0;
+};
 struct IMarketDataGateway {
   virtual ~IMarketDataGateway()=default;
   virtual bool subscribe()=0;
@@ -37,6 +44,7 @@ struct IReportSink {
   virtual ~IReportSink()=default;
   // Observe valid decoded notifications before deduplication or deferral.
   // Observation cannot acknowledge a trade or authorize order entry.
+  virtual bool status_id(const Id&,U) { return true; }
   virtual void notice(const Order&) {}
   virtual void notice(const Trade&) {}
   // Only positive acknowledgement by the original owner advances the stream.

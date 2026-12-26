@@ -39,11 +39,15 @@ int main(int argc,char** argv) {
   value("order_2.Order.ORDER_TYPE_LMT",2);
   value("order_2.Order.DURATION_DAY",1);
   value("order_2.Order.OPEN_CLOSE_INSTRUCTION_OPEN",1);
+  value("shared_1.TransactionStatus.IN_MODIFY",8);
+  value("shared_1.TransactionStatus.ACK_MODIFY",9);
+  value("shared_1.TransactionStatus.REJECT_MODIFY",10);
   value("shared_1.TransactionStatus.FILL",11);
   value("shared_1.OrderStatus.IN_TRANSIT",1);
   value("shared_1.OrderStatus.REJECTED",2);
   value("shared_1.OrderStatus.WORKING",3);
   value("shared_1.OrderStatus.IN_CANCEL",5);
+  value("shared_1.OrderStatus.IN_MODIFY",6);
   value("shared_1.OrderStatus.CANCELLED",7);
   value("shared_1.OrderStatus.FILLED",8);
   auto summary=pool.FindMessageTypeByName("trade_routing_2.AccountSummaryStatus");
@@ -93,9 +97,27 @@ int main(int argc,char** argv) {
     scaled_limit_price:2500 when_utc_timestamp { seconds:1732800600 }
     open_close_instruction:1 qty { significand:4 } } } })");
   auto row=p.decode(b,Fixture::order("000001","1001",State::Working,0));
-  assert(row && p.withdraw(b,Fixture::cancellation(),*row));
-  check(R"(order_requests { request_id:2 is_automated:true cancel_order {
-    order_id:"1001" account_id:17 orig_cl_order_id:"000001" cl_order_id:"C-000001"
+  assert(row && p.amend(b,{{7,902,9},*row,301,1,3,99,Id("000002")}));
+  check(R"(order_requests { request_id:2 is_automated:true modify_order {
+    order_id:"1001" account_id:17 orig_cl_order_id:"000001" cl_order_id:"000002"
+    scaled_limit_price:2475 when_utc_timestamp { seconds:1732800600 }
+    qty { significand:3 } } })");
+  auto modified=Fixture::order("000002","1001",State::Working,0);
+  modified.orig_cl_order_id=Id("000001");
+  modified.order_id=Id("2001");
+  modified.qty={3,0};
+  modified.scaled_limit_price=2475;
+  auto changed_order=p.decode(b,modified);
+  assert(changed_order && changed_order->system==Id("1001") &&
+         changed_order->native_system==Id("2001"));
+  assert(p.amend(b,{{7,902,9},*changed_order,302,2,3,101,Id("000003")}));
+  check(R"(order_requests { request_id:3 is_automated:true modify_order {
+    order_id:"2001" account_id:17 orig_cl_order_id:"000002" cl_order_id:"000003"
+    scaled_limit_price:2525 when_utc_timestamp { seconds:1732800600 } } })");
+  // Simulate a rejection of the second change. Cancel the last accepted version.
+  assert(p.withdraw(b,Fixture::cancellation(),*changed_order));
+  check(R"(order_requests { request_id:4 is_automated:true cancel_order {
+    order_id:"2001" account_id:17 orig_cl_order_id:"000002" cl_order_id:"C-000002"
     when_utc_timestamp { seconds:1732800600 } } })");
 
   // Independent synthetic ServerMsg. Consume a complete account status

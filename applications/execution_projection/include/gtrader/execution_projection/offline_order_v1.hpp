@@ -73,6 +73,7 @@ public:
   struct Record {
     U order,lots,cumulative,event;
     std::int64_t ticks;
+    U amendment{}; // Zero denotes original terms. Immutable across corrections.
     U effective{}; // Revisions never rewrite the original duplicate key or terms.
   };
 private:
@@ -210,7 +211,7 @@ protected:
         std::abs(units-std::round(units))>0.000001) return freeze();
     return fill_ticks(id,trade,lots,std::llround(units),stamp);
   }
-  Update fill_ticks(Text id,Text trade,U lots,std::int64_t ticks,Stamp stamp,U cumulative=0) {
+  Update fill_ticks(Text id,Text trade,U lots,std::int64_t ticks,Stamp stamp,U cumulative=0,U amendment=0) {
     if (!ready() || !accepted_ || id!=read(system_) || trade.empty() || !lots ||
         ticks<=0 || ticks>1'000'000'000) return freeze();
     // A replayed fill must match the cumulative quantity at the original
@@ -220,7 +221,7 @@ protected:
              (!cumulative || cumulative==e->cumulative) ? Update{Result::Duplicate} : freeze();
     }
     if (lots>order_.lots-filled_ || (cumulative && cumulative!=filled_+lots) ||
-        !executions_->append(trade,{order_.plan.order_id,lots,filled_+lots,stamp.event,ticks}))
+        !executions_->append(trade,{order_.plan.order_id,lots,filled_+lots,stamp.event,ticks,amendment}))
       return freeze();
     filled_+=lots;
     // The ledger retains the original id to internal event mapping.

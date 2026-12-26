@@ -92,7 +92,7 @@ inline std::optional<Amount> money(const Binding& b,double value) {
 // Protocol upper bound. Market and account restrictions further narrow the set.
 struct Capabilities {
   bool close{},close_today{},close_yesterday{};
-  bool amend{}; // No atomic replace implemented by these offline profiles.
+  bool amend{}; // One native request. A separate, explicit grant is mandatory.
   bool supports(Offset offset) const {
     switch (offset) {
       case Offset::Open: return true;
@@ -104,8 +104,10 @@ struct Capabilities {
   }
 };
 inline Capabilities capabilities(Vendor vendor) {
-  if (vendor==Vendor::Ctp) return {true,true,true};
-  if (vendor==Vendor::Tap) return {true,true,false};
+  if (vendor==Vendor::Ctp) return {true,true,true,true};
+  if (vendor==Vendor::Tap) return {true,true,false,true};
+  if (vendor==Vendor::Ibkr || vendor==Vendor::Cqg || vendor==Vendor::Fix)
+    return {false,false,false,true};
   return {};
 }
 
@@ -114,6 +116,7 @@ struct Permit {
   Scope scope{};
   U segment{},connection{},first_event{};
   bool exclusive{};
+  bool atomic_amend{}; // The controller has verified this market/account profile.
 };
 struct Ticket {
   U segment{},order{},issuer{}; // Process-local activation identity. Never restored from a log.
@@ -172,6 +175,57 @@ struct Order {
   U cancel_id{};
   bool operator==(const Order&) const=default;
   Id report_id{}; // Present when status and trade events share an execution ID namespace.
+  Id native_system{}; // CQG version order_id. Empty denotes the original chain ID.
+};
+// Quantities are total order lots, including all executions already booked.
+// Revision is the expected currently active counter revision, starting at 1.
+struct Amend {
+  Ticket ticket{};
+  U id{},revision{},lots{};
+  Amount limit_ticks{};
+  Id reference{}; // New for FIX/CQG. Otherwise use the existing reference.
+  bool operator==(const Amend&) const=default;
+};
+struct AmendCommand {
+  Ticket ticket{};
+  Order current{};
+  U id{},revision{},lots{};
+  Amount limit_ticks{};
+  Id reference{};
+};
+inline bool valid_amend_command(const AmendCommand& c) {
+  const auto& o=c.current;
+  return c.ticket.segment && c.ticket.order && c.ticket.issuer && c.id && c.revision &&
+      c.revision<UINT64_MAX && o.reference && o.system && c.reference &&
+      (o.state==State::Working || o.state==State::Partial) && !o.cancel_id &&
+      (o.side==Side::Buy || o.side==Side::Sell) && o.offset!=Offset::Unknown &&
+      o.lots>o.filled && o.limit_ticks>0 && c.lots>o.filled && c.lots<=INT32_MAX &&
+      c.limit_ticks>0 && c.limit_ticks<=1000000000 &&
+      (c.lots!=o.lots || c.limit_ticks!=o.limit_ticks);
+}
+enum class AmendState { Unknown,Pending,Accepted,Rejected };
+struct AmendReport {
+  U id{};
+  Id previous,reference,system;
+  char server{};
+  AmendState state{};
+  U lots{},filled{};
+  Amount limit_ticks{};
+  int error{};
+  Id report_id{};
+  std::optional<Side> side{};
+  std::optional<Offset> offset{};
+  std::optional<bool> partial{};
+  Id native_system{};
+  bool operator==(const AmendReport&) const=default;
+};
+enum class AmendResult { Refused,Requested,Replay,Pending,Accepted,Rejected,Unknown,Frozen };
+struct WorkingTerms {
+  Id reference{};
+  U revision{1},lots{},filled{},pending{};
+  Amount limit_ticks{};
+  bool unknown{};
+  bool operator==(const WorkingTerms&) const=default;
 };
 struct Trade {
   Id reference,system,execution;
@@ -184,6 +238,7 @@ struct Trade {
   struct Terms { U original,cumulative; Amount limit; bool operator==(const Terms&) const=default; };
   bool operator==(const Trade&) const=default;
   std::optional<Terms> terms{};
+  Id native_system{};
 };
 using Row=std::variant<Instrument,Funds,Position,Order,Trade>;
 struct Request {

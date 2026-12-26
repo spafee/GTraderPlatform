@@ -16,7 +16,8 @@ struct CounterCodecV1 {
   using Risk=CounterPositionRiskV1;
 
   static bool valid(const CounterEventV1& e) noexcept {
-    return e.action>=CounterActionV1::Bind && e.action<=CounterActionV1::Isolated &&
+    return e.action>=CounterActionV1::Bind && e.action<=CounterActionV1::AmendNotice &&
+        (e.action!=CounterActionV1::AmendNotice || e.state<=U(AmendState::Rejected)) &&
         e.origin>=CounterOriginV1::Owner && e.origin<=CounterOriginV1::Query &&
         U(e.vendor)<=U(Vendor::Fix) && U(e.offset)<=U(Offset::Net) &&
         (e.side==Side{} || e.side==Side::Buy || e.side==Side::Sell) &&

@@ -42,6 +42,7 @@ private:
   struct Reservation {
     Scope scope{};
     U issuer{},lots{},today{},filled{};
+    U live_lots{}; // Amending changes the fill ceiling, never the held prefix.
     Side side{};
     Offset offset{};
     ems::RoutePlanV1 plan{};
@@ -145,7 +146,7 @@ private:
   // Stage the entire change before publishing either bucket. A reversal
   // restores a hold rather than making the returned quantity available.
   bool change(Reservation& o,U filled,U released,bool preview=false) {
-    if (filled>o.lots || released>o.lots-filled) return false;
+    if (filled>o.live_lots || released>o.lots-filled) return false;
     auto& inventory=book_[std::size_t(o.inventory())];
     auto b=inventory;
     const U old=today(o,o.filled),next=today(o,filled);
@@ -168,7 +169,7 @@ private:
     if (preview) return true;
     inventory=b;
     o.filled=filled;
-    o.was_full|=filled==o.lots;
+    o.was_full|=filled==o.live_lots;
     o.released=released;
     return true;
   }
@@ -258,7 +259,7 @@ public:
     o.issuer=issuer;
     o.side=side;
     o.offset=offset;
-    o.lots=lots;
+    o.live_lots=o.lots=lots;
     o.today=offset==Offset::CloseYesterday ? 0 : lots;
     if (offset==Offset::Close) {
       const auto& b=position(o.inventory());

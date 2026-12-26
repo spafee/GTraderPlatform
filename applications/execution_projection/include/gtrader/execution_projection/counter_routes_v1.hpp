@@ -79,7 +79,9 @@ private:
         if (count>SIZE_MAX-total) return false;
         total+=count;
       }
-      auto ids=std::make_shared<CounterSessionIdsV1>(total);
+      const bool fix=std::get<0>(entry.first)==Vendor::Fix;
+      if (fix && total>SIZE_MAX/4) return false;
+      auto ids=std::make_shared<CounterSessionIdsV1>(total,fix);
       for (auto i:entry.second) s.ids[i]=ids;
     }
     return true;
