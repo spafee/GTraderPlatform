@@ -1,0 +1,18 @@
+name: Offline clock control
+on: push
+permissions:
+  contents: read
+jobs:
+  gap:
+    strategy:
+      matrix:
+        trial: [1,2,3]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          lscpu -e=CPU,CORE,SOCKET
+          grep CONFIG_HZ= /boot/config-$(uname -r) || true
+          grep LOC /proc/interrupts || true
+          g++ -O3 gap.cpp -o gap && ./gap
+          grep LOC /proc/interrupts || true
