@@ -74,6 +74,8 @@ auto open(const Path& path,Ticket& ticket) {
       {268,"2"},{269,"0"},{270,"24.5"},{271,"2"},{269,"1"},{270,"24.75"},{271,"4"}});
   assert(g->depth({11,1,103,104},FixProtocol::Depth{snapshot.view()},105,105,ticket)==Step::Reserved);
   assert(g->latest()->bid_ticks==98 && g->latest()->ask_ticks==99);
+  assert(g->submit(ticket,Id("C801"),106)==Step::Refused);
+  assert(g->submit(ticket,Id("bad\x01ref"),106)==Step::Refused);
   assert(g->submit(ticket,Id("000001"),106)==Step::Submitted);
   auto request=sent(*g,"D","4");
   assert(request.get(1)=="A" && request.get(11)=="000001" && request.get(55)=="ESZ4" &&

@@ -101,6 +101,7 @@ void exercise(const std::filesystem::path& archive,Offset offset,bool conflict=f
   assert(z->depth({11,2,112,113},F::depth(),114,114,second)==Step::Reserved);
   assert(first.order!=second.order && first.issuer!=second.issuer);
   assert(z->submit(second,Id("000001"),115)==Step::Refused);
+  assert(z->submit(second,Id("1"),115)==Step::Refused);
   assert(z->submit(second,Id("000002"),115)==Step::Submitted);
   F::check_insert(z->protocol(),offset);
   order=F::order("000002"," 002",State::Working,0);

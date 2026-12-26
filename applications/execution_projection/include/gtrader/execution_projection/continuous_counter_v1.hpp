@@ -50,20 +50,50 @@ public:
 // namespaces. A per-adapter check alone cannot reject a sibling collision.
 class CounterSessionIdsV1 final {
   runtime::FixedIndexV1<11> ids_;
-public:
-  explicit CounterSessionIdsV1(std::size_t n):ids_(n) {}
-  bool claim(Id id,U order,U kind,char server=0) {
-    if (!id) return false;
+  static auto key_for(const Id& id,U kind,char server=0) {
     std::array<U,11> key{};
     const auto bytes=id.view();
     std::memcpy(key.data(),bytes.data(),bytes.size());
     key.back()=kind*256+static_cast<unsigned char>(server);
+    return key;
+  }
+  bool claim(const Id& id,U order,U kind,char server=0) {
+    if (!id) return false;
+    const auto key=key_for(id,kind,server);
     if (auto prior=ids_.find(key)) return *prior==order;
     return ids_.insert(key,order);
+  }
+public:
+  explicit CounterSessionIdsV1(std::size_t n):ids_(n) {}
+  bool available(const Id& ref) const {
+    return ids_.size()<ids_.capacity() && !ids_.find(key_for(ref,1));
+  }
+  bool submitted(const Id& ref,U order) {
+    return ids_.insert(key_for(ref,1),order);
   }
   bool report(const Report& r) {
     return (!r.system || claim(r.system,r.ticket.order,2,r.server)) &&
            (!r.execution || claim(r.execution,r.ticket.order,3));
+  }
+};
+
+// A new internal segment does not establish that a native client or
+// front/session pair has changed. Retain its numeric high-water mark
+// across every attached strategy and segment. No allocation on activation.
+class CounterNativeNumbersV1 final {
+  runtime::FixedIndexV1<4> sessions_;
+  std::vector<U> last_;
+public:
+  explicit CounterNativeNumbersV1(std::size_t capacity):sessions_(capacity),last_(capacity) {}
+  U* bind(const std::array<U,4>& session,U observed) {
+    auto slot=sessions_.find(session);
+    if (!slot) {
+      slot=sessions_.size();
+      if (!sessions_.insert(session,*slot)) return nullptr;
+    }
+    auto& last=last_[*slot];
+    last=std::max(last,observed);
+    return &last;
   }
 };
 
@@ -94,6 +124,8 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   std::shared_ptr<Owner> owner_;
   CounterSegmentV1* segment_gate_{};
   CounterSessionIdsV1* shared_ids_{};
+  CounterNativeNumbersV1* numbers_{};
+  U* last_number_{};
   unsigned char* account_stop_{};
   bool owns(Ticket t) const {
     return gateway_.owns(t) && positions_->owns(gateway_.binding().scope,t);
@@ -195,7 +227,8 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
     event_count_=orders*2+fills+corrections;
   }
   bool apply(const Report& r) override {
-    if (!owns(r.ticket) || r.offset!=offset_ || (shared_ids_ && !shared_ids_->report(r)) ||
+    if (!owns(r.ticket) || r.offset!=offset_ || !positions_->apply_report(r,true) ||
+        (shared_ids_ && !shared_ids_->report(r)) ||
         owner_->report({r.ticket.segment,r.ticket.order},r.scope,r.fact,now_)!=Step::Reported ||
         !positions_->apply(r)) return false;
     if (capture_) {
@@ -268,6 +301,12 @@ public:
     const auto* original=gateway_.execution(execution);
     if (!original || original->order!=t.order || original->event!=c.target.execution_id ||
         original->event!=c.target_source_event_id) return Step::Refused;
+    if (!positions_->adjust(gateway_.binding().scope,t.segment,t.order,c,true)) {
+      if (!positions_->frozen()) return Step::Refused;
+      gateway_.fail();
+      check_account();
+      return Step::Isolated;
+    }
     const auto step=owner_->correct({t.segment,t.order},c,now);
     if (step==Step::Corrected &&
         (!positions_->correct(gateway_.binding().scope,t.segment,t.order,c) ||
@@ -320,6 +359,12 @@ public:
         event_count_>UINT64_MAX-p.first_event ||
         (segment_gate_ && !segment_gate_->available(p.first_event,event_count_)) ||
         !gateway_.activate(p)) return false;
+    if constexpr (requires { protocol().number_scope(p.scope.account_id); }) {
+      if (numbers_) {
+        last_number_=numbers_->bind(protocol().number_scope(p.scope.account_id),protocol().last_number());
+        if (!last_number_) return gateway_.fail();
+      }
+    }
     if (segment_gate_) segment_gate_->issued.push_back({p.first_event,p.first_event+event_count_});
     return true;
   }
@@ -383,7 +428,22 @@ public:
   Step submit(Ticket t,Id reference,U now) {
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready() || !reference ||
         !owns(t) || stopped() || positions_->frozen() || !gateway_.supports(offset_) ||
-        reference.view().size()>50 || (shared_ids_ && !shared_ids_->claim(reference,t.order,1))) return Step::Refused;
+        reference.view().size()>50) return Step::Refused;
+    // A replay never binds another client reference or consumes a slot
+    // reserved for a later acknowledgement or trade.
+    const bool prior=gateway_.submitted(t);
+    U number=0;
+    if (!prior) {
+      if constexpr (requires { gateway_.protocol_.candidate_number(reference); }) {
+        number=gateway_.protocol_.candidate_number(reference);
+        if (!number || (last_number_ && number<=*last_number_)) return Step::Refused;
+      }
+      if constexpr (requires { Protocol::valid_reference(reference); }) {
+        if (!Protocol::valid_reference(reference)) return Step::Refused;
+      }
+      if (shared_ids_ ? !shared_ids_->available(reference) : !gateway_.unused(reference))
+        return Step::Refused;
+    }
     Fact command{};
     const auto step=owner_->submit({t.segment,t.order},now,command);
     if (step!=Step::Submitted) return step;
@@ -393,7 +453,9 @@ public:
       e.lots=command.lots; e.ticks=command.plan.limit_price_ticks;
       emit(e,now);
     }
-    if (gateway_.submit_reserved({t,command,reference,offset_})) return step;
+    if (!prior && last_number_) *last_number_=number;
+    if (!prior && (!shared_ids_ || shared_ids_->submitted(reference,t.order)) &&
+        gateway_.submit_reserved({t,command,reference,offset_})) return step;
     // The original reservation may already be outstanding. Never issue
     // a replacement or release it in response to an encoding failure.
     gateway_.fail();
@@ -402,7 +464,7 @@ public:
     return Step::Isolated;
   }
   Step cancel(Ticket t,U id,U now) {
-    if (!owns(t)) return Step::Refused;
+    if (!owns(t) || !gateway_.can_cancel(t,id)) return Step::Refused;
     Fact command{};
     const auto step=owner_->cancel({t.segment,t.order},id,now,command);
     if (step!=Step::CancelRequested) return step;

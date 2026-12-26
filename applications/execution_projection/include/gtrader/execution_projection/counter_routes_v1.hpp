@@ -40,6 +40,7 @@ private:
     }
   };
   std::shared_ptr<Owner> owner_;
+  std::unique_ptr<CounterNativeNumbersV1> numbers_;
   std::shared_ptr<CounterCaptureV1> capture_;
   std::map<U,Funding> terms_;
   void bind(U now) {
@@ -146,7 +147,8 @@ public:
     auto r=std::unique_ptr<CounterRoutesV1>(new CounterRoutesV1);
     r->retained_=retained ? retained : limits.segments;
     r->routes_.assign(routes.begin(),routes.end());
-    if (!r->initialize(c,funds)) return {};
+    if (!r->initialize(c,funds) || routes.size()>SIZE_MAX/r->retained_) return {};
+    r->numbers_=std::make_unique<CounterNativeNumbersV1>(routes.size()*r->retained_);
     r->segments_.reserve(r->retained_);
     r->segments_.push_back(std::make_unique<Segment>(c));
     if (!r->sessions(*r->segments_.front())) return {};
@@ -190,6 +192,7 @@ public:
     adapter->capture_=capture_;
     adapter->account_stop_=&stops_.at(p.scope.account_id);
     adapter->shared_ids_=s->ids[index].get();
+    adapter->numbers_=numbers_.get();
     auto* result=adapter.get();
     slot=std::move(adapter);
     return result;

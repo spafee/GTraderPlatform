@@ -158,7 +158,7 @@ private:
     return ticks(b,double(scaled)*session_.correct_price_scale);
   }
   static Id cancel_ref(const Id& original) {
-    if (!plain(original) || original.view().size()>50 || original.view().starts_with("C-")) return {};
+    if (!valid_reference(original)) return {};
     std::array<char,52> buf{'C','-'};
     std::copy(original.view().begin(),original.view().end(),buf.begin()+2);
     return Id(Text(buf.data(),2+original.view().size()));
@@ -232,6 +232,9 @@ public:
     if (!scope || !subscription_id || r.id!=subscription_id ||
         std::count(completed_scopes.begin(),completed_scopes.end(),scope)!=1) return {};
     return Page{r,true,0};
+  }
+  static bool valid_reference(const Id& ref) {
+    return plain(ref) && ref.view().size()<=50 && !ref.view().starts_with("C-");
   }
   bool insert(const Binding& b,const Submit& s) {
     outgoing={};

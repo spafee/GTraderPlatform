@@ -213,9 +213,94 @@ static void contracts(const std::filesystem::path& root) {
   assert(z->depth({11,2,111,112},q,113,113,denied)==Step::Observed && !denied.order);
 }
 
+static void shared_ibkr(const std::filesystem::path& root) {
+  using I=IbkrFixture;
+  auto b=I::binding();
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                         902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=1;
+  c.active_slots=2;
+  c.partitions.push_back(p);
+  ++p.order; ++p.plan; ++p.reservation; ++p.scope.partition_key;
+  p.scope.feed_partition=p.strategy.source.partition=4;
+  p.strategy.intent_id_base=300;
+  c.partitions.push_back(p);
+  const MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
+  std::array<Routes::Route,2> routes{{{b,4,4},{b,4,4}}};
+  routes[1].binding.scope=p.scope;
+  auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
+                           root/"1",routes,2);
+  assert(group);
+  auto attach=[&](const BusinessGroupConfigV1& config,U index) {
+    auto* g=group->attach<IbkrProtocol>(index,config.group.generation);
+    const auto& scope=config.partitions[index].scope;
+    auto login=I::login();
+    login.trading_day=scope.trading_day;
+    const auto instrument=I::instrument();
+    Request r{Query::Instrument,11,1};
+    assert(g && g->connect(11) && g->login(11,login) && g->query(r));
+    assert(g->page({r,true,0},&instrument));
+    assert(g->activate({scope,config.group.generation,11,701+100*index,true}) && g->subscribe());
+    return g;
+  };
+  auto* a=attach(c,0);
+  auto* z=attach(c,1);
+  Ticket t{},u{};
+  assert(a->depth({11,1,103,104},I::depth(),105,105,t)==Step::Reserved);
+  assert(a->submit(t,Id("000001"),106)==Step::Submitted);
+  assert(z->depth({11,1,105,106},I::depth(),107,107,u)==Step::Reserved);
+  // Both adapters log in as client 17. The native order id is numeric,
+  // even though the original reference must be echoed with its padding.
+  const auto& first=a->protocol().input;
+  assert(first.client_id==17 && first.order_id==1 && first.order_ref.view()=="000001");
+  assert(z->submit(u,Id("1"),108)==Step::Refused && !z->protocol().input.order_id);
+
+  // More fresh references than the shared session's 14 entries. A replay
+  // must neither encode another request nor claim a sibling's future id.
+  const auto tip=group->owner().published(c.group.generation);
+  assert(a->submit(t,Id("000002"),108)==Step::Replay);
+  for (U id=3;id<=32;++id)
+    assert(a->submit(t,Id(std::to_string(id)),108)==Step::Replay);
+  assert(group->owner().published(c.group.generation)==tip);
+  assert(first.order_id==1 && first.order_ref.view()=="000001");
+  assert(z->submit(u,Id("000002"),109)==Step::Submitted);
+  assert(z->protocol().input.client_id==17 && z->protocol().input.order_id==2);
+  assert(a->order(11,I::order("000001","1001",State::Working,0),110)==Outcome::Applied);
+  assert(z->order(11,I::order("000002","1002",State::Working,0),111)==Outcome::Applied);
+  assert(a->trade(11,I::trade("000001","1001","41",1),112)==Outcome::Applied);
+  assert(z->cancel(t,801,113)==Step::Refused);
+  assert(a->cancel(t,801,113)==Step::CancelRequested);
+  assert(a->protocol().action.order_id==1 && !z->protocol().action.order_id);
+  assert(a->order(11,I::order("000001","1001",State::Cancelled,1),114)==Outcome::Applied);
+  assert(z->trade(11,I::trade("000002","1002","42",4),115)==Outcome::Applied);
+  assert(a->trade(11,I::trade("000001","1001","43",1),116)==Outcome::Applied);
+  const auto cash=group->owner().exposure(10);
+  assert(cash && cash->filled==6 && cash->held==2 && group->owner().position(10,7,99)==6);
+  assert(a->positions().position(Direction::Long).pending_open==2);
+
+  // A fresh segment renews the internal venue session. Client 17 still
+  // owns both previous numbers, even if login repeats nextValidId=1.
+  const auto next=Owner::successor(c,20241129).value();
+  assert(group->arm(next,{next.group,20241129,2,120},root/"2"));
+  auto* fresh=attach(next,0);
+  assert(group->advance(120));
+  Ticket v{};
+  assert(fresh->depth({11,1,121,122},I::depth(),123,123,v)==Step::Reserved);
+  assert(v.segment==next.group.generation && v.order!=t.order && v.order!=u.order);
+  const auto before=group->owner().published(v.segment);
+  assert(fresh->submit(v,Id("000001"),124)==Step::Refused);
+  assert(fresh->submit(v,Id("000002"),125)==Step::Refused);
+  assert(!fresh->protocol().input.order_id && group->owner().published(v.segment)==before);
+  assert(fresh->submit(v,Id("000003"),126)==Step::Submitted);
+  assert(fresh->protocol().input.client_id==17 && fresh->protocol().input.order_id==3);
+  assert(fresh->order(11,I::order("000003","1003",State::Working,0),127)==Outcome::Applied);
+}
+
 int main() {
   char tmp[]="/tmp/counter-rotation-XXXXXX";
   assert(mkdtemp(tmp));
+  shared_ibkr(std::filesystem::path(tmp)/"ibkr");
   exercise(tmp);
   contracts(tmp);
   pressure(tmp);

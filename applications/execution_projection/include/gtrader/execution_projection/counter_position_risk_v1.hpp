@@ -15,6 +15,7 @@ namespace gtrader::execution_projection::counter {
 class CounterPositionRiskV1 final {
 public:
   friend class CounterRoutesV1;
+  template<class> friend class ContinuousCounterV1;
   enum class CloseRule { Explicit, YesterdayFirst, TodayFirst };
   struct Initial {
     U long_today{},long_yesterday{},short_today{},short_yesterday{};
@@ -124,7 +125,7 @@ private:
   }
   // Stage the entire change before publishing either bucket. A reversal
   // restores a hold rather than making the returned quantity available.
-  bool change(Reservation& o,U filled,U released) {
+  bool change(Reservation& o,U filled,U released,bool preview=false) {
     if (filled>o.lots || released>o.lots-filled) return false;
     auto& inventory=book_[std::size_t(o.inventory())];
     auto b=inventory;
@@ -145,13 +146,14 @@ private:
         return false;
     }
     if (!valid(b)) return false;
+    if (preview) return true;
     inventory=b;
     o.filled=filled;
     o.was_full|=filled==o.lots;
     o.released=released;
     return true;
   }
-  bool fill(Reservation& o,std::size_t slot,const Fact& f) {
+  bool fill(Reservation& o,std::size_t slot,const Fact& f,bool preview) {
     const std::array<U,3> key{o.scope.venue_session_id,0,f.execution_id};
     if (auto i=event_index_.find(key)) {
       const auto& old=events_[*i];
@@ -160,9 +162,10 @@ private:
     }
     const bool extra=o.fill_count>=o.lots;
     if (o.proof.cut || o.rejected || f.source_sequence<=o.last_seq || f.lots>o.lots-o.filled ||
-        (extra && booked_==event_index_.capacity()) || !change(o,o.filled+f.lots,0) ||
-        !event_index_.insert(key,events_.size()))
-      return fail();
+        (extra && booked_==event_index_.capacity()) || events_.size()==event_index_.capacity() ||
+        !change(o,o.filled+f.lots,0,preview)) return fail();
+    if (preview) return true;
+    if (!event_index_.insert(key,events_.size())) return fail();
     if (extra) ++booked_;
     ++o.fill_count;
     events_.push_back({slot,f.event_id,f.source_sequence,f.lots,f.price_ticks,f.lots});
@@ -251,7 +254,17 @@ public:
   }
   // Input must have passed the protocol's external ID and order ownership
   // checks. The projection validates normalized scope, plan and event identity.
-  bool apply(const Report& r) {
+  bool apply(const Report& r) { return apply_report(r,false); }
+  bool correct(const Scope& s,U segment,U order,const execution::ExecutionCorrectionV2& c) {
+    return adjust(s,segment,order,c,false);
+  }
+
+private:
+  // The shared owner must not book an event that the inventory projection
+  // cannot represent. Preview may latch an inconsistency, but never writes
+  // quantities, event identities or reservations. The same owner thread
+  // performs both checks without another callback in between.
+  bool apply_report(const Report& r,bool preview) {
     auto slot=order_index_.find({r.ticket.segment,r.ticket.order});
     if (!slot) return false;
     auto& o=orders_[*slot];
@@ -264,6 +277,7 @@ public:
       const bool rejected=f.kind==Kind::Rejected;
       if (o.ack) return (o.ack==f.event_id && o.ack_seq==f.source_sequence &&
                          o.rejected==rejected) || fail();
+      if (preview) return true;
       o.plan=f.plan;
       o.quote=f.quote_sequence;
       o.ack=f.event_id;
@@ -271,11 +285,12 @@ public:
       o.rejected=rejected;
     } else {
       if (!o.ack || o.rejected) return false;
-      if (f.kind==Kind::Fill) return fill(o,*slot,f);
+      if (f.kind==Kind::Fill) return fill(o,*slot,f,preview);
       if (f.kind!=Kind::Cancelled) return false;
       if (o.cancel) return (o.cancel==f.event_id && o.cancel_seq==f.source_sequence &&
           o.cancel_id==f.cancel_request_id && o.cancel_qty==f.lots) || fail();
       if (f.source_sequence<=o.last_seq || f.lots!=o.lots-o.filled || o.proof.cut) return fail();
+      if (preview) return true;
       o.cancel=f.event_id;
       o.cancel_seq=f.source_sequence;
       o.cancel_id=f.cancel_request_id;
@@ -286,9 +301,10 @@ public:
     return true;
   }
 
-  // Only after the owner validates the independent correction producer and
-  // the exact predecessor. No synthetic accounting event is created here.
-  bool correct(const Scope& s,U segment,U order,const execution::ExecutionCorrectionV2& c) {
+  // Commit only after the owner validates the independent correction
+  // producer and the exact predecessor.
+  bool adjust(const Scope& s,U segment,U order,const execution::ExecutionCorrectionV2& c,
+              bool preview) {
     auto slot=order_index_.find({segment,order});
     if (!slot || orders_[*slot].scope!=s ||
         !execution::ExecutionCorrectionLedgerV2::valid_event(c) ||
@@ -320,8 +336,9 @@ public:
         n>o.lots-(o.filled-original.effective) || booked_==event_index_.capacity())
       return fail();
     const U filled=o.filled-original.effective+n;
-    if (!change(o,filled,std::min(o.released,o.lots-filled)) ||
-        !event_index_.insert(key,events_.size())) return fail();
+    if (!change(o,filled,std::min(o.released,o.lots-filled),preview)) return fail();
+    if (preview) return true;
+    if (!event_index_.insert(key,events_.size())) return fail();
     original.revision=c.revision;
     original.effective=n;
     o.last_event=c.source_event_id;
@@ -330,6 +347,7 @@ public:
     return true;
   }
 
+public:
   bool confirm(const Scope& s,U segment,U order,Finality proof) {
     auto* o=lookup(s,segment,order);
     if (!o || frozen_ || (!o->cancel && !o->rejected && !o->was_full) ||
