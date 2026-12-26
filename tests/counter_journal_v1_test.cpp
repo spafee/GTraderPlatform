@@ -74,9 +74,12 @@ void codec() {
 struct Gate {
   std::binary_semaphore entered{0},resume{0};
   bool paused{};
+  unsigned syncs{};
+  bool fail_second{};
   static int sync(void* context,int fd) noexcept {
     auto& g=*static_cast<Gate*>(context);
     assert(!HotPathIoScopeV1::active());
+    if (++g.syncs==2 && g.fail_second) { errno=EIO; return -1; }
     if (!g.paused) {
       g.paused=true;
       g.entered.release();
@@ -85,6 +88,32 @@ struct Gate {
     return ::fsync(fd);
   }
 };
+
+// Hold the first sync so the writer must drain a known burst. Neither
+// the empty queue nor the tail is allowed to wait for a full batch.
+void burst(const Path& path,bool fail) {
+  Gate gate;
+  gate.fail_second=fail;
+  CounterJournalV1 journal(manifest,1025,path,{&gate,nullptr,Gate::sync});
+  const auto e=notice('A');
+  assert(journal.append(e,view,1));
+  assert(gate.entered.try_acquire_for(20s));
+  for (U i=2;i<=1026;++i) assert(journal.append(e,view,i));
+  assert(!journal.progress().confirmed && !journal.cut().first_loss);
+  gate.resume.release();
+  const auto result=journal.finish();
+  const auto& d=journal.diagnostic();
+  if (fail) {
+    assert(result.status==Status::Unknown && !result.seal && journal.failed());
+    assert(gate.syncs==2 && d.confirmed_through==1 && d.uncertain);
+    assert(d.uncertain->first==2 && d.uncertain->last==513);
+    assert(journal.progress().confirmed==1 && !journal.progress().verified);
+  } else {
+    assert(result.status==Status::Sealed && result.seal && !journal.failed());
+    assert(gate.syncs==4 && d.confirmed_through==1026 && !d.uncertain);
+    assert(journal.progress().confirmed==1026 && journal.progress().verified==1026);
+  }
+}
 
 struct Playback {
   std::vector<CounterEventV1> observed;
@@ -241,6 +270,8 @@ int main() {
   assert(mkdtemp(tmp));
   const Path root(tmp);
   codec();
+  burst(root/"burst",false);
+  burst(root/"uncertain",true);
   slow(root/"slow",false);
   slow(root/"overflow",true);
   write_failure(root/"short",true);

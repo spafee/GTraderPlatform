@@ -44,6 +44,10 @@ struct ArchiveDiagnosticV1 {
   std::optional<Range> missing{};
 };
 
+// Upper bounds only. An empty producer always triggers a short commit.
+// A failed commit leaves the entire submitted range uncertain.
+enum class ArchiveBatchV1 : unsigned { Standard=64, Burst=512 };
+
 namespace detail {
 struct ArchiveRowV1 {
   EventEnvelopeV1 event{};
@@ -62,6 +66,8 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&);
 ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*);
+ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
+    std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*,ArchiveBatchV1);
 bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
 bool read_archive_range_v1(const std::filesystem::path&,const ReplaySealV1&,
@@ -154,7 +160,7 @@ template<class Input,class Observation,class Codec>
 [[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
     ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
     const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
-    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress=nullptr) noexcept {
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress,ArchiveBatchV1 batch) noexcept {
   using Layout=std::remove_cvref_t<Codec>;
   using Poll=detail::ArchivePollV1;
   diagnostic={};
@@ -190,7 +196,7 @@ template<class Input,class Observation,class Codec>
           }
           out.payload.assign(words.begin(),words.end());
           return Poll::Row;
-        },io,diagnostic,progress);
+        },io,diagnostic,progress,batch);
     // After quiescence, validate the complete cold stream, including
     // duplicate identities and source slots, before releasing any seal.
     ArchiveDiagnosticV1 cold;
@@ -210,6 +216,15 @@ template<class Input,class Observation,class Codec>
     }
     return result;
   } catch (...) { return {ArchiveStatusV1::Unknown}; }
+}
+
+template<class Input,class Observation,class Codec>
+[[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
+    ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
+    const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress=nullptr) noexcept {
+  return archive_owner_v1(path,manifest,recorder,stopped,std::forward<Codec>(codec),
+                          io,diagnostic,progress,ArchiveBatchV1::Standard);
 }
 
 template<class Input,class Observation,class Codec>

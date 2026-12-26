@@ -156,7 +156,7 @@ public:
     writer_.start([this,manifest,path=std::move(path),io](auto& worker) {
       if (!worker.confirm(0,0)) return false;
       result_=runtime::archive_owner_v1(path,manifest,recorder_,stopped_,CounterCodecV1{},io,
-                                        pending_,&worker);
+                                        pending_,&worker,runtime::ArchiveBatchV1::Burst);
       return result_.status==runtime::ArchiveStatusV1::Sealed;
     });
   }

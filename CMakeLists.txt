@@ -49,7 +49,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       worker.request_stop();
       ArchiveDiagnosticV1 diagnostic;
       // Link the exact SDK overload, including the progress cursor.
-      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker);
+      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker, ArchiveBatchV1::Burst);
       return queue.peek(0).value || !index.insert({1},0) || probe.seal.has_value();
     }
   ]=] GTRADER_INSTALLED_MEMORY_API)
