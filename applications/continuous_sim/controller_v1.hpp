@@ -184,9 +184,9 @@ Venues drive(S& owner,const Config& c,const Scenario& s,U term,
   std::vector<S::Handle> handles(s.routes());
   std::vector<Fact> commands(s.routes());
   std::atomic<U> published{};
-  std::jthread input([&](std::stop_token stop) {
+  ServiceThreadV1 input([&](const std::atomic<bool>& stop) {
     auto due=Clock::now();
-    for (U i=0;i<s.count() && !stop.stop_requested();++i) {
+    for (U i=0;i<s.count() && !stop.load();++i) {
       if (s.interval_us) std::this_thread::sleep_until(due);
       due+=std::chrono::microseconds(s.interval_us);
       const auto& p=c.partitions[i%s.routes()];
@@ -270,8 +270,8 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   // Reserve for the full configured concurrency, including a not-yet-armed
   // successor and all cold workers. Sample disk only off the owner.
   std::atomic<bool> pressure{};
-  std::jthread resources([&](std::stop_token stop) {
-    while (!stop.stop_requested()) {
+  ServiceThreadV1 resources([&](const std::atomic<bool>& stop) {
+    while (!stop.load()) {
       if (!storage.sample(s.slots*s.budget(),s.budget(),s.slots)) {
         pressure.store(true);
         return;

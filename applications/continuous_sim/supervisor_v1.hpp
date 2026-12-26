@@ -7,6 +7,21 @@
 #include <mutex>
 
 namespace gtrader::execution_projection {
+// The hosted macOS standard library lacks C++20 joining threads.
+class ServiceThreadV1 final {
+  std::atomic<bool> stop_{};
+  std::thread thread_;
+public:
+  ServiceThreadV1()=default;
+  template<class F> explicit ServiceThreadV1(F f) { start(std::move(f)); }
+  template<class F> void start(F f) {
+    thread_=std::thread([this,f=std::move(f)] { f(stop_); });
+  }
+  void join() { if (thread_.joinable()) thread_.join(); }
+  void request_stop() { stop_=true; }
+  ~ServiceThreadV1() { request_stop();join(); }
+};
+
 class SupervisorV1 final {
   using U=std::uint64_t;
   using Session=ContinuousTradingV1;
@@ -28,7 +43,7 @@ private:
   std::mutex mutex_;
   Tickets tickets_;
   U switches_{},failures_{},warnings_{};
-  std::jthread worker_;
+  ServiceThreadV1 worker_;
   static U now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -54,9 +69,9 @@ public:
     heartbeat_=now();
     audit();
     *blocked_=pressure_.load();
-    worker_=std::jthread([this](std::stop_token stop){
+    worker_.start([this](const std::atomic<bool>& stop){
       try {
-        while (!stop.stop_requested()) {
+        while (!stop.load()) {
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
           audit();
         }
