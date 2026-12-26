@@ -243,6 +243,14 @@ jobs:
             build/gtrader_memory_business_group_v1_test "$mode" "${args[@]}" || result=1
           done
           exit "$result"
+      - name: Verify controller workloads with identical latency limits
+        if: runner.os == 'Linux' && matrix.build_type == 'Release'
+        run: |
+          result=0
+          for mode in multi-capacity daily-capacity lag-capacity generation-recovery; do
+            build/gtrader_memory_business_group_v1_test "--controller-$mode" || result=1
+          done
+          exit "$result"
       - name: Exercise high outstanding order depth and delayed fills
         if: runner.os == 'Linux' && matrix.build_type == 'Release'
         run: build/gtrader_memory_depth_v1_test --accounts 1000 --bindings 1000 --inflight 100000 --orders 200000 --rate 10000

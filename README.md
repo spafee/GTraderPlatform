@@ -2,7 +2,7 @@
 
 > 全项目所有现有及新增功能的性能验收只看 GitHub Actions 托管 Ubuntu Release。macOS、.4、.5 和其他环境仅提供性能诊断，不参与通过或否决。见[统一验收规则](docs/architecture/CURRENT.md#全项目性能验收)。
 
-> [ADR 0041](docs/architecture/ADR-0041-ARCHIVE-PROTECTION.md) 规定积压保护、故障核验和历史协议隔离。本轮第 5–7 项待 Linux 环境另验。跨日交易沿用 [ADR 0040](docs/architecture/ADR-0040-CONTINUOUS-TRADING.md)。
+> [ADR 0042](docs/architecture/ADR-0042-CONTROLLER.md) 规定控制器压测、持续模拟、监控、恢复和保留。第 6–8 项待 Linux 单独验收。沿用 [ADR 0041](docs/architecture/ADR-0041-ARCHIVE-PROTECTION.md)。
 
 > [ADR 0039](docs/architecture/ADR-0039-MEMORY-CONVERGENCE.md) 规定归档进度、历史兼容隔离及双平台功能与 Ubuntu 性能验收。
 

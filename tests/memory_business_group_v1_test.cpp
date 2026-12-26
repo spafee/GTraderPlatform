@@ -2333,7 +2333,7 @@ void configure_latency_thread(int index) {
 }
 // An independent producer publishes actual input timestamps, with no
 // dependency on the owner, simulated counter, archive or completion count.
-template<bool Mixed,bool Recovery=false>
+template<bool Mixed,bool Recovery=false,bool Controller=false>
 bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool close=false,bool lag=false) {
   using U=std::uint64_t;
   using Clock=std::chrono::steady_clock;
@@ -2387,13 +2387,338 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   stalled.timeout=120s;
   runtime::JournalCommitIoV1 io{};
   if (lag) io={&stalled,nullptr,Stall::sync};
-  auto group=Group::start(c,file,io);
-  assert(group && group->slot_capacity()==500000);
-  if constexpr (Mixed) assert(group->start_replica(dir/"daily-replica"));
   std::optional<runtime::ReplaySealV1> prefix;
   std::thread monitor;
   Clock::time_point start{},released{},copied{};
   U target=0,mirror_cut=0,primary_peak=0,mirror_peak=0,catchup_ns=0,confirmed=0;
+  std::vector<FencedCounterV1::History> receipts;
+  receipts.reserve(routes);
+  std::vector<U> arrivals(count),elapsed(count),input(count),accepted(count);
+  std::array<Fact,depth> pending{},stale{};
+  std::array<U,depth> old_lanes{};
+  std::array<U,depth> last_checked{};
+  U duplicate_count=0;
+  static_assert(!Recovery || (Mixed && depth==routes));
+  using Status=runtime::QueueStatusV1;
+  Group::QuoteInbox inbox(count);
+  assert(inbox.bind_consumer()==Status::Ok);
+  std::vector<U> submitted(count),scheduled(count),reported(count),before_submit(count);
+  bool passed=false;
+  const auto ns=[](auto t) {return U(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());};
+  test::MemoryFixture fixture;
+  const auto instant=[&] {return ns(Clock::now()-start);};
+  constexpr U day_gap=120*second;
+  const auto publish=[&](const BusinessGroupConfigV1* configs) {
+    configure_latency_thread(1);
+    assert(inbox.bind_producer()==Status::Ok);
+    for (U i=0;i<count;++i) {
+      constexpr U span=Controller && Recovery ? count/2 : count;
+      const U d=i/span;
+      const auto& binding=configs[d].partitions[i%routes];
+      auto q=fixture.quote(i%span/routes+1);
+      if constexpr (Controller) q.trading_day={2,1,std::uint32_t(binding.scope.trading_day)};
+      q.instrument=binding.strategy.instrument;
+      q.source=binding.strategy.source;
+      scheduled[i]=offset(i);
+      const auto target=start+std::chrono::nanoseconds(scheduled[i]);
+#if defined(__linux__)
+      std::this_thread::sleep_until(target-100us);
+#else
+      if (soak) std::this_thread::sleep_until(target-200us);
+#endif
+      while (Clock::now()<target) {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+      }
+      const auto arrival=instant();
+      arrivals[i]=arrival;
+      q.exchange_time_ns=q.receive_time_ns=arrival+2+d*day_gap;
+      assert(inbox.try_emplace(q)==Status::Ok);
+    }
+  };
+  const auto measure=[&](U peak_queue) {
+    for (U i=0;i<count;++i) elapsed[i]=accepted[i]-arrivals[i];
+    const auto stage=[&](const char* name,const auto& from,const auto& to) {
+      std::vector<U> v(count);
+      for (U i=0;i<count;++i) {
+        assert(to[i]>=from[i]);
+        v[i]=to[i]-from[i];
+      }
+      std::sort(v.begin(),v.end());
+      std::printf("stage=%s n=%zu p50_ns=%zu p99_ns=%zu p999_ns=%zu max_ns=%zu over_1ms=%zu\n",
+          name,v.size(),size_t(v[count/2]),size_t(v[count*99/100]),
+          size_t(v[count*999/1000]),size_t(v.back()),
+          size_t(v.end()-std::lower_bound(v.begin(),v.end(),1000000)));
+      return v[count*99/100];
+    };
+    stage("scheduled-A",scheduled,arrivals);
+    stage("AB",arrivals,input);
+    const U core=stage("BC",input,submitted);
+    const U order=stage("AC",arrivals,submitted);
+    stage("CD",submitted,accepted);
+    const U counter=stage("AD",arrivals,accepted);
+    stage("scheduled-D",scheduled,accepted);
+    stage("D-report",accepted,reported);
+    // Attribute each slow sample by its own split, never by subtracting
+    // aggregate percentiles. Both halves remain in the full BC gate.
+    U slow_quote=0,slow_submit=0,slow_both=0,slow_combined=0,worst=0;
+    for (U i=0;i<count;++i) {
+      assert(input[i]<=before_submit[i] && before_submit[i]<=submitted[i]);
+      if (submitted[i]-input[i]>submitted[worst]-input[worst]) worst=i;
+      if (submitted[i]-input[i]<=10000) continue;
+      const bool quote=before_submit[i]-input[i]>10000;
+      const bool submit=submitted[i]-before_submit[i]>10000;
+      if (quote && submit) ++slow_both;
+      else if (quote) ++slow_quote;
+      else if (submit) ++slow_submit;
+      else ++slow_combined;
+    }
+    std::printf("bc_quote_only=%zu bc_submit_only=%zu bc_both=%zu bc_combined=%zu "
+                "bc_worst_index=%zu bc_worst_quote_ns=%zu bc_worst_submit_ns=%zu\n",
+        size_t(slow_quote),size_t(slow_submit),size_t(slow_both),size_t(slow_combined),
+        size_t(worst),size_t(before_submit[worst]-input[worst]),size_t(submitted[worst]-before_submit[worst]));
+    if constexpr (Mixed) {
+      // Report each binding too, so a slow subset cannot disappear in an aggregate.
+      std::vector<U> samples(per_route);
+      const auto route_p99=[&](U r,const auto& from,const auto& to) {
+        for (U j=0;j<per_route;++j) samples[j]=to[j*routes+r]-from[j*routes+r];
+        std::sort(samples.begin(),samples.end());
+        return size_t(samples[per_route*99/100]);
+      };
+      for (U r=0;r<routes;++r)
+        std::printf("route=%zu account=%zu strategy=%zu contract=%zu n=%zu BC_ns=%zu AC_ns=%zu AD_ns=%zu\n",
+            size_t(r),size_t(10+r%accounts),size_t(r/(accounts*contracts)),
+            size_t(99+r/accounts%contracts),size_t(per_route),route_p99(r,input,submitted),
+            route_p99(r,arrivals,submitted),route_p99(r,arrivals,accepted));
+    }
+    passed=core<=10000 && order<=50000 && counter<=100000;
+    std::sort(elapsed.begin(),elapsed.end());
+    const auto peak=[](const auto& values) {
+      U best=0,left=0;
+      for (U right=0;right<values.size();++right) {
+        while (values[right]-values[left]>=1000000000) ++left;
+        best=std::max(best,right-left+1);
+      }
+      return best;
+    };
+    std::printf("orders=%zu slots=%zu depth=32 generations=4 rate=%zu arrival_ns=%zu accepted_ns=%zu "
+                "peak_arrivals=%zu peak_inputs=%zu peak_accepted=%zu peak_queue=%zu "
+                "p50_ns=%zu p99_ns=%zu max_ns=%zu over_1ms=%zu drain_ns=%zu\n",
+        size_t(count),size_t(c.active_slots),size_t(rate),size_t(arrivals.back()),size_t(accepted.back()),
+        size_t(peak(arrivals)),size_t(peak(input)),size_t(peak(accepted)),size_t(peak_queue),
+        size_t(elapsed[count/2]),size_t(elapsed[count*99/100]),size_t(elapsed.back()),
+        size_t(elapsed.end()-std::lower_bound(elapsed.begin(),elapsed.end(),1000000)),
+        size_t(accepted.back()-arrivals.back()));
+    std::fflush(stdout);
+    passed=passed && peak(accepted)>=4000 && accepted.back()<offset(count-1)+second+second/rate;
+  };
+  if constexpr (Controller) {
+    using Session=ContinuousTradingV1;
+    using Replay=Group::Replay;
+    using Receiver=FencedCounterV1;
+    using Dispatch=CounterDispatchV1;
+    constexpr U days=Recovery ? 2 : 1,per_day=count/days,opening=100000000;
+    constexpr U channels=routes*days;
+    static_assert(per_day%routes==0 && per_day%50000==0);
+    std::array<Replay::Funding,accounts> terms;
+    for (U a=0;a<accounts;++a)
+      terms[a]={c.group,10+a,prototype.reference.currency,opening,100,2};
+    std::array<BusinessGroupConfigV1,days> configs;
+    configs[0]=c;
+    const U term=c.group.generation;
+    auto session=Session::start(c,{c.group,20241128,term,1},
+        {3,24ULL<<30,18,count},terms,file,io);
+    assert(session && session->status(0)->available_slots==500000);
+    if constexpr (Recovery) {
+      configs[1]=Session::successor(c,20241129).value();
+      auto next=Session::prepare(configs[1],{configs[1].group,20241129,term+1,day_gap},
+                                 dir/"next");
+      assert(next && session->arm(*next));
+    }
+    std::array<std::unique_ptr<Receiver>,channels> counters;
+    std::array<std::optional<Receiver::Channel>,channels> grants;
+    for (U j=0;j<channels;++j) {
+      const auto& p=configs[j/routes].partitions[j%routes];
+      counters[j]=std::make_unique<Receiver>(p.scope,depth/accounts,per_day/routes,
+                                             2*per_day/routes+4*depth/routes);
+      grants[j].emplace(counters[j]->activate(*counters[j]->cut(),term+j/routes,0,1).value());
+    }
+    std::array<Session::Handle,depth> handles{};
+    std::array<Session::Handle,depth> originals{};
+    U peak_queue=0,samples=0,max_pending=0;
+    struct rusage before{},after{};
+    assert(!getrusage(RUSAGE_SELF,&before));
+    start=Clock::now()+100ms;
+    std::thread producer([&] { publish(configs.data()); });
+    configure_latency_thread(0);
+    // Only business timestamps cross midnight. A-D always use real elapsed
+    // time. The producer never waits for the previous day's final report.
+    U shift=0;
+    const auto fill=[&](U i) {
+      const auto& order=pending[i%depth];
+      const U d=i/per_day,r=i%routes,n=i%per_day/routes,j=d*routes+r;
+      const auto& p=configs[d].partitions[r];
+      Fact report{0,Kind::Fill,order.plan,n+1,n+2,700000+n,900000+i,0,1,99};
+      assert(counters[j]->try_report(p.scope,report)==Dispatch::Applied &&
+          session->report(handles[i%depth],p.scope,report,instant()+shift+2)==Step::Reported);
+      if (i<depth) {
+        stale[i]=report;
+        originals[i]=handles[i];
+      }
+      reported[i]=instant();
+    };
+    test::owner_allocations=test::owner_deallocations=0;
+    test::count_owner_allocations=true;
+    for (U i=0;i<count;++i) {
+      const U d=i/per_day,r=i%routes,n=i%per_day/routes,j=d*routes+r;
+      const auto& p=configs[d].partitions[r];
+      shift=d*day_gap;
+      auto status=session->poll_quote(r,inbox,512);
+      while (status==Status::Empty) status=session->poll_quote(r,inbox,512,false);
+      assert(status==Status::Ok);
+      peak_queue=std::max(peak_queue,U(inbox.pending()));
+      const auto tick=inbox.front();
+      assert(tick.status==Status::Ok && tick.value && tick.value->sequence==n+1);
+      const auto& q=*tick.value;
+      auto& h=handles[i%depth];
+      auto& order=pending[i%depth];
+      input[i]=instant();
+      const U now=input[i]+shift+2;
+      assert(session->quote(r,q,now,now,h)==Step::Reserved);
+      const auto dispatch=instant();
+      assert(session->submit(h,dispatch+shift+2,order)==Step::Submitted);
+      submitted[i]=instant();
+      const MemoryDispatchTimeV1 timing{q.exchange_time_ns,q.receive_time_ns,now,p.strategy.max_age_ns};
+      assert(counters[j]->try_command(*grants[j],term+d,p.scope,order,timing,
+                                       instant()+shift+2)==Dispatch::Applied);
+      accepted[i]=instant();
+      before_submit[i]=dispatch;
+      assert(inbox.discard_front()==Status::Ok);
+      assert(h.segment==configs[d].group.generation && h.order==order.plan.order_id &&
+          order.plan.intent_id==p.strategy.intent_id_base+n+1 &&
+          order.plan.account_id==p.scope.account_id && order.plan.instrument_id==p.scope.instrument_id &&
+          order.plan.side==p.strategy.side && order.plan.limit_price_ticks==p.strategy.threshold_ticks);
+      if constexpr (Recovery) if (i>=c.generation_orders && i%c.generation_orders<depth) {
+        const auto k=i%c.generation_orders;
+        assert(session->report(originals[k],c.partitions[k].scope,stale[k],
+                               instant()+shift+2)==Step::Replay);
+        ++duplicate_count;
+      }
+      if (i+1==depth || i%c.generation_orders==0 || (i+1)%c.generation_orders==0) {
+        const auto state=session->status(r).value();
+        assert(state.day==p.scope.trading_day && state.term==term+d && !state.denials &&
+               !state.isolated && state.active==std::min(i+1,depth));
+        if (i+1>=depth) for (U a=0;a<accounts;++a)
+          assert(session->exposure(10+a)->held==depth/accounts);
+      }
+      if (i+1>=depth) fill(i+1-depth);
+      if ((i+1)%128==0) {
+        const auto m=session->sample(r,1024,instant()+1);
+        assert(m && !m->protecting && !m->failed_writers);
+        max_pending=std::max(max_pending,m->pending_business);
+        ++samples;
+        if (lag) {
+          const auto w=session->window(c.group.generation).value();
+          if (!target && w.published>=150000 && (!Recovery || i>=per_day+depth) &&
+              stalled.reached.try_acquire()) {
+            assert(!w.primary_confirmed && m->alarm==Session::Alarm::Lagging);
+            target=w.published;
+            released=Clock::now();
+            stalled.go.release();
+          }
+          if (target && !catchup_ns && w.primary_confirmed>=target)
+            catchup_ns=ns(Clock::now()-released);
+        }
+      }
+    }
+    for (U i=count-depth+1;i<count;++i) fill(i);
+    test::count_owner_allocations=false;
+    producer.join();
+    assert(!test::owner_allocations && !test::owner_deallocations && !inbox.pending());
+    assert(!session->status(0)->active && samples && (!lag || target));
+    if constexpr (Recovery) assert(duplicate_count==3*depth);
+    for (U a=0;a<accounts;++a) {
+      const auto cash=session->exposure(10+a).value();
+      assert(!cash.held && cash.filled==count/accounts && cash.available==opening-102*count/accounts);
+      for (U k=0;k<contracts;++k) {
+        const auto lots=std::int64_t(per_route*strategies);
+        assert(session->position(10+a,7,99+k)==((a+k)%2 ? -lots : lots));
+      }
+    }
+    assert(!getrusage(RUSAGE_SELF,&after));
+    std::printf("controller_days=%zu samples=%zu max_pending=%zu release_rows=%zu duplicates=%zu "
+                "planned_bytes=%zu minor=%ld major=%ld involuntary=%ld maxrss=%ld\n",
+        size_t(days),size_t(samples),size_t(max_pending),size_t(target),size_t(duplicate_count),
+        size_t(session->status(0)->planned_bytes),after.ru_minflt-before.ru_minflt,
+        after.ru_majflt-before.ru_majflt,after.ru_nivcsw-before.ru_nivcsw,after.ru_maxrss);
+    measure(peak_queue);
+    const auto deadline=Clock::now()+120s;
+    std::array<runtime::ReplaySealV1,days> seals;
+    for (U d=0;d<days;++d) {
+      auto source=session->source(configs[d].group.generation).value();
+      const auto tip=source.progress().published;
+      while (source.progress().local.confirmed<tip) {
+        assert(Clock::now()<deadline);
+        std::this_thread::sleep_for(1ms);
+      }
+      if (lag && !d && !catchup_ns) catchup_ns=ns(Clock::now()-released);
+      seals[d]=std::async(std::launch::async,[&]{
+        return source.copy(dir/std::to_string(d));}).get().value();
+      assert(seals[d].cut.attempted==tip && !seals[d].cut.first_loss);
+    }
+    const auto drained=session->sample(0,0,instant()+1);
+    assert(drained && !drained->pending_business && !drained->failed_writers);
+    session.reset();
+    for (U d=0;d<days;++d) {
+      const auto& cfg_day=configs[d];
+      const auto& seal=seals[d];
+      std::vector<Replay::AccountCut> cash;
+      std::vector<Replay::PositionCut> positions;
+      std::vector<Replay::OrderCut> orders;
+      receipts.clear();
+      constexpr U filled=per_day/accounts;
+      for (U a=0;a<accounts;++a) {
+        const U balance=opening-d*filled*102;
+        cash.push_back({{cfg_day.group,10+a,prototype.reference.currency,balance,100,2},
+            {seal.cut.attempted,filled,0,balance-2*filled,balance-102*filled,100*filled,0,2*filled,0},
+            depth/accounts});
+        for (U k=0;k<contracts;++k) {
+          const auto lots=std::int64_t(per_day/routes*strategies);
+          positions.push_back({10+a,7,99+k,(a+k)%2 ? -lots : lots});
+        }
+      }
+      for (U r=0;r<routes;++r) {
+        const U j=d*routes+r;
+        assert(counters[j]->revoke(*grants[j]));
+        receipts.push_back(counters[j]->history().value());
+        const auto& history=receipts.back();
+        assert(history.cut.orders==per_day/routes && !history.cut.reserved);
+        for (const auto& fact:history.facts()) if (fact.kind==Kind::Fill) {
+          const auto& plan=fact.plan;
+          orders.push_back({plan.account_id,7,plan.instrument_id,plan.order_id,plan.reservation_id,
+              plan.intent_id,{0,1,0,99,0,plan.side==Side::Buy ? 1 : -1,true,false,false,false,false,0}});
+        }
+      }
+      assert(orders.size()==per_day);
+      const auto began=Clock::now();
+      auto image=Replay::open(cfg_day,dir/std::to_string(d),seal);
+      assert(image);
+      image->advance(UINT64_MAX);
+      const U generation=cfg_day.group.generation+(per_day-1)/c.generation_orders;
+      const auto check=image->reconcile({seal,generation,cfg_day.partitions[0].scope.trading_day,
+                                         cash,positions,orders,receipts});
+      assert(check.complete && !check.first_conflict && check.compared==2*per_day);
+      std::printf("controller_segment=%zu verified_rows=%zu verified_external_facts=%zu "
+                  "catchup_ns=%zu replay_reconcile_ms=%zu\n",
+          size_t(cfg_day.group.generation),size_t(seal.cut.attempted),size_t(check.compared),
+          size_t(catchup_ns),size_t(ns(Clock::now()-began)/1000000));
+    }
+    return passed;
+  }
+  auto group=Group::start(c,file,io);
+  assert(group && group->slot_capacity()==500000);
+  if constexpr (Mixed) assert(group->start_replica(dir/"daily-replica"));
   if (lag) monitor=std::thread([&] {
     assert(stalled.reached.try_acquire_for(120s));
     const auto deadline=Clock::now()+120s;
@@ -2427,21 +2752,6 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     copier.join();
   });
-  std::vector<FencedCounterV1::History> receipts;
-  receipts.reserve(routes);
-  std::vector<U> arrivals(count),elapsed(count),input(count),accepted(count);
-  std::array<Fact,depth> pending{},stale{};
-  std::array<U,depth> old_lanes{};
-  std::array<U,depth> last_checked{};
-  U duplicate_count=0;
-  static_assert(!Recovery || (Mixed && depth==routes));
-  using Status=runtime::QueueStatusV1;
-  Group::QuoteInbox inbox(count);
-  assert(inbox.bind_consumer()==Status::Ok);
-  std::vector<U> submitted(count),scheduled(count),reported(count),before_submit(count);
-  bool passed=false;
-  const auto ns=[](auto t) {return U(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());};
-  test::MemoryFixture fixture;
   std::array<std::unique_ptr<FencedCounterV1>,routes> venues;
   {
     // The receiving endpoint, not the order payload, owns each channel.
@@ -2460,33 +2770,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     struct rusage before{},after{};
     assert(!getrusage(RUSAGE_SELF,&before));
     start=Clock::now()+100ms;
-    const auto instant=[&] {return ns(Clock::now()-start);};
-    std::thread producer([&] {
-      configure_latency_thread(1);
-      assert(inbox.bind_producer()==Status::Ok);
-      for (U i=0;i<count;++i) {
-        const auto& binding=c.partitions[i%routes];
-        auto q=fixture.quote(i/routes+1);
-        q.instrument=binding.strategy.instrument;
-        q.source=binding.strategy.source;
-        scheduled[i]=offset(i);
-        const auto target=start+std::chrono::nanoseconds(scheduled[i]);
-#if defined(__linux__)
-        std::this_thread::sleep_until(target-100us);
-#else
-        if (soak) std::this_thread::sleep_until(target-200us);
-#endif
-        while (Clock::now()<target) {
-#if defined(__x86_64__)
-          __builtin_ia32_pause();
-#endif
-        }
-        const auto arrival=instant();
-        arrivals[i]=arrival;
-        q.exchange_time_ns=q.receive_time_ns=arrival+2;
-        assert(inbox.try_emplace(q)==Status::Ok);
-      }
-    });
+    std::thread producer([&]{ publish(&c); });
     configure_latency_thread(0);
 #if defined(__linux__)
     struct rusage owner_start{},owner_end{};
@@ -2615,85 +2899,12 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         after.ru_minflt-before.ru_minflt,after.ru_majflt-before.ru_majflt,
         after.ru_nivcsw-before.ru_nivcsw,after.ru_maxrss);
     assert(!inbox.pending());
-    for (U i=0;i<count;++i) elapsed[i]=accepted[i]-arrivals[i];
-    const auto stage=[&](const char* name,const auto& from,const auto& to) {
-      std::vector<U> v(count);
-      for (U i=0;i<count;++i) {
-        assert(to[i]>=from[i]);
-        v[i]=to[i]-from[i];
-      }
-      std::sort(v.begin(),v.end());
-      std::printf("stage=%s n=%zu p50_ns=%zu p99_ns=%zu p999_ns=%zu max_ns=%zu over_1ms=%zu\n",
-          name,v.size(),size_t(v[count/2]),size_t(v[count*99/100]),
-          size_t(v[count*999/1000]),size_t(v.back()),
-          size_t(v.end()-std::lower_bound(v.begin(),v.end(),1000000)));
-      return v[count*99/100];
-    };
-    stage("scheduled-A",scheduled,arrivals);
-    stage("AB",arrivals,input);
-    const U core=stage("BC",input,submitted);
-    const U order=stage("AC",arrivals,submitted);
-    stage("CD",submitted,accepted);
-    const U counter=stage("AD",arrivals,accepted);
-    stage("scheduled-D",scheduled,accepted);
-    stage("D-report",accepted,reported);
-    // Attribute each slow sample by its own split, never by subtracting
-    // aggregate percentiles. Both halves remain in the full BC gate.
-    U slow_quote=0,slow_submit=0,slow_both=0,slow_combined=0,worst=0;
-    for (U i=0;i<count;++i) {
-      assert(input[i]<=before_submit[i] && before_submit[i]<=submitted[i]);
-      if (submitted[i]-input[i]>submitted[worst]-input[worst]) worst=i;
-      if (submitted[i]-input[i]<=10000) continue;
-      const bool quote=before_submit[i]-input[i]>10000;
-      const bool submit=submitted[i]-before_submit[i]>10000;
-      if (quote && submit) ++slow_both;
-      else if (quote) ++slow_quote;
-      else if (submit) ++slow_submit;
-      else ++slow_combined;
-    }
-    std::printf("bc_quote_only=%zu bc_submit_only=%zu bc_both=%zu bc_combined=%zu "
-                "bc_worst_index=%zu bc_worst_quote_ns=%zu bc_worst_submit_ns=%zu\n",
-        size_t(slow_quote),size_t(slow_submit),size_t(slow_both),size_t(slow_combined),
-        size_t(worst),size_t(before_submit[worst]-input[worst]),size_t(submitted[worst]-before_submit[worst]));
-    if constexpr (Mixed) {
-      // Report each binding too, so a slow subset cannot disappear in an aggregate.
-      std::vector<U> samples(per_route);
-      const auto route_p99=[&](U r,const auto& from,const auto& to) {
-        for (U j=0;j<per_route;++j) samples[j]=to[j*routes+r]-from[j*routes+r];
-        std::sort(samples.begin(),samples.end());
-        return size_t(samples[per_route*99/100]);
-      };
-      for (U r=0;r<routes;++r)
-        std::printf("route=%zu account=%zu strategy=%zu contract=%zu n=%zu BC_ns=%zu AC_ns=%zu AD_ns=%zu\n",
-            size_t(r),size_t(10+r%accounts),size_t(r/(accounts*contracts)),
-            size_t(99+r/accounts%contracts),size_t(per_route),route_p99(r,input,submitted),
-            route_p99(r,arrivals,submitted),route_p99(r,arrivals,accepted));
-    }
-    passed=core<=10000 && order<=50000 && counter<=100000;
-    std::sort(elapsed.begin(),elapsed.end());
-    const auto peak=[](const auto& values) {
-      U best=0,left=0;
-      for (U right=0;right<values.size();++right) {
-        while (values[right]-values[left]>=1000000000) ++left;
-        best=std::max(best,right-left+1);
-      }
-      return best;
-    };
-    std::printf("orders=%zu slots=%zu depth=32 generations=4 rate=%zu arrival_ns=%zu accepted_ns=%zu "
-                "peak_arrivals=%zu peak_inputs=%zu peak_accepted=%zu peak_queue=%zu "
-                "p50_ns=%zu p99_ns=%zu max_ns=%zu over_1ms=%zu drain_ns=%zu\n",
-        size_t(count),size_t(c.active_slots),size_t(rate),size_t(arrivals.back()),size_t(accepted.back()),
-        size_t(peak(arrivals)),size_t(peak(input)),size_t(peak(accepted)),size_t(peak_queue),
-        size_t(elapsed[count/2]),size_t(elapsed[count*99/100]),size_t(elapsed.back()),
-        size_t(elapsed.end()-std::lower_bound(elapsed.begin(),elapsed.end(),1000000)),
-        size_t(accepted.back()-arrivals.back()));
-    std::fflush(stdout);
+    measure(peak_queue);
     if (close) {
       if (soak) assert(accepted.back()>=86400*second);
       assert(group->close_day(20241129,instant()+2)==Step::DayClosed);
       std::printf("elapsed_ns=%zu closed_day=20241128 next_day=20241129\n",size_t(instant()));
     }
-    passed=passed && peak(accepted)>=4000 && accepted.back()<offset(count-1)+second+second/rate;
   }
   if (monitor.joinable()) monitor.join();
   const auto end=Clock::now();
@@ -3060,6 +3271,19 @@ int main(int argc,char** argv) {
     return 0;
   }
   const bool functional=argc==3 && std::string_view(argv[2])=="--functional-only";
+  if ((argc==2 || functional) && std::string_view(argv[1]).starts_with("--controller-")) {
+    const std::string_view mode=argv[1];
+    bool passed=false;
+    if (mode=="--controller-daily-capacity") passed=daily_capacity<false,false,true>(root,4000);
+    else if (mode=="--controller-multi-capacity") passed=daily_capacity<true,false,true>(root,4000);
+    else if (mode=="--controller-lag-capacity") passed=daily_capacity<true,false,true>(root,4000,false,false,true);
+    else if (mode=="--controller-generation-recovery") passed=daily_capacity<true,true,true>(root,4000,false,true,true);
+    else return 2;
+    std::filesystem::remove_all(root);
+    std::printf("functional=passed performance=%s enforce_performance=%d\n",
+        passed ? "passed" : "missed",!functional);
+    return (passed || functional) ? 0 : 1;
+  }
   const bool soak=argc==2 && std::string_view(argv[1])=="--soak-24h";
   const bool rollover_run=argc==2 && std::string_view(argv[1])=="--peak-rollover";
   const bool recovery=(argc==2 || functional) && std::string_view(argv[1])=="--generation-recovery";
