@@ -269,6 +269,14 @@ public:
   // Retire only the never-dispatched residual. No counter cancel is emitted.
   [[nodiscard]] Step withdraw(Word lane,Word now);
   [[nodiscard]] Step cancel(Word lane,Word request,Word now,Fact& output);
+  // Trusted controller input for the original receiver only. Never derive
+  // a live channel from corrections, archived observations or local holds.
+  struct CancelAuthority {
+    FencedCounterV1& receiver;
+    const FencedCounterV1::Channel& connection;
+    Word term;
+  };
+  [[nodiscard]] Step protective_cancel(Word lane,Word request,Word now,CancelAuthority,Fact&);
   [[nodiscard]] Step report(Word lane,const MemoryScopeV1&,const Fact&,Word now);
   [[nodiscard]] Step correct(Word lane,const Correction&,Word now);
   [[nodiscard]] Step revoke(Word lane,Word now);

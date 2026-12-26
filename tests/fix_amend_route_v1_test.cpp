@@ -1,0 +1,212 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "counter_routes_fixture_v1.hpp"
+#include "counter_audit_fixture_v1.hpp"
+#include <gtrader/execution_projection/counter_cut_v1.hpp>
+#include <cassert>
+#include <filesystem>
+#include <string>
+
+namespace {
+using namespace gtrader::execution_projection;
+using namespace gtrader::execution_projection::counter;
+using Fixture=RouteFixtureV1<FixRouteFixture>;
+using Path=std::filesystem::path;
+using Step=BusinessStepV1;
+using Result=AmendResult;
+
+struct Lane {
+  Fixture fixture;
+  BusinessGroupConfigV1 config{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  CounterRoutesV1::Route route{fixture.binding(),4,0};
+  MemoryBusinessGroupV1::Replay::Funding funds{config.group,10,route.binding.reference.currency,90000,100,2};
+  std::unique_ptr<CounterRoutesV1> routes;
+  Fixture::Bridge* g{};
+  Ticket a{},b{};
+  U now{100};
+  static constexpr U connection=11;
+
+  Lane(const Path& dir,bool allow=true,std::shared_ptr<ICounterEvidenceV1> journal={}) {
+    config.active_slots=2;
+    config.partitions.push_back(route_partition(route.binding,0,2));
+    routes=CounterRoutesV1::start(config,{config.group,20241128,1,90},{3,1ULL<<30,18,100},
+        {&funds,1},dir/"orders",{&route,1},1,std::move(journal));
+    assert(routes);
+    g=routes->attach<FixProtocol>(0);
+    assert(g && fixture.start(*g,route.binding,config.group.generation,connection,10000,allow));
+    for (U seq:{1u,2u}) {
+      now+=3;
+      auto& t=seq==1 ? a : b;
+      assert(fixture.depth(*g,{connection,seq,now-2,now-1},now,now,t)==Step::Reserved);
+      assert(fixture.submit(*g,t,seq,++now)==Step::Submitted);
+      assert(fixture.accept(*g,seq,++now)==Outcome::Applied);
+    }
+    assert(fixture.fill(*g,1,123,1,++now)==Outcome::Applied);
+    exposure(1);
+  }
+
+  void exposure(U filled) const {
+    const auto x=g->owner().exposure(10);
+    assert(x && x->filled==filled && x->held==8-filled &&
+           g->owner().position(10,7,99)==std::int64_t(filled));
+    const auto& longs=g->positions().position(Direction::Long);
+    assert(longs.today==filled && longs.pending_open==8-filled);
+  }
+  U seq() const { return g->protocol().expected_inbound(); }
+  Amend change() const { return {a,701,1,3,99,Id("R1")}; }
+  Result request() { return g->amend(change(),++now); }
+
+  Result ack(Text previous="000001",Text system="000001",Text exec="Replacement",
+             Text side="1",Text px="24.75") {
+    auto f=FixRouteFixture::inbound("8",seq(),{{1,"A"},{37,system},{11,"R1"},{41,previous},
+        {17,exec},{150,"5"},{39,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},{54,side},
+        {77,"O"},{38,"3"},{40,"2"},{44,px},{59,"0"},{15,"USD"},{75,"20241128"},
+        {14,"1"},{151,"2"},{6,"24.75"}});
+    return g->amend_report(connection,{f.view()},++now);
+  }
+  Outcome trade(Text ref,Text exec,Text price="24.75") {
+    auto f=FixRouteFixture::inbound("8",seq(),{{1,"A"},{37,"000001"},{11,ref},{17,exec},
+        {150,"F"},{39,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},{54,"1"},{77,"O"},
+        {38,"3"},{40,"2"},{44,"24.75"},{59,"0"},{15,"USD"},{75,"20241128"},
+        {32,"1"},{31,price},{14,"2"},{151,"1"},{6,"24.75"}});
+    return g->trade(connection,{f.view()},++now);
+  }
+};
+
+// Independent answers retain the versions that were active at each fill,
+// even though the final order snapshot uses only the last accepted version.
+void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::ReplaySealV1& seal,
+               const Binding& b) {
+  using Cut=CounterCutV1;
+  const Cut::Window window{archive.manifest.scope,7,0,1,11,71,12,8001,22};
+  const Cut::Anchor pin{b,window,seal,512,{21,22,23,24}};
+  const Id a("000001"),next("R1"),other("000002");
+  std::array<Row,2> orders{
+    Order{next,a,0,Side::Buy,Offset::Open,State::Cancelled,99,3,2},
+    Order{other,other,0,Side::Buy,Offset::Open,State::Working,100,4,0}};
+  std::array<Row,2> trades{
+    Trade{a,a,Id("000123"),0,Side::Buy,Offset::Open,99,1,Trade::Terms{4,1,100}},
+    Trade{next,a,Id("T2"),0,Side::Buy,Offset::Open,99,1,Trade::Terms{3,2,99}}};
+  Position long_position{};
+  long_position.lots=2;
+  Funds available{};
+  available.currency=Id("USD");
+  available.available=90000-8*(100+2);
+  const std::array<Row,1> positions{long_position},cash{available};
+  std::array<Cut::Answer,4> answers{{
+    {b,window,{{Query::Order,71,21},true,0},2,true,orders},
+    {b,window,{{Query::Trade,71,22},true,0},2,true,trades},
+    {b,window,{{Query::Position,71,23},true,0},1,true,positions},
+    {b,window,{{Query::Funds,71,24},true,0},1,true,cash}}};
+  const auto read=[&]{return Cut::compare(pin,archive.path,answers);};
+  auto result=read();
+  if (result.status!=Cut::Status::Matched)
+    std::fprintf(stderr,"amended order cut mismatch %.*s at %llu\n",
+                 int(result.first.field.size()),result.first.field.data(),
+                 (unsigned long long)result.first.ordinal);
+  assert(result.status==Cut::Status::Matched);
+  std::get<Trade>(trades[0]).terms->limit=99;
+  assert(read().first.field=="trade.terms");
+  std::get<Trade>(trades[0]).terms->limit=100;
+  std::get<Order>(orders[0]).reference=a;
+  assert(read().first.field=="order.reference");
+}
+
+void lifecycle(const Path& root) {
+  CounterAuditFixtureV1 archive({1,99,7,11},root);
+  Lane lane(root,true,archive.journal);
+  auto& g=*lane.g;
+  {
+    gtrader::runtime::HotPathIoScopeV1 hot;
+    // A new reference cannot steal a working order's identity.
+    auto conflict=lane.change();
+    conflict.reference=Id("000002");
+    assert(g.amend(conflict,++lane.now)==Result::Refused);
+    assert(lane.request()==Result::Requested);
+    const auto sent=std::string(g.protocol().outbound());
+    fix::View v(sent);
+    assert(v.valid() && v.get(35)=="G" && v.get(11)=="R1" && v.get(41)=="000001" &&
+           v.get(37)=="000001" && v.get(44)=="24.75" && v.get(38)=="3");
+    assert(lane.request()==Result::Replay);
+    assert(g.cancel(lane.a,801,++lane.now)==Step::Refused);
+    assert(g.amend({lane.b,702,1,3,99,Id("R1")},++lane.now)==Result::Refused);
+    assert(g.protocol().outbound()==sent);
+    auto pending=FixRouteFixture::inbound("8",lane.seq(),{{1,"A"},{37,"000001"},{11,"R1"},
+        {41,"000001"},{17,"Pending"},{150,"E"},{39,"E"},{55,"ESZ4"},{167,"FUT"},
+        {207,"XCME"},{54,"1"},{77,"O"},{38,"4"},{40,"2"},{44,"25"},{59,"0"},
+        {15,"USD"},{75,"20241128"},{14,"1"},{151,"3"},{6,"24.75"}});
+    assert(g.amend_report(lane.connection,{pending.view()},++lane.now)==Result::Pending);
+    auto original=g.working(lane.a);
+    assert(original && original->reference==Id("000001") && original->revision==1 &&
+           original->pending==701 && original->lots==4 && original->limit_ticks==100);
+    assert(lane.ack()==Result::Accepted);
+    auto live=g.working(lane.a);
+    assert(live && live->reference==Id("R1") && live->revision==2 && !live->pending &&
+           live->lots==3 && live->filled==1 && live->limit_ticks==99);
+    assert(lane.fixture.fill(g,1,123,1,++lane.now)==Outcome::Duplicate);
+    lane.exposure(1);
+    assert(lane.trade("R1","T2")==Outcome::Applied);
+    lane.exposure(2);
+    assert(g.amend({lane.a,703,2,3,98,Id("R2")},++lane.now)==Result::Requested);
+    auto rejected=FixRouteFixture::inbound("9",lane.seq(),{{1,"A"},{37,"000001"},
+        {11,"R2"},{41,"R1"},{39,"1"},{434,"2"},{102,"2"}});
+    assert(g.amend_report(lane.connection,{rejected.view()},++lane.now)==Result::Rejected);
+    live->filled=2;
+    assert(g.working(lane.a)==live);
+    assert(g.cancel(lane.a,801,++lane.now)==Step::CancelRequested);
+    fix::View cancel(g.protocol().outbound());
+    assert(cancel.get(35)=="F" && cancel.get(11)=="C801" && cancel.get(41)=="R1" &&
+           cancel.get(37)=="000001" && cancel.get(38)=="3");
+    auto done=FixRouteFixture::inbound("8",lane.seq(),{{1,"A"},{37,"000001"},{11,"C801"},
+        {41,"R1"},{17,"Cancelled"},{150,"4"},{39,"4"},{55,"ESZ4"},{167,"FUT"},
+        {207,"XCME"},{54,"1"},{77,"O"},{38,"3"},{40,"2"},{44,"24.75"},{59,"0"},
+        {15,"USD"},{75,"20241128"},{14,"2"},{151,"0"},{6,"24.75"}});
+    assert(g.order(lane.connection,{done.view()},++lane.now)==Outcome::Applied);
+    assert(g.stage()==Stage::Ready);
+    lane.exposure(2);
+  }
+  const auto seal=archive.verify(g.owner(),{&lane.config,1},{&lane.route,1},{&lane.funds,1},2);
+  reconcile(archive,seal,lane.route.binding);
+  lane.exposure(2);
+}
+
+void isolation(const Path& root) {
+  {
+    Lane disabled(root/"disabled",false);
+    auto before=std::string(disabled.g->protocol().outbound());
+    assert(disabled.request()==Result::Refused && disabled.g->protocol().outbound()==before);
+  }
+  const auto invalid=[&](Text dir,auto attempt) {
+    Lane lane(root/dir);
+    assert(lane.request()==Result::Requested);
+    attempt(lane);
+    assert(lane.g->stage()==Stage::Frozen && lane.g->cancel(lane.b,802,++lane.now)==Step::Refused);
+    lane.exposure(1);
+  };
+  invalid("previous",[](Lane& l){assert(l.ack("000002")==Result::Frozen);});
+  invalid("system",[](Lane& l){assert(l.ack("000001","000002")==Result::Frozen);});
+  invalid("exec",[](Lane& l){assert(l.ack("000001","000001","000123")==Result::Frozen);});
+  invalid("side",[](Lane& l){assert(l.ack("000001","000001","R","2")==Result::Frozen);});
+  invalid("price",[](Lane& l){assert(l.ack("000001","000001","R","1","25")==Result::Frozen);});
+  invalid("lost-fill",[](Lane& l){
+    auto rejected=FixRouteFixture::inbound("9",l.seq(),{{1,"A"},{37,"000001"},
+        {11,"R1"},{41,"000001"},{39,"0"},{434,"2"},{102,"2"}});
+    assert(l.g->amend_report(l.connection,{rejected.view()},++l.now)==Result::Frozen);
+  });
+  invalid("stale",[](Lane& l){
+    assert(l.ack()==Result::Accepted && l.trade("000001","T2")==Outcome::Frozen);
+  });
+  invalid("limit",[](Lane& l){
+    assert(l.ack()==Result::Accepted && l.trade("R1","T2","25")==Outcome::Frozen);
+  });
+}
+}
+
+int main() {
+  char root[]="/tmp/fix-amend-route-XXXXXX";
+  assert(mkdtemp(root));
+  lifecycle(root);
+  isolation(root);
+  std::filesystem::remove_all(root);
+}

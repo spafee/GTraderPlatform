@@ -69,6 +69,24 @@ std::optional<std::uint64_t> FencedCounterV1::active_reserved(const Channel& cha
   return venue_.reserved_;
 }
 
+std::uint64_t FencedCounterV1::protective_remaining(const Channel& bound,Word term,
+    const MemoryScopeV1& source,const Fact& original,Word request,Word now) noexcept {
+  runtime::HotPathIoScopeV1 hot;
+  Turn turn(venue_);
+  if (!turn || !current(bound) || term!=term_ || source!=venue_.scope_ || isolated_ ||
+      inspection_ || venue_.gateway_ || now<venue_.receiver_ns_ || !request ||
+      venue_.events_[0].find({request}) || (guard_ && !guard_->permits())) return 0;
+  const auto slot=venue_.order_ids_.find({original.plan.order_id});
+  if (!slot) return 0;
+  const auto& order=venue_.orders_[*slot];
+  if (order.submit!=original || (!order.accepted && !order.filled) ||
+      order.cancel_request_id || order.cancelled || order.rejected ||
+      order.filled>=original.plan.lots) return 0;
+  // A positive observation grants no delivery or cancellation receipt.
+  // try_command must recheck the channel and order inside its own turn.
+  return original.plan.lots-order.filled;
+}
+
 bool FencedCounterV1::revoke(const Channel& prior) noexcept {
   if (runtime::HotPathIoScopeV1::active()) return false;
   Turn turn(venue_);

@@ -277,3 +277,51 @@ jobs:
             python3 -B tools/observe_business_queue.py build/gtrader_memory_business_group_v1_test "$mode" || result=1
           done
           exit "$result"
+
+  counter-acceptance:
+    runs-on: ubuntu-24.04
+    env:
+      GTRADER_ENFORCE_PERFORMANCE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+      - name: Prepare versioned offline counter data types
+        run: |
+          sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+      - name: Build the five protocols and offline counter audits
+        run: |
+          cmake --build build --parallel 2 --target \
+            gtrader_counter_routes_load_v1 gtrader_five_counters_v1_test \
+            gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
+            gtrader_CTP_offline_test gtrader_TAP_offline_test \
+            gtrader_counter_account_cut_v1_test gtrader_counter_amend_v1_test \
+            gtrader_fix_amend_v1_test gtrader_fix_amend_route_v1_test gtrader_native_amend_v1_test \
+            gtrader_counter_cut_v1_test gtrader_counter_replay_v1_test \
+            gtrader_counter_guard_v1_test gtrader_counter_journal_v1_test
+      - name: Verify counter protocols, ownership, close risk and replay
+        id: counters
+        run: |
+          ctest --test-dir build -V --no-tests=error \
+            -R '^(counter_(routes|amend)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
+      - name: Measure the five offline counter protocols with independent input
+        run: |
+          set -o pipefail
+          build/gtrader_counter_routes_load_v1 --application-capacity | tee "$RUNNER_TEMP/counter-results"
+          grep -F 'counter_protocols=5 routes=5 samples=200000 slots=500000' "$RUNNER_TEMP/counter-results"
+      - name: Measure atomic amendments on the five offline counters
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/amend-results"
+          build/gtrader_counter_routes_load_v1 --amend --application-capacity | tee "$results"
+          grep -Fx 'amend_protocols=5 routes=5 samples=200000 slots=500000 confirmed=200000 fills=200000 price_only=100000 price_and_quantity=100000 held_lots=100000 filled_lots=700000' "$results"
+          grep -F 'replay=matched enforce_performance=1' "$results"
+          grep -F 'application_functional=passed performance=passed enforce_performance=1' "$results"
+          for vendor in IBKR CQG FIX CTP TAP; do
+            grep -F "vendor=$vendor stage=AD n=40000 " "$results"
+          done

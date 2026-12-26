@@ -5,6 +5,8 @@
 
 namespace gtrader::execution_projection {
 
+namespace counter { template<class> class ContinuousCounterV1; }
+
 // One owner, bounded live segments. Only the trusted controller can arm
 // a fresh scope. Quotes, archives and callbacks cannot issue permits.
 class ContinuousTradingV1 final {
@@ -95,17 +97,25 @@ public:
   // Advisory only. Neither polls writers nor issues a reservation or grant.
   [[nodiscard]] bool admission_room(U rows) const noexcept;
   [[nodiscard]] Step quote(U binding,const strategy_sim::NormalizedTopOfBookV1&,
-      U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr);
+      U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr,
+      bool observe_only=false);
   [[nodiscard]] Step submit(Handle,U now,Fact&);
+  // Checks authority against the original reservation without changing it.
+  [[nodiscard]] bool authorize_amend(Handle,const MemoryScopeV1&,U filled,U total,
+                                     std::int64_t limit,U now);
   [[nodiscard]] Step confirm(Handle,Handle,const InternalPairV1&,U now);
   [[nodiscard]] Step withdraw(Handle,U now);
   [[nodiscard]] Step cancel(Handle,U request,U now,Fact&);
+  [[nodiscard]] Step protective_cancel(Handle,U request,U now,Group::CancelAuthority,Fact&);
   [[nodiscard]] Step report(Handle,const MemoryScopeV1&,const Fact&,U now);
   [[nodiscard]] Step correct(Handle,const execution::ExecutionCorrectionV2&,U now);
   [[nodiscard]] Step revoke(U binding,U now);
   [[nodiscard]] std::optional<Status> status(U binding) const;
   [[nodiscard]] std::optional<Exposure> exposure(U account) const;
   [[nodiscard]] std::optional<std::int64_t> position(U account,U venue,U instrument) const;
+  // Owner-local published extent including configuration pins. No writer
+  // polling or durability claim on this path.
+  [[nodiscard]] U published(U segment) const noexcept;
   [[nodiscard]] std::optional<Source> source(U segment) const;
   enum class Alarm { Healthy, Lagging, Failed, Isolated, Exhausted, Protecting };
   struct Window {
@@ -253,6 +263,7 @@ private:
   ContinuousTradingV1& operator=(const ContinuousTradingV1&)=delete;
   const Group& active() const { return *live_.back().group; }
   Group* find(U) const;
+  template<class> friend class counter::ContinuousCounterV1;
   bool tick(U);
   bool safe() const;
   bool protect_offsets(Revision&,U,std::int64_t,std::int64_t) const;

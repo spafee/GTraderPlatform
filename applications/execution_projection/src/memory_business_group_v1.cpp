@@ -509,6 +509,25 @@ Step Group::submit(Word lane,Word now,Fact& output) {
 Step Group::cancel(Word lane,Word request,Word now,Fact& output) {
   return turn({Op::Cancel,lane,now,0,request},&output);
 }
+Step Group::protective_cancel(Word lane,Word request,Word now,CancelAuthority a,Fact& output) {
+  output={};
+  if (!on_owner() || stopped_ || recovered_ || reports_only_ || isolated_ || closed_ ||
+      lane>=lanes_.size() || !request || !now || now<now_) return Step::Refused;
+  const auto& l=*lanes_[lane];
+  const auto& b=l.view;
+  if (l.slot!=UINT64_MAX || !l.corrections || !b.sent || b.rejected || b.cancelled ||
+      b.external>=l.plan.lots) return Step::Refused;
+  if (b.cancel_id) return b.cancel_id==request ? Step::Replay : Step::Refused;
+  const Fact original{0,Kind::Submit,l.plan,l.quote,0,l.plan_id,0,0,l.plan.lots,0};
+  const auto remaining=a.receiver.protective_remaining(
+      a.connection,a.term,l.cfg.scope,original,request,now);
+  if (!remaining) return Step::Refused;
+  // Record the observed working quantity and term for audit. They must
+  // never change the local economic book, even if the receiver disagrees.
+  Event e{Op::Cancel,lane,now,remaining,request};
+  e.generation=a.term;
+  return turn(e,&output);
+}
 Step Group::report(Word lane,const MemoryScopeV1& s,const Fact& f,Word now) {
   if (!on_owner() || lane>=lanes_.size()) return Step::Refused;
   if (lanes_[lane]->cfg.scope!=s) return Step::Refused;
@@ -530,6 +549,11 @@ Step Group::turn(const Event& e,Fact* output) {
   if (!on_owner() || stopped_ || e.lane>=lanes_.size() || !e.now || e.now<now_) return Step::Refused;
   runtime::HotPathIoScopeV1 hot;
   now_=e.now;
+  // Full execution permanently retires the work slot. A revision can
+  // restore a hold but cannot resurrect ordinary cancel rights. Private
+  // replay has no output and can still reconstruct legacy archives.
+  if (output && e.op==Op::Cancel && !e.peer && !lanes_[e.lane]->view.cancel_id &&
+      !active_slot(e.lane)) return Step::Refused;
   if (history_->rows.size()>=history_->rows.capacity()) {
     isolated_=true;
     return Step::Isolated;
@@ -629,6 +653,8 @@ Step Group::transition(const Event& e,Fact& out) {
     return Step::Withdrawn;
   }
   if (e.op==Op::Cancel) {
+    if (bool(e.peer)!=bool(e.generation) || (e.peer &&
+        (e.peer>l.plan.lots || l.slot!=UINT64_MAX || !l.corrections))) return Step::Refused;
     if (reports_only_ || !b.sent || !e.id || e.id==l.plan_id || b.rejected || b.cancelled ||
         b.external==l.plan.lots) return Step::Refused;
     if (b.cancel_id) return b.cancel_id==e.id ? Step::Replay : Step::Refused;

@@ -110,6 +110,10 @@ private:
   // The caller has checked the complete, disjoint scope set and the owner.
   static std::vector<Channel> activate_group(std::span<const History>,
       std::span<FencedCounterV1* const>,Word,Word);
+  // Independent in-memory evidence for a previously completed order. A
+  // current channel and a matching live receiver order are both required.
+  [[nodiscard]] Word protective_remaining(const Channel&,Word term,const MemoryScopeV1&,
+      const MemoryRouteFactV1& original,Word request,Word now) noexcept;
   Channel install(Word,Word,Word,Word) noexcept;
   // A restarted lease consumes only the reconciled owner's queue.
   [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,Word now_ns,

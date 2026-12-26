@@ -280,6 +280,11 @@ Group* Session::find(U segment) const {
   return nullptr;
 }
 
+U Session::published(U segment) const noexcept {
+  const auto* g=find(segment);
+  return g ? g->writer_->pins.size()+g->history_->rows.size() : 0;
+}
+
 Step Session::record(Step result) {
   if (result==Step::Isolated) isolated_=true;
   if (result==Step::Refused && denials_<UINT64_MAX) ++denials_;
@@ -345,7 +350,7 @@ std::optional<std::int64_t> Session::position(U a,U venue,U instrument) const {
 }
 
 Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U evaluated,
-                    U now,Handle& out,const strategy_sim::CommonQuoteSignalEvidenceV1* proof) {
+                    U now,Handle& out,const strategy_sim::CommonQuoteSignalEvidenceV1* proof,bool observe_only) {
   out={};
   if (!tick(now)) return Step::Refused;
   if (!safe()) return Step::Isolated;
@@ -366,7 +371,7 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   const auto capacity=s.daily?terms.opening_balance/(margin+fee):0;
   const bool full=s.daily && (s.daily->gross>=capacity ||
       s.group->reserved_[account]>=capacity-s.daily->gross);
-  const bool observe=full || protect() || !cash || !state->available_slots || cash->held>p.limit ||
+  const bool observe=observe_only || full || protect() || !cash || !state->available_slots || cash->held>p.limit ||
       p.strategy.lots>p.limit-cash->held ||
       !detail::counter_cash({cash->available,margin,fee},
                             0,p.strategy.lots,detail::PendingFees::ReserveWorking);
@@ -390,6 +395,22 @@ Step Session::submit(Handle h,U now,Fact& out) {
   const auto lane=g->find_order(h.order);
   if (!lane || !exposure(g->lanes_[*lane]->cfg.scope.account_id) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
   return record(g->submit(*lane,now,out));
+}
+
+bool Session::authorize_amend(Handle h,const MemoryScopeV1& scope,U filled,U total,
+                              std::int64_t limit,U now) {
+  if (!tick(now) || !safe() || protect() || (next_.group && now>=next_.permit.valid_from_ns) ||
+      now<live_.back().permit.valid_from_ns) return false;
+  auto* g=find(h.segment);
+  if (g!=&active() || g->recovered_ || g->reports_only_) return false;
+  auto lane=g->find_order(h.order);
+  if (!lane || !g->active_slot(*lane)) return false;
+  const auto& p=*g->lanes_[*lane];
+  const auto& v=p.view;
+  return p.cfg.scope==scope && !revoked_[p.root] && exposure(scope.account_id) &&
+      v.sent && v.accepted && !v.cancel_id && !v.rejected && !v.cancelled && !v.revoked &&
+      v.external==filled && total>filled && total<=p.plan.lots &&
+      contracts::within_positive_limit_v1(p.plan.side,p.plan.limit_price_ticks,limit);
 }
 
 template<class Action>
@@ -457,6 +478,10 @@ Step Session::withdraw(Handle h,U now) {
 Step Session::cancel(Handle h,U request,U now,Fact& out) {
   out={};
   return change(h,now,[&](Group& g,U lane){return g.cancel(lane,request,now,out);});
+}
+Step Session::protective_cancel(Handle h,U request,U now,Group::CancelAuthority authority,Fact& out) {
+  out={};
+  return change(h,now,[&](Group& g,U lane){return g.protective_cancel(lane,request,now,authority,out);});
 }
 Step Session::report(Handle h,const MemoryScopeV1& scope,const Fact& fact,U now) {
   return change(h,now,[&](Group& g,U lane) {
