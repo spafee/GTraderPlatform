@@ -41,14 +41,16 @@ public:
       }
     }
   }
-  void publish(U us) {
-    thread_.start([this,us](const std::atomic<bool>& stop){
+  void publish(U us,bool dedicated=false) {
+    // A dedicated short-period publisher can poll its own clock without
+    // 4000 timer wakeups/s. Shared CPUs and long waits retain the sleep.
+    thread_.start([this,us,dedicated](const std::atomic<bool>& stop){
       const auto start=Clock::now();
       start_=U(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count());
       for (U i=0;i<ticks_.size() && !stop;++i) {
         if (us) {
           const auto target=start+std::chrono::microseconds(i*us);
-          if (us>=150) std::this_thread::sleep_until(target-100us);
+          if (us>=150 && (!dedicated || us>250)) std::this_thread::sleep_until(target-100us);
           while (Clock::now()<target) relax_cpu();
         }
         samples_[i].a=elapsed_ns();

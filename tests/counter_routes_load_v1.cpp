@@ -388,7 +388,7 @@ struct Workload {
     QuoteFeed feed(scenario,config,1,1);
     if (amendments) prepare_changes(*group,feed);
     placement.producer();
-    feed.publish(scenario.interval_us);
+    feed.publish(scenario.interval_us,placement.dedicated_feed());
     placement.enter();
     if (amendments) drive_changes(*group,feed);
     else drive(*group,feed);

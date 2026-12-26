@@ -214,8 +214,14 @@ bool Session::bind_daily(DailySegment& rates,const Group& g,std::span<const Tari
   return true;
 }
 
-bool Session::DailySegment::adjust(U account,U instrument,U old_filled,U old_held,U filled,U held) {
+bool Session::DailySegment::adjust(U account,U instrument,U old_filled,U old_held,U filled,U held,
+                                   std::int64_t net,bool corrected) {
   auto& item=instruments[instrument];
+  if (old_filled!=filled) {
+    item.reordered|=corrected;
+    item.low=std::min(item.low,net);
+    item.high=std::max(item.high,net);
+  }
   auto& risk=accounts[account].risk;
   const auto& t=item.tariff;
   auto change=[](U& amount,U old,U now,U unit=1) {
@@ -365,15 +371,25 @@ Step Session::record(Step result) {
   return result;
 }
 
+// The owner already checked scope and binding. Admission only needs the
+// shared slot budget, without inspecting archive and retention telemetry.
+std::optional<U> Session::free_slots(U limit) const {
+  for (const auto& s:live_) {
+    const auto used=s.group->active_count();
+    if (used>limit) return {};
+    limit-=used;
+  }
+  return limit;
+}
+
 std::optional<Session::Status> Session::status(U binding) const {
   const auto& g=active();
   const auto cap=g.capacity(binding);
   if (!cap) return {};
-  U used=0;
-  for (const auto& s:live_) if (!add(used,s.group->active_count())) return {};
-  if (used>cap->slot_limit) return {};
+  const auto available=free_slots(cap->slot_limit);
+  if (!available) return {};
   return Status{live_.back().permit.day,g.history_->config.group.generation,
-      live_.back().permit.term,live_.size(),used,cap->slot_limit-used,bytes_,
+      live_.back().permit.term,live_.size(),cap->slot_limit-*available,*available,bytes_,
       cap->order_limit-cap->issued,cap->quote_limit-cap->observed,cap->row_limit-cap->published_rows,
       live_.front().permit.scope.generation,denials_,bool(next_.group),!safe()};
 }
@@ -427,9 +443,9 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   if (next_.group && now>=next_.permit.valid_from_ns && !advance(now)) return record(Step::Refused);
   auto& s=live_.back();
   const auto& p=s.group->history_->config.partitions[binding];
-  const auto state=status(binding);
+  const auto available=free_slots(s.group->slot_capacity());
   const auto cash=exposure(p.scope.account_id);
-  if (!state || q.exchange_time_ns<s.permit.valid_from_ns ||
+  if (!available || q.exchange_time_ns<s.permit.valid_from_ns ||
       q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
   const auto account=s.group->lanes_[binding]->account;
   const auto& terms=capital_[account].terms;
@@ -445,7 +461,7 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
     full=a.risk.filled>capacity || a.risk.held>capacity-a.risk.filled ||
          p.strategy.lots>capacity-a.risk.filled-a.risk.held;
   }
-  const bool observe=observe_only || full || protect() || !cash || !state->available_slots || cash->held>p.limit ||
+  const bool observe=observe_only || full || protect() || !cash || !*available || cash->held>p.limit ||
       p.strategy.lots>p.limit-cash->held ||
       !detail::counter_cash({cash->available,margin,fee},
                             0,p.strategy.lots,detail::PendingFees::ReserveWorking);
@@ -508,7 +524,8 @@ Step Session::change(Handle h,U now,Action action) {
   if (live_.back().daily && (p.view.internal+p.view.external!=before || p.prior_reserved!=held)) {
     for (auto& s:live_) if (s.group.get()==g) {
       if (!s.daily || !s.daily->adjust(p.account,p.instrument,before,held,
-                                       p.view.internal+p.view.external,p.prior_reserved))
+                                       p.view.internal+p.view.external,p.prior_reserved,
+                                       g->positions_[p.instrument],step==Step::Corrected))
         return record(Step::Isolated);
     }
   }
@@ -545,7 +562,8 @@ Step Session::confirm(Handle buy,Handle sell,const InternalPairV1& pair,U now) {
       s.sequence->push_back(++sequence_);
       const auto& l=*s.group->lanes_[lane];
       if (!add(capital_[l.account].filled,pair.lots) ||
-          (s.daily && !s.daily->adjust(l.account,l.instrument,0,pair.lots,pair.lots,0)))
+          (s.daily && !s.daily->adjust(l.account,l.instrument,0,pair.lots,pair.lots,0,
+                                       s.group->positions_[l.instrument])))
         return record(Step::Isolated);
     }
   }
@@ -1106,9 +1124,7 @@ bool Session::prepare_revision(Revision& r,U expected,
     const auto& a=before[before.size()-count];
     const auto& b=after[after.size()-count];
     // A mark correction alone does not approve new fee or reserve rates.
-    if (a.row.version==b.row.version &&
-        (a.terms.tariff!=b.terms.tariff || (a.row.mark_ticks==b.row.mark_ticks && a.terms!=b.terms)))
-      return false;
+    if (a.row.version==b.row.version && a.terms!=b.terms) return false;
     if (before.back().row.position!=after.back().row.position) {
       auto& delta=r.changes_.emplace_back(Revision::Change{
           key,before.back().row.position,after.back().row.position});
@@ -1121,16 +1137,20 @@ bool Session::prepare_revision(Revision& r,U expected,
   return true;
 } catch (...) { return false; }
 
-// A revision changes the carried base, never the live deltas. Determine the
-// original split between sales of overnight and intraday lots from bounded
-// per-segment counters, including the post-cutoff tail and any newer dates.
-// Sales fixed as intraday by an earlier revision cannot be reclassified.
-// Store proposed counts only on the draft until every guard has succeeded.
+// Work along the evidenced carry direction. A short's buys are offsets,
+// just as a long's sells are. The worst excursion across interleaved live
+// segments is bounded by the sum of their adverse prefix extrema. After
+// a quantity correction, count every opposing fill instead. If the bound
+// admits a reversal, the original offset split cannot be proved here.
 bool Session::protect_offsets(Revision::Change& r,U skip) const {
-  if (r.protected_today.size()<live_.size() || skip>=live_.size()) return false;
-  auto balance=r.prior;
-  const auto delta=r.corrected-r.prior;
-  U day=0,overnight=0,held=0;
+  constexpr auto limit=RollingAccountsV1::position_limit;
+  if (r.protected_today.size()<live_.size() || skip>=live_.size() ||
+      r.prior < -limit || r.prior>limit || r.corrected < -limit || r.corrected>limit ||
+      (r.prior && r.corrected && (r.prior<0)!=(r.corrected<0))) return false;
+  const bool short_side=r.prior<0 || r.corrected<0;
+  auto balance=short_side ? -r.prior : r.prior;
+  const auto delta=(short_side ? -r.corrected : r.corrected)-balance;
+  U day=0,overnight=0,held=0,cushion=0;
   for (U i=skip;i<live_.size();++i) {
     const auto& s=live_[i];
     if (!s.daily || r.index>=s.daily->instruments.size()) return false;
@@ -1138,21 +1158,24 @@ bool Session::protect_offsets(Revision::Change& r,U skip) const {
     if (item.tariff.day!=day) {
       day=item.tariff.day;
       overnight=U(balance);
+      cushion=U(std::min(balance,balance+delta));
     }
-    const auto net=s.group->positions_[r.index];
-    const U gross=item.gross;
-    if (net==INT64_MIN || gross>U(INT64_MAX) || U(net<0 ? -net : net)>gross ||
-        (gross-U(net))%2!=0) return false;
-    const U sales=(gross-U(net))/2;
-    if (sales<item.protected_today) return false;
-    const U sold_prior=std::min(overnight,sales-item.protected_today);
-    overnight-=sold_prior;
-    r.protected_today[i-skip]=sales-sold_prior;
-    // Protect outstanding quantities of this position across every live
-    // segment. Orders of another account or contract cannot consume it.
+    const auto raw=s.group->positions_[r.index];
+    if (raw==INT64_MIN || item.gross>U(INT64_MAX)) return false;
+    const U magnitude=U(raw<0 ? -raw : raw);
+    if (magnitude>item.gross || (item.gross-magnitude)%2) return false;
+    const auto net=short_side ? -raw : raw;
+    const U offsets=net<0 ? (item.gross+magnitude)/2 : (item.gross-magnitude)/2;
+    const U adverse=item.reordered ? offsets : (short_side ? U(item.high) : U(0)-U(item.low));
+    if (adverse>cushion || offsets<item.protected_today) return false;
+    cushion-=adverse;
+    const U prior=std::min(overnight,offsets-item.protected_today);
+    overnight-=prior;
+    r.protected_today[i-skip]=offsets-prior;
+    // Reserve every pending lot of this exact key until independent
+    // finality. A reduction must leave those lots available overnight.
     if (!add(held,item.held) || !move_position(balance,net) ||
-        balance<0 || balance>RollingAccountsV1::position_limit ||
-        balance+delta>RollingAccountsV1::position_limit ||
+        balance<0 || balance>limit || balance+delta<0 || balance+delta>limit ||
         (delta<0 && (overnight<U(-delta) || held>overnight-U(-delta)))) return false;
   }
   return true;

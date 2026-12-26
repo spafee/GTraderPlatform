@@ -105,11 +105,11 @@ public:
   }
   // Non-fill FIX reports share ExecID with fills, but cannot consume
   // their reserved capacity. A status belongs to just one order and state.
-  bool status(Text id,std::size_t owner) {
+  bool status(Text id,std::size_t owner,std::size_t reserved=0) {
     if (!valid(id) || owner>SIZE_MAX-entries_.size()) return false;
     const auto k=key(id);
     const auto n=entries_.size()+owner;
-    if (statuses_ && index_.insert(k,n)) {
+    if (statuses_>reserved && index_.insert(k,n)) {
       --statuses_;
       return true;
     }

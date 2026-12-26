@@ -267,6 +267,41 @@ void settled_reduction(const Path& path) {
   assert(restored->view.held==4 && restored->view.available==89694-408);
 }
 
+// The correction stream has a different producer. Its event number can
+// legitimately equal the fill's event number, even for a price-only change.
+void corrected_terminal(const Path& path) {
+  Session s(path);
+  auto& g=*s.g;
+  assert(s.request()==R::Requested && g.amend_report(11,s.ack(0),++s.now)==R::Accepted);
+  auto fill=F::trade("000001","1","000101",3);
+  fill.price=24.50;
+  assert(g.trade(11,fill,++s.now)==Outcome::Applied);
+  Route::Bridge::TerminalProof proof{s.binding.scope,7,902,11,Id("000001"),Id("1"),
+                                     0,2,3,98,{702,3,3,true,true}};
+  assert(g.confirm_terminal(s.t,proof));
+  execution::ExecutionCorrectionV2 change{702,1,7,501,601,1,911,702,
+      {1,7,31,702},0,1,execution::CorrectionKindV2::Replace,
+      {1,501,7,601,702},{1,90,7,42,702},contracts::ReplacementTradeV2{10,99,Side::Buy,902,1,3,97}};
+  assert(g.correct(s.t,"000101",change,++s.now)==Step::Corrected);
+  assert(!g.confirm(s.t,proof.finality) && !g.confirm_terminal(s.t,proof));
+  assert(g.owner().exposure(10)->held==1);
+  ++proof.finality.cut;
+  assert(g.confirm_terminal(s.t,proof));
+  assert(g.correct(s.t,"000101",change,++s.now)==Step::Replay);
+  assert(g.confirm_terminal(s.t,proof));
+  const auto saved=s.evidence.verify(g.owner(),{&s.cfg,1},{&s.route,1},{&s.funding,1},1);
+  auto input=runtime::ReplaySourceV1<CounterEventV1,CounterViewV1>::load(
+      s.evidence.path,saved,CounterCodecV1{});
+  assert(input);
+  auto stale=input->records();
+  assert(stale.back().input.action==CounterActionV1::Final);
+  --stale.back().input.finality.cut;
+  CounterReplaySessionV1 replay(s.evidence.manifest,{},input->cut(),stale);
+  replay.advance(UINT64_MAX);
+  assert(!replay.complete() && replay.difference().field=="transition" &&
+         replay.difference().ordinal==stale.size());
+}
+
 void correction(const Path& path) {
   Session s(path);
   auto& g=*s.g;
@@ -306,7 +341,13 @@ void budget(const Path& path,std::size_t requested=0) {
 }
 
 void shared_ids() {
+  assert(!(CounterHistoryBudgetV1{SIZE_MAX/8,0}.resolve(Vendor::Ibkr,1,4)));
+  assert(!(CounterHistoryBudgetV1{1,SIZE_MAX/8}.resolve(Vendor::Fix,1,4)));
   CounterSessionIdsV1 ids(6,true);
+  assert(ids.submitted(Id("001"),11) && !ids.available(Id("001")));
+  assert(ids.available(Id("01")) && ids.submitted(Id("01"),12));
+  assert(ids.available(Id("1")) && ids.submitted(Id("1"),13));
+  assert(ids.available(Id("RENAMED"))); // a separate history namespace
   assert(ids.cancelling(8,17) && ids.enable_changes() && ids.cancelled(8));
   assert(ids.changed({{7,18,3},9,1,3,98,Id("NEW")},true));
   assert(!ids.available(Id("NEW")) && !ids.cancelling(9,17));
@@ -373,6 +414,7 @@ int main() {
   budget(dir/"small",1);
   budget(dir/"large",31);
   correction(dir/"correction");
+  corrected_terminal(dir/"corrected-terminal");
   reduced(dir/"reduced");
   settled_reduction(dir/"settled");
   uncertainty(dir/"lost",false);

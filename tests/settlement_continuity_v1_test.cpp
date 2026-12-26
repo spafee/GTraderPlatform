@@ -92,7 +92,7 @@ std::unique_ptr<D> settle(S::Source source,const Path& dir,const Config& config,
 
 // One owner, two independent accounts, two venues, and three economic
 // positions. Verify the same receipt and publication paths as single-day use.
-void portfolio(const Path& dir) {
+void portfolio(const Path& dir,bool short_account=false) {
   require(std::filesystem::create_directory(dir),"portfolio directory");
   auto c=initial();
   c.memory_budget_bytes=1ULL<<23;
@@ -108,6 +108,10 @@ void portfolio(const Path& dir) {
     p.limit=15;
     p.strategy.lots=sizes[i];
     p.strategy.threshold_ticks=prices[i]+1;
+    if (short_account && i==2) {
+      p.strategy.side=contracts::Side::Sell;
+      p.strategy.threshold_ticks=prices[i]-1;
+    }
     p.strategy.intent_id_base+=10*i;
     p.scope.account_id=p.strategy.account=p.reference.book.account_id=i==2?20:10;
     p.scope.venue_id=p.strategy.venue=p.reference.instrument.venue_id=i==1?8:7;
@@ -166,9 +170,10 @@ void portfolio(const Path& dir) {
             owner->report(h,s,fill,now+5)==B::Reported && venue.revoke(*channel),
             "portfolio fill");
     histories.push_back(venue.history().value());
-    positions.push_back({s.account_id,s.venue_id,s.instrument_id,std::int64_t(sizes[i])});
+    const auto filled=(p.strategy.side==contracts::Side::Sell ? -1 : 1)*std::int64_t(sizes[i]);
+    positions.push_back({s.account_id,s.venue_id,s.instrument_id,filled});
     orders.push_back({s.account_id,s.venue_id,s.instrument_id,plan.order_id,plan.reservation_id,
-        plan.intent_id,{0,sizes[i],0,U(prices[i])*sizes[i],0,std::int64_t(sizes[i]),true}});
+        plan.intent_id,{0,sizes[i],0,U(prices[i])*sizes[i],0,filled,true}});
   }
   require(owner->exposure(10)->available==opening-2*104-3*125 &&
           owner->exposure(20)->available==opening-4*93,"per-contract reservation rates");
@@ -211,10 +216,10 @@ void portfolio(const Path& dir) {
   }).get();
   require(!ticket->statement() && ticket->statement({10,7,99})->available==9452 &&
           ticket->statement({10,8,101})->balance==9882 &&
-          ticket->statement({20,7,99})->available==10112,"one capital balance per account");
+          ticket->statement({20,7,99})->available==(short_account?9312:10112),"one capital balance per account");
   S::Revision pending;
   using Day=Book::RevisionDay;
-  const std::array update{Day{generation,7,ends[1],100,1},Day{generation,9,ends[2],100,2}};
+  const std::array update{Day{generation,7,ends[1],100,1},Day{generation,9,ends[2],100,short_account?-2:2}};
   require(owner->capture_revision(pending,ticket.get()) && S::prepare_revision(pending,0,update),
           "multi-account adjustment");
   S::Handle working{};
@@ -222,14 +227,14 @@ void portfolio(const Path& dir) {
           "new reservation after preparation");
   require(owner->publish_revision(pending,ticket.get()) &&
           owner->position(10,7,99)==2 && owner->position(10,8,101)==4 &&
-          owner->position(20,7,99)==6 && owner->exposure(10)->available==9362-208 &&
-          owner->exposure(10)->held==2 && owner->exposure(20)->available==9972,
+          owner->position(20,7,99)==(short_account?-6:6) && owner->exposure(10)->available==9362-208 &&
+          owner->exposure(10)->held==2 && owner->exposure(20)->available==(short_account?9172:9972),
           "three positions and later reservation survive publication");
   S::Revision conflict;
-  const std::array reduce{Day{generation,9,ends[2],100,1},Day{generation,8,ends[0],100,-1}};
+  const std::array reduce{Day{generation,9,ends[2],100,short_account?-1:1},Day{generation,8,ends[0],100,-1}};
   require(owner->capture_revision(conflict) && S::prepare_revision(conflict,1,reduce) &&
           !owner->publish_revision(conflict) && conflict.position_conflict() &&
-          owner->position(10,7,99)==2 && owner->position(20,7,99)==6 &&
+          owner->position(10,7,99)==2 && owner->position(20,7,99)==(short_account?-6:6) &&
           owner->settled().revision()==1,"one conflicting account blocks entire publication");
   S::Revision independent;
   const std::array other{Day{generation,7,ends[1],100,-4}};
@@ -237,6 +242,45 @@ void portfolio(const Path& dir) {
           owner->publish_revision(independent) && owner->position(10,8,101)==0 &&
           owner->exposure(10)->available==9722-208 && owner->exposure(10)->held==2,
           "other contract holds remain frozen without blocking unrelated inventory");
+  if (!short_account) return;
+  S::Revision shrink,reprice;
+  auto fee=ends[2];
+  fee.tariff.version=19;
+  fee.tariff.open_fee=3;
+  fee.numerator=80;
+  const std::array cover{Day{generation,9,ends[2],100,3}};
+  const std::array prices_only{Day{generation,9,fee,101},Day{generation,8,ends[0],101}};
+  auto unsigned_change=prices_only;
+  unsigned_change[0].terms.tariff=ends[2].tariff;
+  S::Revision invalid;
+  require(owner->capture_revision(invalid) && !S::prepare_revision(invalid,2,unsigned_change),
+          "a shared mark correction alone cannot authorize a new short margin");
+  require(owner->capture_revision(shrink) && S::prepare_revision(shrink,2,cover) &&
+          owner->capture_revision(reprice) && S::prepare_revision(reprice,2,prices_only),
+          "short reduction and price candidates");
+  S::Handle other_working{};
+  require(owner->quote(2,quote(next,2,210),213,213,other_working)==B::Reserved &&
+          !owner->publish_revision(shrink) && shrink.position_conflict() &&
+          owner->position(20,7,99)==-6 && owner->exposure(20)->available==9172-4*93,
+          "a late hold prevents an unsafe short reduction");
+  require(owner->publish_revision(reprice) && owner->position(20,7,99)==-6 &&
+          owner->exposure(20)->held==4 && owner->exposure(20)->available==8708-4*93 &&
+          owner->exposure(10)->held==2 && owner->exposure(10)->available==9922-208 &&
+          owner->settled().statement({20,7,99})->mtm_pnl==-800,
+          "joint mark and short margin change retain both live reservations");
+  Fact sent{};
+  require(owner->submit(other_working,214,sent)==B::Submitted,"live sell submission");
+  const Fact routed{0,MemoryRouteKindV1::Fill,sent.plan,1,2,710,510,0,4,99};
+  require(owner->report(other_working,next.partitions[2].scope,routed,215)==B::Reported &&
+          owner->position(20,7,99)==-10 && owner->exposure(20)->held==0,
+          "a new short fill remains independent of corrected carry");
+  const std::array reduce_short{Day{generation,19,fee,101,3}};
+  S::Revision released;
+  require(owner->capture_revision(released) && S::prepare_revision(released,3,reduce_short) &&
+          owner->publish_revision(released) && owner->position(20,7,99)==-7 &&
+          owner->settled().position(20,7,99)==-3 &&
+          owner->exposure(20)->available==9188-3*80-4*93 &&
+          owner->exposure(10)->held==2,"short reduction after the pending fill");
 }
 
 void exercise(const Path& dir,bool late_correction,bool pressure);
@@ -540,6 +584,7 @@ int main() try {
   require(mkdtemp(root)!=nullptr,"test directory");
   try {
     portfolio(Path(root)/"portfolio");
+    portfolio(Path(root)/"short",true);
     exercise(Path(root)/"publish",false);
     exercise(Path(root)/"correct",true);
     daily(Path(root)/"daily",false);

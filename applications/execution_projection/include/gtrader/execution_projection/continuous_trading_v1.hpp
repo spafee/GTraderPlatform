@@ -236,6 +236,10 @@ private:
     struct Instrument {
       Tariff tariff;
       U gross{},held{},protected_today{};
+      // Signed prefix extrema prove intraday direction without scanning
+      // fills at publication. A quantity correction invalidates the prefix.
+      std::int64_t low{},high{};
+      bool reordered{};
     };
     struct Account {
       U margin{},fee{};
@@ -246,7 +250,8 @@ private:
     [[nodiscard]] U bytes() const {
       return instruments.capacity()*sizeof(Instrument)+accounts.capacity()*sizeof(Account);
     }
-    bool adjust(U account,U instrument,U old_filled,U old_held,U filled,U held);
+    bool adjust(U account,U instrument,U old_filled,U old_held,U filled,U held,
+                std::int64_t net=0,bool corrected=false);
   };
   static bool bind_daily(DailySegment&,const Group&,std::span<const Tariff>,U day,
                          const DailySegment* prior,U prior_day);
@@ -284,6 +289,7 @@ private:
   std::shared_ptr<std::atomic<bool>> guard_;
   bool isolated_{},protecting_{};
   U last_ns_{},last_pending_{},last_active_{},last_oldest_{};
+  std::optional<U> free_slots(U limit) const;
   bool protect();
   ContinuousTradingV1()=default;
   ContinuousTradingV1(const ContinuousTradingV1&)=delete;

@@ -169,15 +169,17 @@ public:
   [[nodiscard]] bool failed() const noexcept override {
     return writer_.state()==runtime::AsyncArchiveWorkerV1::State::Failed;
   }
+  [[nodiscard]] bool writable() const noexcept override {
+    return !stopped_.load(std::memory_order_acquire) && !failed();
+  }
   [[nodiscard]] bool can_checkpoint(U n) const noexcept override {
-    if (!recorder_.on_owner_thread() || !n || n>capacity_ || rejected_ || failed() ||
-        stopped_.load(std::memory_order_acquire)) return false;
+    if (!recorder_.on_owner_thread() || !n || n>capacity_ || rejected_ || !writable()) return false;
     const auto cut=recorder_.cut();
     // The only concurrent access can remove records, never consume space.
     return !cut.first_loss && n<=UINT64_MAX-cut.attempted && recorder_.pending()<=capacity_-n;
   }
   bool append(const CounterEventV1& e,const CounterViewV1& v,U now) noexcept override {
-    if (stopped_.load(std::memory_order_acquire) || failed()) return false;
+    if (!writable()) return false;
     // The recorder latches cross-thread writes without touching its owner cursor.
     if (!recorder_.on_owner_thread()) return recorder_.record({},0,0,e,v);
     if (rejected_) return false;

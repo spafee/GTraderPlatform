@@ -153,7 +153,7 @@ private:
       if constexpr (requires {x.first;}) return x.first;
       else return x;
     }
-    template<class State> void image(const Seal& seal,U ordinal,State& s) {
+    template<class State> void image(const Seal& seal,U ordinal,State& s,File& suffix) {
       const auto& m=seal.manifest;
       const auto& f=seal.file;
       pin(0x47434331); // GCC1
@@ -161,6 +161,7 @@ private:
       for (U v:std::array<U,19>{m.scope.tenant,m.scope.partition,m.scope.generation,m.scope.revision,
           m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
           seal.cut.attempted,f.device,f.inode,f.file_size,f.length,f.crc32,ordinal}) pin(v);
+      fields(suffix.device,suffix.inode,suffix.file_size,suffix.length,suffix.crc32);
       require(s.pending.empty());
       fields(s.day,s.segment,s.view,s.accounts,s.contracts,s.settled,s.routes,s.orders,s.fills,s.commands,
              s.events,s.actions,s.execution_routes,s.change_events,s.corrections,s.references,
@@ -169,11 +170,44 @@ private:
       if constexpr (Read) require(pos==bytes.size());
     }
   };
+  // Produce an optional compact recovery artifact from the original bytes.
+  // The caller keeps the old audit archive. A new process needs only the
+  // original seal, the checkpoint receipt, the image and this verified tail.
+  static bool extract(const Path& log,const Seal& seal,U ordinal,const Path& tail,File& out) {
+    const auto& f=seal.file;
+    if (ordinal>=seal.cut.attempted || f.length%seal.cut.attempted ||
+        tail.native().find('\0')!=std::string::npos || runtime::verified_file_cut_v1(log)!=f) return false;
+    const U skip=(f.length/seal.cut.attempted)*ordinal;
+    Descriptor from{::open(log.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY)};
+    if (!from.matches(f)) return false;
+    Descriptor to{::open(tail.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};
+    if (to.fd<0) return false;
+    runtime::JournalCrc32V1 source,copy;
+    std::array<std::uint8_t,65536> buffer;
+    for (U at=0;at<f.length;) {
+      const auto bytes=std::span{buffer}.first(std::min<U>(buffer.size(),f.length-at));
+      if (!runtime::journal_read_exact_v1(from.fd,at,bytes.data(),bytes.size())) return false;
+      source.update(bytes);
+      if (at+bytes.size()>skip) {
+        const auto payload=bytes.subspan(at<skip ? skip-at : 0);
+        if (!runtime::journal_write_exact_v1(to.fd,payload.data(),payload.size())) return false;
+        copy.update(payload);
+      }
+      at+=bytes.size();
+    }
+    if (source.value()!=f.crc32 || !from.matches(f) || runtime::verified_file_cut_v1(log)!=f ||
+        ::fsync(to.fd)) return false;
+    const auto file=runtime::verified_file_cut_v1(tail);
+    if (!file || !to.matches(*file) || file->length!=f.length-skip ||
+        file->crc32!=copy.value() || ::close(std::exchange(to.fd,-1))) return false;
+    out=*file;
+    return true;
+  }
   static bool save(const Path& path,const Seal& seal,U n,const Domain::State& state,
-                   Budget budget,Receipt& receipt) {
+                   Budget budget,Receipt& receipt,File suffix) {
     if (path.empty() || path.native().find('\0')!=std::string::npos) return false;
     Bytes bytes;
-    Archive<false>{bytes,budget.checkpoint_bytes}.image(seal,n,state);
+    Archive<false>{bytes,budget.checkpoint_bytes}.image(seal,n,state,suffix);
     Descriptor file{::open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};
     if (file.fd<0 || runtime::journal_commit_bytes_v1(file.fd,bytes)!=
         runtime::JournalCommitStatusV1::Durable) return false;
@@ -184,7 +218,7 @@ private:
     return true;
   }
   static bool load(const Path& path,const Receipt& receipt,const Seal& seal,
-                   Budget budget,Domain::State& state) {
+                   Budget budget,Domain::State& state,File& suffix) {
     const auto& file=receipt.checkpoint;
     if (!receipt.ordinal || receipt.ordinal>seal.cut.attempted || !file.length ||
         file.length!=file.file_size || file.length>budget.checkpoint_bytes ||
@@ -195,11 +229,11 @@ private:
     if (!runtime::journal_read_exact_v1(input.fd,0,bytes.data(),bytes.size()) ||
         runtime::journal_crc32_v1(bytes)!=file.crc32 || !input.matches(file) ||
         runtime::verified_file_cut_v1(path)!=file) return false;
-    Archive<true>{bytes,file.length}.image(seal,receipt.ordinal,state);
+    Archive<true>{bytes,file.length}.image(seal,receipt.ordinal,state,suffix);
     return true;
   }
   static Result replay(const Path& log,runtime::ReplayManifestV1 requested,const Seal& seal,
-                       Budget budget,U after,U until,Domain::State initial) {
+                       Budget budget,U after,U until,Domain::State initial,U preceding=0) {
     Result result;
     Domain domain(requested,std::move(initial));
     runtime::ArchiveDiagnosticV1 diagnostic{};
@@ -218,7 +252,7 @@ private:
       if (!field.empty()) { first={row.ordinal,field};return false; }
       ++result.transitions;
       return true;
-    },diagnostic);
+    },diagnostic,preceding);
     if (!ok || result.transitions!=until-after || !domain.state().pending.empty()) {
       result.difference=first ? first : diagnostic.first;
       if (!result.difference) result.difference={until,"incomplete_cut"};
@@ -233,12 +267,14 @@ public:
   // settlement batches never produce a checkpoint. Non-final orders retain
   // their exact reservation and all native duplicate/correction keys.
   static std::optional<Receipt> create(const Path& log,runtime::ReplayManifestV1 requested,
-      const Seal& seal,U ordinal,const Path& path,Budget budget) noexcept try {
+      const Seal& seal,U ordinal,const Path& path,Budget budget,const Path& tail={}) noexcept try {
     if (runtime::HotPathIoScopeV1::active() || requested.experiment ||
         !ordinal || ordinal>seal.cut.attempted || !budget.checkpoint_bytes) return {};
     auto result=replay(log,requested,seal,budget,0,ordinal,{});
     Receipt receipt;
-    if (!result.complete || !save(path,seal,ordinal,result.state,budget,receipt)) return {};
+    File suffix{};
+    if (!result.complete || (!tail.empty() && !extract(log,seal,ordinal,tail,suffix)) ||
+        !save(path,seal,ordinal,result.state,budget,receipt,suffix)) return {};
     return receipt;
   } catch (...) { return {}; }
 
@@ -250,9 +286,13 @@ public:
         requested!=seal.manifest || !requested.valid() || seal.cut.attempted>budget.records ||
         bool(receipt)==path.empty()) return {};
     Domain::State state;
-    if (receipt && !load(path,*receipt,seal,budget,state)) return {};
-    return replay(log,requested,seal,budget,receipt ? receipt->ordinal : 0,
-                  seal.cut.attempted,std::move(state));
+    File suffix{};
+    if (receipt && !load(path,*receipt,seal,budget,state,suffix)) return {};
+    auto archive=seal;
+    const U after=receipt ? receipt->ordinal : 0;
+    if (suffix.length) archive.file=suffix;
+    return replay(log,requested,archive,budget,after,seal.cut.attempted,
+                  std::move(state),suffix.length ? after : 0);
   } catch (...) { return {}; }
 };
 }

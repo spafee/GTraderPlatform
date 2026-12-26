@@ -176,6 +176,43 @@ static void pressure(const std::filesystem::path& root,bool fail_sync) {
   assert(!log->finish().seal && log->diagnostic().missing && log->diagnostic().missing->first==4);
 }
 
+// An early, successful seal between reservation and submission is a
+// read-only cut. Never send the reserved order or release its protection.
+static void sealed_before_submit(const std::filesystem::path& root) {
+  const auto b=F::binding();
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                         902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=c.active_slots=2;
+  c.partitions.push_back(p);
+  MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
+  CounterAuditFixtureV1 evidence(c.group,root);
+  Routes::Route route{b,4,8};
+  auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
+                           root/"owner",{&route,1},1,evidence.journal);
+  assert(group);
+  auto* a=group->attach<CqgProtocol>(0);
+  assert(a);
+  ready(*a,c,0,701);
+  Ticket unsent{},blocked{};
+  assert(evidence.journal->writable() && quote(*a,1,105,unsent)==Step::Reserved);
+  const auto before=group->owner().published(unsent.segment);
+  const auto sealed=evidence.journal->finish();
+  assert(sealed.seal && !evidence.journal->failed() && !evidence.journal->writable());
+  assert(!group->evidence_lost() && sealed.seal->cut.attempted==2);
+  {
+    gtrader::runtime::HotPathIoScopeV1 hot;
+    assert(a->submit(unsent,Id("000001"),106)==Step::Refused);
+    assert(a->withdraw_unsent(unsent,107)==Step::Refused);
+    assert(group->owner().published(unsent.segment)==before);
+    assert(quote(*a,2,109,blocked)==Step::Observed && !blocked.order);
+  }
+  const auto cash=group->owner().exposure(10);
+  assert(cash && cash->held==4 && !cash->filled && cash->available==90000-4*102);
+  assert(a->positions().position(Direction::Long).pending_open==4);
+  assert(!group->evidence_lost() && evidence.journal->cut().attempted==sealed.seal->cut.attempted);
+}
+
 static void contracts(const std::filesystem::path& root) {
   auto b=F::binding();
   BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
@@ -326,5 +363,8 @@ int main() {
   auto full=std::filesystem::path(tmp)/"sync-failed";
   assert(std::filesystem::create_directory(full));
   pressure(full,true);
+  const auto sealed=std::filesystem::path(tmp)/"sealed";
+  assert(std::filesystem::create_directory(sealed));
+  sealed_before_submit(sealed);
   std::filesystem::remove_all(tmp);
 }

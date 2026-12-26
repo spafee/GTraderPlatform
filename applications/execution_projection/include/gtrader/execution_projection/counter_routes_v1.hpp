@@ -73,8 +73,9 @@ private:
       const auto& scope=s.config.partitions[i].scope;
       keys[{b.vendor,scope.account_id,scope.venue_session_id}].push_back(i);
     }
+    const auto capacity=runtime::FixedIndexV1<11>::max_capacity();
     for (const auto& entry:keys) {
-      std::size_t total=0;
+      std::size_t total=0,refs=0;
       CounterHistoryBudgetV1 budget{};
       for (auto i:entry.second) {
         const auto& p=s.config.partitions[i];
@@ -83,15 +84,16 @@ private:
         if (!n || p.correction_capacity>(SIZE_MAX-r.fill_budget)/n) return false;
         const auto fills=r.fill_budget+n*p.correction_capacity;
         const auto h=r.history.resolve(r.binding.vendor,n,fills);
-        if (!h || h->amendments>SIZE_MAX/3-budget.amendments ||
-            h->fix_statuses>SIZE_MAX-budget.fix_statuses || fills+2*n>SIZE_MAX-total) return false;
+        if (!h || h->amendments>capacity/3-budget.amendments ||
+            h->fix_statuses>capacity-budget.fix_statuses || fills+2*n>capacity-total) return false;
+        refs+=n;
         budget.amendments+=h->amendments;
         budget.fix_statuses+=h->fix_statuses;
         total+=fills+2*n;
       }
       if (entry.second.size()==1) continue;
       const bool fix=std::get<0>(entry.first)==Vendor::Fix;
-      auto ids=std::make_shared<CounterSessionIdsV1>(total,fix,budget);
+      auto ids=std::make_shared<CounterSessionIdsV1>(total,fix,budget,refs);
       for (auto i:entry.second) s.ids[i]=ids;
     }
     return true;
@@ -231,9 +233,9 @@ private:
     auto* adapter=spare ? dynamic_cast<ContinuousCounterV1<Protocol>*>(spare.get()) : nullptr;
     if (spare && !adapter) return nullptr;
     if (!adapter) {
-      auto created=build<Protocol>(s,index);
-      adapter=created.get();
-      spare=std::move(created);
+      try { spare=build<Protocol>(s,index); }
+      catch (const std::bad_alloc&) { return nullptr; }
+      adapter=static_cast<ContinuousCounterV1<Protocol>*>(spare.get());
     }
     adapter->segment_gate_=&s->gate;
     adapter->index_=index;
@@ -455,7 +457,7 @@ public:
   // Empty, disconnected protocol buffers only. A later owner login and
   // explicit permit are mandatory even when amendment storage was reserved.
   template<class Protocol>
-  bool stage(Prepared& next,std::size_t index,bool amendments=false) const {
+  bool stage(Prepared& next,std::size_t index,bool amendments=false) const try {
     if (runtime::HotPathIoScopeV1::active() || next.origin.lock()!=owner_ || !next.segment ||
         index>=routes_.size() || next.segment->staged[index] ||
         routes_[index].binding.vendor!=Protocol::vendor) return false;
@@ -464,7 +466,7 @@ public:
     if (amendments) adapter->prepare_amendments(n);
     next.segment->staged[index]=std::move(adapter);
     return true;
-  }
+  } catch (const std::bad_alloc&) { return false; }
   bool arm(Prepared& next) {
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
         next.origin.lock()!=owner_ || !next.segment || segments_.size()!=active_+1 ||

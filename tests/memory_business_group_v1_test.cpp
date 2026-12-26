@@ -1112,7 +1112,7 @@ void continuous(const Path& dir) {
   other.scope.instrument_id=other.strategy.instrument=other.reference.instrument.instrument_id=100;
   auto third=base;
   third.strategy.intent_id_base=500;
-  third.order+=2;
+  third.order+=17; // leave holes below the generated range
   third.plan+=2;
   third.reservation+=2;
   c.partitions={base,other,third};
@@ -1130,6 +1130,8 @@ void continuous(const Path& dir) {
   assert(!Group::start(bad,dir/"ambiguous-feed"));
   auto group=Group::start(c,dir/"multi");
   assert(group && !group->find_order(base.order));
+  assert(!group->find_order(base.order+2) && !group->find_order(third.order+1) &&
+         !group->find_order(UINT64_MAX));
   test::MemoryFixture f;
   auto q=f.quote(1),q2=q;
   q2.instrument=100;
@@ -1149,7 +1151,9 @@ void continuous(const Path& dir) {
   assert(group->quote(0,f.quote(2),106,106)==Step::Reserved);
   auto second=group->order_lane(0,1);
   assert(second && *second!=0 && group->submit(*second,106,d)==Step::Submitted);
-  assert(group->find_order(d.plan.order_id)==second && group->find_order(a.plan.order_id)==0);
+  assert(d.plan.order_id==third.order+1 && group->find_order(d.plan.order_id)==second &&
+         group->find_order(a.plan.order_id)==0 && group->find_order(b.plan.order_id)==1);
+  assert(!group->find_order(d.plan.order_id+1) && !group->find_order(third.order+10));
   assert(a.plan.plan_id!=d.plan.plan_id && a.plan.risk_token!=d.plan.risk_token);
   assert(group->report(0,base.scope,fill,107)==Step::Replay);
   execution::ExecutionCorrectionV2 reverse{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
@@ -2504,7 +2508,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       scheduled[i]=offset(i);
       const auto target=start+std::chrono::nanoseconds(scheduled[i]);
 #if defined(__linux__)
-      std::this_thread::sleep_until(target-100us);
+      if (!placement.dedicated_feed() || rate<4000) std::this_thread::sleep_until(target-100us);
 #else
       if (soak) std::this_thread::sleep_until(target-200us);
 #endif

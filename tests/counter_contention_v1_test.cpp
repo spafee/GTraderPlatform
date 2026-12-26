@@ -105,6 +105,8 @@ void contend(const Path& root) {
   };
   routes.front().history.amendments=SIZE_MAX;
   assert(!start());
+  routes.front().history.amendments=SIZE_MAX/8;
+  assert(!start());
   routes.front().history={};
   auto group=start();
   assert(group);
@@ -180,7 +182,7 @@ bool timed(const Path& root,bool full) {
   std::vector<U> ids(scene.count());
   U done=0,now=0;
   placement.producer();
-  feed.publish(full ? scene.interval_us : 0);
+  feed.publish(full ? scene.interval_us : 0,placement.dedicated_feed());
   placement.enter();
   for (U i=0;i<scene.count();++i) {
     const U j=i%bindings;

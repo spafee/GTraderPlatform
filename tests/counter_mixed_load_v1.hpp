@@ -362,7 +362,7 @@ struct MixedLoad {
                                                        {16384,1<<24});
     if (!check.complete) std::cerr<<"crossed difference "<<check.difference.ordinal<<' '
                                   <<check.difference.field<<'\n';
-    require(check.complete && check.state.retired_through==second.group.generation &&
+    require(check.complete && check.state.notices_matched() && check.state.retired_through==second.group.generation &&
             check.state.view.held==0 && !check.state.view.longs.pending_open,
             "crossed and withdrawn notification replay");
     for (U i=2;i<history.size();++i) {
@@ -490,7 +490,7 @@ struct MixedLoad {
       }
       if (term==1) {
         placement.producer();
-        feed.publish(full?scene.interval_us:0);
+        feed.publish(full?scene.interval_us:0,placement.dedicated_feed());
       }
       placement.enter();
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
@@ -645,7 +645,8 @@ struct MixedLoad {
     const auto restored=Check::recover(path/"native",manifest(),*raw.seal,limits,file,&*image);
     if (!restored.complete) std::cerr<<"native difference "<<restored.difference.ordinal<<' '
                                     <<restored.difference.field<<'\n';
-    require(restored.complete && restored.transitions+checkpoint_at==log->cut().attempted &&
+    require(restored.complete && restored.state.notices_matched() &&
+            restored.transitions+checkpoint_at==log->cut().attempted &&
             restored.state.retired_through+1==current.group.generation &&
             restored.state.consumer==18 && restored.state.orders.size()==scene.count() &&
             restored.state.routes.size()==route_count &&

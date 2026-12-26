@@ -33,6 +33,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
     using OfflineOrderV1::cancel_id;
     std::optional<NativeActionError> submit_error,cancel_error;
     bool rejected{},completed{};
+    unsigned char status_mask{};
     const Id& reference() const { return acknowledged() ? accepted.reference : request.reference; }
     U lots() const { return acknowledged() ? accepted.lots : request.command.lots; }
     Amount limit() const {
@@ -92,7 +93,10 @@ class OfflineGatewayV1 final:public ICounterGateway {
   const CounterHistoryBudgetV1 history_;
   std::unique_ptr<Slot[]> slots_;
   const std::size_t capacity_;
-  std::size_t used_{};
+  std::size_t used_{},ordinary_statuses_{};
+  std::size_t reserved_statuses() const noexcept {
+    return ordinary_statuses_+(amendments_ ? amendments_->pending_statuses() : 0);
+  }
   // Never scan previous orders on a callback. Lossless external keys
   // retain up to 80 bytes plus server identity.
   runtime::FixedIndexV1<1> tickets_,plans_,reservations_,cancels_;
@@ -179,8 +183,10 @@ public:
   OfflineGatewayV1(Binding binding,IReportSink& sink,std::size_t orders,std::size_t rows,std::size_t fills,std::size_t early=16,
                    std::size_t corrections=0,CounterHistoryBudgetV1 history={})
       :binding_(std::move(binding)),sink_(sink),
-       history_(history.resolve(Protocol::vendor,orders,fills).value()),slots_(std::make_unique<Slot[]>(orders)),
-       capacity_(orders),tickets_(orders),plans_(orders),reservations_(orders),cancels_(orders),
+       history_(history.checked(Protocol::vendor,orders,fills)),slots_(std::make_unique<Slot[]>(orders)),
+       capacity_(orders),ordinary_statuses_(Protocol::vendor==Vendor::Fix ?
+             orders*CounterHistoryBudgetV1::order_statuses : 0),
+       tickets_(orders),plans_(orders),reservations_(orders),cancels_(orders),
        references_(orders),systems_(orders),executions_(fills,history_.fix_statuses),
        max_early_(std::min(fills,early)),max_rows_(rows) {
     // Extra execution space is separate from the admission budget. One
@@ -247,8 +253,10 @@ public:
     if (grant.atomic_amend) {
       if constexpr (!requires { protocol_.amend(binding_,AmendCommand{}); }) return false;
       if (!capabilities(binding_.vendor).amend) return false;
-      amendments_=spare_amendments_ ? std::move(spare_amendments_) :
-          std::make_unique<CounterAmendBookV1>(capacity_,history_.amendments);
+      try {
+        amendments_=spare_amendments_ ? std::move(spare_amendments_) :
+            std::make_unique<CounterAmendBookV1>(capacity_,history_.amendments);
+      } catch (const std::bad_alloc&) { return false; }
     }
     issuer_=next_ticket_issuer();
     if (!issuer_) return fail();
@@ -474,8 +482,19 @@ public:
     sink_.notice(*r);
     auto index=resolve(r->reference);
     if (!index) return isolate();
-    if (r->report_id && (!sink_.status_id(r->report_id,slots_[*index].request.ticket.order) ||
-        !executions_.status(r->report_id.view(),capacity_*std::size_t(r->state)+*index))) return isolate();
+    if (r->report_id) {
+      // Only the first observation of each ordinary state spends a reserved
+      // slot. Extra ExecIDs must not consume a sibling's cancel/replace room.
+      auto& target=slots_[*index];
+      if (r->state==State::Unknown || r->state>State::CancelPending) return isolate();
+      const auto bit=1U<<unsigned(r->state);
+      const bool first=ordinary_statuses_ && !(target.status_mask&bit);
+      if (!executions_.status(r->report_id.view(),capacity_*std::size_t(r->state)+*index,
+                              reserved_statuses()-first) ||
+          !sink_.status_id(r->report_id,target.request.ticket.order)) return isolate();
+      target.status_mask|=bit;
+      ordinary_statuses_-=first;
+    }
     if (r->system) {
       if (amendments_ && amendments_->known_system(r->system)) return isolate();
       auto k=key<11>(r->system.view(),r->server);

@@ -59,6 +59,13 @@ public:
   Placement(const Placement&)=delete;
   Placement& operator=(const Placement&)=delete;
   // Set the inherited mask immediately before creating the feed thread.
+  bool dedicated_feed() const noexcept {
+#if defined(__linux__)
+    return changed_ && CPU_COUNT(&producer_);
+#else
+    return false;
+#endif
+  }
   void producer() const {
 #if defined(__linux__)
     if (changed_ && CPU_COUNT(&producer_))

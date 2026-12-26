@@ -287,6 +287,7 @@ private:
         !state_.corrections.insert({e.segment,e.scope.venue_id,e.scope.venue_session_id,e.correction}).second ||
         !state_.change_events.insert({e.segment,e.route,e.event}).second) return false;
     ++stream.changes;
+    o.proof.late_window_closed=false;
     o.terminal=false;
     return stream.producer==e.producer && stream.epoch==e.epoch && trade(e,o,it->second);
   }
@@ -514,10 +515,11 @@ private:
         if (e.state>1 || (e.state && (e.reference!=o.live_reference || e.system!=o.system ||
             e.server!=o.server || e.execution!=o.native_system || e.revision!=o.amend_revision ||
             e.lots!=o.live_lots || e.ticks!=o.live_limit))) return false;
+        if (p!=o.proof) {
+          if (p.cut<=o.proof.cut || !update(e,o,o.filled,o.filled)) return false;
+          o.proof=p;
+        }
         if (e.state) o.terminal=true;
-        if (p==o.proof) return true;
-        if (p.cut<=o.proof.cut || !update(e,o,o.filled,o.filled)) return false;
-        o.proof=p;
         return true;
       }
       case Action::Correct: return e.origin==Origin::Push && correct(e,o,stream);

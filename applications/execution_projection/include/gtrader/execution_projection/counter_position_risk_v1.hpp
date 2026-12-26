@@ -373,7 +373,9 @@ private:
     if (!change(o,filled,std::min(o.released,o.lots-filled),preview)) return fail();
     if (preview) return true;
     if (!event_index_.insert(key,events_.size())) return fail();
-    // Even a price-only correction advances the independent cutoff.
+    // Different producers may reuse the same numeric event ID. A price-only
+    // correction must also require a newer cutoff, even when lots are equal.
+    o.proof.late_window_closed=false;
     if (o.terminal) {
       terminal_lots_-=old_remainder;
       o.terminal=false;

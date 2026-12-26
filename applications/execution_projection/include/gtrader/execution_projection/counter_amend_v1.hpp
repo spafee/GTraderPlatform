@@ -8,20 +8,15 @@ namespace gtrader::execution_projection::counter {
 // A zero setting preserves the original defaults. Neither pool can borrow
 // space from working orders or from the ledger reserved for executions.
 struct CounterHistoryBudgetV1 {
+  // Pending, Working, CancelPending and Cancelled have distinct ExecIDs.
+  static constexpr std::size_t order_statuses=4;
   std::size_t amendments{},fix_statuses{};
   std::optional<CounterHistoryBudgetV1> resolve(Vendor vendor,std::size_t orders,
-                                                std::size_t executions) const noexcept {
-    constexpr auto states=std::size_t(State::CancelPending)+1;
-    constexpr auto notices=std::size_t(AmendState::Rejected)+1;
-    if (orders>(SIZE_MAX-executions)/states ||
-        (vendor!=Vendor::Fix && fix_statuses)) return {};
-    const auto changes=amendments ? amendments : 4*orders;
-    const auto statuses=vendor!=Vendor::Fix ? 0 : fix_statuses ? fix_statuses : 8*orders;
-    // FIX status keys contain the fill storage extent, the ordinary order
-    // state namespace and the modification row/state pair, in that order.
-    if (changes>(SIZE_MAX-executions-states*orders)/notices ||
-        statuses>SIZE_MAX-executions || (vendor==Vendor::Fix && statuses<2*orders)) return {};
-    return CounterHistoryBudgetV1{changes,statuses};
+                                                std::size_t executions) const noexcept;
+  CounterHistoryBudgetV1 checked(Vendor vendor,std::size_t orders,std::size_t executions) const {
+    const auto value=resolve(vendor,orders,executions);
+    if (!value) throw std::length_error("counter history budget");
+    return *value;
   }
 };
 
@@ -29,6 +24,7 @@ struct CounterHistoryBudgetV1 {
 // A fill keeps the index of the version under which it was first booked.
 // Index zero denotes the immutable original submission.
 class CounterAmendBookV1 final {
+  friend struct CounterHistoryBudgetV1;
   struct Entry {
     Amend command{};
     Id previous;
@@ -40,7 +36,7 @@ class CounterAmendBookV1 final {
     U version{},pending{};
   };
   static auto key(const Id& ref) { return offline::native_id_key<7>(ref.view()); }
-  std::size_t outstanding_{};
+  std::size_t outstanding_{},pending_statuses_{};
   std::vector<Cursor> cursors_;
   std::vector<Entry> history_;
   runtime::FixedIndexV1<1> requests_;
@@ -51,6 +47,7 @@ public:
       :cursors_(orders),history_(changes),requests_(history_.size()),aliases_(history_.size()),
        systems_(history_.size()) {}
   std::size_t outstanding() const noexcept { return outstanding_; }
+  std::size_t pending_statuses() const noexcept { return pending_statuses_; }
   std::size_t remaining() const noexcept { return history_.size()-requests_.size(); }
   bool room() const { return requests_.size()<history_.size(); }
   U version(std::size_t n) const { return cursors_[n].version; }
@@ -88,6 +85,7 @@ public:
     history_[index]={a,previous,n,{},{},false};
     cursors_[n].pending=index+1;
     ++outstanding_;
+    pending_statuses_+=2;
     return true;
   }
   // No mutation on a mismatch. The caller isolates the account on Frozen.
@@ -121,6 +119,7 @@ public:
             cursors_.size()*(std::size_t(State::CancelPending)+1)+*i*4+std::size_t(r.state)))) return AmendResult::Frozen;
     if (r.state==AmendState::Pending) {
       if (row.pending) return AmendResult::Frozen;
+      --pending_statuses_;
       row.pending=r;
       return AmendResult::Pending;
     }
@@ -131,6 +130,7 @@ public:
     row.answer=r;
     cursor.pending=0;
     --outstanding_;
+    pending_statuses_-=row.pending ? 1 : 2;
     if (!accepted) return AmendResult::Rejected;
     cursor.version=*i+1;
     live.reference=a.reference;
@@ -142,4 +142,21 @@ public:
     return AmendResult::Accepted;
   }
 };
+
+inline std::optional<CounterHistoryBudgetV1> CounterHistoryBudgetV1::resolve(
+    Vendor vendor,std::size_t orders,std::size_t executions) const noexcept {
+  constexpr auto states=std::size_t(State::CancelPending)+1;
+  constexpr auto notices=std::size_t(AmendState::Rejected)+1;
+  if (orders>(SIZE_MAX-executions)/states || (vendor!=Vendor::Fix && fix_statuses)) return {};
+  const auto changes=amendments ? amendments : 4*orders;
+  const auto statuses=vendor!=Vendor::Fix ? 0 : fix_statuses ? fix_statuses : 8*orders;
+  // Validate storage extents as well as the independent numeric namespace
+  // for fills, ordinary status keys and amendment row/state pairs.
+  const auto keys=runtime::FixedIndexV1<11>::max_capacity();
+  if (changes>std::vector<CounterAmendBookV1::Entry>{}.max_size() ||
+      changes>(SIZE_MAX-executions-states*orders)/notices || changes>keys ||
+      executions>keys || statuses>keys-executions ||
+      (vendor==Vendor::Fix && statuses<order_statuses*orders)) return {};
+  return CounterHistoryBudgetV1{changes,statuses};
+}
 }

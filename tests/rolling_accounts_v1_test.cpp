@@ -211,11 +211,21 @@ void daily() {
          s.used_margin==101);
   assert(!book.apply(batch(4,13,{}),std::array{mark}));
 
-  // The manager's aggregate proof is limited to fixed-price long FIFO.
-  // A mixed short ledger is never relabelled as a supported one.
+  // Short overnight inventory loses another 120 when the mark rises.
+  // Closed trades, fees and margin on the previous date stay unchanged.
   const auto half_up=Book::Rounding::HalfUp,half_even=Book::Rounding::HalfEven;
   const Book::RevisionDay short_side{3,11,{third,201,2,half_up},120};
-  assert(!book.revised(0,std::array{short_side}));
+  const auto short_mark=book.revised(0,std::array{short_side});
+  assert(short_mark && short_mark->statement()->position==-1 &&
+         short_mark->statement()->mtm_pnl==-170 && short_mark->statement()->balance==10066 &&
+         short_mark->position(2,3,4)==-1 && short_mark->statement()->available==9965);
+
+  const std::array cross{Book::RevisionDay{2,10,{second,201,2,half_even},104},
+                         Book::RevisionDay{3,11,{third,201,2,half_up},108}};
+  const auto flipped=book.revised(0,cross);
+  assert(flipped && flipped->closings()[1].row.closed_pnl==100 &&
+         flipped->closings()[1].row.mtm_pnl==60 && flipped->statement()->mtm_pnl==-40 &&
+         flipped->statement()->balance==10186 && flipped->position(2,3,4)==-1);
 
   book=Book{};
   assert(settle(10,1,first,{trade(1,Side::Buy,1,100),trade(2,Side::Buy,1,100)},105));
@@ -428,8 +438,8 @@ void protected_multi_lot() {
 }
 
 // A short carry can be covered and reversed through zero. A reversal fact
-// consumes neither commission nor inventory. Historical quantity correction
-// uses the long-only proof and must not relabel a mixed-side ledger.
+// consumes neither commission nor inventory. Repricing both sides never
+// converts an original open to an offset, even on a round trip.
 void mixed_sides() {
   Book book;
   auto close=[&](U day,std::vector<Line> lines) {
@@ -461,12 +471,97 @@ void mixed_sides() {
   assert(second.position==-1 && second.opened==2 && second.close_yesterday==5 &&
          second.close_today==1 && second.closed_pnl==370 && second.mtm_pnl==-50 &&
          second.commission==38 && second.balance==10261 && second.available==9961);
-  const Book::RevisionDay short_adjust{11,11,book.closings(short_key).back().terms,105,1};
+  auto original=Book::RevisionDay{10,10,book.closings(short_key).front().terms,102};
+  original.terms.tariff.version=20;
+  original.terms.tariff.open_fee=4;
+  original.terms.numerator=123;
+  Book::RevisionDay short_adjust{11,11,book.closings(short_key).back().terms,105};
+  const auto history=book.revised(0,std::array{original,short_adjust});
+  assert(history);
+  const auto& opening=history->closings(short_key).front().row;
+  const auto& close_out=history->closings(short_key).back().row;
+  assert(opening.mtm_pnl==-40 && opening.commission==20 && opening.used_margin==615 &&
+         opening.balance==10124 && opening.available==9309);
+  assert(close_out.prior_ticks==102 && close_out.closed_pnl==220 && close_out.mtm_pnl==-50 &&
+         close_out.balance==10256 && close_out.available==9956 && close_out.close_yesterday==5 &&
+         close_out.close_today==1 && close_out.opened==2 && history->position(2,3,4)==-1);
+  // All five overnight lots were covered. More would reclassify a buy-open
+  // as a cover. Fewer would erase a close-yesterday. Reject either edit.
+  for (I n:{-1,1}) {
+    original.adjustment=n;
+    assert(!book.revised(0,std::array{original,short_adjust}));
+  }
+  auto tip=short_adjust;
+  tip.mark_ticks=104;
+  tip.terms.tariff.version=21;
+  tip.terms.tariff.open_fee=4;
+  tip.terms.tariff.close_today=3;
+  tip.terms.tariff.close_yesterday=4;
+  tip.terms.numerator=111;
+  const auto repriced=book.revised(0,std::array{tip});
+  assert(repriced && repriced->statement(short_key)->closed_pnl==370 &&
+         repriced->statement(short_key)->mtm_pnl==-40 && repriced->statement(short_key)->commission==31 &&
+         repriced->statement(short_key)->balance==10278 && repriced->accounts().at(2).available==9967);
+  tip.terms.tariff.close_today.reset();
+  assert(!book.revised(0,std::array{tip}));
+  short_adjust.adjustment=2;
   const Book::RevisionDay long_adjust{11,11,book.closings(long_key).back().terms,105,1};
   assert(!book.revised(0,std::array{long_adjust,short_adjust}) && book.revision()==0);
+  short_adjust.adjustment=1;
+  const auto flat=book.revised(0,std::array{short_adjust});
+  assert(flat && flat->position(2,3,4)==0 && flat->accounts().at(2).available==10061);
+  short_adjust.adjustment=-1;
+  const auto both=book.revised(0,std::array{long_adjust,short_adjust});
+  assert(both && both->position(2,17,8)==5 && both->position(2,3,4)==-2 &&
+         both->accounts().at(2).available==9811);
   const auto updated=book.revised(0,std::array{long_adjust});
   assert(updated && updated->position(2,17,8)==5 && updated->position(2,3,4)==-1 &&
          updated->accounts().at(2).available==9911);
+}
+
+void short_offsets() {
+  Book book;
+  auto close=[&](U day,std::vector<Line> lines,U guarded) {
+    auto p=batch(day,day,std::move(lines));
+    std::vector<std::pair<U,U>> order;
+    for (U i=0;i<p.cut->lines.size();++i) order.emplace_back(0,i);
+    return book.settle_day(std::array{&p},std::array{mark},order,
+        {{day,2,day,100,100,1,3,2},100,1,Book::Rounding::HalfEven},guarded);
+  };
+  assert(close(9,{},0));
+  const auto empty=Book::RevisionDay{9,9,book.closings().back().terms,105,-1};
+  assert(!book.revised(0,std::array{empty})); // no evidence for either side
+  assert(close(10,{trade(1,Side::Sell,4,100)},0));
+  assert(close(11,{trade(2,Side::Sell,1,109),trade(3,Side::Sell,3,110),
+                   trade(4,Side::Buy,4,112)},2));
+  const auto& s=*book.statement();
+  assert(s.close_yesterday==2 && s.close_today==2 && s.position==-4 &&
+         s.commission==14 && s.closed_pnl==-190 && s.mtm_pnl==100);
+  std::array edits{Book::RevisionDay{10,10,book.closings()[1].terms,106,-1},
+                   Book::RevisionDay{11,11,book.closings()[2].terms,105}};
+  const auto increased=book.revised(0,edits);
+  assert(increased && increased->position(2,3,4)==-5 && increased->statement()->balance==9702 &&
+         increased->statement()->closed_pnl==-170 && increased->statement()->mtm_pnl==130 &&
+         increased->statement()->close_yesterday==2 && increased->statement()->close_today==2);
+  edits[0].adjustment=4;
+  assert(!increased->revised(1,edits));
+  edits[0].adjustment=3;
+  const auto reduced=increased->revised(1,edits);
+  assert(reduced && reduced->position(2,3,4)==-2 && reduced->statement()->mtm_pnl==100);
+  // Carry the revised negative layer into the next ordinary buy-to-cover.
+  book=*reduced;
+  assert(close(12,{trade(5,Side::Buy,2,104)},0));
+  assert(book.statement()->closed_pnl==20 && book.statement()->close_yesterday==2 &&
+         !book.statement()->position && !book.open_layers());
+  assert(close(13,{trade(6,Side::Sell,1,102),trade(7,Side::Buy,2,102),trade(8,Side::Sell,1,102)},0));
+  Book::RevisionDay mixed{13,13,book.closings().back().terms,105,1};
+  assert(!book.revised(2,std::array{mixed}));
+  mixed.adjustment=-1;
+  assert(!book.revised(2,std::array{mixed}));
+  mixed.adjustment=0;
+  mixed.mark_ticks=112;
+  const auto flat=book.revised(2,std::array{mixed});
+  assert(flat && !flat->statement()->position && flat->accounts()==book.accounts());
 }
 
 void limits() {
@@ -499,5 +594,6 @@ int main() {
   portfolio();
   protected_multi_lot();
   mixed_sides();
+  short_offsets();
   daily();
 }

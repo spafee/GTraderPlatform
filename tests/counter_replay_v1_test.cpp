@@ -582,10 +582,10 @@ void subprocess(const Path& dir) {
   std::ifstream src(dir/"pins");
   assert(src>>f.device>>f.inode>>f.length>>f.crc32>>f.file_size
             >>receipt.ordinal>>c.device>>c.inode>>c.length>>c.crc32>>c.file_size);
-  auto result=Checkpoint::recover(dir/"log",native,seal,budget,dir/"image",&receipt);
+  assert(!std::filesystem::exists(dir/"log"));
+  auto result=Checkpoint::recover(dir/"tail",native,seal,budget,dir/"image",&receipt);
   assert(result.complete && !result.difference && result.transitions==through-base);
-  auto full=Checkpoint::recover(dir/"log",native,seal,budget);
-  assert(full.complete && full.transitions==through && full.state==result.state);
+
   auto rows=lifecycle(false);
   Session expected(inputs,{},{group,through,0},std::span{rows}.first(through));
   expected.advance(UINT64_MAX);
@@ -599,7 +599,14 @@ void checkpoint(const char* self) {
   CounterJournalV1 journal(native,64,file);
   for (U i=0;i<through;++i) assert(journal.append(rows[i].input,rows[i].expected,rows[i].owner_ns));
   const auto seal=journal.finish().seal.value();
-  const auto receipt=Checkpoint::create(file,native,seal,base,image,budget).value();
+  const auto tail=dir/"tail";
+  const auto receipt=Checkpoint::create(file,native,seal,base,image,budget,tail).value();
+  assert(!Checkpoint::recover(file,native,seal,budget,image,&receipt).complete);
+  auto full=Checkpoint::recover(file,native,seal,budget);
+  auto restored=Checkpoint::recover(tail,native,seal,budget,image,&receipt);
+  assert(full.complete && restored.complete && full.transitions==through && full.state==restored.state);
+  assert(std::filesystem::file_size(tail)*through==seal.file.length*(through-base));
+  std::filesystem::rename(file,dir/"cold");
   const auto& f=seal.file;
   const auto& c=receipt.checkpoint;
   {
@@ -616,22 +623,35 @@ void checkpoint(const char* self) {
   }
   int status{};
   assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  std::filesystem::rename(dir/"cold",file);
   assert(!Checkpoint::create(file,native,seal,base,image,budget));
   assert(!Checkpoint::create(file,native,seal,base,dir/"tiny",{64,32}));
   auto stale=receipt;
   --stale.ordinal;
-  assert(!Checkpoint::recover(file,native,seal,budget,image,&stale).complete);
-  assert(!Checkpoint::recover(file,native,seal,{through-1,1<<20},image,&receipt).complete);
+  assert(!Checkpoint::recover(tail,native,seal,budget,image,&stale).complete);
+  assert(!Checkpoint::recover(tail,native,seal,{through-1,1<<20},image,&receipt).complete);
   auto wrong=native;
   ++wrong.scope.generation;
-  assert(!Checkpoint::recover(file,wrong,seal,budget,image,&receipt).complete);
+  assert(!Checkpoint::recover(tail,wrong,seal,budget,image,&receipt).complete);
   {
     rt::HotPathIoScopeV1 hot;
-    assert(!Checkpoint::recover(file,native,seal,budget,image,&receipt).complete);
+    assert(!Checkpoint::recover(tail,native,seal,budget,image,&receipt).complete);
     assert(!Checkpoint::create(file,native,seal,base,dir/"hot",budget));
   }
-  std::filesystem::resize_file(image,c.length-1);
-  assert(!Checkpoint::recover(file,native,seal,budget,image,&receipt).complete);
+  const auto length=std::filesystem::file_size(tail);
+  {
+    std::fstream data(tail,std::ios::binary|std::ios::in|std::ios::out);
+    data.put('X');
+  }
+  auto corrupted=Checkpoint::recover(tail,native,seal,budget,image,&receipt);
+  assert(!corrupted.complete && corrupted.difference.ordinal==base+1 && corrupted.state.orders.empty());
+  std::filesystem::resize_file(tail,length-1);
+  assert(!Checkpoint::recover(tail,native,seal,budget,image,&receipt).complete);
+  const auto second=dir/"standalone";
+  const auto original=Checkpoint::create(file,native,seal,base,second,budget).value();
+  assert(Checkpoint::recover(file,native,seal,budget,second,&original).state==full.state);
+  std::filesystem::resize_file(second,original.checkpoint.length-1);
+  assert(!Checkpoint::recover(file,native,seal,budget,second,&original).complete);
   std::filesystem::resize_file(file,f.length-1);
   auto failed=Checkpoint::recover(file,native,seal,budget);
   assert(!failed.complete && failed.state.orders.empty());

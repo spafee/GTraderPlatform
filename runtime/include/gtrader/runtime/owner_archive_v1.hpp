@@ -64,6 +64,8 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*);
 bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
+bool read_archive_range_v1(const std::filesystem::path&,const ReplaySealV1&,
+    std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&,std::uint64_t preceding);
 } // namespace detail
 
 // A stronger contract for logs that assign one new identity and source
@@ -71,10 +73,14 @@ bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
 // including across batch boundaries. Use the indexed loader for redeliveries.
 // Stage into an isolated candidate only. A false return discards that entire
 // candidate, even when the final stability check failed after the last row.
+// For an independently pinned suffix, seal.file identifies the suffix alone,
+// cut.attempted is still the original absolute end, and preceding must come
+// from the independently verified checkpoint, never the first readable row.
 template<class Input,class Observation,class Codec,class Stage>
 [[nodiscard]] bool scan_ordinal_archive_v1(const std::filesystem::path& path,
     ReplayManifestV1 requested,const ReplaySealV1& seal,Codec codec,
-    std::uint64_t max_records,Stage&& stage,ArchiveDiagnosticV1& diagnostic) noexcept {
+    std::uint64_t max_records,Stage&& stage,ArchiveDiagnosticV1& diagnostic,
+    std::uint64_t preceding=0) noexcept {
   diagnostic={};
   if (HotPathIoScopeV1::active() || !requested.valid() || requested!=seal.manifest ||
       requested.domain!=Codec::domain || requested.schema!=Codec::schema ||
@@ -82,7 +88,7 @@ template<class Input,class Observation,class Codec,class Stage>
   std::uint64_t last=0;
   ReplayDifferenceV1 problem{};
   try {
-    const bool ok=detail::read_archive_v1(path,seal,Codec::width,[&](const detail::ArchiveRowV1& r) {
+    const bool ok=detail::read_archive_range_v1(path,seal,Codec::width,[&](const detail::ArchiveRowV1& r) {
       const auto& e=r.event;
       const auto reject=[&](std::string_view name) { problem={r.ordinal,name};return false; };
       if (!e.valid() || e.tenant_id!=requested.scope.tenant ||
@@ -96,7 +102,7 @@ template<class Input,class Observation,class Codec,class Stage>
       if constexpr (requires {row.input.matches_source(e,r.source_ns);})
         if (!row.input.matches_source(e,r.source_ns)) return reject("source");
       return stage(std::as_const(row)) || reject("transition");
-    },diagnostic);
+    },diagnostic,preceding);
     if (problem) diagnostic.first=problem;
     return ok;
   } catch (...) { return false; }

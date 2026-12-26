@@ -174,18 +174,95 @@ void lifecycle(const Path& root) {
 
 // Preserve headroom for ordinary reports and protective cancels even when
 // the shared FIX status budget (distinct from amendment history) runs low.
+void shared_statuses(const Path& root) {
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  c.active_slots=2;
+  std::array<CounterRoutesV1::Route,2> routes;
+  std::array<Fixture,2> fixtures;
+  std::array<Fixture::Bridge*,2> adapters{};
+  std::array<Ticket,2> tickets{};
+  for (U i=0;i<2;++i) {
+    auto b=Fixture::binding();
+    b.scope.feed_partition+=i;
+    b.scope.partition_key+=i;
+    routes[i]={b,4,0};
+    routes[i].history={3,4};
+    auto p=route_partition(b,i,1);
+    p.limit=8;
+    c.partitions.push_back(p);
+  }
+  const MemoryBusinessGroupV1::Replay::Funding funds{c.group,10,routes[0].binding.reference.currency,90000,100,2};
+  const auto start=[&] {
+    return CounterRoutesV1::start(c,{c.group,20241128,1,90},{2,1ULL<<27,18,100},
+        {&funds,1},root/"shared",routes,1);
+  };
+  routes[0].history.fix_statuses=SIZE_MAX/8;
+  assert(!start());
+  routes[0].history.fix_statuses=3;
+  assert(!start()); // must fit A, 0, 6 and 4 for every order
+  routes[0].history.fix_statuses=4;
+  auto group=start();
+  assert(group);
+  U now=100;
+  for (U i=0;i<2;++i) {
+    auto& f=fixtures[i];
+    adapters[i]=group->attach<FixProtocol>(i);
+    assert(adapters[i] && f.start(*adapters[i],routes[i].binding,7,11,10000+1000*i,true));
+    auto& g=*adapters[i];
+    now+=3;
+    assert(f.depth(g,{11,1,now-2,now-1},now,now,tickets[i])==Step::Reserved);
+    assert(f.submit(g,tickets[i],i+1,++now)==Step::Submitted);
+    const auto ref=f.reference(i+1);
+    auto pending=FixRouteFixture::inbound("8",g.protocol().expected_inbound(),{{1,"A"},
+        {37,"NONE"},{11,ref.view()},{17,i?"P2":"P1"},{150,"A"},{39,"A"},{55,"ESZ4"},
+        {167,"FUT"},{207,"XCME"},{54,"1"},{77,"O"},{38,"4"},{40,"2"},{44,"25"},
+        {59,"0"},{15,"USD"},{75,"20241128"},{14,"0"},{151,"4"},{6,"0"}});
+    assert(g.order(11,{pending.view()},++now)==Outcome::Pending);
+    assert(f.accept(g,i+1,++now)==Outcome::Applied);
+    assert(g.remaining_history().fix_statuses==2);
+    assert(g.amend({tickets[i],701+i,1,3,99,Id("R")},++now)==Result::Refused);
+    assert(g.cancel(tickets[i],801+i,++now)==Step::CancelRequested);
+  }
+  for (U i=2;i-->0;) {
+    auto& f=fixtures[i];
+    auto& g=*adapters[i];
+    const auto ref=f.reference(i+1);
+    auto pending=FixRouteFixture::inbound("8",g.protocol().expected_inbound(),{{1,"A"},
+        {37,ref.view()},{11,i?"C802":"C801"},{41,ref.view()},{17,i?"Q2":"Q1"},{150,"6"},
+        {39,"6"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},{54,"1"},{77,"O"},{38,"4"},
+        {40,"2"},{44,"25"},{59,"0"},{15,"USD"},{75,"20241128"},{14,"0"},{151,"4"},{6,"0"}});
+    assert(g.order(11,{pending.view()},++now)==Outcome::Pending);
+    assert(f.cancelled(g,i+1,801+i,0,++now)==Outcome::Applied);
+    assert(!g.remaining_history().fix_statuses);
+    assert(f.cancelled(g,i+1,801+i,0,++now)==Outcome::Duplicate);
+    assert(g.stage()==Stage::Ready);
+  }
+  assert(group->owner().exposure(10)->held==8);
+}
+
 void status_budget(const Path& root) {
   {
-    Lane lane(root/"budget",true,{}, {20,6});
+    Lane lane(root/"budget",true,{}, {20,8});
     assert(lane.g->remaining_history().amendments==20);
-    assert(lane.g->remaining_history().fix_statuses==4);
+    assert(lane.g->remaining_history().fix_statuses==6);
     const auto before=std::string(lane.g->protocol().outbound());
     assert(lane.request()==Result::Refused && lane.g->protocol().outbound()==before);
     assert(lane.g->cancel(lane.a,801,++lane.now)==Step::CancelRequested);
     assert(lane.fixture.cancelled(*lane.g,1,801,1,++lane.now)==Outcome::Applied);
-    assert(lane.g->remaining_history().fix_statuses==3);
+    assert(lane.g->remaining_history().fix_statuses==5);
     assert(lane.fixture.fill(*lane.g,2,901,4,++lane.now)==Outcome::Applied);
     lane.exposure(5);
+  }
+  {
+    Lane lane(root/"inflight",true,{}, {20,10});
+    assert(lane.request()==Result::Requested);
+    const Amend second{lane.b,702,1,3,99,Id("R2")};
+    const auto before=std::string(lane.g->protocol().outbound());
+    assert(lane.g->amend(second,++lane.now)==Result::Refused && lane.g->protocol().outbound()==before);
+    assert(lane.ack()==Result::Accepted);
+    assert(lane.g->amend(second,++lane.now)==Result::Refused);
+    assert(lane.g->cancel(lane.b,802,++lane.now)==Step::CancelRequested);
+    assert(lane.fixture.cancelled(*lane.g,2,802,0,++lane.now)==Outcome::Applied);
   }
   {
     Lane lane(root/"expanded",true,{}, {1,40});
@@ -232,6 +309,7 @@ int main() {
   char root[]="/tmp/fix-amend-route-XXXXXX";
   assert(mkdtemp(root));
   lifecycle(root);
+  shared_statuses(root);
   status_budget(root);
   isolation(root);
   std::filesystem::remove_all(root);

@@ -61,6 +61,8 @@ struct ICounterEvidenceV1 {
   virtual ~ICounterEvidenceV1()=default;
   virtual void warm_next() const noexcept {}
   virtual bool failed() const noexcept { return false; }
+  // A successfully sealed stream has no loss but cannot take new risk.
+  virtual bool writable() const noexcept { return !failed(); }
   // Only a sink supporting complete, contiguous handoff groups may recycle.
   virtual bool can_checkpoint(U) const noexcept { return false; }
   virtual bool append(const CounterEventV1&,const CounterViewV1&,U now) noexcept=0;

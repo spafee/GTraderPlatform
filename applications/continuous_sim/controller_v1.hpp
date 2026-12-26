@@ -398,7 +398,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
     if (!timed || !feed) {
       feed=std::make_unique<QuoteFeed>(s,current->config,term,timed?s.segments:1);
       placement.producer();
-      feed->publish(s.interval_us);
+      feed->publish(s.interval_us,placement.dedicated_feed());
       placement.leave();
     }
     if (timed && term==s.segments) {

@@ -17,7 +17,8 @@ public:
       :sink_(std::move(sink)),day(initial_day) {}
   void warm_next() const noexcept { sink_->warm_next(); }
   bool lost() const { return lost_ || sink_->failed(); }
-  bool can_checkpoint(U n) const { return !lost() && sink_->can_checkpoint(n); }
+  bool writable() const { return !lost_ && sink_->writable(); }
+  bool can_checkpoint(U n) const { return writable() && sink_->can_checkpoint(n); }
   // Non-final rows attest to a receipt or mark, never an intermediate wallet.
   void stage(const CounterEventV1& e) noexcept {
     if (!sink_->append(e,{},0)) lost_=true;
@@ -56,6 +57,9 @@ public:
 // When several strategies share a native session they also share its ID
 // namespaces. A per-adapter check alone cannot reject a sibling collision.
 class CounterSessionIdsV1 final {
+  // Interleaved fills must not break the dense decimal client-ID run.
+  // This storage is split out of the original session budget.
+  runtime::FixedIndexV1<7> references_;
   runtime::FixedIndexV1<11> ids_;
   runtime::FixedIndexV1<1> cancels_;
   std::unique_ptr<runtime::FixedIndexV1<11>> changes_,statuses_;
@@ -75,9 +79,13 @@ class CounterSessionIdsV1 final {
     return ids_.insert(key,order);
   }
 public:
-  explicit CounterSessionIdsV1(std::size_t n,bool fix=false,CounterHistoryBudgetV1 history={})
-      :ids_(n),cancels_(n/2),
-       change_ids_(history.amendments ? history.amendments*3 : n*6) {
+  explicit CounterSessionIdsV1(std::size_t n,bool fix=false,CounterHistoryBudgetV1 history={},
+                               std::size_t orders=0)
+      :references_(orders>n/2 ? throw std::length_error("shared order IDs") : orders ? orders : n/2),
+       ids_(n-references_.capacity()),cancels_(references_.capacity()),
+       change_ids_(history.amendments>runtime::FixedIndexV1<11>::max_capacity()/3 ?
+                   throw std::length_error("shared amendment IDs") :
+                   history.amendments ? history.amendments*3 : n*6) {
     if (fix) statuses_=std::make_unique<runtime::FixedIndexV1<11>>(
         history.fix_statuses ? history.fix_statuses : n*4);
   }
@@ -98,22 +106,26 @@ public:
   bool cancelling(U id,U order) {
     return !used(id) && cancels_.insert({id},order);
   }
+  void warm_next() noexcept { references_.warm_next(); }
   bool available(const Id& ref) const {
-    return ids_.size()<ids_.capacity() && !ids_.find(key_for(ref,1)) &&
+    const auto text=ref.view();
+    // Renaming an existing order consumes a change row, never another
+    // submission slot. This check concerns uniqueness only.
+    return !text.empty() && text.size()<=50 && !references_.find(offline::native_id_key<7>(text)) &&
         (!changes_ || !changes_->find(key_for(ref,1)));
   }
-  bool enable_changes() {
+  bool enable_changes() try {
     // Request, new client reference and CQG version-specific system ID.
     if (!changes_) changes_=std::make_unique<runtime::FixedIndexV1<11>>(change_ids_);
     return true;
-  }
+  } catch (const std::bad_alloc&) { return false; }
   bool used(U id) const { return changes_ && changes_->find(action(id)).has_value(); }
   bool changed(const Amend& a,bool rename) {
     return changes_ && changes_->insert(action(a.id),a.ticket.order) &&
         (!rename || changes_->insert(key_for(a.reference,1),a.ticket.order));
   }
   bool submitted(const Id& ref,U order) {
-    return ids_.insert(key_for(ref,1),order);
+    return references_.insert(offline::native_id_key<7>(ref.view()),order);
   }
   bool report(const Report& r) {
     return (!r.system || ((!changes_ || !changes_->find(key_for(r.system,2,r.server))) &&
@@ -199,7 +211,7 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   using Origin=CounterOriginV1;
   std::shared_ptr<CounterCaptureV1> capture_;
   bool bound() const { return !segment_gate_ || segment_gate_->bound; }
-  bool stopped() const { return (account_stop_ && *account_stop_) || (capture_ && capture_->lost()); }
+  bool stopped() const { return (account_stop_ && *account_stop_) || (capture_ && !capture_->writable()); }
   CounterEventV1 event(Action a,U order=0,Origin origin=Origin::Owner) const {
     CounterEventV1 e{};
     e.scope=gateway_.binding().scope;
@@ -293,6 +305,7 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   void warm_next() noexcept override {
     gateway_.warm_next();
     positions_->warm_next();
+    if (shared_ids_) shared_ids_->warm_next();
   }
   ContinuousCounterV1(std::shared_ptr<Owner> owner,Binding binding,U segment,
                       std::size_t orders,std::size_t rows,std::size_t fills,U lots,
@@ -392,7 +405,7 @@ private:
   bool reconcile(Ticket t,Risk::Finality proof,const TerminalProof* strict) {
     const auto slot=gateway_.tickets_.find({t.order});
     if (!owns(t) || !slot || gateway_.pending(*slot) || gateway_.applying_ ||
-        (capture_ && capture_->lost())) return false;
+        (capture_ && !capture_->writable())) return false;
     const auto& scope=gateway_.binding().scope;
     auto* o=positions_->lookup(scope,t.segment,t.order);
     const auto& live=gateway_.slots_[*slot];
@@ -578,7 +591,7 @@ public:
   // Only local, never transmitted reservations. A repeated withdrawal
   // must not release another hold or generate a second notification.
   Step withdraw_unsent(Ticket t,U now) {
-    if ((capture_ && capture_->lost()) || !bound() || !owns(t) || gateway_.submitted(t))
+    if ((capture_ && !capture_->writable()) || !bound() || !owns(t) || gateway_.submitted(t))
       return Step::Refused;
     const auto slot=positions_->order_index_.find({t.segment,t.order});
     auto& o=positions_->orders_[*slot];
@@ -664,7 +677,7 @@ public:
       // An optional pending acknowledgement and a definitive status per
       // in-flight amendment, plus normal acknowledgement/cancel headroom.
       // Exhaustion must be detected before generating a FIX replacement.
-      if (gateway_.executions_.status_room()/2<gateway_.capacity_+book->outstanding()+1)
+      if (gateway_.executions_.status_room()<gateway_.reserved_statuses()+2)
         return AmendResult::Refused;
     }
     auto& slot=gateway_.slots_[*n];

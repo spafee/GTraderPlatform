@@ -72,6 +72,10 @@ public:
     U first{},through{},segments{};
     DayEnd terms;
     Statement row;
+    // Immutable FIFO evidence. Net position alone loses an intraday
+    // reversal that returned to the same side before the settlement cut.
+    bool opened_buy{},opened_sell{};
+    Side carry_side{};
   };
   struct RevisionDay {
     U through{},previous_version{};
@@ -193,7 +197,6 @@ private:
   struct Ledger {
     contracts::InstrumentV1 instrument{};
     std::vector<Close> history;
-    bool long_only{true};
   };
   std::map<Key,Ledger> ledgers_;
   U revision_{};
@@ -217,17 +220,18 @@ private:
         add(total,diff<0 ? -I(*amount) : I(*amount));
   }
 
-  // Reprice the long FIFO suffix without reconstructing fictional fills at
-  // a strategy threshold. Round trips and actual closing prices are facts.
+  static U magnitude(I value) noexcept {
+    return value<0 ? U(0)-U(value) : U(value);
+  }
+  // Reprice the FIFO suffix without reconstructing fictional fills at a
+  // strategy threshold. The opening direction of a newly surviving carry
+  // must be compatible with every subsequent open, including round trips.
   bool restate(const Key& key,std::span<const RevisionDay> changes) {
     auto& ledger=ledgers_.at(key);
-    // A mixed long/short history needs independent side-specific carry
-    // evidence before an inventory edit. Do not guess a replacement split.
-    if (!ledger.long_only) return false;
     auto suffix=std::span(ledger.history).last(changes.size());
     const auto [id,venue,instrument]=key;
     const auto& unit=currencies_.at(id);
-    Position long_side{ledger.instrument,Side::Buy,{}};
+    Position side{ledger.instrument,Side::Buy,{}};
     if (position(id,venue,instrument)!=suffix.back().row.position) return false;
     const Statement* previous=nullptr;
     for (std::size_t i=0;i<changes.size();++i) {
@@ -244,32 +248,50 @@ private:
           (i && (c.terms!=close.terms || c.mark_ticks!=r.mark_ticks || c.adjustment)) ||
           (!i && c.terms==close.terms && c.mark_ticks==r.mark_ticks && !c.adjustment) ||
           c.adjustment < -position_limit || c.adjustment>position_limit ||
-          r.position<0 || r.prior_lots<0 || r.close_yesterday>U(r.prior_lots) ||
+          r.close_yesterday>magnitude(r.prior_lots) ||
           r.close_today>r.opened || (r.prior_lots && r.prior_ticks<=0)) return false;
       if (previous) {
         r.prior_lots=previous->position;
         r.prior_ticks=previous->mark_ticks;
       }
-      // An inventory correction takes effect *after* all original trades
-      // have been marked. It earns no PnL and charges no trading fee today.
-      // Later offsets are facts: never turn a close-yesterday into a
-      // close-today (or a short open) just to fit a reduced carry.
-      if (r.close_yesterday>U(r.prior_lots) || r.opened>U(INT64_MAX) ||
-          !add(r.adjustment,c.adjustment) || r.adjustment < -position_limit ||
-          r.adjustment>position_limit) return false;
-      r.position=r.prior_lots-I(r.close_yesterday);
-      if (!add(r.position,I(r.opened-r.close_today)) || !add(r.position,r.adjustment) ||
-          r.position<0 || r.position>position_limit) return false;
+      // Preserve the original close-yesterday count and the original
+      // buy/sell opens. Extra overnight lots cannot survive a reversal
+      // without reclassifying one of those opens as a close.
+      if (r.close_yesterday>magnitude(r.prior_lots) ||
+          (r.close_yesterday && ((old.prior_lots<0)!=(r.prior_lots<0))) ||
+          !add(r.adjustment,c.adjustment) || magnitude(r.adjustment)>U(position_limit)) return false;
+      const auto carried=magnitude(r.prior_lots)-r.close_yesterday;
+      const auto prior_carried=magnitude(old.prior_lots)-r.close_yesterday;
+      const auto today=r.opened-r.close_today;
+      if (carried && (r.prior_lots<0 ? close.opened_buy : close.opened_sell)) return false;
+      if (carried>U(INT64_MAX) || today>U(INT64_MAX)-carried) return false;
+      const auto residual=I(carried+today);
+      const auto direction=close.carry_side;
+      if ((residual || r.adjustment) && direction!=Side::Buy && direction!=Side::Sell) return false;
+      if (carried && (r.prior_lots<0)!=(direction==Side::Sell)) return false;
+      // An edit is posted at the new mark, after the original fills.
+      // It earns no PnL and charges no trading fee on the edited date.
+      r.position=direction==Side::Sell ? -residual : residual;
+      if (!add(r.position,r.adjustment) ||
+          (r.position && (r.position<0)!=(direction==Side::Sell)) ||
+          (r.position!=old.position && magnitude(r.position)>U(position_limit))) return false;
       r.commission=0;
-      const auto margin=c.terms.margin(U(r.position));
+      const auto margin=c.terms.margin(magnitude(r.position));
       if (!margin || !charge(r.commission,r.opened,t.open_fee) ||
           (r.close_today && (!t.close_today || !charge(r.commission,r.close_today,*t.close_today))) ||
           (r.close_yesterday && (!t.close_yesterday ||
-              !charge(r.commission,r.close_yesterday,*t.close_yesterday))) ||
-          !pnl(r.closed_pnl,long_side,unit,r.prior_ticks,old.prior_ticks,r.close_yesterday) ||
-          !pnl(r.mtm_pnl,long_side,unit,old.mark_ticks,old.prior_ticks,U(old.prior_lots)-r.close_yesterday) ||
-          !pnl(r.mtm_pnl,long_side,unit,r.prior_ticks,c.mark_ticks,U(r.prior_lots)-r.close_yesterday) ||
-          !pnl(r.mtm_pnl,long_side,unit,old.mark_ticks,c.mark_ticks,r.opened-r.close_today)) return false;
+              !charge(r.commission,r.close_yesterday,*t.close_yesterday)))) return false;
+      // Yesterday's offsets use the original overnight direction. Today's
+      // surviving opens can be on the other side after crossing through zero.
+      side.side=old.prior_lots<0 ? Side::Sell : Side::Buy;
+      if (!pnl(r.closed_pnl,side,unit,r.prior_ticks,old.prior_ticks,r.close_yesterday)) return false;
+      if (r.prior_ticks!=old.prior_ticks || carried!=prior_carried || old.mark_ticks!=c.mark_ticks) {
+        if (!pnl(r.mtm_pnl,side,unit,old.mark_ticks,old.prior_ticks,prior_carried)) return false;
+        side.side=r.prior_lots<0 ? Side::Sell : Side::Buy;
+        if (!pnl(r.mtm_pnl,side,unit,r.prior_ticks,c.mark_ticks,carried)) return false;
+      }
+      side.side=direction;
+      if (!pnl(r.mtm_pnl,side,unit,old.mark_ticks,c.mark_ticks,today)) return false;
       r.mark_ticks=c.mark_ticks;
       r.version=t.version;
       r.used_margin=*margin;
@@ -279,8 +301,8 @@ private:
     const auto& last=suffix.back().row;
     if (positions_.erase(key)) --layers_;
     if (last.position) {
-      positions_.emplace(key,Position{ledger.instrument,Side::Buy,
-          {{last.mark_ticks,U(last.position),last.day}}});
+      positions_.emplace(key,Position{ledger.instrument,suffix.back().carry_side,
+          {{last.mark_ticks,magnitude(last.position),last.day}}});
       ++layers_;
     }
     return true;
@@ -332,7 +354,7 @@ private:
 
   struct DailyWork {
     Ledger* ledger{};
-    U protected_today{},sales{};
+    U protected_today{},offsets{};
     std::optional<U> prior_limit{};
   };
   bool fill(const Key& key,const Mark& mark,Side side,I price,U lots,DailyWork* daily) {
@@ -378,7 +400,7 @@ private:
     if (lots) {
       if (lots>UINT64_MAX-account.opened_lots) return false;
       if (end) {
-        if (side!=Side::Buy) daily->ledger->long_only=false;
+        (side==Side::Buy ? entry->opened_buy : entry->opened_sell)=true;
         if (!charge(row->commission,lots,end->tariff.open_fee)) return false;
         row->opened+=lots;
       }
@@ -513,9 +535,10 @@ private:
           row.prior_lots=rows.back().row.position;
           row.opening=rows.back().row.balance;
         } else ledger.instrument=m.instrument;
+        const Side prior_side=rows.empty() ? Side{} : rows.back().carry_side;
         if (rows.size()==revision_limit) rows.erase(rows.begin());
         rows.push_back({cuts.front()->cut->origin.cut.scope.generation,
-                        scope_.generation,cuts.size(),ends[j],row});
+                        scope_.generation,cuts.size(),ends[j],row,false,false,prior_side});
       }
       if (work.size()!=ledgers_.size() || required.size()!=prices.size() ||
           ceilings.size()!=rates.size()) return false;
@@ -527,15 +550,17 @@ private:
         for (const auto* p:cuts)
           for (const auto& line:p->cut->lines) {
             const auto& f=line.original;
-            if (!line.effective_lots || f.side!=Side::Sell) continue;
-            auto& total=work.at({f.account_id,f.venue_id,f.instrument_id}).sales;
+            if (!line.effective_lots) continue;
+            auto& x=work.at({f.account_id,f.venue_id,f.instrument_id});
+            if (!x.protected_today || f.side==x.ledger->history.back().carry_side) continue;
+            auto& total=x.offsets;
             if (line.effective_lots>UINT64_MAX-total) return false;
             total+=line.effective_lots;
           }
         for (auto& [key,x]:work) if (x.protected_today) {
-          const auto prior=x.ledger->history.back().row.prior_lots;
-          if (!x.ledger->long_only || prior<0 || x.sales<x.protected_today) return false;
-          x.prior_limit=std::min(x.sales-x.protected_today,U(prior));
+          const auto& close=x.ledger->history.back();
+          if (close.carry_side==Side{} || x.offsets<x.protected_today) return false;
+          x.prior_limit=std::min(x.offsets-x.protected_today,magnitude(close.row.prior_lots));
         }
       }
     }
@@ -593,11 +618,19 @@ private:
         const auto [id,venue,instrument]=key;
         auto& close=x.ledger->history.back();
         auto& row=close.row;
-        if (x.prior_limit && (!x.ledger->long_only || row.close_yesterday!=*x.prior_limit ||
-            row.close_today<x.protected_today)) return false;
+        if (x.prior_limit && (row.close_yesterday!=*x.prior_limit || row.close_today<x.protected_today ||
+            (close.carry_side==Side::Buy ? close.opened_sell : close.opened_buy))) return false;
         const auto net=position(id,venue,instrument);
         if (!net || *net==INT64_MIN) return false;
-        const auto margin=close.terms.margin(U(*net<0 ? -*net : *net));
+        // A flat day can retain a single evidenced side for a later
+        // inventory reinstatement. A mixed round trip leaves no such proof.
+        if (*net) close.carry_side=*net<0 ? Side::Sell : Side::Buy;
+        else {
+          const bool buy=close.opened_buy || row.prior_lots>0;
+          const bool sell=close.opened_sell || row.prior_lots<0;
+          if (buy || sell) close.carry_side=buy==sell ? Side{} : (buy ? Side::Buy : Side::Sell);
+        }
+        const auto margin=close.terms.margin(magnitude(*net));
         if (!margin) return false;
         row.position=*net;
         row.used_margin=*margin;

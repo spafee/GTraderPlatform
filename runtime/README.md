@@ -349,6 +349,13 @@ both ends.
 
 Diagnostics never authorize partial playback or create a seal.
 
+The ordinal reader validates at most 64 frames per batch and retains
+absolute ordinals across a separately sealed suffix. The application must
+bind the original seal, checkpoint ordinal and suffix file identity to an
+independently retained checkpoint receipt before passing a nonzero starting
+offset. A compact suffix supports read-only recovery. Keep the original
+archive for full audits.
+
 GOA1 uses big-endian versioned journal frames with the original envelope,
 ordinal, source and owner times, ReplayManifestV1 and 1 to 256 domain words.
 Each codec declares domain, schema and width, implements encode and decode,
