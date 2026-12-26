@@ -13,6 +13,13 @@ struct CtpProtocol {
   static constexpr Vendor vendor=Vendor::Ctp;
   using Depth=CThostFtdcDepthMarketDataField;
   using NativeOrder=CThostFtdcOrderField;
+  struct NativeAmend {
+    // OrderActionRef from the driver's exact ReqOrderAction correlation.
+    // A plain OnRtnOrder or its original insert RequestID is insufficient.
+    int action_ref{};
+    NativeOrder order{};
+    int error{};
+  };
   using NativeTrade=CThostFtdcTradeField;
   using NativePosition=CThostFtdcInvestorPositionField;
   using NativeFunds=CThostFtdcTradingAccountField;
@@ -29,6 +36,7 @@ struct CtpProtocol {
       CThostFtdcQryInvestorPositionField,CThostFtdcQryOrderField,CThostFtdcQryTradeField> query_request;
   CThostFtdcInputOrderField input{};
   CThostFtdcInputOrderActionField action{};
+  CThostFtdcInputOrderActionField amendment{};
   NativeActionRequest outgoing_action{};
 
 private:
@@ -93,13 +101,13 @@ private:
     return offline::put(row.BrokerID,b.broker.view()) &&
         offline::put(row.InvestorID,b.investor.view());
   }
-  static State state(const NativeOrder& r) {
+  static State state(const NativeOrder& r,bool modifying) {
     const auto status=r.OrderStatus;
     if (r.OrderSubmitStatus==THOST_FTDC_OSS_InsertRejected)
       return status==THOST_FTDC_OST_Canceled && !r.VolumeTraded ? State::Rejected : State::Unknown;
     if (r.OrderSubmitStatus==THOST_FTDC_OSS_InsertSubmitted)
       return status==THOST_FTDC_OST_Unknown && !r.VolumeTraded ? State::Pending : State::Unknown;
-    if (r.OrderSubmitStatus!=THOST_FTDC_OSS_Accepted &&
+    if (!modifying && r.OrderSubmitStatus!=THOST_FTDC_OSS_Accepted &&
         r.OrderSubmitStatus!=THOST_FTDC_OSS_CancelSubmitted) return State::Unknown;
     const auto remaining=r.VolumeTotalOriginal-r.VolumeTraded;
     if (r.OrderSubmitStatus==THOST_FTDC_OSS_Accepted && status==THOST_FTDC_OST_Canceled)
@@ -130,6 +138,7 @@ public:
     front_=session_=action_sequence_=0;
     input={};
     action={};
+    amendment={};
     query_request=std::monostate{};
     outgoing_action={};
     subscribed=false;
@@ -223,6 +232,30 @@ public:
     outgoing_action=NativeActionRequest::issued(b,s.command,s.reference,s.offset,
                                                {},0,front_,session_,U(x.RequestID));
     maximum_=*ref;
+    return true;
+  }
+  bool amend(const Binding& b,const AmendCommand& c) {
+    amendment={};
+    outgoing_action={};
+    const auto& o=c.current;
+    const auto ref=reference(o.reference.view());
+    CThostFtdcInputOrderActionField change{};
+    if (!front_ || b.vendor!=vendor || action_sequence_==INT32_MAX || !valid_amend_command(c) ||
+        c.id>INT32_MAX || o.front!=front_ || o.session!=session_ || o.server || !encode(o.offset) ||
+        !ref || !*ref || *ref>maximum_ || c.reference!=o.reference || o.lots>INT32_MAX ||
+        !address(b,change) || !owner(b,change) || !offline::put(change.UserID,b.user.view()) ||
+        !offline::put(change.OrderRef,o.reference.view()) ||
+        !offline::put(change.OrderSysID,o.system.view())) return false;
+    change.LimitPrice=decimal(b.reference.instrument.price_tick)*c.limit_ticks;
+    if (ticks(b,change.LimitPrice)!=c.limit_ticks) return false;
+    change.FrontID=front_;
+    change.SessionID=session_;
+    change.ActionFlag=THOST_FTDC_AF_Modify;
+    change.OrderActionRef=static_cast<int>(c.id);
+    // Signed difference of the requested and effective totals, not leaves.
+    change.VolumeChange=static_cast<int>(c.lots)-static_cast<int>(o.lots);
+    change.RequestID=++action_sequence_;
+    amendment=change;
     return true;
   }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
@@ -335,6 +368,10 @@ public:
   // Historical observations retain their original front/session. The
   // stricter live callback path above cannot bind them to a new login.
   std::optional<Order> decode_query(const Binding& b,const NativeOrder& r) const {
+    return order(b,r,false);
+  }
+private:
+  std::optional<Order> order(const Binding& b,const NativeOrder& r,bool modifying) const {
     using offline::read;
     auto dir=side(r.Direction);
     auto effect=offset(r.CombOffsetFlag[0]);
@@ -348,12 +385,39 @@ public:
         r.ContingentCondition!=THOST_FTDC_CC_Immediately ||
         r.VolumeTotalOriginal<=0 || r.VolumeTraded<0 || r.VolumeTraded>r.VolumeTotalOriginal ||
         r.VolumeTotal<0 || r.VolumeTotal>r.VolumeTotalOriginal) return {};
-    auto status=state(r);
+    auto status=state(r,modifying);
     auto sys=read(r.OrderSysID);
     if (status==State::Unknown || (sys.empty() &&
         (r.OrderSysID[0] || (status!=State::Pending && status!=State::Rejected)))) return {};
     return Order{Id(read(r.OrderRef)),Id(sys),0,*dir,effect,status,*limit,
         U(r.VolumeTotalOriginal),U(r.VolumeTraded),r.FrontID,r.SessionID,r.OrderStatus,r.OrderSubmitStatus};
+  }
+public:
+  std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& r) const {
+    const auto& row=r.order;
+    if (b.vendor!=vendor || r.action_ref<=0 || row.FrontID!=front_ || row.SessionID!=session_ ||
+        (row.UserID[0] && offline::read(row.UserID)!=b.user.view())) return {};
+    AmendState status{};
+    switch (row.OrderSubmitStatus) {
+      case THOST_FTDC_OSS_ModifySubmitted:
+        if (r.error) return {};
+        status=AmendState::Pending;
+        break;
+      case THOST_FTDC_OSS_ModifyRejected:
+        if (!r.error) return {};
+        status=AmendState::Rejected;
+        break;
+      case THOST_FTDC_OSS_Accepted:
+        if (r.error) return {};
+        status=AmendState::Accepted;
+        break;
+      default: return {};
+    }
+    const auto o=order(b,row,true);
+    if (!o || !o->system || (o->state!=State::Working && o->state!=State::Partial &&
+        o->state!=State::Filled)) return {};
+    return AmendReport{U(r.action_ref),o->reference,o->reference,o->system,0,status,
+                       o->lots,o->filled,o->limit_ticks,r.error,{},o->side,o->offset};
   }
   std::optional<Trade> decode(const Binding& b,const NativeTrade& r) const {
     using offline::read;

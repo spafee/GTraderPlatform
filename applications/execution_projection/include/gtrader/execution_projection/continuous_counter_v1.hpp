@@ -50,6 +50,9 @@ public:
 // namespaces. A per-adapter check alone cannot reject a sibling collision.
 class CounterSessionIdsV1 final {
   runtime::FixedIndexV1<11> ids_;
+  runtime::FixedIndexV1<1> cancels_;
+  std::unique_ptr<runtime::FixedIndexV1<11>> changes_,statuses_;
+  static auto action(U id) { return std::array<U,11>{id,0,0,0,0,0,0,0,0,0,1024}; }
   static auto key_for(const Id& id,U kind,char server=0) {
     std::array<U,11> key{};
     const auto bytes=id.view();
@@ -64,16 +67,48 @@ class CounterSessionIdsV1 final {
     return ids_.insert(key,order);
   }
 public:
-  explicit CounterSessionIdsV1(std::size_t n):ids_(n) {}
+  explicit CounterSessionIdsV1(std::size_t n,bool fix=false):ids_(n),cancels_(n/2) {
+    if (fix) statuses_=std::make_unique<runtime::FixedIndexV1<11>>(n*4);
+  }
+  bool status(const Id& id,U order) {
+    if (!statuses_ || !id) return true;
+    const auto key=key_for(id,3);
+    if (ids_.find(key)) return false;
+    if (auto prior=statuses_->find(key)) return *prior==order;
+    return statuses_->insert(key,order);
+  }
+  bool new_system(const Id& id,U order) {
+    const auto key=key_for(id,2);
+    if (!changes_ || ids_.find(key)) return false;
+    if (auto prior=changes_->find(key)) return *prior==order;
+    return changes_->insert(key,order);
+  }
+  bool cancelled(U id) const { return cancels_.find({id}).has_value(); }
+  bool cancelling(U id,U order) {
+    return !used(id) && cancels_.insert({id},order);
+  }
   bool available(const Id& ref) const {
-    return ids_.size()<ids_.capacity() && !ids_.find(key_for(ref,1));
+    return ids_.size()<ids_.capacity() && !ids_.find(key_for(ref,1)) &&
+        (!changes_ || !changes_->find(key_for(ref,1)));
+  }
+  bool enable_changes() {
+    if (ids_.capacity()>SIZE_MAX/6) return false;
+    if (!changes_) changes_=std::make_unique<runtime::FixedIndexV1<11>>(ids_.capacity()*6);
+    return true;
+  }
+  bool used(U id) const { return changes_ && changes_->find(action(id)).has_value(); }
+  bool changed(const Amend& a,bool rename) {
+    return changes_ && changes_->insert(action(a.id),a.ticket.order) &&
+        (!rename || changes_->insert(key_for(a.reference,1),a.ticket.order));
   }
   bool submitted(const Id& ref,U order) {
     return ids_.insert(key_for(ref,1),order);
   }
   bool report(const Report& r) {
-    return (!r.system || claim(r.system,r.ticket.order,2,r.server)) &&
-           (!r.execution || claim(r.execution,r.ticket.order,3));
+    return (!r.system || ((!changes_ || !changes_->find(key_for(r.system,2,r.server))) &&
+            claim(r.system,r.ticket.order,2,r.server))) &&
+           (!r.execution || ((!statuses_ || !statuses_->find(key_for(r.execution,3))) &&
+            claim(r.execution,r.ticket.order,3)));
   }
 };
 
@@ -115,7 +150,7 @@ struct CounterSegmentV1 {
 
 // Only the owner may touch preallocated storage between events. The
 // hint takes no quote, command or sequence number and grants no rights.
-class CounterRouteEndpointV1:public IQueryGateway {
+class CounterRouteEndpointV1:public IQueryGateway,public IAmendGateway {
   friend class CounterRoutesV1;
   virtual void warm_next() noexcept=0;
 };
@@ -158,6 +193,9 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   }
   void emit(CounterEventV1& e,U now) const {
     if (bound()) capture_->append(*owner_,*positions_,e,now);
+  }
+  bool status_id(const Id& id,U order) override {
+    return !shared_ids_ || shared_ids_->status(id,order);
   }
   void notice(const Order& r) override {
     if (!capture_) return;
@@ -298,7 +336,8 @@ public:
   // Independent reconciliation proof may release position inventory only.
   // It cannot release owner cash, authorize a cancel or revive a session.
   bool confirm(Ticket t,Risk::Finality proof) {
-    if (!owns(t) || (capture_ && capture_->lost()) ||
+    auto slot=gateway_.tickets_.find({t.order});
+    if (!owns(t) || !slot || gateway_.pending(*slot) || (capture_ && capture_->lost()) ||
         !positions_->confirm(gateway_.binding().scope,t.segment,t.order,proof)) return false;
     if (capture_) {
       auto e=event(Action::Final,t.order);
@@ -312,6 +351,16 @@ public:
     const auto* original=gateway_.execution(execution);
     if (!original || original->order!=t.order || original->event!=c.target.execution_id ||
         original->event!=c.target_source_event_id) return Step::Refused;
+    const auto n=gateway_.tickets_.find({t.order});
+    if (!n) return Step::Refused;
+    const auto& slot=gateway_.slots_[*n];
+    if (gateway_.amendments_ && c.replacement) {
+      const auto& next=*c.replacement;
+      const auto limit=original->amendment ?
+          gateway_.amendments_->terms(original->amendment).limit_ticks :
+          slot.request.command.plan.limit_price_ticks;
+      if (!contracts::within_positive_limit_v1(side_,limit,next.price_ticks)) return Step::Refused;
+    }
     if (!positions_->adjust(gateway_.binding().scope,t.segment,t.order,c,true)) {
       if (!positions_->frozen()) return Step::Refused;
       gateway_.fail();
@@ -370,6 +419,7 @@ public:
         event_count_>UINT64_MAX-p.first_event ||
         (segment_gate_ && !segment_gate_->available(p.first_event,event_count_)) ||
         !gateway_.activate(p)) return false;
+    if (p.atomic_amend && shared_ids_ && !shared_ids_->enable_changes()) return gateway_.fail();
     if constexpr (requires { protocol().number_scope(p.scope.account_id); }) {
       if (numbers_) {
         last_number_=numbers_->bind(protocol().number_scope(p.scope.account_id),protocol().last_number());
@@ -460,7 +510,7 @@ public:
     if (step!=Step::Submitted) return step;
     if (capture_) {
       auto e=event(Action::Submit,t.order);
-      e.reference=reference; e.event=command.event_id;
+      e.reference=reference; e.event=command.event_id; e.state=bool(gateway_.amendments_);
       e.lots=command.lots; e.ticks=command.plan.limit_price_ticks;
       emit(e,now);
     }
@@ -474,8 +524,124 @@ public:
     disconnect();
     return Step::Isolated;
   }
+  std::optional<WorkingTerms> working(Ticket t) const override {
+    auto n=gateway_.tickets_.find({t.order});
+    if (!owns(t) || !n) return {};
+    const auto& slot=gateway_.slots_[*n];
+    if (!slot.acknowledged() || slot.frozen()) return {};
+    const auto* book=gateway_.amendments_.get();
+    return WorkingTerms{slot.reference(),book ? book->revision(*n) : 1,slot.lots(),
+        slot.matched(),book ? book->pending(*n) : 0,slot.limit(),book && book->uncertain(*n)};
+  }
+
+  AmendResult amend(const Amend& a,U now) override {
+    auto* book=gateway_.amendments_.get();
+    const auto t=a.ticket;
+    if (!book || !owns(t) || gateway_.applying_) return AmendResult::Refused;
+    if (auto prior=book->request(a.id))
+      return *prior==a ? AmendResult::Replay : AmendResult::Refused;
+    auto n=gateway_.tickets_.find({t.order});
+    if (!n || !book->room() || book->pending(*n) || a.revision!=book->revision(*n) ||
+        !current(now) || stage()!=Stage::Ready || stopped() || positions_->frozen() ||
+        !gateway_.instrument_ready() || !gateway_.supports(offset_) ||
+        gateway_.cancels_.find({a.id}) || (shared_ids_ && (shared_ids_->used(a.id) || shared_ids_->cancelled(a.id))))
+      return AmendResult::Refused;
+    auto& slot=gateway_.slots_[*n];
+    constexpr bool rename=Protocol::vendor==Vendor::Fix || Protocol::vendor==Vendor::Cqg;
+    if (!slot.acknowledged() || slot.frozen() || slot.completed || slot.deferred ||
+        slot.cancel_id() || slot.request.ticket!=t || a.reference.view().size()>50 ||
+        (rename ? !gateway_.unused(a.reference) || (shared_ids_ && !shared_ids_->available(a.reference))
+                : a.reference!=slot.reference())) return AmendResult::Refused;
+    AmendCommand command{t,slot.accepted,a.id,a.revision,a.lots,a.limit_ticks,a.reference};
+    auto& live=command.current;
+    live.filled=slot.matched();
+    live.state=live.filled ? State::Partial : State::Working;
+    const auto& b=gateway_.binding();
+    if (!valid_amend_command(command) ||
+        !owner_->authorize_amend({t.segment,t.order},b.scope,live.filled,a.lots,a.limit_ticks,now))
+      return AmendResult::Refused;
+    if constexpr (requires { gateway_.protocol_.amend(b,command); }) {
+      if (!gateway_.protocol_.amend(b,command)) return AmendResult::Refused;
+    } else return AmendResult::Refused;
+    if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename)))
+      return freeze_amend();
+    if (capture_) {
+      auto e=event(Action::Amend,t.order);
+      e.request=a.id; e.revision=a.revision; e.reference=a.reference;
+      e.system=live.system; e.server=live.server;
+      e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
+      emit(e,now);
+    }
+    return AmendResult::Requested;
+  }
+
+  AmendResult amend_unknown(Ticket t,U id,U now) override {
+    auto n=gateway_.tickets_.find({t.order});
+    if (!n || !id || !owns(t) || !gateway_.amendments_ || gateway_.applying_ ||
+        gateway_.amendments_->pending(*n)!=id || !owner_->tick(now)) return AmendResult::Refused;
+    const auto& live=gateway_.slots_[*n].accepted;
+    const auto& a=*gateway_.amendments_->request(id);
+    AmendReport unknown{id,live.reference,a.reference,live.system,live.server};
+    unknown.native_system=live.native_system;
+    return amended(*n,unknown,now,Origin::Owner);
+  }
+
+  template<class P=Protocol>
+  AmendResult amend_report(U connection,const typename P::NativeAmend& raw,U now) {
+    if (!gateway_.amendments_ || !gateway_.servicing() || gateway_.applying_ ||
+        connection!=gateway_.connection_ || !owner_->tick(now)) return freeze_amend();
+    auto r=gateway_.protocol_.decode_amend(gateway_.binding(),raw);
+    if (!r || !r->system || !r->previous || !r->reference ||
+        r->reference.view().size()>50 || r->previous.view().size()>50) return freeze_amend();
+    auto n=gateway_.systems_.find(offline::native_id_key<11>(r->system.view(),r->server));
+    if (!n || !owns(gateway_.slots_[*n].request.ticket)) return freeze_amend();
+    return amended(*n,*r,now,Origin::Push);
+  }
+private:
+  AmendResult freeze_amend() {
+    gateway_.fail();
+    check_account();
+    return AmendResult::Frozen;
+  }
+  AmendResult amended(std::size_t n,const AmendReport& r,U now,Origin origin) {
+    auto& slot=gateway_.slots_[n];
+    auto& book=*gateway_.amendments_;
+    if constexpr (Protocol::vendor==Vendor::Cqg) {
+      if (r.state==AmendState::Accepted && (!r.native_system ||
+          gateway_.systems_.find(offline::native_id_key<11>(r.native_system.view()))))
+        return freeze_amend();
+    }
+    if (r.state==AmendState::Accepted && slot.deferred) return freeze_amend();
+    const U order=slot.request.ticket.order;
+    if (!status_id(r.report_id,order) || (shared_ids_ && r.native_system &&
+        r.state==AmendState::Accepted && !shared_ids_->new_system(r.native_system,order)))
+      return freeze_amend();
+    U id{};
+    auto result=book.notice(n,r,slot.accepted,slot.matched(),gateway_.executions_,id);
+    if (result==AmendResult::Frozen) return freeze_amend();
+    if (result==AmendResult::Replay) return result;
+    if (result==AmendResult::Accepted)
+      positions_->lookup(gateway_.binding().scope,segment_,order)->live_lots=slot.lots();
+    if (result==AmendResult::Unknown) {
+      gateway_.restrict_new(Restriction::UncertainAction);
+      if (account_stop_) *account_stop_=1;
+    }
+    if (capture_) {
+      auto e=event(Action::AmendNotice,slot.request.ticket.order,origin);
+      e.request=id; e.revision=book.request(id)->revision; e.reference=r.reference;
+      e.system=r.system; e.server=r.server; e.execution=r.native_system ? r.native_system : r.report_id;
+      e.state=U(r.state); e.target=U(r.error);
+      e.lots=r.lots; e.ticks=r.limit_ticks; e.cumulative=r.lots ? r.filled : slot.matched();
+      emit(e,now);
+    }
+    return result;
+  }
+public:
   Step cancel(Ticket t,U id,U now) {
-    if (!owns(t) || !gateway_.can_cancel(t,id)) return Step::Refused;
+    if (!owns(t) || !gateway_.can_cancel(t,id) ||
+        (gateway_.amendments_ && gateway_.amendments_->request(id)) ||
+        (shared_ids_ && (shared_ids_->used(id) ||
+            (shared_ids_->cancelled(id) && !gateway_.cancels_.find({id}))))) return Step::Refused;
     Fact command{};
     const auto step=owner_->cancel({t.segment,t.order},id,now,command);
     if (step!=Step::CancelRequested) return step;
@@ -484,7 +650,8 @@ public:
       e.cancel=id; e.event=command.event_id;
       emit(e,now);
     }
-    if (gateway_.cancel({t,command})) return step;
+    if ((!shared_ids_ || shared_ids_->cancelling(id,t.order)) &&
+        gateway_.cancel({t,command})) return step;
     gateway_.fail();
     check_account();
     disconnect();

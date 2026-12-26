@@ -50,11 +50,18 @@ struct IbkrProtocol {
     double limit{};
   };
   struct NativeOrder {
-    PlaceOrder terms; // openOrder / original immutable submission
+    PlaceOrder terms; // openOrder for this specific revision
     Id status;
     U filled{},remaining{};
     std::int64_t perm_id{};
     int error{};
+  };
+  // The TWS orderId stays fixed. Only the owner can attest that these
+  // openOrder/orderStatus facts belong to this precise modification.
+  struct NativeAmend {
+    U id{};
+    NativeOrder order{};
+    int modify_error{};
   };
   struct NativeTrade {
     Contract contract;
@@ -78,6 +85,7 @@ struct IbkrProtocol {
   Subscription subscription_request{};
   QueryRequest query_request{};
   PlaceOrder input{};
+  PlaceOrder amendment{};
   CancelOrder action{};
 
 private:
@@ -85,13 +93,15 @@ private:
   int last_id_{};
   static Id identifier(std::int64_t n) {
     if (n<=0) return {};
-    char buf[21];
-    auto end=std::to_chars(buf,buf+sizeof(buf),n);
+    char buf[21]{};
+    const auto end=std::to_chars(buf,buf+sizeof(buf),n);
+    if (end.ec!=std::errc{}) return {};
     return Id(Text(buf,end.ptr-buf));
   }
-  static int number(Id ref) {
+  template<class T=int>
+  static T number(Id ref) {
     auto value=ref.view();
-    int id{};
+    T id{};
     auto end=value.data()+value.size();
     auto parsed=std::from_chars(value.data(),end,id);
     return parsed.ec==std::errc{} && parsed.ptr==end && id>0 ? id : 0;
@@ -157,6 +167,7 @@ public:
   }
   bool login(const Binding& b,const Login& l) {
     session_={};
+    amendment={};
     subscription_request={};
     if (!b.valid() || l.client_id<=0 || l.next_valid_id<=0 || l.contract.con_id<=0 ||
         !l.connected || !l.exclusive_flat_start ||
@@ -198,6 +209,39 @@ public:
            decimal(b.reference.instrument.price_tick)*p.limit_price_ticks};
     last_id_=id;
     return true;
+  }
+  bool amend(const Binding& b,const AmendCommand& c) {
+    amendment={};
+    const auto& o=c.current;
+    const int id=number(o.reference);
+    if (!matches(b,session_.contract) || !valid_amend_command(c) ||
+        o.offset!=Offset::Open || o.side!=session_.opening_side || o.server ||
+        c.reference!=o.reference || id<session_.next_valid_id || id>last_id_ ||
+        identifier(number<std::int64_t>(o.system))!=o.system ||
+        o.lots>INT32_MAX || c.lots>INT32_MAX) return false;
+    const double px=decimal(b.reference.instrument.price_tick)*c.limit_ticks;
+    if (ticks(b,px)!=c.limit_ticks) return false;
+    // Same client and same orderId. Do not allocate or advance nextValidId.
+    amendment={session_.contract,b.investor,o.reference,Id(o.side==Side::Buy ? "BUY" : "SELL"),
+               Id("LMT"),Id("DAY"),session_.client_id,id,c.lots,px};
+    return true;
+  }
+  std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& r) const {
+    const auto o=decode(b,r.order);
+    if (!r.id || !o || !o->system || r.order.terms.order_id<session_.next_valid_id ||
+        r.order.terms.order_id>last_id_) return {};
+    AmendState status{};
+    const bool working=o->state==State::Working || o->state==State::Partial;
+    if (r.modify_error) {
+      // A specific modify refusal plus an independently observed working
+      // order. Never treat a generic order error or Inactive as a refusal.
+      if (r.modify_error!=105 || !working) return {};
+      status=AmendState::Rejected;
+    } else if (r.order.status.view()=="PendingSubmit") status=AmendState::Pending;
+    else if (working || o->state==State::Filled) status=AmendState::Accepted;
+    else return {};
+    return AmendReport{r.id,o->reference,o->reference,o->system,0,status,
+                       o->lots,o->filled,o->limit_ticks,r.modify_error,{},o->side,o->offset};
   }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
     int id=number(o.reference);

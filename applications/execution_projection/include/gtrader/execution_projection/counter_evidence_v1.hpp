@@ -9,7 +9,7 @@ namespace gtrader::execution_projection::counter {
 // are separate so a cold transition cannot consult its expected outcome.
 enum class CounterActionV1 : U {
   Bind=1,Reserve,Submit,Accepted,Rejected,Fill,Cancel,Cancelled,
-  Correct,Final,OrderNotice,TradeNotice,Failure,Disconnected,QueryEvidence,Isolated
+  Correct,Final,OrderNotice,TradeNotice,Failure,Disconnected,QueryEvidence,Isolated,Amend,AmendNotice
 };
 enum class CounterOriginV1 : U { Owner=1,Push,Query };
 struct CounterEventV1 {

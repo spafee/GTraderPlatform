@@ -98,7 +98,16 @@ struct CqgProtocol {
     Amount scaled_limit_price{};
     Decimal qty;
     std::optional<Decimal> fill_qty;
-    bool modified_or_corrected{};
+    bool modified_or_corrected{}; // Unclassified changes or corrections are never accepted.
+  };
+  // Complete OrderStatus plus exactly one identified modify transaction.
+  // The request's cl_order_id becomes the order's ID only after ACK_MODIFY.
+  struct NativeAmend {
+    NativeOrder order{};
+    Number transaction_status{};
+    Id orig_cl_order_id,cl_order_id;
+    Number reject_code{};
+    U trans_id{};
   };
   struct NativeTrade {
     Number account_id{},contract_id{};
@@ -261,13 +270,42 @@ public:
     place.message(1,order);
     return order_request(2,place);
   }
+  bool amend(const Binding& b,const AmendCommand& c) {
+    outgoing={};
+    const auto& o=c.current;
+    const auto& current=o.native_system ? o.native_system : o.system;
+    if (!bound(b) || !valid_amend_command(c) || o.offset!=Offset::Open || o.server ||
+        !plain(o.system) || !plain(current) || (c.revision==1)!=(current==o.system) ||
+        !valid_reference(o.reference) || !valid_reference(c.reference) ||
+        c.reference==o.reference || o.lots>INT32_MAX || c.lots>INT32_MAX) return false;
+    const auto px=integral(decimal(b.reference.instrument.price_tick)*c.limit_ticks/
+                           session_.correct_price_scale,9007199254740991.);
+    if (!px || price(b,*px)!=c.limit_ticks) return false;
+    CqgMessage change,stamp;
+    change.text(1,current.view());
+    change.positive_signed(2,session_.account_id);
+    change.text(3,o.reference.view());
+    change.text(4,c.reference.view());
+    // ModifyOrder carries only changed terms. qty means total, not leaves.
+    if (c.limit_ticks!=o.limit_ticks) change.positive_signed(9,*px);
+    stamp.number(1,session_.fixture_utc_seconds);
+    change.message(18,stamp);
+    if (c.lots!=o.lots) {
+      CqgMessage quantity;
+      quantity.positive_signed(1,c.lots);
+      change.message(23,quantity);
+    }
+    return order_request(3,change);
+  }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
     outgoing={};
     auto ref=cancel_ref(o.reference);
-    if (!bound(b) || !ref || !plain(o.system) || c.command.kind!=MemoryRouteKindV1::CancelRequest ||
+    const auto& current=o.native_system ? o.native_system : o.system;
+    if (!bound(b) || !ref || !plain(o.system) || !plain(current) ||
+        c.command.kind!=MemoryRouteKindV1::CancelRequest ||
         !valid_memory_route_fact_v1(c.command,b.scope,0,0)) return false;
     CqgMessage cancel,stamp;
-    cancel.text(1,o.system.view());
+    cancel.text(1,current.view());
     cancel.positive_signed(2,session_.account_id);
     cancel.text(3,o.reference.view());
     cancel.text(4,ref.view());
@@ -317,13 +355,14 @@ public:
     if (r.is_yesterday) p.today=*r.is_yesterday ? 0 : *n;
     return p;
   }
-  std::optional<Order> decode(const Binding& b,const NativeOrder& r) const {
+private:
+  std::optional<Order> order(const Binding& b,const NativeOrder& r,bool modifying) const {
     if (!r.fill_qty) return {};
     auto n=lots(r.qty),filled=lots(*r.fill_qty);
     auto side=direction(r.side);
     auto limit=price(b,r.scaled_limit_price);
     if (!bound(b) || r.account_id!=session_.account_id || r.contract_id!=session_.contract_id ||
-        r.order_id!=r.chain_order_id || r.modified_or_corrected || !plain(r.cl_order_id) ||
+        r.modified_or_corrected || !plain(r.cl_order_id) ||
         r.order_type!=2 || r.duration!=1 || !n || !*n || !filled || *filled>*n ||
         !side || !limit || r.open_close_instruction!=1) return {};
     State state{};
@@ -332,11 +371,19 @@ public:
       case 2: if (*filled) return {}; state=State::Rejected; break;
       case 3: if (*filled==*n) return {}; state=*filled ? State::Partial : State::Working; break;
       case 5: if (*filled==*n) return {}; state=State::CancelPending; break;
+      case 6: if (!modifying || *filled==*n) return {}; state=State::Pending; break;
       case 7: if (*filled==*n) return {}; state=State::Cancelled; break;
       case 8: if (*filled!=*n) return {}; state=State::Filled; break;
       default: return {};
     }
     if (!plain(r.order_id) && (r.order_id || (state!=State::Pending && state!=State::Rejected))) return {};
+    // A completed modification assigns a new order_id. Preserve the original
+    // chain identity and require prior revision evidence on ordinary snapshots.
+    const bool revised=r.order_id!=r.chain_order_id;
+    if (revised && (!plain(r.order_id) || !plain(r.chain_order_id) ||
+        (state==State::Pending && !modifying) || state==State::Rejected ||
+        (!modifying && (!valid_reference(r.orig_cl_order_id) ||
+                        r.orig_cl_order_id==r.cl_order_id)))) return {};
     auto ref=r.cl_order_id;
     if (ref.view().starts_with("C-")) {
       if ((state!=State::Cancelled && state!=State::CancelPending) ||
@@ -344,8 +391,45 @@ public:
       ref=r.orig_cl_order_id;
     }
     if (!cancel_ref(ref)) return {};
-    return Order{ref,r.order_id,0,*side,Offset::Open,state,*limit,*n,*filled,0,0,
+    Order result{ref,r.chain_order_id,0,*side,Offset::Open,state,*limit,*n,*filled,0,0,
                  static_cast<char>(r.status),0};
+    if (revised) result.native_system=r.order_id;
+    return result;
+  }
+public:
+  std::optional<Order> decode(const Binding& b,const NativeOrder& r) const {
+    return order(b,r,false);
+  }
+  std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& r) const {
+    if (!r.trans_id || !valid_reference(r.orig_cl_order_id) || !valid_reference(r.cl_order_id) ||
+        r.cl_order_id==r.orig_cl_order_id || r.reject_code>INT32_MAX ||
+        (r.transaction_status==9 && r.order.orig_cl_order_id &&
+         r.order.orig_cl_order_id!=r.orig_cl_order_id)) return {};
+    const auto o=order(b,r.order,true);
+    if (!o || !o->system) return {};
+    AmendState status{};
+    switch (r.transaction_status) {
+      case 8: // IN_MODIFY
+        if (r.order.status!=6 || r.reject_code) return {};
+        status=AmendState::Pending;
+        break;
+      case 9: // ACK_MODIFY
+        if ((r.order.status!=3 && r.order.status!=8) || r.reject_code || !o->native_system)
+          return {};
+        status=AmendState::Accepted;
+        break;
+      case 10: // REJECT_MODIFY
+        if (r.order.status!=3 || !r.reject_code) return {};
+        status=AmendState::Rejected;
+        break;
+      default: return {};
+    }
+    if (o->reference!=(status==AmendState::Accepted ? r.cl_order_id : r.orig_cl_order_id)) return {};
+    // trans_id is unique only within a chain and does not share the trade
+    // ID namespace. The two client IDs identify this request to the owner.
+    return AmendReport{0,r.orig_cl_order_id,r.cl_order_id,o->system,0,status,
+                       o->lots,o->filled,o->limit_ticks,int(r.reject_code),{},o->side,o->offset,
+                       {},o->native_system};
   }
   std::optional<Trade> decode(const Binding& b,const NativeTrade& r) const {
     auto side=direction(r.side);
@@ -353,9 +437,11 @@ public:
     auto px=price(b,r.scaled_price);
     if (!bound(b) || r.account_id!=session_.account_id || r.contract_id!=session_.contract_id ||
         !cancel_ref(r.cl_order_id) || !plain(r.trade_id) || !plain(r.order_id) ||
-        r.order_id!=r.chain_order_id || r.transaction_status!=11 || r.open_close_effect!=1 ||
+        !plain(r.chain_order_id) || r.transaction_status!=11 || r.open_close_effect!=1 ||
         !side || !n || !*n || !px || ticks(b,r.price_correct)!=px) return {};
-    return Trade{r.cl_order_id,r.order_id,r.trade_id,0,*side,Offset::Open,*px,*n};
+    Trade result{r.cl_order_id,r.chain_order_id,r.trade_id,0,*side,Offset::Open,*px,*n};
+    if (r.order_id!=r.chain_order_id) result.native_system=r.order_id;
+    return result;
   }
 };
 }

@@ -82,6 +82,12 @@ struct TapProtocol {
   static constexpr Vendor vendor=Vendor::Tap;
   using Depth=::TapAPIQuoteWhole;
   using NativeOrder=ITapTrade::TapAPIOrderInfo;
+  struct NativeAmend {
+    U id{}; // Owner-resolved from this connection's unique AmendOrder sessionID.
+    ITapTrade::TAPIORDERACT action{};
+    NativeOrder order{}; // Complete order evidence, independent of the action result.
+    int error{};
+  };
   using NativeTrade=ITapTrade::TapAPIFillInfo;
   using NativePosition=ITapTrade::TapAPIPositionInfo;
   using NativeFunds=ITapTrade::TapAPIFundData;
@@ -105,6 +111,7 @@ struct TapProtocol {
       ITapTrade::TapAPIPositionQryReq,ITapTrade::TapAPIOrderQryReq,
       ITapTrade::TapAPIFillQryReq> query_request;
   ITapTrade::TapAPINewOrder input{};
+  ITapTrade::TapAPIAmendOrder amendment{};
   ITapTrade::TapAPIOrderCancelReq action{};
   NativeActionRequest outgoing_action{};
 
@@ -213,6 +220,7 @@ public:
     subscribed=false;
     queried_={};
     input={};
+    amendment={};
     action={};
     query_request=std::monostate{};
     outgoing_action={};
@@ -268,26 +276,47 @@ public:
     }
     return false;
   }
-  bool insert(const Binding& b,const Submit& s) {
-    outgoing_action={};
-    auto& x=input;
+private:
+  static bool terms(const Binding& b,ITapTrade::TapAPINewOrder& x,const Id& ref,
+                    Side direction,Offset effect,U lots,Amount price) {
     x={};
-    const auto& p=s.command.plan;
-    if (!ready_ || !encode(s.offset) || s.command.kind!=MemoryRouteKindV1::Submit ||
-        !valid_memory_route_fact_v1(s.command,b.scope,0,0) || p.lots>UINT32_MAX ||
-        p.limit_price_ticks>1'000'000'000 || !address(b,x) ||
+    if (!encode(effect) || lots>UINT32_MAX || price>1'000'000'000 || !address(b,x) ||
         !offline::put(x.AccountNo,b.investor.view()) || !offline::put(x.ContractNo,b.contract.view()) ||
-        !offline::put(x.RefString,s.reference.view())) return false;
+        !offline::put(x.RefString,ref.view())) return false;
     x.OrderType=ITapTrade::TAPI_ORDER_TYPE_LIMIT;
     x.OrderSource=ITapTrade::TAPI_ORDER_SOURCE_PROGRAM;
     x.TimeInForce=ITapTrade::TAPI_ORDER_TIMEINFORCE_GFD;
-    x.OrderSide=p.side==Side::Buy ? ITapTrade::TAPI_SIDE_BUY : ITapTrade::TAPI_SIDE_SELL;
-    x.PositionEffect=encode(s.offset);
+    x.OrderSide=direction==Side::Buy ? ITapTrade::TAPI_SIDE_BUY : ITapTrade::TAPI_SIDE_SELL;
+    x.PositionEffect=encode(effect);
     x.HedgeFlag=ITapTrade::TAPI_HEDGEFLAG_T;
     x.AddOneIsValid=ITapTrade::APIYNFLAG_NO;
-    x.OrderPrice=decimal(b.reference.instrument.price_tick)*p.limit_price_ticks;
-    x.OrderQty=static_cast<ITapTrade::TAPIUINT32>(p.lots);
+    x.OrderPrice=decimal(b.reference.instrument.price_tick)*price;
+    x.OrderQty=static_cast<ITapTrade::TAPIUINT32>(lots);
+    return true;
+  }
+public:
+  bool insert(const Binding& b,const Submit& s) {
+    outgoing_action={};
+    input={};
+    const auto& p=s.command.plan;
+    if (!ready_ || s.command.kind!=MemoryRouteKindV1::Submit ||
+        !valid_memory_route_fact_v1(s.command,b.scope,0,0) ||
+        !terms(b,input,s.reference,p.side,s.offset,p.lots,p.limit_price_ticks)) return false;
     outgoing_action=NativeActionRequest::issued(b,s.command,s.reference,s.offset);
+    return true;
+  }
+  bool amend(const Binding& b,const AmendCommand& c) {
+    amendment={};
+    outgoing_action={};
+    const auto& o=c.current;
+    ITapTrade::TapAPIAmendOrder change{};
+    if (!ready_ || b.vendor!=vendor || b.cash_account!=b.investor || !valid_amend_command(c) ||
+        !o.server || c.reference!=o.reference || o.lots>UINT32_MAX ||
+        !offline::put(change.OrderNo,o.system.view()) ||
+        !terms(b,change.ReqData,o.reference,o.side,o.offset,c.lots,c.limit_ticks) ||
+        ticks(b,change.ReqData.OrderPrice)!=c.limit_ticks) return false;
+    change.ServerFlag=o.server;
+    amendment=change;
     return true;
   }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
@@ -417,7 +446,8 @@ public:
     if (!ids.bound(b,connection) || !ids.subscribed(connection,Query::Position)) return {};
     return decode(b,r);
   }
-  std::optional<Order> decode(const Binding& b,const NativeOrder& r) const {
+private:
+  std::optional<Order> order(const Binding& b,const NativeOrder& r,bool modifying) const {
     using offline::read;
     auto dir=side(r.OrderSide);
     auto effect=offset(r.PositionEffect);
@@ -432,13 +462,34 @@ public:
         r.IsDeleted!=ITapTrade::APIYNFLAG_NO || r.IsAddOne!=ITapTrade::APIYNFLAG_NO ||
         r.IsBackInput!=ITapTrade::APIYNFLAG_NO || r.AddOneIsValid!=ITapTrade::APIYNFLAG_NO ||
         !r.OrderQty || r.OrderMatchQty>r.OrderQty || r.OrderMatchQty2) return {};
-    const auto status=state(r);
+    const auto status=modifying && r.OrderState==ITapTrade::TAPI_ORDER_STATE_MODIFYING &&
+        !r.ErrorCode && r.OrderMatchQty<r.OrderQty ? State::Pending : state(r);
     const auto sys=read(r.OrderNo);
     if (status==State::Unknown || (!sys.empty() && !r.ServerFlag) ||
         (sys.empty() && (r.OrderNo[0] || (status!=State::Pending && status!=State::Rejected))))
       return {};
     return Order{Id(read(r.RefString)),Id(sys),r.ServerFlag,*dir,effect,status,*limit,
                  r.OrderQty,r.OrderMatchQty,0,0,r.OrderState,0};
+  }
+public:
+  std::optional<Order> decode(const Binding& b,const NativeOrder& r) const {
+    return order(b,r,false);
+  }
+  std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& r) const {
+    if (!r.id || b.vendor!=vendor || r.action!=ITapTrade::APIORDER_MODIFY) return {};
+    const auto o=order(b,r.order,true);
+    if (!o || !o->system || !o->server) return {};
+    const bool working=o->state==State::Working || o->state==State::Partial;
+    AmendState status{};
+    if (r.error) {
+      if (!working) return {};
+      status=AmendState::Rejected;
+    } else if (r.order.OrderState==ITapTrade::TAPI_ORDER_STATE_MODIFYING)
+      status=AmendState::Pending;
+    else if (working || o->state==State::Filled) status=AmendState::Accepted;
+    else return {};
+    return AmendReport{r.id,o->reference,o->reference,o->system,o->server,status,
+                       o->lots,o->filled,o->limit_ticks,r.error,{},o->side,o->offset};
   }
   std::optional<Trade> decode(const Binding& b,const NativeTrade& r) const {
     using offline::read;

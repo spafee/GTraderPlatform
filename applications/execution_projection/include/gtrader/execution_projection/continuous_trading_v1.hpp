@@ -5,6 +5,8 @@
 
 namespace gtrader::execution_projection {
 
+namespace counter { template<class> class ContinuousCounterV1; }
+
 // One owner, bounded live segments. Only the trusted controller can arm
 // a fresh scope. Quotes, archives and callbacks cannot issue permits.
 class ContinuousTradingV1 final {
@@ -93,6 +95,9 @@ public:
       U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr,
       bool observe_only=false);
   [[nodiscard]] Step submit(Handle,U now,Fact&);
+  // Checks authority against the original reservation without changing it.
+  [[nodiscard]] bool authorize_amend(Handle,const MemoryScopeV1&,U filled,U total,
+                                     std::int64_t limit,U now);
   [[nodiscard]] Step confirm(Handle,Handle,const InternalPairV1&,U now);
   [[nodiscard]] Step withdraw(Handle,U now);
   [[nodiscard]] Step cancel(Handle,U request,U now,Fact&);
@@ -205,6 +210,7 @@ private:
   ContinuousTradingV1()=default;
   const Group& active() const { return *live_.back().group; }
   Group* find(U) const;
+  template<class> friend class counter::ContinuousCounterV1;
   bool tick(U);
   bool safe() const;
   Step record(Step);

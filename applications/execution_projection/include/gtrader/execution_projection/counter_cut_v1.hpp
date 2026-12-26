@@ -49,22 +49,28 @@ public:
   };
 
 private:
+  friend class CounterAccountCutV1;
+  static constexpr std::array kinds{Query::Order,Query::Trade,Query::Position,Query::Funds};
   using Action=CounterActionV1;
   using Origin=CounterOriginV1;
   struct Parent {
-    U ordinal{};
+    U ordinal{},cumulative{};
     bool seen{};
   };
   struct Fill {
     const CounterRecordV1* original{};
     U ordinal{},lots{};
     Amount price{};
+    U order_lots{};
+    Amount order_limit{};
+    Id native_system;
+    U cumulative{};
     bool seen{};
   };
   struct Ledger {
     std::map<U,Parent> orders;
-    std::map<Text,U> refs;
     std::map<Text,Fill> fills;
+    std::vector<Fill*> chronology;
     struct Trace { std::vector<const CounterRecordV1*> rows; bool complete{}; };
     std::array<Trace,4> query_trace{};
     bool disconnected{};
@@ -80,6 +86,10 @@ private:
       result.expected=expected;
       result.actual=actual;
       return false;
+    }
+
+    const auto& parent(U id) const {
+      return state.orders.at({bind->input.segment,id});
     }
 
     // CounterReplayV1 checks each transition and observation. Retain just
@@ -101,7 +111,7 @@ private:
           if (e.action==Action::OrderNotice &&
               (e.front!=result.window.front || e.session!=result.window.session))
             return fail("notice.session");
-          if (state.unresolved)
+          if (state.unresolved_for(e.scope.account_id))
             return fail(e.action==Action::OrderNotice ? "notice.order" : "notice.trade");
           ++result.notices;
           return true;
@@ -110,13 +120,17 @@ private:
           return true;
         case Action::Failure: case Action::Isolated:
           return fail("session.unresolved",Status::Unknown);
-        case Action::Submit:
-          if (!refs.emplace(e.reference.view(),e.order).second) return fail("order.reference");
+        case Action::AmendNotice:
+          if (e.origin==Origin::Push) ++result.notices;
           break;
         case Action::Fill: {
-          if (state.unresolved ||
-              !fills.emplace(e.execution.view(),Fill{&r,r.ordinal,e.lots,e.ticks}).second)
-            return fail("trade.booked");
+          // A later amendment changes the order, never the terms in force
+          // when an earlier execution was received.
+          const auto& o=parent(e.order);
+          const Fill fill{&r,r.ordinal,e.lots,e.ticks,o.live_lots,o.live_limit,o.native_system};
+          auto [it,fresh]=fills.emplace(e.execution.view(),fill);
+          if (state.unresolved_for(e.scope.account_id) || !fresh) return fail("trade.booked");
+          chronology.push_back(&it->second);
           ++result.booked;
           break;
         }
@@ -137,13 +151,16 @@ private:
       return true;
     }
 
-    const auto& parent(U id) const {
-      return state.orders.at({bind->input.segment,id});
+    bool native(Text field,const Id& version,const auto& q) {
+      const auto& actual=q.native_system ? q.native_system : q.system;
+      const auto& expected=version ? version : q.system;
+      return expected==actual || fail(field,Status::Conflict,expected,actual);
     }
 
     bool check_order(const Order& q) {
-      auto key=refs.find(q.reference.view());
-      if (key==refs.end()) {
+      const auto& m=bind->input;
+      auto key=state.references.find({m.segment,m.route,std::string(q.reference.view())});
+      if (key==state.references.end()) {
         result.query_only=q;
         result.first.ordinal=0;
         return fail("order.reference",Status::Unknown,{},q.reference);
@@ -153,18 +170,22 @@ private:
       result.first.ordinal=p.ordinal;
       if (std::exchange(p.seen,true)) return fail("order.duplicate");
       const auto& o=parent(result.order);
+      if (o.pending_amend) return fail("order.amend_pending",Status::Unknown);
+      if (o.live_reference!=q.reference)
+        return fail("order.reference",Status::Conflict,o.live_reference,q.reference);
       if (!o.system && !o.rejected) return fail("order.unacknowledged",Status::Unknown);
       if (o.system!=q.system) return fail("order.system",Status::Conflict,o.system,q.system);
+      if (!native("order.native_system",o.native_system,q)) return false;
       if (o.server!=q.server || o.side!=q.side || o.offset!=q.offset) return fail("order.terms");
       if (q.front!=result.window.front || q.session!=result.window.session)
         return fail("order.session");
-      if (o.limit!=q.limit_ticks) return fail("order.price",Status::Conflict,o.limit,q.limit_ticks);
-      if (o.lots!=q.lots) return fail("order.lots",Status::Conflict,o.lots,q.lots);
+      if (o.live_limit!=q.limit_ticks) return fail("order.price",Status::Conflict,o.live_limit,q.limit_ticks);
+      if (o.live_lots!=q.lots) return fail("order.lots",Status::Conflict,o.live_lots,q.lots);
       if (o.filled!=q.filled) return fail("order.filled",Status::Conflict,o.filled,q.filled);
       if (q.cancel_id && o.cancel!=q.cancel_id) return fail("order.cancel_id");
-      if (o.cancel && !o.cancelled && o.filled<o.lots)
+      if (o.cancel && !o.cancelled && o.filled<o.live_lots)
         return fail("order.cancel_pending",Status::Unknown);
-      const auto state=o.rejected ? State::Rejected : o.filled==o.lots ? State::Filled :
+      const auto state=o.rejected ? State::Rejected : o.filled==o.live_lots ? State::Filled :
           o.cancelled ? State::Cancelled : o.filled ? State::Partial : State::Working;
       return state==q.state || fail("order.state",Status::Conflict,U(state),U(q.state));
     }
@@ -184,15 +205,87 @@ private:
       if ((!q.reference && e.vendor!=Vendor::Tap) || (q.reference && e.reference!=q.reference) ||
           e.system!=q.system || e.server!=q.server || e.side!=q.side || e.offset!=q.offset)
         return fail("trade.order");
+      if (!native("trade.native_system",f.native_system,q)) return false;
       if (!f.lots || f.lots!=q.lots) return fail("trade.lots",Status::Conflict,f.lots,q.lots);
-      if (q.terms && (q.terms->original!=parent(e.order).lots ||
-          q.terms->limit!=parent(e.order).limit ||
-          q.terms->cumulative<q.lots || q.terms->cumulative>parent(e.order).filled))
+      if (q.terms && (q.terms->original!=f.order_lots || q.terms->limit!=f.order_limit ||
+          q.terms->cumulative!=f.cumulative))
         return fail("trade.terms");
       return f.price==q.price_ticks || fail("trade.price",Status::Conflict,f.price,q.price_ticks);
     }
 
-    bool positions(std::span<const Row> rows) {
+    bool collect(const CounterRecordV1& r,const std::array<U,4>& requests) {
+      const auto& e=r.input;
+      result.first.ordinal=r.ordinal;
+      if (e.action==Action::QueryEvidence) {
+        const auto it=std::ranges::find(kinds,Query(e.state));
+        if (it==kinds.end()) return fail("query.kind",Status::Unknown);
+        const auto k=U(it-kinds.begin());
+        auto& trace=query_trace[k];
+        const auto prior=trace.rows.size();
+        if (!requests[k] || trace.complete || e.request!=requests[k] || e.state!=U(kinds[k]) ||
+            (e.event!=1 && e.event!=2) ||
+            (e.sequence!=prior+1 && !(e.event==2 && e.sequence==prior))) {
+          return fail("query.progress",Status::Unknown);
+        }
+        if (e.sequence>prior) trace.rows.push_back(&r);
+        trace.complete=e.event==2;
+      }
+      return index(r);
+    }
+
+    bool page(const Binding& b,const Answer& a,U k,U request,U max_rows) {
+      const auto& w=result.window;
+      const auto& q=a.end.request;
+      result.first.ordinal=last->ordinal;
+      result.query=kinds[k];
+      result.request=q.id;
+      result.row=result.order=0;
+      if (w!=a.window || !same(b,a.binding) || q.connection!=w.query_connection ||
+          q.kind!=kinds[k] || !q.id || q.id!=request) {
+        return fail("query.identity",Status::Unknown);
+      }
+      const auto& trace=query_trace[k];
+      if ((!trace.rows.empty() && !trace.complete) || (trace.complete && trace.rows.size()!=a.count) ||
+          !a.exhaustive || !a.end.last || a.end.error || a.count!=a.rows.size() ||
+          a.count>max_rows) {
+        return fail("query.incomplete",Status::Unknown);
+      }
+      // Apply corrected quantities in execution order. Query rows may be
+      // sorted differently, and a correction has its own (later) ordinal.
+      if (q.kind==Query::Trade) for (auto* fill:chronology) {
+        auto& running=orders.at(fill->original->input.order).cumulative;
+        if (fill->lots>UINT64_MAX-running) return fail("trade.overflow");
+        running+=fill->lots;
+        fill->cumulative=running;
+      }
+      result.independent_rows+=a.rows.size();
+      for (const auto& item:a.rows) {
+        ++result.row;
+        if (item.index()!=U(q.kind)) return fail("query.type");
+        if (trace.complete && !observed(trace.rows[result.row-1]->input,item)) {
+          result.first.ordinal=trace.rows[result.row-1]->ordinal;
+          return fail("query.observation");
+        }
+        if (q.kind==Query::Order && !check_order(std::get<Order>(item))) return false;
+        if (q.kind==Query::Trade && !check_trade(std::get<Trade>(item))) return false;
+      }
+      if (q.kind==Query::Order) {
+        for (const auto& [id,p]:orders) if (!p.seen) {
+          result.order=id;
+          result.first.ordinal=p.ordinal;
+          return fail("order.absent",Status::Unknown);
+        }
+      } else if (q.kind==Query::Trade) {
+        for (const auto& [id,f]:fills) if (f.lots && !f.seen) {
+          result.order=f.original->input.order;
+          result.first.ordinal=f.ordinal;
+          return fail("trade.absent",Status::Unknown);
+        }
+      }
+      return true;
+    }
+
+    bool positions(std::span<const Row> rows,const auto& v,bool require_days) {
       if (rows.empty()) return fail("position.absent",Status::Unknown);
       struct Counts { U lots{},today{}; bool dated{},undated{}; };
       std::array<Counts,2> totals{};
@@ -212,10 +305,11 @@ private:
         if (p.today) { t.dated=true; t.today+=*p.today; }
         else t.undated=true;
       }
-      const auto& v=last->expected;
       for (auto dir:{Direction::Long,Direction::Short}) {
         const auto& t=totals[U(dir)];
         const auto& b=dir==Direction::Long ? v.longs : v.shorts;
+        if (require_days && (!t.dated || t.undated))
+          return fail("position.basis",Status::Unknown);
         if (b.today>UINT64_MAX-b.yesterday) return fail("position.overflow");
         if (b.today+b.yesterday!=t.lots)
           return fail(dir==Direction::Long ? "position.long" : "position.short",
@@ -226,9 +320,10 @@ private:
       return true;
     }
 
-    bool cash(const Binding& b,const Funds& q) {
+    bool cash(const Binding& b,const Funds& q,const CounterRecordV1& account) {
       result.funds=q;
-      const auto& v=last->expected;
+      result.first.ordinal=account.ordinal;
+      const auto& v=account.expected;
       if (q.currency.view()!=b.reference.currency.code || q.group!=b.currency_group)
         return fail("funds.currency");
       const auto match=[&](Text field,U value,std::optional<Amount> amount) {
@@ -277,6 +372,24 @@ private:
            b.user==q.user && b.currency_group==q.currency_group;
   }
 
+  static bool valid(const Binding& b,const Window& w,const runtime::ReplaySealV1& seal,U max_records) {
+    return b.valid() && w.owner.valid() && w.segment && w.term && w.connection &&
+        w.query_connection && w.published && w.snapshot && w.owner.tenant==b.scope.tenant_id &&
+        (b.vendor==Vendor::Ctp ? w.front && w.session : !w.front && !w.session) &&
+        seal.cut.scope==w.owner && seal.manifest.scope==w.owner && !seal.manifest.experiment &&
+        seal.cut.attempted && seal.cut.attempted==w.through && seal.cut.attempted<=max_records &&
+        !seal.cut.first_loss && seal.manifest.domain==CounterCodecV1::domain &&
+        seal.manifest.schema==CounterCodecV1::schema;
+  }
+
+  static bool valid(const CounterRecordV1& r,const runtime::ReplayScopeV1& owner) {
+    const auto& h=r.event;
+    const auto& e=r.input;
+    return h.event_id==r.ordinal && h.producer_id==owner.generation &&
+        h.producer_sequence==r.ordinal && h.correlation_id==e.order &&
+        h.causation_id==U(e.action) && h.schema_version==1;
+  }
+
 public:
   [[nodiscard]] static Result compare(const Anchor& pin,const std::filesystem::path& owner_file,
                                       std::span<const Answer> answers) noexcept try {
@@ -286,21 +399,13 @@ public:
     const auto& b=pin.binding;
     invalid.window=w;
     invalid.scope=b.scope;
-    if (runtime::HotPathIoScopeV1::active() || !b.valid() || !w.owner.valid() ||
-        !w.segment || !w.term || !w.connection || !w.query_connection || !w.published ||
-        !w.snapshot || w.owner.tenant!=b.scope.tenant_id || seal.cut.scope!=w.owner ||
-        (b.vendor==Vendor::Ctp ? !w.front || !w.session : w.front || w.session) ||
-        seal.manifest.scope!=w.owner || seal.manifest.experiment || !seal.cut.attempted ||
-        seal.cut.attempted!=w.through || seal.cut.attempted>pin.max_records ||
-        seal.cut.first_loss || seal.manifest.domain!=CounterCodecV1::domain ||
-        seal.manifest.schema!=CounterCodecV1::schema) {
+    if (runtime::HotPathIoScopeV1::active() || !valid(b,w,seal,pin.max_records)) {
       invalid.first={seal.cut.first_loss,"anchor"};
       return invalid;
     }
     using Source=runtime::ReplaySourceV1<CounterEventV1,CounterViewV1>;
     auto source=Source::load(owner_file,seal,CounterCodecV1{});
     if (!source) { invalid.first={0,"owner.archive"}; return invalid; }
-    constexpr std::array kinds{Query::Order,Query::Trade,Query::Position,Query::Funds};
     if (answers.size()!=kinds.size()) { invalid.first={0,"query.coverage"}; return invalid; }
     runtime::OwnerReplayV1<CounterEventV1,CounterViewV1> replay(seal.manifest,*source);
     CounterReplayV1 domain(seal.manifest,{});
@@ -312,10 +417,7 @@ public:
     for (const auto& r:source->records()) {
       if (!replay.step(domain)) { out.first=replay.difference(); return out; }
       const auto& e=r.input;
-      const auto& h=r.event;
-      if (h.event_id!=r.ordinal || h.producer_id!=w.owner.generation ||
-          h.producer_sequence!=r.ordinal || h.correlation_id!=e.order ||
-          h.causation_id!=U(e.action) || h.schema_version!=1) {
+      if (!valid(r,w.owner)) {
         out.first={r.ordinal,"owner.envelope"}; return out;
       }
       if (e.segment==w.segment) {
@@ -328,7 +430,7 @@ public:
         if (e.scope.account_id==b.scope.account_id) {
           out.first={r.ordinal,"account.shared"}; return out;
         }
-        if (domain.state().unresolved) {
+        if (domain.state().unresolved_for(b.scope.account_id)) {
           out.first={r.ordinal,"session.unresolved"}; return out;
         }
         continue;
@@ -338,80 +440,28 @@ public:
            e.connection!=(e.action==Action::QueryEvidence ? w.query_connection : w.connection))) {
         out.first={r.ordinal,"owner.binding"}; return out;
       }
-      if (e.action==Action::QueryEvidence) {
-        const auto it=std::ranges::find(kinds,Query(e.state));
-        if (it==kinds.end()) { out.first={r.ordinal,"query.kind"}; return out; }
-        const auto k=U(it-kinds.begin());
-        auto& trace=ledger.query_trace[k];
-        const auto prior=trace.rows.size();
-        if (trace.complete || e.request!=pin.requests[k] || e.state!=U(kinds[k]) ||
-            (e.event!=1 && e.event!=2) ||
-            (e.sequence!=prior+1 && !(e.event==2 && e.sequence==prior))) {
-          out.first={r.ordinal,"query.progress"}; return out;
-        }
-        if (e.sequence>prior) trace.rows.push_back(&r);
-        trace.complete=e.event==2;
-      }
-      if (!ledger.index(r)) return out;
+      if (!ledger.collect(r,pin.requests)) return out;
     }
     if (!replay.complete() || !ledger.bind || !ledger.last || published!=w.published) {
       out.first={seal.cut.attempted,"owner.cut"}; return out;
     }
-    if (!domain.state().notices_matched()) {
+    if (!domain.state().notices_matched(b.scope.account_id)) {
       out.first={seal.cut.attempted,"notice.pending"}; return out;
     }
     std::set<U> requests;
     for (U k=0;k<answers.size();++k) {
       const auto& a=answers[k];
-      const auto& q=a.end.request;
-      out.first.ordinal=ledger.last->ordinal;
-      out.query=kinds[k];
-      out.request=q.id;
-      out.row=out.order=0;
-      if (w!=a.window || !same(b,a.binding) || q.connection!=w.query_connection ||
-          q.kind!=kinds[k] || !q.id || q.id!=pin.requests[k] || !requests.insert(q.id).second) {
+      if (!ledger.page(b,a,k,pin.requests[k],pin.max_records)) return out;
+      if (!requests.insert(a.end.request.id).second) {
         ledger.fail("query.identity",Status::Unknown);
         return out;
       }
-      const auto& trace=ledger.query_trace[k];
-      if ((!trace.rows.empty() && !trace.complete) || (trace.complete && trace.rows.size()!=a.count) ||
-          !a.exhaustive || !a.end.last || a.end.error || a.count!=a.rows.size() ||
-          a.count>pin.max_records) {
-        ledger.fail("query.incomplete",Status::Unknown);
-        return out;
-      }
-      out.independent_rows+=a.rows.size();
-      for (const auto& item:a.rows) {
-        ++out.row;
-        if (item.index()!=U(q.kind)) { ledger.fail("query.type"); return out; }
-        if (trace.complete && !observed(trace.rows[out.row-1]->input,item)) {
-          out.first.ordinal=trace.rows[out.row-1]->ordinal;
-          ledger.fail("query.observation");
-          return out;
-        }
-        if (q.kind==Query::Order && !ledger.check_order(std::get<Order>(item))) return out;
-        if (q.kind==Query::Trade && !ledger.check_trade(std::get<Trade>(item))) return out;
-      }
-      if (q.kind==Query::Order) {
-        for (const auto& [id,p]:ledger.orders) if (!p.seen) {
-          out.order=id;
-          out.first.ordinal=p.ordinal;
-          ledger.fail("order.absent",Status::Unknown);
-          return out;
-        }
-      } else if (q.kind==Query::Trade) {
-        for (const auto& [id,f]:ledger.fills) if (f.lots && !f.seen) {
-          out.order=f.original->input.order;
-          out.first.ordinal=f.ordinal;
-          ledger.fail("trade.absent",Status::Unknown);
-          return out;
-        }
-      } else if (q.kind==Query::Position) {
+      if (kinds[k]==Query::Position) {
         out.row=0;
-        if (!ledger.positions(a.rows)) return out;
-      } else {
+        if (!ledger.positions(a.rows,ledger.last->expected,false)) return out;
+      } else if (kinds[k]==Query::Funds) {
         if (a.rows.size()!=1) { ledger.fail("funds.coverage",Status::Unknown); return out; }
-        if (!ledger.cash(b,std::get<Funds>(a.rows.front()))) return out;
+        if (!ledger.cash(b,std::get<Funds>(a.rows.front()),*ledger.last)) return out;
       }
     }
     out.status=Status::Matched;
