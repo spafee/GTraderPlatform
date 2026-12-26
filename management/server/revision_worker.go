@@ -220,7 +220,7 @@ func tickRevision(ctx context.Context, db *pgxpool.Pool, id string) error {
 	if err != nil || q.Nonce == "" {
 		return err
 	}
-	ctx, finish := registeredContext(ctx)
+	ctx, finish := registeredContext(ctx, q)
 	defer finish()
 	res, e := marketwire.Send(ctx, path, q)
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return confirmRevision(ctx, tx, q, res, e != nil) })

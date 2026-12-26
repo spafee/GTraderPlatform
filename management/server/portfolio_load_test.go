@@ -330,6 +330,15 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		// PostgreSQL's clock. This is separate from order-path latency.
 		var count int
 		var median, p99, worst float64
+		var over8s int
+		if err := db.QueryRow(ctx, `WITH observed AS (
+   SELECT extract(epoch FROM ((response->>'At')::timestamptz-started_at))*1000 AS ms
+   FROM manager_market_intents WHERE step='settle' AND response IS NOT NULL
+ ) SELECT count(ms),percentile_disc(0.5) WITHIN GROUP(ORDER BY ms),
+ percentile_disc(0.99) WITHIN GROUP(ORDER BY ms),max(ms),count(*) FILTER (WHERE ms>=8000) FROM observed`).Scan(&count, &median, &p99, &worst, &over8s); err != nil || count != 4*n {
+			t.Fatal("incomplete settlement timings", count, err)
+		}
+		t.Logf("settlement_registration_to_bridge count=%d p50_ms=%.3f p99_ms=%.3f max_ms=%.3f at_least_8s=%d", count, median, p99, worst, over8s)
 		if err := db.QueryRow(ctx, `WITH observed AS (
      SELECT extract(epoch FROM (r.created_at-i.created_at))*1000 AS ms
      FROM manager_revision_intents i JOIN manager_revision_receipts r USING(job,nonce)

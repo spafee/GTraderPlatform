@@ -93,11 +93,21 @@ func Connected(path string) bool {
 	c.Close()
 	return true
 }
+
+// ResponseWindow keeps the longer archive calculation budget off both
+// owner controls and read-only recovery lookups.
+func (q Request) ResponseWindow() time.Duration {
+	if q.Action == "settle" && !q.Lookup {
+		return 20 * time.Second
+	}
+	return 8 * time.Second
+}
+
 func Send(ctx context.Context, path string, q Request) (out Receipt, err error) {
 	if !q.Valid() || !strings.HasPrefix(path, "/") {
 		return out, errors.New("invalid market intent")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, q.ResponseWindow())
 	defer cancel()
 	c, e := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if e != nil {
