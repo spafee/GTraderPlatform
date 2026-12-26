@@ -33,3 +33,5 @@
 ## 离线复验
 
 `counter_amend_v1` 覆盖授权、改量、交错成交、拒改、版本冲突、超时、迟到确证和终结凭证。`fix_amend_v1` 与 `fix_amend_route_v1` 覆盖协议帧、引用切换及后续撤单。`native_amend_v1` 默认验证 IBKR 和 CQG，同时配置 CTP、TAP 头文件时增加对应原生路径。`counter_account_cut_v1` 核对跨段改单和独立账户汇总。需要自备完整 CQG 描述符才启用 `CQG_schema`。
+
+[原子改单专项性能验收](COUNTER_LOAD_V1.md#原子改单专项)单列五柜台 20 万笔改单的独立发布、原生请求接收、模拟确认、逐笔成交和剩余预占。正式门槛仅在 GitHub 托管 Ubuntu Release 执行。
