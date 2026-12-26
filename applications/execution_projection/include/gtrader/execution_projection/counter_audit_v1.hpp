@@ -53,7 +53,7 @@ private:
       default: return {};
     }
   }
-  static Text economic(Cursor& c,const CounterRecordV1& row) {
+  static Text economic(Cursor& c,const CounterRecordV1& row,const CounterReplayV1::State& state) {
     const auto& e=row.input;
     if (e.published<c.through || e.published>c.segment->archive.published) return "business_cut";
     const auto op=expected(e.action);
@@ -69,6 +69,9 @@ private:
           p.instrument!=e.scope.instrument_id || turn->trading_day!=e.scope.trading_day)
         return "order_identity";
       const auto& b=p.balance;
+      const auto& order=state.orders.at({e.segment,e.order});
+      if (b.internal || b.external!=order.filled || b.notional_ticks!=order.notional_ticks)
+        return "order_economics";
       if ((e.action==Action::Submit && !b.sent) || (e.action==Action::Accepted && !b.accepted) ||
           (e.action==Action::Rejected && !b.rejected) ||
           (e.action==Action::Cancelled && !b.cancelled) ||
@@ -127,7 +130,9 @@ public:
     const auto rows=runtime::load_owner_archive_v1<CounterEventV1,CounterViewV1>(
         journal.path,manifest,journal.seal,CounterCodecV1{});
     if (!rows) return fail("counter_archive");
-    CounterReplaySessionV1 session(manifest,{},journal.seal.cut,*rows);
+    runtime::OwnerReplayV1<CounterEventV1,CounterViewV1> session(
+        manifest.scope,journal.seal.cut,*rows);
+    CounterReplayV1 domain(manifest,{});
     std::map<U,Cursor> cursors;
     std::map<U,Replay::Funding> terms;
     for (const auto& f:funding)
@@ -172,8 +177,12 @@ public:
         if (!cursor.through) cursor.through=e.published;
       }
       if (!bound.contains({e.segment,e.route})) return fail("missing_bind");
-      if (!session.step()) return fail(session.difference().field);
-      if (auto field=economic(cursor,row); !field.empty()) return fail(field);
+      const auto& h=row.event;
+      if (h.event_id!=row.ordinal || h.producer_sequence!=row.ordinal ||
+          h.producer_id!=manifest.scope.generation || h.correlation_id!=e.order ||
+          h.causation_id!=U(e.action)) return fail("counter_envelope");
+      if (!session.step(domain)) return fail(session.difference().field);
+      if (auto field=economic(cursor,row,domain.state()); !field.empty()) return fail(field);
       if (e.action==Action::Fill) ++out.fills;
       if (!expected(e.action)) continue;
       const auto state=cursor.reader->current();
@@ -197,6 +206,7 @@ public:
       if (row.expected.filled!=filled || row.expected.held!=held) return fail("account_lots");
       if (row.expected.position!=net) return fail("net_position");
     }
+    if (!domain.state().notices_matched()) return fail("unresolved_notice");
     if (!session.complete() || bound.size()!=segments.size()*routes.size()) return fail("coverage");
     for (auto& [id,c]:cursors) {
       out.segment=id;

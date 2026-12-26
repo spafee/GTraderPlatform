@@ -19,7 +19,7 @@ struct CounterAuditFixtureV1 {
 
   void verify(const ContinuousTradingV1& owner,std::span<const BusinessGroupConfigV1> configs,
               std::span<const CounterRoutesV1::Route> routes,
-              std::span<const Replay::Funding> funding,U expected_fills) {
+              std::span<const Replay::Funding> funding,U expected_fills,bool unresolved=false) {
     const auto through=journal->cut();
     const auto saved=journal->finish();
     assert(!through.first_loss && through.attempted && saved.seal);
@@ -40,11 +40,13 @@ struct CounterAuditFixtureV1 {
     Replay::BudgetPool pool(1ULL<<30);
     auto check=[&]{return Audit::inspect(manifest,raw,segments,routes,funding,pool,512);};
     const auto result=check();
-    if (!result.matched())
+    if (!result.matched() && !unresolved)
       std::fprintf(stderr,"counter mismatch at %llu business=%llu field=%.*s\n",
                    (unsigned long long)result.ordinal,(unsigned long long)result.published,
                    int(result.difference.size()),result.difference.data());
-    assert(result.matched() && result.fills==expected_fills);
+    assert(result.fills==expected_fills);
+    if (unresolved) assert(result.difference=="unresolved_notice");
+    else assert(result.matched());
     assert(pool.available()==1ULL<<30);
     ++raw.published;
     assert(check().difference=="counter_cut");

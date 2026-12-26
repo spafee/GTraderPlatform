@@ -19,6 +19,8 @@ class CounterReplayV1 final {
   using Rule=Risk::CloseRule;
   using Key=std::array<U,2>;
   using Triple=std::array<U,3>;
+  using NativeState=gtrader::execution_projection::counter::State;
+  using NoticeKey=std::tuple<U,U,std::string>; // segment, bound route, native id
   struct Wallet {
     U opening{},margin{},fee{},admitted{},filled{};
     bool operator==(const Wallet&) const=default;
@@ -36,9 +38,29 @@ class CounterReplayV1 final {
     bool disconnected{};
     bool operator==(const Stream&) const=default;
   };
+  struct OrderNotices {
+    Id system;
+    char server{};
+    int front{},session{};
+    U highest{},cancelled_at{};
+    bool seen{},accepted{},rejected{},cancelled{};
+    bool operator==(const OrderNotices&) const=default;
+  };
+  struct TradeNotices {
+    Id reference,system;
+    char server{};
+    Side side{};
+    Offset offset{};
+    U lots{},cumulative{};
+    Amount ticks{};
+    U deliveries{};
+    bool booked{};
+    bool operator==(const TradeNotices&) const=default;
+  };
   struct Order {
     U route{},day{},lots{},today{},filled{},protected_end{},notional_ticks{};
-    U last_event{},last_sequence{},cancel{};
+    U last_event{},last_sequence{},cancel{},highest{},cancelled_at{};
+    OrderNotices raw{};
     Side side{};
     Offset offset{};
     Amount limit{};
@@ -68,9 +90,30 @@ public:
     std::map<Key,Order> orders;
     std::map<Triple,Fill> fills;
     std::set<Key> commands,events;
-    std::set<Triple> corrections,change_events;
+    std::set<Triple> change_events;
+    std::set<std::array<U,4>> corrections;
+    std::map<NoticeKey,U> references;
+    std::map<NoticeKey,TradeNotices> trades;
+    std::map<NoticeKey,std::pair<U,U>> reports;
+    bool unresolved{};
     std::set<std::array<U,4>> sources;
     std::set<std::tuple<U,Vendor,U,U,Action,char,std::string>> native;
+    // Delayed trades and cumulative statuses may precede the booking.
+    // Verify the completed cut, never require adjacency of the two rows.
+    bool notices_matched() const {
+      if (unresolved) return false;
+      for (const auto& [key,t]:trades)
+        if (!t.booked || !t.deliveries) return false;
+      for (const auto& [key,o]:orders) {
+        if (!o.reference) continue;
+        const auto& n=o.raw;
+        if (!n.seen || (!n.accepted && !n.rejected) || n.rejected!=o.rejected ||
+            n.accepted==o.rejected || n.system!=o.system || n.server!=o.server ||
+            n.highest>o.highest || n.cancelled!=o.cancelled || n.cancelled_at!=o.cancelled_at ||
+            (o.cancel && !o.cancelled && !o.was_full && !o.rejected)) return false;
+      }
+      return true;
+    }
     bool operator==(const State&) const=default;
   };
 
@@ -153,6 +196,7 @@ private:
     }
     if (!valid(b) || !adjust(w.filled,o.filled,filled) || w.filled>w.admitted ||
         !adjust(o.side==Side::Buy ? c.buys : c.sells,o.filled,filled)) return false;
+    o.highest=std::max(o.highest,filled);
     o.filled=filled;
     o.protected_end=end;
     o.was_full|=filled==o.lots;
@@ -207,10 +251,65 @@ private:
         !e.correction || !e.producer || !e.epoch || !e.event || !e.revision ||
         e.predecessor!=it->second.revision || e.revision!=e.predecessor+1 ||
         e.sequence!=stream.changes+1 ||
-        !state_.corrections.insert({e.segment,e.scope.venue_session_id,e.correction}).second ||
+        !state_.corrections.insert({e.segment,e.scope.venue_id,e.scope.venue_session_id,e.correction}).second ||
         !state_.change_events.insert({e.segment,e.route,e.event}).second) return false;
     ++stream.changes;
     return stream.producer==e.producer && stream.epoch==e.epoch && trade(e,o,it->second);
+  }
+  // A notice can be duplicated after a correction. Compare it against the
+  // first unmodified booking, never against the later effective economics.
+  bool trade_notice(const Event& e,U cumulative) {
+    if (!e.system || !e.execution || (!e.reference && e.vendor!=Vendor::Tap)) return false;
+    NoticeKey key{e.segment,e.route,e.execution.view()};
+    if (state_.reports.contains(key)) return false;
+    auto [it,first]=state_.trades.try_emplace(key,TradeNotices{
+        e.reference,e.system,e.server,e.side,e.offset,e.lots,cumulative,e.ticks});
+    auto& t=it->second;
+    if (!first && (t.system!=e.system || t.server!=e.server || t.side!=e.side ||
+        t.offset!=e.offset || t.lots!=e.lots || t.ticks!=e.ticks ||
+        (t.reference && e.reference && t.reference!=e.reference) ||
+        t.cumulative!=cumulative)) return false;
+    if (!t.reference) t.reference=e.reference;
+    if (e.action==Action::Fill) return !std::exchange(t.booked,true);
+    ++t.deliveries;
+    return true;
+  }
+  bool order_notice(const Event& e) {
+    auto it=state_.references.find(NoticeKey{e.segment,e.route,e.reference.view()});
+    if (it==state_.references.end()) return false;
+    auto& o=state_.orders.at({e.segment,it->second});
+    auto& n=o.raw;
+    if (e.side!=o.side || e.offset!=o.offset || e.lots!=o.lots || e.ticks!=o.limit ||
+        e.cumulative>o.lots || (e.cancel && e.cancel!=o.cancel) ||
+        (n.system && (n.system!=e.system || n.server!=e.server)) ||
+        (n.seen && (n.front!=e.front || n.session!=e.session))) return false;
+    if (e.execution) {
+      // FIX status and trade reports share one ExecID namespace.
+      NoticeKey key{e.segment,e.route,e.execution.view()};
+      const auto identity=std::pair{it->second,e.state};
+      if (state_.trades.contains(key) || state_.reports.try_emplace(key,identity).first->second!=identity)
+        return false;
+    }
+    n.seen=true;
+    n.system=e.system;
+    n.server=e.server;
+    n.front=e.front;
+    n.session=e.session;
+    n.highest=std::max(n.highest,e.cumulative);
+    switch (NativeState(e.state)) {
+      case NativeState::Pending: return !e.cumulative;
+      case NativeState::Working: n.accepted=true; return e.system && !e.cumulative;
+      case NativeState::Rejected: n.rejected=true; return !e.cumulative;
+      case NativeState::Partial: return e.system && e.cumulative && e.cumulative<o.lots;
+      case NativeState::Filled: return e.system && e.cumulative==o.lots;
+      case NativeState::CancelPending: return e.system && o.cancel && e.cumulative<o.lots;
+      case NativeState::Cancelled:
+        if (n.cancelled && n.cancelled_at!=e.cumulative) return false;
+        n.cancelled=true;
+        n.cancelled_at=e.cumulative;
+        return e.system && o.cancel && e.cumulative<o.lots;
+      default: return false;
+    }
   }
   bool report(const Event& e,Order& o,Stream& stream) {
     if (!o.reference || o.reference!=e.reference || !e.event || e.sequence!=stream.reports+2 ||
@@ -232,19 +331,29 @@ private:
     if (e.action==Action::Cancelled) {
       if (o.cancelled || !o.cancel || e.cancel!=o.cancel || e.lots!=o.lots-o.filled) return false;
       o.cancelled=true;
+      o.cancelled_at=o.filled;
       return true;
     }
     if (e.action!=Action::Fill || e.revision || !claim(e,Action::Fill,e.execution)) return false;
     auto [it,inserted]=state_.fills.emplace(Triple{e.segment,e.route,e.event},
                                           Fill{e.order,e.execution,e.lots,0,0,e.ticks});
-    return inserted && trade(e,o,it->second);
+    if (!inserted || !trade(e,o,it->second)) return false;
+    if (!trade_notice(e,e.vendor==Vendor::Fix ? o.filled : 0)) state_.unresolved=true;
+    return true;
   }
   bool transition(const Event& e,Stream& stream) {
     if ((e.action==Action::QueryEvidence)!=(e.origin==Origin::Query)) return false;
     switch (e.action) {
       case Action::QueryEvidence: return true;
-      case Action::OrderNotice: case Action::TradeNotice: case Action::Failure:
-        return e.origin==Origin::Push;
+      case Action::OrderNotice: case Action::TradeNotice:
+        if (e.origin!=Origin::Push) return false;
+        if (stream.disconnected || !e.connection || e.connection!=stream.connection ||
+            !(e.action==Action::OrderNotice ? order_notice(e) : trade_notice(e,e.cumulative)))
+          state_.unresolved=true;
+        return true;
+      case Action::Failure: case Action::Isolated:
+        state_.unresolved=true;
+        return true;
       case Action::Disconnected:
         if (e.origin!=Origin::Owner) return false;
         stream.disconnected=true;
@@ -268,6 +377,7 @@ private:
         if (e.origin!=Origin::Owner || e.segment!=state_.segment || o.reference ||
             e.lots!=o.lots || e.ticks<=0 || !e.event || !claim(e,Action::Submit,e.reference) ||
             !state_.commands.insert({e.segment,e.event}).second) return false;
+        state_.references.emplace(NoticeKey{e.segment,e.route,e.reference.view()},e.order);
         o.reference=e.reference;
         o.limit=e.ticks;
         return true;

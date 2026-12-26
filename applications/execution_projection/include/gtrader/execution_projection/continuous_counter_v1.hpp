@@ -167,7 +167,13 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
     }
     emit(e,0);
   }
+  bool reported_isolation_{};
   void check_account() {
+    if (capture_ && bound() && stage()==Stage::Frozen && !reported_isolation_) {
+      reported_isolation_=true;
+      auto e=event(Action::Isolated);
+      emit(e,0);
+    }
     if (account_stop_ && (stage()==Stage::Frozen ||
         (stage()==Stage::Restricted && restriction()==Restriction::QueryFailure)))
       *account_stop_=1;
@@ -267,6 +273,7 @@ public:
         (!positions_->correct(gateway_.binding().scope,t.segment,t.order,c) ||
          !gateway_.revise(t,execution,c.replacement ? c.replacement->quantity_lots : 0))) {
       gateway_.fail();
+      check_account();
       return Step::Isolated;
     }
     if (capture_ && step==Step::Corrected) {
@@ -278,7 +285,7 @@ public:
       if (c.replacement) { e.lots=c.replacement->quantity_lots; e.ticks=c.replacement->price_ticks; }
       emit(e,now);
     }
-    if (step==Step::Isolated) gateway_.fail();
+    if (step==Step::Isolated) { gateway_.fail(); check_account(); }
     return step;
   }
   const Owner& owner() const { return *owner_; }
@@ -317,7 +324,13 @@ public:
     return true;
   }
   SessionEvent admin(U connection,Text bytes) requires requires(Protocol& p) { p.admin(bytes); } {
-    return gateway_.admin(connection,bytes);
+    const auto outcome=gateway_.admin(connection,bytes);
+    if (capture_ && outcome==SessionEvent::Logout) {
+      auto e=event(Action::Disconnected);
+      emit(e,0);
+    }
+    check_account();
+    return outcome;
   }
   bool subscribe() override { return gateway_.subscribe(); }
   bool unsubscribe() override { return gateway_.unsubscribe(); }
@@ -341,7 +354,8 @@ public:
 
   Step depth(Clock c,const typename Protocol::Depth& depth,U evaluated,U now,Ticket& t) {
     t={};
-    if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready() || !gateway_.depth(c,depth)) return Step::Refused;
+    if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready()) return Step::Refused;
+    if (!gateway_.depth(c,depth)) { check_account(); return Step::Refused; }
     Owner::Handle h{};
     const auto& scope=gateway_.binding().scope;
     const bool restrict=stopped() || lots_>unreserved_ || !gateway_.supports(offset_) ||
@@ -353,6 +367,7 @@ public:
       if (h.segment!=segment_ || restrict ||
           !positions_->reserve(scope,h.segment,h.order,side_,offset_,lots_,ticket.issuer)) {
         gateway_.fail();
+        check_account();
         return Step::Isolated;
       }
       unreserved_-=lots_;
@@ -381,6 +396,8 @@ public:
     if (gateway_.submit_reserved({t,command,reference,offset_})) return step;
     // The original reservation may already be outstanding. Never issue
     // a replacement or release it in response to an encoding failure.
+    gateway_.fail();
+    check_account();
     disconnect();
     return Step::Isolated;
   }
@@ -395,6 +412,8 @@ public:
       emit(e,now);
     }
     if (gateway_.cancel({t,command})) return step;
+    gateway_.fail();
+    check_account();
     disconnect();
     return Step::Isolated;
   }

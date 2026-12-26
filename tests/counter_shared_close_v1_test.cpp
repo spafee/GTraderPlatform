@@ -22,7 +22,7 @@ void ready(Bridge& bridge,const Scope& scope,U first_event) {
   assert(bridge.activate({scope,7,11,first_event,true}) && bridge.subscribe());
 }
 
-void exercise(const std::filesystem::path& archive,Offset offset) {
+void exercise(const std::filesystem::path& archive,Offset offset,bool conflict=false) {
   const bool today=offset==Offset::CloseToday;
   const auto flag=today ? THOST_FTDC_OF_CloseToday : THOST_FTDC_OF_CloseYesterday;
   const auto b=F::binding();
@@ -106,6 +106,10 @@ void exercise(const std::filesystem::path& archive,Offset offset) {
   order=F::order("000002"," 002",State::Working,0);
   order.CombOffsetFlag[0]=flag;
   assert(z->order(11,order,116)==Outcome::Applied);
+  if (!conflict) {
+    log.verify(group->owner(),{&c,1},routes,{&terms,1},2);
+    return;
+  }
   // A sibling cannot consume the same session's execution a second time
   // under its own valid order reference and system ID.
   auto collision=F::trade("000002"," 002","F1",1);
@@ -114,7 +118,7 @@ void exercise(const std::filesystem::path& archive,Offset offset) {
   check(4,4);
   const auto cash=group->owner().exposure(10);
   assert(cash && cash->held==6 && cash->filled==2 && cash->commission==4);
-  log.verify(group->owner(),{&c,1},routes,{&terms,1},2);
+  log.verify(group->owner(),{&c,1},routes,{&terms,1},2,true);
 }
 }
 
@@ -124,5 +128,6 @@ int main() {
   const std::filesystem::path root(tmp);
   exercise(root/"today",Offset::CloseToday);
   exercise(root/"yesterday",Offset::CloseYesterday);
+  exercise(root/"conflict",Offset::CloseToday,true);
   std::filesystem::remove_all(root);
 }

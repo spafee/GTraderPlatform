@@ -23,7 +23,7 @@ const runtime::ReplayScopeV1 scope{1,99,7,11};
 const Replay::Funding funding{scope,10,binding.reference.currency,90000,100,2};
 // Controller and independent venue fixture agree on one order, one ACK,
 // two trades and the header. Never calculate the tip from observed rows.
-const Cut::Window window{scope,7,0,1,11,71,6,8001};
+const Cut::Window window{scope,7,0,1,11,71,6,8001,9};
 const std::array<U,4> requests{21,22,23,24};
 const runtime::ReplayManifestV1 manifest{scope,CounterCodecV1::domain,CounterCodecV1::schema,1,1,1,1,0};
 
@@ -66,7 +66,7 @@ struct Independent final:IReportSink {
 struct Files {
   runtime::ReplaySealV1 journal,original,copy;
 };
-enum class Run { Original,ReadOnly,Correction };
+enum class Run { Original,ReadOnly,Correction,Isolation };
 Files produce(const BusinessGroupConfigV1& c,const Path& path,Run run=Run::Original) {
   auto journal=std::make_shared<CounterJournalV1>(manifest,32,path/"events");
   CounterRoutesV1::Route route{binding,4,4};
@@ -94,6 +94,11 @@ Files produce(const BusinessGroupConfigV1& c,const Path& path,Run run=Run::Origi
     assert(f.depth(*g,{71,1,110,111},112,112,denied)==Step::Refused);
     assert(f.submit(*g,t,2,113)==Step::Refused);
     records+=10; // disconnect, five query rows and four end markers
+  } else if (run==Run::Isolation) {
+    auto wrong=F::trade("000001","1","000102",3);
+    wrong.account=Id("DU999");
+    assert(g->trade(11,wrong,110)==Outcome::Frozen);
+    ++records;
   } else if (run==Run::Correction) {
     execution::ExecutionCorrectionV2 change{901,1,7,501,601,1,901,703,
       {1,7,31,703},0,1,execution::CorrectionKindV2::Replace,
@@ -126,13 +131,18 @@ void compare(const Path& path,const Files& files) {
   stale.window.snapshot=0;
   assert(Cut::compare(stale,path/"events",a).first.field=="anchor");
   stale=pin;
+  // An independently pinned later cutoff must reject a perfectly valid
+  // sealed prefix even if every individual answer agrees with that prefix.
+  ++stale.window.through;
+  assert(Cut::compare(stale,path/"events",a).first.field=="anchor");
+  stale=pin;
   --stale.seal.cut.attempted;
   assert(Cut::compare(stale,path/"events",a).status==Cut::Status::Unknown);
   stale=pin;
   stale.seal.cut.first_loss=6;
   assert(Cut::compare(stale,path/"events",a).first.ordinal==6);
   for (auto* id:{&a[0].window.owner.generation,&a[0].window.term,&a[1].window.segment,
-                 &a[1].window.snapshot,&a[0].window.published,&a[2].window.connection,
+                 &a[1].window.snapshot,&a[1].window.through,&a[0].window.published,&a[2].window.connection,
                  &a[1].binding.scope.venue_id,&a[2].binding.scope.venue_session_id,
                  &a[3].binding.scope.account_id,&a[2].binding.scope.trading_day,
                  &a[1].end.request.connection,&a[3].end.request.id}) {
@@ -197,21 +207,86 @@ void compare(const Path& path,const Files& files) {
   assert(check().status==Cut::Status::Unknown);
 }
 
+// Re-seal deliberately inconsistent notifications to exercise the semantic
+// check independently of the file checksum. The query evidence is unchanged.
+void notices(const Path& path,const Files& files) {
+  using Source=runtime::ReplaySourceV1<CounterEventV1,CounterViewV1>;
+  auto source=Source::load(path/"events",files.journal,CounterCodecV1{});
+  assert(source);
+  using Action=CounterActionV1;
+  Independent independent;
+  U run=0;
+  auto check=[&](bool duplicate,auto edit) {
+    const auto file=path/("notice-"+std::to_string(++run));
+    CounterJournalV1 journal(manifest,32,file);
+    for (const auto& r:source->records()) {
+      auto e=r.input;
+      if (e.action==Action::TradeNotice && e.execution.view()=="000102") {
+        if (duplicate) assert(journal.append(e,r.expected,r.owner_ns));
+        edit(e);
+      }
+      assert(journal.append(e,r.expected,r.owner_ns));
+    }
+    auto saved=journal.finish();
+    assert(saved.seal);
+    Cut::Anchor pin{binding,window,*saved.seal,32,requests};
+    pin.window.through+=duplicate;
+    for (auto& answer:independent.answers) answer.window=pin.window;
+    return Cut::compare(pin,file,independent.answers);
+  };
+  assert(check(true,[](auto&){}).status==Cut::Status::Matched);
+  assert(check(true,[](auto& e){e.side=Side::Sell;}).first.field=="notice.trade");
+  assert(check(true,[](auto& e){e.offset=Offset::Close;}).first.field=="notice.trade");
+  assert(check(false,[](auto& e){++e.ticks;}).first.field=="trade.booked");
+  const auto unbound=check(false,[](auto& e){e.reference={};});
+  assert(unbound.first.field=="notice.trade" && unbound.first.ordinal==8);
+  const auto orphan=check(true,[](auto& e){e.execution=Id("000103");});
+  assert(orphan.status==Cut::Status::Unknown && orphan.first.field=="notice.pending");
+  assert(check(false,[](auto& e){
+    e.action=Action::Failure;
+    e.state=U(MemoryRouteKindV1::Submit);
+  }).status==Cut::Status::Unknown);
+}
+
+void isolation(const BusinessGroupConfigV1& c,const Path& path) {
+  assert(std::filesystem::create_directory(path));
+  const auto files=produce(c,path,Run::Isolation);
+  Cut::Anchor pin{binding,window,files.journal,32,requests};
+  Independent independent;
+  pin.window.through=10;
+  for (auto& answer:independent.answers) answer.window=pin.window;
+  const auto failed=Cut::compare(pin,path/"events",independent.answers);
+  assert(failed.status==Cut::Status::Unknown && failed.first.ordinal==10 &&
+         failed.first.field=="session.unresolved");
+}
+
 void read_only(const BusinessGroupConfigV1& c,const Path& path) {
   assert(std::filesystem::create_directory(path));
   const auto files=produce(c,path,Run::ReadOnly);
   Cut::Anchor pin{binding,window,files.journal,32,requests};
   Independent independent;
+  pin.window.through=19;
+  for (auto& answer:independent.answers) answer.window=pin.window;
   auto check=[&]{return Cut::compare(pin,path/"events",independent.answers);};
   const auto result=check();
   assert(result.status==Cut::Status::Matched && result.original==10 &&
          result.query_evidence==9 && result.booked==3 && result.independent_rows==5);
+  auto& available=std::get<Funds>(independent.data[3][0]).available;
+  ++*available;
+  assert(check().first.field=="query.observation");
+  --*available;
+  auto& raw=std::get<Order>(independent.data[0][0]).native_state;
+  ++raw;
+  const auto altered=check();
+  assert(altered.first.field=="query.observation" && altered.first.ordinal==11 &&
+         altered.query==Query::Order && altered.row==1);
+  --raw;
   // Even consistent external metadata must not rewrite the original
   // connection or the connection that actually supplied the query.
   pin.window.connection=71;
   for (auto& answer:independent.answers) answer.window=pin.window;
   assert(check().first.field=="owner.binding");
-  pin.window=window;
+  pin.window.connection=11;
   pin.window.query_connection=11;
   for (auto& answer:independent.answers) {
     answer.window=pin.window;
@@ -225,6 +300,7 @@ void correction(const BusinessGroupConfigV1& c,const Path& path) {
   auto after=window;
   after.published=7;
   after.snapshot=8002;
+  after.through=10;
   const auto files=produce(c,path,Run::Correction);
   Cut::Anchor pin{binding,after,files.journal,32,requests};
   Independent independent;
@@ -312,7 +388,15 @@ void restart(const BusinessGroupConfigV1& c,const Files& files,const Path& dir) 
   auto stale=lookup();
   assert(stale && stale->resolve(after)==D::Status::Conflict);
   after.durable=first.durable;
-  assert(pending->resolve(after)==D::Status::Confirmed && after.queries==3 && !after.submits);
+  // Same orders and fills but the opening barrier predates the last
+  // accepted quote. A reconstructed receipt must not match this stale cut.
+  auto old=FencedCounterV1::inspect_archive(s,p.limit,1,90,106,facts);
+  assert(old);
+  auto history=old->history();
+  FencedCounterV1* prior[]{old.get()};
+  auto wrong=D::prepare_lookup(*reader,18,dir/"copy",proof(*history),prior,pool,65536);
+  assert(wrong && wrong->resolve(after)==D::Status::Conflict);
+  assert(pending->resolve(after)==D::Status::Confirmed && after.queries==4 && !after.submits);
 }
 
 } // namespace
@@ -325,8 +409,10 @@ int main() {
   c.memory_budget_bytes=1ULL<<23;
   const auto files=produce(c,path);
   compare(path,files);
+  notices(path,files);
   restart(c,files,path);
   read_only(c,Path(path)/"read-only");
+  isolation(c,Path(path)/"isolation");
   correction(c,Path(path)/"correction");
   std::filesystem::remove_all(path);
 }

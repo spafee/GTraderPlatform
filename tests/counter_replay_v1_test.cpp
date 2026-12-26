@@ -282,6 +282,131 @@ void differences(const Rows& original,const Rows& other) {
   rejected(rows,15,"held");
 }
 
+bool matched(const Rows& rows) {
+  Session session(inputs,{},cut(rows),rows);
+  session.advance(UINT64_MAX);
+  assert(session.complete());
+  return session.state()->notices_matched();
+}
+
+void notices() {
+  auto b=bind();
+  b.vendor=Vendor::Tap;
+  Rows r;
+  record(r,b,expect(0,0,0,{2,1},{3,2}),10);
+  auto a=order(b,Action::Reserve,120,Side::Buy,Offset::Close);
+  a.lots=4;
+  const auto locked=expect(4,0,0,{2,1},{3,2,2,2});
+  record(r,a,locked,11);
+  a.action=Action::Submit;
+  a.reference=Id("001"); a.event=602; a.ticks=100;
+  record(r,a,locked,12);
+  auto accepted=report(a,Action::Accepted,2,700);
+  auto trade=report(a,Action::Fill,3,700,1);
+  trade.execution=Id("E1"); trade.ticks=99;
+  auto raw=trade;
+  raw.action=Action::TradeNotice;
+  raw.order=0;
+  raw.reference={}; // TAP resolves the order from its system id.
+  record(r,raw,locked,13);
+  auto notice=accepted;
+  notice.action=Action::OrderNotice;
+  notice.order=0; notice.state=U(State::Working); notice.lots=4; notice.ticks=100;
+  record(r,notice,locked,14);
+  record(r,accepted,locked,14);
+  assert(!matched(r));
+  const auto partial=expect(4,1,1,{2,1},{3,1,2,1});
+  record(r,trade,partial,14);
+  assert(matched(r));
+  const auto revised=expect(4,3,3,{2,1},{2,0,1,0});
+  record(r,correction(trade,1,3,98),revised,15);
+  record(r,raw,revised,16); // unchanged original after revision
+  assert(matched(r));
+  auto saved=prefix(r,6);
+  Session resumed(inputs,{},cut(r),r);
+  assert(resumed.resume_after(6,saved));
+  resumed.advance(UINT64_MAX);
+  assert(resumed.complete() && resumed.state()->notices_matched());
+  const auto conflict=[&](auto fn) {
+    auto bad=r;
+    fn(bad.back().input);
+    assert(!matched(bad));
+  };
+  conflict([](Event& e){e.reference=Id("wrong");});
+  conflict([](Event& e){e.side=Side::Sell;});
+  conflict([](Event& e){e.offset=Offset::Open;});
+  conflict([](Event& e){e.execution=Id("other");});
+  conflict([](Event& e){++e.server;});
+  conflict([](Event& e){e.system=Id("other");});
+  conflict([](Event& e){++e.ticks;});
+  conflict([](Event& e){++e.lots;});
+  for (auto action:{Action::Isolated,Action::Failure}) {
+    auto failed=r;
+    auto marker=raw;
+    marker.action=action;
+    record(failed,marker,revised,17);
+    assert(!matched(failed));
+  }
+  auto wrong=r;
+  wrong[4].input.offset=Offset::Open;
+  assert(!matched(wrong));
+  wrong=r;
+  wrong[4].input.system=Id("other");
+  assert(!matched(wrong));
+  wrong=r;
+  wrong[4].input.state=U(State::Pending);
+  assert(!matched(wrong));
+  wrong=r;
+  for (auto& row:wrong) row.input.vendor=Vendor::Ctp;
+  assert(!matched(wrong)); // no CTP reference
+  wrong=r;
+  wrong[3].input.action=wrong.back().input.action=Action::QueryEvidence;
+  wrong[3].input.origin=wrong.back().input.origin=Origin::Query;
+  assert(!matched(wrong));
+  // An order status and a correction remain distinct evidence streams.
+  auto cancel=order(b,Action::Cancel,120,Side::Buy,Offset::Close);
+  cancel.cancel=cancel.event=401;
+  record(r,cancel,revised,17);
+  notice.state=U(State::Cancelled);
+  notice.cumulative=3;
+  record(r,notice,revised,18);
+  assert(!matched(r));
+  auto cancelled=report(a,Action::Cancelled,4,700,1);
+  cancelled.cancel=cancel.cancel;
+  record(r,cancelled,revised,18);
+  assert(matched(r));
+  r[r.size()-2].input.cumulative=2;
+  assert(!matched(r));
+}
+
+// Venue-local correction numbers may coincide at distinct exchanges even
+// with identical session numbers. Keep every stream's original fill intact.
+void distinct_venues() {
+  Rows rows;
+  for (U i=0;i<2;++i) {
+    auto b=bind(7,i);
+    b.scope.account_id+=i;
+    b.scope.venue_id+=i;
+    record(rows,b,expect(0,0,0,{2,1},{3,2}),10);
+    auto a=order(b,Action::Reserve,120+i,Side::Buy,Offset::Open);
+    a.lots=1;
+    auto pending=expect(1,0,0,{2,1,0,0,1},{3,2});
+    record(rows,a,pending,10);
+    a.action=Action::Submit;
+    a.reference=Id("001"); a.event=602+i; a.ticks=100;
+    record(rows,a,pending,10);
+    record(rows,report(a,Action::Accepted,2,700+10*i),pending,10);
+    auto fill=report(a,Action::Fill,3,700+10*i,1);
+    fill.execution=Id("E1"); fill.ticks=99;
+    auto filled=expect(1,1,1,{3,1},{3,2});
+    record(rows,fill,filled,10);
+    record(rows,correction(fill,1,1,98),filled,10);
+  }
+  Session s(inputs,{},cut(rows),rows);
+  s.advance(UINT64_MAX);
+  assert(s.complete() && s.state()->corrections.size()==2 && !s.state()->notices_matched());
+}
+
 // Two strategies share gross inventory and account risk. A rejected buy
 // keeps its cash reservation even after position finality is proved.
 void strategies() {
@@ -354,4 +479,6 @@ int main() {
   paced(cancel_first);
   differences(fill_first,cancel_first);
   strategies();
+  notices();
+  distinct_venues();
 }
