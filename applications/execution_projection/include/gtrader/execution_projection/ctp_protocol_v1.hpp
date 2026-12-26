@@ -1,8 +1,9 @@
 #pragma once
-#include <gtrader/execution_projection/counter_model_v1.hpp>
+#include <gtrader/execution_projection/counter_native_events_v1.hpp>
 #include <gtrader/execution_projection/offline_order_v1.hpp>
 #include <ThostFtdcUserApiStruct.h>
 #include <charconv>
+#include <type_traits>
 
 namespace gtrader::execution_projection::counter {
 
@@ -28,9 +29,10 @@ struct CtpProtocol {
       CThostFtdcQryInvestorPositionField,CThostFtdcQryOrderField,CThostFtdcQryTradeField> query_request;
   CThostFtdcInputOrderField input{};
   CThostFtdcInputOrderActionField action{};
+  NativeActionRequest outgoing_action{};
 
 private:
-  int front_{},session_{};
+  int front_{},session_{},action_sequence_{};
   U maximum_{};
   static bool day(const Binding& b,Text d) {
     char buf[21]{};
@@ -117,7 +119,11 @@ private:
 public:
   bool login(const Binding& b,const Login& l) {
     using offline::read;
-    front_=session_=0;
+    front_=session_=action_sequence_=0;
+    input={};
+    action={};
+    query_request=std::monostate{};
+    outgoing_action={};
     subscribed=false;
     const auto& a=l.authentication;
     const auto& t=l.trader;
@@ -151,6 +157,7 @@ public:
     return {{kind,connection,request>0 ? U(request) : 0},last,info ? info->ErrorID : 0};
   }
   bool request(const Binding& b,Query kind) {
+    query_request=std::monostate{};
     if (!front_) return false;
     const auto scoped=[&](auto q) {
       if (!address(b,q) || !owner(b,q)) return false;
@@ -180,11 +187,12 @@ public:
   }
   bool insert(const Binding& b,const Submit& s) {
     using offline::put;
+    outgoing_action={};
     auto& x=input;
     x={};
     auto ref=reference(s.reference.view());
     const auto& p=s.command.plan;
-    if (!front_ || !ref || *ref<=maximum_ || !encode(s.offset) ||
+    if (!front_ || action_sequence_==INT32_MAX || !ref || *ref<=maximum_ || !encode(s.offset) ||
         s.command.kind!=MemoryRouteKindV1::Submit ||
         !valid_memory_route_fact_v1(s.command,b.scope,0,0) || p.lots>INT32_MAX ||
         p.limit_price_ticks>1'000'000'000 || !address(b,x) || !owner(b,x) ||
@@ -201,13 +209,19 @@ public:
     x.MinVolume=1;
     x.ContingentCondition=THOST_FTDC_CC_Immediately;
     x.ForceCloseReason=THOST_FTDC_FCC_NotForceClose;
+    // The driver passes this same RequestID to ReqOrderInsert. It is
+    // independent of both the platform event and the textual OrderRef.
+    x.RequestID=++action_sequence_;
+    outgoing_action=NativeActionRequest::issued(b,s.command,s.reference,s.offset,
+                                               {},0,front_,session_,U(x.RequestID));
     maximum_=*ref;
     return true;
   }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
+    outgoing_action={};
     auto& x=action;
     x={};
-    if (!front_ || c.command.kind!=MemoryRouteKindV1::CancelRequest ||
+    if (!front_ || action_sequence_==INT32_MAX || c.command.kind!=MemoryRouteKindV1::CancelRequest ||
         !valid_memory_route_fact_v1(c.command,b.scope,0,0) || c.command.cancel_request_id>INT32_MAX ||
         o.front!=front_ || o.session!=session_ || !address(b,x) || !owner(b,x) ||
         !offline::put(x.UserID,b.user.view()) || !offline::put(x.OrderRef,o.reference.view()) ||
@@ -216,7 +230,49 @@ public:
     x.SessionID=o.session;
     x.OrderActionRef=static_cast<int>(c.command.cancel_request_id);
     x.ActionFlag=THOST_FTDC_AF_Delete;
+    x.RequestID=++action_sequence_;
+    outgoing_action=NativeActionRequest::issued(b,c.command,o.reference,o.offset,
+                                               o.system,0,front_,session_,U(x.RequestID));
     return true;
+  }
+  // OnRspOrderInsert and OnRspOrderAction pass the separate request ID.
+  // OnErrRtnOrderInsert and OnErrRtnOrderAction have no such argument;
+  // only the original request copied into the callback can supply it.
+  template<class Row>
+  static std::optional<NativeActionError> action_error(const NativeActionMapV1& map,
+      U connection,const Row* row,const CThostFtdcRspInfoField* info,
+      std::optional<int> request_id={}) {
+    constexpr bool insert=std::is_same_v<Row,CThostFtdcInputOrderField>;
+    static_assert(insert || std::is_same_v<Row,CThostFtdcInputOrderActionField> ||
+                  std::is_same_v<Row,CThostFtdcOrderActionField>);
+    using offline::read;
+    if (!info || !info->ErrorID) return {};
+    const int id=request_id.value_or(row ? row->RequestID : 0);
+    if (id<=0 || (row && row->RequestID && row->RequestID!=id)) return {};
+    const auto* req=map.find(connection,U(id));
+    const auto kind=insert ? MemoryRouteKindV1::Submit : MemoryRouteKindV1::CancelRequest;
+    if (!req || req->vendor!=vendor || req->kind!=kind) return {};
+    if (row) {
+      const auto& b=map.binding();
+      if (!contract(b,*row) || read(row->BrokerID)!=b.broker.view() ||
+          read(row->InvestorID)!=b.investor.view() || read(row->UserID)!=b.user.view() ||
+          row->InvestUnitID[0] || read(row->OrderRef)!=req->reference.view()) return {};
+      if constexpr (insert) {
+        if (read(row->AccountID)!=b.cash_account.view() ||
+            read(row->CurrencyID)!=b.reference.currency.code ||
+            side(row->Direction)!=req->side || offset(row->CombOffsetFlag[0])!=req->offset ||
+            row->CombOffsetFlag[1] || row->CombHedgeFlag[0]!=THOST_FTDC_HF_Speculation ||
+            row->OrderPriceType!=THOST_FTDC_OPT_LimitPrice ||
+            ticks(b,row->LimitPrice)!=req->limit_ticks || row->VolumeTotalOriginal<=0 ||
+            U(row->VolumeTotalOriginal)!=req->lots) return {};
+      } else {
+        if (row->FrontID!=req->front || row->SessionID!=req->session ||
+            row->ActionFlag!=THOST_FTDC_AF_Delete || row->OrderActionRef<=0 ||
+            U(row->OrderActionRef)!=req->request_id ||
+            read(row->OrderSysID)!=req->system.view()) return {};
+      }
+    }
+    return req->failure(connection,info->ErrorID);
   }
   std::optional<Book> decode(const Binding& b,const Depth& r) const {
     if (!contract(b,r) || !day(b,offline::read(r.TradingDay)) || r.BidVolume1<=0 ||

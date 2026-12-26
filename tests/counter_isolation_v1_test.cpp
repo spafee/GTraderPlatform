@@ -50,14 +50,14 @@ struct Sink final:IReportSink {
 // client, venue order and execution IDs. Only their bindings distinguish them.
 int main() {
   Sink a,b,c;
-  OfflineGatewayV1<IbkrProtocol> ib(distinct(IbkrFixture::binding(),10),a,1,1);
-  OfflineGatewayV1<CqgProtocol> cq(distinct(CqgFixture::binding(),11),b,1,1);
+  OfflineGatewayV1<IbkrProtocol> ib(distinct(IbkrFixture::binding(),10),a,1,1,4);
+  OfflineGatewayV1<CqgProtocol> cq(distinct(CqgFixture::binding(),11),b,1,1,4);
   auto binding=distinct(IbkrFixture::binding(),12);
   binding.vendor=Vendor::Fix;
   binding.broker=Id("EX");
   binding.user=Id("TRADER");
   binding.cash_account=binding.investor=Id("A");
-  OfflineGatewayV1<FixProtocol> fx(binding,c,1,1);
+  OfflineGatewayV1<FixProtocol> fx(binding,c,1,1,4);
   a.scope=ib.binding().scope;
   b.scope=cq.binding().scope;
   c.scope=fx.binding().scope;
@@ -70,6 +70,7 @@ int main() {
     const auto& s=port->binding().scope;
     assert(port->activate({s,7,11,1000*s.account_id,true}));
     auto command=CqgFixture::command();
+    command.ticket=port->identify(command.ticket.order);
     command.command.plan.account_id=s.account_id;
     command.command.plan.expected_venue_session_id=s.venue_session_id;
     command.command.event_id+=s.account_id;

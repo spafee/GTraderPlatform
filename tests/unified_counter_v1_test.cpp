@@ -55,7 +55,7 @@ struct Sink final:IReportSink {
     assert(count<reports.size());
     const auto n=r.ticket.order-900;
     const auto input=submit(n);
-    assert((n==1 || n==2) && r.ticket==input.ticket && r.scope==binding().scope);
+    assert((n==1 || n==2) && r.ticket.issuer && r.ticket.order==input.ticket.order && r.ticket.segment==input.ticket.segment && r.scope==binding().scope);
     assert(r.reference==input.reference && r.system==working(n).system && r.offset==input.offset);
     assert(r.fact.plan==input.command.plan && r.fact.quote_sequence==n);
     assert(r.fact.source_sequence==2+count && r.fact.event_id==701+count);
@@ -65,9 +65,14 @@ struct Sink final:IReportSink {
 };
 struct Fixture {
   Sink sink;
-  OfflineGatewayV1<Protocol> gateway{binding(),sink,2,2};
+  OfflineGatewayV1<Protocol> gateway{binding(),sink,2,2,8};
   ICounterGateway& port=gateway;
   Permit grant{binding().scope,7,11,701,true};
+  Submit bound(U n) {
+    auto s=submit(n);
+    s.ticket=port.identify(s.ticket.order);
+    return s;
+  }
   void login() {
     assert(port.stage()==Stage::Offline && port.connect(11));
     assert(port.stage()==Stage::Connecting && gateway.login(11,true));
@@ -79,7 +84,7 @@ struct Fixture {
   }
   void two() {
     ready();
-    assert(port.submit(submit(1)) && port.submit(submit(2)));
+    assert(port.submit(bound(1)) && port.submit(bound(2)));
     assert(gateway.order(11,working(1))==Outcome::Applied);
     assert(gateway.order(11,working(1))==Outcome::Duplicate);
     assert(gateway.order(11,working(2))==Outcome::Applied);
@@ -108,7 +113,7 @@ void admission() {
   assert(stale_login.port.connect(11) && !stale_login.gateway.login(10,true));
   Fixture f;
   f.login();
-  assert(!f.port.submit(submit(1)));
+  assert(!f.port.submit(f.bound(1)));
   Fixture stale;
   stale.login();
   ++stale.grant.scope.epoch;
@@ -119,23 +124,23 @@ void admission() {
   assert(!shared.port.activate(shared.grant));
   Fixture revoked;
   revoked.ready();
-  assert(revoked.port.submit(submit(1)));
+  assert(revoked.port.submit(revoked.bound(1)));
   revoked.port.disconnect();
   assert(!revoked.port.latest() && revoked.port.connect(12) && revoked.gateway.login(12,true));
   revoked.grant.connection=12;
   assert(revoked.port.stage()==Stage::ReadOnly && !revoked.port.activate(revoked.grant));
-  assert(!revoked.port.submit(submit(2)) && !revoked.sink.count);
+  assert(!revoked.port.submit(revoked.bound(2)) && !revoked.sink.count);
   for (auto offset:{Offset::Unknown,Offset::Close,Offset::CloseToday,Offset::CloseYesterday,Offset::Net}) {
     Fixture close;
     close.ready();
-    auto command=submit(1);
+    auto command=close.bound(1);
     command.offset=offset;
     assert(!close.port.submit(command));
   }
   Fixture duplicate;
   duplicate.ready();
-  assert(duplicate.port.submit(submit(1)));
-  auto clash=submit(2);
+  assert(duplicate.port.submit(duplicate.bound(1)));
+  auto clash=duplicate.bound(2);
   clash.reference=submit(1).reference;
   assert(!duplicate.port.submit(clash));
 }
@@ -208,7 +213,7 @@ void interleaved() {
   assert(f.gateway.trade(11,fill(2,"0002",4))==Outcome::Applied);
   assert(f.gateway.trade(11,fill(2,"0002",4))==Outcome::Duplicate);
   assert(f.gateway.trade(11,fill(1,"0001"))==Outcome::Applied);
-  const auto a=submit(1);
+  const auto a=f.bound(1);
   Cancel c{a.ticket,{0,Kind::CancelRequest,a.command.plan,1,0,801,0,801}};
   assert(f.port.cancel(c));
   auto cancelled=working(1);
@@ -225,14 +230,14 @@ void interleaved() {
 void halted() {
   Fixture f;
   f.ready();
-  assert(f.port.submit(submit(1)) && f.gateway.order(11,working(1))==Outcome::Applied);
+  assert(f.port.submit(f.bound(1)) && f.gateway.order(11,working(1))==Outcome::Applied);
   Request r{Query::Instrument,11,1};
   auto i=binding().reference.instrument;
   Instrument halt{i.price_tick,i.contract_multiplier,false,0};
   assert(f.port.query(r) && f.gateway.page({r,true,0},&halt));
-  assert(!f.port.submit(submit(2)));
+  assert(!f.port.submit(f.bound(2)));
   assert(f.gateway.trade(11,fill(1,"01"))==Outcome::Applied);
-  auto a=submit(1);
+  auto a=f.bound(1);
   Cancel c{a.ticket,{0,Kind::CancelRequest,a.command.plan,1,0,801,0,801}};
   assert(f.port.cancel(c));
   auto pending=working(1);
@@ -282,11 +287,11 @@ void conflicts() {
   }
   Fixture failed;
   failed.ready();
-  assert(failed.port.submit(submit(1)));
+  assert(failed.port.submit(failed.bound(1)));
   failed.sink.reject=true;
   assert(failed.gateway.order(11,working(1))==Outcome::Frozen);
   failed.sink.reject=false;
-  assert(failed.port.stage()==Stage::Frozen && !failed.port.submit(submit(2)));
+  assert(failed.port.stage()==Stage::Frozen && !failed.port.submit(failed.bound(2)));
   assert(failed.gateway.order(11,working(1))==Outcome::Frozen && !failed.sink.count);
 }
 }

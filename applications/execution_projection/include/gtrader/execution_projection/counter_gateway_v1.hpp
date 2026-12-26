@@ -9,6 +9,8 @@ struct ISessionGateway {
   virtual ~ISessionGateway()=default;
   virtual const Binding& binding() const=0;
   virtual Stage stage() const=0;
+  virtual Ticket identify(U order) const=0;
+  virtual Restriction restriction() const=0;
   virtual bool connect(U connection)=0;
   virtual void disconnect()=0;
   virtual bool activate(const Permit&)=0;

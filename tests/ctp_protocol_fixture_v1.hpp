@@ -170,7 +170,60 @@ struct CtpFixture {
     assert(p.action.OrderActionRef>0 && p.action.FrontID==3 && p.action.SessionID==4 &&
            offline::read(p.action.OrderSysID)==sys && p.action.ActionFlag==THOST_FTDC_AF_Delete);
   }
+  static void action_errors() {
+    Protocol p;
+    const auto b=binding();
+    assert(p.login(b,login()));
+    NativeActionMapV1 ids(b,11,2);
+    Submit s{{7,902},{0,MemoryRouteKindV1::Submit,
+      {602,101,1,10,902,1,802,7,99,4,501,Side::Buy,100,31},1,0,602,0,0,4},
+      Id("000001"),Offset::Open};
+    assert(p.insert(b,s));
+    auto submitted=p.input;
+    assert(submitted.RequestID>0 && !ids.record(10,submitted.RequestID,p.outgoing_action));
+    assert(ids.record(11,submitted.RequestID,p.outgoing_action));
+    auto immediate=p.outgoing_action.failure(11,-2);
+    assert(immediate && immediate->request_id==602 && immediate->error==-2);
+    auto o=p.decode(b,order("000001"," 001",State::Working,0));
+    Cancel c{{7,902},{0,MemoryRouteKindV1::CancelRequest,s.command.plan,1,0,801,0,801}};
+    assert(o && p.withdraw(b,c,*o));
+    const auto& action=p.action;
+    assert(action.RequestID!=submitted.RequestID && ids.record(11,action.RequestID,p.outgoing_action));
+    CThostFtdcRspInfoField info{};
+    assert(!Protocol::action_error(ids,11,&submitted,&info,submitted.RequestID));
+    info.ErrorID=35;
+    // The second call must not erase the first request. OnRsp and OnErrRtn
+    // report the same underlying error using different native structures.
+    auto insert=Protocol::action_error(ids,11,&submitted,&info,submitted.RequestID);
+    assert(insert && insert->kind==MemoryRouteKindV1::Submit && insert->request_id==602 &&
+           insert->account==b.investor && insert->reference==s.reference &&
+           insert->scope==b.scope && insert->connection==11 && insert->error==35);
+    assert(Protocol::action_error(ids,11,&submitted,&info)==insert);
+    assert(!Protocol::action_error(ids,11,&submitted,nullptr));
+    assert(!Protocol::action_error(ids,12,&submitted,&info));
+    assert(!Protocol::action_error(ids,11,&submitted,&info,action.RequestID));
+    set(submitted.InvestorID,"other");
+    assert(!Protocol::action_error(ids,11,&submitted,&info));
+    auto rejected=Protocol::action_error(ids,11,&action,&info,action.RequestID);
+    assert(rejected && rejected->kind==MemoryRouteKindV1::CancelRequest &&
+           rejected->request_id==801 && rejected->reference==s.reference);
+    const CThostFtdcInputOrderActionField* absent=nullptr;
+    assert(Protocol::action_error(ids,11,absent,&info,action.RequestID)==rejected);
+    assert(!Protocol::action_error(ids,11,absent,&info,submitted.RequestID));
+    CThostFtdcOrderActionField err{};
+    contract(err);
+    set(err.BrokerID,"9999"); set(err.UserID,"user"); set(err.InvestorID,"invest");
+    set(err.OrderRef,"000001"); set(err.OrderSysID," 001");
+    err.ActionFlag=action.ActionFlag;
+    err.OrderActionRef=action.OrderActionRef;
+    err.FrontID=action.FrontID; err.SessionID=action.SessionID;
+    err.RequestID=action.RequestID;
+    assert(Protocol::action_error(ids,11,&err,&info)==rejected);
+    ++err.SessionID;
+    assert(!Protocol::action_error(ids,11,&err,&info));
+  }
   static void check_protocol() {
+    action_errors();
     Protocol p;
     auto b=binding();
     auto l=login();

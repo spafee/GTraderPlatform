@@ -24,7 +24,7 @@ struct Scenario final:IReportSink {
       {{1,1,"USD",2},{2,1,"America/Chicago"},{1,10,300,1},
        {7,99,1,1,2,{25,2},{1,0},{50,0}}},
       Id("B"),Id("U"),Id("A"),Id("A"),Id("XCME"),Id("ES"),Id("ESZ4"),{}};
-  OfflineGatewayV1<P> g{b,*this,2,4};
+  OfflineGatewayV1<P> g{b,*this,2,4,8};
   bool apply(const Report&) override { std::abort(); }
   Scenario() {
     auto logon=frame("A",4,{{98,"0"},{108,"30"}});
