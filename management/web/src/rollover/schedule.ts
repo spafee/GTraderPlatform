@@ -1,3 +1,10 @@
+import {
+  completeStatement,
+  matchesTariffs,
+  type Binding,
+  type Tariffs,
+  type DailyStatement,
+} from './ledger'
 export const labels = {
   cutoff: '结算截止',
   roll: '日切',
@@ -37,6 +44,8 @@ export interface Market {
   next: string
 }
 interface Schedule {
+  binding?: Binding
+  rates?: Tariffs
   market: string
   zone: string
   day: string
@@ -46,6 +55,7 @@ interface Schedule {
   reviewer: string
 }
 export interface Version extends Schedule {
+  next: string
   base: string
   scope: keyof typeof scopes
   enabled: boolean
@@ -66,6 +76,10 @@ export interface Run extends Schedule {
   planReviewer: string
   settler: string
   evidence: string
+  statement?: DailyStatement
+  activeVersion?: string
+  available?: string
+  ownerAt?: string
 }
 export interface Snapshot {
   markets: Market[]
@@ -143,7 +157,8 @@ export function allowed(run: Run, action: Action, access: Access) {
   if (!access.connected || !access.username) return false
   const frozen = points.some((key) => run.steps[key] === 'frozen')
   if (action === 'resolve') return frozen && access.execute
-  const settled = run.steps.settle === 'done' && !!run.evidence
+  if (!matchesTariffs(run.binding, run.day, run.rates, run.next)) return false
+  const settled = completeStatement(run.statement) && run.steps.settle === 'done' && !!run.evidence
   if (action === 'approve') {
     return (
       settled &&

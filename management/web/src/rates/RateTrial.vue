@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { reactive, shallowRef, watch } from 'vue'
 import { api, errorText } from '../api'
-import { labels, choices, title, conditions, type Rule } from './model'
+import { labels, choices, title, conditions, price, tierPeriods, type Rule } from './model'
 const props = defineProps<{ account: string }>()
 const emit = defineEmits<{ close: [] }>()
 interface Source {
@@ -11,8 +11,13 @@ interface Source {
   fixed: string
   amount: string
   tier: number
+  tierLots?: number
 }
 interface Quote {
+  exchangeCost?: string
+  companyIncome?: string
+  discountAmount?: string
+  rebateAmount?: string
   amount?: string
   missing?: string
   floor?: Source
@@ -37,6 +42,8 @@ const form = reactive({
   day: '',
   price: '',
   lots: 1,
+  priorDayLots: '' as number | '',
+  priorMonthLots: '' as number | '',
   side: 'long',
   hedge: 'spec',
   holding: 'day',
@@ -61,11 +68,27 @@ watch(form, () => {
 })
 async function calculate() {
   if (busy.value) return
+  for (const n of [form.priorDayLots, form.priorMonthLots]) {
+    if (n !== '' && (!Number.isSafeInteger(n) || n < 0 || n > Number.MAX_SAFE_INTEGER - form.lots)) {
+      error.value = '请核对本笔前累计手数'
+      return
+    }
+  }
+  if (
+    form.priorDayLots !== '' &&
+    form.priorMonthLots !== '' &&
+    form.priorDayLots > form.priorMonthLots
+  ) {
+    error.value = '本笔前的当日累计手数不能高于当月累计手数'
+    return
+  }
   busy.value = true
   result.value = undefined
   error.value = ''
   const payload = {
     ...form,
+    priorDayLots: form.priorDayLots === '' ? undefined : form.priorDayLots,
+    priorMonthLots: form.priorMonthLots === '' ? undefined : form.priorMonthLots,
     pair: form.mode === 'larger' ? form.contract : form.mode === 'spread' ? form.pair : '',
     pairPrice: form.mode === 'single' ? '' : form.pairPrice,
     pairLots: form.mode === 'single' ? 0 : form.mode === 'spread' ? form.lots : form.pairLots,
@@ -116,7 +139,24 @@ async function calculate() {
               >反向手数<input v-model.number="form.pairLots" type="number" min="1" required
             /></label>
           </template>
+          <label
+            >本笔前当日手数<input
+              v-model.number="form.priorDayLots"
+              type="number"
+              min="0"
+              placeholder="日累计阶梯必填"
+          /></label>
+          <label
+            >本笔前当月手数<input
+              v-model.number="form.priorMonthLots"
+              type="number"
+              min="0"
+              placeholder="月累计阶梯必填"
+          /></label>
         </fieldset>
+        <p class="muted">
+          累计手数按账户、合约和交易日统计，跨方向与动作。首次成交请填 0，留空表示未知。
+        </p>
         <p class="muted">
           手动选择调整情景。大边取同合约双向较高保证金，组合按同市场一比一反向两腿名义金额合计计算，手续费只算主腿。
         </p>
@@ -144,9 +184,23 @@ async function calculate() {
             <template v-else>
               <p>
                 {{ choices.side[quote.side] }} · 名义金额 {{ quote.notional }}　{{
-                  i === 2 ? '交易所费用 + 公司加收' : '公司标准与交易所底线取较大值'
+                  i === 2 ? '交易所成本 + 公司净收入' : '公司标准与交易所底线取较大值'
                 }}
               </p>
+              <dl v-if="i === 2" class="net">
+                <div
+                  v-for="(amount, label) in {
+                    交易所成本: quote.exchangeCost,
+                    公司减免: quote.discountAmount,
+                    公司返还: quote.rebateAmount,
+                    公司净收入: quote.companyIncome,
+                  }"
+                  :key="label"
+                >
+                  <dt>{{ label }}</dt>
+                  <dd>{{ amount || '不可用' }}</dd>
+                </div>
+              </dl>
               <template
                 v-for="source in [quote.floor, quote.company]"
                 :key="source?.batch + String(source?.rule.scope)"
@@ -154,14 +208,23 @@ async function calculate() {
                 <p v-if="source">
                   {{ title(source.rule) }} · 申请 #{{ source.batch }} v{{ source.rule.version }} ·
                   {{ conditions(source.rule) }}<br />
-                  {{ source.percent }}% + {{ source.fixed }} /{{
-                    source.rule.mode === 'spread' ? '组' : '手'
-                  }}<span v-if="source.tier"> · 满 {{ source.tier }} 手档</span>
-                  <span v-if="i === 2">
-                    · 最低 {{ source.rule.minimum }} · 减免 {{ source.rule.discount }}% · 返还
-                    {{ source.rule.rebate }}%</span
+                  {{ price({ ...source.rule, percent: source.percent, fixed: source.fixed }) }}
+                  <span v-if="source.rule.tiers?.length">
+                    · {{ tierPeriods[source.rule.tierBasis || 'fill'] }}
+                    {{ source.tierLots ?? '不可用' }} 手 ·
+                    {{ source.tier ? '满 ' + source.tier + ' 手档' : '基础档' }}</span
                   >
-                  　<strong>{{ source.amount }} {{ result.currency }}</strong>
+                  <span
+                    v-if="
+                      i === 2 && source.rule.scope !== 'exchange' && source.rule.pricing !== 'follow'
+                    "
+                  >
+                    · 减免 {{ source.rule.discount }}% · 返还 {{ source.rule.rebate }}%</span
+                  >
+                  　<strong
+                    >{{ i === 2 && source.rule.scope !== 'exchange' ? '净收入 ' : ''
+                    }}{{ source.amount }} {{ result.currency }}</strong
+                  >
                 </p>
               </template>
             </template>
@@ -175,6 +238,30 @@ async function calculate() {
   </el-dialog>
 </template>
 <style scoped>
+.net {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+  background: var(--paper);
+  padding: 10px;
+  border-radius: 6px;
+}
+.net dt {
+  color: var(--muted);
+}
+.net dd {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  text-align: right;
+}
+@media (max-width: 520px) {
+  .net {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 fieldset {
   margin: 0;
   padding: 0;

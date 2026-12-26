@@ -110,7 +110,7 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 			}
 		}()
 	}
-	_, err = fmt.Fprintln(p.input, q.Action, q.Market, compact(q.Day), compact(q.Next), q.Version)
+	_, err = fmt.Fprintln(p.input, q.Action, q.Market, compact(q.Day), compact(q.Next), q.Version, q.Current.Token(), q.Following.Token())
 	if err != nil {
 		return r, err
 	}
@@ -128,8 +128,8 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 		return r, err
 	}
 	r = marketwire.Receipt{Key: q.Key, ActiveDay: active.Format(time.DateOnly), Fills: f[6], Generation: f[7], Code: f[8], At: time.Now().UTC()}
-	if len(f) == 10 {
-		r.Evidence = f[9]
+	if r.Code == "applied" && (len(f) != 10 || !r.DecodeControl(f[9])) {
+		return r, errors.New("unmatched rate versions or invalid balance")
 	}
 	return r, writeReceipt(dir, r)
 }
@@ -137,7 +137,7 @@ func (b *bridge) handle(c net.Conn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	var q marketwire.Request
-	if json.NewDecoder(io.LimitReader(c, 2048)).Decode(&q) != nil || !q.Valid() {
+	if json.NewDecoder(io.LimitReader(c, 16384)).Decode(&q) != nil || !q.Valid() {
 		return
 	}
 	r, err := b.execute(q)

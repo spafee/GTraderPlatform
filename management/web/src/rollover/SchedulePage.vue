@@ -3,6 +3,7 @@ import { computed, shallowRef, watch } from 'vue'
 import { CalendarPlus, RefreshCw } from '@lucide/vue'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
+import { matchesTariffs } from './ledger'
 import {
   canReview,
   display,
@@ -26,6 +27,7 @@ const dialog = shallowRef<Dialog>()
 const chosen = shallowRef('')
 const page = shallowRef(1)
 watch(market, () => {
+  dialog.value = undefined
   chosen.value = ''
   page.value = 1
 })
@@ -45,6 +47,9 @@ const valid = computed(() => {
 })
 const versions = computed(() => data.value?.versions ?? [])
 const runs = computed(() => data.value?.runs ?? [])
+const existingBinding = computed(
+  () => runs.value.find((run) => run.binding && run.steps.cutoff !== 'waiting')?.binding,
+)
 const current = computed(() => runs.value.find((run) => run.id === chosen.value) ?? runs.value[0])
 const access = computed(() => ({
   username: session.user?.username ?? '',
@@ -117,11 +122,21 @@ defineExpose({ reload })
             <dd>{{ display(plan.plan[key]) }}</dd>
           </div>
         </dl>
+        <p v-if="plan?.enabled" class="note binding" :class="{ warn: !plan.binding }">
+          <template v-if="plan.binding"
+            >计划绑定　{{ plan.binding.account }} · {{ plan.binding.contract }}　
+            <span v-if="matchesTariffs(plan.binding, plan.day, plan.rates, plan.next)"
+              >已审批费率版本 {{ plan.rates.current.version }}</span
+            >
+            <span v-else class="warn">缺少已审批的费率快照</span>
+          </template>
+          <template v-else>仅保存时点。需绑定账户、合约和已审批费率才可执行。</template>
+        </p>
         <p v-if="data.warning" class="note warn" role="status">{{ data.warning }}</p>
         <p class="note" :class="{ warn: !data.connected }">
           {{
             data.connected
-              ? '仅限离线模拟，已启动的批次沿用原计划。'
+              ? '仅限单合约离线模拟。已启动批次沿用原计划，交易端实际版本见批次回执。'
               : '当前仅可维护计划，暂无模拟执行连接。'
           }}
         </p>
@@ -147,6 +162,7 @@ defineExpose({ reload })
         </div>
         <ScheduleRun
           v-if="current"
+          :key="current.id"
           :run="current"
           :access="access"
           @action="dialog = { kind: 'run', item: current, action: $event }"
@@ -166,6 +182,7 @@ defineExpose({ reload })
               <tr>
                 <th>版本</th>
                 <th>适用日期</th>
+                <th>账户 / 合约</th>
                 <th>状态</th>
                 <th v-for="key in points" :key="key">{{ labels[key] }}</th>
                 <th>申请人</th>
@@ -178,6 +195,15 @@ defineExpose({ reload })
                 <td class="code">#{{ item.id }}</td>
                 <td>
                   {{ scopes[item.scope] }} · {{ item.day }}{{ item.scope === 'daily' ? ' 起' : '' }}
+                </td>
+                <td>
+                  {{
+                    item.binding
+                      ? item.binding.account + ' / ' + item.binding.contract
+                      : item.enabled
+                        ? '仅时点'
+                        : '—'
+                  }}
                 </td>
                 <td :class="{ warn: item.state === 'pending', negative: item.state === 'rejected' }">
                   {{ versionStates[item.state] }} ·
@@ -213,6 +239,7 @@ defineExpose({ reload })
         v-if="dialog"
         :dialog="dialog"
         :market="selected"
+        :existing-binding="existingBinding"
         :versions="versions"
         :access="access"
         @close="close"
@@ -267,6 +294,9 @@ select {
   padding: 0 var(--pad) 12px;
   color: var(--muted);
   font-size: 12px;
+}
+.binding {
+  color: var(--text);
 }
 .basis + .note {
   padding-top: 10px;

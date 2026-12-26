@@ -19,6 +19,45 @@ class RollingAccountsV1 final {
   using Side=contracts::Side;
 public:
   struct Mark { contracts::InstrumentV1 instrument; I price_ticks; };
+  // The simulator has a single one-lot stream per market and contract.
+  // All currency values here are integer minor units. Missing close rates
+  // forbid those actions. Zero, in contrast, is a valid approved fee.
+  struct Tariff {
+    U version{},account{},day{},fill_ticks{},risk_margin{},open_fee{};
+    std::optional<U> close_today{},close_yesterday{};
+    [[nodiscard]] U reserve_fee() const noexcept {
+      return std::max({open_fee,close_today.value_or(0),close_yesterday.value_or(0)});
+    }
+    [[nodiscard]] bool valid() const noexcept {
+      return version && account && day && fill_ticks>1 && fill_ticks<INT64_MAX && risk_margin &&
+          risk_margin<=INT64_MAX && reserve_fee()<=INT64_MAX-risk_margin;
+    }
+    bool operator==(const Tariff&) const=default;
+  };
+  enum class Rounding { HalfUp,HalfEven,Truncate };
+  struct DayEnd {
+    Tariff tariff;
+    U numerator{},denominator{}; // Exact per-lot settlement margin in minor units.
+    Rounding rounding{};
+    [[nodiscard]] std::optional<I> margin(U lots) const noexcept {
+      if (!numerator || !denominator) return {};
+      const auto product=__uint128_t(numerator)*lots;
+      auto amount=product/denominator;
+      const auto twice=2*(product%denominator);
+      if (rounding!=Rounding::Truncate &&
+          (twice>denominator || (twice==denominator &&
+          (rounding==Rounding::HalfUp || (amount&1))))) ++amount;
+      if (amount>INT64_MAX) return {};
+      return I(amount);
+    }
+  };
+  struct Statement {
+    U day{},version{},opened{},close_today{},close_yesterday{};
+    I opening{},prior_lots{},prior_ticks{},position{},mark_ticks{},closed_pnl{},mtm_pnl{},
+        commission{},used_margin{},balance{},available{};
+    bool operator==(const Statement&) const=default;
+  };
+  [[nodiscard]] const std::optional<Statement>& statement() const noexcept { return statement_; }
   struct Account {
     I opening_balance{},realized{},unrealized{},commission{},used_margin{},
         frozen_margin{},frozen_commission{},balance{},equity{},available{};
@@ -43,23 +82,35 @@ public:
   // Call only after explicit finality, including closure of corrections.
   // Rebuild from a preceding checkpoint for any restatement.
   [[nodiscard]] bool apply(const Replay::Projection& p,std::span<const Mark> marks) {
-    return !provisional_ && append(p,marks,false);
+    return !statement_ && !provisional_ && append(p,marks,false);
   }
   // Caller proves the cross-batch ordering. Index pairs are zero-based and
   // include reversed lines. Check coverage and per-source ordering in O(cuts)
   // cursor space, without duplicating the execution histories.
   [[nodiscard]] bool apply_ordered(std::span<const Replay::Projection* const> cuts,
       std::span<const Mark> marks,std::span<const std::pair<U,U>> line_order) {
-    return !provisional_ && append_many(cuts,marks,false,line_order);
+    return !statement_ && !provisional_ && append_many(cuts,marks,false,line_order);
+  }
+  // A daily cut is distinct from an arbitrary intermediate projection. The
+  // owner supplies every segment since the last approved cutoff in order,
+  // including any post-cutoff tail still carrying the previous venue date.
+  [[nodiscard]] bool settle_day(std::span<const Replay::Projection* const> cuts,
+      std::span<const Mark> marks,std::span<const std::pair<U,U>> line_order,
+      const DayEnd& end) {
+    if (provisional_ || !end.tariff.valid() || marks.size()!=1 || cuts.empty() ||
+        !cuts.back() || !cuts.back()->cut ||
+        cuts.back()->cut->trading_day!=end.tariff.day ||
+        (day_ && (!statement_ || end.tariff.day<=day_))) return false;
+    return append_many(cuts,marks,false,line_order,&end);
   }
   // Use on a copy. Disjoint provisional batches accumulate reservations.
   // Discard that copy and replay from final state on any update or release.
   [[nodiscard]] bool preview(const Replay::Projection& p,std::span<const Mark> marks) {
-    return append(p,marks,true);
+    return !statement_ && append(p,marks,true);
   }
 
 private:
-  struct Layer { I price; U lots; };
+  struct Layer { I price; U lots; U opened_on{}; };
   struct Position {
     contracts::InstrumentV1 instrument;
     Side side{};
@@ -72,6 +123,7 @@ private:
   runtime::ReplayScopeV1 scope_{};
   U day_{},layers_{},limit_;
   bool provisional_{};
+  std::optional<Statement> statement_;
 
   static bool add(I& value,I delta) {
     if ((delta>0 && value>INT64_MAX-delta) || (delta<0 && value<INT64_MIN-delta))
@@ -92,7 +144,7 @@ private:
         add(total,diff<0 ? -I(*amount) : I(*amount));
   }
 
-  bool fill(const Key& key,const Mark& mark,Side side,I price,U lots) {
+  bool fill(const Key& key,const Mark& mark,Side side,I price,U lots,const DayEnd* end) {
     const U id=std::get<0>(key);
     auto& account=cash_.at(id);
     const auto& currency=currencies_.at(id);
@@ -104,6 +156,12 @@ private:
       auto& first=pos.fifo.front();
       const U n=std::min(lots,first.lots);
       if (!pnl(account.realized,pos,currency,first.price,price,n)) return false;
+      if (end) {
+        const bool today=first.opened_on==end->tariff.day;
+        const auto& rate=today?end->tariff.close_today:end->tariff.close_yesterday;
+        if (!rate || !charge(account.commission,n,*rate)) return false;
+        (today?statement_->close_today:statement_->close_yesterday)+=n;
+      }
       account.closed_lots+=n; // bounded by cumulative opens
       lots-=n;
       first.lots-=n;
@@ -114,13 +172,19 @@ private:
     }
     if (lots) {
       if (lots>UINT64_MAX-account.opened_lots) return false;
+      if (end) {
+        if (!charge(account.commission,lots,end->tariff.open_fee)) return false;
+        statement_->opened+=lots;
+      }
       account.opened_lots+=lots;
       pos.side=side;
       pos.instrument=mark.instrument;
-      if (!pos.fifo.empty() && pos.fifo.back().price==price) pos.fifo.back().lots+=lots;
+      const U opened_on=end?end->tariff.day:0;
+      if (!pos.fifo.empty() && pos.fifo.back().price==price &&
+          pos.fifo.back().opened_on==opened_on) pos.fifo.back().lots+=lots;
       else {
         if (layers_==limit_) return false;
-        pos.fifo.push_back({price,lots});
+        pos.fifo.push_back({price,lots,opened_on});
         ++layers_;
       }
     } else if (pos.fifo.empty()) positions_.erase(key);
@@ -135,17 +199,32 @@ private:
   }
   using Order=std::optional<std::span<const std::pair<U,U>>>;
   bool append_many(std::span<const Replay::Projection* const> cuts,
-      std::span<const Mark> marks,bool preview,Order order) try {
+      std::span<const Mark> marks,bool preview,Order order,const DayEnd* end=nullptr) try {
     if (runtime::HotPathIoScopeV1::active() || cuts.empty()) return false;
     auto next=*this;
-    if (!next.calculate(cuts,marks,preview,order)) return false;
+    if (end) {
+      const auto& t=end->tariff;
+      Statement next_day{};
+      next_day.day=t.day;
+      next_day.version=t.version;
+      next_day.mark_ticks=marks.front().price_ticks;
+      if (statement_) {
+        next_day.prior_ticks=statement_->mark_ticks;
+        next_day.prior_lots=statement_->position;
+        auto& x=next.cash_.at(t.account);
+        x.opening_balance=x.balance;
+        x.realized=x.commission=0;
+      }
+      next.statement_=next_day;
+    }
+    if (!next.calculate(cuts,marks,preview,order,end)) return false;
     *this=std::move(next);
     return true;
-  } catch (const std::bad_alloc&) { return false; }
+  } catch (const std::exception&) { return false; }
 
   using Counts=std::map<U,U>;
   using Terms=std::map<U,const Replay::Funding*>;
-  bool stage(const Replay::JointHandoff& cut,bool preview,Counts& remaining,Terms& rates) {
+  bool stage(const Replay::JointHandoff& cut,bool preview,Counts& remaining,Terms& rates,const DayEnd* end) {
     const auto group=cut.origin.cut.scope;
     if (!group.valid() || cut.origin.cut.first_loss || !cut.trading_day ||
         cut.trading_day<day_ || group.generation<=scope_.generation ||
@@ -170,7 +249,10 @@ private:
       if (!cash_.contains(t.account) || currencies_.at(t.account)!=t.currency) return false;
       auto& x=cash_.at(t.account);
       x.unrealized=x.used_margin=0;
-      if (!charge(x.commission,c.filled_lots,t.fee_per_lot) ||
+      if (end && (cut.accounts.size()!=1 || t.account!=end->tariff.account ||
+          t.margin_per_lot!=end->tariff.risk_margin || t.fee_per_lot!=end->tariff.reserve_fee()))
+        return false;
+      if ((!end && !charge(x.commission,c.filled_lots,t.fee_per_lot)) ||
           !charge(x.frozen_margin,c.working_lots,t.margin_per_lot) ||
           !charge(x.frozen_commission,c.working_lots,t.fee_per_lot)) return false;
     }
@@ -181,7 +263,7 @@ private:
   }
 
   bool calculate(std::span<const Replay::Projection* const> cuts,
-      std::span<const Mark> marks,bool preview,Order order) {
+      std::span<const Mark> marks,bool preview,Order order,const DayEnd* end) {
     std::map<std::pair<U,U>,const Mark*> prices;
     for (const auto& m:marks) {
       const auto& i=m.instrument;
@@ -194,7 +276,7 @@ private:
     for (U i=0;i<cuts.size();++i) {
       if (!cuts[i] || !cuts[i]->cut ||
           cuts[i]->cut->consumer!=cuts.front()->cut->consumer ||
-          !stage(*cuts[i]->cut,preview,sources[i].remaining,rates)) return false;
+          !stage(*cuts[i]->cut,preview,sources[i].remaining,rates,end)) return false;
     }
     // Replay already validated correction targets and reconciled each order.
     // A reverse has no price and consumes neither commission nor inventory.
@@ -210,10 +292,12 @@ private:
           line.effective_lots>count->second ||
           bool(line.effective_lots)!=line.effective_price_ticks.has_value()) return false;
       if (!line.effective_lots) return true;
+      if (end && (U(*line.effective_price_ticks)!=end->tariff.fill_ticks || line.effective_lots!=1))
+        return false;
       count->second-=line.effective_lots;
       const auto at=prices.find({f.venue_id,f.instrument_id});
       if (at==prices.end() || !fill({f.account_id,f.venue_id,f.instrument_id},
-          *at->second,f.side,*line.effective_price_ticks,line.effective_lots)) return false;
+          *at->second,f.side,*line.effective_price_ticks,line.effective_lots,end)) return false;
       return true;
     };
     if (order) {
@@ -226,17 +310,40 @@ private:
       if (sources[i].cursor!=cuts[i]->cut->lines.size()) return false;
       for (const auto& entry:sources[i].remaining) if (entry.second) return false;
     }
-    for (const auto& [key,pos]:positions_) {
+    for (auto& [key,pos]:positions_) {
       const auto [id,venue,instrument]=key;
       const auto at=prices.find({venue,instrument});
       if (at==prices.end() || pos.instrument!=at->second->instrument) return false;
-      for (const auto& layer:pos.fifo)
+      for (auto& layer:pos.fifo) {
         if (!pnl(cash_.at(id).unrealized,pos,currencies_.at(id),layer.price,
                  at->second->price_ticks,layer.lots)) return false;
+        if (end) layer.price=at->second->price_ticks;
+      }
+      // All surviving lots now have one common cost. Keep one layer for
+      // tomorrow, including when today's opening price equalled yesterday's mark.
+      if (end) while (pos.fifo.size()>1) {
+        pos.fifo.front().lots+=pos.fifo.back().lots;
+        pos.fifo.pop_back();
+        --layers_;
+      }
     }
     for (const auto& [id,t]:rates) {
       auto& x=cash_.at(id);
-      if (!charge(x.used_margin,x.opened_lots-x.closed_lots,t->margin_per_lot)) return false;
+      if (end) {
+        const auto margin=end->margin(x.opened_lots-x.closed_lots);
+        auto& row=*statement_;
+        const auto& instrument=marks.front().instrument;
+        const auto net=position(id,instrument.venue_id,instrument.instrument_id);
+        if (!net || !margin) return false;
+        row.position=*net;
+        row.opening=x.opening_balance;
+        row.closed_pnl=x.realized;
+        row.mtm_pnl=x.unrealized;
+        row.commission=x.commission;
+        row.used_margin=x.used_margin=*margin;
+        if (!add(x.realized,x.unrealized)) return false;
+        x.unrealized=0;
+      } else if (!charge(x.used_margin,x.opened_lots-x.closed_lots,t->margin_per_lot)) return false;
       x.balance=x.opening_balance;
       if (!add(x.balance,x.realized) || !add(x.balance,-x.commission)) return false;
       x.equity=x.balance;
@@ -244,6 +351,10 @@ private:
       x.available=x.equity;
       if (!add(x.available,-x.used_margin) || !add(x.available,-x.frozen_margin) ||
           !add(x.available,-x.frozen_commission)) return false;
+      if (end) {
+        statement_->balance=x.balance;
+        statement_->available=x.available;
+      }
     }
     provisional_=preview;
     return true;

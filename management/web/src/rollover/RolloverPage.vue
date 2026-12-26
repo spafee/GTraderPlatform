@@ -34,6 +34,7 @@ const current = shallowRef(1)
 const dialog = shallowRef<Dialog>()
 const samples = shallowRef<string[]>([])
 const scheduled = computed(() => !focus.value && route.query.schedule === '1')
+const canViewSchedule = computed(() => session.can('rates.read'))
 const schedulePage = shallowRef<InstanceType<typeof SchedulePage>>()
 const url = computed(() =>
   scheduled.value
@@ -102,13 +103,21 @@ function reviewable(item: Plan) {
       >日期与开账</router-link
     >
     <router-link
+      v-if="canViewSchedule"
       to="/rollover?schedule=1"
       :aria-current="scheduled ? 'page' : 'false'"
       :class="['btn', { primary: scheduled }]"
       >分市场调度</router-link
     >
   </nav>
-  <SchedulePage v-if="scheduled" ref="schedulePage" :initial-market="market.replace(/^sample:/, '')" />
+  <p v-if="scheduled && !canViewSchedule" class="panel empty" role="alert">
+    查看分市场调度需要费率读取权限。可返回「日期与开账」核对交易日。
+  </p>
+  <SchedulePage
+    v-else-if="scheduled"
+    ref="schedulePage"
+    :initial-market="market.replace(/^sample:/, '')"
+  />
   <div v-else class="stack rolls">
     <section class="panel">
       <div class="phead">

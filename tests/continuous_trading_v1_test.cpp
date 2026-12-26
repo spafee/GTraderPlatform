@@ -105,6 +105,55 @@ static void exercise(const Path& path) {
   assert(!m.failed_writers && !m.free_segments && !m.draining && m.free_bytes &&
          m.alarm==S::Alarm::Exhausted);
 }
+// Daily terms switch without heap work or storage access. A late fill
+// still consumes its own original reservation after the cutoff.
+static void versioned(const Path& path) {
+  test::MemoryFixture fixture;
+  Config c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      fixture.strategy,fixture.reference,902,1,802,602,4,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=2;
+  p.strategy.threshold_ticks=99;
+  p.strategy.lots=1;
+  c.active_slots=4;
+  c.partitions.push_back(p);
+  MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,p.reference.currency,250,100,5};
+  S::Tariff first{301,10,20241128,99,100,2,5,3};
+  S::Tariff second{302,10,20241129,98,130,4,7,6};
+  auto session=S::start_daily(c,grant(c,1,90),{3,1<<25,18,10},terms,first,path/"versioned");
+  S::Handle a{},b{},denied{};
+  Fact x{},y{};
+  assert(session && session->quote(0,quote(c,105),105,105,a)==B::Reserved);
+  assert(session->submit(a,106,x)==B::Submitted);
+  auto tail=S::successor(c,20241128).value();
+  tail.price.price_ticks=tail.partitions.front().strategy.threshold_ticks=98;
+  auto prepared=S::prepare(tail,grant(tail,2,110),path/"versioned-next");
+  assert(prepared && session->arm(*prepared,&second));
+  auto q=quote(tail,114);
+  --q.ask_ticks;
+  --q.bid_ticks;
+  Fact old_fill{0,MemoryRouteKindV1::Fill,x.plan,1,2,701,501,0,1,99};
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(session->quote(0,q,114,114,b)==B::Reserved);
+    assert(session->submit(b,115,y)==B::Submitted);
+    assert(session->exposure(10)->available==8 && session->exposure(10)->held==2);
+    assert(session->report(a,p.scope,old_fill,116)==B::Reported);
+    assert(session->report(a,p.scope,old_fill,117)==B::Replay);
+    const auto risk=session->exposure(10).value();
+    assert(risk.filled==1 && risk.held==1 && risk.commission==5 && risk.used_margin==100 &&
+           risk.frozen_fees==7 && risk.frozen_margin==130 && risk.available==8);
+    ++q.sequence;
+    q.exchange_time_ns+=5;
+    q.receive_time_ns+=5;
+    assert(session->quote(0,q,119,119,denied)==B::Observed && !denied.order);
+    assert(!session->status(0)->isolated);
+  }
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+}
 static void pressure(const Path& dir) {
   test::MemoryFixture f;
   Config c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
@@ -343,6 +392,7 @@ int main() {
   const Path path=mkdtemp(tmp);
   owner_loss(path);
   exercise(path);
+  versioned(path);
   pressure(path);
   backlog(path);
   std::filesystem::remove_all(path);

@@ -74,12 +74,17 @@ public:
   static std::unique_ptr<ContinuousTradingV1> start(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
       runtime::JournalCommitIoV1 io={});
+  // One-account single-contract simulator with versioned per-segment
+  // reservation terms. A daily owner cannot switch back to the flat tariff.
+  using Tariff=RollingAccountsV1::Tariff;
+  static std::unique_ptr<ContinuousTradingV1> start_daily(BusinessGroupConfigV1,Permit,
+      Limits,const Replay::Funding&,const Tariff&,const std::filesystem::path&);
   // Generate non-overlapping identity ranges. A controller must separately
   // approve the resulting source epochs, receiver sessions and time barrier.
   static std::optional<BusinessGroupConfigV1> successor(const BusinessGroupConfigV1&,U day);
   static std::unique_ptr<Prepared> prepare(BusinessGroupConfigV1,Permit,
       const std::filesystem::path&,runtime::JournalCommitIoV1 io={});
-  bool arm(Prepared&);
+  bool arm(Prepared&,const Tariff* tariff=nullptr);
   bool disarm(U now);
   [[nodiscard]] bool advance(U now);
   [[nodiscard]] runtime::QueueStatusV1 poll_quote(U binding,Group::QuoteInbox& inbox,
@@ -165,7 +170,8 @@ public:
   class Retirement;
   [[nodiscard]] std::unique_ptr<Retirement> capture_retirement(U final_through) const;
   [[nodiscard]] static bool prepare_retirement(Retirement&,
-      std::span<const MemorySettlementDeliveryV1* const>,std::span<const RollingAccountsV1::Mark>);
+      std::span<const MemorySettlementDeliveryV1* const>,std::span<const RollingAccountsV1::Mark>,
+      const RollingAccountsV1::DayEnd* daily=nullptr);
   [[nodiscard]] bool publish_retirement(Retirement&);
   // Synchronous convenience for offline, non-serving callers only.
   [[nodiscard]] bool retire(const MemorySettlementDeliveryV1&,U final_through,
@@ -178,11 +184,16 @@ private:
   static std::unique_ptr<ContinuousTradingV1> bootstrap(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
       runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*);
+  struct DailySegment {
+    Tariff tariff;
+    U gross{};
+  };
   struct Segment {
     std::shared_ptr<Group> group;
     Permit permit{};
     std::shared_ptr<std::vector<U>> sequence;
     U sampled_rows{};
+    std::optional<DailySegment> daily{};
   };
   struct Capital {
     Replay::Funding terms;
@@ -225,12 +236,19 @@ private:
 
 class ContinuousTradingV1::Retirement final {
   friend class ContinuousTradingV1;
+public:
+  // A copied value, valid only after preparation and before publication.
+  [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
+    return replacement_ && !published_ ? replacement_->statement() : std::nullopt;
+  }
+private:
   Retirement()=default;
   Retirement(const Retirement&)=delete;
   Retirement& operator=(const Retirement&)=delete;
   struct Part {
     std::weak_ptr<const Group::History> history;
     U rows,fills;
+    std::optional<DailySegment> daily{};
   };
   struct Pin {
     // Keep the segment charged until preparation has released these pins.

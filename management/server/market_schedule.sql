@@ -38,3 +38,32 @@ CREATE TABLE IF NOT EXISTS manager_market_intents (
     started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     response jsonb, PRIMARY KEY(run,step)
 );
+
+-- Plans contain only the amounts visible to the approving operator.
+-- Retain the exact approved rule versions and counter terms separately
+-- from the mutable run so later edits can never reprice a running owner.
+ALTER TABLE manager_market_versions ADD COLUMN IF NOT EXISTS binding jsonb;
+ALTER TABLE manager_market_versions ADD COLUMN IF NOT EXISTS rates jsonb;
+CREATE TABLE IF NOT EXISTS manager_daily_owners(
+ market text PRIMARY KEY, account_id text NOT NULL UNIQUE REFERENCES manager_accounts(id),
+ contract text NOT NULL REFERENCES manager_ops_contract(code)
+);
+CREATE TABLE IF NOT EXISTS manager_daily_terms(
+ run bigint PRIMARY KEY REFERENCES manager_market_runs(id),
+ market text NOT NULL REFERENCES manager_daily_owners(market),
+ day date NOT NULL, following date NOT NULL CHECK(following>day),
+ basis jsonb NOT NULL, UNIQUE(market,day), UNIQUE(market,following)
+);
+CREATE TABLE IF NOT EXISTS manager_daily_closings(
+ run bigint PRIMARY KEY REFERENCES manager_daily_terms(run),
+ market text NOT NULL, day date NOT NULL, account_id text NOT NULL, contract text NOT NULL,
+ currency text NOT NULL, rate_version text NOT NULL, statement jsonb NOT NULL, evidence text NOT NULL,
+ receipt uuid UNIQUE NOT NULL REFERENCES manager_market_intents(nonce),
+ confirmed_at timestamptz NOT NULL, UNIQUE(market,day)
+);
+CREATE OR REPLACE TRIGGER manager_daily_owners_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_daily_owners
+FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_ledger();
+CREATE OR REPLACE TRIGGER manager_daily_terms_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_daily_terms
+FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_ledger();
+CREATE OR REPLACE TRIGGER manager_daily_closings_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_daily_closings
+FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_ledger();

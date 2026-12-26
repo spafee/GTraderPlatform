@@ -2,6 +2,9 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, ApiError, errorText } from '../api'
+import { bindingIssue, matchesTariffs, type Binding, type Tariffs } from './ledger'
+import DailyStatement from './DailyStatement.vue'
+import TariffPanel from './TariffPanel.vue'
 import {
   allowed,
   canReview,
@@ -20,7 +23,13 @@ import {
   type Version,
 } from './schedule'
 
-const props = defineProps<{ dialog: Dialog; market: Market; versions: Version[]; access: Access }>()
+const props = defineProps<{
+  dialog: Dialog
+  market: Market
+  versions: Version[]
+  access: Access
+  existingBinding?: Binding
+}>()
 const emit = defineEmits<{ close: [changed: boolean] }>()
 // Preserve the reviewed market, base version and batch even if a refresh was in flight.
 const { dialog, market, versions } = props
@@ -48,6 +57,19 @@ const pending = computed(() =>
 const source = computed(() => active.value ?? daily)
 const enabled = shallowRef(item?.enabled ?? true)
 const plan = ref(draftOf(item?.plan ?? run?.plan ?? source.value?.plan))
+const preset = computed(() => props.existingBinding ?? source.value?.binding)
+const bound = shallowRef(!!preset.value)
+const binding = ref<Binding>(emptyOrCopy())
+function emptyOrCopy(): Binding {
+  return preset.value ? { ...preset.value } : { account: '', contract: '', fillPrice: '' }
+}
+const preview = shallowRef<Tariffs>()
+const snapshot = computed(() => {
+  const entry = item ?? run
+  if (entry)
+    return matchesTariffs(entry.binding, entry.day, entry.rates, entry.next) ? entry.rates : undefined
+  return preview.value
+})
 const reason = shallowRef('')
 const issue = shallowRef('')
 const busy = shallowRef(false)
@@ -62,6 +84,10 @@ const validation = computed(() => {
   if (!day.value) return '请选择交易日'
   if (pending.value) return '已有同范围计划 #' + pending.value.id + ' 等待复核'
   if (!enabled.value && !active.value?.enabled) return '当前没有可停用的同范围计划'
+  if (enabled.value && bound.value) {
+    const problem = bindingIssue(binding.value)
+    if (problem) return problem
+  }
   return enabled.value ? validate(plan.value) : ''
 })
 const valid = computed(
@@ -69,12 +95,33 @@ const valid = computed(
 )
 watch([scope, active], () => {
   if (dialog.kind !== 'new') return
+  bound.value = !!preset.value
+  binding.value = emptyOrCopy()
   plan.value = draftOf(source.value?.plan)
   enabled.value = true
 })
-function verify(decision: string) {
+async function verify(decision: string) {
   if (!valid.value || busy.value) return
   issue.value = ''
+  if (dialog.kind === 'new' && enabled.value && bound.value) {
+    busy.value = true
+    preview.value = undefined
+    const payload = JSON.stringify({ market: market.market, day: day.value, binding: binding.value })
+    try {
+      const result = await api<Tariffs>('/api/market-schedule/preview', {
+        method: 'POST',
+        body: payload,
+      })
+      if (!matchesTariffs(binding.value, day.value, result))
+        throw new Error('费率快照与申请不一致，请核对账户、合约及交易日')
+      preview.value = result
+    } catch (e) {
+      issue.value = errorText(e)
+      return
+    } finally {
+      busy.value = false
+    }
+  }
   verifying.value = decision
 }
 async function save() {
@@ -82,7 +129,12 @@ async function save() {
   let path = 'plans'
   let body: Record<string, unknown>
   if (dialog.kind === 'new') {
+    if (enabled.value && bound.value && !matchesTariffs(binding.value, day.value, preview.value)) {
+      issue.value = '请返回修改并重新核对费率版本'
+      return
+    }
     body = {
+      ...(enabled.value && bound.value ? { binding: binding.value, rates: preview.value } : {}),
       market: market.market,
       scope: scope.value,
       day: day.value,
@@ -122,14 +174,14 @@ async function save() {
   <el-dialog
     :model-value="true"
     :title="title"
-    width="min(650px,94vw)"
+    width="min(740px,94vw)"
     top="5vh"
     :show-close="!busy"
     :close-on-click-modal="false"
     :close-on-press-escape="!busy"
     @close="emit('close', false)"
   >
-    <div class="schedule-form">
+    <fieldset class="schedule-form" :disabled="busy">
       <p>
         <strong>{{ market.market }}</strong> · {{ run?.zone || item?.zone || market.zone }} ·
         市场当地时间 · 独立模拟
@@ -172,6 +224,62 @@ async function save() {
         </p>
       </template>
       <template v-if="enabled">
+        <template v-if="editing">
+          <label class="bind-check">
+            <input type="checkbox" v-model="bound" :disabled="!!existingBinding" />
+            绑定账户与合约
+          </label>
+          <template v-if="bound">
+            <div class="context bind">
+              <label
+                >账户编号<input
+                  v-model.trim="binding.account"
+                  inputmode="numeric"
+                  maxlength="18"
+                  :disabled="!!existingBinding"
+              /></label>
+              <label
+                >合约代码<input
+                  v-model.trim="binding.contract"
+                  maxlength="24"
+                  @change="binding.contract = binding.contract.toUpperCase()"
+                  :disabled="!!existingBinding"
+              /></label>
+              <label
+                >首次模拟成交价<input
+                  v-model.trim="binding.fillPrice"
+                  maxlength="20"
+                  inputmode="decimal"
+                  :disabled="!!existingBinding"
+              /></label>
+            </div>
+            <p class="muted">
+              单合约模拟每次成交 1
+              手，按常规、投机规则定价。开仓与平今按日内，平昨与结算保证金按隔夜。首次使用同币种资金簿可用资金，后续沿用前次结算价。{{
+                existingBinding ? '首批已启动，绑定已锁定。' : '核对申请时读取两日已审批的费率。'
+              }}
+            </p>
+          </template>
+          <p v-else class="warn">仅保存时点，需绑定账户、合约和已审批费率才可执行。</p>
+        </template>
+        <template v-else-if="snapshot">
+          <p>
+            {{ run ? '批次费率' : item ? '计划费率' : '申请预览' }} · {{ snapshot.current.account }} ·
+            {{ snapshot.current.contract }} · {{ snapshot.current.currency }}
+          </p>
+          <DailyStatement
+            v-if="run?.statement"
+            :statement="run.statement"
+            :day="run.day"
+            :published="run.steps.publish === 'done'"
+            :currency="snapshot.current.currency"
+          />
+          <TariffPanel :rates="snapshot" :expanded="!run" />
+        </template>
+        <p v-else-if="item?.binding || run?.binding" class="warn">
+          缺少与绑定信息匹配的两日费率快照，请核对基础资料。
+        </p>
+        <p v-else class="warn">仅保存时点，需绑定账户、合约和已审批费率才可执行。</p>
         <div v-if="editing" class="timings">
           <div v-for="key in points" :key="key" class="timing">
             <label :for="'point-' + key">{{ labels[key] }}</label>
@@ -232,6 +340,7 @@ async function save() {
           申请人 {{ run.proposer }} · 结算执行人 {{ run.settler || '—' }} · 结算复核人
           {{ run.reviewer || '—' }}
         </p>
+        <p v-if="run.activeVersion">交易端回执版本　{{ run.activeVersion }}</p>
         <p v-if="run.evidence">结算依据　{{ run.evidence }}</p>
         <p v-if="run.detail">{{ run.detail }}</p>
         <p v-if="dialog.kind === 'run' && dialog.action === 'resolve'" class="warn">
@@ -262,7 +371,7 @@ async function save() {
       <p v-if="issue" role="alert" class="negative">
         {{ issue }}{{ blocked ? '。请关闭并刷新核对记录，勿重复提交。' : '' }}
       </p>
-    </div>
+    </fieldset>
     <template #footer>
       <div class="buttons">
         <el-button :disabled="busy" @click="emit('close', false)">{{
@@ -277,11 +386,21 @@ async function save() {
           </template>
           <template v-else-if="item">
             <el-button :disabled="!valid" @click="verify('rejected')">驳回计划</el-button>
-            <el-button type="primary" :disabled="!valid" @click="verify('approved')">通过计划</el-button>
+            <el-button
+              type="primary"
+              :disabled="!valid || (!!item.binding && !snapshot)"
+              @click="verify('approved')"
+              >通过计划</el-button
+            >
           </template>
-          <el-button v-else type="primary" :disabled="!valid" @click="verify('submit')">{{
-            run ? '核对操作' : '核对申请'
-          }}</el-button>
+          <el-button
+            v-else
+            type="primary"
+            :loading="busy"
+            :disabled="!valid"
+            @click="verify('submit')"
+            >{{ run ? '核对操作' : '核对申请' }}</el-button
+          >
         </template>
       </div>
     </template>
@@ -289,6 +408,10 @@ async function save() {
 </template>
 <style scoped>
 .schedule-form {
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
   display: grid;
   gap: 12px;
   overflow-wrap: anywhere;
@@ -321,6 +444,21 @@ input {
   background: var(--paper);
   color: var(--ink);
 }
+.bind-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.bind-check input {
+  width: 16px;
+  min-height: 16px;
+  accent-color: var(--accent);
+}
+.context.bind {
+  grid-template-columns: 1.3fr 1fr 1fr;
+}
 .timing {
   grid-template-columns: 1.2fr 1fr 1fr 1.2fr;
   padding: 7px 0;
@@ -352,6 +490,7 @@ input {
 }
 @media (max-width: 540px) {
   .context,
+  .context.bind,
   .timing,
   .summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));

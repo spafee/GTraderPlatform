@@ -2,6 +2,32 @@ import { expect, test } from '@playwright/test'
 import { login } from './login'
 import { createReleaseUser, releasePost } from './settled'
 
+test('reviewers without rate visibility cannot access a schedule, including by direct link', async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await login(page, 'admin')
+  const credentials = await createReleaseUser(page, 'datesonly')
+  const reviewer = await browser.newPage({ baseURL })
+  try {
+    await releasePost(reviewer.request, 'login', credentials)
+    const scheduleRequests: string[] = []
+    reviewer.on('request', (request) => {
+      if (request.url().includes('/api/market-schedule')) scheduleRequests.push(request.url())
+    })
+    await reviewer.goto('/#/rollover?schedule=1')
+    await expect(reviewer.getByText('查看分市场调度需要费率读取权限', { exact: false })).toBeVisible()
+    await expect(reviewer.getByRole('link', { name: '分市场调度' })).toHaveCount(0)
+    await expect(reviewer.getByLabel('调度市场')).toHaveCount(0)
+    await reviewer.getByRole('link', { name: '日期与开账' }).click()
+    await expect(reviewer.getByLabel('交易市场', { exact: true })).toBeVisible()
+    expect(scheduleRequests).toEqual([])
+  } finally {
+    await reviewer.close()
+  }
+})
+
 test('market clocks use an independent reviewer and preserve the approved version across markets', async ({
   page,
   browser,
@@ -9,7 +35,7 @@ test('market clocks use an independent reviewer and preserve the approved versio
 }) => {
   test.setTimeout(60000)
   await login(page, 'admin')
-  const credentials = await createReleaseUser(page, 'clockreview')
+  const credentials = await createReleaseUser(page, 'clockreview', ['rates.read'])
   await page.goto('/#/rollover')
   await page.getByRole('link', { name: '分市场调度' }).click()
   const market = page.getByLabel('调度市场')
@@ -42,6 +68,7 @@ test('market clocks use an independent reviewer and preserve the approved versio
   await expect(dialog).toContainText('复核通过后立即上场')
   await dialog.getByRole('button', { name: '确认提交' }).click()
   await expect(versions).toContainText('待复核')
+  await expect(versions).toContainText('仅时点')
   await versions.getByRole('button', { name: '详情' }).click()
   await expect(dialog).toContainText('不能复核本人的申请')
   await page.keyboard.press('Escape')
@@ -86,8 +113,52 @@ test('unknown publication can only be looked up and does not prevent independent
   await login(page, 'admin')
   const m = { market: 'SIMX', zone: 'America/New_York', day: '2026-12-25', next: '2026-12-28' }
   const manual = { mode: 'manual', clock: '', offset: 0 }
+  const binding = { account: '000900719925474099', contract: 'DEMO99', fillPrice: '0.99' }
+  const tariff = {
+    ...binding,
+    version: '800000000000000001',
+    day: m.day,
+    currency: 'USD',
+    mark: '1.00',
+    priceRevision: '1',
+    opening: '100000.00',
+    riskMargin: '1.00',
+    settlementMargin: '1.01',
+    openFee: '0.02',
+    closeTodayFee: '0.03',
+    closeYesterdayFee: '0.01',
+    feeSource: '交易所 #11',
+    marginSource: '交易所 #12',
+  }
   const run = {
     ...m,
+    binding,
+    rates: {
+      current: tariff,
+      next: { ...tariff, fillPrice: tariff.mark, day: m.next, version: '800000000000000002' },
+    },
+    activeVersion: tariff.version,
+    ownerAt: '2026-12-25T23:12:15Z',
+    available: '100000.00',
+    statement: {
+      opening: '100000.00',
+      previousLots: '0',
+      opened: '1',
+      closeToday: '0',
+      closeYesterday: '0',
+      closingLots: '1',
+      holdingPnl: '1.00',
+      closePnl: '0.00',
+      fee: '0.02',
+      margin: '1.01',
+      balance: '100000.98',
+      equity: '100000.98',
+      available: '99999.97',
+      exchangeCost: '0.01',
+      companyIncome: '0.01',
+      discount: '0.00',
+      rebate: '0.00',
+    },
     id: '12',
     version: '6',
     proposer: 'other',
@@ -101,11 +172,26 @@ test('unknown publication can only be looked up and does not prevent independent
     activeDay: m.day,
   }
   let requests = 0
+  let stage = 'unbound'
   await page.route('**/api/market-schedule**', async (route) => {
-    if (route.request().method() === 'GET')
+    if (route.request().method() === 'GET') {
+      const batch =
+        stage === 'ready'
+          ? run
+          : {
+              ...run,
+              binding: stage === 'unbound' ? undefined : binding,
+              rates: undefined,
+              statement: undefined,
+              activeVersion: '',
+              evidence: '',
+              reviewer: '',
+              steps: { cutoff: 'waiting', roll: 'waiting', settle: 'waiting', publish: 'waiting' },
+            }
       return route.fulfill({
-        json: { market: m.market, markets: [m], connected: true, versions: [], runs: [run] },
+        json: { market: m.market, markets: [m], connected: true, versions: [], runs: [batch] },
       })
+    }
     requests++
     expect(route.request().url()).toContain('/runs/12/action')
     expect(route.request().postDataJSON()).toEqual({ action: 'publish', reason: '核对独立结算' })
@@ -113,11 +199,28 @@ test('unknown publication can only be looked up and does not prevent independent
     return route.abort()
   })
   await page.goto('/#/rollover?schedule=1')
+  await expect(page.getByText('尚未绑定账户与合约', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: '人工结算截止' })).toHaveCount(0)
+  stage = 'incomplete'
+  await page.getByRole('button', { name: '刷新调度' }).click()
+  await expect(page.getByText('缺少匹配的已审批费率快照', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: '人工结算截止' })).toHaveCount(0)
+  stage = 'ready'
+  await page.getByRole('button', { name: '刷新调度' }).click()
   const table = page.getByRole('table', { name: '批次时点' })
   await expect(table).toContainText('18:12:00')
+  const statement = page.getByRole('region', { name: '每日结算单' })
+  await expect(statement).toContainText('持仓盯市盈亏')
+  await expect(statement).toContainText('99,999.97')
+  await expect(statement).toContainText('未确认上场')
+  await expect(page.getByText('交易端回执版本', { exact: false })).toContainText(tariff.version)
+  await expect(page.getByText('回执时间')).toContainText('18:12:15')
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   await page.getByRole('button', { name: '人工结算数据上场' }).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toContainText(run.evidence)
+  await expect(dialog).toContainText('99,999.97')
   await dialog.getByLabel('操作原因').fill('核对独立结算')
   await dialog.getByRole('button', { name: '核对操作' }).click()
   await dialog.getByRole('button', { name: '确认提交' }).click()

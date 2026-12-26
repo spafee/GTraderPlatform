@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/jackc/pgx/v5"
 	"math/big"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type rateTier struct {
@@ -35,14 +36,19 @@ type rateSelector struct {
 }
 type rateRule struct {
 	rateSelector
-	End      string     `json:"end"`
-	Percent  string     `json:"percent"`
-	Fixed    string     `json:"fixed"`
-	Minimum  string     `json:"minimum"`
-	Discount string     `json:"discount"`
-	Rebate   string     `json:"rebate"`
-	Tiers    []rateTier `json:"tiers"`
-	Version  int        `json:"version"`
+	// Pricing and tier selection are versioned economic terms, not selectors.
+	// An old rule defaults to an absolute margin or an additive company fee.
+	Pricing   string     `json:"pricing,omitempty"`
+	Factor    string     `json:"factor,omitempty"`
+	TierBasis string     `json:"tierBasis,omitempty"`
+	End       string     `json:"end"`
+	Percent   string     `json:"percent"`
+	Fixed     string     `json:"fixed"`
+	Minimum   string     `json:"minimum"`
+	Discount  string     `json:"discount"`
+	Rebate    string     `json:"rebate"`
+	Tiers     []rateTier `json:"tiers"`
+	Version   int        `json:"version"`
 }
 
 var rateLevels = []string{"system", "exchange", "product", "contract", "group", "account"}
@@ -64,6 +70,16 @@ func rateNumber(text string) *big.Rat {
 
 func ratePct(text string) bool {
 	return opsDecimal.MatchString(text) && rateNumber(text).Cmp(big.NewRat(100, 1)) <= 0
+}
+
+func (r rateRule) pricing() string {
+	if r.Pricing != "" {
+		return r.Pricing
+	}
+	if r.Kind == "fee" && r.Scope != "exchange" {
+		return "add"
+	}
+	return "absolute"
 }
 
 func (r rateRule) validate() error {
@@ -93,12 +109,30 @@ func (r rateRule) validate() error {
 		return rateBad("仅组合保证金可指定配对合约")
 	}
 	noAdjust := rateNumber(r.Discount).Sign() == 0 && rateNumber(r.Rebate).Sign() == 0
+	basis := r.pricing()
+	if !slices.Contains([]string{"follow", "add", "multiple", "absolute"}, basis) || r.Scope == "exchange" && basis != "absolute" {
+		return rateBad("交易所底线须为绝对标准，请检查计价方式")
+	}
+	if basis == "multiple" {
+		if !opsDecimal.MatchString(r.Factor) || rateNumber(r.Factor).Cmp(big.NewRat(1, 1)) < 0 {
+			return rateBad("交易所倍数必须大于等于 1，最多 8 位小数")
+		}
+	} else if r.Factor != "" {
+		return rateBad("仅按交易所倍数计价时可填写倍数")
+	}
+	noPrice := rateNumber(r.Percent).Sign() == 0 && rateNumber(r.Fixed).Sign() == 0
+	if (basis == "follow" || basis == "multiple") && (!noPrice || rateNumber(r.Minimum).Sign() != 0 || len(r.Tiers) > 0 || basis == "follow" && !noAdjust) {
+		return rateBad("跟随和倍数模式不使用独立标准、最低费或阶梯，跟随模式不可调整费用")
+	}
+	if r.TierBasis != "" && r.TierBasis != "fill" && ((r.TierBasis != "day" && r.TierBasis != "month") || len(r.Tiers) == 0 || r.Kind != "fee") {
+		return rateBad("日累计或月累计仅适用于包含阶梯的手续费")
+	}
 	switch r.Kind {
 	case "margin":
 		if r.Action != "any" || !slices.Contains([]string{"single", "larger", "spread"}, r.Mode) || !noAdjust || rateNumber(r.Minimum).Sign() != 0 || len(r.Tiers) > 0 {
 			return rateBad("保证金不适用收费动作、减免、返还、最低费或阶梯")
 		}
-		if rateNumber(r.Percent).Sign() == 0 && rateNumber(r.Fixed).Sign() == 0 {
+		if (basis == "absolute" || basis == "add") && noPrice {
 			return rateBad("保证金的比例和固定金额不可同时为零")
 		}
 	case "fee":

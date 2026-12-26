@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"gtrader/manager/internal/marketwire"
 )
@@ -100,7 +101,7 @@ func marketCandidates(runs []clockRun, now time.Time) []marketCandidate {
 		}
 	}
 	add := func(r clockRun, step string) {
-		if r.eligible(step, now) && r.Actors["resolve."+step] == "" {
+		if r.Rates != nil && r.eligible(step, now) && r.Actors["resolve."+step] == "" {
 			options = append(options, marketCandidate{r, step})
 		}
 	}
@@ -240,15 +241,26 @@ func claimStep(ctx context.Context, tx pgx.Tx, r clockRun, step string) (cmd mar
 			r.Detail = "原执行登记缺失，禁止重发"
 			return cmd, r.update(ctx, tx, user, "查证异常 "+step, r.Detail, before)
 		}
-		if e = r.validateDispatch(ctx, tx, step, user); e != nil {
+		deferStep := func(e error, reason string) (marketCommand, error) {
 			if !errors.As(e, &issue) {
 				return cmd, e
 			}
-			if r.Detail == issue.reason {
+			if r.Steps[step] == "queued" {
+				r.Steps[step] = "waiting"
+				delete(r.Actors, step)
+			} else if r.Detail == issue.reason {
 				return cmd, nil
 			}
 			r.Detail = issue.reason
-			return cmd, r.update(ctx, tx, user, "暂缓分市场调度 "+step, r.Detail, before)
+			return cmd, r.update(ctx, tx, user, reason, r.Detail, before)
+		}
+		if e = r.validateDispatch(ctx, tx, step, user); e != nil {
+			return deferStep(e, "暂缓分市场调度 "+step)
+		}
+		if step == "cutoff" {
+			if e = pinDaily(ctx, tx, r); e != nil {
+				return deferStep(e, "暂缓登记费率")
+			}
 		}
 		e = tx.QueryRow(ctx, "INSERT INTO manager_market_intents(run,step) VALUES($1::text::bigint,$2) RETURNING nonce::text", r.ID, step).Scan(&q.Nonce)
 		r.Actors[step] = user
@@ -258,6 +270,14 @@ func claimStep(ctx context.Context, tx pgx.Tx, r clockRun, step string) (cmd mar
 	}
 	if e != nil {
 		return cmd, e
+	}
+	pair, e := readDaily(ctx, tx, r)
+	if e != nil {
+		return cmd, e
+	}
+	q.Current, q.Following = pair.Current.Terms, pair.Next.Terms
+	if !q.Valid() {
+		return cmd, dailyError("执行登记与费率快照不匹配")
 	}
 	r.Steps[step] = "running"
 	r.Detail = ""
@@ -279,9 +299,22 @@ func confirmMarket(ctx context.Context, tx pgx.Tx, cmd marketCommand, res market
 		return rollIssue{409, "批次状态已变化"}
 	}
 	before, _ := json.Marshal(r)
-	if unknown || !res.Confirms(q.Key) || (step != "cutoff" && res.Generation != r.Generation) || (step == "publish" && res.Evidence != r.Evidence) {
+	mismatch := unknown || !res.Confirms(q.Key) || (step != "cutoff" && res.Generation != r.Generation) || (step == "publish" && res.Evidence != r.Evidence)
+	var bill dailyStatement
+	if !mismatch {
+		var issue rollIssue
+		bill, err = verifyOwner(ctx, tx, r, res)
+		if err != nil && !errors.As(err, &issue) {
+			return err
+		}
+		mismatch = err != nil
+	}
+	if mismatch {
 		r.Steps[step] = "frozen"
 		r.Detail = "原回执未确认或与本批次不一致，禁止重复执行"
+		if err != nil {
+			r.Detail = err.Error() + "，已冻结"
+		}
 		if !unknown && res.Key == q.Key && res.Code != "" && res.Code != "applied" {
 			r.Detail = "模拟端未确认，已冻结 · " + res.Code
 		}
@@ -304,7 +337,18 @@ func confirmMarket(ctx context.Context, tx pgx.Tx, cmd marketCommand, res market
 	if len(res.Fills) > len(r.Fills) || len(res.Fills) == len(r.Fills) && res.Fills > r.Fills {
 		r.Fills = res.Fills
 	}
+	if !res.At.Before(r.OwnerAt) {
+		r.OwnerAt = res.At
+		r.ActiveVersion = res.ActiveVersion
+		r.Available = minorDisplay(res.Available, q.Current.Digits)
+	}
+	if step == "publish" {
+		if err = postDaily(ctx, tx, r, res, bill); err != nil {
+			return err
+		}
+	}
 	if step == "settle" {
+		r.Statement = &bill
 		r.Evidence = res.Evidence
 	}
 	return r.update(ctx, tx, cmd.user, "确认分市场步骤 "+step, "模拟交易端已确认", before)
@@ -313,11 +357,19 @@ func tickMarket(ctx context.Context, db *pgxpool.Pool, m string, now time.Time) 
 	path := os.Getenv("MANAGER_MARKET_SOCKET")
 	connected := marketwire.Connected(path)
 	var cmd marketCommand
-	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+	// A single approval snapshot covers both days, account funds and all
+	// reference data. The database transaction ends before the owner is called.
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 		var e error
 		cmd, e = claimMarket(ctx, tx, m, now, connected)
 		return e
 	})
+	// Concurrent workers can lose selection with a serialization failure.
+	// This transaction was aborted. Leave selection to the next scheduler tick.
+	var conflict *pgconn.PgError
+	if errors.As(err, &conflict) && conflict.Code == "40001" {
+		return nil
+	}
 	if err != nil || cmd.id == "" {
 		return err
 	}
