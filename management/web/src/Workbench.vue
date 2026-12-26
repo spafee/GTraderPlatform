@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef, watch, onMounted, onUnmounted } from 'vue'
+import { computed, shallowRef, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Search, LogOut, ChevronRight, Menu, X } from '@lucide/vue'
 import { ElMessage } from 'element-plus'
@@ -13,12 +13,32 @@ const route = useRoute()
 const router = useRouter()
 const session = useSession()
 const nav = shallowRef(false)
+const navigation = shallowRef<HTMLElement>()
+function revealActive() {
+  const area = navigation.value
+  const item = area?.querySelector<HTMLElement>('[aria-current="page"]')
+  if (!area || !item) return
+  const bounds = area.getBoundingClientRect(),
+    target = item.getBoundingClientRect()
+  if (target.top < bounds.top || target.bottom > bounds.bottom)
+    area.scrollTop += target.top - bounds.top - (area.clientHeight - target.height) / 2
+}
+watch(nav, (opened) => {
+  if (opened) void nextTick(revealActive)
+})
 const term = shallowRef('')
 const search = shallowRef<HTMLInputElement>()
 const current = computed(() => pages.find((p) => p.id === route.name))
-const entries = computed(() => pages.filter((p) => session.can(p.permission)))
+function pageAllowed(p: (typeof pages)[number]) {
+  if (!session.can(p.permission)) return false
+  if (['release', 'rollover'].includes(p.id) && !session.user?.allAccounts) return false
+  if (['release', 'rollover', 'trial'].includes(p.id))
+    return ['accounts.read', 'funds.read', 'trades.read'].every(session.can)
+  return true
+}
+const entries = computed(() => pages.filter(pageAllowed))
 const sections = computed(() => [...new Set(entries.value.map((p) => p.section))])
-const allowed = computed(() => !!current.value && session.can(current.value.permission))
+const allowed = computed(() => !!current.value && pageAllowed(current.value))
 const operator = computed(() =>
   session.admin ? '运营管理员' : session.user?.role === 'operator' ? '业务操作员' : '只读用户',
 )
@@ -36,6 +56,7 @@ watch(
   [current, allowed],
   ([p, visible]) => {
     nav.value = false
+    void nextTick(revealActive)
     document.title = (p?.title ?? '管理工作台') + ' · GTrader Manager'
     if (p && !visible && entries.value.length) router.replace({ name: entries.value[0].id })
   },
@@ -78,7 +99,7 @@ onUnmounted(() => window.removeEventListener('keydown', key))
       <div class="navtop">
         <Brand /><button class="mobile icon" aria-label="收起菜单" @click="nav = false"><X /></button>
       </div>
-      <nav aria-label="主要导航">
+      <nav ref="navigation" aria-label="主要导航">
         <template v-for="section in sections" :key="section">
           <h2>{{ section }}</h2>
           <RouterLink

@@ -1,3 +1,4 @@
+import { createPinia } from 'pinia'
 import { afterEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElSelect } from 'element-plus'
@@ -34,7 +35,7 @@ it('keeps the latest market day even if a prior response arrives last', async ()
   )
   const page = mount(Operations, {
     props: { page: 'settlement', admin: true },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()], stubs: { RouterLink: true } },
   })
   await page.get('input[type="date"]').setValue('2026-12-26')
   await flushPromises()

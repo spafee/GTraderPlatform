@@ -25,7 +25,7 @@ var accessPermissions = []string{
 	"risk.read", "risk.write", "risk.liquidate", "platform.run",
 	"mandates.read", "mandates.write", "rates.read", "rates.write",
 	"accounts.read", "accounts.write", "accounts.export", "trades.read",
-	"reference.read", "reference.write", "reference.export", "settlement.read", "settlement.write",
+	"reference.read", "reference.write", "reference.export", "settlement.read", "settlement.write", "settlement.export",
 	"funds.read", "funds.write", "funds.export", "review", "report.read", "report.export",
 	"monitor.read", "system.write", "audit.read",
 }

@@ -30,7 +30,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -104,6 +104,9 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerTrading(secured, db)
 	registerRisk(secured, db)
 	registerPlatform(secured, a)
+	registerRelease(secured, a)
+	registerSettlement(secured, db)
+	registerRollover(secured, db)
 	secured.GET("/accounts", require("accounts.read"), a.list)
 	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
 	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)
@@ -146,6 +149,24 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}
+	workerCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() {
+		timer := time.NewTicker(15 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case <-timer.C:
+				check, done := context.WithTimeout(workerCtx, 10*time.Second)
+				if err := runRollovers(check, db); err != nil {
+					log.Printf("rollover worker: %T", err)
+				}
+				done()
+			}
+		}
+	}()
 	log.Printf("offline manager listening at http://%s", srv.Addr)
 	return srv.ListenAndServe()
 }

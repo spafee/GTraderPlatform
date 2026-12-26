@@ -268,7 +268,19 @@ small {
   overflow: auto;
 }
 .shell > aside nav {
-  margin-bottom: 30px;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  margin-bottom: 10px;
+}
+.shell > aside .navtop,
+.shell > aside .profile {
+  flex-shrink: 0;
+}
+.shell > aside:has(nav a:nth-of-type(10)) .waves {
+  display: none;
 }
 .shell > aside nav h2 {
   font-size: 12px;

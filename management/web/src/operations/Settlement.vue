@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, shallowRef } from 'vue'
 import { LockKeyhole, RefreshCw } from '@lucide/vue'
+import { useSession } from '../session'
 import { useRead } from '../useRead'
 
 interface Candidate {
@@ -16,6 +17,8 @@ interface Readiness {
   frozen: boolean
   items: Candidate[]
 }
+const session = useSession()
+const canSettle = computed(() => ['accounts.read', 'funds.read', 'trades.read'].every(session.can))
 const day = shallowRef('2026-12-25')
 const url = computed(() => (day.value ? '/api/ops/settlement?day=' + encodeURIComponent(day.value) : ''))
 const { data, error, refresh } = useRead<Readiness>(url)
@@ -31,11 +34,20 @@ const { data, error, refresh } = useRead<Readiness>(url)
         <el-button :icon="RefreshCw" aria-label="刷新结算检查" :disabled="!day" @click="refresh" />
       </div>
     </div>
+    <div v-if="canSettle" class="toolbar" style="padding: 0 var(--pad) 12px">
+      <RouterLink class="btn" :to="{ path: '/trial', query: { day } }">按范围试算</RouterLink>
+      <template v-if="session.user?.allAccounts">
+        <RouterLink class="btn primary" :to="{ path: '/release', query: { day } }">平台结算</RouterLink>
+        <RouterLink class="btn" to="/rollover">交易日切换</RouterLink>
+      </template>
+    </div>
     <div class="notice">
       <LockKeyhole :size="19" />
       <div>
         <strong>正式结算与切日已冻结</strong>
-        <p>未接入平台共享截止、prepare_current 核账结果和结算回执。更改查询日期仅预览离线资料。</p>
+        <p>
+          以下管理端样本缺少独立共享截止和回执，更改日期仅预览资料。SIMX 离线段请在平台结算中单独核账。
+        </p>
       </div>
     </div>
     <div v-if="data && day === data.day" class="scroll">
