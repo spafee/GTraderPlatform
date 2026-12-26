@@ -265,8 +265,26 @@ def revised(binary, path):
     def proof(row):
         return "|".join(f"{k}={v}" for k, v in row.items())
 
-    def entry(i, old, new, row, fee=3):
-        return f"{terms(i,new,row['mark_ticks'],fee)}@{row['cutoff']}@{old}@{proof(row)}"
+    def adjust(source, delta):
+        row = source.copy()
+        row["position"] += delta
+        row["margin_cents"] = row["position"]*1700
+        row["settled_available"] = row["balance"]-row["margin_cents"]
+        row["adjustment"] = source.get("adjustment", 0)+delta
+        if not row["adjustment"]:
+            del row["adjustment"]
+        return row
+
+    def carry(source, delta):
+        row = source.copy()
+        row["prior_lots"] += delta
+        row["position"] += delta
+        row["margin_cents"] = row["position"]*1700
+        return row
+
+    def entry(i, old, new, row, fee=3, delta=0):
+        base = f"{terms(i,new,row['mark_ticks'],fee)}@{row['cutoff']}@{old}@{proof(row)}"
+        return base + (f"@{delta}" if delta else "")
 
     with subprocess.Popen([binary, path, market, str(start), "--multiplex"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
@@ -274,7 +292,7 @@ def revised(binary, path):
             assert select.select([proc.stdout], [], [], 12)[0], f"owner blocked on {op}"
             out = proc.stdout.readline().decode().split()
             assert out[1] == op and out[8] == expect, out
-            if expect != "applied":
+            if expect not in ("ready", "applied"):
                 assert out[0] == "error"
                 return
             assert len(out) == 10 and out[0] == "ok"
@@ -292,7 +310,8 @@ def revised(binary, path):
             if result:
                 out, data = result
                 assert data["revision"] == previous+1
-                assert int(out[7]) == data["cutoff"] and out[9].endswith(chain.split("@")[-1])
+                evidence = chain.split(";")[-1].split("@")[3]
+                assert int(out[7]) == data["cutoff"] and out[9].endswith(evidence)
                 return out, data
 
         def receipt(data):
@@ -316,6 +335,12 @@ def revised(binary, path):
             correction(0, 0, one.replace("AG2703", "AG2704"), "invalid", "prepared")
             correction(0, 0, one.replace(",100,101,", ",102,101,"), "stale", "prepared")
             correction(0, 0, entry(0, 201, 201, first, 17), "stale", "prepared")
+            # The next day's first sell has already consumed yesterday's
+            # lot. A mathematically valid flat close cannot replace it.
+            drop = -first["position"]
+            assert drop < 0
+            remove = entry(0, 201, 301, adjust(first, drop), 17, drop)
+            correction(0, 0, remove, "position_conflict", "prepared")
             correction(0, 0, one, mode="prepared")
             send("publish", 0, "wrong_prefix")
             correction(0, 0, one, "stale")
@@ -340,9 +365,34 @@ def revised(binary, path):
             # Change the latest mark without changing its tariff version.
             second = recompute(1, second, first, 105, 3)
             correction(1, 2, entry(1, 202, 202, second))
+            # Wait until the active day has closed both old and new lots.
+            # Increase a historical day, then decrease it while actual fills
+            # continue. Preserve precisely the original closing categories.
+            deadline = time.monotonic() + 8
+            while True:
+                stat, _ = send("status", 2, "ready")
+                if int(stat[6])-second["lots"]-first["lots"] > second["position"]+4:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(.05)
+            count = int(stat[6])
+            for previous, delta in ((3, 100), (4, -2)):
+                first = adjust(first, delta)
+                second = recompute(1, carry(second, delta), first, 105, 3)
+                chain = entry(0, 401, 401, first, 6, delta) + ";" + entry(1, 202, 202, second)
+                correction(1, previous, chain+"@1", "invalid")
+                correction(1, previous, chain.replace(f"@{delta};", "@0;"), "invalid")
+                correction(1, previous, chain.replace(f"@{delta};", "@1;"), "mismatch")
+                correction(1, previous, chain)
+                correction(1, previous, chain, "stale")
+            time.sleep(.25)
             send("cutoff", 2)
-            _, third = send("settle", 2)
+            after, third = send("settle", 2)
             third = receipt(third)
+            assert int(after[6]) > count and third["prior_lots"] == second["position"]
+            assert third["close_today"] > 0 and third["close_yesterday"] < third["prior_lots"]
+            assert third["position"] == third["prior_lots"]+third["opened"]-third["close_today"]-third["close_yesterday"]
+            assert third["margin_cents"] == third["position"]*1700
             assert third == recompute(2, third, second, 106, 3)
             send("publish", 2)
             send("roll", 2)

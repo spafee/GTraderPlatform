@@ -55,13 +55,14 @@ public:
   struct Statement {
     U day{},version{},opened{},close_today{},close_yesterday{};
     I opening{},prior_lots{},prior_ticks{},position{},mark_ticks{},closed_pnl{},mtm_pnl{},
-        commission{},used_margin{},balance{},available{};
+        commission{},used_margin{},balance{},available{},adjustment{};
     bool operator==(const Statement&) const=default;
   };
   // Keep only the immutable replay inputs for a bounded correction window.
   // Daily settlement has already certified one fill price per contract/day.
   // No execution rows, active account references or writer pins are retained.
   static constexpr std::size_t revision_limit=512;
+  static constexpr I position_limit=1'000'000'000;
   struct Close {
     U first{},through{},segments{};
     DayEnd terms;
@@ -71,6 +72,7 @@ public:
     U through{},previous_version{};
     DayEnd terms;
     I mark_ticks{};
+    I adjustment{}; // signed change to this day's closing inventory, at the mark
   };
   [[nodiscard]] std::span<const Close> closings() const noexcept { return closings_; }
   [[nodiscard]] U revision() const noexcept { return revision_; }
@@ -113,15 +115,16 @@ public:
   // including any post-cutoff tail still carrying the previous venue date.
   [[nodiscard]] bool settle_day(std::span<const Replay::Projection* const> cuts,
       std::span<const Mark> marks,std::span<const std::pair<U,U>> line_order,
-      const DayEnd& end) {
+      const DayEnd& end,U protected_today=0) {
     if (provisional_ || !end.tariff.valid() || marks.size()!=1 || cuts.empty() ||
         !cuts.back() || !cuts.back()->cut ||
         cuts.back()->cut->trading_day!=end.tariff.day ||
         (day_ && (!statement_ || end.tariff.day<=day_))) return false;
-    return append_many(cuts,marks,false,line_order,&end);
+    return append_many(cuts,marks,false,line_order,&end,protected_today);
   }
   // Cold reconstruction of a complete suffix. Only its first day may change
-  // terms. Never accept externally supplied money, inventory or trade counts.
+  // terms or add a signed adjustment. Derive inventory from the original
+  // fills, prior carry and the audited adjustment, never a replacement total.
   [[nodiscard]] std::shared_ptr<const RollingAccountsV1> revised(
       U expected,std::span<const RevisionDay> changes) const try {
     if (runtime::HotPathIoScopeV1::active() || provisional_ || !long_only_ ||
@@ -193,15 +196,26 @@ private:
       if (!t.valid() || t.account!=id || t.day!=r.day || t.fill_ticks!=close.terms.tariff.fill_ticks ||
           close.through!=c.through || c.previous_version!=r.version || c.mark_ticks<=0 ||
           c.terms.rounding!=close.terms.rounding ||
-          (i && (c.terms!=close.terms || c.mark_ticks!=r.mark_ticks)) ||
-          (!i && c.terms==close.terms && c.mark_ticks==r.mark_ticks) ||
+          (i && (c.terms!=close.terms || c.mark_ticks!=r.mark_ticks || c.adjustment)) ||
+          (!i && c.terms==close.terms && c.mark_ticks==r.mark_ticks && !c.adjustment) ||
+          c.adjustment < -position_limit || c.adjustment>position_limit ||
           r.position<0 || r.prior_lots<0 || r.close_yesterday>U(r.prior_lots) ||
           r.close_today>r.opened || (r.prior_lots && r.prior_ticks<=0)) return false;
       if (previous) {
-        if (previous->position!=r.prior_lots) return false;
+        r.prior_lots=previous->position;
         r.opening=previous->balance;
         r.prior_ticks=previous->mark_ticks;
       }
+      // An inventory correction takes effect *after* all original trades
+      // have been marked. It earns no PnL and charges no trading fee today.
+      // Later offsets are facts: never turn a close-yesterday into a
+      // close-today (or a short open) just to fit a reduced carry.
+      if (r.close_yesterday>U(r.prior_lots) || r.opened>U(INT64_MAX) ||
+          !add(r.adjustment,c.adjustment) || r.adjustment < -position_limit ||
+          r.adjustment>position_limit) return false;
+      r.position=r.prior_lots-I(r.close_yesterday);
+      if (!add(r.position,I(r.opened-r.close_today)) || !add(r.position,r.adjustment) ||
+          r.position<0 || r.position>position_limit) return false;
       r.closed_pnl=r.mtm_pnl=r.commission=0;
       const auto margin=c.terms.margin(U(r.position));
       if (!margin || !charge(r.commission,r.opened,t.open_fee) ||
@@ -224,12 +238,16 @@ private:
     }
     const auto& last=suffix.back().row;
     const auto& m=daily_instrument_;
-    if (position(id,m.venue_id,m.instrument_id)!=last.position ||
-        positions_.size()!=std::size_t(last.position!=0)) return false;
+    const Key key{id,m.venue_id,m.instrument_id};
+    if (position(id,m.venue_id,m.instrument_id)!=statement_->position ||
+        positions_.size()!=std::size_t(statement_->position!=0) ||
+        layers_!=positions_.size() || (last.position && !limit_)) return false;
+    // All surviving and adjusted lots have exactly one common marked cost.
+    positions_.clear();
+    layers_=0;
     if (last.position) {
-      auto& pos=positions_.at({id,m.venue_id,m.instrument_id});
-      if (pos.side!=Side::Buy || pos.instrument!=m || pos.fifo.size()!=1) return false;
-      pos.fifo.front().price=last.mark_ticks;
+      positions_.emplace(key,Position{m,Side::Buy,{{last.mark_ticks,U(last.position),last.day}}});
+      ++layers_;
     }
     auto& x=cash_.at(id);
     if (x.frozen_margin || x.frozen_commission) return false;
@@ -246,7 +264,8 @@ private:
     return true;
   }
 
-  bool fill(const Key& key,const Mark& mark,Side side,I price,U lots,const DayEnd* end) {
+  bool fill(const Key& key,const Mark& mark,Side side,I price,U lots,const DayEnd* end,
+            std::optional<U> prior_limit) {
     const U id=std::get<0>(key);
     auto& account=cash_.at(id);
     const auto& currency=currencies_.at(id);
@@ -255,7 +274,9 @@ private:
     auto& pos=positions_[key];
     if (!pos.fifo.empty() && pos.instrument!=mark.instrument) return false;
     while (lots && !pos.fifo.empty() && pos.side!=side) {
-      auto& first=pos.fifo.front();
+      const bool today_only=prior_limit && statement_->close_yesterday==*prior_limit;
+      auto& first=today_only ? pos.fifo.back() : pos.fifo.front();
+      if (today_only && first.opened_on!=end->tariff.day) return false;
       const U n=std::min(lots,first.lots);
       if (!pnl(account.realized,pos,currency,first.price,price,n)) return false;
       if (end) {
@@ -264,11 +285,13 @@ private:
         if (!rate || !charge(account.commission,n,*rate)) return false;
         (today?statement_->close_today:statement_->close_yesterday)+=n;
       }
-      account.closed_lots+=n; // bounded by cumulative opens
+      if (n>UINT64_MAX-account.closed_lots) return false;
+      account.closed_lots+=n;
       lots-=n;
       first.lots-=n;
       if (!first.lots) {
-        pos.fifo.pop_front();
+        if (today_only) pos.fifo.pop_back();
+        else pos.fifo.pop_front();
         --layers_;
       }
     }
@@ -302,7 +325,8 @@ private:
   }
   using Order=std::optional<std::span<const std::pair<U,U>>>;
   bool append_many(std::span<const Replay::Projection* const> cuts,
-      std::span<const Mark> marks,bool preview,Order order,const DayEnd* end=nullptr) try {
+      std::span<const Mark> marks,bool preview,Order order,const DayEnd* end=nullptr,
+      U protected_today=0) try {
     if (runtime::HotPathIoScopeV1::active() || cuts.empty()) return false;
     auto next=*this;
     if (end) {
@@ -320,7 +344,7 @@ private:
       }
       next.statement_=next_day;
     }
-    if (!next.calculate(cuts,marks,preview,order,end)) return false;
+    if (!next.calculate(cuts,marks,preview,order,end,protected_today)) return false;
     if (end) {
       if (statement_ && daily_instrument_!=marks.front().instrument) return false;
       next.daily_instrument_=marks.front().instrument;
@@ -374,7 +398,7 @@ private:
   }
 
   bool calculate(std::span<const Replay::Projection* const> cuts,
-      std::span<const Mark> marks,bool preview,Order order,const DayEnd* end) {
+      std::span<const Mark> marks,bool preview,Order order,const DayEnd* end,U protected_today) {
     std::map<std::pair<U,U>,const Mark*> prices;
     for (const auto& m:marks) {
       const auto& i=m.instrument;
@@ -388,6 +412,20 @@ private:
       if (!cuts[i] || !cuts[i]->cut ||
           cuts[i]->cut->consumer!=cuts.front()->cut->consumer ||
           !stage(*cuts[i]->cut,preview,sources[i].remaining,rates,end)) return false;
+    }
+    // Existing close-today fills survive later increases to yesterday's
+    // inventory. Every one-lot sell here has the same certified fill price.
+    // Apply the maximum remaining prior closes first, preserving the actual
+    // offset totals as well as the sufficiency of the prefix's open lots.
+    std::optional<U> prior_limit;
+    if (protected_today) {
+      if (!end || !long_only_ || statement_->prior_lots<0) return false;
+      U sells=0;
+      for (const auto* p:cuts)
+        for (const auto& line:p->cut->lines)
+          if (line.effective_lots && line.original.side==Side::Sell) ++sells;
+      if (sells<protected_today) return false;
+      prior_limit=std::min(sells-protected_today,U(statement_->prior_lots));
     }
     // Replay already validated correction targets and reconciled each order.
     // A reverse has no price and consumes neither commission nor inventory.
@@ -408,7 +446,7 @@ private:
       count->second-=line.effective_lots;
       const auto at=prices.find({f.venue_id,f.instrument_id});
       if (at==prices.end() || !fill({f.account_id,f.venue_id,f.instrument_id},
-          *at->second,f.side,*line.effective_price_ticks,line.effective_lots,end)) return false;
+          *at->second,f.side,*line.effective_price_ticks,line.effective_lots,end,prior_limit)) return false;
       return true;
     };
     if (order) {
@@ -421,6 +459,8 @@ private:
       if (sources[i].cursor!=cuts[i]->cut->lines.size()) return false;
       for (const auto& entry:sources[i].remaining) if (entry.second) return false;
     }
+    if (prior_limit && (!long_only_ || statement_->close_yesterday!=*prior_limit ||
+        statement_->close_today<protected_today)) return false;
     for (auto& [key,pos]:positions_) {
       const auto [id,venue,instrument]=key;
       const auto at=prices.find({venue,instrument});
@@ -441,11 +481,13 @@ private:
     for (const auto& [id,t]:rates) {
       auto& x=cash_.at(id);
       if (end) {
-        const auto margin=end->margin(x.opened_lots-x.closed_lots);
         auto& row=*statement_;
         const auto& instrument=marks.front().instrument;
         const auto net=position(id,instrument.venue_id,instrument.instrument_id);
-        if (!net || !margin) return false;
+        if (!net || *net==INT64_MIN) return false;
+        // Inventory adjustments change exposure, never execution counters.
+        const auto margin=end->margin(U(*net<0 ? -*net : *net));
+        if (!margin) return false;
         row.position=*net;
         row.opening=x.opening_balance;
         row.closed_pnl=x.realized;

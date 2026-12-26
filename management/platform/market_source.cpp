@@ -8,6 +8,7 @@
 #include <sstream>
 #include <poll.h>
 #include <cerrno>
+#include <cstdlib>
 #include <sys/stat.h>
 
 namespace {
@@ -160,6 +161,12 @@ class Owner {
   std::exception_ptr failure_;
   std::atomic<bool> busy_{},stop_{},failed_{};
   Clock::time_point due{};
+  // Opt-in pacing for isolated stress runs. Never increase the configured
+  // order capacity, bypass funding checks or suppress control turns.
+  const bool stress_=[] {
+    const auto* flag=std::getenv("GTRADER_MANAGER_STRESS");
+    return flag && std::string_view(flag)=="1";
+  }();
   std::thread worker_;
 
   void trade() {
@@ -168,12 +175,12 @@ class Owner {
       const auto& t=active_->terms->tariff;
       // FIFO. First cover yesterday's inventory, then exercise occasional
       // same-day closes. Never use the opening rate for a missing close rate.
-      close=overnight_?t.close_yesterday.has_value():
+      close=overnight_?t.close_yesterday.has_value() && (!stress_ || day_fills_%16==0):
                        (t.close_today.has_value() && day_fills_%3==2);
       if (close && active_->lanes[1]->count==active_->config.partitions[1].order_capacity)
         close=false;
     }
-    if (!active_->fill(*live_,close?1:0)) return;
+    if ((!close && net_>=U(Book::position_limit)) || !active_->fill(*live_,close?1:0)) return;
     if (close) {
       if (overnight_) --overnight_;
       --net_;
@@ -199,7 +206,8 @@ class Owner {
           trade();
           // Burst for interactive checks, then pace the bounded synthetic
           // stream so each generation has over a week of headroom.
-          if (active_->count>=480) due=Clock::now()+600s;
+          if (stress_) due=Clock::now()+(active_->count<480?5ms:active_->count<900?100ms:1s);
+          else if (active_->count>=480) due=Clock::now()+600s;
           else if (active_->count>=120) due=Clock::now()+10s;
         }
       }
@@ -296,8 +304,15 @@ public:
   bool publish(S::Retirement* ticket,U lots,S::Revision* revision=nullptr) {
     bool done=false;
     turn([&] {
+      const I delta=revision?revision->candidate()->statement()->position-
+          (ticket?ticket->statement()->position:live_->settled().statement()->position):0;
       done=revision?live_->publish_revision(*revision,ticket):live_->publish_retirement(*ticket);
       if (!done) return;
+      // The session already guarded every later trading day. Carry its
+      // signed adjustment into the simulator's current sellable quantity,
+      // without modifying any counter's actual buy or sell totals.
+      net_=U(I(net_)+delta);
+      overnight_=U(I(overnight_)+delta);
       due=std::min(due,Clock::now()+100ms);
       settled_+=lots;
       const auto& s=active_->config.partitions.front().scope;
@@ -398,6 +413,7 @@ std::string amounts(const Book::Statement& row) {
          <<"|close_yesterday="<<row.close_yesterday<<"|closed_pnl="<<row.closed_pnl
          <<"|mtm_pnl="<<row.mtm_pnl<<"|balance="<<row.balance
          <<"|settled_available="<<row.available<<"|position="<<row.position;
+  if (row.adjustment) summary<<"|adjustment="<<row.adjustment;
   return summary.str();
 }
 
@@ -409,8 +425,8 @@ std::string evidence(const Book::Close& c) {
   return out.str();
 }
 
-// The manager supplies expected receipts, never replacement inventory or
-// balances. The immutable owner book independently derives every amount.
+// The optional final field on the first row is a signed adjustment, never
+// replacement inventory. The owner independently derives every amount.
 struct Changes {
   std::vector<Book::RevisionDay> days;
   std::vector<std::string_view> expected;
@@ -434,8 +450,17 @@ struct Changes {
           row.empty() || row.size()>1024) return false;
       auto s=Snapshot::parse(fields[0],day,true);
       if (!s || !active.same_instrument(*s) || !tradable(*s)) return false;
+      I adjustment=0;
+      if (const auto sep=row.find('@');sep!=row.npos) {
+        const auto value=row.substr(sep+1);
+        const auto parsed=std::from_chars(value.data(),value.data()+value.size(),adjustment);
+        if (!days.empty() || !sep || parsed.ec!=std::errc{} || !adjustment ||
+            adjustment < -Book::position_limit || adjustment>Book::position_limit ||
+            value!=std::to_string(adjustment)) return false;
+        row=row.substr(0,sep);
+      }
       days.push_back({generation,version,{s->tariff,s->numerator,s->denominator,s->rounding},
-                      I(s->mark_ticks)});
+                      I(s->mark_ticks),adjustment});
       expected.push_back(row);
       if (split==chain.npos) return true;
       chain.remove_prefix(split+1);
@@ -555,7 +580,10 @@ public:
     for (std::size_t i=0;i<suffix.size();++i)
       if (evidence(suffix[i])!=edits.expected[i]) return {"mismatch",last_cut_};
     Result done{"applied",suffix.back().through,evidence(suffix.back())};
-    if (!owner_.publish(pending,batch?batch->lots:0,&draft)) return {"stale",last_cut_};
+    if (!owner_.publish(pending,batch?batch->lots:0,&draft)) {
+      if (draft.position_conflict()) return {"position_conflict",suffix.back().through};
+      return {"stale",last_cut_};
+    }
     if (batch) finish_publish();
     return done;
   } catch (const std::exception&) {
