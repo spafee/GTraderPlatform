@@ -133,6 +133,27 @@ void error_response() {
   error.request_id++;
   assert(g.action_error(error)==Outcome::Frozen);
 }
+void corrections(const std::filesystem::path& dir) {
+  Ticket t{};
+  auto a=start<IbkrFixture>(dir/"correct",10,t);
+  assert(a->submit(t,Id("000001"),106)==Step::Submitted);
+  assert(a->order(11,IbkrFixture::order("000001","1001",State::Working,0),107)==Outcome::Applied);
+  auto fill=IbkrFixture::trade("000001","1001","000123",2);
+  assert(a->trade(11,fill,108)==Outcome::Applied);
+  const auto& long_side=a->positions().position(Direction::Long);
+  assert(long_side.today==2 && long_side.pending_open==2);
+  const U first=10001;
+  gtrader::execution::ExecutionCorrectionV2 undo{300,1,7,91,43,1,301,first,
+    {1,7,210,first},0,1,gtrader::execution::CorrectionKindV2::Reverse,
+    {1,91,7,43,300},{1,410,7,42,first},{}};
+  assert(a->correct(t,"other",undo,109)==Step::Refused);
+  assert(a->correct(t,"000123",undo,109)==Step::Corrected);
+  assert(a->correct(t,"000123",undo,109)==Step::Replay);
+  assert(!long_side.today && long_side.pending_open==4);
+  assert(a->trade(11,fill,110)==Outcome::Duplicate && !long_side.today);
+  assert(a->trade(11,IbkrFixture::trade("000001","1001","000124",4),111)==Outcome::Applied);
+  assert(long_side.today==4 && long_side.pending_open==0 && a->owner().position(10,7,99)==4);
+}
 int main() {
   char tmp[]="/tmp/counter-guard-XXXXXX";
   assert(mkdtemp(tmp));
@@ -141,6 +162,7 @@ int main() {
   query_failure(root/"query");
   capacity();
   deferred(root);
+  corrections(root);
   error_response();
   std::filesystem::remove_all(root);
 }

@@ -78,6 +78,10 @@ void Group::Event::encode(Input& w) const noexcept {
     put(q.source.tenant,q.source.feed,q.source.partition,q.source.epoch,q.sequence,q.venue,q.instrument,
         q.exchange_time_ns,q.receive_time_ns,q.trading_day.calendar_id,q.trading_day.calendar_revision,
         q.trading_day.yyyymmdd,q.bid_ticks,q.ask_ticks,q.bid_lots,q.ask_lots,evaluated,generation,signal);
+  } else if (op==Op::Cancel) {
+    // Peer is the receiver's open quantity. Ordinary cancels keep both
+    // words at zero, preserving their original canonical layout.
+    put(generation);
   } else if (op==Op::Pair) {
     put(pair.producer,pair.epoch,pair.sequence,pair.policy,pair.snapshot,pair.lots,pair.price);
     for (const auto& f:{pair.buy,pair.sell}) put(f.order,f.reservation,f.execution,f.event,f.intent,f.token);
@@ -110,6 +114,8 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
     e.evaluated=get();
     e.generation=get();
     e.signal=bool(get());
+  } else if (e.op==Op::Cancel) {
+    e.generation=get();
   } else if (e.op==Op::Pair) {
     const auto fill=[&] { return InternalFillV1{get(),get(),get(),get(),get(),get()}; };
     e.pair={get(),get(),get(),get(),get(),get(),price(),fill(),fill()};

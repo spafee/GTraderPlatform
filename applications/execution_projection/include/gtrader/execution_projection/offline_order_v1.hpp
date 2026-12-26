@@ -39,7 +39,11 @@ struct Update {
 // so a later order cannot consume room for an outstanding fill.
 class ExecutionLedgerV1 {
 public:
-  struct Record { U order,lots,cumulative,event; std::int64_t ticks; };
+  struct Record {
+    U order,lots,cumulative,event;
+    std::int64_t ticks;
+    U effective{}; // Revisions never rewrite the original duplicate key or terms.
+  };
 private:
   runtime::FixedIndexV1<11> index_;
   std::vector<Record> entries_;
@@ -77,8 +81,20 @@ public:
     auto index=index_.find(key(id));
     return index && *index<used_ ? &entries_[*index] : nullptr;
   }
+  bool revise(Text id,U order,U next,U total,U& filled) {
+    if (!valid(id)) return false;
+    auto index=index_.find(key(id));
+    if (!index || *index>=used_) return false;
+    auto& original=entries_[*index];
+    if (original.order!=order || original.effective>filled ||
+        next>total-(filled-original.effective)) return false;
+    filled=filled-original.effective+next;
+    original.effective=next;
+    return true;
+  }
   bool append(Text id,Record e) {
     if (!valid(id) || used_>=reserved_ || !index_.insert(key(id),used_)) return false;
+    e.effective=e.lots;
     entries_[used_++]=e;
     return true;
   }
@@ -127,6 +143,10 @@ protected:
   bool ready() const { return order_.event_id && !frozen_; }
   U cancel_id() const { return cancel_; }
   U matched() const { return filled_; }
+  bool revise(Text id,U next) {
+    return ready() && accepted_ &&
+        executions_->revise(id,order_.plan.order_id,next,order_.lots,filled_);
+  }
   Update working(Text id,U cumulative,Stamp stamp) {
     // A cumulative notification cannot create an execution. Require
     // ordered fixtures, including every preceding individual trade.

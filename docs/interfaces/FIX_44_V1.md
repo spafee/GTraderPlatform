@@ -28,7 +28,7 @@
 
 ## 限制与验证
 
-[编解码](../../applications/execution_projection/include/gtrader/execution_projection/fix_frame_v1.hpp) 上限为每条 4096 字节、96 个字段，校验 BodyLength、CheckSum、单值标签和行情组次序。仅实现本协议使用的字段约束，没有加载完整对端字典。拒绝二进制字段。每单最多保留 32 条独立成交，会话按订单容量的 40 倍预留状态和成交标识索引，用尽后冻结。
+[编解码](../../applications/execution_projection/include/gtrader/execution_projection/fix_frame_v1.hpp) 上限为每条 4096 字节、96 个字段，校验 BodyLength、CheckSum、单值标签和行情组次序。仅实现本协议使用的字段约束，没有加载完整对端字典。拒绝二进制字段。会话按订单容量的 8 倍另计状态标识，成交明细按绑定预算预留，保留更正所需空间。未覆盖的状态或成交超限保持未决。
 
 [会话](../../applications/execution_projection/include/gtrader/execution_projection/fix_session_v1.hpp) 只模拟顺序收发。错端点、坏帧、序号缺口、重放标记、重置和 ResendRequest 触发隔离，保留未决。没有 TCP/TLS、真实认证、自动心跳与超时、会话持久化、重传、跨日重建或柜台认证。协议参考 [FIX 会话规范](https://www.fixtrading.org/wp-content/uploads/download-manager-files/FIX_Session_Layer_June_2020.pdf) 和 [QuickFIX 4.4 字典](https://github.com/quickfix/quickfix/blob/master/spec/FIX44.xml)。
 

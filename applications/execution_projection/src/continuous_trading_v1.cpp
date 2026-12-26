@@ -286,7 +286,7 @@ std::optional<std::int64_t> Session::position(U a,U venue,U instrument) const {
 }
 
 Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U evaluated,
-                    U now,Handle& out,const strategy_sim::CommonQuoteSignalEvidenceV1* proof) {
+                    U now,Handle& out,const strategy_sim::CommonQuoteSignalEvidenceV1* proof,bool observe_only) {
   out={};
   if (!tick(now)) return Step::Refused;
   if (!safe()) return Step::Isolated;
@@ -299,7 +299,7 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   if (!state || q.exchange_time_ns<s.permit.valid_from_ns ||
       q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
   const auto& terms=capital_[s.group->lanes_[binding]->account].terms;
-  const bool observe=protect() || !cash || !state->available_slots || cash->held>p.limit ||
+  const bool observe=observe_only || protect() || !cash || !state->available_slots || cash->held>p.limit ||
       p.strategy.lots>p.limit-cash->held ||
       !detail::counter_cash({cash->available,terms.margin_per_lot,terms.fee_per_lot},
                             0,p.strategy.lots,detail::PendingFees::ReserveWorking);
@@ -382,6 +382,10 @@ Step Session::withdraw(Handle h,U now) {
 Step Session::cancel(Handle h,U request,U now,Fact& out) {
   out={};
   return change(h,now,[&](Group& g,U lane){return g.cancel(lane,request,now,out);});
+}
+Step Session::protective_cancel(Handle h,U request,U now,Group::CancelAuthority authority,Fact& out) {
+  out={};
+  return change(h,now,[&](Group& g,U lane){return g.protective_cancel(lane,request,now,authority,out);});
 }
 Step Session::report(Handle h,const MemoryScopeV1& scope,const Fact& fact,U now) {
   return change(h,now,[&](Group& g,U lane) {

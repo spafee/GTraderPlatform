@@ -90,11 +90,13 @@ public:
   // Advisory only. Neither polls writers nor issues a reservation or grant.
   [[nodiscard]] bool admission_room(U rows) const noexcept;
   [[nodiscard]] Step quote(U binding,const strategy_sim::NormalizedTopOfBookV1&,
-      U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr);
+      U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr,
+      bool observe_only=false);
   [[nodiscard]] Step submit(Handle,U now,Fact&);
   [[nodiscard]] Step confirm(Handle,Handle,const InternalPairV1&,U now);
   [[nodiscard]] Step withdraw(Handle,U now);
   [[nodiscard]] Step cancel(Handle,U request,U now,Fact&);
+  [[nodiscard]] Step protective_cancel(Handle,U request,U now,Group::CancelAuthority,Fact&);
   [[nodiscard]] Step report(Handle,const MemoryScopeV1&,const Fact&,U now);
   [[nodiscard]] Step correct(Handle,const execution::ExecutionCorrectionV2&,U now);
   [[nodiscard]] Step revoke(U binding,U now);

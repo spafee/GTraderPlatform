@@ -35,6 +35,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
     bool rejected{};
     std::optional<Order> deferred;
     using OfflineOrderV1::acknowledged;
+    using OfflineOrderV1::revise;
     using OfflineOrderV1::request_cancel;
     using OfflineOrderV1::fill_ticks;
     using OfflineOrderV1::matched;
@@ -166,11 +167,14 @@ class OfflineGatewayV1 final:public ICounterGateway {
     return Outcome::Applied;
   }
 public:
-  OfflineGatewayV1(Binding binding,IReportSink& sink,std::size_t orders,std::size_t rows,std::size_t fills,std::size_t early=16)
+  OfflineGatewayV1(Binding binding,IReportSink& sink,std::size_t orders,std::size_t rows,std::size_t fills,std::size_t early=16,std::size_t corrections=0)
       :binding_(std::move(binding)),sink_(sink),slots_(std::make_unique<Slot[]>(orders)),
        capacity_(orders),tickets_(orders),plans_(orders),reservations_(orders),cancels_(orders),
        references_(orders),systems_(orders),executions_(fills,Protocol::vendor==Vendor::Fix ? orders*8 : 0),
        max_early_(std::min(fills,early)),max_rows_(rows) {
+    // Extra execution space is separate from the admission budget. One
+    // downward correction can add one independent historical fill row.
+    if (corrections && !executions_.reserve(corrections)) throw std::length_error("corrections");
     early_.reserve(max_early_);
     rows_.reserve(rows);
   }
@@ -332,11 +336,19 @@ public:
   }
 
   bool submit(const Submit& s) override {
+    // Bare low-level fixtures never receive authority to consume positions.
+    return s.offset==Offset::Open && submit_reserved(s);
+  }
+private:
+  template<class> friend class ContinuousCounterV1;
+  bool revise(Ticket t,Text id,U next) {
+    auto index=tickets_.find({t.order});
+    return index && owns(t) && slots_[*index].revise(id,next);
+  }
+  bool submit_reserved(const Submit& s) {
     const auto& f=s.command;
-    // Existing owner authorizes speculative opens only. Native close
-    // mappings cannot turn an opening reservation into a closing order.
     if (stage_!=Stage::Ready || applying_ || halted_ ||
-        (querying_ && query_.kind==Query::Instrument) || s.offset!=Offset::Open ||
+        (querying_ && query_.kind==Query::Instrument) || !supports(s.offset) ||
         !s.reference || !owns(s.ticket) || s.ticket.order!=f.plan.order_id || f.lots>fill_room() ||
         used_==capacity_) return false;
     if (s.reference.view().size()>50 || tickets_.find({s.ticket.order}) ||
@@ -352,6 +364,7 @@ public:
     ++used_;
     return true;
   }
+public:
   bool cancel(const Cancel& c) override {
     if (!owns(c.ticket) || applying_) return false;
     auto index=tickets_.find({c.ticket.order});
