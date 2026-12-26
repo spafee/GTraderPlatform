@@ -4,7 +4,6 @@
 #include <gtrader/runtime/fixed_index_v1.hpp>
 #include <gtrader/execution_projection/counter_native_events_v1.hpp>
 #include <atomic>
-#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -87,8 +86,8 @@ class OfflineGatewayV1 final:public ICounterGateway {
   std::unique_ptr<Slot[]> slots_;
   const std::size_t capacity_;
   std::size_t used_{};
-  // Never scan previous orders on a callback. Keys are lossless and
-  // zero-padded. External IDs retain up to 80 bytes plus server identity.
+  // Never scan previous orders on a callback. Lossless external keys
+  // retain up to 80 bytes plus server identity.
   runtime::FixedIndexV1<1> tickets_,plans_,reservations_,cancels_;
   runtime::FixedIndexV1<7> references_;
   runtime::FixedIndexV1<11> systems_;
@@ -97,10 +96,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
   U issuer_{};
   std::optional<Instrument> instrument_;
   template<std::size_t N> static std::array<U,N> key(Text id,char server=0) {
-    std::array<U,N> k{};
-    std::memcpy(k.data(),id.data(),id.size());
-    reinterpret_cast<unsigned char*>(k.data())[sizeof(k)-1]=static_cast<unsigned char>(server);
-    return k;
+    return offline::native_id_key<N>(id,server);
   }
   Stage stage_{Stage::Offline};
   bool read_only_{},subscribed_{},applying_{};
@@ -180,6 +176,21 @@ public:
   }
   OfflineGatewayV1(const OfflineGatewayV1&)=delete;
   OfflineGatewayV1& operator=(const OfflineGatewayV1&)=delete;
+  // Owner idle hint only. Slot[] is fully constructed at activation.
+  void warm_next() noexcept {
+    if (applying_ || used_>=capacity_) return;
+    const auto bytes=std::as_bytes(std::span{&slots_[used_],1});
+    (void)*static_cast<const volatile std::byte*>(bytes.data());
+#if defined(__GNUC__) || defined(__clang__)
+    for (std::size_t i=0;i<bytes.size();i+=64) __builtin_prefetch(bytes.data()+i);
+    __builtin_prefetch(&bytes.back());
+#endif
+    tickets_.warm_next();
+    plans_.warm_next();
+    reservations_.warm_next();
+    references_.warm_next();
+    systems_.warm_next();
+  }
   const Protocol& protocol() const { return protocol_; }
   const Binding& binding() const override { return binding_; }
   Stage stage() const override { return stage_; }

@@ -28,6 +28,7 @@ std::string packet(std::string body,std::string length={}) {
 void reject(std::string_view input) {
   const View v(input);
   assert(!v.valid() && v.size()==0 && v.get(35).empty() && !v.count(8));
+  assert(!v.count(268) && v.get(268).empty() && !v.count(9001) && v.get(9001).empty());
   assert(!v.at(0).tag && v.at(0).value.empty());
 }
 
@@ -75,6 +76,12 @@ void groups() {
   assert(v.valid() && v.get(35)=="W" && v.get(268)=="2" && v.count(269)==2 &&
          v.count(270)==2 && v.count(271)==2 && v.get(270).empty());
   assert(v.at(9).tag==269 && v.at(10).value=="24.5" && v.at(13).value=="24.75");
+  const auto extended=packet("35=W|268=1|269=0|270=1|271=2|9001=3|");
+  const View single(extended);
+  assert(single.valid() && single.count(268)==1 && single.get(268)=="1" &&
+         single.count(269)==1 && single.get(269)=="0" && single.count(9001)==1 &&
+         single.get(9001)=="3" && single.get(267).empty() && !single.count(267));
+  reject(packet("35=W|268=1|269=0|270=1|271=2|9001=3|9001=4|"));
   assert(f.start("V") && f.add(267,"2") && f.add(269,"0") && f.add(269,"1") &&
          f.add(146,"1") && f.add(55,"ES") && f.finish() && View(f.view()).valid());
   assert(f.start("W") && f.add(268,"1") && f.add(269,"0") && !f.finish());

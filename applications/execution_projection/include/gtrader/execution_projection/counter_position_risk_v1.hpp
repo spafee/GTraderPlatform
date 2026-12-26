@@ -77,6 +77,25 @@ private:
   std::size_t booked_{};
   bool frozen_{};
 
+  // Reserved storage has no live object at size(). Construct a blank
+  // element in spare capacity, then restore the exact published extent.
+  void warm_next() noexcept {
+    if (frozen_) return;
+    const auto touch=[](auto& rows,auto& index) noexcept {
+      if (rows.size()>=index.capacity() || rows.size()>=rows.capacity()) return;
+      const auto bytes=std::as_bytes(std::span{&rows.emplace_back(),1});
+      (void)*static_cast<const volatile std::byte*>(bytes.data());
+#if defined(__GNUC__) || defined(__clang__)
+      for (std::size_t i=0;i<bytes.size();i+=64) __builtin_prefetch(bytes.data()+i);
+      __builtin_prefetch(&bytes.back());
+#endif
+      rows.pop_back();
+      index.warm_next();
+    };
+    touch(orders_,order_index_);
+    touch(events_,event_index_);
+  }
+
   bool fail() { frozen_=true; return false; }
   static bool valid(const Buckets& b) {
     return b.frozen_today<=b.today && b.frozen_yesterday<=b.yesterday &&

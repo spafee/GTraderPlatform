@@ -113,11 +113,18 @@ struct CounterSegmentV1 {
   }
 };
 
+// Only the owner may touch preallocated storage between events. The
+// hint takes no quote, command or sequence number and grants no rights.
+class CounterRouteEndpointV1:public IQueryGateway {
+  friend class CounterRoutesV1;
+  virtual void warm_next() noexcept=0;
+};
+
 // One bound SDK adapter on a single-owner event loop.
 // No public method accepts a fabricated outbound Fact. Only the owner
 // creates reservations, order identities, cancel requests and reports.
 template<class Protocol>
-class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,public IQueryGateway {
+class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,public CounterRouteEndpointV1 {
   using Owner=ContinuousTradingV1;
   using Step=BusinessStepV1;
   friend class CounterRoutesV1;
@@ -218,6 +225,10 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   U now_{},segment_{},lots_{},unreserved_{};
   const Side side_;
   const Offset offset_;
+  void warm_next() noexcept override {
+    gateway_.warm_next();
+    positions_->warm_next();
+  }
   ContinuousCounterV1(std::shared_ptr<Owner> owner,Binding binding,U segment,
                       std::size_t orders,std::size_t rows,std::size_t fills,U lots,
                       Side side,Offset offset,std::shared_ptr<Risk> risk,std::size_t corrections)

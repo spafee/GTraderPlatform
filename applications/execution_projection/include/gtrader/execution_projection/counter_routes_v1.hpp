@@ -2,6 +2,7 @@
 #include <gtrader/execution_projection/continuous_counter_v1.hpp>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace gtrader::execution_projection::counter {
 
@@ -32,7 +33,7 @@ private:
   struct Segment {
     Config config;
     CounterSegmentV1 gate;
-    std::vector<std::unique_ptr<IQueryGateway>> adapters;
+    std::vector<std::unique_ptr<CounterRouteEndpointV1>> adapters;
     std::vector<Renewal> prepared;
     std::vector<std::shared_ptr<CounterSessionIdsV1>> ids;
     explicit Segment(Config c):config(std::move(c)),adapters(config.partitions.size()) {
@@ -40,6 +41,7 @@ private:
     }
   };
   std::shared_ptr<Owner> owner_;
+  const std::thread::id owner_thread_{std::this_thread::get_id()};
   std::unique_ptr<CounterNativeNumbersV1> numbers_;
   std::shared_ptr<CounterCaptureV1> capture_;
   std::map<U,Funding> terms_;
@@ -167,7 +169,10 @@ public:
   bool evidence_lost() const { return capture_ && capture_->lost(); }
   const Owner& owner() const { return *owner_; }
   void warm_next(std::size_t index) noexcept {
-    if (index<routes_.size()) owner_->warm_next(index);
+    if (std::this_thread::get_id()!=owner_thread_ || index>=routes_.size()) return;
+    owner_->warm_next(index);
+    const auto& adapter=segments_[active_]->adapters[index];
+    if (adapter) adapter->warm_next();
   }
   template<class Protocol>
   ContinuousCounterV1<Protocol>* attach(std::size_t index,U generation=0) {

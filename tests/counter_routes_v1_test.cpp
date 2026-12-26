@@ -226,6 +226,8 @@ void run(const Path& dir) {
       {3,1ULL<<30,18,100},funding,dir/"orders",routes,1,proof_file.journal);
   assert(shared);
   const auto& owner=shared->owner();
+  shared->warm_next(0); // not yet attached
+  shared->warm_next(count);
   each([&]<class F>(Lane<F>& lane){
     const auto i=lane.index;
     lane.bridge=shared->attach<typename F::Protocol>(i);
@@ -243,12 +245,17 @@ void run(const Path& dir) {
     for (U seq:{1u,2u}) each([&](auto& lane){
       auto& t=seq==1 ? lane.a : lane.b;
       auto& g=*lane.bridge;
+      const auto before=owner.published(config.group.generation);
+      shared->warm_next(lane.index);
+      shared->warm_next(lane.index);
+      assert(owner.published(config.group.generation)==before && !t.order);
       now+=3;
       assert(lane.fixture.depth(g,{11+lane.index,seq,now-2,now-1},now,now,t)==Step::Reserved);
       assert(t.order==config.partitions[lane.index].order+(seq==2 ? count : 0));
       assert(lane.fixture.submit(g,t,seq,++now)==Step::Submitted && lane.fixture.received(g,seq));
     });
     assert(!owner.status(0)->available_slots);
+    for (U i=0;i<count;++i) shared->warm_next(i); // all order slots occupied
     all(0,8,8);
     // Identical native references and trade ids cannot authorize a foreign ticket.
     auto& other=*std::get<1>(lanes).bridge;
