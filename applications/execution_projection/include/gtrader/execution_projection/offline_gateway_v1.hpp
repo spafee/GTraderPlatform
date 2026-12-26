@@ -20,8 +20,9 @@ class OfflineGatewayV1 final:public ICounterGateway {
     bool rejected{};
     using OfflineOrderV1::request_cancel;
     using OfflineOrderV1::fill_ticks;
+    using OfflineOrderV1::matched;
     offline::Update observe(const Order& r,offline::Stamp stamp) {
-      if (r.lots!=order_.lots || r.side!=order_.plan.side ||
+      if ((r.cancel_id && r.cancel_id!=cancel_id()) || r.lots!=order_.lots || r.side!=order_.plan.side ||
           r.limit_ticks!=order_.plan.limit_price_ticks || r.offset!=request.offset ||
           r.filled>r.lots || (accepted.system && (r.system!=accepted.system ||
           r.server!=accepted.server))) return freeze();
@@ -62,10 +63,10 @@ class OfflineGatewayV1 final:public ICounterGateway {
   const std::size_t capacity_;
   std::size_t used_{};
   // Never scan previous orders on a callback. Keys are lossless and
-  // zero-padded; limits match the two supported SDK data structures.
+  // zero-padded. External IDs retain up to 80 bytes plus server identity.
   runtime::FixedIndexV1<1> tickets_,plans_,reservations_,cancels_;
   runtime::FixedIndexV1<7> references_;
-  runtime::FixedIndexV1<3> systems_,executions_;
+  runtime::FixedIndexV1<11> systems_,executions_;
   template<std::size_t N> static std::array<U,N> key(Text id,char server=0) {
     std::array<U,N> k{};
     std::memcpy(k.data(),id.data(),id.size());
@@ -124,7 +125,7 @@ public:
   OfflineGatewayV1(Binding binding,IReportSink& sink,std::size_t orders,std::size_t rows)
       :binding_(std::move(binding)),sink_(sink),slots_(std::make_unique<Slot[]>(orders)),
        capacity_(orders),tickets_(orders),plans_(orders),reservations_(orders),cancels_(orders),
-       references_(orders),systems_(orders),executions_(orders*32),max_rows_(rows) {
+       references_(orders),systems_(orders),executions_(orders*(Protocol::vendor==Vendor::Fix ? 40 : 32)),max_rows_(rows) {
     rows_.reserve(rows);
   }
   OfflineGatewayV1(const OfflineGatewayV1&)=delete;
@@ -166,6 +167,16 @@ public:
     book_.reset();
   }
 
+  SessionEvent admin(U connection,Text bytes) requires requires(Protocol& p) { p.admin(bytes); } {
+    if (logged_in() && connection==connection_) {
+      auto event=protocol_.admin(bytes);
+      if (event==SessionEvent::Logout) disconnect();
+      if (event!=SessionEvent::Invalid) return event;
+    }
+    fail();
+    return SessionEvent::Invalid;
+  }
+
   bool subscribe() override {
     if (!logged_in() || subscribed_ || !protocol_.subscription(binding_,true)) return false;
     subscribed_=true;
@@ -201,14 +212,18 @@ public:
   }
   bool query(Request r) override {
     if (!logged_in() || querying_ || r.connection!=connection_ || r.id<=query_.id ||
-        r.id>INT32_MAX || r.kind>Query::Trade || !protocol_.request(binding_,r.kind)) return false;
+        r.id>INT32_MAX || r.kind<Query::Instrument || r.kind>Query::Trade) return false;
+    if constexpr (requires { protocol_.request(binding_,r); }) {
+      if (!protocol_.request(binding_,r)) return false;
+    } else if (!protocol_.request(binding_,r.kind)) return false;
     query_=r;
     rows_.clear();
     complete_=false;
     querying_=true;
     return true;
   }
-  bool end(Page p) {
+private:
+  bool finish(Page p) {
     if (!page_valid(p) || !p.last) return fail();
     if (query_.kind==Query::Instrument) {
       if (rows_.size()!=1) return fail();
@@ -218,11 +233,19 @@ public:
     complete_=true;
     return true;
   }
+public:
+  bool end(Page p) {
+    if constexpr (requires { Protocol::last_row_required; })
+      if (Protocol::last_row_required) return fail();
+    return finish(p);
+  }
   template<class T> bool page(Page p,const T* value) {
     if (!page_valid(p)) return fail();
     if (!value) return end(p);
     const auto decoded=[&] {
-      if constexpr (requires { protocol_.decode_query(binding_,*value); })
+      if constexpr (requires { protocol_.decode_query(binding_,p,*value); })
+        return protocol_.decode_query(binding_,p,*value);
+      else if constexpr (requires { protocol_.decode_query(binding_,*value); })
         return protocol_.decode_query(binding_,*value);
       else return protocol_.decode(binding_,*value);
     }();
@@ -235,7 +258,7 @@ public:
       halted_|=!i->tradable;
     }
     rows_.push_back(row);
-    return !p.last || end(p);
+    return !p.last || finish(p);
   }
   std::optional<std::span<const Row>> rows(Request r) const override {
     if (!complete_ || !logged_in() || r!=query_) return {};
@@ -275,12 +298,20 @@ public:
   Outcome order(U connection,const typename Protocol::NativeOrder& native) {
     if (stage_!=Stage::Ready || applying_ || connection!=connection_) return isolate();
     auto r=protocol_.decode(binding_,native);
-    if (!r || !r->reference || r->reference.view().size()>50 || r->system.view().size()>20)
+    if (!r || !r->reference || r->reference.view().size()>50 || r->system.view().size()>80)
       return isolate();
     auto index=references_.find(key<7>(r->reference.view()));
     if (!index) return isolate();
+    if (r->report_id) {
+      // Execution reports and fills share one namespace. A fill maps to
+      // [0,capacity_) and each status occupies a separate range above it.
+      const auto k=key<11>(r->report_id.view());
+      const auto identity=capacity_*(1+std::size_t(r->state))+*index;
+      const auto previous=executions_.find(k);
+      if (previous ? *previous!=identity : !executions_.insert(k,identity)) return isolate();
+    }
     if (r->system) {
-      auto k=key<3>(r->system.view(),r->server);
+      auto k=key<11>(r->system.view(),r->server);
       const auto previous=systems_.find(k);
       if (previous ? *previous!=*index : !systems_.insert(k,*index)) return isolate();
     }
@@ -290,19 +321,22 @@ public:
   Outcome trade(U connection,const typename Protocol::NativeTrade& native) {
     if (stage_!=Stage::Ready || applying_ || connection!=connection_) return isolate();
     auto r=protocol_.decode(binding_,native);
-    if (!r || !r->system || !r->execution || r->system.view().size()>20 ||
-        r->execution.view().size()>20) return isolate();
-    const auto index=systems_.find(key<3>(r->system.view(),r->server));
+    if (!r || !r->system || !r->execution || r->system.view().size()>80 ||
+        r->execution.view().size()>80) return isolate();
+    const auto index=systems_.find(key<11>(r->system.view(),r->server));
     if (!index) return isolate();
     auto& slot=slots_[*index];
     if ((r->reference && slot.request.reference!=r->reference) ||
         r->side!=slot.request.command.plan.side || r->offset!=slot.request.offset)
       return isolate();
-    const auto k=key<3>(r->execution.view());
+    if (r->terms && (!r->terms->cumulative || r->terms->original!=slot.request.command.lots ||
+        r->terms->limit!=slot.request.command.plan.limit_price_ticks)) return isolate();
+    const auto k=key<11>(r->execution.view());
     const auto previous=executions_.find(k);
     if (previous ? *previous!=*index : !executions_.insert(k,*index)) return isolate();
     return apply(slot,slot.fill_ticks(r->system.view(),r->execution.view(),r->lots,
-                 r->price_ticks,{sequence_,next_event_}),r->execution);
+                 r->price_ticks,{sequence_,next_event_},r->terms ? r->terms->cumulative : 0),
+                 r->execution);
   }
 };
 }

@@ -1,0 +1,131 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <gtrader/execution_projection/fix_frame_v1.hpp>
+#include <cassert>
+#include <string>
+#include <type_traits>
+
+using namespace gtrader::execution_projection::counter::fix;
+static_assert(std::is_trivially_copyable_v<Frame> && std::is_trivially_copyable_v<View>);
+
+namespace {
+std::string wire(std::string text) {
+  for (auto& c:text) if (c=='|') c=1;
+  return text;
+}
+
+// Independently reframe malformed input so that semantic errors cannot
+// pass just because the original checksum or body length changed.
+std::string packet(std::string body,std::string length={}) {
+  if (length.empty()) length=std::to_string(body.size());
+  auto bytes=wire("8=FIX.4.4|9="+length+"|"+body);
+  unsigned char checksum{};
+  for (char c:bytes) checksum+=static_cast<unsigned char>(c);
+  return bytes+"10="+std::to_string(1000+checksum).substr(1)+'\x01';
+}
+
+void reject(std::string_view input) {
+  const View v(input);
+  assert(!v.valid() && v.size()==0 && v.get(35).empty() && !v.count(8));
+  assert(!v.at(0).tag && v.at(0).value.empty());
+}
+
+void vectors() {
+  auto expected=wire("8=FIX.4.4|9=45|35=0|49=S|56=T|34=1|52=20241128-09:30:00.000|10=108|");
+  Frame f;
+  assert(!f.finish() && f.view().empty());
+  assert(f.start("0") && f.add(49,"S") && f.add(56,"T") && f.add(34,"1") &&
+         f.add(52,"20241128-09:30:00.000") && f.view().empty() && f.finish());
+  assert(f.view()==expected);
+  const auto saved=f;
+  const View v(saved.view());
+  assert(v.valid() && v.size()==8 && v.get(8)=="FIX.4.4" && v.get(9)=="45");
+  assert(v.get(10)=="108" && v.at(5).tag==34 && v.at(5).value=="1" && !v.at(v.size()).tag);
+  assert(!f.add(49,"A") && f.view().empty() && saved.view()==expected);
+  for (std::size_t n=0;n<expected.size();++n) reject(std::string_view(expected).substr(0,n));
+  for (std::size_t n=0;n<expected.size();++n) {
+    auto damaged=expected;
+    damaged[n]^=1;
+    reject(damaged);
+  }
+  assert(f.start("U99") && f.finish());
+  assert(f.view()==wire("8=FIX.4.4|9=7|35=U99|10=060|") && View(f.view()).valid());
+  reject(packet("35=0|","4"));
+  reject(packet("35=0|","6"));
+  reject(expected+expected);
+  reject(expected+"x");
+  reject(wire("8=FIX.4.4|9=5|35=0|10=1234|"));
+  reject(wire("8=FIX.4.4|9=5|35=0|10=999|"));
+  reject(wire("8=FIX.4.4|9=4294967296|35=0|10=000|"));
+  assert(f.start("AE") && f.add(58,"  x=y  ") && f.finish());
+  assert(View(f.view()).get(58)=="  x=y  ");
+}
+
+void groups() {
+  auto expected=wire("8=FIX.4.4|9=101|35=W|49=S|56=T|34=17|52=20241128-09:30:00.001|"
+                     "55=ES|268=2|269=0|270=24.5|271=2|269=1|270=24.75|271=4|10=240|");
+  Frame f;
+  assert(f.start("W") && f.add(49,"S") && f.add(56,"T") && f.add(34,"17") &&
+         f.add(52,"20241128-09:30:00.001") && f.add(55,"ES") && f.add(268,"2") &&
+         f.add(269,"0") && f.add(270,"24.5") && f.add(271,"2") &&
+         f.add(269,"1") && f.add(270,"24.75") && f.add(271,"4") && f.finish());
+  assert(f.view()==expected);
+  const View v(expected);
+  assert(v.valid() && v.get(35)=="W" && v.get(268)=="2" && v.count(269)==2 &&
+         v.count(270)==2 && v.count(271)==2 && v.get(270).empty());
+  assert(v.at(9).tag==269 && v.at(10).value=="24.5" && v.at(13).value=="24.75");
+  assert(f.start("V") && f.add(267,"2") && f.add(269,"0") && f.add(269,"1") &&
+         f.add(146,"1") && f.add(55,"ES") && f.finish() && View(f.view()).valid());
+  assert(f.start("W") && f.add(268,"1") && f.add(269,"0") && !f.finish());
+  assert(f.view().empty());
+  for (auto malformed:{"35=V|267=2|269=0|269=0|","35=W|268=1|269=0|271=3|270=2|",
+                       "35=W|268=2|269=0|270=1|271=2|","35=W|268=1|269=0|270=1|271=2|269=1|",
+                       "35=D|268=1|269=1|270=1|271=2|","35=V|267=3|269=0|269=1|269=2|",
+                       "35=W|269=0|270=1|271=2|","35=W|268=0|","35=W|268=1|269=3|270=1|271=2|"})
+    reject(packet(malformed));
+}
+
+void bad_fields() {
+  for (auto malformed:{"35=A|49=1|49=2|","35=D|34=2|35=F|","35=0|10=000|","35=0|9=10|",
+                       "35=D|8=FIX.4.4|","35=D|=3|","35=D|55=|","35=|","35=0|0=x|",
+                       "35=D|054=1|","35=0|1a=1|","35=0|+1=2|","35=0|4294967296=1|",
+                       "35=0|58=x\ry|","35=D|95=4|96=abcd|","35=0||","35=0|missing|","49=X|35=0|"})
+    reject(packet(malformed));
+  Frame f;
+  assert(!f.start("") && !f.start("D=F"));
+  assert(f.start("D") && f.add(11,"ord1") && !f.add(11,"ord2") && !f.finish());
+  for (auto tag:{0U,8U,9U,10U,35U,95U,96U,270U})
+    assert(f.start("D") && !f.add(tag,"x") && !f.finish());
+  for (int byte:{0,1,9,10,13,31,127,128,255}) {
+    auto value=std::string("ES")+char(byte)+"54=1";
+    assert(f.start("D") && !f.add(55,value) && !f.finish() && f.view().empty());
+    if (byte!=1) reject(packet("35=D|55="+value+"|"));
+  }
+}
+
+void limits() {
+  Frame f;
+  std::string value(max_bytes-33,'x');
+  assert(f.start("D") && f.add(58,value) && f.finish());
+  assert(f.view().size()==max_bytes && View(f.view()).valid());
+  value.push_back('x');
+  assert(f.start("D") && !f.add(58,value) && !f.finish());
+  reject(packet("35=D|58="+value+"|"));
+  std::string body="35=D|";
+  for (unsigned i=0;i<max_fields-4;++i) body+=std::to_string(5000+i)+"=x|";
+  auto complete=packet(body);
+  assert(View(complete).valid() && View(complete).size()==max_fields);
+  reject(packet(body+"6000=x|"));
+  assert(f.start("D"));
+  for (unsigned i=0;i<max_fields-4;++i) assert(f.add(5000+i,"x"));
+  assert(!f.add(6000,"x") && !f.finish());
+}
+}
+
+int main() {
+  vectors();
+  groups();
+  bad_fields();
+  limits();
+}

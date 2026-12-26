@@ -73,6 +73,6 @@ flowchart LR
 
 ## 统一柜台接入的离线边界
 
-[柜台接口和业务模型](../interfaces/OFFLINE_COUNTERS_V1.md)由 CTP 与境外 TAP 共用。默认应用继续使用模拟柜台。连续交易桥接仅消费所有者核准的开仓和撤单命令，合约、资金、持仓、委托和成交查询均为只读。合成登录、末页和旧目录均不能恢复发送权。断线后只读重连，原风险预占保留。
+[柜台接口和业务模型](../interfaces/OFFLINE_COUNTERS_V1.md)由 CTP、境外易盛 TAP、[IBKR](../interfaces/IBKR_V1.md)、[CQG](../interfaces/CQG_V1.md) 与 [FIX 4.4](../interfaces/FIX_44_V1.md) 共用。默认应用继续使用模拟柜台。连续交易桥接仅消费所有者核准的开仓和撤单命令，合约、资金、持仓、委托和成交查询均为只读。合成登录、末页和旧目录均不能恢复发送权。断线后只读重连，原风险预占保留。
 
 默认回归包含 offline_order_v1、unified_counter_v1。提供对应数据头后分别验收 CTP_offline 和 TAP_offline，检查双订单交错、成交去重、撤余冻结、原会话查询和错误隔离。缺少厂商头文件时不得以公共回归代替厂商协议验证。仍需分别核验账号权限、真实字段与完整查询截止，生产接入另行评审。

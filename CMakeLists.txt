@@ -218,7 +218,29 @@ foreach(sdk IN ITEMS CTP TAP)
   endif()
 endforeach()
 if(BUILD_TESTING)
-  foreach(item IN ITEMS offline_order unified_counter rolling_accounts memory_parallel memory_depth continuous_trading memory_business_group memory_business_trace async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
+  # Optional verification using the locally installed TWS headers and
+  # the official CQG descriptor. Neither dependency is in the default build.
+  set(GTRADER_IBKR_INCLUDE "" CACHE PATH "IBKR TWS C++ client include directory")
+  set(GTRADER_CQG_DESCRIPTOR "" CACHE FILEPATH "CQG WebAPI FileDescriptorSet with imports")
+  if(GTRADER_IBKR_INCLUDE)
+    add_executable(gtrader_ibkr_tws_v1_test tests/ibkr_tws_v1_test.cpp)
+    target_include_directories(gtrader_ibkr_tws_v1_test SYSTEM PRIVATE "${GTRADER_IBKR_INCLUDE}")
+    target_link_libraries(gtrader_ibkr_tws_v1_test PRIVATE gtrader_memory_business_sim)
+    option(GTRADER_TEST_IBKR_ORDER "Compile the SDK SoftDollarTier.cpp for a local Order preview" OFF)
+    if(GTRADER_TEST_IBKR_ORDER)
+      target_sources(gtrader_ibkr_tws_v1_test PRIVATE "${GTRADER_IBKR_INCLUDE}/SoftDollarTier.cpp")
+      target_compile_definitions(gtrader_ibkr_tws_v1_test PRIVATE GTRADER_TEST_IBKR_ORDER)
+    endif()
+    add_test(NAME ibkr_tws_v1 COMMAND gtrader_ibkr_tws_v1_test)
+  endif()
+  if(GTRADER_CQG_DESCRIPTOR)
+    find_package(Protobuf CONFIG REQUIRED)
+    add_executable(gtrader_CQG_schema_test tests/cqg_webapi_v1_test.cpp)
+    target_link_libraries(gtrader_CQG_schema_test PRIVATE gtrader_memory_business_sim protobuf::libprotobuf)
+    add_test(NAME CQG_schema COMMAND gtrader_CQG_schema_test "${GTRADER_CQG_DESCRIPTOR}")
+  endif()
+  foreach(item IN ITEMS counter_isolation ibkr_counter cqg_counter fix_frame fix_counter fix_query
+      offline_order unified_counter rolling_accounts memory_parallel memory_depth continuous_trading memory_business_group memory_business_trace async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity system_config)
@@ -230,7 +252,7 @@ if(BUILD_TESTING)
       target_compile_definitions(gtrader_${item}_v1_test PRIVATE
         GTRADER_SYSTEM_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/system.conf")
     endif()
-    if(item MATCHES "^(unified_counter|rolling_accounts|memory_parallel|memory_depth|continuous_trading|memory_business_group|memory_business_trace)$")
+    if(item MATCHES "^(ibkr_counter|cqg_counter|fix_counter|unified_counter|rolling_accounts|memory_parallel|memory_depth|continuous_trading|memory_business_group|memory_business_trace)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_business_sim)
     elseif(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)

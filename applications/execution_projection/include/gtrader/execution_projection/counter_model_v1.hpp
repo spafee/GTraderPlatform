@@ -18,8 +18,9 @@ using Quote=strategy_sim::NormalizedTopOfBookV1;
 using Text=std::string_view;
 using Amount=std::int64_t; // Signed minor units of the bound currency.
 
-enum class Vendor { Ctp,Tap };
+enum class Vendor { Ctp,Tap,Ibkr,Cqg,Fix };
 enum class Offset { Unknown,Open,Close,CloseToday,CloseYesterday,Net };
+enum class SessionEvent { Heartbeat,Reply,Logout,Invalid };
 enum class Stage { Offline,Connecting,Synchronizing,Ready,ReadOnly,Frozen };
 enum class State { Unknown,Pending,Working,Partial,Filled,Cancelled,Rejected,CancelPending };
 enum class Query { Instrument,Funds,Position,Order,Trade };
@@ -60,7 +61,9 @@ struct Binding {
       s.venue_id==i.venue_id && s.instrument_id==i.instrument_id && s.venue_session_id &&
       s.producer_id && s.partition_key && s.epoch && s.feed_id && s.feed_partition &&
       s.feed_epoch && user && investor && cash_account && exchange && product && contract &&
-      ((vendor==Vendor::Ctp && broker) || (vendor==Vendor::Tap && currency_group));
+      ((vendor==Vendor::Tap && currency_group) ||
+       (broker && (vendor==Vendor::Ctp || vendor==Vendor::Ibkr ||
+                   vendor==Vendor::Cqg || vendor==Vendor::Fix)));
   }
 };
 
@@ -126,8 +129,9 @@ struct Instrument {
 };
 struct Funds {
   Id currency,group;
-  Amount balance{},available{};
+  std::optional<Amount> balance,available;
   std::optional<Amount> equity,margin,frozen_margin,frozen_cash,frozen_fee,frozen_total,commission;
+  std::optional<Amount> purchasing_power,net_value,margin_excess;
 };
 struct Position {
   Direction direction{};
@@ -146,6 +150,8 @@ struct Order {
   U lots{},filled{};
   int front{},session{};
   char native_state{},native_submit{};
+  U cancel_id{};
+  Id report_id{}; // Present when status and trade events share an execution ID namespace.
 };
 struct Trade {
   Id reference,system,execution;
@@ -154,6 +160,9 @@ struct Trade {
   Offset offset{};
   Amount price_ticks{};
   U lots{};
+  // Present on FIX trade reports which also carry the order economics.
+  struct Terms { U original,cumulative; Amount limit; };
+  std::optional<Terms> terms{};
 };
 using Row=std::variant<Instrument,Funds,Position,Order,Trade>;
 struct Request {
