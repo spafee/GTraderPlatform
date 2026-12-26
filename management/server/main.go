@@ -12,8 +12,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -30,7 +32,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -107,6 +109,11 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerRelease(secured, a)
 	registerSettlement(secured, db)
 	registerRollover(secured, db)
+	registerPolicy(secured, db)
+	registerMonitor(secured, db)
+	registerReports(secured, db)
+	secured.GET("/approvals", a.approvals)
+	secured.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
 	secured.GET("/accounts", require("accounts.read"), a.list)
 	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
 	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)
@@ -120,28 +127,57 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 }
 
 func run() error {
+	mode := os.Getenv("MANAGER_MODE")
+	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" {
+		return errors.New("invalid MANAGER_MODE")
+	}
+	serve := mode == "" || mode == "api"
+	lifecycle, shutdown := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer shutdown()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		return errors.New("set DATABASE_URL to a dedicated offline PostgreSQL database")
 	}
 	admin, viewer := os.Getenv("MANAGER_ADMIN_PASSWORD"), os.Getenv("MANAGER_VIEWER_PASSWORD")
-	if admin == viewer || len(admin) < 12 || len(viewer) < 12 || len(admin) > 72 || len(viewer) > 72 {
+	if serve && (admin == viewer || len(admin) < 12 || len(viewer) < 12 || len(admin) > 72 || len(viewer) > 72) {
 		return errors.New("set separate MANAGER_ADMIN_PASSWORD and MANAGER_VIEWER_PASSWORD values of 12–72 bytes")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(lifecycle, 60*time.Second)
 	defer cancel()
 	db, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return errors.New("invalid DATABASE_URL")
 	}
 	defer db.Close()
+
+	if mode == "" || mode == "migrate" {
+		if err = initialize(ctx, db); err != nil {
+			return fmt.Errorf("initialize manager schema: %w", err)
+		}
+		if mode == "migrate" {
+			return nil
+		}
+	} else {
+		// Fail early when a separate deployment has not run migrations.
+		if _, err = db.Exec(ctx, "SELECT 1 FROM manager_runtime_samples LIMIT 0"); err != nil {
+			return errors.New("initialize the offline database with MANAGER_MODE=migrate")
+		}
+	}
+	if mode == "" || mode == "worker" {
+		stopWorkers := workers(lifecycle, db, operatorJobs()...)
+		defer stopWorkers()
+	}
+	if !serve {
+		<-lifecycle.Done()
+		return nil
+	}
 	auth, err := newSessions(db, admin, viewer)
 	if err != nil {
 		return err
 	}
-	if err = initialize(ctx, db); err != nil {
-		return fmt.Errorf("initialize manager schema: %w", err)
-	}
+	// Heartbeat is collected in the actual API process even with a separate worker.
+	stopHeartbeat := workers(lifecycle, db, scheduledJob{"monitor", 30 * time.Second, 10 * time.Second, runMonitor})
+	defer stopHeartbeat()
 	gin.SetMode(gin.ReleaseMode)
 	srv := http.Server{
 		Addr:              "127.0.0.1:8080",
@@ -149,26 +185,24 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}
-	workerCtx, stop := context.WithCancel(context.Background())
-	defer stop()
+	if os.Getenv("MANAGER_CONTAINER") == "1" {
+		srv.Addr = "0.0.0.0:8080"
+	}
+	closed := make(chan struct{})
 	go func() {
-		timer := time.NewTicker(15 * time.Second)
-		defer timer.Stop()
-		for {
-			select {
-			case <-workerCtx.Done():
-				return
-			case <-timer.C:
-				check, done := context.WithTimeout(workerCtx, 10*time.Second)
-				if err := runRollovers(check, db); err != nil {
-					log.Printf("rollover worker: %T", err)
-				}
-				done()
-			}
-		}
+		defer close(closed)
+		<-lifecycle.Done()
+		drain, done := context.WithTimeout(context.Background(), 8*time.Second)
+		defer done()
+		_ = srv.Shutdown(drain)
 	}()
 	log.Printf("offline manager listening at http://%s", srv.Addr)
-	return srv.ListenAndServe()
+	err = srv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		<-closed
+		return nil
+	}
+	return err
 }
 
 func main() {

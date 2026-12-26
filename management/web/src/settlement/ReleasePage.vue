@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
 import { useLiveRefresh } from '../live'
@@ -64,7 +64,22 @@ type Item = {
   verified: boolean
 }
 const route = useRoute(),
+  router = useRouter(),
   session = useSession()
+const focus = ref('')
+watch(
+  () => route.query.id,
+  (id) => {
+    focus.value = typeof id === 'string' ? id : ''
+  },
+  { immediate: true },
+)
+function resetFocus() {
+  void router.replace({ path: route.path, query: { ...route.query, id: undefined, day: undefined } })
+  focus.value = ''
+  filter.value = ''
+  page.value = 1
+}
 const filter = ref(''),
   selected = ref(''),
   page = ref(1)
@@ -80,7 +95,13 @@ watch(filter, () => {
   selected.value = ''
 })
 const url = computed(
-  () => '/api/release?page=' + page.value + '&day=' + encodeURIComponent(filter.value),
+  () =>
+    '/api/release?page=' +
+    page.value +
+    '&day=' +
+    encodeURIComponent(filter.value) +
+    '&id=' +
+    encodeURIComponent(focus.value),
 )
 const { data, error, refresh } = useRead<{ items: Item[]; more: boolean }>(url, true)
 const { connected } = useLiveRefresh(refresh)
@@ -101,7 +122,8 @@ function available(row: Item): Action[] {
   if (row.state === 'pending' && session.can('review') && row.by !== session.user?.username)
     return row.verified ? ['approve', 'decline'] : ['decline']
   if (!row.verified) return []
-  if (write && (row.state === 'prepared' || row.state === 'declined')) return ['request']
+  if (write && (row.state === 'prepared' || (row.state === 'declined' && !focus.value)))
+    return ['request']
   if (run && row.state === 'approved' && row.reviewer !== session.user?.username) return ['submit']
   return []
 }
@@ -160,8 +182,9 @@ async function download(row: Item) {
       <div class="phead">
         <strong>SIMX · 独立模拟结算</strong>
         <div class="toolbar">
-          <label>结算日 <input v-model="filter" type="date" /></label>
-          <button class="link" @click="filter = ''">全部日期</button>
+          <label>结算日 <input v-model="filter" type="date" @change="focus = ''" /></label>
+          <span v-if="focus">申请 #{{ focus }}</span
+          ><button class="link" @click="resetFocus">全部日期</button>
           <el-button :icon="RefreshCw" aria-label="刷新结算记录" @click="refresh" />
           <RouterLink v-if="session.can('monitor.read')" class="btn" to="/platform">平台接入</RouterLink>
         </div>

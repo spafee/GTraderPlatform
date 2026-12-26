@@ -136,6 +136,10 @@ const riskSelect = `SELECT r.id::text,r.kind,r.metric,r.threshold,r.version,r.co
  r.proposer,r.reason,r.proposed_at,r.state,r.reviewer,r.decision_reason,r.reviewed_at,r.publish_status,r.receipt_status`
 
 func (s riskService) watch(c *gin.Context) {
+	focus, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	size, offset, ok := pageParams(c)
 	if !ok {
 		return
@@ -160,12 +164,12 @@ func (s riskService) watch(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		args := append(append(q.args(), p.scopeArgs()...), state)
-		const where = riskWhere + riskVisible + " AND ($9::text='' OR r.state=$9)"
+		args := append(append(q.args(), p.scopeArgs()...), state, focus)
+		const where = riskWhere + riskVisible + " AND ($9::text='' OR r.state=$9) AND ($10::bigint=0 OR r.id=$10)"
 		if err := tx.QueryRow(ctx, "SELECT count(*)"+where, args...).Scan(&total); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, riskSelect+where+" ORDER BY r.id DESC LIMIT $10 OFFSET $11", append(args, size, offset)...)
+		rows, err := tx.Query(ctx, riskSelect+where+" ORDER BY r.id DESC LIMIT $11 OFFSET $12", append(args, size, offset)...)
 		if err != nil {
 			return err
 		}

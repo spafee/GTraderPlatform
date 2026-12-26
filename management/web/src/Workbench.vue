@@ -30,6 +30,8 @@ const term = shallowRef('')
 const search = shallowRef<HTMLInputElement>()
 const current = computed(() => pages.find((p) => p.id === route.name))
 function pageAllowed(p: (typeof pages)[number]) {
+  if (p.id === 'approvals') return session.can('accounts.read') || session.can('monitor.read')
+  if (p.id === 'reports' && !session.can('accounts.read')) return false
   if (!session.can(p.permission)) return false
   if (['release', 'rollover'].includes(p.id) && !session.user?.allAccounts) return false
   if (['release', 'rollover', 'trial'].includes(p.id))

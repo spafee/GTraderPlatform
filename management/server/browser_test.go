@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -24,6 +25,10 @@ func TestBrowser(t *testing.T) {
 		fixtureFlag = "1"
 	}
 	db := testDB(t)
+	t.Setenv("MANAGER_OBSERVATION_RUN", "")
+	t.Setenv("MANAGER_OBSERVATION_DIR", "")
+	stop := workers(t.Context(), db, scheduledJob{"report-test", 200 * time.Millisecond, 120 * time.Second, runReportJob}, scheduledJob{"monitor-test", 10 * time.Second, 5 * time.Second, runMonitor})
+	defer stop()
 	gin.SetMode(gin.TestMode)
 	auth, err := newSessions(db, testPassword("admin"), testPassword("viewer"))
 	if err != nil {

@@ -1,0 +1,60 @@
+package main
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type scheduledJob struct {
+	name               string
+	interval, deadline time.Duration
+	run                func(context.Context, *pgxpool.Pool) error
+}
+
+// Dedicated loops avoid delaying a day check or heartbeat behind a workbook.
+// Only DB-claimed work is eligible. Never poll a settlement delivery for retry.
+func workers(parent context.Context, db *pgxpool.Pool, jobs ...scheduledJob) func() {
+	ctx, stop := context.WithCancel(parent)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(job.interval)
+			defer ticker.Stop()
+			for ctx.Err() == nil {
+				single, cancel := context.WithTimeout(ctx, job.deadline)
+				err := job.run(single, db)
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					log.Printf("offline %s: %T", job.name, err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
+	return func() { stop(); wg.Wait() }
+}
+func refreshPendingHistory(ctx context.Context, db *pgxpool.Pool) error {
+	var stale bool
+	if err := db.QueryRow(ctx, "SELECT prepared IS DISTINCT FROM version FROM manager_report_sources WHERE name='history'").Scan(&stale); err != nil || !stale {
+		return err
+	}
+	return refreshReportHistory(ctx, db)
+}
+func operatorJobs() []scheduledJob {
+	return []scheduledJob{
+		{"market calendar", 15 * time.Second, 10 * time.Second, runRollovers},
+		{"runtime projection", 5 * time.Second, 4 * time.Second, sampleRuntime},
+		{"monthly history", 5 * time.Minute, 90 * time.Second, refreshPendingHistory},
+		{"spreadsheet", time.Second, 120 * time.Second, runReportJob},
+	}
+}

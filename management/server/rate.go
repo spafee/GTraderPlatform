@@ -50,6 +50,10 @@ const rateColumns = `SELECT b.id::text,b.proposed_at,b.proposer,b.reason,b.state
  (SELECT jsonb_agg(r.rule ORDER BY seq) FROM manager_rate_rules r WHERE r.batch_id=b.id)`
 
 func (s rateService) list(c *gin.Context) {
+	focus, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	size, offset, ok := pageParams(c)
 	if !ok {
 		return
@@ -59,18 +63,18 @@ func (s rateService) list(c *gin.Context) {
 		fail(c, 400, "筛选条件无效")
 		return
 	}
-	const where = rateVisible + ` AND ($4::text='' OR b.state=$4)
+	const where = rateVisible + ` AND ($4::text='' OR b.state=$4) AND ($7::bigint=0 OR b.id=$7)
  AND EXISTS(SELECT FROM manager_rate_rules r WHERE r.batch_id=b.id AND ($5::text='' OR r.kind=$5)
  AND ($6::text='' OR strpos(lower(concat_ws(' ',r.target,b.proposer,b.reason,r.currency,r.rule->>'instrument')),lower($6))>0))`
 	ctx := c.Request.Context()
-	args := append(actor(c).scopeArgs(), state, kind, q)
+	args := append(actor(c).scopeArgs(), state, kind, q, focus)
 	var total int
 	var rows []rateBatch
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, "SELECT count(*)"+where, args...).Scan(&total); err != nil {
 			return err
 		}
-		result, err := tx.Query(ctx, rateColumns+where+" ORDER BY b.id DESC LIMIT $7 OFFSET $8", append(args, size, offset)...)
+		result, err := tx.Query(ctx, rateColumns+where+" ORDER BY b.id DESC LIMIT $8 OFFSET $9", append(args, size, offset)...)
 		if err != nil {
 			return err
 		}

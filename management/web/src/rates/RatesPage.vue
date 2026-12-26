@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { Plus, Calculator, RefreshCw } from '@lucide/vue'
 import { ElMessage } from 'element-plus'
 import { api, errorText } from '../api'
@@ -16,6 +16,11 @@ import './rates.css'
 defineProps<{ page: string; admin: boolean }>()
 const route = useRoute(),
   session = useSession()
+const router = useRouter()
+const focus = computed(() => (typeof route.query.id === 'string' ? route.query.id : ''))
+function resetFocus() {
+  if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
+}
 const account = computed(() => (typeof route.query.account === 'string' ? route.query.account : ''))
 const q = shallowRef(account.value),
   applied = shallowRef(account.value),
@@ -26,6 +31,7 @@ const url = computed(
   () =>
     '/api/rates?' +
     new URLSearchParams({
+      ...(focus.value ? { id: focus.value } : {}),
       state: state.value,
       kind: kind.value,
       q: applied.value,
@@ -50,7 +56,7 @@ function clear() {
   kind.value = state.value = ''
   find()
 }
-watch(account, () => {
+watch([account, focus], () => {
   selected.value = editing.value = undefined
   trial.value = false
   clear()
@@ -96,6 +102,7 @@ function edit(rules: Rule[]) {
 function done(saved: boolean) {
   editing.value = undefined
   if (saved) {
+    resetFocus()
     q.value = state.value = kind.value = ''
     find()
   } else refresh()
@@ -111,6 +118,10 @@ function closeDetail() {
 <template>
   <section class="rate-ui panel">
     <form class="phead rbar filters" role="search" @submit.prevent="find">
+      <template v-if="focus"
+        ><span>申请 #{{ focus }}</span
+        ><button type="button" class="link" @click="resetFocus">清除定位</button></template
+      >
       <input v-model="q" maxlength="80" placeholder="账户、对象、申请人或原因" aria-label="搜索费率" />
       <select v-model="kind" aria-label="参数类别" @change="find">
         <option value="">全部类别</option>
@@ -121,7 +132,11 @@ function closeDetail() {
         <option v-for="(v, k) in statusText" :key="k" :value="k">{{ v }}</option>
       </select>
       <el-button native-type="submit">查询</el-button
-      ><el-button :icon="RefreshCw" aria-label="清除筛选并刷新" @click="clear" />
+      ><el-button
+        :icon="RefreshCw"
+        aria-label="清除筛选并刷新"
+        @click="focus ? resetFocus() : clear()"
+      />
       <span class="grow" />
       <el-button :icon="Calculator" @click="trial = true">参数试算</el-button>
       <el-button

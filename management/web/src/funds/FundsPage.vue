@@ -13,9 +13,14 @@ import ReviewDialog from './ReviewDialog.vue'
 import BalancePanel from './BalancePanel.vue'
 import { kinds, states, amount, blocked, type FundRequest, type Page, type Balances } from './model'
 
+defineOptions({ inheritAttrs: false })
 const session = useSession()
 const route = useRoute()
 const router = useRouter()
+const focus = computed(() => (typeof route.query.id === 'string' ? route.query.id : ''))
+function resetFocus() {
+  if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
+}
 const account = computed({
   get: () => (typeof route.query.account === 'string' ? route.query.account : ''),
   set: (id: string) => {
@@ -47,7 +52,7 @@ const valid = computed(
     (!account.value || /^\d{6,18}$/.test(account.value)),
 )
 watch(
-  [account, currency],
+  [account, currency, focus],
   () => {
     balancePage.value = 1
     detail.value = undefined
@@ -56,7 +61,7 @@ watch(
   },
   { flush: 'sync' },
 )
-watch([account, currency, state, kind], () => (page.value = 1), { flush: 'sync' })
+watch([account, currency, state, kind, focus], () => (page.value = 1), { flush: 'sync' })
 const balance = useRead<Balances>(
   computed(() =>
     !valid.value || !account.value
@@ -76,6 +81,7 @@ const { data, error, refresh } = useRead<Page<FundRequest>>(
       ? ''
       : '/api/funds/requests?' +
         new URLSearchParams({
+          ...(focus.value ? { id: focus.value } : {}),
           account: account.value,
           currency: currency.value,
           state: state.value,
@@ -98,6 +104,7 @@ function close(shouldRefresh: boolean) {
 }
 function saved(row: FundRequest) {
   if (applying.value || original.value) {
+    resetFocus()
     kind.value = ''
     state.value = ''
     page.value = 1
@@ -169,6 +176,10 @@ function saved(row: FundRequest) {
       <div class="phead">
         <h2>资金申请与复核</h2>
         <div class="toolbar">
+          <template v-if="focus"
+            ><span>申请 #{{ focus }}</span
+            ><button type="button" class="link" @click="resetFocus">清除定位</button></template
+          >
           <select v-model="kind" aria-label="业务筛选">
             <option value="">全部业务</option>
             <option v-for="(label, key) in kinds" :key="key" :value="key">{{ label }}</option>

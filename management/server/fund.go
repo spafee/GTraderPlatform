@@ -209,6 +209,10 @@ func fundKind(v string) bool {
 }
 
 func (s fundService) requests(c *gin.Context) {
+	focus, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	account, currency, kind, state := c.Query("account"), c.Query("currency"), c.Query("kind"), c.Query("state")
 	if account != "" && !idPattern.MatchString(account) || currency != "" && !opsCurrency.MatchString(currency) || kind != "" && !fundKind(kind) ||
 		state != "" && state != "pending" && state != "approved" && state != "rejected" {
@@ -219,13 +223,13 @@ func (s fundService) requests(c *gin.Context) {
 		const from = fundRequestScope + `
             AND (($4::text='' OR f.account_id=$4) AND ($5::text='' OR f.currency=$5)
               OR f.peer_id<>'' AND ($4::text='' OR f.peer_id=$4) AND ($5::text='' OR f.peer_currency=$5))
-            AND ($6::text='' OR f.kind=$6) AND ($7::text='' OR f.state=$7)`
-		args := append(actor(c).scopeArgs(), account, currency, kind, state)
+            AND ($6::text='' OR f.kind=$6) AND ($7::text='' OR f.state=$7) AND ($8::bigint=0 OR f.id=$8)`
+		args := append(actor(c).scopeArgs(), account, currency, kind, state, focus)
 		var total int
 		if err := tx.QueryRow(ctx, "SELECT count(*)"+from, args...).Scan(&total); err != nil {
 			return nil, 0, nil, err
 		}
-		rows, err := tx.Query(ctx, "SELECT "+fundRequestFields+from+" ORDER BY f.id DESC LIMIT $8 OFFSET $9", append(args, size, offset)...)
+		rows, err := tx.Query(ctx, "SELECT "+fundRequestFields+from+" ORDER BY f.id DESC LIMIT $9 OFFSET $10", append(args, size, offset)...)
 		if err != nil {
 			return nil, 0, nil, err
 		}

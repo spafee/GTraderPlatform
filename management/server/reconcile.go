@@ -161,6 +161,10 @@ const reconcileFrom = ` FROM manager_reconcile r JOIN manager_accounts a ON a.id
  WHERE ($1::boolean OR a.group_name=ANY($2::text[]) OR a.id=ANY($3::text[]))`
 
 func (s *reconciliation) history(c *gin.Context) {
+	focus, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	size, offset, ok := pageParams(c)
 	if !ok {
 		return
@@ -170,8 +174,8 @@ func (s *reconciliation) history(c *gin.Context) {
 		fail(c, 400, "请核对筛选条件")
 		return
 	}
-	args := append(actor(c).scopeArgs(), account, state, day)
-	const from = reconcileFrom + ` AND ($4::text='' OR r.account_id=$4) AND ($5::text='' OR e.state=$5) AND ($6::text='' OR r.day=nullif($6,'')::date)`
+	args := append(actor(c).scopeArgs(), account, state, day, focus)
+	const from = reconcileFrom + ` AND ($4::text='' OR r.account_id=$4) AND ($5::text='' OR e.state=$5) AND ($6::text='' OR r.day=nullif($6,'')::date) AND ($7::bigint=0 OR r.id=$7)`
 	ctx := c.Request.Context()
 	var total int
 	var items []reconcileStatus
@@ -179,7 +183,7 @@ func (s *reconciliation) history(c *gin.Context) {
 		if err := tx.QueryRow(ctx, "SELECT count(*)"+from, args...).Scan(&total); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, reconcileSelect+from+" ORDER BY r.id DESC LIMIT $7 OFFSET $8", append(args, size, offset)...)
+		rows, err := tx.Query(ctx, reconcileSelect+from+" ORDER BY r.id DESC LIMIT $8 OFFSET $9", append(args, size, offset)...)
 		if err != nil {
 			return err
 		}

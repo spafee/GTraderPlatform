@@ -7,6 +7,7 @@ test('offline desktop and phone layouts use the same account and trading cutoff'
   await login(page, 'admin')
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 960 })
+    await expect(page.locator('.topbar .mobile-brand')).toBeVisible({ visible: width === 390 })
     for (const { id: name, title } of pages) {
       await page.goto('/#/' + name)
       await expect(page.locator('#workspace h1')).toHaveText(title)

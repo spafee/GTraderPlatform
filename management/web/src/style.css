@@ -482,7 +482,7 @@ kbd {
     display: inline-flex;
   }
 }
-.topbar .mobile-brand {
+.topbar .brand.mobile-brand {
   display: none;
 }
 @media (max-width: 700px) {
@@ -509,7 +509,7 @@ kbd {
   .optional {
     display: none;
   }
-  .topbar .mobile-brand {
+  .topbar .brand.mobile-brand {
     display: flex;
     padding: 0;
     height: 34px;
@@ -552,7 +552,7 @@ kbd {
   }
 }
 @media (max-width: 350px) {
-  .topbar .mobile-brand {
+  .topbar .brand.mobile-brand {
     display: none;
   }
 }

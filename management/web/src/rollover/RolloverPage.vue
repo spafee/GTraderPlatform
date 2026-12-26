@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { RefreshCw, LockKeyhole, CheckCircle2, CalendarDays } from '@lucide/vue'
 import { useSession } from '../session'
 import { useRead } from '../useRead'
@@ -20,6 +21,12 @@ import {
 defineProps<{ admin: boolean; page: string }>()
 const session = useSession()
 const writable = computed(() => session.can('settlement.write'))
+const route = useRoute()
+const router = useRouter()
+const focus = computed(() => (typeof route.query.id === 'string' ? route.query.id : ''))
+function resetFocus() {
+  if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
+}
 const market = shallowRef('SIMX')
 const independent = computed(() => market.value === 'SIMX')
 const current = shallowRef(1)
@@ -28,7 +35,12 @@ const samples = shallowRef<string[]>([])
 const url = computed(
   () =>
     '/api/rollover?' +
-    new URLSearchParams({ market: market.value, page: String(current.value), size: '10' }),
+    new URLSearchParams({
+      ...(focus.value ? { id: focus.value } : {}),
+      market: market.value,
+      page: String(current.value),
+      size: '10',
+    }),
 )
 const { data, error, refresh } = useRead<Overview>(url, true)
 const basis = computed(() => data.value?.basis)
@@ -53,6 +65,12 @@ watch(data, (s) => {
   if (s) samples.value = s.samples
 })
 watch(market, () => {
+  if (market.value !== 'SIMX') resetFocus()
+})
+watch(focus, (id) => {
+  if (id) market.value = 'SIMX'
+})
+watch([market, focus], () => {
   current.value = 1
   dialog.value = undefined
 })
@@ -60,6 +78,7 @@ useLiveRefresh(() => {
   if (!dialog.value) refresh()
 })
 function close(changed: boolean) {
+  if (changed && dialog.value?.mode === 'plan') resetFocus()
   dialog.value = undefined
   if (changed) current.value = 1
   refresh()
@@ -80,6 +99,10 @@ function reviewable(item: Plan) {
             <option v-for="m in samples" :key="m" :value="'sample:' + m">{{ m }} · 管理样本</option>
           </select>
           <el-button aria-label="刷新日期状态" :icon="RefreshCw" @click="refresh" />
+          <template v-if="focus"
+            ><span>申请 #{{ focus }}</span
+            ><button type="button" class="link" @click="resetFocus">清除定位</button></template
+          >
         </div>
         <div class="toolbar">
           <router-link v-if="independent" class="link" to="/release">核对平台结算</router-link>

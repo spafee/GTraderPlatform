@@ -16,10 +16,14 @@ defineProps<{ page: string; admin: boolean }>()
 const route = useRoute(),
   router = useRouter(),
   session = useSession()
+const focus = computed(() => (typeof route.query.id === 'string' ? route.query.id : ''))
+function resetFocus() {
+  if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
+}
 const account = computed({
   get: () => (typeof route.query.account === 'string' ? route.query.account : ''),
   set: (id: string) => {
-    void router.replace({ query: { ...route.query, account: id || undefined } })
+    void router.replace({ query: { ...route.query, account: id || undefined, id: undefined } })
   },
 })
 const state = shallowRef(''),
@@ -41,6 +45,7 @@ const { data, error, refresh } = useRead<{ items: Status[]; total: number }>(
     () =>
       '/api/reconcile?' +
       new URLSearchParams({
+        ...(focus.value ? { id: focus.value } : {}),
         account: account.value,
         state: state.value,
         day: day.value,
@@ -49,7 +54,7 @@ const { data, error, refresh } = useRead<{ items: Status[]; total: number }>(
       }),
   ),
 )
-watch([account, state, day], () => {
+watch([account, state, day, focus], () => {
   current.value = 1
   editing.value = undefined
   viewing.value = ''
@@ -61,6 +66,7 @@ function reload() {
 function editorClosed(id?: string) {
   editing.value = undefined
   if (id) {
+    resetFocus()
     state.value = ''
     day.value = ''
     current.value = 1
@@ -122,6 +128,10 @@ function detailClosed() {
     <section class="panel">
       <div class="bar phead">
         <h2>对账历史</h2>
+        <template v-if="focus"
+          ><span>申请 #{{ focus }}</span
+          ><button type="button" class="link" @click="resetFocus">清除定位</button></template
+        >
         <input type="date" v-model="day" aria-label="筛选交易日" class="filter" />
         <select v-model="state" aria-label="对账进度" class="filter">
           <option value="">全部进度</option>

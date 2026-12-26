@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { RefreshCw, ShieldAlert } from '@lucide/vue'
 import { useSession } from '../session'
 import { useRead } from '../useRead'
@@ -30,6 +30,11 @@ import './risk.css'
 defineProps<{ admin: boolean; page: string }>()
 const session = useSession(),
   route = useRoute()
+const router = useRouter()
+const focus = computed(() => (typeof route.query.id === 'string' ? route.query.id : ''))
+function resetFocus() {
+  if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
+}
 const source = shallowRef<Scope['source']>('simulation')
 const scope = shallowRef<Scope['scope']>('account')
 const target = shallowRef('')
@@ -65,10 +70,37 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  () => route.query,
+  (q) => {
+    if (focus.value) mode.value = 'cases'
+    if (
+      typeof q.id !== 'string' ||
+      typeof q.target !== 'string' ||
+      typeof q.currency !== 'string' ||
+      typeof q.day !== 'string'
+    )
+      return
+    if (
+      (q.scope !== 'account' && q.scope !== 'group' && q.scope !== 'family') ||
+      (q.source !== 'simulation' && q.source !== 'platform')
+    )
+      return
+    initialized = true
+    scope.value = q.scope
+    source.value = q.source
+    target.value = q.target
+    currency.value = q.currency
+    day.value = q.day
+    caseState.value = ''
+  },
+  { immediate: true },
+)
 const url = computed(() =>
   target.value && /^[A-Z]{3}$/.test(currency.value)
     ? '/api/risk/watch?' +
       new URLSearchParams({
+        ...(focus.value ? { id: focus.value } : {}),
         source: source.value,
         scope: scope.value,
         target: target.value,
@@ -91,7 +123,7 @@ const rows = computed(
 )
 const raised = computed(() => snap.value?.metrics.filter((m) => m.breach === true).length ?? 0)
 const compared = computed(() => snap.value?.metrics.filter((m) => m.breach !== null).length ?? 0)
-watch([scope, source, target, currency, day, caseState], () => {
+watch([scope, source, target, currency, day, caseState, focus], () => {
   current.value = 1
   dialog.value = undefined
 })
@@ -103,6 +135,7 @@ function inspect(metric?: Metric, item?: RiskCase) {
   if (snap.value) dialog.value = { current: snap.value, metric, item }
 }
 function close(saved: boolean) {
+  if (saved && !dialog.value?.item) resetFocus()
   dialog.value = undefined
   if (saved) {
     current.value = 1
@@ -198,6 +231,10 @@ function changeDay(e: Event) {
           <button :aria-pressed="mode === 'metrics'" @click="mode = 'metrics'">风险指标</button>
           <button :aria-pressed="mode === 'cases'" @click="mode = 'cases'">申请与复核</button>
         </div>
+        <template v-if="mode === 'cases' && focus"
+          ><span>申请 #{{ focus }}</span
+          ><button type="button" class="link" @click="resetFocus">清除定位</button></template
+        >
         <span v-if="mode === 'metrics' && snap" class="muted"
           >已比较 {{ compared }} 项 ·
           <strong :class="{ negative: raised }">{{ raised }} 项越限</strong></span

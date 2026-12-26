@@ -89,6 +89,10 @@ func mandateAccount(ctx context.Context, tx pgx.Tx, p principal, id string, lock
 }
 
 func (a accounts) listMandates(c *gin.Context) {
+	focus, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	size, offset, ok := pageParams(c)
 	if !ok {
 		return
@@ -117,7 +121,8 @@ func (a accounts) listMandates(c *gin.Context) {
 		}
 		rows, err := tx.Query(ctx, "SELECT "+mandateColumns+` FROM manager_mandates
   WHERE account IN (SELECT id FROM manager_accounts WHERE `+accountScopeSQL+`)
-  AND ($4::text='' OR account=$4) AND ($5::text='' OR state=$5) ORDER BY manager_mandates.id DESC LIMIT $6 OFFSET $7`, append(p.scopeArgs(), id, state, size+1, offset)...)
+  AND ($4::text='' OR account=$4) AND ($5::text='' OR state=$5) AND ($6::bigint=0 OR manager_mandates.id=$6)
+  ORDER BY manager_mandates.id DESC LIMIT $7 OFFSET $8`, append(p.scopeArgs(), id, state, focus, size+1, offset)...)
 		if err != nil {
 			return err
 		}

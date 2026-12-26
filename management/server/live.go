@@ -13,7 +13,7 @@ import (
 // versioned HTTP queries. No business command is accepted on this channel.
 func (a *sessions) live(c *gin.Context) {
 	p := actor(c)
-	if !p.Can("trades.read") && !p.Can("monitor.read") && !p.Can("funds.read") {
+	if !p.Can("accounts.read") && !p.Can("trades.read") && !p.Can("monitor.read") && !p.Can("funds.read") {
 		fail(c, 403, "缺少订阅权限")
 		return
 	}

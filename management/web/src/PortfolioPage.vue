@@ -13,6 +13,7 @@ import { usePortfolio } from './accounts/usePortfolio'
 import AccountTable from './accounts/AccountTable.vue'
 import AccountDetail from './accounts/AccountDetail.vue'
 import EditorDialog from './accounts/EditorDialog.vue'
+import OperationsSummary from './OperationsSummary.vue'
 import MetricsStrip from './charts/MetricsStrip.vue'
 import DistributionPanel from './charts/DistributionPanel.vue'
 const TrendPanel = defineAsyncComponent(() => import('./charts/TrendPanel.vue'))
@@ -183,6 +184,7 @@ const title = computed(() =>
     <template v-else>
       <template v-if="chartPage && data.total">
         <MetricsStrip :summary="data.summary" :trend="data.trend" />
+        <OperationsSummary v-if="home" />
         <div class="visuals">
           <TrendPanel
             v-model:profit="profit"

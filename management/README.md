@@ -1,10 +1,12 @@
 # GTrader Manager 管理工作台
 
-[七期交付清单](docs/DELIVERY.md) · [结算、核账与日切](docs/SETTLEMENT.md) · [交易、风险及平台接入](docs/TRADING.md) · [资金与对账](docs/FUNDS.md) · [账户、权限与费率](docs/ACCOUNTS.md) · [基础数据与日历](docs/REFERENCE.md) · [用户与权限](docs/access-1440.png) · [操作日志](docs/audit-1440.png)
+[七期交付清单](docs/DELIVERY.md) · [部署与验收](docs/DEPLOYMENT.md) · [综合报表](docs/REPORTS.md) · [参数发布和运行监控](docs/OPERATIONS.md) · [接口索引](contracts/openapi.json)
+
+[结算、核账与日切](docs/SETTLEMENT.md) · [交易、风险及平台接入](docs/TRADING.md) · [资金与对账](docs/FUNDS.md) · [账户、权限与费率](docs/ACCOUNTS.md) · [基础数据与日历](docs/REFERENCE.md) · [用户与权限](docs/access-1440.png) · [操作日志](docs/audit-1440.png)
 
 工作台采用 B 方案的蓝白工作台和 C 方案的紧凑表格，主表行高 37 px。桌面端点选账户后可在右侧对照资金、权限和费率，窄屏端通过抽屉查看详情。用 Ctrl+K 或 ⌘K 搜索账户。
 
-[系统总览](docs/home-1440.png) · [账户管理](docs/accounts-1440.png) · [手机总览](docs/home-390.png) · [手机账户列表](docs/accounts-390.png)
+[系统总览](docs/home-1440.png) · [账户管理](docs/accounts-1440.png) · [手机总览](docs/home-390.png) · [手机账户列表](docs/accounts-390.png) · [综合报表](docs/reports-1440.png) · [手机报表](docs/reports-390.png) · [审批中心](docs/approvals-1440.png) · [运行监控](docs/monitor-1440.png) · [手机参数发布](docs/policy-390.png)
 
 ![系统总览，模拟人民币账户](docs/home-1440.png)
 
@@ -13,6 +15,9 @@
 | 页面 | 可操作内容 | 数据边界 |
 | --- | --- | --- |
 | 系统总览、资金统计 | 分组下钻、7 / 30 / 90 个快照的权益与盈亏趋势、筛选、排序、分页、CSV | 基线为 2026-12-25 15:00 北京时间的 12 个模拟账户，人民币口径。资金业务变动更新当期权益和可用。历史按工作日生成，未套用实际休市安排 |
+| 综合报表 | 日报、月报、资金、成交、持仓、盈亏、手续费、风险、结算及对账差异，支持组合分组、图表、下钻、方案及异步 Excel | 按来源和当前授权取数，币种分开。缺失手续费收入、策略实例等依据时保留不可用。结算报表仅含单户试算 |
+| 审批中心 | 我的待办、我的申请、审批记录与原申请定位。复核由原业务页面执行 | 只显示可见的九类业务，受理前再次检查权限、范围与状态。未决结算只能查证 |
+| 参数发布、运行监控 | 版本申请、复核、回退、离线导出、采样心跳、告警、终端和独立运行观测 | 管理与告警参数只影响本工作台。交易侧四类配置仅作离线复核。缺少独立凭据时网关、主备、恢复等状态保持不可用 |
 | 账户管理、账户档案 | 账户层级、类型、分组、绑定、状态、终端、模板批量开户及复制 | 终端和柜台关系均为离线样本，原 IF 参数留作档案草稿 |
 | 交易权限 | 独立或按模板批量申请、复核、生效查询、交易和资金权限试算 | 需独立复核。无有效授权时不放行 |
 | 保证金与手续费 | 分层参数、交易所约束、按日试算、审批、历史与来源 | 缺少适用底线显示不可用，不改变真实交易参数或持仓 |
@@ -27,9 +32,18 @@
 | 用户与权限 | 管理操作员、角色、用户组、按组及单户授权、会话查询、禁用与强制下线 | 内置管理员专用。会话列表和强制下线只覆盖当前服务实例 |
 | 操作日志 | 按日期、操作人、动作、对象、结果或请求编号筛选，核对前后值与同一对象的记录 | 需要日志权限及全账户范围 |
 
-**仅限离线模拟。** 管理服务独立于 C++ 交易进程、交易内存和异步持久化路径。没有实盘交易、划款、清算、参数发布或切日权限。遵循[当前架构](../docs/architecture/CURRENT.md)和[结算消费契约](../docs/architecture/MEMORY-SETTLEMENT-CONSUMER.md)。在共享截止、prepare_current 核账和平台回执接入前，正式结算与切日保持冻结。
+**仅限离线模拟。** 管理服务独立于 C++ 交易进程、交易内存和异步持久化路径。没有实盘交易、划款、清算、参数发布或切日权限。遵循[当前架构](../docs/architecture/CURRENT.md)和[结算消费契约](../docs/architecture/MEMORY-SETTLEMENT-CONSUMER.md)。仅独立 SIMX 演练允许在共享截止、prepare_current 核账和平台回执核实后执行离线结算及一次跨日结转。
+
+## 试用顺序
+
+1. 打开总览，查看同一币种的权益、盈亏、占用、可用和预警。点选分组或账户查看明细。手机端从左上角展开菜单。
+2. 在“综合报表”选“成交报表”，起止日期均选 2026-12-25，筛选账户 8001001。汇总应有 6 笔委托、4 笔有效成交、6 手。下钻核对更正、冲销与未决行，再到任务中心下载 Excel。
+3. 在“用户与权限”建立独立的复核员。使用两个浏览器配置文件分别登录，提交申请后在另一会话打开“审批中心”。同一浏览器配置文件中的标签页共用登录状态。
+4. 需要演练结算及日切时，另按[独立模拟源](docs/TRADING.md#运行独立模拟源)和[日切说明](docs/SETTLEMENT.md)操作。普通启动不连接交易进程。
 
 ## 本地启动
+
+使用容器可直接按 [Docker Compose 说明](docs/DEPLOYMENT.md#docker-compose)部署专用 PostgreSQL、管理服务和后台任务。以下为本机开发启动方式。
 
 使用 Node.js 24.15 或更高的 24.x 版本、Go 1.26 或更高版本和 PostgreSQL 17。使用独立空库，服务启动时在事务中创建管理表并补齐内置样本。已有记录保留。不要连接生产库，也不要填写真实交易凭据。
 
@@ -52,7 +66,7 @@ go run .
 
 ## 数据流与接口
 
-Vue 3、TypeScript、Pinia、Element Plus、VXE Table 与 ECharts 构成浏览器客户端。Go 与 Gin 提供单进程 HTTP 服务，使用 pgx 访问 PostgreSQL。前端采用哈希路由，登录后按需载入页面。服务端校验角色、限定可排序字段并执行分页和汇总。写请求使用 JSON 和 `X-GTrader-Request: 1`，会话使用 HttpOnly、SameSite=Strict Cookie。
+Vue 3、TypeScript、Pinia、Element Plus、VXE Table 与 ECharts 构成浏览器客户端。Go 与 Gin 提供同源 HTTP 服务，使用 pgx 和局部 sqlc 生成代码访问 PostgreSQL。后台任务支持独立进程。管理接口与更新通知见[OpenAPI 索引](contracts/openapi.json)，独立模拟消费协议见 [gRPC 契约](server/bridge/offline.proto)。前端采用哈希路由，登录后按需载入页面。服务端校验角色、限定可排序字段并执行分页和汇总。写请求使用 JSON 和 `X-GTrader-Request: 1`，会话使用 HttpOnly、SameSite=Strict Cookie。
 
 - `POST /api/login`、`GET /api/me`、`POST /api/logout` 管理会话。
 - `GET /api/access` 列出用户、角色、授权组及在线会话。`POST /api/access/revoke` 使指定用户在当前实例上的全部会话失效。`POST /api/access/{roles,groups,users}` 建立记录，PUT 携带已有版本更新记录。
@@ -77,9 +91,15 @@ export TEST_DATABASE_URL='dbname=gtrader_manager_test'
 export MANAGER_BROWSER_TESTS=1
 go mod verify
 go vet ./...
-go test -v -race -count=1 ./...
+run_dir=$(mktemp -d /tmp/gtrader-check.XXXXXXXX)
+cmake -S ../platform -B "$run_dir/build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$run_dir/build" --target manager_offline_source --parallel 2
+export MANAGER_TEST_SOURCE="$run_dir/build/manager_offline_source"
+export MANAGER_TEST_BRIDGE="$run_dir/bridge"
+go build -o "$MANAGER_TEST_BRIDGE" ./cmd/offline-bridge
+go test -timeout 18m -v -race -count=1 ./...
 ```
 
 已有 Chrome 时可设置 MANAGER_CHROME 为该浏览器的可执行文件路径，跳过 Chromium 安装。设置 MANAGER_CAPTURE=1 可将两种视窗的截图输出至忽略目录 evidence。缺少 TEST_DATABASE_URL 时数据库测试会跳过。仅运行 Go 单元测试不能证明浏览器流程或数据库集成通过。
 
-测试覆盖 10,001 户的分页与合计、导出边界、并发版本冲突、审计失败回滚、市场日历隔离、只读权限、各导航页面在 1440×960 和 390×844 视窗的布局。容量与性能验收仍遵循仓库规则，本地结果仅说明功能。
+测试覆盖 10,001 户的分页与合计、导出边界、并发版本冲突、审计失败回滚、市场日历隔离、只读权限、各导航页面在 1440×960 和 390×844 视窗的布局。百万行历史聚合、25,000 行 Excel 和独立进程用例需按[容量检查](docs/DEPLOYMENT.md#容量检查)另行执行。本地结果仅说明功能，托管验证见[独立工作流](../.github/workflows/manager.yml)。

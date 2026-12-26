@@ -67,6 +67,10 @@ type rollPlan struct {
 const rollPlans = `SELECT id::text,basis,scheduled_at,proposer,proposed_at,reason,reviewer,reviewed_at,decision_reason,state,executor,executed_at,outcome FROM manager_roll_plans`
 
 func (s rollService) overview(c *gin.Context) {
+	focus, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	n, offset, ok := pageParams(c)
 	if !ok {
 		return
@@ -100,11 +104,12 @@ func (s rollService) overview(c *gin.Context) {
 		}
 		var count int
 		var active bool
-		if err = tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE state IN ('pending','scheduled'))>0 FROM manager_roll_plans`).Scan(&count, &active); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE $1::bigint=0 OR id=$1),
+ count(*) FILTER (WHERE state IN ('pending','scheduled'))>0 FROM manager_roll_plans`, focus).Scan(&count, &active); err != nil {
 			return err
 		}
 		out["total"], out["active"] = count, active
-		rows, err = tx.Query(ctx, rollPlans+" ORDER BY id DESC LIMIT $1 OFFSET $2", n, offset)
+		rows, err = tx.Query(ctx, rollPlans+" WHERE ($1::bigint=0 OR id=$1) ORDER BY id DESC LIMIT $2 OFFSET $3", focus, n, offset)
 		if err != nil {
 			return err
 		}

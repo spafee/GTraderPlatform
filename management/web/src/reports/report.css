@@ -1,0 +1,72 @@
+@import '../operations/table.css';
+.bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+}
+.inset {
+  padding: 14px var(--pad);
+}
+.bar .el-button {
+  margin-left: 0;
+}
+.hint {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.hint.soft {
+  padding: 10px var(--pad);
+  background: var(--soft);
+}
+.entry {
+  height: 32px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 7px;
+  background: var(--paper);
+  color: var(--ink);
+  padding: 4px 9px;
+  min-width: 0;
+  max-width: 100%;
+}
+.entry:disabled {
+  background: var(--soft);
+  color: var(--muted);
+}
+.entry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.link + .link {
+  margin-left: 10px;
+}
+.scroll .wrap {
+  min-width: 200px;
+  max-width: 410px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-block: 8px;
+  line-height: 1.5;
+}
+.scroll th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.scroll {
+  max-height: min(58vh, 760px);
+}
+@media (max-width: 600px) {
+  .bar {
+    gap: 8px;
+  }
+  .bar .grow {
+    display: none;
+  }
+  .entry {
+    max-width: 100%;
+  }
+}

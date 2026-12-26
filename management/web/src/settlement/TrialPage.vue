@@ -57,6 +57,21 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  [options.data, () => route.query.id],
+  async ([catalog, id], _, cleanup) => {
+    if (!catalog || typeof id !== 'string' || !/^\d+$/.test(id)) return
+    const controller = new AbortController()
+    cleanup(() => controller.abort())
+    try {
+      const detail = await api<Detail>('/api/settlements/' + id, { signal: controller.signal })
+      if (!controller.signal.aborted && detail.batch.id === id) view(detail.batch)
+    } catch (e) {
+      if (!controller.signal.aborted) error.value = errorText(e)
+    }
+  },
+  { immediate: true },
+)
 watch(input, invalidate, { deep: true, flush: 'sync' })
 onBeforeUnmount(invalidate)
 function revise(detail: Detail, kind: 'correction' | 'recalc') {

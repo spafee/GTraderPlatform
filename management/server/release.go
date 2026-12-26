@@ -47,6 +47,10 @@ type releaseItem struct {
 func (a accounts) releases(c *gin.Context) {
 	ctx := c.Request.Context()
 	day := c.Query("day")
+	focus, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	export := strings.HasSuffix(c.FullPath(), "/statement")
 	if (day != "" || export) && !opsDate(day) {
 		fail(c, 400, "请核对结算日期")
@@ -58,10 +62,10 @@ func (a accounts) releases(c *gin.Context) {
 	}
 	var items []releaseItem
 	err := pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT to_char(p.day,'YYYY-MM-DD'),p.evidence,coalesce(r.state,p.state),coalesce(r.id::text,''),coalesce(r.requested_by,''),coalesce(r.reason,''),r.requested_at,coalesce(r.reviewer,''),coalesce(r.review_note,''),r.reviewed_at,coalesce(r.submitted_by,''),r.submitted_at,t.confirmed_at
- FROM manager_platform p LEFT JOIN LATERAL (SELECT * FROM manager_release_requests WHERE day=p.day ORDER BY id DESC LIMIT 1) r ON true
- LEFT JOIN manager_release_statements t ON t.day=p.day
- WHERE ($1::text='' OR p.day=nullif($1::text,'')::date) ORDER BY p.day DESC LIMIT $2 OFFSET $3`, day, size+1, offset)
+		rows, err := tx.Query(ctx, `SELECT to_char(p.day,'YYYY-MM-DD'),CASE WHEN r.state='declined' THEN r.evidence ELSE p.evidence END,coalesce(r.state,p.state),coalesce(r.id::text,''),coalesce(r.requested_by,''),coalesce(r.reason,''),r.requested_at,coalesce(r.reviewer,''),coalesce(r.review_note,''),r.reviewed_at,coalesce(r.submitted_by,''),r.submitted_at,t.confirmed_at
+ FROM manager_platform p LEFT JOIN LATERAL (SELECT * FROM manager_release_requests WHERE day=p.day AND ($4::bigint=0 OR id=$4) ORDER BY id DESC LIMIT 1) r ON true
+ LEFT JOIN manager_release_statements t ON t.day=p.day AND r.state='confirmed'
+ WHERE ($4::bigint=0 OR r.id IS NOT NULL) AND ($1::text='' OR p.day=nullif($1::text,'')::date) ORDER BY p.day DESC LIMIT $2 OFFSET $3`, day, size+1, offset, focus)
 		if err != nil {
 			return err
 		}

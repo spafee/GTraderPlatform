@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { FileCheck2, Plus, RefreshCw } from '@lucide/vue'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
@@ -12,6 +12,11 @@ import { origin, states, validity, policySummary, when, type Entry, type Overvie
 
 const session = useSession()
 const route = useRoute()
+const router = useRouter()
+const focus = computed(() => (typeof route.query.id === 'string' ? route.query.id : ''))
+function resetFocus() {
+  if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
+}
 const account = ref('')
 watch(
   () => route.query.account,
@@ -25,11 +30,13 @@ const state = ref('')
 const page = ref(1)
 const dialog = ref<'template' | 'proposal' | 'trial'>()
 const selected = shallowRef<Entry>()
-watch([account, day, state], () => (page.value = 1), { flush: 'sync' })
+watch([account, day, state, focus], () => (page.value = 1), { flush: 'sync' })
+watch(focus, () => close(false))
 const path = computed(() =>
   day.value
     ? '/api/mandates?' +
       new URLSearchParams({
+        ...(focus.value ? { id: focus.value } : {}),
         account: account.value,
         day: day.value,
         state: state.value,
@@ -42,6 +49,7 @@ function close(reload: boolean) {
   selected.value = undefined
   dialog.value = undefined
   if (reload) {
+    resetFocus()
     page.value = 1
     refresh()
   }
@@ -98,6 +106,10 @@ function close(reload: boolean) {
       <div class="phead">
         <h2>申请与复核记录</h2>
         <div class="toolbar">
+          <template v-if="focus"
+            ><span>申请 #{{ focus }}</span
+            ><button type="button" class="link" @click="resetFocus">清除定位</button></template
+          >
           <select v-model="state" aria-label="审批状态">
             <option value="">全部状态</option>
             <option v-for="(text, k) in states" :key="k" :value="k">{{ text }}</option>
