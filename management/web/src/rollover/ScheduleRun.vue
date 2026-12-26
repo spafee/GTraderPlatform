@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { marketTime } from './marketTime'
+import type { Current } from './revision'
 import TariffPanel from './TariffPanel.vue'
 import DailyStatement from './DailyStatement.vue'
 import { completeStatement, decimalLabel, matchesTariffs } from './ledger'
 import { allowed, display, labels, points, states, type Access, type Action, type Run } from './schedule'
-const props = defineProps<{ run: Run; access: Access }>()
+const props = defineProps<{ run: Run; access: Access; latest?: Current; hold: string }>()
 defineEmits<{ action: [action: Action] }>()
 const actions = computed(() =>
   ([...points, 'approve', 'resolve'] as Action[]).filter((action) =>
@@ -23,6 +25,7 @@ const notice = computed(() => {
   if (!snapshot.value) return '缺少匹配的已审批费率快照，请核对当日及下一交易日的基础资料。'
   if (run.steps.settle === 'done' && (!run.evidence || !completeStatement(run.statement)))
     return '缺少结算依据，请先核对批次。'
+  if (access.holdSettlement || props.latest?.revision) return ''
   if (run.steps.settle === 'done' && !run.reviewer) {
     if ([run.proposer, run.settler].includes(access.username))
       return '计划申请人及结算执行人不能复核本次结算。'
@@ -36,27 +39,7 @@ const notice = computed(() => {
     return '请由另一位操作员人工上场。'
   return ''
 })
-const formatter = computed(() => {
-  try {
-    return new Intl.DateTimeFormat('sv-SE', {
-      timeZone: props.run.zone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      timeZoneName: 'shortOffset',
-    })
-  } catch {
-    return undefined
-  }
-})
-function local(raw?: string) {
-  if (!raw) return '—'
-  const time = Date.parse(raw)
-  return Number.isFinite(time) && formatter.value ? formatter.value.format(time) : raw
-}
+const local = computed(() => marketTime(props.run.zone))
 </script>
 <template>
   <div class="scroll" tabindex="0">
@@ -106,7 +89,8 @@ function local(raw?: string) {
           >回执时间 <b>{{ local(run.ownerAt) }}</b></span
         >
         <span
-          >结算费率版本 <b>{{ snapshot.current.version }}</b></span
+          >{{ latest?.revision ? '原结算费率版本' : '结算费率版本' }}
+          <b>{{ snapshot.current.version }}</b></span
         >
         <span
           >交易端回执版本 <b>{{ run.activeVersion || '待确认' }}</b></span
@@ -116,20 +100,41 @@ function local(raw?: string) {
           <b>{{ decimalLabel(run.available) }} {{ snapshot.current.currency }}</b></span
         >
       </div>
-      <TariffPanel :rates="snapshot" />
+      <p v-if="latest?.revision" class="facts">
+        第 {{ latest.revision }} 次更正 · 结算价 {{ decimalLabel(latest.mark) }} · 更正后费率版本
+        {{ latest.rateVersion }}
+      </p>
+      <details v-if="latest?.revision && run.statement">
+        <summary>原计划费率和原结算单 V1 · 已被更正</summary>
+        <TariffPanel :rates="snapshot" />
+        <DailyStatement
+          original
+          version="1"
+          :statement="run.statement"
+          :currency="snapshot.current.currency"
+          :day="run.day"
+          :published="false"
+        />
+      </details>
+      <TariffPanel v-else :rates="snapshot" />
       <DailyStatement
-        v-if="run.statement"
-        :statement="run.statement"
+        v-if="latest"
+        :statement="latest.statement"
         :day="run.day"
-        :published="run.steps.publish === 'done'"
+        :published="latest.published"
+        :version="latest?.version"
         :currency="snapshot.current.currency"
       />
+      <router-link v-if="run.statement" class="link" to="/rollover?schedule=1&revisions=1"
+        >查看结算版本与更正</router-link
+      >
     </template>
     <details v-if="run.evidence" class="muted">
       <summary>原始结算依据</summary>
       {{ run.evidence }}
     </details>
     <p v-if="run.detail">{{ run.detail }}</p>
+    <p v-if="hold" class="warn">{{ hold }}</p>
     <p v-if="notice" class="warn">{{ notice }}</p>
     <div v-if="actions.length" class="toolbar">
       <el-button v-for="action in actions" :key="action" @click="$emit('action', action)"

@@ -1,5 +1,7 @@
 # 结算、核账与日期切换
 
+[结算更正、历史追溯与重新上场](SETTLEMENT-REVISIONS.md)
+
 [分市场调度](MARKET-SCHEDULE.md)支持独立配置截止、日切、结算开始和数据上场时间。连续模拟与原有单段演练隔离。跨日资金、持仓、费率及投放条件见[每日无负债结算](DAILY-LEDGER.md)。
 
 [结算试算](trial-1440.png) · [独立模拟结算单](release-confirmed.png) · [窄屏日切](rollover-390.png)

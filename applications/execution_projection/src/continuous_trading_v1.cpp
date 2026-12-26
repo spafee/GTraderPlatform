@@ -924,6 +924,68 @@ bool Session::prepare_retirement(Retirement& ticket,
   return true;
 } catch (...) { return false; }
 
+bool Session::capture_revision(Revision& r,const Retirement* pending) const {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe() || r.prior_ || r.attempted_ ||
+      capital_.size()!=1 || !live_.back().daily) return false;
+  if (pending && (pending->published_ || !pending->replacement_ ||
+                  pending->prior_.lock()!=book_ || pending->adjustments_.size()!=1)) return false;
+  const auto& source=pending?pending->replacement_:book_;
+  if (!source->statement()) return false;
+  r.prior_=source;
+  r.pending_=pending!=nullptr;
+  return true;
+}
+
+bool Session::prepare_revision(Revision& r,U expected,
+    std::span<const RollingAccountsV1::RevisionDay> changes) {
+  if (runtime::HotPathIoScopeV1::active() || !r.prior_ || r.attempted_) return false;
+  r.attempted_=true;
+  const auto history=r.prior_->closings();
+  if (changes.empty() || changes.size()>history.size()) return false;
+  const auto& before=history.last(changes.size()).front();
+  const auto& first=changes.front();
+  // A price correction may preserve the approved tariff version, but
+  // never authorizes changing its fee or intraday reservation parameters.
+  if (first.terms.tariff.version==before.row.version &&
+      (first.terms.tariff!=before.terms.tariff || first.mark_ticks==before.row.mark_ticks))
+    return false;
+  auto candidate=r.prior_->revised(expected,changes);
+  if (!candidate) return false;
+  const auto available=candidate->statement()->available;
+  r.available_=available>0 ? U(available) : 0;
+  r.replacement_=std::move(candidate);
+  return true;
+}
+
+bool Session::publish_revision(Revision& r,Retirement* pending) {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe() || !r.replacement_ || r.published_ ||
+      r.pending_!=(pending!=nullptr) || capital_.size()!=1) return false;
+  if (pending) {
+    if (pending->published_ || pending->replacement_!=r.prior_ ||
+        pending->adjustments_.size()!=1) return false;
+    // The usual cut, reader, in-flight and late-correction guards still apply.
+    // Restore the original prepared ticket on every refused publication.
+    auto& available=pending->adjustments_.front().available;
+    std::swap(available,r.available_);
+    pending->replacement_.swap(r.replacement_);
+    if (!publish_retirement(*pending)) {
+      pending->replacement_.swap(r.replacement_);
+      std::swap(available,r.available_);
+      return false;
+    }
+  } else {
+    // An intervening retirement or revision, even one restoring all original
+    // amounts, changes this pinned pointer. Never overwrite its newer result.
+    if (book_!=r.prior_) return false;
+    capital_.front().base_available=r.available_;
+    book_.swap(r.replacement_);
+  }
+  r.published_=true;
+  return true;
+}
+
 bool Session::publish_retirement(Retirement& ticket) {
   if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
       !active().on_owner() || !safe() ||

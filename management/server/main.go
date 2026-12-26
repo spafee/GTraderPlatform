@@ -33,7 +33,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema, marketScheduleSchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema, marketScheduleSchema, revisionSchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -130,7 +130,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 
 func run() error {
 	mode := os.Getenv("MANAGER_MODE")
-	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" {
+	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" && mode != "settlement" {
 		return errors.New("invalid MANAGER_MODE")
 	}
 	serve := mode == "" || mode == "api"
@@ -168,6 +168,20 @@ func run() error {
 	if mode == "" || mode == "worker" {
 		stopWorkers := workers(lifecycle, db, operatorJobs()...)
 		defer stopWorkers()
+	}
+	// In split deployments the settlement process has no API and runs no
+	// clock, upload or export jobs. Local standalone mode still uses a private pool.
+	if mode == "settlement" || (mode == "" || mode == "worker") && os.Getenv("MANAGER_SEPARATE_SETTLEMENT") != "1" {
+		cfg := db.Config()
+		cfg.MaxConns = 3
+		cfg.MinConns = 0
+		cold, e := pgxpool.NewWithConfig(lifecycle, cfg)
+		if e != nil {
+			return e
+		}
+		defer cold.Close()
+		stopCalculations := workers(lifecycle, cold, calculationJobs()...)
+		defer stopCalculations()
 	}
 	if !serve {
 		<-lifecycle.Done()

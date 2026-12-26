@@ -14,8 +14,21 @@ import (
 	"gtrader/manager/internal/marketwire"
 )
 
-// Each owner has three pending-day slots and a separate live generation.
-// Control operations are serialized per market, never across owners.
+// The owner has three pending-day slots and a separate live generation.
+// Calculation and control are independently driven. The combined lane is
+// used by deterministic step-by-step tests.
+type marketLane uint8
+
+const (
+	combinedLane marketLane = iota
+	controlLane
+	settlementLane
+)
+
+func (lane marketLane) accepts(step string) bool {
+	return lane == combinedLane || (step == "settle") == (lane == settlementLane)
+}
+
 const pendingMarketDays = 3
 
 type marketCommand struct {
@@ -24,10 +37,16 @@ type marketCommand struct {
 }
 
 func runMarketSchedules(ctx context.Context, db *pgxpool.Pool) error {
-	return runMarketsAt(ctx, db, time.Now())
+	return runMarketLane(ctx, db, time.Now(), controlLane)
 }
 
 func runMarketsAt(ctx context.Context, db *pgxpool.Pool, now time.Time) error {
+	return runMarketLane(ctx, db, now, combinedLane)
+}
+func runSettlements(ctx context.Context, db *pgxpool.Pool) error {
+	return runMarketLane(ctx, db, time.Now(), settlementLane)
+}
+func runMarketLane(ctx context.Context, db *pgxpool.Pool, now time.Time, lane marketLane) error {
 	if os.Getenv("MANAGER_MARKET_SOCKET") == "" {
 		return nil
 	}
@@ -52,7 +71,7 @@ func runMarketsAt(ctx context.Context, db *pgxpool.Pool, now time.Time) error {
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			errs[i] = tickMarket(ctx, db, m, now)
+			errs[i] = tickLane(ctx, db, m, now, lane)
 		})
 	}
 	wg.Wait()
@@ -170,13 +189,18 @@ func (r clockRun) update(ctx context.Context, tx pgx.Tx, user, action, reason st
 // The lock protects selection and intent insertion only. No database
 // connection is held while waiting on the external simulator.
 func claimMarket(ctx context.Context, tx pgx.Tx, m string, now time.Time, connected bool) (cmd marketCommand, err error) {
+	return claimLane(ctx, tx, m, now, connected, combinedLane)
+}
+func claimLane(ctx context.Context, tx pgx.Tx, m string, now time.Time, connected bool, lane marketLane) (cmd marketCommand, err error) {
 	if err = scheduleLock(ctx, tx, m); err != nil {
 		return
 	}
 	var issue rollIssue
 	// A gap in tomorrow's calendar must not disable earlier publication.
-	if err = planNextRun(ctx, tx, m); err != nil && !errors.As(err, &issue) {
-		return
+	if lane != settlementLane {
+		if err = planNextRun(ctx, tx, m); err != nil && !errors.As(err, &issue) {
+			return
+		}
 	}
 	rows, e := tx.Query(ctx, `SELECT data FROM manager_market_runs WHERE market=$1 AND NOT superseded AND NOT closed ORDER BY day FOR UPDATE`, m)
 	if e != nil {
@@ -187,7 +211,10 @@ func claimMarket(ctx context.Context, tx pgx.Tx, m string, now time.Time, connec
 		return cmd, e
 	}
 	for _, r := range runs {
-		if step := r.stepIn("running"); step != "" {
+		for _, step := range marketSteps {
+			if r.Steps[step] != "running" || !lane.accepts(step) {
+				continue
+			}
 			var stale bool
 			if e = tx.QueryRow(ctx, `SELECT started_at<clock_timestamp()-interval '30 seconds' FROM manager_market_intents WHERE run=$1::text::bigint AND step=$2`, r.ID, step).Scan(&stale); e != nil || !stale {
 				return cmd, e
@@ -202,6 +229,18 @@ func claimMarket(ctx context.Context, tx pgx.Tx, m string, now time.Time, connec
 		return cmd, nil
 	}
 	for _, option := range marketCandidates(runs, now) {
+		if !lane.accepts(option.step) {
+			continue
+		}
+		if option.step == "settle" || option.step == "publish" {
+			busy, e := revisionBusy(ctx, tx, m)
+			if e != nil {
+				return cmd, e
+			}
+			if busy {
+				continue
+			}
+		}
 		chosen, e := claimStep(ctx, tx, option.run, option.step)
 		if e != nil || chosen.id != "" {
 			return chosen, e
@@ -331,6 +370,33 @@ func confirmMarket(ctx context.Context, tx pgx.Tx, cmd marketCommand, res market
 	r.Steps[step] = "done"
 	r.At[step] = res.At
 	r.Generation = res.Generation
+	observeReceipt(&r, res)
+	if step == "publish" {
+		if err = postDaily(ctx, tx, r, res, bill); err != nil {
+			return err
+		}
+	}
+	if step == "settle" {
+		// Historical approvals never stall a future ordinary close. A new
+		// tip invalidates an old estimate before it can be sent.
+		var old revisionJob
+		e := tx.QueryRow(ctx, `SELECT data FROM manager_revision_jobs WHERE market=$1 AND state IN ('pending','approved','queued')
+ AND data->>'prepared'='false' AND data->>'nonce'='' FOR UPDATE`, r.Market).Scan(&old)
+		if e == nil {
+			next := old
+			next.State, next.Detail = "stale", "已产生新结算日，请重新追溯试算"
+			if e = saveRevision(ctx, tx, cmd.user, "更正预览过期", next.Detail, old, next); e != nil {
+				return e
+			}
+		} else if !errors.Is(e, pgx.ErrNoRows) {
+			return e
+		}
+		r.Statement = &bill
+		r.Evidence = res.Evidence
+	}
+	return r.update(ctx, tx, cmd.user, "确认分市场步骤 "+step, "模拟交易端已确认", before)
+}
+func observeReceipt(r *clockRun, res marketwire.Receipt) {
 	if res.ActiveDay >= r.ActiveDay {
 		r.ActiveDay = res.ActiveDay
 	}
@@ -340,20 +406,14 @@ func confirmMarket(ctx context.Context, tx pgx.Tx, cmd marketCommand, res market
 	if !res.At.Before(r.OwnerAt) {
 		r.OwnerAt = res.At
 		r.ActiveVersion = res.ActiveVersion
-		r.Available = minorDisplay(res.Available, q.Current.Digits)
+		r.Available = minorDisplay(res.Available, res.Current.Digits)
 	}
-	if step == "publish" {
-		if err = postDaily(ctx, tx, r, res, bill); err != nil {
-			return err
-		}
-	}
-	if step == "settle" {
-		r.Statement = &bill
-		r.Evidence = res.Evidence
-	}
-	return r.update(ctx, tx, cmd.user, "确认分市场步骤 "+step, "模拟交易端已确认", before)
+
 }
 func tickMarket(ctx context.Context, db *pgxpool.Pool, m string, now time.Time) error {
+	return tickLane(ctx, db, m, now, combinedLane)
+}
+func tickLane(ctx context.Context, db *pgxpool.Pool, m string, now time.Time, lane marketLane) error {
 	path := os.Getenv("MANAGER_MARKET_SOCKET")
 	connected := marketwire.Connected(path)
 	var cmd marketCommand
@@ -361,7 +421,7 @@ func tickMarket(ctx context.Context, db *pgxpool.Pool, m string, now time.Time) 
 	// reference data. The database transaction ends before the owner is called.
 	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 		var e error
-		cmd, e = claimMarket(ctx, tx, m, now, connected)
+		cmd, e = claimLane(ctx, tx, m, now, connected, lane)
 		return e
 	})
 	// Concurrent workers can lose selection with a serialization failure.

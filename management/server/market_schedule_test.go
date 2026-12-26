@@ -15,7 +15,7 @@ import (
 )
 
 // Only the private, newly started supervisor may receive this fixture's commands.
-func startScheduleBridge(t *testing.T) {
+func startScheduleBridge(t *testing.T, flags ...string) {
 	t.Helper()
 	t.Setenv("MANAGER_MARKET_SOCKET", "")
 	source, bin := os.Getenv("MANAGER_MARKET_SOURCE"), os.Getenv("MANAGER_MARKET_BRIDGE")
@@ -27,7 +27,7 @@ func startScheduleBridge(t *testing.T) {
 	}
 	dir := platformTestDir(t)
 	socket := filepath.Join(dir, "market.sock")
-	cmd := exec.Command(bin, "-store", dir, "-source", source)
+	cmd := exec.Command(bin, append([]string{"-store", dir, "-source", source}, flags...)...)
 	cmd.Env = []string{"TZ=UTC", "LANG=C"}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

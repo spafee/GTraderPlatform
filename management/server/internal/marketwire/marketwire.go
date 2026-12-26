@@ -15,14 +15,19 @@ import (
 )
 
 type Key struct {
+	Previous                                  int64
+	Prepared                                  bool
+	Chain, Expected                           string
 	Market, Day, Next, Version, Action, Nonce string
 	Current, Following                        Terms
 }
 type Request struct {
 	Key
 	Lookup bool
+	Rows   []RevisionDay `json:",omitempty"`
 }
 type Receipt struct {
+	Applied int64
 	Key
 	ActiveDay, Fills, Generation, Code, Evidence string
 	At                                           time.Time
@@ -45,7 +50,12 @@ func positive(s string) bool {
 }
 func (k Key) Valid() bool {
 	switch k.Action {
+	case "revise":
+		return k.Previous >= 0 && k.Previous < 1<<62 && k.Current.valid(k.Day, true) && k.Following == (Terms{}) && len(k.Chain) == 64 && k.Expected != "" && market.MatchString(k.Market) && nonce.MatchString(k.Nonce) && validDate(k.Day) && validDate(k.Next) && k.Next > k.Day && positive(k.Version)
 	case "cutoff", "roll", "settle", "publish":
+		if k.Previous != 0 || k.Prepared || k.Chain != "" || k.Expected != "" {
+			return false
+		}
 	default:
 		return false
 	}
@@ -63,6 +73,9 @@ func (r Receipt) Confirms(k Key) bool {
 		return r.ActiveDay == k.Day && r.Evidence == "" && r.ActiveVersion == k.Following.Version
 	case "roll":
 		return r.ActiveDay == k.Next && r.Evidence == "" && r.ActiveVersion == k.Following.Version
+	case "revise":
+		_, ok := r.Settlement()
+		return ok && r.ActiveDay >= k.Day && r.Applied == k.Previous+1 && r.Evidence == k.Expected && r.Available >= 0
 	case "publish", "settle":
 		_, ok := r.Settlement()
 		return ok && r.ActiveDay >= k.Day

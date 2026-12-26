@@ -106,6 +106,10 @@ func registerMarketSchedule(g *gin.RouterGroup, db *pgxpool.Pool) {
 	group := g.Group("/market-schedule", entireScope, require("accounts.read"), require("funds.read"), require("trades.read"), require("settlement.read"), require("rates.read"))
 	s := scheduleService{db}
 	group.GET("", s.view)
+	group.GET("/revisions", s.revisions)
+	group.GET("/revisions/:id", s.revision)
+	group.POST("/revisions/preview", require("settlement.correct"), s.previewRevision)
+	group.POST("/revisions/:id/action", s.revisionAction)
 	group.POST("/preview", require("settlement.write"), require("platform.run"), s.preview)
 	group.POST("/plans", require("settlement.write"), require("platform.run"), s.propose)
 	group.POST("/plans/:id/review", require("review"), s.review)

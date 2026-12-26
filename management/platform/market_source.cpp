@@ -6,6 +6,8 @@
 #include <deque>
 #include <functional>
 #include <sstream>
+#include <poll.h>
+#include <cerrno>
 #include <sys/stat.h>
 
 namespace {
@@ -285,10 +287,16 @@ public:
     return ticket;
   }
 
-  bool publish(S::Retirement& ticket,U lots) {
+  bool capture(S::Revision& draft,S::Retirement* pending) {
+    bool ok=false;
+    turn([&]{ ok=live_->capture_revision(draft,pending); });
+    return ok;
+  }
+
+  bool publish(S::Retirement* ticket,U lots,S::Revision* revision=nullptr) {
     bool done=false;
     turn([&] {
-      done=live_->publish_retirement(ticket);
+      done=revision?live_->publish_revision(*revision,ticket):live_->publish_retirement(*ticket);
       if (!done) return;
       due=std::min(due,Clock::now()+100ms);
       settled_+=lots;
@@ -381,6 +389,61 @@ struct Plan {
   bool operator==(const Plan&) const=default;
 };
 
+std::string amounts(const Book::Statement& row) {
+  std::ostringstream summary;
+  summary<<"|fee_cents="<<row.commission<<"|margin_cents="<<row.used_margin
+         <<"|mark_ticks="<<row.mark_ticks<<"|opening="<<row.opening
+         <<"|prior_lots="<<row.prior_lots<<"|prior_ticks="<<row.prior_ticks
+         <<"|opened="<<row.opened<<"|close_today="<<row.close_today
+         <<"|close_yesterday="<<row.close_yesterday<<"|closed_pnl="<<row.closed_pnl
+         <<"|mtm_pnl="<<row.mtm_pnl<<"|balance="<<row.balance
+         <<"|settled_available="<<row.available<<"|position="<<row.position;
+  return summary.str();
+}
+
+std::string evidence(const Book::Close& c) {
+  const auto& row=c.row;
+  std::ostringstream out;
+  out<<"first="<<c.first<<"|cutoff="<<c.through<<"|segments="<<c.segments
+     <<"|lots="<<row.opened+row.close_today+row.close_yesterday<<amounts(row);
+  return out.str();
+}
+
+// The manager supplies expected receipts, never replacement inventory or
+// balances. The immutable owner book independently derives every amount.
+struct Changes {
+  std::vector<Book::RevisionDay> days;
+  std::vector<std::string_view> expected;
+
+  bool parse(std::string_view chain,const Snapshot& active) {
+    while (!chain.empty()) {
+      if (days.size()>=Book::revision_limit) return false;
+      const auto split=chain.find(';');
+      auto row=chain.substr(0,split);
+      std::array<std::string_view,3> fields{};
+      for (auto& field:fields) {
+        const auto sep=row.find('@');
+        if (!sep || sep==row.npos) return false;
+        field=row.substr(0,sep);
+        row.remove_prefix(sep+1);
+      }
+      U day{},generation{},version{};
+      if (!date(fields[0].substr(fields[0].rfind(',')+1),day) ||
+          !numeric(fields[1],generation) || !generation || fields[1]!=std::to_string(generation) ||
+          !numeric(fields[2],version) || !version || fields[2]!=std::to_string(version) ||
+          row.empty() || row.size()>1024) return false;
+      auto s=Snapshot::parse(fields[0],day,true);
+      if (!s || !active.same_instrument(*s) || !tradable(*s)) return false;
+      days.push_back({generation,version,{s->tariff,s->numerator,s->denominator,s->rounding},
+                      I(s->mark_ticks)});
+      expected.push_back(row);
+      if (split==chain.npos) return true;
+      chain.remove_prefix(split+1);
+    }
+    return false;
+  }
+};
+
 struct Batch {
   Plan plan;
   U first{},through{},lots{};
@@ -389,9 +452,7 @@ struct Batch {
   std::string evidence;
   bool attempted{};
 
-  void settle(Owner& owner,const Path& root) {
-    attempted=true; // No second submit after an unknown or interrupted result.
-    auto captured=owner.capture(through);
+  void settle(std::unique_ptr<S::Retirement> captured,const Path& root) {
     require(bool(captured),"unavailable retirement");
     std::vector<std::unique_ptr<D>> receipts;
     std::vector<const D*> refs;
@@ -413,13 +474,7 @@ struct Batch {
       const auto row=captured->statement().value();
       require(row.day==plan.day && row.version==f->tariff.version &&
               row.opened+row.close_today+row.close_yesterday==lots,"statement mismatch");
-      summary<<"|fee_cents="<<row.commission<<"|margin_cents="<<row.used_margin
-             <<"|mark_ticks="<<row.mark_ticks<<"|opening="<<row.opening
-             <<"|prior_lots="<<row.prior_lots<<"|prior_ticks="<<row.prior_ticks
-             <<"|opened="<<row.opened<<"|close_today="<<row.close_today
-             <<"|close_yesterday="<<row.close_yesterday<<"|closed_pnl="<<row.closed_pnl
-             <<"|mtm_pnl="<<row.mtm_pnl<<"|balance="<<row.balance
-             <<"|settled_available="<<row.available<<"|position="<<row.position;
+      summary<<amounts(row);
     } else summary<<"|fee_cents="<<lots*fee<<"|margin_cents="<<lots*margin<<"|mark_ticks="<<mark;
     evidence=summary.str();
     parts.clear(); // Release all source pins on the cold thread.
@@ -444,6 +499,17 @@ class Controller {
   std::optional<Plan> awaiting_roll_;
   std::vector<Part> tail_;
   std::deque<Batch> pending_;
+  U published_day_{},published_next_{};
+  Plan calculating_;
+  // Declared last so the cold worker is joined before its batch or root die.
+  std::future<Result> worker_;
+
+  void finish_publish() {
+    const auto& batch=pending_.front();
+    published_day_=batch.plan.day;
+    published_next_=batch.plan.next;
+    pending_.pop_front(); // Reclaim retired segments and writers off owner.
+  }
 
   bool rotate(U day,const Terms& terms) {
     auto config=S::successor(config_,day).value();
@@ -472,7 +538,38 @@ public:
   State state() { return owner_.state(); }
   U last_cut() const { return last_cut_; }
 
-  Result action(const std::string& op,Plan plan) {
+  Result revise(const Plan& tip,U previous,bool prepared,std::string_view chain) try {
+    if (!active_ || worker_.valid()) return {"not_ready",last_cut_};
+    const auto* batch=!pending_.empty() && pending_.front().attempted?&pending_.front():nullptr;
+    if (prepared ? (!batch || !batch->ticket || batch->plan.day!=tip.day || batch->plan.next!=tip.next)
+                 : (batch || published_day_!=tip.day || published_next_!=tip.next))
+      return {"wrong_tip",last_cut_};
+    Changes edits;
+    if (!edits.parse(chain,*active_) || edits.days.back().terms.tariff.day!=tip.day)
+      return {"invalid",last_cut_};
+    auto* pending=batch?batch->ticket.get():nullptr;
+    S::Revision draft;
+    if (!owner_.capture(draft,pending) || !S::prepare_revision(draft,previous,edits.days))
+      return {"stale",last_cut_};
+    const auto suffix=draft.candidate()->closings().last(edits.days.size());
+    for (std::size_t i=0;i<suffix.size();++i)
+      if (evidence(suffix[i])!=edits.expected[i]) return {"mismatch",last_cut_};
+    Result done{"applied",suffix.back().through,evidence(suffix.back())};
+    if (!owner_.publish(pending,batch?batch->lots:0,&draft)) return {"stale",last_cut_};
+    if (batch) finish_publish();
+    return done;
+  } catch (const std::exception&) {
+    // Fail closed on the attempted revision, never restart the trading owner.
+    return {"frozen",last_cut_};
+  }
+
+  bool pending_calculation() const { return worker_.valid(); }
+  std::optional<std::pair<Plan,Result>> completion(bool wait=false) {
+    if (!worker_.valid() || (!wait && worker_.wait_for(0s)!=std::future_status::ready)) return {};
+    return std::pair{std::move(calculating_),worker_.get()};
+  }
+
+  Result action(const std::string& op,Plan plan,bool multiplex) {
     if (bool(active_)!=bool(plan.current)) return {"wrong_mode",last_cut_};
     if (op=="status") return {state().full?"capacity":"ready",last_cut_};
     const U today=config_.partitions.front().scope.trading_day;
@@ -499,34 +596,73 @@ public:
       return {"applied",last_cut_};
     }
     if (op!="settle" && op!="publish") return {"invalid",last_cut_};
+    if (worker_.valid()) return {"not_ready",last_cut_};
     if (pending_.empty() || pending_.front().plan!=plan) return {"wrong_prefix",last_cut_};
     auto& batch=pending_.front();
     if (op=="settle") {
       if (batch.attempted) return {"duplicate",batch.through};
-      try { batch.settle(owner_,root_); }
-      catch (const std::exception& e) {
-        std::cerr<<"Frozen cutoff "<<batch.through<<": "<<e.what()<<'\n';
-        return {"frozen",batch.through};
-      }
-      return {"applied",batch.through,batch.evidence};
+      batch.attempted=true; // No second submit after unknown results.
+      // Deque appends preserve the pinned front. Until completion, the main
+      // thread can still rotate and append, but cannot read or retire it.
+      auto prepare=[&batch,root=root_,captured=owner_.capture(batch.through)]() mutable ->Result {
+        try {
+          batch.settle(std::move(captured),root);
+          return {"applied",batch.through,batch.evidence};
+        } catch (const std::exception& e) {
+          std::cerr<<"Frozen cutoff "<<batch.through<<": "<<e.what()<<'\n';
+          return {"frozen",batch.through};
+        }
+      };
+      if (!multiplex) return prepare();
+      calculating_=std::move(plan);
+      try { worker_=std::async(std::launch::async,std::move(prepare)); }
+      catch (const std::exception&) { return {"frozen",batch.through}; }
+      return {"started",batch.through};
     }
     if (!batch.ticket) return {"not_ready",batch.through};
-    if (!owner_.publish(*batch.ticket,batch.lots)) return {"stale",batch.through};
+    if (!owner_.publish(batch.ticket.get(),batch.lots)) return {"stale",batch.through};
     Result done{"applied",batch.through,batch.evidence};
-    pending_.pop_front(); // Retired writers and FIFO layers are reclaimed here.
+    finish_publish();
     return done;
   }
 };
 
+void emit(const std::string& op,const std::string& market,const std::string& day,
+          const std::string& token,const Plan& p,const Result& r,const State& state,U previous=0) {
+  std::cout<<(r.code=="applied" || r.code=="ready"?"ok":"error")
+           <<' '<<(op.empty()?"invalid":op)<<' '<<market
+           <<' '<<(day.empty()?"0":day)<<' '<<(token.empty()?"0":token)
+           <<' '<<state.day<<' '<<state.fills<<' '<<r.generation<<' '<<r.code;
+  if (op=="revise" && r.code=="applied") {
+    std::cout<<" revision="<<previous+1<<"|active_version="<<state.version
+             <<"|available="<<state.available<<'|'<<r.evidence;
+  } else if (p.current && p.following && state.version) {
+    std::cout<<" version="<<p.current->tariff.version<<"|next_version="<<p.following->tariff.version
+             <<"|active_version="<<state.version<<"|available="<<state.available;
+    if (!r.evidence.empty()) std::cout<<'|'<<r.evidence;
+  } else if (!r.evidence.empty()) std::cout<<' '<<r.evidence;
+  std::cout<<std::endl;
+}
+
 void serve(std::unique_ptr<Controller>& control,const Path& root,U start,
-           const std::string& market,const std::string& line,bool legacy) {
+           const std::string& market,const std::string& line,bool legacy,bool multiplex=false) {
   std::istringstream command(line);
   std::string op,name,day,next,token,current,following,extra;
   Plan p;
+  U previous{};
   Result r{"invalid",control?control->last_cut():0};
   if ((command>>op>>name>>day>>next>>token) && date(day,p.day) && date(next,p.next) &&
       numeric(token,p.token) && std::to_string(p.token)==token &&
       (op=="status" || (p.next>p.day && p.token))) {
+    if (op=="revise") {
+      std::string base,mode,chain;
+      if (!legacy && control && name==market && (command>>base>>mode>>chain) && !(command>>extra) &&
+          numeric(base,previous) && previous<(U(1)<<62) && base==std::to_string(previous) &&
+          (mode=="prepared" || mode=="published"))
+        r=control->revise(p,previous,mode=="prepared",chain);
+      emit(op,market,day,token,p,r,control?control->state():State{start},previous);
+      return;
+    }
     const bool typed=bool(command>>current);
     bool valid=!typed && legacy;
     if (!legacy && typed && (command>>following) && !(command>>extra)) {
@@ -541,21 +677,49 @@ void serve(std::unique_ptr<Controller>& control,const Path& root,U start,
     else if (valid) {
       if (!control && (!typed || (op=="cutoff" && p.day==start)))
         control=std::make_unique<Controller>(root,start,market,p.current);
-      if (control) r=control->action(op,p);
+      if (control) r=control->action(op,p,multiplex);
       else r.code="wrong_plan";
     }
   }
-  const auto state=control?control->state():State{start};
-  std::cout<<(r.code=="applied" || r.code=="ready"?"ok":"error")
-           <<' '<<(op.empty()?"invalid":op)<<' '<<market
-           <<' '<<(day.empty()?"0":day)<<' '<<(token.empty()?"0":token)
-           <<' '<<state.day<<' '<<state.fills<<' '<<r.generation<<' '<<r.code;
-  if (p.current && p.following && state.version) {
-    std::cout<<" version="<<p.current->tariff.version<<"|next_version="<<p.following->tariff.version
-             <<"|active_version="<<state.version<<"|available="<<state.available;
-    if (!r.evidence.empty()) std::cout<<'|'<<r.evidence;
-  } else if (!r.evidence.empty()) std::cout<<' '<<r.evidence;
-  std::cout<<std::endl;
+  if (r.code!="started")
+    emit(op,market,day,token,p,r,control?control->state():State{start},previous);
+}
+
+// Multiplex only the private management pipe. All responses are emitted here
+// by one thread, identified by action, market, day and token. Neither the
+// trading owner nor the settlement worker reads or writes the control pipe.
+void multiplexed(std::unique_ptr<Controller>& control,const Path& root,U start,
+                 const std::string& market) {
+  std::string line;
+  std::array<char,8192> buffer{};
+  const auto drain=[&](bool wait) {
+    if (control) if (auto ready=control->completion(wait)) {
+      const auto& [p,r]=*ready;
+      emit("settle",market,std::to_string(p.day),std::to_string(p.token),p,r,control->state());
+    }
+  };
+  for (;;) {
+    drain(false);
+    pollfd fd{STDIN_FILENO,POLLIN,0};
+    const int rc=::poll(&fd,1,control && control->pending_calculation()?2:-1);
+    if (rc<0 && errno==EINTR) continue;
+    require(rc>=0,"control poll");
+    if (!rc) continue;
+    const auto n=::read(fd.fd,buffer.data(),buffer.size());
+    if (n<0 && errno==EINTR) continue;
+    require(n>=0,"control read");
+    if (!n) break;
+    for (char c:std::string_view(buffer.data(),std::size_t(n))) {
+      if (c=='\n') {
+        serve(control,root,start,market,line,false,true);
+        line.clear();
+      } else {
+        require(line.size()<(1U<<20),"control size");
+        line.push_back(c);
+      }
+    }
+  }
+  drain(true);
 }
 }
 
@@ -563,7 +727,8 @@ int main(int argc,char** argv) try {
   // The management service never supplies this switch. Its default mode
   // cannot silently create a fixed-rate account from a truncated command.
   const bool legacy=argc==5 && std::string_view(argv[4])=="--legacy-fixture";
-  require(argc==4 || legacy,"usage: manager_market_source PRIVATE_NEW_DIRECTORY MARKET YYYYMMDD");
+  const bool multiplex=argc==5 && std::string_view(argv[4])=="--multiplex";
+  require(argc==4 || legacy || multiplex,"usage: manager_market_source PRIVATE_NEW_DIRECTORY MARKET YYYYMMDD");
   const std::string market=argv[2];
   U day{};
   require(code(market) && date(argv[3],day),"invalid market or day");
@@ -571,7 +736,8 @@ int main(int argc,char** argv) try {
   require(std::filesystem::create_directory(argv[1]),"new private directory required");
   std::unique_ptr<Controller> control;
   std::string line;
-  while (std::getline(std::cin,line)) serve(control,argv[1],day,market,line,legacy);
+  if (multiplex) multiplexed(control,argv[1],day,market);
+  else while (std::getline(std::cin,line)) serve(control,argv[1],day,market,line,legacy);
   return 0;
 } catch (const std::exception& e) {
   std::cerr<<"Market source stopped: "<<e.what()<<'\n';

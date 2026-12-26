@@ -1,5 +1,7 @@
 # GTrader Manager 管理工作台
 
+[结算更正、历史追溯与重新上场](docs/SETTLEMENT-REVISIONS.md)
+
 [七期交付清单](docs/DELIVERY.md) · [部署与验收](docs/DEPLOYMENT.md) · [综合报表](docs/REPORTS.md) · [参数发布和运行监控](docs/OPERATIONS.md) · [接口索引](contracts/openapi.json)
 
 [每日无负债结算](docs/DAILY-LEDGER.md) · [结算、核账与日切](docs/SETTLEMENT.md) · [交易、风险及平台接入](docs/TRADING.md) · [资金与对账](docs/FUNDS.md) · [账户、权限与费率](docs/ACCOUNTS.md) · [基础数据与日历](docs/REFERENCE.md) · [用户与权限](docs/access-1440.png) · [操作日志](docs/audit-1440.png)

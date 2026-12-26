@@ -53,6 +53,8 @@ func (t Terms) Reservation() (int64, bool) {
 	}
 	return t.RiskMargin + fee, true
 }
+func (t Terms) ValidMarked() bool { return validDate(t.Day) && t.valid(t.Day, true) }
+
 func (t Terms) valid(day string, marked bool) bool {
 	if !positive(t.Version) || !accountRE.MatchString(t.Account) || strings.Trim(t.Account, "0") == "" || !market.MatchString(t.Contract) || !currencyRE.MatchString(t.Currency) || t.Day != day {
 		return false

@@ -381,6 +381,9 @@ func pinDaily(ctx context.Context, tx pgx.Tx, r clockRun) error {
 	if _, err = tx.Exec(ctx, `INSERT INTO manager_daily_owners(market,account_id,contract) VALUES($1,$2,$3) ON CONFLICT(market) DO NOTHING`, r.Market, r.Binding.Account, r.Binding.Contract); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(ctx, `INSERT INTO manager_revision_epochs(market) VALUES($1) ON CONFLICT DO NOTHING`, r.Market); err != nil {
+		return err
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO manager_daily_terms(run,market,day,following,basis) VALUES($1::text::bigint,$2,$3::date,$4::date,$5)`, r.ID, r.Market, r.Day, r.Next, p)
 	return err
 }

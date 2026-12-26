@@ -141,6 +141,18 @@ describe('结算复核与执行', () => {
       true,
     )
   })
+  it('holds only the original settlement, review and publication while a correction is pending', () => {
+    const held = { ...user, holdSettlement: true }
+    const waiting: Run = { ...run, steps: { ...run.steps, settle: 'waiting' } }
+    const approved = { ...run, reviewer: 'other' }
+    expect(allowed(waiting, 'settle', user)).toBe(true)
+    expect(allowed(waiting, 'settle', held)).toBe(false)
+    expect(allowed(run, 'approve', held)).toBe(false)
+    expect(allowed(approved, 'publish', held)).toBe(false)
+    expect(allowed(approved, 'roll', held)).toBe(true)
+    expect(allowed({ ...run, steps: { ...run.steps, cutoff: 'waiting' } }, 'cutoff', held)).toBe(true)
+    expect(allowed({ ...run, steps: { ...run.steps, publish: 'frozen' } }, 'resolve', held)).toBe(true)
+  })
   it('blocks disconnected or duplicate actions on a queued, running, done or frozen step', () => {
     expect(allowed(run, 'roll', user)).toBe(true)
     expect(allowed(run, 'roll', { ...user, connected: false })).toBe(false)

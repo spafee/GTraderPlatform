@@ -17,8 +17,10 @@ import {
 } from './schedule'
 import ScheduleDialog from './ScheduleDialog.vue'
 import ScheduleRun from './ScheduleRun.vue'
+import RevisionBoard from './RevisionBoard.vue'
+import { revisionEndpoint, validBook, type RevisionBook } from './revision'
 
-const props = defineProps<{ initialMarket: string }>()
+const props = defineProps<{ initialMarket: string; revisions: boolean }>()
 const session = useSession()
 const market = shallowRef(props.initialMarket)
 const url = computed(() => '/api/market-schedule?' + new URLSearchParams({ market: market.value }))
@@ -29,6 +31,7 @@ const page = shallowRef(1)
 watch(market, () => {
   dialog.value = undefined
   chosen.value = ''
+  correctionDay.value = ''
   page.value = 1
 })
 const options = shallowRef<Snapshot['markets']>([])
@@ -51,7 +54,45 @@ const existingBinding = computed(
   () => runs.value.find((run) => run.binding && run.steps.cutoff !== 'waiting')?.binding,
 )
 const current = computed(() => runs.value.find((run) => run.id === chosen.value) ?? runs.value[0])
+const cursors = shallowRef<string[]>([])
+const correctionDay = shallowRef('')
+const before = computed(() => cursors.value.at(-1) ?? '')
+const historyURL = computed(() =>
+  valid.value
+    ? revisionEndpoint +
+      '?' +
+      new URLSearchParams({ market: market.value, ...(before.value ? { before: before.value } : {}) })
+    : '',
+)
+const history = useRead<RevisionBook>(historyURL, true)
+const book = computed(() => {
+  const result = history.data.value
+  return validBook(result, market.value) ? result : undefined
+})
+const bookError = computed(
+  () =>
+    history.error.value ||
+    (history.data.value && !book.value ? '结算版本与当前市场不一致，已暂停相关操作。' : ''),
+)
+const currentBill = computed(() =>
+  book.value?.current.find(
+    (c) =>
+      c.day === current.value?.day &&
+      c.account === current.value?.binding?.account &&
+      c.contract === current.value?.binding?.contract &&
+      c.currency === current.value?.rates?.current.currency,
+  ),
+)
+watch([market, () => props.revisions], () => {
+  if (!props.revisions) correctionDay.value = ''
+  cursors.value = []
+  dialog.value = undefined
+})
+function pageHistory(cursor: string) {
+  cursors.value = cursor ? [...cursors.value, cursor] : cursors.value.slice(0, -1)
+}
 const access = computed(() => ({
+  holdSettlement: !book.value || book.value.busy || (!!current.value?.statement && !currentBill.value),
   username: session.user?.username ?? '',
   execute: session.can('settlement.write') && session.can('platform.run'),
   review: session.can('review'),
@@ -68,10 +109,15 @@ function close(changed: boolean) {
   if (changed) page.value = 1
   // Invalidate commands until the submission outcome has been re-read.
   data.value = undefined
+  cursors.value = []
+  history.data.value = undefined
   refresh()
 }
 function reload() {
-  if (!dialog.value) refresh()
+  if (!dialog.value) {
+    refresh()
+    history.refresh()
+  }
 }
 defineExpose({ reload })
 </script>
@@ -96,7 +142,7 @@ defineExpose({ reload })
           </template>
         </div>
         <el-button
-          v-if="access.execute"
+          v-if="access.execute && !revisions"
           type="primary"
           :icon="CalendarPlus"
           :disabled="!valid"
@@ -104,7 +150,10 @@ defineExpose({ reload })
           >申请计划</el-button
         >
       </div>
-      <template v-if="valid && selected && data">
+      <template v-if="valid && selected && data && revisions">
+        <p class="note">按已核验的历史成交逐日重算。更正需独立复核和主管上场，不回退当前交易日。</p>
+      </template>
+      <template v-else-if="valid && selected && data">
         <div class="basis">
           <span
             >日历参考 <b>{{ selected.day || '不可用' }}</b> →
@@ -145,7 +194,22 @@ defineExpose({ reload })
         {{ error || (data ? '市场数据不一致，已停止操作。请刷新核对。' : '正在读取调度计划…') }}
       </p>
     </section>
-    <template v-if="valid && data && selected">
+    <template v-if="valid && data && selected && revisions">
+      <RevisionBoard
+        v-if="book"
+        :key="market"
+        :book="book"
+        :zone="selected.zone"
+        :runs="runs"
+        :initial-day="correctionDay || current?.day"
+        @select="correctionDay = $event"
+        :before="before"
+        @page="pageHistory"
+        @refresh="close(true)"
+      />
+      <p v-else role="status" class="panel empty">{{ bookError || '正在读取结算版本…' }}</p>
+    </template>
+    <template v-else-if="valid && data && selected">
       <section class="panel">
         <div class="phead">
           <h2>执行批次<small>按市场当地时间显示</small></h2>
@@ -164,6 +228,17 @@ defineExpose({ reload })
           v-if="current"
           :key="current.id"
           :run="current"
+          :latest="currentBill"
+          :hold="
+            bookError ||
+            (book?.busy
+              ? '更正待处理，原结算和上场暂缓。截止和日切仍按原计划执行。'
+              : !book
+                ? '正在核对结算版本…'
+                : current?.statement && !currentBill
+                  ? '无法确认当前结算版本，已暂停原结算及上场。'
+                  : '')
+          "
           :access="access"
           @action="dialog = { kind: 'run', item: current, action: $event }"
         />
