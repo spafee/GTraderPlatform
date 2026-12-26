@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { VxeTable, VxeColumn } from 'vxe-table'
 import { ArrowUpDown, ArrowUp, ArrowDown, ChevronRight } from '@lucide/vue'
 import { money, riskPercent, riskHigh } from '../format'
-import type { Account, Sort, PortfolioView } from '../types'
+import { statusLabel, type Account, type Sort, type PortfolioView } from '../types'
 
 const props = defineProps<{
   view: PortfolioView
@@ -17,7 +17,7 @@ const fields: Record<Sort, string> = {
   name: '账户名称',
   id: '账户编号',
   group: '账户分组',
-  status: '交易权限',
+  status: '账户状态',
   equity: '账户权益',
   pnl: '当日盈亏',
   margin: '占用保证金',
@@ -45,6 +45,7 @@ const textFields = new Set(['name', 'id', 'group', 'status'])
 function width(k: Sort) {
   if (k === 'name') return 132
   if (k === 'id') return props.items.some((r) => r.id.length > 12) ? 174 : 110
+  if (k === 'status' && props.items.some((a) => a.status === '只平仓')) return 149
   if (k === 'status' || k === 'group') return 98
   if (k === 'risk') return 88
   return 120
@@ -100,8 +101,11 @@ function rowClass({ row }: { row: Account }) {
         <span
           v-else-if="key === 'status'"
           class="state"
-          :class="{ warn: row.status === '只平仓', negative: row.status === '已冻结' }"
-          >{{ row.status }}</span
+          :class="{
+            warn: ['只读', '只平仓'].includes(row.status),
+            negative: ['已冻结', '禁止交易', '已停用', '已销户'].includes(row.status),
+          }"
+          >{{ statusLabel(row.status) }}</span
         >
         <span v-else-if="key === 'risk'" class="num" :class="{ warn: riskHigh(row.risk) }">{{
           riskPercent(row.risk)

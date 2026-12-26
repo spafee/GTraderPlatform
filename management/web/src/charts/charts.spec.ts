@@ -88,3 +88,18 @@ it('distinguishes the current page from all accounts and opens the correct sorte
   expect(panel.emitted('account')).toEqual([['0000002']])
   expect(panel.emitted('select')).toBeUndefined()
 })
+
+it('retains the original palette and stable colors for new account groups', async () => {
+  const groups = ['自营交易', '量化策略', '资产管理', '套利对冲', '机构一', '机构二'].map((group) => ({
+    group,
+    equity: '20.00',
+    count: 1,
+  }))
+  const panel = mount(DistributionPanel, { props: { groups } })
+  const strokes = () => panel.findAll('circle').map((c) => c.attributes('stroke'))
+  expect(strokes().slice(0, 4)).toEqual(['#356afa', '#22b5a2', '#8e77f6', '#f5af55'])
+  const additional = strokes().slice(4)
+  expect(new Set(additional).size).toBe(2)
+  await panel.setProps({ groups: groups.slice(4).reverse() })
+  expect(strokes()).toEqual(additional.reverse())
+})

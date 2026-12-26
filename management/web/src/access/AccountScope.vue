@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, shallowRef } from 'vue'
-import { groups, type Portfolio } from '../types'
+import type { Portfolio } from '../types'
+import { normalizeGroups, type Directory } from '../accounts/directory'
 import { useRead } from '../useRead'
 
 const all = defineModel<boolean>('all', { required: true })
 const accountGroups = defineModel<string[]>('groups', { required: true })
 const accounts = defineModel<string[]>('accounts', { required: true })
 const query = shallowRef('')
+const directory = useRead<Directory>(shallowRef('/api/account-directory'))
+const choices = computed(() => normalizeGroups(directory.data.value))
 const { data, error } = useRead<Portfolio>(
   computed(() =>
     all.value ? '' : '/api/accounts?size=20&days=0&q=' + encodeURIComponent(query.value.trim()),
@@ -20,8 +23,14 @@ const { data, error } = useRead<Portfolio>(
     <label><input type="checkbox" v-model="all" />全部交易账户（含后续新增）</label>
     <template v-if="!all">
       <p class="muted">所选账户组与独立账户合并生效。组内后续新增的账户自动纳入范围。</p>
+      <p v-if="directory.error.value" role="alert" class="negative">
+        无法加载账户组。已选组保持不变。<button class="link" type="button" @click="directory.refresh">
+          重试
+        </button>
+      </p>
+      <p v-else-if="!directory.data.value" class="muted">正在读取账户组…</p>
       <div class="choices">
-        <label v-for="group in groups" :key="group"
+        <label v-for="group in choices" :key="group"
           ><input type="checkbox" v-model="accountGroups" :value="group" />{{ group }}</label
         >
       </div>

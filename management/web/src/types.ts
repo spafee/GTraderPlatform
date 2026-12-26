@@ -1,5 +1,11 @@
 export const groups = ['自营交易', '量化策略', '资产管理', '套利对冲'] as const
-export const statuses = ['正常', '只平仓', '已冻结'] as const
+export const openingStatuses = ['正常', '只读', '只平仓', '禁止交易', '已冻结'] as const
+export const statuses = [...openingStatuses, '已停用', '已销户'] as const
+export const levels = ['主账户', '子账户', '资金账户', '交易账户'] as const
+export const accountTypes = ['自营', '资管', '模拟', '测试'] as const
+export function statusLabel(value: string) {
+  return value === '只平仓' ? '禁止开仓 / 只平仓' : value
+}
 export interface User {
   username: string
   role: 'admin' | 'viewer' | 'operator'
@@ -31,7 +37,10 @@ export interface GroupSummary {
 export interface AccountFields {
   id: string
   name: string
-  group: (typeof groups)[number]
+  group: string
+  level: (typeof levels)[number]
+  type: (typeof accountTypes)[number]
+  parent: string
   status: (typeof statuses)[number]
   marginRate: string
   openRate: string
@@ -39,6 +48,9 @@ export interface AccountFields {
   todayRate: string
 }
 export interface Account extends AccountFields, Summary {
+  template: string
+  templateVersion: number
+  parentHidden?: boolean
   version: number
 }
 export interface Portfolio {

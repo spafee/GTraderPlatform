@@ -23,7 +23,9 @@ const fromAccounts = ` FROM manager_accounts
       AND ($5::text='' OR group_name=$5)
       AND ($6::text='' OR status=$6)
       AND (NOT $7::boolean OR ` + alertCondition + `)
-      AND ($8::text='' OR id=$8)`
+      AND ($8::text='' OR id=$8)
+      AND ($9::text='' OR level=$9)
+      AND ($10::text='' OR account_type=$10)`
 
 var sortFields = map[string]string{
 	"id": "id", "name": "name", "group": "group_name", "status": "status",
@@ -37,6 +39,8 @@ type filter struct {
 	Query              string `json:"q"`
 	Group              string `json:"group"`
 	Status             string `json:"status"`
+	Level              string `json:"level"`
+	Type               string `json:"type"`
 	Alert              bool   `json:"alert"`
 	order              string
 	size, offset, days int
@@ -53,7 +57,7 @@ func pageParams(c *gin.Context) (size, offset int, ok bool) {
 }
 
 func parseFilter(c *gin.Context) (filter, bool) {
-	f := filter{scope: actor(c), ID: c.Query("id"), Query: strings.TrimSpace(c.Query("q")), Group: c.Query("group"), Status: c.Query("status")}
+	f := filter{scope: actor(c), ID: c.Query("id"), Query: strings.TrimSpace(c.Query("q")), Group: c.Query("group"), Status: c.Query("status"), Level: c.Query("level"), Type: c.Query("type")}
 	var ok bool
 	if f.size, f.offset, ok = pageParams(c); !ok {
 		return f, false
@@ -64,7 +68,7 @@ func parseFilter(c *gin.Context) (filter, bool) {
 	dir := c.DefaultQuery("dir", "desc")
 	alert := c.Query("alert")
 	if (f.ID != "" && !idPattern.MatchString(f.ID)) || utf8.RuneCountInString(f.Query) > 80 || strings.ContainsRune(f.Query, 0) ||
-		(f.Group != "" && !validGroup(f.Group)) || (f.Status != "" && !validStatus(f.Status)) ||
+		(f.Level != "" && !validAccountLevel(f.Level)) || (f.Type != "" && !validAccountType(f.Type)) || (f.Group != "" && !validGroup(f.Group)) || (f.Status != "" && !validStatus(f.Status)) ||
 		err != nil || (f.days != 0 && f.days != 7 && f.days != 30 && f.days != 90) || sort == "" || (dir != "asc" && dir != "desc") ||
 		(alert != "" && alert != "true" && alert != "false") {
 		fail(c, 400, "查询条件、排序或周期无效")
@@ -76,11 +80,11 @@ func parseFilter(c *gin.Context) (filter, bool) {
 }
 
 func (f filter) args() []any {
-	return append(f.scope.scopeArgs(), f.Query, f.Group, f.Status, f.Alert, f.ID)
+	return append(f.scope.scopeArgs(), f.Query, f.Group, f.Status, f.Alert, f.ID, f.Level, f.Type)
 }
 
 func (f filter) readSQL() string {
-	return "SELECT " + accountFields + fromAccounts + f.order + " LIMIT $9 OFFSET $10"
+	return "SELECT " + accountFields + fromAccounts + f.order + " LIMIT $11 OFFSET $12"
 }
 
 type grouped struct {
@@ -115,7 +119,7 @@ const historySQL = `WITH selected AS (
     SELECT DATE '` + tradeDay + `',equity,margin,pnl FROM selected
 )
 SELECT to_char(trade_day,'YYYY-MM-DD'),sum(equity)::text,sum(margin)::text,sum(equity-margin)::text,sum(pnl)::text
-FROM series GROUP BY trade_day ORDER BY trade_day DESC LIMIT $9`
+FROM series GROUP BY trade_day ORDER BY trade_day DESC LIMIT $11`
 
 func collectAccounts(rows pgx.Rows) ([]account, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (account, error) { return scanAccount(row) })
@@ -170,6 +174,9 @@ func (a accounts) list(c *gin.Context) {
 	if err != nil {
 		internal(c, err)
 		return
+	}
+	for i := range items {
+		items[i].restrict(f.scope)
 	}
 	slices.Reverse(trend)
 	c.JSON(http.StatusOK, gin.H{
@@ -235,7 +242,7 @@ func (a accounts) export(c *gin.Context) {
 		if r.Risk != nil {
 			risk = *r.Risk
 		}
-		w.Write([]string{tradeDay, r.ID, csvName(r.Name), r.Group, r.Status, "CNY", r.Equity, r.PnL, r.Margin, r.Available, r.Fee, risk, strconv.FormatInt(r.Version, 10)})
+		w.Write([]string{tradeDay, r.ID, csvName(r.Name), csvName(r.Group), r.Status, "CNY", r.Equity, r.PnL, r.Margin, r.Available, r.Fee, risk, strconv.FormatInt(r.Version, 10)})
 	}
 	w.Flush()
 	if err = w.Error(); err != nil {

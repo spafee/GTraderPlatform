@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -81,72 +82,9 @@ func (a accounts) marketClock(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	out := marketClockResult{Market: market, UTC: at.UTC().Format(time.RFC3339Nano), State: "missing"}
+	var out marketClockResult
 	err = pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, "SELECT timezone FROM manager_ops_exchange WHERE code=$1", market).Scan(&out.Timezone); err != nil {
-			return err
-		}
-		loc, err := time.LoadLocation(out.Timezone)
-		if err != nil || out.Timezone == "" || out.Timezone == "Local" {
-			return errWallClock
-		}
-		out.Local = at.In(loc).Format(time.RFC3339Nano)
-		out.Natural = at.In(loc).Format(time.DateOnly)
-		rows, err := tx.Query(ctx, `SELECT to_char(day,'YYYY-MM-DD'),slot,phase,to_char(startday,'YYYY-MM-DD'),starttime,
-         to_char(endday,'YYYY-MM-DD'),endtime FROM manager_ops_session
-         WHERE market=$1 AND $2::date BETWEEN startday AND endday`, market, out.Natural)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		anchor := out.Natural
-		for rows.Next() {
-			var owner, slot, phase, sd, st, ed, et string
-			if err := rows.Scan(&owner, &slot, &phase, &sd, &st, &ed, &et); err != nil {
-				return err
-			}
-			start, e1 := marketInstant(out.Timezone, sd, st)
-			end, e2 := marketInstant(out.Timezone, ed, et)
-			if e1 != nil || e2 != nil || !end.After(start) {
-				return errWallClock
-			}
-			if at.Before(start) || !at.Before(end) {
-				continue
-			}
-			if out.Slot != "" {
-				return errWallClock
-			}
-			anchor, out.Slot, out.Phase = owner, slot, phase
-		}
-		if err = rows.Err(); err != nil {
-			return err
-		}
-		// Nearest listed open days are for navigation only. A gap does not
-		// authorize a day roll or imply that an unlisted day is a holiday.
-		err = tx.QueryRow(ctx, `
-          SELECT coalesce(max(state) FILTER(WHERE day=$2::date),''),
-          coalesce(max(daytype) FILTER(WHERE day=$2::date),''),
-          to_char(max(day) FILTER(WHERE day<$2::date AND state='open'),'YYYY-MM-DD'),
-          to_char(min(day) FILTER(WHERE day>$2::date AND state='open'),'YYYY-MM-DD')
-          FROM manager_ops_calendar WHERE market=$1`, market, anchor).
-			Scan(&out.Schedule, &out.DayType, &out.Previous, &out.Next)
-		if err != nil {
-			return err
-		}
-		switch {
-		case out.Schedule == "closed":
-			out.State = "closed"
-		case out.Schedule == "open" && out.Slot == "":
-			out.State = "outside"
-		case out.Schedule == "open":
-			out.TradingDay = &anchor
-			if out.Phase == "break" {
-				out.State = "break"
-			} else {
-				out.State = "session"
-			}
-		}
-		return nil
+		return resolveMarketClock(ctx, tx, market, at, &out)
 	})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -158,4 +96,74 @@ func (a accounts) marketClock(c *gin.Context) {
 	default:
 		c.JSON(200, out)
 	}
+}
+
+// Resolve against the caller's snapshot so a concurrent edit cannot move a
+// permission check into a different session after its calendar was read.
+func resolveMarketClock(ctx context.Context, tx pgx.Tx, market string, at time.Time, out *marketClockResult) error {
+	*out = marketClockResult{Market: market, UTC: at.UTC().Format(time.RFC3339Nano), State: "missing"}
+	if err := tx.QueryRow(ctx, "SELECT timezone FROM manager_ops_exchange WHERE code=$1", market).Scan(&out.Timezone); err != nil {
+		return err
+	}
+	loc, err := time.LoadLocation(out.Timezone)
+	if err != nil || out.Timezone == "" || out.Timezone == "Local" {
+		return errWallClock
+	}
+	out.Local = at.In(loc).Format(time.RFC3339Nano)
+	out.Natural = at.In(loc).Format(time.DateOnly)
+	rows, err := tx.Query(ctx, `SELECT to_char(day,'YYYY-MM-DD'),slot,phase,to_char(startday,'YYYY-MM-DD'),starttime,
+         to_char(endday,'YYYY-MM-DD'),endtime FROM manager_ops_session
+         WHERE market=$1 AND $2::date BETWEEN startday AND endday`, market, out.Natural)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	anchor := out.Natural
+	for rows.Next() {
+		var owner, slot, phase, sd, st, ed, et string
+		if err := rows.Scan(&owner, &slot, &phase, &sd, &st, &ed, &et); err != nil {
+			return err
+		}
+		start, e1 := marketInstant(out.Timezone, sd, st)
+		end, e2 := marketInstant(out.Timezone, ed, et)
+		if e1 != nil || e2 != nil || !end.After(start) {
+			return errWallClock
+		}
+		if at.Before(start) || !at.Before(end) {
+			continue
+		}
+		if out.Slot != "" {
+			return errWallClock
+		}
+		anchor, out.Slot, out.Phase = owner, slot, phase
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	// Nearest listed open days are for navigation only. A gap does not
+	// authorize a day roll or imply that an unlisted day is a holiday.
+	err = tx.QueryRow(ctx, `
+          SELECT coalesce(max(state) FILTER(WHERE day=$2::date),''),
+          coalesce(max(daytype) FILTER(WHERE day=$2::date),''),
+          to_char(max(day) FILTER(WHERE day<$2::date AND state='open'),'YYYY-MM-DD'),
+          to_char(min(day) FILTER(WHERE day>$2::date AND state='open'),'YYYY-MM-DD')
+          FROM manager_ops_calendar WHERE market=$1`, market, anchor).
+		Scan(&out.Schedule, &out.DayType, &out.Previous, &out.Next)
+	if err != nil {
+		return err
+	}
+	switch {
+	case out.Schedule == "closed":
+		out.State = "closed"
+	case out.Schedule == "open" && out.Slot == "":
+		out.State = "outside"
+	case out.Schedule == "open":
+		out.TradingDay = &anchor
+		if out.Phase == "break" {
+			out.State = "break"
+		} else {
+			out.State = "session"
+		}
+	}
+	return nil
 }

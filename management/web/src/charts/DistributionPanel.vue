@@ -36,7 +36,7 @@ const breakdown = computed(() => {
     const item = {
       key: 'id' in g ? g.id : g.group,
       labelName: 'name' in g ? g.name : g.group,
-      color: colors[groupIndex(g.group)],
+      color: groupColor(g.group),
       equity: g.equity,
       label: percent ? percent.toFixed(1) + '%' : money(g.equity),
       offset: -offset,
@@ -50,10 +50,17 @@ const breakdown = computed(() => {
 })
 
 function groupIndex(name: string) {
-  return Math.max(
-    0,
-    groupOrder.findIndex((group) => group === name),
-  )
+  const index = groupOrder.findIndex((group) => group === name)
+  return index < 0 ? groupOrder.length : index
+}
+
+function groupColor(name: string) {
+  const original = colors[groupIndex(name)]
+  if (original) return original
+  // A named group keeps the same hue across sorting, paging and drill-down.
+  let hue = 0
+  for (const char of name) hue = (hue * 31 + char.codePointAt(0)! * 137) % 360
+  return 'hsl(' + hue + ' 63% 48%)'
 }
 
 function select(key: string) {
@@ -159,6 +166,8 @@ small {
   gap: 16px;
   width: 100%;
   align-content: space-evenly;
+  max-height: 240px;
+  overflow-y: auto;
   flex: 1;
 }
 .accountRows {
@@ -170,6 +179,7 @@ small {
 .donut .group-legend {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px 16px;
+  max-height: 120px;
   flex: none;
 }
 .entry {
@@ -215,6 +225,7 @@ small {
 }
 .donut .entry-name::before {
   content: '';
+  flex-shrink: 0;
   width: 7px;
   height: 7px;
   border-radius: 50%;

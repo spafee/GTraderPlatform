@@ -71,3 +71,98 @@ WITH seeded AS (
 )
 INSERT INTO manager_history(account_id, trade_day, equity, margin, pnl)
 SELECT id, day, balance, held, daily FROM deltas WHERE n < 89;
+
+-- Organization is an explicit directory. Parent membership never grants
+-- implied access to the children. Names are stable keys for existing grants.
+CREATE TABLE IF NOT EXISTS manager_account_groups (
+    name text PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 40),
+    kind text NOT NULL CHECK (kind IN ('机构','部门','交易团队','自定义')),
+    parent text REFERENCES manager_account_groups(name) CHECK (parent<>name),
+    version bigint NOT NULL DEFAULT 1
+);
+INSERT INTO manager_account_groups(name,kind) VALUES
+    ('自营交易','部门'),('量化策略','交易团队'),('资产管理','部门'),('套利对冲','交易团队')
+ON CONFLICT DO NOTHING;
+
+-- The four rates are draft settings only. Template changes never update
+-- existing accounts or publish executable rates.
+CREATE TABLE IF NOT EXISTS manager_account_templates (
+    name text PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 40),
+    level text NOT NULL CHECK (level IN ('主账户','子账户','交易账户','资金账户')),
+    account_type text NOT NULL CHECK (account_type IN ('自营','资管','模拟','测试')),
+    status text NOT NULL CHECK (status IN ('正常','只读','只平仓','禁止交易','已冻结')),
+    margin_rate numeric(9,6) NOT NULL CHECK (margin_rate>0 AND margin_rate<=100),
+    open_rate numeric(9,6) NOT NULL CHECK (open_rate BETWEEN 0 AND 100),
+    close_rate numeric(9,6) NOT NULL CHECK (close_rate BETWEEN 0 AND 100),
+    today_rate numeric(9,6) NOT NULL CHECK (today_rate BETWEEN 0 AND 100),
+    version bigint NOT NULL DEFAULT 1
+);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='manager_accounts'::regclass AND attname='account_type' AND NOT attisdropped) THEN
+        ALTER TABLE manager_accounts
+            DROP CONSTRAINT manager_accounts_group_name_check,
+            DROP CONSTRAINT manager_accounts_status_check,
+            ADD FOREIGN KEY(group_name) REFERENCES manager_account_groups(name),
+            ADD CHECK (status IN ('正常','只读','只平仓','禁止交易','已冻结','已停用','已销户')),
+            ADD COLUMN level text NOT NULL DEFAULT '交易账户' CHECK (level IN ('主账户','子账户','交易账户','资金账户')),
+            ADD COLUMN account_type text NOT NULL DEFAULT '模拟' CHECK (account_type IN ('自营','资管','模拟','测试')),
+            ADD COLUMN parent_id text REFERENCES manager_accounts(id) CHECK (id<>parent_id),
+            ADD COLUMN template_name text REFERENCES manager_account_templates(name),
+            ADD COLUMN template_version bigint,
+            ADD CHECK ((level='子账户' AND status<>'已销户')=(parent_id IS NOT NULL)),
+            ADD CHECK ((template_name IS NULL)=(template_version IS NULL));
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS manager_accounts_parent ON manager_accounts(parent_id) WHERE parent_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS manager_account_funds (
+    account_id text NOT NULL REFERENCES manager_accounts(id),
+    fund_id text NOT NULL REFERENCES manager_accounts(id) CHECK (fund_id<>account_id),
+    PRIMARY KEY(account_id,fund_id)
+);
+CREATE INDEX IF NOT EXISTS manager_account_fund_links ON manager_account_funds(fund_id);
+CREATE TABLE IF NOT EXISTS manager_account_traders (
+    account_id text NOT NULL REFERENCES manager_accounts(id),
+    trader text NOT NULL,
+    PRIMARY KEY(account_id,trader)
+);
+CREATE TABLE IF NOT EXISTS manager_account_counters (
+    account_id text NOT NULL REFERENCES manager_accounts(id),
+    counter text NOT NULL,
+    external text NOT NULL,
+    PRIMARY KEY(account_id,counter,external)
+);
+
+-- Terminal events are synthetic, unrelated to the manager's real web sessions.
+CREATE TABLE IF NOT EXISTS manager_account_terminals (
+    account_id text NOT NULL REFERENCES manager_accounts(id),
+    id text NOT NULL,
+    name text NOT NULL,
+    enabled boolean NOT NULL,
+    online boolean NOT NULL CHECK (NOT online OR enabled),
+    last_login timestamptz NOT NULL,
+    PRIMARY KEY(account_id,id)
+);
+CREATE TABLE IF NOT EXISTS manager_account_events (
+    id bigserial PRIMARY KEY,
+    account_id text NOT NULL,
+    terminal text NOT NULL,
+    at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    action text NOT NULL,
+    FOREIGN KEY(account_id,terminal) REFERENCES manager_account_terminals(account_id,id)
+);
+CREATE INDEX IF NOT EXISTS manager_account_events_recent ON manager_account_events(account_id,at DESC,id DESC);
+WITH seeded AS (
+    INSERT INTO manager_account_terminals(account_id,id,name,enabled,online,last_login)
+    SELECT a.id,t.id,t.name,true,t.active AND a.status NOT IN ('已冻结','已停用','已销户'),t.at
+    FROM manager_accounts a CROSS JOIN (VALUES
+        ('SIM-01','离线模拟终端 01',true,TIMESTAMPTZ '2026-12-25 08:55:00+08'),
+        ('SIM-02','离线模拟终端 02',false,TIMESTAMPTZ '2026-12-24 09:00:00+08')
+    ) AS t(id,name,active,at)
+    WHERE a.id IN (SELECT n::text FROM generate_series(8001001,8001012)n)
+    ON CONFLICT DO NOTHING RETURNING account_id,id,last_login,online
+)
+INSERT INTO manager_account_events(account_id,terminal,at,action)
+SELECT account_id,id,last_login,'模拟登录' FROM seeded
+UNION ALL SELECT account_id,id,last_login+interval '1 hour','模拟退出' FROM seeded WHERE NOT online;

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,7 +30,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -75,8 +76,11 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 				return
 			}
 			limit := int64(16 << 10)
-			switch c.FullPath() {
-			case "/api/ops/:kind/import/preview", "/api/ops/:kind/import/apply":
+			path := c.FullPath()
+			switch {
+			case path == "/api/accounts/batch", strings.HasPrefix(path, "/api/mandates"), strings.HasPrefix(path, "/api/rates"):
+				limit = 128 << 10
+			case path == "/api/ops/:kind/import/preview", path == "/api/ops/:kind/import/apply":
 				limit = 4 << 20
 			}
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
@@ -88,6 +92,9 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	secured.POST("/logout", auth.logout)
 	registerAccess(secured, auth)
 	a := accounts{db}
+	registerAccountAdmin(secured, a)
+	registerRates(secured, db)
+	registerMandates(secured, a)
 	secured.GET("/accounts", require("accounts.read"), a.list)
 	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
 	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)

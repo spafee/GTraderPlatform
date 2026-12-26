@@ -22,12 +22,14 @@ const (
 )
 
 var accessPermissions = []string{
+	"mandates.read", "mandates.write", "rates.read", "rates.write",
 	"accounts.read", "accounts.write", "accounts.export", "trades.read",
 	"reference.read", "reference.write", "reference.export", "settlement.read", "settlement.write",
 	"funds.read", "funds.write", "review", "report.read", "report.export",
 	"monitor.read", "system.write", "audit.read",
 }
 var viewerPermissions = []string{
+	"mandates.read", "rates.read",
 	"accounts.read", "trades.read", "reference.read", "settlement.read",
 	"funds.read", "report.read", "monitor.read",
 }

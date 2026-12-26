@@ -25,6 +25,7 @@ var accessSchema string
 var usernamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,31}$`)
 
 var accessRequires = map[string]string{
+	"mandates.read": "accounts.read", "rates.read": "accounts.read", "mandates.write": "mandates.read", "rates.write": "rates.read",
 	"accounts.write": "accounts.read", "accounts.export": "accounts.read", "trades.read": "accounts.read",
 	"funds.write": "funds.read", "reference.export": "reference.read", "reference.write": "reference.read", "system.write": "reference.read",
 	"settlement.write": "settlement.read", "report.export": "report.read",
@@ -248,7 +249,7 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 	case errors.Is(err, errAccessScope):
 		fail(c, 400, "操作日志权限需要全部账户范围")
 	case errors.Is(err, errAccessParent) || errors.As(err, &pg) && pg.Code == "23503":
-		fail(c, 400, "角色、用户组或指定账户不存在")
+		fail(c, 400, "角色、用户组、账户组或指定账户不存在")
 	case errors.Is(err, errVersion) || errors.As(err, &pg) && pg.Code == "23505":
 		fail(c, 409, "记录已存在或版本已变更，请刷新核对")
 	case err != nil:
@@ -285,18 +286,19 @@ func (in *accessChange) save(ctx context.Context, tx pgx.Tx, admin, kind, key st
 		}
 	case "groups":
 		var auditAccess bool
-		var count int
+		var count, groupCount int
 		err := tx.QueryRow(ctx, `
             SELECT 'audit.read'=ANY(permissions),
-                   (SELECT count(*) FROM manager_accounts WHERE id=ANY($2::text[]))
-            FROM manager_roles WHERE name=$1`, in.Role, in.Accounts).Scan(&auditAccess, &count)
+                   (SELECT count(*) FROM manager_accounts WHERE id=ANY($2::text[])),
+                   (SELECT count(*) FROM manager_account_groups WHERE name=ANY($3::text[]))
+            FROM manager_roles WHERE name=$1`, in.Role, in.Accounts, in.Groups).Scan(&auditAccess, &count, &groupCount)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errAccessParent
 		}
 		if err != nil {
 			return err
 		}
-		if count != len(in.Accounts) {
+		if count != len(in.Accounts) || groupCount != len(in.Groups) {
 			return errAccessParent
 		}
 		if auditAccess && !in.AllAccounts {

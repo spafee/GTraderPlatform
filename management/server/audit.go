@@ -110,6 +110,34 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 			return prefix + "账户", id
 		}
 		return prefix + "账户", "账户"
+	case "/api/account-directory":
+		return "查询账户目录", "账户档案"
+	case "/api/account-templates":
+		return prefix + "开户模板", "开户模板"
+	case "/api/account-groups":
+		return prefix + "账户组", "账户组"
+	case "/api/accounts/batch":
+		return "批量开户", "账户"
+	case "/api/accounts/:id/copy", "/api/accounts/:id/bindings", "/api/accounts/:id/terminals", "/api/accounts/:id/profile":
+		name := map[string]string{"/api/accounts/:id/copy": "复制参数草稿", "/api/accounts/:id/bindings": "调整绑定", "/api/accounts/:id/terminals": "管理模拟终端", "/api/accounts/:id/profile": "查询账户档案"}[c.FullPath()]
+		if id := c.Param("id"); idPattern.MatchString(id) {
+			return name, id
+		}
+		return name, "账户"
+	case "/api/mandates":
+		return prefix + "交易权限申请", "交易权限"
+	case "/api/mandates/templates":
+		return "管理交易权限模板", "交易权限"
+	case "/api/mandates/:id/review":
+		return "复核交易权限", "交易权限"
+	case "/api/mandates/check":
+		return "权限试算", "交易权限"
+	case "/api/rates":
+		return prefix + "费率申请", "费率"
+	case "/api/rates/:id/review":
+		return "复核费率申请", "费率"
+	case "/api/rates/trial":
+		return "费率试算", "费率"
 	case "/api/ops/:kind/export", "/api/ops/:kind/import/preview", "/api/ops/:kind/import/apply", "/api/ops/:kind/rollback/:id":
 		if table, ok := opsTables[c.Param("kind")]; ok {
 			operations := map[string]string{

@@ -5,7 +5,9 @@ import { Download, Plus, CalendarDays, RefreshCw, Search, ShieldAlert, ChartColu
 import { ElMessage } from 'element-plus'
 import { useSession } from './session'
 import { managedGroups } from './permissions'
-import { groups, statuses, type Account, type PortfolioView } from './types'
+import { statuses, statusLabel, type Account, type PortfolioView } from './types'
+import { useRead } from './useRead'
+import { normalizeGroups, type Directory } from './accounts/directory'
 import { money, timestamp } from './format'
 import { usePortfolio } from './accounts/usePortfolio'
 import AccountTable from './accounts/AccountTable.vue'
@@ -17,13 +19,11 @@ const TrendPanel = defineAsyncComponent(() => import('./charts/TrendPanel.vue'))
 const props = defineProps<{ page: PortfolioView; admin: boolean }>()
 const router = useRouter()
 const session = useSession()
-const writableGroups = computed(() => managedGroups(session.user, groups))
+const directory = useRead<Directory>(shallowRef(props.page === 'home' ? '' : '/api/account-directory'))
+const groups = computed(() => normalizeGroups(directory.data.value))
+const writableGroups = computed(() => managedGroups(session.user, groups.value))
 const visibleGroups = computed(() =>
-  session.user?.allAccounts
-    ? groups
-    : groups.filter(
-        (g) => session.user?.groups.includes(g) || data.value?.items.some((item) => item.group === g),
-      ),
+  Array.from(new Set([...groups.value, ...(data.value?.groups.map((item) => item.group) ?? [])])),
 )
 const {
   data,
@@ -146,13 +146,13 @@ const title = computed(() =>
       <el-select
         v-if="accounts"
         v-model="status"
-        placeholder="全部交易权限"
+        placeholder="全部账户状态"
         aria-label="交易权限"
         clearable
         :value-on-clear="''"
         style="width: 142px"
       >
-        <el-option v-for="s in statuses" :key="s" :value="s" />
+        <el-option v-for="s in statuses" :key="s" :value="s" :label="statusLabel(s)" />
       </el-select>
       <el-checkbox v-if="page === 'risk'" v-model="alertOnly">仅预警账户 · 风险度 ≥ 65%</el-checkbox>
       <button class="link" @click="clear">重置</button>
@@ -161,6 +161,9 @@ const title = computed(() =>
         <RefreshCw :size="16" />
       </button>
     </div>
+    <p v-if="directory.error.value" role="alert" class="negative">
+      账户组读取失败 <button class="link" @click="directory.refresh">重试</button>
+    </p>
     <div v-if="error" class="panel loading" role="alert">
       {{ error }} <button class="link" @click="refresh">重试</button>
     </div>
@@ -244,7 +247,13 @@ const title = computed(() =>
       <p class="source">离线模拟快照　·　人民币元　·　{{ timestamp(data.asOf) }} 北京时间</p>
     </template>
   </div>
-  <EditorDialog v-if="edit !== undefined" :account="edit" @close="edit = undefined" @saved="saved" />
+  <EditorDialog
+    v-if="edit !== undefined"
+    :allowed-groups="writableGroups"
+    :account="edit"
+    @close="edit = undefined"
+    @saved="saved"
+  />
 </template>
 <style scoped>
 .visuals,

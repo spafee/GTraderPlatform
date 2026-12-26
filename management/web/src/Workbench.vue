@@ -26,7 +26,9 @@ const editable = computed(() => {
   const id = current.value?.id
   if (id === 'parameters') return session.can('system.write')
   if (id === 'reference' || id === 'calendar') return session.can('reference.write')
-  if (id === 'accounts') return session.can('accounts.write')
+  if (id === 'mandates') return session.can('mandates.write')
+  if (id === 'rates') return session.can('rates.write')
+  if (id === 'directory' || id === 'accounts') return session.can('accounts.write')
   return session.admin
 })
 watch(
