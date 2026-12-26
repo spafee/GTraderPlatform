@@ -353,28 +353,34 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	if numbers("SELECT count(*) FROM manager_revision_receipts") != int64(2*n) || numbers("SELECT count(*) FROM manager_revision_jobs WHERE state!='applied'") != 0 {
 		t.Fatal("unresolved outcomes")
 	}
-	if stress {
-		// Measure management-plane registration-to-receipt latency on
-		// PostgreSQL's clock. This is separate from order-path latency.
+	{
+		// Exercise both reporting queries in the regular fixture as well.
+		// Resolve advances started_at, so exclude those read-only lookups.
+		originalCount := 2 * n
+		if stress {
+			originalCount = 4 * n
+		}
 		var count int
 		var median, p99, worst float64
 		var over8s int
 		if err := db.QueryRow(ctx, `WITH observed AS (
    SELECT extract(epoch FROM ((response->>'At')::timestamptz-started_at))*1000 AS ms
-   FROM manager_market_intents WHERE step='settle' AND response IS NOT NULL
+   FROM manager_market_intents i JOIN manager_market_runs m ON m.id=i.run
+   WHERE step='settle' AND response IS NOT NULL AND NOT (m.data->'actors' ? 'resolve.settle')
  ) SELECT count(ms),percentile_disc(0.5) WITHIN GROUP(ORDER BY ms),
- percentile_disc(0.99) WITHIN GROUP(ORDER BY ms),max(ms),count(*) FILTER (WHERE ms>=8000) FROM observed`).Scan(&count, &median, &p99, &worst, &over8s); err != nil || count != 4*n {
+ percentile_disc(0.99) WITHIN GROUP(ORDER BY ms),max(ms),count(*) FILTER (WHERE ms>=8000) FROM observed`).Scan(&count, &median, &p99, &worst, &over8s); err != nil || count != originalCount {
 			t.Fatal("incomplete settlement timings", count, err)
 		}
 		t.Logf("settlement_registration_to_bridge count=%d p50_ms=%.3f p99_ms=%.3f max_ms=%.3f at_least_8s=%d", count, median, p99, worst, over8s)
 		if err := db.QueryRow(ctx, `WITH observed AS (
-     SELECT extract(epoch FROM (r.created_at-i.created_at))*1000 AS ms
+     SELECT extract(epoch FROM (j.changed_at-i.created_at))*1000 AS ms
      FROM manager_revision_intents i JOIN manager_revision_receipts r USING(job,nonce)
+     JOIN manager_revision_jobs j ON j.id=i.job AND j.state='applied'
     ) SELECT count(*),percentile_disc(0.5) WITHIN GROUP(ORDER BY ms),
       percentile_disc(0.99) WITHIN GROUP(ORDER BY ms),max(ms) FROM observed`).Scan(&count, &median, &p99, &worst); err != nil || count != 2*n {
 			t.Fatal("incomplete timings", err)
 		}
-		t.Logf("revision_registration_to_receipt count=%d p50_ms=%.3f p99_ms=%.3f max_ms=%.3f", count, median, p99, worst)
+		t.Logf("revision_registration_to_applied count=%d p50_ms=%.3f p99_ms=%.3f max_ms=%.3f", count, median, p99, worst)
 	}
 	// Recreate a lost response on just one of the accounts. Even if the
 	// old statement is visible, the subtotal must not claim completeness.
@@ -388,7 +394,12 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 			t.Fatal("unconfirmed subtotal", r.Totals)
 		}
 	}
-	t.Logf("confirmed=%d corrected=%d version_entries=%d distinct_settled_fills=%d total_ms=%d", numbers("SELECT count(*) FROM manager_daily_closings"), 2*n, 4*n, settled, time.Since(start).Milliseconds())
+	closings := numbers("SELECT count(*) FROM manager_daily_closings")
+	entries := numbers("SELECT count(*) FROM manager_revision_entries")
+	if closings != int64(3*n) && !stress || closings != int64(4*n) && stress || entries != int64(4*n) {
+		t.Fatal("incomplete statement history", closings, entries)
+	}
+	t.Logf("confirmed=%d corrected=%d version_entries=%d distinct_settled_fills=%d total_ms=%d", closings, 2*n, entries, settled, time.Since(start).Milliseconds())
 }
 
 // For each private owner execute the original request exactly once, but pass
