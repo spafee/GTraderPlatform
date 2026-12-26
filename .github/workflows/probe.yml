@@ -1,18 +1,28 @@
-name: Offline clock control
+name: Independent controller recovery series
 on: push
 permissions:
   contents: read
 jobs:
-  gap:
-    strategy:
-      matrix:
-        trial: [1,2,3]
+  recovery:
     runs-on: ubuntu-24.04
+    env:
+      GTRADER_ENFORCE_PERFORMANCE: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 12db46fd1c3f2906f0c0b787ebc8a2c56ddb7bd6
+          persist-credentials: false
       - run: |
-          lscpu -e=CPU,CORE,SOCKET
-          grep CONFIG_HZ= /boot/config-$(uname -r) || true
-          grep LOC /proc/interrupts || true
-          g++ -O3 gap.cpp -o gap && ./gap
-          grep LOC /proc/interrupts || true
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 12db46fd1c3f2906f0c0b787ebc8a2c56ddb7bd6
+          echo "benchmark_sha=$(git rev-parse HEAD)"
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+          cmake -S . -B build -DGTRADER_TEST_OWNER_REPLAY=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2 --target gtrader_memory_business_group_v1_test
+          result=0
+          for trial in 1 2 3; do
+            echo "trial=$trial"
+            build/gtrader_memory_business_group_v1_test --controller-generation-recovery || result=1
+          done
+          exit "$result"
