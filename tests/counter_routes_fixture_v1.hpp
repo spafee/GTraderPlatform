@@ -41,7 +41,7 @@ struct FixRouteFixture {
     return f;
   }
   static fix::Frame report(const Protocol& p,Text ref,U seq,U cumulative,U cancel,
-                           U lots=0,Text execution={}) {
+                           U lots=0,Text execution={},U day=20241128) {
     fix::Frame f;
     auto status=cancel ? "4" : !lots ? "0" : cumulative==4 ? "2" : "1";
     if (!f.start("8") || !f.add(49,"VENUE") || !f.add(56,"CLIENT") ||
@@ -52,7 +52,7 @@ struct FixRouteFixture {
         !f.add(150,lots ? "F" : status) || !f.add(39,status) || !f.add(55,"ESZ4") ||
         !f.add(167,"FUT") || !f.add(207,"XCME") || !f.add(54,"1") || !f.add(77,"O") ||
         !f.add(38,"4") || !f.add(40,"2") || !f.add(44,"25") || !f.add(59,"0") ||
-        !f.add(15,"USD") || !f.add(75,"20241128") ||
+        !f.add(15,"USD") || !fix::add(f,75,day) ||
         (lots && (!fix::add(f,32,lots) || !f.add(31,"24.75"))) ||
         !fix::add(f,14,cumulative) || !fix::add(f,151,cancel ? 0 : 4-cumulative) ||
         !f.add(6,cumulative ? "24.75" : "0") || !f.finish()) std::abort();
@@ -67,6 +67,18 @@ template<class F> struct RouteFixtureV1 {
   static constexpr Vendor vendor=Protocol::vendor;
   U connection{};
   Id account;
+  U day{20241128};
+  Offset offset{Offset::Open};
+#ifdef GTRADER_COUNTER_ALL_NATIVE
+  char ctp_offset() const {
+    return offset==Offset::CloseToday ? THOST_FTDC_OF_CloseToday :
+           offset==Offset::CloseYesterday ? THOST_FTDC_OF_CloseYesterday : THOST_FTDC_OF_Open;
+  }
+  char tap_offset() const {
+    return offset==Offset::Close ? ITapTrade::TAPI_PositionEffect_COVER :
+                                  ITapTrade::TAPI_PositionEffect_OPEN;
+  }
+#endif
   static Binding binding(std::size_t i=0) {
     auto b=F::binding();
     auto& s=b.scope;
@@ -95,6 +107,8 @@ template<class F> struct RouteFixtureV1 {
     return Id(Text(digits,prefix.size()+6));
   }
   bool start(Bridge& g,const Binding& b,U segment,U conn,U first_event,bool atomic_amend=false) {
+    day=b.scope.trading_day;
+    if (day!=20241128 && day!=20241129) return false;
     connection=conn;
     account=b.investor;
     if (!g.connect(conn)) return false;
@@ -110,6 +124,17 @@ template<class F> struct RouteFixtureV1 {
       auto instrument=F::instrument();
       auto login=F::login();
       if constexpr (vendor==Vendor::Ibkr) login.managed_account=account;
+      if constexpr (vendor==Vendor::Ibkr) login.trading_day=day;
+      if constexpr (vendor==Vendor::Cqg) login.day=day;
+#ifdef GTRADER_COUNTER_ALL_NATIVE
+      if (day==20241129) {
+        if constexpr (vendor==Vendor::Ctp) {
+          login.market.TradingDay[7]=login.trader.TradingDay[7]=login.settlement.ConfirmDate[7]='9';
+        } else if constexpr (vendor==Vendor::Tap) {
+          login.market.TradeDate[9]=login.trader.TradeDate[9]='9';
+        }
+      }
+#endif
       if (!g.login(conn,login) || !g.query(r) || !g.page({r,true,0},&instrument)) return false;
     }
     auto rows=g.rows(r);
@@ -122,7 +147,16 @@ template<class F> struct RouteFixtureV1 {
         {167,"FUT"},{207,"XCME"},{268,"2"},{269,"0"},{270,"24.5"},{271,"2"},
         {269,"1"},{270,"24.75"},{271,"4"}});
       return g.depth(c,{snapshot.view()},evaluated,now,t);
-    } else return g.depth(c,F::depth(),evaluated,now,t);
+    } else {
+      auto d=F::depth();
+#ifdef GTRADER_COUNTER_ALL_NATIVE
+      if (day==20241129) {
+        if constexpr (vendor==Vendor::Ctp) d.TradingDay[7]=d.ActionDay[7]='9';
+        if constexpr (vendor==Vendor::Tap) d.DateTimeStamp[9]='9';
+      }
+#endif
+      return g.depth(c,d,evaluated,now,t);
+    }
   }
   BusinessStepV1 submit(Bridge& g,Ticket t,U seq,U now) const {
     return g.submit(t,reference(seq),now);
@@ -154,13 +188,13 @@ template<class F> struct RouteFixtureV1 {
       const auto& r=p.input;
       return offline::read(r.OrderRef)==ref.view() && offline::read(r.InvestorID)=="invest" &&
         offline::read(r.InstrumentID)=="rb2501" && r.Direction==THOST_FTDC_D_Buy &&
-        r.CombOffsetFlag[0]==THOST_FTDC_OF_Open && r.OrderPriceType==THOST_FTDC_OPT_LimitPrice &&
+        r.CombOffsetFlag[0]==ctp_offset() && r.OrderPriceType==THOST_FTDC_OPT_LimitPrice &&
         r.VolumeTotalOriginal==4 && r.LimitPrice==20;
     } else if constexpr (vendor==Vendor::Tap) {
       const auto& r=p.input;
       return offline::read(r.RefString)==ref.view() && offline::read(r.AccountNo)=="invest" &&
         offline::read(r.ContractNo)=="2412" && r.OrderSide==ITapTrade::TAPI_SIDE_BUY &&
-        r.PositionEffect==ITapTrade::TAPI_PositionEffect_OPEN &&
+        r.PositionEffect==tap_offset() &&
         r.OrderType==ITapTrade::TAPI_ORDER_TYPE_LIMIT && r.OrderQty==4 && r.OrderPrice==25;
 #endif
     }
@@ -168,11 +202,18 @@ template<class F> struct RouteFixtureV1 {
   Outcome accept(Bridge& g,U seq,U now) const {
     auto ref=reference(seq);
     if constexpr (vendor==Vendor::Fix) {
-      auto message=F::report(g.protocol(),ref.view(),seq,0,0);
+      auto message=F::report(g.protocol(),ref.view(),seq,0,0,0,{},day);
       return g.order(connection,{message.view()},now);
     } else {
       auto r=F::order(ref.view(),ref.view(),State::Working,0);
       if constexpr (vendor==Vendor::Ibkr) r.terms.account=account;
+#ifdef GTRADER_COUNTER_ALL_NATIVE
+      if constexpr (vendor==Vendor::Ctp) {
+        if (day==20241129) r.TradingDay[7]='9';
+        r.CombOffsetFlag[0]=ctp_offset();
+      }
+      if constexpr (vendor==Vendor::Tap) r.PositionEffect=tap_offset();
+#endif
       return g.order(connection,r,now);
     }
   }
@@ -180,23 +221,37 @@ template<class F> struct RouteFixtureV1 {
     auto ref=reference(seq),execution=reference(trade_id);
     if constexpr (vendor==Vendor::Fix) {
       auto message=F::report(g.protocol(),ref.view(),seq,cumulative ? cumulative : lots,
-                             0,lots,execution.view());
+                             0,lots,execution.view(),day);
       return g.trade(connection,{message.view()},now);
     } else {
       auto r=F::trade(ref.view(),ref.view(),execution.view(),lots);
       if constexpr (vendor==Vendor::Ibkr) r.account=account;
+#ifdef GTRADER_COUNTER_ALL_NATIVE
+      if constexpr (vendor==Vendor::Ctp) {
+        if (day==20241129) r.TradingDay[7]='9';
+        r.OffsetFlag=ctp_offset();
+      }
+      if constexpr (vendor==Vendor::Tap) r.PositionEffect=tap_offset();
+#endif
       return g.trade(connection,r,now);
     }
   }
   Outcome cancelled(Bridge& g,U seq,U id,U filled,U now) const {
     auto ref=reference(seq);
     if constexpr (vendor==Vendor::Fix) {
-      auto message=F::report(g.protocol(),ref.view(),seq,filled,id);
+      auto message=F::report(g.protocol(),ref.view(),seq,filled,id,0,{},day);
       return g.order(connection,{message.view()},now);
     } else {
       auto r=F::order(ref.view(),ref.view(),State::Cancelled,filled);
       if constexpr (vendor==Vendor::Ibkr) r.terms.account=account;
       if constexpr (vendor==Vendor::Cqg) r.cl_order_id=reference(seq,"C-");
+#ifdef GTRADER_COUNTER_ALL_NATIVE
+      if constexpr (vendor==Vendor::Ctp) {
+        if (day==20241129) r.TradingDay[7]='9';
+        r.CombOffsetFlag[0]=ctp_offset();
+      }
+      if constexpr (vendor==Vendor::Tap) r.PositionEffect=tap_offset();
+#endif
       return g.order(connection,r,now);
     }
   }

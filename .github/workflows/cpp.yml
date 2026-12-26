@@ -307,7 +307,7 @@ jobs:
         id: counters
         run: |
           ctest --test-dir build -V --no-tests=error \
-            -R '^(counter_(routes|amend)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
+            -R '^(counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
       - name: Measure the five offline counter protocols with independent input
         run: |
           set -o pipefail
@@ -325,3 +325,11 @@ jobs:
           for vendor in IBKR CQG FIX CTP TAP; do
             grep -F "vendor=$vendor stage=AD n=40000 " "$results"
           done
+      - name: Verify ten generations with simultaneous trading and settlement
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/mixed-results"
+          build/gtrader_counter_routes_load_v1 --mixed --application-capacity | tee "$results"
+          grep -F 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results"
+          grep -F 'application_functional=passed performance=passed enforce_performance=1' "$results"

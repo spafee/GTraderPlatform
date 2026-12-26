@@ -3,6 +3,7 @@
 #include <gtrader/execution/correction_v2.hpp>
 #include <gtrader/execution_projection/counter_model_v1.hpp>
 #include <gtrader/runtime/fixed_index_v1.hpp>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -66,7 +67,14 @@ private:
   };
   Binding binding_;
   CloseRule rule_;
-  std::array<Buckets,2> book_{};
+  // Inventory survives settlement. Order and execution indexes belong to
+  // one retained segment, including its late reports and corrections.
+  struct Ledger {
+    std::array<Buckets,2> book{};
+    U day{};
+    bool frozen{};
+  };
+  std::shared_ptr<Ledger> ledger_=std::make_shared<Ledger>();
   std::vector<Scope> strategies_;
   runtime::FixedIndexV1<3> strategy_index_;
   std::vector<Reservation> orders_;
@@ -76,12 +84,12 @@ private:
   // One possible execution per lot is protected at admission. Historical
   // rows never rotate while this owner can receive corrections.
   std::size_t booked_{};
-  bool frozen_{};
+
 
   // Reserved storage has no live object at size(). Construct a blank
   // element in spare capacity, then restore the exact published extent.
   void warm_next() noexcept {
-    if (frozen_) return;
+    if (ledger_->frozen) return;
     const auto touch=[](auto& rows,auto& index) noexcept {
       if (rows.size()>=index.capacity() || rows.size()>=rows.capacity()) return;
       const auto bytes=std::as_bytes(std::span{&rows.emplace_back(),1});
@@ -97,7 +105,7 @@ private:
     touch(events_,event_index_);
   }
 
-  bool fail() { frozen_=true; return false; }
+  bool fail() { ledger_->frozen=true; return false; }
   static bool valid(const Buckets& b) {
     return b.frozen_today<=b.today && b.frozen_yesterday<=b.yesterday &&
         b.today<=UINT64_MAX-b.yesterday &&
@@ -124,7 +132,7 @@ private:
   // Today's consumption in a prefix of this order. A generic close uses
   // the owner's explicitly pinned allocation rule for the entire lifetime.
   U today(const Reservation& o,U n) const {
-    if (o.scope.trading_day!=binding_.scope.trading_day) return 0;
+    if (o.scope.trading_day!=ledger_->day) return 0;
     if (o.offset==Offset::Close && rule_==CloseRule::YesterdayFirst) {
       const auto prior=o.lots-o.today;
       return n>prior ? n-prior : 0;
@@ -147,7 +155,7 @@ private:
   // restores a hold rather than making the returned quantity available.
   bool change(Reservation& o,U filled,U released,bool preview=false) {
     if (filled>o.live_lots || released>o.lots-filled) return false;
-    auto& inventory=book_[std::size_t(o.inventory())];
+    auto& inventory=ledger_->book[std::size_t(o.inventory())];
     auto b=inventory;
     const U old=today(o,o.filled),next=today(o,filled);
     const U old_prior=o.filled-old,next_prior=filled-next;
@@ -198,20 +206,21 @@ public:
   CounterPositionRiskV1(const Binding& b,Initial initial,std::size_t orders,std::size_t events,
                         std::span<const Scope> approved={})
       : binding_(b),rule_(initial.close_rule),
-        book_{{{initial.long_today,initial.long_yesterday},
-               {initial.short_today,initial.short_yesterday}}},
         strategy_index_(1+approved.size()),order_index_(orders),event_index_(events) {
+    ledger_->day=b.scope.trading_day;
+    ledger_->book={{{initial.long_today,initial.long_yesterday},
+                    {initial.short_today,initial.short_yesterday}}};
     orders_.reserve(orders);
     events_.reserve(events);
     strategies_.reserve(1+approved.size());
-    if (!b.valid() || !orders || !events || !valid(book_[0]) || !valid(book_[1]) ||
+    if (!b.valid() || !orders || !events || !valid(ledger_->book[0]) || !valid(ledger_->book[1]) ||
         (rule_!=CloseRule::Explicit && rule_!=CloseRule::YesterdayFirst &&
          rule_!=CloseRule::TodayFirst)) {
-      frozen_=true;
+      ledger_->frozen=true;
       return;
     }
     strategies_.push_back(b.scope);
-    if (!strategy_index_.insert(strategy_key(b.scope),0)) frozen_=true;
+    if (!strategy_index_.insert(strategy_key(b.scope),0)) ledger_->frozen=true;
     for (const auto& scope:approved) {
       const auto& s=b.scope;
       if (scope.tenant_id!=s.tenant_id || scope.account_id!=s.account_id ||
@@ -220,7 +229,7 @@ public:
           scope.venue_session_id!=s.venue_session_id || !scope.producer_id ||
           !scope.partition_key || !scope.epoch || !scope.feed_id || !scope.feed_epoch ||
           !scope.feed_partition || !strategy_index_.insert(strategy_key(scope),strategies_.size())) {
-        frozen_=true;
+        ledger_->frozen=true;
         return;
       }
       strategies_.push_back(scope);
@@ -234,11 +243,11 @@ public:
     const auto i=order_index_.find({t.segment,t.order});
     return i && orders_[*i].scope==s && orders_[*i].issuer==t.issuer;
   }
-  bool frozen() const { return frozen_; }
-  const Buckets& position(Direction d) const { return book_.at(std::size_t(d)); }
+  bool frozen() const { return ledger_->frozen; }
+  const Buckets& position(Direction d) const { return ledger_->book.at(std::size_t(d)); }
 
   bool can_reserve(const Scope& s,Side side,Offset offset,U lots) const {
-    if (frozen_ || !lots || lots>INT32_MAX || (side!=Side::Buy && side!=Side::Sell) ||
+    if (ledger_->frozen || !lots || lots>INT32_MAX || (side!=Side::Buy && side!=Side::Sell) ||
         !authorized(s) || !capabilities(binding_.vendor).supports(offset) ||
         orders_.size()==order_index_.capacity() || lots>event_index_.capacity()-booked_)
       return false;
@@ -370,7 +379,7 @@ private:
 public:
   bool confirm(const Scope& s,U segment,U order,Finality proof) {
     auto* o=lookup(s,segment,order);
-    if (!o || frozen_ || (!o->cancel && !o->rejected && !o->was_full) ||
+    if (!o || ledger_->frozen || (!o->cancel && !o->rejected && !o->was_full) ||
         !proof.absent || !proof.late_window_closed || proof.last_event!=o->last_event ||
         proof.filled!=o->filled || proof.cut<o->last_seq) return false;
     if (o->proof==proof) return true;
@@ -383,13 +392,13 @@ public:
   // pending holds and execution evidence survive. Old-day fills update the
   // prior inventory only, even if they arrive after another rollover.
   bool rollover(const Binding& next) {
-    if (frozen_ || !next.valid() || !same_source(next) ||
+    if (ledger_->frozen || !next.valid() || !same_source(next) ||
         next.scope.trading_day<=binding_.scope.trading_day) return false;
     auto expected=binding_.scope;
     expected.trading_day=next.scope.trading_day;
     expected.venue_session_id=next.scope.venue_session_id;
     if (expected!=next.scope) return false;
-    for (auto& b:book_) {
+    for (auto& b:ledger_->book) {
       b.yesterday+=b.today;
       b.frozen_yesterday+=b.frozen_today;
       b.today=b.frozen_today=0;
@@ -398,6 +407,7 @@ public:
       s.trading_day=expected.trading_day;
       s.venue_session_id=expected.venue_session_id;
     }
+    ledger_->day=expected.trading_day;
     binding_.scope=expected;
     return true;
   }

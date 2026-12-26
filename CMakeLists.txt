@@ -237,6 +237,7 @@ if(BUILD_TESTING)
       target_link_libraries(gtrader_counter_routes_load_v1 PRIVATE gtrader_CTP_counter_sim gtrader_TAP_counter_sim)
     endif()
     add_test(NAME counter_routes_load_v1 COMMAND gtrader_counter_routes_load_v1)
+    add_test(NAME counter_mixed_load_v1 COMMAND gtrader_counter_routes_load_v1 --mixed)
     add_test(NAME counter_amend_load_v1 COMMAND gtrader_counter_routes_load_v1 --amend)
   endif()
   # Optional verification using the locally installed TWS headers and

@@ -430,22 +430,25 @@ struct Workload {
     return !full || feed.validate(enforce,scenario);
   }
 };
+#include "counter_mixed_load_v1.hpp"
 }
 
 int main(int argc,char** argv) try {
   const bool amendments=argc>=2 && std::string_view(argv[1])=="--amend";
-  if (amendments) { --argc; ++argv; }
+  const bool mixed=argc>=2 && std::string_view(argv[1])=="--mixed";
+  if (amendments || mixed) { --argc; ++argv; }
   const bool full=argc>=2 && std::string_view(argv[1])=="--application-capacity";
   const char* gate=std::getenv("GTRADER_ENFORCE_PERFORMANCE");
   const bool enforce=full && argc==2 && (!amendments || (gate && std::string_view(gate)=="1"));
   require(argc==1 || (full && argc==2) || (full && argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "usage: gtrader_counter_routes_load_v1 [--amend] [--application-capacity [--functional-only]]");
+          "usage: gtrader_counter_routes_load_v1 [--amend|--mixed] [--application-capacity [--functional-only]]");
   char tmp[]="/tmp/counter-routes-XXXXXX";
   require(mkdtemp(tmp)!=nullptr,"temporary directory");
   struct Cleanup {
     Path path;
     ~Cleanup() { std::error_code error; std::filesystem::remove_all(path,error); }
   } cleanup{tmp};
+  if (mixed) return MixedLoad(full).run(cleanup.path,full,enforce) ? 0 : 1;
   return Workload(full,amendments).run(cleanup.path,full,enforce) ? 0 : 1;
 } catch (const std::exception& error) {
   std::cerr<<"counter routes failed: "<<error.what()<<'\n';
