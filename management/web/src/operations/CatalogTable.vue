@@ -1,62 +1,150 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue'
+import { computed, reactive, shallowRef } from 'vue'
 import { Plus, RefreshCw, Search } from '@lucide/vue'
 import { ElMessage } from 'element-plus'
-import { catalogs, identity, isAmount, showField, type Kind, type Page, type RecordRow } from './schema'
+import {
+  bases,
+  catalogs,
+  identity,
+  isAmount,
+  showField,
+  type Kind,
+  type Page,
+  type RecordRow,
+  type Fields,
+} from './schema'
 import RecordEditor from './RecordEditor.vue'
+import CatalogTransfer from './CatalogTransfer.vue'
+import CatalogRestore from './CatalogRestore.vue'
 import { useRead } from '../useRead'
+import { isDate } from './validation'
 
-const props = defineProps<{ kind: Kind; admin: boolean }>()
+const props = defineProps<{ kind: Kind; admin: boolean; exportable?: boolean }>()
+const emit = defineEmits<{ changed: [] }>()
 const catalog = computed(() => catalogs[props.kind])
 const query = shallowRef('')
 const search = shallowRef('')
+const fx = reactive({ base: '', quote: '', basis: '', day: '' })
+const appliedFilters = shallowRef<Fields>({})
 const page = shallowRef(1)
 const selection = shallowRef<RecordRow>()
 const url = computed(
   () =>
-    '/api/ops/' + props.kind + '?' + new URLSearchParams({ q: search.value, page: String(page.value) }),
+    '/api/ops/' +
+    props.kind +
+    '?' +
+    new URLSearchParams({ q: search.value, page: String(page.value), ...appliedFilters.value }),
 )
 const { data, error, refresh } = useRead<Page>(url)
 
+function draftFilters() {
+  return Object.fromEntries(Object.entries(fx).filter(([, value]) => value))
+}
+const dirty = computed(
+  () =>
+    query.value.trim() !== search.value ||
+    JSON.stringify(draftFilters()) !== JSON.stringify(appliedFilters.value),
+)
+
 function applySearch() {
+  fx.base = fx.base.toUpperCase().trim()
+  fx.quote = fx.quote.toUpperCase().trim()
+  if ([fx.base, fx.quote].some((code) => code && !/^[A-Z]{3}$/.test(code))) {
+    ElMessage.warning('币种代码应为三个字母')
+    return
+  }
+  if (fx.day && !isDate(fx.day)) {
+    ElMessage.warning('请输入有效报价日')
+    return
+  }
+  appliedFilters.value = draftFilters()
   search.value = query.value.trim()
   page.value = 1
   refresh()
 }
+function reset() {
+  query.value = ''
+  Object.assign(fx, { base: '', quote: '', basis: '', day: '' })
+  applySearch()
+}
 function newRecord() {
   selection.value = {
-    fields: Object.fromEntries(catalog.value.fields.map((f) => [f.id, ''])),
+    fields: Object.fromEntries(catalog.value.fields.map((f) => [f.id, f.defaultValue ?? ''])),
     version: 0,
   }
+}
+function reload() {
+  refresh()
+  emit('changed')
+}
+function close(blocked: boolean) {
+  selection.value = undefined
+  if (blocked) reload()
 }
 function saved(row: RecordRow) {
   selection.value = undefined
   ElMessage.success(catalog.value.title + '已保存 · 版本 ' + row.version)
   if (row.version === 1) {
-    query.value = row.fields.code || row.fields.market || row.fields.base
+    if (props.kind === 'fx') {
+      query.value = ''
+      for (const key of Object.keys(fx) as (keyof typeof fx)[]) fx[key] = row.fields[key]
+    } else query.value = row.fields[catalog.value.keys[0]]
     applySearch()
-  } else refresh()
+    emit('changed')
+  } else reload()
 }
 </script>
 
 <template>
-  <form class="toolbar actions" role="search" @submit.prevent="applySearch">
-    <el-input
-      v-model="query"
-      aria-label="查询资料"
-      clearable
-      maxlength="80"
-      :prefix-icon="Search"
-      placeholder="输入代码、名称或日期"
-      @clear="applySearch"
-    />
-    <el-button native-type="submit">查询</el-button>
-    <el-button :icon="RefreshCw" @click="refresh" aria-label="刷新资料" />
-    <span class="grow" />
-    <el-button v-if="admin" type="primary" :icon="Plus" @click="newRecord" :disabled="!data">
-      新增{{ catalog.title }}
-    </el-button>
-    <span v-else class="muted">只读</span>
+  <form role="search" @submit.prevent="applySearch">
+    <div class="toolbar actions">
+      <el-input
+        v-model="query"
+        aria-label="查询资料"
+        clearable
+        maxlength="80"
+        :prefix-icon="Search"
+        placeholder="输入代码、名称或日期"
+        @clear="applySearch"
+      />
+      <el-button native-type="submit">查询</el-button>
+      <el-button :icon="RefreshCw" @click="reload" aria-label="刷新资料" />
+      <span class="grow" />
+      <CatalogTransfer
+        v-if="kind !== 'parameter' && (admin || exportable)"
+        :kind="kind"
+        :query="search"
+        :writable="admin"
+        :exportable="!!exportable"
+        :filters="appliedFilters"
+        @saved="reload"
+      />
+      <el-button v-if="admin" type="primary" :icon="Plus" @click="newRecord" :disabled="!data">
+        新增{{ catalog.title }}
+      </el-button>
+      <span v-else class="muted">只读</span>
+    </div>
+    <div v-if="kind === 'fx'" class="toolbar precise">
+      <label for="fx-base"
+        >基准币<el-input id="fx-base" v-model="fx.base" clearable maxlength="3" placeholder="全部"
+      /></label>
+      <label for="fx-quote"
+        >报价币<el-input id="fx-quote" v-model="fx.quote" clearable maxlength="3" placeholder="全部"
+      /></label>
+      <label for="fx-day">报价日<el-input id="fx-day" v-model="fx.day" type="date" /></label>
+      <label for="fx-basis"
+        >口径<el-select id="fx-basis" v-model="fx.basis" clearable placeholder="全部"
+          ><el-option
+            v-for="(label, code) in bases"
+            :key="code"
+            :label="label"
+            :value="code" /></el-select
+      ></label>
+      <el-button link type="primary" @click="reset">重置</el-button>
+    </div>
+    <p v-if="dirty" role="status" class="pending warn">
+      筛选条件已修改，请点击查询后查看结果{{ exportable ? '或导出' : '' }}。
+    </p>
   </form>
   <div class="scroll">
     <table :aria-label="catalog.title">
@@ -74,7 +162,7 @@ function saved(row: RecordRow) {
           <td
             v-for="f in catalog.fields"
             :key="f.id"
-            :class="{ 'num numeric': isAmount(f), code: f.id === 'code' }"
+            :class="{ 'num numeric': isAmount(f), code: f.id === catalog.keys[0] }"
           >
             <span v-if="f.id === 'state'" class="state" :class="{ open: row.fields.state === 'open' }">{{
               showField(f, row.fields)
@@ -83,6 +171,12 @@ function saved(row: RecordRow) {
           </td>
           <td class="numeric num muted">v{{ row.version }}</td>
           <td v-if="admin" class="numeric">
+            <CatalogRestore
+              v-if="kind !== 'parameter' && row.version > 1"
+              :kind="kind"
+              :record="row"
+              @saved="reload"
+            />
             <el-button link type="primary" @click="selection = row">编辑</el-button>
           </td>
         </tr>
@@ -93,10 +187,14 @@ function saved(row: RecordRow) {
     {{ error }} <el-button link type="primary" @click="refresh">重试</el-button>
   </div>
   <div v-else-if="!data || !data.total" class="empty" role="status">
-    {{ data ? '没有匹配的记录' : '正在读取…' }}
+    {{
+      data ? (kind === 'fx' ? '没有匹配的汇率，当前条件下汇率不可用' : '没有匹配的记录') : '正在读取…'
+    }}
   </div>
   <div v-if="data" class="bottom">
-    <span class="muted">{{ search ? '匹配' : '共' }} {{ data.total }} 条</span>
+    <span class="muted"
+      >{{ search || Object.keys(appliedFilters).length ? '匹配' : '共' }} {{ data.total }} 条</span
+    >
     <el-pagination
       v-if="data.total > data.pageSize"
       v-model:current-page="page"
@@ -112,7 +210,7 @@ function saved(row: RecordRow) {
     v-if="selection && admin"
     :kind="kind"
     :record="selection"
-    @close="selection = undefined"
+    @close="close"
     @saved="saved"
   />
 </template>
@@ -127,6 +225,26 @@ function saved(row: RecordRow) {
 }
 .actions .el-button {
   margin: 0;
+}
+.precise,
+.pending {
+  padding: 0 var(--pad) 12px;
+  font-size: 13px;
+}
+.precise label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.precise .el-input {
+  width: 95px;
+}
+.precise label[for='fx-day'] .el-input {
+  width: 150px;
+}
+.precise .el-select {
+  width: 128px;
 }
 .grow {
   flex: 1;

@@ -61,7 +61,7 @@ func auditContext(db *pgxpool.Pool) gin.HandlerFunc {
 			if !completed {
 				status = http.StatusInternalServerError
 			}
-			if status < 400 || (c.Request.Method == http.MethodGet && status < 500 && status != 403 && c.FullPath() != "/api/accounts/export") {
+			if status < 400 || (c.Request.Method == http.MethodGet && status < 500 && status != 403 && !strings.HasSuffix(c.FullPath(), "/export")) {
 				return
 			}
 			username := c.GetString("username")
@@ -110,6 +110,16 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 			return prefix + "账户", id
 		}
 		return prefix + "账户", "账户"
+	case "/api/ops/:kind/export", "/api/ops/:kind/import/preview", "/api/ops/:kind/import/apply", "/api/ops/:kind/rollback/:id":
+		if table, ok := opsTables[c.Param("kind")]; ok {
+			operations := map[string]string{
+				"/api/ops/:kind/export":         "导出",
+				"/api/ops/:kind/import/preview": "导入预览",
+				"/api/ops/:kind/import/apply":   "批量导入",
+				"/api/ops/:kind/rollback/:id":   "恢复版本",
+			}
+			return operations[c.FullPath()] + table.label, table.label
+		}
 	case "/api/ops/:kind":
 		if table, ok := opsTables[c.Param("kind")]; ok {
 			return prefix + table.label, table.label

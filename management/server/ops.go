@@ -5,12 +5,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"math/big"
-	"regexp"
 	"strconv"
 	"strings"
-	"time"
-	_ "time/tzdata"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -37,108 +33,22 @@ type opsTable struct {
 	order          string
 }
 
-// Identifiers are fixed here. All client-supplied values use bound parameters.
-var opsTables = map[string]opsTable{
-	"exchange":  {"manager_ops_exchange", "交易所", []string{"code"}, []string{"name", "timezone"}, "code"},
-	"product":   {"manager_ops_product", "品种", []string{"code"}, []string{"market", "name", "currency"}, "code"},
-	"contract":  {"manager_ops_contract", "合约", []string{"code"}, []string{"product", "expires", "multiplier", "tick"}, "code"},
-	"fx":        {"manager_ops_fx", "汇率", []string{"base", "quote", "day"}, []string{"rate"}, "day DESC,base,quote"},
-	"calendar":  {"manager_ops_calendar", "交易日历", []string{"market", "day"}, []string{"state", "note"}, "day DESC,market"},
-	"parameter": {"manager_ops_parameter", "参数草稿", []string{"market", "setting", "day"}, []string{"value"}, "day DESC,market,setting"},
-}
-
 func (t opsTable) columns() []string { return append(append([]string{}, t.keys...), t.editable...) }
 
 // Cast before assembling JSON. Monetary and rate values must never round-trip via float.
+func opsFieldText(col string) string {
+	if isOpsDate(col) {
+		return "to_char(" + col + ",'YYYY-MM-DD')"
+	}
+	return col + "::text"
+}
+
 func (t opsTable) projection() string {
 	var parts []string
 	for _, col := range t.columns() {
-		expr := col + "::text"
-		if col == "day" || col == "expires" {
-			expr = "to_char(" + col + ",'YYYY-MM-DD')"
-		}
-		parts = append(parts, "'"+col+"',"+expr)
+		parts = append(parts, "'"+col+"',"+opsFieldText(col))
 	}
 	return "jsonb_build_object(" + strings.Join(parts, ",") + "),version"
-}
-
-var (
-	opsCode        = regexp.MustCompile(`^[A-Z][A-Z0-9._-]{0,23}$`)
-	opsCurrency    = regexp.MustCompile(`^[A-Z]{3}$`)
-	opsPositiveInt = regexp.MustCompile(`^[1-9][0-9]{0,8}$`)
-	opsDecimal     = regexp.MustCompile(`^(0|[1-9][0-9]{0,9})(\.[0-9]{1,8})?$`)
-)
-
-func opsDate(value string) bool {
-	d, err := time.Parse("2006-01-02", value)
-	return err == nil && d.Year() > 0
-}
-
-func (t opsTable) validate(ch *opsChange) string {
-	f := ch.Fields
-	cols := t.columns()
-	if len(f) != len(cols) {
-		return "请核对字段及其数量"
-	}
-	ch.Reason = strings.TrimSpace(ch.Reason)
-	if !validText(ch.Reason, 200) {
-		return "变更原因应为 1 至 200 个字"
-	}
-	for _, key := range cols {
-		raw, ok := f[key]
-		v := strings.TrimSpace(raw)
-		if !ok || ((key != "note" || v != "") && !validText(v, 80)) {
-			return "请填写必填项，每项最多 80 个字"
-		}
-		f[key] = v
-		switch key {
-		case "code", "market", "product":
-			if !opsCode.MatchString(v) {
-				return "代码应以大写字母开头，限 24 个字符，可含数字、点、下划线和短横线"
-			}
-		case "base", "quote", "currency":
-			if !opsCurrency.MatchString(v) {
-				return "币种代码应为三个大写字母"
-			}
-		case "timezone":
-			if _, err := time.LoadLocation(v); err != nil || v == "Local" {
-				return "请填写有效的 IANA 时区"
-			}
-		case "day", "expires":
-			if !opsDate(v) {
-				return "请填写有效的日历日期"
-			}
-		case "state":
-			if v != "open" && v != "closed" {
-				return "请选择交易日或休市"
-			}
-		case "setting":
-			if v != "riskAlert" && v != "maxLots" {
-				return "不支持该参数"
-			}
-		case "multiplier", "value", "rate", "tick":
-			if key == "multiplier" || (key == "value" && f["setting"] == "maxLots") {
-				if !opsPositiveInt.MatchString(v) {
-					return "乘数或手数应为不超过 9 位的正整数"
-				}
-				continue
-			}
-			if !opsDecimal.MatchString(v) {
-				return "请输入正数，整数最多 10 位，小数最多 8 位"
-			}
-			n, ok := new(big.Rat).SetString(v)
-			if !ok || n.Sign() <= 0 {
-				return "数值必须大于零"
-			}
-			if key == "value" && n.Cmp(big.NewRat(100, 1)) > 0 {
-				return "风险度预警线不可超过 100%"
-			}
-		}
-	}
-	if f["base"] != "" && f["base"] == f["quote"] {
-		return "基准币种与报价币种不能相同"
-	}
-	return ""
 }
 
 func registerOps(r *gin.RouterGroup, db *pgxpool.Pool) {
@@ -169,22 +79,18 @@ func listOps(c *gin.Context, db *pgxpool.Pool) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	search := t.columns()
-	// Match the user-facing labels in addition to stable wire codes.
-	switch c.Param("kind") {
-	case "parameter":
-		search = append(search, "CASE setting WHEN 'maxLots' THEN '单笔手数上限' ELSE '风险度预警线' END")
-	case "calendar":
-		search = append(search, "CASE state WHEN 'open' THEN '交易日' ELSE '休市' END")
+	from, args, err := t.from(q, c.Request.URL.Query())
+	if err != nil {
+		fail(c, 400, err.Error())
+		return
 	}
-	from := " FROM " + t.table + " WHERE $1::text='' OR strpos(lower(concat_ws(' '," + strings.Join(search, ",") + ")),lower($1::text))>0"
 	var total int
-	if err = tx.QueryRow(ctx, "SELECT count(*)"+from, q).Scan(&total); err != nil {
+	if err = tx.QueryRow(ctx, "SELECT count(*)"+from, args...).Scan(&total); err != nil {
 		fail(c, 500, "查询资料失败")
 		return
 	}
-	query := "SELECT " + t.projection() + from + " ORDER BY " + t.order + " LIMIT $2 OFFSET $3"
-	rows, err := tx.Query(ctx, query, q, pageSize, (page-1)*pageSize)
+	query := "SELECT " + t.projection() + from + " ORDER BY " + t.order + fmt.Sprintf(" LIMIT %d OFFSET %d", pageSize, (page-1)*pageSize)
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		fail(c, 500, "查询资料失败")
 		return
@@ -230,28 +136,52 @@ func saveOps(c *gin.Context, db *pgxpool.Pool) {
 		err = tx.Commit(ctx)
 	}
 	if err != nil {
-		var pg *pgconn.PgError
-		errors.As(err, &pg)
-		switch {
-		case errors.Is(err, errOpsRelation):
-			fail(c, 409, "品种所属市场、币种或合约所属品种不可修改，请新增记录")
-		case errors.Is(err, errOpsStale):
-			fail(c, 409, "记录已变更，请刷新后重新核对")
-		case pg != nil && pg.Code == "23505":
-			fail(c, 409, "相同业务键的记录已存在，请核对后编辑")
-		case pg != nil && pg.Code == "23503":
-			fail(c, 400, "对应的交易所或品种代码不存在，请先维护上级资料")
-		default:
-			fail(c, 500, "保存未获确认，请刷新资料并查阅操作日志")
-		}
+		status, msg := opsError(err)
+		fail(c, status, msg)
 		return
 	}
 	c.JSON(200, updated)
 }
 
+func opsError(err error) (int, string) {
+	var pg *pgconn.PgError
+	var invalid referenceError
+	errors.As(err, &pg)
+	switch {
+	case errors.As(err, &invalid):
+		return 400, invalid.Error()
+	case errors.Is(err, errOpsRelation):
+		return 409, "品种所属市场、币种或合约所属品种不可修改，请新增记录"
+	case errors.Is(err, errOpsStale):
+		return 409, "记录已变更，请刷新后重新核对"
+	case pg != nil && pg.Code == "23505":
+		return 409, "相同业务键或外部映射已存在，请核对后编辑"
+	case pg != nil && pg.Code == "23503":
+		return 400, "引用的上级资料不存在，请先维护对应资料"
+	case pg != nil && pg.Code == "23514" && strings.HasPrefix(pg.TableName, "manager_ops_"):
+		return 400, "字段不符合该类资料的约束"
+	case pg != nil && (pg.Code == "40P01" || pg.Code == "40001"):
+		return 409, "其他操作同时修改资料，请刷新再试"
+	default:
+		return 500, "保存未获确认，请刷新资料并查阅操作日志"
+	}
+}
+
+func (t opsTable) target(fields map[string]string) string {
+	var identity []string
+	for _, key := range t.keys {
+		// Keep original three-part audit identities for unclassified FX history.
+		if key == "basis" && (fields[key] == "" || fields[key] == "legacy") {
+			continue
+		}
+		identity = append(identity, fields[key])
+	}
+	return strings.Join(identity, " / ")
+}
+
 func (t opsTable) write(ctx context.Context, tx pgx.Tx, actor string, ch opsChange) (opsRecord, error) {
 	var args []any
-	var params, conditions, sets, identity []string
+	var params, conditions, sets []string
 	cols := t.columns()
 	for i, col := range cols {
 		val := ch.Fields[col]
@@ -260,12 +190,11 @@ func (t opsTable) write(ctx context.Context, tx pgx.Tx, actor string, ch opsChan
 		params = append(params, param)
 		if i < len(t.keys) {
 			conditions = append(conditions, col+"="+param)
-			identity = append(identity, val)
 		} else {
 			sets = append(sets, col+"="+param)
 		}
 	}
-	var old any
+	var old *opsRecord
 	var result opsRecord
 	action := "新增" + t.label
 	query := "INSERT INTO " + t.table + " (" + strings.Join(cols, ",") + ") VALUES (" + strings.Join(params, ",") + ")"
@@ -285,14 +214,17 @@ func (t opsTable) write(ctx context.Context, tx pgx.Tx, actor string, ch opsChan
 				return result, errOpsRelation
 			}
 		}
-		old = before
+		old = &before
 		action = "修改" + t.label
 		query = "UPDATE " + t.table + " SET " + strings.Join(sets, ",") + ",version=version+1" + where
+	}
+	if err := t.checkReferences(ctx, tx, ch.Fields, old); err != nil {
+		return result, err
 	}
 	if err := tx.QueryRow(ctx, query+" RETURNING "+t.projection(), args...).Scan(&result.Fields, &result.Version); err != nil {
 		return result, err
 	}
-	return result, audit(ctx, tx, actor, action, strings.Join(identity, " / "), ch.Reason, old, result)
+	return result, audit(ctx, tx, actor, action, t.target(ch.Fields), ch.Reason, old, result)
 }
 
 // Only local calendar and draft settings are known. No authority to infer a receipt.

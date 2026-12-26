@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -26,7 +27,15 @@ func TestBrowser(t *testing.T) {
 	}
 	server := httptest.NewServer(router(db, auth, "../web/dist"))
 	defer server.Close()
-	cmd := exec.Command("npm", "run", "test:e2e")
+	args := []string{"run", "test:e2e"}
+	if file := os.Getenv("MANAGER_E2E_FILE"); file != "" {
+		if os.Getenv("CI") != "" || !regexp.MustCompile(`^[a-z0-9-]+[.]spec[.]ts$`).MatchString(file) {
+			t.Fatal("MANAGER_E2E_FILE may only select one local spec file outside CI")
+		}
+		t.Logf("selected local browser test %s", file)
+		args = append(args, "--", "e2e/"+file)
+	}
+	cmd := exec.Command("npm", args...)
 	cmd.Dir = "../web"
 	cmd.Env = append(os.Environ(), "TEST_DATABASE_URL=", "DATABASE_URL=", "MANAGER_ADMIN_PASSWORD=", "MANAGER_VIEWER_PASSWORD=", "MANAGER_E2E_URL="+server.URL)
 	cmd.Stdout = os.Stdout

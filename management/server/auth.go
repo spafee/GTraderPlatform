@@ -23,7 +23,7 @@ const (
 
 var accessPermissions = []string{
 	"accounts.read", "accounts.write", "accounts.export", "trades.read",
-	"reference.read", "reference.write", "settlement.read", "settlement.write",
+	"reference.read", "reference.write", "reference.export", "settlement.read", "settlement.write",
 	"funds.read", "funds.write", "review", "report.read", "report.export",
 	"monitor.read", "system.write", "audit.read",
 }

@@ -150,7 +150,17 @@ onUnmounted(() => window.removeEventListener('keydown', key))
           <div id="page-tools"></div>
         </div>
         <RouterView v-if="allowed && current" v-slot="{ Component }">
-          <component :is="Component" :key="current.id" :page="current.id" :admin="editable" />
+          <component
+            :is="Component"
+            :key="current.id"
+            :page="current.id"
+            :admin="editable"
+            v-bind="
+              ['reference', 'calendar'].includes(current.id)
+                ? { exportable: session.can('reference.export') }
+                : {}
+            "
+          />
         </RouterView>
       </main>
     </div>

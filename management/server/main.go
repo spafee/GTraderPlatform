@@ -74,7 +74,12 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 				fail(c, 403, "请求来源或格式无效")
 				return
 			}
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
+			limit := int64(16 << 10)
+			switch c.FullPath() {
+			case "/api/ops/:kind/import/preview", "/api/ops/:kind/import/apply":
+				limit = 4 << 20
+			}
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
 	})
 	api.POST("/login", auth.login)
@@ -90,6 +95,8 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	secured.PUT("/accounts/:id", require("accounts.read"), require("accounts.write"), a.update)
 	secured.GET("/audit", require("audit.read"), entireScope, a.history)
 	registerOps(secured, db)
+	registerBulk(secured, db)
+	secured.GET("/market-clock", require("reference.read"), a.marketClock)
 	return r
 }
 
