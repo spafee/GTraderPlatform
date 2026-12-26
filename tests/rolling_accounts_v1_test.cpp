@@ -164,7 +164,8 @@ void daily() {
   Book book;
   using Index=std::pair<U,U>;
   auto settle=[&](U day,U generation,Book::Tariff tariff,
-                  std::vector<Line> events,I price,Book::Rounding rounding=Book::Rounding::HalfUp) {
+                  std::vector<Line> events,I price,Book::Rounding rounding=Book::Rounding::HalfUp,
+                  U protected_today=0) {
     auto p=batch(generation,day,std::move(events));
     auto snapshot=std::make_unique<Replay::JointHandoff>(*p.cut);
     auto& t=snapshot->accounts.front().terms;
@@ -176,7 +177,7 @@ void daily() {
     auto close=mark;
     close.price_ticks=price;
     return book.settle_day(std::array{&p},std::array{close},order,
-                           {tariff,201,2,rounding});
+                           {tariff,201,2,rounding},protected_today);
   };
   Book::Tariff first{9,2,10,100,110,3,7,5};
   assert(settle(10,1,first,{trade(1,Side::Buy,1,100),trade(2,Side::Buy,1,100)},105));
@@ -221,6 +222,35 @@ void daily() {
   assert(settle(11,2,second,{trade(1,Side::Sell,1,110)},103,half_even));
   const auto original=book.accounts().at(2);
   assert(original.balance==10118 && book.revision()==0);
+  // A signed adjustment to day one changes only its closing margin. On
+  // day two the additional lots earn exactly one day's mark difference.
+  std::array quantity{Book::RevisionDay{1,9,{first,201,2,half_up},105,2},
+                      Book::RevisionDay{2,10,{second,201,2,half_even},103}};
+  const auto more=book.revised(0,quantity);
+  assert(more && more->position(2,3,4)==3 && more->open_layers()==1);
+  const auto& start=more->closings().front().row;
+  const auto& tip=*more->statement();
+  assert(start.balance==10094 && start.commission==6 && start.opened==2 &&
+         start.position==4 && start.used_margin==402 && start.adjustment==2);
+  assert(tip.prior_lots==4 && tip.close_yesterday==1 && tip.mtm_pnl==-60 &&
+         tip.balance==10078 && tip.used_margin==302 && tip.available==9776 &&
+         tip.position==3 && !tip.adjustment);
+  quantity[1].adjustment=1;
+  assert(!more->revised(1,quantity)); // first day only
+  quantity[1].adjustment=0;
+  quantity[0].adjustment=-4;
+  assert(!more->revised(1,quantity)); // the actual prior close would go short
+  quantity[0].adjustment=-3;
+  const auto fewer=more->revised(1,quantity);
+  assert(fewer && !fewer->open_layers() && fewer->position(2,3,4)==0 &&
+         fewer->closings().front().row.adjustment==-1 && !fewer->statement()->used_margin);
+  quantity[0].adjustment=1;
+  const auto restored=fewer->revised(2,quantity);
+  assert(restored && restored->accounts().at(2)==original && restored->position(2,3,4)==1);
+  for (auto bad:{INT64_MIN,INT64_MAX,Book::position_limit,-Book::position_limit}) {
+    quantity[0].adjustment=bad;
+    assert(!book.revised(0,quantity));
+  }
   auto changed=first;
   changed.version=19;
   changed.open_fee=5;
@@ -273,6 +303,26 @@ void daily() {
   assert(settle(13,4,third,{},109));
   assert(book.statement()->prior_ticks==120 && book.statement()->opening==10161 &&
          book.statement()->balance==10161 && !book.statement()->commission);
+  // Re-open a flat ledger from adjustment only. A sell already executed as
+  // close-today must retain its fee and cost despite the new prior lots.
+  const auto revived=book.revised(3,std::array{
+      Book::RevisionDay{4,third.version,{third,201,2,half_up},109,4}});
+  assert(revived && revived->statement()->position==4 && revived->statement()->balance==10161 &&
+         revived->statement()->commission==0 && revived->open_layers()==1);
+  book=*revived;
+  ++third.day;
+  ++third.version;
+  assert(settle(14,5,third,{trade(1,Side::Buy,1,108),trade(2,Side::Sell,1,108)},
+                110,half_up,1));
+  assert(book.statement()->position==4 && book.statement()->prior_lots==4 &&
+         !book.statement()->close_yesterday && book.statement()->close_today==1 &&
+         book.statement()->used_margin==402 && book.statement()->commission==15 &&
+         book.statement()->closed_pnl==0 && book.statement()->mtm_pnl==40);
+  ++third.day;
+  ++third.version;
+  assert(settle(15,6,third,{trade(1,Side::Sell,1,108),trade(2,Side::Sell,1,108)},110));
+  assert(book.accounts().at(2).closed_lots>book.accounts().at(2).opened_lots &&
+         book.statement()->position==2 && book.statement()->used_margin==201);
 }
 
 void limits() {

@@ -1,5 +1,7 @@
 # GTrader Manager 管理工作台
 
+[组合账簿、多市场结算与持仓调整](docs/PORTFOLIO.md)
+
 [结算更正、历史追溯与重新上场](docs/SETTLEMENT-REVISIONS.md)
 
 [七期交付清单](docs/DELIVERY.md) · [部署与验收](docs/DEPLOYMENT.md) · [综合报表](docs/REPORTS.md) · [参数发布和运行监控](docs/OPERATIONS.md) · [接口索引](contracts/openapi.json)

@@ -3,6 +3,8 @@ import { type DailyStatement } from './ledger'
 import { marketTime } from './marketTime'
 import {
   actionsFor,
+  adjustedLots,
+  validAdjustment,
   changeLabel,
   timedDue,
   validBook,
@@ -121,6 +123,38 @@ describe('结算更正', () => {
       { ...row, delta: { ...row.delta, closingLots: '' } },
     ])
       expect(validRows({ ...job, rows: [bad] }, job)).toBe(false)
+  })
+  it('validates the position correction separately from unchanged executions and carries the delta to the next day', () => {
+    const { job, row } = pair()
+    job.adjustment = '2'
+    row.after.adjustment = '2'
+    row.after.statement.closingLots = '3'
+    row.delta.closingLots = '2'
+    expect(validRows(job, job)).toBe(true)
+    expect(validRows(job, { ...job, adjustment: '-2' })).toBe(false)
+    const later = structuredClone(row)
+    later.before.day = later.after.day = later.day = job.through = '2026-12-25'
+    later.before.statement.previousLots = '1'
+    later.after.statement.previousLots = '3'
+    later.delta.previousLots = '2'
+    later.before.statement.closingLots = '2'
+    later.after.statement.closingLots = '4'
+    later.after.adjustment = '0'
+    job.rows = [row, later]
+    expect(validRows(job, job)).toBe(true)
+    later.after.statement.opened = '2'
+    later.after.adjustment = '-1'
+    later.delta.opened = '1'
+    expect(validRows(job, job)).toBe(false)
+  })
+  it('accepts only bounded signed whole lots with nonnegative adjusted inventory', () => {
+    expect(adjustedLots('12', '-12')).toBe('0')
+    expect(adjustedLots('12', '-13')).toBeUndefined()
+    expect(adjustedLots('12', '1000000000')).toBeUndefined()
+    expect(adjustedLots('12', '')).toBe('12')
+    expect(adjustedLots('0', '1000000000')).toBe('1000000000')
+    for (const bad of ['1.0', '-0', '+2', '02', '-01', 'e5', '1e5', '1000000001', '-1000000001'])
+      expect(validAdjustment(bad)).toBe(false)
   })
   it('ignores foreign or uncertain current versions', () => {
     const { job, row } = pair()

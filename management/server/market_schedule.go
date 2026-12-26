@@ -106,6 +106,11 @@ func registerMarketSchedule(g *gin.RouterGroup, db *pgxpool.Pool) {
 	group := g.Group("/market-schedule", entireScope, require("accounts.read"), require("funds.read"), require("trades.read"), require("settlement.read"), require("rates.read"))
 	s := scheduleService{db}
 	group.GET("", s.view)
+	group.GET("/portfolio", s.portfolio)
+	group.POST("/portfolio", require("settlement.write"), require("platform.run"), s.registerPortfolio)
+	group.POST("/portfolio/revisions", require("settlement.correct"), s.portfolioRevisions)
+	group.POST("/portfolio/operations", s.portfolioOperations)
+	group.POST("/portfolio/plans", require("settlement.write"), require("platform.run"), s.portfolioPlans)
 	group.GET("/revisions", s.revisions)
 	group.GET("/revisions/:id", s.revision)
 	group.POST("/revisions/preview", require("settlement.correct"), s.previewRevision)
@@ -137,8 +142,16 @@ func (s scheduleService) view(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		venue, e := physicalMarket(ctx, tx, market)
+		if e != nil {
+			return e
+		}
 		found := false
 		for _, d := range markets {
+			if d.Market == venue && market != venue {
+				d.Market = market
+				markets = append(markets, d)
+			}
 			if d.Market == market {
 				found = true
 			}
@@ -179,7 +192,7 @@ func (s scheduleService) view(c *gin.Context) {
 		if pendingDays(runs) >= pendingMarketDays {
 			warning = "已有三批未上场，等待最早一批确认后再截止，当前交易继续"
 		}
-		_, _, e := nextPlan(ctx, tx, market)
+		_, _, e = nextPlan(ctx, tx, market)
 		var issue rollIssue
 		if errors.As(e, &issue) {
 			warning = issue.reason
@@ -222,14 +235,17 @@ func (s scheduleService) apply(c *gin.Context, f func(context.Context, pgx.Tx, s
 	}
 	c.JSON(200, gin.H{"ok": true})
 }
+
+type planProposal struct {
+	Market, Day, Scope, Reason, Base string
+	Binding                          *dailyBinding
+	Rates                            *dailyRates
+	Enabled                          *bool
+	Plan                             dayPlan
+}
+
 func (s scheduleService) propose(c *gin.Context) {
-	var in struct {
-		Market, Day, Scope, Reason, Base string
-		Binding                          *dailyBinding
-		Rates                            *dailyRates
-		Enabled                          *bool
-		Plan                             dayPlan
-	}
+	var in planProposal
 	if !readBody(c, &in) {
 		return
 	}
@@ -238,57 +254,66 @@ func (s scheduleService) propose(c *gin.Context) {
 		return
 	}
 	s.apply(c, func(ctx context.Context, tx pgx.Tx, user string) error {
-		if err := scheduleLock(ctx, tx, in.Market); err != nil {
-			return err
-		}
-		d, err := scheduleDates(ctx, tx, in.Market, in.Day)
-		if err != nil {
-			return err
-		}
-		if _, err = scheduleInstants(d, in.Plan); err != nil {
-			return err
-		}
-		v := clockVersion{marketDates: d, Scope: in.Scope, Plan: in.Plan, Base: in.Base, Enabled: *in.Enabled, Proposer: user, Reason: in.Reason, State: "pending"}
-		base, err := currentBase(ctx, tx, v)
-		if err != nil {
-			return err
-		}
-		if base != v.Base {
-			return rollIssue{409, "计划版本已变化，请刷新"}
-		}
-		if v.Enabled && in.Binding != nil {
-			if in.Rates == nil {
-				return rollIssue{400, "请先预览两日费率"}
-			}
-			v.Binding, v.Rates = in.Binding, in.Rates
-			if err = verifyDailyPlan(ctx, tx, v); err != nil {
-				return err
-			}
-		} else if in.Rates != nil || in.Binding != nil {
-			return rollIssue{400, "请核对账户绑定和费率预览"}
-		}
-		if v.Scope == "special" {
-			var started bool
-			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM manager_market_runs WHERE market=$1 AND day=$2::date AND NOT superseded AND data->'steps'->>'cutoff'<>'waiting')`, v.Market, v.Day).Scan(&started); err != nil {
-				return err
-			}
-			if started {
-				return rollIssue{409, "此日已经开始执行，不能更换批次"}
-			}
-		}
-		err = tx.QueryRow(ctx, `INSERT INTO manager_market_versions(market,zone,day,next_day,scope,enabled,plan,base,state,proposer,reason,binding,rates) VALUES($1,$2,$3::date,$4::date,$5,$6,$7,$8,'pending',$9,$10,$11,$12) RETURNING id::text`, v.Market, v.Zone, v.Day, v.Next, v.Scope, v.Enabled, v.Plan, v.Base, user, v.Reason, v.Binding, v.Rates).Scan(&v.ID)
-		if err != nil {
-			return err
-		}
-		return audit(ctx, tx, user, "申请分市场时点", v.Market+"/"+v.ID, v.Reason, nil, v)
+		var id string
+		return proposePlan(ctx, tx, user, in, &id)
 	})
 }
+
+func proposePlan(ctx context.Context, tx pgx.Tx, user string, in planProposal, id *string) error {
+	if err := scheduleLock(ctx, tx, in.Market); err != nil {
+		return err
+	}
+	d, err := scheduleDates(ctx, tx, in.Market, in.Day)
+	if err != nil {
+		return err
+	}
+	if _, err = scheduleInstants(d, in.Plan); err != nil {
+		return err
+	}
+	v := clockVersion{marketDates: d, Scope: in.Scope, Plan: in.Plan, Base: in.Base, Enabled: *in.Enabled, Proposer: user, Reason: in.Reason, State: "pending"}
+	base, err := currentBase(ctx, tx, v)
+	if err != nil {
+		return err
+	}
+	if base != v.Base {
+		return rollIssue{409, "计划版本已变化，请刷新"}
+	}
+	if v.Enabled && in.Binding != nil {
+		if in.Rates == nil {
+			return rollIssue{400, "请先预览两日费率"}
+		}
+		v.Binding, v.Rates = in.Binding, in.Rates
+		if err = verifyDailyPlan(ctx, tx, v); err != nil {
+			return err
+		}
+	} else if in.Rates != nil || in.Binding != nil {
+		return rollIssue{400, "请核对账户绑定和费率预览"}
+	}
+	if v.Scope == "special" {
+		var started bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM manager_market_runs WHERE market=$1 AND day=$2::date AND NOT superseded AND data->'steps'->>'cutoff'<>'waiting')`, v.Market, v.Day).Scan(&started); err != nil {
+			return err
+		}
+		if started {
+			return rollIssue{409, "此日已经开始执行，不能更换批次"}
+		}
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO manager_market_versions(market,zone,day,next_day,scope,enabled,plan,base,state,proposer,reason,binding,rates) VALUES($1,$2,$3::date,$4::date,$5,$6,$7,$8,'pending',$9,$10,$11,$12) RETURNING id::text`, v.Market, v.Zone, v.Day, v.Next, v.Scope, v.Enabled, v.Plan, v.Base, user, v.Reason, v.Binding, v.Rates).Scan(&v.ID)
+	if err != nil {
+		return err
+	}
+	*id = v.ID
+	return audit(ctx, tx, user, "申请分市场时点", v.Market+"/"+v.ID, v.Reason, nil, v)
+}
+
+type planReview struct{ Decision, Reason string }
+
 func (s scheduleService) review(c *gin.Context) {
 	id, ok := idOf(c)
 	if !ok {
 		return
 	}
-	var in struct{ Decision, Reason string }
+	var in planReview
 	if !readBody(c, &in) {
 		return
 	}
@@ -297,74 +322,78 @@ func (s scheduleService) review(c *gin.Context) {
 		return
 	}
 	s.apply(c, func(ctx context.Context, tx pgx.Tx, user string) error {
-		v, err := scanClock(tx.QueryRow(ctx, versionCols+"WHERE id=$1::text::bigint FOR UPDATE", id))
-		if err != nil {
-			return err
-		}
-		if v.Proposer == user {
-			return rollIssue{403, "不能复核本人提交的计划"}
-		}
-		if v.State != "pending" {
-			return rollIssue{409, "此计划已处理"}
-		}
-		if err = scheduleLock(ctx, tx, v.Market); err != nil {
-			return err
-		}
-		if err = checkOperator(ctx, tx, user, "review"); err != nil {
-			return err
-		}
-		before := v
-		v.State = "rejected"
-		v.Reviewer = user
-		v.DecisionReason = in.Reason
-		if in.Decision == "approved" {
-			if err = verifyDailyPlan(ctx, tx, v); err != nil {
-				return err
-			}
-			if v.Scope == "special" {
-				var started bool
-				if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM manager_market_runs WHERE market=$1 AND day>=$2::date AND NOT superseded AND data->'steps'->>'cutoff'<>'waiting')`, v.Market, v.Day).Scan(&started); err != nil {
-					return err
-				}
-				if started {
-					return rollIssue{409, "交易日已执行，请驳回过期申请"}
-				}
-			}
-			if err = checkOperator(ctx, tx, v.Proposer, "settlement.write", "platform.run"); err != nil {
-				return err
-			}
-			d, e := scheduleDates(ctx, tx, v.Market, v.Day)
-			if e != nil {
-				return e
-			}
-			if d != v.marketDates {
-				return rollIssue{409, "日历或时区已变化，请重新申请"}
-			}
-			if _, e = scheduleInstants(d, v.Plan); e != nil {
-				return e
-			}
-			base, e := currentBase(ctx, tx, v)
-			if e != nil {
-				return e
-			}
-			if base != v.Base {
-				return rollIssue{409, "计划版本已变化"}
-			}
-			if base != "" {
-				if _, e = tx.Exec(ctx, "UPDATE manager_market_versions SET state='archived' WHERE id=$1::text::bigint", base); e != nil {
-					return e
-				}
-			}
-			v.State = "active"
-		}
-		if _, err = tx.Exec(ctx, "UPDATE manager_market_versions SET state=$2,reviewer=$3,decision_reason=$4,reviewed_at=clock_timestamp() WHERE id=$1::text::bigint", id, v.State, user, in.Reason); err != nil {
-			return err
-		}
-		if v.State == "active" {
-			if err = planNextRun(ctx, tx, v.Market); err != nil {
-				return err
-			}
-		}
-		return audit(ctx, tx, user, "复核分市场时点", v.Market+"/"+id, in.Reason, before, v)
+		return reviewPlan(ctx, tx, user, id, in)
 	})
+}
+
+func reviewPlan(ctx context.Context, tx pgx.Tx, user string, id string, in planReview) error {
+	v, err := scanClock(tx.QueryRow(ctx, versionCols+"WHERE id=$1::text::bigint FOR UPDATE", id))
+	if err != nil {
+		return err
+	}
+	if v.Proposer == user {
+		return rollIssue{403, "不能复核本人提交的计划"}
+	}
+	if v.State != "pending" {
+		return rollIssue{409, "此计划已处理"}
+	}
+	if err = scheduleLock(ctx, tx, v.Market); err != nil {
+		return err
+	}
+	if err = checkOperator(ctx, tx, user, "review"); err != nil {
+		return err
+	}
+	before := v
+	v.State = "rejected"
+	v.Reviewer = user
+	v.DecisionReason = in.Reason
+	if in.Decision == "approved" {
+		if err = verifyDailyPlan(ctx, tx, v); err != nil {
+			return err
+		}
+		if v.Scope == "special" {
+			var started bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM manager_market_runs WHERE market=$1 AND day>=$2::date AND NOT superseded AND data->'steps'->>'cutoff'<>'waiting')`, v.Market, v.Day).Scan(&started); err != nil {
+				return err
+			}
+			if started {
+				return rollIssue{409, "交易日已执行，请驳回过期申请"}
+			}
+		}
+		if err = checkOperator(ctx, tx, v.Proposer, "settlement.write", "platform.run"); err != nil {
+			return err
+		}
+		d, e := scheduleDates(ctx, tx, v.Market, v.Day)
+		if e != nil {
+			return e
+		}
+		if d != v.marketDates {
+			return rollIssue{409, "日历或时区已变化，请重新申请"}
+		}
+		if _, e = scheduleInstants(d, v.Plan); e != nil {
+			return e
+		}
+		base, e := currentBase(ctx, tx, v)
+		if e != nil {
+			return e
+		}
+		if base != v.Base {
+			return rollIssue{409, "计划版本已变化"}
+		}
+		if base != "" {
+			if _, e = tx.Exec(ctx, "UPDATE manager_market_versions SET state='archived' WHERE id=$1::text::bigint", base); e != nil {
+				return e
+			}
+		}
+		v.State = "active"
+	}
+	if _, err = tx.Exec(ctx, "UPDATE manager_market_versions SET state=$2,reviewer=$3,decision_reason=$4,reviewed_at=clock_timestamp() WHERE id=$1::text::bigint", id, v.State, user, in.Reason); err != nil {
+		return err
+	}
+	if v.State == "active" {
+		if err = planNextRun(ctx, tx, v.Market); err != nil {
+			return err
+		}
+	}
+	return audit(ctx, tx, user, "复核分市场时点", v.Market+"/"+id, in.Reason, before, v)
 }

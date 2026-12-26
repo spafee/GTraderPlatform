@@ -202,6 +202,10 @@ func compileDaily(ctx context.Context, tx pgx.Tx, d marketDates, b dailyBinding)
 	if !idPattern.MatchString(b.Account) || !opsCode.MatchString(b.Contract) || !opsDecimal.MatchString(b.FillPrice) || rateNumber(b.FillPrice).Sign() <= 0 {
 		return p, rollIssue{400, "请填写账户、合约及首次模拟成交价"}
 	}
+	venue, err := physicalMarket(ctx, tx, d.Market)
+	if err != nil {
+		return p, err
+	}
 	var tick, price, revision, lower, upper, available, currency, expires string
 	var opening int64
 	err = tx.QueryRow(ctx, `SELECT c.tick::text,coalesce(p.settlement::text,''),coalesce(p.version::text,''),coalesce(l.lowerlimit::text,''),coalesce(l.upperlimit::text,''),
@@ -211,7 +215,7 @@ func compileDaily(ctx context.Context, tx pgx.Tx, d marketDates, b dailyBinding)
  LEFT JOIN manager_fund_balances f ON f.account_id=a.id AND f.currency=u.currency
  LEFT JOIN manager_ops_price p ON p.contract=c.code AND p.day=$3::date
  LEFT JOIN manager_ops_rule l ON l.contract=c.code AND l.day=$3::date
- WHERE c.code=$2 AND u.market=$4 AND NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)`, b.Account, b.Contract, d.Day, d.Market).Scan(&tick, &price, &revision, &lower, &upper, &available, &currency, &expires)
+ WHERE c.code=$2 AND u.market=$4 AND NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)`, b.Account, b.Contract, d.Day, venue).Scan(&tick, &price, &revision, &lower, &upper, &available, &currency, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, dailyError("请核对正常账户、市场与期货合约归属")
 	}
@@ -250,13 +254,9 @@ func compileDaily(ctx context.Context, tx pgx.Tx, d marketDates, b dailyBinding)
 	if e != nil {
 		return p, e
 	}
-	var conflict bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM manager_daily_owners WHERE
- (market=$1 AND (account_id<>$2 OR contract<>$3)) OR (market<>$1 AND account_id=$2))`, d.Market, b.Account, b.Contract).Scan(&conflict); err != nil {
+	available, err = streamOpening(ctx, tx, d.Market, venue, b, currency, available)
+	if err != nil {
 		return p, err
-	}
-	if conflict {
-		return p, dailyError("市场或账户已绑定其他连续账簿，禁止重复使用本金或换绑")
 	}
 	var prior dailyPair
 	err = tx.QueryRow(ctx, `SELECT basis FROM manager_daily_terms WHERE market=$1 AND following=$2::date`, d.Market, d.Day).Scan(&prior)
@@ -295,7 +295,7 @@ func compileDaily(ctx context.Context, tx pgx.Tx, d marketDates, b dailyBinding)
 	if e != nil {
 		return p, e
 	}
-	if next.Currency != currency || next.Market != d.Market {
+	if next.Currency != currency || next.Market != venue {
 		return p, dailyError("合约参数发生变化")
 	}
 	if p.Next, err = newDailyCard(next, price, coef, len(fraction), opening); err != nil {
@@ -378,7 +378,21 @@ func pinDaily(ctx context.Context, tx pgx.Tx, r clockRun) error {
 	if p.view() != *r.Rates {
 		return dailyError("费率、资金或结算价已变化，请重新申请计划")
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO manager_daily_owners(market,account_id,contract) VALUES($1,$2,$3) ON CONFLICT(market) DO NOTHING`, r.Market, r.Binding.Account, r.Binding.Contract); err != nil {
+	// Only the first activation consumes the sampled opening budget.
+	// A concurrent hold or debit must invalidate a stale repeatable-read
+	// snapshot, while later cutoffs inherit the confirmed book.
+	var existing bool
+	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_daily_owners WHERE market=$1)", r.Market).Scan(&existing); err != nil {
+		return err
+	}
+	if !existing {
+		var one int
+		err = tx.QueryRow(ctx, "SELECT 1 FROM manager_fund_balances WHERE account_id=$1 AND currency=$2 FOR SHARE", r.Binding.Account, p.Current.Terms.Currency).Scan(&one)
+		if err != nil {
+			return err
+		}
+	}
+	if err = pinStream(ctx, tx, r.Market, *r.Binding); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO manager_revision_epochs(market) VALUES($1) ON CONFLICT DO NOTHING`, r.Market); err != nil {

@@ -95,7 +95,12 @@ func (k Key) HasTerms() bool {
 	return k.Current.Version != k.Following.Version && k.Current.valid(k.Day, true) && k.Following.valid(k.Next, false) && k.Current.SameInstrument(k.Following) && k.Current.MarkTicks == k.Following.FillTicks
 }
 
+const MaxPosition int64 = 1_000_000_000
+
+// Adjustment is an end-of-day movement valued at that day's mark. It never
+// contributes to execution volume, closing offsets or that day's gains.
 type Settlement struct {
+	Adjustment                                                                                                          int64 `json:",omitempty"`
 	First, Through, Segments, Lots, Fee, Margin, MarkTicks                                                              int64
 	Opening, PriorLots, PriorTicks, Opened, CloseToday, CloseYesterday, ClosePnL, MarkPnL, Balance, Available, Position int64
 }
@@ -137,15 +142,28 @@ func (r *Receipt) DecodeControl(s string) bool {
 	return true
 }
 func (r Receipt) Settlement() (Settlement, bool) {
-	v, ok := numbers(r.Evidence, "first cutoff segments lots fee_cents margin_cents mark_ticks opening prior_lots prior_ticks opened close_today close_yesterday closed_pnl mtm_pnl balance settled_available position")
+	base, raw, adjusted := strings.Cut(r.Evidence, "|adjustment=")
+	var adjustment int64
+	if adjusted {
+		var err error
+		adjustment, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || adjustment == 0 || adjustment < -MaxPosition || adjustment > MaxPosition || strconv.FormatInt(adjustment, 10) != raw {
+			return Settlement{}, false
+		}
+	}
+	v, ok := numbers(base, "first cutoff segments lots fee_cents margin_cents mark_ticks opening prior_lots prior_ticks opened close_today close_yesterday closed_pnl mtm_pnl balance settled_available position")
 	if !ok {
 		return Settlement{}, false
 	}
-	a := Settlement{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17]}
+	a := Settlement{adjustment, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17]}
 	for _, i := range []int{0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 17} {
 		if v[i] < 0 {
 			return Settlement{}, false
 		}
 	}
-	return a, a.First > 0 && a.Through >= a.First && a.Through-a.First < 2 && a.Segments == a.Through-a.First+1 && a.MarkTicks == r.Current.MarkTicks && strconv.FormatInt(a.Through, 10) == r.Generation
+	return a, a.Position <= MaxPosition && a.PriorLots <= MaxPosition && a.Lots <= 3072 &&
+		a.Opened <= a.Lots && a.CloseToday <= a.Opened && a.CloseYesterday <= a.PriorLots &&
+		a.Lots == a.Opened+a.CloseToday+a.CloseYesterday &&
+		a.Position == a.PriorLots+a.Opened-a.CloseToday-a.CloseYesterday+a.Adjustment &&
+		a.First > 0 && a.Through >= a.First && a.Through-a.First < 2 && a.Segments == a.Through-a.First+1 && a.MarkTicks == r.Current.MarkTicks && strconv.FormatInt(a.Through, 10) == r.Generation
 }

@@ -72,36 +72,56 @@ func (s scheduleService) previewRevision(c *gin.Context) {
 	if !readBody(c, &in) {
 		return
 	}
-	if !opsCode.MatchString(in.Market) || !opsDate(in.Day) || !validText(in.Target, 80) || !validText(in.Reason, 200) || in.Mark == "" && !in.Rates || in.Mark != "" && (!opsDecimal.MatchString(in.Mark) || rateNumber(in.Mark).Sign() <= 0) {
-		fail(c, 400, "请核对范围、结算日期、更正价或费率及原因")
-		return
-	}
-	j := revisionJob{revisionInput: in, State: "computing", Mode: "manual", Proposer: actor(c).Username, Created: time.Now().UTC().Format(time.RFC3339Nano)}
 	ctx := c.Request.Context()
+	var id string
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		if _, e := revisionScope(ctx, tx, in); e != nil {
-			return e
-		}
-		if e := checkOperator(ctx, tx, j.Proposer, "settlement.correct"); e != nil {
-			return e
-		}
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_effective_days WHERE market=$1 AND day=$2::date)`, j.Market, j.Day).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return dailyError("选择的交易日尚无可更正的结算单")
-		}
-		if err := tx.QueryRow(ctx, `INSERT INTO manager_revision_jobs(market,state,data) VALUES($1,'computing','{}') RETURNING id::text`, j.Market).Scan(&j.ID); err != nil {
-			return err
-		}
-		return saveRevision(ctx, tx, j.Proposer, "请求结算更正试算", in.Reason, revisionJob{State: j.State}, j)
+		var err error
+		id, err = requestRevision(ctx, tx, actor(c).Username, in)
+		return err
 	})
 	if err != nil {
 		rollFail(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"id": j.ID})
+	c.JSON(http.StatusOK, gin.H{"id": id})
+}
+
+func revisionAdjustment(text string) (int64, bool) {
+	if text == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(text, 10, 64)
+	return n, err == nil && strconv.FormatInt(n, 10) == text && n >= -marketwire.MaxPosition && n <= marketwire.MaxPosition
+}
+
+func requestRevision(ctx context.Context, tx pgx.Tx, user string, in revisionInput) (string, error) {
+	adjustment, ok := revisionAdjustment(in.Adjustment)
+	if !ok {
+		return "", rollIssue{400, "持仓调整手数须为 -1000000000 至 1000000000 的整数"}
+	}
+	in.Adjustment = strconv.FormatInt(adjustment, 10)
+	if !opsCode.MatchString(in.Market) || !opsDate(in.Day) || !validText(in.Target, 80) || !validText(in.Reason, 200) ||
+		in.Mark == "" && !in.Rates && adjustment == 0 || in.Mark != "" && (!opsDecimal.MatchString(in.Mark) || rateNumber(in.Mark).Sign() <= 0) {
+		return "", rollIssue{400, "请核对范围、结算日期、更正价、费率、持仓及原因"}
+	}
+	j := revisionJob{revisionInput: in, State: "computing", Mode: "manual", Proposer: user, Created: time.Now().UTC().Format(time.RFC3339Nano)}
+	if _, err := revisionScope(ctx, tx, in); err != nil {
+		return "", err
+	}
+	if err := checkOperator(ctx, tx, user, "settlement.correct"); err != nil {
+		return "", err
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_effective_days WHERE market=$1 AND day=$2::date)`, j.Market, j.Day).Scan(&exists); err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", dailyError("选择的交易日尚无可更正的结算单")
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO manager_revision_jobs(market,state,data) VALUES($1,'computing','{}') RETURNING id::text`, j.Market).Scan(&j.ID); err != nil {
+		return "", err
+	}
+	return j.ID, saveRevision(ctx, tx, user, "请求结算更正试算", in.Reason, revisionJob{State: j.State}, j)
 }
 
 type revisionAction struct{ Action, Reason, Mode, Due string }
@@ -145,6 +165,12 @@ func revisionBusy(ctx context.Context, tx pgx.Tx, m string) (bool, error) {
 // Lock the market only for state comparisons, never during historical replay.
 // A prepared original may not be consumed once a correction is submitted.
 func revisionBase(ctx context.Context, tx pgx.Tx, j revisionJob, p revisionPlan) error {
+	// Bind the reviewed movement to the immutable plan. Old price-only
+	// plans do not have an adjustment field and decode as zero.
+	n, ok := revisionAdjustment(j.Adjustment)
+	if !ok || n != p.Days[0].Delta || j.Day != p.Rows[0].Day || j.Through != p.Rows[len(p.Rows)-1].Day || j.Prepared == p.Rows[len(p.Rows)-1].Before.Published {
+		return dailyError("持仓调整、结算区间或上场状态与试算不符")
+	}
 	// Pin group membership through the final dispatch registration. This
 	// short control transaction does no calculation or socket I/O.
 	if _, e := tx.Exec(ctx, "SELECT id FROM manager_accounts WHERE id=$1 FOR SHARE", p.First.Terms.Account); e != nil {
@@ -209,10 +235,6 @@ func (s scheduleService) revisionAction(c *gin.Context) {
 	if !readBody(c, &a) {
 		return
 	}
-	if len(a.grants()) == 0 || !validText(a.Reason, 200) || a.Action != "publish" && (a.Mode != "" || a.Due != "") {
-		fail(c, 400, "请检查操作、模式与原因")
-		return
-	}
 	for _, g := range a.grants() {
 		if !actor(c).Can(g) {
 			fail(c, 403, "没有更正操作权限")
@@ -223,89 +245,9 @@ func (s scheduleService) revisionAction(c *gin.Context) {
 	ctx := c.Request.Context()
 	var stale string
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		j, err := lockedRevision(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err = checkOperator(ctx, tx, user, a.grants()...); err != nil {
-			return err
-		}
-		before := j
-		bad := dailyError("请刷新并核对更正状态，禁止重复操作")
-		if a.Action == "cancel" {
-			if j.Proposer != user {
-				return rollIssue{403, "仅发起人可以撤回"}
-			}
-			if j.Nonce != "" || j.State != "preview" && j.State != "pending" && j.State != "approved" && j.State != "queued" {
-				return bad
-			}
-			j.State, j.Detail = "cancelled", a.Reason
-		} else if a.Action == "resolve" {
-			if j.State != "frozen" || j.Nonce == "" {
-				return bad
-			}
-			j.State, j.Detail = "queued", "仅查原回执，禁止重复上场"
-			j.LookupBy = user
-		} else {
-			p, e := readRevisionPlan(ctx, tx, id)
-			if e != nil {
-				return e
-			}
-			switch a.Action {
-			case "submit":
-				if j.State != "preview" {
-					return bad
-				}
-				if user != j.Proposer {
-					return rollIssue{403, "仅发起人可以提交试算"}
-				}
-				j.State = "pending"
-			case "approve", "reject":
-				if j.State != "pending" {
-					return bad
-				}
-				if user == j.Proposer || j.Prepared && (user == p.Proposer || user == p.Settler) {
-					return rollIssue{403, "请由独立复核人处理"}
-				}
-				j.Reviewer = user
-				if a.Action == "reject" {
-					j.State, j.Detail = "rejected", a.Reason
-				} else {
-					j.State = "approved"
-				}
-			case "publish":
-				if j.State != "approved" {
-					return bad
-				}
-				if user == j.Proposer || user == j.Reviewer {
-					return rollIssue{403, "请由独立的上场主管执行"}
-				}
-				if a.Mode == "" {
-					a.Mode = "manual"
-				}
-				if a.Mode == "timed" {
-					when, e := time.Parse(time.RFC3339, a.Due)
-					if e != nil || !when.After(time.Now()) || when.Year() > 9999 {
-						return rollIssue{400, "请指定带时区的未来上场时间"}
-					}
-					j.Due = when.UTC().Format(time.RFC3339Nano)
-				} else if a.Mode != "manual" || a.Due != "" {
-					return rollIssue{400, "仅支持人工或定时更正上场"}
-				}
-				j.Mode, j.Operator, j.State = a.Mode, user, "queued"
-			}
-			if j.State != "rejected" {
-				if err = revisionBase(ctx, tx, j, p); err != nil {
-					var issue rollIssue
-					if !errors.As(err, &issue) {
-						return err
-					}
-					j = before
-					j.State, j.Detail, stale = "stale", issue.reason, issue.reason
-				}
-			}
-		}
-		return saveRevision(ctx, tx, user, "结算更正 "+a.Action, a.Reason, before, j)
+		var err error
+		stale, err = actRevision(ctx, tx, user, id, a)
+		return err
 	})
 	if err != nil {
 		rollFail(c, err)
@@ -316,4 +258,96 @@ func (s scheduleService) revisionAction(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"ok": true})
+}
+
+// A stale decision is durable. Callers must commit it before reporting the
+// conflict to the operator. No publication is issued from this transaction.
+func actRevision(ctx context.Context, tx pgx.Tx, user, id string, a revisionAction) (string, error) {
+	if len(a.grants()) == 0 || !validText(a.Reason, 200) || a.Action != "publish" && (a.Mode != "" || a.Due != "") {
+		return "", rollIssue{400, "请检查操作、模式与原因"}
+	}
+	var stale string
+	j, err := lockedRevision(ctx, tx, id)
+	if err != nil {
+		return "", err
+	}
+	if err = checkOperator(ctx, tx, user, a.grants()...); err != nil {
+		return "", err
+	}
+	before := j
+	bad := dailyError("请刷新并核对更正状态，禁止重复操作")
+	if a.Action == "cancel" {
+		if j.Proposer != user {
+			return "", rollIssue{403, "仅发起人可以撤回"}
+		}
+		if j.Nonce != "" || j.State != "preview" && j.State != "pending" && j.State != "approved" && j.State != "queued" {
+			return "", bad
+		}
+		j.State, j.Detail = "cancelled", a.Reason
+	} else if a.Action == "resolve" {
+		if j.State != "frozen" || j.Nonce == "" {
+			return "", bad
+		}
+		j.State, j.Detail = "queued", "仅查原回执，禁止重复上场"
+		j.LookupBy = user
+	} else {
+		p, e := readRevisionPlan(ctx, tx, id)
+		if e != nil {
+			return "", e
+		}
+		switch a.Action {
+		case "submit":
+			if j.State != "preview" {
+				return "", bad
+			}
+			if user != j.Proposer {
+				return "", rollIssue{403, "仅发起人可以提交试算"}
+			}
+			j.State = "pending"
+		case "approve", "reject":
+			if j.State != "pending" {
+				return "", bad
+			}
+			if user == j.Proposer || j.Prepared && (user == p.Proposer || user == p.Settler) {
+				return "", rollIssue{403, "请由独立复核人处理"}
+			}
+			j.Reviewer = user
+			if a.Action == "reject" {
+				j.State, j.Detail = "rejected", a.Reason
+			} else {
+				j.State = "approved"
+			}
+		case "publish":
+			if j.State != "approved" {
+				return "", bad
+			}
+			if user == j.Proposer || user == j.Reviewer {
+				return "", rollIssue{403, "请由独立的上场主管执行"}
+			}
+			if a.Mode == "" {
+				a.Mode = "manual"
+			}
+			if a.Mode == "timed" {
+				when, e := time.Parse(time.RFC3339, a.Due)
+				if e != nil || !when.After(time.Now()) || when.Year() > 9999 {
+					return "", rollIssue{400, "请指定带时区的未来上场时间"}
+				}
+				j.Due = when.UTC().Format(time.RFC3339Nano)
+			} else if a.Mode != "manual" || a.Due != "" {
+				return "", rollIssue{400, "仅支持人工或定时更正上场"}
+			}
+			j.Mode, j.Operator, j.State = a.Mode, user, "queued"
+		}
+		if j.State != "rejected" {
+			if err = revisionBase(ctx, tx, j, p); err != nil {
+				var issue rollIssue
+				if !errors.As(err, &issue) {
+					return "", err
+				}
+				j = before
+				j.State, j.Detail, stale = "stale", issue.reason, issue.reason
+			}
+		}
+	}
+	return stale, saveRevision(ctx, tx, user, "结算更正 "+a.Action, a.Reason, before, j)
 }

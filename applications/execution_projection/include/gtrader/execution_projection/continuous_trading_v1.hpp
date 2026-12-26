@@ -180,7 +180,11 @@ public:
     friend class ContinuousTradingV1;
     std::shared_ptr<const RollingAccountsV1> prior_,replacement_;
     U available_{};
-    bool pending_{},attempted_{},published_{};
+    // Preallocated on the calculator, filled from bounded live counters by
+    // the owner. Never copy live orders or allocate during publication.
+    std::vector<U> protected_today_;
+    U slots_{};
+    bool pending_{},attempted_{},published_{},position_conflict_{};
   public:
     Revision()=default;
     Revision(const Revision&)=delete;
@@ -188,6 +192,7 @@ public:
     [[nodiscard]] const RollingAccountsV1* candidate() const noexcept {
       return published_ ? nullptr : replacement_.get();
     }
+    [[nodiscard]] bool position_conflict() const noexcept { return position_conflict_; }
   };
   [[nodiscard]] bool capture_revision(Revision&,const Retirement* =nullptr) const;
   [[nodiscard]] static bool prepare_revision(Revision&,U expected,
@@ -206,7 +211,7 @@ private:
       runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*);
   struct DailySegment {
     Tariff tariff;
-    U gross{};
+    U gross{},protected_today{};
   };
   struct Segment {
     std::shared_ptr<Group> group;
@@ -250,6 +255,7 @@ private:
   Group* find(U) const;
   bool tick(U);
   bool safe() const;
+  bool protect_offsets(Revision&,U,std::int64_t,std::int64_t) const;
   Step record(Step);
   template<class Action> Step change(Handle,U,Action);
 };

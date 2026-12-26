@@ -63,19 +63,22 @@ func verifyOwner(ctx context.Context, tx pgx.Tx, r clockRun, res marketwire.Rece
 		return bill, nil
 	}
 	a, ok := res.Settlement()
-	if !ok || a.CloseToday > 0 && a.CloseYesterday != a.PriorLots {
-		return bill, dailyError("交易端结算明细缺失或违反先平昨仓顺序")
+	if !ok || a.Adjustment != 0 {
+		return bill, dailyError("交易端日结明细缺失或含未经更正的持仓调整")
 	}
 	// Read the last confirmed closing via the exact market date relationship.
 	// A prior cutoff alone cannot serve as the next day's cash balance.
 	var last dailyStatement
 	var prior marketwire.Terms
 	var evidence, generation string
+	var priorRevised bool
 	err = tx.QueryRow(ctx, `SELECT coalesce(d.statement,'{}'::jsonb),coalesce(d.card->'Terms',t.basis#>'{Current,Terms}'),
- coalesce(d.evidence,''),coalesce(i.response->>'Generation','') FROM manager_daily_terms t
+ coalesce(d.evidence,''),coalesce(i.response->>'Generation',''),
+ EXISTS(SELECT FROM manager_daily_terms pf JOIN manager_revision_entries e ON e.run=pf.run
+ WHERE pf.market=$1 AND pf.day<$2::date AND e.evidence LIKE '%|adjustment=%') FROM manager_daily_terms t
  LEFT JOIN manager_effective_days d ON d.run=t.run AND d.published
  LEFT JOIN manager_market_intents i ON i.run=t.run AND i.step='settle'
- WHERE t.market=$1 AND t.following=$2::date`, r.Market, r.Day).Scan(&last, &prior, &evidence, &generation)
+ WHERE t.market=$1 AND t.following=$2::date`, r.Market, r.Day).Scan(&last, &prior, &evidence, &generation, &priorRevised)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		if a.PriorLots != 0 || a.PriorTicks != 0 || a.Opening != res.Current.Opening || a.Segments != 1 {
@@ -88,6 +91,12 @@ func verifyOwner(ctx context.Context, tx pgx.Tx, r clockRun, res marketwire.Rece
 		if !valid || a.Segments != 2 || previous.Through != a.First-1 || prior.MarkTicks != a.PriorTicks || last.Balance != minorDisplay(a.Opening, res.Current.Digits) || last.ClosingLots != strconv.FormatInt(a.PriorLots, 10) {
 			return bill, dailyError("跨日承接与昨日有效结算单不符")
 		}
+	}
+	// A retroactive increase can arrive after several cutoffs. Even an
+	// intervening V1 settlement can inherit its extra overnight lots.
+	// Without any preceding adjustment the original FIFO order holds.
+	if a.CloseToday > 0 && a.CloseYesterday != a.PriorLots && !priorRevised {
+		return bill, dailyError("交易端结算明细违反先平昨仓顺序")
 	}
 	bill, err = reconcileDaily(pair.Current, a)
 	if err != nil {

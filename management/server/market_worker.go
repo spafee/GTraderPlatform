@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -50,7 +51,9 @@ func runMarketLane(ctx context.Context, db *pgxpool.Pool, now time.Time, lane ma
 	if os.Getenv("MANAGER_MARKET_SOCKET") == "" {
 		return nil
 	}
-	rows, err := db.Query(ctx, `SELECT market FROM manager_market_versions WHERE state='active' AND (enabled OR scope='daily')
+	selection, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	rows, err := db.Query(selection, `SELECT market FROM manager_market_versions WHERE state='active' AND (enabled OR scope='daily')
  UNION SELECT market FROM manager_market_runs WHERE NOT superseded AND NOT closed`)
 	if err != nil {
 		return err
@@ -60,7 +63,12 @@ func runMarketLane(ctx context.Context, db *pgxpool.Pool, now time.Time, lane ma
 		return err
 	}
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, 8)
+	parallel := 8
+	if lane == settlementLane {
+		// Leave headroom for control traffic while archives are being read.
+		parallel = 4
+	}
+	slots := make(chan struct{}, parallel)
 	errs := make([]error, len(markets))
 	for i, m := range markets {
 		select {
@@ -71,7 +79,11 @@ func runMarketLane(ctx context.Context, db *pgxpool.Pool, now time.Time, lane ma
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			errs[i] = tickLane(ctx, db, m, now, lane)
+			// The deadline starts on entry to this lane, not while the owner
+			// is still waiting behind other accounts.
+			owner, stop := context.WithTimeout(ctx, 12*time.Second)
+			defer stop()
+			errs[i] = tickLane(owner, db, m, now, lane)
 		})
 	}
 	wg.Wait()
@@ -433,6 +445,20 @@ func tickLane(ctx context.Context, db *pgxpool.Pool, m string, now time.Time, la
 	if err != nil || cmd.id == "" {
 		return err
 	}
+	ctx, finish := registeredContext(ctx, cmd.request)
+	defer finish()
+	started := time.Now()
 	receipt, e := marketwire.Send(ctx, path, cmd.request)
+	if elapsed := time.Since(started); e != nil || !receipt.Confirms(cmd.request.Key) || elapsed >= 4*time.Second {
+		log.Printf("market receipt stream=%s step=%s lookup=%t waited_ms=%d transport=%T timeout=%t code=%q confirmed=%t", m, cmd.request.Action, cmd.request.Lookup, elapsed.Milliseconds(), e, os.IsTimeout(e), receipt.Code, receipt.Confirms(cmd.request.Key))
+	}
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return confirmMarket(ctx, tx, cmd, receipt, e != nil) })
+}
+
+// Once a unique intent has committed, finishing this one exchange and
+// persisting its outcome must not inherit an almost expired sweep deadline.
+// Reserve time for recording the result within the 30 s recovery window.
+// A missing answer remains frozen.
+func registeredContext(parent context.Context, q marketwire.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), q.ResponseWindow()+4*time.Second)
 }

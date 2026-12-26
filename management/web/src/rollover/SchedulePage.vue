@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { portfolioEndpoint, validLedger, streamID, type Portfolio } from './portfolio'
 import { CalendarPlus, RefreshCw } from '@lucide/vue'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
@@ -22,13 +24,34 @@ import { revisionEndpoint, validBook, type RevisionBook } from './revision'
 
 const props = defineProps<{ initialMarket: string; revisions: boolean }>()
 const session = useSession()
-const market = shallowRef(props.initialMarket)
+const route = useRoute()
+const router = useRouter()
+const stream = computed(() => (typeof route.query.stream === 'string' ? route.query.stream : ''))
+const market = shallowRef(stream.value || props.initialMarket)
+watch(stream, (next, prior) => {
+  if (next) market.value = next
+  else if (market.value === prior) market.value = props.initialMarket
+})
+const context = useRead<Portfolio>(
+  computed(() =>
+    streamID(stream.value)
+      ? portfolioEndpoint + '?' + new URLSearchParams({ stream: stream.value })
+      : '',
+  ),
+  true,
+)
+const ledger = computed(() => {
+  const rows = context.data.value?.items
+  if (rows?.length === 1 && validLedger(rows[0]) && rows[0].stream === market.value) return rows[0]
+})
 const url = computed(() => '/api/market-schedule?' + new URLSearchParams({ market: market.value }))
 const { data, error, refresh } = useRead<Snapshot>(url, true)
 const dialog = shallowRef<Dialog>()
 const chosen = shallowRef('')
 const page = shallowRef(1)
 watch(market, () => {
+  if (stream.value && stream.value !== market.value)
+    void router.replace({ query: { ...route.query, stream: undefined, day: undefined } })
   dialog.value = undefined
   chosen.value = ''
   correctionDay.value = ''
@@ -44,6 +67,14 @@ const valid = computed(() => {
   return (
     !!v &&
     !!selected.value &&
+    (!stream.value || !!ledger.value) &&
+    (!ledger.value ||
+      [...v.versions, ...v.runs].every(
+        (entry) =>
+          !entry.binding ||
+          (entry.binding.account === ledger.value?.account &&
+            entry.binding.contract === ledger.value?.contract),
+      )) &&
     v.market === market.value &&
     [...(v.versions ?? []), ...(v.runs ?? [])].every((e) => e.market === market.value)
   )
@@ -67,7 +98,18 @@ const historyURL = computed(() =>
 const history = useRead<RevisionBook>(historyURL, true)
 const book = computed(() => {
   const result = history.data.value
-  return validBook(result, market.value) ? result : undefined
+  if (!validBook(result, market.value)) return
+  if (
+    ledger.value &&
+    result.current.some(
+      (c) =>
+        c.account !== ledger.value?.account ||
+        c.contract !== ledger.value?.contract ||
+        c.currency !== ledger.value?.currency,
+    )
+  )
+    return
+  return result
 })
 const bookError = computed(
   () =>
@@ -117,6 +159,7 @@ function reload() {
   if (!dialog.value) {
     refresh()
     history.refresh()
+    context.refresh()
   }
 }
 defineExpose({ reload })
@@ -131,10 +174,20 @@ defineExpose({ reload })
             <option v-if="!options.some((m) => m.market === market)" :value="market">
               {{ market }}
             </option>
-            <option v-for="m in options" :key="m.market" :value="m.market">{{ m.market }}</option>
+            <option
+              v-for="m in options.filter((o) => !streamID(o.market) || o.market === stream)"
+              :key="m.market"
+              :value="m.market"
+            >
+              {{ m.market }}
+            </option>
           </select>
           <el-button aria-label="刷新调度" :icon="RefreshCw" @click="reload" />
           <template v-if="valid && data && selected">
+            <b v-if="ledger"
+              >{{ ledger.market }} · {{ ledger.account }} · {{ ledger.product }} /
+              {{ ledger.contract }}</b
+            >
             <span>{{ selected.zone }}</span>
             <span :class="data.connected ? 'positive' : 'warn'">{{
               data.connected ? '独立模拟已接通' : '未连接模拟接口'
@@ -150,6 +203,15 @@ defineExpose({ reload })
           >申请计划</el-button
         >
       </div>
+      <p
+        v-if="ledger && (ledger.state === 'verifying' || ledger.state === 'frozen')"
+        class="note warn"
+        role="status"
+      >
+        {{
+          ledger.state === 'frozen' ? '账簿存在冻结步骤' : '上场查证中'
+        }}。当前展示原有版本，请以对应执行登记的确认回执为准。
+      </p>
       <template v-if="valid && selected && data && revisions">
         <p class="note">按已核验的历史成交逐日重算。更正需独立复核和主管上场，不回退当前交易日。</p>
       </template>
@@ -185,13 +247,21 @@ defineExpose({ reload })
         <p class="note" :class="{ warn: !data.connected }">
           {{
             data.connected
-              ? '仅限单合约离线模拟。已启动批次沿用原计划，交易端实际版本见批次回执。'
+              ? '离线模拟。已启动批次沿用原计划，交易端实际版本见批次回执。'
               : '当前仅可维护计划，暂无模拟执行连接。'
           }}
         </p>
       </template>
       <p v-else class="empty" role="status">
-        {{ error || (data ? '市场数据不一致，已停止操作。请刷新核对。' : '正在读取调度计划…') }}
+        {{
+          error ||
+          context.error.value ||
+          (stream && !context.data.value
+            ? '正在核对组合账簿…'
+            : data
+              ? '市场数据不一致，已停止操作。请刷新核对。'
+              : '正在读取调度计划…')
+        }}
       </p>
     </section>
     <template v-if="valid && data && selected && revisions">
@@ -201,7 +271,11 @@ defineExpose({ reload })
         :book="book"
         :zone="selected.zone"
         :runs="runs"
-        :initial-day="correctionDay || current?.day"
+        :initial-day="
+          correctionDay ||
+          (typeof route.query.day === 'string' ? route.query.day : ledger ? undefined : current?.day)
+        "
+        :physical-market="ledger?.market"
         @select="correctionDay = $event"
         :before="before"
         @page="pageHistory"
@@ -315,6 +389,7 @@ defineExpose({ reload })
         :dialog="dialog"
         :market="selected"
         :existing-binding="existingBinding"
+        :ledger="ledger"
         :versions="versions"
         :access="access"
         @close="close"

@@ -3,6 +3,7 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, ApiError, errorText } from '../api'
 import { bindingIssue, matchesTariffs, type Binding, type Tariffs } from './ledger'
+import { canPlan, confirmedRates, planBinding, type Ledger } from './portfolio'
 import DailyStatement from './DailyStatement.vue'
 import TariffPanel from './TariffPanel.vue'
 import {
@@ -29,19 +30,26 @@ const props = defineProps<{
   versions: Version[]
   access: Access
   existingBinding?: Binding
+  ledger?: Ledger
+  batch?: Ledger[]
 }>()
 const emit = defineEmits<{ close: [changed: boolean] }>()
 // Preserve the reviewed market, base version and batch even if a refresh was in flight.
 const { dialog, market, versions } = props
 const item = dialog.kind === 'version' ? dialog.item : undefined
 const run = dialog.kind === 'run' ? dialog.item : undefined
-const title = item
-  ? '计划版本 #' + item.id
-  : dialog.kind === 'run'
-    ? labels[dialog.action] + ' · 批次 #' + dialog.item.id
-    : '申请调度计划'
+const batch = props.batch
+const quotes = shallowRef<Tariffs[]>([])
+const planIDs = shallowRef<string[]>([])
+const title = batch
+  ? '批量申请调度计划'
+  : item
+    ? '计划版本 #' + item.id
+    : dialog.kind === 'run'
+      ? labels[dialog.action] + ' · 批次 #' + dialog.item.id
+      : '申请调度计划'
 const allowedNow = computed(() => {
-  if (dialog.kind === 'new') return props.access.execute
+  if (dialog.kind === 'new') return props.access.execute && !planIDs.value.length
   if (dialog.kind === 'run') return allowed(dialog.item, dialog.action, props.access)
   return props.access.review && canReview(dialog.item, props.access.username)
 })
@@ -57,7 +65,14 @@ const pending = computed(() =>
 const source = computed(() => active.value ?? daily)
 const enabled = shallowRef(item?.enabled ?? true)
 const plan = ref(draftOf(item?.plan ?? run?.plan ?? source.value?.plan))
-const preset = computed(() => props.existingBinding ?? source.value?.binding)
+const preset = computed(
+  () =>
+    props.existingBinding ??
+    source.value?.binding ??
+    (props.ledger
+      ? { account: props.ledger.account, contract: props.ledger.contract, fillPrice: '' }
+      : undefined),
+)
 const bound = shallowRef(!!preset.value)
 const binding = ref<Binding>(emptyOrCopy())
 function emptyOrCopy(): Binding {
@@ -81,6 +96,8 @@ const reasonLabel = review ? '复核意见' : run ? '操作原因' : '申请原�
 const timed = computed(() => points.some((key) => plan.value[key].mode === 'timed'))
 const validation = computed(() => {
   if (dialog.kind !== 'new') return ''
+  if (batch && (!batch.length || !batch.every((row) => canPlan(row, batch[0]))))
+    return '请只选择同一市场与合约的已登记账簿'
   if (!day.value) return '请选择交易日'
   if (pending.value) return '已有同范围计划 #' + pending.value.id + ' 等待复核'
   if (!enabled.value && !active.value?.enabled) return '当前没有可停用的同范围计划'
@@ -100,6 +117,42 @@ watch([scope, active], () => {
   plan.value = draftOf(source.value?.plan)
   enabled.value = true
 })
+async function batchPreview(rows: Ledger[]) {
+  const result: Tariffs[] = []
+  // Bound outstanding preview requests. The submission carries the exact reviewed snapshots.
+  for (let i = 0; i < rows.length; i += 3) {
+    const group = await Promise.all(
+      rows.slice(i, i + 3).map(async (row) => {
+        try {
+          const rates = await api<Tariffs>('/api/market-schedule/preview', {
+            method: 'POST',
+            body: JSON.stringify({
+              market: row.stream,
+              day: day.value,
+              binding: planBinding(row, binding.value.fillPrice),
+            }),
+          })
+          if (!confirmedRates(row, day.value, binding.value.fillPrice, rates))
+            throw new Error('账户、合约、成交价或分配本金与预览不一致')
+          return rates
+        } catch (e) {
+          throw new Error(row.stream + ' · ' + row.account + ' · ' + errorText(e))
+        }
+      }),
+    )
+    result.push(...group)
+  }
+  if (
+    !result.every(
+      (r) =>
+        r.next.day === result[0].next.day &&
+        r.current.mark === result[0].current.mark &&
+        r.current.priceRevision === result[0].current.priceRevision,
+    )
+  )
+    throw new Error('各账簿的交易日历或结算价不一致，请刷新后核对')
+  return result
+}
 async function verify(decision: string) {
   if (!valid.value || busy.value) return
   issue.value = ''
@@ -108,13 +161,18 @@ async function verify(decision: string) {
     preview.value = undefined
     const payload = JSON.stringify({ market: market.market, day: day.value, binding: binding.value })
     try {
-      const result = await api<Tariffs>('/api/market-schedule/preview', {
-        method: 'POST',
-        body: payload,
-      })
-      if (!matchesTariffs(binding.value, day.value, result))
-        throw new Error('费率快照与申请不一致，请核对账户、合约及交易日')
-      preview.value = result
+      if (batch) {
+        quotes.value = []
+        quotes.value = await batchPreview(batch)
+      } else {
+        const result = await api<Tariffs>('/api/market-schedule/preview', {
+          method: 'POST',
+          body: payload,
+        })
+        if (!matchesTariffs(binding.value, day.value, result))
+          throw new Error('费率快照与申请不一致，请核对账户、合约及交易日')
+        preview.value = result
+      }
     } catch (e) {
       issue.value = errorText(e)
       return
@@ -128,7 +186,28 @@ async function save() {
   if (!valid.value || busy.value || !verifying.value) return
   let path = 'plans'
   let body: Record<string, unknown>
-  if (dialog.kind === 'new') {
+  if (batch) {
+    if (
+      !batch.every((row, i) => confirmedRates(row, day.value, binding.value.fillPrice, quotes.value[i]))
+    ) {
+      issue.value = '请返回修改并重新核对费率版本'
+      return
+    }
+    path = 'portfolio/plans'
+    body = {
+      items: batch.map((row, i) => ({
+        binding: planBinding(row, binding.value.fillPrice),
+        rates: quotes.value[i],
+        market: row.stream,
+        day: day.value,
+        scope: scope.value,
+        enabled: true,
+        base: '',
+        plan: plan.value,
+        reason: reason.value.trim(),
+      })),
+    }
+  } else if (dialog.kind === 'new') {
     if (enabled.value && bound.value && !matchesTariffs(binding.value, day.value, preview.value)) {
       issue.value = '请返回修改并重新核对费率版本'
       return
@@ -151,10 +230,22 @@ async function save() {
   }
   busy.value = true
   try {
-    const result = await api<{ ok: boolean }>('/api/market-schedule/' + path, {
+    const result = await api<{ ok?: boolean; ids?: string[] }>('/api/market-schedule/' + path, {
       method: 'POST',
-      body: JSON.stringify({ ...body, reason: reason.value.trim() }),
+      body: JSON.stringify(batch ? body : { ...body, reason: reason.value.trim() }),
     })
+    if (batch) {
+      if (
+        !Array.isArray(result?.ids) ||
+        result.ids.length !== batch.length ||
+        new Set(result.ids).size !== batch.length ||
+        !result.ids.every((id) => typeof id === 'string' && /^[1-9]\d*$/.test(id))
+      )
+        throw new Error('未获得完整的申请回执')
+      planIDs.value = result.ids
+      ElMessage.success('计划已提交，等待逐户独立复核')
+      return
+    }
     if (result?.ok !== true) throw new Error('未获得有效回执')
     ElMessage.success(
       run ? '操作已受理，请核对批次状态' : item ? '复核已提交' : '计划已提交，等待独立复核',
@@ -179,12 +270,55 @@ async function save() {
     :show-close="!busy"
     :close-on-click-modal="false"
     :close-on-press-escape="!busy"
-    @close="emit('close', false)"
+    @close="emit('close', !!planIDs.length || blocked)"
   >
     <fieldset class="schedule-form" :disabled="busy">
       <p>
-        <strong>{{ market.market }}</strong> · {{ run?.zone || item?.zone || market.zone }} ·
-        市场当地时间 · 独立模拟
+        <strong>{{
+          batch
+            ? batch[0].market + ' · ' + batch[0].contract + ' · ' + batch.length + ' 个账簿'
+            : ledger
+              ? ledger.market + ' · ' + ledger.stream
+              : market.market
+        }}</strong>
+        · {{ run?.zone || item?.zone || market.zone }} · 市场当地时间 · 独立模拟
+      </p>
+      <template v-if="batch">
+        <p v-if="planIDs.length" class="positive" role="status">
+          已登记 {{ planIDs.length }} 个计划，须逐户独立复核。
+        </p>
+        <div class="scroll batch" tabindex="0">
+          <table aria-label="批量调度计划">
+            <thead>
+              <tr>
+                <th>账簿</th>
+                <th>账户</th>
+                <th class="numeric">分配本金</th>
+                <template v-if="!editing"
+                  ><th class="numeric">保证金 / 手</th>
+                  <th class="numeric">开仓费 / 手</th>
+                  <th v-if="planIDs.length">计划编号</th></template
+                >
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, i) in batch" :key="row.stream">
+                <td>{{ row.stream }}</td>
+                <td>{{ row.account }}</td>
+                <td class="numeric">{{ row.allocation }} {{ row.currency }}</td>
+                <template v-if="!editing"
+                  ><td class="numeric">{{ quotes[i].current.settlementMargin }}</td>
+                  <td class="numeric">{{ quotes[i].current.openFee }}</td>
+                  <td v-if="planIDs.length">#{{ planIDs[i] }}</td></template
+                >
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+      <p v-else-if="ledger" class="muted">
+        {{ ledger.account }} · {{ ledger.product }} / {{ ledger.contract }}　分配本金
+        {{ ledger.allocation }} {{ ledger.currency }}
       </p>
       <div v-if="editing" class="context">
         <label
@@ -226,24 +360,24 @@ async function save() {
       <template v-if="enabled">
         <template v-if="editing">
           <label class="bind-check">
-            <input type="checkbox" v-model="bound" :disabled="!!existingBinding" />
+            <input type="checkbox" v-model="bound" :disabled="!!existingBinding || !!ledger" />
             绑定账户与合约
           </label>
           <template v-if="bound">
             <div class="context bind">
-              <label
+              <label v-if="!batch"
                 >账户编号<input
                   v-model.trim="binding.account"
                   inputmode="numeric"
                   maxlength="18"
-                  :disabled="!!existingBinding"
+                  :disabled="!!existingBinding || !!ledger"
               /></label>
               <label
                 >合约代码<input
                   v-model.trim="binding.contract"
                   maxlength="24"
                   @change="binding.contract = binding.contract.toUpperCase()"
-                  :disabled="!!existingBinding"
+                  :disabled="!!existingBinding || !!ledger"
               /></label>
               <label
                 >首次模拟成交价<input
@@ -254,13 +388,19 @@ async function save() {
               /></label>
             </div>
             <p class="muted">
-              单合约模拟每次成交 1
-              手，按常规、投机规则定价。开仓与平今按日内，平昨与结算保证金按隔夜。首次使用同币种资金簿可用资金，后续沿用前次结算价。{{
+              每个账簿每次模拟成交 1
+              手，按常规、投机规则定价。开仓与平今按日内，平昨与结算保证金按隔夜。首次使用{{
+                ledger ? '账簿分配本金' : '同币种资金簿可用资金'
+              }}，后续沿用前次结算价。{{
                 existingBinding ? '首批已启动，绑定已锁定。' : '核对申请时读取两日已审批的费率。'
               }}
             </p>
           </template>
           <p v-else class="warn">仅保存时点，需绑定账户、合约和已审批费率才可执行。</p>
+        </template>
+        <template v-else-if="batch">
+          <p>逐户费率快照 · 展开核对当日与下一交易日的保证金及开平仓费率。</p>
+          <TariffPanel v-for="(quote, i) in quotes" :key="batch[i].stream" :rates="quote" />
         </template>
         <template v-else-if="snapshot">
           <p>
@@ -374,7 +514,7 @@ async function save() {
     </fieldset>
     <template #footer>
       <div class="buttons">
-        <el-button :disabled="busy" @click="emit('close', false)">{{
+        <el-button :disabled="busy" @click="emit('close', !!planIDs.length || blocked)">{{
           !allowedNow || blocked ? '关闭' : '取消'
         }}</el-button>
         <template v-if="allowedNow && !blocked">
@@ -407,6 +547,18 @@ async function save() {
   </el-dialog>
 </template>
 <style scoped>
+@import '../operations/table.css';
+.batch {
+  max-height: 25vh;
+}
+.batch th {
+  position: sticky;
+  top: 0;
+}
+.batch :is(th, td) {
+  padding-inline: 8px;
+  height: 31px;
+}
 .schedule-form {
   min-width: 0;
   border: 0;

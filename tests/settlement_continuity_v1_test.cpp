@@ -170,14 +170,15 @@ void daily(const Path& dir,bool late_correction,bool revise=false) {
   terms.open_fee=5;
   using Row=RollingAccountsV1::RevisionDay;
   const auto mode=RollingAccountsV1::Rounding::HalfEven;
-  const std::array update{Row{through,41,{terms,211,1,mode},100}};
+  const std::array update{Row{through,41,{terms,211,1,mode},100,2}};
   if (revise) {
     require(session->capture_revision(pending,ticket.get()),"capture exact pending ticket");
     require(std::async(std::launch::async,[&] {
       return S::prepare_revision(pending,0,update);
     }).get(),"prepare pending revision");
     require(pending.candidate()->statement()->balance==10095 &&
-            pending.candidate()->statement()->available==9884,"cold revised result");
+            pending.candidate()->statement()->available==9462 &&
+            pending.candidate()->statement()->position==3,"cold revised result");
   }
   // The live order arrives after both ordinary and corrected preparation.
   const auto working=dispatch(*session,n,venue,*channel,3,1,300);
@@ -199,12 +200,23 @@ void daily(const Path& dir,bool late_correction,bool revise=false) {
     require(!session->publish_revision(pending) &&
             session->publish_revision(pending,ticket.get()) &&
             !session->publish_retirement(*ticket) && !session->publish_revision(pending,ticket.get()) &&
-            session->settled().revision()==1 && session->exposure(10)->available==9884-2*159,
+            session->settled().revision()==1 && session->exposure(10)->available==9462-2*159 &&
+            session->settled().statement()->adjustment==2 && session->position(10,7,99)==4 &&
+            session->exposure(10)->held==1 && session->exposure(10)->filled==1,
             "one publication for pending revision");
+    // The combined held counter does not distinguish open and close
+    // reservations. Never release the last protected lot on a reduction.
+    S::Revision conflict;
+    const std::array remove{Row{through,100,{terms,211,1,mode},100,-3}};
+    require(session->capture_revision(conflict) && S::prepare_revision(conflict,1,remove) &&
+            !session->publish_revision(conflict) && conflict.position_conflict() &&
+            session->settled().revision()==1 && session->position(10,7,99)==4 &&
+            session->exposure(10)->held==1 && session->exposure(10)->available==9462-2*159,
+            "insufficient unreserved carry leaves active book unchanged");
     S::Revision change,stale;
     require(session->capture_revision(change) && session->capture_revision(stale),
             "capture current revision");
-    const std::array undo{Row{through,100,{initial_terms,197,1,mode},98}};
+    const std::array undo{Row{through,100,{initial_terms,197,1,mode},98,-2}};
     require(std::async(std::launch::async,[&] {
       return S::prepare_revision(change,1,undo) && S::prepare_revision(stale,1,undo) &&
              !session->publish_revision(change);
@@ -217,7 +229,8 @@ void daily(const Path& dir,bool late_correction,bool revise=false) {
     }
     require(session->publish_revision(change) && !session->publish_revision(stale) &&
             !session->publish_revision(change) && session->settled().revision()==2 &&
-            session->settled().statement()->balance==9898,"atomic correction without double posting");
+            session->settled().statement()->balance==9898 && session->position(10,7,99)==2 &&
+            !session->settled().statement()->adjustment,"atomic correction without double posting");
     const auto x=session->exposure(10).value();
     require(x.held==1 && x.filled==1 && x.used_margin==150 && x.frozen_margin==150 &&
             x.commission==9 && x.frozen_fees==9 && x.available==9701-2*159,

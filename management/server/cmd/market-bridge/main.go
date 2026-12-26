@@ -128,6 +128,9 @@ func (b *bridge) handle(c net.Conn, lane string) {
 	if lane != "" && (lane == "settlement") != (q.Action == "settle") {
 		return
 	}
+	if err := c.SetWriteDeadline(time.Now().Add(q.ResponseWindow() + 2*time.Second)); err != nil {
+		return
+	}
 	r, err := b.execute(q)
 	if err == nil {
 		_ = json.NewEncoder(c).Encode(r)

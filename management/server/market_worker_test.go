@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"strconv"
 	"sync"
@@ -10,6 +11,28 @@ import (
 	"github.com/jackc/pgx/v5"
 	"gtrader/manager/internal/marketwire"
 )
+
+func TestMarketRegisteredWindow(t *testing.T) {
+	parent, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		step    string
+		lookup  bool
+		seconds int
+	}{
+		{"settle", false, 20}, {"settle", true, 8}, {"roll", false, 8}, {"publish", false, 8}, {"revise", false, 8}, {"cutoff", false, 8},
+	} {
+		q := marketwire.Request{Key: marketwire.Key{Action: tc.step}, Lookup: tc.lookup}
+		want := time.Duration(tc.seconds) * time.Second
+		begin := time.Now()
+		ctx, stop := registeredContext(parent, q)
+		end, ok := ctx.Deadline()
+		if !ok || ctx.Err() != nil || q.ResponseWindow() != want || end.Before(begin.Add(want+4*time.Second)) || end.After(time.Now().Add(want+4*time.Second)) {
+			t.Errorf("unexpected registered window for %s lookup=%t: %v", tc.step, tc.lookup, end.Sub(begin))
+		}
+		stop()
+	}
+}
 
 func TestMarketIntentRecovery(t *testing.T) {
 	ctx := t.Context()

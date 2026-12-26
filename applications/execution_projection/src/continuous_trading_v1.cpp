@@ -910,7 +910,10 @@ bool Session::prepare_retirement(Retirement& ticket,
     })) return false;
   auto book=std::make_shared<RollingAccountsV1>(*prior);
   if (daily) {
-    if (!book->settle_day(cuts,marks,order,*daily)) return false;
+    U protected_today=0;
+    for (const auto& part:ticket.parts_)
+      if (!add(protected_today,part.daily->protected_today)) return false;
+    if (!book->settle_day(cuts,marks,order,*daily,protected_today)) return false;
   } else if (!book->apply_ordered(cuts,marks,order)) return false;
   for (const auto& p:ticket.positions_)
     if (book->position(p.account,p.venue,p.instrument)!=p.carried) return false;
@@ -934,6 +937,7 @@ bool Session::capture_revision(Revision& r,const Retirement* pending) const {
   if (!source->statement()) return false;
   r.prior_=source;
   r.pending_=pending!=nullptr;
+  r.slots_=limits_.segments;
   return true;
 }
 
@@ -948,29 +952,84 @@ bool Session::prepare_revision(Revision& r,U expected,
   // A price correction may preserve the approved tariff version, but
   // never authorizes changing its fee or intraday reservation parameters.
   if (first.terms.tariff.version==before.row.version &&
-      (first.terms.tariff!=before.terms.tariff || first.mark_ticks==before.row.mark_ticks))
+      (first.terms.tariff!=before.terms.tariff ||
+       (first.mark_ticks==before.row.mark_ticks && first.terms!=before.terms)))
     return false;
   auto candidate=r.prior_->revised(expected,changes);
   if (!candidate) return false;
+  if (candidate->statement()->position!=r.prior_->statement()->position) {
+    try { r.protected_today_.resize(r.slots_); }
+    catch (const std::exception&) { return false; }
+  }
   const auto available=candidate->statement()->available;
   r.available_=available>0 ? U(available) : 0;
   r.replacement_=std::move(candidate);
   return true;
 }
 
+// A revision changes the carried base, never the live deltas. Determine the
+// original split between sales of overnight and intraday lots from bounded
+// per-segment counters, including the post-cutoff tail and any newer dates.
+// Sales fixed as intraday by an earlier revision cannot be reclassified.
+// Store proposed counts only on the draft until every guard has succeeded.
+bool Session::protect_offsets(Revision& r,U skip,std::int64_t balance,std::int64_t delta) const {
+  if (r.protected_today_.size()<live_.size() || skip>=live_.size()) return false;
+  U day=0,overnight=0,held=0;
+  for (U i=skip;i<live_.size();++i) {
+    const auto& s=live_[i];
+    if (!s.daily || s.group->instruments_.size()!=1 || s.group->accounts_.size()!=1)
+      return false;
+    if (s.daily->tariff.day!=day) {
+      day=s.daily->tariff.day;
+      overnight=U(balance);
+    }
+    const auto net=s.group->positions_.front();
+    const U gross=s.daily->gross;
+    if (net==INT64_MIN || gross>U(INT64_MAX) || U(net<0 ? -net : net)>gross ||
+        (gross-U(net))%2!=0) return false;
+    const U sales=(gross-U(net))/2;
+    if (sales<s.daily->protected_today) return false;
+    const U sold_prior=std::min(overnight,sales-s.daily->protected_today);
+    overnight-=sold_prior;
+    r.protected_today_[i-skip]=sales-sold_prior;
+    // The generic ledger exposes a combined held quantity. On a reduction
+    // conservatively protect every reservation, including one in another
+    // still-live segment, without touching its cash hold or order handle.
+    if (!add(held,s.group->reserved_.front()) || !move_position(balance,net) ||
+        balance<0 || balance>RollingAccountsV1::position_limit ||
+        balance+delta>RollingAccountsV1::position_limit ||
+        (delta<0 && (overnight<U(-delta) || held>overnight-U(-delta)))) return false;
+  }
+  return true;
+}
+
 bool Session::publish_revision(Revision& r,Retirement* pending) {
   if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
       !active().on_owner() || !safe() || !r.replacement_ || r.published_ ||
-      r.pending_!=(pending!=nullptr) || capital_.size()!=1) return false;
+      r.pending_!=(pending!=nullptr) || capital_.size()!=1 || r.position_conflict_ ||
+      positions_.size()!=1) return false;
   if (pending) {
     if (pending->published_ || pending->replacement_!=r.prior_ ||
-        pending->adjustments_.size()!=1) return false;
+        pending->prior_.lock()!=book_ || pending->adjustments_.size()!=1 ||
+        pending->positions_.size()!=1) return false;
+  } else if (book_!=r.prior_) return false;
+  auto& carried=(pending?pending->positions_:positions_).front().carried;
+  if (carried!=r.prior_->statement()->position) return false;
+  const auto corrected=r.replacement_->statement()->position;
+  const auto delta=corrected-carried;
+  if (delta && !protect_offsets(r,pending?pending->parts_.size():0,carried,delta)) {
+    r.position_conflict_=true;
+    return false;
+  }
+  if (pending) {
     // The usual cut, reader, in-flight and late-correction guards still apply.
     // Restore the original prepared ticket on every refused publication.
     auto& available=pending->adjustments_.front().available;
+    carried=corrected;
     std::swap(available,r.available_);
     pending->replacement_.swap(r.replacement_);
     if (!publish_retirement(*pending)) {
+      carried=r.prior_->statement()->position;
       pending->replacement_.swap(r.replacement_);
       std::swap(available,r.available_);
       return false;
@@ -978,10 +1037,12 @@ bool Session::publish_revision(Revision& r,Retirement* pending) {
   } else {
     // An intervening retirement or revision, even one restoring all original
     // amounts, changes this pinned pointer. Never overwrite its newer result.
-    if (book_!=r.prior_) return false;
+    carried=corrected;
     capital_.front().base_available=r.available_;
     book_.swap(r.replacement_);
   }
+  if (delta)
+    for (U i=0;i<live_.size();++i) live_[i].daily->protected_today=r.protected_today_[i];
   r.published_=true;
   return true;
 }

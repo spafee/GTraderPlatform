@@ -8,6 +8,7 @@ import { decimalLabel } from './ledger'
 import { marketTime } from './marketTime'
 import {
   actionsFor,
+  changeLabel,
   revisionScopes,
   revisionStates,
   type RevisionBook,
@@ -22,6 +23,7 @@ const props = defineProps<{
   runs: Run[]
   before: string
   initialDay?: string
+  physicalMarket?: string
 }>()
 const emit = defineEmits<{ refresh: []; page: [cursor: string]; select: [day: string] }>()
 const session = useSession()
@@ -33,7 +35,11 @@ const rights = computed(() => ({
   connected: props.book.connected,
 }))
 const selected = shallowRef(
-  props.book.current.find((c) => c.day === props.initialDay)?.day ?? props.book.current[0]?.day ?? '',
+  props.physicalMarket && props.initialDay
+    ? props.initialDay
+    : (props.book.current.find((c) => c.day === props.initialDay)?.day ??
+        props.book.current[0]?.day ??
+        ''),
 )
 watch(selected, (value) => emit('select', value))
 const bill = computed(() => props.book.current.find((c) => c.day === selected.value))
@@ -96,6 +102,9 @@ function close() {
       <div class="toolbar">
         <b>{{ bill.account }} · {{ bill.contract }} · {{ bill.currency }}</b>
         <span>结算价 {{ decimalLabel(bill.mark) }}</span>
+        <span v-if="bill.adjustment && bill.adjustment !== '0'"
+          >当日累计调仓 {{ changeLabel(bill.adjustment) }} 手</span
+        >
         <span>费率版本 {{ bill.rateVersion }}</span>
         <span>{{ bill.revision ? '市场更正序号 ' + bill.revision : '原始结算' }}</span>
       </div>
@@ -123,6 +132,7 @@ function close() {
             <th>状态</th>
             <th>范围</th>
             <th>更正价</th>
+            <th class="numeric">调仓（手）</th>
             <th>重选费率</th>
             <th>申请人</th>
             <th>复核人</th>
@@ -151,6 +161,9 @@ function close() {
             </td>
             <td>{{ revisionScopes[item.scope] }} · {{ item.target }}</td>
             <td class="numeric">{{ item.mark ? decimalLabel(item.mark) : '不变' }}</td>
+            <td class="numeric">
+              {{ item.adjustment && item.adjustment !== '0' ? changeLabel(item.adjustment) : '不变' }}
+            </td>
             <td>{{ item.rates ? '是' : '否' }}</td>
             <td>{{ item.proposer }}</td>
             <td>{{ item.reviewer || '—' }}</td>
@@ -192,6 +205,7 @@ function close() {
   <RevisionDialog
     v-if="inspect"
     :context="inspect"
+    :physical-market="physicalMarket"
     :book="book"
     :zone="zone"
     :rights="rights"

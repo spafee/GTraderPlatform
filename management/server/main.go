@@ -33,7 +33,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema, marketScheduleSchema, revisionSchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema, marketScheduleSchema, revisionSchema, portfolioSchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -81,6 +81,8 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 			limit := int64(16 << 10)
 			path := c.FullPath()
 			switch {
+			case strings.HasPrefix(path, "/api/market-schedule/portfolio"):
+				limit = 1 << 20
 			case strings.HasPrefix(path, "/api/funds/"), strings.HasPrefix(path, "/api/reconcile/"):
 				limit = 256 << 10
 			case strings.HasPrefix(path, "/api/risk/"), strings.HasPrefix(path, "/api/trading/"), path == "/api/accounts/batch", strings.HasPrefix(path, "/api/mandates"), strings.HasPrefix(path, "/api/rates"):
