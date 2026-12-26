@@ -6,7 +6,9 @@
 
 全内存交易和异步持久化已在主干实施。#448–#453 完成路由退役、业务组与容量改造。#465 集成 #454、#455 和 #458–#467，#468 修复跨版本回执顺序。代码基线可从 [be883b1f](https://github.com/spafee/GTraderPlatform/commit/be883b1f) 追溯。#447 只提取仍适用的独立差异。禁止合回旧外发、同步存储门禁或双轨回退。
 
-本轮按 [ADR 0043](ADR-0043-CONTINUOUS-APPLICATION.md) 执行。#469–#472 为离线基线。[控制器](ADR-0042-CONTROLLER.md)、[归档保护](ADR-0041-ARCHIVE-PROTECTION.md)、[跨段交易](ADR-0040-CONTINUOUS-TRADING.md)、[业务对照](RETIREMENT-MATRIX.md)、[结算契约](MEMORY-SETTLEMENT-CONSUMER.md)继续有效。
+交易与结算联合工作按 [ADR 0044](ADR-0044-COUNTER-SETTLEMENT.md) 和 [#482](https://github.com/spafee/GTraderPlatform/issues/482) 接续。#479 负责交易容量与慢核账，#480、#481 负责协议和风险授权，#484 保留管理端市场任务，#486 负责原始通知核账。已纳入联合版本的改动不再整支合入。五柜台十段混合负载与原有单段、改单专项分别验收。
+
+持续应用按 [ADR 0043](ADR-0043-CONTINUOUS-APPLICATION.md) 执行。#469–#472 为离线基线。[控制器](ADR-0042-CONTROLLER.md)、[归档保护](ADR-0041-ARCHIVE-PROTECTION.md)、[跨段交易](ADR-0040-CONTINUOUS-TRADING.md)、[业务对照](RETIREMENT-MATRIX.md)、[结算契约](MEMORY-SETTLEMENT-CONSUMER.md)继续有效。
 
 | 级别 | 本轮工作项 | 主责 |
 | --- | --- | --- |

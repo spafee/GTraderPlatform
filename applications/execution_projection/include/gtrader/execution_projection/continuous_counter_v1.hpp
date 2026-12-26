@@ -153,6 +153,7 @@ struct CounterSegmentV1 {
 class CounterRouteEndpointV1:public IQueryGateway,public IAmendGateway {
   friend class CounterRoutesV1;
   virtual void warm_next() noexcept=0;
+  virtual bool settled_route() const noexcept=0;
 };
 
 // One bound SDK adapter on a single-owner event loop.
@@ -263,6 +264,10 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   U now_{},segment_{},lots_{},unreserved_{};
   const Side side_;
   const Offset offset_;
+  bool settled_route() const noexcept override {
+    return stage()==Stage::Ready && !gateway_.querying_ && gateway_.early_.empty() &&
+        (!gateway_.amendments_ || !gateway_.amendments_->outstanding());
+  }
   void warm_next() noexcept override {
     gateway_.warm_next();
     positions_->warm_next();
@@ -274,6 +279,9 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
        positions_(std::move(risk)),segment_(segment),lots_(lots),unreserved_(fills),
        side_(side),offset_(offset) {
     event_count_=orders*2+fills+corrections;
+  }
+  void prepare_amendments(std::size_t count) {
+    gateway_.spare_amendments_=std::make_unique<CounterAmendBookV1>(count);
   }
   bool apply(const Report& r) override {
     if (!owns(r.ticket) || r.offset!=offset_ || !positions_->apply_report(r,true) ||

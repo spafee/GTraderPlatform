@@ -47,7 +47,7 @@ build-routes/gtrader_counter_routes_load_v1 --application-capacity --functional-
 - `archive_gap_sampled_max` 是每 128 笔及收尾时采样的发布与确认行数差的最大值。要求写入无失败，最终积压为零。`planned_owner_bytes` 是内核规划字节，`live_peak_rss_bytes` 和 `peak_rss_bytes` 分别是回演前和结束时进程累计峰值，包含适配器及测试数据。
 - 每单留下行情、提交、确认、成交四条业务记录。核对持仓、冻结、按手收取的模拟手续费和保证金后，复制已完成的归档并释放本次模拟交易内核，再从副本回演。逐笔核对订单、来源序号、成交身份、成交价量和全局成交顺序，逐户重算资金。仅在这些检查完成后输出 `replay=matched`。
 
-联合负载覆盖单段的买开与全成路径，结算检查止于有效成交行和资金。共享额度、撤余、更正、跨段与日切见各自功能测试。原有满池、千账户高在途和 [ADR 0043 多段连续应用](../architecture/ADR-0043-CONTINUOUS-APPLICATION.md) 的验收结果各自记录。离线接收不证明厂商 SDK、网络链路或真实柜台受理。
+默认联合负载覆盖单段的买开与全成路径，结算检查止于有效成交行和资金。共享额度、撤余、更正、跨段与日切见各自功能测试。原有满池、千账户高在途和 [ADR 0043 多段连续应用](../architecture/ADR-0043-CONTINUOUS-APPLICATION.md) 的验收结果各自记录。离线接收不证明厂商 SDK、网络链路或真实柜台受理。
 
 ## 延迟复核方法
 
@@ -77,3 +77,16 @@ build-routes/gtrader_counter_routes_load_v1 --application-capacity --functional-
 ctest --test-dir build-routes-five -R '^counter_amend_load_v1$' --no-tests=error --output-on-failure
 build-routes-five/gtrader_counter_routes_load_v1 --amend --application-capacity --functional-only
 ```
+
+## 十段混合验收
+
+在已核实两组厂商数据头的构建中运行下列命令。无数据头的三协议回归仅作功能补充。
+
+```sh
+ctest --test-dir build -R '^counter_mixed_load_v1$' --no-tests=error --output-on-failure
+build/gtrader_counter_routes_load_v1 --mixed --application-capacity
+```
+
+- 五个账户、五个策略实例、五个合约，IBKR、CQG、FIX、CTP、TAP 各 4 万笔。每路同时两单在途，十段各 2 万笔，50 万活跃槽，最多保留三段，第六段切换交易日。一个独立生产者以 250 μs 节拍贯穿全程。每笔按原生委托实际字段验证 D。改单和撤单为额外业务动作，不重复计为新委托。
+- 买开、普通平仓、平今和平昨，部分成交后撤余及迟报、成交去重、原子改价、拒单、冲正、重复冲正。前九段通过独立模拟接收端与结算回执核对，末段保留 8 手风险，重新读取业务归档核对冻结。原生协议全量改单另跑专项。
+- 输出各路延时、切换耗时、积压、在途数和进程峰值内存。沿用上文全样本时延、滑动峰值和总时长要求。正式验收时后台准备或回收来不及即失败。功能演练可用 --functional-only，结果不得用于性能验收。

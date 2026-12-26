@@ -52,16 +52,25 @@ struct MixedLoad {
       next=first;
       orders.reserve(n);
     }
-    void match(const BusinessPartitionV1& p,U term,const Quote& q,U order,bool split,U cancel=0) {
+    static ems::RoutePlanV1 expected(const BusinessPartitionV1& p,const Quote& q) {
       const auto& s=p.scope;
       const U seq=q.sequence,delta=seq==1?0:route_count+(s.account_id-10)*(p.order_capacity-2)+seq-2;
-      ems::RoutePlanV1 plan{p.plan+delta,p.strategy.intent_id_base+seq,s.tenant_id,s.account_id,
+      return {p.plan+delta,p.strategy.intent_id_base+seq,s.tenant_id,s.account_id,
         p.order+delta,p.revision,p.reservation+delta,s.venue_id,s.instrument_id,4,
         p.reservation+delta,contracts::Side::Buy,100,s.venue_session_id};
-      const U t=q.receive_time_ns;
+    }
+    void submit(const BusinessPartitionV1& p,U term,const Quote& q,U order) {
+      const auto plan=expected(p,q);
+      const auto& s=p.scope;
+      const U seq=q.sequence,t=q.receive_time_ns;
       require(order==plan.order_id && venue->try_command(*connection,term,s,
           {0,Kind::Submit,plan,seq,0,plan.plan_id,0,0,lots},{t-1,t,t+1,10},t+2)
           ==CounterDispatchV1::Applied,"independent receiver command");
+    }
+    void match(const BusinessPartitionV1& p,U term,const Quote& q,U order,U t,bool split,U cancel=0) {
+      const auto plan=expected(p,q);
+      const auto& s=p.scope;
+      const U seq=q.sequence;
       const auto report=[&](U qty) {
         const U id=next++;
         require(venue->try_report(s,{0,qty?Kind::Fill:Kind::Accepted,plan,seq,sequence++,id,
@@ -131,9 +140,7 @@ struct MixedLoad {
     return ticket;
   }
   template<class F>
-  void trade(Channel<F>& lane,const Quote& q,U term,U k,Sample& sample,Receiver& peer,
-             const BusinessPartitionV1& p) {
-    using Fixture=typename Channel<F>::Fixture;
+  api::Ticket send(Channel<F>& lane,const Quote& q,U term,Sample& sample) {
     auto& g=*lane.gateway;
     auto& f=lane.fixture;
     const U id=(term-1)*scene.rounds+q.sequence,t=q.receive_time_ns;
@@ -146,6 +153,15 @@ struct MixedLoad {
     sample.d=elapsed_ns();
     sample.order=ticket.order;
     require(g.latest() && *g.latest()==q,"mixed normalized quote");
+    return ticket;
+  }
+  template<class F>
+  void report(Channel<F>& lane,const Quote& q,U term,U k,api::Ticket ticket,U t,
+              Receiver& peer,const BusinessPartitionV1& p) {
+    using Fixture=typename Channel<F>::Fixture;
+    auto& g=*lane.gateway;
+    auto& f=lane.fixture;
+    const U id=(term-1)*scene.rounds+q.sequence;
     if constexpr (Fixture::vendor==api::Vendor::Ibkr) {
       if (!k && term==segments && q.sequence==scene.rounds) {
         auto ref=Fixture::reference(id);
@@ -167,7 +183,7 @@ struct MixedLoad {
                 Peer::accept(g,change,id,lane.connection,t+5) &&
                 Peer::fill(g,change,id,lane.connection,t+6),"mixed price change");
         ++amended;
-        peer.match(p,term,q,ticket.order,false);
+        peer.match(p,term,q,ticket.order,t,false);
         return;
       }
     }
@@ -187,7 +203,7 @@ struct MixedLoad {
       ++duplicates;
     }
     const U target=peer.next+1;
-    peer.match(p,term,q,ticket.order,split,cancel);
+    peer.match(p,term,q,ticket.order,t,split,cancel);
     if (!k && term==segments && q.sequence==scene.rounds-1) {
       const auto& s=p.scope;
       constexpr U change=8000001;
@@ -213,27 +229,81 @@ struct MixedLoad {
     Config current=first;
     std::future<Ticket> settlement;
     std::future<void> cleanup;
-    using Prepared=std::unique_ptr<Routes::Prepared>;
+    using Prepared=std::pair<std::unique_ptr<Routes::Prepared>,Peers>;
+    std::optional<Peers> peers{std::in_place};
+    for (U k=0;k<route_count;++k) (*peers)[k].start(first.partitions[k],1,event(k),scene.rounds);
+    std::array<Routes::Lease,route_count> leases;
+    Routes::Lease previous;
+    U peak_switch=0,peak_lag=0,peak_wait=0,peak_active=0;
+    U switching=0;
+    struct Cut { Config config; U term; Peers peers; Routes::Lease pin; };
+    std::optional<Cut> waiting;
+    auto done=[](auto& f){return f.valid() && f.wait_for(0s)==std::future_status::ready;};
+    // At most one snapshot is computed against a given opening book.
+    // A second closed segment may wait while its successor keeps trading.
+    auto service_cuts=[&] {
+      if (done(cleanup)) cleanup.get();
+      if (!cleanup.valid() && done(settlement)) {
+        auto ticket=settlement.get();
+        require(!group->publish_retirement(*ticket),"leased generation reclaimed");
+        previous={};
+        require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
+                "exactly one retirement");
+        ++confirmed;
+        cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
+      }
+      if (!waiting || settlement.valid()) return;
+      const auto generation=waiting->config.group.generation;
+      auto ticket=group->capture_retirement(generation);
+      require(ticket && !group->publish_retirement(*ticket),"unconfirmed retirement");
+      previous=std::move(waiting->pin);
+      settlement=std::async(std::launch::async,[&,cut=std::move(*waiting),
+          source=group->owner().source(generation).value(),ticket=std::move(ticket)]() mutable {
+        const auto dir=path/("cut"+std::to_string(cut.term));
+        auto result=settle(source,std::move(ticket),cut.config,std::move(cut.peers),dir);
+        std::filesystem::remove_all(dir/"copy");
+        std::filesystem::remove_all(dir/"origin");
+        return result;
+      });
+      waiting.reset();
+    };
     for (U term=1;term<=segments;++term) {
       const U generation=current.group.generation;
       const auto next=S::successor(current,scene.trading_day(term+1)).value();
       std::future<Prepared> ready;
-      if (term<segments) ready=std::async(std::launch::async,[&,next,n=term+1] {
+      auto prepare_next=[&] { ready=std::async(std::launch::async,[&,next,n=term+1] {
         std::array<api::Offset,route_count> offsets;
         for (U i=0;i<route_count;++i) offsets[i]=offset(i,n);
-        return group->prepare(next,{next.group,scene.trading_day(n),n,scene.start(n)},
+        auto plan=group->prepare(next,{next.group,scene.trading_day(n),n,scene.start(n)},
                               path/std::to_string(n),offsets);
-      });
-      Peers peers;
+        require(bool(plan),"background preparation");
+        Workload types(false,false);
+        Peers standby;
+        for (U k=0;k<route_count;++k) {
+          standby[k].start(next.partitions[k],n,event(k),scene.rounds);
+          std::visit([&](const auto& lane) {
+            using Fixture=typename std::decay_t<decltype(lane)>::Fixture;
+            require(group->stage<typename Fixture::Protocol>(*plan,k,
+                    Fixture::vendor==api::Vendor::Ibkr),"stage adapter");
+          },types.lanes[k]);
+        }
+        return Prepared{std::move(plan),std::move(standby)};
+      }); };
+      auto service=[&] {
+        service_cuts();
+        if (!ready.valid() && term<segments && group->retained()<3 && !cleanup.valid())
+          prepare_next();
+      };
+      service();
       for (U k=0;k<route_count;++k) {
         auto b=routes[k].binding;
         b.scope=current.partitions[k].scope;
-        peers[k].start(current.partitions[k],term,event(k),scene.rounds);
+
         std::visit([&](auto& lane){
           using Fixture=typename std::decay_t<decltype(lane)>::Fixture;
           lane.connection=11+k;
           lane.fixture.offset=offset(k,term);
-          lane.gateway=group->borrow<typename Fixture::Protocol>(k);
+          lane.gateway=group->borrow<typename Fixture::Protocol>(leases[k],k);
           require(lane.gateway && lane.fixture.start(*lane.gateway,b,generation,lane.connection,
                   event(k),Fixture::vendor==api::Vendor::Ibkr),"mixed login");
         },w.lanes[k]);
@@ -243,56 +313,101 @@ struct MixedLoad {
         feed.publish(full?scene.interval_us:0);
       }
       placement.enter();
+      if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
+      // Two live orders on each route before the first response. Only
+      // issue timestamps belong to the original command on the mirror.
+      constexpr U window=2*route_count;
+      std::array<api::Ticket,window> pending{};
+      U completed=0,now=0;
+      auto complete=[&] {
+        const U k=completed%route_count;
+        const auto& original=feed.tick((term-1)*scene.count()+completed);
+        std::visit([&](auto& lane){
+          report(lane,original,term,k,pending[completed%window],now,(*peers)[k],current.partitions[k]);
+        },w.lanes[k]);
+        ++completed;
+      };
       for (U i=0;i<scene.count();++i) {
         const U index=(term-1)*scene.count()+i,k=i%route_count;
         if (!feed.arrived(index)) {
           group->warm_next(k);
           while (!feed.arrived(index)) relax_cpu();
         }
+        if (!(i%128)) {
+          if (done(settlement) || done(cleanup)) {
+            const auto begin=elapsed_ns();
+            placement.leave();
+            service();
+            placement.enter();
+            peak_wait=std::max(peak_wait,elapsed_ns()-begin);
+          }
+          const auto m=group->owner().monitor(0,scene.count());
+          require(m && !m->failed_writers && !m->protecting,"mixed writer health");
+          peak_lag=std::max(peak_lag,m->backlog);
+          peak_active=std::max(peak_active,m->state.active);
+        }
         runtime::HotPathIoScopeV1 hot;
         auto q=feed.tick(index);
         q.venue=current.partitions[k].scope.venue_id;
         q.trading_day=routes[k].binding.day(); q.trading_day.yyyymmdd=std::uint32_t(scene.trading_day(term));
         auto& m=samples[index];
-        std::visit([&](auto& lane){trade(lane,q,term,k,m,peers[k],current.partitions[k]);},w.lanes[k]);
+        pending[i%window]=std::visit([&](auto& lane){return send(lane,q,term,m);},w.lanes[k]);
+        (*peers)[k].submit(current.partitions[k],term,q,m.order);
         m.a=feed.record(index,m.b,m.c,m.d);
+        now=q.receive_time_ns;
+        if (i+1==window) {
+          const auto n=group->owner().status(0).value().active;
+          require(n==window,"mixed outstanding window");
+          peak_active=std::max(peak_active,n);
+        }
+        if (i+1>=window) complete();
       }
+      while (completed<scene.count()) {
+        runtime::HotPathIoScopeV1 hot;
+        now+=10;
+        complete();
+      }
+      switching=elapsed_ns();
       placement.leave();
       const auto state=group->owner().status(0);
       require(state && !state->denials && state->available_slots+state->active==scene.capacity(),"mixed capacity");
-      if (cleanup.valid()) cleanup.get();
-      if (settlement.valid()) {
-        auto ticket=settlement.get();
-        require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
-                "exactly one retirement");
-        ++confirmed;
-        cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
+      // Untimed fixtures may run without a producer interval. The timed
+      // driver never waits for storage: exhaustion fails the run.
+      while (!ready.valid() && term<segments) {
+        require(!enforce,"segment credits exhausted");
+        service();
+        if (!ready.valid()) std::this_thread::sleep_for(100us);
       }
       if (term<segments) {
-        auto prepared=ready.get();
+        require(!enforce || ready.wait_for(0s)==std::future_status::ready,"successor missed barrier");
+        auto [prepared,standby]=ready.get();
         require(prepared && group->arm(*prepared) && group->advance(scene.start(term+1)),
                 "mixed switch");
-        auto ticket=group->capture_retirement(generation);
-        require(ticket && !group->publish_retirement(*ticket),"unconfirmed retirement");
-        settlement=std::async(std::launch::async,[&,current,term,peers=std::move(peers),
-            source=group->owner().source(generation).value(),ticket=std::move(ticket)]() mutable {
-          const auto dir=path/("cut"+std::to_string(term));
-          auto done=settle(source,std::move(ticket),current,std::move(peers),dir);
-          std::filesystem::remove_all(dir/"copy");
-          std::filesystem::remove_all(dir/"origin");
-          return done;
-        });
+        require(!waiting,"bounded settlement queue");
+        waiting.emplace(Cut{current,term,std::move(*peers),leases.front()});
+        leases={};
+        peers.emplace(std::move(standby));
         current=next;
       }
     }
-    if (cleanup.valid()) cleanup.get();
+    while (waiting || settlement.valid() || cleanup.valid()) {
+      service_cuts();
+      std::this_thread::sleep_for(100us);
+    }
     const auto& owner=group->owner();
     for (U k=0;k<route_count;++k) {
       const auto& s=current.partitions[k].scope;
       const U held=k ? 0 : 8;
       const U total=scene.rounds*lots*segments;
       const auto cash=owner.exposure(s.account_id);
+      const auto& ledger=owner.settled().accounts().at(s.account_id);
+      const auto carried=total-scene.rounds*lots;
+      require(ledger.commission==std::int64_t(2*carried) &&
+              ledger.used_margin==std::int64_t(100*carried) &&
+              ledger.available==std::int64_t(capital-102*carried),"settled capital");
       require(cash && cash->held==held && cash->filled==scene.rounds*lots-held &&
+              cash->available==capital-102*total && cash->frozen_margin==100*held &&
+              cash->frozen_fees==2*held && cash->commission==2*(scene.rounds*lots-held) &&
               owner.position(s.account_id,s.venue_id,s.instrument_id)==std::int64_t(total-held) &&
               owner.settled().position(s.account_id,s.venue_id,s.instrument_id)==
                   std::int64_t(total-scene.rounds*lots),"final exposure and carry");
@@ -332,6 +447,9 @@ struct MixedLoad {
     }).get();
     require(confirmed==segments-1 && group->retained()==1 && partial && duplicates && amended && cancelled && rejected==1 && reversed==1,
             "mixed coverage");
+    std::cout<<"mixed_peak_switch_ns="<<peak_switch<<" mixed_peak_service_ns="<<peak_wait
+             <<" mixed_peak_backlog="<<peak_lag<<" mixed_active_sampled="<<peak_active
+             <<" peak_rss_bytes="<<peak_rss()<<std::endl;
     std::cout<<"mixed_protocols="<<protocols<<" orders="<<samples.size()<<" slots="<<scene.capacity()
              <<" segments="<<segments<<" confirmed="<<confirmed<<" retained="<<group->retained()
              <<" partial="<<partial<<" duplicates="<<duplicates<<" amended="<<amended

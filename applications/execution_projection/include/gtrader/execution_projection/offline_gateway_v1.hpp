@@ -98,7 +98,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
   runtime::FixedIndexV1<7> references_;
   runtime::FixedIndexV1<11> systems_;
   offline::ExecutionLedgerV1 executions_;
-  std::unique_ptr<CounterAmendBookV1> amendments_;
+  std::unique_ptr<CounterAmendBookV1> amendments_,spare_amendments_;
   bool pending(std::size_t n) const { return amendments_ && amendments_->pending(n); }
   std::optional<std::size_t> resolve(const Id& ref) const {
     auto i=references_.find(key<7>(ref.view()));
@@ -244,7 +244,8 @@ public:
     if (grant.atomic_amend) {
       if constexpr (!requires { protocol_.amend(binding_,AmendCommand{}); }) return false;
       if (!capabilities(binding_.vendor).amend || capacity_>SIZE_MAX/25) return false;
-      amendments_=std::make_unique<CounterAmendBookV1>(capacity_);
+      amendments_=spare_amendments_ ? std::move(spare_amendments_) :
+          std::make_unique<CounterAmendBookV1>(capacity_);
     }
     issuer_=next_ticket_issuer();
     if (!issuer_) return fail();

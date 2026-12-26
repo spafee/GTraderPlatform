@@ -19,6 +19,7 @@ class CounterAmendBookV1 final {
     U version{},pending{};
   };
   static auto key(const Id& ref) { return offline::native_id_key<7>(ref.view()); }
+  std::size_t outstanding_{};
   std::vector<Cursor> cursors_;
   std::vector<Entry> history_;
   runtime::FixedIndexV1<1> requests_;
@@ -28,6 +29,7 @@ public:
   explicit CounterAmendBookV1(std::size_t orders)
       :cursors_(orders),history_(orders*4),requests_(history_.size()),aliases_(history_.size()),
        systems_(history_.size()) {}
+  bool outstanding() const { return outstanding_!=0; }
   bool room() const { return requests_.size()<history_.size(); }
   U version(std::size_t n) const { return cursors_[n].version; }
   U revision(std::size_t n) const {
@@ -63,6 +65,7 @@ public:
         (a.reference!=previous && !aliases_.insert(key(a.reference),index))) return false;
     history_[index]={a,previous,n,{},{},false};
     cursors_[n].pending=index+1;
+    ++outstanding_;
     return true;
   }
   // No mutation on a mismatch. The caller isolates the account on Frozen.
@@ -105,6 +108,7 @@ public:
       return AmendResult::Frozen;
     row.answer=r;
     cursor.pending=0;
+    --outstanding_;
     if (!accepted) return AmendResult::Rejected;
     cursor.version=*i+1;
     live.reference=a.reference;

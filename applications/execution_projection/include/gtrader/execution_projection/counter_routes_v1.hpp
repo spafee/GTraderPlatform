@@ -30,11 +30,14 @@ private:
     Config config;
     CounterSegmentV1 gate;
     std::vector<std::unique_ptr<CounterRouteEndpointV1>> adapters;
+    std::shared_ptr<const int> leases=std::make_shared<const int>(0);
+    std::vector<std::unique_ptr<CounterRouteEndpointV1>> staged;
     bool pinned{};
     std::vector<Offset> offsets;
     std::vector<std::shared_ptr<Risk>> risks;
     std::vector<std::shared_ptr<CounterSessionIdsV1>> ids;
     explicit Segment(Config c):config(std::move(c)),adapters(config.partitions.size()) {
+      staged.resize(adapters.size());
       gate.issued.reserve(adapters.size());
     }
   };
@@ -155,7 +158,6 @@ public:
     if (!r->initialize(c,funds) || routes.size()>SIZE_MAX/r->retained_) return {};
     r->numbers_=std::make_unique<CounterNativeNumbersV1>(routes.size()*r->retained_);
     r->segments_.reserve(r->retained_);
-
     if (!r->sessions(*r->segments_.front())) return {};
     r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
     r->owner_=Owner::start(std::move(c),permit,limits,funds,path);
@@ -179,17 +181,32 @@ public:
   }
   template<class Protocol>
   ContinuousCounterV1<Protocol>* attach(std::size_t index,U generation=0) {
-    return install<Protocol>(index,generation,true);
+    return install<Protocol>(index,generation,nullptr);
   }
-  // Owner-only borrow. Drop all aliases before publishing a retirement
-  // of this generation. The default attach() permanently pins its segment.
+  // Owner only. A Lease must outlive all local aliases and expire before
+  // controller destruction. Retirement cannot invalidate a leased adapter.
+  class Lease {
+    friend class CounterRoutesV1;
+    std::shared_ptr<const int> pin_;
+  };
   template<class Protocol>
-  ContinuousCounterV1<Protocol>* borrow(std::size_t index,U generation=0) {
-    return install<Protocol>(index,generation,false);
+  ContinuousCounterV1<Protocol>* borrow(Lease& lease,std::size_t index,U generation=0) {
+    return lease.pin_ ? nullptr : install<Protocol>(index,generation,&lease);
   }
 private:
   template<class Protocol>
-  ContinuousCounterV1<Protocol>* install(std::size_t index,U generation,bool pin) {
+  std::unique_ptr<ContinuousCounterV1<Protocol>> build(Segment* s,std::size_t index) const {
+    auto r=routes_[index];
+    const auto& p=s->config.partitions[index];
+    r.binding.scope=p.scope;
+    if (!s->offsets.empty()) r.offset=s->offsets[index];
+    return std::unique_ptr<ContinuousCounterV1<Protocol>>(new ContinuousCounterV1<Protocol>(
+      owner_,std::move(r.binding),s->config.group.generation,orders(p),r.query_rows,
+      r.fill_budget,p.strategy.lots,p.strategy.side,r.offset,s->risks[book_[index]],
+      orders(p)*p.correction_capacity));
+  }
+  template<class Protocol>
+  ContinuousCounterV1<Protocol>* install(std::size_t index,U generation,Lease* lease) {
     if (std::this_thread::get_id()!=owner_thread_ || index>=routes_.size() || routes_[index].binding.vendor!=Protocol::vendor ||
         runtime::HotPathIoScopeV1::active()) return nullptr;
     auto* s=segments_[active_].get();
@@ -199,24 +216,25 @@ private:
     }
     auto& slot=s->adapters[index];
     if (slot) return nullptr;
-    auto r=routes_[index];
     const auto& p=s->config.partitions[index];
-    r.binding.scope=p.scope;
-    if (!s->offsets.empty()) r.offset=s->offsets[index];
-    auto adapter=std::unique_ptr<ContinuousCounterV1<Protocol>>(new ContinuousCounterV1<Protocol>(
-      owner_,std::move(r.binding),s->config.group.generation,orders(p),r.query_rows,
-      r.fill_budget,p.strategy.lots,p.strategy.side,r.offset,s->risks[book_[index]],
-      orders(p)*p.correction_capacity));
+    auto& spare=s->staged[index];
+    auto* adapter=spare ? dynamic_cast<ContinuousCounterV1<Protocol>*>(spare.get()) : nullptr;
+    if (spare && !adapter) return nullptr;
+    if (!adapter) {
+      auto created=build<Protocol>(s,index);
+      adapter=created.get();
+      spare=std::move(created);
+    }
     adapter->segment_gate_=&s->gate;
     adapter->index_=index;
     adapter->capture_=capture_;
     adapter->account_stop_=&stops_.at(p.scope.account_id);
     adapter->shared_ids_=s->ids[index].get();
     adapter->numbers_=numbers_.get();
-    auto* result=adapter.get();
-    s->pinned|=pin;
-    slot=std::move(adapter);
-    return result;
+    if (lease) lease->pin_=s->leases;
+    else s->pinned=true;
+    slot=std::move(spare);
+    return adapter;
   }
 
 public:
@@ -249,6 +267,10 @@ public:
   bool publish_retirement(Retirement& r) {
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
         !active_ || !r.ticket_ || r.retired_ || segments_.front()->pinned ||
+        segments_.front()->leases.use_count()!=1 ||
+        std::ranges::any_of(segments_.front()->adapters,[](const auto& adapter){
+          return adapter && !adapter->settled_route();
+        }) ||
         segments_.front()->config.group.generation!=r.generation_ ||
         std::ranges::any_of(stops_,[](const auto& x){return x.second!=0;}) ||
         std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;}) ||
@@ -263,7 +285,7 @@ public:
     friend class CounterRoutesV1;
     std::unique_ptr<Owner::Prepared> owner;
     std::unique_ptr<Segment> segment;
-    const CounterRoutesV1* origin{};
+    std::weak_ptr<Owner> origin;
     U from{};
   };
   // Cold preparation uses immutable route specifications only. The owner
@@ -273,7 +295,7 @@ public:
                                    std::span<const Offset> offsets={}) const {
     if (runtime::HotPathIoScopeV1::active() || c.partitions.size()!=routes_.size()) return {};
     auto out=std::make_unique<Prepared>();
-    out->origin=this;
+    out->origin=owner_;
     out->from=permit.valid_from_ns;
     auto s=std::make_unique<Segment>(c);
     if (!offsets.empty()) {
@@ -288,6 +310,8 @@ public:
       }
       s->offsets.assign(offsets.begin(),offsets.end());
     }
+    out->owner=Owner::prepare(c,permit,path);
+    if (!out->owner) return {};
     for (const auto& inv:inventory_) {
       const auto k=inv.lanes.front();
       auto binding=routes_[k].binding;
@@ -309,14 +333,26 @@ public:
       s->risks.push_back(std::move(risk));
     }
     if (!sessions(*s)) return {};
-    out->owner=Owner::prepare(c,permit,path);
-    if (!out->owner) return {};
     out->segment=std::move(s);
     return out;
   }
+  // Empty, disconnected protocol buffers only. A later owner login and
+  // explicit permit are mandatory even when amendment storage was reserved.
+  template<class Protocol>
+  bool stage(Prepared& next,std::size_t index,bool amendments=false) const {
+    if (runtime::HotPathIoScopeV1::active() || next.origin.lock()!=owner_ || !next.segment ||
+        index>=routes_.size() || next.segment->staged[index] ||
+        routes_[index].binding.vendor!=Protocol::vendor) return false;
+    const auto n=orders(next.segment->config.partitions[index]);
+    if (amendments && n>SIZE_MAX/25) return false;
+    auto adapter=build<Protocol>(next.segment.get(),index);
+    if (amendments) adapter->prepare_amendments(n);
+    next.segment->staged[index]=std::move(adapter);
+    return true;
+  }
   bool arm(Prepared& next) {
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
-        next.origin!=this || !next.segment || segments_.size()!=active_+1 ||
+        next.origin.lock()!=owner_ || !next.segment || segments_.size()!=active_+1 ||
         segments_.size()>=retained_ ||
         std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;}) ||
         !owner_->arm(*next.owner)) return false;
