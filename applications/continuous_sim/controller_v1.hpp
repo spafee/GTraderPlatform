@@ -12,7 +12,8 @@ struct Confirmed {
   U stamp;
 };
 using Venues=std::vector<std::unique_ptr<End>>;
-Confirmed reconcile_run(S::Source src,Config c,Venues venues,Scenario s,Path dir) {
+Confirmed reconcile_run(S::Source src,Config c,Venues venues,Scenario s,Path dir,
+                        const std::atomic<bool>& stop) {
   require(std::filesystem::create_directory(dir),"segment directory");
   const auto tip=src.progress().published;
   auto local=src.copy(dir/"local"),origin=src.copy(dir/"origin");
@@ -44,8 +45,7 @@ Confirmed reconcile_run(S::Source src,Config c,Venues venues,Scenario s,Path dir
   require(bool(receipt),"counter reconciliation");
   RecoveryV2::retain(dir,s,c,proof,src);
   Sink sink(dir,s.budget()/8+6*sizeof(U));
-  (void)receipt->submit_once(sink,dir);
-  require(receipt->resolve(sink)==D::Status::Confirmed,"settlement unresolved");
+  require(submit_and_resolve(*receipt,sink,dir,stop)==D::Status::Confirmed,"settlement unresolved");
   return {std::move(receipt),sink.stamp};
 }
 
@@ -195,9 +195,85 @@ void drive(S& owner,Window& window,Window* previous,const Scenario& s,Telemetry&
   }
   if (failed) std::rethrow_exception(failed);
 }
+// A single hand-off slot. Only the owner touches the ordered backlog, which
+// is bounded by live segment credits. The background thread retains no owner
+// reference. Each phase transition hands exclusive use of the slot across.
 struct SettlementBatch {
   U first,last;
-  std::future<std::vector<Confirmed>> ready;
+  std::vector<std::pair<S::Source,std::unique_ptr<Window>>> sealed;
+};
+
+class SettlementWorker {
+  enum class Phase { Idle, Compute, Prepared, Retain, Frozen };
+  std::atomic<Phase> phase_{Phase::Idle};
+  SettlementBatch batch_{};
+  std::unique_ptr<S::Retirement> ticket_;
+  bool drained_{};
+  std::exception_ptr failure_;
+  ServiceThreadV1 thread_; // stop and join before destroying the slot
+public:
+  SettlementWorker(const Path& dir,const Scenario& s,Storage& storage,U first,
+                   const std::vector<RollingAccountsV1::Mark>& marks) {
+    thread_.start([this,&dir,&s,&storage,first,&marks](const std::atomic<bool>& stop) {
+      try {
+        std::vector<U> stamps;
+        while (!stop.load()) {
+          switch (phase_.load()) {
+            case Phase::Compute: {
+              std::vector<const D*> receipts;
+              std::vector<Confirmed> keep;
+              for (auto& [source,w]:batch_.sealed) {
+                auto item=reconcile_run(std::move(source),std::move(w->config),
+                    std::move(w->venues),s,dir/std::to_string(w->term),stop);
+                receipts.push_back(item.receipt.get());
+                stamps.push_back(item.stamp);
+                keep.push_back(std::move(item));
+              }
+              batch_.sealed.clear();
+              require(receipts.size()==batch_.last-batch_.first+1 &&
+                      S::prepare_retirement(*ticket_,receipts,marks),"settlement preparation");
+              phase_.store(Phase::Prepared);
+              break;
+            }
+            case Phase::Retain:
+              ticket_.reset();
+              if (drained_) require(storage.finish(first),"history finish");
+              for (U i=0;i<stamps.size();++i)
+                require(storage.retire(batch_.first+i,stamps[i]),"history retention");
+              stamps.clear();
+              phase_.store(Phase::Idle);
+              break;
+            default:
+              std::this_thread::sleep_for(100us);
+          }
+        }
+      } catch (...) {
+        failure_=std::current_exception();
+        std::cerr<<"settlement frozen term="<<batch_.first<<'\n';
+        phase_.store(Phase::Frozen);
+      }
+    });
+  }
+
+  bool idle() const { return phase_.load()==Phase::Idle; }
+  void check_failure() const {
+    if (phase_.load()==Phase::Frozen) std::rethrow_exception(failure_);
+  }
+  void start(SettlementBatch&& batch,std::unique_ptr<S::Retirement> ticket) {
+    batch_=std::move(batch);
+    ticket_=std::move(ticket);
+    phase_.store(Phase::Compute);
+  }
+  const SettlementBatch* prepared() const {
+    return phase_.load()==Phase::Prepared ? &batch_ : nullptr;
+  }
+  bool publish(S& owner) {
+    if (!prepared()) return false;
+    drained_=!owner.monitor(0,1)->draining;
+    if (!owner.publish_retirement(*ticket_)) return false;
+    phase_.store(Phase::Retain);
+    return true;
+  }
 };
 
 void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io={},
@@ -228,9 +304,8 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   std::vector<RollingAccountsV1::Mark> marks;
   for (U k=0;k<s.contracts;++k) marks.push_back({c.partitions[k].reference.instrument,99});
   std::deque<SettlementBatch> backlog;
-  std::future<bool> retention;
+  SettlementWorker settlement(dir,s,storage,first,marks);
   U retired=0,rotation_wait=0,retire_ns=0;
-  std::shared_future<void> previous_copy;
   auto sample=[&] {
     metrics.sample(session->monitor(0,1).value(),watch.switches(),watch.failures(),watch.warnings());
   };
@@ -263,47 +338,41 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
     require(watch.poll(false,standby),"supervisor");
     session->poll_drains();
     sample();
-    if (retention.valid()) {
-      if (!ready(retention)) return;
-      require(retention.get(),"history retention");
+    if (settlement.idle() && !backlog.empty()) {
+      const auto start=elapsed_ns();
+      auto& batch=backlog.front();
+      require(batch.first==retired+1,"settlement order");
+      auto ticket=session->capture_retirement(first+batch.last-1);
+      if (!ticket) return; // Preserve the oldest segment until it is final.
+      settlement.start(std::move(batch),std::move(ticket));
+      backlog.pop_front();
+      retire_ns+=elapsed_ns()-start;
+      return;
     }
-    if (backlog.empty() || !ready(backlog.front().ready)) return;
-    auto& batch=backlog.front();
-    for (U term=batch.first;term<=batch.last;++term) {
+    const auto* batch=settlement.prepared();
+    if (!batch) return;
+    for (U term=batch->first;term<=batch->last;++term) {
       auto w=session->window(first+term-1).value();
       if (w.failed && w.backup_confirmed!=w.published) return;
     }
-    const auto retire_start=elapsed_ns();
-    auto confirmed=batch.ready.get();
-    std::vector<const D*> receipts;
-    std::vector<U> stamps;
-    for (auto& item:confirmed) {
-      receipts.push_back(item.receipt.get());
-      stamps.push_back(item.stamp);
-    }
+    const auto start=elapsed_ns();
+    const U last=batch->last;
     require(watch.poll(true,standby),"retirement sample");
-    const bool drained=!session->monitor(0,1)->draining;
-    require(batch.first==retired+1 && receipts.size()==batch.last-retired &&
-            session->retire(receipts,first+batch.last-1,marks),"ordered retirement");
-    retention=std::async(std::launch::async,[&storage,&placement,first,drained,term=batch.first,
-                                             stamps=std::move(stamps),keep=std::move(confirmed)]() mutable {
-      placement.leave();
-      keep.clear();
-      if (drained && !storage.finish(first)) return false;
-      for (U i=0;i<stamps.size();++i)
-        if (!storage.retire(term+i,stamps[i])) return false;
-      return true;
-    });
-    retired=batch.last;
-    backlog.pop_front();
-    retire_ns+=elapsed_ns()-retire_start;
+    // A reader may still pin this prefix. Retry only the in-memory check.
+    // A changed history stays frozen and cannot be bypassed by later batches.
+    if (!settlement.publish(*session)) return;
+    retired=last;
+    retire_ns+=elapsed_ns()-start;
   };
-  auto drain_until=[&](auto done) {
+  auto drain_until=[&](auto done,bool final=false) {
     auto deadline=Clock::now()+60s;
     auto before=retired;
     do {
       service();
       if (done()) return;
+      // Defer a frozen prefix to the actual resource boundary or shutdown.
+      // Do not interrupt a healthy successor just because a receipt failed.
+      if (final || !session->monitor(0,1)->fits_next) settlement.check_failure();
       if (before!=retired) { before=retired;deadline=Clock::now()+60s; }
       require(Clock::now()<deadline,"segment control timeout");
       std::this_thread::sleep_for(100us);
@@ -353,43 +422,22 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
     else {
       // A newly acknowledged order can precede its predecessor's last fill.
       // Retire the complete contiguous batch at one global execution cut.
-      using Source=std::pair<S::Source,std::unique_ptr<Window>>;
-      std::vector<Source> batch;
-      const U begin=previous?term-1:term;
+      SettlementBatch batch{previous?term-1:term,term,{}};
       auto seal=[&](std::unique_ptr<Window>& w) {
         w->close();
         auto source=session->source(w->config.group.generation).value();
-        batch.emplace_back(std::move(source),std::move(w));
+        batch.sealed.emplace_back(std::move(source),std::move(w));
       };
       if (previous) seal(previous);
       seal(current);
-      std::promise<void> completion;
-      auto prior=previous_copy;
-      previous_copy=completion.get_future().share();
-      backlog.push_back({begin,term,std::async(std::launch::async,
-          [batch=std::move(batch),s,dir,prior,completion=std::move(completion)]() mutable {
-        // Bound replay working sets and avoid parallel large-file checks
-        // overtaking the oldest pending pair.
-        // Destroy the promise on exit even if a read fails, so pending
-        // dependants observe a broken promise instead of waiting forever.
-        auto completed=std::move(completion);
-        if (prior.valid()) prior.get();
-        std::vector<Confirmed> receipts;
-        for (auto& [source,w]:batch) {
-          receipts.push_back(reconcile_run(std::move(source),std::move(w->config),
-              std::move(w->venues),s,dir/std::to_string(w->term)));
-          w.reset();
-        }
-        completed.set_value();
-        return receipts;
-      })});
+      backlog.push_back(std::move(batch));
     }
     current=std::move(following);
     rotation_wait+=elapsed_ns()-boundary;
     if (stop) break;
     require(watch.poll(true),"boundary supervision");
   }
-  drain_until([&]{return backlog.empty() && !retention.valid() && !session->monitor(0,1)->draining;});
+  drain_until([&]{return backlog.empty() && settlement.idle() && !session->monitor(0,1)->draining;},true);
   require(watch.poll(true) && retired==term && session->status(0)->live_segments==1,"final drain");
   auto finish=std::async(std::launch::async,[&]{return storage.finish(first);});
   drain_until([&]{return ready(finish);});

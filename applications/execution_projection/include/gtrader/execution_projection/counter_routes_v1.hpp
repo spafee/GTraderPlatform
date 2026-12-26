@@ -1,0 +1,411 @@
+#pragma once
+#include <gtrader/execution_projection/continuous_counter_v1.hpp>
+#include <map>
+#include <set>
+#include <thread>
+
+namespace gtrader::execution_projection::counter {
+
+// Cold route installation. Every adapter shares ONE capital authority.
+// Pointers returned by attach stay stable for this controller's lifetime.
+// All calls (including native callbacks) are serialized on the owner.
+class CounterRoutesV1 final {
+  using Owner=ContinuousTradingV1;
+  using Risk=CounterPositionRiskV1;
+  using Config=BusinessGroupConfigV1;
+  using Funding=MemoryBusinessGroupV1::Replay::Funding;
+public:
+  struct Route {
+    Binding binding;
+    std::size_t query_rows{},fill_budget{};
+    Offset offset{Offset::Open};
+    Risk::Initial initial{};
+  };
+private:
+  struct Inventory {
+    std::vector<std::size_t> lanes;
+    std::shared_ptr<Risk::Ledger> ledger;
+  };
+  struct Segment {
+    Config config;
+    CounterSegmentV1 gate;
+    std::vector<std::unique_ptr<CounterRouteEndpointV1>> adapters;
+    std::shared_ptr<const int> leases=std::make_shared<const int>(0);
+    std::vector<std::unique_ptr<CounterRouteEndpointV1>> staged;
+    bool pinned{};
+    std::vector<Offset> offsets;
+    std::vector<std::shared_ptr<Risk>> risks;
+    std::vector<std::shared_ptr<CounterSessionIdsV1>> ids;
+    explicit Segment(Config c):config(std::move(c)),adapters(config.partitions.size()) {
+      staged.resize(adapters.size());
+      gate.issued.reserve(adapters.size());
+    }
+  };
+  std::shared_ptr<Owner> owner_;
+  const std::thread::id owner_thread_{std::this_thread::get_id()};
+  std::unique_ptr<CounterNativeNumbersV1> numbers_;
+  std::shared_ptr<CounterCaptureV1> capture_;
+  std::map<U,Funding> terms_;
+  void bind(U now) {
+    if (!capture_) return;
+    const auto& c=segments_[active_]->config;
+    capture_->day=c.partitions.front().scope.trading_day;
+    for (std::size_t i=0;i<routes_.size();++i) {
+      const auto& s=c.partitions[i].scope;
+      capture_->bind(*owner_,*segments_[active_]->risks[book_[i]],terms_.at(s.account_id),
+          routes_[i].initial,i,c.group.generation,routes_[i].binding.vendor,c.partitions[i],now);
+    }
+  }
+  std::vector<Route> routes_;
+  std::vector<std::unique_ptr<Segment>> segments_;
+  std::vector<Inventory> inventory_;
+  std::vector<std::size_t> book_;
+  std::size_t active_{},retained_{};
+  std::map<U,unsigned char> stops_;
+  CounterRoutesV1()=default;
+  bool sessions(Segment& s) const {
+    std::map<std::tuple<Vendor,U,U>,std::vector<std::size_t>> keys;
+    s.ids.resize(routes_.size());
+    for (std::size_t i=0;i<routes_.size();++i) {
+      const auto& b=routes_[i].binding;
+      const auto& scope=s.config.partitions[i].scope;
+      keys[{b.vendor,scope.account_id,scope.venue_session_id}].push_back(i);
+    }
+    for (const auto& entry:keys) {
+      if (entry.second.size()==1) continue;
+      std::size_t total=0;
+      for (auto i:entry.second) {
+        const auto& p=s.config.partitions[i];
+        auto count=orders(p)*(2+p.correction_capacity)+routes_[i].fill_budget;
+        if (count>SIZE_MAX-total) return false;
+        total+=count;
+      }
+      const bool fix=std::get<0>(entry.first)==Vendor::Fix;
+      if (fix && total>SIZE_MAX/4) return false;
+      auto ids=std::make_shared<CounterSessionIdsV1>(total,fix);
+      for (auto i:entry.second) s.ids[i]=ids;
+    }
+    return true;
+  }
+  static U orders(const BusinessPartitionV1& p) {
+    return p.order_capacity ? p.order_capacity : p.strategy.max_sequence;
+  }
+  bool initialize(const Config& c,std::span<const Funding> funds) {
+    using Key=std::array<U,3>;
+    std::set<Key> streams;
+    std::map<Key,std::size_t> groups;
+    std::map<std::tuple<Vendor,Text,Text>,U> accounts;
+    std::map<U,contracts::CurrencyV1> currencies;
+    for (const auto& f:funds)
+      if (f.group!=c.group || !currencies.emplace(f.account,f.currency).second) return false;
+    for (std::size_t i=0;i<routes_.size();++i) {
+      auto& route=routes_[i];
+      const auto& p=c.partitions[i];
+      const auto& b=route.binding;
+      const auto& s=b.scope;
+      const auto n=orders(p);
+      stops_.try_emplace(s.account_id,0);
+      if (!b.valid() || !route.query_rows || b.scope!=p.scope || b.reference!=p.reference ||
+          !currencies.contains(s.account_id) || currencies.at(s.account_id)!=b.reference.currency ||
+          !capabilities(b.vendor).supports(route.offset) || !p.strategy.lots || !n ||
+          n>SIZE_MAX/p.strategy.lots || !streams.insert({s.producer_id,s.partition_key,s.epoch}).second ||
+          (p.correction_capacity && !streams.insert({p.correction_producer,s.partition_key,p.correction_epoch}).second))
+        return false;
+      const auto [account,fresh]=accounts.emplace(
+        std::tuple{b.vendor,b.broker.view(),b.cash_account.view()},s.account_id);
+      if (!fresh && account->second!=s.account_id) return false;
+      if (!route.fill_budget) route.fill_budget=n*p.strategy.lots;
+      const auto fills=route.fill_budget;
+      if (fills<p.strategy.lots || p.correction_capacity>(SIZE_MAX-fills)/n/2 ||
+          n>(SIZE_MAX-fills-n*p.correction_capacity)/8) return false;
+      auto [g,added]=groups.emplace(Key{s.account_id,s.venue_id,s.instrument_id},inventory_.size());
+      if (added) inventory_.emplace_back();
+      book_.push_back(g->second);
+      inventory_[g->second].lanes.push_back(i);
+    }
+    for (auto& inv:inventory_) {
+      const auto& base=routes_[inv.lanes.front()];
+      std::vector<Scope> others;
+      U total=0,events=0;
+      for (const auto i:inv.lanes) {
+        const auto& p=c.partitions[i];
+        const auto n=orders(p),m=routes_[i].fill_budget+2*n*p.correction_capacity;
+        if (routes_[i].initial!=base.initial || n>SIZE_MAX/retained_-total ||
+            m>SIZE_MAX/retained_-events) return false;
+        total+=n;
+        events+=m;
+        if (i!=inv.lanes.front()) others.push_back(p.scope);
+      }
+      auto risk=std::make_shared<Risk>(base.binding,base.initial,total,events,others);
+      inv.ledger=risk->ledger_;
+      segments_.front()->risks.push_back(risk);
+      for (const auto i:inv.lanes)
+        if (risk->frozen() || !risk->matches(routes_[i].binding)) return false;
+    }
+    return true;
+  }
+public:
+  static std::unique_ptr<CounterRoutesV1> start(Config c,Owner::Permit permit,
+      Owner::Limits limits,std::span<const Funding> funds,const std::filesystem::path& path,
+      std::span<const Route> routes,std::size_t retained=0,
+      std::shared_ptr<ICounterEvidenceV1> evidence={}) try {
+    if (runtime::HotPathIoScopeV1::active() || routes.empty() || routes.size()!=c.partitions.size() ||
+        !limits.segments || retained>limits.segments || permit.scope!=c.group) return {};
+    auto r=std::unique_ptr<CounterRoutesV1>(new CounterRoutesV1);
+    r->retained_=retained ? retained : limits.segments;
+    r->routes_.assign(routes.begin(),routes.end());
+    r->segments_.push_back(std::make_unique<Segment>(c));
+    if (!r->initialize(c,funds) || routes.size()>SIZE_MAX/r->retained_) return {};
+    r->numbers_=std::make_unique<CounterNativeNumbersV1>(routes.size()*r->retained_);
+    r->segments_.reserve(r->retained_);
+    if (!r->sessions(*r->segments_.front())) return {};
+    r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
+    r->owner_=Owner::start(std::move(c),permit,limits,funds,path);
+    if (!r->owner_) return {};
+    if (evidence) {
+      for (const auto& f:funds) r->terms_.emplace(f.account,f);
+      r->capture_=std::make_shared<CounterCaptureV1>(std::move(evidence),permit.day);
+      r->bind(permit.valid_from_ns);
+      if (r->capture_->lost()) return {};
+    }
+    return r;
+  } catch (...) { return {}; }
+
+  bool evidence_lost() const { return capture_ && capture_->lost(); }
+  const Owner& owner() const { return *owner_; }
+  void warm_next(std::size_t index) noexcept {
+    if (std::this_thread::get_id()!=owner_thread_ || index>=routes_.size()) return;
+    owner_->warm_next(index);
+    const auto& adapter=segments_[active_]->adapters[index];
+    if (adapter) adapter->warm_next();
+  }
+  template<class Protocol>
+  ContinuousCounterV1<Protocol>* attach(std::size_t index,U generation=0) {
+    return install<Protocol>(index,generation,nullptr);
+  }
+  // Owner only. A Lease must outlive all local aliases and expire before
+  // controller destruction. Retirement cannot invalidate a leased adapter.
+  class Lease {
+    friend class CounterRoutesV1;
+    std::shared_ptr<const int> pin_;
+  };
+  template<class Protocol>
+  ContinuousCounterV1<Protocol>* borrow(Lease& lease,std::size_t index,U generation=0) {
+    return lease.pin_ ? nullptr : install<Protocol>(index,generation,&lease);
+  }
+private:
+  template<class Protocol>
+  std::unique_ptr<ContinuousCounterV1<Protocol>> build(Segment* s,std::size_t index) const {
+    auto r=routes_[index];
+    const auto& p=s->config.partitions[index];
+    r.binding.scope=p.scope;
+    if (!s->offsets.empty()) r.offset=s->offsets[index];
+    return std::unique_ptr<ContinuousCounterV1<Protocol>>(new ContinuousCounterV1<Protocol>(
+      owner_,std::move(r.binding),s->config.group.generation,orders(p),r.query_rows,
+      r.fill_budget,p.strategy.lots,p.strategy.side,r.offset,s->risks[book_[index]],
+      orders(p)*p.correction_capacity));
+  }
+  template<class Protocol>
+  ContinuousCounterV1<Protocol>* install(std::size_t index,U generation,Lease* lease) {
+    if (std::this_thread::get_id()!=owner_thread_ || index>=routes_.size() || routes_[index].binding.vendor!=Protocol::vendor ||
+        runtime::HotPathIoScopeV1::active()) return nullptr;
+    auto* s=segments_[active_].get();
+    if (generation && generation!=s->config.group.generation) {
+      s=segments_.back().get();
+      if (generation!=s->config.group.generation) return nullptr;
+    }
+    auto& slot=s->adapters[index];
+    if (slot) return nullptr;
+    const auto& p=s->config.partitions[index];
+    auto& spare=s->staged[index];
+    auto* adapter=spare ? dynamic_cast<ContinuousCounterV1<Protocol>*>(spare.get()) : nullptr;
+    if (spare && !adapter) return nullptr;
+    if (!adapter) {
+      auto created=build<Protocol>(s,index);
+      adapter=created.get();
+      spare=std::move(created);
+    }
+    adapter->segment_gate_=&s->gate;
+    adapter->index_=index;
+    adapter->capture_=capture_;
+    adapter->account_stop_=&stops_.at(p.scope.account_id);
+    adapter->shared_ids_=s->ids[index].get();
+    adapter->numbers_=numbers_.get();
+    if (lease) lease->pin_=s->leases;
+    else s->pinned=true;
+    slot=std::move(spare);
+    return adapter;
+  }
+
+public:
+  class Retirement final {
+    friend class CounterRoutesV1;
+    std::unique_ptr<Owner::Retirement> ticket_;
+    std::vector<std::unique_ptr<Segment>> retired_;
+    U first_{};
+  public:
+    // Cold worker. Destroy the ticket on that worker after publication.
+    bool prepare(const MemorySettlementDeliveryV1& receipt,
+                 std::span<const RollingAccountsV1::Mark> marks) {
+      const auto* item=&receipt;
+      return prepare({&item,1},marks);
+    }
+    bool prepare(std::span<const MemorySettlementDeliveryV1* const> items,
+                 std::span<const RollingAccountsV1::Mark> marks) {
+      return ticket_ && items.size()==retired_.size() &&
+          Owner::prepare_retirement(*ticket_,items,marks);
+    }
+  };
+  std::size_t retained() const { return segments_.size(); }
+  std::unique_ptr<Retirement> capture_retirement(U generation) const {
+    // The optional native audit stream has no settlement checkpoint format.
+    // Never emit an unreplayable balance transition into that stream.
+    if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
+        capture_ || !active_) return {};
+    // If a late fill follows a successor fill the owner requires one
+    // contiguous prefix and merges its fills by global execution order.
+    for (std::size_t i=0;i<active_;++i) {
+      if (segments_[i]->pinned) return {};
+      if (segments_[i]->config.group.generation!=generation) continue;
+      auto r=std::make_unique<Retirement>();
+      r->first_=segments_.front()->config.group.generation;
+      r->retired_.resize(i+1);
+      r->ticket_=owner_->capture_retirement(generation);
+      if (!r->ticket_) return {};
+      return r;
+    }
+    return {};
+  }
+  bool publish_retirement(Retirement& r) {
+    const auto count=r.retired_.size();
+    if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
+        !count || count>active_ || !r.ticket_ || r.retired_.front() ||
+        segments_.front()->config.group.generation!=r.first_ ||
+        std::ranges::any_of(stops_,[](const auto& x){return x.second!=0;}) ||
+        std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;})) return false;
+    for (std::size_t i=0;i<count;++i) {
+      const auto& s=*segments_[i];
+      if (s.pinned || s.leases.use_count()!=1 ||
+          std::ranges::any_of(s.adapters,[](const auto& adapter){
+            return adapter && !adapter->settled_route();
+          })) return false;
+    }
+    if (!owner_->publish_retirement(*r.ticket_)) return false;
+    for (std::size_t i=0;i<count;++i) {
+      segments_[i]->gate.bound=false;
+      r.retired_[i]=std::move(segments_[i]);
+    }
+    segments_.erase(segments_.begin(),segments_.begin()+count);
+    active_-=count;
+    return true;
+  }
+  class Prepared final {
+    friend class CounterRoutesV1;
+    std::unique_ptr<Owner::Prepared> owner;
+    std::unique_ptr<Segment> segment;
+    std::weak_ptr<Owner> origin;
+    U from{};
+  };
+  // Cold preparation uses immutable route specifications only. The owner
+  // remains the sole authority for successor identity and activation.
+  std::unique_ptr<Prepared> prepare(const Config& c,Owner::Permit permit,
+                                   const std::filesystem::path& path,
+                                   std::span<const Offset> offsets={}) const {
+    if (runtime::HotPathIoScopeV1::active() || c.partitions.size()!=routes_.size()) return {};
+    auto out=std::make_unique<Prepared>();
+    out->origin=owner_;
+    out->from=permit.valid_from_ns;
+    auto s=std::make_unique<Segment>(c);
+    if (!offsets.empty()) {
+      if (offsets.size()!=routes_.size()) return {};
+      for (std::size_t i=0;i<offsets.size();++i) {
+        const auto prior=routes_[i].offset;
+        if (prior==offsets[i]) continue;
+        // Renew only the date bucket of an already approved explicit close.
+        if (!((prior==Offset::CloseToday && offsets[i]==Offset::CloseYesterday) ||
+              (prior==Offset::CloseYesterday && offsets[i]==Offset::CloseToday)) ||
+            !capabilities(routes_[i].binding.vendor).supports(offsets[i])) return {};
+      }
+      s->offsets.assign(offsets.begin(),offsets.end());
+    }
+    out->owner=Owner::prepare(c,permit,path);
+    if (!out->owner) return {};
+    for (const auto& inv:inventory_) {
+      const auto k=inv.lanes.front();
+      auto binding=routes_[k].binding;
+      binding.scope=c.partitions[k].scope;
+      std::vector<Scope> others;
+      U total=0,events=0;
+      for (auto i:inv.lanes) {
+        const auto& p=c.partitions[i];
+        const auto n=orders(p);
+        if (!n || p.correction_capacity>(SIZE_MAX-routes_[i].fill_budget)/n/2 ||
+            n>SIZE_MAX-total || routes_[i].fill_budget+2*n*p.correction_capacity>SIZE_MAX-events)
+          return {};
+        total+=n;
+        events+=routes_[i].fill_budget+2*n*p.correction_capacity;
+        if (i!=k) others.push_back(p.scope);
+      }
+      auto risk=std::make_shared<Risk>(binding,routes_[k].initial,total,events,others);
+      if (risk->frozen()) return {};
+      s->risks.push_back(std::move(risk));
+    }
+    if (!sessions(*s)) return {};
+    out->segment=std::move(s);
+    return out;
+  }
+  // Empty, disconnected protocol buffers only. A later owner login and
+  // explicit permit are mandatory even when amendment storage was reserved.
+  template<class Protocol>
+  bool stage(Prepared& next,std::size_t index,bool amendments=false) const {
+    if (runtime::HotPathIoScopeV1::active() || next.origin.lock()!=owner_ || !next.segment ||
+        index>=routes_.size() || next.segment->staged[index] ||
+        routes_[index].binding.vendor!=Protocol::vendor) return false;
+    const auto n=orders(next.segment->config.partitions[index]);
+    if (amendments && n>SIZE_MAX/25) return false;
+    auto adapter=build<Protocol>(next.segment.get(),index);
+    if (amendments) adapter->prepare_amendments(n);
+    next.segment->staged[index]=std::move(adapter);
+    return true;
+  }
+  bool arm(Prepared& next) {
+    if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
+        next.origin.lock()!=owner_ || !next.segment || segments_.size()!=active_+1 ||
+        segments_.size()>=retained_ ||
+        std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;}) ||
+        !owner_->arm(*next.owner)) return false;
+    for (std::size_t i=0;i<inventory_.size();++i)
+      next.segment->risks[i]->ledger_=inventory_[i].ledger;
+    segments_[active_]->gate.until=next.from;
+    segments_.push_back(std::move(next.segment));
+    return true;
+  }
+  bool arm(const Config& c,Owner::Permit permit,const std::filesystem::path& path) {
+    if (std::this_thread::get_id()!=owner_thread_ || segments_.size()!=active_+1 ||
+        segments_.size()>=retained_) return false;
+    auto next=prepare(c,permit,path);
+    return next && arm(*next);
+  }
+
+  bool advance(U now) {
+    if (std::this_thread::get_id()!=owner_thread_ ||
+        segments_.size()!=active_+2 || !owner_->advance(now)) return false;
+    segments_[active_]->gate.active=false;
+    auto& s=*segments_[++active_];
+    for (auto& inv:inventory_) {
+      auto& ledger=*inv.ledger;
+      const U day=s.config.partitions[inv.lanes.front()].scope.trading_day;
+      if (day==ledger.day) continue;
+      for (auto& b:ledger.book) {
+        b.yesterday+=b.today;
+        b.frozen_yesterday+=b.frozen_today;
+        b.today=b.frozen_today=0;
+      }
+      ledger.day=day;
+    }
+    s.gate.active=s.gate.bound=true;
+    bind(now);
+    return true;
+  }
+};
+}

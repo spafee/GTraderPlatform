@@ -2140,7 +2140,54 @@ void rollover(const Path& dir) {
   assert(group->submit(latest,108,out)==Step::Submitted && out.plan!=a.plan);
   execution::ExecutionCorrectionV2 reverse{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
       execution::CorrectionKindV2::Reverse,{1,91,7,43,901},{1,90,7,42,702},{}};
+  assert(group->cancel(0,951,108,out)==Step::Refused && out==Fact{});
   assert(group->correct(0,reverse,109)==Step::Corrected);
+  assert(group->correct(0,reverse,109)==Step::Replay);
+  assert(group->cancel(0,951,109,out)==Step::Refused && out==Fact{});
+  // The correction restored the local reservation only. Compare two
+  // independent venue images of this exact original eight-lot order.
+  using Dispatch=CounterDispatchV1;
+  FencedCounterV1 full(p.scope,8,1,16),open(p.scope,8,1,16);
+  const auto prepare=[&](FencedCounterV1& receiver){
+    auto channel=receiver.activate(*receiver.cut(),1,0,1);
+    assert(channel && receiver.try_command(*channel,1,p.scope,a,{100,101,105,10},105)==Dispatch::Applied);
+    return channel;
+  };
+  auto full_link=prepare(full),old_link=prepare(open);
+  assert(full.try_report(p.scope,done)==Dispatch::Applied);
+  const auto refuse=[&](Group::CancelAuthority authority) {
+    out=a;
+    assert(group->protective_cancel(0,951,109,authority,out)==Step::Refused && out==Fact{});
+    assert(!group->balance(0)->cancel_id && !group->balance(latest)->cancel_id);
+  };
+  refuse({full,*full_link,1}); // 8/8, terminal
+  refuse({open,*old_link,1}); // Submit alone cannot prove presence
+  auto partial=done;
+  partial.lots=4;
+  assert(open.try_report(p.scope,partial)==Dispatch::Applied);
+  refuse({open,*full_link,1}); // matching term on a different receiver
+  refuse({open,*old_link,2});
+  assert(open.revoke(*old_link));
+  refuse({open,*old_link,1});
+  auto link=open.activate(*open.cut(),2,1,105);
+  assert(link);
+  refuse({open,*old_link,2}); // no revival even with the new term
+  const Group::CancelAuthority valid{open,*link,2};
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  assert(group->protective_cancel(0,951,109,valid,out)==Step::CancelRequested);
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  assert(out.kind==Kind::CancelRequest && out.plan==a.plan && out.cancel_request_id==951);
+  assert(open.try_command(*link,2,p.scope,out,{},109)==Dispatch::Applied);
+  // The receiver recorded a request. No cancellation receipt arrived.
+  assert(group->protective_cancel(0,951,109,valid,out)==Step::Replay && out==Fact{});
+  assert(group->protective_cancel(0,952,109,valid,out)==Step::Refused && out==Fact{});
+  assert(group->cancel(0,951,109,out)==Step::Replay && out==Fact{});
+  assert(group->balance(0)->cancel_id==951 && !group->balance(0)->cancelled &&
+         !group->balance(latest)->cancel_id && group->active_slot(latest)->index==current->index &&
+         group->active_slot(latest)->generation==current->generation);
+
   assert(group->account_reserved(10)==24 && group->balance(latest)->reserved==8 &&
       !group->active_slot(0) && group->active_count()==2);
   assert(group->quote(0,f.quote(5),109,109)==Step::Observed);
@@ -2166,7 +2213,51 @@ void rollover(const Path& dir) {
   group=Group::reopen(c,dir/"reuse",*seal,dir/"reuse-replay");
   assert(group && group->generation()==generation+1 && group->active_count()==1 &&
       group->active_slot(latest)->index==original->index && group->account_reserved(10)==16);
-  assert(group->finish());
+  assert(group->balance(0)->cancel_id==951 && !group->balance(0)->cancelled &&
+         !group->balance(latest)->cancel_id);
+  assert(group->protective_cancel(0,951,110,valid,out)==Step::Refused && out==Fact{});
+  assert(group->cancel(0,952,110,out)==Step::Refused && out==Fact{} && group->finish());
+}
+
+void protective_fence(const Path& dir) {
+  using Session=ContinuousTradingV1;
+  using Dispatch=CounterDispatchV1;
+  auto c=config();
+  c.partitions.resize(1);
+  c.active_slots=1;
+  auto& p=c.partitions[0];
+  p.strategy.max_sequence=1;
+  Group::Replay::Funding terms{c.group,10,p.reference.currency,10000,100,2};
+  auto owner=Session::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},
+                            {&terms,1},dir/"protective-fence");
+  test::MemoryFixture f;
+  Fact order{},out{};
+  Session::Handle h{};
+  assert(owner && owner->quote(0,f.quote(1),105,105,h)==Step::Reserved);
+  assert(owner->submit(h,106,order)==Step::Submitted);
+  FencedCounterV1 receiver(p.scope,8,1,16);
+  auto live=receiver.activate(*receiver.cut(),1,0,1);
+  assert(live && receiver.try_command(*live,1,p.scope,order,{100,101,105,10},106)==Dispatch::Applied);
+  assert(receiver.try_report(p.scope,{0,Kind::Accepted,order.plan,1,2,701})==Dispatch::Applied);
+  assert(owner->report(h,p.scope,{0,Kind::Fill,order.plan,1,2,702,501,0,8,99},107)==Step::Reported);
+  execution::ExecutionCorrectionV2 reverse{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
+      execution::CorrectionKindV2::Reverse,{1,91,7,43,901},{1,90,7,42,702},{}};
+  assert(owner->correct(h,reverse,108)==Step::Corrected);
+  assert(owner->cancel(h,951,109,out)==Step::Refused && out==Fact{});
+  assert(owner->protective_cancel(h,951,109,{receiver,*live,1},out)==Step::CancelRequested);
+  // A revocation between the local decision and receiver ingress must
+  // still win. No retransmission even if a fresh channel becomes available.
+  assert(receiver.revoke(*live));
+  assert(receiver.try_command(*live,1,p.scope,out,{},110)==Dispatch::Fenced);
+  auto fresh=receiver.activate(*receiver.cut(),2,1,106);
+  assert(fresh && owner->protective_cancel(h,951,111,{receiver,*fresh,2},out)==Step::Replay &&
+         out==Fact{});
+  assert(owner->cancel(h,952,112,out)==Step::Refused && out==Fact{});
+  assert(owner->position(10,7,99)==0 && owner->exposure(10)->held==8);
+  Fact late{0,Kind::Fill,order.plan,1,3,703,502,0,4,99};
+  assert(owner->report(h,p.scope,late,113)==Step::Reported);
+  assert(owner->report(h,p.scope,late,114)==Step::Replay);
+  assert(owner->position(10,7,99)==4 && owner->exposure(10)->held==4);
 }
 
 void rolling(const Path& dir) {
@@ -3313,6 +3404,7 @@ int main(int argc,char** argv) {
   withdrawal(root);
   overlap(root);
   rollover(root);
+  protective_fence(root);
   rolling(root);
   wedged_primary(root);
   restart(root);

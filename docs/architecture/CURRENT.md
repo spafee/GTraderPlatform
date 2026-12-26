@@ -6,12 +6,14 @@
 
 全内存交易和异步持久化已在主干实施。#448–#453 完成路由退役、业务组与容量改造。#465 集成 #454、#455 和 #458–#467，#468 修复跨版本回执顺序。代码基线可从 [be883b1f](https://github.com/spafee/GTraderPlatform/commit/be883b1f) 追溯。#447 只提取仍适用的独立差异。禁止合回旧外发、同步存储门禁或双轨回退。
 
-本轮按 [ADR 0043](ADR-0043-CONTINUOUS-APPLICATION.md) 执行。#469–#472 为离线基线。[控制器](ADR-0042-CONTROLLER.md)、[归档保护](ADR-0041-ARCHIVE-PROTECTION.md)、[跨段交易](ADR-0040-CONTINUOUS-TRADING.md)、[业务对照](RETIREMENT-MATRIX.md)、[结算契约](MEMORY-SETTLEMENT-CONSUMER.md)继续有效。
+交易与结算联合工作按 [ADR 0044](ADR-0044-COUNTER-SETTLEMENT.md) 和 [#482](https://github.com/spafee/GTraderPlatform/issues/482) 接续。#479 负责交易容量与慢核账，#480、#481 负责协议和风险授权，#484 保留管理端市场任务，#486 负责原始通知核账。已纳入联合版本的改动不再整支合入。五柜台十段混合负载与原有单段、改单专项分别验收。
+
+持续应用按 [ADR 0043](ADR-0043-CONTINUOUS-APPLICATION.md) 执行。#469–#472 为离线基线。[控制器](ADR-0042-CONTROLLER.md)、[归档保护](ADR-0041-ARCHIVE-PROTECTION.md)、[跨段交易](ADR-0040-CONTINUOUS-TRADING.md)、[业务对照](RETIREMENT-MATRIX.md)、[结算契约](MEMORY-SETTLEMENT-CONSUMER.md)继续有效。
 
 | 级别 | 本轮工作项 | 主责 |
 | --- | --- | --- |
 | P0 | A1 混合业务及冻结演练，A2 同一绑定多笔在途 | #397 |
-| P0 | A3 跨段交错、全局顺序结转，A4 完整应用独立行情负载 | #397、#398、#396 |
+| P0 | A3 跨段交错、全局顺序结转与[每日结算上场](ADR-0043-CONTINUOUS-APPLICATION.md#每日结算上场)，A4 完整应用独立行情负载 | #397、#398、#396 |
 | P1 | A5 跨段状态重建，A6 未决结算只查询 | #398、#456 |
 | P1/P2 | A7 异步运行监控，A8 交易侧配置和只读消费协议 | #456、#457 |
 | 独立 Linux 任务 | 原 6 资源隔离、7 至少 86400 秒长稳、8 三故障域接管 | #397、#399 |
@@ -70,3 +72,11 @@ flowchart LR
 - 保留业务组和控制器各四轮，另验连续应用十段二十万笔，五次交错，验收命令见 ADR 0043。
 - A 为行情实际发布前，B 为交易处理前，C 为提交成功，D 为模拟柜台接收。全样本 P99 要求 B→C ≤10 µs、A→C ≤50 µs、A→D ≤100 µs。另报排队、计划唤醒、各绑定长尾、资源与积压。不得用回放速度代替接单时延。
 - 开工时从 #337 进入对应任务，核对 main、候选提交、已有工作和缺口。任务重叠时只做未覆盖的部分。交付时附上提交、命令、样本、通过项、失败项、待验项与下一责任单。阻塞时保留原门槛，转做同优先级可独立项。
+
+## 统一柜台接入的离线边界
+
+[柜台接口和业务模型](../interfaces/OFFLINE_COUNTERS_V1.md)由 CTP、境外易盛 TAP、[IBKR](../interfaces/IBKR_V1.md)、[CQG](../interfaces/CQG_V1.md) 与 [FIX 4.4](../interfaces/FIX_44_V1.md) 共用。默认应用继续使用模拟柜台。连续交易桥接消费所有者核准的报撤单命令，平仓另受[市场能力与今昨可平量](../interfaces/COUNTER_MATRIX_V1.md)约束，合约、资金、持仓、委托和成交查询均为只读。合成登录、末页和旧目录均不能恢复发送权。断线后只读重连，原风险预占保留。[多路控制器](../interfaces/COUNTER_ROUTES_V1.md)共用同一所有者和账户额度，可选[柜台归档与回演](../interfaces/COUNTER_AUDIT_V1.md)按业务段逐笔交叉核对。
+
+[多绑定账户核账](../interfaces/COUNTER_CUT_V1.md)要求控制面独立指定同一截止和完整枚举范围。共用账户只核一次资金，持仓按市场合约及多空今昨分别核算。[原子改单](../interfaces/COUNTER_AMEND_V1.md)默认关闭，单独授权后限于原批准价量范围。确认前沿用旧条款，未决不得重发或解冻。
+
+默认回归包含 offline_order_v1、unified_counter_v1。提供对应数据头后分别验收 CTP_offline 和 TAP_offline，检查双订单交错、成交去重、撤余冻结、原会话查询和错误隔离。缺少厂商头文件时不得以公共回归代替厂商协议验证。仍需分别核验账号权限、真实字段与完整查询截止，生产接入另行评审。

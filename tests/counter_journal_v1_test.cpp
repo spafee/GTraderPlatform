@@ -1,0 +1,241 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <gtrader/execution_projection/counter_journal_v1.hpp>
+#include <gtrader/runtime/replay_source_v1.hpp>
+#include <cassert>
+#include <cerrno>
+#include <cstdlib>
+#include <fstream>
+#include <semaphore>
+#include <unistd.h>
+
+namespace {
+using namespace gtrader::execution_projection::counter;
+using namespace gtrader::runtime;
+using namespace std::chrono_literals;
+using Codec=CounterCodecV1;
+using Source=ReplaySourceV1<CounterEventV1,CounterViewV1>;
+using Status=ArchiveStatusV1;
+using Path=std::filesystem::path;
+constexpr ReplayManifestV1 manifest{{1,99,7,11},Codec::domain,Codec::schema,1,2,3,4,5};
+constexpr CounterViewV1 view{1,2,3,4,5,6,7,-8,{9,10,1,2,13},{14,15,3,4,18}};
+
+CounterEventV1 notice(char suffix) {
+  CounterEventV1 e{CounterActionV1::OrderNotice,CounterOriginV1::Push,
+      {1,10,7,99,31,90,7,42,20241128,300,20,3,7},Vendor::Fix,
+      7,8,9,902,701,11,12,13,4,100,Side::Buy,Offset::CloseToday,
+      Id("  0001"),Id(std::string(80,'S')),Id(std::string(79,'0')+suffix),'Z',
+      11,10,12,13,14,20241129,90000,100,2,
+      {3,4,5,6,CounterPositionRiskV1::CloseRule::YesterdayFirst},{20,2,22,true,false},
+      U(State::Partial),2,24,25,3,-4,'1','3'};
+  return e;
+}
+
+void codec() {
+  Codec c;
+  const auto e=notice('A');
+  const auto words=c.encode(e,view);
+  CounterEventV1 out{};
+  CounterViewV1 v{};
+  assert(c.decode(words,out,v) && out==e && v==view);
+  assert(!c.decode(std::span{words}.first(words.size()-1),out,v));
+  const auto corrupt=[&](std::size_t at,U value) {
+    auto w=words;
+    w[at]=value;
+    assert(!c.decode(w,out,v) && out==e && v==view);
+  };
+  // Schema 1 offsets. Reject values before narrowing and retain the last
+  // successful decode even when the corruption is near the end.
+  corrupt(0,0);
+  corrupt(1,4);
+  corrupt(15,1ULL<<32);
+  corrupt(26,257);
+  corrupt(27,6);
+  corrupt(28,81);
+  corrupt(29,words[29]|1); // nonzero byte after the declared ID
+  corrupt(29,0);          // embedded NUL
+  corrupt(61,256);
+  corrupt(75,3);
+  corrupt(79,2);
+  corrupt(80,2);
+  corrupt(81,8);
+  corrupt(85,1ULL<<32);
+  corrupt(88,256);
+  auto bad=e;
+  bad.action=CounterActionV1::QueryEvidence;
+  bad.state=U(Query::Trade)+1;
+  assert(!c.decode(c.encode(bad,v),out,v));
+  bad.action=CounterActionV1::Failure;
+  bad.state=0;
+  assert(!c.decode(c.encode(bad,v),out,v));
+}
+
+struct Gate {
+  std::binary_semaphore entered{0},resume{0};
+  bool paused{};
+  static int sync(void* context,int fd) noexcept {
+    auto& g=*static_cast<Gate*>(context);
+    assert(!HotPathIoScopeV1::active());
+    if (!g.paused) {
+      g.paused=true;
+      g.entered.release();
+      assert(g.resume.try_acquire_for(20s));
+    }
+    return ::fsync(fd);
+  }
+};
+
+struct Playback {
+  std::vector<CounterEventV1> observed;
+  bool apply(const EventEnvelopeV1& envelope,const CounterEventV1& e,BusinessClockV1 clock) {
+    if (envelope.correlation_id!=e.order || envelope.causation_id!=U(e.action) ||
+        clock.now_ns()!=(observed.empty() ? 1U : 123U)) return false;
+    observed.push_back(e);
+    return true;
+  }
+  Text compare(const CounterViewV1& expected) const {
+    return expected==view ? Text{} : "view";
+  }
+};
+
+void slow(const Path& path,bool overflow) {
+  Gate gate;
+  CounterJournalV1 journal(manifest,2,path,{&gate,nullptr,Gate::sync});
+  auto a=notice('A'),b=notice('B');
+  CounterEventV1 error{};
+  error.action=CounterActionV1::Failure;
+  error.origin=CounterOriginV1::Push;
+  error.scope=a.scope;
+  error.state=U(gtrader::execution_projection::MemoryRouteKindV1::CancelRequest);
+  error.ticks=-37;
+  assert(journal.append(a,view,0));
+  assert(gate.entered.try_acquire_for(20s));
+  {
+    HotPathIoScopeV1 hot;
+    assert(journal.append(b,view,123));
+    assert(journal.append(error,view,0));
+    assert(journal.finish().status==Status::Forbidden);
+    if (overflow) {
+      assert(!journal.append(a,view,123) && !journal.append(b,view,124));
+      assert(journal.cut().attempted==5 && journal.cut().first_loss==4);
+    }
+  }
+  gate.resume.release();
+  const auto result=journal.finish();
+  const auto& d=journal.diagnostic();
+  assert(!journal.append(a,view,125) && journal.finish().status==result.status);
+  assert(d.confirmed_through==3 && !d.uncertain);
+  if (overflow) {
+    assert(result.status==Status::Loss && !result.seal && d.first.field=="loss");
+    assert(d.missing && d.missing->first==4 && d.missing->last==5);
+    return;
+  }
+  assert(result.status==Status::Sealed && result.seal && !d.first && !d.missing);
+  const auto seal=*result.seal;
+  ArchiveDiagnosticV1 read;
+  const auto source=Source::load(path,seal,Codec{},read);
+  assert(source && source->matches_exact(manifest) && source->records().size()==3);
+  const auto& records=source->records();
+  assert(records[0].input==a && records[1].input==b && records[2].input==error);
+  assert(records[0].input.execution!=records[1].input.execution);
+  for (U n=1;n<=records.size();++n) {
+    const auto& r=records[n-1];
+    assert(r.ordinal==n && r.event.event_id==n && r.event.producer_sequence==n &&
+           r.event.producer_id==manifest.scope.generation && r.expected==view &&
+           r.source_ns==r.owner_ns && r.owner_ns==(n==1 ? 1U : 123U));
+  }
+  auto stale=manifest;
+  ++stale.references;
+  assert(!source->matches_exact(stale));
+  OwnerReplayV1<CounterEventV1,CounterViewV1> replay(manifest,*source);
+  Playback playback;
+  replay.advance(playback,0);
+  assert(playback.observed.size()==1 && playback.observed.front()==a);
+  replay.advance(playback,122);
+  assert(replay.complete() && !replay.difference() && playback.observed.size()==3);
+  assert(playback.observed[1]==b && playback.observed[2]==error);
+
+  // Exchange intact physical frames so their individual checksums still
+  // pass. A shortened archive is a different, precisely located failure.
+  std::string first(seal.file.length/3,'\0'),second(first);
+  const auto rewrite=[&](const auto& x,const auto& y) {
+    std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+    assert(file.write(x.data(),x.size()).write(y.data(),y.size()));
+  };
+  {
+    std::ifstream file(path,std::ios::binary);
+    assert(file.read(first.data(),first.size()).read(second.data(),second.size()));
+  }
+  rewrite(second,first);
+  assert(!Source::load(path,seal,Codec{},read));
+  assert(read.first.ordinal==1 && read.first.field=="ordinal" && !read.missing);
+  rewrite(first,second);
+  assert(Source::load(path,seal,Codec{}));
+  std::filesystem::resize_file(path,seal.file.length-1);
+  assert(!Source::load(path,seal,Codec{},read));
+  assert(read.first.field=="coverage" && read.missing &&
+         read.missing->first==3 && read.missing->last==3);
+}
+
+struct Fault {
+  bool partial;
+  unsigned calls{};
+  static ssize_t write(void* context,int fd,const std::uint8_t* p,std::size_t n) noexcept {
+    auto& f=*static_cast<Fault*>(context);
+    assert(!HotPathIoScopeV1::active());
+    if (++f.calls==1 && f.partial) return ::write(fd,p,std::min<std::size_t>(n,9));
+    errno=f.partial ? EIO : ENOSPC;
+    return -1;
+  }
+};
+
+void write_failure(const Path& path,bool partial) {
+  Fault f{partial};
+  CounterJournalV1 journal(manifest,1,path,{&f,Fault::write,nullptr});
+  assert(journal.append(notice('A'),view,10));
+  const auto result=journal.finish();
+  const auto& d=journal.diagnostic();
+  assert(result.status==Status::Unknown && !result.seal && !d.confirmed_through);
+  assert(d.uncertain && d.uncertain->first==1 && d.uncertain->last==1 && !d.missing);
+  assert(f.calls==(partial ? 2U : 1U) && std::filesystem::file_size(path)==(partial ? 9U : 0U));
+}
+
+void invalid(const Path& path,bool regression) {
+  CounterJournalV1 journal(manifest,4,path);
+  auto event=notice('A');
+  assert(journal.append(event,view,12));
+  if (!regression) event.action=CounterActionV1(99);
+  assert(!journal.append(event,view,regression ? 11 : 12));
+  assert(!journal.append(notice('B'),view,13));
+  auto result=journal.finish();
+  assert(!result.seal && result.status==Status::Invalid);
+  auto first=journal.diagnostic().first;
+  assert(first.ordinal==2 && first.field==(regression ? "owner_ns" : "payload"));
+}
+
+void wrong_thread(const Path& path) {
+  CounterJournalV1 journal(manifest,2,path);
+  assert(journal.append(notice('A'),view,12));
+  std::thread other([&] { assert(!journal.append(notice('B'),view,13)); });
+  other.join();
+  assert(journal.cut().first_loss && journal.cut().attempted==1);
+  auto result=journal.finish();
+  assert(!result.seal && result.status==Status::Loss);
+}
+}
+
+int main() {
+  char tmp[]="/tmp/counter-journal-XXXXXX";
+  assert(mkdtemp(tmp));
+  const Path root(tmp);
+  codec();
+  slow(root/"slow",false);
+  slow(root/"overflow",true);
+  write_failure(root/"short",true);
+  write_failure(root/"full",false);
+  invalid(root/"clock",true);
+  invalid(root/"enum",false);
+  wrong_thread(root/"wrong-owner");
+  std::filesystem::remove_all(root);
+}

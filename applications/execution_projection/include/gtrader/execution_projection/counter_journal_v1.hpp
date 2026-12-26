@@ -1,0 +1,185 @@
+#pragma once
+
+#include <gtrader/execution_projection/counter_evidence_v1.hpp>
+#include <gtrader/runtime/owner_archive_v1.hpp>
+#include <bit>
+#include <utility>
+
+namespace gtrader::execution_projection::counter {
+
+// GOA1 supplies the framing and checksums. These words describe only the
+// counter boundary. IDs carry an explicit length and ten big-endian words.
+struct CounterCodecV1 {
+  static constexpr U domain=0x434a5631,schema=1;
+  static constexpr std::size_t width=28+3*11+24+4+18;
+  using Words=std::array<U,width>;
+  using Risk=CounterPositionRiskV1;
+
+  static bool valid(const CounterEventV1& e) noexcept {
+    return e.action>=CounterActionV1::Bind && e.action<=CounterActionV1::AmendNotice &&
+        (e.action!=CounterActionV1::AmendNotice || e.state<=U(AmendState::Rejected)) &&
+        e.origin>=CounterOriginV1::Owner && e.origin<=CounterOriginV1::Query &&
+        U(e.vendor)<=U(Vendor::Fix) && U(e.offset)<=U(Offset::Net) &&
+        (e.side==Side{} || e.side==Side::Buy || e.side==Side::Sell) &&
+        U(e.initial.close_rule)<=U(Risk::CloseRule::TodayFirst) &&
+        (e.action!=CounterActionV1::OrderNotice || e.state<=U(State::CancelPending)) &&
+        (e.action!=CounterActionV1::QueryEvidence || e.state<=U(Query::Trade)) &&
+        (e.action!=CounterActionV1::Failure || e.state==U(MemoryRouteKindV1::Submit) ||
+          e.state==U(MemoryRouteKindV1::CancelRequest));
+  }
+
+  Words encode(const CounterEventV1& e,const CounterViewV1& v) const noexcept {
+    Words words{};
+    auto at=words.begin();
+    const auto put=[&](auto... values) { ((*at++=U(values)),...); };
+    const auto& s=e.scope;
+    put(e.action,e.origin,s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
+        s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,s.feed_partition,
+        s.feed_epoch,e.vendor,e.segment,e.route,e.connection,e.order,e.event,e.sequence,e.target,
+        e.cancel,e.lots,std::bit_cast<U>(e.ticks),e.side,e.offset);
+    for (auto bytes:{e.reference.view(),e.system.view(),e.execution.view()}) {
+      put(bytes.size());
+      for (std::size_t i=0;i<bytes.size();++i)
+        at[i/8]|=U(static_cast<unsigned char>(bytes[i]))<<(56-8*(i%8));
+      at+=10;
+    }
+    const auto& i=e.initial;
+    const auto& f=e.finality;
+    put(static_cast<unsigned char>(e.server),e.revision,e.predecessor,e.correction,e.producer,
+        e.epoch,e.day,e.opening,e.margin,e.fee,i.long_today,i.long_yesterday,i.short_today,
+        i.short_yesterday,i.close_rule,f.last_event,f.filled,f.cut,f.absent,f.late_window_closed,
+        e.state,e.cumulative,e.request,e.published,
+        std::bit_cast<std::uint32_t>(e.front),std::bit_cast<std::uint32_t>(e.session),
+        static_cast<unsigned char>(e.native_state),static_cast<unsigned char>(e.native_submit));
+    put(v.held,v.filled,v.commission,v.used_margin,v.frozen_margin,v.frozen_fees,
+        v.available,std::bit_cast<U>(v.position));
+    for (const auto& b:{v.longs,v.shorts})
+      put(b.today,b.yesterday,b.frozen_today,b.frozen_yesterday,b.pending_open);
+    return words;
+  }
+
+  bool decode(std::span<const U> words,CounterEventV1& event,CounterViewV1& view) const noexcept {
+    if (words.size()!=width) return false;
+    auto at=words.begin();
+    const auto get=[&] { return *at++; };
+    CounterEventV1 e{};
+    e.action=CounterActionV1(get());
+    e.origin=CounterOriginV1(get());
+    e.scope={get(),get(),get(),get(),get(),get(),get(),get(),get(),get(),get(),get(),get()};
+    const auto vendor=get();
+    if (vendor>U(Vendor::Fix)) return false;
+    e.vendor=Vendor(vendor);
+    const auto take=[&](auto&... fields) { ((fields=get()),...); };
+    take(e.segment,e.route,e.connection,e.order,e.event,e.sequence,e.target,e.cancel,e.lots);
+    e.ticks=std::bit_cast<Amount>(get());
+    const auto side=get(),offset=get();
+    if (side>U(Side::Sell) || offset>U(Offset::Net)) return false;
+    e.side=Side(side);
+    e.offset=Offset(offset);
+    for (auto* id:{&e.reference,&e.system,&e.execution}) {
+      const auto length=get();
+      std::array<char,80> bytes{};
+      if (length>bytes.size()) return false;
+      for (std::size_t i=0;i<bytes.size();++i) {
+        auto byte=static_cast<unsigned char>(at[i/8]>>(56-8*(i%8)));
+        if ((i<length)!=(byte!=0)) return false;
+        bytes[i]=std::bit_cast<char>(byte);
+      }
+      at+=10;
+      *id=Id(Text(bytes.data(),length));
+    }
+    const auto server=get();
+    if (server>255) return false;
+    e.server=std::bit_cast<char>(static_cast<unsigned char>(server));
+    auto& i=e.initial;
+    take(e.revision,e.predecessor,e.correction,e.producer,e.epoch,e.day,e.opening,e.margin,e.fee,
+         i.long_today,i.long_yesterday,i.short_today,i.short_yesterday);
+    const auto rule=get();
+    if (rule>U(Risk::CloseRule::TodayFirst)) return false;
+    i.close_rule=Risk::CloseRule(rule);
+    auto& f=e.finality;
+    take(f.last_event,f.filled,f.cut);
+    const auto absent=get(),closed=get();
+    if (absent>1 || closed>1) return false;
+    f.absent=absent;
+    f.late_window_closed=closed;
+    take(e.state,e.cumulative,e.request,e.published);
+    const auto front=get(),session=get(),state=get(),submit=get();
+    if (front>UINT32_MAX || session>UINT32_MAX || state>255 || submit>255) return false;
+    e.front=std::bit_cast<int>(std::uint32_t(front));
+    e.session=std::bit_cast<int>(std::uint32_t(session));
+    e.native_state=std::bit_cast<char>(static_cast<unsigned char>(state));
+    e.native_submit=std::bit_cast<char>(static_cast<unsigned char>(submit));
+    if (!valid(e)) return false;
+    CounterViewV1 v{};
+    take(v.held,v.filled,v.commission,v.used_margin,v.frozen_margin,v.frozen_fees,v.available);
+    v.position=std::bit_cast<Amount>(get());
+    for (auto* b:{&v.longs,&v.shorts})
+      take(b->today,b->yesterday,b->frozen_today,b->frozen_yesterday,b->pending_open);
+    if (at!=words.end()) return false;
+    event=e;
+    view=v;
+    return true;
+  }
+};
+
+// Single producer. Only the background thread calls the archive writer.
+// Finish and destroy on the cold path after the last owner callback.
+class CounterJournalV1 final:public ICounterEvidenceV1 {
+  runtime::OwnerRecorderV1<CounterEventV1,CounterViewV1> recorder_;
+  std::atomic<bool> stopped_{false};
+  runtime::ArchiveDiagnosticV1 pending_,diagnostic_;
+  runtime::ArchiveResultV1 result_;
+  std::thread writer_;
+  U last_{1};
+  bool rejected_{};
+
+  void stop() {
+    stopped_.store(true,std::memory_order_release);
+    if (writer_.joinable()) {
+      writer_.join();
+      diagnostic_=pending_;
+    }
+  }
+public:
+  CounterJournalV1(runtime::ReplayManifestV1 manifest,std::size_t capacity,
+                   std::filesystem::path path,runtime::JournalCommitIoV1 io={})
+      :recorder_(manifest.scope,capacity) {
+    if (runtime::HotPathIoScopeV1::active() || !manifest.valid() || !capacity ||
+        manifest.domain!=CounterCodecV1::domain || manifest.schema!=CounterCodecV1::schema ||
+        path.empty()) {
+      stopped_.store(true);
+      return;
+    }
+    writer_=std::thread([this,manifest,path=std::move(path),io] {
+      result_=runtime::archive_owner_v1(path,manifest,recorder_,stopped_,CounterCodecV1{},io,pending_);
+    });
+  }
+  ~CounterJournalV1() override { stop(); }
+
+  bool append(const CounterEventV1& e,const CounterViewV1& v,U now) noexcept override {
+    if (stopped_.load(std::memory_order_acquire)) return false;
+    // The recorder latches cross-thread writes without touching its owner cursor.
+    if (!recorder_.on_owner_thread()) return recorder_.record({},0,0,e,v);
+    if (rejected_) return false;
+    const auto s=recorder_.scope();
+    const U n=recorder_.cut().attempted+1;
+    const runtime::EventEnvelopeV1 envelope{n,s.tenant,s.partition,s.generation,n,e.order,U(e.action)};
+    if (!now) now=last_;
+    // Keep the offending row in the attempted stream. The runtime rejects
+    // it before writing and cannot seal a seemingly successful shorter run.
+    rejected_=now<last_ || !CounterCodecV1::valid(e);
+    last_=now;
+    return recorder_.record(envelope,now,now,e,v) && !rejected_;
+  }
+
+  [[nodiscard]] runtime::ArchiveResultV1 finish() {
+    if (runtime::HotPathIoScopeV1::active()) return {runtime::ArchiveStatusV1::Forbidden};
+    stop();
+    return result_;
+  }
+  // Read the diagnostic only after finish. Inspect cut on owner or after join.
+  [[nodiscard]] const runtime::ArchiveDiagnosticV1& diagnostic() const noexcept { return diagnostic_; }
+  [[nodiscard]] runtime::ReplayCutV1 cut() const noexcept { return recorder_.cut(); }
+};
+}

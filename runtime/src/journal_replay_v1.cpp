@@ -40,17 +40,31 @@ void JournalCrc32V1::update(std::span<const std::uint8_t> bytes) noexcept {
   for (const auto byte:bytes) running_=__crc32b(running_,byte);
 #else
   static constexpr auto table=[] {
-    std::array<std::uint32_t,256> entries{};
-    for (std::uint32_t i=0;i<entries.size();++i) {
+    std::array<std::array<std::uint32_t,256>,8> entries{};
+    for (std::uint32_t i=0;i<256;++i) {
       auto crc=i;
       for (int bit=0;bit<8;++bit)
         crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
-      entries[i]=crc;
+      entries[0][i]=crc;
     }
+    for (std::size_t k=1;k<entries.size();++k)
+      for (std::size_t i=0;i<256;++i) {
+        const auto prior=entries[k-1][i];
+        entries[k][i]=(prior>>8U)^entries[0][prior&0xffU];
+      }
     return entries;
   }();
+  // Slicing-by-8, with explicit byte order for unaligned inputs on either
+  // endian. Slice k includes the contribution of k trailing zero bytes.
+  while (bytes.size()>=8) {
+    const auto c=running_;
+    running_=table[7][(c^bytes[0])&255U]^table[6][((c>>8U)^bytes[1])&255U]^
+             table[5][((c>>16U)^bytes[2])&255U]^table[4][(c>>24U)^bytes[3]]^
+             table[3][bytes[4]]^table[2][bytes[5]]^table[1][bytes[6]]^table[0][bytes[7]];
+    bytes=bytes.subspan(8);
+  }
   for (const auto byte:bytes)
-    running_=(running_>>8U)^table[(running_^byte)&0xffU];
+    running_=(running_>>8U)^table[0][(running_^byte)&0xffU];
 #endif
 }
 

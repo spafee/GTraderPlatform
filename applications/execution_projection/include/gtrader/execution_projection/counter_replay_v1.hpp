@@ -1,0 +1,557 @@
+#pragma once
+
+#include <gtrader/execution_projection/counter_evidence_v1.hpp>
+#include <gtrader/runtime/replay_snapshot_v1.hpp>
+#include <map>
+#include <set>
+#include <string>
+#include <tuple>
+
+namespace gtrader::execution_projection::counter {
+
+// Cold comparison only. No owner, gateway, permission, ticket issuer or
+// callback is retained. The expected view is visible only to compare().
+class CounterReplayV1 final {
+  using Action=CounterActionV1;
+  using Origin=CounterOriginV1;
+  using Event=CounterEventV1;
+  using Risk=CounterPositionRiskV1;
+  using Rule=Risk::CloseRule;
+  using Key=std::array<U,2>;
+  using Triple=std::array<U,3>;
+  using NativeState=gtrader::execution_projection::counter::State;
+  using NoticeKey=std::tuple<U,U,std::string>; // segment, bound route, native id
+  struct Wallet {
+    U opening{},margin{},fee{},admitted{},filled{};
+    bool operator==(const Wallet&) const=default;
+  };
+  struct Contract {
+    Risk::Initial initial{};
+    Risk::Buckets longs{},shorts{};
+    U buys{},sells{};
+    bool operator==(const Contract&) const=default;
+  };
+  struct Stream {
+    Scope scope{};
+    Vendor vendor{};
+    U producer{},epoch{},reports{},last_event{},changes{},connection{};
+    bool disconnected{};
+    bool operator==(const Stream&) const=default;
+  };
+  struct OrderNotices {
+    Id system;
+    char server{};
+    int front{},session{};
+    U highest{},cancelled_at{};
+    bool seen{},accepted{},rejected{},cancelled{};
+    bool operator==(const OrderNotices&) const=default;
+  };
+  struct TradeNotices {
+    Id reference,system;
+    char server{};
+    Side side{};
+    Offset offset{};
+    U lots{},cumulative{};
+    Amount ticks{};
+    U deliveries{};
+    bool booked{};
+    bool operator==(const TradeNotices&) const=default;
+  };
+  struct Order {
+    U route{},day{},lots{},today{},filled{},protected_end{},notional_ticks{};
+    U last_event{},last_sequence{},cancel{},highest{},cancelled_at{};
+    Id live_reference,pending_reference,native_system;
+    U live_lots{},amend_revision{1},pending_amend{},pending_lots{};
+    Amount live_limit{},pending_limit{};
+    bool uncertain{},amend_allowed{},amend_seen{};
+    OrderNotices raw{};
+    Side side{};
+    Offset offset{};
+    Amount limit{};
+    Id reference,system;
+    char server{};
+    bool prior_first{},rejected{},cancelled{},was_full{};
+    Risk::Finality proof{};
+    bool operator==(const Order&) const=default;
+  };
+  struct Fill {
+    U order{};
+    Id execution;
+    U original{},effective{},revision{};
+    Amount price{},effective_price{},limit{};
+    bool operator==(const Fill&) const=default;
+  };
+
+public:
+  // All keys are logical identities. In particular, the same external
+  // reference in a different session cannot consume a prior reservation.
+  struct State {
+    U day{},segment{};
+    CounterViewV1 view{};
+    std::map<U,Wallet> accounts;
+    std::map<Triple,Contract> contracts;
+    std::map<Key,Stream> routes;
+    std::map<Key,Order> orders;
+    std::map<Triple,Fill> fills;
+    std::set<Key> commands,events;
+    std::set<std::tuple<U,Vendor,U,U,U>> actions;
+    std::map<std::tuple<U,Vendor,U,U,std::string>,U> execution_routes;
+    std::set<Triple> change_events;
+    std::set<std::array<U,4>> corrections;
+    std::map<NoticeKey,U> references;
+    std::map<NoticeKey,TradeNotices> trades;
+    std::map<NoticeKey,std::pair<U,U>> reports;
+    bool unresolved{};
+    std::set<U> unresolved_accounts;
+    void mark_unresolved(U account) {
+      unresolved=true;
+      unresolved_accounts.insert(account);
+    }
+    bool unresolved_for(U account) const {
+      return account ? unresolved_accounts.contains(account) : unresolved;
+    }
+    std::set<std::array<U,4>> sources;
+    std::set<std::tuple<U,Vendor,U,U,Action,char,std::string>> native;
+    // Delayed trades and cumulative statuses may precede the booking.
+    // Verify the completed cut, never require adjacency of the two rows.
+    bool notices_matched(U account=0) const {
+      if (unresolved_for(account)) return false;
+      for (const auto& [key,t]:trades) {
+        if (account && routes.at({std::get<0>(key),std::get<1>(key)}).scope.account_id!=account)
+          continue;
+        if (!t.booked || !t.deliveries) return false;
+      }
+      for (const auto& [key,o]:orders) {
+        if (!o.reference || (account && routes.at({key[0],o.route}).scope.account_id!=account)) continue;
+        const auto& n=o.raw;
+        if (o.pending_amend || !n.seen || (!n.accepted && !n.rejected) || n.rejected!=o.rejected ||
+            n.accepted==o.rejected || n.system!=o.system || n.server!=o.server ||
+            n.highest>o.highest || n.cancelled!=o.cancelled || n.cancelled_at!=o.cancelled_at ||
+            (o.cancel && !o.cancelled && !o.was_full && !o.rejected)) return false;
+      }
+      return true;
+    }
+    bool operator==(const State&) const=default;
+  };
+
+private:
+  State state_;
+  static Triple instrument(const Scope& s) { return {s.account_id,s.venue_id,s.instrument_id}; }
+  static bool valid(const Risk::Buckets& b) {
+    return b.frozen_today<=b.today && b.frozen_yesterday<=b.yesterday &&
+        b.today<=UINT64_MAX-b.yesterday && b.pending_open<=UINT64_MAX-b.today-b.yesterday;
+  }
+  static void rollover(Risk::Buckets& b) {
+    b.yesterday+=b.today;
+    b.frozen_yesterday+=b.frozen_today;
+    b.today=b.frozen_today=0;
+  }
+  bool bind(const Event& e) {
+    const auto& s=e.scope;
+    const auto& n=e.initial;
+    if (e.origin!=Origin::Owner || e.segment<state_.segment || e.day<state_.day ||
+        (e.segment==state_.segment && e.day!=state_.day) || e.day!=s.trading_day ||
+        e.day>99991231 || !contracts::TradingDayV1{1,1,std::uint32_t(e.day)}.valid() ||
+        !s.account_id || !s.venue_id || !s.instrument_id || !s.venue_session_id || !s.book_id ||
+        !s.producer_id || !s.partition_key || !s.epoch || !s.feed_id || !s.feed_epoch ||
+        !s.feed_partition || !e.margin || e.vendor>Vendor::Fix || !e.producer || !e.epoch ||
+        !state_.sources.insert({e.segment,s.producer_id,s.partition_key,s.epoch}).second ||
+        !state_.sources.insert({e.segment,e.producer,s.partition_key,e.epoch}).second ||
+        (n.close_rule!=Rule::Explicit && n.close_rule!=Rule::TodayFirst &&
+         n.close_rule!=Rule::YesterdayFirst)) return false;
+    if (e.day!=state_.day) {
+      for (auto& [key,c]:state_.contracts) {
+        rollover(c.longs);
+        rollover(c.shorts);
+      }
+      state_.day=e.day;
+    }
+    state_.segment=e.segment;
+    auto& w=state_.accounts.try_emplace(s.account_id,Wallet{e.opening,e.margin,e.fee}).first->second;
+    auto& c=state_.contracts.try_emplace(instrument(s),Contract{
+        n,{n.long_today,n.long_yesterday},{n.short_today,n.short_yesterday}}).first->second;
+    return w.opening==e.opening && w.margin==e.margin && w.fee==e.fee &&
+        c.initial==n && valid(c.longs) && valid(c.shorts) &&
+        state_.routes.emplace(Key{e.segment,e.route},Stream{s,e.vendor,e.producer,e.epoch}).second;
+  }
+
+  // Protect a prefix of the original reservation. A proved release removes
+  // just its suffix. Fills occupy the start of the still-protected prefix.
+  struct Split { U today,prior; };
+  Split split(const Order& o,U prefix) const {
+    if (o.day!=state_.day) return {0,prefix};
+    const U today=o.prior_first ? prefix-std::min(prefix,o.lots-o.today) : std::min(prefix,o.today);
+    return {today,prefix-today};
+  }
+  static bool adjust(U& total,U before,U after) {
+    if (before>after) {
+      if (total<before-after) return false;
+      total-=before-after;
+    } else {
+      if (total>UINT64_MAX-(after-before)) return false;
+      total+=after-before;
+    }
+    return true;
+  }
+  static Risk::Buckets& buckets(Contract& c,const Order& o) {
+    return (o.side==Side::Buy)==(o.offset==Offset::Open) ? c.longs : c.shorts;
+  }
+  bool update(const Event& e,Order& o,U filled,U end) {
+    if (filled>end || end>o.lots) return false;
+    auto& c=state_.contracts.at(instrument(e.scope));
+    auto& w=state_.accounts.at(e.scope.account_id);
+    auto& b=buckets(c,o);
+    auto old=split(o,o.filled),next=split(o,filled);
+    if (o.offset==Offset::Open) {
+      if (!adjust(b.today,old.today,next.today) || !adjust(b.yesterday,old.prior,next.prior) ||
+          !adjust(b.pending_open,o.protected_end-o.filled,end-filled)) return false;
+    } else {
+      auto from=split(o,o.protected_end),to=split(o,end);
+      if (!adjust(b.today,next.today,old.today) || !adjust(b.yesterday,next.prior,old.prior) ||
+          !adjust(b.frozen_today,from.today-old.today,to.today-next.today) ||
+          !adjust(b.frozen_yesterday,from.prior-old.prior,to.prior-next.prior)) return false;
+    }
+    if (!valid(b) || !adjust(w.filled,o.filled,filled) || w.filled>w.admitted ||
+        !adjust(o.side==Side::Buy ? c.buys : c.sells,o.filled,filled)) return false;
+    o.highest=std::max(o.highest,filled);
+    o.filled=filled;
+    o.protected_end=end;
+    o.was_full|=o.live_lots && filled==o.live_lots;
+    return true;
+  }
+  bool reserve(const Event& e) {
+    if (e.segment!=state_.segment || e.origin!=Origin::Owner || !e.lots || e.lots>INT32_MAX ||
+        (e.side!=Side::Buy && e.side!=Side::Sell) || !capabilities(e.vendor).supports(e.offset))
+      return false;
+    auto& w=state_.accounts.at(e.scope.account_id);
+    if (!adjust(w.admitted,0,e.lots) || w.admitted>w.opening/w.margin ||
+        (w.fee && w.admitted>(w.opening-w.admitted*w.margin)/w.fee)) return false;
+    auto [it,inserted]=state_.orders.try_emplace(Key{e.segment,e.order});
+    if (!inserted) return false;
+    auto& o=it->second;
+    o.route=e.route;
+    o.day=e.day;
+    o.side=e.side;
+    o.offset=e.offset;
+    o.lots=e.lots;
+    o.today=e.offset==Offset::CloseYesterday ? 0 : e.lots;
+    if (e.offset==Offset::Close) {
+      auto& c=state_.contracts.at(instrument(e.scope));
+      const auto& b=buckets(c,o);
+      if (c.initial.close_rule==Rule::Explicit) return false;
+      o.prior_first=c.initial.close_rule==Rule::YesterdayFirst;
+      o.today=o.prior_first ? e.lots-std::min(e.lots,b.available_yesterday())
+                            : std::min(e.lots,b.available_today());
+    }
+    return update(e,o,0,e.lots);
+  }
+  bool claim(const Event& e,Action kind,const Id& id,char server=0) {
+    return id && state_.native.emplace(e.segment,e.vendor,e.scope.account_id,
+        e.scope.venue_session_id,kind,server,id.view()).second;
+  }
+  bool trade(const Event& e,Order& o,Fill& f) {
+    if (f.effective>o.filled || e.lots>o.live_lots-(o.filled-f.effective) ||
+        (e.lots ? !contracts::within_positive_limit_v1(o.side,f.limit,e.ticks) ||
+                   e.lots>UINT64_MAX/U(e.ticks) : e.ticks!=0)) return false;
+    auto filled=o.filled-f.effective+e.lots;
+    if (!adjust(o.notional_ticks,f.effective*U(f.effective_price),e.lots*U(e.ticks)) ||
+        !update(e,o,filled,std::max(o.protected_end,filled))) return false;
+    f.effective=e.lots;
+    f.effective_price=e.ticks;
+    f.revision=e.revision;
+    o.last_event=e.event;
+    return true;
+  }
+  bool correct(const Event& e,Order& o,Stream& stream) {
+    auto it=state_.fills.find({e.segment,e.route,e.target});
+    if (it==state_.fills.end() || it->second.order!=e.order || it->second.execution!=e.execution ||
+        !e.correction || !e.producer || !e.epoch || !e.event || !e.revision ||
+        e.predecessor!=it->second.revision || e.revision!=e.predecessor+1 ||
+        e.sequence!=stream.changes+1 ||
+        !state_.corrections.insert({e.segment,e.scope.venue_id,e.scope.venue_session_id,e.correction}).second ||
+        !state_.change_events.insert({e.segment,e.route,e.event}).second) return false;
+    ++stream.changes;
+    return stream.producer==e.producer && stream.epoch==e.epoch && trade(e,o,it->second);
+  }
+  // A notice can be duplicated after a correction. Compare it against the
+  // first unmodified booking, never against the later effective economics.
+  bool execution_route(const Event& e) {
+    if (e.vendor!=Vendor::Fix || !e.execution) return true;
+    auto key=std::tuple{e.segment,e.vendor,e.scope.account_id,e.scope.venue_session_id,
+                        std::string(e.execution.view())};
+    return state_.execution_routes.try_emplace(key,e.route).first->second==e.route;
+  }
+  bool unique_action(const Event& e,U id) {
+    return state_.actions.emplace(e.segment,e.vendor,e.scope.account_id,e.scope.venue_session_id,id).second;
+  }
+  bool trade_notice(const Event& e,U cumulative) {
+    if (!execution_route(e)) return false;
+    if (!e.system || !e.execution || (!e.reference && e.vendor!=Vendor::Tap)) return false;
+    NoticeKey key{e.segment,e.route,e.execution.view()};
+    if (state_.reports.contains(key)) return false;
+    auto [it,first]=state_.trades.try_emplace(key,TradeNotices{
+        e.reference,e.system,e.server,e.side,e.offset,e.lots,cumulative,e.ticks});
+    auto& t=it->second;
+    if (!first && (t.system!=e.system || t.server!=e.server || t.side!=e.side ||
+        t.offset!=e.offset || t.lots!=e.lots || t.ticks!=e.ticks ||
+        (t.reference && e.reference && t.reference!=e.reference) ||
+        t.cumulative!=cumulative)) return false;
+    if (!t.reference) t.reference=e.reference;
+    if (e.action==Action::Fill) return !std::exchange(t.booked,true);
+    ++t.deliveries;
+    return true;
+  }
+  bool order_notice(const Event& e) {
+    if (!execution_route(e)) return false;
+    auto it=state_.references.find(NoticeKey{e.segment,e.route,e.reference.view()});
+    if (it==state_.references.end()) return false;
+    auto& o=state_.orders.at({e.segment,it->second});
+    auto& n=o.raw;
+    if (e.reference!=o.live_reference || e.side!=o.side || e.offset!=o.offset || e.lots!=o.live_lots || e.ticks!=o.live_limit ||
+        e.cumulative>o.live_lots || (e.cancel && e.cancel!=o.cancel) ||
+        (n.system && (n.system!=e.system || n.server!=e.server)) ||
+        (n.seen && (n.front!=e.front || n.session!=e.session))) return false;
+    if (e.execution) {
+      // FIX status and trade reports share one ExecID namespace.
+      NoticeKey key{e.segment,e.route,e.execution.view()};
+      const auto identity=std::pair{it->second,e.state};
+      if (state_.trades.contains(key) || state_.reports.try_emplace(key,identity).first->second!=identity)
+        return false;
+    }
+    n.seen=true;
+    n.system=e.system;
+    n.server=e.server;
+    n.front=e.front;
+    n.session=e.session;
+    n.highest=std::max(n.highest,e.cumulative);
+    switch (NativeState(e.state)) {
+      case NativeState::Pending: return !e.cumulative;
+      case NativeState::Working: n.accepted=true; return e.system && !e.cumulative;
+      case NativeState::Rejected: n.rejected=true; return !e.cumulative;
+      case NativeState::Partial: return e.system && e.cumulative && e.cumulative<o.live_lots;
+      case NativeState::Filled: return e.system && e.cumulative==o.live_lots;
+      case NativeState::CancelPending: return e.system && o.cancel && e.cumulative<o.live_lots;
+      case NativeState::Cancelled:
+        if (n.cancelled && n.cancelled_at!=e.cumulative) return false;
+        n.cancelled=true;
+        n.cancelled_at=e.cumulative;
+        return e.system && o.cancel && e.cumulative<o.live_lots;
+      default: return false;
+    }
+  }
+  bool report(const Event& e,Order& o,Stream& stream) {
+    if (!o.reference || o.live_reference!=e.reference || !e.event || e.sequence!=stream.reports+2 ||
+        (stream.reports && e.event!=stream.last_event+1) ||
+        !state_.events.insert({e.segment,e.event}).second) return false;
+    ++stream.reports;
+    stream.last_event=o.last_event=e.event;
+    o.last_sequence=e.sequence;
+    if (e.action==Action::Accepted || e.action==Action::Rejected) {
+      if (o.system || o.rejected || (e.action==Action::Accepted && !e.system) ||
+          (e.system && !claim(e,Action::Accepted,e.system,e.server))) return false;
+      o.system=e.system;
+      o.server=e.server;
+      o.rejected=e.action==Action::Rejected;
+      return true;
+    }
+    if (!o.system || e.system!=o.system || e.server!=o.server || o.rejected || o.proof.cut ||
+        !e.lots || e.lots>o.lots-o.filled) return false;
+    if (e.action==Action::Cancelled) {
+      if (o.cancelled || !o.cancel || e.cancel!=o.cancel || e.lots!=o.lots-o.filled) return false;
+      o.cancelled=true;
+      o.cancelled_at=o.filled;
+      return true;
+    }
+    if (e.action!=Action::Fill || !contracts::within_positive_limit_v1(o.side,o.live_limit,e.ticks) ||
+        e.revision || !claim(e,Action::Fill,e.execution)) return false;
+    auto [it,inserted]=state_.fills.emplace(Triple{e.segment,e.route,e.event},
+                                          Fill{e.order,e.execution,e.lots,0,0,e.ticks,0,o.live_limit});
+    if (!inserted || !trade(e,o,it->second)) return false;
+    if (!trade_notice(e,e.vendor==Vendor::Fix ? o.filled : 0)) state_.mark_unresolved(e.scope.account_id);
+    return true;
+  }
+  bool amend(const Event& e,Order& o) {
+    if (!o.amend_allowed || !o.system || o.rejected || o.cancel || o.proof.cut || !e.request || !e.reference ||
+        e.system!=o.system || e.server!=o.server || e.revision!=o.amend_revision) return false;
+    if (e.action==Action::Amend) {
+      const bool rename=e.vendor==Vendor::Fix || e.vendor==Vendor::Cqg;
+      if (e.origin!=Origin::Owner || e.segment!=state_.segment || !capabilities(e.vendor).amend ||
+          o.was_full || o.pending_amend || e.cumulative!=o.filled || e.lots<=o.filled ||
+          e.lots>o.lots || e.ticks>1000000000 ||
+          !contracts::within_positive_limit_v1(o.side,o.limit,e.ticks) ||
+          (e.lots==o.live_lots && e.ticks==o.live_limit) ||
+          rename!=(e.reference!=o.live_reference) ||
+          !unique_action(e,e.request) ||
+          (rename && !claim(e,Action::Submit,e.reference))) return false;
+      o.amend_seen=false;
+      o.pending_amend=e.request;
+      o.pending_reference=e.reference;
+      o.pending_lots=e.lots;
+      o.pending_limit=e.ticks;
+      return true;
+    }
+    if (e.request!=o.pending_amend || e.reference!=o.pending_reference ||
+        e.state>U(AmendState::Rejected) ||
+        (e.origin!=Origin::Push && !(e.origin==Origin::Owner && !e.state))) return false;
+    if (e.vendor==Vendor::Fix &&
+        (e.state==U(AmendState::Accepted) || e.state==U(AmendState::Pending))!=bool(e.execution))
+      return false;
+    if (!execution_route(e) || (e.state==U(AmendState::Rejected))!=bool(e.target) ||
+        ((e.state==U(AmendState::Pending) || e.state==U(AmendState::Rejected)) &&
+         (e.cumulative!=o.filled || (e.lots ? e.lots!=o.live_lots || e.ticks!=o.live_limit :
+             e.vendor!=Vendor::Fix || e.state!=U(AmendState::Rejected))))) return false;
+    if (e.vendor==Vendor::Cqg) {
+      if (e.state==U(AmendState::Accepted)) {
+        if (!claim(e,Action::Accepted,e.execution)) return false;
+        o.native_system=e.execution;
+      } else if (e.execution!=o.native_system) return false;
+    } else if (e.execution) {
+      NoticeKey key{e.segment,e.route,e.execution.view()};
+      if (state_.trades.contains(key) ||
+          !state_.reports.emplace(key,std::pair{e.order,16+e.state}).second) return false;
+    }
+    switch (AmendState(e.state)) {
+      case AmendState::Unknown: return !std::exchange(o.uncertain,true);
+      case AmendState::Pending: return !std::exchange(o.amend_seen,true);
+      case AmendState::Accepted:
+        if (o.was_full || e.cumulative!=o.filled || e.lots<=o.filled ||
+            e.lots!=o.pending_lots || e.ticks!=o.pending_limit || e.target) return false;
+        o.live_reference=e.reference;
+        o.live_lots=e.lots;
+        o.live_limit=e.ticks;
+        ++o.amend_revision;
+        state_.references.emplace(NoticeKey{e.segment,e.route,e.reference.view()},e.order);
+        break;
+      case AmendState::Rejected: break;
+    }
+    o.pending_amend=o.pending_lots=0;
+    o.pending_reference={};
+    o.pending_limit=0;
+    o.uncertain=false;
+    return true;
+  }
+  bool transition(const Event& e,Stream& stream) {
+    if ((e.action==Action::QueryEvidence)!=(e.origin==Origin::Query)) return false;
+    switch (e.action) {
+      case Action::QueryEvidence: return true;
+      case Action::OrderNotice: case Action::TradeNotice:
+        if (e.origin!=Origin::Push) return false;
+        if (stream.disconnected || !e.connection || e.connection!=stream.connection ||
+            !(e.action==Action::OrderNotice ? order_notice(e) : trade_notice(e,e.cumulative)))
+          state_.mark_unresolved(e.scope.account_id);
+        return true;
+      case Action::Failure: case Action::Isolated:
+        state_.mark_unresolved(e.scope.account_id);
+        return true;
+      case Action::Disconnected:
+        if (e.origin!=Origin::Owner) return false;
+        stream.disconnected=true;
+        return true;
+      default: break;
+    }
+    // A re-login on a retired adapter permits queries only.
+    if (!e.order || !e.connection || stream.disconnected ||
+        (stream.connection && stream.connection!=e.connection)) return false;
+    if (e.action==Action::Reserve) {
+      stream.connection=e.connection;
+      return reserve(e);
+    }
+    auto it=state_.orders.find({e.segment,e.order});
+    if (it==state_.orders.end() || it->second.route!=e.route) return false;
+    auto& o=it->second;
+    if ((e.side!=Side{} && e.side!=o.side) || (e.offset!=Offset::Unknown && e.offset!=o.offset))
+      return false;
+    switch (e.action) {
+      case Action::Submit:
+        if (e.origin!=Origin::Owner || e.segment!=state_.segment || o.reference ||
+            e.lots!=o.lots || e.ticks<=0 || !e.event || !claim(e,Action::Submit,e.reference) ||
+            !state_.commands.insert({e.segment,e.event}).second) return false;
+        state_.references.emplace(NoticeKey{e.segment,e.route,e.reference.view()},e.order);
+        if (e.state>1) return false;
+        o.amend_allowed=e.state==1;
+        o.live_reference=o.reference=e.reference;
+        o.live_lots=o.lots;
+        o.live_limit=e.ticks;
+        o.limit=e.ticks;
+        return true;
+      case Action::Amend: case Action::AmendNotice: return amend(e,o);
+      case Action::Cancel:
+        if (e.origin!=Origin::Owner || !e.cancel || !o.reference || o.cancel ||
+            o.rejected || o.pending_amend || o.was_full || !unique_action(e,e.cancel) ||
+            !state_.commands.insert({e.segment,e.cancel}).second)
+          return false;
+        o.cancel=e.cancel;
+        return true;
+      case Action::Final: {
+        const auto& p=e.finality;
+        if (e.origin!=Origin::Owner || o.pending_amend || (!o.rejected && !o.cancelled && !o.was_full) ||
+            !p.absent || !p.late_window_closed || p.filled!=o.filled ||
+            p.last_event!=o.last_event || p.cut<o.last_sequence) return false;
+        if (p==o.proof) return true;
+        if (p.cut<=o.proof.cut || !update(e,o,o.filled,o.filled)) return false;
+        o.proof=p;
+        return true;
+      }
+      case Action::Correct: return e.origin==Origin::Push && correct(e,o,stream);
+      case Action::Accepted: case Action::Rejected: case Action::Cancelled:
+      case Action::Fill: return e.origin==Origin::Push && report(e,o,stream);
+      default: return false;
+    }
+  }
+  bool observe(const Event& e) {
+    const auto& w=state_.accounts.at(e.scope.account_id);
+    const auto& c=state_.contracts.at(instrument(e.scope));
+    const U held=w.admitted-w.filled;
+    const U net=c.buys>=c.sells ? c.buys-c.sells : c.sells-c.buys;
+    if (net>INT64_MAX) return false;
+    state_.view={held,w.filled,w.filled*w.fee,w.filled*w.margin,held*w.margin,held*w.fee,
+        w.opening-w.admitted*w.margin-w.admitted*w.fee,c.buys>=c.sells ? Amount(net) : -Amount(net),
+        c.longs,c.shorts};
+    return true;
+  }
+
+public:
+  CounterReplayV1(runtime::ReplayManifestV1,State initial):state_(std::move(initial)) {}
+  const State& state() const { return state_; }
+
+  bool apply(runtime::EventEnvelopeV1 envelope,const Event& e,runtime::BusinessClockV1) {
+    if (e.scope.tenant_id!=envelope.tenant_id || !e.segment ||
+        e.origin<Origin::Owner || e.origin>Origin::Query) return false;
+    if (e.action==Action::Bind) return bind(e) && observe(e);
+    auto it=state_.routes.find({e.segment,e.route});
+    return it!=state_.routes.end() && it->second.scope==e.scope && it->second.vendor==e.vendor &&
+        e.day==state_.day && transition(e,it->second) && observe(e);
+  }
+  // Runtime already proved exact redelivery, including the original input.
+  // Select the current observation without repeating a financial effect.
+  bool duplicate(runtime::EventEnvelopeV1,const Event& e,runtime::BusinessClockV1) {
+    auto it=state_.routes.find({e.segment,e.route});
+    return it!=state_.routes.end() && it->second.scope==e.scope &&
+           it->second.vendor==e.vendor && observe(e);
+  }
+  Text compare(const CounterViewV1& expected) const {
+    const auto& v=state_.view;
+    if (v.held!=expected.held) return "held";
+    if (v.filled!=expected.filled) return "filled";
+    if (v.commission!=expected.commission) return "commission";
+    if (v.used_margin!=expected.used_margin) return "used_margin";
+    if (v.frozen_margin!=expected.frozen_margin) return "frozen_margin";
+    if (v.frozen_fees!=expected.frozen_fees) return "frozen_fees";
+    if (v.available!=expected.available) return "available";
+    if (v.position!=expected.position) return "position";
+    if (v.longs.today!=expected.longs.today) return "longs.today";
+    if (v.longs.yesterday!=expected.longs.yesterday) return "longs.yesterday";
+    if (v.longs.frozen_today!=expected.longs.frozen_today) return "longs.frozen_today";
+    if (v.longs.frozen_yesterday!=expected.longs.frozen_yesterday) return "longs.frozen_yesterday";
+    if (v.longs.pending_open!=expected.longs.pending_open) return "longs.pending_open";
+    if (v.shorts.today!=expected.shorts.today) return "shorts.today";
+    if (v.shorts.yesterday!=expected.shorts.yesterday) return "shorts.yesterday";
+    if (v.shorts.frozen_today!=expected.shorts.frozen_today) return "shorts.frozen_today";
+    if (v.shorts.frozen_yesterday!=expected.shorts.frozen_yesterday) return "shorts.frozen_yesterday";
+    if (v.shorts.pending_open!=expected.shorts.pending_open) return "shorts.pending_open";
+    return {};
+  }
+};
+using CounterReplaySessionV1=runtime::ReplaySnapshotSessionV1<
+    CounterEventV1,CounterViewV1,CounterReplayV1>;
+}

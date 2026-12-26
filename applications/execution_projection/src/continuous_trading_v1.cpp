@@ -136,11 +136,11 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     result->positions_[*group->instruments_.find({s.account_id,s.venue_id,s.instrument_id})]=
         {s.account_id,s.venue_id,s.instrument_id,0};
   }
-  result->book_=RollingAccountsV1(limits.max_open_layers);
-  result->live_.push_back({std::move(group),permit,{}});
-  result->live_.back().sequence.reserve(budget.fills);
-  if (result->live_.back().sequence.capacity()>(limits.bytes-budget.bytes)/sizeof(U)) return {};
-  result->bytes_=budget.bytes+result->live_.back().sequence.capacity()*sizeof(U);
+  result->book_=std::make_shared<RollingAccountsV1>(limits.max_open_layers);
+  result->live_.push_back({std::move(group),permit,std::make_shared<std::vector<U>>()});
+  result->live_.back().sequence->reserve(budget.fills);
+  if (result->live_.back().sequence->capacity()>(limits.bytes-budget.bytes)/sizeof(U)) return {};
+  result->bytes_=budget.bytes+result->live_.back().sequence->capacity()*sizeof(U);
   return result;
 } catch (...) { return {}; }
 
@@ -150,24 +150,57 @@ std::unique_ptr<Session::Prepared> Session::prepare(Config c,Permit permit,
   if (!valid(c,permit) || !budget.compute(c)) return {};
   auto next=std::make_unique<Prepared>();
   next->permit=permit;
-  next->sequence.reserve(budget.fills);
+  next->sequence=std::make_shared<std::vector<U>>();
+  next->sequence->reserve(budget.fills);
   next->group.reset(new Group(std::move(c)));
   if (!next->group->initialize() || !next->group->start_writer(path,io)) return {};
   return next;
 } catch (...) { return {}; }
 
-bool Session::arm(Prepared& prepared) try {
+std::unique_ptr<Session> Session::start_daily(Config c,Permit permit,Limits limits,
+    const Replay::Funding& funding,const Tariff& tariff,const std::filesystem::path& path) {
+  if (!tariff.valid() || tariff.account!=funding.account || tariff.day!=permit.day ||
+      tariff.risk_margin!=funding.margin_per_lot || tariff.reserve_fee()!=funding.fee_per_lot ||
+      c.partitions.empty() || c.price.price_ticks!=std::int64_t(tariff.fill_ticks)) return {};
+  const auto& instrument=c.partitions.front().reference.instrument;
+  for (const auto& p:c.partitions)
+    if (p.scope.account_id!=tariff.account || p.strategy.lots!=1 ||
+        p.strategy.threshold_ticks!=std::int64_t(tariff.fill_ticks) ||
+        p.reference.instrument!=instrument) return {};
+  auto owner=start(std::move(c),permit,limits,{&funding,1},path);
+  if (owner) owner->live_.back().daily=DailySegment{tariff};
+  return owner;
+}
+
+bool Session::arm(Prepared& prepared,const Tariff* tariff) try {
   if (runtime::HotPathIoScopeV1::active() || !active().on_owner() || !prepared.group ||
       !prepared.group->in_process() || next_.group) return false;
   collect();
   if (live_.size()+draining_.size()>=limits_.segments ||
       prepared.group->planned_bytes_>limits_.bytes-bytes_ ||
-      prepared.sequence.capacity()>(limits_.bytes-bytes_-prepared.group->planned_bytes_)/sizeof(U) ||
+      prepared.sequence->capacity()>(limits_.bytes-bytes_-prepared.group->planned_bytes_)/sizeof(U) ||
       prepared.permit.term<=last_term_ || prepared.permit.term<=live_.back().permit.term || prepared.permit.valid_from_ns<=now_ ||
       prepared.permit.valid_from_ns<=live_.back().permit.valid_from_ns) return false;
   auto expected=successor(active().history_->config,prepared.permit.day);
   const auto& candidate=prepared.group->history_->config;
   if (!expected || candidate.partitions.size()!=expected->partitions.size()) return false;
+  const auto& current=live_.back().daily;
+  if (bool(current)!=bool(tariff)) return false;
+  if (tariff) {
+    // The post-cutoff tail remains on the old venue date but already
+    // belongs to tomorrow's economic ledger. Rolling the venue must keep
+    // exactly that immutable tariff until the next cut.
+    if (!tariff->valid() || tariff->account!=current->tariff.account ||
+        tariff->day<prepared.permit.day || tariff->day<current->tariff.day ||
+        (tariff->day==current->tariff.day &&
+         (*tariff!=current->tariff || prepared.permit.day!=tariff->day)) ||
+        (tariff->day>current->tariff.day &&
+         (prepared.permit.day!=current->tariff.day || live_.back().permit.day!=current->tariff.day ||
+          tariff->version==current->tariff.version)))
+      return false;
+    expected->price.price_ticks=std::int64_t(tariff->fill_ticks);
+    for (auto& p:expected->partitions) p.strategy.threshold_ticks=std::int64_t(tariff->fill_ticks);
+  }
   for (U i=0;i<candidate.partitions.size();++i) {
     auto& approval=expected->partitions[i].promotion;
     if (!approval) continue;
@@ -178,11 +211,12 @@ bool Session::arm(Prepared& prepared) try {
   }
   if (*expected!=candidate) return false;
   next_={std::move(prepared.group),prepared.permit,std::move(prepared.sequence)};
+  if (tariff) next_.daily=DailySegment{*tariff};
   next_.group->owner_=std::this_thread::get_id();
   // Prepared is private, has never processed a turn and holds no grant.
   for (const auto& lane:next_.group->lanes_) lane->oms.owner_=next_.group->owner_;
   last_term_=prepared.permit.term;
-  bytes_+=next_.group->planned_bytes_+next_.sequence.capacity()*sizeof(U);
+  bytes_+=next_.group->planned_bytes_+next_.sequence->capacity()*sizeof(U);
   return true;
 } catch (...) { return false; }
 
@@ -192,24 +226,27 @@ void Session::poll_drains() {
 
 void Session::collect() {
   using State=runtime::AsyncArchiveWorkerV1::State;
-  std::erase_if(draining_,[this](const auto& g){
-    const auto state=g->archive_progress().local.state;
-    if (state!=State::Failed && state!=State::Drained) return false;
-    if (const auto backup=g->replica_progress();backup &&
-        backup->local.state!=State::Failed && backup->local.state!=State::Drained) return false;
-    bytes_-=g->planned_bytes_;
+  std::erase_if(draining_,[this](const Drain& d){
+    if (const auto& g=d.local) {
+      const auto state=g->archive_progress().local.state;
+      if (state!=State::Failed && state!=State::Drained) return false;
+      if (const auto backup=g->replica_progress();backup &&
+          backup->local.state!=State::Failed && backup->local.state!=State::Drained) return false;
+    } else if (!d.background.expired()) return false;
+    bytes_-=d.bytes;
     return true;
   });
 }
 void Session::drain(std::shared_ptr<Group>& group) {
   (void)group->request_archive_stop();
-  draining_.push_back(std::move(group));
+  const U bytes=group->planned_bytes_;
+  draining_.push_back({std::move(group),{},bytes});
 }
 
 bool Session::disarm(U now) {
   if (runtime::HotPathIoScopeV1::active() || !tick(now) || !next_.group ||
       now>=next_.permit.valid_from_ns) return false;
-  bytes_-=next_.sequence.capacity()*sizeof(U);
+  bytes_-=next_.sequence->capacity()*sizeof(U);
   drain(next_.group);
   next_={};
   return true;
@@ -243,6 +280,11 @@ Group* Session::find(U segment) const {
   return nullptr;
 }
 
+U Session::published(U segment) const noexcept {
+  const auto* g=find(segment);
+  return g ? g->writer_->pins.size()+g->history_->rows.size() : 0;
+}
+
 Step Session::record(Step result) {
   if (result==Step::Isolated) isolated_=true;
   if (result==Step::Refused && denials_<UINT64_MAX) ++denials_;
@@ -267,6 +309,28 @@ std::optional<Session::Exposure> Session::exposure(U account) const {
   const auto index=active().accounts_.find({account});
   if (!index) return {};
   const auto& a=capital_[*index];
+  if (live_.back().daily) {
+    // Bounded by the configured number of live segments. Never apply
+    // today's fee or margin retroactively to an older reservation or fill.
+    Exposure x{};
+    auto charge=[](U& amount,U lots,U rate) {
+      return (!rate || lots<=UINT64_MAX/rate) && add(amount,lots*rate);
+    };
+    for (const auto& s:live_) {
+      if (!s.daily) return {};
+      const auto& t=s.daily->tariff;
+      const auto n=s.daily->gross,pending=s.group->reserved_[*index];
+      if (!add(x.held,pending) || !add(x.filled,n) ||
+          !charge(x.commission,n,t.reserve_fee()) || !charge(x.used_margin,n,t.risk_margin) ||
+          !charge(x.frozen_margin,pending,t.risk_margin) ||
+          !charge(x.frozen_fees,pending,t.reserve_fee())) return {};
+    }
+    if (x.filled!=a.filled) return {};
+    x.available=a.base_available;
+    for (auto cost:{x.commission,x.used_margin,x.frozen_margin,x.frozen_fees})
+      x.available-=std::min(x.available,cost); // a settlement loss may exhaust new credit
+    return x;
+  }
   U held=0;
   for (const auto& s:live_) if (!add(held,s.group->reserved_[*index])) return {};
   const auto cash=detail::counter_cash({a.base_available,a.terms.margin_per_lot,a.terms.fee_per_lot},
@@ -286,7 +350,7 @@ std::optional<std::int64_t> Session::position(U a,U venue,U instrument) const {
 }
 
 Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U evaluated,
-                    U now,Handle& out,const strategy_sim::CommonQuoteSignalEvidenceV1* proof) {
+                    U now,Handle& out,const strategy_sim::CommonQuoteSignalEvidenceV1* proof,bool observe_only) {
   out={};
   if (!tick(now)) return Step::Refused;
   if (!safe()) return Step::Isolated;
@@ -298,10 +362,18 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   const auto cash=exposure(p.scope.account_id);
   if (!state || q.exchange_time_ns<s.permit.valid_from_ns ||
       q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
-  const auto& terms=capital_[s.group->lanes_[binding]->account].terms;
-  const bool observe=protect() || !cash || !state->available_slots || cash->held>p.limit ||
+  const auto account=s.group->lanes_[binding]->account;
+  const auto& terms=capital_[account].terms;
+  const auto margin=s.daily?s.daily->tariff.risk_margin:terms.margin_per_lot;
+  const auto fee=s.daily?s.daily->tariff.reserve_fee():terms.fee_per_lot;
+  // The isolated venue also checks the gross prefix against initial capital.
+  // No unposted profits may finance a fill beyond its reproducible cut.
+  const auto capacity=s.daily?terms.opening_balance/(margin+fee):0;
+  const bool full=s.daily && (s.daily->gross>=capacity ||
+      s.group->reserved_[account]>=capacity-s.daily->gross);
+  const bool observe=observe_only || full || protect() || !cash || !state->available_slots || cash->held>p.limit ||
       p.strategy.lots>p.limit-cash->held ||
-      !detail::counter_cash({cash->available,terms.margin_per_lot,terms.fee_per_lot},
+      !detail::counter_cash({cash->available,margin,fee},
                             0,p.strategy.lots,detail::PendingFees::ReserveWorking);
   const auto step=s.group->evaluate_quote(binding,q,evaluated,now,proof,observe);
   if (observe && step==Step::Observed && denials_<UINT64_MAX) ++denials_;
@@ -325,6 +397,22 @@ Step Session::submit(Handle h,U now,Fact& out) {
   return record(g->submit(*lane,now,out));
 }
 
+bool Session::authorize_amend(Handle h,const MemoryScopeV1& scope,U filled,U total,
+                              std::int64_t limit,U now) {
+  if (!tick(now) || !safe() || protect() || (next_.group && now>=next_.permit.valid_from_ns) ||
+      now<live_.back().permit.valid_from_ns) return false;
+  auto* g=find(h.segment);
+  if (g!=&active() || g->recovered_ || g->reports_only_) return false;
+  auto lane=g->find_order(h.order);
+  if (!lane || !g->active_slot(*lane)) return false;
+  const auto& p=*g->lanes_[*lane];
+  const auto& v=p.view;
+  return p.cfg.scope==scope && !revoked_[p.root] && exposure(scope.account_id) &&
+      v.sent && v.accepted && !v.cancel_id && !v.rejected && !v.cancelled && !v.revoked &&
+      v.external==filled && total>filled && total<=p.plan.lots &&
+      contracts::within_positive_limit_v1(p.plan.side,p.plan.limit_price_ticks,limit);
+}
+
 template<class Action>
 Step Session::change(Handle h,U now,Action action) {
   if (!tick(now)) return Step::Refused;
@@ -339,11 +427,18 @@ Step Session::change(Handle h,U now,Action action) {
   if (before>filled) return record(Step::Isolated);
   filled-=before;
   if (!add(filled,p.view.internal+p.view.external)) return record(Step::Isolated);
+  if (live_.back().daily && p.view.internal+p.view.external!=before) {
+    for (auto& s:live_) if (s.group.get()==g) {
+      if (!s.daily || s.daily->gross<before) return record(Step::Isolated);
+      s.daily->gross-=before;
+      if (!add(s.daily->gross,p.view.internal+p.view.external)) return record(Step::Isolated);
+    }
+  }
   if (step==Step::Reported && p.view.external+p.view.internal>before) {
     for (auto& s:live_) if (s.group.get()==g) {
-      if (s.sequence.size()>=s.sequence.capacity() || sequence_==UINT64_MAX)
+      if (s.sequence->size()>=s.sequence->capacity() || sequence_==UINT64_MAX)
         return record(Step::Isolated);
-      s.sequence.push_back(++sequence_);
+      s.sequence->push_back(++sequence_);
     }
   }
   return record(step);
@@ -366,11 +461,12 @@ Step Session::confirm(Handle buy,Handle sell,const InternalPairV1& pair,U now) {
   event.pair=pair;
   const auto result=s.group->turn(event);
   if (result==Step::Matched) {
-    if (s.sequence.capacity()-s.sequence.size()<2 || sequence_>UINT64_MAX-2)
+    if (s.sequence->capacity()-s.sequence->size()<2 || sequence_>UINT64_MAX-2)
       return record(Step::Isolated);
     for (const auto lane:{*a,*b}) {
-      s.sequence.push_back(++sequence_);
-      if (!add(capital_[s.group->lanes_[lane]->account].filled,pair.lots)) return record(Step::Isolated);
+      s.sequence->push_back(++sequence_);
+      if (!add(capital_[s.group->lanes_[lane]->account].filled,pair.lots) ||
+          (s.daily && !add(s.daily->gross,pair.lots))) return record(Step::Isolated);
     }
   }
   return record(result);
@@ -382,6 +478,10 @@ Step Session::withdraw(Handle h,U now) {
 Step Session::cancel(Handle h,U request,U now,Fact& out) {
   out={};
   return change(h,now,[&](Group& g,U lane){return g.cancel(lane,request,now,out);});
+}
+Step Session::protective_cancel(Handle h,U request,U now,Group::CancelAuthority authority,Fact& out) {
+  out={};
+  return change(h,now,[&](Group& g,U lane){return g.protective_cancel(lane,request,now,authority,out);});
 }
 Step Session::report(Handle h,const MemoryScopeV1& scope,const Fact& fact,U now) {
   return change(h,now,[&](Group& g,U lane) {
@@ -602,7 +702,7 @@ std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
   Monitor m{*snapshot,0,0,0,0,draining_.size(),
       limits_.segments-live_.size()-draining_.size()-bool(next_.group),
       limits_.bytes-bytes_,Alarm::Healthy};
-  m.next_bytes=active().planned_bytes_+live_.back().sequence.capacity()*sizeof(U);
+  m.next_bytes=active().planned_bytes_+live_.back().sequence->capacity()*sizeof(U);
   m.fits_next=m.state.armed || (m.free_segments && m.free_bytes>=m.next_bytes);
   m.high_rows=limits_.high_rows;
   m.resume_rows=limits_.resume_rows;
@@ -684,9 +784,9 @@ std::unique_ptr<Session> Session::resume(const Config& config,
     if (e.op==business::Op::Revoke) out->revoked_.at(e.lane)=1;
     const bool pair=e.op==business::Op::Pair;
     if (!pair && !(e.op==business::Op::Report && e.fact.kind==MemoryRouteKindV1::Fill)) continue;
-    if (e.id!=out->sequence_+1 || seg.sequence.capacity()-seg.sequence.size()<1U+pair) return {};
-    seg.sequence.push_back(++out->sequence_);
-    if (pair) seg.sequence.push_back(++out->sequence_);
+    if (e.id!=out->sequence_+1 || seg.sequence->capacity()-seg.sequence->size()<1U+pair) return {};
+    seg.sequence->push_back(++out->sequence_);
+    if (pair) seg.sequence->push_back(++out->sequence_);
   }
   out->now_=grant.valid_from_ns;
   out->last_term_=grant.term;
@@ -721,12 +821,12 @@ bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtim
       const auto e=Group::Event::decode(restored->history_->rows[i].input);
       if (e.op==business::Op::Pair ||
           (e.op==business::Op::Report && e.fact.kind==MemoryRouteKindV1::Fill)) {
-        if (index==s.sequence.size() || s.sequence[index++]!=e.id) return false;
+        if (index==s.sequence->size() || (*s.sequence)[index++]!=e.id) return false;
         if (e.op==business::Op::Pair &&
-            (index==s.sequence.size() || s.sequence[index++]!=e.id+1)) return false;
+            (index==s.sequence->size() || (*s.sequence)[index++]!=e.id+1)) return false;
       }
     }
-    if (index!=s.sequence.size() || !restored->start_writer(fresh,{})) return false;
+    if (index!=s.sequence->size() || !restored->start_writer(fresh,{})) return false;
     bytes_+=restored->planned_bytes_;
     drain(s.group);
     s.group.swap(restored);
@@ -749,70 +849,269 @@ bool Session::retire(const MemorySettlementDeliveryV1& delivery,U through,
   return retire({&one,1},through,marks);
 }
 bool Session::retire(std::span<const MemorySettlementDeliveryV1* const> receipts,U through,
-                     std::span<const RollingAccountsV1::Mark> marks) try {
-  if (runtime::HotPathIoScopeV1::active() || !active().on_owner() || !safe() ||
-      receipts.empty() || receipts.size()>=live_.size() ||
-      live_[receipts.size()-1].permit.scope.generation!=through) return false;
-  auto cash=capital_;
-  auto positions=positions_;
-  auto book=book_;
-  std::vector<const Replay::Projection*> cuts;
-  std::vector<std::pair<U,U>> order;
-  U released=0;
-  for (U i=0;i<receipts.size();++i) {
-    const auto* receipt=receipts[i];
+                     std::span<const RollingAccountsV1::Mark> marks) {
+  auto ticket=capture_retirement(through);
+  if (!ticket || !prepare_retirement(*ticket,receipts,marks)) return false;
+  // No worker owns this synchronous ticket. Leave writer cleanup to collect().
+  ticket->reclaim_.reset();
+  return publish_retirement(*ticket);
+}
+
+std::unique_ptr<Session::Retirement> Session::capture_retirement(U through) const try {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe()) return {};
+  auto ticket=std::unique_ptr<Retirement>(new Retirement);
+  ticket->prior_=book_;
+  ticket->consumer_=limits_.consumer;
+  ticket->positions_=positions_;
+  ticket->adjustments_.reserve(capital_.size());
+  for (const auto& c:capital_) ticket->adjustments_.push_back({c.terms});
+  for (U i=0;i+1<live_.size();++i) {
     const auto& s=live_[i];
     const auto& g=*s.group;
-    if (!receipt || receipt->status()!=MemorySettlementDeliveryV1::Status::Confirmed ||
-        !receipt->projection() || receipt->key().consumer!=limits_.consumer ||
-        receipt->key().scope!=s.permit.scope || g.active_count() || s.group.use_count()!=1)
-      return false;
-    const auto& history=receipt->prefix_.source_;
-    if (!history || history->config!=g.history_->config ||
-        history->rows.size()!=g.history_->rows.size()) return false;
-    for (U row=0;row<history->rows.size();++row)
-      if (history->rows[row]!=g.history_->rows[row]) return false;
-    const auto& p=*receipt->projection();
-    if (std::ranges::any_of(p.cut->receivers,[](const auto& end){return end.inspection_only;}))
-      return false;
-    if (s.sequence.size()!=p.cut->lines.size()) return false;
-    for (const auto& a:p.cut->accounts) {
-      auto& c=cash[*g.accounts_.find({a.terms.account})];
-      if (a.cash.working_lots || a.cash.filled_lots>c.filled ||
-          a.terms.opening_balance!=c.terms.opening_balance ||
-          a.terms.margin_per_lot!=c.terms.margin_per_lot ||
-          a.terms.fee_per_lot!=c.terms.fee_per_lot) return false;
-      c.filled-=a.cash.filled_lots;
-    }
-    for (U k=0;k<positions.size();++k)
-      if (!move_position(positions[k].carried,g.positions_[k])) return false;
-    for (U j=0;j<s.sequence.size();++j) order.emplace_back(i,j);
-    cuts.push_back(&p);
-    released+=s.sequence.capacity()*sizeof(U);
+    if (g.active_count()) return {};
+    // Both stores append only, within fixed capacities. Late corrections
+    // invalidate publication, but cannot change any captured row or fill.
+    ticket->parts_.push_back({g.history_,g.history_->rows.size(),s.sequence->size(),s.daily});
+    ticket->pins_.push_back({s.group,{s.sequence,s.sequence->data()}});
+    for (U k=0;k<positions_.size();++k)
+      if (!move_position(ticket->positions_[k].carried,g.positions_[k])) return {};
+    if (s.permit.scope.generation==through) return ticket;
   }
-  const auto sequence=[&](auto entry){return live_[entry.first].sequence[entry.second];};
+  return {};
+} catch (...) { return {}; }
+
+bool Session::prepare_retirement(Retirement& ticket,
+    std::span<const MemorySettlementDeliveryV1* const> receipts,
+    std::span<const RollingAccountsV1::Mark> marks,const RollingAccountsV1::DayEnd* daily) try {
+  if (runtime::HotPathIoScopeV1::active() || ticket.attempted_) return false;
+  ticket.attempted_=true;
+  // The group pins prevent rebuild and retirement. Release them on every
+  // exit, including failed preparation, before handing the ticket back.
+  const auto pins=std::move(ticket.pins_);
+  const auto prior=ticket.prior_.lock();
+  if (!prior || receipts.empty() || receipts.size()!=ticket.parts_.size()) return false;
+  std::map<U,Retirement::Adjustment*> accounts;
+  for (auto& a:ticket.adjustments_) accounts.emplace(a.terms.account,&a);
+  std::vector<const Replay::Projection*> cuts;
+  std::vector<std::pair<U,U>> order;
+  for (U i=0;i<receipts.size();++i) {
+    const auto* receipt=receipts[i];
+    const auto& part=ticket.parts_[i];
+    const auto& original=*pins[i].group->history_;
+    if (bool(part.daily)!=bool(daily) ||
+        (daily && part.daily->tariff!=daily->tariff)) return false;
+    if (!receipt || receipt->status()!=MemorySettlementDeliveryV1::Status::Confirmed ||
+        !receipt->projection() || receipt->key().consumer!=ticket.consumer_ ||
+        receipt->key().scope!=original.config.group) return false;
+    const auto& history=receipt->prefix_.source_;
+    if (!history || history->config!=original.config ||
+        history->rows.size()!=part.rows) return false;
+    for (U row=0;row<part.rows;++row)
+      if (history->rows[row]!=original.rows[row]) return false;
+    const auto& p=*receipt->projection();
+    if (!p.cut || p.cut->accounts.size()!=accounts.size() || part.fills!=p.cut->lines.size() ||
+        std::ranges::any_of(p.cut->receivers,[](const auto& end){return end.inspection_only;}))
+      return false;
+    for (const auto& a:p.cut->accounts) {
+      auto& c=*accounts.at(a.terms.account);
+      if (a.cash.working_lots || !add(c.deduct,a.cash.filled_lots) ||
+          a.terms.currency!=c.terms.currency ||
+          a.terms.opening_balance!=c.terms.opening_balance ||
+          a.terms.margin_per_lot!=(daily?daily->tariff.risk_margin:c.terms.margin_per_lot) ||
+          a.terms.fee_per_lot!=(daily?daily->tariff.reserve_fee():c.terms.fee_per_lot) ||
+          (daily && a.cash.filled_lots!=part.daily->gross)) return false;
+    }
+    for (U j=0;j<part.fills;++j) order.emplace_back(i,j);
+    cuts.push_back(&p);
+  }
+  const auto sequence=[&](auto entry){return pins[entry.first].sequence[entry.second];};
   std::ranges::sort(order,{},sequence);
-  if (!order.empty())
-    for (U i=receipts.size();i<live_.size();++i)
-      if (!live_[i].sequence.empty() && live_[i].sequence.front()<=sequence(order.back())) return false;
-  for (const auto& partition:active().history_->config.partitions)
+  if (!order.empty()) ticket.last_fill_=sequence(order.back());
+  // successor() pins the same instrument references across all live segments.
+  for (const auto& partition:pins.back().group->history_->config.partitions)
     if (std::ranges::none_of(marks,[&](const auto& mark){
       return mark.instrument==partition.reference.instrument;
     })) return false;
-  if (!book.apply_ordered(cuts,marks,order)) return false;
-  for (const auto& p:positions)
-    if (book.position(p.account,p.venue,p.instrument)!=p.carried) return false;
-  for (auto& c:cash) {
-    const auto& a=book.accounts().at(c.terms.account);
-    c.base_available=a.available>0 ? U(a.available) : 0;
+  auto book=std::make_shared<RollingAccountsV1>(*prior);
+  if (daily) {
+    U protected_today=0;
+    for (const auto& part:ticket.parts_)
+      if (!add(protected_today,part.daily->protected_today)) return false;
+    if (!book->settle_day(cuts,marks,order,*daily,protected_today)) return false;
+  } else if (!book->apply_ordered(cuts,marks,order)) return false;
+  for (const auto& p:ticket.positions_)
+    if (book->position(p.account,p.venue,p.instrument)!=p.carried) return false;
+  for (auto& c:ticket.adjustments_) {
+    const auto& a=book->accounts().at(c.terms.account);
+    c.available=a.available>0 ? U(a.available) : 0;
   }
-  book_=std::move(book);
-  capital_.swap(cash);
-  positions_.swap(positions);
-  bytes_-=released;
-  for (U i=0;i<receipts.size();++i)
-    drain(live_[i].group);
-  live_.erase(live_.begin(),live_.begin()+receipts.size());
+  ticket.retired_.reserve(receipts.size());
+  ticket.reclaim_=std::make_shared<Reclamation>();
+  ticket.replacement_=std::move(book);
   return true;
 } catch (...) { return false; }
+
+bool Session::capture_revision(Revision& r,const Retirement* pending) const {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe() || r.prior_ || r.attempted_ ||
+      capital_.size()!=1 || !live_.back().daily) return false;
+  if (pending && (pending->published_ || !pending->replacement_ ||
+                  pending->prior_.lock()!=book_ || pending->adjustments_.size()!=1)) return false;
+  const auto& source=pending?pending->replacement_:book_;
+  if (!source->statement()) return false;
+  r.prior_=source;
+  r.pending_=pending!=nullptr;
+  r.slots_=limits_.segments;
+  return true;
+}
+
+bool Session::prepare_revision(Revision& r,U expected,
+    std::span<const RollingAccountsV1::RevisionDay> changes) {
+  if (runtime::HotPathIoScopeV1::active() || !r.prior_ || r.attempted_) return false;
+  r.attempted_=true;
+  const auto history=r.prior_->closings();
+  if (changes.empty() || changes.size()>history.size()) return false;
+  const auto& before=history.last(changes.size()).front();
+  const auto& first=changes.front();
+  // A price correction may preserve the approved tariff version, but
+  // never authorizes changing its fee or intraday reservation parameters.
+  if (first.terms.tariff.version==before.row.version &&
+      (first.terms.tariff!=before.terms.tariff ||
+       (first.mark_ticks==before.row.mark_ticks && first.terms!=before.terms)))
+    return false;
+  auto candidate=r.prior_->revised(expected,changes);
+  if (!candidate) return false;
+  if (candidate->statement()->position!=r.prior_->statement()->position) {
+    try { r.protected_today_.resize(r.slots_); }
+    catch (const std::exception&) { return false; }
+  }
+  const auto available=candidate->statement()->available;
+  r.available_=available>0 ? U(available) : 0;
+  r.replacement_=std::move(candidate);
+  return true;
+}
+
+// A revision changes the carried base, never the live deltas. Determine the
+// original split between sales of overnight and intraday lots from bounded
+// per-segment counters, including the post-cutoff tail and any newer dates.
+// Sales fixed as intraday by an earlier revision cannot be reclassified.
+// Store proposed counts only on the draft until every guard has succeeded.
+bool Session::protect_offsets(Revision& r,U skip,std::int64_t balance,std::int64_t delta) const {
+  if (r.protected_today_.size()<live_.size() || skip>=live_.size()) return false;
+  U day=0,overnight=0,held=0;
+  for (U i=skip;i<live_.size();++i) {
+    const auto& s=live_[i];
+    if (!s.daily || s.group->instruments_.size()!=1 || s.group->accounts_.size()!=1)
+      return false;
+    if (s.daily->tariff.day!=day) {
+      day=s.daily->tariff.day;
+      overnight=U(balance);
+    }
+    const auto net=s.group->positions_.front();
+    const U gross=s.daily->gross;
+    if (net==INT64_MIN || gross>U(INT64_MAX) || U(net<0 ? -net : net)>gross ||
+        (gross-U(net))%2!=0) return false;
+    const U sales=(gross-U(net))/2;
+    if (sales<s.daily->protected_today) return false;
+    const U sold_prior=std::min(overnight,sales-s.daily->protected_today);
+    overnight-=sold_prior;
+    r.protected_today_[i-skip]=sales-sold_prior;
+    // The generic ledger exposes a combined held quantity. On a reduction
+    // conservatively protect every reservation, including one in another
+    // still-live segment, without touching its cash hold or order handle.
+    if (!add(held,s.group->reserved_.front()) || !move_position(balance,net) ||
+        balance<0 || balance>RollingAccountsV1::position_limit ||
+        balance+delta>RollingAccountsV1::position_limit ||
+        (delta<0 && (overnight<U(-delta) || held>overnight-U(-delta)))) return false;
+  }
+  return true;
+}
+
+bool Session::publish_revision(Revision& r,Retirement* pending) {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe() || !r.replacement_ || r.published_ ||
+      r.pending_!=(pending!=nullptr) || capital_.size()!=1 || r.position_conflict_ ||
+      positions_.size()!=1) return false;
+  if (pending) {
+    if (pending->published_ || pending->replacement_!=r.prior_ ||
+        pending->prior_.lock()!=book_ || pending->adjustments_.size()!=1 ||
+        pending->positions_.size()!=1) return false;
+  } else if (book_!=r.prior_) return false;
+  auto& carried=(pending?pending->positions_:positions_).front().carried;
+  if (carried!=r.prior_->statement()->position) return false;
+  const auto corrected=r.replacement_->statement()->position;
+  const auto delta=corrected-carried;
+  if (delta && !protect_offsets(r,pending?pending->parts_.size():0,carried,delta)) {
+    r.position_conflict_=true;
+    return false;
+  }
+  if (pending) {
+    // The usual cut, reader, in-flight and late-correction guards still apply.
+    // Restore the original prepared ticket on every refused publication.
+    auto& available=pending->adjustments_.front().available;
+    carried=corrected;
+    std::swap(available,r.available_);
+    pending->replacement_.swap(r.replacement_);
+    if (!publish_retirement(*pending)) {
+      carried=r.prior_->statement()->position;
+      pending->replacement_.swap(r.replacement_);
+      std::swap(available,r.available_);
+      return false;
+    }
+  } else {
+    // An intervening retirement or revision, even one restoring all original
+    // amounts, changes this pinned pointer. Never overwrite its newer result.
+    carried=corrected;
+    capital_.front().base_available=r.available_;
+    book_.swap(r.replacement_);
+  }
+  if (delta)
+    for (U i=0;i<live_.size();++i) live_[i].daily->protected_today=r.protected_today_[i];
+  r.published_=true;
+  return true;
+}
+
+bool Session::publish_retirement(Retirement& ticket) {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe() ||
+      ticket.published_ || !ticket.replacement_ || ticket.prior_.lock()!=book_ ||
+      ticket.parts_.size()>=live_.size()) return false;
+  const U count=ticket.parts_.size();
+  for (U i=0;i<count;++i) {
+    const auto& s=live_[i];
+    const auto& part=ticket.parts_[i];
+    if (s.group->history_!=part.history.lock() || s.group->history_->rows.size()!=part.rows ||
+        s.sequence->size()!=part.fills || s.group->active_count() || s.group.use_count()!=1)
+      return false;
+  }
+  for (U i=count;i<live_.size();++i)
+    if (!live_[i].sequence->empty() && live_[i].sequence->front()<=ticket.last_fill_) return false;
+  for (U i=0;i<capital_.size();++i)
+    if (capital_[i].filled<ticket.adjustments_[i].deduct) return false;
+
+  // One owner turn. Deduct only retired fills from the *current* counters.
+  // Reservations, later fills and order handles remain on their live segments.
+  for (U i=0;i<capital_.size();++i) {
+    capital_[i].filled-=ticket.adjustments_[i].deduct;
+    capital_[i].base_available=ticket.adjustments_[i].available;
+  }
+  book_.swap(ticket.replacement_);
+  positions_.swap(ticket.positions_);
+  ticket.published_=true;
+  for (U i=0;i<count;++i) {
+    auto& s=live_[i];
+    const U sequence_bytes=s.sequence->capacity()*sizeof(U);
+    if (ticket.reclaim_) {
+      (void)s.group->request_archive_stop();
+      draining_.push_back({{},ticket.reclaim_,s.group->planned_bytes_+sequence_bytes});
+      ticket.retired_.push_back(std::move(s));
+    } else {
+      bytes_-=sequence_bytes;
+      drain(s.group);
+    }
+  }
+  live_.erase(live_.begin(),live_.begin()+count);
+  return true;
+}
 } // namespace gtrader::execution_projection

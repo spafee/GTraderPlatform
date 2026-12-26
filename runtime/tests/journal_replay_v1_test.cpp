@@ -42,6 +42,16 @@ void verify_crc32_updates() {
         assert(crc.value()==expected);
       }
     }
+    // Every possible byte in every slice, with a non-empty partial update.
+    std::array<std::uint8_t,8*256+7> stripes{};
+    for (std::size_t i=0;i<256;++i) stripes[i*8+offset]=static_cast<std::uint8_t>(i);
+    JournalCrc32V1 striped;
+    striped.update(input.first(5));
+    striped.update(stripes);
+    std::array<std::uint8_t,5+stripes.size()> joined{};
+    for (std::size_t i=0;i<5;++i) joined[i]=input[i];
+    for (std::size_t i=0;i<stripes.size();++i) joined[i+5]=stripes[i];
+    assert(striped.value()==reference_crc32(joined));
     JournalCrc32V1 stream;
     std::size_t previous{};
     for (const std::size_t end:{396U,404U,4095U,4096U,8193U}) {
