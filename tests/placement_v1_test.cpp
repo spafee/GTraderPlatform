@@ -12,6 +12,11 @@ int main() {
   // Reintroducing the owner's sibling into the writer pool must fail.
   auto p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}});
   assert(p.owner==3 && p.publisher==1 && p.workers==std::vector<int>{0});
+  // Business and native audit writers must both be schedulable during rollover.
+  p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}},2);
+  assert(p.owner==3 && p.publisher==-1 && p.workers==std::vector<int>({0,1}));
+  p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1},{4,0,2},{5,0,2}},2);
+  assert(p.owner==5 && p.publisher==3 && p.workers==std::vector<int>({0,1,2}));
   p=plan_placement({{1,0,0},{3,0,1},{5,1,0},{7,1,1}});
   assert(p.owner==7 && p.publisher==5 && p.workers==std::vector<int>({1,3}));
   p=plan_placement({{0,0,0},{4,0,1},{8,0,1}});

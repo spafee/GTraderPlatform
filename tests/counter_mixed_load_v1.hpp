@@ -433,7 +433,10 @@ struct MixedLoad {
   }
 
   bool run(const Path& path,bool full,bool enforce) {
-    Placement placement(full);
+    // Keep execution and native journal writers runnable concurrently.
+    // On a two-core SMT host the independent feed shares the background
+    // mask with a timed sleep instead of busy-polling its last CPU.
+    Placement placement(full,2);
     const U journal_capacity=full ? 65536 : 16384;
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native");
     U checkpoint_at=0,peak_native_gap=0;
@@ -567,21 +570,36 @@ struct MixedLoad {
           require(!log->failed() && !group->evidence_lost(),"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
-        runtime::HotPathIoScopeV1 hot;
-        auto q=feed.tick(index);
-        q.venue=current.partitions[k].scope.venue_id;
-        q.trading_day=routes[k].binding.day(); q.trading_day.yyyymmdd=std::uint32_t(scene.trading_day(term));
-        auto& m=samples[index];
-        pending[i%window]=std::visit([&](auto& lane){return send(lane,q,term,m);},w.lanes[k]);
-        (*peers)[k].submit(current.partitions[k],term,q,m.order);
-        m.a=feed.record(index,m.b,m.c,m.d);
-        now=q.receive_time_ns;
-        if (i+1==window) {
-          const auto n=group->owner().status(0).value().active;
-          require(n==window,"mixed outstanding window");
-          peak_active=std::max(peak_active,n);
+        try {
+          runtime::HotPathIoScopeV1 hot;
+          auto q=feed.tick(index);
+          q.venue=current.partitions[k].scope.venue_id;
+          q.trading_day=routes[k].binding.day(); q.trading_day.yyyymmdd=std::uint32_t(scene.trading_day(term));
+          auto& m=samples[index];
+          pending[i%window]=std::visit([&](auto& lane){return send(lane,q,term,m);},w.lanes[k]);
+          (*peers)[k].submit(current.partitions[k],term,q,m.order);
+          m.a=feed.record(index,m.b,m.c,m.d);
+          now=q.receive_time_ns;
+          if (i+1==window) {
+            const auto n=group->owner().status(0).value().active;
+            require(n==window,"mixed outstanding window");
+            peak_active=std::max(peak_active,n);
+          }
+          if (i+1>=window) complete();
+        } catch (...) {
+          // Only inspect the cold snapshot after unwinding the hot path.
+          const auto snapshot=group->owner().monitor(0,scene.count());
+          std::cerr<<"mixed_failure segment="<<term<<" index="<<index<<" route="<<k
+                   <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
+                   <<" native_attempted="<<log->cut().attempted
+                   <<" native_confirmed="<<log->progress().confirmed;
+          if (snapshot)
+            std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
+                     <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
+                     <<" failed_writers="<<snapshot->failed_writers;
+          std::cerr<<std::endl;
+          throw;
         }
-        if (i+1>=window) complete();
       }
       while (completed<scene.count()) {
         runtime::HotPathIoScopeV1 hot;
