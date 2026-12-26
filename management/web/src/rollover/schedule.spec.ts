@@ -44,7 +44,47 @@ describe('分市场计划', () => {
 
 describe('结算复核与执行', () => {
   const user = { username: 'checker', execute: true, review: true, connected: true }
+  const binding = { account: '000900719925474099', contract: 'IF2701', fillPrice: '4000' }
+  const tariff = {
+    ...binding,
+    version: '100012345678901235',
+    currency: 'CNY',
+    day: '2026-12-25',
+    mark: binding.fillPrice,
+    priceRevision: '2',
+    opening: '1000.00',
+    settlementMargin: '120.00',
+    riskMargin: '120.00',
+    openFee: '0.00',
+    closeTodayFee: '',
+    closeYesterdayFee: '',
+    feeSource: '交易所批次 1',
+    marginSource: '交易所批次 2',
+  }
   const run = {
+    day: tariff.day,
+    next: '2026-12-28',
+    binding,
+    rates: { current: tariff, next: { ...tariff, day: '2026-12-28' } },
+    statement: {
+      previousLots: '0',
+      opened: '1',
+      closeToday: '0',
+      closeYesterday: '0',
+      closingLots: '1',
+      opening: '1000.00',
+      holdingPnl: '0.00',
+      closePnl: '0.00',
+      fee: '0.00',
+      balance: '1000.00',
+      equity: '1000.00',
+      margin: '120.00',
+      available: '880.00',
+      exchangeCost: '0.00',
+      companyIncome: '0.00',
+      rebate: '0.00',
+      discount: '0.00',
+    },
     plan: draftOf(),
     steps: { cutoff: 'done', roll: 'waiting', settle: 'done', publish: 'waiting' },
     proposer: 'maker',
@@ -52,6 +92,25 @@ describe('结算复核与执行', () => {
     evidence: 'lots=1',
     reviewer: '',
   } as Run
+  it('requires approved rates and a certified statement but keeps frozen results queryable', () => {
+    for (const patch of [
+      { rates: undefined },
+      { binding: undefined },
+      { day: '2026-12-24' },
+      { next: '2026-12-29' },
+      { binding: { ...binding, account: '8001001' } },
+    ]) {
+      const changed = { ...run, ...patch }
+      expect(allowed(changed, 'approve', user)).toBe(false)
+      expect(allowed(changed, 'roll', user)).toBe(false)
+      expect(allowed({ ...changed, steps: { ...run.steps, settle: 'frozen' } }, 'resolve', user)).toBe(
+        true,
+      )
+    }
+    expect(allowed({ ...run, statement: undefined }, 'approve', user)).toBe(false)
+    expect(allowed({ ...run, statement: { ...run.statement!, fee: '' } }, 'approve', user)).toBe(false)
+    expect(allowed({ ...run, statement: undefined }, 'roll', user)).toBe(true)
+  })
   it('allows an independent reviewer, and waits for review before manual publish', () => {
     expect(allowed(run, 'publish', user)).toBe(false)
     expect(allowed(run, 'approve', user)).toBe(true)

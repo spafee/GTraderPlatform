@@ -3,7 +3,23 @@ import { computed, ref, shallowRef } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, ApiError, errorText } from '../api'
 import { useSession } from '../session'
-import { amounts, labels, types, levels, choices, copy, title, type Rule } from './model'
+import {
+  amounts,
+  labels,
+  types,
+  levels,
+  choices,
+  copy,
+  title,
+  defaultPricing,
+  normalize,
+  canDiscount,
+  pricingModes,
+  pricingNote,
+  usesAmounts,
+  tierPeriods,
+  type Rule,
+} from './model'
 import RuleSummary from './RuleSummary.vue'
 const props = defineProps<{ rules: Rule[] }>()
 const emit = defineEmits<{ done: [boolean] }>()
@@ -31,21 +47,18 @@ const placeholders = {
   group: '账户组全名',
   account: '完整账户编号',
 }
-function reset() {
-  const d = r.value
-  if (d.kind === 'margin') {
-    d.action = 'any'
-    d.minimum = '0'
-    d.tiers = []
-  }
-  if (d.kind === 'fee') {
-    d.mode = 'single'
-  }
-  if (d.kind === 'margin' || d.scope === 'exchange') {
-    d.discount = d.rebate = '0'
-  }
-  if (d.mode !== 'spread') d.pair = ''
-  if (d.scope === 'system') d.target = ''
+function resetPricing() {
+  r.value.pricing = defaultPricing(r.value)
+  normalize(r.value)
+}
+function amountLabel(k: keyof typeof amounts, d: Rule) {
+  if (k === 'fixed' && d.mode === 'spread') return '每组固定金额'
+  if (k === 'percent' && d.pricing === 'add' && d.kind === 'margin') return '加收百分点'
+  return amounts[k]
+}
+function removeTier(i: number) {
+  r.value.tiers.splice(i, 1)
+  if (!r.value.tiers.length) r.value.tierBasis = 'fill'
 }
 function duplicate() {
   const c = copy(r.value)
@@ -75,7 +88,17 @@ function check() {
       error.value = '请核对第 ' + (i + 1) + ' 项的作用对象、合约与生效日期'
       return
     }
-    if (d.kind === 'margin' && /^0(?:\.0+)?$/.test(d.percent) && /^0(?:\.0+)?$/.test(d.fixed)) {
+    if (d.pricing === 'multiple' && !/^[1-9]\d{0,9}(?:\.\d{1,8})?$/.test(d.factor || '')) {
+      index.value = i
+      error.value = '倍数至少为 1，整数最多 10 位，小数最多 8 位'
+      return
+    }
+    if (
+      d.kind === 'margin' &&
+      usesAmounts(d) &&
+      /^0(?:\.0+)?$/.test(d.percent) &&
+      /^0(?:\.0+)?$/.test(d.fixed)
+    ) {
       index.value = i
       error.value = '保证金比例和固定金额不可同时为零'
       return
@@ -104,7 +127,7 @@ async function submit() {
 }
 function changeScope() {
   r.value.target = ''
-  reset()
+  resetPricing()
 }
 </script>
 <template>
@@ -150,7 +173,7 @@ function changeScope() {
         </div>
         <div class="rgrid">
           <label
-            >类别<select v-model="r.kind" :disabled="fixed" @change="reset">
+            >类别<select v-model="r.kind" :disabled="fixed" @change="resetPricing">
               <option v-for="(v, k) in types" :key="k" :value="k">{{ v }}</option>
             </select></label
           >
@@ -181,7 +204,7 @@ function changeScope() {
             <label
               v-if="!((k === 'action' && r.kind === 'margin') || (k === 'mode' && r.kind === 'fee'))"
               >{{ label }}
-              <select v-model="r[k]" :disabled="fixed" @change="reset">
+              <select v-model="r[k]" :disabled="fixed" @change="normalize(r)">
                 <option v-if="k !== 'mode'" value="any">不限</option>
                 <option v-for="(v, id) in choices[k]" :key="id" :value="id">{{ v }}</option>
               </select>
@@ -198,19 +221,44 @@ function changeScope() {
           <label v-if="r.mode === 'spread'"
             >配对合约<input v-model.trim="r.pair" required :disabled="fixed" maxlength="24"
           /></label>
-          <template v-for="(label, k) in amounts" :key="k">
+        </div>
+        <div class="pricing rgrid">
+          <label v-if="r.scope !== 'exchange'"
+            >公司计价方式
+            <select v-model="r.pricing" @change="normalize(r)">
+              <option v-for="(name, k) in pricingModes[r.kind]" :key="k" :value="k">{{ name }}</option>
+            </select>
+          </label>
+          <label v-if="r.pricing === 'multiple'"
+            >交易所倍数
+            <input
+              v-model.trim="r.factor"
+              inputmode="decimal"
+              required
+              maxlength="19"
+              placeholder="不低于 1"
+            />
+          </label>
+          <template v-for="(_, k) in amounts" :key="k">
             <label
               v-if="
-                k === 'percent' ||
-                k === 'fixed' ||
-                (r.kind === 'fee' && (k === 'minimum' || r.scope !== 'exchange'))
+                k === 'discount' || k === 'rebate'
+                  ? canDiscount(r)
+                  : usesAmounts(r) && (k !== 'minimum' || r.kind === 'fee')
               "
-              >{{ k === 'fixed' && r.mode === 'spread' ? '每组固定金额' : label }}
+            >
+              {{ amountLabel(k, r) }}
               <input v-model.trim="r[k]" inputmode="decimal" maxlength="20" required />
             </label>
           </template>
+          <label v-if="r.tiers.length"
+            >阶梯计量周期
+            <select v-model="r.tierBasis">
+              <option v-for="(name, k) in tierPeriods" :key="k" :value="k">{{ name }}</option>
+            </select>
+          </label>
         </div>
-        <template v-if="r.kind === 'fee'">
+        <template v-if="r.kind === 'fee' && usesAmounts(r)">
           <div class="rbar tiers">
             <button
               type="button"
@@ -225,7 +273,13 @@ function changeScope() {
               "
             >
               添加阶梯</button
-            ><span class="muted">按本笔总手数选最高达标档，整笔采用该档。</span>
+            ><span class="muted"
+              >{{
+                r.tierBasis === 'day' || r.tierBasis === 'month'
+                  ? '同账户同合约累计手数含本笔，不分方向和动作。'
+                  : '按本笔手数选档。'
+              }}整笔采用已达到的最高档。</span
+            >
           </div>
           <div v-for="(tier, i) in r.tiers" :key="i" class="tier">
             <label
@@ -233,17 +287,11 @@ function changeScope() {
             /></label>
             <label>比例 (%)<input v-model.trim="tier.percent" inputmode="decimal" required /></label>
             <label>每手金额<input v-model.trim="tier.fixed" inputmode="decimal" required /></label>
-            <button type="button" class="link" @click="r.tiers.splice(i, 1)">删除</button>
+            <button type="button" class="link" @click="removeTier(i)">删除</button>
           </div>
         </template>
         <p class="muted">
-          {{
-            r.scope === 'exchange'
-              ? '交易所标准独立生效，账户或公司规则不能降低底线。'
-              : r.kind === 'margin'
-                ? '公司保证金与交易所底线取较大值。'
-                : '公司加收先按最低费保底，再依次减免和返还。'
-          }}
+          {{ pricingNote(r) }}
           截止日期留空表示长期。
         </p>
         <label class="reason">申请原因<input v-model="reason" maxlength="200" required /></label>
@@ -267,6 +315,12 @@ function changeScope() {
   </el-dialog>
 </template>
 <style scoped>
+.pricing {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
 .items {
   margin-bottom: 16px;
 }

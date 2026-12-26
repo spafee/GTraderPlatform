@@ -26,6 +26,9 @@ type rateTrial struct {
 	Pair      string `json:"pair"`
 	PairPrice string `json:"pairPrice"`
 	PairLots  int    `json:"pairLots"`
+	// Nil means unknown. An explicit zero is the start of a proven interval.
+	PriorDayLots   *int `json:"priorDayLots,omitempty"`
+	PriorMonthLots *int `json:"priorMonthLots,omitempty"`
 }
 
 func (in rateTrial) validate() error {
@@ -34,6 +37,14 @@ func (in rateTrial) validate() error {
 	}
 	if !slices.Contains([]string{"long", "short"}, in.Side) || !slices.Contains([]string{"spec", "hedge"}, in.Hedge) || !slices.Contains([]string{"day", "night"}, in.Holding) || !slices.Contains([]string{"normal", "delivery", "holiday"}, in.Event) || !slices.Contains(rateActions, in.Action) {
 		return rateBad("请核对方向、投保、持仓、收费动作与情景")
+	}
+	for _, prior := range []*int{in.PriorDayLots, in.PriorMonthLots} {
+		if prior != nil && (*prior < 0 || int64(*prior) > maxRateVolume-int64(in.Lots)) {
+			return rateBad("本笔前累计手数超出有效范围")
+		}
+	}
+	if in.PriorDayLots != nil && in.PriorMonthLots != nil && *in.PriorMonthLots < *in.PriorDayLots {
+		return rateBad("本月累计手数不能小于当日累计手数")
 	}
 	if in.Mode == "single" {
 		if in.Pair != "" || in.PairPrice != "" || in.PairLots != 0 {
@@ -59,18 +70,23 @@ type rateCandidate struct {
 }
 type rateSource struct {
 	rateCandidate
-	Percent string `json:"percent"`
-	Fixed   string `json:"fixed"`
-	Amount  string `json:"amount"`
-	Tier    int    `json:"tier"`
+	Percent  string `json:"percent"`
+	Fixed    string `json:"fixed"`
+	Amount   string `json:"amount"`
+	Tier     int    `json:"tier"`
+	TierLots int    `json:"tierLots"`
 }
 type rateQuote struct {
-	Amount   string      `json:"amount,omitempty"`
-	Missing  string      `json:"missing,omitempty"`
-	Floor    *rateSource `json:"floor,omitempty"`
-	Company  *rateSource `json:"company,omitempty"`
-	Side     string      `json:"side,omitempty"`
-	Notional string      `json:"notional,omitempty"`
+	ExchangeCost   string      `json:"exchangeCost,omitempty"`
+	CompanyIncome  string      `json:"companyIncome,omitempty"`
+	DiscountAmount string      `json:"discountAmount,omitempty"`
+	RebateAmount   string      `json:"rebateAmount,omitempty"`
+	Amount         string      `json:"amount,omitempty"`
+	Missing        string      `json:"missing,omitempty"`
+	Floor          *rateSource `json:"floor,omitempty"`
+	Company        *rateSource `json:"company,omitempty"`
+	Side           string      `json:"side,omitempty"`
+	Notional       string      `json:"notional,omitempty"`
 }
 type rateResult struct {
 	rateContract
@@ -111,89 +127,34 @@ func (s rateService) trial(c *gin.Context) {
 	c.JSON(200, out)
 }
 
-// resolveRates needs a caller-authorized account and an existing consistent
-// snapshot. It performs no writes or network calls. Missing amounts are explicit.
+// resolveRates materializes a single approved snapshot. Historical trials
+// and the trading adapter can reuse the same pure pricing functions.
 func resolveRates(ctx context.Context, tx pgx.Tx, in rateTrial) (rateResult, error) {
-	var out rateResult
 	if err := in.validate(); err != nil {
-		return out, err
+		return rateResult{}, err
 	}
-	ref, err := rateReference(ctx, tx, in.Contract)
-	if err != nil {
-		return out, err
-	}
-	out.rateContract = ref
-	out.Digits, out.Rounding, err = currencyRule(ctx, tx, ref.Currency)
+	snapshot, err := loadRateSnapshot(ctx, tx, in.Account, in.Contract, in.Day)
 	if errors.Is(err, errCurrencyRule) {
-		out.Margin.Missing = err.Error()
-		out.Fee.Missing = err.Error()
+		out := rateResult{rateContract: snapshot.rateContract}
+		out.Margin.Missing, out.Fee.Missing = err.Error(), err.Error()
 		return out, nil
 	}
 	if err != nil {
-		return out, err
-	}
-	// For each selector resolve its latest approved revision BEFORE testing end
-	// dates. An expired replacement cannot resurrect a superseded version.
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON(r.selector) b.id::text,r.rule
- FROM manager_rate_rules r JOIN manager_rate_batches b ON r.batch_id=b.id
- JOIN manager_accounts a ON a.id=$1
- WHERE b.state='approved' AND r.currency=$2 AND r.starts<=$3::text::date AND (
- r.scope='system' OR (r.scope='exchange' AND r.target=$4)
- OR (r.scope='product' AND r.target=$5) OR (r.scope='contract' AND r.target=$6)
- OR (r.scope='group' AND r.target=a.group_name) OR (r.scope='account' AND r.target=a.id))
- ORDER BY r.selector, r.version DESC`, in.Account, ref.Currency, in.Day, ref.Market, ref.Product, in.Contract)
-	if err != nil {
-		return out, err
-	}
-	rules, err := pgx.CollectRows(rows, pgx.RowToStructByPos[rateCandidate])
-	if err != nil {
-		return out, err
-	}
-	primary := rateNotional(in.Price, in.Lots, ref.Multiplier)
-	out.Fee, _, err = quoteRate(rules, in, "fee", primary, out.Digits, out.Rounding)
-	if err != nil {
-		return out, err
+		return rateResult{}, err
 	}
 	if in.Mode == "spread" {
 		pair, err := rateReference(ctx, tx, in.Pair)
 		if err != nil {
-			return out, err
+			return rateResult{}, err
 		}
-		if pair.Market != ref.Market || pair.Currency != ref.Currency {
-			return out, rateBad("组合需要同市场、同币种合约")
-		}
-		primary.Add(primary, rateNotional(in.PairPrice, in.PairLots, pair.Multiplier))
+		return snapshot.quoteWithPair(in, &pair)
 	}
-	var m *big.Rat
-	out.Margin, m, err = quoteRate(rules, in, "margin", primary, out.Digits, out.Rounding)
-	if err != nil || in.Mode != "larger" {
-		return out, err
-	}
-	other := in
-	other.Lots = in.PairLots
-	other.Price = in.PairPrice
-	if in.Side == "long" {
-		other.Side = "short"
-	} else {
-		other.Side = "long"
-	}
-	quote, second, err := quoteRate(rules, other, "margin", rateNotional(other.Price, other.Lots, ref.Multiplier), out.Digits, out.Rounding)
-	if err != nil {
-		return out, err
-	}
-	if second == nil || m == nil {
-		out.Margin = rateQuote{Missing: "单向大边需要多空两侧的交易所底线"}
-		return out, nil
-	}
-	if second.Cmp(m) > 0 {
-		quote, out.Margin = out.Margin, quote
-	}
-	out.Opposite = &quote
-	return out, nil
+	return snapshot.quote(in)
 }
 
 func rateNotional(price string, lots int, multiplier int64) *big.Rat {
-	return new(big.Rat).Mul(rateNumber(price), big.NewRat(int64(lots)*multiplier, 1))
+	units := new(big.Int).Mul(big.NewInt(int64(lots)), big.NewInt(multiplier))
+	return new(big.Rat).Mul(rateNumber(price), new(big.Rat).SetInt(units))
 }
 
 // Among applicable non-exchange layers, narrower ownership wins. At one
@@ -246,60 +207,4 @@ func ratePick(rules []rateCandidate, in rateTrial, kind string, floor bool) *rat
 		}
 	}
 	return match
-}
-
-func rateAmount(c rateCandidate, value *big.Rat, lots int, digits int, rounding string) (*rateSource, *big.Rat, error) {
-	r := c.Rule
-	if err := r.validate(); err != nil {
-		return nil, nil, err
-	}
-	src := &rateSource{rateCandidate: c, Percent: r.Percent, Fixed: r.Fixed}
-	for _, tier := range r.Tiers {
-		if lots < tier.Lots {
-			break
-		}
-		src.Percent, src.Fixed, src.Tier = tier.Percent, tier.Fixed, tier.Lots
-	}
-	ratio := new(big.Rat).Quo(rateNumber(src.Percent), big.NewRat(100, 1))
-	amount := new(big.Rat).Mul(value, ratio)
-	amount.Add(amount, new(big.Rat).Mul(rateNumber(src.Fixed), big.NewRat(int64(lots), 1)))
-	if minimum := rateNumber(r.Minimum); amount.Cmp(minimum) < 0 {
-		amount = minimum
-	}
-	for _, discount := range []string{r.Discount, r.Rebate} {
-		factor := new(big.Rat).Sub(big.NewRat(100, 1), rateNumber(discount))
-		amount.Mul(amount, factor).Quo(amount, big.NewRat(100, 1))
-	}
-	var err error
-	src.Amount, err = moneyText(amount, digits, rounding)
-	return src, amount, err
-}
-
-func quoteRate(rules []rateCandidate, in rateTrial, kind string, value *big.Rat, digits int, rounding string) (rateQuote, *big.Rat, error) {
-	quote := rateQuote{Side: in.Side, Notional: strings.TrimRight(strings.TrimRight(value.FloatString(8), "0"), ".")}
-	floor := ratePick(rules, in, kind, true)
-	if floor == nil {
-		quote.Missing = "缺少此币种、模式及条件下已复核的交易所底线"
-		return quote, nil, nil
-	}
-	var amount *big.Rat
-	var err error
-	quote.Floor, amount, err = rateAmount(*floor, value, in.Lots, digits, rounding)
-	if err != nil {
-		return quote, nil, err
-	}
-	if company := ratePick(rules, in, kind, false); company != nil {
-		var add *big.Rat
-		quote.Company, add, err = rateAmount(*company, value, in.Lots, digits, rounding)
-		if err != nil {
-			return quote, nil, err
-		}
-		if kind == "fee" {
-			amount.Add(amount, add)
-		} else if add.Cmp(amount) > 0 {
-			amount = add
-		}
-	}
-	quote.Amount, err = moneyText(amount, digits, rounding)
-	return quote, amount, err
 }

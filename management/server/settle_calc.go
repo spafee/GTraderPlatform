@@ -283,7 +283,7 @@ func (r *trialRun) valuePositions(ctx context.Context, tx pgx.Tx) error {
              WHERE c.code=f.contract AND p.code=f.product AND c.expires>=f.day AND p.currency=f.currency
                AND p.market=f.market AND c.multiplier=f.multiplier) THEN '' ELSE '合约资料与成交快照不符' END
          FROM manager_trade_fills f WHERE `+
-		trialWindow+` ORDER BY account_id,contract,fill_id LIMIT 5001`, r.window()...)
+		trialWindow+` ORDER BY account_id,contract,at,fill_id LIMIT 5001`, r.window()...)
 	if err != nil {
 		return err
 	}
@@ -299,6 +299,7 @@ func (r *trialRun) valuePositions(ctx context.Context, tx pgx.Tx) error {
 	fee := new(big.Rat)
 	feeKnown := r.rounding != ""
 	total := 0
+	var volume trialFeeVolume
 	for i := range r.Fills {
 		f := &r.Fills[i]
 		if f.Quantity == "0" {
@@ -320,14 +321,21 @@ func (r *trialRun) valuePositions(ctx context.Context, tx pgx.Tx) error {
 		a := active[key]
 		a.lots += lots
 		a.cost.Add(a.cost, new(big.Rat).Mul(rateNumber(f.Price), big.NewRat(int64(lots), 1)))
+		// Volume is shared across directions on an account and contract.
+		// Fills are in execution order, already corrected and without reversals.
+		if volume.account != f.Account || volume.contract != f.Contract {
+			volume = trialFeeVolume{account: f.Account, contract: f.Contract}
+		}
+		prior := volume.today
+		volume.today += lots
 		if f.FeeSource != "" {
+			volume.invalid = true
 			feeKnown = false
 			r.issue(f.Account, f.Contract, "fee", f.FillID+" "+f.FeeSource)
 			continue
 		}
-		// Use actual effective fill prices and per-fill tiers, never account
-		// drafts, raw replacements, or the day's settlement mark, for fees.
-		rate, err := resolveRates(ctx, tx, trialRateInput(f.Account, f.Contract, r.Day, f.Price, f.Side, lots))
+		in := trialRateInput(f.Account, f.Contract, r.Day, f.Price, f.Side, lots)
+		rate, err := r.quoteFill(ctx, tx, &volume, in, prior)
 		var problem rateIssue
 		if errors.As(err, &problem) {
 			feeKnown = false
@@ -339,6 +347,18 @@ func (r *trialRun) valuePositions(ctx context.Context, tx pgx.Tx) error {
 			return err
 		}
 		f.FeeSource = trialRateSource(rate.Fee)
+		for _, src := range []*rateSource{rate.Fee.Floor, rate.Fee.Company} {
+			if src != nil && len(src.Rule.Tiers) > 0 {
+				period := "本笔"
+				switch src.Rule.TierBasis {
+				case "day":
+					period = "当日样本累计"
+				case "month":
+					period = "本月累计"
+				}
+				f.FeeSource += fmt.Sprintf("，批次 %s %s %d 手", src.Batch, period, src.TierLots)
+			}
+		}
 		f.Fee = rate.Fee.Amount
 		if f.Fee == "" || f.Currency != "CNY" {
 			feeKnown = false
@@ -358,6 +378,6 @@ func (r *trialRun) valuePositions(ctx context.Context, tx pgx.Tx) error {
 	} else {
 		r.issue("", "", "fills", "范围内没有有效成交，不能推定持仓与费用为零")
 	}
-	r.check("有效成交与手续费", fmt.Sprintf("原始成交 %d 笔，有效开仓 %d 手，按单腿、投机、日盘普通开仓试算", len(r.Fills), total), start)
+	r.check("有效成交与手续费", fmt.Sprintf("原始成交 %d 笔，有效开仓 %d 手，按单腿、投机、日内普通开仓试算", len(r.Fills), total), start)
 	return r.positions(ctx, tx, active)
 }

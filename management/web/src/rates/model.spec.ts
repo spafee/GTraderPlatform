@@ -1,5 +1,16 @@
 import { expect, it } from 'vitest'
-import { allowed, conditions, copy, fresh, price, matchedRule } from './model'
+import {
+  allowed,
+  conditions,
+  copy,
+  fresh,
+  price,
+  matchedRule,
+  normalize,
+  pricing,
+  canDiscount,
+  usesAmounts,
+} from './model'
 it('keeps the original rate and tier amounts when copying a pending edit', () => {
   const source = fresh('000900719925474099', true)
   source.kind = 'fee'
@@ -46,4 +57,49 @@ it('shows the matched account or category instead of unrelated exchange values i
   expect(matchedRule(b, '', second.target)).toBe(second)
   expect(matchedRule(b, '', '')).toBe(first)
   expect(b.rules[0]).toBe(first)
+})
+
+it('preserves the legacy exchange floor and company fee defaults when editing approved rules', () => {
+  const margin = fresh('8001001', true)
+  const fee = { ...margin, kind: 'fee' as const }
+  expect(pricing(margin)).toBe('absolute')
+  expect(copy(fee).pricing).toBe('add')
+  expect(copy({ ...fee, scope: 'exchange' }).pricing).toBe('absolute')
+  const fixed = { ...fee, pricing: 'absolute' as const, percent: '0.017', fixed: '0.11' }
+  expect(price(fixed)).toContain('含交易所')
+  expect(price({ ...margin, pricing: 'add', percent: '2' })).toContain('交易所 + 2%')
+})
+it('clears hidden amounts and tier selectors when switching pricing modes', () => {
+  const rule = copy(fresh('8001001', true))
+  Object.assign(rule, {
+    kind: 'fee',
+    fixed: '7',
+    minimum: '1.50',
+    discount: '4',
+    rebate: '5',
+    pricing: 'multiple',
+    factor: '1.15000001',
+    tierBasis: 'month',
+    tiers: [{ lots: 10, percent: '2', fixed: '4' }],
+  })
+  normalize(rule)
+  expect(canDiscount(rule)).toBe(true)
+  expect(usesAmounts(rule)).toBe(false)
+  expect(price(rule)).toBe('交易所 × 1.15000001 · CNY')
+  expect(rule).toMatchObject({
+    tiers: [],
+    tierBasis: 'fill',
+    fixed: '0',
+    minimum: '0',
+    discount: '4',
+    rebate: '5',
+  })
+  rule.pricing = 'follow'
+  normalize(rule)
+  expect(rule).toMatchObject({ factor: '', discount: '0', rebate: '0' })
+  expect(canDiscount(rule)).toBe(false)
+  rule.scope = 'exchange'
+  normalize(rule)
+  expect(rule.pricing).toBe('absolute')
+  expect(usesAmounts(rule)).toBe(true)
 })

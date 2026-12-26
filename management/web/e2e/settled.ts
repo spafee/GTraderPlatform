@@ -5,7 +5,7 @@ export async function releasePost(ctx: APIRequestContext, path: string, body: ob
   expect(reply.status(), path + ' ' + (await reply.text()).slice(0, 160)).toBe(200)
   return reply.json()
 }
-export async function createReleaseUser(page: Page, username: string) {
+export async function createReleaseUser(page: Page, username: string, extra: string[] = []) {
   const role = '结算复核' + username,
     group = '核账' + username,
     reason = '离线结算流程'
@@ -15,7 +15,14 @@ export async function createReleaseUser(page: Page, username: string) {
       'roles',
       {
         name: role,
-        permissions: ['accounts.read', 'funds.read', 'trades.read', 'settlement.read', 'review'],
+        permissions: [
+          'accounts.read',
+          'funds.read',
+          'trades.read',
+          'settlement.read',
+          'review',
+          ...extra,
+        ],
       },
     ],
     ['groups', { name: group, role, allAccounts: true }],

@@ -114,7 +114,9 @@ func (r *trialRun) markPosition(ctx context.Context, tx pgx.Tx, pos *trialPositi
 		return nil
 	}
 	pos.Settlement = current
-	rate, err := resolveRates(ctx, tx, trialRateInput(pos.Account, pos.Contract, r.Day, current, pos.Side, lot.lots))
+	in := trialRateInput(pos.Account, pos.Contract, r.Day, current, pos.Side, lot.lots)
+	in.Holding = "night"
+	rate, err := resolveRates(ctx, tx, in)
 	var issue rateIssue
 	if errors.As(err, &issue) {
 		r.issue(pos.Account, pos.Contract, "rate", issue.message)

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"gtrader/manager/internal/marketwire"
 )
 
@@ -89,13 +90,13 @@ func TestMarketScheduleBridge(t *testing.T) {
 	admin := clientFixture{t: t, r: testRouter(t, db)}
 	admin.call("GET", "market-schedule", "", 401)
 	admin.signIn("admin")
-	reviewer := releaseChecker(t, &admin)
+	reviewer := dailyReviewer(t, &admin)
+	seedDaily(t, db, &admin, &reviewer)
 	const sh, ny = "SHFE", "SIMX"
 	const d24, d25, d28 = "2026-12-24", "2026-12-25", "2026-12-28"
 	plan := func(market, day, scope string, p dayPlan) string {
 		t.Helper()
-		body := bulkBody(t, map[string]any{"market": market, "day": day, "scope": scope, "plan": p,
-			"enabled": true, "base": "", "reason": "独立市场离线演练"})
+		body := dailyBody(t, &admin, market, day, scope, "", true, p)
 		reviewer.call("POST", "market-schedule/plans", body, 403)
 		admin.call("POST", "market-schedule/plans", body, 200)
 		for _, v := range scheduleRead(&reviewer, market).Versions {
@@ -163,6 +164,9 @@ func TestMarketScheduleBridge(t *testing.T) {
 	if first.Evidence == "" || first.Settler == "" || first.ActiveDay != d24 {
 		t.Fatalf("missing independent settlement evidence: %+v", first)
 	}
+	if first.Statement == nil || first.Rates.Current.OpenFee != "3.16" || first.Rates.Current.SettlementMargin != "150.00" || first.ActiveVersion != first.Rates.Next.Version || first.Statement.Balance != first.Statement.Equity {
+		t.Fatal("missing daily statement", first)
+	}
 	action(&admin, first, "publish", 409)
 	action(&admin, first, "approve", 403)
 	action(&reviewer, first, "approve", 200)
@@ -219,5 +223,50 @@ func TestMarketScheduleBridge(t *testing.T) {
 	}
 	action(&reviewer, second, "approve", 200)
 	tick(sh, "2026-12-25T10:13:00+08:00")
-	run(sh, d25, "cutoff", "roll", "settle", "publish")
+	last := run(sh, d25, "cutoff", "roll", "settle", "publish")
+	if last.Statement == nil || last.Statement.Opening != first.Statement.Balance || last.Statement.PreviousLots != first.Statement.ClosingLots ||
+		last.Rates.Current.Version != first.Rates.Next.Version || last.Rates.Current.RiskMargin != "180.00" || last.Rates.Current.SettlementMargin != "176.40" {
+		t.Fatal("missing daily carry or stale rate", last)
+	}
+	// A late publication is valid against its original owner receipt. A gap
+	// in the segment chain or a calendar date with no such owner is not.
+	if err := pgx.BeginFunc(t.Context(), db, func(tx pgx.Tx) error {
+		var rec marketwire.Receipt
+		if err := tx.QueryRow(t.Context(), "SELECT response FROM manager_market_intents WHERE run=$1::text::bigint AND step='publish'", last.ID).Scan(&rec); err != nil {
+			return err
+		}
+		if _, err := verifyOwner(t.Context(), tx, last, rec); err != nil {
+			return err
+		}
+		for i := range 3 {
+			invalid := rec
+			switch i {
+			case 0:
+				invalid.ActiveDay = "2026-12-26"
+			case 1:
+				invalid.ActiveVersion = first.Rates.Next.Version
+				invalid.ActiveDay = last.Day
+			case 2:
+				detail, _ := rec.Settlement()
+				invalid.Evidence = strings.Replace(rec.Evidence, "first="+strconv.FormatInt(detail.First, 10), "first="+rec.Generation, 1)
+				invalid.Evidence = strings.Replace(invalid.Evidence, "segments=2", "segments=1", 1)
+				if _, valid := invalid.Settlement(); !valid {
+					t.Fatal("malformed test")
+				}
+			}
+			if _, err := verifyOwner(t.Context(), tx, last, invalid); err == nil {
+				t.Fatal("accepted inconsistent owner state", i)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if e := db.QueryRow(t.Context(), "SELECT count(*) FROM manager_daily_closings").Scan(&count); e != nil || count != 3 {
+		t.Fatal("not exactly one closing per approval", count, e)
+	}
+	if _, e := db.Exec(t.Context(), "DELETE FROM manager_daily_closings"); e == nil {
+		t.Fatal("overwritable daily history")
+	}
 }

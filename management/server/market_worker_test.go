@@ -17,14 +17,15 @@ func TestMarketIntentRecovery(t *testing.T) {
 	startScheduleBridge(t)
 	a := clientFixture{t: t, r: testRouter(t, db)}
 	a.signIn("admin")
-	checker := releaseChecker(t, &a)
+	checker := dailyReviewer(t, &a)
+	seedDaily(t, db, &a, &checker)
 	const m = "DCE"
 	const day = "2026-12-24"
 	manual := pointPlan{Mode: "manual"}
 	p := dayPlan{pointPlan{Mode: "timed", Clock: "09:00"}, manual, manual, pointPlan{Mode: "immediate"}}
 	apply := func(d string, enabled bool, base string, status int) string {
 		t.Helper()
-		a.call("POST", "market-schedule/plans", bulkBody(t, map[string]any{"market": m, "day": d, "scope": "daily", "plan": p, "enabled": enabled, "base": base, "reason": "时点版本测试"}), status)
+		a.call("POST", "market-schedule/plans", dailyBody(t, &a, m, d, "daily", base, enabled, p), status)
 		if status != 200 {
 			return ""
 		}
@@ -158,7 +159,10 @@ func TestMarketIntentRecovery(t *testing.T) {
 
 func TestMarketReceiptIdentityAndOrder(t *testing.T) {
 	key := marketwire.Key{Market: "CFFEX", Day: "2026-12-24", Next: "2026-12-25", Version: "2", Action: "publish", Nonce: "0b8ac8da-7788-4e61-98ba-deb7b0a2e16a"}
-	res := marketwire.Receipt{Key: key, Generation: "9", Fills: "100", ActiveDay: key.Next, At: time.Now(), Code: "applied", Evidence: "first=8|cutoff=9|segments=2|lots=12|fee_cents=24|margin_cents=1200|mark_ticks=99"}
+	key.Current = marketwire.Terms{Version: "12", Day: key.Day, Account: "8001001", Contract: "IF2701", Currency: "CNY", Digits: 2, TickCoefficient: 1, Multiplier: 300, Opening: 100000000, FillTicks: 99, MarkTicks: 99, RiskMargin: 100, Numerator: 100, Denominator: 1, CloseToday: "-", CloseYesterday: "-", Rounding: "half_up"}
+	key.Following = key.Current
+	key.Following.Version, key.Following.Day, key.Following.Numerator, key.Following.MarkTicks = "13", key.Next, 0, 0
+	res := marketwire.Receipt{Key: key, ActiveVersion: "13", Generation: "9", Fills: "100", ActiveDay: key.Next, At: time.Now(), Code: "applied", Evidence: "first=8|cutoff=9|segments=2|lots=12|fee_cents=24|margin_cents=1200|mark_ticks=99|opening=100000000|prior_lots=0|prior_ticks=0|opened=12|close_today=0|close_yesterday=0|closed_pnl=0|mtm_pnl=0|balance=99999976|settled_available=99998776|position=12"}
 	if !key.Valid() || !res.Confirms(key) {
 		t.Fatal("invalid test receipt")
 	}
@@ -186,9 +190,9 @@ func TestMarketReceiptIdentityAndOrder(t *testing.T) {
 	}
 	var runs []clockRun
 	for i := range 3 {
-		runs = append(runs, clockRun{ID: strconv.Itoa(i), Plan: dayPlan{Publish: pointPlan{Mode: "immediate"}}, Evidence: "proof", Reviewer: "check", Steps: map[string]string{"cutoff": "done", "roll": "done", "settle": "done", "publish": "waiting"}})
+		runs = append(runs, clockRun{Rates: &dailyRates{}, ID: strconv.Itoa(i), Plan: dayPlan{Publish: pointPlan{Mode: "immediate"}}, Evidence: "proof", Reviewer: "check", Steps: map[string]string{"cutoff": "done", "roll": "done", "settle": "done", "publish": "waiting"}})
 	}
-	runs = append(runs, clockRun{ID: "3", Steps: map[string]string{"cutoff": "queued"}})
+	runs = append(runs, clockRun{Rates: &dailyRates{}, ID: "3", Steps: map[string]string{"cutoff": "queued"}})
 	opts := marketCandidates(runs, time.Now())
 	if len(opts) != 1 || opts[0].run.ID != "0" || opts[0].step != "publish" {
 		t.Fatal("capacity or FIFO", opts)

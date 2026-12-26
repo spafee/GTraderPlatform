@@ -19,7 +19,9 @@ var marketScheduleSchema string
 
 type scheduleService struct{ db *pgxpool.Pool }
 type clockVersion struct {
-	ID string `json:"id"`
+	Binding *dailyBinding `json:"binding,omitempty"`
+	Rates   *dailyRates   `json:"rates,omitempty"`
+	ID      string        `json:"id"`
 	marketDates
 	Scope          string  `json:"scope"`
 	Enabled        bool    `json:"enabled"`
@@ -32,15 +34,21 @@ type clockVersion struct {
 	DecisionReason string  `json:"decisionReason"`
 }
 
-const versionCols = `SELECT id::text,market,zone,day::text,next_day::text,scope,enabled,plan,base,state,proposer,reviewer,reason,decision_reason FROM manager_market_versions `
+const versionCols = `SELECT id::text,market,zone,day::text,next_day::text,scope,enabled,plan,base,state,proposer,reviewer,reason,decision_reason,binding,rates FROM manager_market_versions `
 
 func scanClock(row pgx.Row) (v clockVersion, err error) {
-	err = row.Scan(&v.ID, &v.Market, &v.Zone, &v.Day, &v.Next, &v.Scope, &v.Enabled, &v.Plan, &v.Base, &v.State, &v.Proposer, &v.Reviewer, &v.Reason, &v.DecisionReason)
+	err = row.Scan(&v.ID, &v.Market, &v.Zone, &v.Day, &v.Next, &v.Scope, &v.Enabled, &v.Plan, &v.Base, &v.State, &v.Proposer, &v.Reviewer, &v.Reason, &v.DecisionReason, &v.Binding, &v.Rates)
 	return
 }
 
 type clockRun struct {
-	ID string `json:"id"`
+	Binding       *dailyBinding   `json:"binding,omitempty"`
+	Rates         *dailyRates     `json:"rates,omitempty"`
+	Statement     *dailyStatement `json:"statement,omitempty"`
+	ActiveVersion string          `json:"activeVersion"`
+	Available     string          `json:"available"`
+	OwnerAt       time.Time       `json:"ownerAt"`
+	ID            string          `json:"id"`
 	marketDates
 	Version      string               `json:"version"`
 	Plan         dayPlan              `json:"plan"`
@@ -95,9 +103,10 @@ func scheduleLock(ctx context.Context, tx pgx.Tx, market string) error {
 	return err
 }
 func registerMarketSchedule(g *gin.RouterGroup, db *pgxpool.Pool) {
-	group := g.Group("/market-schedule", entireScope, require("accounts.read"), require("funds.read"), require("trades.read"), require("settlement.read"))
+	group := g.Group("/market-schedule", entireScope, require("accounts.read"), require("funds.read"), require("trades.read"), require("settlement.read"), require("rates.read"))
 	s := scheduleService{db}
 	group.GET("", s.view)
+	group.POST("/preview", require("settlement.write"), require("platform.run"), s.preview)
 	group.POST("/plans", require("settlement.write"), require("platform.run"), s.propose)
 	group.POST("/plans/:id/review", require("review"), s.review)
 	group.POST("/runs/:id/action", s.action)
@@ -182,7 +191,7 @@ func (s scheduleService) view(c *gin.Context) {
 	c.JSON(200, gin.H{"markets": markets, "market": market, "versions": versions, "runs": runs, "connected": connected, "warning": warning})
 }
 func checkOperator(ctx context.Context, tx pgx.Tx, user string, grants ...string) error {
-	for _, grant := range grants {
+	for _, grant := range append(grants, "rates.read") {
 		err := releaseGrants(ctx, tx, user, grant)
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errRelease) {
 			return rollIssue{403, "执行或复核权限已变化"}
@@ -203,7 +212,7 @@ func currentBase(ctx context.Context, tx pgx.Tx, v clockVersion) (string, error)
 }
 func (s scheduleService) apply(c *gin.Context, f func(context.Context, pgx.Tx, string) error) {
 	ctx := c.Request.Context()
-	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error { return f(ctx, tx, actor(c).Username) }); err != nil {
+	if err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error { return f(ctx, tx, actor(c).Username) }); err != nil {
 		rollFail(c, err)
 		return
 	}
@@ -212,6 +221,8 @@ func (s scheduleService) apply(c *gin.Context, f func(context.Context, pgx.Tx, s
 func (s scheduleService) propose(c *gin.Context) {
 	var in struct {
 		Market, Day, Scope, Reason, Base string
+		Binding                          *dailyBinding
+		Rates                            *dailyRates
 		Enabled                          *bool
 		Plan                             dayPlan
 	}
@@ -241,6 +252,17 @@ func (s scheduleService) propose(c *gin.Context) {
 		if base != v.Base {
 			return rollIssue{409, "计划版本已变化，请刷新"}
 		}
+		if v.Enabled && in.Binding != nil {
+			if in.Rates == nil {
+				return rollIssue{400, "请先预览两日费率"}
+			}
+			v.Binding, v.Rates = in.Binding, in.Rates
+			if err = verifyDailyPlan(ctx, tx, v); err != nil {
+				return err
+			}
+		} else if in.Rates != nil || in.Binding != nil {
+			return rollIssue{400, "请核对账户绑定和费率预览"}
+		}
 		if v.Scope == "special" {
 			var started bool
 			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM manager_market_runs WHERE market=$1 AND day=$2::date AND NOT superseded AND data->'steps'->>'cutoff'<>'waiting')`, v.Market, v.Day).Scan(&started); err != nil {
@@ -250,7 +272,7 @@ func (s scheduleService) propose(c *gin.Context) {
 				return rollIssue{409, "此日已经开始执行，不能更换批次"}
 			}
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO manager_market_versions(market,zone,day,next_day,scope,enabled,plan,base,state,proposer,reason) VALUES($1,$2,$3::date,$4::date,$5,$6,$7,$8,'pending',$9,$10) RETURNING id::text`, v.Market, v.Zone, v.Day, v.Next, v.Scope, v.Enabled, v.Plan, v.Base, user, v.Reason).Scan(&v.ID)
+		err = tx.QueryRow(ctx, `INSERT INTO manager_market_versions(market,zone,day,next_day,scope,enabled,plan,base,state,proposer,reason,binding,rates) VALUES($1,$2,$3::date,$4::date,$5,$6,$7,$8,'pending',$9,$10,$11,$12) RETURNING id::text`, v.Market, v.Zone, v.Day, v.Next, v.Scope, v.Enabled, v.Plan, v.Base, user, v.Reason, v.Binding, v.Rates).Scan(&v.ID)
 		if err != nil {
 			return err
 		}
@@ -292,6 +314,9 @@ func (s scheduleService) review(c *gin.Context) {
 		v.Reviewer = user
 		v.DecisionReason = in.Reason
 		if in.Decision == "approved" {
+			if err = verifyDailyPlan(ctx, tx, v); err != nil {
+				return err
+			}
 			if v.Scope == "special" {
 				var started bool
 				if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM manager_market_runs WHERE market=$1 AND day>=$2::date AND NOT superseded AND data->'steps'->>'cutoff'<>'waiting')`, v.Market, v.Day).Scan(&started); err != nil {

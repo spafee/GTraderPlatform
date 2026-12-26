@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import TariffPanel from './TariffPanel.vue'
+import DailyStatement from './DailyStatement.vue'
+import { completeStatement, decimalLabel, matchesTariffs } from './ledger'
 import { allowed, display, labels, points, states, type Access, type Action, type Run } from './schedule'
 const props = defineProps<{ run: Run; access: Access }>()
 defineEmits<{ action: [action: Action] }>()
@@ -8,11 +11,18 @@ const actions = computed(() =>
     allowed(props.run, action, props.access),
   ),
 )
+const snapshot = computed(() => {
+  const { run } = props
+  return matchesTariffs(run.binding, run.day, run.rates, run.next) ? run.rates : undefined
+})
 const notice = computed(() => {
   const { run, access } = props
   if (points.some((key) => run.steps[key] === 'frozen'))
     return '冻结步骤仅可查证，其他步骤仍按前置条件执行。'
-  if (run.steps.settle === 'done' && !run.evidence) return '缺少结算依据，请先核对批次。'
+  if (!run.binding) return '仅保存时点，尚未绑定账户与合约。请申请绑定已审批费率的计划。'
+  if (!snapshot.value) return '缺少匹配的已审批费率快照，请核对当日及下一交易日的基础资料。'
+  if (run.steps.settle === 'done' && (!run.evidence || !completeStatement(run.statement)))
+    return '缺少结算依据，请先核对批次。'
   if (run.steps.settle === 'done' && !run.reviewer) {
     if ([run.proposer, run.settler].includes(access.username))
       return '计划申请人及结算执行人不能复核本次结算。'
@@ -90,7 +100,35 @@ function local(raw?: string) {
       <span>结算复核人 {{ run.reviewer || '—' }}</span>
       <span v-if="run.at?.approve">复核时间 {{ local(run.at.approve) }}</span>
     </div>
-    <p v-if="run.evidence" class="muted">结算依据　{{ run.evidence }}</p>
+    <template v-if="snapshot">
+      <div class="facts rates">
+        <span v-if="run.activeVersion && run.ownerAt"
+          >回执时间 <b>{{ local(run.ownerAt) }}</b></span
+        >
+        <span
+          >结算费率版本 <b>{{ snapshot.current.version }}</b></span
+        >
+        <span
+          >交易端回执版本 <b>{{ run.activeVersion || '待确认' }}</b></span
+        >
+        <span
+          >交易端风险可用（预留最高费）
+          <b>{{ decimalLabel(run.available) }} {{ snapshot.current.currency }}</b></span
+        >
+      </div>
+      <TariffPanel :rates="snapshot" />
+      <DailyStatement
+        v-if="run.statement"
+        :statement="run.statement"
+        :day="run.day"
+        :published="run.steps.publish === 'done'"
+        :currency="snapshot.current.currency"
+      />
+    </template>
+    <details v-if="run.evidence" class="muted">
+      <summary>原始结算依据</summary>
+      {{ run.evidence }}
+    </details>
     <p v-if="run.detail">{{ run.detail }}</p>
     <p v-if="notice" class="warn">{{ notice }}</p>
     <div v-if="actions.length" class="toolbar">
@@ -120,6 +158,16 @@ function local(raw?: string) {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 20px;
+}
+.rates {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.rates b {
+  font-variant-numeric: tabular-nums;
+}
+summary {
+  cursor: pointer;
 }
 .toolbar .el-button {
   margin: 0;

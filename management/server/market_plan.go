@@ -77,10 +77,17 @@ func nextPlan(ctx context.Context, tx pgx.Tx, m string) (clockRun, clockRun, err
 		}
 		return last, last, nil
 	}
-	planned = clockRun{marketDates: d, Version: v.ID, Plan: v.Plan, Due: due, Proposer: v.Proposer, PlanReviewer: v.Reviewer,
+	planned = clockRun{marketDates: d, Binding: v.Binding, Version: v.ID, Plan: v.Plan, Due: due, Proposer: v.Proposer, PlanReviewer: v.Reviewer,
 		Steps: map[string]string{}, At: map[string]time.Time{}, Actors: map[string]string{}}
 	for _, step := range marketSteps {
 		planned.Steps[step] = "waiting"
+	}
+	if v.Binding == nil {
+		planned.Detail = "仅保存时点，申请绑定账户和合约后才能执行"
+	} else if d.Day == v.Day {
+		planned.Rates = v.Rates
+	} else if err = refreshNextRates(ctx, tx, &planned); err != nil {
+		return last, planned, err
 	}
 	return last, planned, nil
 }
@@ -91,6 +98,14 @@ func planNextRun(ctx context.Context, tx pgx.Tx, m string) error {
 		return err
 	}
 	if next.ID != "" {
+		if next.Binding != nil && next.Rates == nil && next.Steps["cutoff"] == "waiting" {
+			if err = refreshNextRates(ctx, tx, &next); err != nil {
+				return err
+			}
+			if last.Detail != next.Detail || next.Rates != nil {
+				return next.save(ctx, tx)
+			}
+		}
 		return nil
 	}
 	if last.Steps["cutoff"] == "waiting" {
@@ -170,6 +185,9 @@ func (s scheduleService) action(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if r.Rates == nil || r.Binding == nil {
+			return dailyError("没有可执行的已批费率，须核对计划后再操作")
+		}
 		frozen := r.stepIn("frozen")
 		switch step := in.Action; step {
 		case "resolve":
@@ -200,6 +218,7 @@ func (s scheduleService) action(c *gin.Context) {
 				return rollIssue{409, "请核对前置步骤、上场复核及执行模式"}
 			}
 			r.Steps[step] = "queued"
+			r.Detail = ""
 			r.Actors[step] = user
 		}
 		if err = r.save(ctx, tx); err != nil {
