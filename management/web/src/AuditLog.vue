@@ -1,56 +1,205 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue'
-import { useRead } from './useRead'
-import type { AuditEvent } from './types'
+import { computed, reactive, shallowRef } from 'vue'
+import { Search, SlidersHorizontal } from '@lucide/vue'
+import { roleSummary } from './access/model'
 import { timestamp } from './format'
+import type { AuditEvent } from './types'
+import { useRead } from './useRead'
+
 defineProps<{ admin: boolean; page: string }>()
-const value = shallowRef(''),
-  query = shallowRef(''),
-  current = shallowRef(1),
-  detail = shallowRef<AuditEvent>()
-const { data, error, refresh } = useRead<{ items: AuditEvent[]; total: number }>(
-  computed(() => '/api/audit?page=' + current.value + '&size=20&q=' + encodeURIComponent(query.value)),
-)
+
+const results = { success: '成功', rejected: '已拒绝', failed: '失败' }
+type Entry = AuditEvent & {
+  requestId: string
+  terminal: string
+  route: string
+  result: keyof typeof results
+}
+const advanced = [
+  { key: 'from', title: '开始日期（北京）', date: true },
+  { key: 'to', title: '结束日期（北京）', date: true },
+  { key: 'username', title: '操作人', date: false },
+  { key: 'action', title: '动作', date: false },
+  { key: 'target', title: '对象', date: false },
+  { key: 'requestId', title: '请求编号', date: false },
+] as const
+const defaults = {
+  q: '',
+  result: 'all',
+  from: '',
+  to: '',
+  username: '',
+  action: '',
+  target: '',
+  requestId: '',
+}
+const form = reactive({ ...defaults })
+const applied = shallowRef({ ...defaults })
+const expanded = shallowRef(false)
+const current = shallowRef(1)
+const detail = shallowRef<Entry>()
+const active = computed(() => advanced.filter(({ key }) => applied.value[key]).length)
+const url = computed(() => {
+  const params = new URLSearchParams({ page: String(current.value), size: '20' })
+  for (const [key, value] of Object.entries(applied.value)) {
+    if (value.trim()) params.set(key, value.trim())
+  }
+  return '/api/audit?' + params
+})
+const { data, error, refresh } = useRead<{ items: Entry[]; total: number }>(url)
+
 function find() {
   current.value = 1
-  query.value = value.value.trim()
+  applied.value = { ...form }
   refresh()
 }
+function filterBy(values: Partial<typeof defaults> = {}) {
+  detail.value = undefined
+  expanded.value = Object.keys(values).length > 0
+  Object.assign(form, defaults, values)
+  find()
+}
+
 const titles: Record<string, string> = {
   id: '账户编号',
   name: '名称',
   status: '交易权限',
   version: '版本',
+  group: '分组',
   marginRate: '保证金率 (%)',
   openRate: '开仓费率 (%)',
   closeRate: '平昨费率 (%)',
   todayRate: '平今费率 (%)',
-  group: '账户组',
+  username: '用户名',
+  role: '角色',
+  permissions: '操作权限',
+  enabled: '启用',
+  builtin: '内置用户',
+  allAccounts: '全部账户',
+  groups: '账户组',
+  accounts: '指定账户',
+  code: '代码',
+  market: '交易所',
+  currency: '币种',
+  product: '品种',
+  expires: '到期日',
+  multiplier: '合约乘数',
+  tick: '最小变动价位',
+  base: '基准币种',
+  quote: '报价币种',
+  day: '日期',
+  rate: '汇率',
+  state: '开市状态',
+  note: '备注',
+  timezone: '时区',
+  setting: '参数',
+  value: '参数值',
+  revision: '数据版本',
+  filter: '筛选',
+  q: '关键词',
+  alert: '仅预警账户',
+  count: '记录数',
+  tradingDay: '交易日',
 }
-function display(val: unknown) {
-  return val == null ? '—' : typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val)
+
+function flatten(snapshot: Entry['before']) {
+  const fields = new Map<string, { label: string; value: unknown }>()
+  function walk(obj: Record<string, unknown>, path: string[]) {
+    for (const [key, value] of Object.entries(obj)) {
+      const parts = [...path, key]
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        walk(value as Record<string, unknown>, parts)
+      } else {
+        const label = parts
+          .filter((p) => p !== 'fields')
+          .map((p) => titles[p] || p)
+          .join(' / ')
+        fields.set(JSON.stringify(parts), { label, value })
+      }
+    }
+  }
+  if (snapshot) walk(snapshot, [])
+  return fields
 }
-const changes = computed(() =>
-  Array.from(
-    new Set([...Object.keys(detail.value?.before ?? {}), ...Object.keys(detail.value?.after ?? {})]),
-  ),
-)
+
+function display(value: unknown, label: string) {
+  if (value === undefined) return '—'
+  if (value === null) return '空值'
+  if (value === '') return '空文本'
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  if (Array.isArray(value)) {
+    if (!value.length) return '无'
+    if (value.every((v) => typeof v === 'string')) {
+      return label === titles.permissions ? roleSummary(value) : value.join('、')
+    }
+    return JSON.stringify(value, null, 2)
+  }
+  return String(value)
+}
+
+const changes = computed(() => {
+  const before = flatten(detail.value?.before ?? null)
+  const after = flatten(detail.value?.after ?? null)
+  const diff = []
+  for (const [key, { label }] of new Map([...before, ...after])) {
+    const prev = before.get(key)?.value
+    const next = after.get(key)?.value
+    if (JSON.stringify(prev) !== JSON.stringify(next)) {
+      diff.push({ key, label, prev: display(prev, label), next: display(next, label) })
+    }
+  }
+  return diff
+})
 </script>
+
 <template>
   <section class="panel">
-    <form class="phead toolbar" role="search" @submit.prevent="find">
+    <form class="phead" role="search" @submit.prevent="find">
       <el-input
-        style="max-width: 310px; flex: 1"
-        v-model="value"
+        class="keyword"
+        v-model="form.q"
         name="log-search"
         aria-label="搜索操作日志"
         clearable
         maxlength="80"
         autocomplete="off"
-        placeholder="操作人、动作或对象…"
+        placeholder="操作人、动作、对象、原因或请求编号"
         @clear="find"
-      />
+      >
+        <template #prefix><Search :size="15" aria-hidden="true" /></template>
+      </el-input>
+      <el-select
+        :persistent="false"
+        class="outcome"
+        v-model="form.result"
+        aria-label="操作结果"
+        @change="find"
+      >
+        <el-option label="全部结果" value="all" />
+        <el-option v-for="(name, key) in results" :key="key" :label="name" :value="key" />
+      </el-select>
+      <el-button :aria-expanded="expanded" aria-controls="audit-filters" @click="expanded = !expanded">
+        <SlidersHorizontal :size="14" aria-hidden="true" />更多筛选{{
+          active ? ' (' + active + ')' : ''
+        }}
+      </el-button>
       <el-button native-type="submit" type="primary">查询</el-button>
+      <el-button @click="filterBy()">重置</el-button>
+      <div id="audit-filters" v-show="expanded" class="filters">
+        <label v-for="field in advanced" :key="field.key">
+          {{ field.title }}
+          <el-input
+            v-model="form[field.key]"
+            :name="'audit-' + field.key"
+            :type="field.date ? 'date' : 'text'"
+            :maxlength="field.key === 'target' ? 200 : 80"
+            :aria-label="field.title"
+            :placeholder="field.date ? '' : '精确匹配'"
+            autocomplete="off"
+            clearable
+          />
+        </label>
+      </div>
     </form>
     <p v-if="error" role="alert" class="loading">
       {{ error }} <button class="link" @click="refresh">重试</button>
@@ -58,14 +207,16 @@ const changes = computed(() =>
     <p v-else-if="!data" class="loading" role="status">正在读取操作日志…</p>
     <template v-else>
       <div class="scroll">
-        <table class="audit">
+        <table class="audit" aria-label="操作日志">
           <thead>
             <tr>
               <th>时间（北京）</th>
               <th>操作人</th>
               <th>动作</th>
               <th>对象</th>
-              <th>操作原因</th>
+              <th>结果</th>
+              <th>原因 / 响应</th>
+              <th>终端</th>
               <th>记录</th>
             </tr>
           </thead>
@@ -74,8 +225,16 @@ const changes = computed(() =>
               <td class="num">{{ timestamp(r.at) }}</td>
               <td>{{ r.username }}</td>
               <td>{{ r.action }}</td>
-              <td>{{ r.target }}</td>
-              <td>{{ r.reason || '—' }}</td>
+              <td>
+                <span class="target" :title="r.target">{{ r.target }}</span>
+              </td>
+              <td>
+                <span class="badge" :class="r.result">{{ results[r.result] }}</span>
+              </td>
+              <td>
+                <span class="reason" :title="r.reason">{{ r.reason || '—' }}</span>
+              </td>
+              <td class="muted">{{ r.terminal || '—' }}</td>
               <td><button class="link" @click="detail = r">查看详情</button></td>
             </tr>
           </tbody>
@@ -83,8 +242,8 @@ const changes = computed(() =>
       </div>
       <p v-if="!data.total" class="loading">未找到操作记录</p>
       <div class="pager">
-        <span>共 {{ data.total }} 条</span
-        ><el-pagination
+        <span>共 {{ data.total }} 条</span>
+        <el-pagination
           small
           v-model:current-page="current"
           :page-size="20"
@@ -98,46 +257,102 @@ const changes = computed(() =>
   <el-dialog
     v-if="detail"
     :model-value="true"
-    width="min(620px,94vw)"
+    width="min(690px,94vw)"
     title="操作记录"
     @close="detail = undefined"
   >
-    <p>{{ timestamp(detail.at) }}　{{ detail.username }}　{{ detail.action }}　{{ detail.target }}</p>
-    <p>原因　{{ detail.reason || '—' }}</p>
-    <table v-if="changes.length" class="diff">
-      <thead>
-        <tr>
-          <th>字段</th>
-          <th>操作前</th>
-          <th>操作后</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="k in changes" :key="k">
-          <td>{{ titles[k] || k }}</td>
-          <td>{{ display(detail.before?.[k]) }}</td>
-          <td>{{ display(detail.after?.[k]) }}</td>
-        </tr>
-      </tbody>
-    </table>
+    <div class="headline">
+      <strong>{{ detail.action }}</strong>
+      <span class="badge" :class="detail.result">{{ results[detail.result] }}</span>
+      <span class="muted">{{ timestamp(detail.at) }}（北京）</span>
+    </div>
+    <dl>
+      <dt>操作人</dt>
+      <dd>{{ detail.username }}</dd>
+      <dt>对象</dt>
+      <dd>{{ detail.target }}</dd>
+      <dt>{{ detail.result === 'success' ? '操作原因' : '响应' }}</dt>
+      <dd>{{ detail.reason || '—' }}</dd>
+      <dt>终端</dt>
+      <dd>{{ detail.terminal || '—' }}</dd>
+      <dt>接口</dt>
+      <dd>{{ detail.route || '—' }}</dd>
+      <dt>请求编号</dt>
+      <dd>{{ detail.requestId || '—' }}</dd>
+    </dl>
+    <template v-if="changes.length">
+      <h3>
+        {{ detail.before ? '字段变更' : '记录内容' }}<small>共 {{ changes.length }} 项</small>
+      </h3>
+      <table class="diff">
+        <thead>
+          <tr>
+            <th>字段</th>
+            <th v-if="detail.before">操作前</th>
+            <th>{{ detail.before ? '操作后' : '内容' }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="item in changes" :key="item.key">
+            <td>{{ item.label }}</td>
+            <td v-if="detail.before" class="muted">{{ item.prev }}</td>
+            <td>{{ item.next }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </template>
+    <p v-else-if="detail.result === 'failed'" class="warn">请核对业务数据后再决定是否重试。</p>
+    <template #footer>
+      <div class="toolbar end">
+        <el-button @click="filterBy({ target: detail.target })">同一对象</el-button>
+        <el-button v-if="detail.requestId" @click="filterBy({ requestId: detail.requestId })"
+          >同一请求</el-button
+        >
+        <el-button type="primary" @click="detail = undefined">关闭</el-button>
+      </div>
+    </template>
   </el-dialog>
 </template>
+
 <style scoped>
 form.phead {
   justify-content: flex-start;
+  padding-block: 13px;
+}
+.keyword {
+  flex: 1 1 260px;
+  max-width: 365px;
+  min-width: 0;
+}
+.outcome {
+  width: 110px;
+}
+.filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 152px), 1fr));
+  gap: 10px;
+  width: 100%;
+  padding-top: 2px;
+}
+.filters label {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
 }
 table {
-  border-collapse: collapse;
+  border-spacing: 0;
   width: 100%;
   text-align: left;
   font-size: 13px;
 }
 .audit {
-  min-width: 760px;
+  white-space: nowrap;
 }
 th,
 td {
-  padding: 6px 14px;
+  padding: 2px 12px;
   border-bottom: 1px solid var(--line);
   height: 37px;
 }
@@ -146,18 +361,114 @@ th {
   background: var(--soft);
   font-weight: 500;
 }
-.audit :is(th, td):not(:nth-child(5)) {
-  white-space: nowrap;
+.audit td {
+  background: var(--paper);
 }
-td,
-p {
+.audit tr:hover td {
+  background: var(--soft);
+}
+.audit :is(th, td):last-child {
+  position: sticky;
+  right: 0;
+  border-left: 1px solid var(--line);
+  text-align: center;
+}
+.reason,
+.target {
+  display: block;
+  max-width: 236px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.target {
+  max-width: 185px;
+}
+.badge {
+  display: inline-block;
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 19px;
+}
+.success {
+  color: var(--up);
+  background: #e9f7f2;
+}
+.rejected {
+  color: var(--warn);
+  background: #fff4e2;
+}
+.failed {
+  color: var(--down);
+  background: #fff0f2;
+}
+.headline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.headline strong {
+  font-size: 16px;
+  color: var(--ink);
+}
+.headline .muted {
+  font-size: 13px;
+  margin-left: auto;
+}
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 7px 18px;
+  padding: 14px;
+  background: var(--soft);
+  border-radius: 8px;
+  font-size: 13px;
+}
+dt,
+small {
+  color: var(--muted);
+}
+dd {
+  margin: 0;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
-p {
-  margin-bottom: 14px;
+h3 {
+  margin: 20px 0 8px;
+  color: var(--ink);
+}
+small {
+  margin-left: 8px;
+  font-weight: 400;
 }
 .diff {
   table-layout: fixed;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff td {
+  padding-block: 8px;
+}
+.diff td:last-child {
+  color: var(--ink);
+  font-weight: 500;
+}
+@media (max-width: 580px) {
+  .keyword {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .headline .muted {
+    width: 100%;
+    margin: 0;
+  }
+  .diff :is(th, td) {
+    padding-inline: 5px;
+  }
 }
 </style>

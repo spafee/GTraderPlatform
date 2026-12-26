@@ -1,0 +1,128 @@
+export interface AccessRole {
+  name: string
+  permissions: string[]
+  version: number
+}
+export interface AccessGroup {
+  name: string
+  role: string
+  allAccounts: boolean
+  groups: string[]
+  accounts: string[]
+  version: number
+}
+export interface AccessUser {
+  username: string
+  group: string
+  enabled: boolean
+  builtin: boolean
+  version: number
+}
+export interface AccessSession {
+  username: string
+  startedAt: string
+  expiresAt: string
+  current: boolean
+}
+export interface AccessSnapshot {
+  permissions: string[]
+  roles: AccessRole[]
+  groups: AccessGroup[]
+  users: AccessUser[]
+  sessions: AccessSession[]
+}
+
+export type Edit =
+  | { kind: 'users'; user?: AccessUser; toggle?: boolean }
+  | { kind: 'groups'; group?: AccessGroup }
+  | { kind: 'roles'; role?: AccessRole }
+  | { kind: 'sessions'; username: string }
+
+export const categories = { users: '用户', groups: '用户组', roles: '角色', sessions: '在线会话' }
+export const grants: Record<string, string> = {
+  'accounts.read': '查询账户',
+  'accounts.write': '维护账户',
+  'accounts.export': '导出账户',
+  'trades.read': '查询交易',
+  'funds.read': '查询资金',
+  'funds.write': '办理资金业务',
+  'reference.read': '查询基础资料',
+  'reference.write': '维护基础资料',
+  'settlement.read': '查询结算',
+  'settlement.write': '办理结算',
+  review: '审批复核',
+  'report.read': '查询报表',
+  'report.export': '导出报表',
+  'monitor.read': '查看监控',
+  'system.write': '维护系统参数',
+  'audit.read': '查看操作日志',
+}
+
+export function roleSummary(permissions: string[]) {
+  return permissions.map((p) => grants[p] ?? p).join('、') || '无权限'
+}
+
+export function scopeSummary(group?: AccessGroup) {
+  if (!group) return '范围不可用'
+  if (group.allAccounts) return '全部交易账户'
+  return [...group.groups, ...group.accounts].join('、') || '未授权'
+}
+
+export function affectedUsers(edit: Edit, data: AccessSnapshot): Set<string> {
+  if (edit.kind === 'sessions') return new Set([edit.username])
+  if (edit.kind === 'users') return new Set(edit.user ? [edit.user.username] : [])
+  const groups = new Set(
+    edit.kind === 'roles'
+      ? data.groups.filter((g) => g.role === edit.role?.name).map((g) => g.name)
+      : edit.group
+        ? [edit.group.name]
+        : [],
+  )
+  return new Set(data.users.filter((u) => groups.has(u.group)).map((u) => u.username))
+}
+
+export function sessionSummary(sessions: AccessSession[]) {
+  const grouped = new Map<string, AccessSession & { count: number }>()
+  for (const session of sessions) {
+    const existing = grouped.get(session.username)
+    if (!existing) grouped.set(session.username, { ...session, count: 1 })
+    else {
+      existing.count++
+      existing.current ||= session.current
+      if (Date.parse(session.startedAt) > Date.parse(existing.startedAt))
+        existing.startedAt = session.startedAt
+      if (Date.parse(session.expiresAt) < Date.parse(existing.expiresAt))
+        existing.expiresAt = session.expiresAt
+    }
+  }
+  return Array.from(grouped.values()).sort(
+    (a, b) => +b.current - +a.current || a.username.localeCompare(b.username),
+  )
+}
+
+const requiredRead: Record<string, string> = {
+  'accounts.write': 'accounts.read',
+  'accounts.export': 'accounts.read',
+  'trades.read': 'accounts.read',
+  'reference.write': 'reference.read',
+  'system.write': 'reference.read',
+  'settlement.write': 'settlement.read',
+  'funds.write': 'funds.read',
+  'report.export': 'report.read',
+}
+export function permissionError(permissions: string[], restricted: boolean) {
+  if (!permissions.length) return '请至少勾选一项权限'
+  if (restricted && permissions.includes('audit.read'))
+    return '操作日志包含全局数据。仅限绑定全部交易账户的用户组。'
+  for (const permission of permissions) {
+    const need = requiredRead[permission]
+    if (need && !permissions.includes(need))
+      return '授予「' + grants[permission] + '」需同时勾选「' + grants[need] + '」'
+  }
+  return ''
+}
+
+export function sameItems(left: string[], right: string[]) {
+  const set = new Set(left)
+  return left.length === right.length && right.every((item) => set.has(item))
+}

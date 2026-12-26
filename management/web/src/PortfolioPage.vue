@@ -3,6 +3,8 @@ import { shallowRef, computed, watch, onUnmounted, defineAsyncComponent } from '
 import { useRouter } from 'vue-router'
 import { Download, Plus, CalendarDays, RefreshCw, Search, ShieldAlert, ChartColumn } from '@lucide/vue'
 import { ElMessage } from 'element-plus'
+import { useSession } from './session'
+import { managedGroups } from './permissions'
 import { groups, statuses, type Account, type PortfolioView } from './types'
 import { money, timestamp } from './format'
 import { usePortfolio } from './accounts/usePortfolio'
@@ -14,6 +16,15 @@ import DistributionPanel from './charts/DistributionPanel.vue'
 const TrendPanel = defineAsyncComponent(() => import('./charts/TrendPanel.vue'))
 const props = defineProps<{ page: PortfolioView; admin: boolean }>()
 const router = useRouter()
+const session = useSession()
+const writableGroups = computed(() => managedGroups(session.user, groups))
+const visibleGroups = computed(() =>
+  session.user?.allAccounts
+    ? groups
+    : groups.filter(
+        (g) => session.user?.groups.includes(g) || data.value?.items.some((item) => item.group === g),
+      ),
+)
 const {
   data,
   error,
@@ -85,17 +96,21 @@ const title = computed(() =>
 </script>
 <template>
   <Teleport to="#page-tools" defer>
-    <RouterLink class="btn optional" to="/calendar" v-if="home && data"
+    <RouterLink class="btn optional" to="/calendar" v-if="home && data && session.can('reference.read')"
       ><CalendarDays :size="15" />{{ data.tradingDay }}</RouterLink
     >
     <RouterLink v-if="home" class="btn primary" to="/stats"
       ><ChartColumn :size="16" />资金统计</RouterLink
     >
     <template v-else>
-      <el-button v-if="admin" :disabled="!data?.total" :loading="exporting" @click="download"
+      <el-button
+        v-if="session.can('accounts.export')"
+        :disabled="!data?.total"
+        :loading="exporting"
+        @click="download"
         ><Download :size="15" />导出明细</el-button
       >
-      <el-button v-if="accounts && admin" type="primary" @click="edit = null"
+      <el-button v-if="accounts && admin && writableGroups.length" type="primary" @click="edit = null"
         ><Plus :size="16" />新增账户</el-button
       >
     </template>
@@ -126,7 +141,7 @@ const title = computed(() =>
         :value-on-clear="''"
         style="width: 145px"
       >
-        <el-option v-for="g in groups" :key="g" :value="g" />
+        <el-option v-for="g in visibleGroups" :key="g" :value="g" />
       </el-select>
       <el-select
         v-if="accounts"

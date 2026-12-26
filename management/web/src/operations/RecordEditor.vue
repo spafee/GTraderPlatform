@@ -2,6 +2,7 @@
 import { computed, reactive, shallowRef } from 'vue'
 import { api, ApiError, errorText } from '../api'
 import { catalogs, showField, type Kind, type RecordRow, type Page, type Field } from './schema'
+import ChangeSummary from '../shared/ChangeSummary.vue'
 import { useRead } from '../useRead'
 
 const props = defineProps<{ kind: Kind; record: RecordRow }>()
@@ -137,19 +138,16 @@ async function submit() {
       </div>
     </form>
     <template v-else>
-      <dl class="summary">
-        <template v-for="f in catalog.fields" :key="f.id">
-          <dt>{{ f.label }}</dt>
-          <dd>
-            <del v-if="editing && fields[f.id] !== record.fields[f.id]">{{
-              showField(f, record.fields)
-            }}</del>
-            {{ showField(f, fields) }}
-          </dd>
-        </template>
-        <dt>变更原因</dt>
-        <dd>{{ reason }}</dd>
-      </dl>
+      <ChangeSummary
+        :reason="reason"
+        :rows="
+          catalog.fields.map((f) => ({
+            label: f.label,
+            before: editing ? showField(f, record.fields) : undefined,
+            after: showField(f, fields),
+          }))
+        "
+      />
       <p class="muted">仅保存至离线管理库。此次修改不会发布至交易平台。</p>
     </template>
     <p v-if="message" class="problem" role="alert">{{ message }}</p>
@@ -185,22 +183,6 @@ async function submit() {
   border-radius: 6px;
   background: var(--soft);
   color: var(--ink);
-}
-.summary {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 14px;
-  font-variant-numeric: tabular-nums;
-}
-.summary dd {
-  text-align: right;
-  margin: 0;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-.summary del {
-  color: var(--muted);
-  margin-right: 8px;
 }
 .problem {
   color: #b82a3a;

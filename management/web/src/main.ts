@@ -21,16 +21,11 @@ import { pages } from './navigation'
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    ...pages.map(({ id, title }) => ({
+    ...pages.map(({ id, title, load }) => ({
       name: id,
       path: '/' + id,
       meta: { title },
-      component:
-        id === 'audit'
-          ? () => import('./AuditLog.vue')
-          : ['home', 'stats', 'risk', 'accounts'].includes(id)
-            ? () => import('./PortfolioPage.vue')
-            : () => import('./operations/Operations.vue'),
+      component: load,
     })),
     { path: '/:pathMatch(.*)*', redirect: '/home' },
   ],

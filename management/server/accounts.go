@@ -96,11 +96,13 @@ func (a accounts) change(c *gin.Context, existing bool) {
 	ctx := c.Request.Context()
 	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
 		var err error
-		saved, err = saveAccount(ctx, tx, in, c.GetString("username"), existing)
+		saved, err = saveAccount(ctx, tx, in, actor(c), existing)
 		return err
 	})
 	var pgErr *pgconn.PgError
 	switch {
+	case errors.Is(err, errScope):
+		fail(c, 403, "无权管理目标账户组")
 	case errors.Is(err, pgx.ErrNoRows):
 		fail(c, 404, "账户不存在")
 	case errors.Is(err, errVersion):
@@ -114,16 +116,25 @@ func (a accounts) change(c *gin.Context, existing bool) {
 	}
 }
 
-func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, username string, existing bool) (account, error) {
+func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal, existing bool) (account, error) {
 	var before *settings
 	action := "新增账户"
 	args := []any{in.ID, in.Name, in.Group, in.Status, in.MarginRate, in.OpenRate, in.CloseRate, in.TodayRate}
 	query := `INSERT INTO manager_accounts(id,name,group_name,status,margin_rate,open_rate,close_rate,today_rate)
             VALUES($1,$2,$3,$4,$5::text::numeric,$6::text::numeric,$7::text::numeric,$8::text::numeric)`
+	if !existing && !user.managesGroup(in.Group) {
+		return account{}, errScope
+	}
 	if existing {
 		old, err := scanAccount(tx.QueryRow(ctx, "SELECT "+accountFields+" FROM manager_accounts WHERE id=$1 FOR UPDATE", in.ID))
 		if err != nil {
 			return account{}, err
+		}
+		if !user.includesAccount(old.ID, old.Group) {
+			return account{}, pgx.ErrNoRows
+		}
+		if old.Group != in.Group && (!user.managesGroup(old.Group) || !user.managesGroup(in.Group)) {
+			return account{}, errScope
 		}
 		if old.Version != in.Version {
 			return account{}, errVersion
@@ -138,5 +149,5 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, username strin
 	if err != nil {
 		return account{}, err
 	}
-	return saved, audit(ctx, tx, username, action, in.ID, in.Reason, before, saved.settings)
+	return saved, audit(ctx, tx, user.Username, action, in.ID, in.Reason, before, saved.settings)
 }

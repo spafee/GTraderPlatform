@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, shallowRef } from 'vue'
+import { useSession } from '../session'
 import TradeDrawer from './TradeDrawer.vue'
 import { Pencil } from '@lucide/vue'
 import type { Account } from '../types'
 import { money, percent, riskHigh, riskPercent } from '../format'
 const props = defineProps<{ account: Account; admin: boolean }>()
 defineEmits<{ edit: [] }>()
+const session = useSession()
 const trades = shallowRef(false)
 const tab = shallowRef('资金')
 const fields = computed(() => {
@@ -74,8 +76,14 @@ const fields = computed(() => {
       }}</small>
     </div>
     <p v-else>仅用于离线管理。该配置不更改资金快照，未下发交易核心。</p>
-    <div class="trades"><button class="link" @click="trades = true">查看委托、成交与持仓</button></div>
-    <TradeDrawer v-if="trades" :account="account" @close="trades = false" />
+    <div v-if="session.can('trades.read')" class="trades">
+      <button class="link" @click="trades = true">查看委托、成交与持仓</button>
+    </div>
+    <TradeDrawer
+      v-if="trades && session.can('trades.read')"
+      :account="account"
+      @close="trades = false"
+    />
   </section>
 </template>
 <style scoped>

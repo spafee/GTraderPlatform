@@ -2,7 +2,8 @@ import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Portfolio, PortfolioView, Sort, Account } from '../types'
 import { useRead } from '../useRead'
-import { request, errorText } from '../api'
+import { downloadFile } from '../shared/download'
+import { errorText } from '../api'
 import { ElMessage } from 'element-plus'
 
 export function usePortfolio(view: PortfolioView) {
@@ -97,15 +98,10 @@ export function usePortfolio(view: PortfolioView) {
     if (exporting.value || !data.value) return
     exporting.value = true
     try {
-      const res = await request(
+      await downloadFile(
         '/api/accounts/export?' + search.value + '&revision=' + encodeURIComponent(data.value.revision),
+        '模拟账户明细-CNY.csv',
       )
-      const href = URL.createObjectURL(await res.blob())
-      const link = document.createElement('a')
-      link.href = href
-      link.download = '模拟账户明细-CNY.csv'
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(href), 30000)
     } catch (err) {
       ElMessage.error(errorText(err))
     } finally {

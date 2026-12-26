@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive, shallowRef, onMounted, onUnmounted } from 'vue'
+import ChangeSummary from '../shared/ChangeSummary.vue'
+import DecimalField from '../shared/DecimalField.vue'
 import { ElMessageBox } from 'element-plus'
 import { onBeforeRouteLeave } from 'vue-router'
 import { api, ApiError, errorText } from '../api'
+import { useSession } from '../session'
+import { managedGroups } from '../permissions'
 import { groups, statuses, type Account, type AccountFields } from '../types'
 
 const props = defineProps<{ account: Account | null }>()
@@ -15,10 +19,14 @@ const rates = {
 }
 const labels = { id: '账户编号', name: '账户名称', group: '账户分组', status: '交易权限', ...rates }
 const keys = Object.keys(labels) as (keyof AccountFields)[]
+const session = useSession()
+const allowedGroups = managedGroups(session.user, groups)
+const restricted = props.account && !allowedGroups.includes(props.account.group)
+const choices = restricted && props.account ? [props.account.group] : allowedGroups
 const defaults: AccountFields = {
   id: '',
   name: '',
-  group: groups[0],
+  group: groups.find((g) => allowedGroups.includes(g)) ?? groups[0],
   status: '已冻结',
   marginRate: '14',
   openRate: '0.003',
@@ -124,8 +132,8 @@ onBeforeRouteLeave(discard)
           placeholder="输入账户名称…"
       /></label>
       <label
-        >账户分组<select v-model="draft.group" name="group">
-          <option v-for="g in groups" :key="g">{{ g }}</option>
+        >账户分组<select v-model="draft.group" name="group" :disabled="!!restricted">
+          <option v-for="g in choices" :key="g">{{ g }}</option>
         </select></label
       >
       <label
@@ -135,14 +143,7 @@ onBeforeRouteLeave(discard)
       >
       <div class="wide muted">IF 股指期货 · 按金额百分比填写，最多 6 位小数</div>
       <label v-for="(label, k) in rates" :key="k"
-        >{{ label }}（%）<input
-          v-model="draft[k]"
-          :name="k"
-          title="0 到 100，最多 6 位小数"
-          inputmode="decimal"
-          autocomplete="off"
-          required
-          pattern="((0|[1-9][0-9]?)(\.[0-9]{1,6})?|100(\.0{1,6})?)"
+        >{{ label }}（%）<DecimalField v-model="draft[k]" :name="k" required :precision="6" rate
       /></label>
       <label class="wide"
         >操作原因<input
@@ -162,11 +163,16 @@ onBeforeRouteLeave(discard)
     </form>
     <div v-else>
       <h3>{{ draft.name }} · {{ draft.id }}</h3>
-      <div class="diff" v-for="k in account ? changed : keys" :key="k">
-        <span class="muted">{{ labels[k] }}{{ k in rates ? ' (%)' : '' }}</span
-        ><span v-if="account">{{ initial[k] }} → </span><b>{{ draft[k] }}</b>
-      </div>
-      <p>原因　{{ reason }}</p>
+      <ChangeSummary
+        :reason="reason"
+        :rows="
+          (account ? changed : keys).map((k) => ({
+            label: labels[k] + (k in rates ? ' (%)' : ''),
+            before: account ? initial[k] : undefined,
+            after: draft[k],
+          }))
+        "
+      />
       <p class="muted">仅保存至离线管理库，不会修改历史资金或授予真实交易权限。</p>
       <div class="toolbar end">
         <el-button :disabled="busy" @click="locked ? close() : (review = false)">{{
@@ -204,18 +210,6 @@ select {
 input:disabled {
   background: var(--soft);
 }
-.diff {
-  display: flex;
-  gap: 7px;
-  align-items: center;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--line);
-}
-.diff span:first-child {
-  margin-right: auto;
-  flex-shrink: 0;
-}
-.diff,
 p,
 h3 {
   overflow-wrap: anywhere;

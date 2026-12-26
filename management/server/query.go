@@ -19,11 +19,11 @@ import (
 const tradeDay = "2026-12-25"
 const alertCondition = "(equity > 0 AND margin*100 >= equity*65)"
 const fromAccounts = ` FROM manager_accounts
-    WHERE ($1::text='' OR strpos(lower(id || ' ' || name),lower($1))>0)
-      AND ($2::text='' OR group_name=$2)
-      AND ($3::text='' OR status=$3)
-      AND (NOT $4::boolean OR ` + alertCondition + `)
-      AND ($5::text='' OR id=$5)`
+    WHERE ` + accountScopeSQL + ` AND ($4::text='' OR strpos(lower(id || ' ' || name),lower($4))>0)
+      AND ($5::text='' OR group_name=$5)
+      AND ($6::text='' OR status=$6)
+      AND (NOT $7::boolean OR ` + alertCondition + `)
+      AND ($8::text='' OR id=$8)`
 
 var sortFields = map[string]string{
 	"id": "id", "name": "name", "group": "group_name", "status": "status",
@@ -32,6 +32,7 @@ var sortFields = map[string]string{
 }
 
 type filter struct {
+	scope              principal
 	ID                 string `json:"id"`
 	Query              string `json:"q"`
 	Group              string `json:"group"`
@@ -52,7 +53,7 @@ func pageParams(c *gin.Context) (size, offset int, ok bool) {
 }
 
 func parseFilter(c *gin.Context) (filter, bool) {
-	f := filter{ID: c.Query("id"), Query: strings.TrimSpace(c.Query("q")), Group: c.Query("group"), Status: c.Query("status")}
+	f := filter{scope: actor(c), ID: c.Query("id"), Query: strings.TrimSpace(c.Query("q")), Group: c.Query("group"), Status: c.Query("status")}
 	var ok bool
 	if f.size, f.offset, ok = pageParams(c); !ok {
 		return f, false
@@ -74,10 +75,12 @@ func parseFilter(c *gin.Context) (filter, bool) {
 	return f, true
 }
 
-func (f filter) args() []any { return []any{f.Query, f.Group, f.Status, f.Alert, f.ID} }
+func (f filter) args() []any {
+	return append(f.scope.scopeArgs(), f.Query, f.Group, f.Status, f.Alert, f.ID)
+}
 
 func (f filter) readSQL() string {
-	return "SELECT " + accountFields + fromAccounts + f.order + " LIMIT $6 OFFSET $7"
+	return "SELECT " + accountFields + fromAccounts + f.order + " LIMIT $9 OFFSET $10"
 }
 
 type grouped struct {
@@ -93,11 +96,10 @@ type snapshot struct {
 	PnL       string `json:"pnl"`
 }
 
-// Accounts are insert/update only. Each insert adds version 1, and every
-// update increments it, including moves out of a previously filtered group.
-// If deletion or external balance writes are introduced this must be replaced
-// with a durable cut that includes those changes.
-const revisionSQL = "SELECT coalesce(sum(version),0)::text FROM manager_accounts"
+// The revision covers all authorized rows, not just one table page. Include
+// identities so offsetting additions/removals cannot leave a stale revision.
+const revisionSQL = `SELECT encode(sha256(convert_to(coalesce(string_agg(id || '/' || version::text, ',' ORDER BY id),''),'UTF8')),'hex')
+FROM manager_accounts WHERE ` + accountScopeSQL
 
 const summarize = `SELECT (` + revisionSQL + `), count(*), count(*) FILTER(WHERE ` + alertCondition + `),
     coalesce(sum(equity),0.00)::text,coalesce(sum(margin),0.00)::text,
@@ -113,7 +115,7 @@ const historySQL = `WITH selected AS (
     SELECT DATE '` + tradeDay + `',equity,margin,pnl FROM selected
 )
 SELECT to_char(trade_day,'YYYY-MM-DD'),sum(equity)::text,sum(margin)::text,sum(equity-margin)::text,sum(pnl)::text
-FROM series GROUP BY trade_day ORDER BY trade_day DESC LIMIT $6`
+FROM series GROUP BY trade_day ORDER BY trade_day DESC LIMIT $9`
 
 func collectAccounts(rows pgx.Rows) ([]account, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (account, error) { return scanAccount(row) })
@@ -199,7 +201,7 @@ func (a accounts) export(c *gin.Context) {
 	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 	err := pgx.BeginTxFunc(ctx, a.db, opts, func(tx pgx.Tx) error {
 		var current string
-		if err := tx.QueryRow(ctx, revisionSQL).Scan(&current); err != nil {
+		if err := tx.QueryRow(ctx, revisionSQL, f.scope.scopeArgs()...).Scan(&current); err != nil {
 			return err
 		}
 		if current != revision {

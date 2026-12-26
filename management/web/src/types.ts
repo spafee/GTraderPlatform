@@ -2,7 +2,11 @@ export const groups = ['自营交易', '量化策略', '资产管理', '套利�
 export const statuses = ['正常', '只平仓', '已冻结'] as const
 export interface User {
   username: string
-  role: 'admin' | 'viewer'
+  role: 'admin' | 'viewer' | 'operator'
+  permissions: string[]
+  allAccounts: boolean
+  groups: string[]
+  accounts: string[]
 }
 export interface Summary {
   equity: string

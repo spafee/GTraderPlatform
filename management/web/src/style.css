@@ -108,6 +108,7 @@ small {
   color: var(--up) !important;
 }
 .negative {
+  overflow-wrap: anywhere;
   color: var(--down) !important;
 }
 .warn {
@@ -310,6 +311,14 @@ small {
   display: grid;
   place-items: center;
   border-radius: 50%;
+}
+.profile > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.profile b,
+.profile button {
+  flex-shrink: 0;
 }
 .profile small {
   display: block;

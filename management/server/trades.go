@@ -19,7 +19,7 @@ func (a accounts) trades(c *gin.Context) {
 		return
 	}
 	var orders, fills, positions json.RawMessage
-	err := a.db.QueryRow(c.Request.Context(), tradesSQL, ids[0]).Scan(&orders, &fills, &positions)
+	err := a.db.QueryRow(c.Request.Context(), tradesSQL, append([]any{ids[0]}, actor(c).scopeArgs()...)...).Scan(&orders, &fills, &positions)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(c, 404, "账户不存在")
 		return

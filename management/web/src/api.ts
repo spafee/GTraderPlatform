@@ -6,6 +6,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly requestId = '',
   ) {
     super(message)
   }
@@ -41,13 +42,18 @@ export async function request(path: string, init: RequestInit = {}) {
     throw new ApiError(
       typeof payload?.error === 'string' ? payload.error : '管理服务请求失败',
       response.status,
+      response.headers.get('X-Request-ID') || '',
     )
   }
   return response
 }
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  return (await request(path, init)).json()
+  const epoch = sessionEpoch
+  const payload = await (await request(path, init)).json()
+  if (epoch !== sessionEpoch) throw new DOMException('会话已切换', 'AbortError')
+  return payload
 }
 export function errorText(e: unknown) {
+  if (e instanceof ApiError && e.requestId) return e.message + ' · 请求号 ' + e.requestId
   return e instanceof Error ? e.message : '请求失败，请稍后重试'
 }

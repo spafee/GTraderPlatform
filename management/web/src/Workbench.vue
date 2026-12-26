@@ -16,13 +16,25 @@ const nav = shallowRef(false)
 const term = shallowRef('')
 const search = shallowRef<HTMLInputElement>()
 const current = computed(() => pages.find((p) => p.id === route.name))
-const allowed = computed(() => current.value?.id !== 'audit' || session.admin)
+const entries = computed(() => pages.filter((p) => session.can(p.permission)))
+const sections = computed(() => [...new Set(entries.value.map((p) => p.section))])
+const allowed = computed(() => !!current.value && session.can(current.value.permission))
+const operator = computed(() =>
+  session.admin ? '运营管理员' : session.user?.role === 'operator' ? '业务操作员' : '只读用户',
+)
+const editable = computed(() => {
+  const id = current.value?.id
+  if (id === 'parameters') return session.can('system.write')
+  if (id === 'reference' || id === 'calendar') return session.can('reference.write')
+  if (id === 'accounts') return session.can('accounts.write')
+  return session.admin
+})
 watch(
-  current,
-  (p) => {
+  [current, allowed],
+  ([p, visible]) => {
     nav.value = false
     document.title = (p?.title ?? '管理工作台') + ' · GTrader Manager'
-    if (!allowed.value) router.replace('/home')
+    if (p && !visible && entries.value.length) router.replace({ name: entries.value[0].id })
   },
   { immediate: true },
 )
@@ -64,12 +76,10 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         <Brand /><button class="mobile icon" aria-label="收起菜单" @click="nav = false"><X /></button>
       </div>
       <nav aria-label="主要导航">
-        <template v-for="section in ['工作台', '运营管理', '系统']" :key="section">
+        <template v-for="section in sections" :key="section">
           <h2>{{ section }}</h2>
           <RouterLink
-            v-for="p in pages.filter(
-              (item) => item.section === section && (item.id !== 'audit' || session.admin),
-            )"
+            v-for="p in entries.filter((item) => item.section === section)"
             :key="p.id"
             :to="{ name: p.id }"
             @click="nav = false"
@@ -98,9 +108,9 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         />
       </svg>
       <div class="profile">
-        <b>{{ session.admin ? '管' : '阅' }}</b>
+        <b>{{ operator[0] }}</b>
         <div>
-          {{ user.username }}<small>{{ session.admin ? '运营管理员' : '只读用户' }}</small>
+          {{ user.username }}<small>{{ operator }}</small>
         </div>
         <button aria-label="退出登录" title="退出登录" class="icon" @click="exit">
           <LogOut :size="18" />
@@ -117,7 +127,7 @@ onUnmounted(() => window.removeEventListener('keydown', key))
           <span>{{ current?.section }}</span><ChevronRight :size="14" />{{ current?.title }}
         </div>
         <span class="env">离线模拟</span>
-        <form role="search" class="quick" @submit.prevent="find">
+        <form v-if="session.can('accounts.read')" role="search" class="quick" @submit.prevent="find">
           <Search :size="16" aria-hidden="true" />
           <input
             ref="search"
@@ -132,12 +142,15 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         </form>
       </header>
       <main id="workspace" ref="workspace" tabindex="-1">
-        <div class="page-heading">
+        <p v-if="!entries.length" class="panel loading" role="status">
+          当前角色没有可用页面，请联系管理员分配查询权限。
+        </p>
+        <div v-if="allowed" class="page-heading">
           <h1>{{ current?.title }}</h1>
           <div id="page-tools"></div>
         </div>
         <RouterView v-if="allowed && current" v-slot="{ Component }">
-          <component :is="Component" :key="current.id" :page="current.id" :admin="session.admin" />
+          <component :is="Component" :key="current.id" :page="current.id" :admin="editable" />
         </RouterView>
       </main>
     </div>

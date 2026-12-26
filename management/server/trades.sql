@@ -40,4 +40,4 @@ SELECT
     COALESCE((SELECT jsonb_agg(r ORDER BY r.time DESC) FROM reports r), '[]'),
     COALESCE((SELECT jsonb_agg(f ORDER BY f.time DESC) FROM fills f), '[]'),
     COALESCE((SELECT jsonb_agg(p) FROM positions p), '[]')
-FROM manager_accounts WHERE id = $1;
+FROM manager_accounts WHERE id = $1 AND ($2::boolean OR group_name=ANY($3::text[]) OR id=ANY($4::text[]));

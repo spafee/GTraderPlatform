@@ -25,11 +25,16 @@ var coreSchema string
 
 func initialize(ctx context.Context, db *pgxpool.Pool) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, coreSchema); err != nil {
+		// Serialize schema initialization for local server and worker starts.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, opsSchema)
-		return err
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema} {
+			if _, err := tx.Exec(ctx, ddl); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -60,7 +65,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 		r.Static("/assets", filepath.Join(web, "assets"))
 		r.StaticFile("/", filepath.Join(web, "index.html"))
 	}
-	api := r.Group("/api", func(c *gin.Context) {
+	api := r.Group("/api", auditContext(db), func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
 		// No CORS. Browsers must perform a preflight for this custom header.
@@ -74,15 +79,16 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	})
 	api.POST("/login", auth.login)
 	secured := api.Group("", auth.authenticate)
-	secured.GET("/me", func(c *gin.Context) { c.JSON(200, userFor(c.GetString("username"))) })
+	secured.GET("/me", func(c *gin.Context) { c.JSON(200, actor(c)) })
 	secured.POST("/logout", auth.logout)
+	registerAccess(secured, auth)
 	a := accounts{db}
-	secured.GET("/accounts", a.list)
-	secured.GET("/trades", a.trades)
-	secured.GET("/accounts/export", requireAdmin, a.export)
-	secured.POST("/accounts", requireAdmin, a.create)
-	secured.PUT("/accounts/:id", requireAdmin, a.update)
-	secured.GET("/audit", requireAdmin, a.history)
+	secured.GET("/accounts", require("accounts.read"), a.list)
+	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
+	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)
+	secured.POST("/accounts", require("accounts.read"), require("accounts.write"), a.create)
+	secured.PUT("/accounts/:id", require("accounts.read"), require("accounts.write"), a.update)
+	secured.GET("/audit", require("audit.read"), entireScope, a.history)
 	registerOps(secured, db)
 	return r
 }

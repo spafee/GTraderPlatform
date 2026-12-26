@@ -142,11 +142,11 @@ func (t opsTable) validate(ch *opsChange) string {
 }
 
 func registerOps(r *gin.RouterGroup, db *pgxpool.Pool) {
-	r.GET("/ops/settlement", func(c *gin.Context) { settlementReadiness(c, db) })
-	r.GET("/ops/:kind", func(c *gin.Context) { listOps(c, db) })
+	r.GET("/ops/settlement", require("settlement.read"), func(c *gin.Context) { settlementReadiness(c, db) })
+	r.GET("/ops/:kind", require("reference.read"), func(c *gin.Context) { listOps(c, db) })
 	write := func(c *gin.Context) { saveOps(c, db) }
-	r.POST("/ops/:kind", requireAdmin, write)
-	r.PUT("/ops/:kind", requireAdmin, write)
+	r.POST("/ops/:kind", require("reference.read"), opsWrite, write)
+	r.PUT("/ops/:kind", require("reference.read"), opsWrite, write)
 }
 
 func listOps(c *gin.Context, db *pgxpool.Pool) {
