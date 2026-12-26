@@ -325,6 +325,26 @@ jobs:
           for vendor in IBKR CQG FIX CTP TAP; do
             grep -F "vendor=$vendor stage=AD n=40000 " "$results"
           done
+      - name: Repeat full counter workloads twice with independent pass criteria
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          result=0
+          for round in 1 2; do
+            for mode in normal amend mixed; do
+              args=()
+              if [[ "$mode" != normal ]]; then args=("--$mode"); fi
+              echo "repeat=$round workload=$mode"
+              results="$RUNNER_TEMP/$mode-$round"
+              build/gtrader_counter_routes_load_v1 "${args[@]}" --application-capacity | tee "$results" || result=1
+              grep -qF 'application_orders=200000 slots=500000' "$results" || result=1
+              grep -qF 'application_functional=passed performance=passed enforce_performance=1' "$results" || result=1
+              if [[ "$mode" == mixed ]]; then
+                grep -qF 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results" || result=1
+              fi
+            done
+          done
+          exit "$result"
       - name: Verify ten generations with simultaneous trading and settlement
         if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
         run: |

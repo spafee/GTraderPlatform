@@ -429,7 +429,7 @@ struct MixedLoad {
       }
       if (term==1) {
         placement.producer();
-        feed.publish(full?scene.interval_us:0);
+        feed.publish(full?scene.interval_us:0,placement.dedicated_feed());
       }
       placement.enter();
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
