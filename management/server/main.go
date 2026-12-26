@@ -1,0 +1,128 @@
+// GTrader Manager serves a standalone, loopback-only simulation. It has no
+// credentials, network client or command channel for a trading gateway.
+package main
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed core.sql
+var coreSchema string
+
+func initialize(ctx context.Context, db *pgxpool.Pool) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, coreSchema); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, opsSchema)
+		return err
+	})
+}
+
+func fail(c *gin.Context, code int, message string) {
+	c.AbortWithStatusJSON(code, gin.H{"error": message})
+}
+
+func internal(c *gin.Context, err error) {
+	// Keep database details out of API responses.
+	log.Printf("manager %s: %T", c.FullPath(), err)
+	fail(c, http.StatusInternalServerError, "服务暂不可用，请核对最新状态")
+}
+
+func readBody(c *gin.Context, value any) bool {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(value) != nil || decoder.Decode(new(any)) != io.EOF {
+		fail(c, 400, "请求格式无效")
+		return false
+	}
+	return true
+}
+
+func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
+	r := gin.New()
+	r.Use(gin.CustomRecovery(func(c *gin.Context, _ any) { fail(c, 500, "服务异常") }))
+	if web != "" {
+		r.Static("/assets", filepath.Join(web, "assets"))
+		r.StaticFile("/", filepath.Join(web, "index.html"))
+	}
+	api := r.Group("/api", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Content-Type-Options", "nosniff")
+		// No CORS. Browsers must perform a preflight for this custom header.
+		if c.Request.Method != http.MethodGet {
+			if c.GetHeader("X-GTrader-Request") != "1" || c.ContentType() != "application/json" {
+				fail(c, 403, "请求来源或格式无效")
+				return
+			}
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
+		}
+	})
+	api.POST("/login", auth.login)
+	secured := api.Group("", auth.authenticate)
+	secured.GET("/me", func(c *gin.Context) { c.JSON(200, userFor(c.GetString("username"))) })
+	secured.POST("/logout", auth.logout)
+	a := accounts{db}
+	secured.GET("/accounts", a.list)
+	secured.GET("/trades", a.trades)
+	secured.GET("/accounts/export", requireAdmin, a.export)
+	secured.POST("/accounts", requireAdmin, a.create)
+	secured.PUT("/accounts/:id", requireAdmin, a.update)
+	secured.GET("/audit", requireAdmin, a.history)
+	registerOps(secured, db)
+	return r
+}
+
+func run() error {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		return errors.New("set DATABASE_URL to a dedicated offline PostgreSQL database")
+	}
+	admin, viewer := os.Getenv("MANAGER_ADMIN_PASSWORD"), os.Getenv("MANAGER_VIEWER_PASSWORD")
+	if admin == viewer || len(admin) < 12 || len(viewer) < 12 || len(admin) > 72 || len(viewer) > 72 {
+		return errors.New("set separate MANAGER_ADMIN_PASSWORD and MANAGER_VIEWER_PASSWORD values of 12–72 bytes")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return errors.New("invalid DATABASE_URL")
+	}
+	defer db.Close()
+	auth, err := newSessions(db, admin, viewer)
+	if err != nil {
+		return err
+	}
+	if err = initialize(ctx, db); err != nil {
+		return fmt.Errorf("initialize manager schema: %w", err)
+	}
+	gin.SetMode(gin.ReleaseMode)
+	srv := http.Server{
+		Addr:              "127.0.0.1:8080",
+		Handler:           router(db, auth, "../web/dist"),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+	}
+	log.Printf("offline manager listening at http://%s", srv.Addr)
+	return srv.ListenAndServe()
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}

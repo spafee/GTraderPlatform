@@ -1,0 +1,58 @@
+name: Manager offline checks
+on:
+  pull_request:
+    paths:
+      - 'management/**'
+      - '.github/workflows/manager.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'management/**'
+      - '.github/workflows/manager.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  manager:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: manager_test
+          POSTGRES_USER: manager
+          POSTGRES_PASSWORD: ephemeral-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U manager -d manager_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: management/web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: management/server/go.mod
+          cache-dependency-path: management/server/go.sum
+      - name: Build and test Vue client
+        working-directory: management/web
+        run: |
+          npm ci
+          npm run build
+          npm test
+          ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Verify Go service and run isolated PostgreSQL and browser checks
+        working-directory: management/server
+        env:
+          TEST_DATABASE_URL: postgres://manager:ephemeral-test-only@127.0.0.1:5432/manager_test?sslmode=disable
+          MANAGER_BROWSER_TESTS: '1'
+        run: |
+          go mod verify
+          go vet ./...
+          go test -v -race -count=1 ./...

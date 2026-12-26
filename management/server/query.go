@@ -1,0 +1,250 @@
+package main
+
+import (
+	"bytes"
+	"encoding/csv"
+	"errors"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+)
+
+// A single synthetic business cut drives balances, charts and export. The
+// offline IF settings never recalculate pre-existing positions or historic P&L.
+const tradeDay = "2026-12-25"
+const alertCondition = "(equity > 0 AND margin*100 >= equity*65)"
+const fromAccounts = ` FROM manager_accounts
+    WHERE ($1::text='' OR strpos(lower(id || ' ' || name),lower($1))>0)
+      AND ($2::text='' OR group_name=$2)
+      AND ($3::text='' OR status=$3)
+      AND (NOT $4::boolean OR ` + alertCondition + `)
+      AND ($5::text='' OR id=$5)`
+
+var sortFields = map[string]string{
+	"id": "id", "name": "name", "group": "group_name", "status": "status",
+	"equity": "manager_accounts.equity", "margin": "manager_accounts.margin", "available": "(equity-margin)", "pnl": "manager_accounts.pnl",
+	"fee": "manager_accounts.fee", "risk": "(margin/nullif(equity,0))",
+}
+
+type filter struct {
+	ID                 string `json:"id"`
+	Query              string `json:"q"`
+	Group              string `json:"group"`
+	Status             string `json:"status"`
+	Alert              bool   `json:"alert"`
+	order              string
+	size, offset, days int
+}
+
+func pageParams(c *gin.Context) (size, offset int, ok bool) {
+	p, errP := strconv.Atoi(c.DefaultQuery("page", "1"))
+	n, errN := strconv.Atoi(c.DefaultQuery("size", "20"))
+	if errP != nil || errN != nil || n < 1 || n > 100 || p < 1 || p > 1000000 {
+		fail(c, 400, "分页参数无效")
+		return
+	}
+	return n, (p - 1) * n, true
+}
+
+func parseFilter(c *gin.Context) (filter, bool) {
+	f := filter{ID: c.Query("id"), Query: strings.TrimSpace(c.Query("q")), Group: c.Query("group"), Status: c.Query("status")}
+	var ok bool
+	if f.size, f.offset, ok = pageParams(c); !ok {
+		return f, false
+	}
+	days, err := strconv.Atoi(c.DefaultQuery("days", "30"))
+	f.days = days
+	sort := sortFields[c.DefaultQuery("sort", "equity")]
+	dir := c.DefaultQuery("dir", "desc")
+	alert := c.Query("alert")
+	if (f.ID != "" && !idPattern.MatchString(f.ID)) || utf8.RuneCountInString(f.Query) > 80 || strings.ContainsRune(f.Query, 0) ||
+		(f.Group != "" && !validGroup(f.Group)) || (f.Status != "" && !validStatus(f.Status)) ||
+		err != nil || (f.days != 0 && f.days != 7 && f.days != 30 && f.days != 90) || sort == "" || (dir != "asc" && dir != "desc") ||
+		(alert != "" && alert != "true" && alert != "false") {
+		fail(c, 400, "查询条件、排序或周期无效")
+		return f, false
+	}
+	f.Alert = alert == "true"
+	f.order = " ORDER BY " + sort + " " + dir + " NULLS LAST,id"
+	return f, true
+}
+
+func (f filter) args() []any { return []any{f.Query, f.Group, f.Status, f.Alert, f.ID} }
+
+func (f filter) readSQL() string {
+	return "SELECT " + accountFields + fromAccounts + f.order + " LIMIT $6 OFFSET $7"
+}
+
+type grouped struct {
+	Group  string `json:"group"`
+	Equity string `json:"equity"`
+	Count  int    `json:"count"`
+}
+type snapshot struct {
+	Date      string `json:"date"`
+	Equity    string `json:"equity"`
+	Margin    string `json:"margin"`
+	Available string `json:"available"`
+	PnL       string `json:"pnl"`
+}
+
+// Accounts are insert/update only. Each insert adds version 1, and every
+// update increments it, including moves out of a previously filtered group.
+// If deletion or external balance writes are introduced this must be replaced
+// with a durable cut that includes those changes.
+const revisionSQL = "SELECT coalesce(sum(version),0)::text FROM manager_accounts"
+
+const summarize = `SELECT (` + revisionSQL + `), count(*), count(*) FILTER(WHERE ` + alertCondition + `),
+    coalesce(sum(equity),0.00)::text,coalesce(sum(margin),0.00)::text,
+    coalesce(sum(equity-margin),0.00)::text,coalesce(sum(pnl),0.00)::text,
+    coalesce(sum(fee),0.00)::text,round(sum(margin)*100/nullif(sum(equity),0),2)::text` + fromAccounts
+
+const historySQL = `WITH selected AS (
+    SELECT id,equity,margin,pnl` + fromAccounts + `
+), series AS (
+    SELECT trade_day,h.equity,h.margin,h.pnl
+    FROM manager_history h JOIN selected s ON s.id=h.account_id
+    UNION ALL
+    SELECT DATE '` + tradeDay + `',equity,margin,pnl FROM selected
+)
+SELECT to_char(trade_day,'YYYY-MM-DD'),sum(equity)::text,sum(margin)::text,sum(equity-margin)::text,sum(pnl)::text
+FROM series GROUP BY trade_day ORDER BY trade_day DESC LIMIT $6`
+
+func collectAccounts(rows pgx.Rows) ([]account, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (account, error) { return scanAccount(row) })
+}
+
+func (a accounts) list(c *gin.Context) {
+	f, ok := parseFilter(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	var total, alerts int
+	var revision string
+	var s summary
+	var items []account
+	groups := []grouped{}
+	trend := []snapshot{}
+	// Repeatable read prevents concurrent changes to the account filter from
+	// making the table, chart and group totals disagree within one response.
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, a.db, opts, func(tx pgx.Tx) error {
+		args := f.args()
+		err := tx.QueryRow(ctx, summarize, args...).Scan(&revision, &total, &alerts, &s.Equity, &s.Margin, &s.Available, &s.PnL, &s.Fee, &s.Risk)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, f.readSQL(), append(args, f.size, f.offset)...)
+		if err != nil {
+			return err
+		}
+		if items, err = collectAccounts(rows); err != nil {
+			return err
+		}
+		// List-only views do not need group breakdowns or historical aggregates.
+		if f.days == 0 {
+			return nil
+		}
+		rows, err = tx.Query(ctx, "SELECT group_name,sum(equity)::text,count(*)"+fromAccounts+" GROUP BY group_name ORDER BY group_name", args...)
+		if err != nil {
+			return err
+		}
+		if groups, err = pgx.CollectRows(rows, pgx.RowToStructByPos[grouped]); err != nil {
+			return err
+		}
+		rows, err = tx.Query(ctx, historySQL, append(args, f.days)...)
+		if err != nil {
+			return err
+		}
+		trend, err = pgx.CollectRows(rows, pgx.RowToStructByPos[snapshot])
+		return err
+	})
+	if err != nil {
+		internal(c, err)
+		return
+	}
+	slices.Reverse(trend)
+	c.JSON(http.StatusOK, gin.H{
+		"items": items, "revision": revision, "total": total, "summary": s, "alertCount": alerts,
+		"groups": groups, "trend": trend, "tradingDay": tradeDay, "asOf": tradeDay + "T15:00:00+08:00",
+	})
+}
+
+func csvName(s string) string {
+	if strings.ContainsRune("=+-@＝＋－＠", []rune(s)[0]) {
+		return "'" + s
+	}
+	return s
+}
+
+func (a accounts) export(c *gin.Context) {
+	f, ok := parseFilter(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	revision := c.Query("revision")
+	if revision == "" {
+		fail(c, 400, "请先查询账户，再按当前版本导出")
+		return
+	}
+	const capRows = 10000
+	var items []account
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, a.db, opts, func(tx pgx.Tx) error {
+		var current string
+		if err := tx.QueryRow(ctx, revisionSQL).Scan(&current); err != nil {
+			return err
+		}
+		if current != revision {
+			return errVersion
+		}
+		rows, err := tx.Query(ctx, f.readSQL(), append(f.args(), capRows+1, 0)...)
+		if err != nil {
+			return err
+		}
+		items, err = collectAccounts(rows)
+		return err
+	})
+	switch {
+	case errors.Is(err, errVersion):
+		fail(c, 409, "账户数据已变更，请刷新后核对并重新导出")
+		return
+	case err != nil:
+		internal(c, err)
+		return
+	case len(items) > capRows:
+		fail(c, 400, "单次导出不能超过 10000 条，请缩小筛选范围")
+		return
+	}
+	var out bytes.Buffer
+	out.WriteString("\uFEFF")
+	w := csv.NewWriter(&out)
+	w.UseCRLF = true
+	w.Write([]string{"交易日", "账户编号", "名称", "分组", "交易权限", "币种", "权益", "当日盈亏", "占用保证金", "可用资金", "手续费", "风险度(%)", "配置版本"})
+	for _, r := range items {
+		risk := ""
+		if r.Risk != nil {
+			risk = *r.Risk
+		}
+		w.Write([]string{tradeDay, r.ID, csvName(r.Name), r.Group, r.Status, "CNY", r.Equity, r.PnL, r.Margin, r.Available, r.Fee, risk, strconv.FormatInt(r.Version, 10)})
+	}
+	w.Flush()
+	if err = w.Error(); err != nil {
+		internal(c, err)
+		return
+	}
+	details := gin.H{"revision": revision, "filter": f, "count": len(items), "tradingDay": tradeDay}
+	if err = record(ctx, a.db, c.GetString("username"), "导出明细", "账户资金", "", details); err != nil {
+		internal(c, err)
+		return
+	}
+	c.Header("Content-Disposition", "attachment; filename=accounts-"+tradeDay+".csv")
+	c.Data(200, "text/csv; charset=utf-8", out.Bytes())
+}

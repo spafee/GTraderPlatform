@@ -1,0 +1,37 @@
+package main
+
+import (
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+)
+
+// Each run uses the built Vue app, a loopback port and a disposable database
+// schema. Browser tests must never point at an operator's manager instance.
+func TestBrowser(t *testing.T) {
+	if os.Getenv("MANAGER_BROWSER_TESTS") != "1" {
+		t.Skip("enable via MANAGER_BROWSER_TESTS=1")
+	}
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Fatal("browser testing requires TEST_DATABASE_URL")
+	}
+	db := testDB(t)
+	gin.SetMode(gin.TestMode)
+	auth, err := newSessions(db, testPassword("admin"), testPassword("viewer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(router(db, auth, "../web/dist"))
+	defer server.Close()
+	cmd := exec.Command("npm", "run", "test:e2e")
+	cmd.Dir = "../web"
+	cmd.Env = append(os.Environ(), "TEST_DATABASE_URL=", "DATABASE_URL=", "MANAGER_ADMIN_PASSWORD=", "MANAGER_VIEWER_PASSWORD=", "MANAGER_E2E_URL="+server.URL)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
