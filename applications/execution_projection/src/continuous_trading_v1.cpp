@@ -157,7 +157,22 @@ std::unique_ptr<Session::Prepared> Session::prepare(Config c,Permit permit,
   return next;
 } catch (...) { return {}; }
 
-bool Session::arm(Prepared& prepared) try {
+std::unique_ptr<Session> Session::start_daily(Config c,Permit permit,Limits limits,
+    const Replay::Funding& funding,const Tariff& tariff,const std::filesystem::path& path) {
+  if (!tariff.valid() || tariff.account!=funding.account || tariff.day!=permit.day ||
+      tariff.risk_margin!=funding.margin_per_lot || tariff.reserve_fee()!=funding.fee_per_lot ||
+      c.partitions.empty() || c.price.price_ticks!=std::int64_t(tariff.fill_ticks)) return {};
+  const auto& instrument=c.partitions.front().reference.instrument;
+  for (const auto& p:c.partitions)
+    if (p.scope.account_id!=tariff.account || p.strategy.lots!=1 ||
+        p.strategy.threshold_ticks!=std::int64_t(tariff.fill_ticks) ||
+        p.reference.instrument!=instrument) return {};
+  auto owner=start(std::move(c),permit,limits,{&funding,1},path);
+  if (owner) owner->live_.back().daily=DailySegment{tariff};
+  return owner;
+}
+
+bool Session::arm(Prepared& prepared,const Tariff* tariff) try {
   if (runtime::HotPathIoScopeV1::active() || !active().on_owner() || !prepared.group ||
       !prepared.group->in_process() || next_.group) return false;
   collect();
@@ -169,6 +184,23 @@ bool Session::arm(Prepared& prepared) try {
   auto expected=successor(active().history_->config,prepared.permit.day);
   const auto& candidate=prepared.group->history_->config;
   if (!expected || candidate.partitions.size()!=expected->partitions.size()) return false;
+  const auto& current=live_.back().daily;
+  if (bool(current)!=bool(tariff)) return false;
+  if (tariff) {
+    // The post-cutoff tail remains on the old venue date but already
+    // belongs to tomorrow's economic ledger. Rolling the venue must keep
+    // exactly that immutable tariff until the next cut.
+    if (!tariff->valid() || tariff->account!=current->tariff.account ||
+        tariff->day<prepared.permit.day || tariff->day<current->tariff.day ||
+        (tariff->day==current->tariff.day &&
+         (*tariff!=current->tariff || prepared.permit.day!=tariff->day)) ||
+        (tariff->day>current->tariff.day &&
+         (prepared.permit.day!=current->tariff.day || live_.back().permit.day!=current->tariff.day ||
+          tariff->version==current->tariff.version)))
+      return false;
+    expected->price.price_ticks=std::int64_t(tariff->fill_ticks);
+    for (auto& p:expected->partitions) p.strategy.threshold_ticks=std::int64_t(tariff->fill_ticks);
+  }
   for (U i=0;i<candidate.partitions.size();++i) {
     auto& approval=expected->partitions[i].promotion;
     if (!approval) continue;
@@ -179,6 +211,7 @@ bool Session::arm(Prepared& prepared) try {
   }
   if (*expected!=candidate) return false;
   next_={std::move(prepared.group),prepared.permit,std::move(prepared.sequence)};
+  if (tariff) next_.daily=DailySegment{*tariff};
   next_.group->owner_=std::this_thread::get_id();
   // Prepared is private, has never processed a turn and holds no grant.
   for (const auto& lane:next_.group->lanes_) lane->oms.owner_=next_.group->owner_;
@@ -271,6 +304,28 @@ std::optional<Session::Exposure> Session::exposure(U account) const {
   const auto index=active().accounts_.find({account});
   if (!index) return {};
   const auto& a=capital_[*index];
+  if (live_.back().daily) {
+    // Bounded by the configured number of live segments. Never apply
+    // today's fee or margin retroactively to an older reservation or fill.
+    Exposure x{};
+    auto charge=[](U& amount,U lots,U rate) {
+      return (!rate || lots<=UINT64_MAX/rate) && add(amount,lots*rate);
+    };
+    for (const auto& s:live_) {
+      if (!s.daily) return {};
+      const auto& t=s.daily->tariff;
+      const auto n=s.daily->gross,pending=s.group->reserved_[*index];
+      if (!add(x.held,pending) || !add(x.filled,n) ||
+          !charge(x.commission,n,t.reserve_fee()) || !charge(x.used_margin,n,t.risk_margin) ||
+          !charge(x.frozen_margin,pending,t.risk_margin) ||
+          !charge(x.frozen_fees,pending,t.reserve_fee())) return {};
+    }
+    if (x.filled!=a.filled) return {};
+    x.available=a.base_available;
+    for (auto cost:{x.commission,x.used_margin,x.frozen_margin,x.frozen_fees})
+      x.available-=std::min(x.available,cost); // a settlement loss may exhaust new credit
+    return x;
+  }
   U held=0;
   for (const auto& s:live_) if (!add(held,s.group->reserved_[*index])) return {};
   const auto cash=detail::counter_cash({a.base_available,a.terms.margin_per_lot,a.terms.fee_per_lot},
@@ -302,10 +357,18 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   const auto cash=exposure(p.scope.account_id);
   if (!state || q.exchange_time_ns<s.permit.valid_from_ns ||
       q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
-  const auto& terms=capital_[s.group->lanes_[binding]->account].terms;
-  const bool observe=protect() || !cash || !state->available_slots || cash->held>p.limit ||
+  const auto account=s.group->lanes_[binding]->account;
+  const auto& terms=capital_[account].terms;
+  const auto margin=s.daily?s.daily->tariff.risk_margin:terms.margin_per_lot;
+  const auto fee=s.daily?s.daily->tariff.reserve_fee():terms.fee_per_lot;
+  // The isolated venue also checks the gross prefix against initial capital.
+  // No unposted profits may finance a fill beyond its reproducible cut.
+  const auto capacity=s.daily?terms.opening_balance/(margin+fee):0;
+  const bool full=s.daily && (s.daily->gross>=capacity ||
+      s.group->reserved_[account]>=capacity-s.daily->gross);
+  const bool observe=full || protect() || !cash || !state->available_slots || cash->held>p.limit ||
       p.strategy.lots>p.limit-cash->held ||
-      !detail::counter_cash({cash->available,terms.margin_per_lot,terms.fee_per_lot},
+      !detail::counter_cash({cash->available,margin,fee},
                             0,p.strategy.lots,detail::PendingFees::ReserveWorking);
   const auto step=s.group->evaluate_quote(binding,q,evaluated,now,proof,observe);
   if (observe && step==Step::Observed && denials_<UINT64_MAX) ++denials_;
@@ -343,6 +406,13 @@ Step Session::change(Handle h,U now,Action action) {
   if (before>filled) return record(Step::Isolated);
   filled-=before;
   if (!add(filled,p.view.internal+p.view.external)) return record(Step::Isolated);
+  if (live_.back().daily && p.view.internal+p.view.external!=before) {
+    for (auto& s:live_) if (s.group.get()==g) {
+      if (!s.daily || s.daily->gross<before) return record(Step::Isolated);
+      s.daily->gross-=before;
+      if (!add(s.daily->gross,p.view.internal+p.view.external)) return record(Step::Isolated);
+    }
+  }
   if (step==Step::Reported && p.view.external+p.view.internal>before) {
     for (auto& s:live_) if (s.group.get()==g) {
       if (s.sequence->size()>=s.sequence->capacity() || sequence_==UINT64_MAX)
@@ -374,7 +444,8 @@ Step Session::confirm(Handle buy,Handle sell,const InternalPairV1& pair,U now) {
       return record(Step::Isolated);
     for (const auto lane:{*a,*b}) {
       s.sequence->push_back(++sequence_);
-      if (!add(capital_[s.group->lanes_[lane]->account].filled,pair.lots)) return record(Step::Isolated);
+      if (!add(capital_[s.group->lanes_[lane]->account].filled,pair.lots) ||
+          (s.daily && !add(s.daily->gross,pair.lots))) return record(Step::Isolated);
     }
   }
   return record(result);
@@ -776,7 +847,7 @@ std::unique_ptr<Session::Retirement> Session::capture_retirement(U through) cons
     if (g.active_count()) return {};
     // Both stores append only, within fixed capacities. Late corrections
     // invalidate publication, but cannot change any captured row or fill.
-    ticket->parts_.push_back({g.history_,g.history_->rows.size(),s.sequence->size()});
+    ticket->parts_.push_back({g.history_,g.history_->rows.size(),s.sequence->size(),s.daily});
     ticket->pins_.push_back({s.group,{s.sequence,s.sequence->data()}});
     for (U k=0;k<positions_.size();++k)
       if (!move_position(ticket->positions_[k].carried,g.positions_[k])) return {};
@@ -787,7 +858,7 @@ std::unique_ptr<Session::Retirement> Session::capture_retirement(U through) cons
 
 bool Session::prepare_retirement(Retirement& ticket,
     std::span<const MemorySettlementDeliveryV1* const> receipts,
-    std::span<const RollingAccountsV1::Mark> marks) try {
+    std::span<const RollingAccountsV1::Mark> marks,const RollingAccountsV1::DayEnd* daily) try {
   if (runtime::HotPathIoScopeV1::active() || ticket.attempted_) return false;
   ticket.attempted_=true;
   // The group pins prevent rebuild and retirement. Release them on every
@@ -803,6 +874,8 @@ bool Session::prepare_retirement(Retirement& ticket,
     const auto* receipt=receipts[i];
     const auto& part=ticket.parts_[i];
     const auto& original=*pins[i].group->history_;
+    if (bool(part.daily)!=bool(daily) ||
+        (daily && part.daily->tariff!=daily->tariff)) return false;
     if (!receipt || receipt->status()!=MemorySettlementDeliveryV1::Status::Confirmed ||
         !receipt->projection() || receipt->key().consumer!=ticket.consumer_ ||
         receipt->key().scope!=original.config.group) return false;
@@ -820,8 +893,9 @@ bool Session::prepare_retirement(Retirement& ticket,
       if (a.cash.working_lots || !add(c.deduct,a.cash.filled_lots) ||
           a.terms.currency!=c.terms.currency ||
           a.terms.opening_balance!=c.terms.opening_balance ||
-          a.terms.margin_per_lot!=c.terms.margin_per_lot ||
-          a.terms.fee_per_lot!=c.terms.fee_per_lot) return false;
+          a.terms.margin_per_lot!=(daily?daily->tariff.risk_margin:c.terms.margin_per_lot) ||
+          a.terms.fee_per_lot!=(daily?daily->tariff.reserve_fee():c.terms.fee_per_lot) ||
+          (daily && a.cash.filled_lots!=part.daily->gross)) return false;
     }
     for (U j=0;j<part.fills;++j) order.emplace_back(i,j);
     cuts.push_back(&p);
@@ -835,7 +909,9 @@ bool Session::prepare_retirement(Retirement& ticket,
       return mark.instrument==partition.reference.instrument;
     })) return false;
   auto book=std::make_shared<RollingAccountsV1>(*prior);
-  if (!book->apply_ordered(cuts,marks,order)) return false;
+  if (daily) {
+    if (!book->settle_day(cuts,marks,order,*daily)) return false;
+  } else if (!book->apply_ordered(cuts,marks,order)) return false;
   for (const auto& p:ticket.positions_)
     if (book->position(p.account,p.venue,p.instrument)!=p.carried) return false;
   for (auto& c:ticket.adjustments_) {

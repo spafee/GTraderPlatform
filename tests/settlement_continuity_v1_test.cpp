@@ -100,6 +100,92 @@ void check_live(const S& session,U fills,U held,U available,std::int64_t positio
   require(!status.isolated && status.day==20241129 && status.active==held,"new day active");
 }
 
+void daily(const Path& dir,bool late_correction) {
+  require(std::filesystem::create_directory(dir),"daily directory");
+  auto config=initial();
+  auto& p=config.partitions.front();
+  p.strategy.threshold_ticks=99;
+  p.order_capacity=p.strategy.max_sequence=2;
+  const R::Funding funding{config.group,10,p.reference.currency,opening,100,2};
+  const S::Tariff initial_terms{41,10,20241128,99,100,2,1,2};
+  const S::Tariff next_terms{42,10,20241129,99,150,4,9,6};
+  auto session=S::start_daily(config,{config.group,20241128,1,100},{5,1ULL<<30,18,10},
+                              funding,initial_terms,dir/"primary");
+  require(bool(session),"versioned owner");
+  FencedCounterV1 prior(p.scope,p.limit,2,8);
+  const auto before=prior.activate(*prior.cut(),1,0,1);
+  const auto order=dispatch(*session,p,prior,*before,1,1,100);
+  complete(*session,p,prior,order,105);
+  const auto tail=S::successor(config,20241128).value();
+  auto prepared=S::prepare(tail,{tail.group,20241128,2,200},dir/"tail");
+  auto reused=next_terms;
+  reused.version=initial_terms.version;
+  require(prior.revoke(*before) && prepared && !session->arm(*prepared) &&
+          !session->arm(*prepared,&reused) && session->arm(*prepared,&next_terms) &&
+          session->advance(200),"cutoff locks next tariff");
+  const auto through=order.handle.segment;
+  auto ticket=session->capture_retirement(through);
+  auto wrong=session->capture_retirement(through);
+  require(ticket && wrong,"daily tickets");
+  DelayedConsumer consumer(dir);
+  auto background=std::async(std::launch::async,[&,source=session->source(through).value()]() mutable {
+    auto receipt=settle(std::move(source),dir,config,funding,order,prior,consumer);
+    const D* ptr=receipt.get();
+    const RollingAccountsV1::Mark loss{p.reference.instrument,98};
+    const RollingAccountsV1::DayEnd end{initial_terms,197,1,RollingAccountsV1::Rounding::HalfEven};
+    auto altered=end;
+    ++altered.tariff.version;
+    require(!S::prepare_retirement(*wrong,{&ptr,1},{&loss,1},&altered),"unapproved daily version");
+    require(S::prepare_retirement(*ticket,{&ptr,1},{&loss,1},&end),"daily prepare");
+    const auto row=ticket->statement().value();
+    require(row.version==41 && row.opening==10000 && row.mtm_pnl==-100 && row.commission==2 &&
+            row.balance==9898 && row.used_margin==197 && row.available==9701,"marked closing");
+  });
+  if (!consumer.entered.try_acquire_for(timeout)) {
+    background.get();
+    throw std::runtime_error("daily receipt lookup never reached");
+  }
+  // Both the post-cutoff tail and the new venue date are tradable while
+  // the old receipt is stalled, and both must keep the same new tariff.
+  const auto& t=tail.partitions.front();
+  FencedCounterV1 tail_venue(t.scope,t.limit,2,8);
+  const auto tail_channel=tail_venue.activate(*tail_venue.cut(),2,0,1);
+  const auto tail_order=dispatch(*session,t,tail_venue,*tail_channel,2,1,200);
+  complete(*session,t,tail_venue,tail_order,205);
+  require(session->exposure(10)->available==opening-102-159,"distinct pre-publication terms");
+  const auto next=S::successor(tail,20241129).value();
+  auto rolled=S::prepare(next,{next.group,20241129,3,300},dir/"next");
+  auto changed=next_terms;
+  ++changed.open_fee; // same maximum reserve does not authorize changed fees
+  require(rolled && !session->arm(*rolled,&changed) && session->arm(*rolled,&next_terms) &&
+          session->advance(300),"roll preserves the tail tariff");
+  consumer.resume.release();
+  background.get();
+  const auto& n=next.partitions.front();
+  FencedCounterV1 venue(n.scope,n.limit,2,8);
+  const auto channel=venue.activate(*venue.cut(),3,0,1);
+  const auto working=dispatch(*session,n,venue,*channel,3,1,300);
+  require(!session->publish_retirement(*wrong),"wrong tariff unpublished");
+  if (late_correction) {
+    const execution::ExecutionCorrectionV2 change{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
+        execution::CorrectionKindV2::Replace,{1,91,7,43,901},{1,90,7,42,702},
+        contracts::ReplacementTradeV2{10,99,contracts::Side::Buy,order.handle.order,1,1,97}};
+    require(session->correct(order.handle,change,305)==B::Corrected &&
+            !session->publish_retirement(*ticket) && !session->settled().statement() &&
+            session->exposure(10)->available==opening-102-2*159,"corrected old cut stays frozen");
+  } else {
+    require(session->publish_retirement(*ticket) && !session->publish_retirement(*ticket) &&
+            session->settled().statement()->balance==9898 &&
+            session->settled().accounts().at(10).unrealized==0,"mark credited once");
+    const auto x=session->exposure(10).value();
+    require(x.held==1 && x.filled==1 && x.used_margin==150 && x.frozen_margin==150 &&
+            x.commission==9 && x.frozen_fees==9 && x.available==9701-2*159,"live exposure intact");
+  }
+  complete(*session,n,venue,working,306);
+  require(session->position(10,7,99)==3 && !session->exposure(10)->held &&
+          !session->status(0)->isolated,"new order still fills");
+}
+
 void exercise(const Path& dir,bool late_correction) {
   require(std::filesystem::create_directory(dir),"private directory");
   auto config=initial();
@@ -211,6 +297,8 @@ int main() try {
   try {
     exercise(Path(root)/"publish",false);
     exercise(Path(root)/"correct",true);
+    daily(Path(root)/"daily",false);
+    daily(Path(root)/"daily-correct",true);
   } catch (...) {
     std::filesystem::remove_all(root);
     throw;

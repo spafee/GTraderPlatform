@@ -160,6 +160,57 @@ void joint() {
   assert(!book.apply_ordered(cuts,marks,order) && book.accounts().at(2)==result);
 }
 
+void daily() {
+  Book book;
+  using Index=std::pair<U,U>;
+  auto settle=[&](U day,U generation,Book::Tariff tariff,
+                  std::vector<Line> events,I price,Book::Rounding rounding=Book::Rounding::HalfUp) {
+    auto p=batch(generation,day,std::move(events));
+    auto snapshot=std::make_unique<Replay::JointHandoff>(*p.cut);
+    auto& t=snapshot->accounts.front().terms;
+    t.margin_per_lot=tariff.risk_margin;
+    t.fee_per_lot=tariff.reserve_fee();
+    p.cut=std::move(snapshot);
+    std::vector<Index> order;
+    for (U i=0;i<p.cut->lines.size();++i) order.emplace_back(0,i);
+    auto close=mark;
+    close.price_ticks=price;
+    return book.settle_day(std::array{&p},std::array{close},order,
+                           {tariff,201,2,rounding});
+  };
+  Book::Tariff first{9,2,10,100,110,3,7,5};
+  assert(settle(10,1,first,{trade(1,Side::Buy,1,100),trade(2,Side::Buy,1,100)},105));
+  auto s=*book.statement();
+  assert(s.opening==10000 && s.prior_lots==0 && s.opened==2 && !s.close_today &&
+         !s.close_yesterday && s.position==2 && s.mtm_pnl==100 && s.commission==6 &&
+         s.used_margin==201 && s.balance==10094 && s.available==9893);
+  assert(book.accounts().at(2).unrealized==0 && book.open_layers()==1);
+  assert(!settle(10,2,first,{},105)); // no second mark for the same day
+  Book::Tariff second{10,2,11,110,120,4,8,6};
+  auto lines=std::vector{trade(1,Side::Sell,1,110),trade(2,Side::Buy,1,110),
+                         trade(3,Side::Sell,1,110),trade(4,Side::Sell,1,110),
+                         trade(5,Side::Sell,1,110)};
+  auto missing=second;
+  missing.close_yesterday.reset();
+  assert(!settle(11,2,missing,lines,103));
+  assert(*book.statement()==s); // absent approval cannot mutate day one
+  assert(settle(11,2,second,lines,103,Book::Rounding::HalfEven));
+  s=*book.statement();
+  // Marked 105 is yesterday's cost, not the original 100. The two old
+  // closes earn 100, one same-day close is flat, and a new short earns 70.
+  assert(s.opening==10094 && s.prior_lots==2 && s.prior_ticks==105 &&
+         s.opened==2 && s.close_yesterday==2 && s.close_today==1 && s.position==-1 &&
+         s.commission==28 && s.closed_pnl==100 && s.mtm_pnl==70 &&
+         s.used_margin==100 && s.balance==10236 && s.available==10136);
+  assert(book.accounts().at(2).unrealized==0);
+  Book::Tariff third{11,2,12,108,150,8,7,6};
+  assert(settle(12,3,third,{},108));
+  s=*book.statement();
+  assert(s.position==-1 && s.mtm_pnl==-50 && s.balance==10186 && s.commission==0 &&
+         s.used_margin==101);
+  assert(!book.apply(batch(4,13,{}),std::array{mark}));
+}
+
 void limits() {
   Book book(1);
   std::array marks{mark};
@@ -187,4 +238,5 @@ int main() {
   provisional();
   joint();
   limits();
+  daily();
 }
