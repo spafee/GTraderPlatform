@@ -648,8 +648,15 @@ std::unique_ptr<Session> Session::resume(const Config& config,
   auto replay=open_budgeted(config,local,seal,pool,0);
   if (!replay) return {};
   replay->advance(UINT64_MAX);
+  // Recheck independence on every read, including the final callback
+  // before activation. Matching bytes alone cannot certify a current tip.
+  auto independent=[latest=std::move(latest),file=seal.file] {
+    auto tip=latest();
+    if (tip && tip->file.device==file.device && tip->file.inode==file.inode) tip.reset();
+    return tip;
+  };
   auto evidence=MemorySettlementDeliveryV1::prepare_current(*replay,restart.limits.consumer,
-      local,proof,receivers,std::move(latest),pool,restart.payload_bytes);
+      local,proof,receivers,std::move(independent),pool,restart.payload_bytes);
   if (!evidence) return {};
   std::vector<Replay::Funding> terms;
   for (const auto& a:proof.accounts) terms.push_back(a.terms);

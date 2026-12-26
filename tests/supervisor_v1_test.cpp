@@ -87,7 +87,9 @@ int main() {
   assert(!recover() && venue.cut() && next.empty());
   tip=seal;
   assert(!recover() && venue.cut() && next.empty());
-  tip=proof.origin=owner_tip;
+  proof.origin=owner_tip;
+  assert(!recover() && venue.cut() && next.empty());
+  tip=owner_tip;
   ++account.cash.available;
   assert(!recover() && venue.cut() && next.empty());
   --account.cash.available;
