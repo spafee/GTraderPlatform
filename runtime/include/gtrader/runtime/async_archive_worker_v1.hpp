@@ -46,9 +46,11 @@ public:
       fail();
       return false;
     }
-    auto expected=State::Starting;
-    if (!state_.compare_exchange_strong(expected,State::Running,std::memory_order_acq_rel)
-        && expected!=State::Running) return false;
+    // The single consumer only transitions Starting once. Avoid taking
+    // write ownership of the health cache line on every idle poll.
+    auto observed=state();
+    if (observed!=State::Running && (observed!=State::Starting ||
+        !state_.compare_exchange_strong(observed,State::Running,std::memory_order_acq_rel))) return false;
     if (previous!=through) confirmed_.store(through,std::memory_order_release);
     return true;
   }
@@ -67,7 +69,7 @@ public:
 private:
   std::atomic<State> state_{State::Starting};
   std::atomic<bool> closing_{false};
-  std::atomic<std::uint64_t> confirmed_{};
+  alignas(64) std::atomic<std::uint64_t> confirmed_{};
   std::thread worker_;
 };
 } // namespace gtrader::runtime

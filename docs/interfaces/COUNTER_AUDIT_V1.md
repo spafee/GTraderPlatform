@@ -17,7 +17,7 @@
 
 1. 使用当前 Runtime 的 OwnerRecorderV1 和 archive_owner_v1。柜台域 CJV1、schema 1，每行载荷 107 个 64 位字。内存队列按逻辑对象大小配置，GOA1 的封装和校验另计。交易线程只向预分配内存发布，写线程独立编码、提交和核实。业务所有者收到记录失败后限制新增风险，在途回报和原单有权撤单继续。归档停止、等待和读取诊断均在冷路径进行。
 2. 控制面在文件之外独立固定每份档案的发布截止、封存凭据、绑定、账户授权与配置。finish 后检查 first_loss、confirmed_through、uncertain 和 missing。未确认的写入不能推断为确定缺失，已知缺口也不得从事后持仓推算。未封存归档不能直接打开为全量历史。
-3. [CounterReplayV1](../../applications/execution_projection/include/gtrader/execution_projection/counter_replay_v1.hpp)通过 Runtime 冷回演，按处理顺序重新计算每户持有量、净成交、保证金、手续费、多空今昨仓和冻结。每次校正保留原经济值，按目标成交更新有效值。同刻回报按原处理次序。暂停、单步、倍速和快照续演都复用业务时钟。快照是进程内已核前缀，新进程仍须拥有完整可信输入。没有反序列化可执行对象或恢复历史发送权的入口。
+3. [CounterReplayV1](../../applications/execution_projection/include/gtrader/execution_projection/counter_replay_v1.hpp)通过 Runtime 冷回演，按处理顺序重新计算每户持有量、净成交、保证金、手续费、多空今昨仓和冻结。每次校正保留原经济值，按目标成交更新有效值。同刻回报按原处理次序。暂停、单步、倍速和快照续演都复用业务时钟。通用快照保留进程内已核前缀。新进程可使用 [CounterCheckpointV1](../../applications/execution_projection/include/gtrader/execution_projection/counter_checkpoint_v1.hpp) 从外部核准的检查点续演，只执行后续状态转移。可在生成检查点时单独提取后缀文件，将其身份、长度和校验值写入检查点。此时恢复端需要原始封存凭据、检查点凭据和两个文件，无需读取历史前缀。未提取时仍需核实整份封存输入。全量审计继续保留原件。没有反序列化可执行对象或恢复历史发送权的入口。
 4. [CounterAuditV1](../../applications/execution_projection/include/gtrader/execution_projection/counter_audit_v1.hpp)把柜台处理序号与各段业务行逐笔关联。调用方指定柜台行数上限、每段非零回演内存预算、合计预算和外部截止。对照订单归属和状态、每步订单累计手数与成交额、账户持有量、净仓及每一条结算原始和有效价量。计价采用已核准的模拟每手费率和保证金，成交额单位为价格刻度乘以手数。缺少通知、通知冲突或隔离须保留未决。返回首差字段、柜台记录序号、业务段与行号、交易日、账户、市场、合约和原始编号。
 5. 查询重建与历史回演分列。独立账户快照仍需控制面认证。跨路和跨段业务记录匹配不能替代独立账户级快照。[只读恢复](../architecture/CONTINUOUS-RECOVERY.md)仍不具备接管、重发或解除资金冻结的能力。
 

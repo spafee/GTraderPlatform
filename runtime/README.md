@@ -273,8 +273,11 @@ completion ports and a deadline near the maximum timestamp.
 ReplayJoinV1 accepts an independently selected set of owner streams and an
 explicit sequence of join turns. Every turn names a delivery by full event
 identity, generation and local ordinal. A causal edge must point to an earlier
-delivery within the interval. The closed interval supports one generation
-per partition for a single tenant. A missing parent, changed causal edge,
+delivery within the interval. All partitions belong to one tenant. The default is one generation per
+partition. For multiple generations supply an independent fourth span of
+ReplayHandoffV1 values. Each link pins both complete scopes, the prior cut
+and the first successor turn. A missing link, unfinished predecessor or
+reused event identity or source slot across generations rejects the plan. A missing parent, changed causal edge,
 foreign tenant, repeated turn or incomplete input prevents dispatch. Owner
 clocks remain local. The caller must preserve the original join turns and
 source coverage. A matching terminal state alone cannot prove their order.
@@ -346,6 +349,13 @@ both ends.
 
 Diagnostics never authorize partial playback or create a seal.
 
+The ordinal reader validates at most 64 frames per batch and retains
+absolute ordinals across a separately sealed suffix. The application must
+bind the original seal, checkpoint ordinal and suffix file identity to an
+independently retained checkpoint receipt before passing a nonzero starting
+offset. A compact suffix supports read-only recovery. Keep the original
+archive for full audits.
+
 GOA1 uses big-endian versioned journal frames with the original envelope,
 ordinal, source and owner times, ReplayManifestV1 and 1 to 256 domain words.
 Each codec declares domain, schema and width, implements encode and decode,
@@ -357,8 +367,12 @@ This is a local corruption and completeness check for a closed run. The
 application must supply trustworthy versioned inputs and retain the seal.
 Directory durability, an independent replica and restart after loss of the
 original file are outside this interface. Continuous capture uses a bounded
-queue and batch. Final validation and offline loading need memory linear
-in record count.
+queue and batch. The general loader indexes all rows for arbitrary redelivery. Codecs
+declaring ordinal_envelope=true require event ID and producer sequence to
+match the one-based ordinal. These logs use scan_ordinal_archive_v1 for
+bounded final verification. Its staging callback may only mutate a private
+candidate. Discard that candidate on any error, including a final file
+identity or checksum mismatch. Domain state needs its own resource budget.
 
 ReplaySnapshotSessionV1 owns a fresh domain from the supplied initial state.
 Capture a snapshot only after a successful step. On a new session, pass the

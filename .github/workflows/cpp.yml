@@ -296,7 +296,7 @@ jobs:
       - name: Build the five protocols and offline counter audits
         run: |
           cmake --build build --parallel 2 --target \
-            gtrader_counter_routes_load_v1 gtrader_five_counters_v1_test \
+            gtrader_counter_routes_load_v1 gtrader_counter_contention_v1_test gtrader_five_counters_v1_test \
             gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
             gtrader_CTP_offline_test gtrader_TAP_offline_test \
             gtrader_counter_account_cut_v1_test gtrader_counter_amend_v1_test \
@@ -307,7 +307,7 @@ jobs:
         id: counters
         run: |
           ctest --test-dir build -V --no-tests=error \
-            -R '^(counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
+            -R '^(counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(contention|shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
       - name: Measure the five offline counter protocols with independent input
         run: |
           set -o pipefail
@@ -331,12 +331,17 @@ jobs:
           set -euo pipefail
           result=0
           for round in 1 2; do
-            for mode in normal amend mixed; do
+            for mode in normal amend mixed contention; do
               args=()
-              if [[ "$mode" != normal ]]; then args=("--$mode"); fi
+              program=build/gtrader_counter_routes_load_v1
+              if [[ "$mode" == contention ]]; then
+                program=build/gtrader_counter_contention_v1_test
+              elif [[ "$mode" != normal ]]; then
+                args=("--$mode")
+              fi
               echo "repeat=$round workload=$mode"
               results="$RUNNER_TEMP/$mode-$round"
-              build/gtrader_counter_routes_load_v1 "${args[@]}" --application-capacity | tee "$results" || result=1
+              "$program" "${args[@]}" --application-capacity | tee "$results" || result=1
               grep -qF 'application_orders=200000 slots=500000' "$results" || result=1
               grep -qF 'application_functional=passed performance=passed enforce_performance=1' "$results" || result=1
               if [[ "$mode" == normal ]]; then
@@ -344,7 +349,11 @@ jobs:
                 if grep -q '^amend_protocols=' "$results"; then result=1; fi
               elif [[ "$mode" == amend ]]; then
                 grep -qF 'amend_protocols=5 routes=5 samples=200000 slots=500000 confirmed=200000 fills=200000' "$results" || result=1
+              elif [[ "$mode" == contention ]]; then
+                grep -qF 'counter_contention orders=200000 slots=500000' "$results" || result=1
+                grep -qF 'inflight_peak=1024 archive_gap_final=0 replay=matched' "$results" || result=1
               else
+                grep -qF 'native_replay=matched' "$results" || result=1
                 grep -qF 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results" || result=1
               fi
             done
@@ -356,5 +365,9 @@ jobs:
           set -euo pipefail
           results="$RUNNER_TEMP/mixed-results"
           build/gtrader_counter_routes_load_v1 --mixed --application-capacity | tee "$results"
+          grep -F 'native_replay=matched' "$results"
           grep -F 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results"
           grep -F 'application_functional=passed performance=passed enforce_performance=1' "$results"
+      - name: Exercise shared account and instrument contention at high outstanding depth
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: build/gtrader_counter_contention_v1_test --application-capacity

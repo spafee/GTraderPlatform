@@ -111,10 +111,14 @@ void slow(const Path& path,bool overflow) {
   error.ticks=-37;
   assert(journal.append(a,view,0));
   assert(gate.entered.try_acquire_for(20s));
+  assert(!journal.failed() && !journal.progress().confirmed && journal.can_checkpoint(2));
   {
     HotPathIoScopeV1 hot;
+    journal.warm_next();
     assert(journal.append(b,view,123));
     assert(journal.append(error,view,0));
+    journal.warm_next();
+    assert(!journal.can_checkpoint(1));
     assert(journal.finish().status==Status::Forbidden);
     if (overflow) {
       assert(!journal.append(a,view,123) && !journal.append(b,view,124));
@@ -126,6 +130,9 @@ void slow(const Path& path,bool overflow) {
   const auto& d=journal.diagnostic();
   assert(!journal.append(a,view,125) && journal.finish().status==result.status);
   assert(d.confirmed_through==3 && !d.uncertain);
+  const auto progress=journal.progress();
+  assert(progress.confirmed==3 && progress.verified==(overflow ? 0U : 3U));
+  assert(journal.failed()==overflow && !journal.can_checkpoint(1));
   if (overflow) {
     assert(result.status==Status::Loss && !result.seal && d.first.field=="loss");
     assert(d.missing && d.missing->first==4 && d.missing->last==5);
@@ -194,6 +201,10 @@ void write_failure(const Path& path,bool partial) {
   Fault f{partial};
   CounterJournalV1 journal(manifest,1,path,{&f,Fault::write,nullptr});
   assert(journal.append(notice('A'),view,10));
+  const auto deadline=std::chrono::steady_clock::now()+10s;
+  while (!journal.failed() && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
+  assert(journal.failed() && !journal.append(notice('B'),view,11));
+  assert(!journal.progress().confirmed && !journal.progress().verified);
   const auto result=journal.finish();
   const auto& d=journal.diagnostic();
   assert(result.status==Status::Unknown && !result.seal && !d.confirmed_through);
