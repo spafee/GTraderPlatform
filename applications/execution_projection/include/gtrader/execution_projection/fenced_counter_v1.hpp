@@ -43,6 +43,8 @@ public:
     const std::int64_t position;
     const Word reserved;
     const bool isolated;
+    // Process-local provenance. A detached history can only support lookup.
+    const bool inspection_only;
     bool operator==(const Cut&) const=default;
   private:
     friend class FencedCounterV1;
@@ -76,6 +78,12 @@ public:
   [[nodiscard]] std::optional<Word> active_reserved(const Channel&) noexcept;
   [[nodiscard]] std::optional<Cut> cut() noexcept;
   [[nodiscard]] std::optional<History> history() noexcept;
+  // Offline, detached inspection of a retained direct-receiver prefix.
+  // Revalidate the facts in order. This object never has an open turn,
+  // cannot receive reports or be activated, even by a group handoff.
+  [[nodiscard]] static std::unique_ptr<FencedCounterV1> inspect_archive(
+      MemoryScopeV1,Word max_lots,Word term,Word quote_barrier,Word receiver_ns,
+      std::span<const MemoryRouteFactV1> facts);
   // Both coordinates of the authoritative feed cutoff are required.
   [[nodiscard]] std::optional<Channel> activate(const Cut& verified,Word next_term,
       Word last_quote,Word quote_barrier,Word receiver_barrier_ns=0) noexcept;
@@ -127,7 +135,7 @@ private:
   Word sparse_floor_{};
   // Minimum time for the next grant, never the current queue's cutoff.
   Word last_feed_ns_{},tick_receive_ns_{},tick_exchange_ns_{};
-  bool active_{},isolated_{};
+  bool active_{},isolated_{},inspection_{};
   [[nodiscard]] bool current(const Channel& channel) const noexcept;
   [[nodiscard]] CounterDispatchV1 append(const MemoryRouteFactV1& fact) noexcept;
 };
