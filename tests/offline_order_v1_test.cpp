@@ -51,6 +51,36 @@ static void native_identity() {
   assert(!ledger.append(std::string(81,'9'),{}));
 }
 
+static void mixed_execution_ids() {
+  // FIX status and fill IDs share a namespace, including bytes past the first word.
+  const std::string prefix(79,'R');
+  const std::string reports[]{"A1","R000001","R1","R0000001","R00000011","R00000012","1",prefix+"1"};
+  const std::string fills[]{"000001","01",prefix+"2"};
+  ExecutionLedgerV1 ledger{std::size(fills),std::size(reports)};
+  assert(ledger.reserve(1));
+  for (std::size_t i=0;i<std::size(reports);++i) {
+    assert(ledger.status(reports[i],i));
+    assert(ledger.status(reports[i],i) && !ledger.status(reports[i],i+1));
+    assert(!ledger.find(reports[i]));
+    if (i==1) {
+      assert(!ledger.append(reports[i],{1,1,1,10,100}));
+      assert(ledger.append(fills[0],{1,1,1,10,100}));
+      assert(!ledger.status(fills[0],i));
+    }
+  }
+  // Exhausting the status budget cannot consume the remaining fill reservations.
+  assert(!ledger.status("R2",2) && ledger.remaining()==2 && ledger.reserve(2));
+  assert(!ledger.append(reports[std::size(reports)-1],{2,1,1,11,100}));
+  assert(ledger.append(fills[1],{2,1,1,11,100}));
+  assert(ledger.append(fills[2],{3,1,1,12,100}));
+  for (std::size_t i=0;i<std::size(reports);++i)
+    assert(ledger.status(reports[i],i) && !ledger.status(reports[i],i+1));
+  for (std::size_t i=0;i<std::size(fills);++i) {
+    const auto* fill=ledger.find(fills[i]);
+    assert(fill && fill->order==i+1 && !ledger.status(fills[i],i));
+  }
+}
+
 struct Probe:OfflineOrderV1 {
   ExecutionLedgerV1 ledger{40};
   MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
@@ -68,6 +98,7 @@ struct Probe:OfflineOrderV1 {
 };
 int main() {
   native_identity();
+  mixed_execution_ids();
   Probe volume;
   volume.start();
   for (U i=0;i<40;++i) {

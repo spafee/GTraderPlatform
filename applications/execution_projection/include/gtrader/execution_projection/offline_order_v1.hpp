@@ -81,7 +81,14 @@ private:
   std::vector<Record> entries_;
   std::size_t reserved_{},used_{},statuses_{};
   static std::array<U,11> key(Text id) {
-    return native_id_key<11>(id);
+    auto k=native_id_key<11>(id);
+    // Compare the leading bytes of prefixed ExecIDs in wire order, so
+    // successive reports visit nearby AVL nodes. This permutation applies
+    // to every key and leaves the final numeric sequence word untouched.
+    auto prefix=std::bit_cast<std::array<unsigned char,sizeof(U)>>(k.front());
+    std::reverse(prefix.begin(),prefix.end());
+    k.front()=std::bit_cast<U>(prefix);
+    return k;
   }
   static bool valid(Text id) {
     return !id.empty() && id.size()<=80 && id.find('\0')==Text::npos;
@@ -101,10 +108,12 @@ public:
     if (!valid(id) || owner>SIZE_MAX-entries_.size()) return false;
     const auto k=key(id);
     const auto n=entries_.size()+owner;
-    if (auto previous=index_.find(k)) return *previous==n;
-    if (!statuses_ || !index_.insert(k,n)) return false;
-    --statuses_;
-    return true;
+    if (statuses_ && index_.insert(k,n)) {
+      --statuses_;
+      return true;
+    }
+    // Replays still have to match the original owner, even at capacity.
+    return index_.find(k)==n;
   }
   const Record* find(Text id) const {
     if (!valid(id)) return nullptr;

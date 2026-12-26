@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <charconv>
 #include <cstddef>
 #include <cstring>
@@ -20,6 +21,7 @@ struct Field {
 namespace detail {
 using Text=std::string_view;
 inline constexpr char soh='\x01';
+inline constexpr unsigned first_group_tag=269;
 inline constexpr Text prefix="8=FIX.4.4\x01" "9=";
 
 inline bool decimal(Text value,unsigned& n) {
@@ -44,12 +46,14 @@ inline bool message_type(Text t) {
 // optional groups must be contiguous, in order and exactly match the count.
 class Body {
   std::array<unsigned,max_fields-4> tags_{};
+  std::bitset<first_group_tag> seen_;
   std::size_t used_{};
   unsigned expected_{},left_{},sides_{};
   char md_{};
 public:
   void start(Text type) {
     used_=expected_=left_=sides_=0;
+    seen_.reset();
     md_=type=="V" ? 'V' : type=="W" ? 'W' : 0;
   }
   bool complete() const { return !expected_; }
@@ -81,7 +85,14 @@ public:
           break;
         default: if (tag>=348 && tag<=365) return false;
       }
-      for (std::size_t i=0;i<used_;++i) if (tags_[i]==tag) return false;
+      // Most execution reports use only single-valued low tags. Keep
+      // exact comparisons for extensions and the group rules above.
+      if (tag<seen_.size()) {
+        if (seen_[tag]) return false;
+        seen_[tag]=true;
+      } else {
+        for (std::size_t i=0;i<used_;++i) if (tags_[i]==tag) return false;
+      }
     }
     tags_[used_++]=tag;
     return true;
@@ -97,7 +108,7 @@ class View {
   // Index common single-valued tags once. Keep the entire ordered group
   // and all bilateral extensions in fields_ for the general lookup path.
   static_assert(max_fields<=255);
-  std::array<unsigned char,269> first_{};
+  std::array<unsigned char,detail::first_group_tag> first_{};
   std::size_t size_{};
   bool parse(std::string_view bytes) {
     if (bytes.size()>max_bytes || !bytes.starts_with(detail::prefix)) return false;
@@ -105,15 +116,16 @@ class View {
     unsigned length{};
     detail::Body body;
     while (!rest.empty() && size_<max_fields) {
+      unsigned tag{};
+      const auto last=rest.data()+rest.size();
+      const auto parsed=std::from_chars(rest.data(),last,tag);
+      if (rest.front()=='0' || parsed.ec!=std::errc{} ||
+          parsed.ptr==last || *parsed.ptr!='=') return false;
+      const auto offset=bytes.size()-rest.size();
+      rest.remove_prefix(std::size_t(parsed.ptr-rest.data())+1);
       const auto end=rest.find(detail::soh);
       if (end==std::string_view::npos) return false;
-      const auto pair=rest.substr(0,end);
-      const auto eq=pair.find('=');
-      unsigned tag{};
-      if (eq==std::string_view::npos || !eq || pair.front()=='0' ||
-          !detail::decimal(pair.substr(0,eq),tag)) return false;
-      auto value=pair.substr(eq+1);
-      const auto offset=bytes.size()-rest.size();
+      auto value=rest.substr(0,end);
       rest.remove_prefix(end+1);
       fields_[size_++]={tag,value};
       if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);

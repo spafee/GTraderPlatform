@@ -93,6 +93,34 @@ void groups() {
     reject(packet(malformed));
 }
 
+void duplicate_tags() {
+  // Exercise word boundaries and equal low bits across distinct tags.
+  constexpr unsigned tags[]{1,63,64,65,127,128,191,192,255,256,257,266,272,9001,4294967295U};
+  Frame f;
+  const auto start=[&] {
+    assert(f.start("W"));
+    for (auto tag:tags) assert(f.add(tag,"x"));
+    assert(f.add(268,"1") && f.add(269,"0") && f.add(270,"1") && f.add(271,"2"));
+  };
+  std::string body="35=W|";
+  for (auto tag:tags) body+=std::to_string(tag)+"=x|";
+  body+="268=1|269=0|270=1|271=2|";
+  for (auto tag:tags) {
+    start();
+    assert(!f.add(tag,"y") && !f.finish() && f.view().empty());
+    reject(packet(body+std::to_string(tag)+"=y|"));
+  }
+  start();
+  assert(!f.add(268,"1"));
+  reject(packet(body+"268=1|269=1|270=2|271=3|"));
+  reject(packet("35=V|267=1|269=0|267=1|269=1|"));
+  start();
+  assert(f.finish() && f.view()==packet(body));
+  const View v(f.view());
+  assert(v.valid());
+  for (auto tag:tags) assert(v.count(tag)==1 && v.get(tag)=="x");
+}
+
 void bad_fields() {
   for (auto malformed:{"35=A|49=1|49=2|","35=D|34=2|35=F|","35=0|10=000|","35=0|9=10|",
                        "35=D|8=FIX.4.4|","35=D|=3|","35=D|55=|","35=|","35=0|0=x|",
@@ -133,6 +161,7 @@ void limits() {
 int main() {
   vectors();
   groups();
+  duplicate_tags();
   bad_fields();
   limits();
 }
