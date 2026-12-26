@@ -529,6 +529,15 @@ bool Session::attach_guard(const std::shared_ptr<std::atomic<bool>>& block) {
 
 // No writer lock, disk polling or allocation on an order turn. Until the
 // next sample all newly published rows cost a credit, even after an I/O ACK.
+bool Session::admission_room(U need) const noexcept {
+  if (!active().on_owner() || !need || protecting_ || (guard_ && guard_->load())) return false;
+  for (const auto& s:live_) {
+    const auto rows=s.group->history_->rows.size();
+    if (s.sampled_rows>rows || !add(need,rows-s.sampled_rows)) return false;
+  }
+  return need<=limits_.high_rows;
+}
+
 bool Session::protect() {
   if (protecting_ || (guard_ && guard_->load(std::memory_order_acquire))) return true;
   U pending=0;
@@ -764,6 +773,8 @@ bool Session::retire(std::span<const MemorySettlementDeliveryV1* const> receipts
     for (U row=0;row<history->rows.size();++row)
       if (history->rows[row]!=g.history_->rows[row]) return false;
     const auto& p=*receipt->projection();
+    if (std::ranges::any_of(p.cut->receivers,[](const auto& end){return end.inspection_only;}))
+      return false;
     if (s.sequence.size()!=p.cut->lines.size()) return false;
     for (const auto& a:p.cut->accounts) {
       auto& c=cash[*g.accounts_.find({a.terms.account})];

@@ -402,6 +402,22 @@ std::vector<FencedCounterV1::Channel> Group::reauthorize(
 } catch (const std::bad_alloc&) { return {}; }
   catch (const std::length_error&) { return {}; }
 
+std::optional<std::vector<Group::Word>> Replay::execution_sequence() const try {
+  if (runtime::HotPathIoScopeV1::active() || !complete() || difference()) return {};
+  std::vector<Word> sequence;
+  const auto& rows=domain_->source->rows;
+  for (Word i=0;i<rows.size();++i) {
+    const auto event=Group::Event::decode(rows[i].input);
+    const bool pair=event.op==Op::Pair;
+    if (!pair && !(event.op==Op::Report && event.fact.kind==MemoryRouteKindV1::Fill)) continue;
+    if (!event.id || (pair && event.id==UINT64_MAX) ||
+        (!sequence.empty() && sequence.back()>=event.id)) return {};
+    sequence.push_back(event.id);
+    if (pair) sequence.push_back(event.id+1);
+  }
+  return sequence;
+} catch (const std::bad_alloc&) { return {}; }
+
 std::optional<std::vector<settlement::SettlementExecutionLineV1>>
 Replay::settlement_lines() const try {
   if (runtime::HotPathIoScopeV1::active() || !complete() || difference()) return {};

@@ -86,6 +86,9 @@ public:
       std::size_t spins,bool warm=true) noexcept {
     return live_.back().group->poll_quote(binding,inbox,spins,warm);
   }
+  void warm_next(U binding) noexcept { live_.back().group->warm_next(binding); }
+  // Advisory only. Neither polls writers nor issues a reservation or grant.
+  [[nodiscard]] bool admission_room(U rows) const noexcept;
   [[nodiscard]] Step quote(U binding,const strategy_sim::NormalizedTopOfBookV1&,
       U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr);
   [[nodiscard]] Step submit(Handle,U now,Fact&);

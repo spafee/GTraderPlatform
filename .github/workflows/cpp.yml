@@ -27,6 +27,14 @@ jobs:
         run: python3 -B tests/retired_routing_test.py
       - name: Build
         run: cmake --build build --parallel 2
+      - name: Measure the continuous application including rotations and background consumers
+        if: matrix.build_type == 'Release'
+        run: |
+          case "$GTRADER_ENFORCE_PERFORMANCE" in
+            1) build/gtrader_continuous_sim --application-capacity ;;
+            0) build/gtrader_continuous_sim --application-capacity --functional-only ;;
+            *) exit 1 ;;
+          esac
       - name: Require source replay
         run: |
           cmake --build build --target gtrader_memory_owner_replay_v1_test gtrader_position_owner_replay_v1_test

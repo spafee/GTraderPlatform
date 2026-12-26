@@ -114,12 +114,34 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
 }
 }
 int main(int argc,char** argv) try {
-  if (argc==4 && std::string_view(argv[1])=="--run") {
+  if ((argc==2 || argc==3) && std::string_view(argv[1])=="--application-capacity") {
+    require(argc==2 || std::string_view(argv[2])=="--functional-only","capacity policy");
+    application_capacity(argc==2);
+    return 0;
+  }
+  if (argc==3 && std::string_view(argv[1])=="--exercise-lifecycle") {
+    require(std::filesystem::create_directory(argv[2]),"new directory required");
+    exercise_lifecycle(argv[2]);
+    return 0;
+  }
+  if (argc==5 && std::string_view(argv[1])=="--inspect") {
+    const auto r=[&]{
+      try { return RecoveryV2::inspect(argv[2],argv[3],Scenario::parse(argv[4])); }
+      catch (...) { std::cerr<<"inspection stopped frozen=1 submits=0\n"; throw; }
+    }();
+    std::cout<<"segments="<<r.segments<<" orders="<<r.orders<<" fills="<<r.fills
+             <<" confirmed="<<r.confirmed<<" lookups="<<r.lookups<<" submits="<<r.submits
+             <<" frozen_lots="<<r.frozen_lots<<" unsettled_lots="<<r.unsettled_lots
+             <<" interleaved="<<r.interleaved<<" frozen="<<r.frozen<<'\n';
+    return r.frozen?2:0;
+  }
+  if ((argc==4 || argc==5) && std::string_view(argv[1])=="--run") {
+    require(argc!=5 || *argv[4],"missing policy path");
     const auto config=Scenario::parse(argv[3]);
     require(std::filesystem::create_directory(argv[2]),"new directory required");
     std::signal(SIGINT,interrupt_run);
     std::signal(SIGTERM,interrupt_run);
-    continuous(argv[2],config);
+    continuous(argv[2],config,{},Policy::load(argc==5?argv[4]:"",config.day,config.next_day));
     return 0;
   }
   if (argc==2 && std::string_view(argv[1])=="--run-self-test") {

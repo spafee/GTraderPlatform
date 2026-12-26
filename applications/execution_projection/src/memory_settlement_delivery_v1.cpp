@@ -97,6 +97,7 @@ void encode_receipt(const MemoryBusinessGroupV1::Replay::JointHandoff& h,
 Delivery::MemorySettlementDeliveryV1(const Replay::JointHandoff& h,Word max_bytes,
                                                           const Replay::Projection* projection)
     : origin_(h.origin),max_bytes_(max_bytes),candidate_(std::make_shared<Receipt>()),version_(h.projection_version) {
+  inspection_only_=std::ranges::any_of(h.receivers,&FencedCounterV1::Cut::inspection_only);
   candidate_->key={h.consumer,h.origin.cut.scope,h.origin.cut.attempted};
   auto& body=candidate_->committed;
   const auto limit=std::min<Word>(max_bytes/sizeof(Word),body.max_size());
@@ -136,6 +137,7 @@ std::unique_ptr<Delivery> Delivery::prepare_ordered(const Replay& replay,Word co
   auto h=replay.ordered_handoff(consumer,version,local,proof,receivers,order);
   if (!h) return {};
   auto delivery=std::unique_ptr<Delivery>(new Delivery(*h,max_bytes));
+  if (delivery->inspection_only_ && order!=Replay::HandoffOrder::Evidence) return {};
   delivery->prefix_=replay.verified_prefix();
   if (order==Replay::HandoffOrder::Evidence) delivery->status_=Status::Unknown;
   return delivery;
@@ -196,6 +198,7 @@ std::unique_ptr<Delivery> Delivery::projected(const Replay& replay,Word consumer
   auto projection=replay.project(consumer,local,proof,receivers);
   if (!projection) return {};
   auto item=std::unique_ptr<Delivery>(new Delivery(*projection->cut,max_bytes,projection.get()));
+  if (latest && item->inspection_only_) return {};
   item->reservation_=std::move(lease);
   item->projection_=std::move(projection);
   item->latest_=std::move(latest);
@@ -211,7 +214,8 @@ std::unique_ptr<Delivery> Delivery::projected(const Replay& replay,Word consumer
   catch (const std::length_error&) { return {}; }
 
 bool Delivery::continues(const Replay& replay,const Replay::Reconciliation& proof) const {
-  if (runtime::HotPathIoScopeV1::active() || status_!=Status::Confirmed || !replay.extends(prefix_) ||
+  if (runtime::HotPathIoScopeV1::active() || inspection_only_ ||
+      status_!=Status::Confirmed || !replay.extends(prefix_) ||
       proof.origin.cut.scope!=key().scope || proof.origin.cut.attempted<=key().ordinal ||
       proof.accounts.size()!=funding_.size()) return false;
   // Terms stay fixed across a cumulative projection. A new tariff needs
