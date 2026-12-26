@@ -165,7 +165,103 @@ struct TapFixture {
     assert(p.action.ServerFlag=='S' && offline::read(p.action.OrderNo)==sys &&
            offline::read(p.action.RefString)=="000001");
   }
+  static void action_errors() {
+    const auto b=binding();
+    Protocol p;
+    assert(p.login(b,login()));
+    NativeActionMapV1 ids(b,11,2);
+    Submit s{{7,902},{0,MemoryRouteKindV1::Submit,
+      {602,101,1,10,902,1,802,7,99,4,501,Side::Buy,100,31},1,0,602,0,0,4},
+      Id("000001"),Offset::Open};
+    assert(p.insert(b,s));
+    auto immediate=p.outgoing_action.failure(11,-2);
+    assert(immediate && immediate->request_id==602 && !immediate->native_id);
+    assert(ids.record(11,991,p.outgoing_action));
+    auto row=order("000001"," 001",State::Working,0);
+    auto o=p.decode(b,row);
+    Cancel c{{7,902},{0,MemoryRouteKindV1::CancelRequest,s.command.plan,1,0,801,0,801}};
+    assert(o && p.withdraw(b,c,*o) && ids.record(11,495,p.outgoing_action));
+    auto submit=Protocol::action_error(ids,11,991,7,nullptr);
+    assert(submit && submit->kind==MemoryRouteKindV1::Submit && submit->reference==s.reference &&
+           submit->account==b.investor && submit->scope==b.scope && submit->request_id==602 &&
+           submit->native_id==991 && submit->connection==11 && submit->error==7);
+    ITapTrade::TapAPIOrderActionRsp rsp{ITapTrade::APIORDER_DELETE,nullptr};
+    auto cancel=Protocol::action_error(ids,11,495,9,&rsp);
+    assert(cancel && cancel->kind==MemoryRouteKindV1::CancelRequest &&
+           cancel->request_id==801 && cancel->reference==s.reference);
+    assert(!Protocol::action_error(ids,11,991,9,&rsp));
+    assert(!Protocol::action_error(ids,11,495,0,&rsp));
+    assert(!Protocol::action_error(ids,11,801,9,&rsp));
+    assert(!Protocol::action_error(ids,12,495,9,&rsp));
+    rsp.OrderInfo=&row;
+    assert(Protocol::action_error(ids,11,495,9,&rsp)==cancel);
+    set(row.OrderNo," 002");
+    assert(!Protocol::action_error(ids,11,495,9,&rsp));
+    set(row.OrderNo," 001");
+    set(row.AccountNo,"other");
+    assert(!Protocol::action_error(ids,11,495,9,&rsp));
+    assert(!ids.record(11,991,p.outgoing_action));
+    assert(!Protocol::action_error(ids,11,991,9,nullptr));
+    assert(Protocol::action_error(ids,11,495,9,nullptr)==cancel);
+  }
+  static void sessions() {
+    const auto b=binding();
+    Protocol p;
+    assert(p.login(b,login()));
+    TapQueryMapV1 ids(b,11);
+    Request r{Query::Funds,11,1};
+    assert(p.request(b,r.kind) && ids.record(r,918));
+    assert(!p.request(b,r.kind) && !ids.record({Query::Funds,11,2},919));
+    assert(std::holds_alternative<std::monostate>(p.query_request));
+    assert(!ids.subscribed(11,r.kind) && !ids.record({Query::Order,11,2},918));
+    assert(ids.response(r.kind,12,918,ITapTrade::APIYNFLAG_YES,0).error);
+    assert(ids.response(r.kind,11,1,ITapTrade::APIYNFLAG_YES,0).error);
+    assert(ids.response(Query::Order,11,918,ITapTrade::APIYNFLAG_YES,0).error);
+    auto first=ids.response(r.kind,11,918,ITapTrade::APIYNFLAG_NO,0);
+    assert(first.request==r && !first.last && !first.error && !ids.confirm(first));
+    auto tail=ids.response(r.kind,11,918,ITapTrade::APIYNFLAG_YES,0);
+    assert(tail.request==r && tail.last && !tail.error && !ids.subscribed(11,r.kind));
+    auto f=funds();
+    assert(!p.update(ids,b,11,f) && p.route(b,f)==Protocol::Route::Local);
+    assert(ids.confirm(tail) && !ids.confirm(tail));
+    f.Available=120;
+    auto change=p.update(ids,b,11,f);
+    assert(change && change->available==12000 && !p.update(ids,b,12,f));
+    set(f.CurrencyNo,"EUR");
+    assert(p.route(b,f)==Protocol::Route::OtherBinding && !p.update(ids,b,11,f));
+    set(f.AccountNo,"other");
+    assert(p.route(b,f)==Protocol::Route::Invalid);
+    auto pos=position();
+    assert(p.route(b,pos)==Protocol::Route::Local && !p.update(ids,b,11,pos));
+    set(pos.ContractNo,"2503");
+    assert(p.route(b,pos)==Protocol::Route::OtherBinding);
+    set(pos.AccountNo,"other");
+    assert(p.route(b,pos)==Protocol::Route::Invalid);
+    assert(ids.subscribed(11,r.kind) && !ids.subscribed(12,r.kind));
+    assert(ids.response(r.kind,11,918,ITapTrade::APIYNFLAG_YES,0).error);
+    for (auto kind:{Query::Position,Query::Order,Query::Trade}) {
+      assert(p.request(b,kind) && !p.request(b,kind));
+      const auto id=static_cast<unsigned>(kind);
+      assert(ids.record({kind,11,id},id+10));
+      auto fail=ids.response(kind,11,id+10,'?',0);
+      assert(fail.error && !ids.confirm(fail) && !ids.subscribed(11,kind));
+    }
+    assert(p.login(b,login()) && p.request(b,r.kind));
+    TapQueryMapV1 next(b,12);
+    assert(next.record({r.kind,12,1},918));
+    assert(next.response(r.kind,11,918,ITapTrade::APIYNFLAG_YES,0).error);
+    assert(next.confirm(next.response(r.kind,12,918,ITapTrade::APIYNFLAG_YES,0)));
+    assert(next.record({Query::Position,12,2},1001));
+    assert(next.confirm(next.response(Query::Position,12,1001,ITapTrade::APIYNFLAG_YES,0)));
+    auto updated=p.update(next,b,12,position());
+    assert(updated && updated->lots==1);
+    auto wrong=b;
+    ++wrong.scope.account_id;
+    assert(!p.update(next,wrong,12,position()));
+  }
   static void check_protocol() {
+    action_errors();
+    sessions();
     Protocol p;
     const auto b=binding();
     auto l=login();
@@ -204,6 +300,22 @@ struct TapFixture {
     set(d.DateTimeStamp,"2024-11-27 23:59:59.999");
     assert(p.decode(b,d));
     auto i=instrument();
+    auto ordinary=p.decode(b,i);
+    assert(ordinary && Protocol::supports(*ordinary,Offset::Open) &&
+           Protocol::supports(*ordinary,Offset::Close) &&
+           !Protocol::supports(*ordinary,Offset::CloseToday) &&
+           !Protocol::supports(*ordinary,Offset::CloseYesterday));
+    i.commodity.OpenCloseMode=ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY;
+    auto split=p.decode(b,i);
+    assert(split && Protocol::supports(*split,Offset::CloseToday) &&
+           Protocol::supports(*split,Offset::Close) &&
+           !Protocol::supports(*split,Offset::CloseYesterday) &&
+           !Protocol::supports(*split,Offset::Net) && !Protocol::supports(*split,Offset::Unknown));
+    split->tradable=false;
+    assert(!Protocol::supports(*split,Offset::Open));
+    split->tradable=true;
+    split->native_close_mode='?';
+    assert(!Protocol::supports(*split,Offset::Open));
     i.tradable.reset();
     assert(!p.decode(b,i));
     i=instrument();

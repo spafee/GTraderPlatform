@@ -69,9 +69,11 @@ T query(Bridge& g,Query kind,U id,const Native& row) {
   info.ErrorID=11;
   assert(P::response(kind,11,int(id),true,&info).error==11);
 #elif defined(TEST_TAP)
-  auto first=P::response(kind,11,id,ITapTrade::APIYNFLAG_NO,0);
-  auto last=P::response(kind,11,id,ITapTrade::APIYNFLAG_YES,0);
-  assert(P::response(kind,11,id,'?',0).error);
+  TapQueryMapV1 sessions(F::binding(),11);
+  assert(sessions.record(r,id+1000));
+  auto first=sessions.response(kind,11,id+1000,ITapTrade::APIYNFLAG_NO,0);
+  auto last=sessions.response(kind,11,id+1000,ITapTrade::APIYNFLAG_YES,0);
+  assert(sessions.response(kind,11,id+1000,'?',0).error);
 #else
   Page first{r,false,0},last{r,true,0};
 #endif

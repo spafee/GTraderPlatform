@@ -1,11 +1,80 @@
 #pragma once
-#include <gtrader/execution_projection/counter_model_v1.hpp>
+#include <gtrader/execution_projection/counter_native_events_v1.hpp>
 #include <gtrader/execution_projection/offline_order_v1.hpp>
 #include <cstring>
 #include <iTapTradeAPIDataType.h>
 #include <TapQuoteAPIDataType.h>
 
 namespace gtrader::execution_projection::counter {
+
+// A TAP query returns a new SDK sessionID through an output parameter.
+// This table belongs to the account driver and is discarded on reconnect.
+// The four account snapshots subscribe to subsequent notifications. Only
+// the consumer of a successful final page may acknowledge the snapshot.
+class TapQueryMapV1 {
+  enum class Status { Empty,Collecting,Last,Complete,Failed };
+  struct Entry {
+    Request request{};
+    ITapTrade::TAPIUINT32 native{};
+    Status status{};
+  };
+  std::array<Entry,5> entries_{};
+  const U connection_;
+  const Id user_,account_;
+  const U tenant_,account_id_,day_;
+  runtime::FixedIndexV1<1> seen_;
+  U last_request_{};
+  static bool supported(Query kind) {
+    return kind>=Query::Instrument && kind<=Query::Trade;
+  }
+public:
+  TapQueryMapV1(const Binding& b,U connection,std::size_t budget=5)
+      :connection_(b.vendor==Vendor::Tap && b.valid() ? connection : 0),
+       user_(b.user),account_(b.investor),tenant_(b.scope.tenant_id),account_id_(b.scope.account_id),
+       day_(b.scope.trading_day),seen_(budget) {}
+  bool bound(const Binding& b,U connection) const {
+    return connection_ && connection==connection_ && b.vendor==Vendor::Tap && b.user==user_ &&
+           b.investor==account_ && b.cash_account==account_ && b.scope.tenant_id==tenant_ &&
+           b.scope.account_id==account_id_ && b.scope.trading_day==day_;
+  }
+  bool record(Request r,ITapTrade::TAPIUINT32 native) {
+    if (!connection_ || r.connection!=connection_ || !native || r.id<=last_request_ ||
+        !supported(r.kind)) return false;
+    auto& entry=entries_[std::size_t(r.kind)];
+    if (entry.status!=Status::Empty &&
+        (r.kind!=Query::Instrument || entry.status==Status::Collecting ||
+         entry.status==Status::Last)) return false;
+    for (const auto& previous:entries_)
+      if (previous.status==Status::Collecting || previous.status==Status::Last) return false;
+    if (!seen_.insert({native},std::size_t(r.kind))) return false;
+    entry={r,native,Status::Collecting};
+    last_request_=r.id;
+    return true;
+  }
+  Page response(Query kind,U connection,ITapTrade::TAPIUINT32 native,
+                ITapTrade::TAPIYNFLAG last,ITapTrade::TAPIINT32 error) {
+    if (!supported(kind) || connection!=connection_) return {{kind,connection,0},false,-1};
+    auto& entry=entries_[std::size_t(kind)];
+    if (entry.status!=Status::Collecting || entry.native!=native)
+      return {{kind,connection,0},false,-1};
+    // 'N' and 'Y' are both nonzero. Invalid flags never complete a batch.
+    if (last!=ITapTrade::APIYNFLAG_YES && last!=ITapTrade::APIYNFLAG_NO) error=-1;
+    if (error) entry.status=Status::Failed;
+    else if (last==ITapTrade::APIYNFLAG_YES) entry.status=Status::Last;
+    return {entry.request,entry.status==Status::Last,error};
+  }
+  bool confirm(Page delivered) {
+    if (!delivered.last || delivered.error || !supported(delivered.request.kind)) return false;
+    auto& entry=entries_[std::size_t(delivered.request.kind)];
+    if (entry.status!=Status::Last || entry.request!=delivered.request) return false;
+    entry.status=Status::Complete;
+    return true;
+  }
+  bool subscribed(U connection,Query kind) const {
+    return connection==connection_ && supported(kind) && kind!=Query::Instrument &&
+           entries_[std::size_t(kind)].status==Status::Complete;
+  }
+};
 
 // Offshore TAP uses separate trade and quote SDKs. Login identifies the
 // user and trade date, not the investment account or the right to send.
@@ -37,9 +106,11 @@ struct TapProtocol {
       ITapTrade::TapAPIFillQryReq> query_request;
   ITapTrade::TapAPINewOrder input{};
   ITapTrade::TapAPIOrderCancelReq action{};
+  NativeActionRequest outgoing_action{};
 
 private:
   bool ready_{};
+  std::array<bool,5> queried_{};
   static U calendar_date(Text date) {
     if (date.size()!=10 || date[4]!='-' || date[7]!='-') return 0;
     U n{};
@@ -127,9 +198,24 @@ private:
   }
 
 public:
+  // The protocol can encode COVER_TODAY, but only a contract explicitly
+  // separating today's position may use it. Never silently fall back to COVER.
+  static bool supports(const Instrument& instrument,Offset offset) {
+    const auto mode=instrument.native_close_mode;
+    if (!instrument.tradable || (mode!=ITapTrade::TAPI_CLOSE_MODE_OPENCOVER &&
+        mode!=ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY)) return false;
+    return offset==Offset::Open || offset==Offset::Close ||
+        (offset==Offset::CloseToday && mode==ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY);
+  }
+
   bool login(const Binding& b,const Login& l) {
     using offline::read;
     subscribed=false;
+    queried_={};
+    input={};
+    action={};
+    query_request=std::monostate{};
+    outgoing_action={};
     ready_=b.vendor==vendor && b.valid() && !l.trade_error && !l.market_error &&
         !l.account_error && l.trade_ready==0 && l.market_ready &&
         read(l.trader.UserNo)==b.user.view() && read(l.market.UserNo)==b.user.view() &&
@@ -148,19 +234,14 @@ public:
     subscribed=enable;
     return true;
   }
-  // Both 'N' and 'Y' are nonzero bytes. Never coerce the native flag
-  // to bool. Unknown flags invalidate the batch, including an empty tail.
-  static Page response(Query kind,U connection,ITapTrade::TAPIUINT32 session,
-                       ITapTrade::TAPIYNFLAG last,ITapTrade::TAPIINT32 error) {
-    if (last!=ITapTrade::APIYNFLAG_YES && last!=ITapTrade::APIYNFLAG_NO)
-      return {{kind,connection,session},false,-1};
-    return {{kind,connection,session},last==ITapTrade::APIYNFLAG_YES,error};
-  }
   bool request(const Binding& b,Query kind) {
-    if (!ready_) return false;
+    query_request=std::monostate{};
+    if (!ready_ || kind<Query::Instrument || kind>Query::Trade ||
+        queried_[std::size_t(kind)]) return false;
     const auto scoped=[&](auto q) {
       if (!offline::put(q.AccountNo,b.investor.view())) return false;
       query_request=q;
+      queried_[std::size_t(kind)]=true;
       return true;
     };
     switch (kind) {
@@ -188,6 +269,7 @@ public:
     return false;
   }
   bool insert(const Binding& b,const Submit& s) {
+    outgoing_action={};
     auto& x=input;
     x={};
     const auto& p=s.command.plan;
@@ -205,9 +287,11 @@ public:
     x.AddOneIsValid=ITapTrade::APIYNFLAG_NO;
     x.OrderPrice=decimal(b.reference.instrument.price_tick)*p.limit_price_ticks;
     x.OrderQty=static_cast<ITapTrade::TAPIUINT32>(p.lots);
+    outgoing_action=NativeActionRequest::issued(b,s.command,s.reference,s.offset);
     return true;
   }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
+    outgoing_action={};
     auto& x=action;
     x={};
     if (!ready_ || c.command.kind!=MemoryRouteKindV1::CancelRequest ||
@@ -215,7 +299,33 @@ public:
         !offline::put(x.OrderNo,o.system.view()) || !offline::put(x.RefString,o.reference.view()))
       return false;
     x.ServerFlag=o.server;
+    outgoing_action=NativeActionRequest::issued(b,c.command,o.reference,o.offset,o.system,o.server);
     return true;
+  }
+  // OnRspOrderAction may provide only sessionID and errorCode. Reject
+  // conflicting identity evidence even if the session alone would match.
+  static std::optional<NativeActionError> action_error(const NativeActionMapV1& map,
+      U connection,ITapTrade::TAPIUINT32 session,ITapTrade::TAPIINT32 error,
+      const ITapTrade::TapAPIOrderActionRsp* response) {
+    using offline::read;
+    const auto* req=map.find(connection,session);
+    if (!req || req->vendor!=vendor || !error) return {};
+    if (response) {
+      const bool insert=req->kind==MemoryRouteKindV1::Submit;
+      if (response->ActionType!=(insert ? ITapTrade::APIORDER_INSERT :
+                                         ITapTrade::APIORDER_DELETE)) return {};
+      if (auto* row=response->OrderInfo) {
+        const auto& b=map.binding();
+        if (!account(b,*row) || read(row->RefString)!=req->reference.view() ||
+            read(row->OrderInsertUserNo)!=b.user.view() || row->ContractNo2[0] ||
+            side(row->OrderSide)!=req->side || offset(row->PositionEffect)!=req->offset ||
+            row->OrderQty!=req->lots || ticks(b,row->OrderPrice)!=req->limit_ticks ||
+            (row->ErrorCode && (error<0 || row->ErrorCode!=ITapTrade::TAPIUINT32(error)))) return {};
+        if (!insert && (row->ServerFlag!=req->server || read(row->OrderNo)!=req->system.view()))
+          return {};
+      }
+    }
+    return req->failure(connection,error);
   }
   std::optional<Book> decode(const Binding& b,const Depth& r) const {
     // DateTimeStamp is wall time, not a trading-day key for overnight sessions.
@@ -273,6 +383,39 @@ public:
     return Position{*dir==Side::Buy ? Direction::Long : Direction::Short,r.PositionQty,
         r.IsHistory==ITapTrade::APIYNFLAG_YES ? 0U : r.PositionQty,{},{},{},
         Id(read(r.PositionNo)),r.IsHistory};
+  }
+  // Funds and positions are account-wide. The driver selects the binding
+  // for each row before paging, delivering the final marker to every
+  // destination even when its own result is empty. Unknown identities
+  // invalidate the batch. Another currency or contract is not corruption.
+  enum class Route { Local,OtherBinding,Invalid };
+  Route route(const Binding& b,const NativeFunds& r) const {
+    using offline::read;
+    if (!ready_ || read(r.AccountNo)!=b.investor.view() ||
+        read(r.CurrencyGroupNo).empty() || read(r.CurrencyNo).empty()) return Route::Invalid;
+    if (read(r.CurrencyGroupNo)!=b.currency_group.view() ||
+        read(r.CurrencyNo)!=b.reference.currency.code) return Route::OtherBinding;
+    return decode(b,r) ? Route::Local : Route::Invalid;
+  }
+  Route route(const Binding& b,const NativePosition& r) const {
+    using offline::read;
+    if (!ready_ || read(r.AccountNo)!=b.investor.view() || read(r.ExchangeNo).empty() ||
+        !r.CommodityType || read(r.CommodityNo).empty() || read(r.ContractNo).empty())
+      return Route::Invalid;
+    if (!product(b,r) || read(r.ContractNo)!=b.contract.view()) return Route::OtherBinding;
+    return decode(b,r) ? Route::Local : Route::Invalid;
+  }
+  // Notifications never carry a synthetic request or final flag. If
+  // interleaved with the initial snapshot, retain for reconciliation.
+  std::optional<Funds> update(const TapQueryMapV1& ids,const Binding& b,U connection,
+                              const NativeFunds& r) const {
+    if (!ids.bound(b,connection) || !ids.subscribed(connection,Query::Funds)) return {};
+    return decode(b,r);
+  }
+  std::optional<Position> update(const TapQueryMapV1& ids,const Binding& b,U connection,
+                                 const NativePosition& r) const {
+    if (!ids.bound(b,connection) || !ids.subscribed(connection,Query::Position)) return {};
+    return decode(b,r);
   }
   std::optional<Order> decode(const Binding& b,const NativeOrder& r) const {
     using offline::read;

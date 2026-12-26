@@ -1,6 +1,10 @@
 #pragma once
 #include <gtrader/execution_projection/memory_route_fact_v1.hpp>
 #include <algorithm>
+#include <gtrader/runtime/fixed_index_v1.hpp>
+#include <cstring>
+#include <vector>
+#include <stdexcept>
 #include <cmath>
 #include <string_view>
 
@@ -30,10 +34,58 @@ struct Update {
   Fact fact{};
 };
 
+// Retain a single immutable execution record per id across the whole
+// binding. Reserve the worst case (one trade per lot) before admission,
+// so a later order cannot consume room for an outstanding fill.
+class ExecutionLedgerV1 {
+public:
+  struct Record { U order,lots,cumulative,event; std::int64_t ticks; };
+private:
+  runtime::FixedIndexV1<11> index_;
+  std::vector<Record> entries_;
+  std::size_t reserved_{},used_{},statuses_{};
+  static std::array<U,11> key(Text id) {
+    std::array<U,11> k{};
+    std::memcpy(k.data(),id.data(),id.size());
+    return k;
+  }
+  static bool valid(Text id) {
+    return !id.empty() && id.size()<=80 && id.find('\0')==Text::npos;
+  }
+public:
+  explicit ExecutionLedgerV1(std::size_t fills,std::size_t statuses=0)
+      :index_(fills>SIZE_MAX-statuses ? throw std::length_error("execution budget") : fills+statuses),entries_(fills),statuses_(statuses) {}
+  std::size_t remaining() const { return entries_.size()-reserved_; }
+  bool reserve(U lots) {
+    if (lots>remaining()) return false;
+    reserved_+=lots;
+    return true;
+  }
+  // Non-fill FIX reports share ExecID with fills, but cannot consume
+  // their reserved capacity. A status belongs to just one order and state.
+  bool status(Text id,std::size_t owner) {
+    if (!valid(id) || owner>SIZE_MAX-entries_.size()) return false;
+    const auto k=key(id);
+    const auto n=entries_.size()+owner;
+    if (auto previous=index_.find(k)) return *previous==n;
+    if (!statuses_ || !index_.insert(k,n)) return false;
+    --statuses_;
+    return true;
+  }
+  const Record* find(Text id) const {
+    if (!valid(id)) return nullptr;
+    auto index=index_.find(key(id));
+    return index && *index<used_ ? &entries_[*index] : nullptr;
+  }
+  bool append(Text id,Record e) {
+    if (!valid(id) || used_>=reserved_ || !index_.insert(key(id),used_)) return false;
+    entries_[used_++]=e;
+    return true;
+  }
+};
+
 class OfflineOrderV1 {
-  struct Execution { char id[81]{}; U lots{}; std::int64_t ticks{}; };
-  std::array<Execution,32> executions_{};
-  std::size_t count_{};
+  ExecutionLedgerV1* executions_{};
   U last_{},cancel_{},filled_{};
   bool accepted_{},rejected_{},cancelled_{},frozen_{};
   Update emit(Kind kind,Stamp stamp,U lots=0,std::int64_t ticks=0,U execution=0) {
@@ -49,13 +101,14 @@ protected:
   Fact order_{};
   double tick_{};
   char system_[81]{};
-  bool begin(const MemoryScopeV1& s,const Fact& f,double tick) {
+  bool begin(const MemoryScopeV1& s,const Fact& f,double tick,ExecutionLedgerV1& executions) {
     if (frozen_ || order_.event_id || !s.account_id || !s.venue_session_id ||
         !s.trading_day || !s.instrument_id || !s.tenant_id || !s.venue_id ||
         f.kind!=Kind::Submit || !valid_memory_route_fact_v1(f,s,0,0) ||
         f.lots>INT32_MAX || !std::isfinite(tick) || tick<=0 ||
         f.plan.limit_price_ticks>1'000'000'000 ||
-        !std::isfinite(tick*f.plan.limit_price_ticks)) return false;
+        !std::isfinite(tick*f.plan.limit_price_ticks) || !executions.reserve(f.lots)) return false;
+    executions_=&executions;
     scope_=s;
     order_=f;
     tick_=tick;
@@ -70,6 +123,7 @@ protected:
     return true;
   }
   bool cancelling(Text id) const { return cancel_ && !cancelled_ && id==read(system_); }
+  bool acknowledged() const { return accepted_; }
   bool ready() const { return order_.event_id && !frozen_; }
   U cancel_id() const { return cancel_; }
   U matched() const { return filled_; }
@@ -112,22 +166,15 @@ protected:
         ticks<=0 || ticks>1'000'000'000) return freeze();
     // A replayed fill must match the cumulative quantity at the original
     // execution, even if more fills have already arrived for the order.
-    U prefix{};
-    for (std::size_t i=0;i<count_;++i) {
-      const auto& e=executions_[i];
-      prefix+=e.lots;
-      if (read(e.id)==trade)
-        return e.lots==lots && e.ticks==ticks && (!cumulative || cumulative==prefix)
-            ? Update{Result::Duplicate} : freeze();
+    if (auto e=executions_->find(trade)) {
+      return e->order==order_.plan.order_id && e->lots==lots && e->ticks==ticks &&
+             (!cumulative || cumulative==e->cumulative) ? Update{Result::Duplicate} : freeze();
     }
-    if (cancelled_ || count_==executions_.size() || lots>order_.lots-filled_ ||
-        (cumulative && cumulative!=filled_+lots)) return freeze();
-    auto& e=executions_[count_++];
-    if (!put(e.id,trade)) return freeze();
-    e.lots=lots;
-    e.ticks=ticks;
+    if (lots>order_.lots-filled_ || (cumulative && cumulative!=filled_+lots) ||
+        !executions_->append(trade,{order_.plan.order_id,lots,filled_+lots,stamp.event,ticks}))
+      return freeze();
     filled_+=lots;
-    // Unique source event IDs double as internal execution IDs in this fixture.
+    // The ledger retains the original id to internal event mapping.
     return emit(Kind::Fill,stamp,lots,ticks,stamp.event);
   }
 public:

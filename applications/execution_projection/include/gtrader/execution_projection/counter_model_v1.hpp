@@ -21,7 +21,7 @@ using Amount=std::int64_t; // Signed minor units of the bound currency.
 enum class Vendor { Ctp,Tap,Ibkr,Cqg,Fix };
 enum class Offset { Unknown,Open,Close,CloseToday,CloseYesterday,Net };
 enum class SessionEvent { Heartbeat,Reply,Logout,Invalid };
-enum class Stage { Offline,Connecting,Synchronizing,Ready,ReadOnly,Frozen };
+enum class Stage { Offline,Connecting,Synchronizing,Ready,Restricted,ReadOnly,Frozen };
 enum class State { Unknown,Pending,Working,Partial,Filled,Cancelled,Rejected,CancelPending };
 enum class Query { Instrument,Funds,Position,Order,Trade };
 enum class Direction { Long,Short };
@@ -89,15 +89,34 @@ inline std::optional<Amount> money(const Binding& b,double value) {
   return integral(value*scale,9007199254740991.);
 }
 
-// The caller pins the generation and independently supplies the synthetic
-// authorization. Login or a successful query never confers send authority.
+// Protocol upper bound. Market and account restrictions further narrow the set.
+struct Capabilities {
+  bool close{},close_today{},close_yesterday{};
+  bool amend{}; // No atomic replace implemented by these offline profiles.
+  bool supports(Offset offset) const {
+    switch (offset) {
+      case Offset::Open: return true;
+      case Offset::Close: return close;
+      case Offset::CloseToday: return close_today;
+      case Offset::CloseYesterday: return close_yesterday;
+      default: return false;
+    }
+  }
+};
+inline Capabilities capabilities(Vendor vendor) {
+  if (vendor==Vendor::Ctp) return {true,true,true};
+  if (vendor==Vendor::Tap) return {true,true,false};
+  return {};
+}
+
+enum class Restriction { None,QueryFailure,MarketData,UnmatchedReport,UncertainAction };
 struct Permit {
   Scope scope{};
   U segment{},connection{},first_event{};
   bool exclusive{};
 };
 struct Ticket {
-  U segment{},order{};
+  U segment{},order{},issuer{}; // Process-local activation identity. Never restored from a log.
   bool operator==(const Ticket&) const=default;
 };
 struct Submit {
@@ -151,6 +170,7 @@ struct Order {
   int front{},session{};
   char native_state{},native_submit{};
   U cancel_id{};
+  bool operator==(const Order&) const=default;
   Id report_id{}; // Present when status and trade events share an execution ID namespace.
 };
 struct Trade {
@@ -161,7 +181,8 @@ struct Trade {
   Amount price_ticks{};
   U lots{};
   // Present on FIX trade reports which also carry the order economics.
-  struct Terms { U original,cumulative; Amount limit; };
+  struct Terms { U original,cumulative; Amount limit; bool operator==(const Terms&) const=default; };
+  bool operator==(const Trade&) const=default;
   std::optional<Terms> terms{};
 };
 using Row=std::variant<Instrument,Funds,Position,Order,Trade>;
