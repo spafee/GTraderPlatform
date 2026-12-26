@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include "storage_v1.hpp"
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <thread>
@@ -23,6 +24,22 @@ using Storage=continuous_sim::StorageV1;
 using Config=BusinessGroupConfigV1;
 void require(bool ok,const char* step) {
   if (!ok) throw std::runtime_error(step);
+}
+
+// Cold continuous controller only. After the single durable intent, even an
+// absent return receipt permits lookup only. A shutdown leaves the gap frozen.
+inline D::Status submit_and_resolve(D& receipt,D::Consumer& sink,const Path& dir,
+                                    const std::atomic<bool>& stop) {
+  const auto attempt=receipt.submit_once(sink,dir);
+  if (attempt!=D::Status::Unknown) return attempt;
+  auto status=receipt.resolve(sink);
+  if (status==D::Status::Unknown)
+    std::cerr<<"settlement pending generation="<<receipt.key().scope.generation<<'\n';
+  while (status==D::Status::Unknown && !stop.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!stop.load()) status=receipt.resolve(sink);
+  }
+  return status;
 }
 
 // One immutable snapshot per segment in a private offline directory.
