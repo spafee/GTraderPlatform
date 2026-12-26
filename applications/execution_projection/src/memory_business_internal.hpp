@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <bit>
+#include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <mutex>
 
 namespace gtrader::execution_projection {
@@ -118,7 +119,12 @@ struct MemoryBusinessGroupV1::Writer {
   // Publication never depends on the storage cursor.
   std::atomic<Word> published{};
   // Updated only by the cold verifier and authenticated return path.
-  std::atomic<Word> verified_copy{},receiver_ack{};
+  std::atomic<Word> receiver_ack{};
+  std::shared_ptr<const ContinuousTradingV1::Evidence> evidence;
+  std::shared_ptr<const ContinuousTradingV1::Evidence> proof() const {
+    std::lock_guard lock(monitoring);
+    return evidence;
+  }
   struct Attempt {
     explicit Attempt(Word n):number(n) {}
     const Word number;

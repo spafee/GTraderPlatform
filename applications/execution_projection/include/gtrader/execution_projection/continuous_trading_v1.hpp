@@ -14,6 +14,14 @@ class ContinuousTradingV1 final {
   using Step=BusinessStepV1;
   using Fact=MemoryRouteFactV1;
 public:
+  // An immutable identity for cold periodic audits, with no trading surface.
+  struct Evidence {
+    std::filesystem::path path;
+    runtime::ReplaySealV1 seal;
+    mutable std::atomic<bool> lost{};
+    Evidence(std::filesystem::path p,runtime::ReplaySealV1 s):path(std::move(p)),seal(s) {}
+    [[nodiscard]] bool check() const noexcept;
+  };
   struct Handle {
     U segment,order;
     bool operator==(const Handle&) const=default;
@@ -74,6 +82,10 @@ public:
   bool arm(Prepared&);
   bool disarm(U now);
   [[nodiscard]] bool advance(U now);
+  [[nodiscard]] runtime::QueueStatusV1 poll_quote(U binding,Group::QuoteInbox& inbox,
+      std::size_t spins,bool warm=true) noexcept {
+    return live_.back().group->poll_quote(binding,inbox,spins,warm);
+  }
   [[nodiscard]] Step quote(U binding,const strategy_sim::NormalizedTopOfBookV1&,
       U evaluated,U now,Handle&,const strategy_sim::CommonQuoteSignalEvidenceV1* plugin=nullptr);
   [[nodiscard]] Step submit(Handle,U now,Fact&);
@@ -92,6 +104,8 @@ public:
     U segment,published,primary_confirmed,verified_copy,receiver_ack;
     U primary_gap,unverified_rows,unacknowledged_rows,attempt;
     bool failed;
+    bool copy_lost{},backup_failed{};
+    U backup_attempt{},backup_confirmed{};
   };
   [[nodiscard]] std::optional<Window> window(U segment) const;
   struct Monitor {
@@ -106,6 +120,13 @@ public:
   // Cold, owner-side control tick. Refresh conservative credits, estimate
   // backlog growth and release protection only below the resume threshold.
   [[nodiscard]] std::optional<Monitor> sample(U binding,U warn_rows,U monotonic_ns);
+  // Control-plane enumeration is owner-only. Audit tickets never pin a
+  // group, hold permissions or block segment retirement.
+  [[nodiscard]] std::vector<Window> windows() const;
+  [[nodiscard]] std::vector<std::weak_ptr<const Evidence>> audits() const;
+  bool standby(U segment,const std::filesystem::path& fresh);
+  // A stalled supervisor may only restrict admissions. It never grants them.
+  bool attach_guard(const std::shared_ptr<std::atomic<bool>>&);
   // Cold maintenance only. Reclaim writers which have already stopped.
   void poll_drains();
   [[nodiscard]] std::optional<Monitor> monitor(U binding,U warn_rows) const;
@@ -116,6 +137,20 @@ public:
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
       MemorySettlementDeliveryV1::Latest,const Replay::BudgetPool&,U consumer,U payload_bytes,
       U replay_bytes=0);
+  // One independently attested complete initial segment. Later segments
+  // require prior carry and cannot be restarted from a suffix alone.
+  struct Restart {
+    Permit grant;
+    Limits limits;
+    runtime::ReplayScopeV1 initial_scope;
+    std::filesystem::path fresh;
+    U payload_bytes;
+  };
+  [[nodiscard]] static std::unique_ptr<ContinuousTradingV1> resume(
+      const BusinessGroupConfigV1&,const std::filesystem::path&,const runtime::ReplaySealV1&,
+      const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
+      MemorySettlementDeliveryV1::Latest,const Replay::BudgetPool&,const Restart&,
+      std::vector<FencedCounterV1::Channel>&);
   // Rebuild a retained predecessor from an independent prefix and the
   // complete in-memory tail. Never reopen dispatch or touch a live grant.
   bool rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
@@ -129,6 +164,9 @@ public:
                              std::span<const RollingAccountsV1::Mark>);
   [[nodiscard]] const RollingAccountsV1& settled() const noexcept { return book_; }
 private:
+  static std::unique_ptr<ContinuousTradingV1> bootstrap(BusinessGroupConfigV1,Permit,
+      Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
+      runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*);
   struct Segment {
     std::shared_ptr<Group> group;
     Permit permit{};
@@ -152,6 +190,7 @@ private:
   std::vector<unsigned char> revoked_;
   RollingAccountsV1 book_;
   U last_term_{},bytes_{},now_{},denials_{},sequence_{};
+  std::shared_ptr<std::atomic<bool>> guard_;
   bool isolated_{},protecting_{};
   U last_ns_{},last_pending_{},last_active_{},last_oldest_{};
   bool protect();

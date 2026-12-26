@@ -92,7 +92,14 @@ std::optional<Config> Session::successor(const Config& base,U day) try {
 
 std::unique_ptr<Session> Session::start(Config c,Permit permit,Limits limits,
     std::span<const Replay::Funding> terms,const std::filesystem::path& path,
-    runtime::JournalCommitIoV1 io) try {
+    runtime::JournalCommitIoV1 io) {
+  return bootstrap(std::move(c),permit,limits,terms,path,io,nullptr,nullptr);
+}
+
+std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits,
+    std::span<const Replay::Funding> terms,const std::filesystem::path& path,
+    runtime::JournalCommitIoV1 io,const std::filesystem::path* archive,
+    const runtime::ReplaySealV1* seal) try {
   business::Budget budget;
   if (!valid(c,permit) || limits.segments<2 || !limits.consumer ||
       !limits.max_open_layers || !budget.compute(c) || budget.bytes>limits.bytes ||
@@ -107,7 +114,12 @@ std::unique_ptr<Session> Session::start(Config c,Permit permit,Limits limits,
   result->live_.reserve(limits.segments);
   result->draining_.reserve(limits.segments);
   result->revoked_.resize(c.partitions.size());
-  auto group=Group::start(c,path,io);
+  std::unique_ptr<Group> group;
+  if (archive) {
+    group.reset(new Group(c));
+    if (!group->claim_accounts() || !group->restore(*archive,*seal,nullptr) ||
+        !group->start_writer(path,io)) return {};
+  } else group=Group::start(c,path,io);
   if (!group || group->accounts_.size()!=terms.size()) return {};
   result->capital_.resize(terms.size());
   for (const auto& f:terms) {
@@ -183,6 +195,8 @@ void Session::collect() {
   std::erase_if(draining_,[this](const auto& g){
     const auto state=g->archive_progress().local.state;
     if (state!=State::Failed && state!=State::Drained) return false;
+    if (const auto backup=g->replica_progress();backup &&
+        backup->local.state!=State::Failed && backup->local.state!=State::Drained) return false;
     bytes_-=g->planned_bytes_;
     return true;
   });
@@ -433,7 +447,12 @@ std::unique_ptr<MemoryBusinessGroupV1::Replay> Session::Source::verify(
   for (U i=0;i<h->rows.size();++i)
     if (h->rows[i]!=g.history_->rows[i]) return {};
   if (g.isolated_ || progress().published!=expected) return {};
-  publish_max(g.writer_->verified_copy,expected);
+  auto evidence=std::make_shared<Evidence>(path,seal);
+  {
+    std::lock_guard lock(g.writer_->monitoring);
+    auto& previous=g.writer_->evidence;
+    if (!previous || previous->seal.cut.attempted<=expected) previous=std::move(evidence);
+  }
   return replay;
 } catch (...) { return {}; }
 
@@ -454,19 +473,64 @@ std::optional<Session::Window> Session::window(U id) const {
   const auto* group=find(id);
   if (!group) return {};
   const auto p=group->archive_progress();
-  const auto verified=group->writer_->verified_copy.load();
+  const auto proof=group->writer_->proof();
+  const bool lost=proof && proof->lost.load();
+  const U verified=proof && !lost ? proof->seal.cut.attempted : 0;
+  const auto backup=group->replica_progress();
+  const bool bad=backup && backup->local.state==runtime::AsyncArchiveWorkerV1::State::Failed;
+  const U spare=backup && !bad ? backup->local.confirmed : 0;
+  if (spare>p.published) return {};
   const auto ack=group->writer_->receiver_ack.load();
   if (!p.attempt || std::max({verified,ack,p.local.confirmed})>p.published) return {};
   const bool failed=p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed;
   return Window{id,p.published,p.local.confirmed,verified,ack,
       p.published-(failed ? 0 : p.local.confirmed),p.published-verified,
-      p.published-ack,p.attempt,failed};
+      p.published-ack,p.attempt,failed,lost,bad,backup ? backup->attempt : 0,spare};
+}
+
+bool Session::Evidence::check() const noexcept try {
+  if (runtime::HotPathIoScopeV1::active() || lost.load()) return false;
+  runtime::VerifiedFileCutOptionsV1 options{};
+  const auto& file=seal.file;
+  options.expected_identity_and_size=std::array{file.device,file.inode,file.file_size};
+  if (runtime::verified_file_cut_v1(path,options)!=file) lost.store(true);
+  return !lost.load();
+} catch (...) { lost.store(true); return false; }
+
+std::vector<Session::Window> Session::windows() const {
+  if (runtime::HotPathIoScopeV1::active() || !active().on_owner()) return {};
+  std::vector<Window> result;
+  for (const auto& s:live_) {
+    const auto w=window(s.permit.scope.generation);
+    if (!w) return {};
+    result.push_back(*w);
+  }
+  return result;
+}
+
+std::vector<std::weak_ptr<const Session::Evidence>> Session::audits() const {
+  std::vector<std::weak_ptr<const Evidence>> result;
+  if (!runtime::HotPathIoScopeV1::active() && active().on_owner())
+    for (const auto& s:live_)
+      if (auto proof=s.group->writer_->proof()) result.emplace_back(proof);
+  return result;
+}
+
+bool Session::standby(U segment,const std::filesystem::path& fresh) {
+  auto* g=find(segment);
+  return g && g->start_replica(fresh);
+}
+
+bool Session::attach_guard(const std::shared_ptr<std::atomic<bool>>& block) {
+  if (!block || guard_ || !active().on_owner() || runtime::HotPathIoScopeV1::active()) return false;
+  guard_=block;
+  return true;
 }
 
 // No writer lock, disk polling or allocation on an order turn. Until the
 // next sample all newly published rows cost a credit, even after an I/O ACK.
 bool Session::protect() {
-  if (protecting_) return true;
+  if (protecting_ || (guard_ && guard_->load(std::memory_order_acquire))) return true;
   U pending=0;
   for (const auto& s:live_) {
     const auto rows=s.group->history_->rows.size();
@@ -485,21 +549,22 @@ std::optional<Session::Monitor> Session::sample(U binding,U warn,U ns) {
   if (!m) return {};
   // Capture a threshold crossed by the last published turn before
   // subtracting credits. Hysteresis applies even without another quote.
-  protecting_=m->protecting;
+  protecting_=protecting_ || m->pending_business>=limits_.high_rows;
   U pending=0;
   for (auto& s:live_) {
     const auto& g=*s.group;
     const auto w=window(s.permit.scope.generation);
     if (!w) return {};
     const U pins=g.writer_->pins.size();
-    const U trusted=std::max(w->failed ? U{} : w->primary_confirmed,w->verified_copy);
+    const U trusted=std::max({w->failed ? U{} : w->primary_confirmed,w->verified_copy,
+                              w->backup_confirmed});
     s.sampled_rows=trusted>pins ? trusted-pins : 0;
     if (!add(pending,g.history_->rows.size()-s.sampled_rows)) return {};
   }
   if (pending>=limits_.high_rows) protecting_=true;
   else if (pending<=limits_.resume_rows) protecting_=false;
   m->pending_business=pending;
-  m->protecting=protecting_;
+  m->protecting=protecting_ || (guard_ && guard_->load());
   if (pending>=limits_.high_rows) m->estimated_ns_to_high=0;
   else if (last_ns_ && m->state.segment==last_active_ && last_oldest_==m->state.oldest &&
            pending>last_pending_) {
@@ -514,7 +579,7 @@ std::optional<Session::Monitor> Session::sample(U binding,U warn,U ns) {
   last_oldest_=m->state.oldest;
   if (m->alarm==Alarm::Protecting) m->alarm=Alarm::Healthy;
   if (m->alarm==Alarm::Healthy || m->alarm==Alarm::Lagging) {
-    if (protecting_) m->alarm=Alarm::Protecting;
+    if (m->protecting) m->alarm=Alarm::Protecting;
     else if (m->backlog>warn || (m->estimated_ns_to_high &&
              *m->estimated_ns_to_high<=limits_.lead_ns)) m->alarm=Alarm::Lagging;
   }
@@ -540,7 +605,7 @@ std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
     if (p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed) ++m.failed_writers;
   }
   m.backlog=m.published-m.confirmed;
-  m.protecting=protecting_ || m.pending_business>=m.high_rows;
+  m.protecting=protecting_ || (guard_ && guard_->load()) || m.pending_business>=m.high_rows;
   if (m.state.isolated) m.alarm=Alarm::Isolated;
   else if (m.failed_writers) m.alarm=Alarm::Failed;
   else if (!m.state.available_slots || !m.state.remaining_orders ||
@@ -568,6 +633,59 @@ std::shared_ptr<const Group::Replay::Projection> Session::inspect_after_loss(
                                                   std::move(latest),pool,payload_bytes);
   if (!evidence || !evidence->projection()) return {};
   return {evidence,evidence->projection()};
+} catch (...) { return {}; }
+
+std::unique_ptr<Session> Session::resume(const Config& config,
+    const std::filesystem::path& local,const runtime::ReplaySealV1& seal,
+    const Replay::Reconciliation& proof,std::span<FencedCounterV1* const> receivers,
+    MemorySettlementDeliveryV1::Latest latest,const Replay::BudgetPool& pool,
+    const Restart& restart,std::vector<FencedCounterV1::Channel>& channels) try {
+  if (runtime::HotPathIoScopeV1::active() || !channels.empty() || !latest ||
+      (seal.file.device==proof.origin.file.device && seal.file.inode==proof.origin.file.inode) ||
+      restart.initial_scope!=config.group || restart.fresh.empty() || restart.fresh==local ||
+      seal.cut.first_loss || seal.cut.scope!=config.group ||
+      seal.cut.attempted!=proof.origin.cut.attempted) return {};
+  auto replay=open_budgeted(config,local,seal,pool,0);
+  if (!replay) return {};
+  replay->advance(UINT64_MAX);
+  // Recheck independence on every read, including the final callback
+  // before activation. Matching bytes alone cannot certify a current tip.
+  auto independent=[latest=std::move(latest),file=seal.file] {
+    auto tip=latest();
+    if (tip && tip->file.device==file.device && tip->file.inode==file.inode) tip.reset();
+    return tip;
+  };
+  auto evidence=MemorySettlementDeliveryV1::prepare_current(*replay,restart.limits.consumer,
+      local,proof,receivers,std::move(independent),pool,restart.payload_bytes);
+  if (!evidence) return {};
+  std::vector<Replay::Funding> terms;
+  for (const auto& a:proof.accounts) terms.push_back(a.terms);
+  const auto& grant=restart.grant;
+  auto out=bootstrap(config,grant,restart.limits,terms,restart.fresh,{},&local,&seal);
+  if (!out) return {};
+  auto& seg=out->live_.back();
+  auto& g=*seg.group;
+  for (const auto& a:proof.accounts) {
+    out->capital_[*g.accounts_.find({a.terms.account})].filled=a.cash.filled_lots;
+    auto cash=out->exposure(a.terms.account);
+    if (!cash || cash->available!=a.cash.available) return {};
+  }
+  for (U i=0;i<g.history_->rows.size();++i) {
+    const auto e=Group::Event::decode(g.history_->rows[i].input);
+    if (e.op==business::Op::Revoke) out->revoked_.at(e.lane)=1;
+    const bool pair=e.op==business::Op::Pair;
+    if (!pair && !(e.op==business::Op::Report && e.fact.kind==MemoryRouteKindV1::Fill)) continue;
+    if (e.id!=out->sequence_+1 || seg.sequence.capacity()-seg.sequence.size()<1U+pair) return {};
+    seg.sequence.push_back(++out->sequence_);
+    if (pair) seg.sequence.push_back(++out->sequence_);
+  }
+  out->now_=grant.valid_from_ns;
+  out->last_term_=grant.term;
+  if (!evidence->current()) return {};
+  auto next=g.reauthorize(*replay,{proof,receivers,grant.term,grant.valid_from_ns});
+  if (next.empty()) return {};
+  channels.swap(next);
+  return out;
 } catch (...) { return {}; }
 
 bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
