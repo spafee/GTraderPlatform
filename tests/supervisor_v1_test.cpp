@@ -4,6 +4,7 @@
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <future>
+#include <semaphore>
 using namespace gtrader;
 using Path=std::filesystem::path;
 using namespace execution_projection;
@@ -47,11 +48,44 @@ int main() {
            watch.reason(Cause::Telemetry).samples==1 && watch.reason(Cause::Disk).events==1);
     assert(s->quote(0,f.quote(1),105,105,h)!=B::Reserved);
   }
+  {
+    // Launch failure must not end the observed primary stall. A retry is a
+    // second attempt within one event until the writer actually progresses.
+    using namespace std::chrono_literals;
+    struct Pause {
+      std::binary_semaphore entered{0},resume{0};
+      bool first=true;
+    } pause;
+    auto s=S::start(c,grant,limits,{&funding,1},dir/"stalled",
+        {&pause,nullptr,[](void* p,int fd) noexcept {
+          auto& hold=*static_cast<Pause*>(p);
+          if (hold.first) {
+            hold.first=false;
+            hold.entered.release();
+            assert(hold.resume.try_acquire_for(10s));
+          }
+          return ::fsync(fd);
+        }});
+    SupervisorV1 watch(*s,dir,{1,5000,30,2,1});
+    assert(s->quote(0,f.quote(1),105,105,h)==B::Reserved && pause.entered.try_acquire_for(5s));
+    auto retry=[](U,const Path&) {return false;};
+    assert(watch.poll(true,retry));
+    std::this_thread::sleep_for(40ms);
+    assert(watch.poll(true,retry) && watch.failures()==1 && watch.reason(Cause::Stalled).active);
+    assert(watch.poll(true,retry) && watch.reason(Cause::Stalled).active);
+    std::this_thread::sleep_for(40ms);
+    assert(watch.poll(true,retry) && watch.failures()==2 && watch.reason(Cause::Stalled).events==1);
+    pause.resume.release();
+    for (int i=0;i<5000 && s->window(h.segment)->primary_gap;++i) std::this_thread::sleep_for(1ms);
+    assert(watch.poll(true,retry) && !watch.reason(Cause::Stalled).active &&
+           watch.reason(Cause::Stalled).last_recovery_ns>=30000000);
+  }
   FencedCounterV1 venue(p.scope,p.limit,4,16);
   auto channel=venue.activate(*venue.cut(),1,0,1);
   R::BudgetPool pool(1<<22);
   runtime::ReplaySealV1 seal{},owner_tip{};
   {
+    c.active_slots=1;
     auto s=S::start(c,grant,limits,{&funding,1},dir/"primary",
         {nullptr,nullptr,[](void*,int) noexcept {return -1;}});
     SupervisorV1 watch(*s,dir,{1,200,20,2,1});
@@ -67,6 +101,8 @@ int main() {
     Fact command{};
     assert(s->submit(h,106,command)!=B::Submitted);
     until([&]{assert(watch.poll(true));return watch.switches() && !watch.blocked();});
+    assert(watch.reason(Cause::Writer).active && watch.reason(Cause::Capacity).active &&
+           s->monitor(0,1)->fits_next);
     assert(s->submit(h,107,command)==B::Submitted);
     assert(venue.try_command(*channel,1,p.scope,command,{100,101,105,10},107)==CounterDispatchV1::Applied);
     Fact fill{0,MemoryRouteKindV1::Fill,command.plan,1,2,701,501,0,4,99};

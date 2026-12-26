@@ -346,7 +346,8 @@ public:
       Offset offset=Offset::Open,Risk::Initial initial={},
       std::shared_ptr<ICounterEvidenceV1> evidence={},CounterHistoryBudgetV1 history={}) {
     if (!binding.valid() || binding.vendor!=Protocol::vendor || config.partitions.size()!=1 ||
-        !query_rows || permit.scope!=config.group || permit.day!=binding.scope.trading_day) return {};
+        !query_rows || query_rows>std::vector<Row>{}.max_size() ||
+        permit.scope!=config.group || permit.day!=binding.scope.trading_day) return {};
     const auto& p=config.partitions.front();
     const auto capacity=p.order_capacity ? p.order_capacity : p.strategy.max_sequence;
     if (p.scope!=binding.scope || p.reference!=binding.reference ||

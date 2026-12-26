@@ -303,6 +303,7 @@ private:
   struct TerminalHold { U generation,account,lots; };
   [[nodiscard]] std::unique_ptr<Retirement> capture_terminal(
       U through,std::span<const TerminalHold> terminal) const;
+  [[nodiscard]] bool publish_checked_retirement(Retirement&,bool checkpoint);
   bool tick(U);
   bool safe() const;
   bool protect_offsets(Revision::Change&,U) const;

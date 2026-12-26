@@ -56,7 +56,8 @@ public:
     U sample_ms=10,silence_ms=5000,stall_ms=200,retries=2,min_disk=64ULL<<20;
   };
 private:
-  struct Trend { U rows{},since{},tries{}; };
+  // Retrying a standby is not progress by the primary writer.
+  struct Trend { U rows{},since{},tries{},last_attempt{}; };
   Session& session_;
   Path dir_;
   Policy policy_;
@@ -155,7 +156,9 @@ public:
     auto set=[&](Cause c,U value) { values[std::size_t(c)]=value; };
     set(Cause::Backlog,m->backlog);
     set(Cause::Writer,m->failed_writers);
-    set(Cause::Capacity,!m->fits_next || m->alarm==Session::Alarm::Exhausted);
+    const auto& state=m->state;
+    set(Cause::Capacity,!m->fits_next || !state.available_slots || !state.remaining_orders ||
+                        !state.remaining_quotes || !state.remaining_rows);
     set(Cause::Disk,pressure_.load());
     set(Cause::Protection,m->protecting);
     set(Cause::Isolated,m->alarm==Session::Alarm::Isolated);
@@ -171,16 +174,16 @@ public:
       if (!a.since || !w.primary_gap || a.rows!=w.primary_confirmed) {
         a.rows=w.primary_confirmed;a.since=t;
       }
-      if (w.primary_gap && !w.failed && (t-a.since)/1000000>=policy_.stall_ms)
-        ++values[std::size_t(Cause::Stalled)];
+      const bool stalled=w.primary_gap && !w.failed && (t-a.since)/1000000>=policy_.stall_ms;
+      if (stalled) ++values[std::size_t(Cause::Stalled)];
       if (w.backup_attempt && !w.backup_failed) ++values[std::size_t(Cause::Standby)];
       if (w.copy_lost) ++values[std::size_t(Cause::CopyLost)];
-      if ((!w.failed && (t-a.since)/1000000<policy_.stall_ms) ||
+      if ((!w.failed && (!stalled || (a.tries && (t-a.last_attempt)/1000000<policy_.stall_ms))) ||
           (w.backup_attempt && !w.backup_failed) || a.tries>=policy_.retries || pressure_) continue;
       auto file=dir_/("standby-"+std::to_string(w.segment)+"-"+std::to_string(++a.tries));
       if (launch(w.segment,file)) ++switches_;
       else ++failures_;
-      a.since=t;
+      a.last_attempt=t;
     }
     for (std::size_t i=0;i<values.size();++i) reasons_[i].sample(values[i],t);
     auto tickets=session_.audits();

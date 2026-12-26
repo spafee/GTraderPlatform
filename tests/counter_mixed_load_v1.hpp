@@ -131,7 +131,7 @@ struct MixedLoad {
       const auto n=scene.rounds*lots;
       auto f=funds[k];
       f.group=c.group;
-      accounts.push_back({f,{tip,n,0,capital-2*n,capital-102*n,100*n,0,2*n,0},p.limit});
+      accounts.push_back({f,{tip,n,0,f.opening_balance-2*n,f.opening_balance-102*n,100*n,0,2*n,0},p.limit});
       positions.push_back({s.account_id,s.venue_id,s.instrument_id,std::int64_t(n)});
       orders.insert(orders.end(),peer.orders.begin(),peer.orders.end());
     }
@@ -150,7 +150,8 @@ struct MixedLoad {
     Sink sink(dir,budget);
     (void)item->submit_once(sink,dir);
     require(item->resolve(sink)==D::Status::Confirmed,"settlement confirmation");
-    require(gtrader::test::verify_counter_daily_v1(*item->projection(),c,scene.rounds*lots,capital),
+    require(gtrader::test::verify_counter_daily_v1(*item->projection(),c,scene.rounds*lots,
+                                                    funds.front().opening_balance),
             "per-market daily ledger");
     if (saved) *saved={dir/"copy",*copy,tip};
     return item;
@@ -246,6 +247,9 @@ struct MixedLoad {
     }
     for (U session=1;session<=10;++session)
       require(*numbers.bind({1,10,3,session},0)==100+session,"native high water");
+    // Leave exactly one new order's credit after two filled segments.
+    // One adverse tick on either end of the route list then consumes it.
+    for (auto& f:funds) f.opening_balance=102*lots*(2*scene.rounds+1);
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),16384,path/"crossed-journal");
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
         {3,scene.memory(),18,samples.size()},funds,path/"primary1",routes,3,log);
@@ -308,7 +312,9 @@ struct MixedLoad {
     auto single=group->capture_retirement(first.group.generation);
     auto joint=group->capture_retirement(second.group.generation);
     auto wrong=group->capture_retirement(second.group.generation);
-    require(single && joint && wrong,"crossed capture");
+    auto first_loss=group->capture_retirement(second.group.generation);
+    auto last_loss=group->capture_retirement(second.group.generation);
+    require(single && joint && wrong && first_loss && last_loss,"crossed capture");
     std::array<Audit::Segment,4> history{{{first,{}},{second,{}},{third,{}},{fourth,{}}}};
     std::array<D::Key,2> keys{};
     std::async(std::launch::async,[&,a=group->owner().source(first.group.generation).value(),
@@ -321,15 +327,18 @@ struct MixedLoad {
       const auto prices=marks();
       require(!wrong->prepare(swapped,prices) && single->prepare(*one,prices) &&
               joint->prepare(ordered,prices),"crossed ordering");
+      auto adverse=prices;
+      --adverse.front().price_ticks;
+      require(first_loss->prepare(ordered,adverse),"prepare loss on first route");
+      adverse=prices;
+      --adverse.back().price_ticks;
+      require(last_loss->prepare(ordered,adverse),"prepare loss on last route");
     }).get();
     old_pins={};
     require(!group->publish_retirement(*single) && !group->publish_retirement(*joint),
             "out of order or pinned retirement");
     new_pins={};
-    require(group->publish_retirement(*joint) && !group->publish_retirement(*joint) &&
-            group->retained()==1,"crossed settlement");
-    std::async(std::launch::async,[&]{ single.reset(); joint.reset(); wrong.reset(); }).get();
-
+    // Reservations arrive after all three candidates were prepared.
     Routes::Lease pin;
     auto* g=group->borrow<api::IbkrProtocol>(pin,0);
     api::RouteFixtureV1<api::IbkrFixture> f;
@@ -339,6 +348,35 @@ struct MixedLoad {
     const U t=scene.start(3)+10;
     require(g && f.start(*g,binding,third.group.generation,11,event(0)) &&
             f.depth(*g,{11,1,t-2,t-1},t,t,unsent)==B::Reserved,"reserve before barrier");
+    std::visit([&](auto& lane) {
+      constexpr U k=route_count-1;
+      using Fixture=typename std::decay_t<decltype(lane)>::Fixture;
+      Routes::Lease tail;
+      auto* last_route=group->borrow<typename Fixture::Protocol>(tail,k);
+      auto b=routes[k].binding;
+      b.scope=third.partitions[k].scope;
+      api::Ticket held{};
+      require(last_route && lane.fixture.start(*last_route,b,third.group.generation,11+k,event(k)) &&
+              lane.fixture.depth(*last_route,{11+k,1,t,t+1},t+2,t+2,held)==B::Reserved,
+              "last route late reservation");
+      const auto before=log->cut().attempted;
+      for (auto* candidate:{first_loss.get(),last_loss.get()}) {
+        require(!group->publish_retirement(*candidate) && group->retained()==3 &&
+                group->owner().settled().accounts().empty() && !group->evidence_lost() &&
+                log->cut().attempted==before,"insufficient live credit must not publish any checkpoint row");
+        for (U id:{binding.scope.account_id,b.scope.account_id}) {
+          const auto x=group->owner().exposure(id);
+          require(x && x->held==lots && x->filled==2*scene.rounds*lots && x->available==0,
+                  "both reservations and original fills stay intact");
+        }
+      }
+      require(last_route->withdraw_unsent(held,t+3)==B::Withdrawn,"release last local reservation");
+    },newer.lanes.back());
+    require(group->publish_retirement(*joint) && !group->publish_retirement(*joint) &&
+            group->retained()==1,"crossed settlement");
+    std::async(std::launch::async,[&]{
+      single.reset(); joint.reset(); wrong.reset(); first_loss.reset(); last_loss.reset();
+    }).get();
     step(fourth,4);
     const U now=scene.start(4)+1;
     require(f.submit(*g,unsent,80000,now)==B::Refused &&

@@ -116,7 +116,8 @@ private:
       const auto& s=b.scope;
       const auto n=orders(p);
       stops_.try_emplace(s.account_id,0);
-      if (!b.valid() || !route.query_rows || b.scope!=p.scope || b.reference!=p.reference ||
+      if (!b.valid() || !route.query_rows || route.query_rows>std::vector<Row>{}.max_size() ||
+          b.scope!=p.scope || b.reference!=p.reference ||
           !currencies.contains(s.account_id) || currencies.at(s.account_id)!=b.reference.currency ||
           !capabilities(b.vendor).supports(route.offset) || !p.strategy.lots || !n ||
           n>SIZE_MAX/p.strategy.lots || !streams.insert({s.producer_id,s.partition_key,s.epoch}).second ||
@@ -235,6 +236,7 @@ private:
     if (!adapter) {
       try { spare=build<Protocol>(s,index); }
       catch (const std::bad_alloc&) { return nullptr; }
+      catch (const std::length_error&) { return nullptr; }
       adapter=static_cast<ContinuousCounterV1<Protocol>*>(spare.get());
     }
     adapter->segment_gate_=&s->gate;
@@ -371,7 +373,7 @@ public:
             row.published!=owner_->published(row.segment)) return false;
       }
     }
-    if (!owner_->publish_retirement(*r.ticket_)) return false;
+    if (!owner_->publish_checked_retirement(*r.ticket_,bool(capture_))) return false;
     if (capture_) {
       const auto& c=segments_[active_]->config;
       for (auto& row:r.checkpoint_) {

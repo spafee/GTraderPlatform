@@ -1234,6 +1234,10 @@ bool Session::publish_revision(Revision& r,Retirement* pending) {
 }
 
 bool Session::publish_retirement(Retirement& ticket) {
+  return publish_checked_retirement(ticket,false);
+}
+
+bool Session::publish_checked_retirement(Retirement& ticket,bool checkpoint) {
   if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
       !active().on_owner() || !safe() ||
       ticket.published_ || !ticket.replacement_ || ticket.prior_.lock()!=book_ ||
@@ -1249,8 +1253,21 @@ bool Session::publish_retirement(Retirement& ticket) {
   }
   for (U i=count;i<live_.size();++i)
     if (!live_[i].sequence->empty() && live_[i].sequence->front()<=ticket.last_fill_) return false;
-  for (U i=0;i<capital_.size();++i)
-    if (capital_[i].filled<ticket.adjustments_[i].deduct) return false;
+  for (U i=0;i<capital_.size();++i) {
+    const auto& a=capital_[i];
+    const auto& change=ticket.adjustments_[i];
+    if (a.filled<change.deduct) return false;
+    if (checkpoint) {
+      // Native retirement records the post-cut gross exposure. A loss
+      // can exhaust credit after preparation while later orders are live.
+      // Check every account before publishing any receipt or moving a pin.
+      U held=0;
+      for (U j=count;j<live_.size();++j)
+        if (live_[j].daily || !add(held,live_[j].group->reserved_[i])) return false;
+      if (!detail::counter_cash({change.available,a.terms.margin_per_lot,a.terms.fee_per_lot},
+            a.filled-change.deduct,held,detail::PendingFees::ReserveWorking)) return false;
+    }
+  }
 
   // One owner turn. Deduct only retired fills from the *current* counters.
   // Reservations, later fills and order handles remain on their live segments.

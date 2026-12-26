@@ -103,6 +103,10 @@ void contend(const Path& root) {
     return CounterRoutesV1::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,4096},
                                   funds,root/"overlap",routes);
   };
+  const auto query_rows=routes.front().query_rows;
+  routes.front().query_rows=SIZE_MAX;
+  assert(!start());
+  routes.front().query_rows=query_rows;
   routes.front().history.amendments=SIZE_MAX;
   assert(!start());
   routes.front().history.amendments=SIZE_MAX/8;
