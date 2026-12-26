@@ -277,3 +277,11 @@ jobs:
             python3 -B tools/observe_business_queue.py build/gtrader_memory_business_group_v1_test "$mode" || result=1
           done
           exit "$result"
+      - name: Measure concurrent counter routes with independent input
+        if: always() && !cancelled() && matrix.build_type == 'Release'
+        run: |
+          case "$GTRADER_ENFORCE_PERFORMANCE" in
+            1) build/gtrader_counter_routes_load_v1 --application-capacity ;;
+            0) build/gtrader_counter_routes_load_v1 --application-capacity --functional-only ;;
+            *) exit 1 ;;
+          esac

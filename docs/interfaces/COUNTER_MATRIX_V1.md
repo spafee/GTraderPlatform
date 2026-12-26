@@ -55,7 +55,7 @@ TAP 每次登录对资金、持仓、委托、成交各发起一次初始化查�
 | [持仓风险](../../applications/execution_projection/include/gtrader/execution_projection/counter_position_risk_v1.hpp) | 买平使用空仓，卖平使用多仓。平今、平昨分别占用对应可平量。普通平仓必须有核准的今昨优先顺序。拒绝、撤余和冲销不单独解除未决，核对终结、数量、截止及迟报窗口 |
 | [原单保护](../../tests/memory_business_group_v1_test.cpp) | 全成冲销、旧槽复用后，恢复预占、原单在场和本次保护性撤单授权须分别证明。只允许对原单申请一次。记录请求不证明柜台已撤成 |
 | [成交容量](../../applications/execution_projection/include/gtrader/execution_projection/offline_order_v1.hpp) | 旧候选每单固定 32 条。本轮使用绑定内预分配的成交账，按每手一条的保守边界预留，FIX 状态容量按订单容量的 8 倍另计。分别测试第 32、33 笔、配置边界和耗尽时在途保护。不能混同核心活跃槽、累计委托和成交明细预算 |
-| [跨段联合验收](https://github.com/spafee/GTraderPlatform/issues/482) | 仍需按同一批样本核实跨柜台共享额度、历史订单映射、日切、迟报、更正、费用及结算。核心模拟负载结果不能代替五柜台验收 |
+| [跨段联合验收](https://github.com/spafee/GTraderPlatform/issues/482) | [联合路由](COUNTER_ROUTES_V1.md)按同批样本核对各柜台回报、费用和结算，单独验证共享额度、原单映射、日切和迟报。核心模拟负载结果不能代替五柜台验收 |
 
 ## 验证层次
 
