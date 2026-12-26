@@ -14,7 +14,9 @@ int main() {
   assert(p.owner==3 && p.publisher==1 && p.workers==std::vector<int>{0});
   // Business and native audit writers must both be schedulable during rollover.
   p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}},2);
-  assert(p.owner==3 && p.publisher==-1 && p.workers==std::vector<int>({0,1}));
+  assert(p.owner==3 && p.publisher==2 && p.workers==std::vector<int>({0,1}));
+  p=plan_placement({{0,0,0},{1,0,1},{2,0,0},{3,0,1}},2);
+  assert(p.owner==3 && p.publisher==1 && p.workers==std::vector<int>({0,2}));
   p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1},{4,0,2},{5,0,2}},2);
   assert(p.owner==5 && p.publisher==3 && p.workers==std::vector<int>({0,1,2}));
   p=plan_placement({{1,0,0},{3,0,1},{5,1,0},{7,1,1}});

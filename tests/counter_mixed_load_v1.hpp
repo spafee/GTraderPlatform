@@ -434,8 +434,7 @@ struct MixedLoad {
 
   bool run(const Path& path,bool full,bool enforce) {
     // Keep execution and native journal writers runnable concurrently.
-    // On a two-core SMT host the independent feed shares the background
-    // mask with a timed sleep instead of busy-polling its last CPU.
+    // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
     const U journal_capacity=full ? 65536 : 16384;
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native");
@@ -570,6 +569,7 @@ struct MixedLoad {
           require(!log->failed() && !group->evidence_lost(),"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
+        bool reporting=false;
         try {
           runtime::HotPathIoScopeV1 hot;
           auto q=feed.tick(index);
@@ -585,11 +585,16 @@ struct MixedLoad {
             require(n==window,"mixed outstanding window");
             peak_active=std::max(peak_active,n);
           }
-          if (i+1>=window) complete();
+          if (i+1>=window) {
+            reporting=true;
+            complete();
+          }
         } catch (...) {
           // Only inspect the cold snapshot after unwinding the hot path.
           const auto snapshot=group->owner().monitor(0,scene.count());
-          std::cerr<<"mixed_failure segment="<<term<<" index="<<index<<" route="<<k
+          const auto failed=reporting ? completed : i;
+          std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
+                   <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
                    <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
                    <<" native_attempted="<<log->cut().attempted
                    <<" native_confirmed="<<log->progress().confirmed;

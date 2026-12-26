@@ -20,7 +20,7 @@ struct CpuPlan {
   std::vector<int> workers;
 };
 // Input is the inherited affinity in ascending CPU order. If the owner
-// has a whole physical core available, leave its SMT siblings idle.
+// has a whole physical core available, keep its SMT siblings off storage.
 // Never strand the writer or assign a polling publisher to its last CPU.
 inline CpuPlan plan_placement(const std::vector<LogicalCpu>& allowed,
                               std::size_t writer_cpus=1) {
@@ -35,6 +35,12 @@ inline CpuPlan plan_placement(const std::vector<LogicalCpu>& allowed,
   } else if (allowed.size()>=4 && plan.workers.size()>=2 && plan.workers.size()>writer_cpus) {
     plan.publisher=plan.workers.back();
     plan.workers.pop_back();
+  } else if (plan.workers.size()>=2 && plan.workers.size()==writer_cpus) {
+    // Two physical cores with SMT and two journal streams: keep both
+    // background CPUs. The independent polling feed must not sleep on a
+    // saturated writer queue. Use the otherwise idle owner sibling only.
+    for (const auto& cpu:allowed)
+      if (cpu.id!=owner.id && owner.sibling(cpu)) plan.publisher=cpu.id;
   }
   return plan;
 }
