@@ -118,7 +118,7 @@ void drive(S& owner,Window& window,Window* previous,const Scenario& s,Telemetry&
   while (reported<s.count()) {
     const U clock=elapsed_ns();
     if (!failed && !refused && clock>=next_service) {
-      try { service(); }
+      try { service(true); }
       catch (...) { failed=std::current_exception(); }
       next_service=clock+2000000;
     }
@@ -252,8 +252,15 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
         metrics.position(10+a,7,99+k,session->position(10+a,7,99+k));
     }
   };
-  auto service=[&] {
-    require(watch.poll(),"supervisor");
+  auto service=[&](bool driving=false) {
+    auto standby=[&](U segment,const Path& file) {
+      // A replacement archive writer must not inherit the polling CPU.
+      if (driving) placement.leave();
+      const bool started=session->standby(segment,file);
+      if (driving) placement.enter();
+      return started;
+    };
+    require(watch.poll(false,standby),"supervisor");
     session->poll_drains();
     sample();
     if (retention.valid()) {
@@ -274,7 +281,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
       receipts.push_back(item.receipt.get());
       stamps.push_back(item.stamp);
     }
-    require(watch.poll(true),"retirement sample");
+    require(watch.poll(true,standby),"retirement sample");
     const bool drained=!session->monitor(0,1)->draining;
     require(batch.first==retired+1 && receipts.size()==batch.last-retired &&
             session->retire(receipts,first+batch.last-1,marks),"ordered retirement");
@@ -306,7 +313,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   std::unique_ptr<Window> previous;
   Activity activity;
   std::unique_ptr<QuoteFeed> feed;
-  U term=1;
+  U term=1,retired_before_last=0,stored_before_last=0;
   for (;;++term) {
     const U next_day=s.trading_day(term+1);
     require(s.start(term+1)>s.start(term),"simulation clock exhausted");
@@ -320,7 +327,14 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
     metrics.begin(current->config);
     if (!timed || !feed) {
       feed=std::make_unique<QuoteFeed>(s,current->config,term,timed?s.segments:1);
+      placement.producer();
       feed->publish(s.interval_us);
+      placement.leave();
+    }
+    if (timed && term==s.segments) {
+      const auto progress=storage.stats();
+      retired_before_last=retired;
+      stored_before_last=progress.warm+progress.cold;
     }
     const bool overlap=s.overlap && term%2 && term!=s.segments;
     placement.enter();
@@ -404,6 +418,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
            <<" retired="<<retired<<" warm="<<stats.warm<<" cold="<<stats.cold
            <<" switches="<<watch.switches()<<" failures="<<watch.failures()<<" warnings="<<watch.warnings()
            <<" primaries="<<stats.primaries<<" peak_bytes="<<stats.peak_bytes
+           <<" retired_before_last="<<retired_before_last<<" stored_before_last="<<stored_before_last
            <<" rotation_ns="<<rotation_wait<<" retire_ns="<<retire_ns
            <<" telemetry_complete="<<complete<<" dropped="<<metrics.dropped()<<'\n';
   if (timed) require(term==s.segments && feed->validate(enforce,s),"application capacity");

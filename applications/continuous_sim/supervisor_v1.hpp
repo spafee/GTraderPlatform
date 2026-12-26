@@ -108,6 +108,10 @@ public:
   U failures() const { return failures_; }
   U warnings() const { return warnings_; }
   bool poll(bool force=false) {
+    return poll(force,[this](U segment,const Path& path){return session_.standby(segment,path);});
+  }
+  template<class Launch>
+  bool poll(bool force,Launch launch) {
     const U t=now();
     if (stale(checked_)) *blocked_=true;
     if (!force && (t-heartbeat_.load())/1000000<policy_.sample_ms) return true;
@@ -128,7 +132,7 @@ public:
       if ((!w.failed && (t-a.since)/1000000<policy_.stall_ms) ||
           (w.backup_attempt && !w.backup_failed) || a.tries>=policy_.retries || pressure_) continue;
       auto file=dir_/("standby-"+std::to_string(w.segment)+"-"+std::to_string(++a.tries));
-      if (session_.standby(w.segment,file)) ++switches_;
+      if (launch(w.segment,file)) ++switches_;
       else ++failures_;
       a.since=t;
     }
