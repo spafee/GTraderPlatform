@@ -6031,6 +6031,11 @@
                   },
                   "reason": {
                     "type": "string"
+                  },
+                  "adjustment": {
+                    "type": "string",
+                    "description": "起始结算日按当日结算价调整的持仓增减手数。正数增加，负数减少，绝对值不超过十亿。未指定视为零。",
+                    "pattern": "^(0|-?[1-9][0-9]{0,8}|-?1000000000)$"
                   }
                 },
                 "required": [
@@ -6166,6 +6171,364 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/market-schedule/portfolio": {
+      "get": {
+        "operationId": "getPortfolio",
+        "tags": [
+          "分市场调度"
+        ],
+        "summary": "按市场、品种、账户和合约分页查看组合账簿。指定日期时按筛选范围汇总同账户同币种的已上场账单。",
+        "responses": {
+          "200": {
+            "description": "查询结果或受理结果。批量操作须逐项读取 accepted 和 detail，上场以原回执为准。"
+          },
+          "400": {
+            "description": "输入格式或范围无效"
+          },
+          "403": {
+            "description": "无操作权限"
+          },
+          "409": {
+            "description": "审批依据、分配资金或版本已变化"
+          }
+        },
+        "parameters": [
+          {
+            "name": "market",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "product",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "contract",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "day",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "createPortfolio",
+        "tags": [
+          "分市场调度"
+        ],
+        "summary": "批量登记组合账簿，按账户及币种校验本金分配上限",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "market": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "contract": {
+                          "type": "string"
+                        },
+                        "allocation": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "market",
+                        "account",
+                        "contract",
+                        "allocation"
+                      ]
+                    },
+                    "minItems": 1,
+                    "maxItems": 200
+                  }
+                },
+                "required": [
+                  "reason",
+                  "items"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "查询结果或受理结果。批量操作须逐项读取 accepted 和 detail，上场以原回执为准。"
+          },
+          "400": {
+            "description": "输入格式或范围无效"
+          },
+          "403": {
+            "description": "无操作权限"
+          },
+          "409": {
+            "description": "审批依据、分配资金或版本已变化"
+          }
+        }
+      }
+    },
+    "/market-schedule/portfolio/plans": {
+      "post": {
+        "operationId": "proposePortfolioPlans",
+        "tags": [
+          "分市场调度"
+        ],
+        "summary": "按明确的组合账簿及两日费率预览批量申请计划",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    },
+                    "minItems": 1,
+                    "maxItems": 200
+                  }
+                },
+                "required": [
+                  "items"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "查询结果或受理结果。批量操作须逐项读取 accepted 和 detail，上场以原回执为准。"
+          },
+          "400": {
+            "description": "输入格式或范围无效"
+          },
+          "403": {
+            "description": "无操作权限"
+          },
+          "409": {
+            "description": "审批依据、分配资金或版本已变化"
+          }
+        }
+      }
+    },
+    "/market-schedule/portfolio/revisions": {
+      "post": {
+        "operationId": "previewPortfolioRevisions",
+        "tags": [
+          "分市场调度"
+        ],
+        "summary": "分别重算所选组合账簿并按输入顺序返回申请号",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "market": {
+                          "type": "string"
+                        },
+                        "day": {
+                          "type": "string"
+                        },
+                        "scope": {
+                          "type": "string",
+                          "enum": [
+                            "market",
+                            "group",
+                            "account"
+                          ]
+                        },
+                        "target": {
+                          "type": "string"
+                        },
+                        "mark": {
+                          "type": "string"
+                        },
+                        "rates": {
+                          "type": "boolean"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "adjustment": {
+                          "type": "string",
+                          "description": "起始结算日按当日结算价调整的持仓增减手数。正数增加，负数减少，绝对值不超过十亿。未指定视为零。",
+                          "pattern": "^(0|-?[1-9][0-9]{0,8}|-?1000000000)$"
+                        }
+                      },
+                      "required": [
+                        "market",
+                        "day",
+                        "scope",
+                        "target",
+                        "reason"
+                      ]
+                    },
+                    "minItems": 1,
+                    "maxItems": 200
+                  }
+                },
+                "required": [
+                  "items"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "查询结果或受理结果。批量操作须逐项读取 accepted 和 detail，上场以原回执为准。"
+          },
+          "400": {
+            "description": "输入格式或范围无效"
+          },
+          "403": {
+            "description": "无操作权限"
+          },
+          "409": {
+            "description": "审批依据、分配资金或版本已变化"
+          }
+        }
+      }
+    },
+    "/market-schedule/portfolio/operations": {
+      "post": {
+        "operationId": "operatePortfolio",
+        "tags": [
+          "分市场调度"
+        ],
+        "summary": "逐账簿核对批次编号、权限和职责分离，逐笔返回结果",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "action": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "string"
+                  },
+                  "due": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "stream": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "stream",
+                        "id"
+                      ]
+                    },
+                    "minItems": 1,
+                    "maxItems": 200
+                  }
+                },
+                "required": [
+                  "kind",
+                  "action",
+                  "reason",
+                  "items"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "查询结果或受理结果。批量操作须逐项读取 accepted 和 detail，上场以原回执为准。"
+          },
+          "400": {
+            "description": "输入格式或范围无效"
+          },
+          "403": {
+            "description": "无操作权限"
+          },
+          "409": {
+            "description": "审批依据、分配资金或版本已变化"
           }
         }
       }

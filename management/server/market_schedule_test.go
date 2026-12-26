@@ -17,6 +17,10 @@ import (
 // Only the private, newly started supervisor may receive this fixture's commands.
 func startScheduleBridge(t *testing.T, flags ...string) {
 	t.Helper()
+	startPacedBridge(t, false, flags...)
+}
+func startPacedBridge(t *testing.T, stress bool, flags ...string) {
+	t.Helper()
 	t.Setenv("MANAGER_MARKET_SOCKET", "")
 	source, bin := os.Getenv("MANAGER_MARKET_SOURCE"), os.Getenv("MANAGER_MARKET_BRIDGE")
 	if source == "" || bin == "" {
@@ -29,6 +33,9 @@ func startScheduleBridge(t *testing.T, flags ...string) {
 	socket := filepath.Join(dir, "market.sock")
 	cmd := exec.Command(bin, append([]string{"-store", dir, "-source", source}, flags...)...)
 	cmd.Env = []string{"TZ=UTC", "LANG=C"}
+	if stress {
+		cmd.Env = append(cmd.Env, "GTRADER_MANAGER_STRESS=1")
+	}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

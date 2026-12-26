@@ -28,10 +28,12 @@ func calculateRevision(card dailyCard, original marketwire.Settlement, opening, 
 	}
 	a := original
 	a.Opening, a.PriorTicks, a.MarkTicks = opening, priorTicks, mark
-	if a.PriorLots < 0 || a.PriorLots > 1_000_000_000 || a.Lots < 0 || a.Lots > 3072 ||
+	if a.PriorLots < 0 || a.PriorLots > marketwire.MaxPosition || a.Lots < 0 || a.Lots > 3072 ||
 		a.Opened < 0 || a.Opened > a.Lots || a.CloseToday < 0 || a.CloseToday > a.Opened ||
 		a.CloseYesterday < 0 || a.CloseYesterday > a.PriorLots || a.Lots != a.Opened+a.CloseToday+a.CloseYesterday ||
-		a.Position != a.PriorLots+a.Opened-a.CloseToday-a.CloseYesterday ||
+		a.Adjustment < -marketwire.MaxPosition || a.Adjustment > marketwire.MaxPosition ||
+		a.Position < 0 || a.Position > marketwire.MaxPosition ||
+		a.Position != a.PriorLots+a.Opened-a.CloseToday-a.CloseYesterday+a.Adjustment ||
 		priorTicks < 0 || a.PriorLots > 0 && priorTicks == 0 {
 		return fail("结算持仓、成交手数或昨结价不一致")
 	}
@@ -41,6 +43,8 @@ func calculateRevision(card dailyCard, original marketwire.Settlement, opening, 
 		return marketwire.Settlement{}, dailyStatement{}, err
 	}
 	a.Fee = charges.fee
+	// The signed movement is booked at the mark after valuing that day's
+	// actual lots. It affects margin now and carried gains from tomorrow.
 	// The overnight rate is an exact per-lot ratio. Round only once, after
 	// multiplying by the entire remaining position, even on zero-fill days.
 	margin, err := s.marginPerLot(card.overnight(card.View.Mark))

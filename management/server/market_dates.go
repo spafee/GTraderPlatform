@@ -67,8 +67,12 @@ func scheduleDates(ctx context.Context, tx pgx.Tx, market, day string) (marketDa
 	if !opsCode.MatchString(market) || !opsDate(day) {
 		return marketDates{}, rollIssue{400, "请核对市场和交易日"}
 	}
+	venue, err := physicalMarket(ctx, tx, market)
+	if err != nil {
+		return marketDates{}, err
+	}
 	var d marketDates
-	err := tx.QueryRow(ctx, scheduleCalendar, rollZone, market, day).Scan(&d.Market, &d.Zone, &d.Day, &d.Next)
+	err = tx.QueryRow(ctx, scheduleCalendar, rollZone, venue, day).Scan(&d.Market, &d.Zone, &d.Day, &d.Next)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return marketDates{}, rollIssue{400, "市场尚未维护"}
 	}
@@ -81,6 +85,7 @@ func scheduleDates(ctx context.Context, tx pgx.Tx, market, day string) (marketDa
 	if _, err = time.LoadLocation(d.Zone); err != nil || d.Zone == "" || d.Zone == "Local" {
 		return marketDates{}, rollIssue{400, "请先核对市场时区"}
 	}
+	d.Market = market
 	return d, nil
 }
 

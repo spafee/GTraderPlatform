@@ -27,7 +27,13 @@ func workers(parent context.Context, db *pgxpool.Pool, jobs ...scheduledJob) fun
 			ticker := time.NewTicker(job.interval)
 			defer ticker.Stop()
 			for ctx.Err() == nil {
-				single, cancel := context.WithTimeout(ctx, job.deadline)
+				// Market schedules bound selection and each admitted owner
+				// separately so a slow first wave cannot starve later streams.
+				single := ctx
+				cancel := context.CancelFunc(func() {})
+				if job.deadline > 0 {
+					single, cancel = context.WithTimeout(ctx, job.deadline)
+				}
 				err := job.run(single, db)
 				cancel()
 				if err != nil && ctx.Err() == nil {
@@ -52,7 +58,7 @@ func refreshPendingHistory(ctx context.Context, db *pgxpool.Pool) error {
 }
 func operatorJobs() []scheduledJob {
 	return []scheduledJob{
-		{"market schedule", time.Second, 12 * time.Second, runMarketSchedules},
+		{"market schedule", time.Second, 0, runMarketSchedules},
 		{"revision publication", time.Second, 12 * time.Second, publishRevisions},
 		{"market calendar", 15 * time.Second, 10 * time.Second, runRollovers},
 		{"runtime projection", 5 * time.Second, 4 * time.Second, sampleRuntime},
@@ -64,7 +70,7 @@ func operatorJobs() []scheduledJob {
 // Separate loop and connection budget. Neither task can trigger publication.
 func calculationJobs() []scheduledJob {
 	return []scheduledJob{
-		{"market settlement", time.Second, 12 * time.Second, runSettlements},
+		{"market settlement", time.Second, 0, runSettlements},
 		{"revision calculation", 500 * time.Millisecond, 90 * time.Second, calculatePending},
 	}
 }

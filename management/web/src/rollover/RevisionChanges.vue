@@ -22,6 +22,10 @@ const fields = computed(() =>
       末日影响 · {{ last.day }} <span>{{ last.before.currency }}</span>
     </h3>
     <dl>
+      <div v-if="last.delta.closingLots !== '0' && /[1-9]/.test(last.delta.closingLots)">
+        <dt>结存变化（手）</dt>
+        <dd>{{ changeLabel(last.delta.closingLots) }}</dd>
+      </div>
       <div v-for="key in changes" :key="key">
         <dt>{{ labels[key] }}变化</dt>
         <dd>{{ changeLabel(last.delta[key]) }}</dd>
@@ -34,6 +38,7 @@ const fields = computed(() =>
           <tr>
             <th>结算日</th>
             <th>版本</th>
+            <th class="numeric">结存差额（手）</th>
             <th class="numeric">手续费差额</th>
             <th v-for="key in changes" :key="key" class="numeric">{{ labels[key] }}差额</th>
           </tr>
@@ -55,6 +60,7 @@ const fields = computed(() =>
               </button>
             </td>
             <td>V{{ item.before.version }} → V{{ item.after.version }}</td>
+            <td class="numeric">{{ changeLabel(item.delta.closingLots) }}</td>
             <td class="numeric">{{ changeLabel(item.delta.fee) }}</td>
             <td v-for="key in changes" :key="key" class="numeric">{{ changeLabel(item.delta[key]) }}</td>
           </tr>
@@ -77,7 +83,17 @@ const fields = computed(() =>
     </div>
     <p>
       结算价　{{ decimalLabel(row.before.mark) }} → {{ decimalLabel(row.after.mark) }}　结存
-      {{ row.after.statement.closingLots }} 手
+      {{ decimalLabel(row.before.statement.closingLots) }} →
+      {{ decimalLabel(row.after.statement.closingLots) }} 手
+    </p>
+    <p
+      v-if="
+        (row.before.adjustment && row.before.adjustment !== '0') ||
+        (row.after.adjustment && row.after.adjustment !== '0')
+      "
+    >
+      当日累计调仓　{{ changeLabel(row.before.adjustment || '0') }} →
+      {{ changeLabel(row.after.adjustment || '0') }} 手
     </p>
     <p>费率版本　{{ row.before.rateVersion }} → {{ row.after.rateVersion }}</p>
     <div v-if="fields.length" class="scroll" tabindex="0">
@@ -122,7 +138,8 @@ h3 span {
 }
 dl {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   background: var(--soft);
   gap: 10px;
   margin: 0;
@@ -168,7 +185,7 @@ label {
 }
 @media (max-width: 520px) {
   dl {
-    grid-template-columns: 1fr;
+    grid-auto-flow: row;
     gap: 6px;
   }
   dl div {

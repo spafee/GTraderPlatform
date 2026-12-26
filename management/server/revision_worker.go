@@ -135,7 +135,13 @@ func confirmRevision(ctx context.Context, tx pgx.Tx, q marketwire.Request, res m
 		user = j.LookupBy
 	}
 	known := false
-	if !unknown && res.Confirms(q.Key) && revisionCommand(j, p).Key == key && key == q.Key {
+	matched := !unknown && revisionCommand(j, p).Key == key && key == q.Key
+	if matched && p.Days[0].Delta != 0 && res.PositionConflict(q.Key) && res.Generation == strconv.FormatInt(p.Days[len(p.Days)-1].Bill.Through, 10) {
+		j.State, j.Detail = "failed", "持仓调整与后续成交、在途委托或容量限制冲突，交易端未切换账簿。请核对后另行申请"
+		j.ActiveDay, j.Fills = res.ActiveDay, res.Fills
+		return saveRevision(ctx, tx, user, "交易端拒绝调整持仓", j.Detail, before, j)
+	}
+	if matched && res.Confirms(q.Key) {
 		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_daily_terms WHERE market=$1 AND day>=$4::date AND (day=$2::date OR following=$2::date)
  AND basis#>>'{Next,Terms,Version}'=$3)`, j.Market, res.ActiveDay, res.ActiveVersion, j.Through).Scan(&known); err != nil {
 			return err
@@ -214,6 +220,8 @@ func tickRevision(ctx context.Context, db *pgxpool.Pool, id string) error {
 	if err != nil || q.Nonce == "" {
 		return err
 	}
+	ctx, finish := registeredContext(ctx)
+	defer finish()
 	res, e := marketwire.Send(ctx, path, q)
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return confirmRevision(ctx, tx, q, res, e != nil) })
 }

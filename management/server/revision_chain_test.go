@@ -16,7 +16,7 @@ func revisionFixtureSource(t *testing.T, c dailyCard, a marketwire.Settlement, n
 	v := c.View
 	return revisionSource{
 		Card: c, Bill: bill, Next: next,
-		Current: revisionCurrent{Day: v.Day, Version: "1", Mark: v.Mark, RateVersion: v.Version,
+		Current: revisionCurrent{Adjustment: "0", Day: v.Day, Version: "1", Mark: v.Mark, RateVersion: v.Version,
 			Account: v.Account, Contract: v.Contract, Currency: v.Currency, Group: "组一",
 			Statement: statement, Published: true},
 	}
@@ -47,7 +47,7 @@ func TestRevisionChainCarriesEachVersionOnce(t *testing.T) {
 	if err := json.Unmarshal(archived, &loaded); err != nil {
 		t.Fatal(err)
 	}
-	rows, days, err := reviseChain(loaded, first)
+	rows, days, err := reviseChain(loaded, first, 0)
 	if err != nil || len(rows) != 3 || len(days) != len(rows) {
 		t.Fatal(len(rows), len(days), err)
 	}
@@ -86,7 +86,7 @@ func TestRevisionChainCarriesEachVersionOnce(t *testing.T) {
 		source[i].Bill, source[i].Current = days[i].Bill, rows[i].After
 		source[i].Current.Revision = "1"
 	}
-	if _, _, err := reviseChain(source, first); err == nil {
+	if _, _, err := reviseChain(source, first, 0); err == nil {
 		t.Fatal("same mark and same tariff accepted twice")
 	}
 	s := revisionFixtureCard(t, "2026-12-25", "100", "104").Snapshot
@@ -99,7 +99,7 @@ func TestRevisionChainCarriesEachVersionOnce(t *testing.T) {
 	if err = second.mark("104", "1"); err != nil {
 		t.Fatal(err)
 	}
-	rows, days, err = reviseChain(source[1:], second)
+	rows, days, err = reviseChain(source[1:], second, 0)
 	if err != nil || len(rows) != 2 || rows[0].After.Version != "3" || rows[0].Before.Revision != "1" ||
 		rows[0].Delta.Fee != "4.00" || rows[0].Delta.Balance != "-4.00" ||
 		rows[1].Delta.Opening != "-4.00" || rows[1].Delta.Balance != "-4.00" ||
@@ -152,13 +152,13 @@ func TestRevisionChainRejectsBrokenHistory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			source, first := revisionFixtureChain(t)
 			tc.edit(source, &first)
-			if rows, days, err := reviseChain(source, first); err == nil || rows != nil || days != nil {
+			if rows, days, err := reviseChain(source, first, 0); err == nil || rows != nil || days != nil {
 				t.Fatal("invalid suffix returned partial results", rows, days, err)
 			}
 		})
 	}
 	for _, chain := range [][]revisionSource{nil, make([]revisionSource, marketwire.MaxRevisionDays+1)} {
-		if _, _, err := reviseChain(chain, dailyCard{}); err == nil {
+		if _, _, err := reviseChain(chain, dailyCard{}, 0); err == nil {
 			t.Fatal("unsupported revision length", len(chain))
 		}
 	}

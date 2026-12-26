@@ -8,6 +8,7 @@ import { useLiveRefresh } from '../live'
 import BookLine from './BookLine.vue'
 import RollDialog from './RollDialog.vue'
 import SchedulePage from './SchedulePage.vue'
+import PortfolioPage from './PortfolioPage.vue'
 import {
   states,
   dayTypes,
@@ -34,7 +35,21 @@ const current = shallowRef(1)
 const dialog = shallowRef<Dialog>()
 const samples = shallowRef<string[]>([])
 const scheduled = computed(() => !focus.value && route.query.schedule === '1')
-const revisions = computed(() => scheduled.value && route.query.revisions === '1')
+const portfolio = computed(() => scheduled.value && route.query.portfolio === '1')
+const revisions = computed(() => scheduled.value && !portfolio.value && route.query.revisions === '1')
+const scheduleQuery = computed(() => ({
+  ...route.query,
+  schedule: '1',
+  portfolio: undefined,
+  revisions: undefined,
+  id: undefined,
+}))
+const portfolioQuery = computed(() => ({
+  ...scheduleQuery.value,
+  portfolio: '1',
+  stream: undefined,
+  day: undefined,
+}))
 const canViewSchedule = computed(() => session.can('rates.read'))
 const schedulePage = shallowRef<InstanceType<typeof SchedulePage>>()
 const url = computed(() =>
@@ -105,14 +120,21 @@ function reviewable(item: Plan) {
     >
     <router-link
       v-if="canViewSchedule"
-      to="/rollover?schedule=1"
-      :aria-current="scheduled && !revisions ? 'page' : 'false'"
-      :class="['btn', { primary: scheduled && !revisions }]"
+      :to="{ path: '/rollover', query: portfolioQuery }"
+      :aria-current="portfolio ? 'page' : 'false'"
+      :class="['btn', { primary: portfolio }]"
+      >组合账簿</router-link
+    >
+    <router-link
+      v-if="canViewSchedule"
+      :to="{ path: '/rollover', query: scheduleQuery }"
+      :aria-current="scheduled && !portfolio && !revisions ? 'page' : 'false'"
+      :class="['btn', { primary: scheduled && !portfolio && !revisions }]"
       >分市场调度</router-link
     >
     <router-link
       v-if="canViewSchedule"
-      to="/rollover?schedule=1&revisions=1"
+      :to="{ path: '/rollover', query: { ...scheduleQuery, revisions: '1' } }"
       :aria-current="revisions ? 'page' : 'false'"
       :class="['btn', { primary: revisions }]"
       >结算更正</router-link
@@ -121,6 +143,7 @@ function reviewable(item: Plan) {
   <p v-if="scheduled && !canViewSchedule" class="panel empty" role="alert">
     查看分市场调度需要费率读取权限。可返回「日期与开账」核对交易日。
   </p>
+  <PortfolioPage v-else-if="portfolio" />
   <SchedulePage
     v-else-if="scheduled"
     ref="schedulePage"

@@ -1,5 +1,7 @@
 # 部署与验收
 
+[组合账簿、多市场结算与持仓调整](PORTFOLIO.md)
+
 [结算更正、历史追溯与重新上场](SETTLEMENT-REVISIONS.md)
 
 ## 本地进程

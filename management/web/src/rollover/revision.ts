@@ -17,7 +17,7 @@ export const revisionStates = {
   frozen: '已冻结，待查证',
   stale: '依据已变化，需重算',
 }
-export const revisionScopes = { account: '单账户', group: '账户组', market: '市场' }
+export const revisionScopes = { account: '单账户', group: '账户组', market: '当前账簿' }
 export const revisionActions = {
   submit: '提交独立复核',
   approve: '通过更正',
@@ -29,6 +29,7 @@ export const revisionActions = {
 export type Action = keyof typeof revisionActions
 export type Scope = keyof typeof revisionScopes
 export interface Current {
+  adjustment?: string
   day: string
   version: string
   revision: string
@@ -48,6 +49,7 @@ export interface RevisionRow {
   delta: DailyStatement
 }
 export interface RevisionInput {
+  adjustment?: string
   market: string
   day: string
   scope: Scope
@@ -103,6 +105,41 @@ export function validMark(s: string) {
 export function targetOf(s: Scope, m: string, item: Current) {
   return s === 'market' ? m : item[s]
 }
+export function validAdjustment(raw?: string) {
+  return (
+    raw === undefined ||
+    raw === '' ||
+    (typeof raw === 'string' &&
+      /^(0|-?[1-9]\d{0,9})$/.test(raw) &&
+      BigInt(raw) >= -1000000000n &&
+      BigInt(raw) <= 1000000000n)
+  )
+}
+export function adjustedLots(closing: string, raw: string) {
+  if (!validAdjustment(raw) || !/^\d+$/.test(closing)) return
+  const lots = BigInt(closing) + BigInt(raw || '0')
+  if (lots >= 0n && lots <= 1000000000n) return String(lots)
+}
+function validPositions(c: Current) {
+  const s = c.statement
+  if (
+    !validAdjustment(c.adjustment) ||
+    ![s.previousLots, s.opened, s.closeToday, s.closeYesterday, s.closingLots].every((value) =>
+      /^(0|[1-9]\d{0,9})$/.test(value),
+    )
+  )
+    return false
+  return (
+    BigInt(s.closeToday) <= BigInt(s.opened) &&
+    BigInt(s.closeYesterday) <= BigInt(s.previousLots) &&
+    BigInt(s.previousLots) +
+      BigInt(s.opened) -
+      BigInt(s.closeToday) -
+      BigInt(s.closeYesterday) +
+      BigInt(c.adjustment || '0') ===
+      BigInt(s.closingLots)
+  )
+}
 function validCurrent(c: Current) {
   return (
     c &&
@@ -115,7 +152,8 @@ function validCurrent(c: Current) {
     !!c.contract &&
     /^[A-Z]{3}$/.test(c.currency) &&
     typeof c.published === 'boolean' &&
-    completeStatement(c.statement)
+    completeStatement(c.statement) &&
+    validPositions(c)
   )
 }
 function validHeader(item: Revision, market: string) {
@@ -124,6 +162,7 @@ function validHeader(item: Revision, market: string) {
     id(item.id) &&
     item.market === market &&
     day(item.day) &&
+    validAdjustment(item.adjustment) &&
     !!item.proposer &&
     !!item.target &&
     Object.hasOwn(revisionScopes, item.scope) &&
@@ -154,7 +193,8 @@ export function sameTarget(a: Revision, b: RevisionInput) {
     a.scope === b.scope &&
     a.target === b.target &&
     a.mark === b.mark &&
-    a.rates === b.rates
+    a.rates === b.rates &&
+    (a.adjustment || '0') === (b.adjustment || '0')
   )
 }
 export function sameBook(a: Current, b: Current) {
@@ -179,6 +219,16 @@ export function validRows(r: Revision, request: RevisionInput) {
       before.day !== row.day ||
       after.day !== row.day ||
       !sameBook(before, after) ||
+      // Adjustment lots are independent of immutable opening and closing fills.
+      before.statement.opened !== after.statement.opened ||
+      before.statement.closeToday !== after.statement.closeToday ||
+      before.statement.closeYesterday !== after.statement.closeYesterday ||
+      BigInt(after.adjustment || '0') - BigInt(before.adjustment || '0') !==
+        (i ? 0n : BigInt(r.adjustment || '0')) ||
+      (i === 0
+        ? before.statement.previousLots !== after.statement.previousLots
+        : before.statement.previousLots !== rows[i - 1].before.statement.closingLots ||
+          after.statement.previousLots !== rows[i - 1].after.statement.closingLots) ||
       !sameBook(before, rows[0].before) ||
       (i > 0 && row.day <= rows[i - 1].day) ||
       BigInt(before.version) + 1n !== BigInt(after.version) ||

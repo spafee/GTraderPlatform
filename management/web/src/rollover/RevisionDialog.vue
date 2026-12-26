@@ -9,6 +9,9 @@ import type { Run } from './schedule'
 import RevisionChanges from './RevisionChanges.vue'
 import {
   actionsFor,
+  adjustedLots,
+  changeLabel,
+  validAdjustment,
   revisionActions,
   revisionEndpoint,
   revisionScopes,
@@ -30,6 +33,7 @@ import {
 
 const props = defineProps<{
   context: Context
+  physicalMarket?: string
   zone: string
   book: RevisionBook
   rights: Rights
@@ -44,6 +48,8 @@ const id = shallowRef(item?.id ?? '')
 const scope = shallowRef<Scope>('account')
 const target = computed(() => (source ? targetOf(scope.value, market, source) : ''))
 const mark = shallowRef('')
+const adjustment = shallowRef('')
+const adjusted = computed(() => source && adjustedLots(source.statement.closingLots, adjustment.value))
 const rates = shallowRef(false)
 const reason = shallowRef('')
 const note = shallowRef('')
@@ -114,7 +120,11 @@ const actions = computed(() => {
 const formIssue = computed(() => {
   if (!source || id.value) return ''
   if (!target.value) return '缺少所选范围的核对依据'
-  if (!mark.value && !rates.value) return '请更正结算价或重选起始日已批准费率'
+  if (!validAdjustment(adjustment.value))
+    return '调整量请填整数，增仓填正数，减仓填负数，绝对值最多十亿手'
+  if (!adjusted.value) return '调整后结存应在 0 到十亿手之间'
+  if (!mark.value && !rates.value && (!adjustment.value || adjustment.value === '0'))
+    return '请更正结算价、调整结存或重选起始日已批准费率'
   if (mark.value && !validMark(mark.value)) return '结算价应为正数，最多 8 位小数'
   return ''
 })
@@ -176,6 +186,7 @@ async function preview() {
     scope: scope.value,
     target: target.value,
     mark: mark.value,
+    ...(adjustment.value && adjustment.value !== '0' ? { adjustment: adjustment.value } : {}),
     rates: rates.value,
     reason: reason.value.trim(),
   }
@@ -207,12 +218,15 @@ async function confirm() {
     <fieldset class="form" :disabled="writing || blocked">
       <template v-if="!id && source">
         <p>
-          <strong>{{ market }} · {{ source.day }} · V{{ source.version }}</strong
+          <strong
+            >{{ physicalMarket ? physicalMarket + ' · ' + market : market }} · {{ source.day }} · V{{
+              source.version
+            }}</strong
           >　{{ source.account }} · {{ source.contract }} · {{ source.currency }}
         </p>
         <p>原结算价 {{ decimalLabel(source.mark) }}　费率版本 {{ source.rateVersion }}</p>
         <p class="hint">
-          以所选结算日为起点，按原始成交追溯至最近已结算日。当前市场只绑定这一账户和合约。重算预览不改变交易账簿。
+          以所选结算日为起点，按原始成交追溯至最近已结算日。范围仅限本账簿内的账户与合约。重算预览不改变交易账簿。
         </p>
         <div class="pair">
           <label
@@ -236,6 +250,24 @@ async function confirm() {
               placeholder="留空沿用原值"
           /></label>
         </div>
+        <div class="pair">
+          <label
+            >起始日持仓调整量（手）<input
+              class="entry"
+              type="text"
+              autocomplete="off"
+              v-model.trim="adjustment"
+              placeholder="增仓填 2，减仓填 -2，留空不变"
+              maxlength="12"
+          /></label>
+          <p class="hint">
+            起始日结存　{{ decimalLabel(source.statement.closingLots) }} →
+            {{ decimalLabel(adjusted) }} 手
+          </p>
+        </div>
+        <p v-if="adjustment && adjustment !== '0'" class="warn">
+          调整按结算价入账，单独记录手数，不产生当日成交、手续费或盈亏。保证金和后续盈亏将重算，原平今、平昨成交保持不变。
+        </p>
         <label class="check"
           ><input type="checkbox" v-model="rates" />重选起始日已批准的保证金和手续费规则</label
         >
@@ -252,7 +284,7 @@ async function confirm() {
       <template v-else-if="job">
         <div class="toolbar">
           <strong
-            >{{ market }} · {{ job.day
+            >{{ physicalMarket ? physicalMarket + ' · ' + market : market }} · {{ job.day
             }}<template v-if="job.through && job.through !== job.day">
               至 {{ job.through }}</template
             ></strong
@@ -270,6 +302,9 @@ async function confirm() {
           更正价 {{ job.mark ? decimalLabel(job.mark) : '沿用原值' }}　{{
             job.rates ? '重选起始日已批准费率' : '保留原费率'
           }}　申请人 {{ job.proposer }}
+        </p>
+        <p v-if="job.adjustment && job.adjustment !== '0'" class="warn">
+          起始日持仓调整 {{ changeLabel(job.adjustment) }} 手，按结算价入账。请核对逐日结存与保证金变化。
         </p>
         <p>申请原因　{{ job.reason }}</p>
         <p v-if="job.reviewer || job.operator">
@@ -326,6 +361,11 @@ async function confirm() {
             >{{ revisionActions[confirming] }} · {{ market }} · #{{ job.id }} · {{ job.day }} 至
             {{ job.through }}</strong
           >
+          <p v-if="rows && job.adjustment && job.adjustment !== '0'">
+            {{ rows[0].before.account }} · {{ rows[0].before.contract }}　起始日持仓调整
+            {{ changeLabel(job.adjustment) }} 手　末日结存
+            {{ decimalLabel(rows.at(-1)?.after.statement.closingLots) }} 手
+          </p>
           <p v-if="confirming === 'publish'">
             {{
               mode === 'manual'

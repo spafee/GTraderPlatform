@@ -5,6 +5,7 @@ import (
 )
 
 type revisionCurrent struct {
+	Adjustment  string         `json:"adjustment"`
 	Day         string         `json:"day"`
 	Version     string         `json:"version"`
 	Mark        string         `json:"mark"`
@@ -24,19 +25,21 @@ type revisionRow struct {
 	Delta  dailyStatement  `json:"delta"`
 }
 type revisionSource struct {
-	Card    dailyCard
-	Bill    marketwire.Settlement
-	Current revisionCurrent
-	Next    string
+	PriorRevised bool
+	Card         dailyCard
+	Bill         marketwire.Settlement
+	Current      revisionCurrent
+	Next         string
 }
 type revisionInput struct {
-	Market string `json:"market"`
-	Day    string `json:"day"`
-	Scope  string `json:"scope"`
-	Target string `json:"target"`
-	Mark   string `json:"mark"`
-	Rates  bool   `json:"rates"`
-	Reason string `json:"reason"`
+	Adjustment string `json:"adjustment"`
+	Market     string `json:"market"`
+	Day        string `json:"day"`
+	Scope      string `json:"scope"`
+	Target     string `json:"target"`
+	Mark       string `json:"mark"`
+	Rates      bool   `json:"rates"`
+	Reason     string `json:"reason"`
 }
 type revisionJob struct {
 	revisionInput

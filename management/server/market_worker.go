@@ -50,7 +50,9 @@ func runMarketLane(ctx context.Context, db *pgxpool.Pool, now time.Time, lane ma
 	if os.Getenv("MANAGER_MARKET_SOCKET") == "" {
 		return nil
 	}
-	rows, err := db.Query(ctx, `SELECT market FROM manager_market_versions WHERE state='active' AND (enabled OR scope='daily')
+	selection, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	rows, err := db.Query(selection, `SELECT market FROM manager_market_versions WHERE state='active' AND (enabled OR scope='daily')
  UNION SELECT market FROM manager_market_runs WHERE NOT superseded AND NOT closed`)
 	if err != nil {
 		return err
@@ -71,7 +73,11 @@ func runMarketLane(ctx context.Context, db *pgxpool.Pool, now time.Time, lane ma
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			errs[i] = tickLane(ctx, db, m, now, lane)
+			// The deadline starts on entry to this lane, not while the owner
+			// is still waiting behind other accounts.
+			owner, stop := context.WithTimeout(ctx, 12*time.Second)
+			defer stop()
+			errs[i] = tickLane(owner, db, m, now, lane)
 		})
 	}
 	wg.Wait()
@@ -433,6 +439,15 @@ func tickLane(ctx context.Context, db *pgxpool.Pool, m string, now time.Time, la
 	if err != nil || cmd.id == "" {
 		return err
 	}
+	ctx, finish := registeredContext(ctx)
+	defer finish()
 	receipt, e := marketwire.Send(ctx, path, cmd.request)
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return confirmMarket(ctx, tx, cmd, receipt, e != nil) })
+}
+
+// Once a unique intent has committed, finishing this one exchange and
+// persisting its outcome must not inherit an almost expired sweep deadline.
+// The socket still has its own 8 s bound; a missing answer remains frozen.
+func registeredContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 12*time.Second)
 }

@@ -77,8 +77,8 @@ func (r Receipt) Confirms(k Key) bool {
 		_, ok := r.Settlement()
 		return ok && r.ActiveDay >= k.Day && r.Applied == k.Previous+1 && r.Evidence == k.Expected && r.Available >= 0
 	case "publish", "settle":
-		_, ok := r.Settlement()
-		return ok && r.ActiveDay >= k.Day
+		bill, ok := r.Settlement()
+		return ok && bill.Adjustment == 0 && r.ActiveDay >= k.Day
 	}
 	return false
 }

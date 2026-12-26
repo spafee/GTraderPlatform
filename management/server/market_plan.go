@@ -145,12 +145,14 @@ func lockedRun(ctx context.Context, tx pgx.Tx, id string) (r clockRun, err error
 	return
 }
 
+type runOperation struct{ Action, Reason string }
+
 func (s scheduleService) action(c *gin.Context) {
 	id, ok := idOf(c)
 	if !ok {
 		return
 	}
-	var in struct{ Action, Reason string }
+	var in runOperation
 	if !readBody(c, &in) {
 		return
 	}
@@ -158,12 +160,8 @@ func (s scheduleService) action(c *gin.Context) {
 		fail(c, 400, "请填写操作原因")
 		return
 	}
-	grants := []string{"settlement.write", "platform.run"}
-	switch in.Action {
-	case "approve":
-		grants = []string{"review"}
-	case "resolve", "cutoff", "roll", "settle", "publish":
-	default:
+	grants := in.grants()
+	if len(grants) == 0 {
 		fail(c, 400, "未知的调度操作")
 		return
 	}
@@ -174,65 +172,69 @@ func (s scheduleService) action(c *gin.Context) {
 		}
 	}
 	s.apply(c, func(ctx context.Context, tx pgx.Tx, user string) error {
-		r, err := lockedRun(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err = checkOperator(ctx, tx, user, grants...); err != nil {
-			return err
-		}
-		before, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		if r.Rates == nil || r.Binding == nil {
-			return dailyError("没有可执行的已批费率，须核对计划后再操作")
-		}
-		if in.Action == "approve" || in.Action == "settle" || in.Action == "publish" {
-			busy, e := revisionBusy(ctx, tx, r.Market)
-			if e != nil {
-				return e
-			}
-			if busy {
-				return dailyError("更正已锁定当前账簿，请先确认原回执或完成更正")
-			}
-		}
-		frozen := r.stepIn("frozen")
-		switch step := in.Action; step {
-		case "resolve":
-			if frozen == "" {
-				return rollIssue{409, "没有待查证的冻结步骤"}
-			}
-			for _, k := range marketSteps {
-				if r.Steps[k] == "frozen" {
-					r.Actors["resolve."+k] = user
-					r.Steps[k] = "queued"
-				}
-			}
-			r.Detail = "只查原回执，不重发"
-		case "approve":
-			if user == r.Proposer || user == r.Settler {
-				return rollIssue{403, "申请人或结算执行人不能复核本批次"}
-			}
-			if !r.ready("approve") || r.Steps["publish"] != "waiting" {
-				return rollIssue{409, "结算未完成或已复核"}
-			}
-			r.Reviewer = user
-			r.At["approve"] = time.Now().UTC()
-		default:
-			if step == "publish" && user == r.Reviewer {
-				return rollIssue{403, "复核人不能执行人工上场"}
-			}
-			if r.mode(step) != "manual" || r.Steps[step] != "waiting" || !r.ready(step) {
-				return rollIssue{409, "请核对前置步骤、上场复核及执行模式"}
-			}
-			r.Steps[step] = "queued"
-			r.Detail = ""
-			r.Actors[step] = user
-		}
-		if err = r.save(ctx, tx); err != nil {
-			return err
-		}
-		return audit(ctx, tx, user, "分市场操作 "+in.Action, r.target(), in.Reason, json.RawMessage(before), r)
+		return operateRun(ctx, tx, user, id, in, grants)
 	})
+}
+
+func operateRun(ctx context.Context, tx pgx.Tx, user string, id string, in runOperation, grants []string) error {
+	r, err := lockedRun(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if err = checkOperator(ctx, tx, user, grants...); err != nil {
+		return err
+	}
+	before, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if r.Rates == nil || r.Binding == nil {
+		return dailyError("没有可执行的已批费率，须核对计划后再操作")
+	}
+	if in.Action == "approve" || in.Action == "settle" || in.Action == "publish" {
+		busy, e := revisionBusy(ctx, tx, r.Market)
+		if e != nil {
+			return e
+		}
+		if busy {
+			return dailyError("更正已锁定当前账簿，请先确认原回执或完成更正")
+		}
+	}
+	frozen := r.stepIn("frozen")
+	switch step := in.Action; step {
+	case "resolve":
+		if frozen == "" {
+			return rollIssue{409, "没有待查证的冻结步骤"}
+		}
+		for _, k := range marketSteps {
+			if r.Steps[k] == "frozen" {
+				r.Actors["resolve."+k] = user
+				r.Steps[k] = "queued"
+			}
+		}
+		r.Detail = "只查原回执，不重发"
+	case "approve":
+		if user == r.Proposer || user == r.Settler {
+			return rollIssue{403, "申请人或结算执行人不能复核本批次"}
+		}
+		if !r.ready("approve") || r.Steps["publish"] != "waiting" {
+			return rollIssue{409, "结算未完成或已复核"}
+		}
+		r.Reviewer = user
+		r.At["approve"] = time.Now().UTC()
+	default:
+		if step == "publish" && user == r.Reviewer {
+			return rollIssue{403, "复核人不能执行人工上场"}
+		}
+		if r.mode(step) != "manual" || r.Steps[step] != "waiting" || !r.ready(step) {
+			return rollIssue{409, "请核对前置步骤、上场复核及执行模式"}
+		}
+		r.Steps[step] = "queued"
+		r.Detail = ""
+		r.Actors[step] = user
+	}
+	if err = r.save(ctx, tx); err != nil {
+		return err
+	}
+	return audit(ctx, tx, user, "分市场操作 "+in.Action, r.target(), in.Reason, json.RawMessage(before), r)
 }

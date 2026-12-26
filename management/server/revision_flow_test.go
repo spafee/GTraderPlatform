@@ -71,9 +71,9 @@ func TestRevisionEndToEnd(t *testing.T) {
 		}
 		return job
 	}
-	preview := func(day, mark string, rates bool) revisionJob {
+	preview := func(day, mark string, rates bool, adjustment string) revisionJob {
 		t.Helper()
-		body := bulkBody(t, revisionInput{Market: m, Scope: "account", Target: "8001001", Day: day, Mark: mark, Rates: rates, Reason: "更正账簿"})
+		body := bulkBody(t, revisionInput{Market: m, Scope: "account", Target: "8001001", Day: day, Mark: mark, Rates: rates, Adjustment: adjustment, Reason: "更正账簿"})
 		b.call("POST", path+"/preview", body, 403)
 		w := a.call("POST", path+"/preview", body, 200)
 		var id struct{ ID string }
@@ -132,7 +132,7 @@ func TestRevisionEndToEnd(t *testing.T) {
 	step(d1, "roll")
 	step(d1, "settle")
 	original := read(d1)
-	q := preview(d1, "101", false)
+	q := preview(d1, "101", false, "")
 	if !q.Prepared || len(q.Rows) != 1 || q.Rows[0].Before.Published || q.Rows[0].Delta.HoldingPnL != "15.00" {
 		t.Fatal(q)
 	}
@@ -148,7 +148,21 @@ func TestRevisionEndToEnd(t *testing.T) {
 	if first.Revision != "1" || read(d1).Steps["publish"] != "done" || list()[0].Version != "2" {
 		t.Fatal(first)
 	}
-	stale := preview(d1, "102", false)
+	// The first trade after the cutoff has already closed the carried lot.
+	// Removing that lot is mathematically possible at the old cutoff but
+	// must fail *before* any live owner mutation or revision increment.
+	for _, invalid := range []string{"+1", "-0", "0", "01", "2.0", "-1000000001"} {
+		a.call("POST", path+"/preview", bulkBody(t, revisionInput{Market: m, Scope: "market", Target: m, Day: d1, Adjustment: invalid, Reason: "调整格式校验"}), 400)
+	}
+	reduction := preview(d1, "", false, "-1")
+	approve(reduction)
+	act(&sup, reduction, "publish", 200)
+	conflict := tick(reduction, "failed")
+	if conflict.Nonce == "" || conflict.Revision != "" || list()[0].Version != "2" || list()[0].Adjustment != "0" {
+		t.Fatal("conflicting update was not rejected", conflict)
+	}
+	act(&sup, reduction, "publish", 409)
+	stale := preview(d1, "102", false, "")
 	approve(stale)
 	if err := tickLane(ctx, db, m, time.Now(), controlLane); err != nil {
 		t.Fatal(err)
@@ -168,7 +182,7 @@ func TestRevisionEndToEnd(t *testing.T) {
 	fee := sampleRate("fee", "account", "8001001", "0")
 	fee.Fixed, fee.Start, fee.Version = "4", d1, 1
 	approveDaily(t, &a, &b, []rateRule{fee})
-	hist := preview(d1, "103", true)
+	hist := preview(d1, "103", true, "")
 	if hist.Prepared || len(hist.Rows) != 2 || hist.Rows[0].Delta.Fee != "1.84" || hist.Rows[1].Delta.Balance != "-1.84" {
 		t.Fatal(hist.Rows)
 	}
@@ -208,13 +222,79 @@ func TestRevisionEndToEnd(t *testing.T) {
 			t.Fatal("editable evidence", table)
 		}
 	}
-	later := preview(d2, "97", false)
+	later := preview(d2, "97", false, "")
 	approve(later)
 	act(&sup, later, "publish", 200)
 	final := tick(later, "applied")
 	if final.Revision != "3" || list()[0].Version != "3" {
 		t.Fatal(final)
 	}
+	// Add two marked lots without inventing a fill on the first day. Day
+	// two carries both at 103, marks at 97 and retains its exact close fees.
+	change := preview(d1, "", false, "2")
+	if change.Adjustment != "2" || len(change.Rows) != 2 ||
+		change.Rows[0].Delta.ClosingLots != "2" || change.Rows[0].Delta.Balance != "0.00" ||
+		change.Rows[0].Delta.Margin != "309.00" || change.Rows[1].Delta.PreviousLots != "2" ||
+		change.Rows[1].Delta.HoldingPnL != "-180.00" || change.Rows[1].Delta.Fee != "0.00" {
+		t.Fatal("incorrect inventory correction", change.Rows)
+	}
+	approve(change)
+	act(&sup, change, "publish", 200)
+	final = tick(change, "applied")
+	active := list()
+	if final.Revision != "4" || final.ActiveDay != "2026-12-28" || active[1].Adjustment != "2" ||
+		active[0].Adjustment != "0" || active[0].Statement != change.Rows[1].After.Statement ||
+		*read(d1).Statement != *original.Statement || *read(d2).Statement != *second.Statement {
+		t.Fatal("wrong correction", active)
+	}
+	// A later price-only review of the tail must read its corrected basis,
+	// including today closes that now coexist with more carried inventory.
+	recheck := preview(d2, "98", false, "")
+	if recheck.Rows[0].Before != active[0] {
+		t.Fatal("missing revised basis", recheck.Rows)
+	}
+	act(&a, recheck, "cancel", 200)
+	// Leave enough signed inventory to exercise a valid decrease even
+	// while the owner is selling the newly available overnight lots.
+	for _, movement := range []string{"200", "-1"} {
+		j := preview(d2, "", false, movement)
+		approve(j)
+		act(&sup, j, "publish", 200)
+		final = tick(j, "applied")
+		if list()[0].Statement != j.Rows[0].After.Statement {
+			t.Fatal("adjustment not applied", movement)
+		}
+	}
+	latest = list()
+	if latest[0].Adjustment != "199" || latest[1].Adjustment != "2" || final.Revision != "6" {
+		t.Fatal("wrong cumulative adjustment", latest)
+	}
+	// A new ordinary cutoff must inherit the corrected mark, cash and lots
+	// once, without applying either adjustment to today's execution totals.
+	const d3 = "2026-12-28"
+	if _, err := db.Exec(ctx, `
+INSERT INTO manager_ops_calendar(market,day,state,note,daytype) VALUES('SHFE','2026-12-29','open','交易日','workday');
+INSERT INTO manager_ops_price(contract,day,prevclose,prevsettle,settlement) VALUES('AG2703','2026-12-28',98,98,102)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tickLane(ctx, db, m, time.Now(), controlLane); err != nil {
+		t.Fatal(err)
+	}
+	step(d3, "cutoff")
+	step(d3, "roll")
+	step(d3, "settle")
+	third := read(d3)
+	if third.Statement.Opening != latest[0].Statement.Balance || third.Statement.PreviousLots != latest[0].Statement.ClosingLots || list()[0].Adjustment != "0" {
+		t.Fatal("new day lost previous inventory", third.Statement)
+	}
+	b.call("POST", "market-schedule/runs/"+third.ID+"/action", `{"action":"approve","reason":"复核调整后的结转"}`, 200)
+	step(d3, "publish")
+	// Read the original marks and offsets for all three days again.
+	triple := preview(d1, "104", false, "")
+	if len(triple.Rows) != 3 || triple.Rows[1].Before.Adjustment != "199" || triple.Rows[2].After.Adjustment != "0" {
+		t.Fatal("later adjustment lost", triple.Rows)
+	}
+	act(&a, triple, "cancel", 200)
 	var count int
 	if err = db.QueryRow(ctx, "SELECT count(*) FROM manager_revision_receipts").Scan(&count); err != nil || strconv.Itoa(count) != final.Revision {
 		t.Fatal(count, err)
