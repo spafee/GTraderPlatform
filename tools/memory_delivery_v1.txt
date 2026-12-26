@@ -9,7 +9,10 @@ applications/execution_ingress/include/gtrader/execution/ingress_stream_v1.hpp
 applications/execution_ingress/include/gtrader/execution/trade_report_message_v1.hpp
 applications/execution_ingress/src/trade_report_message_v1.cpp
 applications/execution_projection/include/gtrader/execution_projection/async_memory_writer_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/continuous_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/continuous_trading_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/counter_gateway_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/counter_model_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_parent_allocation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_recovery_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_strategy_directory_v1.hpp
@@ -23,6 +26,8 @@ applications/execution_projection/include/gtrader/execution_projection/memory_ge
 applications/execution_projection/include/gtrader/execution_projection/memory_route_fact_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_settlement_delivery_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/memory_sidecar_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/offline_gateway_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/offline_order_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/order_carry_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/protected_backlog_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/rolling_accounts_v1.hpp
@@ -116,6 +121,7 @@ tests/memory_sidecar_flow_v1_test.cpp
 tests/memory_sidecar_v1_test.cpp
 tests/memory_slot_handoff_v1_test.cpp
 tests/memory_thread_io.hpp
+tests/offline_order_v1_test.cpp
 tests/protected_backlog_v1_test.cpp
 tests/quote_capacity_v1_test.cpp
 tests/rolling_accounts_v1_test.cpp
@@ -124,5 +130,6 @@ tests/simulated_counter_v1_test.cpp
 tests/simulated_epoch_fence_v1_test.cpp
 tests/simulated_receiver_lease_v1_test.cpp
 tests/system_config_v1_test.cpp
+tests/unified_counter_v1_test.cpp
 tools/run_daily_soak.py
 tools/verify_sidecar_sync_v1.py

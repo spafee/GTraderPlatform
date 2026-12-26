@@ -1,0 +1,308 @@
+#pragma once
+#include <gtrader/execution_projection/counter_gateway_v1.hpp>
+#include <gtrader/execution_projection/offline_order_v1.hpp>
+#include <gtrader/runtime/fixed_index_v1.hpp>
+#include <cstring>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace gtrader::execution_projection::counter {
+
+// One immutable source per owner. Protocol translates SDK records only.
+// No network, thread handoff or persistent storage is reachable here.
+template<class Protocol>
+class OfflineGatewayV1 final:public ICounterGateway {
+  struct Slot final:offline::OfflineOrderV1 {
+    Submit request{};
+    Order accepted{};
+    using OfflineOrderV1::begin;
+    bool rejected{};
+    using OfflineOrderV1::request_cancel;
+    using OfflineOrderV1::fill_ticks;
+    offline::Update observe(const Order& r,offline::Stamp stamp) {
+      if (r.lots!=order_.lots || r.side!=order_.plan.side ||
+          r.limit_ticks!=order_.plan.limit_price_ticks || r.offset!=request.offset ||
+          r.filled>r.lots || (accepted.system && (r.system!=accepted.system ||
+          r.server!=accepted.server))) return freeze();
+      if (rejected && (r.state!=State::Rejected || r.system!=accepted.system ||
+          r.server!=accepted.server)) return freeze();
+      switch (r.state) {
+        case State::Pending:
+          if (accepted.state==State::Working || r.filled || matched()) return freeze();
+          if (r.system) accepted=r;
+          return {offline::Result::Pending};
+        case State::Rejected:
+          if (r.filled) return freeze();
+          accepted=r;
+          rejected=true;
+          return reject(stamp);
+        case State::CancelPending:
+          if (r.filled!=matched() || r.filled>=r.lots || !cancelling(r.system.view())) return freeze();
+          return {offline::Result::Pending};
+        case State::Cancelled:
+          return cancelled(r.system.view(),r.filled,stamp);
+        case State::Working:
+        case State::Partial:
+        case State::Filled:
+          if (!r.system || (r.state==State::Working && r.filled) ||
+              (r.state==State::Partial && (!r.filled || r.filled>=r.lots)) ||
+              (r.state==State::Filled && r.filled!=r.lots)) return freeze();
+          accepted=r;
+          return working(r.system.view(),r.filled,stamp);
+        default: return freeze();
+      }
+    }
+  };
+
+  const Binding binding_;
+  IReportSink& sink_;
+  Protocol protocol_{};
+  std::unique_ptr<Slot[]> slots_;
+  const std::size_t capacity_;
+  std::size_t used_{};
+  // Never scan previous orders on a callback. Keys are lossless and
+  // zero-padded; limits match the two supported SDK data structures.
+  runtime::FixedIndexV1<1> tickets_,plans_,reservations_,cancels_;
+  runtime::FixedIndexV1<7> references_;
+  runtime::FixedIndexV1<3> systems_,executions_;
+  template<std::size_t N> static std::array<U,N> key(Text id,char server=0) {
+    std::array<U,N> k{};
+    std::memcpy(k.data(),id.data(),id.size());
+    reinterpret_cast<unsigned char*>(k.data())[sizeof(k)-1]=static_cast<unsigned char>(server);
+    return k;
+  }
+  Stage stage_{Stage::Offline};
+  bool read_only_{},subscribed_{},applying_{};
+  // A halt constrains new risk, never the processing of outstanding
+  // cancellations and reports. Reopening needs a new independent binding.
+  bool halted_{},verified_instrument_{};
+  U connection_{},segment_{},next_event_{},sequence_{2};
+  std::optional<Quote> book_;
+  Clock clock_{};
+  Request query_{};
+  bool querying_{},complete_{};
+  std::vector<Row> rows_;
+  const std::size_t max_rows_;
+
+  bool logged_in() const {
+    return stage_==Stage::Synchronizing || stage_==Stage::Ready || stage_==Stage::ReadOnly;
+  }
+  bool fail() {
+    stage_=Stage::Frozen;
+    read_only_=true;
+    book_.reset();
+    subscribed_=querying_=complete_=false;
+    return false;
+  }
+  Outcome isolate() {
+    fail();
+    return Outcome::Frozen;
+  }
+  bool page_valid(Page p) const {
+    return logged_in() && querying_ && p.request==query_ && !p.error;
+  }
+  Outcome apply(const Slot& slot,offline::Update update,Id execution={}) {
+    switch (update.result) {
+      case offline::Result::Frozen: return isolate();
+      case offline::Result::Duplicate: return Outcome::Duplicate;
+      case offline::Result::Pending: return Outcome::Pending;
+      case offline::Result::Emit: break;
+    }
+    if (sequence_==UINT64_MAX || next_event_==UINT64_MAX) return isolate();
+    const auto& s=slot.request;
+    applying_=true;
+    const bool ok=sink_.apply({s.ticket,binding_.scope,update.fact,s.reference,
+                               slot.accepted.system,execution,slot.accepted.server,s.offset});
+    applying_=false;
+    if (!ok || stage_!=Stage::Ready) return isolate();
+    ++sequence_;
+    ++next_event_;
+    return Outcome::Applied;
+  }
+public:
+  OfflineGatewayV1(Binding binding,IReportSink& sink,std::size_t orders,std::size_t rows)
+      :binding_(std::move(binding)),sink_(sink),slots_(std::make_unique<Slot[]>(orders)),
+       capacity_(orders),tickets_(orders),plans_(orders),reservations_(orders),cancels_(orders),
+       references_(orders),systems_(orders),executions_(orders*32),max_rows_(rows) {
+    rows_.reserve(rows);
+  }
+  OfflineGatewayV1(const OfflineGatewayV1&)=delete;
+  OfflineGatewayV1& operator=(const OfflineGatewayV1&)=delete;
+  const Protocol& protocol() const { return protocol_; }
+  const Binding& binding() const override { return binding_; }
+  Stage stage() const override { return stage_; }
+
+  bool connect(U connection) override {
+    if (stage_!=Stage::Offline || connection<=connection_ || !binding_.valid() ||
+        binding_.vendor!=Protocol::vendor || !capacity_ || !max_rows_) return false;
+    connection_=connection;
+    protocol_=Protocol{};
+    verified_instrument_=false;
+    query_={};
+    stage_=Stage::Connecting;
+    return true;
+  }
+  bool login(U connection,const typename Protocol::Login& response) {
+    if (stage_!=Stage::Connecting || connection_!=connection ||
+        !protocol_.login(binding_,response)) return fail();
+    stage_=read_only_ ? Stage::ReadOnly : Stage::Synchronizing;
+    return true;
+  }
+  bool activate(const Permit& grant) override {
+    if (stage_!=Stage::Synchronizing || halted_ || querying_ || !grant.exclusive || grant.scope!=binding_.scope ||
+        grant.connection!=connection_ || !grant.segment || !grant.first_event) return false;
+    segment_=grant.segment;
+    next_event_=grant.first_event;
+    stage_=Stage::Ready;
+    return true;
+  }
+  void disconnect() override {
+    // Old evidence is retained. A re-login after activation never renews
+    // a previous grant; only read-only observation can resume here.
+    read_only_|=stage_==Stage::Ready || stage_==Stage::Frozen || used_!=0;
+    stage_=Stage::Offline;
+    subscribed_=querying_=complete_=false;
+    book_.reset();
+  }
+
+  bool subscribe() override {
+    if (!logged_in() || subscribed_ || !protocol_.subscription(binding_,true)) return false;
+    subscribed_=true;
+    return true;
+  }
+  bool unsubscribe() override {
+    if (!logged_in() || !subscribed_ || !protocol_.subscription(binding_,false)) return false;
+    subscribed_=false;
+    book_.reset();
+    return true;
+  }
+  const Quote* latest() const override { return book_ ? &*book_ : nullptr; }
+  bool depth(Clock c,const typename Protocol::Depth& native) {
+    if (!logged_in() || !subscribed_) return false;
+    if (c.connection!=connection_) return fail();
+    const auto b=protocol_.decode(binding_,native);
+    if (!b || !b->bid_lots || !b->ask_lots || !c.sequence ||
+        c.sequence!=clock_.sequence+1 || !c.exchange_ns || c.exchange_ns>c.receive_ns ||
+        c.exchange_ns<clock_.exchange_ns || c.receive_ns<clock_.receive_ns) return fail();
+    auto bid=ticks(binding_,b->bid),ask=ticks(binding_,b->ask);
+    if (!bid || !ask || *bid>=*ask) return fail();
+    const auto& s=binding_.scope;
+    book_=Quote{{s.tenant_id,s.feed_id,s.feed_partition,s.feed_epoch},c.sequence,
+                s.venue_id,s.instrument_id,c.exchange_ns,c.receive_ns,binding_.day(),
+                *bid,*ask,b->bid_lots,b->ask_lots};
+    clock_=c;
+    return true;
+  }
+
+  bool instrument_ready() const {
+    return logged_in() && verified_instrument_ && !halted_ &&
+           !(querying_ && query_.kind==Query::Instrument);
+  }
+  bool query(Request r) override {
+    if (!logged_in() || querying_ || r.connection!=connection_ || r.id<=query_.id ||
+        r.id>INT32_MAX || r.kind>Query::Trade || !protocol_.request(binding_,r.kind)) return false;
+    query_=r;
+    rows_.clear();
+    complete_=false;
+    querying_=true;
+    return true;
+  }
+  bool end(Page p) {
+    if (!page_valid(p) || !p.last) return fail();
+    if (query_.kind==Query::Instrument) {
+      if (rows_.size()!=1) return fail();
+      verified_instrument_=true;
+    }
+    querying_=false;
+    complete_=true;
+    return true;
+  }
+  template<class T> bool page(Page p,const T* value) {
+    if (!page_valid(p)) return fail();
+    if (!value) return end(p);
+    const auto decoded=[&] {
+      if constexpr (requires { protocol_.decode_query(binding_,*value); })
+        return protocol_.decode_query(binding_,*value);
+      else return protocol_.decode(binding_,*value);
+    }();
+    if (!decoded || rows_.size()==max_rows_) return fail();
+    Row row=*decoded;
+    if (row.index()!=static_cast<std::size_t>(query_.kind)) return fail();
+    if (const auto* i=std::get_if<Instrument>(&row)) {
+      if (!rows_.empty() || i->tick!=binding_.reference.instrument.price_tick ||
+          i->multiplier!=binding_.reference.instrument.contract_multiplier) return fail();
+      halted_|=!i->tradable;
+    }
+    rows_.push_back(row);
+    return !p.last || end(p);
+  }
+  std::optional<std::span<const Row>> rows(Request r) const override {
+    if (!complete_ || !logged_in() || r!=query_) return {};
+    return std::span<const Row>(rows_);
+  }
+
+  bool submit(const Submit& s) override {
+    const auto& f=s.command;
+    // Existing owner authorizes speculative opens only. Native close
+    // mappings cannot turn an opening reservation into a closing order.
+    if (stage_!=Stage::Ready || applying_ || halted_ ||
+        (querying_ && query_.kind==Query::Instrument) || s.offset!=Offset::Open ||
+        !s.reference || s.ticket.segment!=segment_ || s.ticket.order!=f.plan.order_id ||
+        used_==capacity_) return false;
+    if (s.reference.view().size()>50 || tickets_.find({s.ticket.order}) ||
+        references_.find(key<7>(s.reference.view())) || plans_.find({f.plan.plan_id}) ||
+        reservations_.find({f.plan.reservation_id})) return false;
+    auto& slot=slots_[used_];
+    if (!slot.begin(binding_.scope,f,decimal(binding_.reference.instrument.price_tick)) ||
+        !protocol_.insert(binding_,s) || !tickets_.insert({s.ticket.order},used_) ||
+        !references_.insert(key<7>(s.reference.view()),used_) ||
+        !plans_.insert({f.plan.plan_id},used_) ||
+        !reservations_.insert({f.plan.reservation_id},used_)) return fail();
+    slot.request=s;
+    ++used_;
+    return true;
+  }
+  bool cancel(const Cancel& c) override {
+    if (stage_!=Stage::Ready || applying_) return false;
+    auto index=tickets_.find({c.ticket.order});
+    if (!index || c.ticket.segment!=segment_ || cancels_.find({c.command.event_id})) return false;
+    auto& slot=slots_[*index];
+    if (!slot.request_cancel(c.command)) return false;
+    return (protocol_.withdraw(binding_,c,slot.accepted) &&
+            cancels_.insert({c.command.event_id},*index)) || fail();
+  }
+  Outcome order(U connection,const typename Protocol::NativeOrder& native) {
+    if (stage_!=Stage::Ready || applying_ || connection!=connection_) return isolate();
+    auto r=protocol_.decode(binding_,native);
+    if (!r || !r->reference || r->reference.view().size()>50 || r->system.view().size()>20)
+      return isolate();
+    auto index=references_.find(key<7>(r->reference.view()));
+    if (!index) return isolate();
+    if (r->system) {
+      auto k=key<3>(r->system.view(),r->server);
+      const auto previous=systems_.find(k);
+      if (previous ? *previous!=*index : !systems_.insert(k,*index)) return isolate();
+    }
+    auto& slot=slots_[*index];
+    return apply(slot,slot.observe(*r,{sequence_,next_event_}));
+  }
+  Outcome trade(U connection,const typename Protocol::NativeTrade& native) {
+    if (stage_!=Stage::Ready || applying_ || connection!=connection_) return isolate();
+    auto r=protocol_.decode(binding_,native);
+    if (!r || !r->system || !r->execution || r->system.view().size()>20 ||
+        r->execution.view().size()>20) return isolate();
+    const auto index=systems_.find(key<3>(r->system.view(),r->server));
+    if (!index) return isolate();
+    auto& slot=slots_[*index];
+    if ((r->reference && slot.request.reference!=r->reference) ||
+        r->side!=slot.request.command.plan.side || r->offset!=slot.request.offset)
+      return isolate();
+    const auto k=key<3>(r->execution.view());
+    const auto previous=executions_.find(k);
+    if (previous ? *previous!=*index : !executions_.insert(k,*index)) return isolate();
+    return apply(slot,slot.fill_ticks(r->system.view(),r->execution.view(),r->lots,
+                 r->price_ticks,{sequence_,next_event_}),r->execution);
+  }
+};
+}

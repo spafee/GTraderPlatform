@@ -197,8 +197,28 @@ target_link_libraries(gtrader_counter_recovery_sim PUBLIC gtrader_memory_sidecar
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_counter_recovery_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
+# Header-only offline gateways are usable by simulation consumers even
+# without tests. Never link a vendor API or load credentials.
+foreach(sdk IN ITEMS CTP TAP)
+  set(GTRADER_${sdk}_INCLUDE "" CACHE PATH "Directory containing ${sdk} data headers")
+  if(GTRADER_${sdk}_INCLUDE)
+    add_library(gtrader_${sdk}_counter_sim INTERFACE)
+    target_link_libraries(gtrader_${sdk}_counter_sim INTERFACE gtrader_memory_business_sim)
+    target_include_directories(gtrader_${sdk}_counter_sim SYSTEM INTERFACE "${GTRADER_${sdk}_INCLUDE}")
+    if(BUILD_TESTING)
+      set(target gtrader_${sdk}_offline_test)
+      add_executable(${target} tests/counter_sdk_v1_test.cpp)
+      target_compile_definitions(${target} PRIVATE TEST_${sdk})
+      target_link_libraries(${target} PRIVATE gtrader_${sdk}_counter_sim)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      endif()
+      add_test(NAME ${sdk}_offline COMMAND ${target})
+    endif()
+  endif()
+endforeach()
 if(BUILD_TESTING)
-  foreach(item IN ITEMS rolling_accounts memory_parallel memory_depth continuous_trading memory_business_group memory_business_trace async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
+  foreach(item IN ITEMS offline_order unified_counter rolling_accounts memory_parallel memory_depth continuous_trading memory_business_group memory_business_trace async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity system_config)
@@ -210,7 +230,7 @@ if(BUILD_TESTING)
       target_compile_definitions(gtrader_${item}_v1_test PRIVATE
         GTRADER_SYSTEM_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config/system.conf")
     endif()
-    if(item MATCHES "^(rolling_accounts|memory_parallel|memory_depth|continuous_trading|memory_business_group|memory_business_trace)$")
+    if(item MATCHES "^(unified_counter|rolling_accounts|memory_parallel|memory_depth|continuous_trading|memory_business_group|memory_business_trace)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_business_sim)
     elseif(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)

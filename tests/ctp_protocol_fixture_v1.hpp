@@ -1,0 +1,226 @@
+#pragma once
+#include <gtrader/execution_projection/ctp_protocol_v1.hpp>
+#include <cassert>
+#include <cstdlib>
+#include <utility>
+
+namespace gtrader::execution_projection::counter {
+struct CtpFixture {
+  using Protocol=CtpProtocol;
+  static Binding binding() {
+    return {Vendor::Ctp,{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
+      {{1,1,"CNY",2},{2,1,"Asia/Shanghai"},{1,10,300,1},
+       {7,99,1,1,2,{2,1},{1,0},{100,0}}},
+      Id("9999"),Id("user"),Id("invest"),Id("cash"),Id("SHFE"),Id("rb"),Id("rb2501"),{}};
+  }
+  static void set(auto& field,Text value) {
+    if (!value.empty() && !offline::put(field,value)) std::abort();
+  }
+  static void contract(auto& r) {
+    set(r.ExchangeID,"SHFE");
+    set(r.InstrumentID,"rb2501");
+  }
+  static void account(auto& r) {
+    contract(r);
+    set(r.TradingDay,"20241128");
+    set(r.BrokerID,"9999");
+    set(r.InvestorID,"invest");
+  }
+  static Protocol::Login login() {
+    Protocol::Login l{};
+    auto identity=[](auto& r) {
+      set(r.BrokerID,"9999");
+      set(r.UserID,"user");
+    };
+    identity(l.authentication);
+    identity(l.market);
+    identity(l.trader);
+    set(l.authentication.AppID,"simulator");
+    l.authentication.AppType=THOST_FTDC_APP_TYPE_Investor;
+    set(l.market.TradingDay,"20241128");
+    set(l.trader.TradingDay,"20241128");
+    set(l.trader.MaxOrderRef,"0");
+    l.trader.FrontID=3;
+    l.trader.SessionID=4;
+    auto& s=l.settlement;
+    set(s.BrokerID,"9999");
+    set(s.InvestorID,"invest");
+    set(s.AccountID,"cash");
+    set(s.CurrencyID,"CNY");
+    set(s.ConfirmDate,"20241128");
+    set(s.ConfirmTime,"08:59:01");
+    return l;
+  }
+  static Protocol::Depth depth() {
+    Protocol::Depth r{};
+    contract(r);
+    set(r.TradingDay,"20241128");
+    set(r.ActionDay,"20241128");
+    set(r.UpdateTime,"09:30:00");
+    r.BidPrice1=19.6;
+    r.AskPrice1=19.8;
+    r.BidVolume1=2;
+    r.AskVolume1=4;
+    return r;
+  }
+  static Protocol::NativeOrder order(Text ref,Text sys,State state,U filled) {
+    Protocol::NativeOrder r{};
+    account(r);
+    set(r.AccountID,"cash");
+    set(r.CurrencyID,"CNY");
+    set(r.OrderRef,ref);
+    set(r.OrderSysID,sys);
+    r.FrontID=3;
+    r.SessionID=4;
+    r.Direction=THOST_FTDC_D_Buy;
+    r.CombOffsetFlag[0]=THOST_FTDC_OF_Open;
+    r.CombHedgeFlag[0]=THOST_FTDC_HF_Speculation;
+    r.OrderPriceType=THOST_FTDC_OPT_LimitPrice;
+    r.TimeCondition=THOST_FTDC_TC_GFD;
+    r.VolumeCondition=THOST_FTDC_VC_AV;
+    r.ContingentCondition=THOST_FTDC_CC_Immediately;
+    r.LimitPrice=20;
+    r.VolumeTotalOriginal=4;
+    r.VolumeTraded=static_cast<int>(filled);
+    r.VolumeTotal=4-r.VolumeTraded;
+    r.OrderSubmitStatus=THOST_FTDC_OSS_Accepted;
+    switch (state) {
+      case State::Pending:
+        r.OrderSubmitStatus=THOST_FTDC_OSS_InsertSubmitted;
+        r.OrderStatus=THOST_FTDC_OST_Unknown;
+        break;
+      case State::Working: r.OrderStatus=THOST_FTDC_OST_NoTradeQueueing; break;
+      case State::Partial: r.OrderStatus=THOST_FTDC_OST_PartTradedQueueing; break;
+      case State::Filled: r.OrderStatus=THOST_FTDC_OST_AllTraded; break;
+      case State::Cancelled: r.OrderStatus=THOST_FTDC_OST_Canceled; break;
+      case State::Rejected:
+        r.OrderSubmitStatus=THOST_FTDC_OSS_InsertRejected;
+        r.OrderStatus=THOST_FTDC_OST_Canceled;
+        break;
+      case State::CancelPending:
+        r.OrderSubmitStatus=THOST_FTDC_OSS_CancelSubmitted;
+        r.OrderStatus=filled ? THOST_FTDC_OST_PartTradedQueueing : THOST_FTDC_OST_NoTradeQueueing;
+        break;
+      default: r.OrderStatus=THOST_FTDC_OST_Unknown; break;
+    }
+    return r;
+  }
+  static Protocol::NativeTrade trade(Text ref,Text sys,Text id,U lots) {
+    Protocol::NativeTrade r{};
+    account(r);
+    set(r.OrderRef,ref);
+    set(r.OrderSysID,sys);
+    set(r.TradeID,id);
+    r.Direction=THOST_FTDC_D_Buy;
+    r.OffsetFlag=THOST_FTDC_OF_Open;
+    r.HedgeFlag=THOST_FTDC_HF_Speculation;
+    r.TradeType=THOST_FTDC_TRDT_Common;
+    r.Volume=static_cast<int>(lots);
+    r.Price=19.8;
+    return r;
+  }
+  static Protocol::NativePosition position() {
+    Protocol::NativePosition r{};
+    account(r);
+    r.PosiDirection=THOST_FTDC_PD_Long;
+    r.HedgeFlag=THOST_FTDC_HF_Speculation;
+    r.PositionDate=THOST_FTDC_PSD_Today;
+    r.Position=r.TodayPosition=1;
+    return r;
+  }
+  static Protocol::NativeFunds funds() {
+    Protocol::NativeFunds r{};
+    set(r.BrokerID,"9999");
+    set(r.AccountID,"cash");
+    set(r.TradingDay,"20241128");
+    set(r.CurrencyID,"CNY");
+    r.BizType=THOST_FTDC_BZTP_Future;
+    r.Balance=1000;
+    r.Available=900;
+    r.CurrMargin=100;
+    return r;
+  }
+  static Protocol::NativeInstrument instrument() {
+    Protocol::NativeInstrument r{};
+    contract(r);
+    set(r.ProductID,"rb");
+    r.ProductClass=THOST_FTDC_PC_Futures;
+    r.IsTrading=1;
+    r.PriceTick=0.2;
+    r.VolumeMultiple=100;
+    r.PositionDateType=THOST_FTDC_PDT_UseHistory;
+    return r;
+  }
+  static void check_insert(const Protocol& p,Offset offset) {
+    auto& x=p.input;
+    assert(offline::read(x.BrokerID)=="9999" && offline::read(x.InvestorID)=="invest" &&
+           offline::read(x.AccountID)=="cash" && offline::read(x.ExchangeID)=="SHFE" &&
+           offline::read(x.InstrumentID)=="rb2501" && x.VolumeTotalOriginal==4 &&
+           x.Direction==THOST_FTDC_D_Buy && x.LimitPrice==20 && x.OrderPriceType==THOST_FTDC_OPT_LimitPrice &&
+           x.CombHedgeFlag[0]==THOST_FTDC_HF_Speculation);
+    switch (offset) {
+      case Offset::Open: assert(x.CombOffsetFlag[0]==THOST_FTDC_OF_Open); break;
+      case Offset::Close: assert(x.CombOffsetFlag[0]==THOST_FTDC_OF_Close); break;
+      case Offset::CloseToday: assert(x.CombOffsetFlag[0]==THOST_FTDC_OF_CloseToday); break;
+      case Offset::CloseYesterday: assert(x.CombOffsetFlag[0]==THOST_FTDC_OF_CloseYesterday); break;
+      default: std::abort();
+    }
+  }
+  static void check_cancel(const Protocol& p,Text sys) {
+    assert(p.action.OrderActionRef>0 && p.action.FrontID==3 && p.action.SessionID==4 &&
+           offline::read(p.action.OrderSysID)==sys && p.action.ActionFlag==THOST_FTDC_AF_Delete);
+  }
+  static void check_protocol() {
+    Protocol p;
+    auto b=binding();
+    auto l=login();
+    l.auth_error.ErrorID=1;
+    assert(!p.login(b,l));
+    l=login();
+    ++l.market.TradingDay[7];
+    assert(!p.login(b,l));
+    l=login();
+    set(l.settlement.AccountID,"invest");
+    assert(!p.login(b,l));
+    l=login();
+    set(l.trader.MaxOrderRef,"bad");
+    assert(!p.login(b,l));
+    set(l.trader.MaxOrderRef,"000011");
+    assert(p.login(b,l));
+    assert(p.request(b,Query::Funds));
+    auto q=std::get<CThostFtdcQryTradingAccountField>(p.query_request);
+    assert(offline::read(q.AccountID)=="cash" && offline::read(q.InvestorID)=="invest" &&
+           offline::read(q.CurrencyID)=="CNY" && q.BizType==THOST_FTDC_BZTP_Future);
+    auto f=funds();
+    set(f.AccountID,"invest");
+    assert(!p.decode(b,f));
+    auto pos=position();
+    pos.HedgeFlag=THOST_FTDC_HF_Hedge;
+    assert(!p.decode(b,pos));
+    auto ord=order("11"," 001",State::Working,0);
+    ++ord.SessionID;
+    assert(!p.decode(b,ord));
+    ord=order("11"," 001",State::Working,0);
+    ord.OrderSubmitStatus=THOST_FTDC_OSS_CancelRejected;
+    assert(!p.decode(b,ord));
+    auto t=trade("11"," 001","0001",1);
+    t.OffsetFlag=THOST_FTDC_OF_ForceOff;
+    assert(!p.decode(b,t));
+    Submit s{{1,3},{0,MemoryRouteKindV1::Submit,{1,2,1,10,3,1,4,7,99,4,5,Side::Buy,100,31},
+                   1,0,1,0,0,4},Id("11"),Offset::Open};
+    assert(!p.insert(b,s));
+    s.reference=Id("12");
+    s.offset=Offset::Net;
+    assert(!p.insert(b,s));
+    // Only exercise native encoding, never grant close authority.
+    for (auto [offset,ref] : {std::pair{Offset::Close,"12"}, {Offset::CloseToday,"13"},
+                              {Offset::CloseYesterday,"14"}}) {
+      s.reference=Id(ref);
+      s.offset=offset;
+      assert(p.insert(b,s));
+      check_insert(p,offset);
+      assert(!p.insert(b,s));
+    }
+  }
+};
+}

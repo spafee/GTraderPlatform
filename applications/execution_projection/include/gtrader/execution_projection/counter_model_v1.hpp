@@ -1,0 +1,169 @@
+#pragma once
+
+#include <gtrader/execution_projection/memory_route_fact_v1.hpp>
+#include <gtrader/strategy_sim/in_memory_quote_evaluator_v1.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <optional>
+#include <string_view>
+#include <variant>
+
+namespace gtrader::execution_projection::counter {
+using U=std::uint64_t;
+using Side=contracts::Side;
+using Scope=MemoryScopeV1;
+using Fact=MemoryRouteFactV1;
+using Quote=strategy_sim::NormalizedTopOfBookV1;
+using Text=std::string_view;
+using Amount=std::int64_t; // Signed minor units of the bound currency.
+
+enum class Vendor { Ctp,Tap };
+enum class Offset { Unknown,Open,Close,CloseToday,CloseYesterday,Net };
+enum class Stage { Offline,Connecting,Synchronizing,Ready,ReadOnly,Frozen };
+enum class State { Unknown,Pending,Working,Partial,Filled,Cancelled,Rejected,CancelPending };
+enum class Query { Instrument,Funds,Position,Order,Trade };
+enum class Direction { Long,Short };
+enum class Outcome { Applied,Duplicate,Pending,Frozen };
+
+// Fixed, owning bytes. Keep leading blanks and zeros. Never truncate an ID.
+class Id {
+  std::array<char,81> data{};
+public:
+  Id()=default;
+  explicit Id(Text value) {
+    if (value.size()<data.size() && value.find('\0')==Text::npos)
+      std::copy(value.begin(),value.end(),data.begin());
+  }
+  Text view() const { return {data.data(),std::size_t(std::find(data.begin(),data.end(),0)-data.begin())}; }
+  explicit operator bool() const { return data[0]!=0; }
+  bool operator==(const Id&) const=default;
+};
+
+// Strings and reference data are owned once at cold binding, never per order.
+// One binding represents one account, instrument, source and trading day.
+struct Binding {
+  Vendor vendor{};
+  Scope scope{};
+  contracts::MarketReferenceV1 reference;
+  Id broker,user,investor,cash_account,exchange,product,contract,currency_group;
+  contracts::TradingDayV1 day() const {
+    const auto& c=reference.calendar;
+    return {c.id,c.revision,static_cast<std::uint32_t>(scope.trading_day)};
+  }
+  bool valid() const {
+    const auto& s=scope;
+    const auto& b=reference.book;
+    const auto& i=reference.instrument;
+    return reference.valid() && s.trading_day<=99991231 && day().valid() &&
+      s.tenant_id==b.tenant_id && s.account_id==b.account_id && s.book_id==b.book_id &&
+      s.venue_id==i.venue_id && s.instrument_id==i.instrument_id && s.venue_session_id &&
+      s.producer_id && s.partition_key && s.epoch && s.feed_id && s.feed_partition &&
+      s.feed_epoch && user && investor && cash_account && exchange && product && contract &&
+      ((vendor==Vendor::Ctp && broker) || (vendor==Vendor::Tap && currency_group));
+  }
+};
+
+// No rounding of off-grid prices or silent substitution for absent balances.
+inline double decimal(contracts::DecimalV1 d) {
+  double scale=1;
+  for (unsigned i=0;i<d.scale;++i) scale*=10;
+  return double(d.coefficient)/scale;
+}
+inline std::optional<Amount> integral(double units,double bound) {
+  if (!std::isfinite(units) || std::abs(units)>bound ||
+      std::abs(units-std::round(units))>0.000001) return {};
+  return std::llround(units);
+}
+inline std::optional<Amount> ticks(const Binding& b,double price) {
+  if (!(price>0)) return {};
+  auto n=integral(price/decimal(b.reference.instrument.price_tick),1e9);
+  return n && *n>0 ? n : std::nullopt;
+}
+inline std::optional<Amount> money(const Binding& b,double value) {
+  double scale=1;
+  for (unsigned i=0;i<b.reference.currency.minor_units;++i) scale*=10;
+  return integral(value*scale,9007199254740991.);
+}
+
+// The caller pins the generation and independently supplies the synthetic
+// authorization. Login or a successful query never confers send authority.
+struct Permit {
+  Scope scope{};
+  U segment{},connection{},first_event{};
+  bool exclusive{};
+};
+struct Ticket {
+  U segment{},order{};
+  bool operator==(const Ticket&) const=default;
+};
+struct Submit {
+  Ticket ticket{};
+  Fact command{};
+  Id reference;
+  Offset offset{};
+};
+struct Cancel {
+  Ticket ticket{};
+  Fact command{};
+};
+struct Report {
+  Ticket ticket{};
+  Scope scope{};
+  Fact fact{};
+  Id reference,system,execution;
+  char server{};
+  Offset offset{};
+};
+struct Book { double bid{},ask{}; U bid_lots{},ask_lots{}; };
+struct Clock {
+  U connection{},sequence{},exchange_ns{},receive_ns{};
+};
+struct Instrument {
+  contracts::DecimalV1 tick{},multiplier{};
+  bool tradable{};
+  char native_close_mode{};
+};
+struct Funds {
+  Id currency,group;
+  Amount balance{},available{};
+  std::optional<Amount> equity,margin,frozen_margin,frozen_cash,frozen_fee,frozen_total,commission;
+};
+struct Position {
+  Direction direction{};
+  U lots{};
+  std::optional<U> today,prior_at_open,long_frozen,short_frozen;
+  Id detail;
+  char native_date{};
+};
+struct Order {
+  Id reference,system;
+  char server{};
+  Side side{};
+  Offset offset{};
+  State state{};
+  Amount limit_ticks{};
+  U lots{},filled{};
+  int front{},session{};
+  char native_state{},native_submit{};
+};
+struct Trade {
+  Id reference,system,execution;
+  char server{};
+  Side side{};
+  Offset offset{};
+  Amount price_ticks{};
+  U lots{};
+};
+using Row=std::variant<Instrument,Funds,Position,Order,Trade>;
+struct Request {
+  Query kind{};
+  U connection{},id{};
+  bool operator==(const Request&) const=default;
+};
+struct Page {
+  Request request{};
+  bool last{};
+  int error{};
+};
+}
