@@ -25,6 +25,7 @@ var accessSchema string
 var usernamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,31}$`)
 
 var accessRequires = map[string]string{
+	"risk.read": "trades.read", "risk.write": "risk.read", "risk.liquidate": "risk.read", "platform.run": "monitor.read",
 	"mandates.read": "accounts.read", "rates.read": "accounts.read", "mandates.write": "mandates.read", "rates.write": "rates.read",
 	"accounts.write": "accounts.read", "accounts.export": "accounts.read", "trades.read": "accounts.read",
 	"funds.read": "accounts.read", "funds.write": "funds.read", "funds.export": "funds.read",
@@ -174,6 +175,9 @@ func (in *accessChange) validate(kind string) string {
 		if hasUser || hasScope || !accessName(in.Name) || len(in.Permissions) == 0 ||
 			!uniqueValid(in.Permissions, func(s string) bool { return slices.Contains(accessPermissions, s) }) {
 			return "请核对角色名称和权限列表"
+		}
+		if slices.Contains(in.Permissions, "risk.read") && !slices.Contains(in.Permissions, "funds.read") {
+			return "风险查询需要资金查询权限"
 		}
 		for _, p := range in.Permissions {
 			if dep, ok := accessRequires[p]; ok && !slices.Contains(in.Permissions, dep) {

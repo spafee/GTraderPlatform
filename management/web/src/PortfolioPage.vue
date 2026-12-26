@@ -104,6 +104,12 @@ const title = computed(() =>
     >
     <template v-else>
       <RouterLink
+        v-if="page === 'risk' && session.can('risk.read')"
+        class="btn primary"
+        to="/risk-control"
+        >查看风险处置</RouterLink
+      >
+      <RouterLink
         class="btn"
         v-if="stats && session.can('funds.read')"
         :to="{ name: 'ledger', query: { group: group || undefined, currency: 'CNY' } }"

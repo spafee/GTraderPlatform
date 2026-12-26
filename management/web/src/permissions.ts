@@ -6,7 +6,8 @@ export function permitted(user: User | null, permission: string): boolean {
   if (!user) return false
   if (user.role === 'admin') return true
   if (permission === 'admin') return false
-  if (permission === 'audit.read' && !user.allAccounts) return false
+  if (['audit.read', 'monitor.read', 'platform.run'].includes(permission) && !user.allAccounts)
+    return false
   return user.permissions.includes(permission)
 }
 

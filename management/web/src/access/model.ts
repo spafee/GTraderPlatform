@@ -44,6 +44,10 @@ export const grants: Record<string, string> = {
   'accounts.write': '维护账户',
   'accounts.export': '导出账户',
   'trades.read': '查询交易',
+  'risk.read': '查询风险处置',
+  'risk.write': '申请风险处置',
+  'risk.liquidate': '强平申请与复核',
+  'platform.run': '启动平台离线演练',
   'mandates.read': '查询交易权限',
   'mandates.write': '申请交易权限',
   'rates.read': '查询保证金与手续费',
@@ -110,6 +114,10 @@ const requiredRead: Record<string, string> = {
   'accounts.write': 'accounts.read',
   'accounts.export': 'accounts.read',
   'trades.read': 'accounts.read',
+  'risk.read': 'trades.read',
+  'risk.write': 'risk.read',
+  'risk.liquidate': 'risk.read',
+  'platform.run': 'monitor.read',
   'mandates.read': 'accounts.read',
   'mandates.write': 'mandates.read',
   'rates.read': 'accounts.read',
@@ -125,6 +133,8 @@ const requiredRead: Record<string, string> = {
 }
 export function permissionError(permissions: string[], restricted: boolean) {
   if (!permissions.length) return '请至少勾选一项权限'
+  if (permissions.includes('risk.read') && !permissions.includes('funds.read'))
+    return '查询风险处置需要查询资金权限'
   if (restricted && permissions.includes('audit.read'))
     return '操作日志包含全局数据。仅限绑定全部交易账户的用户组。'
   for (const permission of permissions) {

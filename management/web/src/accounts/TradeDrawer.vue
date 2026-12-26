@@ -31,6 +31,12 @@ const names: Record<string, string> = {
 const { data, error, refresh } = useRead<TradeSlice>(
   computed(() => '/api/trades?account=' + encodeURIComponent(props.account.id)),
 )
+function related(item?: Record<string, string>) {
+  const query = { account: props.account.id, source: 'simulation', day: '2026-12-25' }
+  if (!item) return { ...query, kind: tab.value, contract: 'IF2701' }
+  if (tab.value === 'positions') return { ...query, kind: 'details', contract: item.contract }
+  return { ...query, kind: 'events', order: tab.value === 'orders' ? item.id : item.orderId }
+}
 </script>
 <template>
   <el-drawer
@@ -42,8 +48,21 @@ const { data, error, refresh } = useRead<TradeSlice>(
   >
     <h2>{{ account.name }} · {{ account.id }}</h2>
     <p class="muted">
-      仅展示 CFFEX · IF2701 模拟样本，数量单位为手。持仓由样本成交汇总，不代表全账户持仓或资金对账结果。
+      仅展示 2026-12-25 管理端合成的 CFFEX · IF2701
+      样本，数量单位为手。持仓由样本成交汇总，不代表全账户持仓或资金对账结果。
     </p>
+    <div class="toolbar">
+      <RouterLink class="link" :to="{ path: '/trading', query: related() }">查看关联交易</RouterLink>
+      <RouterLink
+        class="link"
+        :to="{
+          path: '/trading',
+          query: { account: account.id, source: 'platform', kind: tab, day: '2026-12-25' },
+        }"
+        >查询离线平台</RouterLink
+      >
+      <button v-if="data && !error" type="button" class="link" @click="refresh">刷新样本</button>
+    </div>
     <div v-if="error" role="alert">{{ error }} <button class="link" @click="refresh">重试</button></div>
     <template v-else-if="data?.account === account.id">
       <div class="toolbar">
@@ -61,18 +80,30 @@ const { data, error, refresh } = useRead<TradeSlice>(
         <table class="num">
           <thead>
             <tr>
+              <th>关联</th>
               <th v-for="k in columns[tab]" :key="k">{{ names[k] }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in data[tab]" :key="item.id || item.contract">
+              <td>
+                <RouterLink class="link" :to="{ path: '/trading', query: related(item) }">{{
+                  tab === 'positions' ? '持仓明细' : '委托追踪'
+                }}</RouterLink>
+              </td>
               <td v-for="k in columns[tab]" :key="k">{{ item[k] ?? '—' }}</td>
             </tr>
           </tbody>
         </table>
       </div>
       <div v-if="!data[tab].length" class="loading">本账户无该类交易样本</div>
-      <p class="muted">样本截止 {{ timestamp(data.asOf) }} 北京时间</p>
+      <p class="muted">
+        {{
+          data.asOf && data.orders.length
+            ? '样本截止 ' + timestamp(data.asOf) + ' 北京时间'
+            : '样本截止不可用'
+        }}
+      </p>
     </template>
     <p v-else role="status">加载交易样本…</p>
   </el-drawer>

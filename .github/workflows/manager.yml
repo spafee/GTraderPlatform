@@ -16,7 +16,7 @@ permissions:
 jobs:
   manager:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17
@@ -53,6 +53,11 @@ jobs:
           TEST_DATABASE_URL: postgres://manager:ephemeral-test-only@127.0.0.1:5432/manager_test?sslmode=disable
           MANAGER_BROWSER_TESTS: '1'
         run: |
+          cmake -S ../platform -B "$RUNNER_TEMP/manager-core" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/manager-core" --target manager_offline_source --parallel 2
+          export MANAGER_TEST_SOURCE="$RUNNER_TEMP/manager-core/manager_offline_source"
+          export MANAGER_TEST_BRIDGE="$RUNNER_TEMP/manager-bridge"
+          go build -o "$MANAGER_TEST_BRIDGE" ./cmd/offline-bridge
           go mod verify
           go vet ./...
           go test -v -race -count=1 ./...

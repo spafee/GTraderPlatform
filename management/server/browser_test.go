@@ -19,6 +19,10 @@ func TestBrowser(t *testing.T) {
 	if os.Getenv("TEST_DATABASE_URL") == "" {
 		t.Fatal("browser testing requires TEST_DATABASE_URL")
 	}
+	fixtureFlag := ""
+	if useOfflineFixture(t) {
+		fixtureFlag = "1"
+	}
 	db := testDB(t)
 	gin.SetMode(gin.TestMode)
 	auth, err := newSessions(db, testPassword("admin"), testPassword("viewer"))
@@ -37,7 +41,9 @@ func TestBrowser(t *testing.T) {
 	}
 	cmd := exec.Command("npm", args...)
 	cmd.Dir = "../web"
-	cmd.Env = append(os.Environ(), "TEST_DATABASE_URL=", "DATABASE_URL=", "MANAGER_ADMIN_PASSWORD=", "MANAGER_VIEWER_PASSWORD=", "MANAGER_E2E_URL="+server.URL)
+	cmd.Env = append(os.Environ(),
+		"MANAGER_TEST_SOURCE="+fixtureFlag, "MANAGER_TEST_BRIDGE=", "MANAGER_BRIDGE_SOCKET=",
+		"TEST_DATABASE_URL=", "DATABASE_URL=", "MANAGER_ADMIN_PASSWORD=", "MANAGER_VIEWER_PASSWORD=", "MANAGER_E2E_URL="+server.URL)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

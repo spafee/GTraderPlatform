@@ -30,7 +30,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -80,7 +80,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 			switch {
 			case strings.HasPrefix(path, "/api/funds/"), strings.HasPrefix(path, "/api/reconcile/"):
 				limit = 256 << 10
-			case path == "/api/accounts/batch", strings.HasPrefix(path, "/api/mandates"), strings.HasPrefix(path, "/api/rates"):
+			case strings.HasPrefix(path, "/api/risk/"), strings.HasPrefix(path, "/api/trading/"), path == "/api/accounts/batch", strings.HasPrefix(path, "/api/mandates"), strings.HasPrefix(path, "/api/rates"):
 				limit = 128 << 10
 			case path == "/api/ops/:kind/import/preview", path == "/api/ops/:kind/import/apply":
 				limit = 4 << 20
@@ -90,6 +90,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	})
 	api.POST("/login", auth.login)
 	secured := api.Group("", auth.authenticate)
+	secured.GET("/live", auth.live)
 	secured.GET("/me", func(c *gin.Context) { c.JSON(200, actor(c)) })
 	secured.POST("/logout", auth.logout)
 	registerAccess(secured, auth)
@@ -100,6 +101,9 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerFunds(secured, db)
 	registerLedger(secured, a)
 	registerReconcile(secured, db)
+	registerTrading(secured, db)
+	registerRisk(secured, db)
+	registerPlatform(secured, a)
 	secured.GET("/accounts", require("accounts.read"), a.list)
 	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
 	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)
