@@ -93,8 +93,9 @@ private:
   int last_id_{};
   static Id identifier(std::int64_t n) {
     if (n<=0) return {};
-    char buf[21];
-    auto end=std::to_chars(buf,buf+sizeof(buf),n);
+    char buf[21]{};
+    const auto end=std::to_chars(buf,buf+sizeof(buf),n);
+    if (end.ec!=std::errc{}) return {};
     return Id(Text(buf,end.ptr-buf));
   }
   template<class T=int>
