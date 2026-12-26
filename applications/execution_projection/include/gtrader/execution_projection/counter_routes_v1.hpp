@@ -241,14 +241,19 @@ public:
   class Retirement final {
     friend class CounterRoutesV1;
     std::unique_ptr<Owner::Retirement> ticket_;
-    std::unique_ptr<Segment> retired_;
-    U generation_{};
+    std::vector<std::unique_ptr<Segment>> retired_;
+    U first_{};
   public:
     // Cold worker. Destroy the ticket on that worker after publication.
     bool prepare(const MemorySettlementDeliveryV1& receipt,
                  std::span<const RollingAccountsV1::Mark> marks) {
       const auto* item=&receipt;
-      return ticket_ && Owner::prepare_retirement(*ticket_,{&item,1},marks);
+      return prepare({&item,1},marks);
+    }
+    bool prepare(std::span<const MemorySettlementDeliveryV1* const> items,
+                 std::span<const RollingAccountsV1::Mark> marks) {
+      return ticket_ && items.size()==retired_.size() &&
+          Owner::prepare_retirement(*ticket_,items,marks);
     }
   };
   std::size_t retained() const { return segments_.size(); }
@@ -256,29 +261,42 @@ public:
     // The optional native audit stream has no settlement checkpoint format.
     // Never emit an unreplayable balance transition into that stream.
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
-        capture_ || !active_ || segments_.front()->pinned ||
-        segments_.front()->config.group.generation!=generation) return {};
-    auto r=std::make_unique<Retirement>();
-    r->generation_=generation;
-    r->ticket_=owner_->capture_retirement(generation);
-    if (!r->ticket_) return {};
-    return r;
+        capture_ || !active_) return {};
+    // If a late fill follows a successor fill the owner requires one
+    // contiguous prefix and merges its fills by global execution order.
+    for (std::size_t i=0;i<active_;++i) {
+      if (segments_[i]->pinned) return {};
+      if (segments_[i]->config.group.generation!=generation) continue;
+      auto r=std::make_unique<Retirement>();
+      r->first_=segments_.front()->config.group.generation;
+      r->retired_.resize(i+1);
+      r->ticket_=owner_->capture_retirement(generation);
+      if (!r->ticket_) return {};
+      return r;
+    }
+    return {};
   }
   bool publish_retirement(Retirement& r) {
+    const auto count=r.retired_.size();
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
-        !active_ || !r.ticket_ || r.retired_ || segments_.front()->pinned ||
-        segments_.front()->leases.use_count()!=1 ||
-        std::ranges::any_of(segments_.front()->adapters,[](const auto& adapter){
-          return adapter && !adapter->settled_route();
-        }) ||
-        segments_.front()->config.group.generation!=r.generation_ ||
+        !count || count>active_ || !r.ticket_ || r.retired_.front() ||
+        segments_.front()->config.group.generation!=r.first_ ||
         std::ranges::any_of(stops_,[](const auto& x){return x.second!=0;}) ||
-        std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;}) ||
-        !owner_->publish_retirement(*r.ticket_)) return false;
-    segments_.front()->gate.bound=false;
-    r.retired_=std::move(segments_.front());
-    segments_.erase(segments_.begin());
-    --active_;
+        std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;})) return false;
+    for (std::size_t i=0;i<count;++i) {
+      const auto& s=*segments_[i];
+      if (s.pinned || s.leases.use_count()!=1 ||
+          std::ranges::any_of(s.adapters,[](const auto& adapter){
+            return adapter && !adapter->settled_route();
+          })) return false;
+    }
+    if (!owner_->publish_retirement(*r.ticket_)) return false;
+    for (std::size_t i=0;i<count;++i) {
+      segments_[i]->gate.bound=false;
+      r.retired_[i]=std::move(segments_[i]);
+    }
+    segments_.erase(segments_.begin(),segments_.begin()+count);
+    active_-=count;
     return true;
   }
   class Prepared final {

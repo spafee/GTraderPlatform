@@ -448,6 +448,7 @@ int main(int argc,char** argv) try {
     Path path;
     ~Cleanup() { std::error_code error; std::filesystem::remove_all(path,error); }
   } cleanup{tmp};
+  if (mixed && !full) MixedLoad(false).interleaved(cleanup.path);
   if (mixed) return MixedLoad(full).run(cleanup.path,full,enforce) ? 0 : 1;
   return Workload(full,amendments).run(cleanup.path,full,enforce) ? 0 : 1;
 } catch (const std::exception& error) {

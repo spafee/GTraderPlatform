@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <gtrader/execution_projection/offline_gateway_v1.hpp>
 #include <gtrader/execution_projection/counter_evidence_v1.hpp>
@@ -114,15 +115,26 @@ public:
 
 // A new internal segment does not establish that a native client or
 // front/session pair has changed. Retain its numeric high-water mark
-// across every attached strategy and segment. No allocation on activation.
+// across every attached strategy and segment. Growth is confined to cold
+// activation after exhausting the initial namespace reserve. Map nodes keep
+// every pointer stable, including on a return to a prior native session.
 class CounterNativeNumbersV1 final {
   runtime::FixedIndexV1<4> sessions_;
   std::vector<U> last_;
+  std::map<std::array<U,4>,U> extra_;
 public:
   explicit CounterNativeNumbersV1(std::size_t capacity):sessions_(capacity),last_(capacity) {}
   U* bind(const std::array<U,4>& session,U observed) {
     auto slot=sessions_.find(session);
     if (!slot) {
+      if (sessions_.size()==last_.size()) {
+        if (runtime::HotPathIoScopeV1::active()) return nullptr;
+        try {
+          auto& last=extra_[session];
+          last=std::max(last,observed);
+          return &last;
+        } catch (const std::bad_alloc&) { return nullptr; }
+      }
       slot=sessions_.size();
       if (!sessions_.insert(session,*slot)) return nullptr;
     }
@@ -491,6 +503,25 @@ public:
         e.lots=lots_;
         emit(e,now);
       }
+    }
+    return step;
+  }
+  // Only local, never transmitted reservations. The optional legacy
+  // notification stream cannot encode withdrawal and remains fail-closed.
+  Step withdraw_unsent(Ticket t,U now) {
+    if (capture_ || !bound() || !owns(t) || gateway_.submitted(t)) return Step::Refused;
+    const auto slot=positions_->order_index_.find({t.segment,t.order});
+    auto& o=positions_->orders_[*slot];
+    if (o.ack || o.filled || !positions_->change(o,0,o.lots,true)) return Step::Refused;
+    const auto step=owner_->withdraw({t.segment,t.order},now);
+    if (step==Step::Withdrawn) {
+      if (!positions_->change(o,0,o.lots)) {
+        gateway_.fail();
+        check_account();
+        return Step::Isolated;
+      }
+      unreserved_+=o.lots;
+      positions_->booked_-=o.lots;
     }
     return step;
   }
