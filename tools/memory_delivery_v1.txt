@@ -17,6 +17,7 @@ applications/execution_projection/include/gtrader/execution_projection/counter_n
 applications/execution_projection/include/gtrader/execution_projection/counter_parent_allocation_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_position_risk_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_recovery_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/counter_routes_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_strategy_directory_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/cqg_protocol_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/fenced_counter_v1.hpp
@@ -102,6 +103,9 @@ tests/counter_parent_allocation_v1_test.cpp
 tests/counter_parent_resume_v1_test.cpp
 tests/counter_position_risk_v1_test.cpp
 tests/counter_recovery_v1_test.cpp
+tests/counter_rotation_v1_test.cpp
+tests/counter_routes_fixture_v1.hpp
+tests/counter_routes_v1_test.cpp
 tests/counter_scenario_v1.hpp
 tests/counter_strategy_directory_v1_test.cpp
 tests/counter_strategy_takeover_v1_test.py

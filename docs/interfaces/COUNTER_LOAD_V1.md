@@ -1,0 +1,44 @@
+# 统一柜台离线联合负载
+
+[测试驱动](../../tests/counter_routes_load_v1.cpp)对应 [#482](https://github.com/spafee/GTraderPlatform/issues/482)。一个 `CounterRoutesV1` 持有多路适配器，共用一个 `ContinuousTradingV1`。只读本地合成数据，使用内存接单和异步归档。无需账号、网络或厂商动态库。
+
+| 构建 | 联合覆盖 | 小样 | 完整负载 |
+|---|---|---|---|
+| 默认 | IBKR 两个独立模拟账户、CQG、FIX，共 3 种协议、4 路 | 每路 32 笔，共 128 笔 | 每路 50,000 笔 |
+| CTP 与 TAP 头文件均可用 | IBKR、CQG、FIX、CTP、境外易盛 TAP，共 5 种协议、5 路 | 每路 32 笔，共 160 笔 | 每路 40,000 笔 |
+
+## 构建与运行
+
+从仓库根目录执行。默认构建使用 IBKR 的本地 TWS 数据模型、CQG 离线协议和 FIX 4.4 报文。保留 `BUILD_TESTING=ON` 和 `GTRADER_MEMORY_SIM_ONLY=OFF`。
+
+```sh
+cmake -S . -B build-routes -DCMAKE_BUILD_TYPE=Release
+cmake --build build-routes --target gtrader_counter_routes_load_v1 --parallel 1
+ctest --test-dir build-routes -R '^counter_routes_load_v1$' --no-tests=error --output-on-failure
+```
+
+五柜台使用已获授权的本地 CTP、TAP 数据头文件目录。两者同时配置后，CMake 给该目标定义 `GTRADER_COUNTER_ALL_NATIVE`。缺少任一目录时只计三种协议。五路运行日志应包含 `counter_protocols=5 routes=5` 和五个柜台各自的输出。
+
+```sh
+cmake -S . -B build-routes-five -DCMAKE_BUILD_TYPE=Release \
+  -DGTRADER_CTP_INCLUDE="${CTP_INCLUDE_DIR:?}" -DGTRADER_TAP_INCLUDE="${TAP_INCLUDE_DIR:?}"
+cmake --build build-routes-five --target gtrader_counter_routes_load_v1 --parallel 1
+build-routes-five/gtrader_counter_routes_load_v1
+```
+
+下列完整负载命令任选其一。将 `build-routes` 换成 `build-routes-five` 即测五路。第一条仅供 GitHub 托管 Ubuntu Release 正式验收，第二条适用于本地和其他环境，仍核对全部业务结果并打印延迟诊断。完整负载需要数 GiB 内存及临时归档空间，请单独运行。
+
+```sh
+build-routes/gtrader_counter_routes_load_v1 --application-capacity
+build-routes/gtrader_counter_routes_load_v1 --application-capacity --functional-only
+```
+
+## 如何读结果
+
+- 复用[连续应用的独立输入和计时](../../applications/continuous_sim/timing_v2.hpp)。完整负载在一个交易段内配置 500,000 个工作槽，按 250 μs 间隔发布共 200,000 条行情。每路同时在途 4 笔，各买开 4 手。三协议峰值在途 16 笔，五协议为 20 笔。小样只分配相应的在途槽位。
+- A 是独立线程发布行情的时刻，B 在原生行情进入适配器之前，C 在共享内核提交且协议完成委托编码之后，D 在[离线接收端](../../tests/counter_routes_fixture_v1.hpp)核对实际出站委托的引用、方向、价格、数量等字段之后。D 后再处理委托确认和成交，均需成功。每路重复使用相同格式和起点的客户引用，在账户、来源和会话间核对隔离。
+- 全样本 P99 要求 B→C ≤10 μs、A→C ≤50 μs、A→D ≤100 μs。至少一个滑动 1 秒窗口内须接收 4,000 笔或以上，末笔接收须早于第 51 秒。分路另列 P99、P99.9、最大耗时和 B 时刻排在当前委托之后的已发布行情峰值 `input_waiting_peak`。小样不作性能判定。
+- `archive_gap_sampled_max` 是每 128 笔及收尾时采样的发布与确认行数差的最大值。要求写入无失败，最终积压为零。`planned_owner_bytes` 是内核规划字节，`live_peak_rss_bytes` 和 `peak_rss_bytes` 分别是回演前和结束时进程累计峰值，包含适配器及测试数据。
+- 每单留下行情、提交、确认、成交四条业务记录。核对持仓、冻结、按手收取的模拟手续费和保证金后，复制已完成的归档并释放本次模拟交易内核，再从副本回演。逐笔核对订单、来源序号、成交身份、成交价量和全局成交顺序，逐户重算资金。仅在这些检查完成后输出 `replay=matched`。
+
+联合负载覆盖单段的买开与全成路径，结算检查止于有效成交行和资金。共享额度、撤余、更正、跨段与日切见各自功能测试。原有满池、千账户高在途和 [ADR 0043 多段连续应用](../architecture/ADR-0043-CONTINUOUS-APPLICATION.md) 的验收结果各自记录。离线接收不证明厂商 SDK、网络链路或真实柜台受理。

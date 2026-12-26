@@ -14,10 +14,12 @@ namespace gtrader::execution_projection::counter {
 // class cannot generate a submission, a cancellation or a fresh permit.
 class CounterPositionRiskV1 final {
 public:
+  friend class CounterRoutesV1;
   enum class CloseRule { Explicit, YesterdayFirst, TodayFirst };
   struct Initial {
     U long_today{},long_yesterday{},short_today{},short_yesterday{};
     CloseRule close_rule{CloseRule::Explicit};
+    bool operator==(const Initial&) const=default;
   };
   struct Buckets {
     U today{},yesterday{},frozen_today{},frozen_yesterday{},pending_open{};
@@ -205,6 +207,10 @@ public:
   CounterPositionRiskV1& operator=(const CounterPositionRiskV1&)=delete;
 
   bool matches(const Binding& b) const { return same_source(b) && authorized(b.scope); }
+  bool owns(const Scope& s,Ticket t) const {
+    const auto i=order_index_.find({t.segment,t.order});
+    return i && orders_[*i].scope==s && orders_[*i].issuer==t.issuer;
+  }
   bool frozen() const { return frozen_; }
   const Buckets& position(Direction d) const { return book_.at(std::size_t(d)); }
 

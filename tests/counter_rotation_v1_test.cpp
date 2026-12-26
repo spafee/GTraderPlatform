@@ -1,0 +1,108 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "in_memory_execution_fixture.hpp"
+#include "cqg_protocol_fixture_v1.hpp"
+#include "ibkr_protocol_fixture_v1.hpp"
+#include <gtrader/execution_projection/counter_routes_v1.hpp>
+#include <cstdlib>
+using namespace gtrader::execution_projection;
+using namespace gtrader::execution_projection::counter;
+using Step=BusinessStepV1;
+using F=CqgFixture;
+using Owner=ContinuousTradingV1;
+using Routes=CounterRoutesV1;
+using Adapter=ContinuousCounterV1<CqgProtocol>;
+
+static void ready(Adapter& a,const BusinessGroupConfigV1& c,std::size_t index,U first) {
+  auto login=F::login();
+  const auto& scope=c.partitions[index].scope;
+  login.day=scope.trading_day;
+  assert(a.connect(11) && a.login(11,login));
+  Request r{Query::Instrument,11,1};
+  auto inst=F::instrument();
+  assert(a.query(r) && a.page({r,true,0},&inst));
+  Permit p{scope,c.group.generation,11,first,true};
+  if (index) {
+    auto clash=p;
+    clash.first_event=705;
+    assert(!a.activate(clash));
+  }
+  assert(a.activate(p) && a.subscribe());
+}
+static Step quote(Adapter& a,U seq,U now,Ticket& t) {
+  return a.depth({11,seq,now-2,now-1},F::depth(),now,now,t);
+}
+static void exercise(const std::filesystem::path& root) {
+  auto b=F::binding();
+  auto strategy=gtrader::test::MemoryFixture{}.strategy;
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,strategy,b.reference,902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=2;
+  c.partitions.push_back(p);
+  ++p.order; ++p.plan; ++p.reservation;
+  ++p.scope.partition_key;
+  p.scope.feed_partition=p.strategy.source.partition=4;
+  p.strategy.intent_id_base=300;
+  c.partitions.push_back(p); c.active_slots=4;
+  const MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,p.reference.currency,90000,100,2};
+  std::array<Routes::Route,2> routes{{{b,4,8},{b,4,8}}};
+  routes[1].binding.scope=p.scope;
+  auto start=[&](const auto& r) {
+    return Routes::start(c,{c.group,20241128,1,90},{3,1ULL<<30,18,100},{&terms,1},root/"1",r);
+  };
+  auto bad=routes;
+  bad[1].initial.long_today=1;
+  assert(!start(bad));
+  bad=routes;
+  bad[0].binding.scope=p.scope;
+  assert(!start(bad));
+  auto group=start(routes);
+  assert(group && !group->attach<IbkrProtocol>(0) && !group->attach<CqgProtocol>(2));
+  auto* a=group->attach<CqgProtocol>(0);
+  auto* z=group->attach<CqgProtocol>(1);
+  assert(a && z && !group->attach<CqgProtocol>(0) && &a->positions()==&z->positions());
+  ready(*a,c,0,701); ready(*z,c,1,801);
+  Ticket t{},u{},v{};
+  assert(quote(*a,1,105,t)==Step::Reserved && a->submit(t,Id("000001"),106)==Step::Submitted);
+  assert(quote(*z,1,107,u)==Step::Reserved && z->submit(t,Id("000002"),108)==Step::Refused);
+  assert(a->submit({u.segment,u.order,t.issuer},Id("000002"),108)==Step::Refused);
+  assert(z->submit(u,Id("000001"),108)==Step::Refused);
+  assert(z->submit(u,Id("000002"),108)==Step::Submitted);
+  assert(quote(*a,2,109,v)==Step::Observed && !v.order);
+  assert(group->owner().exposure(10)->held==8 && a->positions().position(Direction::Long).pending_open==8);
+  assert(a->order(11,F::order("000001","1001",State::Working,0),110)==Outcome::Applied);
+  assert(a->trade(11,F::trade("000001","1001","000123",2),111)==Outcome::Applied);
+  assert(z->order(11,F::order("000002","1002",State::Working,0),112)==Outcome::Applied);
+  assert(z->cancel(t,800,113)==Step::Refused);
+  auto next=Owner::successor(c,20241129).value();
+  assert(group->arm(next,{next.group,20241129,2,120},root/"2"));
+  auto* fresh=group->attach<CqgProtocol>(0,next.group.generation);
+  assert(fresh);
+  ready(*fresh,next,0,701);
+  assert(quote(*fresh,1,118,v)==Step::Refused && !group->advance(119));
+  assert(quote(*z,2,120,v)==Step::Refused && group->advance(120));
+  const auto& gross=fresh->positions().position(Direction::Long);
+  assert(gross.yesterday==2 && gross.today==0 && gross.pending_open==6);
+  assert(fresh->cancel(t,900,121)==Step::Refused && a->cancel(t,900,121)==Step::CancelRequested);
+  assert(a->trade(11,F::trade("000001","1001","000124",2),122)==Outcome::Applied);
+  assert(gross.yesterday==4 && gross.pending_open==4);
+  assert(z->trade(11,F::trade("000002","1002","000125",4),123)==Outcome::Applied);
+  assert(gross.yesterday==8 && !gross.pending_open);
+  assert(quote(*fresh,1,125,v)==Step::Reserved && v.segment==next.group.generation && v.order!=t.order);
+  assert(fresh->submit(v,Id("000001"),126)==Step::Submitted);
+  assert(fresh->order(11,F::order("000001","1001",State::Working,0),127)==Outcome::Applied);
+  assert(fresh->trade(11,F::trade("000001","1001","000123",1),128)==Outcome::Applied);
+  assert(gross.yesterday==8 && gross.today==1 && gross.pending_open==3);
+  a->disconnect();
+  assert(!a->activate({b.scope,7,11,701,true}) && a->cancel(t,901,130)==Step::Refused);
+  const auto cash=group->owner().exposure(10);
+  assert(cash && cash->filled==9 && cash->held==3 && cash->commission==18);
+  assert(group->owner().position(10,7,99)==9);
+}
+int main() {
+  char tmp[]="/tmp/counter-rotation-XXXXXX";
+  assert(mkdtemp(tmp));
+  exercise(tmp);
+  std::filesystem::remove_all(tmp);
+}
