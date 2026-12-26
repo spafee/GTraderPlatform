@@ -176,6 +176,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
     include/gtrader/runtime/async_archive_worker_v1.hpp
+    include/gtrader/runtime/service_thread_v1.hpp
     include/gtrader/runtime/owner_archive_v1.hpp
     include/gtrader/runtime/replay_source_v1.hpp
     include/gtrader/runtime/replay_snapshot_v1.hpp
@@ -383,6 +384,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              in_memory_partition_scheduler_v1
                              trading_application_host_v1
                              trading_application_host_group_v1
+                             service_thread_v1
                              bounded_spsc_queue_v1
                              fixed_index_v1
                              single_producer_admission_v1

@@ -9,6 +9,8 @@
 #include <fstream>
 #include <semaphore>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <csignal>
 
 namespace {
 using namespace gtrader::execution_projection::counter;
@@ -254,6 +256,75 @@ void invalid(const Path& path,bool regression) {
   assert(first.ordinal==2 && first.field==(regression ? "owner_ns" : "payload"));
 }
 
+// Crash a separate writer process without a destructor or final seal.
+// The pipe belongs to the independent observer, never to the archive.
+struct Interrupt {
+  int phase;
+  unsigned writes{},syncs{};
+  std::binary_semaphore reached{0},hold{0};
+  void stop() {
+    reached.release();
+    assert(hold.try_acquire_for(20s));
+  }
+  static ssize_t write(void* context,int fd,const std::uint8_t* data,std::size_t n) noexcept {
+    auto& x=*static_cast<Interrupt*>(context);
+    if (++x.writes==2 && !x.phase) {
+      assert(n>9 && ::write(fd,data,9)==9);
+      x.stop();
+    }
+    return ::write(fd,data,n);
+  }
+  static int sync(void* context,int fd) noexcept {
+    auto& x=*static_cast<Interrupt*>(context);
+    if (++x.syncs==2) {
+      if (x.phase==2) assert(::fsync(fd)==0);
+      x.stop();
+    }
+    return ::fsync(fd);
+  }
+};
+
+void crash(const Path& file,int phase) {
+  int pins[2];
+  assert(::pipe(pins)==0);
+  const auto pid=::fork();
+  assert(pid>=0);
+  if (!pid) {
+    ::close(pins[0]);
+    ::alarm(25);
+    Interrupt fault{phase};
+    CounterJournalV1 journal(manifest,2,file,{&fault,Interrupt::write,Interrupt::sync});
+    assert(journal.append(notice('A'),view,1));
+    while (!journal.progress().confirmed) std::this_thread::yield();
+    assert(journal.append(notice('B'),view,2));
+    assert(fault.reached.try_acquire_for(10s));
+    assert(journal.append(notice('C'),view,3) && journal.append(notice('D'),view,4));
+    assert(!journal.append(notice('E'),view,5));
+    const auto x=journal.exposure().value();
+    const U state[]{x.confirmed,x.verified,x.uncertain->first,x.uncertain->last,
+                    x.queued->first,x.queued->last,x.rejected->first,x.rejected->last};
+    assert(::write(pins[1],state,sizeof(state))==ssize_t(sizeof(state)));
+    ::kill(::getpid(),SIGKILL);
+    ::_exit(1);
+  }
+  ::close(pins[1]);
+  int status{};
+  assert(::waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  std::array<U,8> bounds;
+  assert(::read(pins[0],bounds.data(),sizeof(bounds))==ssize_t(sizeof(bounds)));
+  ::close(pins[0]);
+  assert((bounds==std::array<U,8>{1,0,2,2,3,4,5,5}));
+  const auto observed=verified_file_cut_v1(file).value();
+  // A full second frame may be readable even before sync. Never treat
+  // a checksum of surviving bytes as independent confirmation of the cut.
+  ReplaySealV1 attempted{manifest,{manifest.scope,5,5},observed};
+  assert(!Source::load(file,attempted,Codec{}));
+  attempted.cut.first_loss=0;
+  assert(!Source::load(file,attempted,Codec{}));
+  const auto length=observed.length;
+  assert(length && (phase ? length%2==0 : length>9));
+}
+
 void wrong_thread(const Path& path) {
   CounterJournalV1 journal(manifest,2,path);
   assert(journal.append(notice('A'),view,12));
@@ -270,6 +341,12 @@ int main() {
   assert(mkdtemp(tmp));
   const Path root(tmp);
   codec();
+  for (int phase=0;phase<3;++phase) crash(root/("crash"+std::to_string(phase)),phase);
+  assert(std::filesystem::file_size(root/"crash1")==std::filesystem::file_size(root/"crash2"));
+  assert(std::filesystem::file_size(root/"crash0")==std::filesystem::file_size(root/"crash1")/2+9);
+  using Worker=AsyncArchiveWorkerV1;
+  assert(!ArchiveExposureV1::observe({manifest.scope,3,2},{Worker::State::Running,2,0},0));
+  assert(!ArchiveExposureV1::observe({manifest.scope,3,0},{Worker::State::Drained,2,2},0));
   burst(root/"burst",false);
   burst(root/"uncertain",true);
   slow(root/"slow",false);

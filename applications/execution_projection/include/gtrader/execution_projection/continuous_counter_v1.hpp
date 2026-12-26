@@ -652,6 +652,9 @@ public:
     disconnect();
     return Step::Isolated;
   }
+  void warm_amend_writer() noexcept {
+    if (gateway_.amendments_) gateway_.amendments_->warm_writer();
+  }
   std::optional<WorkingTerms> working(Ticket t) const override {
     auto n=gateway_.tickets_.find({t.order});
     if (!owns(t) || !n) return {};

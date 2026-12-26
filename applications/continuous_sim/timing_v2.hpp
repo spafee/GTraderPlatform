@@ -20,6 +20,12 @@ inline void relax_cpu() {
 
 // A bounded published prefix. A timed run uses a single independent producer
 // even during changes of day, account settlement and segment retirement.
+constexpr bool latency_pass(U bc,U ac,U ad) {
+  return bc<=10000 && ac<=50000 && ad<=100000;
+}
+static_assert(latency_pass(10000,50000,100000) && !latency_pass(10001,10001,10001) &&
+              !latency_pass(1,50001,50001) && !latency_pass(1,1,100001));
+
 class QuoteFeed {
   struct Sample { U a{},b{},c{},d{}; };
   std::vector<Quote> ticks_;
@@ -65,7 +71,7 @@ public:
     m.b=b;m.c=c;m.d=d;
     return m.a;
   }
-  bool validate(bool enforce,const Scenario& s) {
+  bool validate(bool enforce,const Scenario& s,bool per_binding=false) {
     thread_.join();
     const auto count=samples_.size();
     require(count==200000 && published_==count,"incomplete workload");
@@ -102,6 +108,8 @@ public:
     std::cout<<"application_core_over_10us_by_phase_50us=";
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<slow[i]<<"/"<<total[i];
     std::cout<<'\n';
+    require(s.routes() && !(count%s.routes()),"incomplete routing cycle");
+    bool routes_ok=true;
     std::vector<U> per(count/s.routes());
     for (U k=0;k<s.routes();++k) {
       auto tail=[&](auto split) {
@@ -109,17 +117,23 @@ public:
         std::sort(per.begin(),per.end());
         return per[per.size()*99/100];
       };
+      const U bc=tail([](Sample m){return m.c-m.b;});
+      const U ac=tail([](Sample m){return m.c-m.a;});
+      const U ad=tail([](Sample m){return m.d-m.a;});
+      const bool ok=latency_pass(bc,ac,ad);
+      routes_ok&=ok;
       std::cout<<"application_route="<<k<<" n="<<per.size()
-               <<" BC_ns="<<tail([](Sample m){return m.c-m.b;})
-               <<" AC_ns="<<tail([](Sample m){return m.c-m.a;})
-               <<" AD_ns="<<tail([](Sample m){return m.d-m.a;})<<'\n';
+               <<" BC_ns="<<bc<<" AC_ns="<<ac<<" AD_ns="<<ad
+               <<" route_performance="<<(ok?"passed":"missed")<<'\n';
     }
+    if (per_binding) std::cout<<"binding_count="<<s.routes()
+        <<" binding_gate="<<(routes_ok?"passed":"missed")<<'\n';
     for (U i=0;i<count;++i) distribution[i]=samples_[i].a-start_-i*s.interval_us*1000;
     std::sort(distribution.begin(),distribution.end());
     std::cout<<"application_wakeup_p99_ns="<<distribution[count*99/100]
              <<" max_ns="<<distribution.back()<<'\n';
     const auto duration=samples_.back().d-start_;
-    const bool passed=core<=10000 && order<=50000 && counter<=100000 &&
+    const bool passed=latency_pass(core,order,counter) && (!per_binding || routes_ok) &&
                       peak>=4000 && duration<51000000000ULL;
     std::cout<<"application_orders="<<count<<" slots=500000 peak_accepted="<<peak
              <<" accepted_ns="<<duration<<" application_functional=passed performance="

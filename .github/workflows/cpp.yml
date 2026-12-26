@@ -307,11 +307,12 @@ jobs:
         id: counters
         run: |
           ctest --test-dir build -V --no-tests=error \
-            -R '^(counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(contention|shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
+            -R '^(counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(retention|contention|shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
       - name: Measure the five offline counter protocols with independent input
         run: |
-          set -o pipefail
+          set -euo pipefail
           build/gtrader_counter_routes_load_v1 --application-capacity | tee "$RUNNER_TEMP/counter-results"
+          grep -Fx 'binding_count=5 binding_gate=passed' "$RUNNER_TEMP/counter-results"
           grep -F 'counter_protocols=5 routes=5 samples=200000 slots=500000' "$RUNNER_TEMP/counter-results"
       - name: Measure atomic amendments on the five offline counters
         if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
@@ -321,6 +322,7 @@ jobs:
           build/gtrader_counter_routes_load_v1 --amend --application-capacity | tee "$results"
           grep -Fx 'amend_protocols=5 routes=5 samples=200000 slots=500000 confirmed=200000 fills=200000 price_only=100000 price_and_quantity=100000 held_lots=100000 filled_lots=700000' "$results"
           grep -F 'replay=matched enforce_performance=1' "$results"
+          grep -Fx 'binding_count=5 binding_gate=passed' "$results"
           grep -F 'application_functional=passed performance=passed enforce_performance=1' "$results"
           for vendor in IBKR CQG FIX CTP TAP; do
             grep -F "vendor=$vendor stage=AD n=40000 " "$results"
@@ -342,6 +344,9 @@ jobs:
               echo "repeat=$round workload=$mode"
               results="$RUNNER_TEMP/$mode-$round"
               "$program" "${args[@]}" --application-capacity | tee "$results" || result=1
+              bindings=5
+              if [[ "$mode" == contention ]]; then bindings=16; fi
+              grep -qxF "binding_count=$bindings binding_gate=passed" "$results" || result=1
               grep -qF 'application_orders=200000 slots=500000' "$results" || result=1
               grep -qF 'application_functional=passed performance=passed enforce_performance=1' "$results" || result=1
               if [[ "$mode" == normal ]]; then
@@ -367,7 +372,11 @@ jobs:
           build/gtrader_counter_routes_load_v1 --mixed --application-capacity | tee "$results"
           grep -F 'native_replay=matched' "$results"
           grep -F 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$results"
+          grep -Fx 'binding_count=5 binding_gate=passed' "$results"
           grep -F 'application_functional=passed performance=passed enforce_performance=1' "$results"
       - name: Exercise shared account and instrument contention at high outstanding depth
         if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
-        run: build/gtrader_counter_contention_v1_test --application-capacity
+        run: |
+          set -euo pipefail
+          build/gtrader_counter_contention_v1_test --application-capacity | tee "$RUNNER_TEMP/depth-results"
+          grep -Fx 'binding_count=16 binding_gate=passed' "$RUNNER_TEMP/depth-results"

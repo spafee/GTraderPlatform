@@ -69,11 +69,10 @@ private:
   runtime::BoundedSpscQueueV1<Record> queue_{queue_capacity};
   U sequence_{},generation_{},day_{};
   Observation latest_{};
-  bool finished_{}; // Read by the worker only after stop_ and the final drain.
-  std::atomic<bool> stop_{};
+  bool finished_{}; // Read by the worker only after stop and the final drain.
   bool failed_{}; // Worker-owned until join.
   U written_{};
-  std::thread writer_;
+  runtime::ServiceThreadV1 writer_;
 
   void send(Payload data,U generation,U day) noexcept {
     if (queue_.try_emplace(Record{++sequence_,generation,day,std::move(data)})!=QueueStatus::Ok)
@@ -262,7 +261,7 @@ private:
     std::filesystem::rename(temp,dir_/"status.json");
   }
 
-  void consume() noexcept try {
+  void consume(const std::atomic<bool>& stop) noexcept try {
     if (queue_.bind_consumer()!=QueueStatus::Ok || !std::filesystem::create_directory(dir_)) {
       failed_=true;
       return;
@@ -276,7 +275,7 @@ private:
     Line line;
     events.open(dir_/"events-0.jsonl");
     for (;;) {
-      const bool done=stop_.load(std::memory_order_acquire);
+      const bool done=stop.load(std::memory_order_acquire);
       auto item=queue_.try_take();
       if (item.status==QueueStatus::Empty) {
         if (done) break;
@@ -312,7 +311,7 @@ private:
     }
     bindings.close();
     events.close();
-    // stop_ release/acquire transfers ownership of the final snapshot.
+    // stop release/acquire transfers ownership of the final snapshot.
     // A full queue cannot hide drops in the final status.
     status(latest_,sequence_+1,timings,finished_ ? "closed" : "aborted");
   } catch (...) { failed_=true; }
@@ -322,7 +321,7 @@ private:
     finished_=success;
     latest_.elapsed_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start_).count();
     latest_.pending=0;
-    stop_.store(true,std::memory_order_release);
+    writer_.request_stop();
     writer_.join();
   }
 
@@ -333,7 +332,7 @@ public:
     if (queue_.bind_producer()!=QueueStatus::Ok) throw std::runtime_error("monitor producer");
     generation_=c.group.generation;
     day_=c.partitions.front().scope.trading_day;
-    writer_=std::thread([this]{ consume(); });
+    writer_.start([this](const auto& stop){ consume(stop); });
     for (const auto& p:c.partitions) {
       const auto& i=p.reference.instrument;
       send(Binding{p.scope.account_id,p.scope.book_id,i.venue_id,i.instrument_id,p.limit,

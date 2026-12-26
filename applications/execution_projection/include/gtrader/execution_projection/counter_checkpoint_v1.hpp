@@ -19,14 +19,16 @@ class CounterCheckpointV1 final {
   using File=runtime::VerifiedFileCutV1;
   using Bytes=std::vector<std::uint8_t>;
 public:
-  struct Budget { U records,checkpoint_bytes; };
+  // Bound the logical live state separately from the historical input.
+  // Includes pending receipt rows. This is not an allocator byte limit.
+  struct Budget { U records,checkpoint_bytes,index_entries=UINT64_MAX; };
   struct Receipt {
     U ordinal{};
     File checkpoint{};
   };
   struct Result {
     Domain::State state;
-    U transitions{};
+    U transitions{},peak_entries{},peak_orders{};
     runtime::ReplayDifferenceV1 difference{};
     bool complete{};
   };
@@ -46,7 +48,7 @@ private:
   struct Invalid {};
   template<bool Read> struct Archive {
     Bytes& bytes;
-    U budget,pos{};
+    U budget,remaining_entries,pos{};
     void require(bool ok) const { if (!ok) throw Invalid{}; }
     U word(U value) {
       require(pos<=budget && budget-pos>=8);
@@ -98,7 +100,8 @@ private:
       } else if constexpr (requires {typename T::key_type;}) {
         if constexpr (Read) {
           auto n=word(0);
-          require(n<=(budget-pos)/8);
+          require(n<=(budget-pos)/8 && n<=remaining_entries);
+          remaining_entries-=n;
           while (n--) {
             typename T::key_type k{};
             one(k);
@@ -110,6 +113,8 @@ private:
             } else x.emplace_hint(x.end(),std::move(k));
           }
         } else {
+          require(x.size()<=remaining_entries);
+          remaining_entries-=x.size();
           word(x.size());
           for (const auto& e:x) one(e);
         }
@@ -207,7 +212,7 @@ private:
                    Budget budget,Receipt& receipt,File suffix) {
     if (path.empty() || path.native().find('\0')!=std::string::npos) return false;
     Bytes bytes;
-    Archive<false>{bytes,budget.checkpoint_bytes}.image(seal,n,state,suffix);
+    Archive<false>{bytes,budget.checkpoint_bytes,budget.index_entries}.image(seal,n,state,suffix);
     Descriptor file{::open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};
     if (file.fd<0 || runtime::journal_commit_bytes_v1(file.fd,bytes)!=
         runtime::JournalCommitStatusV1::Durable) return false;
@@ -229,13 +234,29 @@ private:
     if (!runtime::journal_read_exact_v1(input.fd,0,bytes.data(),bytes.size()) ||
         runtime::journal_crc32_v1(bytes)!=file.crc32 || !input.matches(file) ||
         runtime::verified_file_cut_v1(path)!=file) return false;
-    Archive<true>{bytes,file.length}.image(seal,receipt.ordinal,state,suffix);
+    Archive<true>{bytes,file.length,budget.index_entries}.image(seal,receipt.ordinal,state,suffix);
     return true;
   }
   static Result replay(const Path& log,runtime::ReplayManifestV1 requested,const Seal& seal,
                        Budget budget,U after,U until,Domain::State initial,U preceding=0) {
     Result result;
     Domain domain(requested,std::move(initial));
+    const auto within_budget=[&] {
+      const auto& s=domain.state();
+      U remaining=budget.index_entries;
+      for (const auto count:{s.pending.size(),s.accounts.size(),s.contracts.size(),s.settled.size(),
+           s.routes.size(),s.orders.size(),s.fills.size(),s.commands.size(),s.events.size(),
+           s.actions.size(),s.execution_routes.size(),s.change_events.size(),s.corrections.size(),
+           s.references.size(),s.trades.size(),s.reports.size(),s.unresolved_accounts.size(),
+           s.sources.size(),s.native.size()}) {
+        if (count>remaining) return false;
+        remaining-=count;
+      }
+      result.peak_entries=std::max(result.peak_entries,budget.index_entries-remaining);
+      result.peak_orders=std::max<U>(result.peak_orders,s.orders.size());
+      return true;
+    };
+    if (!within_budget()) return result;
     runtime::ArchiveDiagnosticV1 diagnostic{};
     runtime::ReplayDifferenceV1 first{};
     U now=0;
@@ -248,6 +269,7 @@ private:
       if (row.ordinal<=after || row.ordinal>until) return true;
       now=row.owner_ns;
       if (!domain.apply(e,row.input,clock)) return false;
+      if (!within_budget()) { first={row.ordinal,"index_budget"};return false; }
       const auto field=domain.compare(row.expected);
       if (!field.empty()) { first={row.ordinal,field};return false; }
       ++result.transitions;

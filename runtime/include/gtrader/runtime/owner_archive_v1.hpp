@@ -44,6 +44,31 @@ struct ArchiveDiagnosticV1 {
   std::optional<Range> missing{};
 };
 
+// Compare independent observations from the same owner turn. These are
+// evidence bounds, not a seal. File length cannot upgrade an uncertain row.
+struct ArchiveExposureV1 {
+  using Range=ArchiveDiagnosticV1::Range;
+  std::uint64_t confirmed{},verified{};
+  std::optional<Range> uncertain,queued,rejected;
+  [[nodiscard]] static std::optional<ArchiveExposureV1> observe(
+      ReplayCutV1 cut,AsyncArchiveWorkerV1::Progress writer,std::uint64_t pending) noexcept {
+    using State=AsyncArchiveWorkerV1::State;
+    if (!cut.scope.valid() || cut.first_loss>cut.attempted) return {};
+    const auto accepted=cut.first_loss ? cut.first_loss-1 : cut.attempted;
+    if (pending>accepted || writer.confirmed>accepted-pending ||
+        (writer.state==State::Starting && writer.confirmed) ||
+        (writer.state==State::Drained ?
+          (writer.verified!=writer.confirmed || writer.confirmed!=cut.attempted) :
+          writer.verified!=0)) return {};
+    ArchiveExposureV1 result{writer.confirmed,writer.verified,{},{},{}};
+    const auto taken=accepted-pending;
+    if (writer.confirmed<taken) result.uncertain=Range{writer.confirmed+1,taken};
+    if (pending) result.queued=Range{taken+1,accepted};
+    if (cut.first_loss) result.rejected=Range{cut.first_loss,cut.attempted};
+    return result;
+  }
+};
+
 // Upper bounds only. An empty producer always triggers a short commit.
 // A failed commit leaves the entire submitted range uncertain.
 enum class ArchiveBatchV1 : unsigned { Standard=64, Burst=512 };

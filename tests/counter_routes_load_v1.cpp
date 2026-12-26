@@ -206,7 +206,10 @@ struct Workload {
     // request at A. Do not inspect the request or warm its order before A.
     U now=scenario.start(1)+10*requests.size();
     for (U i=0;i<requests.size();++i) {
-      while (!feed.arrived(i)) relax_cpu();
+      if (!feed.arrived(i)) {
+        std::visit([](auto& lane){lane.gateway->warm_amend_writer();},lanes[i%route_count]);
+        while (!feed.arrived(i)) relax_cpu();
+      }
       {
         runtime::HotPathIoScopeV1 hot;
         auto& m=samples[i];
@@ -430,27 +433,29 @@ struct Workload {
              <<" published="<<published<<" planned_owner_bytes="<<planned
              <<" live_peak_rss_bytes="<<live_rss<<" peak_rss_bytes="<<peak_rss()
              <<" replay=matched enforce_performance="<<enforce<<'\n';
-    return !full || feed.validate(enforce,scenario);
+    return !full || feed.validate(enforce,scenario,true);
   }
 };
 #include "counter_mixed_load_v1.hpp"
 }
 
 int main(int argc,char** argv) try {
+  const bool retention=argc==2 && std::string_view(argv[1])=="--retention";
   const bool amendments=argc>=2 && std::string_view(argv[1])=="--amend";
   const bool mixed=argc>=2 && std::string_view(argv[1])=="--mixed";
-  if (amendments || mixed) { --argc; ++argv; }
+  if (amendments || mixed || retention) { --argc; ++argv; }
   const bool full=argc>=2 && std::string_view(argv[1])=="--application-capacity";
   const char* gate=std::getenv("GTRADER_ENFORCE_PERFORMANCE");
   const bool enforce=full && argc==2 && (!amendments || (gate && std::string_view(gate)=="1"));
   require(argc==1 || (full && argc==2) || (full && argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "usage: gtrader_counter_routes_load_v1 [--amend|--mixed] [--application-capacity [--functional-only]]");
+          "usage: gtrader_counter_routes_load_v1 [--amend|--mixed|--retention] [--application-capacity [--functional-only]]");
   char tmp[]="/tmp/counter-routes-XXXXXX";
   require(mkdtemp(tmp)!=nullptr,"temporary directory");
   struct Cleanup {
     Path path;
     ~Cleanup() { std::error_code error; std::filesystem::remove_all(path,error); }
   } cleanup{tmp};
+  if (retention) return MixedLoad(false,64).run(cleanup.path,false,false) ? 0 : 1;
   if (mixed && !full) MixedLoad(false).interleaved(cleanup.path);
   if (mixed) return MixedLoad(full).run(cleanup.path,full,enforce) ? 0 : 1;
   return Workload(full,amendments).run(cleanup.path,full,enforce) ? 0 : 1;

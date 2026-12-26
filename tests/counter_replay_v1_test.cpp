@@ -605,6 +605,16 @@ void checkpoint(const char* self) {
   auto full=Checkpoint::recover(file,native,seal,budget);
   auto restored=Checkpoint::recover(tail,native,seal,budget,image,&receipt);
   assert(full.complete && restored.complete && full.transitions==through && full.state==restored.state);
+  assert(full.peak_entries && full.peak_orders);
+  auto bounded=budget;
+  bounded.index_entries=full.peak_entries;
+  assert(Checkpoint::recover(file,native,seal,bounded).complete);
+  --bounded.index_entries;
+  auto exceeded=Checkpoint::recover(file,native,seal,bounded);
+  assert(!exceeded.complete && exceeded.difference.field=="index_budget" && exceeded.state.orders.empty());
+  bounded.index_entries=1;
+  assert(!Checkpoint::recover(tail,native,seal,bounded,image,&receipt).complete);
+  assert(!Checkpoint::create(file,native,seal,base,dir/"limit",bounded));
   assert(std::filesystem::file_size(tail)*through==seal.file.length*(through-base));
   std::filesystem::rename(file,dir/"cold");
   const auto& f=seal.file;
