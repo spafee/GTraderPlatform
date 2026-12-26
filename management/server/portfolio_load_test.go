@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"gtrader/manager/internal/marketwire"
 )
 
 // This is the normal HTTP + PostgreSQL + bridge + C++ local-counter path.
@@ -177,6 +179,20 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 			time.Sleep(2800 * time.Millisecond)
 		}
 		tick(controlLane) // roll
+		// Exercise a missing cold response after both quantity revisions.
+		// This is confined to the small fault fixture. Load runs must still
+		// fail on any frozen step, without implicit lookup or retry.
+		var missing map[string]marketwire.Receipt
+		if !stress && idx == 2 {
+			var ids []string
+			ids, missing = losePortfolioReceipts(t, db, keys, clock, calc)
+			tick(settlementLane)
+			if numbers(`SELECT count(*) FROM manager_market_runs WHERE day=$1::date
+              AND data->'steps'->>'settle'='frozen' AND data->'steps'->>'roll'='done'`, dates[idx]) != int64(n) {
+				t.Fatal("frozen settlements must stay frozen until explicitly checked")
+			}
+			operate(&a, "run", "resolve", ids)
+		}
 		tick(settlementLane)
 		t.Setenv("MANAGER_MARKET_SOCKET", control)
 		query := func() map[string]clockRun {
@@ -206,7 +222,19 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 			if r.Steps["settle"] != "done" || r.Steps["roll"] != "done" || r.ActiveDay != dates[idx+1] || r.Statement == nil {
 				t.Fatal(key, "day", idx, r.Steps, r.Detail)
 			}
+			if original, ok := missing[key]; ok {
+				var recorded marketwire.Receipt
+				err := db.QueryRow(ctx, `SELECT response FROM manager_market_intents
+          WHERE run=$1::text::bigint AND step='settle' AND nonce=$2::text::uuid`, r.ID, original.Nonce).Scan(&recorded)
+				if err != nil || original != recorded || !r.At["settle"].Equal(original.At) ||
+					r.Evidence != original.Evidence || r.Actors["resolve.settle"] == "" {
+					t.Fatal("lookup did not confirm the original receipt", key, err)
+				}
+			}
 			ids[i] = r.ID
+		}
+		if len(missing) > 0 {
+			t.Logf("operator lookup confirmed %d original settlement receipts after rollover", len(missing))
 		}
 		operate(&reviewer, "run", "approve", ids)
 		tick(controlLane)
@@ -361,4 +389,36 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		}
 	}
 	t.Logf("confirmed=%d corrected=%d version_entries=%d distinct_settled_fills=%d total_ms=%d", numbers("SELECT count(*) FROM manager_daily_closings"), 2*n, 4*n, settled, time.Since(start).Milliseconds())
+}
+
+// For each private owner execute the original request exactly once, but pass
+// an unknown outcome to the normal confirmation path. Keep the real receipt
+// only in the test observer for checking the operator-initiated lookup.
+func losePortfolioReceipts(t *testing.T, db *pgxpool.Pool, keys []string, clock time.Time, calc string) ([]string, map[string]marketwire.Receipt) {
+	t.Helper()
+	ctx := t.Context()
+	ids := make([]string, len(keys))
+	saved := make(map[string]marketwire.Receipt, len(keys))
+	for i, key := range keys {
+		var cmd marketCommand
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			var e error
+			cmd, e = claimLane(ctx, tx, key, clock, true, settlementLane)
+			return e
+		}); err != nil || cmd.request.Action != "settle" || cmd.request.Lookup || cmd.request.Market != key {
+			t.Fatal("missing original settlement intent", key, err)
+		}
+		res, err := marketwire.Send(ctx, calc, cmd.request)
+		if err != nil || !res.Confirms(cmd.request.Key) {
+			t.Fatal("missing original bridge response", key, err)
+		}
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			return confirmMarket(ctx, tx, cmd, marketwire.Receipt{}, true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = cmd.id
+		saved[key] = res
+	}
+	return ids, saved
 }
