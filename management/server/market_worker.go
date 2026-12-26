@@ -1,0 +1,326 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"gtrader/manager/internal/marketwire"
+)
+
+// Each owner has three pending-day slots and a separate live generation.
+// Control operations are serialized per market, never across owners.
+const pendingMarketDays = 3
+
+type marketCommand struct {
+	id, user string
+	request  marketwire.Request
+}
+
+func runMarketSchedules(ctx context.Context, db *pgxpool.Pool) error {
+	return runMarketsAt(ctx, db, time.Now())
+}
+
+func runMarketsAt(ctx context.Context, db *pgxpool.Pool, now time.Time) error {
+	if os.Getenv("MANAGER_MARKET_SOCKET") == "" {
+		return nil
+	}
+	rows, err := db.Query(ctx, `SELECT market FROM manager_market_versions WHERE state='active' AND (enabled OR scope='daily')
+ UNION SELECT market FROM manager_market_runs WHERE NOT superseded AND NOT closed`)
+	if err != nil {
+		return err
+	}
+	markets, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 8)
+	errs := make([]error, len(markets))
+	for i, m := range markets {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return ctx.Err()
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			errs[i] = tickMarket(ctx, db, m, now)
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (r clockRun) eligible(step string, now time.Time) bool {
+	if !r.ready(step) {
+		return false
+	}
+	switch r.Steps[step] {
+	case "queued":
+		return true
+	case "waiting":
+		due, ok := r.Due[step]
+		return r.mode(step) == "immediate" || r.mode(step) == "timed" && ok && !now.Before(due)
+	}
+	return false
+}
+
+func pendingDays(runs []clockRun) int {
+	n := 0
+	for _, r := range runs {
+		if r.Steps["cutoff"] == "done" && r.Steps["publish"] != "done" {
+			n++
+		}
+	}
+	return n
+}
+
+// Never stall today's switch waiting for a prior review. Settlement and
+// publication must consume the oldest unposted prefix in order.
+type marketCandidate struct {
+	run  clockRun
+	step string
+}
+
+func marketCandidates(runs []clockRun, now time.Time) []marketCandidate {
+	var options []marketCandidate
+	// Querying existing evidence never consumes another slot.
+	for _, r := range runs {
+		for _, step := range marketSteps {
+			if r.Steps[step] == "queued" && r.Actors["resolve."+step] != "" {
+				options = append(options, marketCandidate{r, step})
+			}
+		}
+	}
+	add := func(r clockRun, step string) {
+		if r.eligible(step, now) && r.Actors["resolve."+step] == "" {
+			options = append(options, marketCandidate{r, step})
+		}
+	}
+	for _, r := range runs {
+		add(r, "roll")
+		if pendingDays(runs) < pendingMarketDays {
+			add(r, "cutoff")
+		}
+	}
+	for _, r := range runs {
+		if r.Steps["publish"] == "done" {
+			continue
+		}
+		add(r, "settle")
+		add(r, "publish")
+		break
+	}
+	return options
+}
+
+func (r clockRun) validateDispatch(ctx context.Context, tx pgx.Tx, step, user string) error {
+	if err := checkOperator(ctx, tx, r.Proposer, "settlement.write", "platform.run"); err != nil {
+		return err
+	}
+	if err := checkOperator(ctx, tx, r.PlanReviewer, "review"); err != nil {
+		return err
+	}
+	if user != r.Proposer {
+		if err := checkOperator(ctx, tx, user, "settlement.write", "platform.run"); err != nil {
+			return err
+		}
+	}
+	if step == "publish" {
+		if r.Reviewer == r.Settler || r.Reviewer == r.Proposer || r.Reviewer == user {
+			return rollIssue{403, "需要独立复核"}
+		}
+		if err := checkOperator(ctx, tx, r.Reviewer, "review"); err != nil {
+			return err
+		}
+	}
+	d, err := scheduleDates(ctx, tx, r.Market, r.Day)
+	if err != nil {
+		return err
+	}
+	if r.marketDates != d {
+		return rollIssue{409, "日历或市场时区已变化"}
+	}
+	due, err := scheduleInstants(d, r.Plan)
+	if err != nil {
+		return err
+	}
+	for k, when := range due {
+		if !when.Equal(r.Due[k]) {
+			return rollIssue{409, "计划时间已变化"}
+		}
+	}
+	return nil
+}
+func (r clockRun) update(ctx context.Context, tx pgx.Tx, user, action, reason string, before json.RawMessage) error {
+	if err := r.save(ctx, tx); err != nil {
+		return err
+	}
+	return audit(ctx, tx, user, action, r.target(), reason, before, r)
+}
+
+// The lock protects selection and intent insertion only. No database
+// connection is held while waiting on the external simulator.
+func claimMarket(ctx context.Context, tx pgx.Tx, m string, now time.Time, connected bool) (cmd marketCommand, err error) {
+	if err = scheduleLock(ctx, tx, m); err != nil {
+		return
+	}
+	var issue rollIssue
+	// A gap in tomorrow's calendar must not disable earlier publication.
+	if err = planNextRun(ctx, tx, m); err != nil && !errors.As(err, &issue) {
+		return
+	}
+	rows, e := tx.Query(ctx, `SELECT data FROM manager_market_runs WHERE market=$1 AND NOT superseded AND NOT closed ORDER BY day FOR UPDATE`, m)
+	if e != nil {
+		return cmd, e
+	}
+	runs, e := pgx.CollectRows(rows, pgx.RowTo[clockRun])
+	if e != nil {
+		return cmd, e
+	}
+	for _, r := range runs {
+		if step := r.stepIn("running"); step != "" {
+			var stale bool
+			if e = tx.QueryRow(ctx, `SELECT started_at<clock_timestamp()-interval '30 seconds' FROM manager_market_intents WHERE run=$1::text::bigint AND step=$2`, r.ID, step).Scan(&stale); e != nil || !stale {
+				return cmd, e
+			}
+			before, _ := json.Marshal(r)
+			r.Steps[step] = "frozen"
+			r.Detail = "执行结果未知，仅可查证原回执"
+			return cmd, r.update(ctx, tx, r.Actors[step], "时点执行超时 "+step, r.Detail, before)
+		}
+	}
+	if !connected {
+		return cmd, nil
+	}
+	for _, option := range marketCandidates(runs, now) {
+		chosen, e := claimStep(ctx, tx, option.run, option.step)
+		if e != nil || chosen.id != "" {
+			return chosen, e
+		}
+	}
+	return cmd, nil
+}
+func claimStep(ctx context.Context, tx pgx.Tx, r clockRun, step string) (cmd marketCommand, err error) {
+	var issue rollIssue
+	user := r.Actors[step]
+	if user == "" {
+		user = r.Proposer
+	}
+	before, _ := json.Marshal(r)
+	q := marketwire.Request{Key: marketwire.Key{Market: r.Market, Day: r.Day, Next: r.Next, Version: r.Version, Action: step}}
+	// A previous intent is authoritative even if the original worker died.
+	e := tx.QueryRow(ctx, "SELECT nonce::text FROM manager_market_intents WHERE run=$1::text::bigint AND step=$2", r.ID, step).Scan(&q.Nonce)
+	switch {
+	case e == nil:
+		user = r.Actors["resolve."+step]
+		if user == "" {
+			return cmd, errors.New("intent already claimed")
+		}
+		if e = checkOperator(ctx, tx, user, "settlement.write", "platform.run"); e != nil {
+			if !errors.As(e, &issue) {
+				return cmd, e
+			}
+			r.Steps[step] = "frozen"
+			r.Detail = issue.reason
+			return cmd, r.update(ctx, tx, user, "暂缓查证 "+step, r.Detail, before)
+		}
+		q.Lookup = true
+		_, e = tx.Exec(ctx, "UPDATE manager_market_intents SET started_at=clock_timestamp() WHERE nonce=$1::text::uuid", q.Nonce)
+	case errors.Is(e, pgx.ErrNoRows):
+		if r.Actors["resolve."+step] != "" {
+			r.Steps[step] = "frozen"
+			r.Detail = "原执行登记缺失，禁止重发"
+			return cmd, r.update(ctx, tx, user, "查证异常 "+step, r.Detail, before)
+		}
+		if e = r.validateDispatch(ctx, tx, step, user); e != nil {
+			if !errors.As(e, &issue) {
+				return cmd, e
+			}
+			if r.Detail == issue.reason {
+				return cmd, nil
+			}
+			r.Detail = issue.reason
+			return cmd, r.update(ctx, tx, user, "暂缓分市场调度 "+step, r.Detail, before)
+		}
+		e = tx.QueryRow(ctx, "INSERT INTO manager_market_intents(run,step) VALUES($1::text::bigint,$2) RETURNING nonce::text", r.ID, step).Scan(&q.Nonce)
+		r.Actors[step] = user
+		if step == "settle" {
+			r.Settler = user
+		}
+	}
+	if e != nil {
+		return cmd, e
+	}
+	r.Steps[step] = "running"
+	r.Detail = ""
+	action := "分市场调度 "
+	if q.Lookup {
+		action = "查证原回执 "
+	}
+	cmd = marketCommand{r.ID, user, q}
+	return cmd, r.update(ctx, tx, user, action+step, "已登记", before)
+}
+func confirmMarket(ctx context.Context, tx pgx.Tx, cmd marketCommand, res marketwire.Receipt, unknown bool) error {
+	r, err := lockedRun(ctx, tx, cmd.id)
+	if err != nil {
+		return err
+	}
+	q := cmd.request
+	step := q.Action
+	if r.Steps[step] != "running" {
+		return rollIssue{409, "批次状态已变化"}
+	}
+	before, _ := json.Marshal(r)
+	if unknown || !res.Confirms(q.Key) || (step != "cutoff" && res.Generation != r.Generation) || (step == "publish" && res.Evidence != r.Evidence) {
+		r.Steps[step] = "frozen"
+		r.Detail = "原回执未确认或与本批次不一致，禁止重复执行"
+		if !unknown && res.Key == q.Key && res.Code != "" && res.Code != "applied" {
+			r.Detail = "模拟端未确认，已冻结 · " + res.Code
+		}
+		return r.update(ctx, tx, cmd.user, "冻结分市场步骤 "+step, r.Detail, before)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE manager_market_intents SET response=$4 WHERE run=$1::text::bigint AND step=$2 AND nonce=$3::text::uuid AND response IS NULL`, cmd.id, step, q.Nonce, res)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return rollIssue{409, "回执不匹配"}
+	}
+	r.Detail = ""
+	r.Steps[step] = "done"
+	r.At[step] = res.At
+	r.Generation = res.Generation
+	if res.ActiveDay >= r.ActiveDay {
+		r.ActiveDay = res.ActiveDay
+	}
+	if len(res.Fills) > len(r.Fills) || len(res.Fills) == len(r.Fills) && res.Fills > r.Fills {
+		r.Fills = res.Fills
+	}
+	if step == "settle" {
+		r.Evidence = res.Evidence
+	}
+	return r.update(ctx, tx, cmd.user, "确认分市场步骤 "+step, "模拟交易端已确认", before)
+}
+func tickMarket(ctx context.Context, db *pgxpool.Pool, m string, now time.Time) error {
+	path := os.Getenv("MANAGER_MARKET_SOCKET")
+	connected := marketwire.Connected(path)
+	var cmd marketCommand
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		var e error
+		cmd, e = claimMarket(ctx, tx, m, now, connected)
+		return e
+	})
+	if err != nil || cmd.id == "" {
+		return err
+	}
+	receipt, e := marketwire.Send(ctx, path, cmd.request)
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return confirmMarket(ctx, tx, cmd, receipt, e != nil) })
+}
