@@ -27,7 +27,8 @@ var usernamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,31}$`)
 var accessRequires = map[string]string{
 	"mandates.read": "accounts.read", "rates.read": "accounts.read", "mandates.write": "mandates.read", "rates.write": "rates.read",
 	"accounts.write": "accounts.read", "accounts.export": "accounts.read", "trades.read": "accounts.read",
-	"funds.write": "funds.read", "reference.export": "reference.read", "reference.write": "reference.read", "system.write": "reference.read",
+	"funds.read": "accounts.read", "funds.write": "funds.read", "funds.export": "funds.read",
+	"reference.export": "reference.read", "reference.write": "reference.read", "system.write": "reference.read",
 	"settlement.write": "settlement.read", "report.export": "report.read",
 }
 

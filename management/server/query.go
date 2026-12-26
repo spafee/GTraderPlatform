@@ -18,8 +18,8 @@ import (
 // offline IF settings never recalculate pre-existing positions or historic P&L.
 const tradeDay = "2026-12-25"
 const alertCondition = "(equity > 0 AND margin*100 >= equity*65)"
-const fromAccounts = ` FROM manager_accounts
-    WHERE ` + accountScopeSQL + ` AND ($4::text='' OR strpos(lower(id || ' ' || name),lower($4))>0)
+const fromAccounts = ` FROM manager_accounts` + accountWhere
+const accountWhere = ` WHERE ` + accountScopeSQL + ` AND ($4::text='' OR strpos(lower(id || ' ' || name),lower($4))>0)
       AND ($5::text='' OR group_name=$5)
       AND ($6::text='' OR status=$6)
       AND (NOT $7::boolean OR ` + alertCondition + `)
@@ -29,7 +29,7 @@ const fromAccounts = ` FROM manager_accounts
 
 var sortFields = map[string]string{
 	"id": "id", "name": "name", "group": "group_name", "status": "status",
-	"equity": "manager_accounts.equity", "margin": "manager_accounts.margin", "available": "(equity-margin)", "pnl": "manager_accounts.pnl",
+	"equity": "manager_accounts.equity", "margin": "manager_accounts.margin", "available": "(equity-margin-held-frozen_margin-frozen_fee)", "pnl": "manager_accounts.pnl",
 	"fee": "manager_accounts.fee", "risk": "(margin/nullif(equity,0))",
 }
 
@@ -107,18 +107,23 @@ FROM manager_accounts WHERE ` + accountScopeSQL
 
 const summarize = `SELECT (` + revisionSQL + `), count(*), count(*) FILTER(WHERE ` + alertCondition + `),
     coalesce(sum(equity),0.00)::text,coalesce(sum(margin),0.00)::text,
-    coalesce(sum(equity-margin),0.00)::text,coalesce(sum(pnl),0.00)::text,
-    coalesce(sum(fee),0.00)::text,round(sum(margin)*100/nullif(sum(equity),0),2)::text` + fromAccounts
+    coalesce(sum(equity-margin-held-frozen_margin-frozen_fee),0.00)::text,coalesce(sum(pnl),0.00)::text,
+    coalesce(sum(fee),0.00)::text,round(sum(margin)*100/nullif(sum(equity),0),2)::text,
+    coalesce(sum(held),0.00)::text,coalesce(sum(frozen_margin),0.00)::text,coalesce(sum(frozen_fee),0.00)::text,
+    to_char(max(book.updated_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+    FROM manager_accounts LEFT JOIN (
+        SELECT account_id,updated_at FROM manager_fund_balances WHERE currency='CNY' AND day=DATE '` + tradeDay + `'
+    ) book ON book.account_id=manager_accounts.id` + accountWhere
 
 const historySQL = `WITH selected AS (
-    SELECT id,equity,margin,pnl` + fromAccounts + `
+    SELECT id,equity,margin,pnl,held+frozen_margin+frozen_fee AS frozen` + fromAccounts + `
 ), series AS (
-    SELECT trade_day,h.equity,h.margin,h.pnl
+    SELECT trade_day,h.equity,h.margin,h.pnl,0::numeric AS frozen
     FROM manager_history h JOIN selected s ON s.id=h.account_id
     UNION ALL
-    SELECT DATE '` + tradeDay + `',equity,margin,pnl FROM selected
+    SELECT DATE '` + tradeDay + `',equity,margin,pnl,frozen FROM selected
 )
-SELECT to_char(trade_day,'YYYY-MM-DD'),sum(equity)::text,sum(margin)::text,sum(equity-margin)::text,sum(pnl)::text
+SELECT to_char(trade_day,'YYYY-MM-DD'),sum(equity)::text,sum(margin)::text,sum(equity-margin-frozen)::text,sum(pnl)::text
 FROM series GROUP BY trade_day ORDER BY trade_day DESC LIMIT $11`
 
 func collectAccounts(rows pgx.Rows) ([]account, error) {
@@ -133,6 +138,7 @@ func (a accounts) list(c *gin.Context) {
 	ctx := c.Request.Context()
 	var total, alerts int
 	var revision string
+	var updatedAt *string
 	var s summary
 	var items []account
 	groups := []grouped{}
@@ -142,7 +148,7 @@ func (a accounts) list(c *gin.Context) {
 	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 	err := pgx.BeginTxFunc(ctx, a.db, opts, func(tx pgx.Tx) error {
 		args := f.args()
-		err := tx.QueryRow(ctx, summarize, args...).Scan(&revision, &total, &alerts, &s.Equity, &s.Margin, &s.Available, &s.PnL, &s.Fee, &s.Risk)
+		err := tx.QueryRow(ctx, summarize, args...).Scan(&revision, &total, &alerts, &s.Equity, &s.Margin, &s.Available, &s.PnL, &s.Fee, &s.Risk, &s.Held, &s.FrozenMargin, &s.FrozenFee, &updatedAt)
 		if err != nil {
 			return err
 		}
@@ -181,7 +187,7 @@ func (a accounts) list(c *gin.Context) {
 	slices.Reverse(trend)
 	c.JSON(http.StatusOK, gin.H{
 		"items": items, "revision": revision, "total": total, "summary": s, "alertCount": alerts,
-		"groups": groups, "trend": trend, "tradingDay": tradeDay, "asOf": tradeDay + "T15:00:00+08:00",
+		"groups": groups, "trend": trend, "tradingDay": tradeDay, "asOf": tradeDay + "T15:00:00+08:00", "updatedAt": updatedAt,
 	})
 }
 
@@ -236,13 +242,13 @@ func (a accounts) export(c *gin.Context) {
 	out.WriteString("\uFEFF")
 	w := csv.NewWriter(&out)
 	w.UseCRLF = true
-	w.Write([]string{"交易日", "账户编号", "名称", "分组", "交易权限", "币种", "权益", "当日盈亏", "占用保证金", "可用资金", "手续费", "风险度(%)", "配置版本"})
+	w.Write([]string{"交易日", "账户编号", "名称", "分组", "交易权限", "币种", "权益", "当日盈亏", "占用保证金", "可用资金", "手续费", "风险度(%)", "配置版本", "申请占用", "冻结保证金", "冻结手续费"})
 	for _, r := range items {
 		risk := ""
 		if r.Risk != nil {
 			risk = *r.Risk
 		}
-		w.Write([]string{tradeDay, r.ID, csvName(r.Name), csvName(r.Group), r.Status, "CNY", r.Equity, r.PnL, r.Margin, r.Available, r.Fee, risk, strconv.FormatInt(r.Version, 10)})
+		w.Write([]string{tradeDay, r.ID, csvName(r.Name), csvName(r.Group), r.Status, "CNY", r.Equity, r.PnL, r.Margin, r.Available, r.Fee, risk, strconv.FormatInt(r.Version, 10), r.Held, r.FrozenMargin, r.FrozenFee})
 	}
 	w.Flush()
 	if err = w.Error(); err != nil {

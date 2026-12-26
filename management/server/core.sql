@@ -166,3 +166,9 @@ WITH seeded AS (
 INSERT INTO manager_account_events(account_id,terminal,at,action)
 SELECT account_id,id,last_login,'模拟登录' FROM seeded
 UNION ALL SELECT account_id,id,last_login+interval '1 hour','模拟退出' FROM seeded WHERE NOT online;
+
+-- The original CNY portfolio mirrors the fund book's distinct hold buckets.
+ALTER TABLE manager_accounts
+    ADD COLUMN IF NOT EXISTS held numeric(19,2) NOT NULL DEFAULT 0 CHECK(held>=0),
+    ADD COLUMN IF NOT EXISTS frozen_margin numeric(19,2) NOT NULL DEFAULT 0 CHECK(frozen_margin>=0),
+    ADD COLUMN IF NOT EXISTS frozen_fee numeric(19,2) NOT NULL DEFAULT 0 CHECK(frozen_fee>=0);

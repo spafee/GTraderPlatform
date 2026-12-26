@@ -110,6 +110,22 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 			return prefix + "账户", id
 		}
 		return prefix + "账户", "账户"
+	case "/api/ledger/export":
+		return "导出资金流水", "资金流水"
+	case "/api/funds/preview":
+		return "资金试算", "资金申请"
+	case "/api/funds/requests":
+		return prefix + "资金申请", "资金管理"
+	case "/api/funds/requests/:id/review":
+		return "复核资金申请", "资金管理"
+	case "/api/reconcile/preview":
+		return "预览资金对账", "资金对账"
+	case "/api/reconcile":
+		return prefix + "资金对账", "资金对账"
+	case "/api/reconcile/:id/handle":
+		return "处理对账差异", "资金对账"
+	case "/api/reconcile/:id/review":
+		return "复核资金对账", "资金对账"
 	case "/api/account-directory":
 		return "查询账户目录", "账户档案"
 	case "/api/account-templates":

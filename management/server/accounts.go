@@ -18,12 +18,15 @@ type accounts struct{ db *pgxpool.Pool }
 
 // All decimal values cross JSON boundaries as strings. Rates are percentages.
 type summary struct {
-	Equity    string  `json:"equity"`
-	Margin    string  `json:"margin"`
-	Available string  `json:"available"`
-	PnL       string  `json:"pnl"`
-	Fee       string  `json:"fee"`
-	Risk      *string `json:"risk"`
+	Equity       string  `json:"equity"`
+	Margin       string  `json:"margin"`
+	Available    string  `json:"available"`
+	PnL          string  `json:"pnl"`
+	Fee          string  `json:"fee"`
+	Risk         *string `json:"risk"`
+	Held         string  `json:"held"`
+	FrozenMargin string  `json:"frozenMargin"`
+	FrozenFee    string  `json:"frozenFee"`
 }
 type settings struct {
 	ID         string `json:"id"`
@@ -70,14 +73,15 @@ type accountInput struct {
 
 const accountFields = `id,name,group_name,status,version,
     margin_rate::text,open_rate::text,close_rate::text,today_rate::text,
-    equity::text,margin::text,(equity-margin)::text,pnl::text,fee::text,
+    equity::text,margin::text,(equity-margin-held-frozen_margin-frozen_fee)::text,pnl::text,fee::text,
     round(margin*100/nullif(equity,0),2)::text,
-    level,account_type,coalesce(parent_id,''),coalesce(template_name,''),coalesce(template_version,0)`
+    level,account_type,coalesce(parent_id,''),coalesce(template_name,''),coalesce(template_version,0),
+    held::text,frozen_margin::text,frozen_fee::text`
 
 func scanAccount(row pgx.Row) (account, error) {
 	var a account
 	err := row.Scan(&a.ID, &a.Name, &a.Group, &a.Status, &a.Version, &a.MarginRate, &a.OpenRate, &a.CloseRate, &a.TodayRate,
-		&a.Equity, &a.Margin, &a.Available, &a.PnL, &a.Fee, &a.Risk, &a.Level, &a.Type, &a.Parent, &a.Template, &a.TemplateVersion)
+		&a.Equity, &a.Margin, &a.Available, &a.PnL, &a.Fee, &a.Risk, &a.Level, &a.Type, &a.Parent, &a.Template, &a.TemplateVersion, &a.Held, &a.FrozenMargin, &a.FrozenFee)
 	return a, err
 }
 
@@ -302,6 +306,19 @@ func checkTransition(ctx context.Context, tx pgx.Tx, old account, in accountInpu
 	}
 	if closing && (old.Status != "已停用" || old.Equity != "0.00" || old.Margin != "0.00") {
 		return accountError("销户前请先停用账户，并确认权益、保证金均为零")
+	}
+	if closing {
+		var blocked bool
+		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_fund_requests
+            WHERE (account_id=$1 OR peer_id=$1) AND state='pending') OR
+            EXISTS(SELECT FROM manager_fund_balances WHERE account_id=$1 AND
+            (balance<>0 OR equity<>0 OR margin<>0 OR held<>0 OR frozen_margin<>0 OR frozen_fee<>0))`, old.ID).Scan(&blocked)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return accountError("所有币种余额、占用及未决资金事项清理后才能销户")
+		}
 	}
 	if !closing && old.Group == in.Group && old.Level == in.Level {
 		return nil

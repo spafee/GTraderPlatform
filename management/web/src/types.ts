@@ -14,7 +14,12 @@ export interface User {
   groups: string[]
   accounts: string[]
 }
-export interface Summary {
+export interface FundingHolds {
+  held: string
+  frozenMargin: string
+  frozenFee: string
+}
+export interface Summary extends Partial<FundingHolds> {
   equity: string
   margin: string
   available: string
@@ -47,7 +52,7 @@ export interface AccountFields {
   closeRate: string
   todayRate: string
 }
-export interface Account extends AccountFields, Summary {
+export interface Account extends AccountFields, Omit<Summary, keyof FundingHolds>, FundingHolds {
   template: string
   templateVersion: number
   parentHidden?: boolean
@@ -63,8 +68,9 @@ export interface Portfolio {
   trend: TrendPoint[]
   tradingDay: string
   asOf: string
+  updatedAt?: string | null
 }
-export type Sort = keyof Summary | 'name' | 'id' | 'status' | 'group'
+export type Sort = Exclude<keyof Summary, keyof FundingHolds> | 'name' | 'id' | 'status' | 'group'
 export type PortfolioView = 'home' | 'accounts' | 'stats' | 'risk'
 export interface AuditEvent {
   id: number

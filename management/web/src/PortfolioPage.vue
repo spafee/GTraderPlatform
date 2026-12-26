@@ -103,6 +103,12 @@ const title = computed(() =>
       ><ChartColumn :size="16" />资金统计</RouterLink
     >
     <template v-else>
+      <RouterLink
+        class="btn"
+        v-if="stats && session.can('funds.read')"
+        :to="{ name: 'ledger', query: { group: group || undefined, currency: 'CNY' } }"
+        >查看资金流水</RouterLink
+      >
       <el-button
         v-if="session.can('accounts.export')"
         :disabled="!data?.total"
@@ -244,7 +250,10 @@ const title = computed(() =>
           <AccountDetail :account="selected" :admin="admin" @edit="edit = selected" />
         </el-drawer>
       </div>
-      <p class="source">离线模拟快照　·　人民币元　·　{{ timestamp(data.asOf) }} 北京时间</p>
+      <p class="source">
+        人民币元　·　模拟基线 {{ timestamp(data.asOf) }}　·　余额最新记录
+        {{ data.updatedAt ? timestamp(data.updatedAt) : '不可用' }}（北京）
+      </p>
     </template>
   </div>
   <EditorDialog

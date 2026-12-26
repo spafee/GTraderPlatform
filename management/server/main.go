@@ -30,7 +30,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema} {
+		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema} {
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -78,6 +78,8 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 			limit := int64(16 << 10)
 			path := c.FullPath()
 			switch {
+			case strings.HasPrefix(path, "/api/funds/"), strings.HasPrefix(path, "/api/reconcile/"):
+				limit = 256 << 10
 			case path == "/api/accounts/batch", strings.HasPrefix(path, "/api/mandates"), strings.HasPrefix(path, "/api/rates"):
 				limit = 128 << 10
 			case path == "/api/ops/:kind/import/preview", path == "/api/ops/:kind/import/apply":
@@ -95,6 +97,9 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerAccountAdmin(secured, a)
 	registerRates(secured, db)
 	registerMandates(secured, a)
+	registerFunds(secured, db)
+	registerLedger(secured, a)
+	registerReconcile(secured, db)
 	secured.GET("/accounts", require("accounts.read"), a.list)
 	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
 	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)

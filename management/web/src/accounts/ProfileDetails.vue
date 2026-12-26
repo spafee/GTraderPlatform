@@ -67,7 +67,13 @@ const mutable = computed(() => props.writable && account.status !== '已销户')
       </dl>
       <div class="toolbar">
         <RouterLink class="link" :to="{ path: '/accounts', query: { id: account.id } }"
-          >账户资金</RouterLink
+          >账户概览</RouterLink
+        >
+        <RouterLink
+          v-if="session.can('funds.read')"
+          class="link"
+          :to="{ path: '/funds', query: { account: account.id } }"
+          >分币种资金</RouterLink
         >
         <RouterLink
           v-if="session.can('mandates.read')"

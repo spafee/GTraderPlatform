@@ -33,7 +33,10 @@ const fields = computed(() => {
     ['币种', 'CNY'],
     ['账户权益', money(a.equity)],
     ['可用资金', money(a.available)],
-    ['占用保证金', money(a.margin)],
+    ['持仓保证金', money(a.margin)],
+    ['冻结保证金', money(a.frozenMargin)],
+    ['冻结手续费', money(a.frozenFee)],
+    ['资金申请冻结', money(a.held)],
     ['当日盈亏', money(a.pnl, true)],
     ['当日手续费', money(a.fee)],
   ]
@@ -82,6 +85,12 @@ const fields = computed(() => {
     </div>
     <p v-else>{{ tab === '费率' ? draftNote : '账户状态与具体交易权限分别管理，未下发交易系统。' }}</p>
     <div class="toolbar trades">
+      <RouterLink
+        v-if="tab === '资金' && session.can('funds.read')"
+        class="link"
+        :to="{ path: '/funds', query: { account: account.id } }"
+        >分币种资金</RouterLink
+      >
       <RouterLink class="link" :to="{ path: '/directory', query: { account: account.id } }"
         >账户档案</RouterLink
       >

@@ -50,6 +50,7 @@ export const grants: Record<string, string> = {
   'rates.write': '申请费率调整',
   'funds.read': '查询资金',
   'funds.write': '办理资金业务',
+  'funds.export': '导出资金流水',
   'reference.read': '查询基础资料',
   'reference.export': '导出基础资料',
   'reference.write': '维护基础资料',
@@ -117,7 +118,9 @@ const requiredRead: Record<string, string> = {
   'reference.export': 'reference.read',
   'system.write': 'reference.read',
   'settlement.write': 'settlement.read',
+  'funds.read': 'accounts.read',
   'funds.write': 'funds.read',
+  'funds.export': 'funds.read',
   'report.export': 'report.read',
 }
 export function permissionError(permissions: string[], restricted: boolean) {
