@@ -27,8 +27,9 @@ enum class Direction { Long,Short };
 enum class Outcome { Applied,Duplicate,Pending,Frozen };
 
 // Fixed, owning bytes. Keep leading blanks and zeros. Never truncate an ID.
-struct Id {
+class Id {
   std::array<char,81> data{};
+public:
   Id()=default;
   explicit Id(Text value) {
     if (value.size()<data.size() && value.find('\0')==Text::npos)
@@ -114,6 +115,7 @@ struct Report {
   char server{};
   Offset offset{};
 };
+struct Book { double bid{},ask{}; U bid_lots{},ask_lots{}; };
 struct Clock {
   U connection{},sequence{},exchange_ns{},receive_ns{};
 };

@@ -1,0 +1,93 @@
+#pragma once
+#include <gtrader/execution_projection/continuous_trading_v1.hpp>
+#include <gtrader/execution_projection/offline_gateway_v1.hpp>
+
+namespace gtrader::execution_projection::counter {
+
+// One continuous owner and one bound SDK adapter for an offline segment.
+// No public method accepts a fabricated outbound Fact. Only the owner
+// creates reservations, order identities, cancel requests and reports.
+template<class Protocol>
+class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,public IQueryGateway {
+  using Owner=ContinuousTradingV1;
+  using Step=BusinessStepV1;
+  std::unique_ptr<Owner> owner_;
+  OfflineGatewayV1<Protocol> gateway_;
+  U now_{},segment_{};
+  ContinuousCounterV1(std::unique_ptr<Owner> owner,Binding binding,U segment,
+                      std::size_t orders,std::size_t rows)
+      :owner_(std::move(owner)),gateway_(std::move(binding),*this,orders,rows),segment_(segment) {}
+  bool apply(const Report& r) override {
+    return owner_->report({r.ticket.segment,r.ticket.order},r.scope,r.fact,now_)==Step::Reported;
+  }
+public:
+  static std::unique_ptr<ContinuousCounterV1> start(
+      Binding binding,BusinessGroupConfigV1 config,Owner::Permit permit,Owner::Limits limits,
+      const MemoryBusinessGroupV1::Replay::Funding& funding,const std::filesystem::path& archive,
+      std::size_t query_rows) {
+    if (!binding.valid() || binding.vendor!=Protocol::vendor || config.partitions.size()!=1 ||
+        !query_rows || permit.scope!=config.group || permit.day!=binding.scope.trading_day) return {};
+    const auto& p=config.partitions.front();
+    const auto capacity=p.order_capacity ? p.order_capacity : p.strategy.max_sequence;
+    if (p.scope!=binding.scope || p.reference!=binding.reference ||
+        funding.account!=p.scope.account_id || funding.currency!=p.reference.currency ||
+        !capacity) return {};
+    auto owner=Owner::start(std::move(config),permit,limits,{&funding,1},archive);
+    if (!owner) return {};
+    return std::unique_ptr<ContinuousCounterV1>(new ContinuousCounterV1(
+        std::move(owner),std::move(binding),permit.scope.generation,capacity,query_rows));
+  }
+
+  const Owner& owner() const { return *owner_; }
+  const Protocol& protocol() const { return gateway_.protocol(); }
+  Stage stage() const { return gateway_.stage(); }
+  bool connect(U connection) { return gateway_.connect(connection); }
+  void disconnect() { gateway_.disconnect(); }
+  bool login(U connection,const typename Protocol::Login& l) { return gateway_.login(connection,l); }
+  bool activate(const Permit& p) { return p.segment==segment_ && gateway_.instrument_ready() && gateway_.activate(p); }
+  bool subscribe() override { return gateway_.subscribe(); }
+  bool unsubscribe() override { return gateway_.unsubscribe(); }
+  const Quote* latest() const override { return gateway_.latest(); }
+  bool query(Request r) override { return gateway_.query(r); }
+  std::optional<std::span<const Row>> rows(Request r) const override { return gateway_.rows(r); }
+  template<class T> bool page(Page p,const T* row) { return gateway_.page(p,row); }
+  bool end(Page p) { return gateway_.end(p); }
+
+  Step depth(Clock c,const typename Protocol::Depth& depth,U evaluated,U now,Ticket& t) {
+    t={};
+    if (stage()!=Stage::Ready || !gateway_.instrument_ready() || !gateway_.depth(c,depth)) return Step::Refused;
+    Owner::Handle h{};
+    const auto step=owner_->quote(0,*gateway_.latest(),evaluated,now,h);
+    if (step==Step::Reserved) t={h.segment,h.order};
+    return step;
+  }
+  Step submit(Ticket t,Id reference,U now) {
+    if (stage()!=Stage::Ready || !gateway_.instrument_ready() || !reference || t.segment!=segment_) return Step::Refused;
+    Fact command{};
+    const auto step=owner_->submit({t.segment,t.order},now,command);
+    if (step!=Step::Submitted) return step;
+    if (gateway_.submit({t,command,reference,Offset::Open})) return step;
+    // The original reservation may already be outstanding. Never issue
+    // a replacement or release it in response to an encoding failure.
+    disconnect();
+    return Step::Isolated;
+  }
+  Step cancel(Ticket t,U id,U now) {
+    if (stage()!=Stage::Ready || t.segment!=segment_) return Step::Refused;
+    Fact command{};
+    const auto step=owner_->cancel({t.segment,t.order},id,now,command);
+    if (step!=Step::CancelRequested) return step;
+    if (gateway_.cancel({t,command})) return step;
+    disconnect();
+    return Step::Isolated;
+  }
+  Outcome order(U connection,const typename Protocol::NativeOrder& r,U now) {
+    now_=now;
+    return gateway_.order(connection,r);
+  }
+  Outcome trade(U connection,const typename Protocol::NativeTrade& r,U now) {
+    now_=now;
+    return gateway_.trade(connection,r);
+  }
+};
+}

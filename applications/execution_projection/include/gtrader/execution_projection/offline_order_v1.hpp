@@ -71,8 +71,7 @@ protected:
   }
   bool cancelling(Text id) const { return cancel_ && !cancelled_ && id==read(system_); }
   bool ready() const { return order_.event_id && !frozen_; }
-  bool buy() const { return order_.plan.side==contracts::Side::Buy; }
-  double limit() const { return tick_*order_.plan.limit_price_ticks; }
+  U matched() const { return filled_; }
   Update working(Text id,U cumulative,Stamp stamp) {
     // A cumulative notification cannot create an execution. Require
     // ordered fixtures, including every preceding individual trade.
@@ -105,7 +104,11 @@ protected:
     const double units=price/tick_;
     if (!(units>=0.5 && units<=1'000'000'000.5) ||
         std::abs(units-std::round(units))>0.000001) return freeze();
-    const auto ticks=std::llround(units);
+    return fill_ticks(id,trade,lots,std::llround(units),stamp);
+  }
+  Update fill_ticks(Text id,Text trade,U lots,std::int64_t ticks,Stamp stamp) {
+    if (!ready() || !accepted_ || id!=read(system_) || trade.empty() || !lots ||
+        ticks<=0 || ticks>1'000'000'000) return freeze();
     for (std::size_t i=0;i<count_;++i) {
       const auto& e=executions_[i];
       if (read(e.id)==trade)

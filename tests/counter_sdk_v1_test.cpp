@@ -2,128 +2,173 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
-#include <gtrader/execution_projection/continuous_trading_v1.hpp>
-#ifdef TEST_CTP
-#include <gtrader/execution_projection/ctp_order_v1.hpp>
-#else
-#include <gtrader/execution_projection/tap_order_v1.hpp>
-#endif
+#include <gtrader/execution_projection/continuous_counter_v1.hpp>
 #include <cstdlib>
-
-using namespace gtrader;
-using namespace execution_projection;
-using namespace offline;
-using S=ContinuousTradingV1;
-using B=BusinessStepV1;
 #ifdef TEST_CTP
-struct Fixture {
-  CtpOrderV1 adapter;
-  CThostFtdcOrderField r{};
-  CThostFtdcTradeField t{};
-  void start(const MemoryScopeV1& s,const Fact& f) {
-    auto x=adapter.submit(s,f,0.2,"9999","A","SHFE","rb2501","000001",3,4);
-    assert(x && x->VolumeTotalOriginal==4 && x->LimitPrice==f.plan.limit_price_ticks*0.2 &&
-           x->Direction==THOST_FTDC_D_Buy && x->OrderPriceType==THOST_FTDC_OPT_LimitPrice);
-    auto common=[&](auto& row) {
-      assert(put(row.TradingDay,"20241128") && put(row.BrokerID,"9999") &&
-             put(row.InvestorID,"A") && put(row.ExchangeID,"SHFE") &&
-             put(row.InstrumentID,"rb2501") && put(row.OrderRef,"000001") &&
-             put(row.OrderSysID," 001"));
-      row.Direction=x->Direction;
-    };
-    common(r);
-    common(t);
-    r.FrontID=3;
-    r.SessionID=4;
-    r.VolumeTotalOriginal=4;
-    r.LimitPrice=x->LimitPrice;
-    r.CombOffsetFlag[0]=t.OffsetFlag=THOST_FTDC_OF_Open;
-    r.CombHedgeFlag[0]=t.HedgeFlag=THOST_FTDC_HF_Speculation;
-    r.OrderStatus=THOST_FTDC_OST_NoTradeQueueing;
-    r.OrderSubmitStatus=THOST_FTDC_OSS_Accepted;
-    t.Volume=1;
-    t.Price=99*0.2;
-    assert(put(t.TradeID,"000123"));
-  }
-  void cancel(const Fact& f) {
-    auto x=adapter.cancel(f);
-    assert(x && x->FrontID==3 && x->SessionID==4 && read(x->OrderSysID)==" 001" &&
-           x->ActionFlag==THOST_FTDC_AF_Delete);
-    r.OrderStatus=THOST_FTDC_OST_Canceled;
-    r.VolumeTraded=1;
-  }
-  void missing() { r.OrderStatus=THOST_FTDC_OST_AllTraded; r.VolumeTraded=4; }
-  void off_tick() { t.Price+=0.01; }
-  void conflict() { t.Volume=2; }
-  void foreign() { ++r.SessionID; }
-  void reject() {
-    r.OrderStatus=THOST_FTDC_OST_Canceled;
-    r.OrderSubmitStatus=THOST_FTDC_OSS_InsertRejected;
-  }
-};
+#include "ctp_protocol_fixture_v1.hpp"
 #else
-#include "tap_fixture_v1.hpp"
+#include "tap_protocol_fixture_v1.hpp"
 #endif
+
+namespace {
+using namespace gtrader::execution_projection;
+using namespace gtrader::execution_projection::counter;
+#ifdef TEST_CTP
+using F=CtpFixture;
+#else
+using F=TapFixture;
+#endif
+using P=F::Protocol;
+using Bridge=ContinuousCounterV1<P>;
+using Step=BusinessStepV1;
+
+auto start(const std::filesystem::path& path) {
+  const auto b=F::binding();
+  BusinessGroupConfigV1 a{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                        902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=2;
+  a.partitions.push_back(p);
+  a.active_slots=2;
+  MemoryBusinessGroupV1::Replay::Funding terms{a.group,10,p.reference.currency,90000,100,2};
+  auto make=[&](const Binding& binding) {
+    return Bridge::start(binding,a,{a.group,20241128,1,90},{4,1ULL<<30,18,100},terms,path,4);
+  };
+  auto wrong=b;
+  ++wrong.reference.instrument.price_tick.coefficient;
+  assert(!make(wrong));
+  auto g=make(b);
+  assert(g && g->connect(11) && g->login(11,F::login()));
+  assert(g->stage()==Stage::Synchronizing);
+  assert(!g->activate({b.scope,7,11,701,true}));
+  return g;
+}
+
+template<class T,class Native>
+T query(Bridge& g,Query kind,U id,const Native& row) {
+  Request r{kind,11,id};
+  assert(g.query(r));
+#ifdef TEST_CTP
+  CThostFtdcRspInfoField info{};
+  auto first=P::response(kind,11,int(id),false,&info);
+  auto last=P::response(kind,11,int(id),true,nullptr);
+  info.ErrorID=11;
+  assert(P::response(kind,11,int(id),true,&info).error==11);
+#else
+  auto first=P::response(kind,11,id,ITapTrade::APIYNFLAG_NO,0);
+  auto last=P::response(kind,11,id,ITapTrade::APIYNFLAG_YES,0);
+  assert(P::response(kind,11,id,'?',0).error);
+#endif
+  assert(g.page(first,&row) && !g.rows(r));
+  assert(g.end(last));
+  auto rows=g.rows(r);
+  assert(rows && rows->size()==1);
+  return std::get<T>(rows->front());
+}
+
+void sequence(const std::filesystem::path& dir) {
+  auto g=start(dir/"mixed");
+  const auto b=F::binding();
+  auto inst=query<Instrument>(*g,Query::Instrument,1,F::instrument());
+  assert(inst.tick==b.reference.instrument.price_tick && inst.tradable);
+  auto funds=query<Funds>(*g,Query::Funds,2,F::funds());
+  assert(funds.available==90000 && funds.currency.view()==b.reference.currency.code);
+  assert(g->stage()==Stage::Synchronizing && !g->activate({b.scope,7,10,701,true}));
+  assert(g->activate({b.scope,7,11,701,true}) && g->subscribe());
+  Ticket a{},z{};
+  assert(g->depth({11,1,103,104},F::depth(),105,105,a)==Step::Reserved);
+  assert(g->latest()->bid_ticks==98 && g->latest()->ask_ticks==99);
+  assert(g->submit(a,Id("000001"),106)==Step::Submitted);
+  F::check_insert(g->protocol(),Offset::Open);
+  assert(g->depth({11,2,107,108},F::depth(),109,109,z)==Step::Reserved);
+  assert(a!=z && g->submit(z,Id("000002"),110)==Step::Submitted);
+  assert(g->owner().exposure(10)->held==8);
+  auto second=F::order("000002"," 002",State::Working,0);
+  auto first=F::order("000001"," 001",State::Working,0);
+  assert(g->order(11,F::order("000002","",State::Pending,0),110)==Outcome::Pending);
+  assert(g->order(11,second,111)==Outcome::Applied);
+  assert(g->order(11,first,112)==Outcome::Applied);
+  auto trade=F::trade("000001"," 001","000123",1);
+  assert(g->trade(11,trade,113)==Outcome::Applied);
+  assert(g->trade(11,trade,114)==Outcome::Duplicate);
+  assert(g->order(11,F::order("000001"," 001",State::Partial,1),115)==Outcome::Duplicate);
+  auto position=query<Position>(*g,Query::Position,3,F::position());
+  assert(position.direction==Direction::Long && position.lots==1);
+  assert(g->owner().position(10,7,99)==1);
+  assert(g->trade(11,F::trade("000002"," 002","000124",4),116)==Outcome::Applied);
+  assert(g->order(11,F::order("000002"," 002",State::Filled,4),117)==Outcome::Duplicate);
+  assert(g->cancel(a,801,118)==Step::CancelRequested);
+  F::check_cancel(g->protocol()," 001");
+  assert(g->order(11,F::order("000001"," 001",State::CancelPending,1),119)==Outcome::Pending);
+  auto cancelled=F::order("000001"," 001",State::Cancelled,1);
+  assert(g->order(11,cancelled,120)==Outcome::Applied);
+  auto o=query<Order>(*g,Query::Order,4,cancelled);
+  auto t=query<Trade>(*g,Query::Trade,5,trade);
+  assert(o.reference.view()=="000001" && o.system.view()==" 001" && o.filled==1 &&
+         o.state==State::Cancelled && t.system==o.system && t.execution.view()=="000123" &&
+         t.price_ticks==99 && t.lots==1);
+  // Queries have no posting authority. Even confirmed cancellation retains
+  // the unfilled quantity for subsequent late-fill reconciliation.
+  assert(g->owner().position(10,7,99)==5 && g->owner().exposure(10)->held==3);
+  assert(g->unsubscribe() && !g->latest());
+  g->disconnect();
+  auto next=F::login();
+#ifdef TEST_CTP
+  ++next.trader.SessionID;
+#endif
+  assert(g->connect(12) && g->login(12,next) && g->stage()==Stage::ReadOnly);
+  Request old{Query::Order,12,1};
+  assert(g->query(old) && g->page({old,true,0},&cancelled));
+  auto previous=g->rows(old);
+  assert(previous && previous->size()==1 && std::get<Order>(previous->front()).system==o.system);
+  assert(!g->activate({b.scope,7,12,801,true}) && g->submit(a,Id("000003"),121)==Step::Refused);
+  assert(g->owner().exposure(10)->held==3);
+}
+
+void exceptions(const std::filesystem::path& dir) {
+  for (auto state:{State::Rejected,State::Filled,State::Working}) {
+    auto g=start(dir/std::to_string(int(state)));
+    assert(query<Instrument>(*g,Query::Instrument,1,F::instrument()).tradable);
+    assert(g->activate({F::binding().scope,7,11,701,true}) && g->subscribe());
+    Ticket t{};
+    assert(g->depth({11,1,103,104},F::depth(),105,105,t)==Step::Reserved);
+    assert(g->submit(t,Id("000001"),106)==Step::Submitted);
+    auto order=F::order("000001"," 001",state,state==State::Filled ? 4 : 0);
+    if (state==State::Rejected) {
+      assert(g->order(11,order,107)==Outcome::Applied);
+      assert(g->owner().exposure(10)->held==4);
+    } else {
+      // Cumulative volume without individual trades or stale connection.
+      assert(g->order(state==State::Filled ? 11 : 10,order,107)==Outcome::Frozen);
+      assert(!g->owner().position(10,7,99).value() && g->owner().exposure(10)->held==4);
+    }
+  }
+}
+
+void effects() {
+  const auto b=F::binding();
+  for (auto effect:{Offset::Open,Offset::Close,Offset::CloseToday,Offset::CloseYesterday,
+                   Offset::Unknown,Offset::Net}) {
+    P protocol;
+    assert(protocol.login(b,F::login()));
+    Submit input{{7,902},{0,MemoryRouteKindV1::Submit,
+        {602,101,1,10,902,1,802,7,99,4,501,Side::Buy,100,31},1,0,602,0,0,4},
+        Id("000001"),effect};
+    bool supported=effect!=Offset::Unknown && effect!=Offset::Net &&
+      (P::vendor!=Vendor::Tap || effect!=Offset::CloseYesterday);
+    assert(protocol.insert(b,input)==supported);
+    if (supported) F::check_insert(protocol,effect);
+  }
+}
+}
 
 int main() {
   char tmp[]="/tmp/counter-sdk-XXXXXX";
   assert(mkdtemp(tmp));
-  {
-    test::MemoryFixture f;
-    BusinessGroupConfigV1 a{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
-    BusinessPartitionV1 p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
-        f.strategy,f.reference,902,1,802,602,8,91,43,1,{}};
-    p.order_capacity=p.strategy.max_sequence=1;
-    a.partitions.push_back(p);
-    a.active_slots=2;
-    MemoryBusinessGroupV1::Replay::Funding terms{a.group,10,p.reference.currency,900,100,2};
-    auto s=S::start(a,{a.group,20241128,1,90},{4,1ULL<<30,18,100},{&terms,1},
-                    std::filesystem::path(tmp)/"segment");
-    S::Handle h{};
-    Fact order{},cancel{};
-    auto q=f.quote(1);
-    q.exchange_time_ns=103;
-    q.receive_time_ns=104;
-    assert(s && s->quote(0,q,105,105,h)==B::Reserved);
-    assert(s->submit(h,106,order)==B::Submitted);
-    Fixture x;
-    x.start(p.scope,order);
-    auto report=[&](Update u,U now) {
-      assert(u.result==Result::Emit && s->report(h,p.scope,u.fact,now)==B::Reported);
-    };
-    report(x.adapter.order(x.r,{2,701}),107);
-    report(x.adapter.trade(x.t,{3,702}),108);
-    assert(x.adapter.trade(x.t,{4,703}).result==Result::Duplicate);
-    assert(s->position(10,7,99)==1 && s->cancel(h,801,109,cancel)==B::CancelRequested);
-    x.cancel(cancel);
-    report(x.adapter.order(x.r,{4,703}),110);
-    // Retain the residual until the late-fill window is reconciled.
-    assert(s->position(10,7,99)==1 && s->exposure(10)->held==3);
-    x.conflict();
-    assert(x.adapter.trade(x.t,{5,704}).result==Result::Frozen);
-    Fixture other;
-    other.start(p.scope,order);
-    other.foreign();
-    assert(other.adapter.order(other.r,{2,701}).result==Result::Frozen);
-    assert(!other.adapter.cancel(cancel));
-    Fixture gap;
-    gap.start(p.scope,order);
-    gap.missing();
-    assert(gap.adapter.order(gap.r,{2,701}).result==Result::Frozen);
-    Fixture disconnected;
-    disconnected.start(p.scope,order);
-    disconnected.adapter.freeze();
-    assert(disconnected.adapter.order(disconnected.r,{2,701}).result==Result::Frozen);
-    assert(!disconnected.adapter.cancel(cancel));
-    Fixture bad;
-    bad.start(p.scope,order);
-    assert(bad.adapter.order(bad.r,{2,701}).result==Result::Emit);
-    bad.off_tick();
-    assert(bad.adapter.trade(bad.t,{3,702}).result==Result::Frozen);
-    Fixture rejected;
-    rejected.start(p.scope,order);
-    rejected.reject();
-    assert(rejected.adapter.order(rejected.r,{2,701}).fact.kind==Kind::Rejected);
-  }
+  static_assert(!std::is_convertible_v<Bridge*,ITradeGateway*>);
+  F::check_protocol();
+  effects();
+  sequence(tmp);
+  exceptions(tmp);
   std::filesystem::remove_all(tmp);
 }

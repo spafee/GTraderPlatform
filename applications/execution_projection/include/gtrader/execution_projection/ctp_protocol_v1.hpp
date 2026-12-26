@@ -1,0 +1,306 @@
+#pragma once
+#include <gtrader/execution_projection/counter_model_v1.hpp>
+#include <gtrader/execution_projection/offline_order_v1.hpp>
+#include <ThostFtdcUserApiStruct.h>
+#include <charconv>
+
+namespace gtrader::execution_projection::counter {
+
+// Value-only CTP protocol for an isolated, bound futures account. Never
+// instantiates a trader/market API or acquires the right to send an order.
+struct CtpProtocol {
+  static constexpr Vendor vendor=Vendor::Ctp;
+  using Depth=CThostFtdcDepthMarketDataField;
+  using NativeOrder=CThostFtdcOrderField;
+  using NativeTrade=CThostFtdcTradeField;
+  using NativePosition=CThostFtdcInvestorPositionField;
+  using NativeFunds=CThostFtdcTradingAccountField;
+  using NativeInstrument=CThostFtdcInstrumentField;
+  struct Login {
+    CThostFtdcRspAuthenticateField authentication{};
+    CThostFtdcRspUserLoginField trader{},market{};
+    CThostFtdcSettlementInfoConfirmField settlement{};
+    CThostFtdcRspInfoField auth_error{},trade_error{},market_error{},settlement_error{};
+  };
+  CThostFtdcSpecificInstrumentField subscription_request{};
+  bool subscribed{};
+  std::variant<std::monostate,CThostFtdcQryInstrumentField,CThostFtdcQryTradingAccountField,
+      CThostFtdcQryInvestorPositionField,CThostFtdcQryOrderField,CThostFtdcQryTradeField> query_request;
+  CThostFtdcInputOrderField input{};
+  CThostFtdcInputOrderActionField action{};
+
+private:
+  int front_{},session_{};
+  U maximum_{};
+  static bool day(const Binding& b,Text d) {
+    char buf[21]{};
+    std::to_chars(buf,buf+20,b.scope.trading_day);
+    return d.size()==8 && d==buf;
+  }
+  static bool time_valid(Text t) {
+    return t.size()==8 && t[2]==':' && t[5]==':' &&
+        t[0]>='0' && t[0]<='2' && t[1]>='0' && t[1]<=(t[0]=='2' ? '3' : '9') &&
+        t[3]>='0' && t[3]<='5' && t[4]>='0' && t[4]<='9' &&
+        t[6]>='0' && t[6]<='5' && t[7]>='0' && t[7]<='9';
+  }
+  static std::optional<U> reference(Text value) {
+    U n{};
+    if (value.empty() || value.size()>12) return {};
+    auto end=value.data()+value.size();
+    const auto parsed=std::from_chars(value.data(),end,n);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=end) return {};
+    return n;
+  }
+  static char encode(Offset offset) {
+    switch (offset) {
+      case Offset::Open: return THOST_FTDC_OF_Open;
+      case Offset::Close: return THOST_FTDC_OF_Close;
+      case Offset::CloseToday: return THOST_FTDC_OF_CloseToday;
+      case Offset::CloseYesterday: return THOST_FTDC_OF_CloseYesterday;
+      default: return 0;
+    }
+  }
+  static Offset offset(char code) {
+    switch (code) {
+      case THOST_FTDC_OF_Open: return Offset::Open;
+      case THOST_FTDC_OF_Close: return Offset::Close;
+      case THOST_FTDC_OF_CloseToday: return Offset::CloseToday;
+      case THOST_FTDC_OF_CloseYesterday: return Offset::CloseYesterday;
+      default: return Offset::Unknown;
+    }
+  }
+  static std::optional<Side> side(char code) {
+    if (code==THOST_FTDC_D_Buy) return Side::Buy;
+    if (code==THOST_FTDC_D_Sell) return Side::Sell;
+    return {};
+  }
+  static bool contract(const Binding& b,const auto& row) {
+    return offline::read(row.ExchangeID)==b.exchange.view() &&
+        offline::read(row.InstrumentID)==b.contract.view();
+  }
+  static bool account(const Binding& b,const auto& row) {
+    return day(b,offline::read(row.TradingDay)) && contract(b,row) &&
+        offline::read(row.BrokerID)==b.broker.view() &&
+        offline::read(row.InvestorID)==b.investor.view() && !row.InvestUnitID[0];
+  }
+  static bool address(const Binding& b,auto& row) {
+    return offline::put(row.ExchangeID,b.exchange.view()) &&
+        offline::put(row.InstrumentID,b.contract.view());
+  }
+  static bool owner(const Binding& b,auto& row) {
+    return offline::put(row.BrokerID,b.broker.view()) &&
+        offline::put(row.InvestorID,b.investor.view());
+  }
+  static State state(const NativeOrder& r) {
+    const auto status=r.OrderStatus;
+    if (r.OrderSubmitStatus==THOST_FTDC_OSS_InsertRejected)
+      return status==THOST_FTDC_OST_Canceled && !r.VolumeTraded ? State::Rejected : State::Unknown;
+    if (r.OrderSubmitStatus==THOST_FTDC_OSS_InsertSubmitted)
+      return status==THOST_FTDC_OST_Unknown && !r.VolumeTraded ? State::Pending : State::Unknown;
+    if (r.OrderSubmitStatus!=THOST_FTDC_OSS_Accepted &&
+        r.OrderSubmitStatus!=THOST_FTDC_OSS_CancelSubmitted) return State::Unknown;
+    const auto remaining=r.VolumeTotalOriginal-r.VolumeTraded;
+    if (r.OrderSubmitStatus==THOST_FTDC_OSS_Accepted && status==THOST_FTDC_OST_Canceled)
+      return remaining && (r.VolumeTotal==remaining || !r.VolumeTotal) ?
+          State::Cancelled : State::Unknown;
+    if (r.VolumeTotal!=remaining) return State::Unknown;
+    if ((status==THOST_FTDC_OST_NoTradeQueueing && !r.VolumeTraded) ||
+        (status==THOST_FTDC_OST_PartTradedQueueing && r.VolumeTraded && remaining)) {
+      if (r.OrderSubmitStatus==THOST_FTDC_OSS_CancelSubmitted) return State::CancelPending;
+      return r.VolumeTraded ? State::Partial : State::Working;
+    }
+    if (status==THOST_FTDC_OST_AllTraded && !remaining &&
+        r.OrderSubmitStatus==THOST_FTDC_OSS_Accepted) return State::Filled;
+    return State::Unknown;
+  }
+
+public:
+  bool login(const Binding& b,const Login& l) {
+    using offline::read;
+    front_=session_=0;
+    subscribed=false;
+    const auto& a=l.authentication;
+    const auto& t=l.trader;
+    const auto& s=l.settlement;
+    const auto identity=[&](const auto& r) {
+      return read(r.BrokerID)==b.broker.view() && read(r.UserID)==b.user.view();
+    };
+    const auto max=reference(read(t.MaxOrderRef));
+    if (b.vendor!=vendor || !b.valid() || l.auth_error.ErrorID || l.trade_error.ErrorID ||
+        l.market_error.ErrorID || l.settlement_error.ErrorID || !identity(a) ||
+        read(a.AppID).empty() || a.AppType!=THOST_FTDC_APP_TYPE_Investor ||
+        !identity(t) || !identity(l.market) || !day(b,read(t.TradingDay)) ||
+        !day(b,read(l.market.TradingDay)) || !t.FrontID || !t.SessionID || !max ||
+        read(s.BrokerID)!=b.broker.view() || read(s.InvestorID)!=b.investor.view() ||
+        read(s.AccountID)!=b.cash_account.view() || read(s.CurrencyID)!=b.reference.currency.code ||
+        !day(b,read(s.ConfirmDate)) || !time_valid(read(s.ConfirmTime))) return false;
+    front_=t.FrontID;
+    session_=t.SessionID;
+    maximum_=*max;
+    return true;
+  }
+  bool subscription(const Binding& b,bool enable) {
+    if (!front_ || !offline::put(subscription_request.InstrumentID,b.contract.view())) return false;
+    subscribed=enable;
+    return true;
+  }
+  // Request kind and connection are retained by the request owner.
+  // The SDK echoes the request number separately from the row.
+  static Page response(Query kind,U connection,int request,bool last,
+                       const CThostFtdcRspInfoField* info) {
+    return {{kind,connection,request>0 ? U(request) : 0},last,info ? info->ErrorID : 0};
+  }
+  bool request(const Binding& b,Query kind) {
+    if (!front_) return false;
+    const auto scoped=[&](auto q) {
+      if (!address(b,q) || !owner(b,q)) return false;
+      query_request=q;
+      return true;
+    };
+    switch (kind) {
+      case Query::Instrument: {
+        CThostFtdcQryInstrumentField q{};
+        if (!address(b,q) || !offline::put(q.ProductID,b.product.view())) return false;
+        query_request=q;
+        return true;
+      }
+      case Query::Funds: {
+        CThostFtdcQryTradingAccountField q{};
+        if (!owner(b,q) || !offline::put(q.AccountID,b.cash_account.view()) ||
+            !offline::put(q.CurrencyID,b.reference.currency.code)) return false;
+        q.BizType=THOST_FTDC_BZTP_Future;
+        query_request=q;
+        return true;
+      }
+      case Query::Position: return scoped(CThostFtdcQryInvestorPositionField{});
+      case Query::Order: return scoped(CThostFtdcQryOrderField{});
+      case Query::Trade: return scoped(CThostFtdcQryTradeField{});
+    }
+    return false;
+  }
+  bool insert(const Binding& b,const Submit& s) {
+    using offline::put;
+    auto& x=input;
+    x={};
+    auto ref=reference(s.reference.view());
+    const auto& p=s.command.plan;
+    if (!front_ || !ref || *ref<=maximum_ || !encode(s.offset) ||
+        s.command.kind!=MemoryRouteKindV1::Submit ||
+        !valid_memory_route_fact_v1(s.command,b.scope,0,0) || p.lots>INT32_MAX ||
+        p.limit_price_ticks>1'000'000'000 || !address(b,x) || !owner(b,x) ||
+        !put(x.UserID,b.user.view()) || !put(x.AccountID,b.cash_account.view()) ||
+        !put(x.CurrencyID,b.reference.currency.code) || !put(x.OrderRef,s.reference.view())) return false;
+    x.OrderPriceType=THOST_FTDC_OPT_LimitPrice;
+    x.Direction=p.side==Side::Buy ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell;
+    x.CombOffsetFlag[0]=encode(s.offset);
+    x.CombHedgeFlag[0]=THOST_FTDC_HF_Speculation;
+    x.LimitPrice=decimal(b.reference.instrument.price_tick)*p.limit_price_ticks;
+    x.VolumeTotalOriginal=static_cast<int>(p.lots);
+    x.TimeCondition=THOST_FTDC_TC_GFD;
+    x.VolumeCondition=THOST_FTDC_VC_AV;
+    x.MinVolume=1;
+    x.ContingentCondition=THOST_FTDC_CC_Immediately;
+    x.ForceCloseReason=THOST_FTDC_FCC_NotForceClose;
+    maximum_=*ref;
+    return true;
+  }
+  bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
+    auto& x=action;
+    x={};
+    if (!front_ || c.command.kind!=MemoryRouteKindV1::CancelRequest ||
+        !valid_memory_route_fact_v1(c.command,b.scope,0,0) || c.command.cancel_request_id>INT32_MAX ||
+        o.front!=front_ || o.session!=session_ || !address(b,x) || !owner(b,x) ||
+        !offline::put(x.UserID,b.user.view()) || !offline::put(x.OrderRef,o.reference.view()) ||
+        !offline::put(x.OrderSysID,o.system.view())) return false;
+    x.FrontID=o.front;
+    x.SessionID=o.session;
+    x.OrderActionRef=static_cast<int>(c.command.cancel_request_id);
+    x.ActionFlag=THOST_FTDC_AF_Delete;
+    return true;
+  }
+  std::optional<Book> decode(const Binding& b,const Depth& r) const {
+    if (!contract(b,r) || !day(b,offline::read(r.TradingDay)) || r.BidVolume1<=0 ||
+        r.AskVolume1<=0 || !ticks(b,r.BidPrice1) || !ticks(b,r.AskPrice1) ||
+        r.BidPrice1>=r.AskPrice1 || !time_valid(offline::read(r.UpdateTime)) ||
+        r.UpdateMillisec<0 || r.UpdateMillisec>=1000) return {};
+    return Book{r.BidPrice1,r.AskPrice1,U(r.BidVolume1),U(r.AskVolume1)};
+  }
+  std::optional<Instrument> decode(const Binding& b,const NativeInstrument& r) const {
+    const auto& i=b.reference.instrument;
+    if (!contract(b,r) || offline::read(r.ProductID)!=b.product.view() ||
+        r.ProductClass!=THOST_FTDC_PC_Futures || (r.IsTrading!=0 && r.IsTrading!=1) ||
+        r.PriceTick!=decimal(i.price_tick) || r.VolumeMultiple!=decimal(i.contract_multiplier) ||
+        (r.PositionDateType!=THOST_FTDC_PDT_UseHistory &&
+         r.PositionDateType!=THOST_FTDC_PDT_NoUseHistory)) return {};
+    return Instrument{i.price_tick,i.contract_multiplier,r.IsTrading==1,r.PositionDateType};
+  }
+  std::optional<Funds> decode(const Binding& b,const NativeFunds& r) const {
+    using offline::read;
+    if (!day(b,read(r.TradingDay)) || read(r.BrokerID)!=b.broker.view() ||
+        read(r.AccountID)!=b.cash_account.view() || read(r.CurrencyID)!=b.reference.currency.code ||
+        r.BizType!=THOST_FTDC_BZTP_Future) return {};
+    auto balance=money(b,r.Balance),available=money(b,r.Available);
+    Funds f{};
+    f.margin=money(b,r.CurrMargin);
+    f.frozen_margin=money(b,r.FrozenMargin);
+    f.frozen_cash=money(b,r.FrozenCash);
+    f.frozen_fee=money(b,r.FrozenCommission);
+    f.commission=money(b,r.Commission);
+    if (!balance || !available || !f.margin || !f.frozen_margin || !f.frozen_cash ||
+        !f.frozen_fee || !f.commission || *f.margin<0 || *f.frozen_margin<0 ||
+        *f.frozen_cash<0 || *f.frozen_fee<0) return {};
+    f.currency=Id(read(r.CurrencyID));
+    f.balance=*balance;
+    f.available=*available;
+    return f;
+  }
+  std::optional<Position> decode(const Binding& b,const NativePosition& r) const {
+    if (!account(b,r) || r.HedgeFlag!=THOST_FTDC_HF_Speculation ||
+        (r.PosiDirection!=THOST_FTDC_PD_Long && r.PosiDirection!=THOST_FTDC_PD_Short) ||
+        (r.PositionDate!=THOST_FTDC_PSD_Today && r.PositionDate!=THOST_FTDC_PSD_History) ||
+        r.Position<0 || r.TodayPosition<0 || r.TodayPosition>r.Position || r.YdPosition<0 ||
+        r.LongFrozen<0 || r.ShortFrozen<0) return {};
+    return Position{r.PosiDirection==THOST_FTDC_PD_Long ? Direction::Long : Direction::Short,
+        U(r.Position),U(r.TodayPosition),U(r.YdPosition),U(r.LongFrozen),U(r.ShortFrozen),
+        {},r.PositionDate};
+  }
+  std::optional<Order> decode(const Binding& b,const NativeOrder& r) const {
+    if (r.FrontID!=front_ || r.SessionID!=session_) return {};
+    return decode_query(b,r);
+  }
+  // Historical observations retain their original front/session. The
+  // stricter live callback path above cannot bind them to a new login.
+  std::optional<Order> decode_query(const Binding& b,const NativeOrder& r) const {
+    using offline::read;
+    auto dir=side(r.Direction);
+    auto effect=offset(r.CombOffsetFlag[0]);
+    auto limit=ticks(b,r.LimitPrice);
+    if (!front_ || !account(b,r) || read(r.AccountID)!=b.cash_account.view() ||
+        read(r.CurrencyID)!=b.reference.currency.code || !r.FrontID || !r.SessionID ||
+        !reference(read(r.OrderRef)) || !dir || !limit || effect==Offset::Unknown ||
+        r.CombOffsetFlag[1] || r.CombHedgeFlag[0]!=THOST_FTDC_HF_Speculation ||
+        r.CombHedgeFlag[1] || r.OrderPriceType!=THOST_FTDC_OPT_LimitPrice ||
+        r.TimeCondition!=THOST_FTDC_TC_GFD || r.VolumeCondition!=THOST_FTDC_VC_AV ||
+        r.ContingentCondition!=THOST_FTDC_CC_Immediately ||
+        r.VolumeTotalOriginal<=0 || r.VolumeTraded<0 || r.VolumeTraded>r.VolumeTotalOriginal ||
+        r.VolumeTotal<0 || r.VolumeTotal>r.VolumeTotalOriginal) return {};
+    auto status=state(r);
+    auto sys=read(r.OrderSysID);
+    if (status==State::Unknown || (sys.empty() &&
+        (r.OrderSysID[0] || (status!=State::Pending && status!=State::Rejected)))) return {};
+    return Order{Id(read(r.OrderRef)),Id(sys),0,*dir,effect,status,*limit,
+        U(r.VolumeTotalOriginal),U(r.VolumeTraded),r.FrontID,r.SessionID,r.OrderStatus,r.OrderSubmitStatus};
+  }
+  std::optional<Trade> decode(const Binding& b,const NativeTrade& r) const {
+    using offline::read;
+    auto dir=side(r.Direction);
+    auto effect=offset(r.OffsetFlag);
+    auto price=ticks(b,r.Price);
+    if (!account(b,r) || !reference(read(r.OrderRef)) || read(r.OrderSysID).empty() ||
+        read(r.TradeID).empty() || !dir || !price || effect==Offset::Unknown || r.Volume<=0 ||
+        r.HedgeFlag!=THOST_FTDC_HF_Speculation || r.TradeType!=THOST_FTDC_TRDT_Common) return {};
+    return Trade{Id(read(r.OrderRef)),Id(read(r.OrderSysID)),Id(read(r.TradeID)),0,
+        *dir,effect,*price,U(r.Volume)};
+  }
+};
+}
