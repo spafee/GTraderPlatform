@@ -1,12 +1,23 @@
 <script setup lang="ts">
 import { decimalLabel, statementGroups, type DailyStatement } from './ledger'
-defineProps<{ statement: DailyStatement; currency: string; published: boolean; day: string }>()
+defineProps<{
+  statement: DailyStatement
+  currency: string
+  published: boolean
+  day: string
+  version?: string
+  original?: boolean
+}>()
 </script>
 <template>
-  <section class="daily" aria-label="每日结算单">
+  <section class="daily" :aria-label="original ? '原始结算单' : '每日结算单'">
     <div class="heading">
-      <strong>每日结算单 · {{ day }}</strong>
-      <span :class="published ? 'positive' : 'warn'">{{ published ? '已确认上场' : '未确认上场' }}</span>
+      <strong>{{ original ? '原始结算单' : '每日结算单' }} · {{ day }}</strong>
+      <b v-if="version">V{{ version }}</b>
+      <span v-if="original" class="muted">已被更正</span>
+      <span v-else :class="published ? 'positive' : 'warn'">{{
+        published ? '已确认上场' : '未确认上场'
+      }}</span>
     </div>
     <div class="group" v-for="group in statementGroups" :key="group.title">
       <div class="group-name">

@@ -30,7 +30,7 @@ var accessRequires = map[string]string{
 	"accounts.write": "accounts.read", "accounts.export": "accounts.read", "trades.read": "accounts.read",
 	"funds.read": "accounts.read", "funds.write": "funds.read", "funds.export": "funds.read",
 	"reference.export": "reference.read", "reference.write": "reference.read", "system.write": "reference.read",
-	"settlement.write": "settlement.read", "settlement.export": "settlement.read", "report.export": "report.read",
+	"settlement.write": "settlement.read", "settlement.export": "settlement.read", "settlement.correct": "settlement.read", "settlement.republish": "settlement.read", "report.export": "report.read",
 }
 
 func registerAccess(r *gin.RouterGroup, a *sessions) {

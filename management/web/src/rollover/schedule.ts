@@ -144,6 +144,7 @@ export interface Access {
   execute: boolean
   review: boolean
   connected: boolean
+  holdSettlement?: boolean
 }
 
 export function runStatus(run: Run) {
@@ -157,6 +158,7 @@ export function allowed(run: Run, action: Action, access: Access) {
   if (!access.connected || !access.username) return false
   const frozen = points.some((key) => run.steps[key] === 'frozen')
   if (action === 'resolve') return frozen && access.execute
+  if (access.holdSettlement && ['settle', 'approve', 'publish'].includes(action)) return false
   if (!matchesTariffs(run.binding, run.day, run.rates, run.next)) return false
   const settled = completeStatement(run.statement) && run.steps.settle === 'done' && !!run.evidence
   if (action === 'approve') {

@@ -188,6 +188,15 @@ func (s scheduleService) action(c *gin.Context) {
 		if r.Rates == nil || r.Binding == nil {
 			return dailyError("没有可执行的已批费率，须核对计划后再操作")
 		}
+		if in.Action == "approve" || in.Action == "settle" || in.Action == "publish" {
+			busy, e := revisionBusy(ctx, tx, r.Market)
+			if e != nil {
+				return e
+			}
+			if busy {
+				return dailyError("更正已锁定当前账簿，请先确认原回执或完成更正")
+			}
+		}
 		frozen := r.stepIn("frozen")
 		switch step := in.Action; step {
 		case "resolve":

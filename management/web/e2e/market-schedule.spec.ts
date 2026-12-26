@@ -175,6 +175,34 @@ test('unknown publication can only be looked up and does not prevent independent
   let stage = 'unbound'
   await page.route('**/api/market-schedule**', async (route) => {
     if (route.request().method() === 'GET') {
+      if (route.request().url().includes('/revisions?')) {
+        return route.fulfill({
+          json: {
+            market: m.market,
+            connected: true,
+            busy: false,
+            items: [],
+            hasMore: false,
+            current:
+              stage === 'ready'
+                ? [
+                    {
+                      ...binding,
+                      day: m.day,
+                      currency: tariff.currency,
+                      group: '示例',
+                      published: false,
+                      mark: tariff.mark,
+                      rateVersion: tariff.version,
+                      statement: run.statement,
+                      version: '1',
+                      revision: '',
+                    },
+                  ]
+                : [],
+          },
+        })
+      }
       const batch =
         stage === 'ready'
           ? run

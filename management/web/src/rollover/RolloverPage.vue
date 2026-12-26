@@ -34,6 +34,7 @@ const current = shallowRef(1)
 const dialog = shallowRef<Dialog>()
 const samples = shallowRef<string[]>([])
 const scheduled = computed(() => !focus.value && route.query.schedule === '1')
+const revisions = computed(() => scheduled.value && route.query.revisions === '1')
 const canViewSchedule = computed(() => session.can('rates.read'))
 const schedulePage = shallowRef<InstanceType<typeof SchedulePage>>()
 const url = computed(() =>
@@ -105,9 +106,16 @@ function reviewable(item: Plan) {
     <router-link
       v-if="canViewSchedule"
       to="/rollover?schedule=1"
-      :aria-current="scheduled ? 'page' : 'false'"
-      :class="['btn', { primary: scheduled }]"
+      :aria-current="scheduled && !revisions ? 'page' : 'false'"
+      :class="['btn', { primary: scheduled && !revisions }]"
       >分市场调度</router-link
+    >
+    <router-link
+      v-if="canViewSchedule"
+      to="/rollover?schedule=1&revisions=1"
+      :aria-current="revisions ? 'page' : 'false'"
+      :class="['btn', { primary: revisions }]"
+      >结算更正</router-link
     >
   </nav>
   <p v-if="scheduled && !canViewSchedule" class="panel empty" role="alert">
@@ -116,6 +124,7 @@ function reviewable(item: Plan) {
   <SchedulePage
     v-else-if="scheduled"
     ref="schedulePage"
+    :revisions="revisions"
     :initial-market="market.replace(/^sample:/, '')"
   />
   <div v-else class="stack rolls">
