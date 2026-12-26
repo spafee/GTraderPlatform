@@ -5,7 +5,11 @@
 #include <gtrader/execution_projection/counter_routes_v1.hpp>
 #include "counter_routes_fixture_v1.hpp"
 #include <cassert>
+#include <cerrno>
+#include <fstream>
 #include <future>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 using namespace gtrader;
@@ -316,14 +320,44 @@ void correction(const BusinessGroupConfigV1& c,const Path& path) {
 struct Ledger final:D::Consumer {
   U submits{},queries{};
   std::optional<D::Receipt> durable;
+  Path output;
   D::Attempt submit(const D::Receipt& receipt,const D::Receipt* prior) override {
     ++submits;
-    assert(!prior && !durable);
+    assert(!prior && !durable && !output.empty());
+    // Only this simulated external consumer sees the submitted receipt.
+    // Append so an unintended second submission cannot replace the first.
+    std::ofstream sink(output,std::ios::app);
+    const auto& k=receipt.key;
+    const auto& s=k.scope;
+    sink<<k.consumer<<' '<<s.tenant<<' '<<s.partition<<' '<<s.generation<<' '
+        <<s.revision<<' '<<k.ordinal<<' '<<receipt.committed.size()<<'\n';
+    for (auto word:receipt.committed) sink<<word<<'\n';
+    sink.close();
+    assert(sink);
     durable=receipt;
     return D::Attempt::Unknown; // committed, return path lost
   }
-  std::optional<D::Receipt> lookup(const D::Key&) override { ++queries; return durable; }
+  std::optional<D::Receipt> lookup(const D::Key& key) override {
+    assert((key==D::Key{18,scope,6}));
+    ++queries;
+    return durable;
+  }
 };
+
+D::Receipt read_committed(const Path& file) {
+  std::ifstream input(file);
+  D::Receipt receipt{};
+  auto& k=receipt.key;
+  auto& s=k.scope;
+  U n{};
+  assert(input>>k.consumer>>s.tenant>>s.partition>>s.generation>>s.revision>>k.ordinal>>n);
+  assert((k==D::Key{18,scope,6}) && n && n<=65536/sizeof(U));
+  receipt.committed.resize(n);
+  for (auto& word:receipt.committed) assert(input>>word);
+  input>>std::ws;
+  assert(input.eof() && !input.bad()); // exactly one complete external submission
+  return receipt;
+}
 
 void restart(const BusinessGroupConfigV1& c,const Files& files,const Path& dir) {
   // Scripted receiver facts use an independently pinned native order map.
@@ -352,8 +386,14 @@ void restart(const BusinessGroupConfigV1& c,const Files& files,const Path& dir) 
     return reader;
   };
   auto latest=[&]{return files.original;};
-  Ledger first;
-  {
+  // produce() has joined the archiver and copy worker. Neither the
+  // settlement worker nor its receiver exists in the recovery process.
+  const auto external=dir/"external-receipt";
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    Ledger first;
+    first.output=external;
     FencedCounterV1 receiver(s,p.limit,1,8);
     auto ch=receiver.activate(*receiver.cut(),1,0,90);
     assert(ch && receiver.try_command(*ch,1,s,facts[0],{103,104,105,10},106)==CounterDispatchV1::Applied);
@@ -367,7 +407,12 @@ void restart(const BusinessGroupConfigV1& c,const Files& files,const Path& dir) 
     auto delivery=D::prepare_current(*live,18,dir/"copy",proof(*h),endpoints,latest,pool,65536);
     assert(delivery && delivery->submit_once(first,dir)==D::Status::Unknown &&
            first.submits==1 && first.durable && !first.queries);
+    ::_exit(0); // no worker teardown, ACK, checkpoint or retry
   }
+  int status{};
+  pid_t done;
+  do { done=::waitpid(child,&status,0); } while (done<0 && errno==EINTR);
+  assert(done==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
   // Cold restart with an inspection-only endpoint and no dispatch grant.
   auto receiver=FencedCounterV1::inspect_archive(s,p.limit,1,104,106,facts);
   assert(receiver);
@@ -383,11 +428,12 @@ void restart(const BusinessGroupConfigV1& c,const Files& files,const Path& dir) 
   Ledger after;
   auto pending=lookup();
   assert(pending && pending->resolve(after)==D::Status::Unknown);
-  after.durable=first.durable;
+  const auto committed=read_committed(external);
+  after.durable=committed;
   --after.durable->key.ordinal;
   auto stale=lookup();
   assert(stale && stale->resolve(after)==D::Status::Conflict);
-  after.durable=first.durable;
+  after.durable=committed;
   // Same orders and fills but the opening barrier predates the last
   // accepted quote. A reconstructed receipt must not match this stale cut.
   auto old=FencedCounterV1::inspect_archive(s,p.limit,1,90,106,facts);

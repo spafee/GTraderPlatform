@@ -17,7 +17,7 @@ struct CounterAuditFixtureV1 {
      :path(dir/"native.events"),manifest{scope,CounterCodecV1::domain,CounterCodecV1::schema,
           1,2,3,4,0,false},journal(std::make_shared<CounterJournalV1>(manifest,512,path)) {}
 
-  void verify(const ContinuousTradingV1& owner,std::span<const BusinessGroupConfigV1> configs,
+  runtime::ReplaySealV1 verify(const ContinuousTradingV1& owner,std::span<const BusinessGroupConfigV1> configs,
               std::span<const CounterRoutesV1::Route> routes,
               std::span<const Replay::Funding> funding,U expected_fills,bool unresolved=false) {
     const auto through=journal->cut();
@@ -81,6 +81,7 @@ struct CounterAuditFixtureV1 {
                 "audit_and_negative_checks_us=%lld journal_bytes=%llu\n",
                 (unsigned long long)through.attempted,segments.size(),(unsigned long long)result.fills,
                 (unsigned long long)middle,(long long)elapsed,(unsigned long long)std::filesystem::file_size(path));
+    return *saved.seal;
   }
 };
 }
