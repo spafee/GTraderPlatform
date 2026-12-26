@@ -238,9 +238,123 @@ def daily(binary, path, *, opening=100000000, closes=True):
             assert proc.wait(timeout=12) == 0
 
 
+def revised(binary, path):
+    """Correct a draft, replay two days and charge the next day from the new mark."""
+    start, market, initial = 20261201, "SHFE", 10000000
+
+    def terms(i, version=None, mark=0, fee=3):
+        return (f"{version or 201+i},8001001,AG2703,CNY,2,1,0,1,{initial},{100+i*2},"
+                f"{mark},1500,{fee},4,5,{1700 if mark else 0},1,half_up,{start+i}")
+
+    def command(op, i):
+        return (f"{op} {market} {start+i} {start+i+1} {11+i} "
+                f"{terms(i, mark=102+2*i)} {terms(i+1)}\n")
+
+    def recompute(i, before, previous, mark, fee):
+        row = before.copy()
+        row.update(mark_ticks=mark, opening=previous["balance"], prior_ticks=previous["mark_ticks"])
+        price = 100 + 2*i
+        row["fee_cents"] = row["opened"]*fee + row["close_today"]*4 + row["close_yesterday"]*5
+        row["closed_pnl"] = (price-row["prior_ticks"])*row["close_yesterday"]*100
+        row["mtm_pnl"] = ((row["prior_lots"]-row["close_yesterday"])*(mark-row["prior_ticks"]) +
+                          (row["opened"]-row["close_today"])*(mark-price))*100
+        row["balance"] = row["opening"]+row["closed_pnl"]+row["mtm_pnl"]-row["fee_cents"]
+        row["settled_available"] = row["balance"]-row["margin_cents"]
+        return row
+
+    def proof(row):
+        return "|".join(f"{k}={v}" for k, v in row.items())
+
+    def entry(i, old, new, row, fee=3):
+        return f"{terms(i,new,row['mark_ticks'],fee)}@{row['cutoff']}@{old}@{proof(row)}"
+
+    with subprocess.Popen([binary, path, market, str(start), "--multiplex"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+        def response(op, expect="applied"):
+            assert select.select([proc.stdout], [], [], 12)[0], f"owner blocked on {op}"
+            out = proc.stdout.readline().decode().split()
+            assert out[1] == op and out[8] == expect, out
+            if expect != "applied":
+                assert out[0] == "error"
+                return
+            assert len(out) == 10 and out[0] == "ok"
+            data = dict((k, int(v)) for k, v in (field.split("=") for field in out[9].split("|")))
+            return out, data
+
+        def send(op, i, expect="applied"):
+            proc.stdin.write(command(op, i).encode())
+            return response(op, expect)
+
+        def correction(i, previous, chain, expect="applied", mode="published"):
+            proc.stdin.write((f"revise {market} {start+i} {start+i+1} 888 {previous} {mode} "
+                              f"{chain}\n").encode())
+            result = response("revise", expect)
+            if result:
+                out, data = result
+                assert data["revision"] == previous+1
+                assert int(out[7]) == data["cutoff"] and out[9].endswith(chain.split("@")[-1])
+                return out, data
+
+        def receipt(data):
+            return {k: v for k, v in data.items() if k not in {
+                "active_version", "version", "next_version", "available"}}
+
+        try:
+            cut, _ = send("cutoff", 0)
+            # One atomic pipe write. The control loop must service the roll
+            # before collecting the settlement completion, even on a fast host.
+            proc.stdin.write((command("settle", 0)+command("roll", 0)).encode())
+            roll, _ = response("roll")
+            ack, data = response("settle")
+            assert int(roll[5]) == int(ack[5]) == start+1 and int(ack[6]) > int(cut[6])
+            origin = dict(balance=initial, mark_ticks=0)
+            first = recompute(0, receipt(data), origin, 101, 17)
+            one = entry(0, 201, 301, first, 17)
+            correction(0, 0, one, "wrong_tip")
+            bad = dict(first, balance=first["balance"]+1)
+            correction(0, 0, entry(0, 201, 301, bad, 17), "mismatch", "prepared")
+            correction(0, 0, one.replace("AG2703", "AG2704"), "invalid", "prepared")
+            correction(0, 0, one.replace(",100,101,", ",102,101,"), "stale", "prepared")
+            correction(0, 0, entry(0, 201, 201, first, 17), "stale", "prepared")
+            correction(0, 0, one, mode="prepared")
+            send("publish", 0, "wrong_prefix")
+            correction(0, 0, one, "stale")
+            send("cutoff", 1)
+            send("roll", 1)
+            _, second = send("settle", 1)
+            second = receipt(second)
+            assert second == recompute(1, second, first, 104, 3)
+            assert second["close_yesterday"] and second["closed_pnl"] > 0
+            send("publish", 1)
+
+            first = recompute(0, first, origin, 103, 6)
+            second = recompute(1, second, first, 104, 3)
+            assert second["closed_pnl"] < 0
+            chain = entry(0, 301, 401, first, 6) + ";" + entry(1, 202, 202, second)
+            correction(1, 1, chain.split(";")[0], "invalid")
+            correction(1, 1, chain.replace("@301@", "@201@"), "stale")
+            correction(1, 1, chain.replace(";202,", ";212,"), "stale")
+            late, _ = correction(1, 1, chain)
+            assert int(late[5]) == start+2 and int(late[6]) > int(ack[6])
+            correction(1, 1, chain, "stale")
+            # Change the latest mark without changing its tariff version.
+            second = recompute(1, second, first, 105, 3)
+            correction(1, 2, entry(1, 202, 202, second))
+            send("cutoff", 2)
+            _, third = send("settle", 2)
+            third = receipt(third)
+            assert third == recompute(2, third, second, 106, 3)
+            send("publish", 2)
+            send("roll", 2)
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=12) == 0
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        revised(sys.argv[1], root / "revised")
         daily(sys.argv[1], root / "daily")
         daily(sys.argv[1], root / "insufficient", opening=1000)
         daily(sys.argv[1], root / "open-only", closes=False)

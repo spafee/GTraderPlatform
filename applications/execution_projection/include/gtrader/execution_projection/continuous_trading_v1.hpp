@@ -173,6 +173,26 @@ public:
       std::span<const MemorySettlementDeliveryV1* const>,std::span<const RollingAccountsV1::Mark>,
       const RollingAccountsV1::DayEnd* daily=nullptr);
   [[nodiscard]] bool publish_retirement(Retirement&);
+  // The owner captures only an immutable reference. All suffix traversal,
+  // arithmetic, allocation and reclamation run on the cold settlement worker.
+  // Passing a prepared retirement replaces and publishes that exact ticket.
+  class Revision {
+    friend class ContinuousTradingV1;
+    std::shared_ptr<const RollingAccountsV1> prior_,replacement_;
+    U available_{};
+    bool pending_{},attempted_{},published_{};
+  public:
+    Revision()=default;
+    Revision(const Revision&)=delete;
+    Revision& operator=(const Revision&)=delete;
+    [[nodiscard]] const RollingAccountsV1* candidate() const noexcept {
+      return published_ ? nullptr : replacement_.get();
+    }
+  };
+  [[nodiscard]] bool capture_revision(Revision&,const Retirement* =nullptr) const;
+  [[nodiscard]] static bool prepare_revision(Revision&,U expected,
+      std::span<const RollingAccountsV1::RevisionDay>);
+  [[nodiscard]] bool publish_revision(Revision&,Retirement* =nullptr);
   // Synchronous convenience for offline, non-serving callers only.
   [[nodiscard]] bool retire(const MemorySettlementDeliveryV1&,U final_through,
                              std::span<const RollingAccountsV1::Mark>);

@@ -209,6 +209,70 @@ void daily() {
   assert(s.position==-1 && s.mtm_pnl==-50 && s.balance==10186 && s.commission==0 &&
          s.used_margin==101);
   assert(!book.apply(batch(4,13,{}),std::array{mark}));
+
+  // The manager's aggregate proof is limited to fixed-price long FIFO.
+  // A mixed short ledger is never relabelled as a supported one.
+  const auto half_up=Book::Rounding::HalfUp,half_even=Book::Rounding::HalfEven;
+  const Book::RevisionDay short_side{3,11,{third,201,2,half_up},120};
+  assert(!book.revised(0,std::array{short_side}));
+
+  book=Book{};
+  assert(settle(10,1,first,{trade(1,Side::Buy,1,100),trade(2,Side::Buy,1,100)},105));
+  assert(settle(11,2,second,{trade(1,Side::Sell,1,110)},103,half_even));
+  const auto original=book.accounts().at(2);
+  assert(original.balance==10118 && book.revision()==0);
+  auto changed=first;
+  changed.version=19;
+  changed.open_fee=5;
+  const std::array updates{Book::RevisionDay{1,9,{changed,201,2,half_up},108},
+                           Book::RevisionDay{2,10,{second,201,2,half_even},103}};
+  const auto corrected=book.revised(0,updates);
+  assert(corrected && corrected->revision()==1 && book.accounts().at(2)==original);
+  const auto ledger=corrected->closings();
+  assert(ledger.size()==2 && ledger[0].row.balance==10150 && ledger[0].row.commission==10);
+  const auto& final=ledger[1].row;
+  assert(final.opening==10150 && final.prior_ticks==108 && final.closed_pnl==20 &&
+         final.mtm_pnl==-50 && final.balance==10114 && final.available==10014);
+  const Book::Account fixed{10150,-30,0,6,100,0,0,10114,10114,10014,2,1};
+  assert(corrected->accounts().at(2)==fixed && !corrected->revised(0,updates));
+  for (U i=0;i<9;++i) {
+    auto bad=updates;
+    switch (i) {
+    case 0: ++bad[0].through; break;
+    case 1: ++bad[1].mark_ticks; break;
+    case 2: ++bad[0].previous_version; break;
+    case 3: ++bad[0].terms.tariff.fill_ticks; break;
+    case 4: ++bad[1].terms.tariff.version; break;
+    case 5: bad[0].mark_ticks=INT64_MAX; break;
+    case 6: bad[0].terms.tariff.open_fee=INT64_MAX/2+1; break;
+    case 7: ++bad[0].terms.tariff.account; break;
+    case 8: bad[0].terms.denominator=0; break;
+    }
+    assert(!book.revised(0,bad) && book.accounts().at(2)==original);
+  }
+  assert(!book.revised(0,std::span(updates).first(1)));
+  book=*corrected;
+  // Revalue the tip itself. The next close must use that new cost, not 103.
+  auto fix=updates[1];
+  fix.mark_ticks=101;
+  const auto second_edit=book.revised(1,std::array{fix});
+  assert(second_edit && second_edit->statement()->balance==10094);
+  book=*second_edit;
+  assert(settle(12,3,third,{trade(1,Side::Sell,1,108)},104));
+  assert(book.statement()->closed_pnl==70 && book.statement()->balance==10158 &&
+         book.statement()->position==0 && book.revision()==2);
+  auto third_edit=short_side;
+  third_edit.terms.tariff.close_yesterday.reset();
+  assert(!book.revised(2,std::array{third_edit}));
+  third_edit.terms.tariff.close_yesterday=3;
+  const auto flat=book.revised(2,std::array{third_edit});
+  assert(flat && flat->statement()->balance==10161 && flat->open_layers()==0);
+  book=*flat;
+  third.day=13;
+  ++third.version;
+  assert(settle(13,4,third,{},109));
+  assert(book.statement()->prior_ticks==120 && book.statement()->opening==10161 &&
+         book.statement()->balance==10161 && !book.statement()->commission);
 }
 
 void limits() {

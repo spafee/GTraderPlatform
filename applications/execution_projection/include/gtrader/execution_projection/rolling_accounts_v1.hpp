@@ -39,6 +39,7 @@ public:
     Tariff tariff;
     U numerator{},denominator{}; // Exact per-lot settlement margin in minor units.
     Rounding rounding{};
+    bool operator==(const DayEnd&) const=default;
     [[nodiscard]] std::optional<I> margin(U lots) const noexcept {
       if (!numerator || !denominator) return {};
       const auto product=__uint128_t(numerator)*lots;
@@ -57,6 +58,22 @@ public:
         commission{},used_margin{},balance{},available{};
     bool operator==(const Statement&) const=default;
   };
+  // Keep only the immutable replay inputs for a bounded correction window.
+  // Daily settlement has already certified one fill price per contract/day.
+  // No execution rows, active account references or writer pins are retained.
+  static constexpr std::size_t revision_limit=512;
+  struct Close {
+    U first{},through{},segments{};
+    DayEnd terms;
+    Statement row;
+  };
+  struct RevisionDay {
+    U through{},previous_version{};
+    DayEnd terms;
+    I mark_ticks{};
+  };
+  [[nodiscard]] std::span<const Close> closings() const noexcept { return closings_; }
+  [[nodiscard]] U revision() const noexcept { return revision_; }
   [[nodiscard]] const std::optional<Statement>& statement() const noexcept { return statement_; }
   struct Account {
     I opening_balance{},realized{},unrealized{},commission{},used_margin{},
@@ -103,6 +120,18 @@ public:
         (day_ && (!statement_ || end.tariff.day<=day_))) return false;
     return append_many(cuts,marks,false,line_order,&end);
   }
+  // Cold reconstruction of a complete suffix. Only its first day may change
+  // terms. Never accept externally supplied money, inventory or trade counts.
+  [[nodiscard]] std::shared_ptr<const RollingAccountsV1> revised(
+      U expected,std::span<const RevisionDay> changes) const try {
+    if (runtime::HotPathIoScopeV1::active() || provisional_ || !long_only_ ||
+        !statement_ || expected!=revision_ || revision_==UINT64_MAX || changes.empty() ||
+        changes.size()>closings_.size() || cash_.size()!=1) return {};
+    auto next=std::make_shared<RollingAccountsV1>(*this);
+    if (!next->restate(changes)) return {};
+    ++next->revision_;
+    return next;
+  } catch (...) { return {}; }
   // Use on a copy. Disjoint provisional batches accumulate reservations.
   // Discard that copy and replay from final state on any update or release.
   [[nodiscard]] bool preview(const Replay::Projection& p,std::span<const Mark> marks) {
@@ -124,6 +153,10 @@ private:
   U day_{},layers_{},limit_;
   bool provisional_{};
   std::optional<Statement> statement_;
+  std::vector<Close> closings_;
+  contracts::InstrumentV1 daily_instrument_{};
+  U revision_{};
+  bool long_only_{true};
 
   static bool add(I& value,I delta) {
     if ((delta>0 && value>INT64_MAX-delta) || (delta<0 && value<INT64_MIN-delta))
@@ -142,6 +175,75 @@ private:
     const auto amount=Replay::turnover(ticks*lots,pos.instrument,currency);
     return amount && *amount<=U(INT64_MAX) &&
         add(total,diff<0 ? -I(*amount) : I(*amount));
+  }
+
+  // Fixed-price, one-lot, long FIFO simulation. In particular a later day's
+  // actual fills never change when yesterday's settlement mark is corrected.
+  bool restate(std::span<const RevisionDay> changes) {
+    auto suffix=std::span(closings_).last(changes.size());
+    const U id=cash_.begin()->first;
+    const auto& unit=currencies_.at(id);
+    Position long_side{daily_instrument_,Side::Buy,{}};
+    const Statement* previous=nullptr;
+    for (std::size_t i=0;i<changes.size();++i) {
+      auto& close=suffix[i];
+      auto& r=close.row;
+      const auto& c=changes[i];
+      const auto& t=c.terms.tariff;
+      if (!t.valid() || t.account!=id || t.day!=r.day || t.fill_ticks!=close.terms.tariff.fill_ticks ||
+          close.through!=c.through || c.previous_version!=r.version || c.mark_ticks<=0 ||
+          c.terms.rounding!=close.terms.rounding ||
+          (i && (c.terms!=close.terms || c.mark_ticks!=r.mark_ticks)) ||
+          (!i && c.terms==close.terms && c.mark_ticks==r.mark_ticks) ||
+          r.position<0 || r.prior_lots<0 || r.close_yesterday>U(r.prior_lots) ||
+          r.close_today>r.opened || (r.prior_lots && r.prior_ticks<=0)) return false;
+      if (previous) {
+        if (previous->position!=r.prior_lots) return false;
+        r.opening=previous->balance;
+        r.prior_ticks=previous->mark_ticks;
+      }
+      r.closed_pnl=r.mtm_pnl=r.commission=0;
+      const auto margin=c.terms.margin(U(r.position));
+      if (!margin || !charge(r.commission,r.opened,t.open_fee) ||
+          (r.close_today && (!t.close_today || !charge(r.commission,r.close_today,*t.close_today))) ||
+          (r.close_yesterday && (!t.close_yesterday ||
+              !charge(r.commission,r.close_yesterday,*t.close_yesterday))) ||
+          !pnl(r.closed_pnl,long_side,unit,r.prior_ticks,I(t.fill_ticks),r.close_yesterday) ||
+          !pnl(r.mtm_pnl,long_side,unit,r.prior_ticks,c.mark_ticks,U(r.prior_lots)-r.close_yesterday) ||
+          !pnl(r.mtm_pnl,long_side,unit,I(t.fill_ticks),c.mark_ticks,r.opened-r.close_today)) return false;
+      r.mark_ticks=c.mark_ticks;
+      r.version=t.version;
+      r.used_margin=*margin;
+      r.balance=r.opening;
+      I profit=r.closed_pnl;
+      if (!add(profit,r.mtm_pnl) || !add(r.balance,profit) || !add(r.balance,-r.commission)) return false;
+      r.available=r.balance;
+      if (!add(r.available,-r.used_margin)) return false;
+      close.terms=c.terms;
+      previous=&r;
+    }
+    const auto& last=suffix.back().row;
+    const auto& m=daily_instrument_;
+    if (position(id,m.venue_id,m.instrument_id)!=last.position ||
+        positions_.size()!=std::size_t(last.position!=0)) return false;
+    if (last.position) {
+      auto& pos=positions_.at({id,m.venue_id,m.instrument_id});
+      if (pos.side!=Side::Buy || pos.instrument!=m || pos.fifo.size()!=1) return false;
+      pos.fifo.front().price=last.mark_ticks;
+    }
+    auto& x=cash_.at(id);
+    if (x.frozen_margin || x.frozen_commission) return false;
+    // Carry cumulative lot counters. Money columns describe the tip day only.
+    x.opening_balance=last.opening;
+    x.realized=last.closed_pnl;
+    if (!add(x.realized,last.mtm_pnl)) return false;
+    x.unrealized=0;
+    x.commission=last.commission;
+    x.used_margin=last.used_margin;
+    x.balance=x.equity=last.balance;
+    x.available=last.available;
+    statement_=last;
+    return true;
   }
 
   bool fill(const Key& key,const Mark& mark,Side side,I price,U lots,const DayEnd* end) {
@@ -173,6 +275,7 @@ private:
     if (lots) {
       if (lots>UINT64_MAX-account.opened_lots) return false;
       if (end) {
+        if (side!=Side::Buy) long_only_=false;
         if (!charge(account.commission,lots,end->tariff.open_fee)) return false;
         statement_->opened+=lots;
       }
@@ -218,6 +321,14 @@ private:
       next.statement_=next_day;
     }
     if (!next.calculate(cuts,marks,preview,order,end)) return false;
+    if (end) {
+      if (statement_ && daily_instrument_!=marks.front().instrument) return false;
+      next.daily_instrument_=marks.front().instrument;
+      auto& rows=next.closings_;
+      if (rows.size()==revision_limit) rows.erase(rows.begin());
+      rows.push_back({cuts.front()->cut->origin.cut.scope.generation,
+                      next.scope_.generation,cuts.size(),*end,*next.statement_});
+    }
     *this=std::move(next);
     return true;
   } catch (const std::exception&) { return false; }
