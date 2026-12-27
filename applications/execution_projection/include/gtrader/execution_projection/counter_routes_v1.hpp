@@ -262,7 +262,13 @@ private:
 
 public:
   class Retirement final {
+  public:
+    // The last two states have consumed the ticket. Neither can be retried.
+    enum class Status { Pending,Deferred,Published,EvidenceLost };
+    [[nodiscard]] Status status() const noexcept { return status_; }
+  private:
     friend class CounterRoutesV1;
+    Status status_{Status::Pending};
     std::unique_ptr<Owner::Retirement> ticket_;
     std::vector<std::unique_ptr<Segment>> retired_;
     U first_{};
@@ -358,11 +364,16 @@ public:
     }
     return {};
   }
+  // False may also mean the owner committed but the evidence did not.
+  // Inspect the ticket before considering a retry.
   bool publish_retirement(Retirement& r) {
+    using Status=Retirement::Status;
     const auto count=r.retired_.size();
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
-        !count || count>active_ || !r.ticket_ || r.retired_.front() ||
-        segments_.front()->config.group.generation!=r.first_ ||
+        !count || !r.ticket_ || r.retired_.front()) return false;
+    // A different ticket may have retired this prefix since the last check.
+    r.status_=Status::Pending;
+    if (count>active_ || segments_.front()->config.group.generation!=r.first_ ||
         std::ranges::any_of(stops_,[](const auto& x){return x.second!=0;}) ||
         std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;})) return false;
     for (std::size_t i=0;i<count;++i) {
@@ -375,17 +386,24 @@ public:
     // Preflight the whole in-memory group. No other producer can consume
     // these slots. A full queue leaves the prepared ticket retryable.
     if (capture_) {
-      if (!capture_->can_checkpoint(r.checkpoint_.size())) return false;
+      if (r.checkpoint_.size()<count || r.checkpoint_.size()-count!=routes_.size()) return false;
       for (U i=0;i<count;++i) {
         const auto& row=r.checkpoint_[i];
         if (!row.request || !row.published ||
             row.published!=owner_->published(row.segment)) return false;
       }
+      if (!capture_->can_checkpoint(r.checkpoint_.size())) {
+        if (capture_->writable()) r.status_=Status::Deferred;
+        return false;
+      }
     }
     if (!owner_->publish_checked_retirement(*r.ticket_,bool(capture_))) return false;
+    // The owner has already moved this prefix. Finish the same transition
+    // even if the writer fails, but never send a suffix after a missing row.
     if (capture_) {
       const auto& c=segments_[active_]->config;
       for (auto& row:r.checkpoint_) {
+        if (capture_->lost()) break;
         row.day=capture_->day;
         if (row.action==CounterActionV1::Receipt) {
           capture_->stage(row);
@@ -400,7 +418,6 @@ public:
           capture_->append(*owner_,*segments_[active_]->risks[book_[row.route]],row,0);
         else capture_->stage(row);
       }
-      retired_through_=r.checkpoint_.back().target;
     }
     for (std::size_t i=0;i<count;++i) {
       segments_[i]->gate.bound=false;
@@ -408,6 +425,12 @@ public:
     }
     segments_.erase(segments_.begin(),segments_.begin()+count);
     active_-=count;
+    if (evidence_lost()) {
+      r.status_=Status::EvidenceLost;
+      return false;
+    }
+    if (capture_) retired_through_=r.checkpoint_.back().target;
+    r.status_=Status::Published;
     return true;
   }
   class Prepared final {
