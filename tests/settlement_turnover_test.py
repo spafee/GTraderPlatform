@@ -25,9 +25,47 @@ def check(row, total, *parts):
         raise ValueError((total, row))
 
 
+def check_syncs(output, cuts):
+    records = {}
+    for line in output.splitlines():
+        if not line.startswith("archive_sync="):
+            continue
+        stream, *fields = line.split()
+        timings = {}
+        for field in fields:
+            name, value = field.split("=")
+            if name in timings or int(value) < 0:
+                raise ValueError(field)
+            timings[name] = int(value)
+        key = stream.split("=")[1], timings["term"]
+        if (key in records or not timings["calls"] or timings["failed"] or timings["stalls"]
+                or timings["peak_ns"] > timings["total_ns"] or not timings["peak_start_ns"]):
+            raise ValueError(line)
+        records[key] = timings
+    expected = {("native", 0)}
+    for term in range(1, 11):
+        expected.update({("primary", term), ("local", term)})
+        if term <= len(cuts):
+            expected.add(("origin", term))
+    if set(records) != expected:
+        raise ValueError(set(records) ^ expected)
+    for term, cut in enumerate(cuts, 1):
+        rows = cut["rows"]
+        # The live writer may commit shorter batches on an empty poll.
+        # A closed prefix has no such gaps.
+        if (cut["pending_rows"] > rows
+                or not (rows + 63) // 64 <= records["primary", term]["calls"] <= rows
+                or records["local", term]["calls"] != (rows + 511) // 512
+                or records["origin", term]["calls"] != (rows + 511) // 512
+                or records["local", term]["total_ns"] > cut["copy_ns"]
+                or records["origin", term]["total_ns"] > cut["origin_parallel_ns"]):
+            raise ValueError((term, cut))
+
+
 def verify(output):
     cuts = rows(output, "settlement_generation")
     turns = rows(output, "settlement_term")
+    check_syncs(output, cuts)
     for index, (cut, turn) in enumerate(zip(cuts, turns)):
         if (cut["settlement_generation"] != cuts[0]["settlement_generation"] + index
                 or not cut["rows"] or turn["settlement_term"] != index + 1

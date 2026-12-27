@@ -157,10 +157,12 @@ private:
     return true;
   }
 public:
+  // Optional offline storage hooks are used only by the segment writer.
+  // Their context must outlive the owner and any retained source leases.
   static std::unique_ptr<CounterRoutesV1> start(Config c,Owner::Permit permit,
       Owner::Limits limits,std::span<const Funding> funds,const std::filesystem::path& path,
       std::span<const Route> routes,std::size_t retained=0,
-      std::shared_ptr<ICounterEvidenceV1> evidence={}) try {
+      std::shared_ptr<ICounterEvidenceV1> evidence={},runtime::JournalCommitIoV1 io={}) try {
     if (runtime::HotPathIoScopeV1::active() || routes.empty() || routes.size()!=c.partitions.size() ||
         !limits.segments || retained>limits.segments || permit.scope!=c.group) return {};
     auto r=std::unique_ptr<CounterRoutesV1>(new CounterRoutesV1);
@@ -172,7 +174,7 @@ public:
     r->segments_.reserve(r->retained_);
     if (!r->sessions(*r->segments_.front())) return {};
     r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
-    r->owner_=Owner::start(std::move(c),permit,limits,funds,path);
+    r->owner_=Owner::start(std::move(c),permit,limits,funds,path,io);
     if (!r->owner_) return {};
     if (evidence) {
       for (const auto& f:funds) r->terms_.emplace(f.account,f);
@@ -412,7 +414,8 @@ public:
   // remains the sole authority for successor identity and activation.
   std::unique_ptr<Prepared> prepare(const Config& c,Owner::Permit permit,
                                    const std::filesystem::path& path,
-                                   std::span<const Offset> offsets={}) const {
+                                   std::span<const Offset> offsets={},
+                                   runtime::JournalCommitIoV1 io={}) const {
     if (runtime::HotPathIoScopeV1::active() || c.partitions.size()!=routes_.size()) return {};
     auto out=std::make_unique<Prepared>();
     out->origin=owner_;
@@ -430,7 +433,7 @@ public:
       }
       s->offsets.assign(offsets.begin(),offsets.end());
     }
-    out->owner=Owner::prepare(c,permit,path);
+    out->owner=Owner::prepare(c,permit,path,io);
     if (!out->owner) return {};
     for (const auto& inv:inventory_) {
       const auto k=inv.lanes.front();

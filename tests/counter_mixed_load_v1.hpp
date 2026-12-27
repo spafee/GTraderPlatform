@@ -5,15 +5,52 @@ struct MixedLoad {
   using Ticket=std::unique_ptr<Routes::Retirement>;
   const U segments;
   const bool joint;
-  struct SlowArchive {
-    std::atomic<U> stalls{};
-    static int sync(void* p,int fd) noexcept {
-      auto& self=*static_cast<SlowArchive*>(p);
-      if (!self.stalls.load()) {
+  // One writer per slot. The report is destroyed after all sources, writers
+  // and futures, even when the timed driver rejects a switch. No transaction
+  // accesses these counters. Null write hooks preserve the original batches.
+  struct SyncTime {
+    U calls{},failed{},total{},peak{},peak_start{},stalls{};
+    bool delay{};
+    static int sync(void* context,int fd) noexcept {
+      auto& self=*static_cast<SyncTime*>(context);
+      if (self.delay && !self.calls) {
         ++self.stalls;
         std::this_thread::sleep_for(20ms);
       }
-      return ::fsync(fd);
+      const auto start=elapsed_ns();
+      const int result=::fsync(fd);
+      const int saved=errno;
+      const auto ns=elapsed_ns()-start;
+      ++self.calls;
+      self.failed+=result!=0;
+      self.total+=ns;
+      if (self.calls==1 || ns>self.peak) {
+        self.peak=ns;
+        self.peak_start=start;
+      }
+      errno=saved;
+      return result;
+    }
+    runtime::JournalCommitIoV1 io() { return {this,nullptr,sync}; }
+    void print(const char* stream,U term) const {
+      if (!calls) return;
+      std::cout<<"archive_sync="<<stream<<" term="<<term<<" calls="<<calls
+               <<" stalls="<<stalls<<" failed="<<failed<<" total_ns="<<total
+               <<" peak_start_ns="<<peak_start<<" peak_ns="<<peak<<'\n';
+    }
+  };
+  struct SyncReport {
+    struct Segment { SyncTime primary,local,origin; };
+    std::vector<Segment> segment;
+    SyncTime native;
+    explicit SyncReport(U n):segment(n) {}
+    ~SyncReport() {
+      native.print("native",0);
+      for (U i=0;i<segment.size();++i) {
+        segment[i].primary.print("primary",i+1);
+        segment[i].local.print("local",i+1);
+        segment[i].origin.print("origin",i+1);
+      }
     }
   };
   Scenario scene;
@@ -134,28 +171,36 @@ struct MixedLoad {
   using Audit=api::CounterAuditV1;
   std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
                              Audit::Archive* saved=nullptr,
-                             std::atomic<const char*>* phase=nullptr) const {
+                             std::atomic<const char*>* phase=nullptr,
+                             SyncReport::Segment* timing=nullptr) const {
     const auto mark=[&](const char* label) {
       if (phase) phase->store(label,std::memory_order_relaxed);
     };
     mark("drain");
     require(std::filesystem::create_directory(dir),"settlement directory");
     const auto begun=elapsed_ns();
-    const auto tip=source.progress().published;
+    const auto initial=source.progress();
+    const auto tip=initial.published;
+    require(tip && initial.attempt && initial.local.confirmed<=tip,"primary cursor");
     const auto deadline=Clock::now()+60s;
-    while (source.progress().local.confirmed<tip) {
-      require(Clock::now()<deadline,"writer timeout");
+    for (;;) {
+      const auto current=source.progress();
+      using State=runtime::AsyncArchiveWorkerV1::State;
+      require(current.attempt==initial.attempt && current.published==tip &&
+              current.local.state!=State::Failed && current.local.confirmed<=tip,"primary changed");
+      if (current.local.confirmed==tip) break;
+      require(current.local.state!=State::Drained && Clock::now()<deadline,"writer timeout");
       std::this_thread::sleep_for(1ms);
     }
     const auto drained=elapsed_ns();
     mark("copy");
-    auto copy=source.copy(dir/"copy");
+    auto copy=source.copy(dir/"copy",timing ? timing->local.io() : runtime::JournalCommitIoV1{});
     require(copy && copy->cut.attempted==tip,"copy seal");
     const auto copied=elapsed_ns();
     U origin_ns=0;
     auto independent=std::async(std::launch::async,[&] {
       const auto start=elapsed_ns();
-      auto result=source.copy(dir/"origin");
+      auto result=source.copy(dir/"origin",timing ? timing->origin.io() : runtime::JournalCommitIoV1{});
       origin_ns=elapsed_ns()-start;
       return result;
     });
@@ -216,6 +261,7 @@ struct MixedLoad {
     const auto finished=elapsed_ns();
     if (saved) *saved={dir/"copy",*copy,tip};
     else std::cout<<"settlement_generation="<<c.group.generation<<" rows="<<tip
+                  <<" pending_rows="<<tip-initial.local.confirmed
                   <<" drain_ns="<<drained-begun<<" copy_ns="<<copied-drained
                   <<" replay_and_origin_ns="<<compared-copied
                   <<" reconciliation_ns="<<finished-compared
@@ -546,14 +592,13 @@ struct MixedLoad {
     require(bool(lease),"shared process admission");
     std::cout<<"reserved_bytes="<<lease.memory_bytes<<" archive_budget="<<lease.disk_bytes
              <<" reader_credit="<<resources.readers().available()<<std::endl;
-    SlowArchive slow;
-    runtime::JournalCommitIoV1 io{};
-    if (joint) io={&slow,nullptr,SlowArchive::sync};
-    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io);
+    SyncReport syncs(segments);
+    syncs.native.delay=joint;
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",syncs.native.io());
     U peak_native_gap=0;
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,log);
+        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,log,syncs.segment.front().primary.io());
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
@@ -603,7 +648,8 @@ struct MixedLoad {
         auto& row=times.at(cut.term-1);
         row.started=elapsed_ns();
         const auto dir=path/("cut"+std::to_string(cut.term));
-        auto item=receipt(source,cut.config,std::move(cut.peers),dir,nullptr,&phase);
+        auto item=receipt(source,cut.config,std::move(cut.peers),dir,nullptr,&phase,
+                          &syncs.segment.at(cut.term-1));
         phase="prepare";
         require(ticket->prepare(*item,marks()),"confirmed settlement preparation");
         phase="remove_files";
@@ -625,7 +671,7 @@ struct MixedLoad {
         std::array<api::Offset,route_count> offsets;
         for (U i=0;i<route_count;++i) offsets[i]=offset(i,n);
         auto plan=group->prepare(next,{next.group,scene.trading_day(n),n,scene.start(n)},
-                              path/std::to_string(n),offsets);
+                              path/std::to_string(n),offsets,syncs.segment.at(n-1).primary.io());
         require(bool(plan),"background preparation");
         Workload types(false,false);
         Peers standby;
@@ -834,7 +880,7 @@ struct MixedLoad {
         require(Clock::now()<deadline,"final drain");
         std::this_thread::sleep_for(1ms);
       }
-      auto copy=final.copy(path/"tail");
+      auto copy=final.copy(path/"tail",syncs.segment.back().local.io());
       const auto& pool=resources.readers();
       require(bool(copy),"final archive");
       auto replay=final.verify(path/"tail",*copy,tip,pool);
@@ -860,7 +906,7 @@ struct MixedLoad {
             monitor->exposure.verified==monitor->cut.attempted,"native monitor cutoff");
     require(!group->evidence_lost() && raw.seal &&
             raw.seal->cut.attempted==log->progress().verified,"native capture seal");
-    if (joint) require(slow.stalls==1 && peak_active>=1024 && peak_native_gap,
+    if (joint) require(syncs.native.stalls==1 && peak_active>=1024 && peak_native_gap,
                        "combined pressure coverage");
     const auto file=path/"checkpoint",tail=path/"sealed-tail";
     const auto started=elapsed_ns();
