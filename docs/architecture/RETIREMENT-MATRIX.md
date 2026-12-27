@@ -1,6 +1,6 @@
 # 退役业务对照
 
-以 [#396](https://github.com/spafee/GTraderPlatform/issues/396) 的 140 个历史测试名为索引。迁移按仍有效的业务约束核对，旧路由的写盘顺序、claim 和旧授权协议不再实现。表中列出检查入口，不表示旧测试二进制重跑或已具备实盘等价性。硬隔离、全天、异机接管对应 [第 8 至 10 项](CURRENT.md)，须独立留证。
+以 [#396](https://github.com/spafee/GTraderPlatform/issues/396) 的 140 个历史测试名为索引。迁移按仍有效的业务约束核对，旧路由的写盘顺序、claim 和旧授权协议不再实现。表中列出检查入口，不表示旧测试二进制重跑或已具备实盘等价性。资源隔离、全天长稳、异机接管对应 [Linux 第 6 至 8 项](../verification/linux-20261227/README.md)，须按受测提交独立留证。
 
 - [业务组](../../tests/memory_business_group_v1_test.cpp) 的 scenario 覆盖内部 4 手、余量 4 手、撤余、迟到成交、改价和冲销。same_quote 核对共用行情的两笔委托与不同归属。verify_mixed_receipt 核对双边金额和丢回执查证。daily_capacity 的跨代恢复由 Ubuntu Release 强制执行。
 - [插件部署](../../tests/durable_common_plugin_deployment_v1_test.cpp) 中的 memory_delivery、sparse_delivery 由工作流的受控插件步骤执行。[回归入口](../../CMakeLists.txt) 定义同名 CTest。接管模拟只检查进程行为。

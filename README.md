@@ -2,7 +2,7 @@
 
 > 全项目所有现有及新增功能的性能验收只看 GitHub Actions 托管 Ubuntu Release。macOS、.4、.5 和其他环境仅提供性能诊断，不参与通过或否决。见[统一验收规则](docs/architecture/CURRENT.md#全项目性能验收)。
 
-> [ADR 0043](docs/architecture/ADR-0043-CONTINUOUS-APPLICATION.md) 规定 A1–A8 持续交易、完整应用负载、跨段只读核账和监控契约。第 6–8 项由独立 Linux 任务负责。沿用 [ADR 0042](docs/architecture/ADR-0042-CONTROLLER.md)。
+> [ADR 0047](docs/architecture/ADR-0047-RECOVERY-AND-RATES.md) 规定分段计费、历史更正、增量恢复与联合负载，承接 [ADR 0046](docs/architecture/ADR-0046-RUNTIME-BOUNDS.md) 的资源和故障边界。[ADR 0043](docs/architecture/ADR-0043-CONTINUOUS-APPLICATION.md) 的 A1–A8 已随 #474 交付，与 [ADR 0042](docs/architecture/ADR-0042-CONTROLLER.md) 一同保留为回归基线。Linux 第 6–8 项由独立任务验收。
 
 > [ADR 0039](docs/architecture/ADR-0039-MEMORY-CONVERGENCE.md) 规定归档进度、历史兼容隔离及双平台功能与 Ubuntu 性能验收。
 
@@ -77,6 +77,24 @@ C++20 SDK 可直接从 `runtime/` 构建和安装。外部 CMake 项目使用
 平台也可使用独立安装的 SDK。配置平台时加上
 `-DGTRADER_USE_INSTALLED_RUNTIME=ON`，并通过 `CMAKE_PREFIX_PATH`
 指定 SDK 安装目录。常规平台构建直接使用仓库内的 Runtime 源码。
+
+### 复核最小交付
+
+从仓库根目录运行。先独立构建并安装同一配置的 SDK，再由[交付脚本](tools/verify_memory_delivery_v1.py)按[源码清单](tools/memory_delivery_v1.txt)建立隔离工程。`--with-replay` 额外加入回演测试并比对安装的 Runtime 头文件。脚本生成逐文件摘要，核对已注册测试后执行。
+
+```sh
+work=$(mktemp -d)
+cp -R runtime "$work/runtime"
+cmake -S "$work/runtime" -B "$work/build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$work/build" --parallel 4
+ctest --test-dir "$work/build" --output-on-failure --no-tests=error
+cmake --install "$work/build" --prefix "$work/sdk"
+python3 -B tools/verify_memory_delivery_v1.py --with-replay \
+  --sdk "$work/sdk" --work "$work/delivery" --config Release --jobs 4
+python3 -B tests/retired_routing_test.py
+```
+
+保留 `$work/delivery/sources.sha256` 供按提交复核。最小交付覆盖不依赖厂商数据头的离线协议回归。[五柜台联合负载](docs/interfaces/COUNTER_LOAD_V1.md)与管理端候选单独构建、单独验收。历史只读适配的保留依据见[退役对照](docs/architecture/RETIREMENT-MATRIX.md)。
 
 ## 资料基线
 
