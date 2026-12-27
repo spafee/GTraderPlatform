@@ -5,6 +5,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <fstream>
 #include <sstream>
 #include <poll.h>
 #include <cerrno>
@@ -149,7 +150,8 @@ struct Segment {
 };
 
 using Part=std::unique_ptr<Segment>;
-struct State { U day{},fills{}; bool full{}; U version{},available{}; };
+struct Timing { U samples{},sum_ns{},max_ns{},max_late_ns{},max_turn_ns{}; };
+struct State { U day{},fills{}; bool full{}; U version{},available{}; Timing timing{}; };
 
 // A single producer transfers one bounded control turn at a time. Only the
 // pipe side waits for acknowledgement. It also owns all heavy destruction.
@@ -161,6 +163,10 @@ class Owner {
   std::exception_ptr failure_;
   std::atomic<bool> busy_{},stop_{},failed_{};
   Clock::time_point due{};
+  Timing timing_{};
+  static U nanos(Clock::duration elapsed) {
+    return U(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+  }
   // Opt-in pacing for isolated stress runs. Never increase the configured
   // order capacity, bypass funding checks or suppress control turns.
   const bool stress_=[] {
@@ -192,10 +198,13 @@ class Owner {
   void run() noexcept try {
     while (!stop_.load()) {
       if (busy_.load()) {
+        const auto start=stress_?Clock::now():Clock::time_point{};
         command_();
+        if (stress_) timing_.max_turn_ns=std::max(timing_.max_turn_ns,nanos(Clock::now()-start));
         busy_.store(false);
       }
       if (live_ && Clock::now()>=due) {
+        const auto late=stress_?nanos(Clock::now()-due):0;
         const auto now=std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
         live_->poll_drains();
@@ -203,7 +212,16 @@ class Owner {
         require(m && !m->state.isolated,"simulation isolated");
         due=Clock::now()+100ms;
         if (!active_->full() && live_->admission_room(3)) {
+          const auto start=stress_?Clock::now():Clock::time_point{};
+          const auto before=fills_;
           trade();
+          if (stress_ && before!=fills_) {
+            const U elapsed=nanos(Clock::now()-start);
+            ++timing_.samples;
+            timing_.sum_ns+=elapsed;
+            timing_.max_ns=std::max(timing_.max_ns,elapsed);
+            timing_.max_late_ns=std::max(timing_.max_late_ns,late);
+          }
           // Burst for interactive checks, then pace the bounded synthetic
           // stream so each generation has over a week of headroom.
           if (stress_) due=Clock::now()+(active_->count<480?5ms:active_->count<900?100ms:1s);
@@ -259,6 +277,7 @@ public:
     State result;
     turn([&] {
       result={active_->permit.day,fills_,active_->full()};
+      if (stress_) { result.timing=timing_; timing_={}; }
       if (active_->terms) {
         result.version=active_->terms->tariff.version;
         result.available=live_->exposure(active_->terms->tariff.account).value().available;
@@ -561,7 +580,19 @@ public:
     owner_.start(config_,root_/"primary-1",active_);
   }
 
-  State state() { return owner_.state(); }
+  State state(std::string_view phase="status") {
+    auto out=owner_.state();
+    // Optional test probe. Only the pipe controller writes, after the
+    // in-memory snapshot. No allocation or filesystem call by Owner.
+    if (const auto* probe=std::getenv("GTRADER_MANAGER_STRESS");
+        probe && std::string_view(probe)=="1") {
+      const auto& v=out.timing;
+      std::ofstream(root_/"intervals.tsv",std::ios::app)
+          <<phase<<' '<<out.fills<<' '<<v.samples<<' '<<v.sum_ns<<' '<<v.max_ns
+          <<' '<<v.max_late_ns<<' '<<v.max_turn_ns<<'\n';
+    }
+    return out;
+  }
   U last_cut() const { return last_cut_; }
 
   Result revise(const Plan& tip,U previous,bool prepared,std::string_view chain) try {
@@ -689,7 +720,7 @@ void serve(std::unique_ptr<Controller>& control,const Path& root,U start,
           numeric(base,previous) && previous<(U(1)<<62) && base==std::to_string(previous) &&
           (mode=="prepared" || mode=="published"))
         r=control->revise(p,previous,mode=="prepared",chain);
-      emit(op,market,day,token,p,r,control?control->state():State{start},previous);
+      emit(op,market,day,token,p,r,control?control->state(op):State{start},previous);
       return;
     }
     const bool typed=bool(command>>current);
@@ -711,7 +742,7 @@ void serve(std::unique_ptr<Controller>& control,const Path& root,U start,
     }
   }
   if (r.code!="started")
-    emit(op,market,day,token,p,r,control?control->state():State{start},previous);
+    emit(op,market,day,token,p,r,control?control->state(op):State{start},previous);
 }
 
 // Multiplex only the private management pipe. All responses are emitted here
@@ -724,7 +755,7 @@ void multiplexed(std::unique_ptr<Controller>& control,const Path& root,U start,
   const auto drain=[&](bool wait) {
     if (control) if (auto ready=control->completion(wait)) {
       const auto& [p,r]=*ready;
-      emit("settle",market,std::to_string(p.day),std::to_string(p.token),p,r,control->state());
+      emit("settle",market,std::to_string(p.day),std::to_string(p.token),p,r,control->state("settle"));
     }
   };
   for (;;) {
