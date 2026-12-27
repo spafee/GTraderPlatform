@@ -2,6 +2,7 @@
 #include <gtrader/execution_projection/counter_model_v1.hpp>
 #include <gtrader/execution_projection/fix_frame_v1.hpp>
 #include <limits>
+#include <type_traits>
 
 namespace gtrader::execution_projection::counter::fix {
 
@@ -110,13 +111,14 @@ protected:
     ++in_;
     return true;
   }
-  template<class Encode> bool build(Text type,Encode encode) {
+  template<class Encode,class Commit=std::true_type>
+  bool build(Text type,Encode encode,Commit commit={}) {
     if (!active_ || out_>=INT32_MAX) return false;
     const Text now=utc_();
     auto& tmp=frames_[current_frame_^1];
     if (!timestamp(now) || !tmp.start(type) || !tmp.add(49,sender_.view()) ||
         !tmp.add(56,target_.view()) || !add(tmp,34,out_) || !tmp.add(52,now) ||
-        !encode(tmp,now) || !tmp.finish()) return false;
+        !encode(tmp,now) || !tmp.finish() || !commit()) return false;
     current_frame_^=1;
     ++out_;
     return true;

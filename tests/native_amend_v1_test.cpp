@@ -40,6 +40,24 @@ AmendCommand start(typename F::Protocol& p,const Binding& b) {
   refuse([](auto& x){x.limit_ticks=1'000'000'001;});
   refuse([](auto& x){x.lots=x.current.lots; x.limit_ticks=x.current.limit_ticks;});
   refuse([&](auto& x){x.reference=b.vendor==Vendor::Cqg ? x.current.reference : Id("000002");});
+  unsigned commits=0;
+  const auto check_unpublished=[&] {
+    if constexpr (F::Protocol::vendor==Vendor::Ibkr) assert(!p.amendment.order_id);
+    if constexpr (F::Protocol::vendor==Vendor::Cqg) assert(p.outgoing.data().empty());
+    if constexpr (F::Protocol::vendor==Vendor::Ctp) assert(!p.amendment.ActionFlag);
+    if constexpr (F::Protocol::vendor==Vendor::Tap) assert(!p.amendment.ServerFlag);
+  };
+  const auto decline=[&] {
+    ++commits;
+    check_unpublished();
+    return false;
+  };
+  auto bad=c;
+  bad.lots=0;
+  assert(!p.amend_if(b,bad,decline) && !commits);
+  assert(!p.amend_if(b,c,decline) && commits==1);
+  check_unpublished();
+  // The existing wire checks below must see the original next request ID.
   assert(p.amend(b,c));
   return c;
 }

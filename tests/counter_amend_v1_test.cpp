@@ -16,6 +16,23 @@ using F=IbkrFixture;
 using Route=RouteFixtureV1<F>;
 using Path=std::filesystem::path;
 
+// A protocol offering only immediate encoding cannot honor the owner's
+// admission boundary. It remains usable without an amendment mandate.
+void legacy_adapter() {
+  struct Legacy:IbkrProtocol {
+  private:
+    using IbkrProtocol::amend_if;
+  };
+  struct Sink final:IReportSink {
+    bool apply(const Report&) override {return false;}
+  } sink;
+  const auto binding=F::binding();
+  OfflineGatewayV1<Legacy> g(binding,sink,1,4,4);
+  assert(g.connect(11) && g.login(11,F::login()));
+  assert(!g.activate({binding.scope,7,11,701,true,true}));
+  assert(g.activate({binding.scope,7,11,701,true,false}));
+}
+
 struct Session {
   Route f;
   Binding binding=F::binding();
@@ -408,6 +425,7 @@ int main() {
   assert(mkdtemp(tmp));
   Path dir(tmp);
   { Session s(dir/"disabled",false); assert(s.request()==R::Refused); }
+  legacy_adapter();
   shared_ids();
   lifecycle(dir/"lifecycle");
   budget(dir/"budget");

@@ -75,6 +75,41 @@ struct Lane {
   }
 };
 
+// The writer can fail after a successful admission check. The old order
+// remains in the market. A failed change must not claim a FIX sequence.
+void lost_change(const Path& root) {
+  struct Sink final:ICounterEvidenceV1 {
+    U changes{};
+    bool append(const CounterEventV1& e,const CounterViewV1&,U) noexcept override {
+      if (e.action!=CounterActionV1::Amend) return true;
+      ++changes;
+      return false;
+    }
+  };
+  auto sink=std::make_shared<Sink>();
+  Lane lane(root,true,sink);
+  auto& g=*lane.g;
+  const auto previous=std::string(g.protocol().outbound());
+  const auto before=g.working(lane.a);
+  const auto room=g.remaining_history().amendments;
+  gtrader::runtime::HotPathIoScopeV1 hot;
+  auto bad=lane.change();
+  bad.reference=Id("bad\x01ref");
+  assert(g.amend(bad,++lane.now)==Result::Refused && !sink->changes);
+  assert(lane.request()==Result::Frozen);
+  assert(sink->changes==1 && lane.routes->evidence_lost());
+  assert(g.stage()==Stage::Ready && g.protocol().outbound()==previous);
+  assert(g.working(lane.a)==before && g.remaining_history().amendments==room);
+  assert(lane.request()==Result::Refused && sink->changes==1);
+  lane.exposure(1);
+  assert(lane.fixture.fill(g,2,124,1,++lane.now)==Outcome::Applied);
+  lane.exposure(2);
+  assert(g.cancel(lane.a,801,++lane.now)==Step::CancelRequested);
+  const fix::View cancel(g.protocol().outbound());
+  assert(cancel.valid() && cancel.get(35)=="F" && cancel.get(34)=="6" &&
+         cancel.get(41)=="000001" && cancel.get(37)=="000001");
+}
+
 // Independent answers retain the versions that were active at each fill,
 // even though the final order snapshot uses only the last accepted version.
 void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::ReplaySealV1& seal,
@@ -309,6 +344,7 @@ int main() {
   char root[]="/tmp/fix-amend-route-XXXXXX";
   assert(mkdtemp(root));
   lifecycle(root);
+  lost_change(Path(root)/"lost-change");
   shared_statuses(root);
   status_budget(root);
   isolation(root);

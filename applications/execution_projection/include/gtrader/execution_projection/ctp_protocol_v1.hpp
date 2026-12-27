@@ -235,6 +235,10 @@ public:
     return true;
   }
   bool amend(const Binding& b,const AmendCommand& c) {
+    return amend_if(b,c,[]{return true;});
+  }
+  template<class Commit>
+  bool amend_if(const Binding& b,const AmendCommand& c,Commit commit) {
     amendment={};
     outgoing_action={};
     const auto& o=c.current;
@@ -254,6 +258,7 @@ public:
     change.OrderActionRef=static_cast<int>(c.id);
     // Signed difference of the requested and effective totals, not leaves.
     change.VolumeChange=static_cast<int>(c.lots)-static_cast<int>(o.lots);
+    if (!commit()) return false;
     change.RequestID=++action_sequence_;
     amendment=change;
     return true;

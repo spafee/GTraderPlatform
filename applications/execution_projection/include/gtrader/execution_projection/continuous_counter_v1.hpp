@@ -709,18 +709,30 @@ public:
     if (!valid_amend_command(command) ||
         !owner_->authorize_amend({t.segment,t.order},b.scope,live.filled,a.lots,a.limit_ticks,now))
       return AmendResult::Refused;
-    if constexpr (requires { gateway_.protocol_.amend(b,command); }) {
-      if (!gateway_.protocol_.amend(b,command)) return AmendResult::Refused;
+    // The protocol validates and encodes privately. Only publish its
+    // message and consume its sequence after this owner-side commit.
+    auto refused=AmendResult::Refused;
+    const auto commit=[&] {
+      if (capture_) {
+        auto e=event(Action::Amend,t.order);
+        e.request=a.id; e.revision=a.revision; e.reference=a.reference;
+        e.system=live.system; e.server=live.server;
+        e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
+        if (!emit(e,now)) {
+          // Keep the original order live for fills and protective cancels.
+          refused=AmendResult::Frozen;
+          return false;
+        }
+      }
+      if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename))) {
+        refused=freeze_amend();
+        return false;
+      }
+      return true;
+    };
+    if constexpr (requires { gateway_.protocol_.amend_if(b,command,commit); }) {
+      if (!gateway_.protocol_.amend_if(b,command,commit)) return refused;
     } else return AmendResult::Refused;
-    if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename)))
-      return freeze_amend();
-    if (capture_) {
-      auto e=event(Action::Amend,t.order);
-      e.request=a.id; e.revision=a.revision; e.reference=a.reference;
-      e.system=live.system; e.server=live.server;
-      e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
-      emit(e,now);
-    }
     return AmendResult::Requested;
   }
 

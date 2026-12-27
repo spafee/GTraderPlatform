@@ -252,7 +252,9 @@ public:
     if (stage_!=Stage::Synchronizing || halted_ || querying_ || !grant.exclusive || grant.scope!=binding_.scope ||
         grant.connection!=connection_ || !grant.segment || !grant.first_event) return false;
     if (grant.atomic_amend) {
-      if constexpr (!requires { protocol_.amend(binding_,AmendCommand{}); }) return false;
+      // Immediate-only encoders cannot keep rejected amendments private.
+      if constexpr (!requires { protocol_.amend_if(binding_,AmendCommand{},[]{return true;}); })
+        return false;
       if (!capabilities(binding_.vendor).amend) return false;
       try {
         amendments_=spare_amendments_ ? std::move(spare_amendments_) :
