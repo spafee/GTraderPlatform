@@ -27,6 +27,14 @@ func TestBrowser(t *testing.T) {
 	db := testDB(t)
 	t.Setenv("MANAGER_OBSERVATION_RUN", "")
 	t.Setenv("MANAGER_OBSERVATION_DIR", "")
+	if dir := os.Getenv("MANAGER_TEST_OBSERVATIONS"); dir != "" && os.Getenv("MANAGER_INSPECT_BINARY") != "" {
+		t.Setenv("MANAGER_OBSERVATION_RUN", "browser")
+		t.Setenv("MANAGER_OBSERVATION_DIR", dir)
+		if err := inspectRun(t.Context(), db); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MANAGER_BROWSER_PROOF", "1")
+	}
 	stop := workers(t.Context(), db, scheduledJob{"report-test", 200 * time.Millisecond, 120 * time.Second, runReportJob}, scheduledJob{"monitor-test", 10 * time.Second, 5 * time.Second, runMonitor})
 	defer stop()
 	gin.SetMode(gin.TestMode)

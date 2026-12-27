@@ -21,7 +21,16 @@ import {
 import TradeFilters from './TradeFilters.vue'
 import TradeTable from './TradeTable.vue'
 
+import ObservedEvents from './ObservedEvents.vue'
+const inspecting = shallowRef(false)
 const session = useSession()
+const observe = computed(
+  () =>
+    session.user?.allAccounts &&
+    session.can('monitor.read') &&
+    session.can('funds.read') &&
+    session.can('trades.read'),
+)
 const router = useRouter(),
   route = useRoute()
 const stack = shallowRef<View[]>([])
@@ -86,7 +95,16 @@ function back() {
       <button v-for="(label, id) in tabs" :key="id" :aria-pressed="kind === id" @click="select(id)">
         {{ label }}
       </button>
+      <button v-if="observe" @click="inspecting = true">持续交易观测</button>
     </nav>
+    <el-dialog
+      v-if="observe && inspecting"
+      title="持续交易观测"
+      v-model="inspecting"
+      width="min(1140px,95vw)"
+      top="5vh"
+      ><ObservedEvents
+    /></el-dialog>
     <TradeFilters :view="view" @apply="navigate" @refresh="refresh" />
     <div class="toolbar snapshot">
       <button v-if="stack.length" class="link" @click="back">返回关联前</button>

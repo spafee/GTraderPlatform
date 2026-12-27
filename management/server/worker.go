@@ -61,6 +61,7 @@ func operatorJobs() []scheduledJob {
 		{"market schedule", time.Second, 0, runMarketSchedules},
 		{"revision publication", time.Second, 12 * time.Second, publishRevisions},
 		{"market calendar", 15 * time.Second, 10 * time.Second, runRollovers},
+		{"event projection", 10 * time.Second, 8 * time.Second, projectEvents},
 		{"runtime projection", 5 * time.Second, 4 * time.Second, sampleRuntime},
 		{"monthly history", 5 * time.Minute, 90 * time.Second, refreshPendingHistory},
 		{"spreadsheet", time.Second, 120 * time.Second, runReportJob},

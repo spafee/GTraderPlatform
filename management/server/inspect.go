@@ -1,0 +1,159 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// A separate, operator-invoked process. The API and trading owner have no
+// access to this entrypoint. No submit operation exists in the helper.
+func inspectRun(parent context.Context, db *pgxpool.Pool) error {
+	id, dir, ok := runtimeSource()
+	binary, scenario := os.Getenv("MANAGER_INSPECT_BINARY"), os.Getenv("MANAGER_INSPECT_SCENARIO")
+	if !ok || filepath.Base(dir) != "telemetry" || !filepath.IsAbs(binary) || !filepath.IsAbs(scenario) {
+		return errors.New("inspection requires an absolute simulator path, scenario and named telemetry directory")
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
+	defer cancel()
+	snap, _, err := readRuntimeFile(dir)
+	if err != nil || snap["state"] == "running" {
+		return errors.New("requires a quiescent independent simulation")
+	}
+	if err = projectWindow(ctx, db, true); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, binary, filepath.Dir(dir), scenario)
+	cmd.Env = []string{"LANG=C", "TZ=UTC"}
+	stream, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		var seq string
+		if err := tx.QueryRow(ctx, `SELECT seq::text FROM manager_v2_windows WHERE run=$1 AND part=$2 AND state<>'running' FOR UPDATE`, id, snap["partition"]).Scan(&seq); err != nil || seq != snap["sequence"] {
+			return errObservation
+		}
+		if _, err := tx.Exec(ctx, "CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP"); err != nil {
+			return err
+		}
+		scanner := bufio.NewScanner(stream)
+		var end map[string]string
+		var line int64
+		n, err := tx.CopyFrom(ctx, pgx.Identifier{"checked"}, []string{"line", "body"}, pgx.CopyFromFunc(func() ([]any, error) {
+			if !scanner.Scan() {
+				return nil, scanner.Err()
+			}
+			var v map[string]string
+			if end != nil || json.Unmarshal(scanner.Bytes(), &v) != nil {
+				return nil, errObservation
+			}
+			if v["kind"] == "end" {
+				end = v
+				return nil, nil
+			}
+			if v["tenant"] != "1" || v["partition"] != snap["partition"] || v["revision"] != "11" || v["consumer"] != "18" || v["projection"] != "2" || v["account"] == "" || v["cut"] == "" {
+				return nil, errObservation
+			}
+			line++
+			return []any{line, v}, nil
+		}))
+		if err != nil {
+			return err
+		}
+		if n == 0 || end == nil || scanner.Scan() || scanner.Err() != nil {
+			return io.ErrUnexpectedEOF
+		}
+		finished = true
+		if err = cmd.Wait(); err != nil {
+			return errors.New("independent history or receipt verification failed")
+		}
+		segments, e := strconv.ParseInt(end["segments"], 10, 64)
+		confirmed, e2 := strconv.ParseInt(end["confirmed"], 10, 64)
+		if e != nil || e2 != nil || segments < 1 || confirmed < 0 || confirmed > segments || end["frozen"] != "0" && end["frozen"] != "1" {
+			return errObservation
+		}
+		var conflict bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_v2_proofs p LEFT JOIN checked c USING(line)
+   WHERE p.run=$1 AND p.comparison<>'extra' AND (c.body IS NULL OR p.body-'receipt'<>c.body-'receipt' OR
+    (p.body->>'receipt'<>'unknown' AND p.body->>'receipt'<>c.body->>'receipt')))`, id).Scan(&conflict); err != nil {
+			return err
+		}
+		if conflict {
+			return errors.New("recorded evidence changed; preserve the original snapshot")
+		}
+		if tag, err := tx.Exec(ctx, `INSERT INTO manager_v2_checks(run,observed,segments,confirmed,frozen) VALUES($1,$2::text::numeric,$3,$4,$5)
+  ON CONFLICT(run) DO UPDATE SET confirmed=excluded.confirmed,frozen=excluded.frozen,captured_at=clock_timestamp()
+  WHERE manager_v2_checks.observed=excluded.observed AND manager_v2_checks.segments=excluded.segments`, id, seq, segments, confirmed, end["frozen"] == "1" || confirmed != segments); err != nil {
+			return err
+		} else if tag.RowsAffected() != 1 {
+			return errObservation
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM manager_v2_proofs WHERE run=$1`, id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, matchOrdersSQL, id); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, matchCorrectionsSQL, id)
+		return err
+	})
+}
+
+// Local observer sequence is deliberately absent from the business identity.
+// Missing monitoring facts stay visible and never change a confirmed receipt.
+const matchOrdersSQL = `
+WITH observed AS (
+ SELECT body->>'generation' g,body->>'account' a,kind k,body->>'order' o,body->>'event' e,
+ count(*) copies,(array_agg(body ORDER BY seq))[1] b
+ FROM manager_v2_events WHERE run=$1 AND kind IN ('submit','accepted','fill','cancel_request','cancelled','rejected')
+ GROUP BY 1,2,3,4,5
+), facts AS (SELECT line,body f,body->>'kind' kind FROM checked)
+INSERT INTO manager_v2_proofs
+ SELECT $1,coalesce(line,-row_number() OVER (ORDER BY g,a,k,o,e)),(coalesce(f,b)->>'day')::date,coalesce(f->>'account',a),coalesce(kind,k),coalesce(f,jsonb_build_object('kind',k,'day',b->>'day','account',a,'order',o,'event',e,'generation',g,'venue',b->>'venue','instrument',b->>'instrument','execution',b->>'execution','order_lots',b->>'order_lots','limit_ticks',b->>'limit_ticks','ticks',b->>'price_ticks','lots',b->>'lots')),
+ CASE WHEN f IS NULL THEN 'extra' WHEN kind IN ('effective','funds','position','order','cost') THEN 'independent'
+ WHEN copies IS NULL THEN 'missing' WHEN copies>1 THEN 'duplicate'
+ WHEN (b->>'day',b->>'book',b->>'venue',b->>'venue_session',b->>'instrument',b->>'revision',b->>'lots',b->>'order_lots',b->>'limit_ticks',b->>'source_sequence',b->>'execution',b->>'price_ticks',b->>'cancel_request')
+ IS DISTINCT FROM (f->>'day',f->>'book',f->>'venue',f->>'session',f->>'instrument',f->>'order_revision',f->>'lots',f->>'order_lots',f->>'limit_ticks',f->>'source_sequence',f->>'execution',f->>'ticks',f->>'cancel_request')
+ THEN 'mismatch' ELSE 'matched' END
+ FROM facts FULL JOIN observed ON g=f->>'generation' AND a=f->>'account' AND k=kind AND o=f->>'order' AND e=f->>'event'`
+
+// Only the terminal correction appears on a sealed economic line. Compare
+// against its exact producer and target, never just the last observed price.
+const matchCorrectionsSQL = `
+WITH corrections AS (
+ SELECT body->>'producer' producer,body->>'epoch' epoch,body->>'source_sequence' seq,count(*) copies,(array_agg(body ORDER BY seq))[1] b
+ FROM manager_v2_events WHERE run=$1 AND kind='correction' GROUP BY 1,2,3
+), lines AS (
+ SELECT line,body f FROM checked WHERE body->>'kind'='effective' AND body?'correction'
+)
+UPDATE manager_v2_proofs p SET comparison=CASE
+ WHEN b IS NULL THEN 'missing' WHEN copies<>1 THEN 'duplicate'
+ WHEN (b->>'venue',b->>'venue_session',b->>'execution',b->>'correction',b->>'prior',b->>'revision')
+ IS DISTINCT FROM (f->>'venue',f->>'session',f->>'execution',f->>'correction',f->>'prior',f->>'change_revision') THEN 'mismatch'
+ WHEN b->>'change'='reverse' THEN CASE WHEN f->>'lots'='0' AND NOT f?'ticks' THEN 'matched' ELSE 'mismatch' END
+ WHEN (b->>'account',b->>'instrument',b->>'order',b->>'lots',b->>'price_ticks')
+ IS DISTINCT FROM (f->>'account',f->>'instrument',f->>'order',f->>'lots',f->>'ticks') THEN 'mismatch'
+ ELSE 'matched' END
+ FROM lines l LEFT JOIN corrections ON producer=f->>'producer' AND epoch=f->>'epoch' AND seq=f->>'source_sequence'
+ WHERE p.run=$1 AND p.line=l.line`

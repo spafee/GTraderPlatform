@@ -49,7 +49,7 @@ func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error
 	if err := db.QueryRow(ctx, "SELECT profile,version FROM manager_installation WHERE singleton").Scan(&name, &version); err != nil {
 		return err
 	}
-	if name != expected || version != 1 {
+	if name != expected || version != 2 {
 		return errors.New("manager data profile or schema version mismatch")
 	}
 	return nil
@@ -87,11 +87,11 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 			}
 		case err != nil:
 			return err
-		case existing != mode || version != 1:
+		case existing != mode || (version != 1 && version != 2):
 			return errors.New("manager data profile or schema version mismatch")
 		}
 		for _, part := range []struct{ ddl, fixture string }{
-			{coreSchema, "core"}, {opsSchema, "ops"}, {auditExtraSchema, ""}, {accessSchema, ""}, {rateSchema, ""}, {mandateSchema, ""}, {fundSchema, "fund"}, {reconcileSchema, ""}, {tradeSchema, "trade_schema"}, {riskSchema, "risk"}, {platformSchema, ""}, {releaseSchema, ""}, {settlementSchema, ""}, {rollSchema, "roll"}, {policySchema, ""}, {monitorSchema, ""}, {reportSchema, ""}, {telemetrySchema, ""}, {marketScheduleSchema, ""}, {revisionSchema, ""}, {portfolioSchema, ""}, {traceSchema, ""},
+			{coreSchema, "core"}, {opsSchema, "ops"}, {auditExtraSchema, ""}, {accessSchema, ""}, {rateSchema, ""}, {mandateSchema, ""}, {fundSchema, "fund"}, {reconcileSchema, ""}, {tradeSchema, "trade_schema"}, {riskSchema, "risk"}, {platformSchema, ""}, {releaseSchema, ""}, {settlementSchema, ""}, {rollSchema, "roll"}, {policySchema, ""}, {monitorSchema, ""}, {reportSchema, ""}, {telemetrySchema, ""}, {marketScheduleSchema, ""}, {revisionSchema, ""}, {portfolioSchema, ""}, {traceSchema, ""}, {v2SQL, ""},
 		} {
 			ddl := part.ddl
 			if mode == "demo" && part.fixture != "" {
@@ -105,7 +105,8 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 				return err
 			}
 		}
-		return nil
+		_, err = tx.Exec(ctx, "UPDATE manager_installation SET version=2 WHERE singleton AND version=1")
+		return err
 	})
 }
 
@@ -184,6 +185,8 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerMonitor(secured, db)
 	registerReports(secured, db)
 	secured.GET("/approvals", a.approvals)
+	secured.GET("/monitor/events", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.events)
+	secured.GET("/monitor/evidence", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.evidence)
 	secured.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
 	secured.GET("/accounts", require("accounts.read"), a.list)
 	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
@@ -204,7 +207,7 @@ func run() error {
 		return err
 	}
 	mode := os.Getenv("MANAGER_MODE")
-	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" && mode != "settlement" {
+	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" && mode != "settlement" && mode != "inspect" {
 		return errors.New("invalid MANAGER_MODE")
 	}
 	if dataProfile == "empty" && mode != "migrate" {
@@ -241,6 +244,9 @@ func run() error {
 		if err = verifyProfile(ctx, db, dataProfile); err != nil {
 			return fmt.Errorf("check MANAGER_DATA_PROFILE and run migration: %w", err)
 		}
+	}
+	if mode == "inspect" {
+		return inspectRun(lifecycle, db)
 	}
 	if mode == "" || mode == "worker" {
 		stopWorkers := workers(lifecycle, db, operatorJobs()...)

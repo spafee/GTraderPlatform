@@ -111,3 +111,31 @@ test('phone source switch preserves account and never borrows synthetic records 
   await expect(orders).toContainText('8001001-O1')
   await expect(orders).not.toContainText('DEMO99')
 })
+
+test('sealed proof and monitoring pages remain separate on a phone', async ({ page }) => {
+  test.skip(
+    process.env.MANAGER_BROWSER_PROOF !== '1',
+    'requires independently replayed counter evidence',
+  )
+  await page.setViewportSize({ width: 390, height: 844 })
+  await login(page, 'admin')
+  await page.goto('/#/trading')
+  await category(page, '持续交易观测')
+  const dialog = page.getByRole('dialog', { name: '持续交易观测' })
+  await expect(dialog.getByText('历史或已过期')).toBeVisible()
+  await dialog.getByRole('button', { name: '独立核账' }).click()
+  await expect(dialog.getByText(/原回执 4 \/ 4 段/)).toBeVisible()
+  await dialog.getByLabel('模拟账户号').fill('10')
+  await dialog.getByLabel('事件类型').selectOption('fill')
+  await dialog.getByRole('button', { name: '查询最新' }).click()
+  await expect(dialog.locator('tbody tr').first()).toContainText('已确认 / 一致')
+  await expect(dialog.locator('tbody tr').first().locator('td').nth(2)).toHaveText('10')
+  await dialog.getByRole('button', { name: '下一页' }).click()
+  await expect(dialog.getByText('第 2 页')).toBeVisible()
+  await expect(dialog.locator('tbody tr').first()).toContainText('已确认 / 一致')
+  await dialog.getByText('只看差异').check()
+  await dialog.getByRole('button', { name: '查询最新' }).click()
+  await expect(dialog.getByText('此筛选范围无观测记录')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+})

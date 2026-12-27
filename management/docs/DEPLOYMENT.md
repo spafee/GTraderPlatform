@@ -6,7 +6,7 @@
 
 ## 数据环境与回退
 
-首次建库在同一事务中记录 manager_installation 的环境和结构版本 1。默认 empty 只允许 MANAGER_MODE=migrate，不启动模拟 API 或后台任务。它不创建样例账户、交易、资金、行情和交易日期。演示部署的迁移、API、worker、settlement 必须各自设置 MANAGER_DATA_PROFILE=demo。Compose 已显式选择 demo。不得将演示配置指向业务数据库。
+首次建库在同一事务中记录 manager_installation 的环境和结构版本 2（迁移兼容版本 1）。默认 empty 只允许 MANAGER_MODE=migrate，不启动模拟 API 或后台任务。它不创建样例账户、交易、资金、行情和交易日期。演示部署的迁移、API、worker、settlement 必须各自设置 MANAGER_DATA_PROFILE=demo。Compose 已显式选择 demo。不得将演示配置指向业务数据库。
 
 旧版无环境标志的管理库只允许在核实为离线演示库并备份后以 demo 迁移。禁止手改环境标志、跨版本强行启动。升级前在独立库恢复备份，验证迁移与回执数量，再给新实例分配独立目录和端口。失败时回到保留的原实例，隔离新库与新指令目录。已有指令未决时只能核对原回执，禁止从备份自动重放。
 

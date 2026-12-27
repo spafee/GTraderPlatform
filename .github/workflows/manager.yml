@@ -54,7 +54,12 @@ jobs:
           MANAGER_BROWSER_TESTS: '1'
         run: |
           cmake -S ../platform -B "$RUNNER_TEMP/manager-core" -DCMAKE_BUILD_TYPE=Release
-          cmake --build "$RUNNER_TEMP/manager-core" --target manager_offline_source manager_market_source --parallel 2
+          cmake --build "$RUNNER_TEMP/manager-core" --target manager_offline_source manager_market_source manager_inspect manager_continuous_fixture --parallel 2
+          cmp v2.schema.json ../../schemas/trading-management-v2.schema.json
+          export MANAGER_INSPECT_BINARY="$RUNNER_TEMP/manager-core/manager_inspect"
+          export MANAGER_INSPECT_SCENARIO="$PWD/../platform/evidence.scenario"
+          export MANAGER_TEST_OBSERVATIONS="$RUNNER_TEMP/evidence/telemetry"
+          "$RUNNER_TEMP/manager-core/manager_continuous_fixture" --run "$RUNNER_TEMP/evidence" "$MANAGER_INSPECT_SCENARIO"
           export MANAGER_TEST_SOURCE="$RUNNER_TEMP/manager-core/manager_offline_source"
           export MANAGER_TEST_BRIDGE="$RUNNER_TEMP/manager-bridge"
           go build -o "$MANAGER_TEST_BRIDGE" ./cmd/offline-bridge

@@ -16,6 +16,20 @@
     }
   ],
   "paths": {
+    "/monitor/evidence": {
+      "get": {
+        "operationId": "getOfflineEvidence",
+        "summary": "按原归档截止核账，支持快照分页及受控导出",
+        "responses": {"200":{"description":"独立查证结果或 CSV"},"403":{"description":"缺少权限"},"409":{"description":"快照未就绪或已变更"}}
+      }
+    },
+    "/monitor/events": {
+      "get": {
+        "operationId": "getObservedEvents",
+        "summary": "离线 v2 交易观测明细（不授予入账权）",
+        "responses": {"200":{"description":"按运行批次和序号倒序返回最多五十行，含截止、过期及缺口提示"},"409":{"description":"采样已变化"}}
+      }
+    },
     "/audit/trace": {
       "get": {
         "operationId": "getAuditTrace",
