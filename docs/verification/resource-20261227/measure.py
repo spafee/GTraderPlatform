@@ -56,6 +56,9 @@ def main():
                   observed_directories=len(seen))
     (args.output / "measure.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
+    if len(seen) != 1:
+        print("Expected one new counter directory", file=sys.stderr)
+        return 1
     return child.returncode if child.returncode >= 0 else 1
 
 
