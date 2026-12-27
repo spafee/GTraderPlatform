@@ -14,7 +14,15 @@ const rows = computed(() => [
   { label: '账户与档案版本', after: props.entry.account + ' · v' + props.entry.revision },
   { label: '生效区间', after: validity(props.entry) },
   { label: '权限来源', after: origin(props.entry) },
-  ...policySummary(props.entry.policy),
+  ...(props.entry.revokes
+    ? [{ label: '撤销范围', after: '全部交易及资金授权，含此前已批准的未来授权' }]
+    : policySummary(props.entry.policy)),
+  ...(props.entry.command
+    ? [
+        { label: '离线指令号', after: props.entry.command },
+        { label: '离线权限副本回执', after: props.entry.receipt || '待确认，禁止重复办理' },
+      ]
+    : []),
   { label: '申请人', after: props.entry.applicant + ' · ' + when(props.entry.submittedAt) },
 ])
 const note = ref('')
@@ -31,7 +39,7 @@ async function decide() {
       method: 'POST',
       body: JSON.stringify({ approve: verdict.value, reason: note.value.trim() }),
     })
-    ElMessage.success(verdict.value ? '已批准，按交易日生效' : '已驳回')
+    ElMessage.success(verdict.value ? '已批准，请核对离线回执' : '已驳回')
     emit('close', true)
   } catch (e) {
     error.value = errorText(e)

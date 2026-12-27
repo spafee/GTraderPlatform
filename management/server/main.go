@@ -24,6 +24,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+//go:embed allocation.sql
+var allocationSchema string
+
 //go:embed core.sql
 var coreSchema string
 
@@ -49,7 +52,7 @@ func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error
 	if err := db.QueryRow(ctx, "SELECT profile,version FROM manager_installation WHERE singleton").Scan(&name, &version); err != nil {
 		return err
 	}
-	if name != expected || version != 2 {
+	if name != expected || version != 3 {
 		return errors.New("manager data profile or schema version mismatch")
 	}
 	return nil
@@ -87,11 +90,11 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 			}
 		case err != nil:
 			return err
-		case existing != mode || (version != 1 && version != 2):
+		case existing != mode || (version < 1 || version > 3):
 			return errors.New("manager data profile or schema version mismatch")
 		}
 		for _, part := range []struct{ ddl, fixture string }{
-			{coreSchema, "core"}, {opsSchema, "ops"}, {auditExtraSchema, ""}, {accessSchema, ""}, {rateSchema, ""}, {mandateSchema, ""}, {fundSchema, "fund"}, {reconcileSchema, ""}, {tradeSchema, "trade_schema"}, {riskSchema, "risk"}, {platformSchema, ""}, {releaseSchema, ""}, {settlementSchema, ""}, {rollSchema, "roll"}, {policySchema, ""}, {monitorSchema, ""}, {reportSchema, ""}, {telemetrySchema, ""}, {marketScheduleSchema, ""}, {revisionSchema, ""}, {portfolioSchema, ""}, {traceSchema, ""}, {v2SQL, ""},
+			{coreSchema, "core"}, {opsSchema, "ops"}, {auditExtraSchema, ""}, {accessSchema, ""}, {rateSchema, ""}, {mandateSchema, ""}, {fundSchema, "fund"}, {reconcileSchema, ""}, {tradeSchema, "trade_schema"}, {riskSchema, "risk"}, {platformSchema, ""}, {releaseSchema, ""}, {settlementSchema, ""}, {rollSchema, "roll"}, {policySchema, ""}, {monitorSchema, ""}, {reportSchema, ""}, {telemetrySchema, ""}, {marketScheduleSchema, ""}, {revisionSchema, ""}, {portfolioSchema, ""}, {traceSchema, ""}, {v2SQL, ""}, {allocationSchema, ""},
 		} {
 			ddl := part.ddl
 			if mode == "demo" && part.fixture != "" {
@@ -105,7 +108,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, "UPDATE manager_installation SET version=2 WHERE singleton AND version=1")
+		_, err = tx.Exec(ctx, "UPDATE manager_installation SET version=3 WHERE singleton AND version<3")
 		return err
 	})
 }

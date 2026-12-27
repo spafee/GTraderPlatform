@@ -2,6 +2,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { FileCheck2, Plus, RefreshCw } from '@lucide/vue'
+import { api, errorText } from '../api'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
 import AccountPicker from '../shared/AccountPicker.vue'
@@ -54,9 +55,79 @@ function close(reload: boolean) {
     refresh()
   }
 }
+const revoking = shallowRef<{ entry: Entry; day: string }>()
+const reason = ref(''),
+  warning = ref(''),
+  busy = ref(false)
+function cancelRevocation() {
+  revoking.value = undefined
+  refresh()
+}
+function beginRevoke(entry: Entry) {
+  reason.value = ''
+  warning.value = ''
+  revoking.value = { entry, day: day.value }
+}
+watch([account, day], () => {
+  revoking.value = undefined
+})
+async function revoke() {
+  const original = revoking.value
+  if (!original || busy.value || warning.value || !reason.value.trim()) return
+  busy.value = true
+  try {
+    await api('/api/mandates', {
+      method: 'POST',
+      body: JSON.stringify({
+        revokes: original.entry.id,
+        accounts: [original.entry.account],
+        from: original.day,
+        reason: reason.value.trim(),
+      }),
+    })
+    revoking.value = undefined
+    state.value = ''
+    close(true)
+  } catch (e) {
+    warning.value = errorText(e) + '。请关闭并刷新申请记录，核实结果后再操作。'
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 <template>
   <div class="stack">
+    <el-dialog
+      v-if="revoking"
+      :model-value="true"
+      title="撤销账户全部授权"
+      width="min(480px,94vw)"
+      :close-on-click-modal="false"
+      :show-close="!busy"
+      :close-on-press-escape="!busy"
+      @close="revoking = undefined"
+    >
+      <p>账户 {{ revoking.entry.account }} · 原授权 #{{ revoking.entry.id }}</p>
+      <p>
+        复核通过后，自
+        {{ revoking.day }} 起撤销该账户全部交易与资金权限，包括此前批准的未来授权。历史记录保留。
+      </p>
+      <el-input
+        v-model="reason"
+        type="textarea"
+        aria-label="撤销原因"
+        maxlength="200"
+        placeholder="填写撤销原因"
+        :disabled="busy"
+      />
+      <p v-if="warning" role="alert" class="warn">{{ warning }}</p>
+      <template #footer
+        ><el-button :disabled="busy" @click="cancelRevocation">关闭</el-button
+        ><el-button type="danger" :loading="busy" :disabled="!!warning || !reason.trim()" @click="revoke"
+          >提交撤销申请</el-button
+        ></template
+      >
+    </el-dialog>
     <section class="panel scope">
       <div class="toolbar">
         <AccountPicker v-model="account" label="选择交易账户" />
@@ -90,6 +161,18 @@ function close(reload: boolean) {
             {{ origin(data.current) }} · #{{ data.current.id }}　{{ validity(data.current) }}
           </button>
           <span v-else class="muted">当日无有效授权，按未授权处理</span>
+        </div>
+        <div v-if="data.current" class="toolbar">
+          <span v-if="data.current.command" class="muted"
+            >离线权限副本{{ data.current.receipt ? '已接收' : '待核对' }} · 非实盘授权</span
+          >
+          <el-button
+            v-if="session.can('mandates.write')"
+            type="danger"
+            plain
+            @click="beginRevoke(data.current)"
+            >申请撤销授权</el-button
+          >
         </div>
         <dl v-if="data.current">
           <div v-for="item in policySummary(data.current.policy)" :key="item.label">

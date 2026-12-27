@@ -7,6 +7,7 @@ import { timestamp } from '../format'
 const proof = ref(false)
 const session = useSession()
 const comparison: Record<string, string> = {
+  unknown: '未决',
   independent: '独立凭证',
   matched: '一致',
   missing: '缺少观测',
@@ -16,6 +17,12 @@ const comparison: Record<string, string> = {
 }
 const receipts: Record<string, string> = { confirmed: '已确认', conflict: '冲突', unknown: '待核对' }
 type Row = {
+  oms_lots?: string
+  effective_lots?: string
+  filled?: string
+  available_delta?: string
+  fee_delta?: string
+  margin_delta?: string
   comparison?: string
   receipt?: string
   cut?: string
@@ -91,6 +98,7 @@ const labels: Record<string, string> = {
   refusal: '本地拒绝',
 }
 const evidenceLabels: Record<string, string> = {
+  capital: '资金四方核对',
   order: '委托核对',
   cost: '逐笔费用',
   effective: '有效成交',
@@ -144,6 +152,18 @@ function next() {
 }
 function describe(r: Row) {
   if (proof.value) {
+    if (r.kind === 'capital')
+      return (
+        '委托 / 有效成交 / 风险 ' +
+        [r.oms_lots, r.effective_lots, r.filled].map((x) => x ?? '不可用').join(' / ') +
+        ' 手 · 可用差 ' +
+        (r.available_delta ?? '不可用') +
+        ' · 费差 ' +
+        (r.fee_delta ?? '不可用') +
+        ' · 保证金差 ' +
+        (r.margin_delta ?? '不可用') +
+        '（美分）'
+      )
     if (r.kind === 'funds' || r.kind === 'cost')
       return (
         (r.kind === 'funds' ? '可用 ' + r.available : '成交额 ' + r.notional) +

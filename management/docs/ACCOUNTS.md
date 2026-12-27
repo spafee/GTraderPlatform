@@ -33,3 +33,9 @@
 - /api/account-directory、/api/account-groups、/api/account-templates 管理目录及模板。/api/accounts/batch 批量开户，/api/accounts/{id}/profile、bindings、copy、terminals 管理档案附属信息。
 - /api/mandates 查询及申请。/templates 管理快照模板，/{id}/review 核对申请，/check 试算。日期查询使用 day，记录可按 account、state 和 page 筛选。
 - /api/rates 管理费率申请与版本。/{id}/review 独立复核，/trial 查询适用规则及金额。
+
+## 撤销和原回执
+
+在交易权限页面选择账户和交易日，点击申请撤销授权。申请绑定原授权编号，由其他复核员确认。撤销日之前的历史保留，生效时阻断此前批准的全部交易与资金授权，包括原先预定在未来生效的授权。恢复权限需要新的独立审批。
+
+管理端批准后记录离线指令号。后台进程将授权快照和唯一回执原子写入本地权限副本，详情比对指令与快照后才显示回执。未收到回执时只查原记录。试算、管理端授权及离线副本接收都不能代替外部柜台确认。没有向真实交易系统下达撤销或授权指令。

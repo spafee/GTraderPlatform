@@ -14,7 +14,9 @@ const details = {
   frozenMargin: '冻结保证金',
   frozenFee: '冻结手续费',
   held: '资金申请冻结',
-  available: '可用资金',
+  available: '交易可用',
+  allocated: '已分配给连续账簿',
+  spendable: '可办理扣款',
   fee: '累计手续费',
   realized: '平仓盈亏',
   unrealized: '持仓盈亏',
@@ -30,7 +32,9 @@ const details = {
           <th>上日权益</th>
           <th>账户权益</th>
           <th>现金余额</th>
-          <th>可用资金</th>
+          <th>交易可用</th>
+          <th>账簿分配</th>
+          <th>可办理扣款</th>
           <th>持仓保证金</th>
           <th>冻结保证金</th>
           <th>冻结手续费</th>
@@ -48,6 +52,8 @@ const details = {
           <td>{{ amount(row.equity) }}</td>
           <td>{{ amount(row.balance) }}</td>
           <td class="available">{{ amount(row.available) }}</td>
+          <td>{{ amount(row.allocated) }}</td>
+          <td>{{ amount(row.spendable) }}</td>
           <td>{{ amount(row.margin) }}</td>
           <td>{{ amount(row.frozenMargin) }}</td>
           <td>{{ amount(row.frozenFee) }}</td>

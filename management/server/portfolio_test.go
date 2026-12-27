@@ -112,3 +112,38 @@ func TestPortfolioConcurrentFunding(t *testing.T) {
 		t.Fatal(n, e)
 	}
 }
+
+func TestPortfolioFundsCannotBeReused(t *testing.T) {
+	db := testDB(t)
+	a := clientFixture{t: t, r: testRouter(t, db)}
+	a.signIn("admin")
+	b := dailyReviewer(t, &a)
+	seedDaily(t, db, &a, &b)
+	input := fundInput{ClientID: "allocated-cash", Account: "8001001", Peer: "8001002", Kind: "transfer", Currency: "CNY", Amount: "200", Reason: "分配后复核"}
+	stale := fundPreview(&a, input, "200.00")
+	a.call("POST", portfolioAPI, bulkBody(t, map[string]any{"items": []portfolioBinding{{"SHFE", "8001001", "AG2703", "1926000"}}, "reason": "保留连续交易本金"}), 200)
+	book := fundBooks(&a, input.Account, "CNY", 1)[0]
+	if book.Spendable != "130.24" || !enoughFunds(book.Allocated, "1926000") {
+		t.Fatal(book)
+	}
+	a.call("POST", "funds/preview", fundJSON(&a, input), 400)
+	if _, err := db.Exec(t.Context(), "UPDATE manager_fund_balances SET held=held+200 WHERE account_id='8001001' AND currency='CNY'"); err == nil {
+		t.Fatal("allocation bypass")
+	}
+	stale.Amount = "100"
+	a.call("POST", "funds/requests", fundJSON(&a, stale), 409)
+	input.Amount = "130.24"
+	fundSend(&a, fundPreview(&a, input, "130.24"))
+	if fundBooks(&a, input.Account, "CNY", 1)[0].Spendable != "0.00" {
+		t.Fatal("reservation changed")
+	}
+	if _, err := db.Exec(t.Context(), "UPDATE manager_installation SET version=2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := initialize(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if fundBooks(&a, input.Account, "CNY", 1)[0].Spendable != "0.00" {
+		t.Fatal("migration double counted")
+	}
+}

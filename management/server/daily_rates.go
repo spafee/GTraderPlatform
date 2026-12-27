@@ -388,9 +388,20 @@ func pinDaily(ctx context.Context, tx pgx.Tx, r clockRun) error {
 	}
 	if !existing {
 		var one int
-		err = tx.QueryRow(ctx, "SELECT 1 FROM manager_fund_balances WHERE account_id=$1 AND currency=$2 FOR SHARE", r.Binding.Account, p.Current.Terms.Currency).Scan(&one)
+		err = tx.QueryRow(ctx, "SELECT 1 FROM manager_fund_balances WHERE account_id=$1 AND currency=$2 FOR UPDATE", r.Binding.Account, p.Current.Terms.Currency).Scan(&one)
 		if err != nil {
 			return err
+		}
+	}
+	if !existing {
+		venue, e := physicalMarket(ctx, tx, r.Market)
+		if e != nil {
+			return e
+		}
+		if venue == r.Market {
+			if e = reserveCapital(ctx, tx, r.Binding.Account, p.Current.Terms.Currency, p.Current.View.Opening); e != nil {
+				return e
+			}
 		}
 	}
 	if err = pinStream(ctx, tx, r.Market, *r.Binding); err != nil {

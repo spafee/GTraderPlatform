@@ -152,7 +152,7 @@ async function save() {
             <label for="fund-currency">{{ kind === 'convert' ? '卖出币种' : '业务币种' }}</label>
             <CurrencyPicker id="fund-currency" v-model="currency" @rule="rule = $event" />
             <small v-if="balance" class="muted"
-              >可用 {{ amount(balance.available) }} {{ currency }}</small
+              >可办理扣款 {{ amount(balance.spendable) }} {{ currency }}</small
             >
           </div>
           <div v-if="transfer(kind)" class="field">

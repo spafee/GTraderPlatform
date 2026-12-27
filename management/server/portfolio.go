@@ -108,7 +108,7 @@ func registerStream(ctx context.Context, tx pgx.Tx, b portfolioBinding, user, re
  JOIN manager_accounts a ON a.id=$2 AND a.status='正常'
  JOIN manager_fund_balances f ON f.account_id=a.id AND f.currency=p.currency
  WHERE c.code=$3 AND p.market=$1 AND NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)
- FOR SHARE OF c,p,u,a,f`, b.Market, b.Account, b.Contract).Scan(&product, &ccy, &available, &digits)
+ FOR SHARE OF c,p,u,a FOR UPDATE OF f`, b.Market, b.Account, b.Contract).Scan(&product, &ccy, &available, &digits)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", dailyError("请核对正常账户、同币种资金、市场和期货合约")
 	}
@@ -133,6 +133,9 @@ func registerStream(ctx context.Context, tx pgx.Tx, b portfolioBinding, user, re
 	}
 	if tag.RowsAffected() != 1 {
 		return "", dailyError("分配总额超过同账户同币种可用资金，或币种精度已变化")
+	}
+	if err = reserveCapital(ctx, tx, b.Account, ccy, b.Allocation); err != nil {
+		return "", err
 	}
 	var stream string
 	err = tx.QueryRow(ctx, `INSERT INTO manager_portfolio(market,account_id,contract,product,currency,allocation,creator,reason)
@@ -190,4 +193,19 @@ func pinStream(ctx context.Context, tx pgx.Tx, key string, b dailyBinding) error
 	_, err = tx.Exec(ctx, `INSERT INTO manager_daily_owners(market,account_id,contract,stream)
  VALUES($1,$2,$3,nullif($1,$4)) ON CONFLICT(market) DO NOTHING`, key, b.Account, b.Contract, venue)
 	return err
+}
+
+// Reserve in the owning currency row, shared with transfer and reversal holds.
+// No trading process reads this row. Rollback releases the entire registration.
+func reserveCapital(ctx context.Context, tx pgx.Tx, account, currency, amount string) error {
+	tag, err := tx.Exec(ctx, `UPDATE manager_fund_balances SET allocated=allocated+$3::text::numeric,
+ version=version+1,updated_at=clock_timestamp() WHERE account_id=$1 AND currency=$2
+ AND $3::text::numeric>0 AND available-allocated >= $3::text::numeric`, account, currency, amount)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return dailyError("账户可分配资金不足，请核对在途冻结和账簿占用")
+	}
+	return nil
 }

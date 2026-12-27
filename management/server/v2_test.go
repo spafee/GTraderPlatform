@@ -47,6 +47,10 @@ func TestActualEventWindow(t *testing.T) {
 			t.Fatal(err, matches, missing, mismatch)
 		}
 		t.Log("matched", matches)
+		var accounts int
+		if err = db.QueryRow(t.Context(), "SELECT count(*) FROM manager_v2_proofs WHERE kind='capital' AND comparison='matched'").Scan(&accounts); err != nil || accounts != 8 {
+			t.Fatal("risk, OMS, fills and receipt", accounts, err)
+		}
 		raw := c.call("GET", "monitor/evidence?kind=fill&account=10", "", 200)
 		var snapshot struct {
 			Cut   string
@@ -166,5 +170,32 @@ func TestEventUpgrade(t *testing.T) {
 	}
 	if err := verifyProfile(ctx, db, "demo"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCapitalDifferenceAndMissingReceipt(t *testing.T) {
+	db := testDB(t)
+	ctx := t.Context()
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP;
+ INSERT INTO checked SELECT row_number() over (), r||jsonb_build_object('account','10','generation',i::text,'cut','42','day','20261224','receipt',CASE WHEN i=2 THEN 'unknown' ELSE 'confirmed' END)
+ FROM generate_series(1,2)i CROSS JOIN jsonb_array_elements('[
+ {"kind":"order","internal":"1","external":"1","reserved":"1"},
+ {"kind":"cost","used_margin":"200","fee":"5","frozen_margin":"100","frozen_fees":"2"},
+ {"kind":"effective","lots":"2"},
+ {"kind":"funds","opening":"1000","balance":"996","available":"694","filled":"2","working":"1","used_margin":"200","fee":"4","frozen_margin":"100","frozen_fees":"2","margin_rate":"100","fee_rate":"2"}]')r`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, matchCapitalSQL, "offline"); err != nil {
+		t.Fatal(err)
+	}
+	var diff string
+	if err = tx.QueryRow(ctx, "SELECT string_agg(comparison||'/'||(body->>'fee_delta'),',' ORDER BY line) FROM manager_v2_proofs").Scan(&diff); err != nil || diff != "mismatch/-1,unknown/-1" {
+		t.Fatal(err, diff)
 	}
 }

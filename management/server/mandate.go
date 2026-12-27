@@ -20,6 +20,9 @@ type mandateTemplate struct {
 	Policy  mandatePolicy `json:"policy"`
 }
 type mandateEntry struct {
+	Revokes         string        `json:"revokes,omitempty"`
+	Command         string        `json:"command,omitempty"`
+	Receipt         string        `json:"receipt,omitempty"`
 	ID              string        `json:"id"`
 	Account         string        `json:"account"`
 	Revision        int64         `json:"revision"`
@@ -37,7 +40,9 @@ type mandateEntry struct {
 	ReviewedAt      *time.Time    `json:"reviewedAt"`
 }
 
-const mandateColumns = `id::text,account,account_version,to_char(starts,'YYYY-MM-DD'),coalesce(to_char(ends,'YYYY-MM-DD'),''),
+const mandateColumns = `coalesce(revokes::text,''),coalesce(command::text,''),
+ coalesce((SELECT x.receipt::text FROM manager_offline_permissions x WHERE x.command=manager_mandates.command
+ AND x.mandate=manager_mandates.id AND x.account=manager_mandates.account AND x.payload=to_jsonb(manager_mandates)),''),id::text,account,account_version,to_char(starts,'YYYY-MM-DD'),coalesce(to_char(ends,'YYYY-MM-DD'),''),
  template,template_version,policy,applicant,reason,state,submitted_at,reviewer,review_note,reviewed_at`
 
 func mandateFailure(c *gin.Context, err error) {
@@ -63,7 +68,9 @@ func mandateFailure(c *gin.Context, err error) {
 // if it subsequently expires. An expired grant must never reactivate one.
 func currentMandate(ctx context.Context, tx pgx.Tx, account, day string) (*mandateEntry, error) {
 	rows, err := tx.Query(ctx, "SELECT "+mandateColumns+` FROM manager_mandates
- WHERE account=$1 AND state='approved' AND starts<=$2::date ORDER BY starts DESC,id DESC LIMIT 1`, account, day)
+ WHERE account=$1 AND state='approved' AND starts<=$2::date
+ AND NOT EXISTS(SELECT FROM manager_mandates block WHERE block.account=$1 AND block.state='approved' AND block.revokes IS NOT NULL AND block.starts<=$2::date AND block.id>manager_mandates.id)
+ ORDER BY starts DESC,id DESC LIMIT 1`, account, day)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +80,9 @@ func currentMandate(ctx context.Context, tx pgx.Tx, account, day string) (*manda
 	}
 	if err != nil {
 		return nil, err
+	}
+	if m.Revokes != "" {
+		return nil, nil
 	}
 	return &m, nil
 }

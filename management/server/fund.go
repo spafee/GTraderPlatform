@@ -65,6 +65,8 @@ type fundBalance struct {
 	FrozenFee      string  `json:"frozenFee"`
 	Held           string  `json:"held"`
 	Available      string  `json:"available"`
+	Allocated      string  `json:"allocated"`
+	Spendable      string  `json:"spendable"`
 	Fee            string  `json:"fee"`
 	Realized       *string `json:"realized"`
 	Unrealized     *string `json:"unrealized"`
@@ -74,7 +76,7 @@ type fundBalance struct {
 }
 
 const fundBalanceFields = `account_id,currency,opening_balance::text,prev_equity::text,balance::text,equity::text,margin::text,
-    frozen_margin::text,frozen_fee::text,held::text,available::text,fee::text,realized::text,unrealized::text,pnl::text,version,
+    frozen_margin::text,frozen_fee::text,held::text,available::text,allocated::text,(available-allocated)::text,fee::text,realized::text,unrealized::text,pnl::text,version,
     to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
 
 type fundRequest struct {

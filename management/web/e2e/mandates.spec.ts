@@ -67,6 +67,23 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
     await decision.getByRole('button', { name: '开始试算' }).click()
     await expect(decision).toContainText('未授予该资金操作权限')
     expect(await peer.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+    await peer.keyboard.press('Escape')
+    await page.reload()
+    await page.getByRole('button', { name: '申请撤销授权' }).click()
+    await page.getByLabel('撤销原因').fill('暂停账户授权')
+    await page.getByRole('button', { name: '提交撤销申请' }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await peer.reload()
+    await peer
+      .getByRole('row')
+      .filter({ hasText: '撤销授权 #' })
+      .getByRole('button', { name: '复核' })
+      .click()
+    await expect(decision).toContainText('此前已批准的未来授权')
+    await decision.getByLabel('复核意见').fill('同意撤销')
+    await decision.getByRole('button', { name: '批准', exact: true }).click()
+    await decision.getByRole('button', { name: '确认批准' }).click()
+    await expect(peer.getByText('当日无有效授权，按未授权处理')).toBeVisible()
   } finally {
     await peer.close()
   }

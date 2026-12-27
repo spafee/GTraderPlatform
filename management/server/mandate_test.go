@@ -107,3 +107,64 @@ func TestMandateScopesAndStaleAccount(t *testing.T) {
 		t.Fatal("account restriction")
 	}
 }
+
+func TestMandateRevocationReceipt(t *testing.T) {
+	f := fundSetup(t)
+	db := f.db
+	ctx := t.Context()
+	a := &f.admin
+	b := &f.reviewer
+	a.call("PUT", "access/roles", `{"name":"资金复核","permissions":["accounts.read","funds.read","mandates.read","review"],"version":1,"reason":"独立核账复核"}`, 200)
+	signInOperator(b, accessPassword)
+	grant := func(day string) string {
+		id := submitMandates(t, *a, `["8001001"]`, day, "", `"policy":`+mandateFixturePolicy, 200)[0]
+		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
+		return id
+	}
+	current := func(day string) *mandateEntry {
+		w := a.call("GET", "mandates?account=8001001&day="+day, "", 200)
+		var r struct{ Current *mandateEntry }
+		if err := json.Unmarshal(w.Body.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		return r.Current
+	}
+	id := grant(tradeDay)
+	grant("2026-12-29")
+	if current(tradeDay).Receipt != "" || current(tradeDay).Command == "" {
+		t.Fatal("approval is not delivery")
+	}
+	for range 2 {
+		if err := receivePermissions(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if current(tradeDay).Receipt == "" {
+		t.Fatal("no independent local receipt")
+	}
+	const target = "2026-12-28"
+	submitMandates(t, *a, `["8001002"]`, target, "", `"revokes":"`+id+`"`, 409)
+	rid := submitMandates(t, *a, `["8001001"]`, target, "", `"revokes":"`+id+`"`, 200)[0]
+	a.call("POST", "mandates/"+rid+"/review", mandateApprove, 403)
+	if current(target) == nil {
+		t.Fatal("revocation not approved")
+	}
+	b.call("POST", "mandates/"+rid+"/review", mandateApprove, 200)
+	if current(tradeDay) == nil || current(target) != nil || current("2026-12-29") != nil {
+		t.Fatal("superseded grant recovered")
+	}
+	if err := receivePermissions(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM manager_offline_permissions").Scan(&count); err != nil || count != 3 {
+		t.Fatal(count, err)
+	}
+	if _, err := db.Exec(ctx, "DELETE FROM manager_offline_permissions"); err == nil {
+		t.Fatal("mutable receipt")
+	}
+	grant("2026-12-30")
+	if current("2026-12-30") == nil {
+		t.Fatal("new approval missing")
+	}
+}

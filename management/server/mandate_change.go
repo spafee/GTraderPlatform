@@ -78,6 +78,7 @@ func (a accounts) saveMandateTemplate(c *gin.Context) {
 }
 
 type mandateApplication struct {
+	Revokes         string         `json:"revokes"`
 	Accounts        []string       `json:"accounts"`
 	From            string         `json:"from"`
 	Until           string         `json:"until"`
@@ -93,6 +94,14 @@ func (a accounts) proposeMandates(c *gin.Context) {
 		return
 	}
 	req.Reason = strings.TrimSpace(req.Reason)
+	if req.Revokes != "" {
+		n, e := strconv.ParseInt(req.Revokes, 10, 64)
+		if e != nil || n <= 0 || strconv.FormatInt(n, 10) != req.Revokes || len(req.Accounts) != 1 || req.Policy != nil || req.Template != "" || req.Until != "" || req.From < tradeDay {
+			fail(c, 400, "撤销须指定单户、原授权和非历史交易日")
+			return
+		}
+		req.Policy = &mandatePolicy{[]string{}, []string{}, []string{}, []string{}}
+	}
 	if !validText(req.Reason, 200) || !opsDate(req.From) || req.Until != "" && (!opsDate(req.Until) || req.Until < req.From) ||
 		len(req.Accounts) < 1 || len(req.Accounts) > 100 || !uniqueValid(req.Accounts, idPattern.MatchString) ||
 		req.Template == "" && (req.TemplateVersion != 0 || req.Policy == nil) || req.Template != "" && (req.TemplateVersion < 1 || req.Policy != nil || !validText(req.Template, 40)) {
@@ -124,8 +133,17 @@ func (a accounts) proposeMandates(c *gin.Context) {
 			if status == "已销户" {
 				return mandateError("已销户账户不可授权")
 			}
-			rows, err := tx.Query(ctx, `INSERT INTO manager_mandates(account,account_version,starts,ends,template,template_version,policy,applicant,reason)
-     VALUES($1,$2,$3::date,nullif($4,'')::date,$5,$6,$7,$8,$9) RETURNING `+mandateColumns, account, rev, req.From, req.Until, req.Template, req.TemplateVersion, req.Policy, p.Username, req.Reason)
+			if req.Revokes != "" {
+				original, e := currentMandate(ctx, tx, account, req.From)
+				if e != nil {
+					return e
+				}
+				if original == nil || original.ID != req.Revokes {
+					return errMandateChanged
+				}
+			}
+			rows, err := tx.Query(ctx, `INSERT INTO manager_mandates(account,account_version,starts,ends,template,template_version,policy,applicant,reason,revokes)
+     VALUES($1,$2,$3::date,nullif($4,'')::date,$5,$6,$7,$8,$9,nullif($10::text,'')::bigint) RETURNING `+mandateColumns, account, rev, req.From, req.Until, req.Template, req.TemplateVersion, req.Policy, p.Username, req.Reason, req.Revokes)
 			if err != nil {
 				return err
 			}
@@ -192,8 +210,18 @@ func (a accounts) reviewMandate(c *gin.Context) {
 				return err
 			}
 			action, state = "批准交易权限", "approved"
+			if before.Revokes != "" {
+				original, e := currentMandate(ctx, tx, before.Account, before.From)
+				if e != nil {
+					return e
+				}
+				if original == nil || original.ID != before.Revokes || len(before.Policy.Rights) != 0 || len(before.Policy.Markets) != 0 {
+					return errMandateChanged
+				}
+				action = "批准撤销交易权限"
+			}
 		}
-		rows, err = tx.Query(ctx, "UPDATE manager_mandates SET state=$1,reviewer=$2,review_note=$3,reviewed_at=now() WHERE id=$4 RETURNING "+mandateColumns, state, p.Username, req.Reason, id)
+		rows, err = tx.Query(ctx, "UPDATE manager_mandates SET state=$1,command=CASE WHEN $1='approved' THEN gen_random_uuid() END,reviewer=$2,review_note=$3,reviewed_at=now() WHERE id=$4 RETURNING "+mandateColumns, state, p.Username, req.Reason, id)
 		if err != nil {
 			return err
 		}

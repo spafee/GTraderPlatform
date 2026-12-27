@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +16,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+//go:embed capital.sql
+var matchCapitalSQL string
 
 // A separate, operator-invoked process. The API and trading owner have no
 // access to this entrypoint. No submit operation exists in the helper.
@@ -95,7 +99,7 @@ func inspectRun(parent context.Context, db *pgxpool.Pool) error {
 		}
 		var conflict bool
 		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_v2_proofs p LEFT JOIN checked c USING(line)
-   WHERE p.run=$1 AND p.comparison<>'extra' AND (c.body IS NULL OR p.body-'receipt'<>c.body-'receipt' OR
+   WHERE p.run=$1 AND p.kind<>'capital' AND p.comparison<>'extra' AND (c.body IS NULL OR p.body-'receipt'<>c.body-'receipt' OR
     (p.body->>'receipt'<>'unknown' AND p.body->>'receipt'<>c.body->>'receipt')))`, id).Scan(&conflict); err != nil {
 			return err
 		}
@@ -115,7 +119,10 @@ func inspectRun(parent context.Context, db *pgxpool.Pool) error {
 		if _, err = tx.Exec(ctx, matchOrdersSQL, id); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, matchCorrectionsSQL, id)
+		if _, err = tx.Exec(ctx, matchCorrectionsSQL, id); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, matchCapitalSQL, id)
 		return err
 	})
 }

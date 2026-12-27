@@ -26,3 +26,21 @@ CREATE TABLE IF NOT EXISTS manager_mandates (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS manager_mandate_one_pending ON manager_mandates(account) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS manager_mandate_effective ON manager_mandates(account,starts DESC,id DESC) WHERE state='approved';
+
+-- Approved revocations supersede even older future-dated grants. They
+-- remain in history and cannot be expired to resurrect prior permissions.
+ALTER TABLE manager_mandates ADD COLUMN IF NOT EXISTS revokes bigint REFERENCES manager_mandates(id);
+ALTER TABLE manager_mandates ADD COLUMN IF NOT EXISTS command uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS manager_mandate_command ON manager_mandates(command);
+CREATE TABLE IF NOT EXISTS manager_offline_permissions(
+ command uuid PRIMARY KEY REFERENCES manager_mandates(command), mandate bigint NOT NULL UNIQUE REFERENCES manager_mandates(id),
+ account text NOT NULL REFERENCES manager_accounts(id), payload jsonb NOT NULL,
+ receipt uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE, received timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE OR REPLACE FUNCTION manager_preserve_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'offline permission receipts are immutable';
+END $$;
+CREATE OR REPLACE TRIGGER manager_offline_permission_history BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_offline_permissions
+FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_grant();
+CREATE INDEX IF NOT EXISTS manager_mandate_dispatch ON manager_mandates(id) WHERE command IS NOT NULL;

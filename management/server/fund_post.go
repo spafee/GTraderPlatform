@@ -53,11 +53,11 @@ func planBooks(ctx context.Context, tx pgx.Tx, plan fundPlan, event string) ([]f
 		if debit {
 			switch event {
 			case "hold":
-				if !enoughFunds(b.Available, plan.hold()) {
+				if !enoughFunds(b.Spendable, plan.hold()) {
 					return nil, fundError("可用资金不足")
 				}
 			case "post", "release":
-				if !enoughFunds(b.Held, plan.hold()) || event == "post" && !enoughFunds(b.Available, "0") {
+				if !enoughFunds(b.Held, plan.hold()) || event == "post" && !enoughFunds(b.Spendable, "0") {
 					return nil, fundError("占用或可用金额不足，保留待核对状态")
 				}
 			}

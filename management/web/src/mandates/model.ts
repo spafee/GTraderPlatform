@@ -31,6 +31,9 @@ export const states = { pending: '待复核', approved: '已批准', rejected: '
 export type Policy = { markets: string[]; products: string[]; contracts: string[]; rights: Right[] }
 export type Template = { name: string; version: number; policy: Policy }
 export type Entry = {
+  revokes?: string
+  command?: string
+  receipt?: string
   id: string
   account: string
   revision: number
@@ -103,6 +106,10 @@ export const policySummary = (p: Policy) => [
 ]
 export const validity = (entry: Entry) => entry.from + ' 至 ' + (entry.until || '长期')
 export const origin = (entry: Entry) =>
-  entry.template ? entry.template + ' · v' + entry.templateVersion : '独立设置'
+  entry.revokes
+    ? '撤销授权 #' + entry.revokes
+    : entry.template
+      ? entry.template + ' · v' + entry.templateVersion
+      : '独立设置'
 export const when = (value: string) =>
   new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })

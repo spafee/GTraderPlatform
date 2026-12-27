@@ -34,6 +34,8 @@ export interface Balance extends FundingHolds {
   balance: string
   equity: string
   margin: string
+  allocated?: string
+  spendable?: string
   available: string
   fee: string
   realized: string | null
