@@ -133,7 +133,8 @@ class CounterJournalV1 final:public ICounterEvidenceV1 {
   runtime::ArchiveDiagnosticV1 pending_,diagnostic_;
   runtime::ArchiveResultV1 result_;
   runtime::AsyncArchiveWorkerV1 writer_;
-  const std::size_t capacity_;
+  // The remaining physical slots stay available to append() for in-flight work.
+  const std::size_t admission_limit_;
   U last_{1};
   bool rejected_{};
 
@@ -145,9 +146,11 @@ class CounterJournalV1 final:public ICounterEvidenceV1 {
   }
 public:
   CounterJournalV1(runtime::ReplayManifestV1 manifest,std::size_t capacity,
-                   std::filesystem::path path,runtime::JournalCommitIoV1 io={})
-      :manifest_(manifest),recorder_(manifest.scope,capacity),capacity_(capacity) {
-    if (runtime::HotPathIoScopeV1::active() || !manifest.valid() || !capacity ||
+                   std::filesystem::path path,runtime::JournalCommitIoV1 io={},
+                   std::size_t inflight_rows=0)
+      :manifest_(manifest),recorder_(manifest.scope,capacity),
+       admission_limit_(capacity>inflight_rows ? capacity-inflight_rows : 0) {
+    if (runtime::HotPathIoScopeV1::active() || !manifest.valid() || !admission_limit_ ||
         manifest.domain!=CounterCodecV1::domain || manifest.schema!=CounterCodecV1::schema ||
         path.empty()) {
       stopped_.store(true);
@@ -196,10 +199,10 @@ public:
   }
   [[nodiscard]] bool can_admit() const noexcept override { return can_checkpoint(1); }
   [[nodiscard]] bool can_checkpoint(U n) const noexcept override {
-    if (!recorder_.on_owner_thread() || !n || n>capacity_ || rejected_ || !writable()) return false;
+    if (!recorder_.on_owner_thread() || !n || n>admission_limit_ || rejected_ || !writable()) return false;
     const auto cut=recorder_.cut();
     // The only concurrent access can remove records, never consume space.
-    return !cut.first_loss && n<=UINT64_MAX-cut.attempted && recorder_.pending()<=capacity_-n;
+    return !cut.first_loss && n<=UINT64_MAX-cut.attempted && recorder_.pending()<=admission_limit_-n;
   }
   bool append(const CounterEventV1& e,const CounterViewV1& v,U now) noexcept override {
     if (!writable()) return false;

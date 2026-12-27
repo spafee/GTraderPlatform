@@ -495,6 +495,10 @@ struct MixedLoad {
     // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
     const U journal_capacity=full || joint ? 65536 : 16384;
+    const U window=(joint?256:2)*route_count;
+    // Per live order, allow four pairs (working, partial, cancel report,
+    // fill), one protective cancel request and one duplicate notice.
+    const U inflight_rows=10*window;
     using Check=api::CounterCheckpointV1;
     const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
     api::CounterResourcesV1::Plan budget{3,first.memory_budget_bytes,journal_capacity,
@@ -502,11 +506,11 @@ struct MixedLoad {
     const auto lease=resources.admit(budget);
     require(bool(lease),"shared process admission");
     std::cout<<"reserved_bytes="<<lease.memory_bytes<<" archive_budget="<<lease.disk_bytes
-             <<" reader_credit="<<resources.readers().available()<<std::endl;
+             <<" native_inflight_rows="<<inflight_rows<<" reader_credit="<<resources.readers().available()<<std::endl;
     SlowArchive slow;
     runtime::JournalCommitIoV1 io{};
     if (joint) io={&slow,nullptr,SlowArchive::sync};
-    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io);
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io,inflight_rows);
     U peak_native_gap=0;
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
@@ -607,7 +611,6 @@ struct MixedLoad {
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
       // Two or 256 live orders per route before the first response. Only
       // issue timestamps belong to the original command on the mirror.
-      const U window=(joint?256:2)*route_count;
       std::vector<api::Ticket> pending(window);
       U completed=0,now=0;
       auto complete=[&] {
