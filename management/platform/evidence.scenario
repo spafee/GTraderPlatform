@@ -1,0 +1,11 @@
+accounts=2
+strategies=2
+contracts=2
+rounds=10
+segments=4
+slots=4
+depth=2
+mixed=1
+interval_us=500
+day=20261224
+next_day=20261225

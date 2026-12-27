@@ -55,7 +55,10 @@ public:
     control_v2::write(control(dir)/"closed",control_v2::closing(term,book,s));
   }
 
-  static Report inspect(const Path& dir,const Path& root,const Scenario& s) {
+  // Optional offline readout. The receiver must discard the entire stream
+  // unless inspect returns normally and the final report is reconciled.
+  using Observer=void(*)(U,const R::Projection&,D::Status);
+  static Report inspect(const Path& dir,const Path& root,const Scenario& s,Observer observer=nullptr) {
     using namespace control_v2;
     require(!runtime::HotPathIoScopeV1::active(),"cold inspection only");
     const auto expected=header(dir,root,s);
@@ -89,6 +92,10 @@ public:
                       term<=out.cold+out.warm ? dir/"warm"/name : dir/name;
       require(directory(path),"recovery segment");
       batch.push_back(load(path,root,c,s,term,closed,pool,out));
+      if (observer) {
+        const auto& receipt=batch.back().delivery;
+        observer(term,*receipt->projection(),receipt->status());
+      }
       ++out.segments;
       if (!s.overlap || batch.size()==2 || term==terms) {
         apply(book,batch,marks,next,out,s,term);
