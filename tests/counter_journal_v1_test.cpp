@@ -377,6 +377,55 @@ void wrong_thread(const Path& path) {
   auto result=journal.finish();
   assert(!result.seal && result.status==Status::Loss);
 }
+// The owner cut, queue depth and writer cursor describe disjoint ranges.
+// Enumerate boundary combinations without relying on filesystem timing.
+void exposure_matrix() {
+  using Worker=AsyncArchiveWorkerV1;
+  using Exposure=ArchiveExposureV1;
+  auto range=[](const std::optional<Exposure::Range>& value,U first,U last) {
+    if (first>last) assert(!value);
+    else assert(value && value->first==first && value->last==last);
+  };
+  for (U attempted=0;attempted<=8;++attempted)
+    for (U loss=0;loss<=attempted+1;++loss)
+      for (U pending=0;pending<=attempted+1;++pending)
+        for (U confirmed=0;confirmed<=attempted+1;++confirmed)
+          for (auto state:{Worker::State::Starting,Worker::State::Running,
+                           Worker::State::Failed,Worker::State::Drained})
+            for (U verified:{U(0),U(1),confirmed}) {
+              const auto sample=Exposure::observe({manifest.scope,attempted,loss},
+                                                   {state,confirmed,verified},pending);
+              const U accepted=loss ? loss-1 : attempted;
+              const bool valid=loss<=attempted && pending<=accepted &&
+                  confirmed<=accepted-pending &&
+                  (state!=Worker::State::Starting || !confirmed) &&
+                  (state==Worker::State::Drained ?
+                    verified==confirmed && confirmed==attempted : verified==0);
+              assert(bool(sample)==valid);
+              if (!sample) continue;
+              assert(sample->confirmed==confirmed && sample->verified==verified);
+              // Empty ranges use first > last, including when the cut is zero.
+              const U taken=accepted-pending;
+              range(sample->uncertain,confirmed+1,taken);
+              range(sample->queued,taken+1,accepted);
+              range(sample->rejected,loss ? loss : attempted+1,attempted);
+            }
+  // At the maximum ordinal, form successors only for nonempty ranges.
+  constexpr U top=UINT64_MAX;
+  auto final=Exposure::observe({manifest.scope,top,0},{Worker::State::Drained,top,top},0);
+  assert(final && final->verified==top && !final->uncertain && !final->queued && !final->rejected);
+  auto lost=Exposure::observe({manifest.scope,top,top},{Worker::State::Failed,top-2,0},1);
+  assert(lost && !lost->uncertain);
+  range(lost->queued,top-1,top-1);
+  range(lost->rejected,top,top);
+  auto inflight=Exposure::observe({manifest.scope,top,0},{Worker::State::Running,top-1,0},0);
+  assert(inflight && !inflight->queued && !inflight->rejected);
+  range(inflight->uncertain,top,top);
+  auto bad=manifest.scope;
+  bad.tenant=0;
+  assert(!Exposure::observe({bad,0,0},{Worker::State::Starting,0,0},0));
+}
+
 }
 
 int main() {
@@ -387,6 +436,7 @@ int main() {
   for (int phase=0;phase<3;++phase) crash(root/("crash"+std::to_string(phase)),phase);
   assert(std::filesystem::file_size(root/"crash1")==std::filesystem::file_size(root/"crash2"));
   assert(std::filesystem::file_size(root/"crash0")==std::filesystem::file_size(root/"crash1")/2+9);
+  exposure_matrix();
   using Worker=AsyncArchiveWorkerV1;
   assert(!ArchiveExposureV1::observe({manifest.scope,3,2},{Worker::State::Running,2,0},0));
   assert(!ArchiveExposureV1::observe({manifest.scope,3,0},{Worker::State::Drained,2,2},0));
