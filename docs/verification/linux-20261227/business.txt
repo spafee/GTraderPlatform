@@ -1,0 +1,57 @@
+accounts=4 strategies_per_account=2 contracts=4 routes=32 orders_per_route=6250
+thread=0 cpu=44 affinity_result=0
+thread=1 cpu=45 affinity_result=0
+owner_minor=17 owner_major=0 owner_preemptions=788 owner_voluntary=191999
+minor=32735 major=0 involuntary=313063 maxrss=2538896
+stage=scheduled-A n=200000 p50_ns=52 p99_ns=3252 p999_ns=108112 max_ns=10158625 over_1ms=5
+stage=AB n=200000 p50_ns=280 p99_ns=660 p999_ns=1640 max_ns=8765 over_1ms=0
+stage=BC n=200000 p50_ns=1330 p99_ns=2520 p999_ns=4602 max_ns=11900 over_1ms=0
+stage=AC n=200000 p50_ns=1600 p99_ns=3121 p999_ns=6300 max_ns=13550 over_1ms=0
+stage=CD n=200000 p50_ns=600 p99_ns=1340 p999_ns=2040 max_ns=10500 over_1ms=0
+stage=AD n=200000 p50_ns=2190 p99_ns=4290 p999_ns=7480 max_ns=19240 over_1ms=0
+stage=scheduled-D n=200000 p50_ns=2246 p99_ns=7645 p999_ns=111425 max_ns=10161415 over_1ms=5
+stage=D-report n=200000 p50_ns=13949752100 p99_ns=13949760829 p999_ns=13949860545 max_ns=13959913058 over_1ms=199999
+bc_quote_only=1 bc_submit_only=0 bc_both=0 bc_combined=2 bc_worst_index=0 bc_worst_quote_ns=11080 bc_worst_submit_ns=820
+route=0 account=10 strategy=0 contract=99 n=6250 BC_ns=2510 AC_ns=3070 AD_ns=4260
+route=1 account=11 strategy=0 contract=99 n=6250 BC_ns=2480 AC_ns=3090 AD_ns=4270
+route=2 account=12 strategy=0 contract=99 n=6250 BC_ns=2470 AC_ns=3070 AD_ns=4190
+route=3 account=13 strategy=0 contract=99 n=6250 BC_ns=2500 AC_ns=3080 AD_ns=4200
+route=4 account=10 strategy=0 contract=100 n=6250 BC_ns=2530 AC_ns=3140 AD_ns=4300
+route=5 account=11 strategy=0 contract=100 n=6250 BC_ns=2510 AC_ns=3140 AD_ns=4260
+route=6 account=12 strategy=0 contract=100 n=6250 BC_ns=2550 AC_ns=3200 AD_ns=4450
+route=7 account=13 strategy=0 contract=100 n=6250 BC_ns=2530 AC_ns=3110 AD_ns=4260
+route=8 account=10 strategy=0 contract=101 n=6250 BC_ns=2540 AC_ns=3140 AD_ns=4240
+route=9 account=11 strategy=0 contract=101 n=6250 BC_ns=2531 AC_ns=3140 AD_ns=4280
+route=10 account=12 strategy=0 contract=101 n=6250 BC_ns=2540 AC_ns=3120 AD_ns=4240
+route=11 account=13 strategy=0 contract=101 n=6250 BC_ns=2520 AC_ns=3120 AD_ns=4240
+route=12 account=10 strategy=0 contract=102 n=6250 BC_ns=2500 AC_ns=3140 AD_ns=4250
+route=13 account=11 strategy=0 contract=102 n=6250 BC_ns=2520 AC_ns=3150 AD_ns=4290
+route=14 account=12 strategy=0 contract=102 n=6250 BC_ns=2540 AC_ns=3180 AD_ns=4370
+route=15 account=13 strategy=0 contract=102 n=6250 BC_ns=2520 AC_ns=3090 AD_ns=4200
+route=16 account=10 strategy=1 contract=99 n=6250 BC_ns=2540 AC_ns=3110 AD_ns=4290
+route=17 account=11 strategy=1 contract=99 n=6250 BC_ns=2480 AC_ns=3050 AD_ns=4230
+route=18 account=12 strategy=1 contract=99 n=6250 BC_ns=2480 AC_ns=3100 AD_ns=4200
+route=19 account=13 strategy=1 contract=99 n=6250 BC_ns=2540 AC_ns=3160 AD_ns=4230
+route=20 account=10 strategy=1 contract=100 n=6250 BC_ns=2490 AC_ns=3110 AD_ns=4270
+route=21 account=11 strategy=1 contract=100 n=6250 BC_ns=2490 AC_ns=3110 AD_ns=4260
+route=22 account=12 strategy=1 contract=100 n=6250 BC_ns=2530 AC_ns=3160 AD_ns=4350
+route=23 account=13 strategy=1 contract=100 n=6250 BC_ns=2470 AC_ns=3030 AD_ns=4290
+route=24 account=10 strategy=1 contract=101 n=6250 BC_ns=2490 AC_ns=3061 AD_ns=4220
+route=25 account=11 strategy=1 contract=101 n=6250 BC_ns=2460 AC_ns=3060 AD_ns=4150
+route=26 account=12 strategy=1 contract=101 n=6250 BC_ns=2520 AC_ns=3110 AD_ns=4240
+route=27 account=13 strategy=1 contract=101 n=6250 BC_ns=2480 AC_ns=3090 AD_ns=4330
+route=28 account=10 strategy=1 contract=102 n=6250 BC_ns=2490 AC_ns=3140 AD_ns=4250
+route=29 account=11 strategy=1 contract=102 n=6250 BC_ns=2560 AC_ns=3190 AD_ns=4340
+route=30 account=12 strategy=1 contract=102 n=6250 BC_ns=2610 AC_ns=3250 AD_ns=4560
+route=31 account=13 strategy=1 contract=102 n=6250 BC_ns=2560 AC_ns=3150 AD_ns=4360
+orders=200000 slots=500000 depth=32 generations=4 rate=4000 arrival_ns=86400000000050 accepted_ns=86400000001910 peak_arrivals=4001 peak_inputs=4001 peak_accepted=4001 peak_queue=1 p50_ns=2190 p99_ns=4290 max_ns=19240 over_1ms=0 drain_ns=1860
+elapsed_ns=86400090159861 closed_day=20241128 next_day=20241129
+replica_rows=600028 replica_bytes=582027160
+reclaimed_payload_bytes=326578704
+history_rows=600001 row_budget=4500033 unused_reservation_bytes_released=2995176192 retained_history_bound=135085584 planned_bytes=6281364896 ceiling_bytes=67304595456
+verified_external_facts=400000
+verified_rows=600028 seal_ms=6529 replay_and_reseal_ms=16046
+replay_source_history_bound=135085584
+verified_settlement_lines=200000
+verified_accounts=4 verified_positions=16 verified_orders=200000 verified_receipts=32
+functional=passed performance=passed enforce_performance=1
