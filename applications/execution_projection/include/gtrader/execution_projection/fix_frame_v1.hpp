@@ -33,9 +33,10 @@ inline bool decimal(Text value,unsigned& n) {
   return result.ec==std::errc{} && result.ptr==end;
 }
 inline unsigned checksum(Text bytes) {
-  unsigned sum{};
-  for (unsigned char c:bytes) sum+=c;
-  return sum%256;
+  // FIX CheckSum is the low byte. Byte lanes can wrap independently.
+  std::uint8_t sum{};
+  for (unsigned char c:bytes) sum=static_cast<std::uint8_t>(sum+c);
+  return sum;
 }
 inline bool message_type(Text t) {
   return !t.empty() && t.size()<=8 && std::all_of(t.begin(),t.end(),[](char c) {
@@ -198,12 +199,21 @@ class Frame {
     pos_=std::size_t(converted.ptr-start);
     if (value.size()+2>max_bytes-trailer-pos_) return fail();
     bytes_[pos_++]='=';
-    std::memmove(start+pos_,value.data(),value.size());
+    if (value.size()==1) bytes_[pos_]=value.front();
+    else std::memmove(start+pos_,value.data(),value.size());
     pos_+=value.size();
     bytes_[pos_++]=detail::soh;
     return true;
   }
 public:
+  // Touch only storage addresses, before the next message is known.
+  void warm_encode() const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    for (std::size_t i=0;i<256;i+=64) __builtin_prefetch(bytes_.data()+i,1);
+    __builtin_prefetch(&body_,1);
+    __builtin_prefetch(&pos_,1);
+#endif
+  }
   bool start(std::string_view type) {
     if (!detail::message_type(type)) return fail();
     pos_=begin;

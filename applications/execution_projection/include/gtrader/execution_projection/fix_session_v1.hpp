@@ -98,6 +98,7 @@ class Session {
   unsigned current_frame_{};
 protected:
   unsigned tick_tag_{},tradable_tag_{};
+  void warm_output() const noexcept { frames_[current_frame_^1].warm_encode(); }
   bool inbound(const View& v,Text type) {
     if (!active_ || !v.valid() || v.get(35)!=type ||
         v.get(49)!=target_.view() || v.get(56)!=sender_.view() ||
