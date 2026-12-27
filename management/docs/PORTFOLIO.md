@@ -60,3 +60,5 @@ MANAGER_PORTFOLIO_LOAD=8 go test -v -timeout 15m -count=1 -run '^TestPortfolioLo
 管理控制、历史统计与观测、结算计算各自创建连接池，上限依次为 8、2、3。部署时另计各进程初始连接、API、监控和其他实例的数据库预算。独立连接池减少排队串扰，仍须检查同机 CPU、磁盘、锁等待和数据库总连接限制。TestAnalyticsExhaustionIsolated 占用全部分析连接并分别核验控制和计算连接。
 
 仅加速模拟记录 intervals.tsv。每次回执由控制线程写出上个区间的合成成交耗时、相对计划执行时刻的最大迟到、控制回调最大用时。交易线程只更新定长计数器。阶段名为区间结束时的操作。每次换代的首笔成交计入累计成交数，不计入定时样本。p99_interval_peak_ns 取非空区间最大值的第 99 百分位，不能当作逐笔 p99。数据库和回执耗时单列。丢失回执只能按原意图查证，禁止重发。
+
+在 Linux 私有测试目录，用 go test -c 编译 manager.test 后，可用 `MANAGER_PORTFOLIO_LOAD=8 python3 ../deploy/measure_portfolio.py /私有路径/新文件.csv` 单次测量。采样周期一秒。RSS 为本次独立进程组之和，含共享页重复计数，不含单独启动的 PostgreSQL。/tmp 可用空间变化受同文件系统其他任务影响，不作为独占归档字节数。只有输出中明确出现 TestPortfolioLoad 通过才算完成。
