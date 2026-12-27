@@ -137,7 +137,38 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		rates := dailyPreview(t, &a, keys[i], dates[0], binding, 200)
 		plans[i] = planProposal{Market: keys[i], Day: dates[0], Scope: "daily", Plan: plan, Enabled: &yes, Binding: &binding, Rates: &rates, Reason: "多市场参数核对"}
 	}
+	checkTodo := func(kind string, ids []string) {
+		t.Helper()
+		if stress {
+			return
+		}
+		for _, who := range []*clientFixture{&a, &reviewer} {
+			result := decodePortfolio[struct{ Items []approvalRecord }](t, who.call("GET", "approvals?kind="+kind+"&view=todo", "", 200))
+			if who == &a {
+				if len(result.Items) != 0 {
+					t.Fatal("self-review offered", kind)
+				}
+				continue
+			}
+			if len(result.Items) != len(ids) {
+				t.Fatal("review count", kind, len(result.Items), len(ids))
+			}
+			seen := map[string]string{}
+			for _, item := range result.Items {
+				if item.Query["targetId"] != item.ID || item.Query["task"] != kind || item.Query["schedule"] != "1" || item.Query["day"] == "" {
+					t.Fatal("incorrect approval target", item)
+				}
+				seen[item.Query["desk"]] = item.ID
+			}
+			for i, k := range keys {
+				if seen[k] != ids[i] {
+					t.Fatal("approval stream", kind, k, seen[k], ids[i])
+				}
+			}
+		}
+	}
 	planIDs := intake("/plans", plans)
+	checkTodo("schedule", planIDs)
 	operate(&reviewer, "plan", "approved", planIDs)
 	t.Logf("streams=%d markets=%d accounts=%d products=%d contracts=%d prepare_ms=%d", n, markets, accounts, markets*products, markets*products*contracts, time.Since(start).Milliseconds())
 	// A stale stream-id pair is not allowed to select some other account's job.
@@ -236,6 +267,7 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		if len(missing) > 0 {
 			t.Logf("operator lookup confirmed %d original settlement receipts after rollover", len(missing))
 		}
+		checkTodo("posting", ids)
 		operate(&reviewer, "run", "approve", ids)
 		tick(controlLane)
 		lastFills = 0
@@ -284,6 +316,7 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 			}
 		}
 		operate(&a, "revision", "submit", ids)
+		checkTodo("revision", ids)
 		operate(&reviewer, "revision", "approve", ids)
 		operate(&supervisor, "revision", "publish", ids)
 		// Observe at least one synthetic pacing interval before recording

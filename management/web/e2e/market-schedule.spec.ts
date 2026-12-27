@@ -78,6 +78,11 @@ test('market clocks use an independent reviewer and preserve the approved versio
   const reviewer = await browser.newPage({ baseURL })
   try {
     await releasePost(reviewer.request, 'login', credentials)
+    await reviewer.goto('/#/approvals?kind=schedule&view=todo')
+    await reviewer.getByRole('row').filter({ hasText: '跨夜计划' }).getByText('前往复核').click()
+    await reviewer.getByRole('button', { name: '查看指定计划' }).click()
+    await expect(reviewer.getByRole('dialog')).toContainText('23:50')
+    await reviewer.keyboard.press('Escape')
     await reviewer.goto('/#/rollover?schedule=1')
     await expect(reviewer.getByRole('button', { name: '申请计划' })).toHaveCount(0)
     const entries = reviewer.getByRole('table', { name: '计划版本' })

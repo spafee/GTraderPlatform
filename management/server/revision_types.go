@@ -43,23 +43,24 @@ type revisionInput struct {
 }
 type revisionJob struct {
 	revisionInput
-	ID        string        `json:"id"`
-	State     string        `json:"state"`
-	Proposer  string        `json:"proposer"`
-	Reviewer  string        `json:"reviewer"`
-	Operator  string        `json:"operator"`
-	Mode      string        `json:"mode"`
-	Due       string        `json:"due"`
-	Detail    string        `json:"detail"`
-	Through   string        `json:"through"`
-	Prepared  bool          `json:"prepared"`
-	Created   string        `json:"created"`
-	Confirmed string        `json:"confirmed"`
-	Nonce     string        `json:"nonce"`
-	LookupBy  string        `json:"lookupBy,omitempty"`
-	ActiveDay string        `json:"activeDay"`
-	Fills     string        `json:"fills"`
-	Available string        `json:"available"`
-	Revision  string        `json:"revision"`
-	Rows      []revisionRow `json:"rows,omitempty"`
+	ID         string        `json:"id"`
+	State      string        `json:"state"`
+	Proposer   string        `json:"proposer"`
+	ReviewedAt string        `json:"reviewedAt,omitempty"`
+	Reviewer   string        `json:"reviewer"`
+	Operator   string        `json:"operator"`
+	Mode       string        `json:"mode"`
+	Due        string        `json:"due"`
+	Detail     string        `json:"detail"`
+	Through    string        `json:"through"`
+	Prepared   bool          `json:"prepared"`
+	Created    string        `json:"created"`
+	Confirmed  string        `json:"confirmed"`
+	Nonce      string        `json:"nonce"`
+	LookupBy   string        `json:"lookupBy,omitempty"`
+	ActiveDay  string        `json:"activeDay"`
+	Fills      string        `json:"fills"`
+	Available  string        `json:"available"`
+	Revision   string        `json:"revision"`
+	Rows       []revisionRow `json:"rows,omitempty"`
 }

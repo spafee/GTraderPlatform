@@ -18,6 +18,8 @@ type approvalSource struct {
 	sql        string
 }
 
+var scheduleGrants = []string{"accounts.read", "funds.read", "trades.read", "settlement.read", "rates.read"}
+
 var approvalSources = []approvalSource{
 	{"mandate", "/mandates", []string{"accounts.read", "mandates.read"}, false, `
  SELECT id,account,applicant,reason,submitted_at,state,reviewer,review_note,reviewed_at,
@@ -56,6 +58,26 @@ var approvalSources = []approvalSource{
 	{"roll", "/rollover", []string{"accounts.read", "funds.read", "trades.read", "settlement.read"}, true, `
  SELECT id,day::text||' → '||next_day::text,proposer,reason,proposed_at,state,reviewer,decision_reason,reviewed_at,
  jsonb_build_object('market','SIMX'),true FROM manager_roll_plans`},
+	{"schedule", "/rollover", scheduleGrants, true, `
+ SELECT id,market||' · '||day::text,proposer,reason,created_at,state,reviewer,decision_reason,reviewed_at,
+ jsonb_build_object('schedule','1','desk',market,'day',day),true FROM manager_market_versions`},
+	{"posting", "/rollover", scheduleGrants, true, `
+ SELECT id,market||' · '||day::text,data->>'proposer','核对结算凭证后上场',
+ (data#>>'{at,settle}')::timestamptz,
+ CASE WHEN data->>'reviewer'='' THEN 'pending' WHEN data#>>'{steps,publish}'='done' THEN 'applied'
+ WHEN data#>>'{steps,publish}'='frozen' THEN 'frozen' ELSE 'approved' END,
+ data->>'reviewer',data->>'detail',(data#>>'{at,approve}')::timestamptz,
+ jsonb_build_object('schedule','1','desk',market,'day',day),coalesce(data->>'settler','')<>$4
+ FROM manager_market_runs WHERE NOT superseded AND data#>>'{steps,settle}'='done'
+ AND data->>'evidence'<>'' AND (data->>'reviewer'<>'' OR data#>>'{steps,publish}'='waiting')`},
+	{"revision", "/rollover", scheduleGrants, true, `
+ SELECT j.id,j.market||' · '||(j.data->>'day'),j.data->>'proposer',j.data->>'reason',
+ (j.data->>'created')::timestamptz,j.state,j.data->>'reviewer',j.data->>'detail',
+ nullif(j.data->>'reviewedAt','')::timestamptz,
+ jsonb_build_object('schedule','1','revisions','1','desk',j.market,'day',j.data->>'day'),
+ (j.data->>'prepared'='false' OR ($4<>p.payload->>'Proposer' AND $4<>p.payload->>'Settler'))
+ FROM manager_revision_jobs j JOIN manager_revision_plans p ON p.job=j.id
+ WHERE j.state NOT IN ('computing','preview','failed')`},
 	{"policy", "/policy", []string{"monitor.read"}, true, `
  SELECT id,domain||' · v'||version::text,proposer,reason,proposed_at,CASE WHEN state='approved' THEN effect ELSE state END,
  reviewer,decision_reason,reviewed_at,jsonb_build_object('domain',domain),true FROM manager_policy_versions`},
@@ -76,10 +98,13 @@ const approvalTail = `), work AS (
  jsonb_build_object('kind',kind,'path',path,'id',id::text,'target',target,'applicant',applicant,'reason',reason,'at',at,
  'state',CASE state WHEN 'pending' THEN '待复核' WHEN 'rejected' THEN '已拒绝' WHEN 'declined' THEN '已驳回'
  WHEN 'approved' THEN CASE kind WHEN 'release' THEN '已复核，待提交' WHEN 'risk' THEN '已管理复核' WHEN 'trial' THEN '试算已复核' ELSE '已通过' END
+ WHEN 'queued' THEN '待执行' WHEN 'running' THEN '执行中' WHEN 'applied' THEN '已上场'
+ WHEN 'cancelled' THEN '已取消' WHEN 'stale' THEN '已失效'
  WHEN 'open' THEN '已退回' WHEN 'tracked' THEN '跟踪中' WHEN 'verified' THEN '核账通过' WHEN 'confirmed' THEN '已确认'
  WHEN 'unknown' THEN '未决冻结' WHEN 'conflict' THEN '凭据冲突' WHEN 'scheduled' THEN '等待调度' WHEN 'done' THEN '已切换'
  WHEN 'frozen' THEN '冻结' WHEN 'offline' THEN '已审，未接通' WHEN 'active' THEN '管理端生效' WHEN 'archived' THEN '已归档' ELSE '待查证' END,
- 'reviewer',reviewer,'note',note,'reviewedAt',reviewed_at,'query',params||jsonb_build_object('id',id::text))
+ 'reviewer',reviewer,'note',note,'reviewedAt',reviewed_at,'query',params||CASE WHEN kind IN ('schedule','posting','revision')
+ THEN jsonb_build_object('task',kind,'targetId',id::text) ELSE jsonb_build_object('id',id::text) END)
  ORDER BY coalesce(reviewed_at,at) DESC,kind,id DESC,at DESC),'[]'::jsonb) FROM content`
 
 type approvalRecord struct {

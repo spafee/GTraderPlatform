@@ -35,16 +35,9 @@ func (a *sessions) live(c *gin.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			a.mu.Lock()
-			active, ok := a.active[token]
-			a.mu.Unlock()
-			if !ok || !time.Now().Before(active.expires) {
-				_ = ws.Close(websocket.StatusPolicyViolation, "session expired")
-				return
-			}
 			deadline, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_, version, _, e := a.resolve(deadline, p.Username, false)
-			if e != nil || version != active.grantVersion {
+			current, e := a.checkSession(deadline, token)
+			if e != nil || current.Username != p.Username {
 				cancel()
 				_ = ws.Close(websocket.StatusPolicyViolation, "session expired")
 				return

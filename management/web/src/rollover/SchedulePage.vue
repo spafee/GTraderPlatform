@@ -26,8 +26,13 @@ const props = defineProps<{ initialMarket: string; revisions: boolean }>()
 const session = useSession()
 const route = useRoute()
 const router = useRouter()
-const stream = computed(() => (typeof route.query.stream === 'string' ? route.query.stream : ''))
-const market = shallowRef(stream.value || props.initialMarket)
+const task = typeof route.query.task === 'string' ? route.query.task : ''
+const targetId = typeof route.query.targetId === 'string' ? route.query.targetId : ''
+const desk = typeof route.query.desk === 'string' ? route.query.desk : ''
+const stream = computed(() =>
+  streamID(desk) ? desk : typeof route.query.stream === 'string' ? route.query.stream : '',
+)
+const market = shallowRef(stream.value || desk || props.initialMarket)
 watch(stream, (next, prior) => {
   if (next) market.value = next
   else if (market.value === prior) market.value = props.initialMarket
@@ -47,7 +52,7 @@ const ledger = computed(() => {
 const url = computed(() => '/api/market-schedule?' + new URLSearchParams({ market: market.value }))
 const { data, error, refresh } = useRead<Snapshot>(url, true)
 const dialog = shallowRef<Dialog>()
-const chosen = shallowRef('')
+const chosen = shallowRef(task === 'posting' ? targetId : '')
 const page = shallowRef(1)
 watch(market, () => {
   if (stream.value && stream.value !== market.value)
@@ -155,6 +160,20 @@ function close(changed: boolean) {
   history.data.value = undefined
   refresh()
 }
+const approvalTarget = computed(() => {
+  if (!task) return true
+  if (!valid.value || market.value !== desk || !targetId) return false
+  if (task === 'posting')
+    return !props.revisions && runs.value.some((x) => x.id === targetId && x.day === route.query.day)
+  if (task === 'schedule')
+    return !props.revisions && versions.value.some((x) => x.id === targetId && x.day === route.query.day)
+  return (
+    task === 'revision' &&
+    props.revisions &&
+    book.value?.items.some((x) => x.id === targetId && x.day === route.query.day)
+  )
+})
+const approvalVersion = computed(() => versions.value.find((x) => x.id === targetId))
 function reload() {
   if (!dialog.value) {
     refresh()
@@ -170,7 +189,7 @@ defineExpose({ reload })
       <div class="phead">
         <div class="toolbar">
           <label for="schedule-market">调度市场</label>
-          <select id="schedule-market" v-model="market">
+          <select id="schedule-market" v-model="market" :disabled="!!task">
             <option v-if="!options.some((m) => m.market === market)" :value="market">
               {{ market }}
             </option>
@@ -264,11 +283,27 @@ defineExpose({ reload })
         }}
       </p>
     </section>
-    <template v-if="valid && data && selected && revisions">
+    <div v-if="task" class="panel toolbar">
+      <span>审批定位 · {{ desk }} · {{ route.query.day }} · #{{ targetId }}</span>
+      <button
+        v-if="approvalTarget && task === 'schedule' && approvalVersion"
+        class="link"
+        @click="dialog = { kind: 'version', item: approvalVersion }"
+      >
+        查看指定计划
+      </button>
+      <router-link class="link" to="/approvals">返回审批中心</router-link>
+    </div>
+    <p v-if="!approvalTarget" role="status" class="panel empty">
+      尚未匹配指定审批记录，请核对市场、日期和编号。
+    </p>
+    <template v-else-if="valid && data && selected && revisions">
       <RevisionBoard
         v-if="book"
         :key="market"
-        :book="book"
+        :book="
+          task === 'revision' ? { ...book, items: book.items.filter((i) => i.id === targetId) } : book
+        "
         :zone="selected.zone"
         :runs="runs"
         :initial-day="
@@ -284,12 +319,13 @@ defineExpose({ reload })
       <p v-else role="status" class="panel empty">{{ bookError || '正在读取结算版本…' }}</p>
     </template>
     <template v-else-if="valid && data && selected">
-      <section class="panel">
+      <section v-if="task !== 'schedule'" class="panel">
         <div class="phead">
           <h2>执行批次<small>按市场当地时间显示</small></h2>
           <select
             v-if="current"
             aria-label="执行批次"
+            :disabled="!!task"
             :value="current.id"
             @change="chosen = ($event.target as HTMLSelectElement).value"
           >
@@ -318,7 +354,7 @@ defineExpose({ reload })
         />
         <p v-else class="empty">暂无执行批次</p>
       </section>
-      <section class="panel">
+      <section v-if="!task" class="panel">
         <div class="phead">
           <h2>
             计划版本<small>{{ market }} · {{ versions.length }} 条</small>

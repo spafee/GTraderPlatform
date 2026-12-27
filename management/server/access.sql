@@ -21,3 +21,13 @@ CREATE TABLE IF NOT EXISTS manager_users (
     group_name text NOT NULL REFERENCES manager_user_groups(name),
     version bigint NOT NULL DEFAULT 1
 );
+
+-- Shared across offline API replicas. Never restore these rows from backups.
+CREATE TABLE IF NOT EXISTS manager_sessions(
+ digest bytea PRIMARY KEY CHECK (octet_length(digest)=32),
+ username text NOT NULL,group_name text NOT NULL,role_name text NOT NULL,
+ user_version bigint NOT NULL,group_version bigint NOT NULL,role_version bigint NOT NULL,
+ started_at timestamptz NOT NULL,expires_at timestamptz NOT NULL CHECK (expires_at>started_at)
+);
+CREATE INDEX IF NOT EXISTS manager_sessions_expiry ON manager_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS manager_sessions_actor ON manager_sessions(username);

@@ -74,7 +74,7 @@ go run .
 Vue 3、TypeScript、Pinia、Element Plus、VXE Table 与 ECharts 构成浏览器客户端。Go 与 Gin 提供同源 HTTP 服务，使用 pgx 和局部 sqlc 生成代码访问 PostgreSQL。后台任务支持独立进程。管理接口与更新通知见[OpenAPI 索引](contracts/openapi.json)，独立模拟消费协议见 [gRPC 契约](server/bridge/offline.proto)。前端采用哈希路由，登录后按需载入页面。服务端校验角色、限定可排序字段并执行分页和汇总。写请求使用 JSON 和 `X-GTrader-Request: 1`，会话使用 HttpOnly、SameSite=Strict Cookie。
 
 - `POST /api/login`、`GET /api/me`、`POST /api/logout` 管理会话。
-- `GET /api/access` 列出用户、角色、授权组及在线会话。`POST /api/access/revoke` 使指定用户在当前实例上的全部会话失效。`POST /api/access/{roles,groups,users}` 建立记录，PUT 携带已有版本更新记录。
+- `GET /api/access` 列出用户、角色、授权组及在线会话。`POST /api/access/revoke` 使指定用户在同一管理库各实例上的全部会话失效。`POST /api/access/{roles,groups,users}` 建立记录，PUT 携带已有版本更新记录。
 - `GET /api/accounts` 接受 q 模糊搜索、id 精确定位、group、status、alert、sort、dir、page、size 和 days。单页最多 100 条，days 为 0 时跳过历史和分组计算。当前页、全量合计和图表在同一个可重复读事务中计算。资金以十进制字符串传递，费率按百分数填写。0.003 表示 0.003%。
 - `GET /api/accounts/export` 要求传入列表返回的 revision，按相同筛选条件导出全部匹配结果，最多 10,000 行。数据变化返回 409，请重新查询。导入电子表格时将账户编号设为文本，保留前导零及长编号。
 - `POST /api/accounts` 和 `PUT /api/accounts/:id` 管理账户。修改时提交原版本与原因。版本冲突返回 409，配置与审计同事务写入。操作结果未知时先核对日志和最新记录。

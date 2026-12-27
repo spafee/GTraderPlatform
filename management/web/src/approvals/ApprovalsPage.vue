@@ -14,6 +14,9 @@ const categories = {
   trial: ['结算试算', '/trial'],
   release: ['平台结算', '/release'],
   roll: ['交易日切换', '/rollover'],
+  schedule: ['市场计划', '/rollover'],
+  posting: ['结算上场', '/rollover'],
+  revision: ['结算更正', '/rollover'],
   policy: ['参数版本', '/policy'],
 } as const
 const views = { todo: '我的待办', mine: '我的申请', history: '审批记录' }

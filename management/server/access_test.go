@@ -128,3 +128,31 @@ func TestAccessRechecksPersistedVersions(t *testing.T) {
 	admin.call("PUT", "access/roles", `{"name":"自营","permissions":["accounts.read","accounts.write"],"version":1,"reason":"提权"}`, 200)
 	user.call("GET", "me", "", 401)
 }
+
+func TestSharedSessionsAcrossReplicas(t *testing.T) {
+	db := testDB(t)
+	left, right := testRouter(t, db), testRouter(t, db)
+	admin := clientFixture{t: t, r: left}
+	admin.signIn("admin")
+	user := clientFixture{t: t, r: right}
+	user.signIn("viewer")
+	copyOnFirst := user
+	copyOnFirst.r = left
+	copyOnFirst.call("GET", "me", "", 200)
+	var data struct{ Sessions []sessionInfo }
+	raw := admin.call("GET", "access", "", 200).Body
+	if err := json.Unmarshal(raw.Bytes(), &data); err != nil || len(data.Sessions) != 2 || strings.Contains(raw.String(), user.cookie.Value) {
+		t.Fatal("global session list")
+	}
+	admin.call("POST", "access/revoke", `{"username":"viewer","reason":"跨实例复核"}`, 200)
+	user.call("GET", "me", "", 401)
+	copyOnFirst.call("GET", "me", "", 401)
+	user.signIn("viewer")
+	copyOnFirst.cookie = user.cookie
+	copyOnFirst.call("POST", "logout", "", 200)
+	user.call("GET", "me", "", 401)
+	if _, err := db.Exec(t.Context(), "UPDATE manager_sessions SET started_at=now()-interval '9 hours',expires_at=now()-interval '1 hour'"); err != nil {
+		t.Fatal(err)
+	}
+	admin.call("GET", "me", "", 401)
+}

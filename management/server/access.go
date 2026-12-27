@@ -72,15 +72,17 @@ func (a *sessions) accessOverview(c *gin.Context) {
 		return
 	}
 	current, _ := c.Cookie(cookieName)
-	list := []sessionInfo{}
-	a.mu.Lock()
-	for id, s := range a.active {
-		if time.Now().Before(s.expires) {
-			list = append(list, sessionInfo{s.username, s.started, s.expires, current == id})
-		}
+	rows, err := a.db.Query(c.Request.Context(), `SELECT username,started_at,expires_at,digest=$1 FROM manager_sessions
+ WHERE expires_at>clock_timestamp() ORDER BY started_at DESC`, sessionDigest(current))
+	if err != nil {
+		internal(c, err)
+		return
 	}
-	a.mu.Unlock()
-	slices.SortFunc(list, func(a, b sessionInfo) int { return b.StartedAt.Compare(a.StartedAt) })
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[sessionInfo])
+	if err != nil {
+		internal(c, err)
+		return
+	}
 	c.JSON(200, gin.H{"roles": roles, "groups": groups, "users": users, "permissions": accessPermissions, "sessions": list})
 }
 
@@ -109,22 +111,26 @@ func (a *sessions) revoke(c *gin.Context) {
 			return
 		}
 	}
-	if err := record(ctx, a.db, actor(c).Username, "强制下线", req.Username, req.Reason, nil); err != nil {
+	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+		if _, e := tx.Exec(ctx, sessionLock); e != nil {
+			return e
+		}
+		if e := invalidate(ctx, tx, "users", req.Username); e != nil {
+			return e
+		}
+		return audit(ctx, tx, actor(c).Username, "强制下线", req.Username, req.Reason, nil, nil)
+	})
+	if err != nil {
 		internal(c, err)
 		return
 	}
-	a.invalidate("users", req.Username)
 	c.JSON(200, gin.H{"ok": true})
 }
 
-func (a *sessions) invalidate(kind, name string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for token, s := range a.active {
-		if (kind == "users" && s.username == name) || (kind == "roles" && s.role == name) || (kind == "groups" && s.group == name) {
-			delete(a.active, token)
-		}
-	}
+func invalidate(ctx context.Context, tx pgx.Tx, kind, name string) error {
+	_, err := tx.Exec(ctx, `DELETE FROM manager_sessions WHERE
+ ($1='users' AND username=$2) OR ($1='groups' AND group_name=$2) OR ($1='roles' AND role_name=$2)`, kind, name)
+	return err
 }
 
 type accessChange struct {
@@ -238,8 +244,6 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 	if kind == "users" {
 		key = in.Username
 	}
-	a.edit.Lock()
-	defer a.edit.Unlock()
 	ctx := c.Request.Context()
 	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
 		// Serialize infrequent authorization edits across all three tables so
@@ -247,7 +251,13 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 		if _, err := tx.Exec(ctx, "LOCK TABLE manager_roles,manager_user_groups,manager_users IN SHARE ROW EXCLUSIVE MODE"); err != nil {
 			return err
 		}
-		return in.save(ctx, tx, actor(c).Username, kind, key, hash)
+		if _, e := tx.Exec(ctx, sessionLock); e != nil {
+			return e
+		}
+		if e := in.save(ctx, tx, actor(c).Username, kind, key, hash); e != nil {
+			return e
+		}
+		return invalidate(ctx, tx, kind, key)
 	})
 	var pg *pgconn.PgError
 	switch {
@@ -260,7 +270,6 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 	case err != nil:
 		internal(c, err)
 	default:
-		a.invalidate(kind, key)
 		c.JSON(200, gin.H{"ok": true})
 	}
 }

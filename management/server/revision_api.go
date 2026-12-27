@@ -312,6 +312,7 @@ func actRevision(ctx context.Context, tx pgx.Tx, user, id string, a revisionActi
 				return "", rollIssue{403, "请由独立复核人处理"}
 			}
 			j.Reviewer = user
+			j.ReviewedAt = time.Now().UTC().Format(time.RFC3339Nano)
 			if a.Action == "reject" {
 				j.State, j.Detail = "rejected", a.Reason
 			} else {

@@ -3,11 +3,11 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"net/http"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -76,23 +76,22 @@ type grantVersion struct {
 	username, group, role                  string
 	userVersion, groupVersion, roleVersion int64
 }
-type session struct {
-	grantVersion
-	started, expires time.Time
-}
-
 type sessions struct {
 	db     *pgxpool.Pool
 	hashes map[string][]byte
-	// Do not issue a local session between committing a role change and
-	// expiring its old sessions. Never hold mu during database calls.
-	edit   sync.RWMutex
-	mu     sync.Mutex
-	active map[string]session
+}
+
+type grantReader interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func sessionDigest(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
 }
 
 func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
-	a := &sessions{db: db, active: make(map[string]session), hashes: make(map[string][]byte)}
+	a := &sessions{db: db, hashes: make(map[string][]byte)}
 	for name, password := range map[string]string{"admin": admin, "viewer": viewer} {
 		h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {
@@ -103,7 +102,7 @@ func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
 	return a, nil
 }
 
-func (a *sessions) resolve(ctx context.Context, name string, login bool) (principal, grantVersion, []byte, error) {
+func (a *sessions) resolve(ctx context.Context, db grantReader, name string, login bool) (principal, grantVersion, []byte, error) {
 	v := grantVersion{username: name}
 	p := principal{Username: name, Role: "operator", Groups: []string{}, Accounts: []string{}}
 	if hash, ok := a.hashes[name]; ok {
@@ -116,7 +115,7 @@ func (a *sessions) resolve(ctx context.Context, name string, login bool) (princi
 		return p, v, hash, nil
 	}
 	var hash []byte
-	err := a.db.QueryRow(ctx, `
+	err := db.QueryRow(ctx, `
         SELECT u.version,g.name,g.version,r.name,r.version,r.permissions,
                g.all_accounts,g.account_groups,g.account_ids,
                CASE WHEN $2::boolean THEN u.password_hash END
@@ -149,7 +148,7 @@ func (a *sessions) login(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	p, v, hash, err := a.resolve(ctx, req.Username, true)
+	p, v, hash, err := a.resolve(ctx, a.db, req.Username, true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		hash = a.hashes["viewer"]
 	} else if err != nil {
@@ -160,68 +159,79 @@ func (a *sessions) login(c *gin.Context) {
 		fail(c, 401, "用户名或密码错误")
 		return
 	}
-	a.edit.RLock()
-	defer a.edit.RUnlock()
-	// An administrator may have disabled the user or reset their password
-	// during bcrypt verification. Issue a session only for that exact grant.
-	if p.Role == "operator" {
-		_, fresh, _, err := a.resolve(ctx, req.Username, false)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			internal(c, err)
-			return
-		}
-		if err != nil || fresh != v {
-			fail(c, 401, "授权已变更，请重新登录")
-			return
-		}
-	}
 	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		internal(c, err)
-		return
-	}
-	if err := record(ctx, a.db, req.Username, "登录", "管理端", "", nil); err != nil {
+	if _, err = rand.Read(buf); err != nil {
 		internal(c, err)
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(buf)
 	old, _ := c.Cookie(cookieName)
-	now := time.Now()
-	a.mu.Lock()
-	for id, s := range a.active {
-		if id == old || !now.Before(s.expires) {
-			delete(a.active, id)
+	// Only issue after verifying the same grant under the edit lock. No
+	// password hashing or HTTP processing in this short transaction.
+	err = pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+		if _, e := tx.Exec(ctx, sessionLock); e != nil {
+			return e
 		}
+		_, fresh, _, e := a.resolve(ctx, tx, req.Username, false)
+		if e != nil {
+			return e
+		}
+		if fresh != v {
+			return pgx.ErrNoRows
+		}
+		if _, e = tx.Exec(ctx, "DELETE FROM manager_sessions WHERE digest=$1 OR expires_at<=now()", sessionDigest(old)); e != nil {
+			return e
+		}
+		if _, e = tx.Exec(ctx, `INSERT INTO manager_sessions(digest,username,group_name,role_name,user_version,group_version,role_version,started_at,expires_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,now(),now()+$8::bigint*interval '1 second')`,
+			sessionDigest(token), v.username, v.group, v.role, v.userVersion, v.groupVersion, v.roleVersion, int64(lifetime/time.Second)); e != nil {
+			return e
+		}
+		return audit(ctx, tx, req.Username, "登录", "管理端", "", nil, nil)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(c, 401, "授权已变更，请重新登录")
+		return
 	}
-	a.active[token] = session{v, now, now.Add(lifetime)}
-	a.mu.Unlock()
+	if err != nil {
+		internal(c, err)
+		return
+	}
 	setSession(c, token, int(lifetime.Seconds()))
 	c.JSON(200, p)
 }
 
+const sessionLock = "LOCK TABLE manager_sessions IN SHARE ROW EXCLUSIVE MODE"
+
+func (a *sessions) checkSession(ctx context.Context, token string) (principal, error) {
+	var s grantVersion
+	if len(token) != 43 {
+		return principal{}, pgx.ErrNoRows
+	}
+	err := a.db.QueryRow(ctx, `SELECT username,group_name,role_name,user_version,group_version,role_version
+ FROM manager_sessions WHERE digest=$1 AND expires_at>clock_timestamp()`, sessionDigest(token)).Scan(&s.username, &s.group, &s.role, &s.userVersion, &s.groupVersion, &s.roleVersion)
+	if err != nil {
+		return principal{}, err
+	}
+	p, v, _, err := a.resolve(ctx, a.db, s.username, false)
+	if err != nil {
+		return principal{}, err
+	}
+	if v != s {
+		return principal{}, pgx.ErrNoRows
+	}
+	return p, nil
+}
+
 func (a *sessions) authenticate(c *gin.Context) {
 	token, _ := c.Cookie(cookieName)
-	a.mu.Lock()
-	s, ok := a.active[token]
-	a.mu.Unlock()
-	if !ok || !time.Now().Before(s.expires) {
+	p, err := a.checkSession(c.Request.Context(), token)
+	if errors.Is(err, pgx.ErrNoRows) {
 		fail(c, 401, "请重新登录")
 		return
 	}
-	p, v, _, err := a.resolve(c.Request.Context(), s.username, false)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err != nil {
 		internal(c, err)
-		return
-	}
-	a.mu.Lock()
-	_, active := a.active[token]
-	if err != nil || s.grantVersion != v || !time.Now().Before(s.expires) {
-		delete(a.active, token)
-		active = false
-	}
-	a.mu.Unlock()
-	if !active {
-		fail(c, 401, "授权已变更，请重新登录")
 		return
 	}
 	c.Set("username", p.Username)
@@ -231,13 +241,17 @@ func (a *sessions) authenticate(c *gin.Context) {
 
 func (a *sessions) logout(c *gin.Context) {
 	token, _ := c.Cookie(cookieName)
-	a.mu.Lock()
-	delete(a.active, token)
-	a.mu.Unlock()
-	setSession(c, "", -1)
-	if err := record(c.Request.Context(), a.db, c.GetString("username"), "退出", "管理端", "", nil); err != nil {
+	ctx := c.Request.Context()
+	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+		if _, e := tx.Exec(ctx, "DELETE FROM manager_sessions WHERE digest=$1", sessionDigest(token)); e != nil {
+			return e
+		}
+		return audit(ctx, tx, c.GetString("username"), "退出", "管理端", "", nil, nil)
+	})
+	if err != nil {
 		internal(c, err)
 		return
 	}
+	setSession(c, "", -1)
 	c.JSON(200, gin.H{"ok": true})
 }

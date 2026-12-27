@@ -42,6 +42,9 @@ const scheduleQuery = computed(() => ({
   schedule: '1',
   portfolio: undefined,
   revisions: undefined,
+  task: undefined,
+  targetId: undefined,
+  desk: undefined,
   id: undefined,
 }))
 const portfolioQuery = computed(() => ({
@@ -146,6 +149,7 @@ function reviewable(item: Plan) {
   <PortfolioPage v-else-if="portfolio" />
   <SchedulePage
     v-else-if="scheduled"
+    :key="String(route.query.task) + '/' + String(route.query.targetId) + '/' + String(route.query.desk)"
     ref="schedulePage"
     :revisions="revisions"
     :initial-market="market.replace(/^sample:/, '')"

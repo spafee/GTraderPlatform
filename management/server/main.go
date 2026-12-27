@@ -52,7 +52,7 @@ func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error
 	if err := db.QueryRow(ctx, "SELECT profile,version FROM manager_installation WHERE singleton").Scan(&name, &version); err != nil {
 		return err
 	}
-	if name != expected || version != 3 {
+	if name != expected || version != 4 {
 		return errors.New("manager data profile or schema version mismatch")
 	}
 	return nil
@@ -90,7 +90,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 			}
 		case err != nil:
 			return err
-		case existing != mode || (version < 1 || version > 3):
+		case existing != mode || (version < 1 || version > 4):
 			return errors.New("manager data profile or schema version mismatch")
 		}
 		for _, part := range []struct{ ddl, fixture string }{
@@ -108,7 +108,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, "UPDATE manager_installation SET version=3 WHERE singleton AND version<3")
+		_, err = tx.Exec(ctx, "UPDATE manager_installation SET version=4 WHERE singleton AND version<4")
 		return err
 	})
 }

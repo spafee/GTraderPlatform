@@ -23,7 +23,7 @@ const hints = {
   users: '管理员和只读用户由系统内置。新增操作员从所属用户组取得角色与数据范围。',
   groups: '同一用户组内共享角色。账户组与独立账户按并集授权。',
   roles: '按职责授予权限。调整角色将影响绑定该角色的所有用户组。',
-  sessions: '按登录名汇总。强制下线会结束该用户的全部会话，包括其他设备。',
+  sessions: '按登录名汇总共享管理库的会话。强制下线会结束该用户在所有实例和设备上的会话。',
 }
 const pageSize = 20
 const groupsByName = computed(() => new Map(data.value?.groups.map((g) => [g.name, g])))
