@@ -181,24 +181,31 @@ void deferred_cancel(const std::filesystem::path& dir) {
     assert(a->owner().published(t.segment)==before && a->owner().exposure(10)->held==4);
   }
 }
-void error_response() {
+void error_response(bool submit) {
   Counter sink;
   auto b=CqgFixture::binding();
   OfflineGatewayV1<CqgProtocol> g(b,sink,2,4,8);
   assert(g.connect(11) && g.login(11,CqgFixture::login()) && g.activate({b.scope,7,11,701,true}));
   auto s=CqgFixture::command();
   s.ticket=g.identify(s.ticket.order);
+  s.command.event_id=919; // Deliberately different from plan_id and order_id.
   auto c=CqgFixture::cancellation();
   c.ticket=s.ticket;
   assert(g.submit(s) && !g.cancel(c) && g.stage()==Stage::Ready);
-  assert(g.order(11,CqgFixture::order("000001","1001",State::Working,0))==Outcome::Applied);
-  assert(g.cancel(c));
-  NativeActionError error{b.vendor,b.scope,11,b.investor,s.reference,c.command.kind,801,21,93};
+  if (!submit) {
+    assert(g.order(11,CqgFixture::order("000001","1001",State::Working,0))==Outcome::Applied);
+    assert(g.cancel(c));
+  }
+  const auto& action=submit ? s.command : c.command;
+  NativeActionError error{b.vendor,b.scope,11,b.investor,s.reference,action.kind,action.event_id,21,93};
+  s={}; // The caller can reuse the entire submission buffer immediately.
   assert(g.action_error(error)==Outcome::Pending && g.restriction()==Restriction::UncertainAction);
-  assert(g.action_error(error)==Outcome::Duplicate && g.action_failure(s.ticket,true)==error);
+  assert(g.action_error(error)==Outcome::Duplicate && g.action_failure(c.ticket,!submit)==error);
   assert(!g.cancel(c));
-  assert(g.trade(11,CqgFixture::trade("000001","1001","42",1))==Outcome::Applied);
-  assert(sink.fills==1);
+  if (!submit) {
+    assert(g.trade(11,CqgFixture::trade("000001","1001","42",1))==Outcome::Applied);
+    assert(sink.fills==1);
+  }
   error.request_id++;
   assert(g.action_error(error)==Outcome::Frozen);
 }
@@ -236,6 +243,7 @@ int main() {
   deferred(root);
   deferred_cancel(root);
   corrections(root);
-  error_response();
+  error_response(true);
+  error_response(false);
   std::filesystem::remove_all(root);
 }

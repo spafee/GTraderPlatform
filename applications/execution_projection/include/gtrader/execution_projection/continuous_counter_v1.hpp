@@ -461,7 +461,7 @@ public:
       const auto& next=*c.replacement;
       const auto limit=original->amendment ?
           gateway_.amendments_->terms(original->amendment).limit_ticks :
-          slot.request.command.plan.limit_price_ticks;
+          slot.original_command().plan.limit_price_ticks;
       if (!contracts::within_positive_limit_v1(side_,limit,next.price_ticks)) return Step::Refused;
     }
     if (!positions_->adjust(gateway_.binding().scope,t.segment,t.order,c,true)) {

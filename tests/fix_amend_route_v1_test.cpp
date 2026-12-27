@@ -306,6 +306,32 @@ void status_budget(const Path& root) {
   }
 }
 
+// A replacement price can be legal for the first fill and illegal for a
+// new fill on the same order. Replay still uses the first version's terms.
+void original_fill(const Path& root) {
+  Lane lane(root);
+  auto& g=*lane.g;
+  assert(lane.request()==Result::Requested && lane.ack()==Result::Accepted);
+  const auto live=g.working(lane.a);
+  assert(live && live->reference==Id("R1") && live->limit_ticks==99 && live->lots==3);
+  constexpr U fill=10002; // Two initial acknowledgements precede this fill.
+  const auto& p=lane.config.partitions.front();
+  const auto& s=p.scope;
+  gtrader::execution::ExecutionCorrectionV2 change{911,s.tenant_id,s.venue_id,
+      p.correction_producer,p.correction_epoch,1,911,fill,
+      {s.tenant_id,s.venue_id,s.venue_session_id,fill},0,1,gtrader::execution::CorrectionKindV2::Replace,
+      {s.tenant_id,p.correction_producer,s.partition_key,p.correction_epoch,911},
+      {s.tenant_id,s.producer_id,s.partition_key,s.epoch,fill},
+      gtrader::contracts::ReplacementTradeV2{s.account_id,s.instrument_id,Side::Buy,lane.a.order,1,1,101}};
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Refused);
+  change.replacement->price_ticks=100;
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Corrected);
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Replay);
+  assert(lane.fixture.fill(g,1,123,1,++lane.now)==Outcome::Duplicate);
+  assert(g.working(lane.a)==live && g.stage()==Stage::Ready);
+  lane.exposure(1);
+}
+
 void isolation(const Path& root) {
   {
     Lane disabled(root/"disabled",false);
@@ -345,6 +371,7 @@ int main() {
   lifecycle(root);
   shared_statuses(root);
   status_budget(root);
+  original_fill(Path(root)/"original-fill");
   isolation(root);
   std::filesystem::remove_all(root);
 }
