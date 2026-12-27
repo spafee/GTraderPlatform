@@ -222,10 +222,10 @@ struct MixedLoad {
       if (id%4==2) {
         using Peer=api::NativeAmendLoadV1<F>;
         api::Amend change{ticket,700000+id,1,lots,99,Fixture::reference(id)};
-        require(g.amend(change,t+4)==api::AmendResult::Requested &&
-                Peer::received(g,change,id,segments*scene.rounds) &&
-                Peer::accept(g,change,id,lane.connection,t+5) &&
-                Peer::fill(g,change,id,lane.connection,t+6),"mixed price change");
+        require(g.amend(change,t+4)==api::AmendResult::Requested,"mixed amend request");
+        require(Peer::received(g,change,id,segments*scene.rounds),"mixed amend receive");
+        require(Peer::accept(g,change,id,lane.connection,t+5),"mixed amend acknowledgement");
+        require(Peer::fill(g,change,id,lane.connection,t+6),"mixed amend fill");
         ++amended;
         peer.match(p,term,q,ticket.order,t,false);
         return;

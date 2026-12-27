@@ -115,7 +115,7 @@ static void exercise(const std::filesystem::path& root) {
 // The recorder thread is parked in sync. Bind has left the two-row queue.
 // Reserve and Submit fit exactly. Working overflows, yet the owner must
 // still receive the original report, process an authorized cancel and fill.
-enum class Pressure { Incoming, WriterFailed, Reserve, Submit, Amend, Protected };
+enum class Pressure { Incoming, WriterFailed, Reserve, Submit, Amend, Protected, ReportGap };
 static void pressure(const std::filesystem::path& root,Pressure mode) {
   const bool fail_sync=mode==Pressure::WriterFailed;
   std::filesystem::create_directories(root);
@@ -143,7 +143,13 @@ static void pressure(const std::filesystem::path& root,Pressure mode) {
   c.partitions.push_back(p);
   MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
   gtrader::runtime::ReplayManifestV1 m{c.group,CounterCodecV1::domain,1,1,1,1,1,0,false};
-  const U capacity=mode==Pressure::Protected ? 7 : fail_sync ? 64 : mode==Pressure::Amend ? 4 : 2;
+  const bool report_gap=mode==Pressure::ReportGap;
+  const bool amend=mode==Pressure::Amend || report_gap;
+  U capacity=2;
+  if (report_gap) capacity=3;
+  else if (amend) capacity=4;
+  else if (mode==Pressure::Protected) capacity=7;
+  else if (fail_sync) capacity=64;
   const U reserve=mode==Pressure::Protected ? 5 : 0;
   if (reserve) {
     for (U invalid:{capacity,UINT64_MAX}) {
@@ -160,7 +166,7 @@ static void pressure(const std::filesystem::path& root,Pressure mode) {
   assert(group && gate.entered.try_acquire_for(std::chrono::seconds(30)));
   auto* a=group->attach<CqgProtocol>(0);
   assert(a);
-  ready(*a,c,0,701,mode==Pressure::Amend);
+  ready(*a,c,0,701,amend);
   auto drain=[&](U expected) {
     assert(!gtrader::runtime::HotPathIoScopeV1::active());
     gate.resume.release();
@@ -169,16 +175,24 @@ static void pressure(const std::filesystem::path& root,Pressure mode) {
       std::this_thread::yield();
     assert(log->progress().confirmed==expected);
   };
-  if (mode==Pressure::Amend) {
+  if (amend) {
     Ticket t{};
     {
       gtrader::runtime::HotPathIoScopeV1 hot;
       assert(quote(*a,1,105,t)==Step::Reserved);
       assert(a->submit(t,Id("000001"),106)==Step::Submitted);
       assert(a->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
-      assert(log->cut().attempted==5 && !log->cut().first_loss);
+      // With just one slot after Submit, the raw Working notice fits but
+      // its applied event does not. A refused amendment is only the symptom.
+      assert(log->cut().attempted==5 && log->cut().first_loss==(report_gap ? 5U : 0U));
       assert(a->amend({t,901,1,3,98,Id("000002")},108)==AmendResult::Refused);
-      assert(!group->evidence_lost() && log->cut().attempted==5);
+      assert(group->evidence_lost()==report_gap && log->cut().attempted==5);
+    }
+    if (report_gap) {
+      gate.resume.release();
+      assert(!log->finish().seal && log->diagnostic().missing &&
+             log->diagnostic().missing->first==5);
+      return;
     }
     drain(5);
     // A fresh request with the same reference is admissible once there is space.
@@ -460,6 +474,7 @@ int main() {
   exercise(tmp);
   contracts(tmp);
   pressure(tmp,Pressure::Incoming);
+  pressure(std::filesystem::path(tmp)/"working-gap",Pressure::ReportGap);
   pressure(std::filesystem::path(tmp)/"protected",Pressure::Protected);
   pressure(std::filesystem::path(tmp)/"full-amend",Pressure::Amend);
   pressure(std::filesystem::path(tmp)/"full-reserve",Pressure::Reserve);
