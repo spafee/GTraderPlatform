@@ -1,8 +1,10 @@
 #include <gtrader/runtime/simulated_quorum_fence_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <new>
 #include <utility>
 
 namespace gtrader::runtime {
@@ -11,6 +13,7 @@ using Compare=QuorumTxnCompareV1;
 using Op=QuorumTxnOpV1;
 using Reply=QuorumTxnReplyV1;
 using Record=QuorumTxnRecordV1;
+using Digest=std::array<std::uint8_t,32>;
 
 void append_u64(std::string& bytes,std::uint64_t value) {
   for (int shift=56;shift>=0;shift-=8)
@@ -26,6 +29,43 @@ std::string state_bytes(std::uint64_t term,std::uint64_t id) {
   std::string value;
   append_u64(value,term); append_u64(value,id);
   return value;
+}
+std::string head_bytes(std::uint64_t count,const Digest& digest) {
+  std::string value;
+  append_u64(value,count);
+  value.append(reinterpret_cast<const char*>(digest.data()),digest.size());
+  return value;
+}
+Digest head_digest(const Record& record) {
+  Digest digest{};
+  std::copy_n(record.value.begin()+8,digest.size(),digest.begin());
+  return digest;
+}
+std::optional<Digest> next_digest(const Digest& previous,std::uint64_t id,
+                                  std::string_view payload) {
+  std::string bytes="GQEF1";
+  bytes.append(reinterpret_cast<const char*>(previous.data()),previous.size());
+  append_u64(bytes,id);
+  append_u64(bytes,payload.size());
+  bytes.append(payload);
+  Digest digest{};
+  const auto data=std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size());
+  if (!plugin_sha256_bytes_v1(data,digest)) return std::nullopt;
+  return digest;
+}
+bool valid_head(const Record& record,std::uint64_t genesis_revision,
+                std::uint64_t revision) {
+  if (record.value.size()!=40 || !genesis_revision ||
+      record.create_revision!=genesis_revision ||
+      record.mod_revision<genesis_revision || record.mod_revision>revision)
+    return false;
+  const auto count=read_u64(record.value,0);
+  if (count==std::numeric_limits<std::uint64_t>::max() ||
+      record.version!=count+1 ||
+      record.mod_revision-genesis_revision<count) return false;
+  return count ? record.mod_revision>genesis_revision :
+      record.mod_revision==genesis_revision && head_digest(record)==Digest{};
 }
 bool immutable_record(const Record& record,std::uint64_t revision) {
   return record.version==1 && record.create_revision &&
@@ -199,6 +239,11 @@ SimulatedQuorumFenceV1::SimulatedQuorumFenceV1(
   observed_revision_=identity.highest_revision;
   observed_receiver_term_=identity.highest_receiver_term;
   observed_writer_term_=identity.highest_writer_term;
+  observed_effect_count_=identity.highest_effect_count;
+  observed_effect_digest_=identity.highest_effect_digest;
+  effect_index_ready_=false;
+  if (!observed_effect_count_ && observed_effect_digest_!=Digest{})
+    healthy_=false;
 }
 
 bool SimulatedQuorumFenceV1::accept(const Reply& reply) {
@@ -215,7 +260,8 @@ bool SimulatedQuorumFenceV1::persist_identity() {
   if (!persist_) return true; // Deterministic protocol tests only.
   const SimulatedQuorumIdentityV1 value{scope_,namespace_id_,cluster_id_,
       genesis_nonce_,genesis_create_revision_,observed_revision_,
-      observed_receiver_term_,observed_writer_term_};
+      observed_receiver_term_,observed_writer_term_,observed_effect_count_,
+      observed_effect_digest_};
   if (persist_(value)) return true;
   healthy_=false;
   return false;
@@ -225,25 +271,29 @@ bool SimulatedQuorumFenceV1::reconcile_initialization() {
   if (!healthy_ || genesis_create_revision_) return false;
   const QuorumTxnRequestV1 request{{},
       {get(key(prefix_,"genesis")),get(key(prefix_,"receiver")),
-       get(key(prefix_,"writer"))},{}};
+       get(key(prefix_,"writer")),get(key(prefix_,"effect-head"))},{}};
   const auto reply=transport_.transact(request);
   if (!reply) return false;
   if (!accept(*reply) || !valid_result(*reply,request) ||
       !reply->succeeded ||
       !exact_record(reply->results[0],key(prefix_,"genesis")) ||
       !exact_record(reply->results[1],key(prefix_,"receiver")) ||
-      !exact_record(reply->results[2],key(prefix_,"writer"))) {
+      !exact_record(reply->results[2],key(prefix_,"writer")) ||
+      !exact_record(reply->results[3],key(prefix_,"effect-head"))) {
     healthy_=false; return false;
   }
   const auto& genesis=*reply->results[0].record;
   const auto& receiver=*reply->results[1].record;
   const auto& writer=*reply->results[2].record;
+  const auto& head=*reply->results[3].record;
   if (genesis.value!=genesis_ || !immutable_record(genesis,reply->revision) ||
       receiver.create_revision!=genesis.create_revision ||
       writer.create_revision!=genesis.create_revision ||
       receiver.version!=1 || writer.version!=1 ||
       receiver.mod_revision!=genesis.create_revision ||
       writer.mod_revision!=genesis.create_revision ||
+      !valid_head(head,genesis.create_revision,reply->revision) ||
+      head.value!=head_bytes(0,Digest{}) ||
       receiver.value!=state_bytes(0,0) ||
       writer.value!=state_bytes(0,0)) {
     healthy_=false; return false;
@@ -257,11 +307,12 @@ bool SimulatedQuorumFenceV1::initialize() {
   const auto genesis_key=key(prefix_,"genesis");
   const auto receiver_key=key(prefix_,"receiver");
   const auto writer_key=key(prefix_,"writer");
+  const auto head_key=key(prefix_,"effect-head");
   const QuorumTxnRequestV1 request{
       {version_zero(genesis_key),version_zero(receiver_key),
-       version_zero(writer_key)},
+       version_zero(writer_key),version_zero(head_key)},
       {put(genesis_key,genesis_),put(receiver_key,state_bytes(0,0)),
-       put(writer_key,state_bytes(0,0))},{}};
+       put(writer_key,state_bytes(0,0)),put(head_key,head_bytes(0,Digest{}))},{}};
   const auto reply=transport_.transact(request);
   if (!reply) return reconcile_initialization();
   if (!accept(*reply) || !valid_result(*reply,request)) {
@@ -273,7 +324,7 @@ bool SimulatedQuorumFenceV1::initialize() {
 }
 
 bool SimulatedQuorumFenceV1::recover() {
-  return read_state().has_value();
+  return read_state().has_value() && read_effect_head().has_value();
 }
 
 std::optional<SimulatedQuorumIdentityV1>
@@ -281,7 +332,8 @@ SimulatedQuorumFenceV1::identity() const {
   if (!healthy_ || !genesis_create_revision_) return std::nullopt;
   return SimulatedQuorumIdentityV1{scope_,namespace_id_,cluster_id_,
       genesis_nonce_,genesis_create_revision_,observed_revision_,
-      observed_receiver_term_,observed_writer_term_};
+      observed_receiver_term_,observed_writer_term_,observed_effect_count_,
+      observed_effect_digest_};
 }
 
 std::optional<std::vector<Record>> SimulatedQuorumFenceV1::read_state() {
@@ -316,6 +368,28 @@ std::optional<std::vector<Record>> SimulatedQuorumFenceV1::read_state() {
   if (!persist_identity()) return std::nullopt;
   return std::vector<Record>{genesis,*reply->results[1].record,
                              *reply->results[2].record};
+}
+
+std::optional<Record> SimulatedQuorumFenceV1::read_effect_head() {
+  if (!healthy_ || !genesis_create_revision_) return std::nullopt;
+  const auto head_key=key(prefix_,"effect-head");
+  const QuorumTxnRequestV1 request{{},{get(head_key)},{}};
+  const auto reply=transport_.transact(request);
+  if (!reply) return std::nullopt;
+  if (!accept(*reply) || !valid_result(*reply,request) || !reply->succeeded ||
+      !exact_record(reply->results[0],head_key) ||
+      !valid_head(*reply->results[0].record,genesis_create_revision_,
+                  reply->revision)) {
+    healthy_=false; return std::nullopt;
+  }
+  const auto& head=*reply->results[0].record;
+  const auto count=read_u64(head.value,0);
+  if (count<observed_effect_count_ ||
+      (count==observed_effect_count_ &&
+       head_digest(head)!=observed_effect_digest_)) {
+    healthy_=false; return std::nullopt;
+  }
+  return head;
 }
 
 std::optional<SimulatedFenceTokenV1>
@@ -466,8 +540,25 @@ SimulatedFenceSubmitV1 SimulatedQuorumFenceV1::submit(
   const auto genesis_key=key(prefix_,"genesis");
   const auto receiver_key=key(prefix_,"receiver");
   const auto writer_key=key(prefix_,"writer");
+  const auto head_key=key(prefix_,"effect-head");
   const auto effect_key=key(prefix_,"effect/")+std::to_string(operation_id);
-  const QuorumTxnRequestV1 request{
+  const auto head=read_effect_head();
+  if (!head) return Result::Unavailable;
+  // A head advanced by another actor needs a verified cold snapshot.
+  if (read_u64(head->value,0)!=observed_effect_count_) {
+    const auto state=read_state();
+    if (state && ((*state)[1].value!=state_bytes(receiver.term,receiver.owner_id) ||
+                  (*state)[2].value!=state_bytes(writer.term,writer.writer_id)))
+      return Result::Fenced;
+    return Result::Unavailable;
+  }
+  if (!effect_index_ready_ || effect_ids_.size()!=observed_effect_count_)
+    return Result::Unavailable;
+  const bool known=effect_ids_.contains(operation_id);
+  if (!known && observed_effect_count_>=65536) return Result::Unavailable;
+  const auto digest=next_digest(observed_effect_digest_,operation_id,payload);
+  if (!digest) return Result::Unavailable;
+  QuorumTxnRequestV1 request{
       {value_equals(genesis_key,genesis_),
        create_equals(genesis_key,genesis_create_revision_),
        version_equals(genesis_key,1),
@@ -477,19 +568,37 @@ SimulatedFenceSubmitV1 SimulatedQuorumFenceV1::submit(
        create_equals(writer_key,genesis_create_revision_),
        version_equals(writer_key,writer.term+1),
        value_equals(writer_key,state_bytes(writer.term,writer.writer_id)),
+       create_equals(head_key,genesis_create_revision_),
+       version_equals(head_key,head->version),value_equals(head_key,head->value),
        version_zero(effect_key)},
-      {put(effect_key,std::string(payload))},
-      {get(genesis_key),get(receiver_key),get(writer_key),get(effect_key)}};
+      {put(effect_key,std::string(payload)),
+       put(head_key,head_bytes(observed_effect_count_+1,*digest))},
+      {get(genesis_key),get(receiver_key),get(writer_key),get(effect_key),get(head_key)}};
+  if (known) {
+    // A known ID may only be queried, even if its remote record is missing.
+    request.compares.push_back(version_zero(head_key));
+  } else {
+    try { effect_ids_.insert(operation_id); }
+    catch (const std::bad_alloc&) { return Result::Unavailable; }
+  }
   const auto reply=transport_.transact(request);
-  if (!reply) return Result::Unavailable;
+  if (!reply) {
+    effect_index_ready_=false; // The transaction may have committed.
+    if (!known) effect_ids_.erase(operation_id);
+    return Result::Unavailable;
+  }
   if (!accept(*reply) || !valid_result(*reply,request)) {
     healthy_=false; return Result::Unavailable;
   }
   if (reply->succeeded) {
+    if (known) { healthy_=false; return Result::Unavailable; }
     observed_receiver_term_=std::max(observed_receiver_term_,receiver.term);
     observed_writer_term_=std::max(observed_writer_term_,writer.term);
+    ++observed_effect_count_;
+    observed_effect_digest_=*digest;
     return persist_identity() ? Result::Applied : Result::Unavailable;
   }
+  if (!known) effect_ids_.erase(operation_id);
   if (!exact_record(reply->results[0],genesis_key) ||
       !exact_record(reply->results[1],receiver_key) ||
       !exact_record(reply->results[2],writer_key)) {
@@ -516,8 +625,21 @@ SimulatedFenceSubmitV1 SimulatedQuorumFenceV1::submit(
       reply->results[2].record->value!=
           state_bytes(writer.term,writer.writer_id)) return Result::Fenced;
   const auto& prior=reply->results[3].record;
-  if (!prior) return Result::Unavailable;
-  if (prior->key!=effect_key || !immutable_record(*prior,reply->revision)) {
+  if (!exact_record(reply->results[4],head_key) ||
+      !valid_head(*reply->results[4].record,genesis_create_revision_,reply->revision)) {
+    healthy_=false; return Result::Unavailable;
+  }
+  const auto& latest=*reply->results[4].record;
+  const auto count=read_u64(latest.value,0);
+  if (count<observed_effect_count_ ||
+      (count==observed_effect_count_ && head_digest(latest)!=observed_effect_digest_)) {
+    healthy_=false; return Result::Unavailable;
+  }
+  if (count!=observed_effect_count_) return Result::Unavailable;
+  if (!known && !prior) return Result::Unavailable;
+  if (!known || !prior || prior->key!=effect_key ||
+      !immutable_record(*prior,reply->revision) ||
+      prior->create_revision>latest.mod_revision) {
     healthy_=false; return Result::Unavailable;
   }
   return prior->value==payload ? Result::Replay : Result::Conflict;
@@ -531,11 +653,15 @@ std::optional<std::vector<Record>> SimulatedQuorumFenceV1::effect_snapshot(
   const auto state=read_state();
   if (!state) return std::nullopt;
   const auto receiver_state=(*state)[1].value;
+  const auto head=read_effect_head();
+  if (!head) return std::nullopt;
+  const auto expected_count=read_u64(head->value,0);
+  if (expected_count>max_effects) return std::nullopt;
   const auto revision=observed_revision_;
   const auto effect_prefix=key(prefix_,"effect/");
+  std::vector<Record> effects;
   const auto end=key(prefix_,"effect0");
   std::string begin=effect_prefix;
-  std::vector<Record> effects;
   for (;;) {
     const auto reply=transport_.range({begin,end,revision,page_limit});
     if (!reply || reply->cluster_id!=cluster_id_ ||
@@ -551,19 +677,15 @@ std::optional<std::vector<Record>> SimulatedQuorumFenceV1::effect_snapshot(
         healthy_=false; return std::nullopt;
       }
       const auto suffix=std::string_view(record.key).substr(effect_prefix.size());
-      std::uint64_t operation_id{};
-      const auto parsed=std::from_chars(suffix.data(),
-                                        suffix.data()+suffix.size(),
-                                        operation_id);
+      std::uint64_t id{};
+      const auto parsed=std::from_chars(suffix.data(),suffix.data()+suffix.size(),id);
       if (record.key<begin || record.key>=end ||
-          record.key.rfind(effect_prefix,0)!=0 ||
-          suffix.empty() || suffix.front()=='0' || !operation_id ||
-          parsed.ec!=std::errc{} ||
+          record.key.rfind(effect_prefix,0)!=0 || suffix.empty() ||
+          suffix.front()=='0' || !id || parsed.ec!=std::errc{} ||
           parsed.ptr!=suffix.data()+suffix.size() ||
-          record.version!=1 || !record.create_revision ||
-          record.mod_revision!=record.create_revision ||
-          record.mod_revision>revision || record.value.empty() ||
-          record.value.size()>1024 || effects.size()>=max_effects ||
+          !immutable_record(record,revision) ||
+          record.mod_revision>head->mod_revision || record.value.empty() ||
+          record.value.size()>1024 || effects.size()>=expected_count ||
           (!effects.empty() && record.key<=effects.back().key)) {
         healthy_=false; return std::nullopt;
       }
@@ -574,16 +696,49 @@ std::optional<std::vector<Record>> SimulatedQuorumFenceV1::effect_snapshot(
     begin=reply->records.back().key;
     begin.push_back('\0');
   }
-  // A genesis replacement after the fixed-revision read must not be accepted.
-  const auto after=read_state();
-  if (!after || (*after)[1].value!=receiver_state) return std::nullopt;
+  if (effects.size()!=expected_count) {
+    healthy_=false; return std::nullopt;
+  }
   std::sort(effects.begin(),effects.end(),[](const Record& a,const Record& b) {
     return a.mod_revision<b.mod_revision;
   });
-  for (std::size_t i=1;i<effects.size();++i)
-    if (effects[i-1].mod_revision>=effects[i].mod_revision) {
+  Digest digest{};
+  std::unordered_set<std::uint64_t> ids;
+  try { ids.reserve(effects.size()); }
+  catch (const std::bad_alloc&) { return std::nullopt; }
+  for (std::size_t i=0;i<effects.size();++i) {
+    if (i && effects[i-1].mod_revision>=effects[i].mod_revision) {
       healthy_=false; return std::nullopt;
     }
+    const auto suffix=std::string_view(effects[i].key).substr(effect_prefix.size());
+    std::uint64_t id{};
+    const auto parsed=std::from_chars(suffix.data(),suffix.data()+suffix.size(),id);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=suffix.data()+suffix.size()) {
+      healthy_=false; return std::nullopt;
+    }
+    try {
+      if (!ids.insert(id).second) { healthy_=false; return std::nullopt; }
+    } catch (const std::bad_alloc&) { return std::nullopt; }
+    const auto next=next_digest(digest,id,effects[i].value);
+    if (!next) return std::nullopt;
+    digest=*next;
+    if (i+1==observed_effect_count_ && digest!=observed_effect_digest_) {
+      healthy_=false; return std::nullopt;
+    }
+  }
+  if (digest!=head_digest(*head) ||
+      (!effects.empty() && effects.back().mod_revision!=head->mod_revision)) {
+    healthy_=false; return std::nullopt;
+  }
+  const auto after=read_state();
+  const auto after_head=read_effect_head();
+  if (!after || !after_head || (*after)[1].value!=receiver_state ||
+      after_head->value!=head->value) return std::nullopt;
+  observed_effect_count_=expected_count;
+  observed_effect_digest_=digest;
+  if (!persist_identity()) return std::nullopt;
+  effect_ids_=std::move(ids);
+  effect_index_ready_=true;
   prepared_receiver_term_=read_u64(receiver_state,0);
   prepared_receiver_id_=read_u64(receiver_state,8);
   return effects;
