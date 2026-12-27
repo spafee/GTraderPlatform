@@ -6,8 +6,10 @@
 #include <gtrader/runtime/verified_file_cut_v1.hpp>
 
 #include <array>
+#include <concepts>
 #include <functional>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -213,16 +215,30 @@ template<class Input,class Observation,class Codec>
           out.ordinal=r.ordinal;
           out.source_ns=r.source_ns;
           out.owner_ns=r.owner_ns;
-          auto words=codec.encode(r.input,r.expected);
-          Input input{};
-          Observation expected{};
-          if (words.size()!=Layout::width || !codec.decode(words,input,expected) ||
-              !(input==r.input) || !(expected==r.expected)) {
-            diagnostic.first={r.ordinal,"payload"};
-            return Poll::Invalid;
+          const auto checked=[&](auto& words) {
+            Input input{};
+            Observation expected{};
+            return words.size()==Layout::width && codec.decode(words,input,expected) &&
+                   input==r.input && expected==r.expected;
+          };
+          // Opt-in codecs overwrite the writer's entire reusable row.
+          // Existing codecs keep their original return type and decode path.
+          if constexpr (requires(std::span<std::uint64_t,Layout::width> words) {
+            { codec.encode_into(words,r.input,r.expected) } -> std::same_as<void>;
+          }) {
+            out.payload.resize(Layout::width);
+            std::span<std::uint64_t,Layout::width> words(out.payload);
+            codec.encode_into(words,r.input,r.expected);
+            if (checked(words)) return Poll::Row;
+          } else {
+            auto words=codec.encode(r.input,r.expected);
+            if (checked(words)) {
+              out.payload.assign(words.begin(),words.end());
+              return Poll::Row;
+            }
           }
-          out.payload.assign(words.begin(),words.end());
-          return Poll::Row;
+          diagnostic.first={r.ordinal,"payload"};
+          return Poll::Invalid;
         },io,diagnostic,progress,batch);
     // After quiescence, validate the complete cold stream, including
     // duplicate identities and source slots, before releasing any seal.

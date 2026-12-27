@@ -2,7 +2,9 @@
 
 #include <gtrader/execution_projection/counter_evidence_v1.hpp>
 #include <gtrader/runtime/owner_archive_v1.hpp>
+#include <algorithm>
 #include <bit>
+#include <span>
 #include <utility>
 
 namespace gtrader::execution_projection::counter {
@@ -31,6 +33,12 @@ struct CounterCodecV1 {
 
   Words encode(const CounterEventV1& e,const CounterViewV1& v) const noexcept {
     Words words{};
+    encode_into(words,e,v);
+    return words;
+  }
+
+  void encode_into(std::span<U,width> words,const CounterEventV1& e,
+                   const CounterViewV1& v) const noexcept {
     auto at=words.begin();
     const auto put=[&](auto... values) { ((*at++=U(values)),...); };
     const auto& s=e.scope;
@@ -40,6 +48,7 @@ struct CounterCodecV1 {
         e.cancel,e.lots,std::bit_cast<U>(e.ticks),e.side,e.offset);
     for (auto bytes:{e.reference.view(),e.system.view(),e.execution.view()}) {
       put(bytes.size());
+      std::fill_n(at,10,U{}); // IDs are packed with OR and padded with zeroes.
       for (std::size_t i=0;i<bytes.size();++i)
         at[i/8]|=U(static_cast<unsigned char>(bytes[i]))<<(56-8*(i%8));
       at+=10;
@@ -56,7 +65,6 @@ struct CounterCodecV1 {
         v.available,std::bit_cast<U>(v.position));
     for (const auto& b:{v.longs,v.shorts})
       put(b.today,b.yesterday,b.frozen_today,b.frozen_yesterday,b.pending_open);
-    return words;
   }
 
   bool decode(std::span<const U> words,CounterEventV1& event,CounterViewV1& view) const noexcept {

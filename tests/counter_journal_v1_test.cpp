@@ -38,6 +38,20 @@ void codec() {
   Codec c;
   const auto e=notice('A');
   const auto words=c.encode(e,view);
+  // Shorter IDs must clear unused bytes from every previous row.
+  Codec::Words reused;
+  reused.fill(UINT64_MAX);
+  for (std::size_t n=0;n<=80;++n) {
+    auto changing=e;
+    changing.reference=Id(std::string(n,'R'));
+    changing.system=Id(std::string(80-n,'S'));
+    changing.execution=Id(std::string(n%9,'E'));
+    c.encode_into(reused,changing,view);
+    CounterEventV1 event{};
+    CounterViewV1 state{};
+    assert(reused==c.encode(changing,view));
+    assert(c.decode(reused,event,state) && event==changing && state==view);
+  }
   CounterEventV1 out{};
   CounterViewV1 v{};
   assert(c.decode(words,out,v) && out==e && v==view);

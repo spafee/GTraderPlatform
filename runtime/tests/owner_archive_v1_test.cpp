@@ -191,6 +191,48 @@ void interrupted(const Path& dir) {
   }
 }
 
+// Both forms must produce identical frames. A bad direct encoding is
+// rejected before the next batch can be committed, even if it decodes.
+void reusable_payload(const Path& dir) {
+  struct Direct:Codec {
+    const U* storage{};
+    U calls{},corrupt{};
+    void encode_into(std::span<U,width> out,U lots,U filled) {
+      if (!calls) storage=out.data();
+      assert(storage==out.data());
+      out[0]=lots;
+      out[1]=filled+(++calls==corrupt);
+    }
+  };
+  const auto save=[&](const Path& file,auto& codec,bool valid) {
+    Recorder recorder(scenario.scope,65);
+    for (U i=1;i<=65;++i) assert(publish(recorder,i,100+i));
+    std::atomic<bool> stopped{true};
+    ArchiveDiagnosticV1 report;
+    ArchiveResultV1 result;
+    std::thread worker([&] {
+      result=archive_owner_v1(file,scenario,recorder,stopped,codec,{},report,
+                              nullptr,ArchiveBatchV1::Standard);
+    });
+    worker.join();
+    if (!valid) {
+      assert(!result.seal && report.confirmed_through==64 &&
+             report.first.ordinal==65 && report.first.field=="payload");
+      return std::string{};
+    }
+    assert(result.seal && report.confirmed_through==65);
+    std::string bytes(result.seal->file.length,'\0');
+    assert(std::ifstream(file,std::ios::binary).read(bytes.data(),bytes.size()));
+    return bytes;
+  };
+  Codec original;
+  Direct direct,wrong;
+  assert(save(dir/"original",original,true)==save(dir/"direct",direct,true));
+  assert(direct.calls==65);
+  wrong.corrupt=65;
+  save(dir/"wrong-direct",wrong,false);
+}
+
 // A duplicate of row one in the next batch is legal in the general
 // redelivery format, but violates the stronger ordinal log contract.
 void strict_stream(const Path& path) {
@@ -340,6 +382,7 @@ int main() {
   const Path dir{tmp};
   exercise(dir/"good",false);
   exercise(dir/"full",true);
+  reusable_payload(dir);
   interrupted(dir);
   strict_stream(dir/"wrong-id");
   rejected_scope_preserves_queue(dir/"retry");
