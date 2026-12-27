@@ -210,7 +210,7 @@ func run() error {
 		return err
 	}
 	mode := os.Getenv("MANAGER_MODE")
-	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" && mode != "settlement" && mode != "inspect" {
+	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" && mode != "settlement" && mode != "inspect" && mode != "snapshot" && mode != "rehearse" {
 		return errors.New("invalid MANAGER_MODE")
 	}
 	if dataProfile == "empty" && mode != "migrate" {
@@ -248,6 +248,9 @@ func run() error {
 			return fmt.Errorf("check MANAGER_DATA_PROFILE and run migration: %w", err)
 		}
 	}
+	if mode == "snapshot" || mode == "rehearse" {
+		return archiveMode(lifecycle, db, mode)
+	}
 	if mode == "inspect" {
 		return inspectRun(lifecycle, db)
 	}
@@ -262,9 +265,9 @@ func run() error {
 			return e
 		}
 		defer analytics.Close()
-		stopAnalytics := workers(lifecycle, analytics, analyticsJobs()...)
+		stopAnalytics := electWorkers(lifecycle, analytics, "analytics", func(ctx context.Context) func() { return workers(ctx, analytics, analyticsJobs()...) })
 		defer stopAnalytics()
-		stopWorkers := workers(lifecycle, control, operatorJobs()...)
+		stopWorkers := electWorkers(lifecycle, control, "control", func(ctx context.Context) func() { return workers(ctx, control, operatorJobs()...) })
 		defer stopWorkers()
 	}
 	// In split deployments the settlement process has no API and runs no
@@ -275,7 +278,7 @@ func run() error {
 			return e
 		}
 		defer cold.Close()
-		stopCalculations := workers(lifecycle, cold, calculationJobs()...)
+		stopCalculations := electWorkers(lifecycle, cold, "settlement", func(ctx context.Context) func() { return workers(ctx, cold, calculationJobs()...) })
 		defer stopCalculations()
 	}
 	if !serve {
