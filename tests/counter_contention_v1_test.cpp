@@ -269,7 +269,7 @@ bool timed(const Path& root,bool full) {
   std::cout<<"counter_contention orders="<<scene.count()<<" slots="<<scene.capacity()
            <<" accounts="<<accounts<<" strategies="<<bindings<<" contracts=2 inflight_peak="
            <<window<<" archive_gap_final=0 replay=matched"<<std::endl;
-  return !full || feed.validate(true,scene);
+  return !full || feed.validate(true,scene,true);
 }
 #endif
 }

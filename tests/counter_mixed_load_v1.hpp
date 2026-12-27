@@ -3,15 +3,15 @@
 struct MixedLoad {
   using Kind=MemoryRouteKindV1;
   using Ticket=std::unique_ptr<Routes::Retirement>;
-  static constexpr U segments=10;
+  const U segments;
   Scenario scene;
   Config first;
   std::array<Routes::Route,route_count> routes;
   std::vector<R::Funding> funds;
   std::vector<Sample> samples;
   U confirmed{},partial{},duplicates{},amended{},cancelled{},reversed{},rejected{};
-  explicit MixedLoad(bool full)
-      :scene{route_count,1,1,full?20000/route_count:16,segments,3,250,20241128,20241129,
+  explicit MixedLoad(bool full,U generations=10)
+      :segments(generations),scene{route_count,1,1,full?20000/route_count:16,segments,3,250,20241128,20241129,
              depth,0,full?500000ULL:0,8192,0},first(layout(scene)),
        funds(balances(first,scene)),samples(scene.count()*segments) {
     Workload w(false,false);
@@ -705,7 +705,7 @@ struct MixedLoad {
     require(!group->evidence_lost() && raw.seal && checkpoint_at &&
             raw.seal->cut.attempted==log->progress().verified,"native capture seal");
     using Check=api::CounterCheckpointV1;
-    const Check::Budget limits{samples.size()*32,512ULL<<20};
+    const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
     const auto file=path/"checkpoint";
     const auto started=elapsed_ns();
     const auto image=Check::create(path/"native",manifest(),*raw.seal,checkpoint_at,file,limits);
@@ -741,6 +741,11 @@ struct MixedLoad {
       auto baseline=Check::recover(path/"native",manifest(),*raw.seal,limits);
       require(baseline.complete && baseline.state==restored.state,"mixed snapshot equivalence");
     }
+    require(restored.peak_orders<=3*scene.count() && restored.peak_entries<=limits.index_entries,
+            "native history exceeded live retention");
+    std::cout<<"retention_segments="<<segments<<" order_high_water="<<restored.peak_orders
+             <<" entry_high_water="<<restored.peak_entries<<" entry_limit="<<limits.index_entries
+             <<" checkpoint_limit="<<limits.checkpoint_bytes<<'\n';
     std::cout<<"native_verified="<<raw.seal->cut.attempted<<" checkpoint_at="<<checkpoint_at
              <<" checkpoint_bytes="<<image->checkpoint.length<<" checkpoint_ns="<<resume-started
              <<" resume_ns="<<elapsed_ns()-resume<<" native_peak_gap="<<peak_native_gap
@@ -753,6 +758,6 @@ struct MixedLoad {
              <<" partial="<<partial<<" duplicates="<<duplicates<<" amended="<<amended
              <<" cancelled_late="<<cancelled<<" rejected="<<rejected<<" reversed="<<reversed
              <<" frozen=8 replay=matched"<<std::endl;
-    return !full || feed.validate(enforce,scene);
+    return !full || feed.validate(enforce,scene,true);
   }
 };

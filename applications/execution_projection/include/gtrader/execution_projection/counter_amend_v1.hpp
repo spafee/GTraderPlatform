@@ -49,6 +49,17 @@ public:
   std::size_t outstanding() const noexcept { return outstanding_; }
   std::size_t pending_statuses() const noexcept { return pending_statuses_; }
   std::size_t remaining() const noexcept { return history_.size()-requests_.size(); }
+  // Only unissued storage and index metadata. No pending input or
+  // working order is consulted before the command is published.
+  void warm_writer() noexcept {
+    if (!room()) return;
+    requests_.warm_next();
+    aliases_.warm_next();
+#if defined(__GNUC__) || defined(__clang__)
+    const auto* start=reinterpret_cast<const unsigned char*>(&history_[requests_.size()]);
+    for (std::size_t i=0;i<sizeof(Entry);i+=64) __builtin_prefetch(start+i,1);
+#endif
+  }
   bool room() const { return requests_.size()<history_.size(); }
   U version(std::size_t n) const { return cursors_[n].version; }
   U revision(std::size_t n) const {

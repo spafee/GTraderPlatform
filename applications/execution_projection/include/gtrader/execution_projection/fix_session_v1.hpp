@@ -92,7 +92,10 @@ class Session {
   Text (*utc_)() noexcept{};
   U in_{},out_{};
   bool active_{};
-  Frame frame_;
+  // Encode into the inactive buffer. A failed replace preserves both
+  // the previous outbound bytes and the session sequence.
+  std::array<Frame,2> frames_;
+  unsigned current_frame_{};
 protected:
   unsigned tick_tag_{},tradable_tag_{};
   bool inbound(const View& v,Text type) {
@@ -109,11 +112,11 @@ protected:
   template<class Encode> bool build(Text type,Encode encode) {
     if (!active_ || out_>=INT32_MAX) return false;
     const Text now=utc_();
-    Frame tmp;
+    auto& tmp=frames_[current_frame_^1];
     if (!timestamp(now) || !tmp.start(type) || !tmp.add(49,sender_.view()) ||
         !tmp.add(56,target_.view()) || !add(tmp,34,out_) || !tmp.add(52,now) ||
         !encode(tmp,now) || !tmp.finish()) return false;
-    frame_=tmp;
+    current_frame_^=1;
     ++out_;
     return true;
   }
@@ -139,7 +142,7 @@ protected:
 public:
   // Only a successful request produces a new observation. The previous
   // bytes remain available until the next accepted request.
-  Text outbound() const { return active_ ? frame_.view() : Text{}; }
+  Text outbound() const { return active_ ? frames_[current_frame_].view() : Text{}; }
   U expected_inbound() const { return in_; }
 };
 }

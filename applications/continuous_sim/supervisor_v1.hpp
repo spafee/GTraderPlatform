@@ -4,25 +4,13 @@
 #include <string_view>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <thread>
+#include <gtrader/runtime/service_thread_v1.hpp>
 #include <chrono>
 #include <map>
 #include <mutex>
 
 namespace gtrader::execution_projection {
-// The hosted macOS standard library lacks C++20 joining threads.
-class ServiceThreadV1 final {
-  std::atomic<bool> stop_{};
-  std::thread thread_;
-public:
-  ServiceThreadV1()=default;
-  template<class F> explicit ServiceThreadV1(F f) { start(std::move(f)); }
-  template<class F> void start(F f) {
-    thread_=std::thread([this,f=std::move(f)] { f(stop_); });
-  }
-  void join() { if (thread_.joinable()) thread_.join(); }
-  void request_stop() { stop_=true; }
-  ~ServiceThreadV1() { request_stop();join(); }
-};
+using runtime::ServiceThreadV1;
 
 class SupervisorV1 final {
   using U=std::uint64_t;
@@ -37,20 +25,7 @@ public:
   static constexpr std::array<std::string_view,std::size_t(Cause::Count)> names{
       "backlog","stalled","writer_failed","standby","capacity","disk",
       "protected","isolated","copy_lost","telemetry_dropped"};
-  struct Measurement {
-    U samples{},events{},duration_ns{},peak{},last{},last_recovery_ns{},since{};
-    bool active{};
-    void sample(U value,U at) noexcept {
-      if (active) duration_ns+=at-last;
-      if (value) {
-        ++samples;
-        if (!active) { ++events;since=at; }
-        peak=std::max(peak,value);
-      } else if (active) last_recovery_ns=at-since;
-      active=value!=0;
-      last=at;
-    }
-  };
+  using Measurement=runtime::ServiceAlarmV1;
   using Counts=std::array<U,names.size()>;
   struct Policy {
     U sample_ms=10,silence_ms=5000,stall_ms=200,retries=2,min_disk=64ULL<<20;

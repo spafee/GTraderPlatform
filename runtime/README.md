@@ -381,3 +381,13 @@ state, every prefix record and restored observation before running the next
 delivery. Include outstanding timers, random state and all other hidden
 continuation data in Domain::State. A snapshot retains the typed prefix in
 memory and does not serialize domain internals.
+
+### Worker lifecycle and archive observations
+
+Use ServiceThreadV1 once per worker. A coordinator can join a finite task
+or request cooperative stop before joining. The callback owns draining.
+ServiceAlarmV1 counts rising edges separately from samples on a monotonic
+clock. ArchiveExposureV1::observe takes a cut, a cursor and a queue count
+from the same recorder. Sample progress before queue depth. Treat uncertain
+rows as unresolved even if their bytes survive. Only an independently pinned
+seal can support exact replay. See the platform ADR 0046 for fault cases.

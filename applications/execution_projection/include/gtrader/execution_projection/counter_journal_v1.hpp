@@ -165,6 +165,13 @@ public:
   // Reserve and submit are adjacent in the common path. Keep the next
   // two slots resident without changing callbacks, timestamps or ordering.
   void warm_next() const noexcept override { recorder_.warm_producer(2); }
+  // Owner-only. Read the cursor before queue depth. Any intervening drain
+  // can only enlarge the conservative range awaiting confirmation.
+  [[nodiscard]] std::optional<runtime::ArchiveExposureV1> exposure() const noexcept {
+    if (!recorder_.on_owner_thread()) return {};
+    const auto cursor=writer_.progress();
+    return runtime::ArchiveExposureV1::observe(recorder_.cut(),cursor,recorder_.pending());
+  }
   [[nodiscard]] auto progress() const noexcept { return writer_.progress(); }
   [[nodiscard]] bool failed() const noexcept override {
     return writer_.state()==runtime::AsyncArchiveWorkerV1::State::Failed;
