@@ -100,6 +100,7 @@ class OfflineGatewayV1 final:public ICounterGateway {
   // Never scan previous orders on a callback. Lossless external keys
   // retain up to 80 bytes plus server identity.
   runtime::FixedIndexV1<1> tickets_,plans_,reservations_,cancels_;
+  using ReferenceKey=runtime::FixedIndexV1<7>::Key;
   runtime::FixedIndexV1<7> references_;
   runtime::FixedIndexV1<11> systems_;
   offline::ExecutionLedgerV1 executions_;
@@ -378,8 +379,9 @@ public:
 
   bool submit(const Submit& s) override {
     // Bare low-level fixtures never receive authority to consume positions.
+    ReferenceKey id;
     return s.offset==Offset::Open && !submitted(s.ticket) &&
-           unused(s.reference) && submit_reserved(s);
+           unused(s.reference,id) && submit_reserved(s,id);
   }
 private:
   template<class> friend class ContinuousCounterV1;
@@ -418,12 +420,20 @@ private:
   }
   bool submitted(Ticket ticket) const { return tickets_.find({ticket.order}).has_value(); }
   bool unused(const Id& ref) const {
-    return ref && ref.view().size()<=50 && !resolve(ref) &&
-        (!amendments_ || !amendments_->reserved(ref));
+    ReferenceKey id;
+    return unused(ref,id);
+  }
+  bool unused(const Id& ref,ReferenceKey& id) const {
+    // Admission reserves every alias. Only report routing needs to resolve
+    // whether an alias was accepted and which slot it names.
+    const auto text=ref.view();
+    if (text.empty() || text.size()>50) return false;
+    id=key<7>(text);
+    return !references_.find(id) && (!amendments_ || !amendments_->reserved_key(id));
   }
   // Both entry points preflight ticket and reference uniqueness on the
   // same single-owner turn. No callback may interleave with admission.
-  bool submit_reserved(const Submit& s) {
+  bool submit_reserved(const Submit& s,const ReferenceKey& id) {
     const auto& f=s.command;
     if (stage_!=Stage::Ready || applying_ || halted_ ||
         (querying_ && query_.kind==Query::Instrument) || !supports(s.offset) ||
@@ -434,7 +444,7 @@ private:
     auto& slot=slots_[used_];
     if (!slot.begin(binding_.scope,f,decimal(binding_.reference.instrument.price_tick),executions_) ||
         !protocol_.insert(binding_,s) || !tickets_.insert({s.ticket.order},used_) ||
-        !references_.insert(key<7>(s.reference.view()),used_) ||
+        !references_.insert(id,used_) ||
         !plans_.insert({f.plan.plan_id},used_) ||
         !reservations_.insert({f.plan.reservation_id},used_)) return fail();
     slot.request=s;

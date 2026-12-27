@@ -57,6 +57,8 @@ public:
 // When several strategies share a native session they also share its ID
 // namespaces. A per-adapter check alone cannot reject a sibling collision.
 class CounterSessionIdsV1 final {
+  template<class> friend class ContinuousCounterV1;
+  using ReferenceKey=runtime::FixedIndexV1<7>::Key;
   // Interleaved fills must not break the dense decimal client-ID run.
   // This storage is split out of the original session budget.
   runtime::FixedIndexV1<7> references_;
@@ -72,6 +74,13 @@ class CounterSessionIdsV1 final {
     key.back()=kind*256+static_cast<unsigned char>(server);
     return key;
   }
+  bool available(const Id& ref,ReferenceKey& id) const {
+    const auto text=ref.view();
+    if (text.empty() || text.size()>50) return false;
+    id=offline::native_id_key<7>(text);
+    return !references_.find(id) && (!changes_ || !changes_->find(key_for(ref,1)));
+  }
+  bool submit_key(const ReferenceKey& id,U order) { return references_.insert(id,order); }
   bool claim(const Id& id,U order,U kind,char server=0) {
     if (!id) return false;
     const auto key=key_for(id,kind,server);
@@ -108,11 +117,10 @@ public:
   }
   void warm_next() noexcept { references_.warm_next(); }
   bool available(const Id& ref) const {
-    const auto text=ref.view();
     // Renaming an existing order consumes a change row, never another
     // submission slot. This check concerns uniqueness only.
-    return !text.empty() && text.size()<=50 && !references_.find(offline::native_id_key<7>(text)) &&
-        (!changes_ || !changes_->find(key_for(ref,1)));
+    ReferenceKey id;
+    return available(ref,id);
   }
   bool enable_changes() try {
     // Request, new client reference and CQG version-specific system ID.
@@ -125,7 +133,7 @@ public:
         (!rename || changes_->insert(key_for(a.reference,1),a.ticket.order));
   }
   bool submitted(const Id& ref,U order) {
-    return references_.insert(offline::native_id_key<7>(ref.view()),order);
+    return submit_key(offline::native_id_key<7>(ref.view()),order);
   }
   bool report(const Report& r) {
     return (!r.system || ((!changes_ || !changes_->find(key_for(r.system,2,r.server))) &&
@@ -621,6 +629,9 @@ public:
     // A replay never binds another client reference or consumes a slot
     // reserved for a later acknowledgement or trade.
     const bool prior=gateway_.submitted(t);
+    // Only the fresh-submission path computes this key. Reuse it for
+    // both the session claim and the local report index on this turn.
+    CounterSessionIdsV1::ReferenceKey id;
     U number=0;
     if (!prior) {
       if constexpr (requires { gateway_.protocol_.candidate_number(reference); }) {
@@ -630,7 +641,7 @@ public:
       if constexpr (requires { Protocol::valid_reference(reference); }) {
         if (!Protocol::valid_reference(reference)) return Step::Refused;
       }
-      if (shared_ids_ ? !shared_ids_->available(reference) : !gateway_.unused(reference))
+      if (shared_ids_ ? !shared_ids_->available(reference,id) : !gateway_.unused(reference,id))
         return Step::Refused;
     }
     Fact command{};
@@ -643,8 +654,8 @@ public:
       emit(e,now);
     }
     if (!prior && last_number_) *last_number_=number;
-    if (!prior && (!shared_ids_ || shared_ids_->submitted(reference,t.order)) &&
-        gateway_.submit_reserved({t,command,reference,offset_})) return step;
+    if (!prior && (!shared_ids_ || shared_ids_->submit_key(id,t.order)) &&
+        gateway_.submit_reserved({t,command,reference,offset_},id)) return step;
     // The original reservation may already be outstanding. Never issue
     // a replacement or release it in response to an encoding failure.
     gateway_.fail();
