@@ -729,6 +729,14 @@ void daily_overlap(const Path& dir,bool new_first) {
     complete(*owner,p,prior,old,306);
   } else {
     complete(*owner,p,prior,old,305);
+    const auto released=owner->exposure(10).value();
+    require(released.held==1 && released.filled==1 && released.frozen_margin==150 &&
+            released.frozen_fees==9 && released.used_margin==100 && released.commission==2 &&
+            released.available==opening-102-159 && owner->position(10,7,99)==1,
+            "late old fill releases only its own hold at the original tariff");
+    require(owner->report(old.handle,p.scope,old.fill(),305)==B::Replay &&
+            owner->exposure(10)->available==released.available,
+            "duplicate old fill cannot release or charge twice");
     complete(*owner,n,venue,fresh,306);
   }
   require(owner->report(old.handle,p.scope,old.fill(),307)==B::Replay,"duplicate prior fill");
