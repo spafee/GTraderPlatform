@@ -411,8 +411,7 @@ public:
 private:
   bool reconcile(Ticket t,Risk::Finality proof,const TerminalProof* strict) {
     const auto slot=gateway_.tickets_.find({t.order});
-    if (!owns(t) || !slot || gateway_.pending(*slot) || gateway_.applying_ ||
-        (capture_ && !capture_->writable())) return false;
+    if (!owns(t) || !slot || gateway_.pending(*slot) || gateway_.applying_) return false;
     const auto& scope=gateway_.binding().scope;
     auto* o=positions_->lookup(scope,t.segment,t.order);
     const auto& live=gateway_.slots_[*slot];
@@ -429,14 +428,17 @@ private:
           (!o->terminal && o->lots-o->filled>UINT64_MAX-positions_->terminal_lots_)) return false;
     }
     const bool repeated_terminal=strict && o->terminal && o->proof==proof;
+    if (capture_ && !capture_->can_admit(repeated_terminal)) return false;
+    // Final carries the post-confirmation inventory. Only one bucket and
+    // this order's release and proof can change before the owner appends it.
+    auto& bucket=positions_->ledger_->book[std::size_t(o->inventory())];
+    const auto before=bucket;
+    const auto previous=o->proof;
+    const auto released=o->released;
+    const bool was_full=o->was_full;
     if (!positions_->confirm(scope,t.segment,t.order,proof)) return false;
     // Ordinary reconciliation records every observation, even repeats.
-    // A terminal hold is a single authorization against those observations.
     if (repeated_terminal) return true;
-    if (strict && !o->terminal) {
-      positions_->terminal_lots_+=o->lots-o->filled;
-      o->terminal=true;
-    }
     if (capture_) {
       auto e=event(Action::Final,t.order);
       e.finality=proof;
@@ -450,7 +452,18 @@ private:
         e.lots=strict->lots;
         e.ticks=strict->limit_ticks;
       }
-      emit(e,0);
+      if (!emit(e,0)) {
+        bucket=before;
+        o->proof=previous;
+        o->released=released;
+        o->was_full=was_full;
+        return false;
+      }
+    }
+    // Publish retirement authority only once the Final row is accepted.
+    if (strict && !o->terminal) {
+      positions_->terminal_lots_+=o->lots-o->filled;
+      o->terminal=true;
     }
     return true;
   }

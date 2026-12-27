@@ -33,12 +33,13 @@ struct Session {
     assert(std::filesystem::create_directories(path));
     return path;
   }
-  Session(const Path& path,bool grant=true,std::size_t changes=0):evidence(cfg.group,prepare(path)) {
+  Session(const Path& path,bool grant=true,std::size_t changes=0,
+          std::shared_ptr<ICounterEvidenceV1> sink={}):evidence(cfg.group,prepare(path)) {
     route.history.amendments=changes;
     cfg.active_slots=1;
     cfg.memory_budget_bytes=1ULL<<23;
     group=CounterRoutesV1::start(cfg,{cfg.group,20241128,1,90},{2,1ULL<<27,18,8},
-        {&funding,1},path/"primary",{&route,1},2,evidence.journal);
+        {&funding,1},path/"primary",{&route,1},2,sink ? sink : evidence.journal);
     assert(group);
     g=group->borrow<IbkrProtocol>(lease,0);
     assert(g && f.start(*g,binding,7,11,701,grant));
@@ -267,6 +268,69 @@ void settled_reduction(const Path& path) {
   assert(restored->view.held==4 && restored->view.available==89694-408);
 }
 
+// A reduction fills its three live lots, leaving the original fourth lot
+// protected until both the position proof and its evidence are accepted.
+void final_admission(const Path& path,bool strict,bool reject) {
+  struct Sink final:ICounterEvidenceV1 {
+    bool room{true},reject{};
+    U attempts{};
+    bool can_admit() const noexcept override { return room; }
+    bool append(const CounterEventV1& e,const CounterViewV1& v,U) noexcept override {
+      if (e.action!=CounterActionV1::Final) return true;
+      assert(runtime::HotPathIoScopeV1::active());
+      ++attempts;
+      assert(!v.longs.pending_open && v.held==1);
+      return !reject;
+    }
+  };
+  auto sink=std::make_shared<Sink>();
+  Session s(path,true,0,sink);
+  auto& g=*s.g;
+  runtime::HotPathIoScopeV1 hot;
+  assert(s.request()==R::Requested && g.amend_report(11,s.ack(0),++s.now)==R::Accepted);
+  auto fill=F::trade("000001","1","000101",3);
+  fill.price=24.50;
+  assert(g.trade(11,fill,++s.now)==Outcome::Applied);
+  const Route::Bridge::TerminalProof proof{s.binding.scope,7,902,11,Id("000001"),Id("1"),
+                                          0,2,3,98,{702,3,3,true,true}};
+  const auto confirm=[&] {
+    return strict ? g.confirm_terminal(s.t,proof) : g.confirm(s.t,proof.finality);
+  };
+  const auto held=g.positions().position(Direction::Long);
+  assert(held.pending_open==1);
+  sink->room=reject;
+  sink->reject=reject;
+  assert(!confirm());
+  assert(g.positions().position(Direction::Long)==held);
+  assert(g.owner().exposure(10)->held==1);
+  assert(s.group->evidence_lost()==reject && sink->attempts==U(reject));
+  sink->room=true;
+  sink->reject=false;
+  if (reject) {
+    assert(!confirm() && !g.confirm_terminal(s.t,proof));
+    assert(sink->attempts==1 && g.positions().position(Direction::Long)==held);
+    return;
+  }
+  assert(confirm() && sink->attempts==1);
+  assert(!g.positions().position(Direction::Long).pending_open);
+  sink->room=false;
+  assert(!g.confirm(s.t,proof.finality));
+  assert(g.confirm_terminal(s.t,proof)==strict);
+  auto mismatch=proof;
+  ++mismatch.revision;
+  assert(!g.confirm_terminal(s.t,mismatch));
+  auto newer=proof;
+  ++newer.finality.cut;
+  assert(!g.confirm_terminal(s.t,newer));
+  assert(sink->attempts==1 && !s.group->evidence_lost());
+  sink->room=true;
+  assert(g.confirm_terminal(s.t,proof));
+  assert(sink->attempts==(strict ? 1U : 2U));
+  assert(g.confirm(s.t,proof.finality));
+  assert(sink->attempts==(strict ? 2U : 3U));
+  assert(g.owner().exposure(10)->held==1);
+}
+
 // The correction stream has a different producer. Its event number can
 // legitimately equal the fill's event number, even for a price-only change.
 void corrected_terminal(const Path& path) {
@@ -415,6 +479,10 @@ int main() {
   budget(dir/"large",31);
   correction(dir/"correction");
   corrected_terminal(dir/"corrected-terminal");
+  final_admission(dir/"terminal-full",true,false);
+  final_admission(dir/"position-full",false,false);
+  final_admission(dir/"terminal-rejected",true,true);
+  final_admission(dir/"position-rejected",false,true);
   reduced(dir/"reduced");
   settled_reduction(dir/"settled");
   uncertainty(dir/"lost",false);
