@@ -4,7 +4,7 @@
 
 - [业务组](../../tests/memory_business_group_v1_test.cpp) 的 scenario 覆盖内部 4 手、余量 4 手、撤余、迟到成交、改价和冲销。same_quote 核对共用行情的两笔委托与不同归属。verify_mixed_receipt 核对双边金额和丢回执查证。daily_capacity 的跨代恢复由 Ubuntu Release 强制执行。
 - [插件部署](../../tests/durable_common_plugin_deployment_v1_test.cpp) 中的 memory_delivery、sparse_delivery 由工作流的受控插件步骤执行。[回归入口](../../CMakeLists.txt) 定义同名 CTest。接管模拟只检查进程行为。
-- [依赖保护](../../tests/retired_routing_test.py) 限定只读适配。历史库仅供 archive_frame_v1、crossing_route_owner_v1 和 settlement_inbox_v1 验证旧凭证。其余消费者与无测试构建不得链接。保留历史样本用于重复、损坏和冲突反例。
+- [依赖保护](../../tests/retired_routing_test.py) 限定只读适配。历史库仅供 archive_frame_v1、crossing_route_owner_v1 和 settlement_inbox_v1 验证旧凭证。其余消费者与无测试构建不得链接。保留历史样本用于重复、损坏和冲突反例。管理端同样检查 C++ 来源、服务、客户端、接口契约和部署脚本。前端依赖按声明和锁文件核对，排除本机安装目录、构建结果及浏览器测试输出。
 
 | 原案例 | 处置 | 现行验证入口 | 核对内容 |
 | --- | --- | --- | --- |
