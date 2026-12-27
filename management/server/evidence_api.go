@@ -36,8 +36,10 @@ func (a accounts) evidence(c *gin.Context) {
 			return
 		}
 	}
+	// matchOrdersSQL assigns negative lines to observations with no sealed
+	// counterpart. They follow the positive proof lines in the same snapshot.
 	before, e := strconv.ParseInt(c.DefaultQuery("before", "9223372036854775807"), 10, 64)
-	if e != nil || before <= 0 {
+	if e != nil || before == 0 {
 		fail(c, 400, "游标无效")
 		return
 	}
