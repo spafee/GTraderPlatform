@@ -300,7 +300,9 @@ void crash(const Path& file,int phase) {
     assert(fault.reached.try_acquire_for(10s));
     assert(journal.append(notice('C'),view,3) && journal.append(notice('D'),view,4));
     assert(!journal.append(notice('E'),view,5));
-    const auto x=journal.exposure().value();
+    const auto sample=journal.monitor().value();
+    assert(sample.fault && sample.outstanding()==4);
+    const auto x=sample.exposure;
     const U state[]{x.confirmed,x.verified,x.uncertain->first,x.uncertain->last,
                     x.queued->first,x.queued->last,x.rejected->first,x.rejected->last};
     assert(::write(pins[1],state,sizeof(state))==ssize_t(sizeof(state)));

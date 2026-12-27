@@ -14,7 +14,7 @@ using U=std::uint64_t;
 using Byte=std::uint8_t;
 using Status=ArchiveStatusV1;
 using Frame=JournalFrameStatusV1;
-constexpr std::size_t fixed=10+23*8+8;
+constexpr std::size_t fixed=owner_frame_header_and_trailer_v1;
 constexpr std::size_t max_words=256;
 constexpr JournalReplayLayoutV1 layout{{'G','O','A','1'},8,10,fixed+max_words*8,
     [](std::uint16_t version,std::uint32_t) noexcept {

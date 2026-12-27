@@ -13,6 +13,8 @@
 
 namespace gtrader::runtime {
 
+inline constexpr std::size_t owner_frame_header_and_trailer_v1=10+23*8+8;
+
 struct ReplaySealV1 {
   ReplayManifestV1 manifest;
   ReplayCutV1 cut;

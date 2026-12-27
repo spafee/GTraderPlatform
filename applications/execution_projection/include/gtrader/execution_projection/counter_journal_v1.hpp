@@ -127,6 +127,7 @@ struct CounterCodecV1 {
 // Single producer. Only the background thread calls the archive writer.
 // Finish and destroy on the cold path after the last owner callback.
 class CounterJournalV1 final:public ICounterEvidenceV1 {
+  const runtime::ReplayManifestV1 manifest_;
   runtime::OwnerRecorderV1<CounterEventV1,CounterViewV1> recorder_;
   std::atomic<bool> stopped_{false};
   runtime::ArchiveDiagnosticV1 pending_,diagnostic_;
@@ -145,7 +146,7 @@ class CounterJournalV1 final:public ICounterEvidenceV1 {
 public:
   CounterJournalV1(runtime::ReplayManifestV1 manifest,std::size_t capacity,
                    std::filesystem::path path,runtime::JournalCommitIoV1 io={})
-      :recorder_(manifest.scope,capacity),capacity_(capacity) {
+      :manifest_(manifest),recorder_(manifest.scope,capacity),capacity_(capacity) {
     if (runtime::HotPathIoScopeV1::active() || !manifest.valid() || !capacity ||
         manifest.domain!=CounterCodecV1::domain || manifest.schema!=CounterCodecV1::schema ||
         path.empty()) {
@@ -171,6 +172,20 @@ public:
     if (!recorder_.on_owner_thread()) return {};
     const auto cursor=writer_.progress();
     return runtime::ArchiveExposureV1::observe(recorder_.cut(),cursor,recorder_.pending());
+  }
+  struct Review {
+    runtime::ReplayManifestV1 source;
+    runtime::ReplayCutV1 cut;
+    runtime::ArchiveExposureV1 exposure;
+    bool fault;
+    U outstanding() const noexcept {return cut.attempted-exposure.confirmed;}
+  };
+  // Owner-side supervisor sample. Keep it outside the archive. An observed
+  // writer loss can never be cleared by a later sample of queue depth.
+  [[nodiscard]] std::optional<Review> monitor() const noexcept {
+    const auto sample=exposure();
+    if (!sample) return {};
+    return Review{manifest_,cut(),*sample,failed() || rejected_ || bool(sample->rejected)};
   }
   [[nodiscard]] auto progress() const noexcept { return writer_.progress(); }
   [[nodiscard]] bool failed() const noexcept override {

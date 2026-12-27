@@ -7,6 +7,8 @@
 #include <gtrader/execution_projection/counter_routes_v1.hpp>
 #include <gtrader/execution_projection/counter_audit_v1.hpp>
 #include <gtrader/execution_projection/counter_checkpoint_v1.hpp>
+#include <gtrader/execution_projection/counter_snapshot_v1.hpp>
+#include <gtrader/execution_projection/counter_resources_v1.hpp>
 #include <cstdlib>
 #include <sys/resource.h>
 #include <variant>
@@ -440,21 +442,25 @@ struct Workload {
 }
 
 int main(int argc,char** argv) try {
+  const bool long_run=argc==2 && std::string_view(argv[1])=="--joint-retention";
+  const bool joint=argc>=2 && std::string_view(argv[1])=="--joint";
   const bool retention=argc==2 && std::string_view(argv[1])=="--retention";
   const bool amendments=argc>=2 && std::string_view(argv[1])=="--amend";
   const bool mixed=argc>=2 && std::string_view(argv[1])=="--mixed";
-  if (amendments || mixed || retention) { --argc; ++argv; }
+  if (amendments || mixed || retention || joint || long_run) { --argc; ++argv; }
   const bool full=argc>=2 && std::string_view(argv[1])=="--application-capacity";
   const char* gate=std::getenv("GTRADER_ENFORCE_PERFORMANCE");
   const bool enforce=full && argc==2 && (!amendments || (gate && std::string_view(gate)=="1"));
   require(argc==1 || (full && argc==2) || (full && argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "usage: gtrader_counter_routes_load_v1 [--amend|--mixed|--retention] [--application-capacity [--functional-only]]");
+          "usage: gtrader_counter_routes_load_v1 [--amend|--mixed|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]]");
   char tmp[]="/tmp/counter-routes-XXXXXX";
   require(mkdtemp(tmp)!=nullptr,"temporary directory");
   struct Cleanup {
     Path path;
     ~Cleanup() { std::error_code error; std::filesystem::remove_all(path,error); }
   } cleanup{tmp};
+  if (long_run) return MixedLoad(false,64,true).run(cleanup.path,false,false) ? 0 : 1;
+  if (joint) return MixedLoad(full,10,true).run(cleanup.path,full,enforce) ? 0 : 1;
   if (retention) return MixedLoad(false,64).run(cleanup.path,false,false) ? 0 : 1;
   if (mixed && !full) MixedLoad(false).interleaved(cleanup.path);
   if (mixed) return MixedLoad(full).run(cleanup.path,full,enforce) ? 0 : 1;

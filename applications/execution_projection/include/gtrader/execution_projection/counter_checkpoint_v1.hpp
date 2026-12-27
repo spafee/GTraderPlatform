@@ -12,6 +12,7 @@ namespace gtrader::execution_projection::counter {
 // Cold, read-only recovery. A receipt must be retained outside the checkpoint
 // file. Neither the receipt nor the returned audit state carries a send grant.
 class CounterCheckpointV1 final {
+  friend class CounterSnapshotV1;
   using Path=std::filesystem::path;
   using Domain=CounterReplayV1;
   using Risk=CounterPositionRiskV1;
@@ -21,7 +22,13 @@ class CounterCheckpointV1 final {
 public:
   // Bound the logical live state separately from the historical input.
   // Includes pending receipt rows. This is not an allocator byte limit.
-  struct Budget { U records,checkpoint_bytes,index_entries=UINT64_MAX; };
+  struct Budget { U records,checkpoint_bytes,index_entries=checkpoint_bytes/8; };
+  // Cold recovery progress is observational only. A cancelled recovery
+  // discards its private state. Resume uses the last independent receipt.
+  struct Progress {
+    std::atomic<U> applied{},total{};
+    std::atomic<bool> cancel{};
+  };
   struct Receipt {
     U ordinal{};
     File checkpoint{};
@@ -238,8 +245,12 @@ private:
     return true;
   }
   static Result replay(const Path& log,runtime::ReplayManifestV1 requested,const Seal& seal,
-                       Budget budget,U after,U until,Domain::State initial,U preceding=0) {
+                       Budget budget,U after,U until,Domain::State initial,U preceding=0,Progress* progress=nullptr) {
     Result result;
+    if (progress) {
+      progress->total=until-after;
+      progress->applied=0;
+    }
     Domain domain(requested,std::move(initial));
     const auto within_budget=[&] {
       const auto& s=domain.state();
@@ -267,12 +278,17 @@ private:
       if (e.producer_id!=requested.scope.generation || e.correlation_id!=row.input.order ||
           e.causation_id!=U(row.input.action) || row.source_ns!=row.owner_ns) return false;
       if (row.ordinal<=after || row.ordinal>until) return true;
+      if (progress && progress->cancel.load(std::memory_order_relaxed)) {
+        first={row.ordinal,"cancelled"};
+        return false;
+      }
       now=row.owner_ns;
       if (!domain.apply(e,row.input,clock)) return false;
       if (!within_budget()) { first={row.ordinal,"index_budget"};return false; }
       const auto field=domain.compare(row.expected);
       if (!field.empty()) { first={row.ordinal,field};return false; }
       ++result.transitions;
+      if (progress) progress->applied.store(result.transitions,std::memory_order_relaxed);
       return true;
     },diagnostic,preceding);
     if (!ok || result.transitions!=until-after || !domain.state().pending.empty()) {
@@ -303,7 +319,7 @@ public:
   // Revalidate file identity and physical coverage throughout. Only the
   // suffix executes domain transitions. Never publish partial state.
   static Result recover(const Path& log,runtime::ReplayManifestV1 requested,const Seal& seal,
-      Budget budget,const Path& path={},const Receipt* receipt=nullptr) noexcept try {
+      Budget budget,const Path& path={},const Receipt* receipt=nullptr,Progress* progress=nullptr) noexcept try {
     if (runtime::HotPathIoScopeV1::active() || requested.experiment ||
         requested!=seal.manifest || !requested.valid() || seal.cut.attempted>budget.records ||
         bool(receipt)==path.empty()) return {};
@@ -314,7 +330,7 @@ public:
     const U after=receipt ? receipt->ordinal : 0;
     if (suffix.length) archive.file=suffix;
     return replay(log,requested,archive,budget,after,seal.cut.attempted,
-                  std::move(state),suffix.length ? after : 0);
+                  std::move(state),suffix.length ? after : 0,progress);
   } catch (...) { return {}; }
 };
 }

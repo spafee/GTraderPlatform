@@ -201,7 +201,8 @@ bool Session::bind_daily(DailySegment& rates,const Group& g,std::span<const Tari
       // The post-cutoff tail already belongs to tomorrow's economic date.
       // Advancing the venue must preserve that exact approved tariff.
       if (old.key()!=t.key() || t.day<day || t.day<old.day ||
-          (t.day==old.day && (t!=old || day!=t.day)) ||
+          (t.day==old.day && (day!=t.day ||
+              (t!=old && (prior_day!=day || t.version<=old.version)))) ||
           (t.day>old.day && (day!=old.day || prior_day!=old.day || t.version==old.version)))
         return false;
     } else if (t.day!=day) return false;
@@ -1038,7 +1039,8 @@ bool Session::prepare_retirement(Retirement& ticket,
                              std::optional<std::size_t>{0};
       if (!at || (!t.venue && ends.size()!=1)) return false;
       const auto& item=part.daily->instruments[*at];
-      if (item.tariff!=t || item.held || !add(protected_today[j],item.protected_today)) return false;
+      if ((!ends[j].schedule.empty() && ends[j].schedule.size()!=receipts.size()) ||
+          item.tariff!=ends[j].at(i) || item.held || !add(protected_today[j],item.protected_today)) return false;
     }
     if (!receipt || receipt->status()!=MemorySettlementDeliveryV1::Status::Confirmed ||
         !receipt->projection() || receipt->key().consumer!=ticket.consumer_ ||
@@ -1107,6 +1109,29 @@ bool Session::capture_revision(Revision& r,const Retirement* pending) const {
   r.slots_=limits_.segments;
   return true;
 }
+
+bool Session::prepare_history(Revision& r,U expected,
+    std::span<const RollingAccountsV1::HistoryDay> days,
+    std::span<const execution::ExecutionCorrectionV2> edits) try {
+  if (runtime::HotPathIoScopeV1::active() || !r.prior_ || r.attempted_) return false;
+  r.attempted_=true;
+  auto candidate=r.prior_->corrected_history(expected,days,edits);
+  if (!candidate) return false;
+  for (const auto& terms:days.back().terms) {
+    const auto key=terms.tariff.key();
+    const auto before=terms.tariff.venue?r.prior_->statement(key):r.prior_->statement();
+    const auto after=terms.tariff.venue?candidate->statement(key):candidate->statement();
+    if (!before || !after) return false;
+    if (before->position!=after->position) {
+      auto& c=r.changes_.emplace_back(Revision::Change{key,before->position,after->position});
+      c.protected_today.resize(r.slots_);
+    }
+  }
+  for (const auto& [account,totals]:candidate->accounts())
+    r.credits_.push_back({account,totals.available>0 ? U(totals.available) : 0});
+  r.replacement_=std::move(candidate);
+  return true;
+} catch (...) { return false; }
 
 bool Session::prepare_revision(Revision& r,U expected,
     std::span<const RollingAccountsV1::RevisionDay> changes) try {

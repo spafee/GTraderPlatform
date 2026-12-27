@@ -84,19 +84,28 @@ public:
       while (m.d-samples_[first].d>=1000000000) ++first;
       peak=std::max(peak,i+1-first);
     }
-    const auto stage=[&](const char* name,auto delta) {
+    // All diagnostics run after the producer joins. AB uses the order
+    // budget as a diagnostic line only, never as a fourth acceptance gate.
+    const auto tails=[](const auto& values,U budget) {
+      const U n=values.size();
+      std::cout<<" p9999_ns="<<values[n*9999/10000]<<" max_ns="<<values.back()
+               <<" budget_ns="<<budget<<" over_budget="
+               <<(values.end()-std::upper_bound(values.begin(),values.end(),budget));
+    };
+    const auto stage=[&](const char* name,U budget,auto delta) {
       for (U i=0;i<count;++i) distribution[i]=delta(samples_[i]);
       std::sort(distribution.begin(),distribution.end());
       U p99=distribution[count*99/100];
       std::cout<<"application_stage="<<name<<" n="<<count<<" p50_ns="<<distribution[count/2]
-               <<" p99_ns="<<p99<<" p999_ns="<<distribution[count*999/1000]
-               <<" max_ns="<<distribution.back()<<'\n';
+               <<" p99_ns="<<p99<<" p999_ns="<<distribution[count*999/1000];
+      tails(distribution,budget);
+      std::cout<<'\n';
       return p99;
     };
-    stage("AB",[](Sample m){return m.b-m.a;});
-    const U core=stage("BC",[](Sample m){return m.c-m.b;});
-    const U order=stage("AC",[](Sample m){return m.c-m.a;});
-    const U counter=stage("AD",[](Sample m){return m.d-m.a;});
+    stage("AB",50000,[](Sample m){return m.b-m.a;});
+    const U core=stage("BC",10000,[](Sample m){return m.c-m.b;});
+    const U order=stage("AC",50000,[](Sample m){return m.c-m.a;});
+    const U counter=stage("AD",100000,[](Sample m){return m.d-m.a;});
     // Diagnose periodic interference offline. The gate above always
     // uses every sample, including timeouts and boundary transitions.
     std::array<U,20> total{},slow{};
@@ -112,14 +121,19 @@ public:
     bool routes_ok=true;
     std::vector<U> per(count/s.routes());
     for (U k=0;k<s.routes();++k) {
-      auto tail=[&](auto split) {
+      auto tail=[&](const char* name,U budget,auto split) {
         for (U i=0;i<per.size();++i) per[i]=split(samples_[i*s.routes()+k]);
         std::sort(per.begin(),per.end());
+        std::cout<<"binding_tail="<<k<<" stage="<<name<<" n="<<per.size()
+                 <<" p99_ns="<<per[per.size()*99/100]<<" p999_ns="<<per[per.size()*999/1000];
+        tails(per,budget);
+        std::cout<<'\n';
         return per[per.size()*99/100];
       };
-      const U bc=tail([](Sample m){return m.c-m.b;});
-      const U ac=tail([](Sample m){return m.c-m.a;});
-      const U ad=tail([](Sample m){return m.d-m.a;});
+      tail("AB",50000,[](Sample m){return m.b-m.a;});
+      const U bc=tail("BC",10000,[](Sample m){return m.c-m.b;});
+      const U ac=tail("AC",50000,[](Sample m){return m.c-m.a;});
+      const U ad=tail("AD",100000,[](Sample m){return m.d-m.a;});
       const bool ok=latency_pass(bc,ac,ad);
       routes_ok&=ok;
       std::cout<<"application_route="<<k<<" n="<<per.size()
