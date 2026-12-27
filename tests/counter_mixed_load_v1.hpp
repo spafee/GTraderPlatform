@@ -699,6 +699,19 @@ struct MixedLoad {
     struct Cut { Config config; U term; Peers peers; Routes::Lease pin; };
     std::optional<Cut> waiting;
     auto done=[](auto& f){return f.valid() && f.wait_for(0s)==std::future_status::ready;};
+    // A negative probe needs only the owner cursors. Check it before
+    // leaving the trading CPU, on the original settlement clock.
+    auto can_resume=[&] {
+      if (!publishing) return true;
+      const auto rows=publishing->checkpoint_rows();
+      const auto state=log->monitor();
+      require(state && !state->fault && log->writable() && !group->evidence_lost() &&
+              rows && rows<=journal_capacity-inflight_rows && rows<=UINT64_MAX-state->cut.attempted,
+              "invalid deferred retirement");
+      const std::chrono::nanoseconds age(elapsed_ns()-times.at(confirmed).started);
+      require(age<settlement_timeout,"retirement timeout");
+      return evidence->can_checkpoint(rows);
+    };
     // At most one snapshot is computed against a given opening book.
     // A second closed segment may wait while its successor keeps trading.
     auto service_cuts=[&] {
@@ -711,18 +724,6 @@ struct MixedLoad {
       if (publishing) {
         using Status=Routes::Retirement::Status;
         const bool deferred=publishing->status()==Status::Deferred;
-        if (deferred) {
-          // Reuse the same service turns and original settlement clock. No
-          // subsequent cut can be prepared against the uncommitted book.
-          const auto rows=publishing->checkpoint_rows();
-          const auto state=log->monitor();
-          require(state && !state->fault && log->writable() && !group->evidence_lost() &&
-                  rows && rows<=journal_capacity-inflight_rows && rows<=UINT64_MAX-state->cut.attempted,
-                  "invalid deferred retirement");
-          const std::chrono::nanoseconds age(elapsed_ns()-times.at(confirmed).started);
-          require(age<settlement_timeout,"retirement timeout");
-          if (!evidence->can_checkpoint(rows)) return;
-        }
         if (!group->publish_retirement(*publishing)) {
           require(!deferred && publishing->status()==Status::Deferred && !group->evidence_lost(),
                   "retirement publication failed");
@@ -789,10 +790,14 @@ struct MixedLoad {
         row.staged=elapsed_ns();
         return Prepared{std::move(plan),std::move(standby)};
       }); };
-      auto service=[&] {
-        service_cuts();
+      auto service=[&](bool placed=false) {
+        const bool resume=can_resume();
+        if (placed && !resume) return;
+        if (placed) placement.leave();
+        if (resume) service_cuts();
         if (!ready.valid() && term<segments && group->retained()<3 && !cleanup.valid())
           prepare_next();
+        if (placed) placement.enter();
       };
       service();
       for (U k=0;k<route_count;++k) {
@@ -849,9 +854,7 @@ struct MixedLoad {
         if (!(i%128)) {
           if (publishing || done(settlement) || done(cleanup)) {
             const auto begin=elapsed_ns();
-            placement.leave();
-            service();
-            placement.enter();
+            service(true);
             peak_wait=std::max(peak_wait,elapsed_ns()-begin);
           }
           const auto m=group->owner().monitor(0,scene.count());
@@ -948,7 +951,7 @@ struct MixedLoad {
       }
     }
     while (waiting || publishing || settlement.valid() || cleanup.valid()) {
-      service_cuts();
+      if (can_resume()) service_cuts();
       std::this_thread::sleep_for(100us);
     }
     require(!pressure || pressure->held==2*(segments-1),"deferred retirement coverage");
