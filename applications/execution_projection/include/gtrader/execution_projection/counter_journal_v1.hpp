@@ -194,6 +194,7 @@ public:
   [[nodiscard]] bool writable() const noexcept override {
     return !stopped_.load(std::memory_order_acquire) && !failed();
   }
+  [[nodiscard]] bool can_admit() const noexcept override { return can_checkpoint(1); }
   [[nodiscard]] bool can_checkpoint(U n) const noexcept override {
     if (!recorder_.on_owner_thread() || !n || n>capacity_ || rejected_ || !writable()) return false;
     const auto cut=recorder_.cut();

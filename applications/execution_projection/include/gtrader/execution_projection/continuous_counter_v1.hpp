@@ -18,6 +18,9 @@ public:
   void warm_next() const noexcept { sink_->warm_next(); }
   bool lost() const { return lost_ || sink_->failed(); }
   bool writable() const { return !lost_ && sink_->writable(); }
+  bool can_admit(bool replay=false) const {
+    return !lost_ && (replay ? sink_->writable() : sink_->can_admit());
+  }
   bool can_checkpoint(U n) const { return writable() && sink_->can_checkpoint(n); }
   // Non-final rows attest to a receipt or mark, never an intermediate wallet.
   void stage(const CounterEventV1& e) noexcept {
@@ -211,7 +214,9 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   using Origin=CounterOriginV1;
   std::shared_ptr<CounterCaptureV1> capture_;
   bool bound() const { return !segment_gate_ || segment_gate_->bound; }
-  bool stopped() const { return (account_stop_ && *account_stop_) || (capture_ && !capture_->writable()); }
+  bool stopped(bool replay=false) const {
+    return (account_stop_ && *account_stop_) || (capture_ && !capture_->can_admit(replay));
+  }
   CounterEventV1 event(Action a,U order=0,Origin origin=Origin::Owner) const {
     CounterEventV1 e{};
     e.scope=gateway_.binding().scope;
@@ -592,11 +597,11 @@ public:
   // Only local, never transmitted reservations. A repeated withdrawal
   // must not release another hold or generate a second notification.
   Step withdraw_unsent(Ticket t,U now) {
-    if ((capture_ && !capture_->writable()) || !bound() || !owns(t) || gateway_.submitted(t))
-      return Step::Refused;
+    if (!bound() || !owns(t) || gateway_.submitted(t)) return Step::Refused;
     const auto slot=positions_->order_index_.find({t.segment,t.order});
     auto& o=positions_->orders_[*slot];
-    if (o.ack || o.filled || !positions_->change(o,0,o.lots,true)) return Step::Refused;
+    if (o.ack || o.filled || (capture_ && !capture_->can_admit(o.released==o.lots)) ||
+        !positions_->change(o,0,o.lots,true)) return Step::Refused;
     const auto step=owner_->withdraw({t.segment,t.order},now);
     if (step==Step::Withdrawn) {
       if (!positions_->change(o,0,o.lots)) {
@@ -616,11 +621,12 @@ public:
   }
   Step submit(Ticket t,Id reference,U now) {
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready() || !reference ||
-        !owns(t) || stopped() || positions_->frozen() || !gateway_.supports(offset_) ||
+        !owns(t) || positions_->frozen() || !gateway_.supports(offset_) ||
         reference.view().size()>50) return Step::Refused;
     // A replay never binds another client reference or consumes a slot
     // reserved for a later acknowledgement or trade.
     const bool prior=gateway_.submitted(t);
+    if (stopped(prior)) return Step::Refused;
     U number=0;
     if (!prior) {
       if constexpr (requires { gateway_.protocol_.candidate_number(reference); }) {
