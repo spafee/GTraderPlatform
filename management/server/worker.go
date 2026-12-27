@@ -56,12 +56,27 @@ func refreshPendingHistory(ctx context.Context, db *pgxpool.Pool) error {
 	}
 	return refreshReportHistory(ctx, db)
 }
+
+// Separate pool ownership also in standalone mode. The clock cannot
+// queue behind workbook scans, historical projections or calculations.
+func jobPool(ctx context.Context, db *pgxpool.Pool, limit int32) (*pgxpool.Pool, error) {
+	cfg := db.Config()
+	cfg.MaxConns = limit
+	cfg.MinConns = 0
+	cfg.MinIdleConns = 0
+	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
 func operatorJobs() []scheduledJob {
 	return []scheduledJob{
 		{"market schedule", time.Second, 0, runMarketSchedules},
 		{"revision publication", time.Second, 12 * time.Second, publishRevisions},
 		{"market calendar", 15 * time.Second, 10 * time.Second, runRollovers},
 		{"offline permissions", time.Second, 3 * time.Second, receivePermissions},
+	}
+}
+func analyticsJobs() []scheduledJob {
+	return []scheduledJob{
 		{"event projection", 10 * time.Second, 8 * time.Second, projectEvents},
 		{"runtime projection", 5 * time.Second, 4 * time.Second, sampleRuntime},
 		{"monthly history", 5 * time.Minute, 90 * time.Second, refreshPendingHistory},

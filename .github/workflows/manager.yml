@@ -70,6 +70,9 @@ jobs:
           go mod verify
           go vet ./...
           go test -timeout 18m -v -race -count=1 ./...
+          set -eo pipefail
+          MANAGER_PORTFOLIO_LOAD=1 go test -timeout 5m -count=1 -v -run '^TestPortfolioLoad$' . | tee "$RUNNER_TEMP/manager-intervals.log"
+          grep -q '^--- PASS: TestPortfolioLoad' "$RUNNER_TEMP/manager-intervals.log"
 
   capacity:
     name: Manager Release million-row acceptance

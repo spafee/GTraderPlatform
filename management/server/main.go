@@ -252,16 +252,25 @@ func run() error {
 		return inspectRun(lifecycle, db)
 	}
 	if mode == "" || mode == "worker" {
-		stopWorkers := workers(lifecycle, db, operatorJobs()...)
+		control, e := jobPool(lifecycle, db, 8)
+		if e != nil {
+			return e
+		}
+		defer control.Close()
+		analytics, e := jobPool(lifecycle, db, 2)
+		if e != nil {
+			return e
+		}
+		defer analytics.Close()
+		stopAnalytics := workers(lifecycle, analytics, analyticsJobs()...)
+		defer stopAnalytics()
+		stopWorkers := workers(lifecycle, control, operatorJobs()...)
 		defer stopWorkers()
 	}
 	// In split deployments the settlement process has no API and runs no
 	// clock, upload or export jobs. Local standalone mode still uses a private pool.
 	if mode == "settlement" || (mode == "" || mode == "worker") && os.Getenv("MANAGER_SEPARATE_SETTLEMENT") != "1" {
-		cfg := db.Config()
-		cfg.MaxConns = 3
-		cfg.MinConns = 0
-		cold, e := pgxpool.NewWithConfig(lifecycle, cfg)
+		cold, e := jobPool(lifecycle, db, 3)
 		if e != nil {
 			return e
 		}

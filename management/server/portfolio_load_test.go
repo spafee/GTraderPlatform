@@ -328,6 +328,7 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	settle(2)
 	if stress {
 		settle(3)
+		checkStressIntervals(t, filepath.Dir(control), keys)
 	}
 	if numbers(`SELECT count(*) FROM manager_effective_days d JOIN manager_daily_closings c USING(run)
  WHERE d.day IN ('2026-12-24','2026-12-25') AND d.version=3 AND d.published
