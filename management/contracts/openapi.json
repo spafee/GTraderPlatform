@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "GTrader 离线管理接口",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "仅用于独立离线环境。写请求必须带同源会话、JSON 类型及 X-GTrader-Request 头。登录无需会话。金额和编号保留十进制字符串。409 应先核对快照和原结果，未决命令不可重发。各模块的字段规则、权限及精度见 management/docs。"
   },
   "servers": [
@@ -16,6 +16,20 @@
     }
   ],
   "paths": {
+    "/audit/trace": {
+      "get": {
+        "operationId": "getAuditTrace",
+        "summary": "按申请请求号核对结算指令与回执，最多返回最新一百条",
+        "parameters": [
+          { "name": "requestId", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[A-Z2-7]{26,80}$" } }
+        ],
+        "responses": {
+          "200": { "description": "items 为市场、日期、申请、批次、步骤、原指令号和回执记录状态。more 表示存在较早记录。received 不表示业务成功。" },
+          "400": { "description": "无效请求号" },
+          "403": { "description": "须具有全范围审计权限" }
+        }
+      }
+    },
     "/reports/plans/{id}": {
       "delete": {
         "operationId": "deleteReportsPlansId",

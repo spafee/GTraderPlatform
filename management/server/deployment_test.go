@@ -44,7 +44,7 @@ func TestProcessWorker(t *testing.T) {
 	defer stop()
 	create := func(mode string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binary)
-		cmd.Env = []string{"DATABASE_URL=" + dsn, "MANAGER_MODE=" + mode, "TZ=UTC"}
+		cmd.Env = []string{"DATABASE_URL=" + dsn, "MANAGER_DATA_PROFILE=demo", "MANAGER_MODE=" + mode, "TZ=UTC"}
 		cmd.Stderr = os.Stderr
 		return cmd
 	}

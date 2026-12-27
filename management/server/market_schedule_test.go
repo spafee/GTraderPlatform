@@ -101,17 +101,19 @@ func TestMarketScheduleBridge(t *testing.T) {
 	seedDaily(t, db, &admin, &reviewer)
 	const sh, ny = "SHFE", "SIMX"
 	const d24, d25, d28 = "2026-12-24", "2026-12-25", "2026-12-28"
+	requests := map[string]string{}
 	plan := func(market, day, scope string, p dayPlan) string {
 		t.Helper()
 		body := dailyBody(t, &admin, market, day, scope, "", true, p)
 		reviewer.call("POST", "market-schedule/plans", body, 403)
-		admin.call("POST", "market-schedule/plans", body, 200)
+		req := admin.call("POST", "market-schedule/plans", body, 200)
 		for _, v := range scheduleRead(&reviewer, market).Versions {
 			if v.State == "pending" && v.Day == day && v.Scope == scope && v.Plan == p {
 				path := "market-schedule/plans/" + v.ID + "/review"
 				admin.call("POST", path, rollApprove, 403)
 				reviewer.call("POST", path, rollApprove, 200)
 				reviewer.call("POST", path, rollApprove, 409)
+				requests[v.ID] = req.Header().Get("X-Request-ID")
 				return v.ID
 			}
 		}
@@ -168,6 +170,22 @@ func TestMarketScheduleBridge(t *testing.T) {
 	run(sh, d24, "cutoff")
 	tick(sh, "2026-12-24T15:05:00+08:00")
 	first := run(sh, d24, "cutoff", "settle")
+	admin.call("GET", "audit/trace?requestId=bad", "", 400)
+	trace := admin.call("GET", "audit/trace?requestId="+requests[daily], "", 200)
+	var result struct {
+		Items []struct {
+			Origin, Batch, Command, Market string
+			Received                       bool
+		}
+	}
+	if err := json.Unmarshal(trace.Body.Bytes(), &result); err != nil || len(result.Items) != 2 {
+		t.Fatal(trace.Body.String())
+	}
+	for _, item := range result.Items {
+		if !item.Received || item.Command == "" || item.Origin != "plan-"+daily || item.Batch != "run-"+first.ID || item.Market != sh {
+			t.Fatal(item)
+		}
+	}
 	if first.Evidence == "" || first.Settler == "" || first.ActiveDay != d24 {
 		t.Fatalf("missing independent settlement evidence: %+v", first)
 	}

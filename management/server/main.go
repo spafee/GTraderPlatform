@@ -4,7 +4,7 @@ package main
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,13 +27,80 @@ import (
 //go:embed core.sql
 var coreSchema string
 
+//go:embed fixtures/*.sql
+var samples embed.FS
+
+// A database belongs to exactly one profile. Never silently seed or
+// reinterpret an existing offline ledger as an empty operating database.
+func profile() (string, error) {
+	switch os.Getenv("MANAGER_DATA_PROFILE") {
+	case "", "empty":
+		return "empty", nil
+	case "demo":
+		return "demo", nil
+	default:
+		return "", errors.New("invalid MANAGER_DATA_PROFILE")
+	}
+}
+
+func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
+	var name string
+	var version int
+	if err := db.QueryRow(ctx, "SELECT profile,version FROM manager_installation WHERE singleton").Scan(&name, &version); err != nil {
+		return err
+	}
+	if name != expected || version != 1 {
+		return errors.New("manager data profile or schema version mismatch")
+	}
+	return nil
+}
+
 func initialize(ctx context.Context, db *pgxpool.Pool) error {
+	mode, err := profile()
+	if err != nil {
+		return err
+	}
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		// Serialize schema initialization for local server and worker starts.
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197713, 1)"); err != nil {
 			return err
 		}
-		for _, ddl := range []string{coreSchema, opsSchema, auditExtraSchema, accessSchema, rateSchema, mandateSchema, fundSchema, reconcileSchema, tradeSchema, riskSchema, platformSchema, releaseSchema, settlementSchema, rollSchema, policySchema, monitorSchema, reportSchema, telemetrySchema, marketScheduleSchema, revisionSchema, portfolioSchema} {
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS manager_installation(
+ singleton boolean PRIMARY KEY CHECK(singleton),
+ profile text NOT NULL CHECK(profile IN ('empty','demo')),version integer NOT NULL)`); err != nil {
+			return err
+		}
+		var existing string
+		var version int
+		err := tx.QueryRow(ctx, "SELECT profile,version FROM manager_installation WHERE singleton").Scan(&existing, &version)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			var legacy bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND left(relname,8)='manager_' AND relkind IN ('r','p') AND relname<>'manager_installation')`).Scan(&legacy); err != nil {
+				return err
+			}
+			if legacy && mode != "demo" {
+				return errors.New("unclassified legacy manager schema requires explicit offline demo migration")
+			}
+			if _, err := tx.Exec(ctx, "INSERT INTO manager_installation VALUES(true,$1,1)", mode); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case existing != mode || version != 1:
+			return errors.New("manager data profile or schema version mismatch")
+		}
+		for _, part := range []struct{ ddl, fixture string }{
+			{coreSchema, "core"}, {opsSchema, "ops"}, {auditExtraSchema, ""}, {accessSchema, ""}, {rateSchema, ""}, {mandateSchema, ""}, {fundSchema, "fund"}, {reconcileSchema, ""}, {tradeSchema, "trade_schema"}, {riskSchema, "risk"}, {platformSchema, ""}, {releaseSchema, ""}, {settlementSchema, ""}, {rollSchema, "roll"}, {policySchema, ""}, {monitorSchema, ""}, {reportSchema, ""}, {telemetrySchema, ""}, {marketScheduleSchema, ""}, {revisionSchema, ""}, {portfolioSchema, ""}, {traceSchema, ""},
+		} {
+			ddl := part.ddl
+			if mode == "demo" && part.fixture != "" {
+				data, err := samples.ReadFile("fixtures/" + part.fixture + ".sql")
+				if err != nil {
+					return err
+				}
+				ddl += "\n" + string(data)
+			}
 			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return err
 			}
@@ -48,7 +115,7 @@ func fail(c *gin.Context, code int, message string) {
 
 func internal(c *gin.Context, err error) {
 	// Keep database details out of API responses.
-	log.Printf("manager %s: %T", c.FullPath(), err)
+	log.Printf("manager %s request=%s: %T", c.FullPath(), requestID(c.Request.Context()), err)
 	fail(c, http.StatusInternalServerError, "服务暂不可用，请核对最新状态")
 }
 
@@ -123,6 +190,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)
 	secured.POST("/accounts", require("accounts.read"), require("accounts.write"), a.create)
 	secured.PUT("/accounts/:id", require("accounts.read"), require("accounts.write"), a.update)
+	secured.GET("/audit/trace", require("audit.read"), entireScope, a.trace)
 	secured.GET("/audit", require("audit.read"), entireScope, a.history)
 	registerOps(secured, db)
 	registerBulk(secured, db)
@@ -131,9 +199,16 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 }
 
 func run() error {
+	dataProfile, err := profile()
+	if err != nil {
+		return err
+	}
 	mode := os.Getenv("MANAGER_MODE")
 	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" && mode != "settlement" {
 		return errors.New("invalid MANAGER_MODE")
+	}
+	if dataProfile == "empty" && mode != "migrate" {
+		return errors.New("empty profile supports schema migration only until independent account and market sources are configured")
 	}
 	serve := mode == "" || mode == "api"
 	lifecycle, shutdown := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -163,8 +238,8 @@ func run() error {
 		}
 	} else {
 		// Fail early when a separate deployment has not run migrations.
-		if _, err = db.Exec(ctx, "SELECT 1 FROM manager_runtime_samples LIMIT 0"); err != nil {
-			return errors.New("initialize the offline database with MANAGER_MODE=migrate")
+		if err = verifyProfile(ctx, db, dataProfile); err != nil {
+			return fmt.Errorf("check MANAGER_DATA_PROFILE and run migration: %w", err)
 		}
 	}
 	if mode == "" || mode == "worker" {

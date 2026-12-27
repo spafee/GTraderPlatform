@@ -118,7 +118,7 @@ func requestRevision(ctx context.Context, tx pgx.Tx, user string, in revisionInp
 	if !exists {
 		return "", dailyError("选择的交易日尚无可更正的结算单")
 	}
-	if err := tx.QueryRow(ctx, `INSERT INTO manager_revision_jobs(market,state,data) VALUES($1,'computing','{}') RETURNING id::text`, j.Market).Scan(&j.ID); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO manager_revision_jobs(market,state,data,request_id) VALUES($1,'computing','{}',$2) RETURNING id::text`, j.Market, requestID(ctx)).Scan(&j.ID); err != nil {
 		return "", err
 	}
 	return j.ID, saveRevision(ctx, tx, user, "请求结算更正试算", in.Reason, revisionJob{State: j.State}, j)

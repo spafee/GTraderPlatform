@@ -20,6 +20,11 @@ import (
 
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	t.Setenv("MANAGER_DATA_PROFILE", "demo")
+	return profileDB(t)
+}
+func profileDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set TEST_DATABASE_URL to test in a separate temporary PostgreSQL schema")

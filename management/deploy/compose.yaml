@@ -11,6 +11,7 @@ x-manager: &manager
   security_opt: ["no-new-privileges:true"]
   networks: [private]
   environment: &database
+    MANAGER_DATA_PROFILE: demo
     DATABASE_URL: postgres://manager@db:5432/manager?sslmode=disable
     PGPASSWORD: ${MANAGER_DB_PASSWORD:?Set MANAGER_DB_PASSWORD}
 services:

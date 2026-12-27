@@ -38,6 +38,39 @@ const applied = shallowRef({ ...defaults })
 const expanded = shallowRef(false)
 const current = shallowRef(1)
 const detail = shallowRef<Entry>()
+const steps: Record<string, string> = {
+  cutoff: '截止',
+  roll: '日切',
+  settle: '结算',
+  publish: '上场',
+  revise: '更正上场',
+}
+type Trace = {
+  market: string
+  day: string
+  origin: string
+  batch: string
+  step: string
+  command: string
+  received: boolean
+}
+const traceUrl = computed(() => {
+  const entry = detail.value
+  if (
+    !entry?.requestId ||
+    entry.result !== 'success' ||
+    !/^POST \/api\/market-schedule\/(plans|revisions\/preview|portfolio\/(plans|revisions))$/.test(
+      entry.route,
+    )
+  )
+    return ''
+  return '/api/audit/trace?requestId=' + encodeURIComponent(entry.requestId)
+})
+const {
+  data: trace,
+  error: traceError,
+  refresh: reloadTrace,
+} = useRead<{ items: Trace[]; more: boolean }>(traceUrl)
 const active = computed(() => advanced.filter(({ key }) => applied.value[key]).length)
 const url = computed(() => {
   const params = new URLSearchParams({ page: String(current.value), size: '20' })
@@ -280,6 +313,26 @@ const changes = computed(() => {
       <dt>请求编号</dt>
       <dd>{{ detail.requestId || '—' }}</dd>
     </dl>
+    <section v-if="traceUrl" aria-label="结算执行追踪">
+      <h3>结算执行追踪 <el-button link @click="reloadTrace">刷新</el-button></h3>
+      <p v-if="traceError" class="warn">{{ traceError }}</p>
+      <p v-else-if="!trace">正在查询原指令…</p>
+      <p v-else-if="!trace.items.length">暂无关联记录</p>
+      <template v-else>
+        <p class="muted">收到回执后仍需核对业务结果。未决时请勿重发。</p>
+        <p v-if="trace.more">仅展示最近 100 条记录</p>
+        <dl v-for="row in trace.items" :key="[row.origin, row.batch, row.command].join('/')">
+          <dt>{{ row.market }}<br />{{ row.day }}</dt>
+          <dd>
+            {{ row.origin }} {{ row.batch }} · {{ steps[row.step] || '待执行' }} ·
+            <strong :class="{ warn: row.command && !row.received }">{{
+              !row.command ? '未登记指令' : row.received ? '已记录回执' : '待核对回执'
+            }}</strong>
+            <div v-if="row.command" style="overflow-wrap: anywhere">{{ row.command }}</div>
+          </dd>
+        </dl>
+      </template>
+    </section>
     <template v-if="changes.length">
       <h3>
         {{ detail.before ? '字段变更' : '记录内容' }}<small>共 {{ changes.length }} 项</small>

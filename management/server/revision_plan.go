@@ -72,6 +72,16 @@ func revisionStart(ctx context.Context, tx pgx.Tx, j revisionJob, old dailyCard)
 		}
 	}
 	err = c.mark(mark, revision)
+	if err == nil && (old.SettlementBasis || c.Terms.Numerator != old.Terms.Numerator || c.Terms.Denominator != old.Terms.Denominator) {
+		// Reconstruct the original tariff identity even on a second correction.
+		c, err = newDailyCard(c.Snapshot, c.View.FillPrice, c.Terms.TickCoefficient, c.Terms.TickScale, c.Terms.Opening)
+		if err == nil {
+			err = c.mark(mark, revision)
+		}
+		if err == nil {
+			err = c.bindSettlementBasis()
+		}
+	}
 	if err == nil && !c.Terms.ValidMarked() {
 		return c, dailyError("更正价或计价单位超出交易端可核验范围")
 	}

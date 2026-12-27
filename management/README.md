@@ -59,6 +59,7 @@ npm ci
 npm run build
 cd ../server
 createdb gtrader_manager_offline
+export MANAGER_DATA_PROFILE=demo
 export DATABASE_URL='dbname=gtrader_manager_offline'
 read -rs -p '设置 admin 密码 ' MANAGER_ADMIN_PASSWORD && echo
 read -rs -p '设置 viewer 密码 ' MANAGER_VIEWER_PASSWORD && echo

@@ -38,9 +38,10 @@ type dailyRates struct {
 	Next    dailyRateView `json:"next"`
 }
 type dailyCard struct {
-	Snapshot rateSnapshot
-	Terms    marketwire.Terms
-	View     dailyRateView
+	SettlementBasis bool `json:",omitempty"`
+	Snapshot        rateSnapshot
+	Terms           marketwire.Terms
+	View            dailyRateView
 }
 type dailyPair struct{ Current, Next dailyCard }
 

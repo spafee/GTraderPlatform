@@ -71,6 +71,7 @@ func TestRevisionEndToEnd(t *testing.T) {
 		}
 		return job
 	}
+	requests := map[string]string{}
 	preview := func(day, mark string, rates bool, adjustment string) revisionJob {
 		t.Helper()
 		body := bulkBody(t, revisionInput{Market: m, Scope: "account", Target: "8001001", Day: day, Mark: mark, Rates: rates, Adjustment: adjustment, Reason: "更正账簿"})
@@ -80,6 +81,7 @@ func TestRevisionEndToEnd(t *testing.T) {
 		if e := json.Unmarshal(w.Body.Bytes(), &id); e != nil {
 			t.Fatal(e)
 		}
+		requests[id.ID] = w.Header().Get("X-Request-ID")
 		if get(id.ID).State != "computing" {
 			t.Fatal("synchronous replay")
 		}
@@ -144,6 +146,16 @@ func TestRevisionEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := tick(q, "applied")
+	trace := a.call("GET", "audit/trace?requestId="+requests[q.ID], "", 200)
+	var result struct {
+		Items []struct {
+			Command, Origin, Day string
+			Received             bool
+		}
+	}
+	if err := json.Unmarshal(trace.Body.Bytes(), &result); err != nil || len(result.Items) != 1 || !result.Items[0].Received || result.Items[0].Command != first.Nonce || result.Items[0].Origin != "revision-"+q.ID || result.Items[0].Day != d1 {
+		t.Fatal(trace.Body.String())
+	}
 	act(&sup, q, "publish", 409)
 	if first.Revision != "1" || read(d1).Steps["publish"] != "done" || list()[0].Version != "2" {
 		t.Fatal(first)

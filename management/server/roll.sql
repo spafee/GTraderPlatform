@@ -5,10 +5,6 @@ CREATE TABLE IF NOT EXISTS manager_roll_calendar (
     kind text NOT NULL CHECK (kind IN ('workday','holiday','special')),
     version bigint NOT NULL DEFAULT 1
 );
-INSERT INTO manager_roll_calendar(day,kind) VALUES
-    ('2026-12-24','workday'),('2026-12-25','workday'),
-    ('2026-12-26','holiday'),('2026-12-27','holiday'),('2026-12-28','workday')
-ON CONFLICT DO NOTHING;
 
 -- The independently supported contract has one confirmed parameter revision.
 -- New revisions require an authoritative source, never a management draft.
@@ -20,15 +16,12 @@ CREATE TABLE IF NOT EXISTS manager_roll_parameters (
     multiplier integer NOT NULL CHECK (multiplier=100),
     tick_cents integer NOT NULL CHECK (tick_cents=1)
 );
-INSERT INTO manager_roll_parameters VALUES(11,'2026-12-25','DEMO99','USD',100,1)
-ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS manager_roll_state (
     market text PRIMARY KEY CHECK (market='SIMX'),
     day date NOT NULL REFERENCES manager_roll_calendar(day),
     account_id text NOT NULL CHECK (account_id='8001012'),
     revision bigint NOT NULL REFERENCES manager_roll_parameters(revision)
 );
-INSERT INTO manager_roll_state VALUES('SIMX','2026-12-25','8001012',11) ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS manager_roll_plans (
     id bigserial PRIMARY KEY,

@@ -298,7 +298,7 @@ func proposePlan(ctx context.Context, tx pgx.Tx, user string, in planProposal, i
 			return rollIssue{409, "此日已经开始执行，不能更换批次"}
 		}
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO manager_market_versions(market,zone,day,next_day,scope,enabled,plan,base,state,proposer,reason,binding,rates) VALUES($1,$2,$3::date,$4::date,$5,$6,$7,$8,'pending',$9,$10,$11,$12) RETURNING id::text`, v.Market, v.Zone, v.Day, v.Next, v.Scope, v.Enabled, v.Plan, v.Base, user, v.Reason, v.Binding, v.Rates).Scan(&v.ID)
+	err = tx.QueryRow(ctx, `INSERT INTO manager_market_versions(market,zone,day,next_day,scope,enabled,plan,base,state,proposer,reason,binding,rates,request_id) VALUES($1,$2,$3::date,$4::date,$5,$6,$7,$8,'pending',$9,$10,$11,$12,$13) RETURNING id::text`, v.Market, v.Zone, v.Day, v.Next, v.Scope, v.Enabled, v.Plan, v.Base, user, v.Reason, v.Binding, v.Rates, requestID(ctx)).Scan(&v.ID)
 	if err != nil {
 		return err
 	}

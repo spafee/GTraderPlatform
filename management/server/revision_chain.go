@@ -8,6 +8,25 @@ import (
 	"gtrader/manager/internal/marketwire"
 )
 
+// A corrected closing price can change the exact per-lot reserve. The
+// owner requires a distinct approved version for any change to DayEnd.
+// Keep the original intraday terms intact and derive only the closing card.
+func (c *dailyCard) bindSettlementBasis() error {
+	t := c.Terms
+	h, err := fundDigest("settlement-basis-v1", c.Snapshot, t)
+	if err != nil {
+		return err
+	}
+	n, err := strconv.ParseUint(h[:15], 16, 64)
+	if err != nil {
+		return err
+	}
+	c.SettlementBasis = true
+	c.Terms.Version = strconv.FormatUint(n+(1<<60)+1, 10)
+	c.View.Version = c.Terms.Version
+	return nil
+}
+
 // Rebuild from the archived rules, never the live tariff tables. Checking the
 // stored card against its own version also catches a relabelled mark or fee.
 func intactRevisionCard(c dailyCard) bool {
@@ -17,8 +36,13 @@ func intactRevisionCard(c dailyCard) bool {
 		return false
 	}
 	rebuilt, err := newDailyCard(c.Snapshot, c.View.FillPrice, t.TickCoefficient, t.TickScale, t.Opening)
-	return err == nil && rebuilt.mark(c.View.Mark, c.View.PriceRevision) == nil &&
-		rebuilt.Terms == t && rebuilt.View == c.View
+	if err != nil || rebuilt.mark(c.View.Mark, c.View.PriceRevision) != nil {
+		return false
+	}
+	if c.SettlementBasis && rebuilt.bindSettlementBasis() != nil {
+		return false
+	}
+	return rebuilt.Terms == t && rebuilt.View == c.View
 }
 
 // The simulator seals one segment on the first day. Every subsequent day
