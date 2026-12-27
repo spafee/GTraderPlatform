@@ -114,7 +114,10 @@ static void exercise(const std::filesystem::path& root) {
 // The recorder thread is parked in sync. Bind has left the two-row queue.
 // Reserve and Submit fit exactly. Working overflows, yet the owner must
 // still receive the original report, process an authorized cancel and fill.
-static void pressure(const std::filesystem::path& root,bool fail_sync) {
+enum class Pressure { Incoming, WriterFailed, Reserve, Submit, Amend, Protected };
+static void pressure(const std::filesystem::path& root,Pressure mode) {
+  const bool fail_sync=mode==Pressure::WriterFailed;
+  std::filesystem::create_directories(root);
   struct Gate {
     std::binary_semaphore entered{0},resume{0};
     bool paused{},fail{};
@@ -139,8 +142,17 @@ static void pressure(const std::filesystem::path& root,bool fail_sync) {
   c.partitions.push_back(p);
   MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
   gtrader::runtime::ReplayManifestV1 m{c.group,CounterCodecV1::domain,1,1,1,1,1,0,false};
-  auto log=std::make_shared<CounterJournalV1>(m,fail_sync ? 64 : 2,root/"blocked",
-      gtrader::runtime::JournalCommitIoV1{&gate,nullptr,Gate::sync});
+  const U capacity=mode==Pressure::Protected ? 7 : fail_sync ? 64 : mode==Pressure::Amend ? 4 : 2;
+  const U reserve=mode==Pressure::Protected ? 5 : 0;
+  if (reserve) {
+    for (U invalid:{capacity,UINT64_MAX}) {
+      CounterJournalV1 bad(m,capacity,root/"invalid",{},invalid);
+      assert(bad.failed() && !bad.writable() && !bad.can_admit() && !bad.can_checkpoint(1));
+    }
+    assert(!std::filesystem::exists(root/"invalid"));
+  }
+  auto log=std::make_shared<CounterJournalV1>(m,capacity,root/"blocked",
+      gtrader::runtime::JournalCommitIoV1{&gate,nullptr,Gate::sync},reserve);
   Routes::Route route{b,4,8};
   auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
                            root/"owner",{&route,1},1,log);
@@ -153,13 +165,39 @@ static void pressure(const std::filesystem::path& root,bool fail_sync) {
     Ticket t{},blocked{};
     assert(quote(*a,1,105,t)==Step::Reserved);
     assert(a->submit(t,Id("000001"),106)==Step::Submitted && !group->evidence_lost());
-    if (fail_sync) {
-      // The spare 62 slots must not mask a failed asynchronous writer.
-      gate.resume.release();
-      const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-      while (!log->failed() && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
-      assert(log->failed() && !log->cut().first_loss && group->evidence_lost());
+    // A duplicate has no new row, even while the queue is full.
+    assert(a->submit(t,Id("000002"),106)==Step::Replay);
+    assert(log->cut().attempted==3 && !log->cut().first_loss);
+  }
+  if (mode==Pressure::Protected) {
+    // Seven slots with the writer still in the first sync. The two
+    // commands already queued must leave room for actual inbound work.
+    {
+      gtrader::runtime::HotPathIoScopeV1 hot;
+      assert(quote(*a,2,107,blocked)==Step::Observed && !blocked.order);
+      assert(!log->can_admit() && !log->can_checkpoint(2) && log->writable());
+      assert(log->cut().attempted==3 && !group->evidence_lost());
+      assert(a->order(11,F::order("000001","1001",State::Working,0),108)==Outcome::Applied);
+      assert(a->cancel(t,802,109)==Step::CancelRequested);
+      assert(a->trade(11,F::trade("000001","1001","000001",1),110)==Outcome::Applied);
+      assert(group->owner().exposure(10)->held==3 && group->owner().position(10,7,99)==1);
+      assert(log->cut().attempted==8 && !log->cut().first_loss && !group->evidence_lost());
     }
+    drain(8);
+    assert(log->can_checkpoint(2) && !log->can_checkpoint(3) && log->can_admit());
+    const auto result=log->finish();
+    assert(result.seal && result.seal->cut.attempted==8 && !group->evidence_lost());
+    return;
+  }
+  if (fail_sync) {
+    // The spare 62 slots must not mask a failed asynchronous writer.
+    gate.resume.release();
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (!log->failed() && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
+    assert(log->failed() && !log->cut().first_loss && group->evidence_lost());
+  }
+  {
+    gtrader::runtime::HotPathIoScopeV1 hot;
     assert(a->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
     assert(group->evidence_lost() && log->cut().first_loss==(fail_sync ? 0U : 4U));
     assert(quote(*a,2,109,blocked)==Step::Observed && !blocked.order);
@@ -359,7 +397,11 @@ int main() {
   shared_ibkr(std::filesystem::path(tmp)/"ibkr");
   exercise(tmp);
   contracts(tmp);
-  pressure(tmp,false);
+  pressure(tmp,Pressure::Incoming);
+  pressure(std::filesystem::path(tmp)/"protected",Pressure::Protected);
+  pressure(std::filesystem::path(tmp)/"full-amend",Pressure::Amend);
+  pressure(std::filesystem::path(tmp)/"full-reserve",Pressure::Reserve);
+  pressure(std::filesystem::path(tmp)/"full-submit",Pressure::Submit);
   auto full=std::filesystem::path(tmp)/"sync-failed";
   assert(std::filesystem::create_directory(full));
   pressure(full,true);
