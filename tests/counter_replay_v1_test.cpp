@@ -625,6 +625,12 @@ void checkpoint(const char* self) {
     assert(!shared.admit(plan));
   }
   {
+    // No scratch copy may be created, overwritten or unlinked. A foreign
+    // entry in the old scratch namespace is not part of the snapshot.
+    const auto sentinel=dir/"prefix-12";
+    std::ofstream(sentinel)<<"unrelated";
+    const auto held=rt::verified_file_cut_v1(sentinel);
+    assert(held);
     CounterSnapshotV1 service(journal,native,budget,file,dir);
     for (U n:{base-2,base,base+2}) {
       assert(service.request(n) && !service.request(n));
@@ -633,7 +639,7 @@ void checkpoint(const char* self) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       assert(service.completed()==n);
     }
-    assert(!std::filesystem::exists(dir/"image-10"));
+    assert(!std::filesystem::exists(dir/"image-10") && rt::verified_file_cut_v1(sentinel)==held);
     std::filesystem::resize_file(dir/"image-14",1);
     const auto good=service.finalize(seal,dir/"safe",dir/"remaining");
     assert(good && good->ordinal==base && service.images()==3);
@@ -648,6 +654,38 @@ void checkpoint(const char* self) {
     auto wrong=seal;
     ++wrong.file.crc32;
     assert(!service.finalize(wrong,dir/"wrong",dir/"bad-tail"));
+  }
+  {
+    // All pins (including the byte length and CRC) can match the final
+    // source. A worker image is still not a public recovery receipt.
+    const auto complete=dir/"complete";
+    assert(std::filesystem::create_directory(complete));
+    CounterSnapshotV1 service(journal,native,budget,file,complete);
+    assert(service.request(through));
+    assert(!service.finalize(seal,complete/"safe",complete/"tail") && service.completed()==through);
+    const auto interim=complete/("image-"+std::to_string(through));
+    const Checkpoint::Receipt speculative{through,rt::verified_file_cut_v1(interim).value()};
+    assert(!Checkpoint::recover(file,native,seal,budget,interim,&speculative).complete);
+  }
+  {
+    // The seen extent may exceed the requested cut. A shorter, internally
+    // consistent seal must not turn that observation into a successful rewind.
+    const auto shrink=dir/"shrink",source=shrink/"native";
+    assert(std::filesystem::create_directory(shrink));
+    CounterJournalV1 log(native,64,source);
+    for (U i=0;i<through;++i) assert(log.append(rows[i].input,rows[i].expected,rows[i].owner_ns));
+    auto earlier=log.finish().seal.value();
+    CounterSnapshotV1 service(log,native,budget,source,shrink);
+    assert(service.request(base));
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (service.completed()!=base && std::chrono::steady_clock::now()<deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(service.completed()==base);
+    earlier.cut.attempted=base+2;
+    std::filesystem::resize_file(source,earlier.file.length/through*earlier.cut.attempted);
+    earlier.file=rt::verified_file_cut_v1(source).value();
+    assert(!service.finalize(earlier,shrink/"safe",shrink/"tail"));
+    assert(!std::filesystem::exists(shrink/"safe") && !std::filesystem::exists(shrink/"tail"));
   }
   assert(full.peak_entries && full.peak_orders);
   auto bounded=budget;
