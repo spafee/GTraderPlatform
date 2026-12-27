@@ -213,7 +213,211 @@ static void disconnected_restart() {
          (*final)[1].value=="two" && (*final)[2].value=="three");
 }
 
+// A same-value write or delete/recreate must not preserve an authority grant.
+// Injecting immediately before the transaction also exercises the atomic check.
+class RewriteBeforeTxn final : public QuorumTxnTransportV1 {
+  InMemoryQuorumTxnStoreV1& store_;
+  std::string state_key_,value_,trigger_;
+public:
+  explicit RewriteBeforeTxn(InMemoryQuorumTxnStoreV1& store):store_(store) {}
+  void arm(std::string state_key,std::string value,std::string trigger) {
+    state_key_=std::move(state_key); value_=std::move(value);
+    trigger_=std::move(trigger);
+  }
+  std::optional<QuorumTxnReplyV1> transact(
+      const QuorumTxnRequestV1& request) override {
+    if (!trigger_.empty() && !request.success.empty() &&
+        request.success[0].kind==QuorumTxnOpV1::Kind::Put &&
+        request.success[0].key.find(trigger_)!=std::string::npos) {
+      trigger_.clear();
+      const QuorumTxnRequestV1 rewrite{{},
+          {{QuorumTxnOpV1::Kind::Put,state_key_,value_}},{}};
+      const auto changed=store_.transact(rewrite);
+      assert(changed && changed->succeeded);
+    }
+    return store_.transact(request);
+  }
+  std::optional<QuorumRangeReplyV1> range(
+      const QuorumRangeRequestV1& request) override {
+    return store_.range(request);
+  }
+};
+
+class SwitchableStore final : public QuorumTxnTransportV1 {
+public:
+  InMemoryQuorumTxnStoreV1* store;
+  InMemoryQuorumTxnStoreV1* before_lookup{};
+  InMemoryQuorumTxnStoreV1* before_grant{};
+  explicit SwitchableStore(InMemoryQuorumTxnStoreV1& s):store(&s) {}
+  std::optional<QuorumTxnReplyV1> transact(
+      const QuorumTxnRequestV1& request) override {
+    if (before_lookup && request.compares.empty() &&
+        request.success.size()==4 &&
+        request.success[2].key.find("/grant/")!=std::string::npos) {
+      store=before_lookup;
+      before_lookup=nullptr;
+    }
+    if (before_grant && !request.failure.empty() &&
+        !request.success.empty() &&
+        request.success[0].kind==QuorumTxnOpV1::Kind::Put &&
+        request.success[0].key.ends_with("/receiver")) {
+      store=before_grant;
+      before_grant=nullptr;
+    }
+    return store->transact(request);
+  }
+  std::optional<QuorumRangeReplyV1> range(
+      const QuorumRangeRequestV1& request) override {
+    return store->range(request);
+  }
+};
+
+static void observed_grants_do_not_roll_back() {
+  using R=SimulatedFenceSubmitV1;
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  InMemoryQuorumTxnStoreV1 live(5012),rollback(5012);
+  SwitchableStore transport(live);
+  SimulatedQuorumFenceV1 first(transport,scope,"observed",5012,1001);
+  assert(first.initialize());
+  const auto receiver=first.grant_receiver(0,111,1);
+  const auto old_writer=first.grant_writer(0,222,2);
+  assert(receiver && old_writer && first.effect_snapshot());
+  const auto identity=first.identity();
+  assert(identity);
+  SimulatedQuorumFenceV1 second(live,*identity);
+  assert(second.recover());
+  const auto new_writer=second.grant_writer(1,333,3);
+  assert(new_writer);
+  assert(first.submit(*receiver,*new_writer,4,"new")==R::Applied);
+  assert(first.identity() && first.identity()->highest_writer_term==2);
+
+  SimulatedQuorumFenceV1 old(rollback,scope,"observed",5012,1001);
+  assert(old.initialize());
+  assert(old.grant_receiver(0,111,1));
+  assert(old.grant_writer(0,222,2));
+  for (int i=0;i<10;++i) {
+    const QuorumTxnRequestV1 bump{{},
+        {{QuorumTxnOpV1::Kind::Put,"/unrelated",std::to_string(i)}},{}};
+    assert(rollback.transact(bump)->succeeded);
+  }
+  transport.store=&rollback;
+  assert(first.submit(*receiver,*old_writer,5,"stale")==R::Fenced);
+  transport.store=&live;
+  transport.before_lookup=&rollback;
+  assert(!first.grant_writer(0,222,2));
+  assert(!first.identity());
+}
+
+static void immutable_results_do_not_replay_after_rewrite() {
+  using R=SimulatedFenceSubmitV1;
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  const std::string prefix="/gtrader/simulated-quorum/v1/receipts/71/72/73/";
+  for (const bool effect:{false,true}) {
+    InMemoryQuorumTxnStoreV1 store(5013);
+    SimulatedQuorumFenceV1 actor(store,scope,"receipts",5013,1002);
+    assert(actor.initialize());
+    const auto receiver=actor.grant_receiver(0,111,1);
+    const auto writer=actor.grant_writer(0,222,2);
+    assert(receiver && writer && actor.effect_snapshot());
+    assert(actor.submit(*receiver,*writer,3,"original")==R::Applied);
+    const auto key=prefix+(effect ? "effect/3" : "grant/receiver/1");
+    auto end=key; end.push_back('\0');
+    const auto original=store.range({key,end,0,1});
+    assert(original && original->records.size()==1);
+    const QuorumTxnRequestV1 rewrite{{},
+        {{QuorumTxnOpV1::Kind::Put,key,original->records[0].value}},{}};
+    assert(store.transact(rewrite)->succeeded);
+    if (effect)
+      assert(actor.submit(*receiver,*writer,3,"original")==R::Unavailable);
+    else
+      assert(!actor.grant_receiver(0,111,1));
+    assert(!actor.identity());
+  }
+}
+
+static void grant_responses_retain_both_terms() {
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  for (const bool lookup:{false,true}) {
+    InMemoryQuorumTxnStoreV1 initial(5014),advanced(5014);
+    SimulatedQuorumFenceV1 seed(advanced,scope,"responses",5014,1003);
+    assert(seed.initialize());
+    assert(seed.grant_receiver(0,111,1));
+    assert(seed.grant_writer(0,222,2));
+    assert(seed.grant_writer(1,333,3));
+    SwitchableStore transport(initial);
+    std::optional<SimulatedQuorumIdentityV1> saved;
+    SimulatedQuorumFenceV1 actor(transport,scope,"responses",5014,1003,
+        [&](const auto& value) { saved=value; return true; });
+    assert(actor.initialize());
+    assert(actor.grant_receiver(0,111,1));
+    assert(actor.grant_writer(0,222,2));
+    if (lookup) {
+      transport.before_lookup=&advanced;
+      assert(actor.grant_receiver(0,111,1));
+    } else {
+      transport.before_grant=&advanced;
+      assert(!actor.grant_receiver(1,444,4));
+    }
+    assert(saved && saved->highest_writer_term==2);
+    assert(actor.identity() && actor.identity()->highest_writer_term==2);
+  }
+}
+
+static void authority_lineage() {
+  using R=SimulatedFenceSubmitV1;
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  const std::string prefix="/gtrader/simulated-quorum/v1/lineage/71/72/73/";
+  for (const std::string state:{"receiver","writer","genesis"}) {
+    for (const bool recreate:{false,true}) {
+      InMemoryQuorumTxnStoreV1 store(5010);
+      SimulatedQuorumFenceV1 actor(store,scope,"lineage",5010,1000);
+      assert(actor.initialize());
+      const auto receiver=actor.grant_receiver(0,111,1);
+      const auto writer=actor.grant_writer(0,222,2);
+      assert(receiver && writer && actor.effect_snapshot());
+      const auto state_key=prefix+state;
+      auto end=state_key; end.push_back('\0');
+      const auto original=store.range({state_key,end,0,1});
+      assert(original && original->records.size()==1);
+      const auto value=original->records[0].value;
+      if (recreate) assert(store.erase_for_test(state_key));
+      const QuorumTxnRequestV1 rewrite{{},
+          {{QuorumTxnOpV1::Kind::Put,state_key,value}},{}};
+      assert(store.transact(rewrite)->succeeded);
+      assert(actor.submit(*receiver,*writer,3,"must-not-apply")==R::Unavailable);
+      assert(!actor.identity());
+    }
+  }
+  for (const std::string state:{"receiver","writer","genesis"}) {
+    for (const bool effect:{false,true}) {
+      InMemoryQuorumTxnStoreV1 store(5011);
+      RewriteBeforeTxn transport(store);
+      SimulatedQuorumFenceV1 actor(transport,scope,"lineage",5011,1000);
+      assert(actor.initialize());
+      const auto receiver=actor.grant_receiver(0,111,1);
+      const auto writer=actor.grant_writer(0,222,2);
+      assert(receiver && writer && actor.effect_snapshot());
+      const auto state_key=prefix+state;
+      auto end=state_key; end.push_back('\0');
+      const auto original=store.range({state_key,end,0,1});
+      assert(original && original->records.size()==1);
+      transport.arm(state_key,original->records[0].value,
+                    effect ? "/effect/" : "/receiver");
+      if (effect) assert(actor.submit(*receiver,*writer,3,"must-not-apply")==R::Unavailable);
+      else assert(!actor.grant_receiver(1,333,4));
+      assert(!actor.identity());
+      auto effect_end=prefix+"effect0";
+      const auto effects=store.range({prefix+"effect/",effect_end,0,10});
+      assert(effects && effects->records.empty());
+    }
+  }
+}
+
 int main() {
+  authority_lineage();
+  observed_grants_do_not_roll_back();
+  immutable_results_do_not_replay_after_rewrite();
+  grant_responses_retain_both_terms();
   disconnected_restart();
   const SimulatedFenceScopeV1 scope{71,72,73};
   InMemoryQuorumTxnStoreV1 store(5001);
