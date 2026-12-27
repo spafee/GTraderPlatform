@@ -149,6 +149,25 @@ void checksums() {
   }
 }
 
+// Compare against an independently formatted wire image, including the
+// last legal character of the frame and the transition to extension tags.
+void tag_widths() {
+  Frame f;
+  for (unsigned tag:{1U,7U,11U,49U,99U,100U,101U,207U,262U,272U,999U,
+                     1000U,9001U,10000U,4294967295U}) {
+    const auto digits=std::to_string(tag);
+    const auto tail=digits+"=x|";
+    const std::string fill(max_bytes-33-tail.size(),'p');
+    assert(f.start("D") && f.add(58,fill) && f.add(tag,"x") && f.finish());
+    const auto expected=packet("35=D|58="+fill+"|"+tail);
+    assert(expected.size()==max_bytes && f.view()==expected);
+    const View v(f.view());
+    assert(v.valid() && v.at(4).tag==tag && v.get(tag)=="x");
+    assert(f.start("D") && f.add(58,fill+"q") && !f.add(tag,"x"));
+    assert(!f.finish() && f.view().empty());
+  }
+}
+
 void limits() {
   Frame f;
   std::string value(max_bytes-33,'x');
@@ -179,5 +198,6 @@ int main() {
   duplicate_tags();
   bad_fields();
   checksums();
+  tag_widths();
   limits();
 }

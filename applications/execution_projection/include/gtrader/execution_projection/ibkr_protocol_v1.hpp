@@ -211,6 +211,10 @@ public:
     return true;
   }
   bool amend(const Binding& b,const AmendCommand& c) {
+    return amend_if(b,c,[]{return true;});
+  }
+  template<class Commit>
+  bool amend_if(const Binding& b,const AmendCommand& c,Commit commit) {
     amendment={};
     const auto& o=c.current;
     const int id=number(o.reference);
@@ -220,7 +224,7 @@ public:
         identifier(number<std::int64_t>(o.system))!=o.system ||
         o.lots>INT32_MAX || c.lots>INT32_MAX) return false;
     const double px=decimal(b.reference.instrument.price_tick)*c.limit_ticks;
-    if (ticks(b,px)!=c.limit_ticks) return false;
+    if (ticks(b,px)!=c.limit_ticks || !commit()) return false;
     // Same client and same orderId. Do not allocate or advance nextValidId.
     amendment={session_.contract,b.investor,o.reference,Id(o.side==Side::Buy ? "BUY" : "SELL"),
                Id("LMT"),Id("DAY"),session_.client_id,id,c.lots,px};

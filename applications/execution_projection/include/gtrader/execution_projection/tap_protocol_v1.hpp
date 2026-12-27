@@ -306,6 +306,10 @@ public:
     return true;
   }
   bool amend(const Binding& b,const AmendCommand& c) {
+    return amend_if(b,c,[]{return true;});
+  }
+  template<class Commit>
+  bool amend_if(const Binding& b,const AmendCommand& c,Commit commit) {
     amendment={};
     outgoing_action={};
     const auto& o=c.current;
@@ -316,6 +320,7 @@ public:
         !terms(b,change.ReqData,o.reference,o.side,o.offset,c.lots,c.limit_ticks) ||
         ticks(b,change.ReqData.OrderPrice)!=c.limit_ticks) return false;
     change.ServerFlag=o.server;
+    if (!commit()) return false;
     amendment=change;
     return true;
   }

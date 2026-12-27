@@ -78,6 +78,13 @@ void encoding() {
   refuse([](auto& c){c.limit_ticks=0;});
   refuse([](auto& c){c.limit_ticks=1'000'000'001;});
   refuse([](auto& c){c.lots=4; c.limit_ticks=100;});
+  U attempts=0;
+  assert(!p.amend_if(b,first,[&] {
+    ++attempts;
+    assert(p.outbound()==previous);
+    return false;
+  }));
+  assert(attempts==1 && p.outbound()==previous);
   assert(p.amend(b,first));
   fix::View v(p.outbound());
   assert(v.valid() && v.get(35)=="G" && v.get(34)=="2" && v.get(41)=="000001" &&

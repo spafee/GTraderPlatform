@@ -177,13 +177,19 @@ private:
     outgoing.message(field,m);
     return !outgoing.data().empty();
   }
-  bool order_request(unsigned field,const CqgMessage& operation) {
+  bool prepare_request(unsigned field,const CqgMessage& operation,CqgMessage& next) const {
     if (order_sequence_==UINT32_MAX) return false;
     CqgMessage r;
-    r.number(1,++order_sequence_);
+    r.number(1,order_sequence_+1);
     r.message(field,operation);
     r.number(23,1); // is_automated
-    return publish(3,r);
+    next.message(3,r);
+    return !next.data().empty();
+  }
+  bool order_request(unsigned field,const CqgMessage& operation) {
+    if (!prepare_request(field,operation,outgoing)) return false;
+    ++order_sequence_;
+    return true;
   }
 public:
   bool login(const Binding& b,const Login& l) {
@@ -271,6 +277,10 @@ public:
     return order_request(2,place);
   }
   bool amend(const Binding& b,const AmendCommand& c) {
+    return amend_if(b,c,[]{return true;});
+  }
+  template<class Commit>
+  bool amend_if(const Binding& b,const AmendCommand& c,Commit commit) {
     outgoing={};
     const auto& o=c.current;
     const auto& current=o.native_system ? o.native_system : o.system;
@@ -295,7 +305,11 @@ public:
       quantity.positive_signed(1,c.lots);
       change.message(23,quantity);
     }
-    return order_request(3,change);
+    CqgMessage next;
+    if (!prepare_request(3,change,next) || !commit()) return false;
+    ++order_sequence_;
+    outgoing=next;
+    return true;
   }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
     outgoing={};

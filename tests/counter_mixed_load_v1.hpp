@@ -5,15 +5,52 @@ struct MixedLoad {
   using Ticket=std::unique_ptr<Routes::Retirement>;
   const U segments;
   const bool joint;
-  struct SlowArchive {
-    std::atomic<U> stalls{};
-    static int sync(void* p,int fd) noexcept {
-      auto& self=*static_cast<SlowArchive*>(p);
-      if (!self.stalls.load()) {
+  // One writer per slot. The report is destroyed after all sources, writers
+  // and futures, even when the timed driver rejects a switch. No transaction
+  // accesses these counters. Null write hooks preserve the original batches.
+  struct SyncTime {
+    U calls{},failed{},total{},peak{},peak_start{},stalls{};
+    bool delay{};
+    static int sync(void* context,int fd) noexcept {
+      auto& self=*static_cast<SyncTime*>(context);
+      if (self.delay && !self.calls) {
         ++self.stalls;
         std::this_thread::sleep_for(20ms);
       }
-      return ::fsync(fd);
+      const auto start=elapsed_ns();
+      const int result=::fsync(fd);
+      const int saved=errno;
+      const auto ns=elapsed_ns()-start;
+      ++self.calls;
+      self.failed+=result!=0;
+      self.total+=ns;
+      if (self.calls==1 || ns>self.peak) {
+        self.peak=ns;
+        self.peak_start=start;
+      }
+      errno=saved;
+      return result;
+    }
+    runtime::JournalCommitIoV1 io() { return {this,nullptr,sync}; }
+    void print(const char* stream,U term) const {
+      if (!calls) return;
+      std::cout<<"archive_sync="<<stream<<" term="<<term<<" calls="<<calls
+               <<" stalls="<<stalls<<" failed="<<failed<<" total_ns="<<total
+               <<" peak_start_ns="<<peak_start<<" peak_ns="<<peak<<'\n';
+    }
+  };
+  struct SyncReport {
+    struct Segment { SyncTime primary,local,origin; };
+    std::vector<Segment> segment;
+    SyncTime native;
+    explicit SyncReport(U n):segment(n) {}
+    ~SyncReport() {
+      native.print("native",0);
+      for (U i=0;i<segment.size();++i) {
+        segment[i].primary.print("primary",i+1);
+        segment[i].local.print("local",i+1);
+        segment[i].origin.print("origin",i+1);
+      }
     }
   };
   Scenario scene;
@@ -116,27 +153,65 @@ struct MixedLoad {
     for (const auto& p:first.partitions) result.push_back({p.reference.instrument,99});
     return result;
   }
+  // One row per closed segment. Read only after both futures have joined.
+  struct Turnover {
+    U closed{},started{},prepared{},published{},released{};
+    U successor_start{},staged{},barrier{};
+    bool ready_at_barrier{};
+    void print(U term) const {
+      std::cout<<"settlement_term="<<term<<" queue_ns="<<started-closed
+               <<" background_ns="<<prepared-started
+               <<" publish_wait_ns="<<published-prepared
+               <<" cleanup_ns="<<released-published
+               <<" ready_at_barrier="<<ready_at_barrier<<" successor_ns="<<staged-successor_start
+               <<" stage_margin_ns="<<std::int64_t(barrier)-std::int64_t(staged)
+               <<" turnover_ns="<<released-closed<<'\n';
+    }
+  };
   using Audit=api::CounterAuditV1;
   std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
-                             Audit::Archive* saved=nullptr) const {
+                             Audit::Archive* saved=nullptr,
+                             std::atomic<const char*>* phase=nullptr,
+                             SyncReport::Segment* timing=nullptr) const {
+    const auto mark=[&](const char* label) {
+      if (phase) phase->store(label,std::memory_order_relaxed);
+    };
+    mark("drain");
     require(std::filesystem::create_directory(dir),"settlement directory");
     const auto begun=elapsed_ns();
-    const auto tip=source.progress().published;
+    const auto initial=source.progress();
+    const auto tip=initial.published;
+    require(tip && initial.attempt && initial.local.confirmed<=tip,"primary cursor");
     const auto deadline=Clock::now()+60s;
-    while (source.progress().local.confirmed<tip) {
-      require(Clock::now()<deadline,"writer timeout");
+    for (;;) {
+      const auto current=source.progress();
+      using State=runtime::AsyncArchiveWorkerV1::State;
+      require(current.attempt==initial.attempt && current.published==tip &&
+              current.local.state!=State::Failed && current.local.confirmed<=tip,"primary changed");
+      if (current.local.confirmed==tip) break;
+      require(current.local.state!=State::Drained && Clock::now()<deadline,"writer timeout");
       std::this_thread::sleep_for(1ms);
     }
     const auto drained=elapsed_ns();
-    auto copy=source.copy(dir/"copy");
+    mark("copy");
+    auto copy=source.copy(dir/"copy",timing ? timing->local.io() : runtime::JournalCommitIoV1{});
     require(copy && copy->cut.attempted==tip,"copy seal");
     const auto copied=elapsed_ns();
-    auto independent=std::async(std::launch::async,[&]{return source.copy(dir/"origin");});
+    U origin_ns=0;
+    auto independent=std::async(std::launch::async,[&] {
+      const auto start=elapsed_ns();
+      auto result=source.copy(dir/"origin",timing ? timing->origin.io() : runtime::JournalCommitIoV1{});
+      origin_ns=elapsed_ns()-start;
+      return result;
+    });
+    mark("verify");
     const auto& pool=resources.readers();
     auto replay=source.verify(dir/"copy",*copy,tip,pool);
     require(bool(replay),"verify asynchronous archive");
-    replay->advance(UINT64_MAX);
+    // Source::verify already advances to the complete published prefix.
     require(replay->complete() && !replay->difference(),"segment replay");
+    const auto replayed=elapsed_ns();
+    mark("evidence");
     std::vector<R::AccountCut> accounts;
     std::vector<R::PositionCut> positions;
     std::vector<R::OrderCut> orders;
@@ -157,9 +232,12 @@ struct MixedLoad {
       positions.push_back({s.account_id,s.venue_id,s.instrument_id,std::int64_t(n)});
       orders.insert(orders.end(),peer.orders.begin(),peer.orders.end());
     }
+    const auto collected=elapsed_ns();
+    mark("origin_wait");
     auto origin=independent.get();
     const auto compared=elapsed_ns();
     require(origin && origin->cut.attempted==tip,"independent seal");
+    mark("compare");
     R::Reconciliation proof{*origin,c.group.generation,c.partitions.front().scope.trading_day,
                             accounts,positions,orders,evidence};
     const U budget=scene.count()*4096;
@@ -170,17 +248,28 @@ struct MixedLoad {
       return live && live->progress().published==tip ? origin : std::nullopt;
     },pool,budget);
     require(bool(item),"independent settlement comparison");
+    const auto reconciled=elapsed_ns();
+    mark("receipt");
     Sink sink(dir,budget);
     (void)item->submit_once(sink,dir);
     require(item->resolve(sink)==D::Status::Confirmed,"settlement confirmation");
+    const auto resolved=elapsed_ns();
+    mark("ledger");
     require(gtrader::test::verify_counter_daily_v1(*item->projection(),c,scene.rounds*lots,
                                                     funds),
             "per-market daily ledger");
+    const auto finished=elapsed_ns();
     if (saved) *saved={dir/"copy",*copy,tip};
     else std::cout<<"settlement_generation="<<c.group.generation<<" rows="<<tip
+                  <<" pending_rows="<<tip-initial.local.confirmed
                   <<" drain_ns="<<drained-begun<<" copy_ns="<<copied-drained
                   <<" replay_and_origin_ns="<<compared-copied
-                  <<" reconciliation_ns="<<elapsed_ns()-compared<<std::endl;
+                  <<" reconciliation_ns="<<finished-compared
+                  <<" launch_verify_replay_ns="<<replayed-copied
+                  <<" evidence_ns="<<collected-replayed<<" origin_wait_ns="<<compared-collected
+                  <<" compare_ns="<<reconciled-compared<<" receipt_ns="<<resolved-reconciled
+                  <<" ledger_ns="<<finished-resolved<<" total_ns="<<finished-begun
+                  <<" origin_parallel_ns="<<origin_ns<<std::endl;
     return item;
   }
   template<class F>
@@ -222,10 +311,10 @@ struct MixedLoad {
       if (id%4==2) {
         using Peer=api::NativeAmendLoadV1<F>;
         api::Amend change{ticket,700000+id,1,lots,99,Fixture::reference(id)};
-        require(g.amend(change,t+4)==api::AmendResult::Requested &&
-                Peer::received(g,change,id,segments*scene.rounds) &&
-                Peer::accept(g,change,id,lane.connection,t+5) &&
-                Peer::fill(g,change,id,lane.connection,t+6),"mixed price change");
+        require(g.amend(change,t+4)==api::AmendResult::Requested,"mixed amend request");
+        require(Peer::received(g,change,id,segments*scene.rounds),"mixed amend receive");
+        require(Peer::accept(g,change,id,lane.connection,t+5),"mixed amend acknowledgement");
+        require(Peer::fill(g,change,id,lane.connection,t+6),"mixed amend fill");
         ++amended;
         peer.match(p,term,q,ticket.order,t,false);
         return;
@@ -495,6 +584,10 @@ struct MixedLoad {
     // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
     const U journal_capacity=full || joint ? 65536 : 16384;
+    const U window=(joint?256:2)*route_count;
+    // Per live order, allow four pairs (working, partial, cancel report,
+    // fill), one protective cancel request and one duplicate notice.
+    const U inflight_rows=10*window;
     using Check=api::CounterCheckpointV1;
     const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
     api::CounterResourcesV1::Plan budget{3,first.memory_budget_bytes,journal_capacity,
@@ -502,19 +595,21 @@ struct MixedLoad {
     const auto lease=resources.admit(budget);
     require(bool(lease),"shared process admission");
     std::cout<<"reserved_bytes="<<lease.memory_bytes<<" archive_budget="<<lease.disk_bytes
-             <<" reader_credit="<<resources.readers().available()<<std::endl;
-    SlowArchive slow;
-    runtime::JournalCommitIoV1 io{};
-    if (joint) io={&slow,nullptr,SlowArchive::sync};
-    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io);
+             <<" native_inflight_rows="<<inflight_rows<<" reader_credit="<<resources.readers().available()<<std::endl;
+    SyncReport syncs(segments);
+    syncs.native.delay=joint;
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",syncs.native.io(),inflight_rows);
     U peak_native_gap=0;
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,log);
+        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,log,syncs.segment.front().primary.io());
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
     Config current=first;
+    std::vector<Turnover> times(segments-1);
+    // Workers never consult the owner or emit diagnostics on the hot path.
+    std::atomic<const char*> phase{"idle"};
     std::future<Ticket> settlement;
     std::future<void> cleanup;
     using Prepared=std::pair<std::unique_ptr<Routes::Prepared>,Peers>;
@@ -537,23 +632,35 @@ struct MixedLoad {
         previous={};
         require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
                 "exactly one retirement");
+        times.at(confirmed).published=elapsed_ns();
         ++confirmed;
         if (confirmed+1<segments)
           require(snapshots.request(log->cut().attempted),"checkpoint request");
-        cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
+        cleanup=std::async(std::launch::async,[old=std::move(ticket),&row=times.at(confirmed-1)]() mutable {
+          old.reset();
+          row.released=elapsed_ns();
+        });
       }
       if (!waiting || settlement.valid()) return;
       const auto generation=waiting->config.group.generation;
       auto ticket=group->capture_retirement(generation);
       require(ticket && !group->publish_retirement(*ticket),"unconfirmed retirement");
       previous=std::move(waiting->pin);
+      phase="starting";
       settlement=std::async(std::launch::async,[&,cut=std::move(*waiting),
           source=group->owner().source(generation).value(),ticket=std::move(ticket)]() mutable {
+        auto& row=times.at(cut.term-1);
+        row.started=elapsed_ns();
         const auto dir=path/("cut"+std::to_string(cut.term));
-        auto item=receipt(source,cut.config,std::move(cut.peers),dir);
+        auto item=receipt(source,cut.config,std::move(cut.peers),dir,nullptr,&phase,
+                          &syncs.segment.at(cut.term-1));
+        phase="prepare";
         require(ticket->prepare(*item,marks()),"confirmed settlement preparation");
+        phase="remove_files";
         std::filesystem::remove_all(dir/"copy");
         std::filesystem::remove_all(dir/"origin");
+        row.prepared=elapsed_ns();
+        phase="prepared";
         return std::move(ticket);
       });
       waiting.reset();
@@ -563,10 +670,12 @@ struct MixedLoad {
       const auto next=S::successor(current,scene.trading_day(term+1)).value();
       std::future<Prepared> ready;
       auto prepare_next=[&] { ready=std::async(std::launch::async,[&,next,n=term+1] {
+        auto& row=times.at(n-2);
+        row.successor_start=elapsed_ns();
         std::array<api::Offset,route_count> offsets;
         for (U i=0;i<route_count;++i) offsets[i]=offset(i,n);
         auto plan=group->prepare(next,{next.group,scene.trading_day(n),n,scene.start(n)},
-                              path/std::to_string(n),offsets);
+                              path/std::to_string(n),offsets,syncs.segment.at(n-1).primary.io());
         require(bool(plan),"background preparation");
         Workload types(false,false);
         Peers standby;
@@ -578,6 +687,7 @@ struct MixedLoad {
                     Fixture::vendor==api::Vendor::Ibkr),"stage adapter");
           },types.lanes[k]);
         }
+        row.staged=elapsed_ns();
         return Prepared{std::move(plan),std::move(standby)};
       }); };
       auto service=[&] {
@@ -607,7 +717,6 @@ struct MixedLoad {
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
       // Two or 256 live orders per route before the first response. Only
       // issue timestamps belong to the original command on the mirror.
-      const U window=(joint?256:2)*route_count;
       std::vector<api::Ticket> pending(window);
       U completed=0,now=0;
       auto complete=[&] {
@@ -617,6 +726,20 @@ struct MixedLoad {
           report(lane,original,term,k,pending[completed%window],now,(*peers)[k],current.partitions[k]);
         },w.lanes[k]);
         ++completed;
+      };
+      const auto failure=[&](U failed,bool reporting) {
+        // Only inspect the cold snapshot after unwinding the hot path.
+        const auto snapshot=group->owner().monitor(0,scene.count());
+        std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
+                 <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
+                 <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
+                 <<" native_capacity="<<journal_capacity;
+        gtrader::test::describe_counter_failure_v1(std::cerr,*log);
+        if (snapshot)
+          std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
+                   <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
+                   <<" failed_writers="<<snapshot->failed_writers;
+        std::cerr<<std::endl;
       };
       for (U i=0;i<scene.count();++i) {
         const U index=(term-1)*scene.count()+i,k=i%route_count;
@@ -636,9 +759,11 @@ struct MixedLoad {
           require(m && !m->failed_writers && !m->protecting,"mixed writer health");
           peak_lag=std::max(peak_lag,m->backlog);
           const auto observation=log->monitor();
+          const bool healthy=!log->failed() && !group->evidence_lost();
+          if (!observation || observation->fault || !healthy) failure(i,false);
           require(observation && !observation->fault,"owner archive exposure");
           peak_native_gap=std::max(peak_native_gap,observation->outstanding());
-          require(!log->failed() && !group->evidence_lost(),"native writer health");
+          require(healthy,"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
         bool reporting=false;
@@ -662,44 +787,61 @@ struct MixedLoad {
             complete();
           }
         } catch (...) {
-          // Only inspect the cold snapshot after unwinding the hot path.
-          const auto snapshot=group->owner().monitor(0,scene.count());
-          const auto failed=reporting ? completed : i;
-          std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
-                   <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
-                   <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
-                   <<" native_attempted="<<log->cut().attempted
-                   <<" native_confirmed="<<log->progress().confirmed;
-          if (snapshot)
-            std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
-                     <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
-                     <<" failed_writers="<<snapshot->failed_writers;
-          std::cerr<<std::endl;
+          failure(reporting ? completed : i,reporting);
           throw;
         }
       }
-      while (completed<scene.count()) {
-        runtime::HotPathIoScopeV1 hot;
-        now+=10;
-        complete();
+      try {
+        while (completed<scene.count()) {
+          runtime::HotPathIoScopeV1 hot;
+          now+=10;
+          complete();
+        }
+      } catch (...) {
+        failure(completed,true);
+        throw;
       }
       switching=elapsed_ns();
       placement.leave();
+      if (group->evidence_lost()) {
+        std::cerr<<"mixed_drain_failure segment="<<term<<" native_capacity="<<journal_capacity;
+        gtrader::test::describe_counter_failure_v1(std::cerr,*log);
+        std::cerr<<std::endl;
+        require(false,"native drain health");
+      }
       const auto state=group->owner().status(0);
       require(state && !state->denials && state->available_slots+state->active==scene.capacity(),"mixed capacity");
       // Untimed fixtures may run without a producer interval. The timed
       // driver never waits for storage: exhaustion fails the run.
+      if (term<segments) {
+        auto& row=times.at(term-1);
+        row.barrier=elapsed_ns();
+        row.ready_at_barrier=done(ready);
+        if (enforce && !row.ready_at_barrier) {
+          const bool settling=settlement.valid(),cleaning=cleanup.valid();
+          const bool settled=done(settlement),cleaned=done(cleanup);
+          std::cerr<<"credit_failure_term="<<term<<" retained="<<group->retained()
+                   <<" confirmed="<<confirmed<<" queued="<<bool(waiting)
+                   <<" settling="<<settling<<" settlement_ready="<<settled
+                   <<" phase="<<(settling ? phase.load() : "idle")
+                   <<" cleaning="<<cleaning<<" cleanup_ready="<<cleaned
+                   <<" successor_started="<<ready.valid()<<std::endl;
+          // Only read rows synchronized through get() or a successful wait.
+          const U complete=confirmed-U(cleaning && !cleaned);
+          for (U i=0;i<complete;++i) times.at(i).print(i+1);
+          require(false,ready.valid() ? "successor missed barrier" : "segment credits exhausted");
+        }
+      }
       while (!ready.valid() && term<segments) {
-        require(!enforce,"segment credits exhausted");
         service();
         if (!ready.valid()) std::this_thread::sleep_for(100us);
       }
       if (term<segments) {
-        require(!enforce || ready.wait_for(0s)==std::future_status::ready,"successor missed barrier");
         auto [prepared,standby]=ready.get();
         require(prepared && group->arm(*prepared) && group->advance(scene.start(term+1)),
                 "mixed switch");
         require(!waiting,"bounded settlement queue");
+        times.at(term-1).closed=elapsed_ns();
         waiting.emplace(Cut{current,term,std::move(*peers),leases.front()});
         leases={};
         peers.emplace(std::move(standby));
@@ -709,6 +851,16 @@ struct MixedLoad {
     while (waiting || settlement.valid() || cleanup.valid()) {
       service_cuts();
       std::this_thread::sleep_for(100us);
+    }
+    U released=0,term_number=0;
+    for (const auto& row:times) {
+      require(row.closed && row.closed<=row.started && row.started<=row.prepared &&
+              row.prepared<=row.published && row.published<=row.released &&
+              released<=row.published,"invalid settlement turnover");
+      require(row.successor_start && row.successor_start<=row.staged &&
+              row.staged<=row.closed && row.barrier<=row.closed,"invalid successor clock");
+      released=row.released;
+      row.print(++term_number);
     }
     const auto& owner=group->owner();
     for (U k=0;k<route_count;++k) {
@@ -746,7 +898,7 @@ struct MixedLoad {
         require(Clock::now()<deadline,"final drain");
         std::this_thread::sleep_for(1ms);
       }
-      auto copy=final.copy(path/"tail");
+      auto copy=final.copy(path/"tail",syncs.segment.back().local.io());
       const auto& pool=resources.readers();
       require(bool(copy),"final archive");
       auto replay=final.verify(path/"tail",*copy,tip,pool);
@@ -772,7 +924,7 @@ struct MixedLoad {
             monitor->exposure.verified==monitor->cut.attempted,"native monitor cutoff");
     require(!group->evidence_lost() && raw.seal &&
             raw.seal->cut.attempted==log->progress().verified,"native capture seal");
-    if (joint) require(slow.stalls==1 && peak_active>=1024 && peak_native_gap,
+    if (joint) require(syncs.native.stalls==1 && peak_active>=1024 && peak_native_gap,
                        "combined pressure coverage");
     const auto file=path/"checkpoint",tail=path/"sealed-tail";
     const auto started=elapsed_ns();

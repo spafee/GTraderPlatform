@@ -10,6 +10,8 @@
 #include <charconv>
 #include <cstdlib>
 #include <initializer_list>
+#include <type_traits>
+#include <variant>
 
 namespace gtrader::execution_projection::counter {
 
@@ -32,12 +34,15 @@ struct FixRouteFixture {
       Id("VENUE"),Id("CLIENT"),Id("A"),Id("A"),Id("XCME"),Id("ES"),Id("ESZ4"),{}};
   }
   static Text utc() noexcept { return "20241128-10:11:12.123"; }
-  static fix::Frame inbound(Text type,U sequence,std::initializer_list<fix::Field> fields) {
-    fix::Frame f;
+  static void inbound(fix::Frame& f,Text type,U sequence,std::initializer_list<fix::Field> fields) {
     if (!f.start(type) || !f.add(49,"VENUE") || !f.add(56,"CLIENT") ||
         !fix::add(f,34,sequence) || !f.add(52,utc())) std::abort();
     for (auto [tag,value]:fields) if (!f.add(tag,value)) std::abort();
     if (!f.finish()) std::abort();
+  }
+  static fix::Frame inbound(Text type,U sequence,std::initializer_list<fix::Field> fields) {
+    fix::Frame f;
+    inbound(f,type,sequence,fields);
     return f;
   }
   static fix::Frame report(const Protocol& p,Text ref,U seq,U cumulative,U cancel,
@@ -141,12 +146,18 @@ template<class F> struct RouteFixtureV1 {
     return rows && rows->size()==1 && std::get<Instrument>(rows->front()).tradable &&
            g.activate({b.scope,segment,conn,first_event,true,atomic_amend}) && g.subscribe();
   }
-  BusinessStepV1 depth(Bridge& g,Clock c,U evaluated,U now,Ticket& t) const {
+  // Storage is private to this route. Each quote is still fully encoded
+  // after B. The synchronous decoder borrows the bytes only for this call.
+  [[no_unique_address]] std::conditional_t<vendor==Vendor::Fix,fix::Frame,std::monostate> input{};
+  Text snapshot(U sequence) requires (vendor==Vendor::Fix) {
+    F::inbound(input,"W",sequence,{{262,"1"},{55,"ESZ4"},
+      {167,"FUT"},{207,"XCME"},{268,"2"},{269,"0"},{270,"24.5"},{271,"2"},
+      {269,"1"},{270,"24.75"},{271,"4"}});
+    return input.view();
+  }
+  BusinessStepV1 depth(Bridge& g,Clock c,U evaluated,U now,Ticket& t) {
     if constexpr (vendor==Vendor::Fix) {
-      auto snapshot=F::inbound("W",g.protocol().expected_inbound(),{{262,"1"},{55,"ESZ4"},
-        {167,"FUT"},{207,"XCME"},{268,"2"},{269,"0"},{270,"24.5"},{271,"2"},
-        {269,"1"},{270,"24.75"},{271,"4"}});
-      return g.depth(c,{snapshot.view()},evaluated,now,t);
+      return g.depth(c,{snapshot(g.protocol().expected_inbound())},evaluated,now,t);
     } else {
       auto d=F::depth();
 #ifdef GTRADER_COUNTER_ALL_NATIVE

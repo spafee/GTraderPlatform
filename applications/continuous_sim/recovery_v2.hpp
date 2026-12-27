@@ -1,5 +1,6 @@
 #pragma once
 #include "control_evidence_v2.hpp"
+#include <functional>
 
 namespace {
 // Offline, quiescent directories only. The input to inspection has no owner,
@@ -55,7 +56,11 @@ public:
     control_v2::write(control(dir)/"closed",control_v2::closing(term,book,s));
   }
 
-  static Report inspect(const Path& dir,const Path& root,const Scenario& s) {
+  // Borrow each projection only during the callback. Stage the whole readout
+  // until inspect returns successfully and preserve the report's frozen state.
+  using Observer=std::function<void(U,const R::Projection&,D::Status)>;
+  static Report inspect(const Path& dir,const Path& root,const Scenario& s,
+                        const Observer& observe={}) {
     using namespace control_v2;
     require(!runtime::HotPathIoScopeV1::active(),"cold inspection only");
     const auto expected=header(dir,root,s);
@@ -92,6 +97,11 @@ public:
       ++out.segments;
       if (!s.overlap || batch.size()==2 || term==terms) {
         apply(book,batch,marks,next,out,s,term);
+        if (observe) {
+          U segment=term-batch.size();
+          for (const auto& item:batch)
+            observe(++segment,*item.delivery->projection(),item.delivery->status());
+        }
         batch.clear();
       }
       if (term<terms) c=S::successor(c,s.trading_day(term+1)).value();

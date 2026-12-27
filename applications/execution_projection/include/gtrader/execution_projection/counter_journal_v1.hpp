@@ -2,7 +2,9 @@
 
 #include <gtrader/execution_projection/counter_evidence_v1.hpp>
 #include <gtrader/runtime/owner_archive_v1.hpp>
+#include <algorithm>
 #include <bit>
+#include <span>
 #include <utility>
 
 namespace gtrader::execution_projection::counter {
@@ -31,6 +33,12 @@ struct CounterCodecV1 {
 
   Words encode(const CounterEventV1& e,const CounterViewV1& v) const noexcept {
     Words words{};
+    encode_into(words,e,v);
+    return words;
+  }
+
+  void encode_into(std::span<U,width> words,const CounterEventV1& e,
+                   const CounterViewV1& v) const noexcept {
     auto at=words.begin();
     const auto put=[&](auto... values) { ((*at++=U(values)),...); };
     const auto& s=e.scope;
@@ -40,6 +48,7 @@ struct CounterCodecV1 {
         e.cancel,e.lots,std::bit_cast<U>(e.ticks),e.side,e.offset);
     for (auto bytes:{e.reference.view(),e.system.view(),e.execution.view()}) {
       put(bytes.size());
+      std::fill_n(at,10,U{}); // IDs are packed with OR and padded with zeroes.
       for (std::size_t i=0;i<bytes.size();++i)
         at[i/8]|=U(static_cast<unsigned char>(bytes[i]))<<(56-8*(i%8));
       at+=10;
@@ -56,7 +65,6 @@ struct CounterCodecV1 {
         v.available,std::bit_cast<U>(v.position));
     for (const auto& b:{v.longs,v.shorts})
       put(b.today,b.yesterday,b.frozen_today,b.frozen_yesterday,b.pending_open);
-    return words;
   }
 
   bool decode(std::span<const U> words,CounterEventV1& event,CounterViewV1& view) const noexcept {
@@ -127,13 +135,25 @@ struct CounterCodecV1 {
 // Single producer. Only the background thread calls the archive writer.
 // Finish and destroy on the cold path after the last owner callback.
 class CounterJournalV1 final:public ICounterEvidenceV1 {
+public:
+  // Volatile owner-side diagnostic. The writer may advance between the
+  // failed enqueue and these observations. They cannot authorize replay.
+  struct FirstMiss {
+    U ordinal,segment,route,order;
+    CounterActionV1 action;
+    CounterOriginV1 origin;
+    U confirmed,queued;
+  };
+private:
+  std::optional<FirstMiss> missed_;
   const runtime::ReplayManifestV1 manifest_;
   runtime::OwnerRecorderV1<CounterEventV1,CounterViewV1> recorder_;
   std::atomic<bool> stopped_{false};
   runtime::ArchiveDiagnosticV1 pending_,diagnostic_;
   runtime::ArchiveResultV1 result_;
   runtime::AsyncArchiveWorkerV1 writer_;
-  const std::size_t capacity_;
+  // The remaining physical slots stay available to append() for in-flight work.
+  const std::size_t admission_limit_;
   U last_{1};
   bool rejected_{};
 
@@ -145,9 +165,11 @@ class CounterJournalV1 final:public ICounterEvidenceV1 {
   }
 public:
   CounterJournalV1(runtime::ReplayManifestV1 manifest,std::size_t capacity,
-                   std::filesystem::path path,runtime::JournalCommitIoV1 io={})
-      :manifest_(manifest),recorder_(manifest.scope,capacity),capacity_(capacity) {
-    if (runtime::HotPathIoScopeV1::active() || !manifest.valid() || !capacity ||
+                   std::filesystem::path path,runtime::JournalCommitIoV1 io={},
+                   std::size_t inflight_rows=0)
+      :manifest_(manifest),recorder_(manifest.scope,capacity),
+       admission_limit_(capacity>inflight_rows ? capacity-inflight_rows : 0) {
+    if (runtime::HotPathIoScopeV1::active() || !manifest.valid() || !admission_limit_ ||
         manifest.domain!=CounterCodecV1::domain || manifest.schema!=CounterCodecV1::schema ||
         path.empty()) {
       stopped_.store(true);
@@ -187,6 +209,10 @@ public:
     if (!sample) return {};
     return Review{manifest_,cut(),*sample,failed() || rejected_ || bool(sample->rejected)};
   }
+  [[nodiscard]] std::optional<FirstMiss> first_miss() const noexcept {
+    if (!recorder_.on_owner_thread() || !missed_ || missed_->ordinal!=cut().first_loss) return {};
+    return missed_;
+  }
   [[nodiscard]] auto progress() const noexcept { return writer_.progress(); }
   [[nodiscard]] bool failed() const noexcept override {
     return writer_.state()==runtime::AsyncArchiveWorkerV1::State::Failed;
@@ -194,11 +220,12 @@ public:
   [[nodiscard]] bool writable() const noexcept override {
     return !stopped_.load(std::memory_order_acquire) && !failed();
   }
+  [[nodiscard]] bool can_admit() const noexcept override { return can_checkpoint(1); }
   [[nodiscard]] bool can_checkpoint(U n) const noexcept override {
-    if (!recorder_.on_owner_thread() || !n || n>capacity_ || rejected_ || !writable()) return false;
+    if (!recorder_.on_owner_thread() || !n || n>admission_limit_ || rejected_ || !writable()) return false;
     const auto cut=recorder_.cut();
     // The only concurrent access can remove records, never consume space.
-    return !cut.first_loss && n<=UINT64_MAX-cut.attempted && recorder_.pending()<=capacity_-n;
+    return !cut.first_loss && n<=UINT64_MAX-cut.attempted && recorder_.pending()<=admission_limit_-n;
   }
   bool append(const CounterEventV1& e,const CounterViewV1& v,U now) noexcept override {
     if (!writable()) return false;
@@ -213,7 +240,13 @@ public:
     // it before writing and cannot seal a seemingly successful shorter run.
     rejected_=now<last_ || !CounterCodecV1::valid(e);
     last_=now;
-    return recorder_.record(envelope,now,now,e,v) && !rejected_;
+    if (recorder_.record(envelope,now,now,e,v)) return !rejected_;
+    // Subsequent rejections advance attempted, but never replace the first
+    // owner row that failed to enter the queue. Do not copy native payloads.
+    if (!missed_ && n && recorder_.cut().first_loss==n)
+      missed_=FirstMiss{n,e.segment,e.route,e.order,e.action,e.origin,
+                        writer_.progress().confirmed,recorder_.pending()};
+    return false;
   }
 
   [[nodiscard]] runtime::ArchiveResultV1 finish() {

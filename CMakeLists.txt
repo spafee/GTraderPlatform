@@ -50,7 +50,10 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       ArchiveDiagnosticV1 diagnostic;
       // Link the exact SDK overload, including the progress cursor.
       const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker, ArchiveBatchV1::Burst);
-      return queue.peek(0).value || !index.insert({1},0) || probe.seal.has_value();
+      JournalCrc32V1 cumulative;
+      VerifiedFileCutV1 prefix{};
+      const auto scan=detail::read_confirmed_range_v1({}, {}, 0, 0, 0, {}, diagnostic, cumulative, prefix);
+      return scan || queue.peek(0).value || !index.insert({1},0) || probe.seal.has_value();
     }
   ]=] GTRADER_INSTALLED_MEMORY_API)
   if(NOT GTRADER_MEMORY_SIM_ONLY)
@@ -65,7 +68,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with ArchiveBatchV1::Burst, async archive progress, FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with scan_confirmed_ordinal_range_v1, ArchiveBatchV1::Burst, async archive progress, FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
@@ -159,6 +162,7 @@ endif()
 if(NOT GTRADER_MEMORY_SIM_ONLY)
   add_executable(gtrader_continuous_sim applications/continuous_sim/main.cpp)
   target_link_libraries(gtrader_continuous_sim PRIVATE gtrader_memory_business_sim)
+  add_subdirectory(management/platform)
   if(BUILD_TESTING)
     foreach(item IN ITEMS lifecycle recovery telemetry)
       add_executable(gtrader_${item}_v2_test tests/${item}_v2_test.cpp)
@@ -233,11 +237,15 @@ if(BUILD_TESTING)
     add_test(NAME five_counters_v1 COMMAND gtrader_five_counters_v1_test)
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY)
+    add_executable(gtrader_counter_clock_v1_test tests/counter_clock_v1_test.cpp)
+    target_link_libraries(gtrader_counter_clock_v1_test PRIVATE gtrader_memory_business_sim)
+    add_test(NAME counter_clock_v1 COMMAND gtrader_counter_clock_v1_test)
     add_executable(gtrader_counter_routes_load_v1 tests/counter_routes_load_v1.cpp)
-    target_link_libraries(gtrader_counter_routes_load_v1 PRIVATE gtrader_memory_business_sim)
     if(GTRADER_CTP_INCLUDE AND GTRADER_TAP_INCLUDE)
       target_compile_definitions(gtrader_counter_routes_load_v1 PRIVATE GTRADER_COUNTER_ALL_NATIVE)
       target_link_libraries(gtrader_counter_routes_load_v1 PRIVATE gtrader_CTP_counter_sim gtrader_TAP_counter_sim)
+    else()
+      target_link_libraries(gtrader_counter_routes_load_v1 PRIVATE gtrader_memory_business_sim)
     endif()
     add_test(NAME counter_routes_load_v1 COMMAND gtrader_counter_routes_load_v1)
     add_test(NAME counter_mixed_load_v1 COMMAND gtrader_counter_routes_load_v1 --mixed)
@@ -335,6 +343,11 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    if(TARGET gtrader_counter_routes_load_v1)
+      add_test(NAME settlement_turnover_v1 COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/settlement_turnover_test.py"
+        "$<TARGET_FILE:gtrader_counter_routes_load_v1>")
+    endif()
     add_test(NAME daily_soak_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_soak_guard_test.py")
     add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
@@ -366,6 +379,10 @@ if(BUILD_TESTING)
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" --dense)
     set_tests_properties(counter_cold_takeover_v1 counter_decimal_takeover_v1 counter_strategy_takeover_v1
       counter_allocation_takeover_v1 counter_dense_allocation_takeover_v1 PROPERTIES TIMEOUT 60)
+    if(TARGET gtrader_counter_clock_v1_test)
+      add_test(NAME counter_clock_comparison COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_clock_comparison_test.py")
+    endif()
   endif()
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)

@@ -194,9 +194,18 @@ class Frame {
   bool fail() { building_=complete_=false; return false; }
   bool field(unsigned tag,std::string_view value) {
     auto* start=bytes_.data();
-    auto converted=std::to_chars(start+pos_,start+max_bytes-trailer,tag);
-    if (converted.ec!=std::errc{}) return fail();
-    pos_=std::size_t(converted.ptr-start);
+    // All fields need at least one tag digit, '=', a value and SOH.
+    // That also guarantees space for all three digits of a common tag.
+    if (max_bytes-trailer-pos_<4) return fail();
+    if (tag<1000) {
+      if (tag>=100) bytes_[pos_++]=char('0'+tag/100);
+      if (tag>=10) bytes_[pos_++]=char('0'+tag/10%10);
+      bytes_[pos_++]=char('0'+tag%10);
+    } else {
+      auto converted=std::to_chars(start+pos_,start+max_bytes-trailer,tag);
+      if (converted.ec!=std::errc{}) return fail();
+      pos_=std::size_t(converted.ptr-start);
+    }
     if (value.size()+2>max_bytes-trailer-pos_) return fail();
     bytes_[pos_++]='=';
     if (value.size()==1) bytes_[pos_]=value.front();
