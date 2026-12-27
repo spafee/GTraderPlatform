@@ -47,15 +47,23 @@ private:
   std::unique_ptr<CounterNativeNumbersV1> numbers_;
   std::shared_ptr<CounterCaptureV1> capture_;
   std::map<U,Funding> terms_;
-  void bind(U now) {
-    if (!capture_) return;
+  // The owner is the only producer. Only the writer can change the free
+  // space between this check and Bind, and it can only add space.
+  bool can_bind() const {
+    return !capture_ || (routes_.size()==1 ? capture_->can_admit() :
+                         capture_->can_checkpoint(routes_.size()));
+  }
+  bool bind(U now) {
+    if (!capture_) return true;
     const auto& c=segments_[active_]->config;
     capture_->day=c.partitions.front().scope.trading_day;
     for (std::size_t i=0;i<routes_.size();++i) {
       const auto& s=c.partitions[i].scope;
       capture_->bind(*owner_,*segments_[active_]->risks[book_[i]],terms_.at(s.account_id),
           routes_[i].initial,i,c.group.generation,routes_[i].binding.vendor,c.partitions[i],now);
+      if (capture_->lost()) return false;
     }
+    return true;
   }
   std::vector<Route> routes_;
   std::vector<std::unique_ptr<Segment>> segments_;
@@ -171,15 +179,14 @@ public:
     r->numbers_=std::make_unique<CounterNativeNumbersV1>(routes.size()*r->retained_);
     r->segments_.reserve(r->retained_);
     if (!r->sessions(*r->segments_.front())) return {};
-    r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
-    r->owner_=Owner::start(std::move(c),permit,limits,funds,path);
-    if (!r->owner_) return {};
     if (evidence) {
       for (const auto& f:funds) r->terms_.emplace(f.account,f);
       r->capture_=std::make_shared<CounterCaptureV1>(std::move(evidence),permit.day);
-      r->bind(permit.valid_from_ns);
-      if (r->capture_->lost()) return {};
+      if (!r->can_bind()) return {};
     }
+    r->owner_=Owner::start(std::move(c),permit,limits,funds,path);
+    if (!r->owner_ || !r->bind(permit.valid_from_ns)) return {};
+    r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
     return r;
   } catch (...) { return {}; }
 
@@ -489,8 +496,13 @@ public:
   }
 
   bool advance(U now) {
-    if (std::this_thread::get_id()!=owner_thread_ ||
-        segments_.size()!=active_+2 || !owner_->advance(now)) return false;
+    if (std::this_thread::get_id()!=owner_thread_ || segments_.size()!=active_+2) return false;
+    if (!can_bind()) {
+      // Keep the armed successor retryable without admitting stale old-day work.
+      owner_->tick(now);
+      return false;
+    }
+    if (!owner_->advance(now)) return false;
     segments_[active_]->gate.active=false;
     auto& s=*segments_[++active_];
     for (auto& inv:inventory_) {
@@ -504,8 +516,10 @@ public:
       }
       ledger.day=day;
     }
+    // Owner and positions have crossed the barrier. On writer failure keep
+    // the successor closed, never retry the batch or restore old send rights.
+    if (!bind(now)) return false;
     s.gate.active=s.gate.bound=true;
-    bind(now);
     return true;
   }
 };

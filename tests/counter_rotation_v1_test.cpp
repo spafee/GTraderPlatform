@@ -36,6 +36,116 @@ static void ready(Adapter& a,const BusinessGroupConfigV1& c,std::size_t index,U 
 static Step quote(Adapter& a,U seq,U now,Ticket& t) {
   return a.depth({11,seq,now-2,now-1},F::depth(),now,now,t);
 }
+struct Gate {
+  std::binary_semaphore entered{0},resume{0};
+  bool paused{},fail{};
+  static int sync(void* context,int fd) noexcept {
+    auto& g=*static_cast<Gate*>(context);
+    assert(!gtrader::runtime::HotPathIoScopeV1::active());
+    if (!g.paused) {
+      g.paused=true;
+      g.entered.release();
+      assert(g.resume.try_acquire_for(std::chrono::seconds(30)));
+    }
+    if (g.fail) { errno=EIO; return -1; }
+    return ::fsync(fd);
+  }
+};
+
+// Both routes must fit before crossing the day. Admission cannot protect
+// against a writer failure during publication, which is never retryable.
+static void bind_batch(const std::filesystem::path& root,const BusinessGroupConfigV1& c,
+                       std::span<const Routes::Route> routes,
+                       const MemoryBusinessGroupV1::Replay::Funding& terms,bool reject) {
+  struct Sink final:ICounterEvidenceV1 {
+    U binds{};
+    bool ready{};
+    bool can_checkpoint(U n) const noexcept override { return ready && n==2; }
+    bool append(const CounterEventV1& e,const CounterViewV1&,U) noexcept override {
+      return e.action!=CounterActionV1::Bind || ++binds!=4;
+    }
+  };
+  std::filesystem::create_directories(root);
+  Gate gate;
+  auto sink=std::make_shared<Sink>();
+  std::shared_ptr<ICounterEvidenceV1> evidence=sink;
+  std::shared_ptr<CounterJournalV1> log;
+  if (!reject) {
+    gtrader::runtime::ReplayManifestV1 m{c.group,CounterCodecV1::domain,1,1,1,1,1,0,false};
+    log=std::make_shared<CounterJournalV1>(m,8,root/"blocked",
+        gtrader::runtime::JournalCommitIoV1{&gate,nullptr,Gate::sync});
+    evidence=log;
+  }
+  auto start=[&] {
+    return Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
+                         root/"owner",routes,2,evidence);
+  };
+  if (reject) {
+    assert(!start() && !sink->binds);
+    sink->ready=true;
+  }
+  auto group=start();
+  assert(group);
+  if (log) assert(gate.entered.try_acquire_for(std::chrono::seconds(30)));
+  auto* old=group->attach<CqgProtocol>(0);
+  assert(old);
+  ready(*old,c,0,701);
+  Ticket t{},blocked{};
+  assert(quote(*old,1,105,t)==Step::Reserved && old->submit(t,Id("000001"),106)==Step::Submitted);
+  assert(old->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
+  assert(old->trade(11,F::trade("000001","1001","000123",1),108)==Outcome::Applied);
+  // The parked writer has taken one or both startup Binds. Leave one slot.
+  if (log && log->can_checkpoint(2)) {
+    Request funds{Query::Funds,11,2};
+    auto row=F::funds();
+    assert(old->query(funds) && old->page({funds,true,0},&row));
+  }
+  const auto next=Owner::successor(c,20241129).value();
+  assert(group->arm(next,{next.group,20241129,2,120},root/"next"));
+  auto* fresh=group->attach<CqgProtocol>(0,next.group.generation);
+  assert(fresh);
+  ready(*fresh,next,0,701);
+  const auto& gross=old->positions().position(Direction::Long);
+  const auto before=log ? log->cut().attempted : 0;
+  {
+    gtrader::runtime::HotPathIoScopeV1 hot;
+    if (log) assert(log->can_admit() && !log->can_checkpoint(2));
+    assert(!group->advance(120) && group->evidence_lost()==reject);
+    const auto state=group->owner().status(0);
+    assert(state && gross.pending_open==3);
+    if (reject) {
+      assert(!state->armed && state->day==20241129 && !gross.today && gross.yesterday==1);
+    } else {
+      assert(state->armed && state->day==20241128 && gross.today==1 && !gross.yesterday);
+    }
+    assert(!group->advance(120) && !fresh->query({Query::Funds,11,2}));
+    assert(quote(*fresh,1,123,blocked)==Step::Refused && !blocked.order);
+    assert(quote(*old,2,119,blocked)==Step::Refused && !blocked.order);
+    if (log) assert(log->cut().attempted==before && !log->cut().first_loss);
+    assert(old->cancel(t,900,124)==Step::CancelRequested);
+    if (reject) {
+      assert(sink->binds==4 && group->evidence_lost());
+      assert(old->trade(11,F::trade("000001","1001","000124",1),125)==Outcome::Applied);
+      assert(gross.yesterday==2 && !gross.today && gross.pending_open==2);
+      return;
+    }
+    assert(log->cut().attempted==before+1 && !log->cut().first_loss);
+  }
+  gate.resume.release();
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+  while (log->progress().confirmed<before+1 && std::chrono::steady_clock::now()<deadline)
+    std::this_thread::yield();
+  assert(log->progress().confirmed==before+1);
+  {
+    gtrader::runtime::HotPathIoScopeV1 hot;
+    assert(group->advance(125) && !group->advance(125) && !group->evidence_lost());
+    assert(!gross.today && gross.yesterday==1 && log->cut().attempted==before+3);
+    assert(old->trade(11,F::trade("000001","1001","000124",1),126)==Outcome::Applied);
+    assert(gross.yesterday==2 && gross.pending_open==2);
+    assert(quote(*fresh,1,129,blocked)==Step::Reserved && blocked.segment==next.group.generation);
+  }
+  assert(log->finish().seal && !group->evidence_lost());
+}
 static void exercise(const std::filesystem::path& root) {
   auto b=F::binding();
   auto strategy=gtrader::test::MemoryFixture{}.strategy;
@@ -51,6 +161,8 @@ static void exercise(const std::filesystem::path& root) {
   const MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,p.reference.currency,90000,100,2};
   std::array<Routes::Route,2> routes{{{b,4,8},{b,4,8}}};
   routes[1].binding.scope=p.scope;
+  bind_batch(root/"bind-pressure",c,routes,terms,false);
+  bind_batch(root/"bind-rejection",c,routes,terms,true);
   CounterAuditFixtureV1 proof_file(c.group,root);
   auto start=[&](const auto& r) {
     return Routes::start(c,{c.group,20241128,1,90},{3,1ULL<<30,18,100},{&terms,1},root/"1",r,2,proof_file.journal);
@@ -119,21 +231,7 @@ enum class Pressure { Incoming, WriterFailed, Reserve, Submit, Amend };
 static void pressure(const std::filesystem::path& root,Pressure mode) {
   const bool fail_sync=mode==Pressure::WriterFailed;
   std::filesystem::create_directories(root);
-  struct Gate {
-    std::binary_semaphore entered{0},resume{0};
-    bool paused{},fail{};
-    static int sync(void* context,int fd) noexcept {
-      auto& g=*static_cast<Gate*>(context);
-      assert(!gtrader::runtime::HotPathIoScopeV1::active());
-      if (!g.paused) {
-        g.paused=true;
-        g.entered.release();
-        assert(g.resume.try_acquire_for(std::chrono::seconds(30)));
-      }
-      if (g.fail) { errno=EIO; return -1; }
-      return ::fsync(fd);
-    }
-  } gate;
+  Gate gate;
   gate.fail=fail_sync;
   auto b=F::binding();
   BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
