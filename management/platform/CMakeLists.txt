@@ -21,11 +21,15 @@ else()
 endif()
 
 add_executable(manager_inspect inspect.cpp)
-target_include_directories(manager_inspect PRIVATE ../../applications/continuous_sim)
-target_link_libraries(manager_inspect PRIVATE gtrader_memory_business_sim)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(manager_inspect PRIVATE -Wall -Wextra -Wpedantic -Werror)
-endif()
+add_executable(manager_market_source market_source.cpp)
+add_executable(manager_offline_source offline_source.cpp)
+foreach(source IN ITEMS manager_inspect manager_market_source manager_offline_source)
+  target_include_directories(${source} PRIVATE ../../applications/continuous_sim)
+  target_link_libraries(${source} PRIVATE gtrader_memory_business_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${source} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
+endforeach()
 
 if(BUILD_TESTING)
   find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
@@ -34,6 +38,13 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/test_inspect.py"
       "$<TARGET_FILE:manager_inspect>" "$<TARGET_FILE:${fixture}>"
       "${CMAKE_CURRENT_SOURCE_DIR}/evidence.scenario")
-    set_tests_properties(manager_inspect PROPERTIES TIMEOUT 60)
+    add_test(NAME manager_market_source_continuity COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/test_market_source.py"
+      "$<TARGET_FILE:manager_market_source>")
+    add_test(NAME manager_offline_receipt COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_source.py"
+      "$<TARGET_FILE:manager_offline_source>")
+    set_tests_properties(manager_inspect manager_market_source_continuity manager_offline_receipt
+      PROPERTIES TIMEOUT 60)
   endif()
 endif()

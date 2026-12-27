@@ -1,4 +1,4 @@
-# 离线管理明细读取
+# 离线管理明细与分市场结算
 
 `manager_inspect RUN SCENARIO` 只读取已停止的连续模拟运行目录、同级 `RUN.control` 和原场景文件。它复用内核的独立回演与结算回执查询。运行前停止所有相关写入。不要将该程序挂接到交易线程。
 
@@ -9,10 +9,18 @@
 ```sh
 cmake -S management/platform -B build-reader -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build-reader --parallel 2
-ctest --test-dir build-reader -R '^manager_inspect$' --output-on-failure --no-tests=error
+ctest --test-dir build-reader -R '^manager_' --output-on-failure --no-tests=error
 ```
 
 只构建读取器时可用 `-DBUILD_TESTING=OFF` 和 `--target manager_inspect`。根工程的普通构建复用 `gtrader_continuous_sim` 测试同一个读取器。
+
+## 两个独立的模拟来源
+
+- `manager_offline_source --offline NEW_DIRECTORY YYYYMMDD` 只在新目录中创建单段模拟。准备完成后，标准输入可逐行发送 `observe`、一次 `submit`、后续 `resolve`。回执未确认时只查原结果。重复提交和复用已有目录均拒绝。每次模拟独立初始化，不用来演示跨日结转。
+- `manager_market_source NEW_DIRECTORY MARKET YYYYMMDD --multiplex` 通过本地管道接收分市场计划。每个进程隔离一个市场的模拟账簿，交易由内部模拟线程生成。管道没有委托和资金修改接口。日期、市场、令牌、账户、币种、合约和费率按原始计划绑定。完整输入示例见 [跨日测试](test_market_source.py)。
+- 截止时锁定下一业务日费率。柜台切换日期前的尾段仍带原柜台日，切换后首段须沿用相同条款。上一日尚未核账时新日可以成交。上场须按截止顺序逐笔核对，跨截止成交乱序、未决或凭据冲突时保留原账簿和冻结。
+- `revise` 仅支持逐日结算价、费率及结存调整。它不接受原始成交撤销或替换。后者由内核按 [ADR 0047](../../docs/architecture/ADR-0047-RECOVERY-AND-RATES.md) 验证完整历史。模拟账簿最多保留 2,048 个日结记录，通用会话默认 512 个。更早的完整凭据仍需单独保留。
+- 这两个来源限离线测试。读取器只处理已停止的连续运行目录。三个程序均不提供生产接入或发送权恢复。
 
 ## 明细格式
 
