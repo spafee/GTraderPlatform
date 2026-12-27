@@ -1,0 +1,274 @@
+<script setup lang="ts">
+import { shallowRef } from 'vue'
+import { api, ApiError, errorText } from '../api'
+import { categories, grants, roleSummary, scopeSummary, type Edit, type AccessSnapshot } from './model'
+import { useAccessDraft } from './useAccessDraft'
+import AccountScope from './AccountScope.vue'
+const props = defineProps<{ edit: Edit; snapshot: AccessSnapshot }>()
+const emit = defineEmits<{ close: [blocked: boolean]; saved: [name: string, created: boolean] }>()
+const {
+  title,
+  confirmLabel,
+  toggle,
+  revoke,
+  create,
+  enabled,
+  name,
+  password,
+  confirmPassword,
+  roleName,
+  groupName,
+  permissions,
+  all,
+  accountGroups,
+  accounts,
+  reason,
+  affected,
+  affectedSessions,
+  summary,
+  selectedGroup,
+  selectedRole,
+  validate,
+  body,
+} = useAccessDraft(props.edit, props.snapshot)
+const visible = shallowRef(true)
+const review = shallowRef(false)
+const busy = shallowRef(false)
+const blocked = shallowRef(false)
+const error = shallowRef('')
+
+function preview() {
+  error.value = validate()
+  review.value = !error.value
+}
+
+async function save() {
+  if (!review.value || busy.value || blocked.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await api<{ ok: boolean }>('/api/access/' + (revoke ? 'revoke' : props.edit.kind), {
+      method: revoke || create ? 'POST' : 'PUT',
+      body: JSON.stringify(body()),
+    })
+    if (!result.ok) throw new Error('操作结果未知，请先核对记录')
+    emit('saved', name.value, create)
+  } catch (e) {
+    error.value = errorText(e)
+    blocked.value = !(e instanceof ApiError && e.status === 400)
+    if (!blocked.value) review.value = false
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+<template>
+  <el-dialog
+    v-model="visible"
+    append-to-body
+    :title="review ? '核对变更' : title"
+    width="min(570px,94vw)"
+    :close-on-click-modal="false"
+    :close-on-press-escape="!busy"
+    :show-close="!busy"
+    @closed="emit('close', blocked)"
+  >
+    <form v-if="!review" class="editor" @submit.prevent="preview">
+      <div v-if="create" class="field">
+        <label for="access-name">{{
+          edit.kind === 'users' ? '登录名' : categories[edit.kind] + '名称'
+        }}</label>
+        <el-input
+          id="access-name"
+          v-model="name"
+          :maxlength="edit.kind === 'users' ? 32 : 40"
+          :placeholder="
+            edit.kind === 'users' ? '3–32 位，小写字母开头，可带数字和下划线' : '创建后不可更名'
+          "
+          autocomplete="off"
+        />
+      </div>
+      <p v-else class="summary">{{ name }}</p>
+      <template v-if="edit.kind === 'users' && !toggle">
+        <div class="field">
+          <label for="access-group">所属用户组</label>
+          <el-select id="access-group" v-model="groupName" filterable placeholder="选择用户组">
+            <el-option v-for="g in snapshot.groups" :key="g.name" :value="g.name" :label="g.name" />
+          </el-select>
+          <div v-if="selectedGroup" class="note">
+            {{ selectedGroup.role }} · {{ scopeSummary(selectedGroup) }}<br />{{
+              roleSummary(selectedRole?.permissions ?? [])
+            }}
+          </div>
+        </div>
+        <div class="field">
+          <label for="access-password">{{ create ? '初始密码' : '重置密码（留空不改）' }}</label>
+          <el-input
+            id="access-password"
+            type="password"
+            autocomplete="new-password"
+            v-model="password"
+            placeholder="含字母和数字，至少 12 个字符且不超过 72 字节"
+          />
+        </div>
+        <div class="field">
+          <label for="access-confirm">确认密码</label>
+          <el-input
+            id="access-confirm"
+            type="password"
+            autocomplete="new-password"
+            v-model="confirmPassword"
+            placeholder="再次输入新密码"
+          />
+        </div>
+      </template>
+      <template v-if="edit.kind === 'roles'">
+        <div class="field">
+          <span>功能权限 · 已选 {{ permissions.length }} 项</span>
+          <div class="grants" role="group" aria-label="功能权限">
+            <label v-for="grant in snapshot.permissions" :key="grant" :title="grant">
+              <input type="checkbox" v-model="permissions" :value="grant" />{{ grants[grant] ?? grant }}
+            </label>
+          </div>
+          <p class="note">维护、导出等权限需同时勾选对应的查询权限。操作日志仅适用于全部账户范围。</p>
+        </div>
+      </template>
+      <template v-if="edit.kind === 'groups'">
+        <div class="field">
+          <label for="access-role">绑定角色</label>
+          <el-select id="access-role" v-model="roleName" filterable placeholder="选择角色">
+            <el-option v-for="r in snapshot.roles" :key="r.name" :value="r.name" :label="r.name" />
+          </el-select>
+          <p v-if="selectedRole" class="note">{{ roleSummary(selectedRole.permissions) }}</p>
+        </div>
+        <AccountScope v-model:all="all" v-model:groups="accountGroups" v-model:accounts="accounts" />
+      </template>
+      <p v-if="revoke || toggle" class="warn">
+        {{
+          revoke
+            ? '关闭该用户在所有设备上的会话，仍可重新登录。'
+            : enabled
+              ? '启用后，该用户可按所属用户组权限重新登录。'
+              : '该用户将立即下线且无法重新登录。'
+        }}
+      </p>
+      <div class="field">
+        <label for="access-reason">操作原因</label>
+        <el-input
+          id="access-reason"
+          v-model="reason"
+          :maxlength="200"
+          placeholder="写入操作日志，请勿填写密码"
+        />
+      </div>
+    </form>
+    <template v-else>
+      <p class="summary">{{ title }}</p>
+      <dl>
+        <template v-for="row in summary" :key="row.label">
+          <dt>{{ row.label }}</dt>
+          <dd>
+            <del v-if="row.before">{{ row.before }}</del>{{ row.value }}
+          </dd>
+        </template>
+      </dl>
+      <p v-if="!create" class="warn">
+        涉及 {{ affected.size }} 位用户，查询时共
+        {{ affectedSessions }} 个在线会话。确认后将结束相关用户的全部会话。
+      </p>
+      <p v-else class="note">确认后立即生效，操作原因将写入日志。</p>
+    </template>
+    <p v-if="error" role="alert" class="problem negative">
+      {{ error }}{{ blocked ? '。请关闭后核对最新记录。' : '' }}
+    </p>
+    <template #footer>
+      <el-button :disabled="busy" @click="visible = false">{{
+        blocked ? '关闭并刷新' : '取消'
+      }}</el-button>
+      <el-button v-if="review && !blocked" :disabled="busy" @click="review = false">返回修改</el-button>
+      <el-button v-if="!review" type="primary" @click="preview">核对变更</el-button>
+      <el-button
+        v-else-if="!blocked"
+        :type="revoke || (toggle && !enabled) ? 'danger' : 'primary'"
+        :loading="busy"
+        @click="save"
+        >{{ confirmLabel }}</el-button
+      >
+    </template>
+  </el-dialog>
+</template>
+<style scoped>
+.editor,
+.field {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.field {
+  gap: 6px;
+}
+.summary {
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.grants {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 8px 10px;
+  background: var(--soft);
+  border-radius: 8px;
+  gap: 2px 8px;
+}
+.grants label {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  cursor: pointer;
+  gap: 5px;
+}
+.grants input {
+  accent-color: var(--accent);
+  margin: 0;
+}
+.note {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.warn {
+  font-size: 13px;
+  line-height: 1.65;
+}
+dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 20px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: var(--soft);
+}
+dt,
+del {
+  color: var(--muted);
+}
+del {
+  display: block;
+}
+dd {
+  margin: 0;
+  word-break: break-word;
+  line-height: 1.6;
+}
+.problem {
+  margin-top: 14px;
+}
+@media (max-width: 520px) {
+  .grants {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    font-size: 13px;
+  }
+}
+</style>
