@@ -755,8 +755,7 @@ private:
         r.state==AmendState::Accepted && !shared_ids_->new_system(r.native_system,order)))
       return freeze_amend();
     U id{};
-    auto result=book.notice(n,r,slot.accepted,slot.matched(),gateway_.executions_,id);
-    if (result==AmendResult::Frozen) return freeze_amend();
+    const auto result=book.notice(n,r,slot.accepted,slot.matched(),slot.completed,gateway_.executions_,id);
     if (result==AmendResult::Replay) return result;
     if (result==AmendResult::Accepted)
       positions_->lookup(gateway_.binding().scope,segment_,order)->live_lots=slot.lots();
@@ -764,15 +763,19 @@ private:
       gateway_.restrict_new(Restriction::UncertainAction);
       if (account_stop_) *account_stop_=1;
     }
-    if (capture_) {
-      auto e=event(Action::AmendNotice,slot.request.ticket.order,origin);
+    if (capture_ && id) {
+      // A conflicting reply to a known request is evidence of isolation,
+      // never an applied amendment. Keep the normalized terms for audit.
+      const bool conflict=result==AmendResult::Frozen;
+      auto e=event(conflict ? Action::Isolated : Action::AmendNotice,order,origin);
       e.request=id; e.revision=book.request(id)->revision; e.reference=r.reference;
       e.system=r.system; e.server=r.server; e.execution=r.native_system ? r.native_system : r.report_id;
       e.state=U(r.state); e.target=U(r.error);
       e.lots=r.lots; e.ticks=r.limit_ticks; e.cumulative=r.lots ? r.filled : slot.matched();
       emit(e,now);
+      if (conflict) reported_isolation_=true;
     }
-    return result;
+    return result==AmendResult::Frozen ? freeze_amend() : result;
   }
 public:
   Step cancel(Ticket t,U id,U now) {

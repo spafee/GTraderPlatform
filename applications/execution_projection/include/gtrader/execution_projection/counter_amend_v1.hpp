@@ -100,7 +100,7 @@ public:
     return true;
   }
   // No mutation on a mismatch. The caller isolates the account on Frozen.
-  AmendResult notice(std::size_t n,const AmendReport& r,Order& live,U filled,
+  AmendResult notice(std::size_t n,const AmendReport& r,Order& live,U filled,bool completed,
                      offline::ExecutionLedgerV1& ledger,U& id) {
     auto i=r.id ? requests_.find({r.id}) : aliases_.find(key(r.reference));
     if (!i || history_[*i].slot!=n) return AmendResult::Frozen;
@@ -119,11 +119,13 @@ public:
       row.uncertain=true;
       return AmendResult::Unknown;
     }
+    // A correction can reduce matched lots after a full fill. It cannot
+    // reopen the order for a pending amendment. Exact repeats above are safe.
     const bool accepted=r.state==AmendState::Accepted;
     if ((!accepted && r.native_system!=live.native_system) ||
         (r.partial && *r.partial!=(filled!=0)) ||
         (r.state==AmendState::Rejected)!=bool(r.error) ||
-        (accepted && (!r.lots || filled>=a.lots || filled>=live.lots)) ||
+        (accepted && (completed || !r.lots || filled>=a.lots || filled>=live.lots)) ||
         (r.lots && (r.filled!=filled || r.lots!=(accepted ? a.lots : live.lots) ||
                      r.limit_ticks!=(accepted ? a.limit_ticks : live.limit_ticks))) ||
         (r.report_id && !ledger.status(r.report_id.view(),

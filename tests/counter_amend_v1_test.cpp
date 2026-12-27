@@ -321,6 +321,110 @@ void correction(const Path& path) {
   s.check(1);
 }
 
+void reverse_first(Session& s) {
+  auto& g=*s.g;
+  execution::ExecutionCorrectionV2 undo{911,1,7,501,601,1,911,702,
+      {1,7,31,702},0,1,execution::CorrectionKindV2::Reverse,
+      {1,501,7,601,911},{1,90,7,42,702},{}};
+  assert(g.correct(s.t,"000101",undo,++s.now)==Step::Corrected);
+  assert(g.correct(s.t,"000101",undo,++s.now)==Step::Replay);
+}
+
+// Remember a full fill across corrections. Only an already recorded
+// approval can replay after completion.
+void crossed_completion(const Path& path) {
+  using Source=runtime::ReplaySourceV1<CounterEventV1,CounterViewV1>;
+  struct Case { const char* name; U lots; R expected; };
+  for (const auto& [name,lots,expected]:{Case{"conflict",4,R::Frozen},Case{"prior",3,R::Replay},
+                                       Case{"rejected",4,R::Rejected},Case{"partial",2,R::Accepted}}) {
+    Session s(path/name);
+    auto& g=*s.g;
+    assert(s.request()==R::Requested);
+    auto reply=s.ack(0);
+    const bool prior=expected==R::Replay;
+    if (prior) assert(g.amend_report(11,reply,++s.now)==R::Accepted);
+    auto fill=F::trade("000001","1","000101",lots);
+    if (prior) fill.price=24.50;
+    assert(g.trade(11,fill,++s.now)==Outcome::Applied);
+    reverse_first(s);
+    if (expected==R::Rejected) reply={901,F::order("000001","1",State::Working,0),105};
+    const auto before=s.evidence.journal->cut().attempted;
+    const auto published=g.owner().published(s.t.segment);
+    {
+      runtime::HotPathIoScopeV1 hot;
+      assert(g.amend_report(11,reply,++s.now)==expected);
+    }
+    assert(g.owner().published(s.t.segment)==published);
+    const auto risk=g.owner().exposure(10);
+    assert(risk && risk->held==4 && !risk->filled && risk->frozen_margin==400 &&
+           risk->frozen_fees==8 && !risk->commission && risk->available==89592);
+    const auto& inventory=g.positions().position(Direction::Long);
+    assert(!inventory.today && inventory.pending_open==4);
+    if (expected!=R::Accepted) {
+      assert(g.cancel(s.t,999,++s.now)==Step::Refused);
+      assert(!g.protocol().action.order_id);
+    }
+    if (expected!=R::Frozen) {
+      assert(g.amend_report(11,reply,++s.now)==R::Replay);
+      assert(s.evidence.journal->cut().attempted==(prior ? before : before+1));
+      assert(g.working(s.t)->revision==(expected==R::Rejected ? 1U : 2U));
+      s.check(1);
+      continue;
+    }
+    assert(g.stage()==Stage::Frozen && !s.group->evidence_lost());
+    assert(g.amend({s.t,902,1,2,97,s.a.reference},++s.now)==R::Refused);
+    auto seal=s.evidence.verify(g.owner(),{&s.cfg,1},{&s.route,1},{&s.funding,1},1,true);
+    auto input=Source::load(s.evidence.path,seal,CounterCodecV1{});
+    assert(input && input->records().size()==before+1);
+    const auto& e=input->records().back().input;
+    assert(e.action==CounterActionV1::Isolated && e.origin==CounterOriginV1::Push &&
+           e.order==s.t.order && e.request==901 && e.revision==1 && e.reference==s.a.reference &&
+           e.system==Id("1") && e.state==U(AmendState::Accepted) && e.lots==3 &&
+           e.ticks==98 && !e.cumulative);
+    CounterReplaySessionV1 replay(s.evidence.manifest,{},*input);
+    replay.advance(UINT64_MAX);
+    auto state=replay.state();
+    assert(replay.complete() && state && state->unresolved_for(10));
+    const auto& order=state->orders.at({s.t.segment,s.t.order});
+    assert(order.was_full && !order.filled && order.amend_revision==1 &&
+           order.live_lots==4 && order.live_limit==100 && order.pending_amend==901);
+    // Reclassifying this input as an approval must still fail replay.
+    auto changed=input->records();
+    changed.back().input.action=CounterActionV1::AmendNotice;
+    CounterReplaySessionV1 invalid(s.evidence.manifest,{},input->cut(),changed);
+    invalid.advance(UINT64_MAX);
+    assert(!invalid.complete() && invalid.difference().field=="transition" &&
+           invalid.difference().ordinal==changed.size());
+  }
+}
+
+void crossed_day_completion(const Path& path) {
+  Session s(path);
+  auto& old=*s.g;
+  assert(s.request()==R::Requested && s.f.fill(old,1,101,4,++s.now)==Outcome::Applied);
+  const auto next=ContinuousTradingV1::successor(s.cfg,20241129).value();
+  assert(s.group->arm(next,{next.group,20241129,2,120},path/"second"));
+  auto* fresh=s.group->attach<IbkrProtocol>(0,next.group.generation);
+  auto b=s.binding;
+  b.scope=next.partitions.front().scope;
+  Route f;
+  assert(fresh && f.start(*fresh,b,next.group.generation,12,801,true) && s.group->advance(120));
+  Ticket newer{};
+  s.now=124;
+  assert(f.depth(*fresh,{12,1,122,123},s.now,s.now,newer)==Step::Reserved);
+  const auto& gross=fresh->positions().position(Direction::Long);
+  assert(newer.order!=s.t.order && gross.yesterday==4 && gross.pending_open==4);
+  reverse_first(s);
+  assert(!gross.yesterday && gross.pending_open==8);
+  assert(old.amend_report(11,s.ack(0),++s.now)==R::Frozen);
+  assert(old.cancel(s.t,999,++s.now)==Step::Refused);
+  assert(f.submit(*fresh,newer,2,++s.now)==Step::Refused);
+  assert(fresh->withdraw_unsent(newer,++s.now)==Step::Withdrawn);
+  assert(gross.pending_open==4 && old.owner().exposure(10)->held==4);
+  const std::array configs{s.cfg,next};
+  s.evidence.verify(old.owner(),configs,{&s.route,1},{&s.funding,1},1,true);
+}
+
 void budget(const Path& path,std::size_t requested=0) {
   Session s(path,true,requested);
   auto& g=*s.g;
@@ -415,6 +519,8 @@ int main() {
   budget(dir/"large",31);
   correction(dir/"correction");
   corrected_terminal(dir/"corrected-terminal");
+  crossed_completion(dir/"crossed-completion");
+  crossed_day_completion(dir/"crossed-day-completion");
   reduced(dir/"reduced");
   settled_reduction(dir/"settled");
   uncertainty(dir/"lost",false);
