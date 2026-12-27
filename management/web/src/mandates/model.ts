@@ -1,0 +1,108 @@
+export const rights = {
+  buy: '买入',
+  sell: '卖出',
+  open: '开仓',
+  close: '平仓',
+  market: '市价单',
+  limit: '限价单',
+  condition: '条件单',
+  speculation: '投机',
+  hedge: '套保',
+  arbitrage: '套利',
+  day: '日盘',
+  night: '夜盘',
+  auction: '集合竞价',
+  strategy: '策略交易',
+  algorithm: '程序化交易',
+  deposit: '入金',
+  withdraw: '出金',
+  overnight: '隔夜持仓',
+}
+export type Right = keyof typeof rights
+export const sets: { name: string; keys: Right[] }[] = [
+  { name: '方向与开平', keys: ['buy', 'sell', 'open', 'close'] },
+  { name: '委托类型', keys: ['market', 'limit', 'condition'] },
+  { name: '交易用途', keys: ['speculation', 'hedge', 'arbitrage'] },
+  { name: '交易时段', keys: ['day', 'night', 'auction'] },
+  { name: '交易方式', keys: ['strategy', 'algorithm', 'overnight'] },
+  { name: '资金操作', keys: ['deposit', 'withdraw'] },
+]
+export const states = { pending: '待复核', approved: '已批准', rejected: '已驳回' }
+export type Policy = { markets: string[]; products: string[]; contracts: string[]; rights: Right[] }
+export type Template = { name: string; version: number; policy: Policy }
+export type Entry = {
+  id: string
+  account: string
+  revision: number
+  from: string
+  until: string
+  template: string
+  templateVersion: number
+  policy: Policy
+  applicant: string
+  reason: string
+  state: keyof typeof states
+  submittedAt: string
+  reviewer: string
+  reviewNote: string
+  reviewedAt: string | null
+}
+export interface Overview {
+  items: Entry[]
+  more: boolean
+  current: Entry | null
+  status: string
+}
+export function blank(): Policy {
+  return { markets: [], products: [], contracts: [], rights: [] }
+}
+export function splitCodes(value: string) {
+  return [
+    ...new Set(
+      value
+        .trim()
+        .toUpperCase()
+        .split(/[,，;；\s]+/)
+        .filter(Boolean),
+    ),
+  ]
+}
+export function policyIssue(p: Policy) {
+  const codes = [p.markets, p.products, p.contracts]
+  if (codes.some((list) => list.length > 100)) return '每类最多 100 个代码'
+  if (codes.some((list) => list.length) && !codes.every((list) => list.length))
+    return '请完整选择交易所、品种和合约，或清空三项以禁止交易'
+  if (
+    codes.some(
+      (list, i) =>
+        !(i > 0 && list.length === 1 && list[0] === '*') &&
+        list.some((s) => !/^[A-Z][A-Z0-9._-]{0,23}$/.test(s)),
+    )
+  )
+    return '请检查代码，全选只支持单独的 * 且不能用于交易所'
+  return ''
+}
+export const policySummary = (p: Policy) => [
+  { label: '交易所', after: p.markets.join('、') || '禁止交易' },
+  {
+    label: '品种',
+    after: p.products[0] === '*' ? '所选交易所下全部品种' : p.products.join('、') || '无',
+  },
+  {
+    label: '合约',
+    after: p.contracts[0] === '*' ? '所选品种下全部合约' : p.contracts.join('、') || '无',
+  },
+  ...sets.map((s) => ({
+    label: s.name,
+    after:
+      s.keys
+        .filter((k) => p.rights.includes(k))
+        .map((k) => rights[k])
+        .join('、') || '无',
+  })),
+]
+export const validity = (entry: Entry) => entry.from + ' 至 ' + (entry.until || '长期')
+export const origin = (entry: Entry) =>
+  entry.template ? entry.template + ' · v' + entry.templateVersion : '独立设置'
+export const when = (value: string) =>
+  new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })

@@ -1,0 +1,45 @@
+syntax = "proto3";
+package gtrader.manager.sim;
+option go_package = "gtrader/manager/bridge";
+
+// Only the independent local simulation service implements this contract.
+// No gateway, order entry, trade login or live endpoint is supported.
+service Offline {
+  rpc Capture (Command) returns (Snapshot);
+  rpc Observe (Command) returns (Snapshot);
+  rpc SubmitOnce (Command) returns (Snapshot);
+  rpc Resolve (Command) returns (Snapshot);
+}
+message Command {
+  string day = 1;
+  uint64 cutoff = 2;
+  uint64 generation = 3;
+}
+message Snapshot {
+  uint64 day = 1;
+  uint64 segment = 2;
+  uint64 tenant = 3;
+  uint64 partition = 4;
+  uint64 generation = 5;
+  uint64 revision = 6;
+  uint64 consumer = 7;
+  uint64 cutoff = 8;
+  uint64 published = 9;
+  uint64 archive = 10;
+  uint64 verified = 11;
+  uint64 receiver = 12;
+  uint64 payload = 13;
+  uint64 account = 14;
+  uint64 order = 15;
+  uint64 venue = 16;
+  uint64 instrument = 17;
+  uint64 event = 18;
+  uint64 fill = 19;
+  uint64 lots = 20;
+  uint64 price = 21;
+  uint64 opening = 22;
+  uint64 margin = 23;
+  uint64 fee = 24;
+  string state = 25;
+  string receipt = 26;
+}

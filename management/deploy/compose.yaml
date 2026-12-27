@@ -1,0 +1,70 @@
+name: gtrader-offline-manager
+x-manager: &manager
+  image: gtrader-offline-manager:local
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  read_only: true
+  tmpfs:
+    - /tmp:size=192m,mode=1777
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [private]
+  environment: &database
+    DATABASE_URL: postgres://manager@db:5432/manager?sslmode=disable
+    PGPASSWORD: ${MANAGER_DB_PASSWORD:?Set MANAGER_DB_PASSWORD}
+services:
+  db:
+    restart: "on-failure:3"
+    image: postgres:17
+    environment:
+      POSTGRES_USER: manager
+      POSTGRES_DB: manager
+      POSTGRES_PASSWORD: ${MANAGER_DB_PASSWORD:?Set MANAGER_DB_PASSWORD}
+    networks: [private]
+    volumes: ["database:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U manager -d manager"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+  migrate:
+    <<: *manager
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *database
+      MANAGER_MODE: migrate
+  worker:
+    <<: *manager
+    restart: "on-failure:3"
+    tmpfs:
+      - /tmp:size=1024m,mode=1777
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      <<: *database
+      MANAGER_MODE: worker
+      GOMEMLIMIT: 320MiB
+    mem_limit: 1536m
+    cpus: 1.5
+  api:
+    <<: *manager
+    restart: "on-failure:3"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    networks: [private, web]
+    environment:
+      <<: *database
+      MANAGER_MODE: api
+      MANAGER_CONTAINER: "1"
+      MANAGER_ADMIN_PASSWORD: ${MANAGER_ADMIN_PASSWORD:?Set MANAGER_ADMIN_PASSWORD}
+      MANAGER_VIEWER_PASSWORD: ${MANAGER_VIEWER_PASSWORD:?Set MANAGER_VIEWER_PASSWORD}
+    ports:
+      - "127.0.0.1:${MANAGER_PORT:-8080}:8080"
+    mem_limit: 512m
+networks:
+  private: {internal: true}
+  web: {}
+volumes:
+  database: {}

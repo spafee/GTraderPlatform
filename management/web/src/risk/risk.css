@@ -1,0 +1,125 @@
+.risk-panel {
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.risk-panel .strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.risk-panel .phead {
+  padding-block: 11px;
+}
+.risk-panel table {
+  border-spacing: 0;
+  width: 100%;
+  white-space: nowrap;
+  text-align: left;
+  font-size: 13px;
+}
+.risk-panel th,
+.risk-panel td {
+  padding: 2px 12px;
+  height: 37px;
+  border-bottom: 1px solid var(--line);
+}
+.risk-panel th {
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--soft);
+}
+.risk-panel tr:hover td {
+  background: var(--soft);
+}
+.risk-panel .right {
+  text-align: right;
+}
+.risk-panel .last {
+  position: sticky;
+  right: 0;
+  border-left: 1px solid var(--line);
+  text-align: center;
+}
+.risk-panel td.last {
+  background: var(--paper);
+}
+.risk-panel .strong,
+.risk-panel strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.risk-panel .footnote {
+  font-size: 12px;
+  line-height: 1.7;
+  padding: 11px var(--pad);
+  color: var(--muted);
+}
+.risk-panel .field {
+  height: 33px;
+  border: 1px solid #d9e1ec;
+  color: var(--ink);
+  border-radius: 7px;
+  padding: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--paper);
+}
+.risk-panel .field:disabled {
+  color: var(--muted);
+  background: var(--soft);
+}
+.risk-panel .box {
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--soft);
+  margin-bottom: 12px;
+  line-height: 1.8;
+}
+.risk-panel .box p + p {
+  margin-top: 4px;
+}
+.risk-panel .criteria {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.risk-panel label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.risk-panel .foot {
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+.risk-panel .spaced {
+  margin: 12px 0;
+}
+.risk-panel .badge {
+  border-radius: 5px;
+  background: var(--hi);
+  font-size: 12px;
+  color: var(--accent);
+  padding: 3px 7px;
+  white-space: nowrap;
+}
+.risk-panel .offline {
+  color: var(--muted);
+  background: var(--soft);
+}
+.risk-panel summary {
+  cursor: pointer;
+  color: var(--accent);
+  padding: 6px 0;
+}
+@media (max-width: 520px) {
+  .risk-panel .grow {
+    display: none;
+  }
+  .risk-panel .criteria {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
