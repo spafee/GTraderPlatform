@@ -26,6 +26,16 @@ constexpr bool latency_pass(U bc,U ac,U ad) {
 static_assert(latency_pass(10000,50000,100000) && !latency_pass(10001,10001,10001) &&
               !latency_pass(1,50001,50001) && !latency_pass(1,1,100001));
 
+// Compare complete BC samples and empty clock gaps with identical boundaries.
+// The four categories distinguish a late start from a millisecond crossing.
+struct CorePhase {
+  static constexpr U window(U b) { return b%1000000/50000; }
+  static constexpr U bucket(U b,U c) {
+    return 2*(window(b)==19)+(b/1000000!=c/1000000);
+  }
+  static constexpr bool over(U b,U c) { return c-b>10000; }
+};
+
 class QuoteFeed {
   struct Sample { U a{},b{},c{},d{}; };
   std::vector<Quote> ticks_;
@@ -110,9 +120,9 @@ public:
     // uses every sample, including timeouts and boundary transitions.
     std::array<U,20> total{},slow{};
     for (const auto& m:samples_) {
-      const auto bin=(m.b%1000000)/50000;
+      const auto bin=CorePhase::window(m.b);
       ++total[bin];
-      slow[bin]+=m.c-m.b>10000;
+      slow[bin]+=CorePhase::over(m.b,m.c);
     }
     std::cout<<"application_core_over_10us_by_phase_50us=";
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<slow[i]<<"/"<<total[i];
@@ -126,9 +136,9 @@ public:
       std::array<U,4> starts{},over{};
       for (U i=k;i<count;i+=s.routes()) {
         const auto& m=samples_[i];
-        const auto bin=2*(m.b%1000000>=950000)+(m.b/1000000!=m.c/1000000);
+        const auto bin=CorePhase::bucket(m.b,m.c);
         ++starts[bin];
-        over[bin]+=m.c-m.b>10000;
+        over[bin]+=CorePhase::over(m.b,m.c);
       }
       std::cout<<"binding_core_phase="<<k<<" over_total=";
       for (U i=0;i<starts.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<starts[i];
