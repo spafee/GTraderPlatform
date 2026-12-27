@@ -49,7 +49,14 @@ inline bool message_type(Text t) {
 // repeat in the MD request (V) or the full-refresh snapshot (W). The
 // optional groups must be contiguous, in order and exactly match the count.
 class Body {
-  std::array<unsigned,max_fields-4> tags_{};
+  // Only the written prefix is read. Byte storage keeps Frame trivially
+  // copyable without initializing unused extension slots on each message.
+  std::array<std::byte,(max_fields-4)*sizeof(unsigned)> tags_;
+  unsigned extension(std::size_t i) const {
+    unsigned tag;
+    std::memcpy(&tag,tags_.data()+i*sizeof(tag),sizeof(tag));
+    return tag;
+  }
   std::bitset<first_group_tag> seen_;
   std::size_t used_{},extensions_{};
   unsigned expected_{},left_{},sides_{};
@@ -62,7 +69,7 @@ public:
   }
   bool complete() const { return !expected_; }
   bool append_printable(unsigned tag,Text value) {
-    if (!tag || used_==tags_.size() || value.empty())
+    if (!tag || used_==max_fields-4 || value.empty())
       return false;
     if (expected_) {
       if (tag!=expected_) return false;
@@ -94,8 +101,9 @@ public:
         if (seen_[tag]) return false;
         seen_[tag]=true;
       } else {
-        for (std::size_t i=0;i<extensions_;++i) if (tags_[i]==tag) return false;
-        tags_[extensions_++]=tag;
+        for (std::size_t i=0;i<extensions_;++i) if (extension(i)==tag) return false;
+        std::memcpy(tags_.data()+extensions_*sizeof(tag),&tag,sizeof(tag));
+        ++extensions_;
       }
     }
     ++used_;
@@ -111,9 +119,17 @@ class View {
   static_assert(max_bytes<=UINT16_MAX);
   struct Slice { unsigned tag; std::uint16_t offset,length; };
   const char* base_;
-  std::array<Slice,max_fields> fields_{};
+  // Only [0, size_) is initialized. Copy slices through bytes so the view
+  // remains trivially copyable without clearing the unused tail per frame.
+  std::array<std::byte,sizeof(Slice)*max_fields> fields_;
+  Slice field_at(std::size_t i) const {
+    Slice field;
+    std::memcpy(&field,fields_.data()+i*sizeof(field),sizeof(field));
+    return field;
+  }
   std::string_view value_at(std::size_t i) const {
-    return {base_+fields_[i].offset,fields_[i].length};
+    const auto field=field_at(i);
+    return {base_+field.offset,field.length};
   }
   // The validated profile permits repetitions only starting at 269.
   // Index common single-valued tags once. Keep the entire ordered group
@@ -122,8 +138,10 @@ class View {
   std::array<unsigned char,detail::first_group_tag> first_{};
   std::size_t size_{};
   void remember(unsigned tag,std::string_view value) {
-    fields_[size_++]={tag,static_cast<std::uint16_t>(value.data()-base_),
-                     static_cast<std::uint16_t>(value.size())};
+    const Slice field{tag,static_cast<std::uint16_t>(value.data()-base_),
+                      static_cast<std::uint16_t>(value.size())};
+    std::memcpy(fields_.data()+size_*sizeof(field),&field,sizeof(field));
+    ++size_;
     if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
   }
   bool parse(std::string_view bytes) {
@@ -185,19 +203,19 @@ public:
   explicit View(std::string_view bytes):base_(bytes.data()) { if (!parse(bytes)) size_=0; }
   bool valid() const { return size_!=0; }
   std::size_t size() const { return size_; }
-  Field at(std::size_t i) const { return i<size_ ? Field{fields_[i].tag,value_at(i)} : Field{}; }
+  Field at(std::size_t i) const { return i<size_ ? Field{field_at(i).tag,value_at(i)} : Field{}; }
   // Return the first field position, or size() for an invalid/missing tag.
   // Low tags are indexed during validation; repeated group tags use wire order.
   std::size_t first_index(unsigned tag) const {
     if (!valid()) return size_;
     if (tag<first_.size()) return first_[tag] ? first_[tag]-1 : size_;
-    for (std::size_t i=0;i<size_;++i) if (fields_[i].tag==tag) return i;
+    for (std::size_t i=0;i<size_;++i) if (field_at(i).tag==tag) return i;
     return size_;
   }
   std::size_t count(unsigned tag) const {
     if (tag<first_.size()) return valid() && first_[tag];
     std::size_t n{};
-    for (std::size_t i=0;i<size_;++i) n+=fields_[i].tag==tag;
+    for (std::size_t i=0;i<size_;++i) n+=field_at(i).tag==tag;
     return n;
   }
   std::string_view get(unsigned tag) const {
@@ -206,7 +224,7 @@ public:
       return value_at(first_[tag]-1);
     }
     std::string_view found;
-    for (std::size_t i=0;i<size_;++i) if (fields_[i].tag==tag) {
+    for (std::size_t i=0;i<size_;++i) if (field_at(i).tag==tag) {
       if (!found.empty()) return {};
       found=value_at(i);
     }

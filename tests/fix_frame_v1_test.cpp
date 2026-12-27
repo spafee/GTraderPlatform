@@ -217,6 +217,24 @@ void limits() {
   for (unsigned i=0;i<max_fields-4;++i) assert(f.add(5000+i,"x"));
   assert(!f.add(6000,"x") && !f.finish());
 }
+
+void copy_written_prefix() {
+  Frame original;
+  assert(original.start("D") && original.add(55,"ES") &&
+         original.add(9001,"one"));
+  Frame copied=original;
+  assert(!copied.add(9001,"duplicate"));
+  copied=original;
+  assert(copied.add(9002,"two") && copied.finish());
+  const View view(copied.view());
+  assert(view.valid() && view.get(9001)=="one" && view.get(9002)=="two");
+  View assigned("invalid");
+  assigned=view;
+  assert(assigned.valid() && assigned.at(4).value=="one" &&
+         assigned.get(9002)=="two");
+  assert(original.add(9003,"three") && original.finish());
+  assert(View(original.view()).get(9002).empty());
+}
 }
 
 int main() {
@@ -228,4 +246,5 @@ int main() {
   checksums();
   tag_widths();
   limits();
+  copy_written_prefix();
 }
