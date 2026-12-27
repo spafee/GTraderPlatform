@@ -1,0 +1,324 @@
+reserved_bytes=578514176 archive_budget=11219763200 native_inflight_rows=12800 reader_credit=8011420416
+settlement_generation=7 rows=11397 pending_rows=6016 drain_ns=63248375 copy_ns=63365667 replay_and_origin_ns=61061208 reconciliation_ns=20190834 launch_verify_replay_ns=42412250 evidence_ns=67792 origin_wait_ns=18581166 compare_ns=12682125 receipt_ns=7211584 ledger_ns=297125 total_ns=207866084 origin_parallel_ns=61034917
+settlement_generation=8 rows=11397 pending_rows=0 drain_ns=666 copy_ns=62251042 replay_and_origin_ns=60868417 reconciliation_ns=13571250 launch_verify_replay_ns=47111500 evidence_ns=57125 origin_wait_ns=13699792 compare_ns=7145375 receipt_ns=6168041 ledger_ns=257834 total_ns=136691375 origin_parallel_ns=60840958
+settlement_generation=9 rows=11397 pending_rows=0 drain_ns=750 copy_ns=58491458 replay_and_origin_ns=44985000 reconciliation_ns=14578833 launch_verify_replay_ns=43086458 evidence_ns=83834 origin_wait_ns=1814708 compare_ns=8199750 receipt_ns=6166083 ledger_ns=213000 total_ns=118056041 origin_parallel_ns=44934917
+settlement_generation=10 rows=11397 pending_rows=0 drain_ns=875 copy_ns=50960333 replay_and_origin_ns=58420667 reconciliation_ns=14758000 launch_verify_replay_ns=34260458 evidence_ns=66834 origin_wait_ns=24093375 compare_ns=7402666 receipt_ns=7079667 ledger_ns=275667 total_ns=124139875 origin_parallel_ns=58342875
+settlement_generation=11 rows=11397 pending_rows=0 drain_ns=833 copy_ns=51621792 replay_and_origin_ns=40262125 reconciliation_ns=20488542 launch_verify_replay_ns=38988708 evidence_ns=60125 origin_wait_ns=1213292 compare_ns=11343083 receipt_ns=8791375 ledger_ns=354084 total_ns=112373292 origin_parallel_ns=40230083
+settlement_generation=12 rows=11397 pending_rows=0 drain_ns=1125 copy_ns=40322916 replay_and_origin_ns=49816125 reconciliation_ns=14851292 launch_verify_replay_ns=47507875 evidence_ns=40417 origin_wait_ns=2267833 compare_ns=7173750 receipt_ns=7445959 ledger_ns=231583 total_ns=104991458 origin_parallel_ns=49787542
+settlement_generation=13 rows=11397 pending_rows=0 drain_ns=1000 copy_ns=38361750 replay_and_origin_ns=100002208 reconciliation_ns=15689583 launch_verify_replay_ns=37502208 evidence_ns=72417 origin_wait_ns=62427583 compare_ns=10985333 receipt_ns=4451959 ledger_ns=252291 total_ns=154054541 origin_parallel_ns=99752417
+settlement_generation=14 rows=11397 pending_rows=0 drain_ns=791 copy_ns=41411209 replay_and_origin_ns=49212833 reconciliation_ns=13919458 launch_verify_replay_ns=49170000 evidence_ns=41291 origin_wait_ns=1542 compare_ns=7633667 receipt_ns=6052125 ledger_ns=233666 total_ns=104544291 origin_parallel_ns=48687791
+settlement_generation=15 rows=11397 pending_rows=0 drain_ns=875 copy_ns=31080500 replay_and_origin_ns=44362417 reconciliation_ns=15621250 launch_verify_replay_ns=44321167 evidence_ns=39625 origin_wait_ns=1625 compare_ns=7335833 receipt_ns=7987042 ledger_ns=298375 total_ns=91065042 origin_parallel_ns=42043417
+settlement_generation=16 rows=11397 pending_rows=0 drain_ns=833 copy_ns=40343000 replay_and_origin_ns=62110625 reconciliation_ns=14451042 launch_verify_replay_ns=62057084 evidence_ns=51958 origin_wait_ns=1583 compare_ns=8160042 receipt_ns=5834333 ledger_ns=456667 total_ns=116905500 origin_parallel_ns=53435375
+settlement_generation=17 rows=11397 pending_rows=0 drain_ns=625 copy_ns=30912500 replay_and_origin_ns=45722459 reconciliation_ns=12689583 launch_verify_replay_ns=43388292 evidence_ns=39500 origin_wait_ns=2294667 compare_ns=7428041 receipt_ns=4951000 ledger_ns=310542 total_ns=89325167 origin_parallel_ns=45608250
+settlement_generation=18 rows=11397 pending_rows=0 drain_ns=708 copy_ns=37085334 replay_and_origin_ns=46191208 reconciliation_ns=13126583 launch_verify_replay_ns=46154416 evidence_ns=35042 origin_wait_ns=1750 compare_ns=7303208 receipt_ns=5613209 ledger_ns=210166 total_ns=96403833 origin_parallel_ns=42971792
+settlement_generation=19 rows=11397 pending_rows=0 drain_ns=708 copy_ns=32407334 replay_and_origin_ns=71020500 reconciliation_ns=15494541 launch_verify_replay_ns=70972791 evidence_ns=45542 origin_wait_ns=2167 compare_ns=9392875 receipt_ns=5856083 ledger_ns=245583 total_ns=118923083 origin_parallel_ns=67956709
+settlement_generation=20 rows=11397 pending_rows=0 drain_ns=791 copy_ns=33332084 replay_and_origin_ns=37844666 reconciliation_ns=14594792 launch_verify_replay_ns=37778166 evidence_ns=32375 origin_wait_ns=34125 compare_ns=8725834 receipt_ns=5513916 ledger_ns=355042 total_ns=85772333 origin_parallel_ns=37790292
+settlement_generation=21 rows=11397 pending_rows=0 drain_ns=2334 copy_ns=33316333 replay_and_origin_ns=62595417 reconciliation_ns=24512208 launch_verify_replay_ns=43411833 evidence_ns=62917 origin_wait_ns=19120667 compare_ns=19167750 receipt_ns=5070875 ledger_ns=273583 total_ns=120426292 origin_parallel_ns=62554166
+settlement_generation=22 rows=11397 pending_rows=0 drain_ns=917 copy_ns=64324958 replay_and_origin_ns=49952459 reconciliation_ns=14960291 launch_verify_replay_ns=49912292 evidence_ns=38167 origin_wait_ns=2000 compare_ns=8944750 receipt_ns=5733333 ledger_ns=282208 total_ns=129238625 origin_parallel_ns=34080667
+settlement_generation=23 rows=11397 pending_rows=0 drain_ns=958 copy_ns=40966375 replay_and_origin_ns=45920959 reconciliation_ns=13199875 launch_verify_replay_ns=45889875 evidence_ns=29417 origin_wait_ns=1667 compare_ns=9229375 receipt_ns=3705333 ledger_ns=265167 total_ns=100088167 origin_parallel_ns=36147667
+settlement_generation=24 rows=11397 pending_rows=0 drain_ns=791 copy_ns=25720625 replay_and_origin_ns=41301375 reconciliation_ns=13063250 launch_verify_replay_ns=40339334 evidence_ns=31750 origin_wait_ns=930291 compare_ns=8388709 receipt_ns=4346583 ledger_ns=327958 total_ns=80086041 origin_parallel_ns=41026625
+settlement_generation=25 rows=11397 pending_rows=0 drain_ns=791 copy_ns=42961334 replay_and_origin_ns=35159791 reconciliation_ns=15821125 launch_verify_replay_ns=35125875 evidence_ns=32458 origin_wait_ns=1458 compare_ns=11433209 receipt_ns=4185875 ledger_ns=202041 total_ns=93943041 origin_parallel_ns=34115625
+settlement_generation=26 rows=11397 pending_rows=0 drain_ns=917 copy_ns=37227958 replay_and_origin_ns=39751459 reconciliation_ns=12846250 launch_verify_replay_ns=38430459 evidence_ns=44875 origin_wait_ns=1276125 compare_ns=7883208 receipt_ns=4732083 ledger_ns=230959 total_ns=89826584 origin_parallel_ns=39668500
+settlement_generation=27 rows=11397 pending_rows=0 drain_ns=917 copy_ns=44496583 replay_and_origin_ns=38198959 reconciliation_ns=11379541 launch_verify_replay_ns=38149125 evidence_ns=47709 origin_wait_ns=2125 compare_ns=7712208 receipt_ns=3416375 ledger_ns=250958 total_ns=94076000 origin_parallel_ns=32641583
+settlement_generation=28 rows=11397 pending_rows=0 drain_ns=750 copy_ns=28340708 replay_and_origin_ns=44754833 reconciliation_ns=13171542 launch_verify_replay_ns=44614333 evidence_ns=138250 origin_wait_ns=2250 compare_ns=9940750 receipt_ns=2948792 ledger_ns=282000 total_ns=86267833 origin_parallel_ns=36122583
+settlement_generation=29 rows=11397 pending_rows=0 drain_ns=542 copy_ns=25915250 replay_and_origin_ns=45376041 reconciliation_ns=12410500 launch_verify_replay_ns=45344541 evidence_ns=29625 origin_wait_ns=1875 compare_ns=7179542 receipt_ns=5023708 ledger_ns=207250 total_ns=83702333 origin_parallel_ns=34504750
+settlement_generation=30 rows=11397 pending_rows=0 drain_ns=750 copy_ns=32019500 replay_and_origin_ns=47614125 reconciliation_ns=13646875 launch_verify_replay_ns=47511917 evidence_ns=100583 origin_wait_ns=1625 compare_ns=8199750 receipt_ns=5161459 ledger_ns=285666 total_ns=93281250 origin_parallel_ns=41138875
+settlement_generation=31 rows=11397 pending_rows=0 drain_ns=459 copy_ns=36739791 replay_and_origin_ns=42718834 reconciliation_ns=13152041 launch_verify_replay_ns=42676250 evidence_ns=41250 origin_wait_ns=1334 compare_ns=7782833 receipt_ns=5141458 ledger_ns=227750 total_ns=92611125 origin_parallel_ns=40698541
+settlement_generation=32 rows=11397 pending_rows=0 drain_ns=833 copy_ns=31193042 replay_and_origin_ns=489778958 reconciliation_ns=24867375 launch_verify_replay_ns=30275208 evidence_ns=43625 origin_wait_ns=459460125 compare_ns=21666708 receipt_ns=2955875 ledger_ns=244792 total_ns=545840208 origin_parallel_ns=489731334
+settlement_generation=33 rows=11397 pending_rows=0 drain_ns=791 copy_ns=29107459 replay_and_origin_ns=52715041 reconciliation_ns=10988875 launch_verify_replay_ns=52642625 evidence_ns=70750 origin_wait_ns=1666 compare_ns=7597750 receipt_ns=3169292 ledger_ns=221833 total_ns=92812166 origin_parallel_ns=40333125
+settlement_generation=34 rows=11397 pending_rows=0 drain_ns=667 copy_ns=26559916 replay_and_origin_ns=48863959 reconciliation_ns=11376041 launch_verify_replay_ns=48788625 evidence_ns=73542 origin_wait_ns=1792 compare_ns=7562625 receipt_ns=3560041 ledger_ns=253375 total_ns=86800583 origin_parallel_ns=40292000
+settlement_generation=35 rows=11397 pending_rows=0 drain_ns=709 copy_ns=34775541 replay_and_origin_ns=76050125 reconciliation_ns=11757334 launch_verify_replay_ns=76004584 evidence_ns=43333 origin_wait_ns=2208 compare_ns=7719625 receipt_ns=3697042 ledger_ns=340667 total_ns=122583709 origin_parallel_ns=57375500
+settlement_generation=36 rows=11397 pending_rows=0 drain_ns=708 copy_ns=30645417 replay_and_origin_ns=43766792 reconciliation_ns=21469125 launch_verify_replay_ns=43723167 evidence_ns=41541 origin_wait_ns=2084 compare_ns=13305791 receipt_ns=7817625 ledger_ns=345709 total_ns=95882042 origin_parallel_ns=36655792
+settlement_generation=37 rows=11397 pending_rows=0 drain_ns=1042 copy_ns=53131208 replay_and_origin_ns=49049750 reconciliation_ns=16797708 launch_verify_replay_ns=49002333 evidence_ns=45917 origin_wait_ns=1500 compare_ns=7194250 receipt_ns=9378667 ledger_ns=224791 total_ns=118979708 origin_parallel_ns=39419292
+settlement_generation=38 rows=11397 pending_rows=0 drain_ns=666 copy_ns=30729375 replay_and_origin_ns=40651584 reconciliation_ns=12475458 launch_verify_replay_ns=40617292 evidence_ns=32833 origin_wait_ns=1459 compare_ns=7704583 receipt_ns=4524792 ledger_ns=246083 total_ns=83857083 origin_parallel_ns=33953750
+settlement_generation=39 rows=11397 pending_rows=0 drain_ns=750 copy_ns=28196334 replay_and_origin_ns=40548666 reconciliation_ns=14100167 launch_verify_replay_ns=40512708 evidence_ns=34708 origin_wait_ns=1250 compare_ns=7931125 receipt_ns=5939375 ledger_ns=229667 total_ns=82845917 origin_parallel_ns=39484834
+settlement_generation=40 rows=11397 pending_rows=0 drain_ns=791 copy_ns=25996959 replay_and_origin_ns=40104333 reconciliation_ns=19084417 launch_verify_replay_ns=40072166 evidence_ns=30625 origin_wait_ns=1542 compare_ns=7929458 receipt_ns=10887500 ledger_ns=267459 total_ns=85186500 origin_parallel_ns=34638375
+settlement_generation=41 rows=11397 pending_rows=0 drain_ns=1375 copy_ns=34152750 replay_and_origin_ns=38246500 reconciliation_ns=10236167 launch_verify_replay_ns=38211584 evidence_ns=33041 origin_wait_ns=1875 compare_ns=7111625 receipt_ns=2895334 ledger_ns=229208 total_ns=82636792 origin_parallel_ns=32744458
+settlement_generation=42 rows=11397 pending_rows=0 drain_ns=667 copy_ns=31890958 replay_and_origin_ns=55678125 reconciliation_ns=11283375 launch_verify_replay_ns=55648167 evidence_ns=28416 origin_wait_ns=1542 compare_ns=7659792 receipt_ns=3381250 ledger_ns=242333 total_ns=98853125 origin_parallel_ns=47397667
+settlement_generation=43 rows=11397 pending_rows=0 drain_ns=708 copy_ns=27237334 replay_and_origin_ns=47583083 reconciliation_ns=11984375 launch_verify_replay_ns=47539833 evidence_ns=41542 origin_wait_ns=1708 compare_ns=8086042 receipt_ns=3439000 ledger_ns=459333 total_ns=86805500 origin_parallel_ns=37598625
+settlement_generation=44 rows=11397 pending_rows=0 drain_ns=791 copy_ns=28466584 replay_and_origin_ns=45979041 reconciliation_ns=15462667 launch_verify_replay_ns=45936208 evidence_ns=40750 origin_wait_ns=2083 compare_ns=10022584 receipt_ns=5076041 ledger_ns=364042 total_ns=89909083 origin_parallel_ns=40399458
+settlement_generation=45 rows=11397 pending_rows=0 drain_ns=2208 copy_ns=27165375 replay_and_origin_ns=52326250 reconciliation_ns=12642042 launch_verify_replay_ns=52285083 evidence_ns=40000 origin_wait_ns=1167 compare_ns=7665167 receipt_ns=4500625 ledger_ns=476250 total_ns=92135875 origin_parallel_ns=42683583
+settlement_generation=46 rows=11397 pending_rows=0 drain_ns=750 copy_ns=34152500 replay_and_origin_ns=51527542 reconciliation_ns=15638958 launch_verify_replay_ns=51477375 evidence_ns=48459 origin_wait_ns=1708 compare_ns=9470667 receipt_ns=5898833 ledger_ns=269458 total_ns=101319750 origin_parallel_ns=51221041
+settlement_generation=47 rows=11397 pending_rows=0 drain_ns=1208 copy_ns=31785292 replay_and_origin_ns=71681958 reconciliation_ns=17544500 launch_verify_replay_ns=71624291 evidence_ns=55000 origin_wait_ns=2667 compare_ns=8612000 receipt_ns=8427583 ledger_ns=504917 total_ns=121012958 origin_parallel_ns=48427500
+settlement_generation=48 rows=11397 pending_rows=0 drain_ns=1333 copy_ns=36476792 replay_and_origin_ns=42553625 reconciliation_ns=13954500 launch_verify_replay_ns=42513375 evidence_ns=38416 origin_wait_ns=1834 compare_ns=8360750 receipt_ns=5337500 ledger_ns=256250 total_ns=92986250 origin_parallel_ns=35747667
+settlement_generation=49 rows=11397 pending_rows=0 drain_ns=1166 copy_ns=40654417 replay_and_origin_ns=55059000 reconciliation_ns=15304458 launch_verify_replay_ns=55019083 evidence_ns=37625 origin_wait_ns=2292 compare_ns=7901875 receipt_ns=7160625 ledger_ns=241958 total_ns=111019041 origin_parallel_ns=45617625
+settlement_generation=50 rows=11397 pending_rows=0 drain_ns=959 copy_ns=36329666 replay_and_origin_ns=42865125 reconciliation_ns=12367875 launch_verify_replay_ns=42825959 evidence_ns=38208 origin_wait_ns=958 compare_ns=7401792 receipt_ns=4752708 ledger_ns=213375 total_ns=91563625 origin_parallel_ns=42577584
+settlement_generation=51 rows=11397 pending_rows=0 drain_ns=791 copy_ns=34703334 replay_and_origin_ns=42466958 reconciliation_ns=10530417 launch_verify_replay_ns=42430666 evidence_ns=34750 origin_wait_ns=1542 compare_ns=7179542 receipt_ns=3117583 ledger_ns=233292 total_ns=87701500 origin_parallel_ns=40997541
+settlement_generation=52 rows=11397 pending_rows=0 drain_ns=625 copy_ns=27664625 replay_and_origin_ns=48727750 reconciliation_ns=14323209 launch_verify_replay_ns=48688750 evidence_ns=37875 origin_wait_ns=1125 compare_ns=9469917 receipt_ns=4628083 ledger_ns=225209 total_ns=90716209 origin_parallel_ns=45538917
+settlement_generation=53 rows=11397 pending_rows=0 drain_ns=500 copy_ns=24977708 replay_and_origin_ns=46630917 reconciliation_ns=13917375 launch_verify_replay_ns=46599875 evidence_ns=29625 origin_wait_ns=1417 compare_ns=8288292 receipt_ns=4927833 ledger_ns=701250 total_ns=85526500 origin_parallel_ns=36301916
+settlement_generation=54 rows=11397 pending_rows=0 drain_ns=833 copy_ns=39199375 replay_and_origin_ns=39177958 reconciliation_ns=10754209 launch_verify_replay_ns=36902792 evidence_ns=35375 origin_wait_ns=2239791 compare_ns=7179875 receipt_ns=3335417 ledger_ns=238917 total_ns=89132375 origin_parallel_ns=39123542
+settlement_generation=55 rows=11397 pending_rows=0 drain_ns=708 copy_ns=31029459 replay_and_origin_ns=42184000 reconciliation_ns=14231708 launch_verify_replay_ns=40327500 evidence_ns=39250 origin_wait_ns=1817250 compare_ns=8071791 receipt_ns=5926000 ledger_ns=233917 total_ns=87445875 origin_parallel_ns=42130333
+settlement_generation=56 rows=11397 pending_rows=0 drain_ns=792 copy_ns=31593375 replay_and_origin_ns=47992167 reconciliation_ns=14552750 launch_verify_replay_ns=41929667 evidence_ns=34166 origin_wait_ns=6028334 compare_ns=10509625 receipt_ns=3836875 ledger_ns=206250 total_ns=94139084 origin_parallel_ns=47960167
+settlement_generation=57 rows=11397 pending_rows=0 drain_ns=667 copy_ns=49681875 replay_and_origin_ns=49902417 reconciliation_ns=13611625 launch_verify_replay_ns=46174417 evidence_ns=428458 origin_wait_ns=3299542 compare_ns=7801083 receipt_ns=5584458 ledger_ns=226084 total_ns=113196584 origin_parallel_ns=49352042
+settlement_generation=58 rows=11397 pending_rows=0 drain_ns=833 copy_ns=51790042 replay_and_origin_ns=48035750 reconciliation_ns=16067667 launch_verify_replay_ns=47993708 evidence_ns=40875 origin_wait_ns=1167 compare_ns=9051917 receipt_ns=6796250 ledger_ns=219500 total_ns=115894292 origin_parallel_ns=45275833
+settlement_generation=59 rows=11397 pending_rows=0 drain_ns=917 copy_ns=43114208 replay_and_origin_ns=51083500 reconciliation_ns=10855875 launch_verify_replay_ns=51045584 evidence_ns=35666 origin_wait_ns=2250 compare_ns=7520375 receipt_ns=3097167 ledger_ns=238333 total_ns=105054500 origin_parallel_ns=43114500
+settlement_generation=60 rows=11397 pending_rows=0 drain_ns=750 copy_ns=28812834 replay_and_origin_ns=45400833 reconciliation_ns=11665292 launch_verify_replay_ns=45364083 evidence_ns=35250 origin_wait_ns=1500 compare_ns=6867667 receipt_ns=4547875 ledger_ns=249750 total_ns=85879709 origin_parallel_ns=35434417
+settlement_generation=61 rows=11397 pending_rows=0 drain_ns=750 copy_ns=27222708 replay_and_origin_ns=57789917 reconciliation_ns=15288291 launch_verify_replay_ns=57752583 evidence_ns=35792 origin_wait_ns=1542 compare_ns=9357666 receipt_ns=5469000 ledger_ns=461625 total_ns=100301666 origin_parallel_ns=53368333
+settlement_generation=62 rows=11397 pending_rows=0 drain_ns=791 copy_ns=31955500 replay_and_origin_ns=36516167 reconciliation_ns=12860542 launch_verify_replay_ns=36466292 evidence_ns=48000 origin_wait_ns=1875 compare_ns=7553792 receipt_ns=5049958 ledger_ns=256792 total_ns=81333000 origin_parallel_ns=30526750
+settlement_generation=63 rows=11397 pending_rows=0 drain_ns=667 copy_ns=38548541 replay_and_origin_ns=42053500 reconciliation_ns=10984459 launch_verify_replay_ns=41966334 evidence_ns=84041 origin_wait_ns=3125 compare_ns=7476375 receipt_ns=3234250 ledger_ns=273834 total_ns=91587167 origin_parallel_ns=40019333
+settlement_generation=64 rows=11397 pending_rows=0 drain_ns=1416 copy_ns=29607625 replay_and_origin_ns=51675459 reconciliation_ns=20306083 launch_verify_replay_ns=37078042 evidence_ns=55333 origin_wait_ns=14542084 compare_ns=7693708 receipt_ns=12298708 ledger_ns=313667 total_ns=101590583 origin_parallel_ns=51626375
+settlement_generation=65 rows=11397 pending_rows=0 drain_ns=542 copy_ns=49155833 replay_and_origin_ns=80026292 reconciliation_ns=11763625 launch_verify_replay_ns=34484208 evidence_ns=70000 origin_wait_ns=45472084 compare_ns=7574458 receipt_ns=3956458 ledger_ns=232709 total_ns=140946292 origin_parallel_ns=79969792
+settlement_generation=66 rows=11397 pending_rows=0 drain_ns=791 copy_ns=38907750 replay_and_origin_ns=70633584 reconciliation_ns=603697125 launch_verify_replay_ns=48824667 evidence_ns=83167 origin_wait_ns=21725750 compare_ns=8420833 receipt_ns=594737958 ledger_ns=538334 total_ns=713239250 origin_parallel_ns=70478375
+settlement_generation=67 rows=11397 pending_rows=0 drain_ns=3042 copy_ns=45277583 replay_and_origin_ns=48924042 reconciliation_ns=12068958 launch_verify_replay_ns=41303000 evidence_ns=39667 origin_wait_ns=7581375 compare_ns=8343875 receipt_ns=3468000 ledger_ns=257083 total_ns=106273625 origin_parallel_ns=48875917
+settlement_generation=68 rows=11397 pending_rows=0 drain_ns=916 copy_ns=26382709 replay_and_origin_ns=59412125 reconciliation_ns=11375666 launch_verify_replay_ns=59359583 evidence_ns=50417 origin_wait_ns=2125 compare_ns=8059875 receipt_ns=3064041 ledger_ns=251750 total_ns=97171416 origin_parallel_ns=45441708
+settlement_generation=69 rows=11397 pending_rows=0 drain_ns=750 copy_ns=40301958 replay_and_origin_ns=67347667 reconciliation_ns=13080666 launch_verify_replay_ns=67240292 evidence_ns=104583 origin_wait_ns=2792 compare_ns=8459458 receipt_ns=4270750 ledger_ns=350458 total_ns=120731041 origin_parallel_ns=52685333
+settlement_term=1 queue_ns=768292 background_ns=210824375 publish_wait_ns=132750 cleanup_ns=16140750 ready_at_barrier=1 successor_ns=25559292 stage_margin_ns=36634916 turnover_ns=227866167
+settlement_term=2 queue_ns=160065708 background_ns=139036875 publish_wait_ns=76292 cleanup_ns=14612791 ready_at_barrier=1 successor_ns=12783417 stage_margin_ns=37986000 turnover_ns=313791666
+settlement_term=3 queue_ns=111326167 background_ns=120349208 publish_wait_ns=49750 cleanup_ns=18235542 ready_at_barrier=0 successor_ns=11599500 stage_margin_ns=-157938666 turnover_ns=249960667
+settlement_term=4 queue_ns=90915041 background_ns=126820375 publish_wait_ns=123875 cleanup_ns=15016792 ready_at_barrier=0 successor_ns=14812916 stage_margin_ns=-113466958 turnover_ns=232876083
+settlement_term=5 queue_ns=98154375 background_ns=114623541 publish_wait_ns=143125 cleanup_ns=17216500 ready_at_barrier=0 successor_ns=10668875 stage_margin_ns=-95270917 turnover_ns=230137541
+settlement_term=6 queue_ns=96494291 background_ns=107082834 publish_wait_ns=99333 cleanup_ns=17010667 ready_at_barrier=0 successor_ns=3290250 stage_margin_ns=-93413209 turnover_ns=220687125
+settlement_term=7 queue_ns=85837375 background_ns=156656333 publish_wait_ns=82250 cleanup_ns=19969250 ready_at_barrier=0 successor_ns=4056792 stage_margin_ns=-93156292 turnover_ns=262545208
+settlement_term=8 queue_ns=136617541 background_ns=106875417 publish_wait_ns=22542 cleanup_ns=18913458 ready_at_barrier=0 successor_ns=3055958 stage_margin_ns=-85532167 turnover_ns=262428958
+settlement_term=9 queue_ns=80209958 background_ns=94851917 publish_wait_ns=139000 cleanup_ns=17271375 ready_at_barrier=0 successor_ns=6607875 stage_margin_ns=-137906000 turnover_ns=192472250
+settlement_term=10 queue_ns=72586792 background_ns=119086291 publish_wait_ns=160375 cleanup_ns=18249542 ready_at_barrier=0 successor_ns=3422417 stage_margin_ns=-65517584 turnover_ns=210083000
+settlement_term=11 queue_ns=98091833 background_ns=91803084 publish_wait_ns=158250 cleanup_ns=16311500 ready_at_barrier=0 successor_ns=3875916 stage_margin_ns=-62093833 turnover_ns=206364667
+settlement_term=12 queue_ns=70246042 background_ns=100761458 publish_wait_ns=95333 cleanup_ns=16530917 ready_at_barrier=0 successor_ns=3355208 stage_margin_ns=-87214042 turnover_ns=187633750
+settlement_term=13 queue_ns=80587833 background_ns=121966792 publish_wait_ns=60875 cleanup_ns=16954708 ready_at_barrier=0 successor_ns=3815875 stage_margin_ns=-65581667 turnover_ns=219570208
+settlement_term=14 queue_ns=101631291 background_ns=87956417 publish_wait_ns=72042 cleanup_ns=17661916 ready_at_barrier=0 successor_ns=3807000 stage_margin_ns=-75064459 turnover_ns=207321666
+settlement_term=15 queue_ns=68512584 background_ns=123736375 publish_wait_ns=47041 cleanup_ns=19392000 ready_at_barrier=0 successor_ns=2446042 stage_margin_ns=-99849750 turnover_ns=211688000
+settlement_term=16 queue_ns=103976041 background_ns=131516959 publish_wait_ns=44833 cleanup_ns=24223542 ready_at_barrier=0 successor_ns=2173666 stage_margin_ns=-67830833 turnover_ns=259761375
+settlement_term=17 queue_ns=109383541 background_ns=102236250 publish_wait_ns=138167 cleanup_ns=16521250 ready_at_barrier=0 successor_ns=2787083 stage_margin_ns=-100631208 turnover_ns=228279208
+settlement_term=18 queue_ns=73993750 background_ns=82121625 publish_wait_ns=86500 cleanup_ns=15293583 ready_at_barrier=0 successor_ns=4052667 stage_margin_ns=-101171709 turnover_ns=171495458
+settlement_term=19 queue_ns=62877792 background_ns=95948167 publish_wait_ns=97833 cleanup_ns=14728208 ready_at_barrier=0 successor_ns=2558792 stage_margin_ns=-56140667 turnover_ns=173652000
+settlement_term=20 queue_ns=77750000 background_ns=92480708 publish_wait_ns=113417 cleanup_ns=15445000 ready_at_barrier=0 successor_ns=2287209 stage_margin_ns=-55601209 turnover_ns=185789125
+settlement_term=21 queue_ns=74758708 background_ns=96403000 publish_wait_ns=40375 cleanup_ns=15765167 ready_at_barrier=0 successor_ns=3099208 stage_margin_ns=-68364541 turnover_ns=186967250
+settlement_term=22 queue_ns=78200292 background_ns=88604583 publish_wait_ns=73459 cleanup_ns=17108000 ready_at_barrier=0 successor_ns=2758209 stage_margin_ns=-69106459 turnover_ns=183986334
+settlement_term=23 queue_ns=69383792 background_ns=85681000 publish_wait_ns=140958 cleanup_ns=16184667 ready_at_barrier=0 successor_ns=3357417 stage_margin_ns=-75444542 turnover_ns=171390417
+settlement_term=24 queue_ns=65307917 background_ns=95479458 publish_wait_ns=143459 cleanup_ns=16679333 ready_at_barrier=0 successor_ns=3377333 stage_margin_ns=-59535291 turnover_ns=177610167
+settlement_term=25 queue_ns=76634000 background_ns=94623750 publish_wait_ns=136917 cleanup_ns=16848166 ready_at_barrier=0 successor_ns=2852792 stage_margin_ns=-54888375 turnover_ns=188242833
+settlement_term=26 queue_ns=75475250 background_ns=548219541 publish_wait_ns=143125 cleanup_ns=16316959 ready_at_barrier=0 successor_ns=2552000 stage_margin_ns=-70949917 turnover_ns=640154875
+settlement_term=27 queue_ns=527904083 background_ns=94920792 publish_wait_ns=50208 cleanup_ns=17279709 ready_at_barrier=0 successor_ns=3589625 stage_margin_ns=-66556625 turnover_ns=640154792
+settlement_term=28 queue_ns=72792791 background_ns=89093625 publish_wait_ns=107459 cleanup_ns=21287708 ready_at_barrier=0 successor_ns=5783042 stage_margin_ns=-530743292 turnover_ns=183281583
+settlement_term=29 queue_ns=67461792 background_ns=125352583 publish_wait_ns=56417 cleanup_ns=16624208 ready_at_barrier=0 successor_ns=4391917 stage_margin_ns=-51001917 turnover_ns=209495000
+settlement_term=30 queue_ns=99130084 background_ns=99681000 publish_wait_ns=97208 cleanup_ns=31003125 ready_at_barrier=0 successor_ns=4961708 stage_margin_ns=-61056917 turnover_ns=229911417
+settlement_term=31 queue_ns=79622125 background_ns=121256417 publish_wait_ns=68166 cleanup_ns=19044750 ready_at_barrier=0 successor_ns=3486208 stage_margin_ns=-83229667 turnover_ns=219991458
+settlement_term=32 queue_ns=79563375 background_ns=85782541 publish_wait_ns=63167 cleanup_ns=19462000 ready_at_barrier=0 successor_ns=10596083 stage_margin_ns=-88957500 turnover_ns=184871083
+settlement_term=33 queue_ns=62095541 background_ns=84861584 publish_wait_ns=140625 cleanup_ns=17566041 ready_at_barrier=0 successor_ns=4299041 stage_margin_ns=-66673416 turnover_ns=164663791
+settlement_term=34 queue_ns=62221375 background_ns=98403375 publish_wait_ns=86917 cleanup_ns=16841291 ready_at_barrier=0 successor_ns=3227458 stage_margin_ns=-51655208 turnover_ns=177552958
+settlement_term=35 queue_ns=77330583 background_ns=85073750 publish_wait_ns=167917 cleanup_ns=16702500 ready_at_barrier=0 successor_ns=3534208 stage_margin_ns=-55326541 turnover_ns=179274750
+settlement_term=36 queue_ns=64970042 background_ns=101079625 publish_wait_ns=82417 cleanup_ns=15700250 ready_at_barrier=0 successor_ns=2995208 stage_margin_ns=-68690041 turnover_ns=181832334
+settlement_term=37 queue_ns=76025708 background_ns=89193459 publish_wait_ns=76166 cleanup_ns=17894959 ready_at_barrier=0 successor_ns=8441959 stage_margin_ns=-61355500 turnover_ns=183190292
+settlement_term=38 queue_ns=71287708 background_ns=92134917 publish_wait_ns=159000 cleanup_ns=18001625 ready_at_barrier=0 successor_ns=2266583 stage_margin_ns=-64160583 turnover_ns=181583250
+settlement_term=39 queue_ns=71083250 background_ns=94719375 publish_wait_ns=122000 cleanup_ns=18642667 ready_at_barrier=0 successor_ns=3062333 stage_margin_ns=-62072125 turnover_ns=184567292
+settlement_term=40 queue_ns=73260750 background_ns=105623208 publish_wait_ns=50500 cleanup_ns=19488750 ready_at_barrier=0 successor_ns=3408000 stage_margin_ns=-58161500 turnover_ns=198423208
+settlement_term=41 queue_ns=84055500 background_ns=123501583 publish_wait_ns=209292 cleanup_ns=17439125 ready_at_barrier=0 successor_ns=2809166 stage_margin_ns=-57977958 turnover_ns=225205500
+settlement_term=42 queue_ns=101359916 background_ns=95240209 publish_wait_ns=53083 cleanup_ns=17083125 ready_at_barrier=0 successor_ns=3165000 stage_margin_ns=-78020125 turnover_ns=213736333
+settlement_term=43 queue_ns=74419291 background_ns=113369792 publish_wait_ns=46125 cleanup_ns=16498417 ready_at_barrier=0 successor_ns=3803333 stage_margin_ns=-96214750 turnover_ns=204333625
+settlement_term=44 queue_ns=92956375 background_ns=93754417 publish_wait_ns=157458 cleanup_ns=21434500 ready_at_barrier=0 successor_ns=3259958 stage_margin_ns=-61190875 turnover_ns=208302750
+settlement_term=45 queue_ns=73515542 background_ns=89687542 publish_wait_ns=79958 cleanup_ns=15831833 ready_at_barrier=0 successor_ns=3877875 stage_margin_ns=-76155708 turnover_ns=179114875
+settlement_term=46 queue_ns=64646667 background_ns=93132000 publish_wait_ns=72125 cleanup_ns=17427541 ready_at_barrier=0 successor_ns=3374625 stage_margin_ns=-70787208 turnover_ns=175278333
+settlement_term=47 queue_ns=74049875 background_ns=87549375 publish_wait_ns=116000 cleanup_ns=17211250 ready_at_barrier=0 successor_ns=3274708 stage_margin_ns=-57456833 turnover_ns=178926500
+settlement_term=48 queue_ns=67089583 background_ns=91613042 publish_wait_ns=100875 cleanup_ns=16065541 ready_at_barrier=0 successor_ns=3065041 stage_margin_ns=-63987625 turnover_ns=174869041
+settlement_term=49 queue_ns=70646041 background_ns=89742292 publish_wait_ns=163333 cleanup_ns=18200959 ready_at_barrier=0 successor_ns=3488208 stage_margin_ns=-58846125 turnover_ns=178752625
+settlement_term=50 queue_ns=71270625 background_ns=96053291 publish_wait_ns=128209 cleanup_ns=19709250 ready_at_barrier=0 successor_ns=2516291 stage_margin_ns=-63719333 turnover_ns=187161375
+settlement_term=51 queue_ns=75684375 background_ns=115324916 publish_wait_ns=157667 cleanup_ns=19649333 ready_at_barrier=0 successor_ns=2205125 stage_margin_ns=-66020959 turnover_ns=210816291
+settlement_term=52 queue_ns=91503417 background_ns=117975875 publish_wait_ns=125792 cleanup_ns=21981500 ready_at_barrier=0 successor_ns=4131833 stage_margin_ns=-73652000 turnover_ns=231586584
+settlement_term=53 queue_ns=92369542 background_ns=107135625 publish_wait_ns=42750 cleanup_ns=16038833 ready_at_barrier=0 successor_ns=5867750 stage_margin_ns=-85190916 turnover_ns=215586750
+settlement_term=54 queue_ns=82084833 background_ns=88168500 publish_wait_ns=173167 cleanup_ns=18243042 ready_at_barrier=0 successor_ns=2956791 stage_margin_ns=-75642708 turnover_ns=188669542
+settlement_term=55 queue_ns=68587000 background_ns=102402166 publish_wait_ns=111625 cleanup_ns=16231417 ready_at_barrier=0 successor_ns=3578458 stage_margin_ns=-53137375 turnover_ns=187332208
+settlement_term=56 queue_ns=81254125 background_ns=83418167 publish_wait_ns=121333 cleanup_ns=16952125 ready_at_barrier=0 successor_ns=2853125 stage_margin_ns=-51229625 turnover_ns=181745750
+settlement_term=57 queue_ns=63314291 background_ns=93815959 publish_wait_ns=66916 cleanup_ns=18307417 ready_at_barrier=0 successor_ns=3968834 stage_margin_ns=-64907917 turnover_ns=175504583
+settlement_term=58 queue_ns=73381250 background_ns=103801916 publish_wait_ns=122250 cleanup_ns=17661500 ready_at_barrier=0 successor_ns=3482250 stage_margin_ns=-58996791 turnover_ns=194966916
+settlement_term=59 queue_ns=82240250 background_ns=143793458 publish_wait_ns=39792 cleanup_ns=17050291 ready_at_barrier=0 successor_ns=3162167 stage_margin_ns=-67613209 turnover_ns=243123791
+settlement_term=60 queue_ns=123977292 background_ns=715843875 publish_wait_ns=53792 cleanup_ns=16762125 ready_at_barrier=0 successor_ns=2136958 stage_margin_ns=-76130750 turnover_ns=856637084
+settlement_term=61 queue_ns=696609375 background_ns=108784334 publish_wait_ns=46583 cleanup_ns=26628583 ready_at_barrier=0 successor_ns=2493875 stage_margin_ns=-126482209 turnover_ns=832068875
+settlement_term=62 queue_ns=88094875 background_ns=99271292 publish_wait_ns=72666 cleanup_ns=36709584 ready_at_barrier=0 successor_ns=3471125 stage_margin_ns=-693860792 turnover_ns=224148417
+settlement_term=63 queue_ns=66736166 background_ns=124155417 publish_wait_ns=144542 cleanup_ns=15749833 ready_at_barrier=0 successor_ns=5852167 stage_margin_ns=-90867042 turnover_ns=206785958
+periodic_images=62 suffix_rows=6 recovery_ns=13406083
+retention_segments=64 order_high_water=7680 entry_high_water=92609 entry_limit=245760 checkpoint_limit=41943040
+native_verified=1163961 checkpoint_at=1163955 checkpoint_bytes=5399891 checkpoint_ns=39951209 resume_ns=13406083 native_peak_gap=20984 native_replay=matched
+mixed_peak_switch_ns=693944083 mixed_peak_service_ns=0 mixed_peak_backlog=11104 mixed_active_sampled=1280 peak_rss_bytes=410058752
+mixed_protocols=5 orders=163840 slots=1300 segments=64 confirmed=63 retained=1 partial=40960 duplicates=32768 amended=8192 cancelled_late=16384 rejected=1 reversed=1 frozen=8 replay=matched
+archive_sync=native term=0 calls=2890 stalls=1 failed=0 total_ns=1942401425 peak_start_ns=1089023476752458 peak_ns=455858167
+archive_sync=primary term=1 calls=179 stalls=0 failed=0 total_ns=67234342 peak_start_ns=1089020633726166 peak_ns=3862959
+archive_sync=local term=1 calls=23 stalls=0 failed=0 total_ns=39634748 peak_start_ns=1089020761808083 peak_ns=3592625
+archive_sync=origin term=1 calls=23 stalls=0 failed=0 total_ns=36780500 peak_start_ns=1089020816179708 peak_ns=3339625
+archive_sync=primary term=2 calls=180 stalls=0 failed=0 total_ns=86444124 peak_start_ns=1089020763600000 peak_ns=3575375
+archive_sync=local term=2 calls=23 stalls=0 failed=0 total_ns=32867750 peak_start_ns=1089020907169916 peak_ns=2954959
+archive_sync=origin term=2 calls=23 stalls=0 failed=0 total_ns=33685621 peak_start_ns=1089020964423250 peak_ns=3782375
+archive_sync=primary term=3 calls=179 stalls=0 failed=0 total_ns=72634748 peak_start_ns=1089020747523333 peak_ns=2852458
+archive_sync=local term=3 calls=23 stalls=0 failed=0 total_ns=22498502 peak_start_ns=1089021032136958 peak_ns=1870500
+archive_sync=origin term=3 calls=23 stalls=0 failed=0 total_ns=18768209 peak_start_ns=1089021072868250 peak_ns=2305875
+archive_sync=primary term=4 calls=179 stalls=0 failed=0 total_ns=51792883 peak_start_ns=1089020908625125 peak_ns=2641916
+archive_sync=local term=4 calls=23 stalls=0 failed=0 total_ns=19650916 peak_start_ns=1089021135976666 peak_ns=7092084
+archive_sync=origin term=4 calls=23 stalls=0 failed=0 total_ns=34829878 peak_start_ns=1089021192787166 peak_ns=16874834
+archive_sync=primary term=5 calls=179 stalls=0 failed=0 total_ns=17128290 peak_start_ns=1089021054537000 peak_ns=824166
+archive_sync=local term=5 calls=23 stalls=0 failed=0 total_ns=15674372 peak_start_ns=1089021273058791 peak_ns=1652750
+archive_sync=origin term=5 calls=23 stalls=0 failed=0 total_ns=15596500 peak_start_ns=1089021311185166 peak_ns=2704167
+archive_sync=primary term=6 calls=179 stalls=0 failed=0 total_ns=36924497 peak_start_ns=1089021193311500 peak_ns=16340666
+archive_sync=local term=6 calls=23 stalls=0 failed=0 total_ns=12781627 peak_start_ns=1089021373614958 peak_ns=1664167
+archive_sync=origin term=6 calls=23 stalls=0 failed=0 total_ns=18746831 peak_start_ns=1089021429718875 peak_ns=1943166
+archive_sync=primary term=7 calls=179 stalls=0 failed=0 total_ns=19397169 peak_start_ns=1089021311895458 peak_ns=1878292
+archive_sync=local term=7 calls=23 stalls=0 failed=0 total_ns=8897168 peak_start_ns=1089021486272958 peak_ns=1787250
+archive_sync=origin term=7 calls=23 stalls=0 failed=0 total_ns=18713375 peak_start_ns=1089021525358416 peak_ns=1812542
+archive_sync=primary term=8 calls=179 stalls=0 failed=0 total_ns=21939211 peak_start_ns=1089021409197000 peak_ns=5791625
+archive_sync=local term=8 calls=23 stalls=0 failed=0 total_ns=6868249 peak_start_ns=1089021638801166 peak_ns=1096750
+archive_sync=origin term=8 calls=23 stalls=0 failed=0 total_ns=17455253 peak_start_ns=1089021680327083 peak_ns=1738083
+archive_sync=primary term=9 calls=179 stalls=0 failed=0 total_ns=17257752 peak_start_ns=1089021529095333 peak_ns=1253833
+archive_sync=local term=9 calls=23 stalls=0 failed=0 total_ns=6316580 peak_start_ns=1089021756278750 peak_ns=895916
+archive_sync=origin term=9 calls=23 stalls=0 failed=0 total_ns=13414999 peak_start_ns=1089021778604750 peak_ns=1332958
+archive_sync=primary term=10 calls=179 stalls=0 failed=0 total_ns=30808631 peak_start_ns=1089021708647958 peak_ns=1277833
+archive_sync=local term=10 calls=23 stalls=0 failed=0 total_ns=12937876 peak_start_ns=1089021850234291 peak_ns=1760667
+archive_sync=origin term=10 calls=23 stalls=0 failed=0 total_ns=23763291 peak_start_ns=1089021907300541 peak_ns=5986292
+archive_sync=primary term=11 calls=179 stalls=0 failed=0 total_ns=24304300 peak_start_ns=1089021789627500 peak_ns=1110041
+archive_sync=local term=11 calls=23 stalls=0 failed=0 total_ns=6955712 peak_start_ns=1089021963457458 peak_ns=1300417
+archive_sync=origin term=11 calls=23 stalls=0 failed=0 total_ns=14462378 peak_start_ns=1089021999394833 peak_ns=1851208
+archive_sync=primary term=12 calls=179 stalls=0 failed=0 total_ns=33400502 peak_start_ns=1089021908210958 peak_ns=4963875
+archive_sync=local term=12 calls=23 stalls=0 failed=0 total_ns=11384335 peak_start_ns=1089022050264458 peak_ns=1218625
+archive_sync=origin term=12 calls=23 stalls=0 failed=0 total_ns=16339704 peak_start_ns=1089022092099958 peak_ns=2063042
+archive_sync=primary term=13 calls=179 stalls=0 failed=0 total_ns=30753551 peak_start_ns=1089021990976666 peak_ns=1995167
+archive_sync=local term=13 calls=23 stalls=0 failed=0 total_ns=10055046 peak_start_ns=1089022159190041 peak_ns=1297000
+archive_sync=origin term=13 calls=23 stalls=0 failed=0 total_ns=17800291 peak_start_ns=1089022188551666 peak_ns=4439125
+archive_sync=primary term=14 calls=179 stalls=0 failed=0 total_ns=24387833 peak_start_ns=1089022104950750 peak_ns=1002333
+archive_sync=local term=14 calls=23 stalls=0 failed=0 total_ns=10313290 peak_start_ns=1089022287180666 peak_ns=897375
+archive_sync=origin term=14 calls=23 stalls=0 failed=0 total_ns=14199875 peak_start_ns=1089022313484583 peak_ns=1913083
+archive_sync=primary term=15 calls=179 stalls=0 failed=0 total_ns=35636378 peak_start_ns=1089022188555666 peak_ns=4451750
+archive_sync=local term=15 calls=23 stalls=0 failed=0 total_ns=10602332 peak_start_ns=1089022369430458 peak_ns=980583
+archive_sync=origin term=15 calls=23 stalls=0 failed=0 total_ns=17568875 peak_start_ns=1089022399652125 peak_ns=3248250
+archive_sync=primary term=16 calls=179 stalls=0 failed=0 total_ns=26972125 peak_start_ns=1089022309154583 peak_ns=1724208
+archive_sync=local term=16 calls=23 stalls=0 failed=0 total_ns=12545668 peak_start_ns=1089022487827416 peak_ns=2385709
+archive_sync=origin term=16 calls=23 stalls=0 failed=0 total_ns=4379082 peak_start_ns=1089022559390708 peak_ns=412000
+archive_sync=primary term=17 calls=179 stalls=0 failed=0 total_ns=29688037 peak_start_ns=1089022400046083 peak_ns=1783208
+archive_sync=local term=17 calls=23 stalls=0 failed=0 total_ns=7218288 peak_start_ns=1089022619450166 peak_ns=1214417
+archive_sync=origin term=17 calls=23 stalls=0 failed=0 total_ns=6273623 peak_start_ns=1089022673394125 peak_ns=961208
+archive_sync=primary term=18 calls=179 stalls=0 failed=0 total_ns=19536592 peak_start_ns=1089022519308916 peak_ns=1434917
+archive_sync=local term=18 calls=23 stalls=0 failed=0 total_ns=4193333 peak_start_ns=1089022728478291 peak_ns=541000
+archive_sync=origin term=18 calls=23 stalls=0 failed=0 total_ns=13191958 peak_start_ns=1089022752286166 peak_ns=2215792
+archive_sync=primary term=19 calls=179 stalls=0 failed=0 total_ns=27509535 peak_start_ns=1089022679630666 peak_ns=3200584
+archive_sync=local term=19 calls=23 stalls=0 failed=0 total_ns=12408332 peak_start_ns=1089022809677708 peak_ns=1437875
+archive_sync=origin term=19 calls=23 stalls=0 failed=0 total_ns=12423125 peak_start_ns=1089022844711416 peak_ns=1513792
+archive_sync=primary term=20 calls=179 stalls=0 failed=0 total_ns=20978420 peak_start_ns=1089022758118875 peak_ns=1128416
+archive_sync=local term=20 calls=23 stalls=0 failed=0 total_ns=12123665 peak_start_ns=1089022898024541 peak_ns=3795125
+archive_sync=origin term=20 calls=23 stalls=0 failed=0 total_ns=12271711 peak_start_ns=1089022940748500 peak_ns=1388333
+archive_sync=primary term=21 calls=179 stalls=0 failed=0 total_ns=19207964 peak_start_ns=1089022840725375 peak_ns=1515833
+archive_sync=local term=21 calls=23 stalls=0 failed=0 total_ns=10794623 peak_start_ns=1089023004365000 peak_ns=1776041
+archive_sync=origin term=21 calls=23 stalls=0 failed=0 total_ns=4145458 peak_start_ns=1089023045410000 peak_ns=294875
+archive_sync=primary term=22 calls=179 stalls=0 failed=0 total_ns=22504874 peak_start_ns=1089022921821250 peak_ns=1201958
+archive_sync=local term=22 calls=23 stalls=0 failed=0 total_ns=3820543 peak_start_ns=1089023089658000 peak_ns=209958
+archive_sync=origin term=22 calls=23 stalls=0 failed=0 total_ns=7645124 peak_start_ns=1089023127359583 peak_ns=723625
+archive_sync=primary term=23 calls=179 stalls=0 failed=0 total_ns=25936915 peak_start_ns=1089023019801958 peak_ns=5101125
+archive_sync=local term=23 calls=23 stalls=0 failed=0 total_ns=4013413 peak_start_ns=1089023175355875 peak_ns=526666
+archive_sync=origin term=23 calls=23 stalls=0 failed=0 total_ns=4442457 peak_start_ns=1089023207510333 peak_ns=286542
+archive_sync=primary term=24 calls=179 stalls=0 failed=0 total_ns=19572002 peak_start_ns=1089023117408416 peak_ns=1041709
+archive_sync=local term=24 calls=23 stalls=0 failed=0 total_ns=10208336 peak_start_ns=1089023273478833 peak_ns=781917
+archive_sync=origin term=24 calls=23 stalls=0 failed=0 total_ns=9998168 peak_start_ns=1089023309741375 peak_ns=1146750
+archive_sync=primary term=25 calls=179 stalls=0 failed=0 total_ns=26144292 peak_start_ns=1089023223119791 peak_ns=2767709
+archive_sync=local term=25 calls=23 stalls=0 failed=0 total_ns=11221042 peak_start_ns=1089023369290541 peak_ns=1280834
+archive_sync=origin term=25 calls=23 stalls=0 failed=0 total_ns=11378000 peak_start_ns=1089023400156000 peak_ns=1699041
+archive_sync=primary term=26 calls=179 stalls=0 failed=0 total_ns=31410211 peak_start_ns=1089023288607041 peak_ns=5587959
+archive_sync=local term=26 calls=23 stalls=0 failed=0 total_ns=9281497 peak_start_ns=1089023459999416 peak_ns=1328500
+archive_sync=origin term=26 calls=23 stalls=0 failed=0 total_ns=6312624 peak_start_ns=1089023936117208 peak_ns=1231792
+archive_sync=primary term=27 calls=179 stalls=0 failed=0 total_ns=23640246 peak_start_ns=1089023405899333 peak_ns=1658792
+archive_sync=local term=27 calls=23 stalls=0 failed=0 total_ns=3668041 peak_start_ns=1089024003728416 peak_ns=196000
+archive_sync=origin term=27 calls=23 stalls=0 failed=0 total_ns=3940500 peak_start_ns=1089024041833500 peak_ns=265291
+archive_sync=primary term=28 calls=179 stalls=0 failed=0 total_ns=474423702 peak_start_ns=1089023476676208 peak_ns=455934417
+archive_sync=local term=28 calls=23 stalls=0 failed=0 total_ns=3672831 peak_start_ns=1089024104018416 peak_ns=175750
+archive_sync=origin term=28 calls=23 stalls=0 failed=0 total_ns=5242708 peak_start_ns=1089024131391750 peak_ns=678083
+archive_sync=primary term=29 calls=181 stalls=0 failed=0 total_ns=13795958 peak_start_ns=1089024060689875 peak_ns=835750
+archive_sync=local term=29 calls=23 stalls=0 failed=0 total_ns=3789044 peak_start_ns=1089024185876458 peak_ns=198792
+archive_sync=origin term=29 calls=23 stalls=0 failed=0 total_ns=5531332 peak_start_ns=1089024235041583 peak_ns=892292
+archive_sync=primary term=30 calls=180 stalls=0 failed=0 total_ns=13307078 peak_start_ns=1089024120309791 peak_ns=177709
+archive_sync=local term=30 calls=23 stalls=0 failed=0 total_ns=3957624 peak_start_ns=1089024318713958 peak_ns=415625
+archive_sync=origin term=30 calls=23 stalls=0 failed=0 total_ns=6291584 peak_start_ns=1089024355751041 peak_ns=1952292
+archive_sync=primary term=31 calls=179 stalls=0 failed=0 total_ns=22989256 peak_start_ns=1089024258296083 peak_ns=1441750
+archive_sync=local term=31 calls=23 stalls=0 failed=0 total_ns=3713124 peak_start_ns=1089024410996000 peak_ns=196375
+archive_sync=origin term=31 calls=23 stalls=0 failed=0 total_ns=5040667 peak_start_ns=1089024464069208 peak_ns=577000
+archive_sync=primary term=32 calls=179 stalls=0 failed=0 total_ns=20603042 peak_start_ns=1089024355982833 peak_ns=1711708
+archive_sync=local term=32 calls=23 stalls=0 failed=0 total_ns=4154959 peak_start_ns=1089024540026166 peak_ns=290875
+archive_sync=origin term=32 calls=23 stalls=0 failed=0 total_ns=4269247 peak_start_ns=1089024574048500 peak_ns=288250
+archive_sync=primary term=33 calls=179 stalls=0 failed=0 total_ns=16671624 peak_start_ns=1089024480266416 peak_ns=938750
+archive_sync=local term=33 calls=23 stalls=0 failed=0 total_ns=3850999 peak_start_ns=1089024619302583 peak_ns=257500
+archive_sync=origin term=33 calls=23 stalls=0 failed=0 total_ns=7189752 peak_start_ns=1089024658762666 peak_ns=1319792
+archive_sync=primary term=34 calls=180 stalls=0 failed=0 total_ns=17194950 peak_start_ns=1089024589095833 peak_ns=1625333
+archive_sync=local term=34 calls=23 stalls=0 failed=0 total_ns=3924377 peak_start_ns=1089024711390916 peak_ns=329834
+archive_sync=origin term=34 calls=23 stalls=0 failed=0 total_ns=4411794 peak_start_ns=1089024728298291 peak_ns=376500
+archive_sync=primary term=35 calls=179 stalls=0 failed=0 total_ns=16777196 peak_start_ns=1089024658778250 peak_ns=1813083
+archive_sync=local term=35 calls=23 stalls=0 failed=0 total_ns=4777915 peak_start_ns=1089024813491500 peak_ns=791583
+archive_sync=origin term=35 calls=23 stalls=0 failed=0 total_ns=4145502 peak_start_ns=1089024847145333 peak_ns=305667
+archive_sync=primary term=36 calls=179 stalls=0 failed=0 total_ns=18343453 peak_start_ns=1089024738560875 peak_ns=1272166
+archive_sync=local term=36 calls=23 stalls=0 failed=0 total_ns=3769043 peak_start_ns=1089024889938625 peak_ns=218583
+archive_sync=origin term=36 calls=23 stalls=0 failed=0 total_ns=4334417 peak_start_ns=1089024927126250 peak_ns=321958
+archive_sync=primary term=37 calls=179 stalls=0 failed=0 total_ns=13192414 peak_start_ns=1089024845364041 peak_ns=495125
+archive_sync=local term=37 calls=23 stalls=0 failed=0 total_ns=3821168 peak_start_ns=1089024990842625 peak_ns=205083
+archive_sync=origin term=37 calls=23 stalls=0 failed=0 total_ns=5081875 peak_start_ns=1089025028829375 peak_ns=505666
+archive_sync=primary term=38 calls=179 stalls=0 failed=0 total_ns=14600207 peak_start_ns=1089024920573166 peak_ns=658375
+archive_sync=local term=38 calls=23 stalls=0 failed=0 total_ns=3972919 peak_start_ns=1089025086354083 peak_ns=365583
+archive_sync=origin term=38 calls=23 stalls=0 failed=0 total_ns=4595333 peak_start_ns=1089025118418583 peak_ns=726458
+archive_sync=primary term=39 calls=179 stalls=0 failed=0 total_ns=19954712 peak_start_ns=1089025023057833 peak_ns=917083
+archive_sync=local term=39 calls=23 stalls=0 failed=0 total_ns=3692752 peak_start_ns=1089025169426166 peak_ns=193709
+archive_sync=origin term=39 calls=23 stalls=0 failed=0 total_ns=6611665 peak_start_ns=1089025196978250 peak_ns=1255833
+archive_sync=primary term=40 calls=179 stalls=0 failed=0 total_ns=14031088 peak_start_ns=1089025116367625 peak_ns=419833
+archive_sync=local term=40 calls=23 stalls=0 failed=0 total_ns=7407335 peak_start_ns=1089025268527625 peak_ns=1593791
+archive_sync=origin term=40 calls=23 stalls=0 failed=0 total_ns=9514460 peak_start_ns=1089025301187291 peak_ns=1255500
+archive_sync=primary term=41 calls=179 stalls=0 failed=0 total_ns=16731582 peak_start_ns=1089025197156500 peak_ns=1094416
+archive_sync=local term=41 calls=23 stalls=0 failed=0 total_ns=7363170 peak_start_ns=1089025372261833 peak_ns=1238292
+archive_sync=origin term=41 calls=23 stalls=0 failed=0 total_ns=6576916 peak_start_ns=1089025411318708 peak_ns=1078250
+archive_sync=primary term=42 calls=179 stalls=0 failed=0 total_ns=21578588 peak_start_ns=1089025288963791 peak_ns=1134917
+archive_sync=local term=42 calls=23 stalls=0 failed=0 total_ns=10382370 peak_start_ns=1089025502386750 peak_ns=1818666
+archive_sync=origin term=42 calls=23 stalls=0 failed=0 total_ns=8956499 peak_start_ns=1089025532650250 peak_ns=747041
+archive_sync=primary term=43 calls=179 stalls=0 failed=0 total_ns=22507117 peak_start_ns=1089025424349541 peak_ns=4182709
+archive_sync=local term=43 calls=23 stalls=0 failed=0 total_ns=8685336 peak_start_ns=1089025602018708 peak_ns=787292
+archive_sync=origin term=43 calls=23 stalls=0 failed=0 total_ns=12417039 peak_start_ns=1089025648223125 peak_ns=988041
+archive_sync=primary term=44 calls=179 stalls=0 failed=0 total_ns=20535789 peak_start_ns=1089025548991625 peak_ns=1195083
+archive_sync=local term=44 calls=23 stalls=0 failed=0 total_ns=10456335 peak_start_ns=1089025709153833 peak_ns=818292
+archive_sync=origin term=44 calls=23 stalls=0 failed=0 total_ns=11851330 peak_start_ns=1089025757395125 peak_ns=1104958
+archive_sync=primary term=45 calls=179 stalls=0 failed=0 total_ns=22028582 peak_start_ns=1089025630301500 peak_ns=2054208
+archive_sync=local term=45 calls=23 stalls=0 failed=0 total_ns=9591876 peak_start_ns=1089025796521750 peak_ns=886083
+archive_sync=origin term=45 calls=23 stalls=0 failed=0 total_ns=13455831 peak_start_ns=1089025835504916 peak_ns=1934750
+archive_sync=primary term=46 calls=179 stalls=0 failed=0 total_ns=16603831 peak_start_ns=1089025735275541 peak_ns=620125
+archive_sync=local term=46 calls=23 stalls=0 failed=0 total_ns=5679584 peak_start_ns=1089025885914916 peak_ns=772917
+archive_sync=origin term=46 calls=23 stalls=0 failed=0 total_ns=11752501 peak_start_ns=1089025921479708 peak_ns=1049875
+archive_sync=primary term=47 calls=179 stalls=0 failed=0 total_ns=19797380 peak_start_ns=1089025836460041 peak_ns=1002125
+archive_sync=local term=47 calls=23 stalls=0 failed=0 total_ns=3797959 peak_start_ns=1089025988051833 peak_ns=354000
+archive_sync=origin term=47 calls=23 stalls=0 failed=0 total_ns=8326083 peak_start_ns=1089026020576083 peak_ns=976375
+archive_sync=primary term=48 calls=179 stalls=0 failed=0 total_ns=22711834 peak_start_ns=1089025940178750 peak_ns=2005458
+archive_sync=local term=48 calls=23 stalls=0 failed=0 total_ns=11972499 peak_start_ns=1089026066858916 peak_ns=2877292
+archive_sync=origin term=48 calls=23 stalls=0 failed=0 total_ns=14640918 peak_start_ns=1089026108052666 peak_ns=1899584
+archive_sync=primary term=49 calls=179 stalls=0 failed=0 total_ns=17814376 peak_start_ns=1089026013608583 peak_ns=795667
+archive_sync=local term=49 calls=23 stalls=0 failed=0 total_ns=7130916 peak_start_ns=1089026167232000 peak_ns=750416
+archive_sync=origin term=49 calls=23 stalls=0 failed=0 total_ns=13976205 peak_start_ns=1089026203008500 peak_ns=1412416
+archive_sync=primary term=50 calls=179 stalls=0 failed=0 total_ns=21111496 peak_start_ns=1089026107081583 peak_ns=1791333
+archive_sync=local term=50 calls=23 stalls=0 failed=0 total_ns=8914207 peak_start_ns=1089026250775250 peak_ns=1226166
+archive_sync=origin term=50 calls=23 stalls=0 failed=0 total_ns=18474749 peak_start_ns=1089026298885375 peak_ns=5442916
+archive_sync=primary term=51 calls=179 stalls=0 failed=0 total_ns=20900880 peak_start_ns=1089026203039958 peak_ns=1269083
+archive_sync=local term=51 calls=23 stalls=0 failed=0 total_ns=10348212 peak_start_ns=1089026348962791 peak_ns=1257375
+archive_sync=origin term=51 calls=23 stalls=0 failed=0 total_ns=12899457 peak_start_ns=1089026401649541 peak_ns=1482750
+archive_sync=primary term=52 calls=179 stalls=0 failed=0 total_ns=28446742 peak_start_ns=1089026299383583 peak_ns=4960333
+archive_sync=local term=52 calls=23 stalls=0 failed=0 total_ns=8471084 peak_start_ns=1089026473912250 peak_ns=1360000
+archive_sync=origin term=52 calls=23 stalls=0 failed=0 total_ns=13213793 peak_start_ns=1089026523513125 peak_ns=1135125
+archive_sync=primary term=53 calls=179 stalls=0 failed=0 total_ns=22020160 peak_start_ns=1089026400057750 peak_ns=1090333
+archive_sync=local term=53 calls=23 stalls=0 failed=0 total_ns=13159752 peak_start_ns=1089026589093083 peak_ns=1091417
+archive_sync=origin term=53 calls=23 stalls=0 failed=0 total_ns=7427247 peak_start_ns=1089026623036000 peak_ns=2676541
+archive_sync=primary term=54 calls=179 stalls=0 failed=0 total_ns=29501166 peak_start_ns=1089026518905791 peak_ns=2565542
+archive_sync=local term=54 calls=23 stalls=0 failed=0 total_ns=3890207 peak_start_ns=1089026687409375 peak_ns=258375
+archive_sync=origin term=54 calls=23 stalls=0 failed=0 total_ns=4187999 peak_start_ns=1089026724515416 peak_ns=311917
+archive_sync=primary term=55 calls=179 stalls=0 failed=0 total_ns=25567207 peak_start_ns=1089026623020458 peak_ns=2567458
+archive_sync=local term=55 calls=23 stalls=0 failed=0 total_ns=4209916 peak_start_ns=1089026783085500 peak_ns=630291
+archive_sync=origin term=55 calls=23 stalls=0 failed=0 total_ns=6390207 peak_start_ns=1089026802440125 peak_ns=1745291
+archive_sync=primary term=56 calls=181 stalls=0 failed=0 total_ns=16023616 peak_start_ns=1089026741357208 peak_ns=1243208
+archive_sync=local term=56 calls=23 stalls=0 failed=0 total_ns=3773251 peak_start_ns=1089026880506000 peak_ns=235375
+archive_sync=origin term=56 calls=23 stalls=0 failed=0 total_ns=5282667 peak_start_ns=1089026920885166 peak_ns=874125
+archive_sync=primary term=57 calls=180 stalls=0 failed=0 total_ns=13729791 peak_start_ns=1089026807487125 peak_ns=553208
+archive_sync=local term=57 calls=23 stalls=0 failed=0 total_ns=11644499 peak_start_ns=1089026967654625 peak_ns=1918375
+archive_sync=origin term=57 calls=23 stalls=0 failed=0 total_ns=10480041 peak_start_ns=1089027000070250 peak_ns=2247208
+archive_sync=primary term=58 calls=179 stalls=0 failed=0 total_ns=32872676 peak_start_ns=1089026918901500 peak_ns=1411208
+archive_sync=local term=58 calls=23 stalls=0 failed=0 total_ns=5752669 peak_start_ns=1089027064107583 peak_ns=1509875
+archive_sync=origin term=58 calls=23 stalls=0 failed=0 total_ns=27007839 peak_start_ns=1089027107644208 peak_ns=2806042
+archive_sync=primary term=59 calls=179 stalls=0 failed=0 total_ns=28051711 peak_start_ns=1089026994360666 peak_ns=3239375
+archive_sync=local term=59 calls=23 stalls=0 failed=0 total_ns=27095167 peak_start_ns=1089027182708750 peak_ns=2859250
+archive_sync=origin term=59 calls=23 stalls=0 failed=0 total_ns=56671540 peak_start_ns=1089027237418708 peak_ns=10830250
+archive_sync=primary term=60 calls=179 stalls=0 failed=0 total_ns=73029585 peak_start_ns=1089027136348166 peak_ns=3640417
+archive_sync=local term=60 calls=23 stalls=0 failed=0 total_ns=12846336 peak_start_ns=1089027307680708 peak_ns=1423542
+archive_sync=origin term=60 calls=23 stalls=0 failed=0 total_ns=37680541 peak_start_ns=1089027381522916 peak_ns=4973625
+archive_sync=primary term=61 calls=179 stalls=0 failed=0 total_ns=104667872 peak_start_ns=1089027237034750 peak_ns=10067708
+archive_sync=local term=61 calls=23 stalls=0 failed=0 total_ns=12871250 peak_start_ns=1089028029634833 peak_ns=1038750
+archive_sync=origin term=61 calls=23 stalls=0 failed=0 total_ns=22685791 peak_start_ns=1089028063938000 peak_ns=3685833
+archive_sync=primary term=62 calls=179 stalls=0 failed=0 total_ns=63905087 peak_start_ns=1089027382196291 peak_ns=4791500
+archive_sync=local term=62 calls=23 stalls=0 failed=0 total_ns=3606541 peak_start_ns=1089028127246375 peak_ns=185166
+archive_sync=origin term=62 calls=23 stalls=0 failed=0 total_ns=5132834 peak_start_ns=1089028160886500 peak_ns=832291
+archive_sync=primary term=63 calls=179 stalls=0 failed=0 total_ns=32522414 peak_start_ns=1089028083474500 peak_ns=2858208
+archive_sync=local term=63 calls=23 stalls=0 failed=0 total_ns=3679462 peak_start_ns=1089028228561666 peak_ns=236834
+archive_sync=origin term=63 calls=23 stalls=0 failed=0 total_ns=5791460 peak_start_ns=1089028277036916 peak_ns=1556959
+archive_sync=primary term=64 calls=179 stalls=0 failed=0 total_ns=13641208 peak_start_ns=1089028172535208 peak_ns=740917
+archive_sync=local term=64 calls=23 stalls=0 failed=0 total_ns=3657375 peak_start_ns=1089028366792166 peak_ns=190584
