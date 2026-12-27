@@ -169,6 +169,21 @@ struct MixedLoad {
     }
   };
   using Audit=api::CounterAuditV1;
+  static auto drain_primary(const S::Source& source) {
+    const auto initial=source.progress();
+    const auto tip=initial.published;
+    require(tip && initial.attempt && initial.local.confirmed<=tip,"primary cursor");
+    const auto deadline=Clock::now()+60s;
+    for (;;) {
+      const auto current=source.progress();
+      using State=runtime::AsyncArchiveWorkerV1::State;
+      require(current.attempt==initial.attempt && current.published==tip &&
+              current.local.state!=State::Failed && current.local.confirmed<=tip,"primary changed");
+      if (current.local.confirmed==tip) return initial;
+      require(current.local.state!=State::Drained && Clock::now()<deadline,"writer timeout");
+      std::this_thread::sleep_for(1ms);
+    }
+  }
   std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
                              Audit::Archive* saved=nullptr,
                              std::atomic<const char*>* phase=nullptr,
@@ -179,19 +194,8 @@ struct MixedLoad {
     mark("drain");
     require(std::filesystem::create_directory(dir),"settlement directory");
     const auto begun=elapsed_ns();
-    const auto initial=source.progress();
+    const auto initial=drain_primary(source);
     const auto tip=initial.published;
-    require(tip && initial.attempt && initial.local.confirmed<=tip,"primary cursor");
-    const auto deadline=Clock::now()+60s;
-    for (;;) {
-      const auto current=source.progress();
-      using State=runtime::AsyncArchiveWorkerV1::State;
-      require(current.attempt==initial.attempt && current.published==tip &&
-              current.local.state!=State::Failed && current.local.confirmed<=tip,"primary changed");
-      if (current.local.confirmed==tip) break;
-      require(current.local.state!=State::Drained && Clock::now()<deadline,"writer timeout");
-      std::this_thread::sleep_for(1ms);
-    }
     const auto drained=elapsed_ns();
     mark("copy");
     auto copy=source.copy(dir/"copy",timing ? timing->local.io() : runtime::JournalCommitIoV1{});
@@ -352,9 +356,57 @@ struct MixedLoad {
     }
   }
 
+  std::unique_ptr<R> recover_final(const S::Source& final,const Path& tail,
+                                   runtime::JournalCommitIoV1 io) const {
+    const auto tip=drain_primary(final).published;
+    auto copy=final.copy(tail,io);
+    require(copy && copy->cut.attempted==tip,"final archive");
+    auto replay=final.verify(tail,*copy,tip,resources.readers());
+    require(bool(replay),"final verify");
+    replay->advance(UINT64_MAX);
+    require(replay->complete() && !replay->difference(),"final recovery");
+    return replay;
+  }
+
+  // Exercise the final segment's cold path independently of normal turnover.
+  // A failed primary is terminal even when every written byte can be read.
+  void final_sync_failure(const Path& path) const {
+    std::atomic<bool> fail{};
+    const auto sync=[](void* ctx,int fd) noexcept {
+      if (!static_cast<std::atomic<bool>*>(ctx)->load()) return ::fsync(fd);
+      errno=EIO;
+      return -1;
+    };
+    auto owner=S::start(first,{first.group,scene.day,1,scene.start(1)},
+        {3,scene.memory(),18,samples.size()},funds,path/"failed-primary",{&fail,nullptr,sync});
+    require(bool(owner),"failed primary setup");
+    const auto final=owner->source(first.group.generation).value();
+    const auto prefix=std::async(std::launch::async,[&] { return drain_primary(final).published; }).get();
+    fail=true;
+    auto q=QuoteFeed(scene,first,1,1).tick(0);
+    q.venue=first.partitions.front().scope.venue_id;
+    q.trading_day=routes.front().binding.day();
+    const auto now=q.receive_time_ns+1;
+    S::Handle h{};
+    require(owner->quote(0,q,now,now,h)==B::Reserved,"failed primary reservation");
+    const auto tail=path/"failed-tail";
+    try {
+      std::async(std::launch::async,[&] { return recover_final(final,tail,{}); }).get();
+    } catch (const std::runtime_error& e) {
+      const auto p=final.progress();
+      require(std::string_view(e.what())=="primary changed" && p.published==prefix+1 &&
+              p.local.confirmed==prefix &&
+              p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed &&
+              !std::filesystem::exists(tail),"failed primary must stop before final copy");
+      return;
+    }
+    throw std::runtime_error("failed primary accepted");
+  }
+
   // Deliver the final term-one execution after term two has already filled.
   // Neither the older receipt alone nor two out-of-order receipts suffice.
   void interleaved(const Path& path) {
+    final_sync_failure(path);
     api::CounterNativeNumbersV1 numbers(3);
     for (U session=1;session<=10;++session) {
       auto* high=numbers.bind({1,10,3,session},session);
@@ -892,19 +944,7 @@ struct MixedLoad {
     }
     const auto final=owner.source(current.group.generation).value();
     std::async(std::launch::async,[&] {
-      const auto tip=final.progress().published;
-      const auto deadline=Clock::now()+60s;
-      while (final.progress().local.confirmed<tip) {
-        require(Clock::now()<deadline,"final drain");
-        std::this_thread::sleep_for(1ms);
-      }
-      auto copy=final.copy(path/"tail",syncs.segment.back().local.io());
-      const auto& pool=resources.readers();
-      require(bool(copy),"final archive");
-      auto replay=final.verify(path/"tail",*copy,tip,pool);
-      require(bool(replay),"final verify");
-      replay->advance(UINT64_MAX);
-      require(replay->complete() && !replay->difference(),"final recovery");
+      auto replay=recover_final(final,path/"tail",syncs.segment.back().local.io());
       for (U k=0;k<route_count;++k) {
         auto f=funds[k];
         f.group=current.group;
