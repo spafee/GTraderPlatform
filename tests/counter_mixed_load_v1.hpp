@@ -618,6 +618,20 @@ struct MixedLoad {
         },w.lanes[k]);
         ++completed;
       };
+      const auto failure=[&](U failed,bool reporting) {
+        // Only inspect the cold snapshot after unwinding the hot path.
+        const auto snapshot=group->owner().monitor(0,scene.count());
+        std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
+                 <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
+                 <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
+                 <<" native_capacity="<<journal_capacity;
+        gtrader::test::describe_counter_failure_v1(std::cerr,*log);
+        if (snapshot)
+          std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
+                   <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
+                   <<" failed_writers="<<snapshot->failed_writers;
+        std::cerr<<std::endl;
+      };
       for (U i=0;i<scene.count();++i) {
         const U index=(term-1)*scene.count()+i,k=i%route_count;
         if (!feed.arrived(index)) {
@@ -636,9 +650,11 @@ struct MixedLoad {
           require(m && !m->failed_writers && !m->protecting,"mixed writer health");
           peak_lag=std::max(peak_lag,m->backlog);
           const auto observation=log->monitor();
+          const bool healthy=!log->failed() && !group->evidence_lost();
+          if (!observation || observation->fault || !healthy) failure(i,false);
           require(observation && !observation->fault,"owner archive exposure");
           peak_native_gap=std::max(peak_native_gap,observation->outstanding());
-          require(!log->failed() && !group->evidence_lost(),"native writer health");
+          require(healthy,"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
         bool reporting=false;
@@ -662,29 +678,28 @@ struct MixedLoad {
             complete();
           }
         } catch (...) {
-          // Only inspect the cold snapshot after unwinding the hot path.
-          const auto snapshot=group->owner().monitor(0,scene.count());
-          const auto failed=reporting ? completed : i;
-          std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
-                   <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
-                   <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
-                   <<" native_attempted="<<log->cut().attempted
-                   <<" native_confirmed="<<log->progress().confirmed;
-          if (snapshot)
-            std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
-                     <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
-                     <<" failed_writers="<<snapshot->failed_writers;
-          std::cerr<<std::endl;
+          failure(reporting ? completed : i,reporting);
           throw;
         }
       }
-      while (completed<scene.count()) {
-        runtime::HotPathIoScopeV1 hot;
-        now+=10;
-        complete();
+      try {
+        while (completed<scene.count()) {
+          runtime::HotPathIoScopeV1 hot;
+          now+=10;
+          complete();
+        }
+      } catch (...) {
+        failure(completed,true);
+        throw;
       }
       switching=elapsed_ns();
       placement.leave();
+      if (group->evidence_lost()) {
+        std::cerr<<"mixed_drain_failure segment="<<term<<" native_capacity="<<journal_capacity;
+        gtrader::test::describe_counter_failure_v1(std::cerr,*log);
+        std::cerr<<std::endl;
+        require(false,"native drain health");
+      }
       const auto state=group->owner().status(0);
       require(state && !state->denials && state->available_slots+state->active==scene.capacity(),"mixed capacity");
       // Untimed fixtures may run without a producer interval. The timed

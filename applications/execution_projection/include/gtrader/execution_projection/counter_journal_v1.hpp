@@ -127,6 +127,17 @@ struct CounterCodecV1 {
 // Single producer. Only the background thread calls the archive writer.
 // Finish and destroy on the cold path after the last owner callback.
 class CounterJournalV1 final:public ICounterEvidenceV1 {
+public:
+  // Volatile owner-side diagnostic. The writer may advance between the
+  // failed enqueue and these observations. They cannot authorize replay.
+  struct FirstMiss {
+    U ordinal,segment,route,order;
+    CounterActionV1 action;
+    CounterOriginV1 origin;
+    U confirmed,queued;
+  };
+private:
+  std::optional<FirstMiss> missed_;
   const runtime::ReplayManifestV1 manifest_;
   runtime::OwnerRecorderV1<CounterEventV1,CounterViewV1> recorder_;
   std::atomic<bool> stopped_{false};
@@ -187,6 +198,10 @@ public:
     if (!sample) return {};
     return Review{manifest_,cut(),*sample,failed() || rejected_ || bool(sample->rejected)};
   }
+  [[nodiscard]] std::optional<FirstMiss> first_miss() const noexcept {
+    if (!recorder_.on_owner_thread() || !missed_ || missed_->ordinal!=cut().first_loss) return {};
+    return missed_;
+  }
   [[nodiscard]] auto progress() const noexcept { return writer_.progress(); }
   [[nodiscard]] bool failed() const noexcept override {
     return writer_.state()==runtime::AsyncArchiveWorkerV1::State::Failed;
@@ -213,7 +228,13 @@ public:
     // it before writing and cannot seal a seemingly successful shorter run.
     rejected_=now<last_ || !CounterCodecV1::valid(e);
     last_=now;
-    return recorder_.record(envelope,now,now,e,v) && !rejected_;
+    if (recorder_.record(envelope,now,now,e,v)) return !rejected_;
+    // Subsequent rejections advance attempted, but never replace the first
+    // owner row that failed to enter the queue. Do not copy native payloads.
+    if (!missed_ && n && recorder_.cut().first_loss==n)
+      missed_=FirstMiss{n,e.segment,e.route,e.order,e.action,e.origin,
+                        writer_.progress().confirmed,recorder_.pending()};
+    return false;
   }
 
   [[nodiscard]] runtime::ArchiveResultV1 finish() {

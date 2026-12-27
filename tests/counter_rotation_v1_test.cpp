@@ -167,13 +167,20 @@ static void pressure(const std::filesystem::path& root,bool fail_sync) {
     assert(a->trade(11,F::trade("000001","1001","000001",1),111)==Outcome::Applied);
     assert(group->owner().exposure(10)->held==3 && group->owner().position(10,7,99)==1);
   }
+  // A raw notice has no local order yet. The later cancel and fill
+  // cannot replace its identity, even after the queue has drained.
+  const auto gap=log->first_miss();
   if (fail_sync) {
+    assert(!gap);
     assert(!log->finish().seal && log->diagnostic().uncertain &&
            log->diagnostic().uncertain->first==1 && !log->diagnostic().confirmed_through);
     return;
   }
   gate.resume.release();
   assert(!log->finish().seal && log->diagnostic().missing && log->diagnostic().missing->first==4);
+  assert(gap && gap->ordinal==4 && gap->action==CounterActionV1::OrderNotice &&
+         gap->origin==CounterOriginV1::Push && gap->segment==7 && !gap->route && !gap->order);
+  assert(log->first_miss() && log->first_miss()->ordinal==4);
 }
 
 // An early, successful seal between reservation and submission is a

@@ -91,6 +91,12 @@ build/gtrader_counter_routes_load_v1 --mixed --application-capacity
 - 买开、普通平仓、平今和平昨，部分成交后撤余及迟报、成交去重、原子改价、拒单、冲正、重复冲正。前九段通过独立模拟接收端与结算回执核对，末段保留 8 手风险，重新读取业务归档核对冻结。原生协议全量改单另跑专项。
 - 输出各路延时、切换耗时、积压、在途数和进程峰值内存。沿用上文全样本时延、滑动峰值和总时长要求。正式验收时后台准备或回收来不及即失败。功能演练可用 --functional-only，结果不得用于性能验收。
 
+### 原生归档首个缺口
+
+混压失败行中的 `index`、`route`、`reporting` 是发现异常的位置。以 `native_first_loss` 为记录器首个缺口序号，零表示没有记录器缺口。单写者首次入队失败时只在内存保留该行的段、路由、单号和 [动作、来源枚举](../../applications/execution_projection/include/gtrader/execution_projection/counter_evidence_v1.hpp)。例如 `first_action=11 first_origin=2` 表示原生委托推送。原始通知可有 `first_order=0`，禁止用发现异常的订单代填。写线程故障、校验拒绝、封口或跨线程写入不能凭空构造这组字段。
+
+`first_seen_confirmed` 和 `first_seen_queued` 在首次入队失败后依次读取。后台可能已继续排空。退出热路径后另取当前的 `native_confirmed`、`native_uncertain`、`native_queued` 与 `native_rejected`，四者合计为同一观测的 `native_attempted`。缺少一致观测时明确输出 `native_snapshot=unavailable`。诊断不写入归档，不作为恢复凭据，不放宽任何门槛。
+
 ### 联合恢复与共享风险
 
 十段模式同时开启原生通知，核对异步验封、九次回收、GCC1 检查点和后缀回演。小样另核对交错成交、缺失或错序回执、标记错配、跨日未发送撤回和全量回演。逐段同时核验独立差异费率与盯市，详见 [ADR 0045](../architecture/ADR-0045-KERNEL-RUNTIME.md)。

@@ -3,6 +3,8 @@
 #endif
 #include <gtrader/execution_projection/counter_journal_v1.hpp>
 #include <gtrader/runtime/replay_source_v1.hpp>
+#include "counter_failure_diagnostic_v1.hpp"
+#include <sstream>
 #include <cassert>
 #include <cerrno>
 #include <cstdlib>
@@ -140,6 +142,7 @@ void slow(const Path& path,bool overflow) {
   error.scope=a.scope;
   error.state=U(gtrader::execution_projection::MemoryRouteKindV1::CancelRequest);
   error.ticks=-37;
+  std::ostringstream description;
   assert(journal.append(a,view,0));
   assert(gate.entered.try_acquire_for(20s));
   assert(!journal.failed() && !journal.progress().confirmed && journal.can_checkpoint(2));
@@ -149,18 +152,42 @@ void slow(const Path& path,bool overflow) {
     assert(journal.append(b,view,123));
     assert(journal.append(error,view,0));
     journal.warm_next();
-    assert(!journal.can_checkpoint(1));
+    assert(!journal.can_checkpoint(1) && !journal.first_miss());
     assert(journal.finish().status==Status::Forbidden);
     if (overflow) {
-      assert(!journal.append(a,view,123) && !journal.append(b,view,124));
+      assert(!journal.append(a,view,123) && !journal.append(error,view,124));
       assert(journal.cut().attempted==5 && journal.cut().first_loss==4);
+      gtrader::test::describe_counter_failure_v1(description,journal);
+      assert(description.str().empty());
+      const auto gap=journal.first_miss();
+      assert(gap && gap->ordinal==4 && gap->segment==a.segment && gap->route==a.route &&
+             gap->order==a.order && gap->action==a.action && gap->origin==a.origin &&
+             gap->confirmed==0 && gap->queued==2);
     }
+  }
+  gtrader::test::describe_counter_failure_v1(description,journal);
+  const auto output=description.str();
+  assert(output.find("native_confirmed=0 native_uncertain=1 native_queued=2")!=std::string::npos);
+  if (overflow) {
+    assert(output.find("native_rejected=2 native_first_loss=4 first_action=11 first_origin=2 "
+                       "first_segment=7 first_route=8 first_order=902 first_seen_confirmed=0 "
+                       "first_seen_queued=2")!=std::string::npos);
+  } else {
+    assert(output.find("native_rejected=0 native_first_loss=0")!=std::string::npos);
+    assert(output.find("first_action=")==std::string::npos);
   }
   gate.resume.release();
   const auto result=journal.finish();
   const auto& d=journal.diagnostic();
   assert(!journal.append(a,view,125) && journal.finish().status==result.status);
   assert(d.confirmed_through==3 && !d.uncertain);
+  const auto missed=journal.first_miss();
+  assert(bool(missed)==overflow);
+  if (missed) {
+    assert(missed->ordinal==4 && missed->action==a.action && missed->queued==2 && !missed->confirmed);
+    std::thread other([&] { assert(!journal.first_miss()); });
+    other.join();
+  }
   const auto progress=journal.progress();
   assert(progress.confirmed==3 && progress.verified==(overflow ? 0U : 3U));
   assert(journal.failed()==overflow && !journal.can_checkpoint(1));
@@ -238,7 +265,7 @@ void write_failure(const Path& path,bool partial) {
   assert(!journal.progress().confirmed && !journal.progress().verified);
   const auto result=journal.finish();
   const auto& d=journal.diagnostic();
-  assert(result.status==Status::Unknown && !result.seal && !d.confirmed_through);
+  assert(result.status==Status::Unknown && !result.seal && !d.confirmed_through && !journal.first_miss());
   assert(d.uncertain && d.uncertain->first==1 && d.uncertain->last==1 && !d.missing);
   assert(f.calls==(partial ? 2U : 1U) && std::filesystem::file_size(path)==(partial ? 9U : 0U));
 }
@@ -251,7 +278,7 @@ void invalid(const Path& path,bool regression) {
   assert(!journal.append(event,view,regression ? 11 : 12));
   assert(!journal.append(notice('B'),view,13));
   auto result=journal.finish();
-  assert(!result.seal && result.status==Status::Invalid);
+  assert(!result.seal && result.status==Status::Invalid && !journal.first_miss());
   auto first=journal.diagnostic().first;
   assert(first.ordinal==2 && first.field==(regression ? "owner_ns" : "payload"));
 }
@@ -332,7 +359,7 @@ void wrong_thread(const Path& path) {
   assert(journal.append(notice('A'),view,12));
   std::thread other([&] { assert(!journal.append(notice('B'),view,13)); });
   other.join();
-  assert(journal.cut().first_loss && journal.cut().attempted==1);
+  assert(journal.cut().first_loss && journal.cut().attempted==1 && !journal.first_miss());
   auto result=journal.finish();
   assert(!result.seal && result.status==Status::Loss);
 }
