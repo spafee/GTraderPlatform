@@ -1,5 +1,7 @@
 # GTrader Manager 管理工作台
 
+[八阶段离线联验记录](docs/OPERATIONS-ACCEPTANCE.md)
+
 [组合账簿、多市场结算与持仓调整](docs/PORTFOLIO.md)
 
 [结算更正、历史追溯与重新上场](docs/SETTLEMENT-REVISIONS.md)

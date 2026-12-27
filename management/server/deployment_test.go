@@ -13,11 +13,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Use the same dedicated schema as the HTTP fixture. The independent
 // executable receives no operator credentials and cannot start a listener.
-func TestProcessWorker(t *testing.T) {
+func workerFixture(t *testing.T) (*pgxpool.Pool, string, string) {
+	t.Helper()
 	binary := os.Getenv("MANAGER_TEST_BINARY")
 	if !filepath.IsAbs(binary) {
 		t.Skip("provide a built MANAGER_TEST_BINARY")
@@ -40,6 +43,10 @@ func TestProcessWorker(t *testing.T) {
 	} else {
 		dsn += " search_path=" + schema
 	}
+	return db, binary, dsn
+}
+func TestProcessWorker(t *testing.T) {
+	db, binary, dsn := workerFixture(t)
 	ctx, stop := context.WithTimeout(t.Context(), 40*time.Second)
 	defer stop()
 	create := func(mode string) *exec.Cmd {
@@ -88,6 +95,63 @@ func TestProcessWorker(t *testing.T) {
 	}
 	file := c.call("GET", "reports/jobs/"+job.ID+"/download", "", 200)
 	if _, err := zip.NewReader(bytes.NewReader(file.Body.Bytes()), int64(file.Body.Len())); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// No bridge socket or external endpoint. Only the two children created in
+// this test can hold the leadership keys for this unique temporary schema.
+func TestProcessStandbyHandoff(t *testing.T) {
+	db, binary, dsn := workerFixture(t)
+	ctx, stop := context.WithTimeout(t.Context(), 35*time.Second)
+	defer stop()
+	start := func(name string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, binary)
+		cmd.Env = []string{"DATABASE_URL=" + dsn, "MANAGER_DATA_PROFILE=demo", "MANAGER_MODE=worker", "PGAPPNAME=" + name, "TZ=UTC"}
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Signal(os.Interrupt)
+				_ = cmd.Wait()
+			}
+		})
+		return cmd
+	}
+	wait := func(name string) {
+		for ctx.Err() == nil {
+			var n int
+			err := db.QueryRow(ctx, `SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+ WHERE l.locktype='advisory' AND l.granted AND l.classid=197716 AND a.application_name=$1 AND l.objid IN
+ (SELECT hashtext(current_schema()||'/'||x)::oid FROM unnest(ARRAY['control','analytics','settlement']) x)`, name).Scan(&n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 3 {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("leadership not established", name)
+	}
+	first := start("manager_primary_test")
+	wait("manager_primary_test")
+	second := start("manager_standby_test")
+	time.Sleep(1500 * time.Millisecond)
+	wait("manager_primary_test")
+	if err := first.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if first.Wait() == nil {
+		t.Fatal("expected interrupted child")
+	}
+	wait("manager_standby_test")
+	if err := second.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Wait(); err != nil {
 		t.Fatal(err)
 	}
 }
