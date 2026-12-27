@@ -28,3 +28,16 @@ RHEL 8 与 CentOS 7 各运行一次 Release `--peak-rollover`，各 20 万笔。
 ## 第 8 项 · 等待第三台服务器
 
 #399 在第三台服务器具备后先确认三个独立故障域，再联合 #397、#398 验证旧主失权、唯一授权、同截止核对及首笔合法模拟新单接收。单域可恢复核心事实 RPO 0，RTO ≤10 秒。本次未执行整机故障接管。未决继续冻结，禁止盲重发。
+
+## 文档合入期间发现的性能波动
+
+以下记录来自 #500 的文档提交 8d542f0f（基于 0b6cb4d4），与上面的 0fa983a8 全天负载分开。[推送工作流](https://github.com/spafee/GTraderPlatform/actions/runs/52041591222)的柜台专项通过。相同改动的 PR 托管 Ubuntu Release 出现逐路超标，后续成功样本不消除这些记录。
+
+| 柜台专项 | 观察 |
+| --- | --- |
+| [第 1 次](https://github.com/spafee/GTraderPlatform/actions/runs/52041614539/job/160911401288) | 改单与并发争用的单路核心 P99 最高分别为 15.097、14.291 微秒 |
+| [第 2 次](https://github.com/spafee/GTraderPlatform/actions/runs/52041614539/job/160924337609) | 获取依赖返回 HTTP 503，未执行性能测试 |
+| [第 3 次](https://github.com/spafee/GTraderPlatform/actions/runs/52041614539/job/160931211766) | 普通委托第 2 路核心 P99 为 10.780、10.520、10.600 微秒 |
+| [第 4 次](https://github.com/spafee/GTraderPlatform/actions/runs/52041614539/job/160938080253) | 同一路为 11.020、11.081、10.710 微秒 |
+
+#396 保留失败样本，#482、#479 在普通委托、改单、混合及争用负载下分别复核逐路与整体时延，定位第 2 路连续超出 10 微秒的原因。当前证据不足以归因于运行器或交易实现。
