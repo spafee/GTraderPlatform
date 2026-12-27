@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstring>
+#include <cstdint>
 #include <string_view>
 
 namespace gtrader::execution_projection::counter::fix {
@@ -24,6 +25,7 @@ inline constexpr char soh='\x01';
 inline constexpr unsigned first_group_tag=269;
 inline constexpr Text prefix="8=FIX.4.4\x01" "9=";
 
+inline bool printable(unsigned char c) { return c>=32 && c<=126; }
 inline bool decimal(Text value,unsigned& n) {
   if (value.empty()) return false;
   auto end=value.data()+value.size();
@@ -47,19 +49,18 @@ inline bool message_type(Text t) {
 class Body {
   std::array<unsigned,max_fields-4> tags_{};
   std::bitset<first_group_tag> seen_;
-  std::size_t used_{};
+  std::size_t used_{},extensions_{};
   unsigned expected_{},left_{},sides_{};
   char md_{};
 public:
   void start(Text type) {
-    used_=expected_=left_=sides_=0;
+    used_=extensions_=expected_=left_=sides_=0;
     seen_.reset();
     md_=type=="V" ? 'V' : type=="W" ? 'W' : 0;
   }
   bool complete() const { return !expected_; }
-  bool append(unsigned tag,Text value) {
-    if (!tag || used_==tags_.size() || value.empty() ||
-        !std::all_of(value.begin(),value.end(),[](unsigned char c){return c>=32 && c<=126;}))
+  bool append_printable(unsigned tag,Text value) {
+    if (!tag || used_==tags_.size() || value.empty())
       return false;
     if (expected_) {
       if (tag!=expected_) return false;
@@ -91,10 +92,11 @@ public:
         if (seen_[tag]) return false;
         seen_[tag]=true;
       } else {
-        for (std::size_t i=0;i<used_;++i) if (tags_[i]==tag) return false;
+        for (std::size_t i=0;i<extensions_;++i) if (tags_[i]==tag) return false;
+        tags_[extensions_++]=tag;
       }
     }
-    tags_[used_++]=tag;
+    ++used_;
     return true;
   }
 };
@@ -103,7 +105,14 @@ public:
 // A view borrows the caller's immutable input. Invalid frames expose no
 // prefix, even when only the final checksum is corrupt.
 class View {
-  std::array<Field,max_fields> fields_{};
+  // Store a single borrowed base for the entire bounded wire frame.
+  static_assert(max_bytes<=UINT16_MAX);
+  struct Slice { unsigned tag; std::uint16_t offset,length; };
+  const char* base_;
+  std::array<Slice,max_fields> fields_{};
+  std::string_view value_at(std::size_t i) const {
+    return {base_+fields_[i].offset,fields_[i].length};
+  }
   // The validated profile permits repetitions only starting at 269.
   // Index common single-valued tags once. Keep the entire ordered group
   // and all bilateral extensions in fields_ for the general lookup path.
@@ -123,11 +132,14 @@ class View {
           parsed.ptr==last || *parsed.ptr!='=') return false;
       const auto offset=bytes.size()-rest.size();
       rest.remove_prefix(std::size_t(parsed.ptr-rest.data())+1);
-      const auto end=rest.find(detail::soh);
-      if (end==std::string_view::npos) return false;
+      // Check ASCII while locating the delimiter, including short values.
+      std::size_t end{};
+      while (end<rest.size() && detail::printable(rest[end])) ++end;
+      if (end==rest.size() || rest[end]!=detail::soh) return false;
       auto value=rest.substr(0,end);
       rest.remove_prefix(end+1);
-      fields_[size_++]={tag,value};
+      fields_[size_++]={tag,static_cast<std::uint16_t>(value.data()-base_),
+                       static_cast<std::uint16_t>(value.size())};
       if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
       if (size_==1) continue; // prefix already checked
       if (size_==2) {
@@ -140,15 +152,15 @@ class View {
         unsigned sum{};
         return rest.empty() && body.complete() && value.size()==3 &&
                detail::decimal(value,sum) && sum==detail::checksum(bytes.substr(0,offset));
-      } else if (!body.append(tag,value)) return false;
+      } else if (!body.append_printable(tag,value)) return false;
     }
     return false;
   }
 public:
-  explicit View(std::string_view bytes) { if (!parse(bytes)) size_=0; }
+  explicit View(std::string_view bytes):base_(bytes.data()) { if (!parse(bytes)) size_=0; }
   bool valid() const { return size_!=0; }
   std::size_t size() const { return size_; }
-  Field at(std::size_t i) const { return i<size_ ? fields_[i] : Field{}; }
+  Field at(std::size_t i) const { return i<size_ ? Field{fields_[i].tag,value_at(i)} : Field{}; }
   std::size_t count(unsigned tag) const {
     if (tag<first_.size()) return valid() && first_[tag];
     std::size_t n{};
@@ -158,12 +170,12 @@ public:
   std::string_view get(unsigned tag) const {
     if (tag<first_.size()) {
       if (!valid() || !first_[tag]) return {};
-      return fields_[first_[tag]-1].value;
+      return value_at(first_[tag]-1);
     }
     std::string_view found;
     for (std::size_t i=0;i<size_;++i) if (fields_[i].tag==tag) {
       if (!found.empty()) return {};
-      found=fields_[i].value;
+      found=value_at(i);
     }
     return found;
   }
@@ -201,7 +213,9 @@ public:
     return field(35,type);
   }
   bool add(unsigned tag,std::string_view value) {
-    if (!building_ || value.size()>max_bytes || !body_.append(tag,value)) return fail();
+    if (!building_ || value.size()>max_bytes ||
+        !std::all_of(value.begin(),value.end(),detail::printable) ||
+        !body_.append_printable(tag,value)) return fail();
     return field(tag,value);
   }
   bool finish() {

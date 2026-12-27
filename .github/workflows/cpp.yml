@@ -346,6 +346,7 @@ jobs:
               "$program" "${args[@]}" --application-capacity | tee "$results" || result=1
               bindings=5
               if [[ "$mode" == contention ]]; then bindings=16; fi
+              test "$(grep -c '^binding_core_phase=' "$results")" -eq "$bindings" || result=1
               grep -qxF "binding_count=$bindings binding_gate=passed" "$results" || result=1
               grep -qF 'application_orders=200000 slots=500000' "$results" || result=1
               grep -qF 'application_functional=passed performance=passed enforce_performance=1' "$results" || result=1
@@ -391,6 +392,7 @@ jobs:
           grep -F 'native_replay=matched' "$result"
           grep -Fx 'binding_count=5 binding_gate=passed' "$result"
           grep -F 'application_functional=passed performance=passed enforce_performance=1' "$result"
+          test "$(grep -c '^binding_core_phase=' "$result")" -eq 5
           test "$(grep -c '^binding_tail=' "$result")" -eq 20
           build/gtrader_counter_routes_load_v1 --joint-retention | tee "$RUNNER_TEMP/long-results"
           grep -F 'segments=64 confirmed=63 retained=1' "$RUNNER_TEMP/long-results"

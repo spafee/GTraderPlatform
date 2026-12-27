@@ -102,3 +102,7 @@ build/gtrader_counter_routes_load_v1 --mixed --application-capacity
 按 [ADR 0047](../architecture/ADR-0047-RECOVERY-AND-RATES.md) 运行。混压的第 k 个账户从 0 编号，保证金每手 100+7k，手续费 2+k。--joint --application-capacity 每路积累 256 笔，五路共 1280 笔同时在途。后台首批同步注入 20 ms 停顿，保留真实同步，延迟回报只扩展模拟场内逻辑时间，行情独立发布。--joint-retention 以每路每段 512 笔、64 段重复占用和归还，五路共 163840 笔，最后保留一段。后者只检验功能和资源。
 
 periodic_images 是写成的后台镜像数，suffix_rows 是从可信检查点继续回演的行数，checkpoint_ns 是结束时镜像与封存后缀的绑定耗时，resume_ns 为实际恢复耗时。binding_tail 逐绑定显示各段的分位、最大值和超过观察线的笔数，所有统计在行情线程结束后执行。
+
+## 核心时延分布
+
+生产者退出后，按原始 B、C 单调时钟读数输出每路 `binding_core_phase`。每项为 BC 超过 10 μs 笔数 / 总笔数，依次是 B 位于毫秒内前 950 μs 且未跨毫秒、前 950 μs 且跨毫秒、最后 50 μs 且未跨毫秒、最后 50 μs 且跨毫秒。分母合计等于该路样本数，分子合计等于同路 BC 的 `over_budget`。跨界与超限可能同时发生，不能据此判断调度或中断是根因。整体及每路 P99 仍用全量样本。
