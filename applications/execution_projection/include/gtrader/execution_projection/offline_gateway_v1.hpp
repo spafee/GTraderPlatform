@@ -418,7 +418,10 @@ private:
   }
   bool submitted(Ticket ticket) const { return tickets_.find({ticket.order}).has_value(); }
   bool unused(const Id& ref) const {
-    return ref && ref.view().size()<=50 && !resolve(ref) &&
+    // Admission reserves every alias. Only report routing needs to resolve
+    // whether an alias was accepted and which slot it names.
+    const auto text=ref.view();
+    return !text.empty() && text.size()<=50 && !references_.find(key<7>(text)) &&
         (!amendments_ || !amendments_->reserved(ref));
   }
   // Both entry points preflight ticket and reference uniqueness on the

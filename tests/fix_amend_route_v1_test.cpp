@@ -58,6 +58,13 @@ struct Lane {
   Amend change() const { return {a,701,1,3,99,Id("R1")}; }
   Result request() { return g->amend(change(),++now); }
 
+  void reject_second_change() {
+    assert(g->amend({a,703,2,3,98,Id("R2")},++now)==Result::Requested);
+    auto rejected=FixRouteFixture::inbound("9",seq(),{{1,"A"},{37,"000001"},
+        {11,"R2"},{41,"R1"},{39,"1"},{434,"2"},{102,"2"}});
+    assert(g->amend_report(connection,{rejected.view()},++now)==Result::Rejected);
+  }
+
   Result ack(Text previous="000001",Text system="000001",Text exec="Replacement",
              Text side="1",Text px="24.75") {
     auto f=FixRouteFixture::inbound("8",seq(),{{1,"A"},{37,system},{11,"R1"},{41,previous},
@@ -114,6 +121,35 @@ void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::Repl
   assert(read().first.field=="order.reference");
 }
 
+// Every renamed ClOrdID stays taken, even if it never became effective.
+// The second order must still be able to send with a fresh identity.
+void alias_ownership(const Path& root) {
+  Lane lane(root,true,{}, {8,40});
+  auto& g=*lane.g;
+  const auto change_other=[&](Text ref) {
+    return g.amend({lane.b,702,1,3,99,Id(ref)},++lane.now);
+  };
+  const auto blocked=[&](Text ref) {
+    const auto before=std::string(g.protocol().outbound());
+    const auto room=g.remaining_history().amendments;
+    return change_other(ref)==Result::Refused && g.protocol().outbound()==before &&
+           g.remaining_history().amendments==room && g.stage()==Stage::Ready;
+  };
+  assert(blocked("000001"));
+  assert(lane.request()==Result::Requested);
+  assert(blocked("R1"));
+  assert(lane.ack()==Result::Accepted);
+  assert(blocked("000001") && blocked("R1"));
+  lane.reject_second_change();
+  assert(blocked("R2"));
+  assert(change_other("R3")==Result::Requested);
+  const fix::View sent(g.protocol().outbound());
+  // Logon, instrument query, subscription, two original orders and three changes.
+  assert(sent.valid() && sent.get(35)=="G" && sent.get(34)=="8" &&
+         sent.get(11)=="R3" && sent.get(41)=="000002" && sent.get(37)=="000002");
+  lane.exposure(1);
+}
+
 void lifecycle(const Path& root) {
   CounterAuditFixtureV1 archive({1,99,7,11},root);
   Lane lane(root,true,archive.journal);
@@ -149,10 +185,7 @@ void lifecycle(const Path& root) {
     lane.exposure(1);
     assert(lane.trade("R1","T2")==Outcome::Applied);
     lane.exposure(2);
-    assert(g.amend({lane.a,703,2,3,98,Id("R2")},++lane.now)==Result::Requested);
-    auto rejected=FixRouteFixture::inbound("9",lane.seq(),{{1,"A"},{37,"000001"},
-        {11,"R2"},{41,"R1"},{39,"1"},{434,"2"},{102,"2"}});
-    assert(g.amend_report(lane.connection,{rejected.view()},++lane.now)==Result::Rejected);
+    lane.reject_second_change();
     live->filled=2;
     assert(g.working(lane.a)==live);
     assert(g.cancel(lane.a,801,++lane.now)==Step::CancelRequested);
@@ -308,6 +341,7 @@ void isolation(const Path& root) {
 int main() {
   char root[]="/tmp/fix-amend-route-XXXXXX";
   assert(mkdtemp(root));
+  alias_ownership(Path(root)/"aliases");
   lifecycle(root);
   shared_statuses(root);
   status_budget(root);
