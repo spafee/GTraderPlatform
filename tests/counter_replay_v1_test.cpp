@@ -3,6 +3,8 @@
 #endif
 #include <gtrader/execution_projection/counter_replay_v1.hpp>
 #include <gtrader/execution_projection/counter_checkpoint_v1.hpp>
+#include <gtrader/execution_projection/counter_snapshot_v1.hpp>
+#include <gtrader/execution_projection/counter_resources_v1.hpp>
 #include <cassert>
 #include <fstream>
 #include <sys/wait.h>
@@ -605,6 +607,48 @@ void checkpoint(const char* self) {
   auto full=Checkpoint::recover(file,native,seal,budget);
   auto restored=Checkpoint::recover(tail,native,seal,budget,image,&receipt);
   assert(full.complete && restored.complete && full.transitions==through && full.state==restored.state);
+  {
+    CounterResourcesV1::Plan plan{3,8192,64,4096,384,budget};
+    CounterResourcesV1 process(1ULL<<30,1ULL<<30);
+    const auto held=process.admit(plan);
+    assert(held);
+    CounterResourcesV1 shared(held.memory_bytes,held.disk_bytes);
+    {
+      const auto first=shared.admit(plan);
+      assert(first && !shared.readers().available() && !shared.storage_left());
+      assert(!shared.admit(plan) && !shared.readers().reserve(1));
+    }
+    assert(shared.admit(plan));
+    CounterResourcesV1 short_disk(held.memory_bytes,held.disk_bytes-1);
+    assert(!short_disk.admit(plan) && short_disk.readers().available()==held.memory_bytes);
+    plan.segments=UINT64_MAX;
+    assert(!shared.admit(plan));
+  }
+  {
+    CounterSnapshotV1 service(journal,native,budget,file,dir);
+    for (U n:{base-2,base,base+2}) {
+      assert(service.request(n) && !service.request(n));
+      const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+      while (service.completed()!=n && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      assert(service.completed()==n);
+    }
+    assert(!std::filesystem::exists(dir/"image-10"));
+    std::filesystem::resize_file(dir/"image-14",1);
+    const auto good=service.finalize(seal,dir/"safe",dir/"remaining");
+    assert(good && good->ordinal==base && service.images()==3);
+    Checkpoint::Progress progress;
+    progress.cancel=true;
+    auto interrupted=Checkpoint::recover(dir/"remaining",native,seal,budget,dir/"safe",&*good,&progress);
+    assert(!interrupted.complete && interrupted.difference.field=="cancelled" &&
+           interrupted.state.orders.empty() && progress.total==through-base);
+    progress.cancel=false;
+    auto retry=Checkpoint::recover(dir/"remaining",native,seal,budget,dir/"safe",&*good,&progress);
+    assert(retry.complete && retry.state==full.state && progress.applied==through-base);
+    auto wrong=seal;
+    ++wrong.file.crc32;
+    assert(!service.finalize(wrong,dir/"wrong",dir/"bad-tail"));
+  }
   assert(full.peak_entries && full.peak_orders);
   auto bounded=budget;
   bounded.index_entries=full.peak_entries;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/execution_projection/counter_journal_v1.hpp>
+#include <gtrader/execution_projection/counter_checkpoint_v1.hpp>
 #include <gtrader/execution_projection/counter_replay_v1.hpp>
 #include <gtrader/execution_projection/counter_routes_v1.hpp>
 
@@ -34,6 +34,7 @@ public:
   struct Result {
     U ordinal{},segment{},published{},account{},venue{},instrument{},day{},order{},fills{};
     Id reference,system,execution;
+    U still_reserved{};
     Text difference{"incomplete"};
     bool matched() const { return difference.empty(); }
   };
@@ -131,7 +132,8 @@ public:
   static Result inspect(runtime::ReplayManifestV1 manifest,const Archive& journal,
       std::span<const Segment> segments,std::span<const CounterRoutesV1::Route> routes,
       std::span<const Replay::Funding> funding,const Replay::BudgetPool& pool,U max_records,
-      std::span<const Retirement> retirements={}) try {
+      std::span<const Retirement> retirements={},
+      const CounterReplayV1::State* candidate=nullptr) try {
     Result out;
     auto fail=[&](Text field) { out.difference=field; return out; };
     if (runtime::HotPathIoScopeV1::active() || !valid(journal) || journal.published>max_records ||
@@ -260,8 +262,80 @@ public:
       if (!c.reader->complete() || c.reader->difference()) return fail("business_tail");
       if (auto field=settlement(c); !field.empty()) return fail(field);
     }
+    for (const auto& [account,w]:domain.state().accounts) {
+      if (w.filled>w.admitted || w.admitted-w.filled>UINT64_MAX-out.still_reserved)
+        return fail("reservation_range");
+      out.still_reserved+=w.admitted-w.filled;
+    }
+    if (candidate && domain.state()!=*candidate) return fail("checkpoint_difference");
     out.difference={};
     return out;
   } catch (...) { return {}; }
+  enum class Decision { Freeze, Reconcile, AwaitFreshGrant };
+  struct Review {
+    Decision decision{Decision::Freeze};
+    Result audit{};
+    U missing_from{};
+  };
+  struct Recovery {
+    Review review;
+    CounterCheckpointV1::Result candidate;
+  };
+  // Cold recovery after owner quiescence. Both the final owner cutoff and
+  // the independently sealed archive are external inputs. An old owner
+  // observation never suffices, even when its queue was empty.
+  static Review review(const CounterJournalV1::Review& owner,U independent_tip,
+      const Archive& journal,std::span<const Segment> segments,
+      std::span<const CounterRoutesV1::Route> routes,std::span<const Replay::Funding> funding,
+      const Replay::BudgetPool& pool,U max_records,std::span<const Retirement> retirements={},
+      const CounterReplayV1::State* candidate=nullptr) {
+    Review result;
+    const auto& x=owner.exposure;
+    if (!independent_tip || owner.cut.scope!=owner.source.scope ||
+        owner.source!=journal.seal.manifest || owner.cut.attempted!=independent_tip ||
+        x.verified>x.confirmed || x.confirmed>independent_tip ||
+        journal.published!=independent_tip || owner.cut.first_loss || x.rejected) {
+      if (journal.published<independent_tip) result.missing_from=journal.published+1;
+      return result;
+    }
+    result.audit=inspect(owner.source,journal,segments,routes,funding,pool,max_records,retirements,candidate);
+    if (!result.audit.matched() || result.audit.still_reserved) {
+      result.decision=Decision::Reconcile;
+      return result;
+    }
+    // A replacement source may prove a failed writer's uncertain range.
+    // Require independent coverage; never promote the failed file itself.
+    if (owner.fault || x.verified!=independent_tip || x.queued || x.uncertain) {
+      result.decision=Decision::Reconcile;
+      result.missing_from=x.confirmed<independent_tip ? x.confirmed+1 : 0;
+      return result;
+    }
+    result.decision=Decision::AwaitFreshGrant;
+    return result;
+  }
+  // The controller must supply the separately retained, authenticated
+  // receipt and sealed recovery source. The primary's failure never turns
+  // an unsealed prefix into a trusted input. Compare the reconstructed
+  // state to BOTH native and business evidence before requesting a grant.
+  static Recovery recover(const CounterJournalV1::Review& owner,U independent_tip,
+      const Archive& replacement,std::span<const Segment> segments,
+      std::span<const CounterRoutesV1::Route> routes,std::span<const Replay::Funding> funding,
+      const Replay::BudgetPool& pool,CounterCheckpointV1::Budget budget,
+      std::span<const Retirement> retirements,const std::filesystem::path& checkpoint,
+      const CounterCheckpointV1::Receipt& receipt,const std::filesystem::path& tail) try {
+    Recovery result;
+    auto restored=CounterCheckpointV1::recover(tail,owner.source,replacement.seal,
+                                                budget,checkpoint,&receipt);
+    if (!restored.complete || !restored.state.notices_matched()) return result;
+    result.review=review(owner,independent_tip,replacement,segments,routes,funding,pool,
+                         budget.records,retirements,&restored.state);
+    if (result.review.decision!=Decision::Freeze && result.review.audit.matched() &&
+        !result.review.audit.still_reserved) {
+      result.candidate=std::move(restored);
+      result.review.decision=Decision::AwaitFreshGrant;
+      result.review.missing_from=0;
+    }
+    return result;
+  } catch (...) {return {};}
 };
 }

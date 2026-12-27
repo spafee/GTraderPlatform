@@ -585,7 +585,65 @@ void limits() {
 }
 }
 
+void correct_history() {
+  auto first=batch(1,10,{trade(1,Side::Buy,9,200)});
+  auto second=batch(2,11,{trade(2,Side::Sell,4,104)});
+  const std::array a{&first},b{&second};
+  const std::array prices{mark};
+  const std::array order{std::pair<U,U>{0,0}};
+  const std::array d1{Book::DayEnd{{10,2,10,200,100,3,2,1},100,1,Book::Rounding::HalfUp}};
+  const std::array d2{Book::DayEnd{{11,2,11,104,100,3,2,1},100,1,Book::Rounding::HalfUp}};
+  const std::array days{Book::HistoryDay{a,prices,order,d1},Book::HistoryDay{b,prices,order,d2}};
+  Book book;
+  for (const auto& d:days) assert(book.settle_day(d.cuts,d.marks,d.order,d.terms));
+  assert(book.statement()->position==5);
+  for (U lots:{0,2,6}) {
+    const auto line=corrected(1,lots,100);
+    const std::array edits{*line.correction};
+    auto copy=book.corrected_history(0,days,edits);
+    auto updated=batch(1,10,{line});
+    Book reference;
+    assert(reference.settle_day(std::array{&updated},prices,order,d1));
+    assert(reference.settle_day(b,prices,order,d2));
+    assert(copy && copy->revision()==1 && copy->accounts()==reference.accounts() &&
+           copy->statement()==reference.statement() && copy->statement()->position==I(lots)-4);
+    assert(!book.corrected_history(1,days,edits) &&
+           !book.corrected_history(0,std::span{days}.first(1),edits) &&
+           !book.corrected_history(0,days,std::array{edits[0],edits[0]}));
+    auto stale=edits;
+    ++stale[0].target_source_key.epoch;
+    assert(!book.corrected_history(0,days,stale));
+    assert(book.statement()->position==5 && first.cut->lines.front().effective_lots==9);
+  }
+}
+
+void intraday_rates() {
+  auto a=batch(1,10,{trade(1,Side::Buy,4,100)});
+  auto b=batch(2,10,{trade(2,Side::Sell,2,101),trade(3,Side::Buy,3,100)});
+  auto copy=std::make_unique<Replay::JointHandoff>(*b.cut);
+  copy->accounts[0].terms.margin_per_lot=120;
+  copy->accounts[0].terms.fee_per_lot=7;
+  b.cut=std::move(copy);
+  const Book::Tariff first{9,2,10,100,100,3,2,1};
+  const Book::Tariff updated{10,2,10,100,120,4,7,6};
+  Book::DayEnd rule{updated,125,1,Book::Rounding::HalfUp,{first,updated}};
+  const std::array cuts{&a,&b};
+  const std::array order{std::pair<U,U>{0,0},std::pair<U,U>{1,0},std::pair<U,U>{1,1}};
+  Book book;
+  auto bad=rule;
+  bad.schedule[0].version=11;
+  assert(!book.settle_day(cuts,std::array{mark},order,bad));
+  bad.schedule.clear();
+  assert(!book.settle_day(cuts,std::array{mark},order,bad));
+  assert(book.settle_day(cuts,std::array{mark},order,rule));
+  assert(book.statement()->commission==4*3+2*7+3*4 && book.statement()->used_margin==625);
+  auto reprice=book.revised(0,std::array{Book::RevisionDay{2,10,rule,106}});
+  assert(reprice && reprice->statement()->commission==38);
+}
+
 int main() {
+  intraday_rates();
+  correct_history();
   accounting();
   separate_books();
   provisional();

@@ -5,21 +5,21 @@
 
 namespace gtrader::test {
 
-// Price a confirmed segment independently of the live rolling 100/2 ledger.
-// The authenticated gross projection still caps the rates at 100/2. The
+// Price a confirmed segment against the live per-account rate schedule.
+// The
 // inputs below apply to business deltas, excluding the separate synthetic
 // initial inventory used by the native closing-position fixtures.
 inline bool verify_counter_daily_v1(
     const execution_projection::MemoryBusinessGroupV1::Replay::Projection& projection,
     const execution_projection::BusinessGroupConfigV1& config,
-    std::uint64_t lots,std::uint64_t capital) {
+    std::uint64_t lots,std::span<const execution_projection::MemoryBusinessGroupV1::Replay::Funding> funding) {
   using Book=execution_projection::RollingAccountsV1;
   using U=std::uint64_t;
   using I=std::int64_t;
   const auto& cut=projection.cut;
   const auto n=config.partitions.size();
   if (!cut || n<2 || !lots || lots>U(INT64_MAX)/100000 ||
-      capital>U(INT64_MAX)/2 || cut->origin.cut.scope!=config.group ||
+      funding.size()!=n || cut->origin.cut.scope!=config.group ||
       cut->accounts.size()!=n || cut->positions.size()!=n) return false;
   std::vector<Book::DayEnd> rates;
   std::vector<Book::Mark> marks;
@@ -38,7 +38,7 @@ inline bool verify_counter_daily_v1(
     const auto& s=p.scope;
     if (s.trading_day!=cut->trading_day) return false;
     marks.push_back({p.reference.instrument,99+(i%2 ? -1 : 1)*I(1+(i/2)%3)});
-    rates.push_back({{i+1,s.account_id,s.trading_day,99,100,i%3,2,1,s.venue_id,s.instrument_id},
+    rates.push_back({{i+1,s.account_id,s.trading_day,99,100+7*i,2+i,1+i,i,s.venue_id,s.instrument_id},
                      90+(i%10),1,Book::Rounding::HalfEven});
   }
   Book book;
@@ -55,7 +55,10 @@ inline bool verify_counter_daily_v1(
     // both using two minor units of precision.
     const I tick=p.reference.currency.id==2 ? 2000 : 1250;
     const I mtm=(marks[i].price_ticks-99)*tick*I(lots);
-    const I fee=I(lots*(i%3)),margin=I(lots*(90+(i%10)));
+    const U capital=funding[i].opening_balance;
+    if (capital>U(INT64_MAX)/2 || funding[i].account!=t.account ||
+        funding[i].margin_per_lot!=t.risk_margin || funding[i].fee_per_lot!=t.open_fee) return false;
+    const I fee=I(lots*(2+i)),margin=I(lots*(90+(i%10)));
     const I balance=I(capital)+mtm-fee;
     const Book::Account expected{I(capital),mtm,0,fee,margin,0,0,balance,balance,balance-margin,lots,0};
     if (a!=expected || statement->opened!=lots || statement->position!=I(lots) ||

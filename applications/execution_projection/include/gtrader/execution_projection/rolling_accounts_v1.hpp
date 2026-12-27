@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <algorithm>
@@ -43,6 +44,10 @@ public:
     Tariff tariff;
     U numerator{},denominator{}; // Exact per-lot settlement margin in minor units.
     Rounding rounding{};
+    // Optional exact schedule in projection order. Last rate is the
+    // closing tariff. Live reservations keep their original segment rate.
+    std::vector<Tariff> schedule{};
+    const Tariff& at(U segment) const { return schedule.empty()?tariff:schedule.at(segment); }
     bool operator==(const DayEnd&) const=default;
     [[nodiscard]] std::optional<I> margin(U lots) const noexcept {
       if (!numerator || !denominator || (rounding!=Rounding::HalfUp &&
@@ -76,6 +81,7 @@ public:
     // reversal that returned to the same side before the settlement cut.
     bool opened_buy{},opened_sell{};
     Side carry_side{};
+    bool operator==(const Close&) const=default;
   };
   struct RevisionDay {
     U through{},previous_version{};
@@ -174,6 +180,69 @@ public:
     ++next->revision_;
     return next;
   } catch (...) { return {}; }
+  // Cold-only complete, externally reconciled history in business order.
+  // A replacement is applied to a private economic view. The signed source
+  // projections and their original order quantities remain untouched.
+  struct HistoryDay {
+    std::span<const Replay::Projection* const> cuts;
+    std::span<const Mark> marks;
+    std::span<const std::pair<U,U>> order;
+    std::span<const DayEnd> terms;
+    std::span<const U> protected_today{};
+  };
+  [[nodiscard]] std::shared_ptr<const RollingAccountsV1> corrected_history(
+      U expected,std::span<const HistoryDay> days,
+      std::span<const execution::ExecutionCorrectionV2> edits) const try {
+    if (runtime::HotPathIoScopeV1::active() || provisional_ || expected!=revision_ ||
+        revision_==UINT64_MAX || days.empty() || edits.empty() || ledgers_.empty()) return {};
+    RollingAccountsV1 baseline(limit_);
+    auto next=std::make_shared<RollingAccountsV1>(limit_);
+    std::map<execution::SourceEventKeyV2,const execution::ExecutionCorrectionV2*> targets;
+    std::set<execution::SourceEventKeyV2> events;
+    for (const auto& edit:edits)
+      if (!targets.emplace(edit.target_source_key,&edit).second ||
+          !events.insert(edit.source_key).second) return {};
+    std::set<execution::SourceEventKeyV2> consumed;
+    for (const auto& d:days) {
+      if (!baseline.settle_day(d.cuts,d.marks,d.order,d.terms,d.protected_today)) return {};
+      std::vector<Replay::Projection> private_cuts(d.cuts.size());
+      std::vector<const Replay::Projection*> inputs;
+      for (std::size_t i=0;i<d.cuts.size();++i) {
+        auto cut=std::make_unique<Replay::JointHandoff>(*d.cuts[i]->cut);
+        for (auto& line:cut->lines) {
+          const auto& f=line.original;
+          const auto& e=f.envelope;
+          const execution::SourceEventKeyV2 source{e.tenant_id,e.producer_id,e.partition_key,
+                                                  line.source_epoch,e.event_id};
+          if (events.contains(source) || (line.correction && events.contains(line.correction->source_key)))
+            return {};
+          const auto target=targets.find(source);
+          if (target==targets.end()) continue;
+          const U old=line.effective_lots;
+          if (!consumed.insert(source).second ||
+              !settlement::apply_settlement_correction_v1(line,*target->second)) return {};
+          auto a=std::ranges::find_if(cut->accounts,[&](const auto& row){
+            return row.terms.account==f.account_id;
+          });
+          if (a==cut->accounts.end() || a->cash.filled_lots<old ||
+              line.effective_lots>UINT64_MAX-(a->cash.filled_lots-old)) return {};
+          a->cash.filled_lots=a->cash.filled_lots-old+line.effective_lots;
+        }
+        private_cuts[i].cut=std::move(cut);
+        inputs.push_back(&private_cuts[i]);
+      }
+      if (!next->settle_day(inputs,d.marks,d.order,d.terms,d.protected_today)) return {};
+    }
+    if (consumed.size()!=targets.size() || baseline.scope_!=scope_ || baseline.day_!=day_ ||
+        baseline.cash_!=cash_ || baseline.currencies_!=currencies_ ||
+        baseline.ledgers_.size()!=ledgers_.size()) return {};
+    for (const auto& [key,ledger]:ledgers_) {
+      const auto& other=baseline.ledgers_.at(key);
+      if (ledger.instrument!=other.instrument || ledger.history!=other.history) return {};
+    }
+    next->revision_=revision_+1;
+    return next;
+  } catch (...) {return {};}
   // Use on a copy. Disjoint provisional batches accumulate reservations.
   // Discard that copy and replay from final state on any update or release.
   [[nodiscard]] bool preview(const Replay::Projection& p,std::span<const Mark> marks) {
@@ -275,12 +344,20 @@ private:
       if (!add(r.position,r.adjustment) ||
           (r.position && (r.position<0)!=(direction==Side::Sell)) ||
           (r.position!=old.position && magnitude(r.position)>U(position_limit))) return false;
-      r.commission=0;
+      // Repricing a mixed-version day cannot collapse its historical
+      // commission to the last version. Fee edits require full line replay.
+      if (c.terms.schedule!=close.terms.schedule) return false;
       const auto margin=c.terms.margin(magnitude(r.position));
-      if (!margin || !charge(r.commission,r.opened,t.open_fee) ||
+      if (!margin) return false;
+      if (!c.terms.schedule.empty()) {
+        if (t!=close.terms.tariff) return false;
+      } else {
+      r.commission=0;
+      if (!charge(r.commission,r.opened,t.open_fee) ||
           (r.close_today && (!t.close_today || !charge(r.commission,r.close_today,*t.close_today))) ||
           (r.close_yesterday && (!t.close_yesterday ||
               !charge(r.commission,r.close_yesterday,*t.close_yesterday)))) return false;
+      }
       // Yesterday's offsets use the original overnight direction. Today's
       // surviving opens can be on the other side after crossing through zero.
       side.side=old.prior_lots<0 ? Side::Sell : Side::Buy;
@@ -357,9 +434,10 @@ private:
     U protected_today{},offsets{};
     std::optional<U> prior_limit{};
   };
-  bool fill(const Key& key,const Mark& mark,Side side,I price,U lots,DailyWork* daily) {
+  bool fill(const Key& key,const Mark& mark,Side side,I price,U lots,DailyWork* daily,U segment) {
     auto* entry=daily ? &daily->ledger->history.back() : nullptr;
     const auto* end=entry ? &entry->terms : nullptr;
+    const auto* tariff=end?&end->at(segment):nullptr;
     auto* row=entry ? &entry->row : nullptr;
     const U id=std::get<0>(key);
     auto& account=cash_.at(id);
@@ -371,20 +449,20 @@ private:
     while (lots && !pos.fifo.empty() && pos.side!=side) {
       const auto limit=daily ? daily->prior_limit : std::nullopt;
       auto layer=pos.fifo.begin();
-      if (limit && row->close_yesterday==*limit && layer->opened_on!=end->tariff.day) {
+      if (limit && row->close_yesterday==*limit && layer->opened_on!=tariff->day) {
         // A revaluation can leave an overnight layer ahead of today's
         // fills. Skip it without changing FIFO among today's fills.
         ++layer;
-        if (layer==pos.fifo.end() || layer->opened_on!=end->tariff.day) return false;
+        if (layer==pos.fifo.end() || layer->opened_on!=tariff->day) return false;
       }
       auto& first=*layer;
       U n=std::min(lots,first.lots);
-      if (limit && first.opened_on!=end->tariff.day) n=std::min(n,*limit-row->close_yesterday);
+      if (limit && first.opened_on!=tariff->day) n=std::min(n,*limit-row->close_yesterday);
       if (!n || !pnl(row ? row->closed_pnl : account.realized,pos,currency,first.price,price,n))
         return false;
       if (end) {
-        const bool today=first.opened_on==end->tariff.day;
-        const auto& rate=today?end->tariff.close_today:end->tariff.close_yesterday;
+        const bool today=first.opened_on==tariff->day;
+        const auto& rate=today?tariff->close_today:tariff->close_yesterday;
         if (!rate || !charge(row->commission,n,*rate)) return false;
         (today?row->close_today:row->close_yesterday)+=n;
       }
@@ -401,13 +479,13 @@ private:
       if (lots>UINT64_MAX-account.opened_lots) return false;
       if (end) {
         (side==Side::Buy ? entry->opened_buy : entry->opened_sell)=true;
-        if (!charge(row->commission,lots,end->tariff.open_fee)) return false;
+        if (!charge(row->commission,lots,tariff->open_fee)) return false;
         row->opened+=lots;
       }
       account.opened_lots+=lots;
       pos.side=side;
       pos.instrument=mark.instrument;
-      const U opened_on=end?end->tariff.day:0;
+      const U opened_on=end?tariff->day:0;
       if (!pos.fifo.empty() && pos.fifo.back().price==price &&
           pos.fifo.back().opened_on==opened_on) pos.fifo.back().lots+=lots;
       else {
@@ -461,7 +539,7 @@ private:
       const auto [rate,inserted]=rates.emplace(t.account,&t);
       const auto& first=*rate->second;
       if (!inserted && (t.opening_balance!=first.opening_balance ||
-          t.margin_per_lot!=first.margin_per_lot || t.fee_per_lot!=first.fee_per_lot))
+          (!daily && (t.margin_per_lot!=first.margin_per_lot || t.fee_per_lot!=first.fee_per_lot))))
         return false;
       if (!day_) {
         if (t.opening_balance>U(INT64_MAX)) return false;
@@ -502,7 +580,7 @@ private:
     std::map<Key,DailyWork> work;
     if (daily) {
       const bool established=!ledgers_.empty();
-      std::map<U,std::pair<U,U>> ceilings;
+      std::vector<std::map<U,std::pair<U,U>>> ceilings(cuts.size());
       std::map<std::pair<U,U>,bool> required;
       for (U j=0;j<ends.size();++j) {
         const auto& t=ends[j].tariff;
@@ -520,9 +598,18 @@ private:
         auto& ledger=ledgers_[key];
         if (!work.emplace(key,DailyWork{&ledger,protected_today.empty()?0:protected_today[j]}).second)
           return false;
-        auto& [margin,fee]=ceilings[id];
-        margin=std::max(margin,t.risk_margin);
-        fee=std::max(fee,t.reserve_fee());
+        const auto& schedule=ends[j].schedule;
+        if (!schedule.empty() && (schedule.size()!=cuts.size() || schedule.back()!=t)) return false;
+        for (U part=0;part<cuts.size();++part) {
+          const auto& rate=ends[j].at(part);
+          if (!rate.valid() || rate.key()!=t.key() || rate.day!=day_ ||
+              cuts[part]->cut->trading_day!=day_ ||
+              (part && rate!=ends[j].at(part-1) && rate.version<=ends[j].at(part-1).version))
+            return false;
+          auto& [margin,fee]=ceilings[part][id];
+          margin=std::max(margin,rate.risk_margin);
+          fee=std::max(fee,rate.reserve_fee());
+        }
         auto& rows=ledger.history;
         Statement row{};
         row.day=day_;
@@ -541,11 +628,14 @@ private:
                         scope_.generation,cuts.size(),ends[j],row,false,false,prior_side});
       }
       if (work.size()!=ledgers_.size() || required.size()!=prices.size() ||
-          ceilings.size()!=rates.size()) return false;
+          ceilings.front().size()!=rates.size()) return false;
       // The independent gross-only projection uses the highest per-lot
       // rates of this account. The daily book prices each key separately.
-      for (const auto& [id,t]:rates)
-        if (ceilings.at(id)!=std::pair{t->margin_per_lot,t->fee_per_lot}) return false;
+      for (U part=0;part<cuts.size();++part)
+        for (const auto& a:cuts[part]->cut->accounts) {
+          const auto& t=a.terms;
+          if (ceilings[part].at(t.account)!=std::pair{t.margin_per_lot,t.fee_per_lot}) return false;
+        }
       if (std::ranges::any_of(protected_today,[](U n){return n!=0;})) {
         for (const auto* p:cuts)
           for (const auto& line:p->cut->lines) {
@@ -582,7 +672,7 @@ private:
       const auto at=prices.find({f.venue_id,f.instrument_id});
       const Key key{f.account_id,f.venue_id,f.instrument_id};
       if (at==prices.end() || !fill(key,*at->second,f.side,*line.effective_price_ticks,
-          line.effective_lots,daily ? &work.at(key) : nullptr)) return false;
+          line.effective_lots,daily ? &work.at(key) : nullptr,i)) return false;
       return true;
     };
     if (order) {

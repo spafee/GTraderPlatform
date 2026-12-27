@@ -96,3 +96,9 @@ build/gtrader_counter_routes_load_v1 --mixed --application-capacity
 十段模式同时开启原生通知，核对异步验封、九次回收、GCC1 检查点和后缀回演。小样另核对交错成交、缺失或错序回执、标记错配、跨日未发送撤回和全量回演。逐段同时核验独立差异费率与盯市，详见 [ADR 0045](../architecture/ADR-0045-KERNEL-RUNTIME.md)。
 
 完整构建另运行 `gtrader_counter_contention_v1_test --application-capacity`。共享账户、两合约、十六个策略绑定，积累 1024 笔在途后逐笔处理，独立对照交易结果和归档。原五协议混压与这项共享风险压力分别报告。
+
+### 分段计费和高在途联合负载
+
+按 [ADR 0047](../architecture/ADR-0047-RECOVERY-AND-RATES.md) 运行。混压的第 k 个账户从 0 编号，保证金每手 100+7k，手续费 2+k。--joint --application-capacity 每路积累 256 笔，五路共 1280 笔同时在途。后台首批同步注入 20 ms 停顿，保留真实同步，延迟回报只扩展模拟场内逻辑时间，行情独立发布。--joint-retention 以每路每段 512 笔、64 段重复占用和归还，五路共 163840 笔，最后保留一段。后者只检验功能和资源。
+
+periodic_images 是写成的后台镜像数，suffix_rows 是从可信检查点继续回演的行数，checkpoint_ns 是结束时镜像与封存后缀的绑定耗时，resume_ns 为实际恢复耗时。binding_tail 逐绑定显示各段的分位、最大值和超过观察线的笔数，所有统计在行情线程结束后执行。

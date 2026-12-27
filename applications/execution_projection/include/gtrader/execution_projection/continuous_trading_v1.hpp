@@ -219,6 +219,9 @@ public:
   [[nodiscard]] bool capture_revision(Revision&,const Retirement* =nullptr) const;
   [[nodiscard]] static bool prepare_revision(Revision&,U expected,
       std::span<const RollingAccountsV1::RevisionDay>);
+  [[nodiscard]] static bool prepare_history(Revision&,U expected,
+      std::span<const RollingAccountsV1::HistoryDay>,
+      std::span<const execution::ExecutionCorrectionV2>);
   [[nodiscard]] bool publish_revision(Revision&,Retirement* =nullptr);
   // Synchronous convenience for offline, non-serving callers only.
   [[nodiscard]] bool retire(const MemorySettlementDeliveryV1&,U final_through,

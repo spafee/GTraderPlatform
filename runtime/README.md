@@ -391,3 +391,12 @@ clock. ArchiveExposureV1::observe takes a cut, a cursor and a queue count
 from the same recorder. Sample progress before queue depth. Treat uncertain
 rows as unresolved even if their bytes survive. Only an independently pinned
 seal can support exact replay. See the platform ADR 0046 for fault cases.
+
+### Incremental checkpoint scheduling
+
+`CheckpointServiceV1` accepts increasing complete boundaries from a single owner.
+The background consumer waits for the durable cursor and may coalesce requests.
+Supply a progress callback returning an optional cursor and a persistence callback
+for (previous, next]. Keep both alive through cold drain. A missing cursor or failed
+write latches failure. Images stay private until the application proves coverage
+against an independent seal. Progress cannot confer trading authority.

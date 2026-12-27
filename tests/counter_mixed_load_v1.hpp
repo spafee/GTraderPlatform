@@ -4,17 +4,31 @@ struct MixedLoad {
   using Kind=MemoryRouteKindV1;
   using Ticket=std::unique_ptr<Routes::Retirement>;
   const U segments;
+  const bool joint;
+  struct SlowArchive {
+    std::atomic<U> stalls{};
+    static int sync(void* p,int fd) noexcept {
+      auto& self=*static_cast<SlowArchive*>(p);
+      if (!self.stalls.load()) {
+        ++self.stalls;
+        std::this_thread::sleep_for(20ms);
+      }
+      return ::fsync(fd);
+    }
+  };
   Scenario scene;
   Config first;
+  api::CounterResourcesV1 resources;
   std::array<Routes::Route,route_count> routes;
   std::vector<R::Funding> funds;
   std::vector<Sample> samples;
   U confirmed{},partial{},duplicates{},amended{},cancelled{},reversed{},rejected{};
-  explicit MixedLoad(bool full,U generations=10)
-      :segments(generations),scene{route_count,1,1,full?20000/route_count:16,segments,3,250,20241128,20241129,
-             depth,0,full?500000ULL:0,8192,0},first(layout(scene)),
+  explicit MixedLoad(bool full,U generations=10,bool stress=false)
+      :segments(generations),joint(stress),scene{route_count,1,1,full?20000/route_count:(stress?512:16),segments,3,250,20241128,20241129,
+             stress?260:depth,0,full?500000ULL:0,8192,0},first(layout(scene)),resources(scene.memory(),16ULL<<30),
        funds(balances(first,scene)),samples(scene.count()*segments) {
     Workload w(false,false);
+    if (joint) scene.drain_ticks=256*route_count*10;
     first.prefault_rows=5*scene.count();
     for (U i=0;i<route_count;++i) {
       auto& route=routes[i];
@@ -23,8 +37,12 @@ struct MixedLoad {
       const auto& b=route.binding;
       auto& p=first.partitions[i];
       p=api::route_partition(b,i,scene.rounds);
-      p.limit=lots*depth;
+      p.limit=lots*scene.depth;
       funds[i].currency=b.reference.currency;
+      // Each route owns a distinct account and instrument. Bind the same
+      // approved schedule in admission, the independent cut and replay.
+      funds[i].margin_per_lot=100+7*i;
+      funds[i].fee_per_lot=2+i;
       if (b.vendor==api::Vendor::Ctp) {
         route.offset=api::Offset::CloseToday;
         route.initial.short_today=scene.rounds*lots*segments;
@@ -114,7 +132,7 @@ struct MixedLoad {
     require(copy && copy->cut.attempted==tip,"copy seal");
     const auto copied=elapsed_ns();
     auto independent=std::async(std::launch::async,[&]{return source.copy(dir/"origin");});
-    R::BudgetPool pool(scene.memory());
+    const auto& pool=resources.readers();
     auto replay=source.verify(dir/"copy",*copy,tip,pool);
     require(bool(replay),"verify asynchronous archive");
     replay->advance(UINT64_MAX);
@@ -134,7 +152,8 @@ struct MixedLoad {
       const auto n=scene.rounds*lots;
       auto f=funds[k];
       f.group=c.group;
-      accounts.push_back({f,{tip,n,0,f.opening_balance-2*n,f.opening_balance-102*n,100*n,0,2*n,0},p.limit});
+      accounts.push_back({f,{tip,n,0,f.opening_balance-(2+k)*n,
+          f.opening_balance-(102+8*k)*n,(100+7*k)*n,0,(2+k)*n,0},p.limit});
       positions.push_back({s.account_id,s.venue_id,s.instrument_id,std::int64_t(n)});
       orders.insert(orders.end(),peer.orders.begin(),peer.orders.end());
     }
@@ -155,7 +174,7 @@ struct MixedLoad {
     (void)item->submit_once(sink,dir);
     require(item->resolve(sink)==D::Status::Confirmed,"settlement confirmation");
     require(gtrader::test::verify_counter_daily_v1(*item->projection(),c,scene.rounds*lots,
-                                                    funds.front().opening_balance),
+                                                    funds),
             "per-market daily ledger");
     if (saved) *saved={dir/"copy",*copy,tip};
     else std::cout<<"settlement_generation="<<c.group.generation<<" rows="<<tip
@@ -257,7 +276,7 @@ struct MixedLoad {
       require(*numbers.bind({1,10,3,session},0)==100+session,"native high water");
     // Leave exactly one new order's credit after two filled segments.
     // One adverse tick on either end of the route list then consumes it.
-    for (auto& f:funds) f.opening_balance=102*lots*(2*scene.rounds+1);
+    for (auto& f:funds) f.opening_balance=(f.margin_per_lot+f.fee_per_lot)*lots*(2*scene.rounds+1);
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),16384,path/"crossed-journal");
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
         {3,scene.memory(),18,samples.size()},funds,path/"primary1",routes,3,log);
@@ -421,7 +440,7 @@ struct MixedLoad {
       require(copy && copy->cut.attempted==tip,"active segment evidence");
       history[i].archive={file,*copy,tip};
     }
-    R::BudgetPool pool(scene.memory());
+    const auto& pool=resources.readers();
     auto prices=marks();
     const Audit::Archive journal{path/"crossed-journal",*raw.seal,log->cut().attempted};
     const Audit::Retirement witness{keys,prices};
@@ -429,6 +448,37 @@ struct MixedLoad {
       return Audit::inspect(manifest(),journal,history,routes,funds,pool,16384,
                             {&witness,supply ? 1U : 0U});
     };
+    const auto observation=log->monitor().value();
+    const auto review=[&](const auto& sample,U tip){
+      return Audit::review(sample,tip,journal,history,routes,funds,pool,16384,{&witness,1});
+    };
+    require(review(observation,journal.published).decision==Audit::Decision::AwaitFreshGrant &&
+            review(observation,journal.published+1).decision==Audit::Decision::Freeze,
+            "exact external cutoff required");
+    auto failed=observation;
+    failed.fault=true;
+    failed.exposure.verified=0;
+    --failed.exposure.confirmed;
+    require(review(failed,journal.published).decision==Audit::Decision::Reconcile &&
+            review(failed,journal.published).missing_from==journal.published,"failed writer stays frozen");
+    const api::CounterCheckpointV1::Budget limits{16384,1U<<24};
+    const auto image=path/"joined-image",tail=path/"joined-tail";
+    const auto recovery_pin=api::CounterCheckpointV1::create(journal.path,manifest(),journal.seal,
+                                                    route_count,image,limits,tail);
+    require(bool(recovery_pin),"joined recovery checkpoint");
+    const auto recover=[&](const auto& receipt){
+      return Audit::recover(failed,journal.published,journal,history,routes,funds,pool,limits,
+                            {&witness,1},image,receipt,tail);
+    };
+    auto stale=*recovery_pin;
+    ++stale.ordinal;
+    const auto blocked=recover(stale);
+    require(blocked.review.decision==Audit::Decision::Freeze && !blocked.candidate.complete,
+            "mismatched recovery proof");
+    const auto rebuilt=recover(*recovery_pin);
+    require(rebuilt.review.decision==Audit::Decision::AwaitFreshGrant &&
+            rebuilt.candidate.complete && rebuilt.candidate.state==check.state,
+            "independent restore still requires fresh grant");
     const auto result=inspect();
     if (!result.matched()) std::cerr<<"joined difference "<<result.ordinal<<' '
                                    <<result.segment<<' '<<result.difference<<'\n';
@@ -444,11 +494,23 @@ struct MixedLoad {
     // Keep execution and native journal writers runnable concurrently.
     // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
-    const U journal_capacity=full ? 65536 : 16384;
-    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native");
-    U checkpoint_at=0,peak_native_gap=0;
+    const U journal_capacity=full || joint ? 65536 : 16384;
+    using Check=api::CounterCheckpointV1;
+    const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
+    api::CounterResourcesV1::Plan budget{3,first.memory_budget_bytes,journal_capacity,
+                                        scene.count()*32768,384,limits};
+    const auto lease=resources.admit(budget);
+    require(bool(lease),"shared process admission");
+    std::cout<<"reserved_bytes="<<lease.memory_bytes<<" archive_budget="<<lease.disk_bytes
+             <<" reader_credit="<<resources.readers().available()<<std::endl;
+    SlowArchive slow;
+    runtime::JournalCommitIoV1 io{};
+    if (joint) io={&slow,nullptr,SlowArchive::sync};
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io);
+    U peak_native_gap=0;
+    api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,scene.memory(),18,samples.size()},funds,path/"1",routes,3,log);
+        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,log);
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
@@ -476,7 +538,8 @@ struct MixedLoad {
         require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
                 "exactly one retirement");
         ++confirmed;
-        if (confirmed==1) checkpoint_at=log->cut().attempted;
+        if (confirmed+1<segments)
+          require(snapshots.request(log->cut().attempted),"checkpoint request");
         cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
       }
       if (!waiting || settlement.valid()) return;
@@ -542,10 +605,10 @@ struct MixedLoad {
       }
       placement.enter();
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
-      // Two live orders on each route before the first response. Only
+      // Two or 256 live orders per route before the first response. Only
       // issue timestamps belong to the original command on the mirror.
-      constexpr U window=2*route_count;
-      std::array<api::Ticket,window> pending{};
+      const U window=(joint?256:2)*route_count;
+      std::vector<api::Ticket> pending(window);
       U completed=0,now=0;
       auto complete=[&] {
         const U k=completed%route_count;
@@ -572,8 +635,9 @@ struct MixedLoad {
           const auto m=group->owner().monitor(0,scene.count());
           require(m && !m->failed_writers && !m->protecting,"mixed writer health");
           peak_lag=std::max(peak_lag,m->backlog);
-          const auto progress=log->progress();
-          peak_native_gap=std::max(peak_native_gap,log->cut().attempted-progress.confirmed);
+          const auto observation=log->monitor();
+          require(observation && !observation->fault,"owner archive exposure");
+          peak_native_gap=std::max(peak_native_gap,observation->outstanding());
           require(!log->failed() && !group->evidence_lost(),"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
@@ -654,12 +718,13 @@ struct MixedLoad {
       const auto cash=owner.exposure(s.account_id);
       const auto& ledger=owner.settled().accounts().at(s.account_id);
       const auto carried=total-scene.rounds*lots;
-      require(ledger.commission==std::int64_t(2*carried) &&
-              ledger.used_margin==std::int64_t(100*carried) &&
-              ledger.available==std::int64_t(capital-102*carried),"settled capital");
+      const U fee=2+k,margin=100+7*k;
+      require(ledger.commission==std::int64_t(fee*carried) &&
+              ledger.used_margin==std::int64_t(margin*carried) &&
+              ledger.available==std::int64_t(capital-(margin+fee)*carried),"settled capital");
       require(cash && cash->held==held && cash->filled==scene.rounds*lots-held &&
-              cash->available==capital-102*total && cash->frozen_margin==100*held &&
-              cash->frozen_fees==2*held && cash->commission==2*(scene.rounds*lots-held) &&
+              cash->available==capital-(margin+fee)*total && cash->frozen_margin==margin*held &&
+              cash->frozen_fees==fee*held && cash->commission==fee*(scene.rounds*lots-held) &&
               owner.position(s.account_id,s.venue_id,s.instrument_id)==std::int64_t(total-held) &&
               owner.settled().position(s.account_id,s.venue_id,s.instrument_id)==
                   std::int64_t(total-scene.rounds*lots),"final exposure and carry");
@@ -682,7 +747,7 @@ struct MixedLoad {
         std::this_thread::sleep_for(1ms);
       }
       auto copy=final.copy(path/"tail");
-      R::BudgetPool pool(scene.memory());
+      const auto& pool=resources.readers();
       require(bool(copy),"final archive");
       auto replay=final.verify(path/"tail",*copy,tip,pool);
       require(bool(replay),"final verify");
@@ -702,16 +767,23 @@ struct MixedLoad {
     // End capture only after the final settlement publication. Cold audit
     // must agree with the live last segment, including the two unresolved orders.
     const auto raw=log->finish();
-    require(!group->evidence_lost() && raw.seal && checkpoint_at &&
+    const auto monitor=log->monitor();
+    require(monitor && !monitor->fault && !monitor->outstanding() &&
+            monitor->exposure.verified==monitor->cut.attempted,"native monitor cutoff");
+    require(!group->evidence_lost() && raw.seal &&
             raw.seal->cut.attempted==log->progress().verified,"native capture seal");
-    using Check=api::CounterCheckpointV1;
-    const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
-    const auto file=path/"checkpoint";
+    if (joint) require(slow.stalls==1 && peak_active>=1024 && peak_native_gap,
+                       "combined pressure coverage");
+    const auto file=path/"checkpoint",tail=path/"sealed-tail";
     const auto started=elapsed_ns();
-    const auto image=Check::create(path/"native",manifest(),*raw.seal,checkpoint_at,file,limits);
+    const auto image=snapshots.finalize(*raw.seal,file,tail);
     require(bool(image),"mixed checkpoint");
+    const auto checkpoint_at=image->ordinal;
     const auto resume=elapsed_ns();
-    const auto restored=Check::recover(path/"native",manifest(),*raw.seal,limits,file,&*image);
+    const auto restored=Check::recover(tail,manifest(),*raw.seal,limits,file,&*image);
+    const auto resumed=elapsed_ns();
+    std::cout<<"periodic_images="<<snapshots.images()<<" suffix_rows="<<restored.transitions
+             <<" recovery_ns="<<resumed-resume<<std::endl;
     if (!restored.complete) std::cerr<<"native difference "<<restored.difference.ordinal<<' '
                                     <<restored.difference.field<<'\n';
     require(restored.complete && restored.state.notices_matched() &&
@@ -741,14 +813,16 @@ struct MixedLoad {
       auto baseline=Check::recover(path/"native",manifest(),*raw.seal,limits);
       require(baseline.complete && baseline.state==restored.state,"mixed snapshot equivalence");
     }
-    require(restored.peak_orders<=3*scene.count() && restored.peak_entries<=limits.index_entries,
+    const U peak_orders=std::max(restored.peak_orders,snapshots.peak_orders());
+    const U peak_entries=std::max(restored.peak_entries,snapshots.peak_entries());
+    require(peak_orders<=3*scene.count() && peak_entries<=limits.index_entries,
             "native history exceeded live retention");
-    std::cout<<"retention_segments="<<segments<<" order_high_water="<<restored.peak_orders
-             <<" entry_high_water="<<restored.peak_entries<<" entry_limit="<<limits.index_entries
+    std::cout<<"retention_segments="<<segments<<" order_high_water="<<peak_orders
+             <<" entry_high_water="<<peak_entries<<" entry_limit="<<limits.index_entries
              <<" checkpoint_limit="<<limits.checkpoint_bytes<<'\n';
     std::cout<<"native_verified="<<raw.seal->cut.attempted<<" checkpoint_at="<<checkpoint_at
              <<" checkpoint_bytes="<<image->checkpoint.length<<" checkpoint_ns="<<resume-started
-             <<" resume_ns="<<elapsed_ns()-resume<<" native_peak_gap="<<peak_native_gap
+             <<" resume_ns="<<resumed-resume<<" native_peak_gap="<<peak_native_gap
              <<" native_replay=matched"<<std::endl;
     std::cout<<"mixed_peak_switch_ns="<<peak_switch<<" mixed_peak_service_ns="<<peak_wait
              <<" mixed_peak_backlog="<<peak_lag<<" mixed_active_sampled="<<peak_active

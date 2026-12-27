@@ -23,6 +23,8 @@ inline void interrupt_run(int) { interrupted.store(true); }
 struct Scenario {
   U accounts,strategies,contracts,rounds,segments,slots,interval_us,day,next_day;
   U depth=1,mixed{},order_slots{},budget_mib=1024,overlap{};
+  // Logical exchange time for delayed reports. Independent of the wall clock feed.
+  U drain_ticks{};
   U routes() const { return accounts*strategies*contracts; }
   U count() const { return routes()*rounds; }
   U capacity() const { return order_slots ? order_slots : depth*routes(); }
@@ -31,7 +33,7 @@ struct Scenario {
   U trading_day(U term) const {
     return segments && term>segments/2 ? next_day : day;
   }
-  U start(U term) const { return 100+(term-1)*(count()*10+100); }
+  U start(U term) const { return 100+(term-1)*(count()*10+100+drain_ticks); }
   static Scenario parse(const Path& path) {
     std::ifstream file(path);
     std::map<std::string,U> fields;
