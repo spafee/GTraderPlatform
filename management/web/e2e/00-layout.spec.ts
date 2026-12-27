@@ -15,6 +15,8 @@ test('offline desktop and phone layouts use the same account and trading cutoff'
         await expect(page.locator('.trend-panel svg').last()).toBeVisible()
       else if (['accounts', 'risk'].includes(name))
         await expect(page.locator('.vxe-body--row').first()).toBeVisible()
+      else if (name === 'risk-control')
+        await expect(page.getByRole('table', { name: '风险观察指标' })).toBeVisible()
       else await expect(page.locator('#workspace table').first()).toBeVisible()
       expect(await page.evaluate(() => document.documentElement.scrollWidth), name).toBeLessThanOrEqual(
         width,
