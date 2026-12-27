@@ -206,6 +206,7 @@ public:
     for (std::size_t i=0;i<bytes.size();i+=64) __builtin_prefetch(bytes.data()+i);
     __builtin_prefetch(&bytes.back());
 #endif
+    if constexpr (requires { protocol_.warm_output(); }) protocol_.warm_output();
     tickets_.warm_next();
     plans_.warm_next();
     reservations_.warm_next();

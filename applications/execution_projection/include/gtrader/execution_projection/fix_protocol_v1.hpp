@@ -128,6 +128,7 @@ public:
   // completion evidence or is the sole accepted security/position response.
   static constexpr bool last_row_required=true;
   using Login=fix::Login;
+  using Session::warm_output;
   using Session::outbound;
   using Session::expected_inbound;
   struct Depth { Text bytes; };

@@ -139,11 +139,26 @@ void bad_fields() {
   }
 }
 
+void checksums() {
+  std::string bytes(max_bytes+1,'x');
+  unsigned sum{};
+  for (std::size_t n=0;n<=max_bytes;++n) {
+    bytes[n]=static_cast<char>(n);
+    if (n) sum+=static_cast<unsigned char>(bytes[n]);
+    assert(detail::checksum({bytes.data()+1,n})==sum%256);
+  }
+}
+
 void limits() {
   Frame f;
   std::string value(max_bytes-33,'x');
   assert(f.start("D") && f.add(58,value) && f.finish());
   assert(f.view().size()==max_bytes && View(f.view()).valid());
+  const View full(f.view());
+  const auto copy=full;
+  assert(copy.get(58)==value && copy.at(3).value==value);
+  assert(copy.at(copy.size()-1).value.data()+4==f.view().data()+max_bytes);
+  assert(copy.at(copy.size()).value.empty());
   value.push_back('x');
   assert(f.start("D") && !f.add(58,value) && !f.finish());
   reject(packet("35=D|58="+value+"|"));
@@ -163,5 +178,6 @@ int main() {
   groups();
   duplicate_tags();
   bad_fields();
+  checksums();
   limits();
 }

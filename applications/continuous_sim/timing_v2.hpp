@@ -121,6 +121,18 @@ public:
     bool routes_ok=true;
     std::vector<U> per(count/s.routes());
     for (U k=0;k<s.routes();++k) {
+      // Rows partition all BC samples by start phase and crossing of a
+      // millisecond boundary. A crossing alone does not establish cause.
+      std::array<U,4> starts{},over{};
+      for (U i=k;i<count;i+=s.routes()) {
+        const auto& m=samples_[i];
+        const auto bin=2*(m.b%1000000>=950000)+(m.b/1000000!=m.c/1000000);
+        ++starts[bin];
+        over[bin]+=m.c-m.b>10000;
+      }
+      std::cout<<"binding_core_phase="<<k<<" over_total=";
+      for (U i=0;i<starts.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<starts[i];
+      std::cout<<'\n';
       auto tail=[&](const char* name,U budget,auto split) {
         for (U i=0;i<per.size();++i) per[i]=split(samples_[i*s.routes()+k]);
         std::sort(per.begin(),per.end());
