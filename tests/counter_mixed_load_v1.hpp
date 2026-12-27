@@ -39,6 +39,26 @@ struct MixedLoad {
                <<" peak_start_ns="<<peak_start<<" peak_ns="<<peak<<'\n';
     }
   };
+  // Untimed fixture only. Deny the initial check and the next service
+  // probe for each retirement, including the last one during cold drain.
+  // Bind groups never exceed the route count.
+  struct Pressure final:api::ICounterEvidenceV1 {
+    api::CounterJournalV1& journal;
+    const U& published;
+    mutable U held{};
+    Pressure(api::CounterJournalV1& log,const U& count):journal(log),published(count) {}
+    void warm_next() const noexcept override { journal.warm_next(); }
+    bool failed() const noexcept override { return journal.failed(); }
+    bool writable() const noexcept override { return journal.writable(); }
+    bool can_admit() const noexcept override { return journal.can_admit(); }
+    bool can_checkpoint(U n) const noexcept override {
+      if (n>route_count && held<2*(published+1)) { ++held; return false; }
+      return journal.can_checkpoint(n);
+    }
+    bool append(const api::CounterEventV1& e,const api::CounterViewV1& v,U now) noexcept override {
+      return journal.append(e,v,now);
+    }
+  };
   struct SyncReport {
     struct Segment { SyncTime primary,local,origin; };
     std::vector<Segment> segment;
@@ -169,11 +189,12 @@ struct MixedLoad {
     }
   };
   using Audit=api::CounterAuditV1;
+  static constexpr auto settlement_timeout=60s;
   static auto drain_primary(const S::Source& source) {
     const auto initial=source.progress();
     const auto tip=initial.published;
     require(tip && initial.attempt && initial.local.confirmed<=tip,"primary cursor");
-    const auto deadline=Clock::now()+60s;
+    const auto deadline=Clock::now()+settlement_timeout;
     for (;;) {
       const auto current=source.progress();
       using State=runtime::AsyncArchiveWorkerV1::State;
@@ -651,10 +672,13 @@ struct MixedLoad {
     SyncReport syncs(segments);
     syncs.native.delay=joint;
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",syncs.native.io(),inflight_rows);
+    std::shared_ptr<api::ICounterEvidenceV1> evidence=log;
+    std::shared_ptr<Pressure> pressure;
+    if (!full && !joint && segments==10) evidence=pressure=std::make_shared<Pressure>(*log,confirmed);
     U peak_native_gap=0;
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,log,syncs.segment.front().primary.io());
+        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,evidence,syncs.segment.front().primary.io());
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
@@ -663,6 +687,7 @@ struct MixedLoad {
     // Workers never consult the owner or emit diagnostics on the hot path.
     std::atomic<const char*> phase{"idle"};
     std::future<Ticket> settlement;
+    Ticket publishing;
     std::future<void> cleanup;
     using Prepared=std::pair<std::unique_ptr<Routes::Prepared>,Peers>;
     std::optional<Peers> peers{std::in_place};
@@ -679,16 +704,38 @@ struct MixedLoad {
     auto service_cuts=[&] {
       if (done(cleanup)) cleanup.get();
       if (!cleanup.valid() && done(settlement)) {
-        auto ticket=settlement.get();
-        require(!group->publish_retirement(*ticket),"leased generation reclaimed");
+        publishing=settlement.get();
+        require(!group->publish_retirement(*publishing),"leased generation reclaimed");
         previous={};
-        require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
+      }
+      if (publishing) {
+        using Status=Routes::Retirement::Status;
+        const bool deferred=publishing->status()==Status::Deferred;
+        if (deferred) {
+          // Reuse the same service turns and original settlement clock. No
+          // subsequent cut can be prepared against the uncommitted book.
+          const auto rows=publishing->checkpoint_rows();
+          const auto state=log->monitor();
+          require(state && !state->fault && log->writable() && !group->evidence_lost() &&
+                  rows && rows<=journal_capacity-inflight_rows && rows<=UINT64_MAX-state->cut.attempted,
+                  "invalid deferred retirement");
+          const std::chrono::nanoseconds age(elapsed_ns()-times.at(confirmed).started);
+          require(age<settlement_timeout,"retirement timeout");
+          if (!evidence->can_checkpoint(rows)) return;
+        }
+        if (!group->publish_retirement(*publishing)) {
+          require(!deferred && publishing->status()==Status::Deferred && !group->evidence_lost(),
+                  "retirement publication failed");
+          phase="deferred";
+          return;
+        }
+        require(publishing->status()==Status::Published && !group->publish_retirement(*publishing),
                 "exactly one retirement");
         times.at(confirmed).published=elapsed_ns();
         ++confirmed;
         if (confirmed+1<segments)
           require(snapshots.request(log->cut().attempted),"checkpoint request");
-        cleanup=std::async(std::launch::async,[old=std::move(ticket),&row=times.at(confirmed-1)]() mutable {
+        cleanup=std::async(std::launch::async,[old=std::move(publishing),&row=times.at(confirmed-1)]() mutable {
           old.reset();
           row.released=elapsed_ns();
         });
@@ -800,7 +847,7 @@ struct MixedLoad {
           while (!feed.arrived(index)) relax_cpu();
         }
         if (!(i%128)) {
-          if (done(settlement) || done(cleanup)) {
+          if (publishing || done(settlement) || done(cleanup)) {
             const auto begin=elapsed_ns();
             placement.leave();
             service();
@@ -870,8 +917,8 @@ struct MixedLoad {
         row.barrier=elapsed_ns();
         row.ready_at_barrier=done(ready);
         if (enforce && !row.ready_at_barrier) {
-          const bool settling=settlement.valid(),cleaning=cleanup.valid();
-          const bool settled=done(settlement),cleaned=done(cleanup);
+          const bool settling=publishing || settlement.valid(),cleaning=cleanup.valid();
+          const bool settled=publishing || done(settlement),cleaned=done(cleanup);
           std::cerr<<"credit_failure_term="<<term<<" retained="<<group->retained()
                    <<" confirmed="<<confirmed<<" queued="<<bool(waiting)
                    <<" settling="<<settling<<" settlement_ready="<<settled
@@ -900,10 +947,11 @@ struct MixedLoad {
         current=next;
       }
     }
-    while (waiting || settlement.valid() || cleanup.valid()) {
+    while (waiting || publishing || settlement.valid() || cleanup.valid()) {
       service_cuts();
       std::this_thread::sleep_for(100us);
     }
+    require(!pressure || pressure->held==2*(segments-1),"deferred retirement coverage");
     U released=0,term_number=0;
     for (const auto& row:times) {
       require(row.closed && row.closed<=row.started && row.started<=row.prepared &&
