@@ -99,7 +99,7 @@ func inspectRun(parent context.Context, db *pgxpool.Pool) error {
 		}
 		var conflict bool
 		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_v2_proofs p LEFT JOIN checked c USING(line)
-   WHERE p.run=$1 AND p.kind<>'capital' AND p.comparison<>'extra' AND (c.body IS NULL OR p.body-'receipt'<>c.body-'receipt' OR
+   WHERE p.run=$1 AND p.kind NOT IN ('capital','fifo') AND p.comparison<>'extra' AND (c.body IS NULL OR (p.body-'receipt'<>c.body-'receipt' AND NOT (p.kind='effective' AND NOT p.body?'side' AND p.body-'receipt'=c.body-'receipt'-'side')) OR
     (p.body->>'receipt'<>'unknown' AND p.body->>'receipt'<>c.body->>'receipt')))`, id).Scan(&conflict); err != nil {
 			return err
 		}
@@ -122,8 +122,10 @@ func inspectRun(parent context.Context, db *pgxpool.Pool) error {
 		if _, err = tx.Exec(ctx, matchCorrectionsSQL, id); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, matchCapitalSQL, id)
-		return err
+		if _, err = tx.Exec(ctx, matchCapitalSQL, id); err != nil {
+			return err
+		}
+		return matchFIFO(ctx, tx, id)
 	})
 }
 

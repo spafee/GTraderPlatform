@@ -17,6 +17,9 @@ const comparison: Record<string, string> = {
 }
 const receipts: Record<string, string> = { confirmed: '已确认', conflict: '冲突', unknown: '待核对' }
 type Row = {
+  signed_basis?: string
+  spread?: string
+  closed?: string
   oms_lots?: string
   effective_lots?: string
   filled?: string
@@ -98,6 +101,7 @@ const labels: Record<string, string> = {
   refusal: '本地拒绝',
 }
 const evidenceLabels: Record<string, string> = {
+  fifo: '段内逐笔核仓',
   capital: '资金四方核对',
   order: '委托核对',
   cost: '逐笔费用',
@@ -152,6 +156,20 @@ function next() {
 }
 function describe(r: Row) {
   if (proof.value) {
+    if (r.kind === 'fifo')
+      return (
+        '逐笔净仓 / 账面 ' +
+        r.net_lots +
+        ' / ' +
+        r.lots +
+        ' 手 · 平仓 ' +
+        r.closed +
+        ' 手 · 平仓价差 ' +
+        r.spread +
+        ' · 有符号持仓成本 ' +
+        r.signed_basis +
+        '（跳×手，段内 FIFO）'
+      )
     if (r.kind === 'capital')
       return (
         '委托 / 有效成交 / 风险 ' +
@@ -182,6 +200,7 @@ function describe(r: Row) {
     if (r.kind === 'position') return '段内净持仓 ' + r.lots + ' 手'
     if (r.kind === 'effective')
       return (
+        (r.side === 'buy' ? '买 · ' : r.side === 'sell' ? '卖 · ' : '') +
         '原 ' +
         r.original +
         ' 手 × ' +

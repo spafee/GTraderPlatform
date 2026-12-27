@@ -51,6 +51,9 @@ func TestActualEventWindow(t *testing.T) {
 		if err = db.QueryRow(t.Context(), "SELECT count(*) FROM manager_v2_proofs WHERE kind='capital' AND comparison='matched'").Scan(&accounts); err != nil || accounts != 8 {
 			t.Fatal("risk, OMS, fills and receipt", accounts, err)
 		}
+		if err = db.QueryRow(t.Context(), "SELECT count(*) FROM manager_v2_proofs WHERE kind='fifo' AND comparison='matched'").Scan(&accounts); err != nil || accounts != 16 {
+			t.Fatal("position vs effective lots", accounts, err)
+		}
 		raw := c.call("GET", "monitor/evidence?kind=fill&account=10", "", 200)
 		var snapshot struct {
 			Cut   string
@@ -197,5 +200,25 @@ func TestCapitalDifferenceAndMissingReceipt(t *testing.T) {
 	var diff string
 	if err = tx.QueryRow(ctx, "SELECT string_agg(comparison||'/'||(body->>'fee_delta'),',' ORDER BY line) FROM manager_v2_proofs").Scan(&diff); err != nil || diff != "mismatch/-1,unknown/-1" {
 		t.Fatal(err, diff)
+	}
+}
+
+func TestFIFOReverseAndReprice(t *testing.T) {
+	var s segmentFIFO
+	for _, l := range []fifoFill{{2, 95}, {3, 100}, {-4, 105}, {-3, 101}, {1, 99}, {0, 0}} {
+		side := "buy"
+		if l.qty < 0 {
+			side = "sell"
+			l.qty = -l.qty
+		}
+		if err := s.apply(side, l.qty, l.price); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.net.String() != "-1" || s.spread.String() != "33" || s.closed.String() != "6" || len(s.layers) != 1 || s.layers[0] != (fifoFill{-1, 101}) {
+		t.Fatal("unexpected FIFO result")
+	}
+	if s.apply("", 1, 99) == nil || s.apply("buy", 1, 0) == nil || s.apply("sell", 0, 99) == nil {
+		t.Fatal("missing basis accepted")
 	}
 }
