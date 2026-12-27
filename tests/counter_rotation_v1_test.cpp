@@ -341,6 +341,72 @@ static void contracts(const std::filesystem::path& root) {
   assert(z->depth({11,2,111,112},q,113,113,denied)==Step::Observed && !denied.order);
 }
 
+// The asynchronous writer can fail after a successful space check. Reject
+// one row even though the sink remains writable for subsequent reports.
+static void refused_publication(const std::filesystem::path& root,CounterActionV1 action) {
+  using I=IbkrFixture;
+  using Action=CounterActionV1;
+  struct Sink final:ICounterEvidenceV1 {
+    Action reject{};
+    mutable bool admitted{};
+    U misses{};
+    bool can_admit() const noexcept override { admitted=true; return true; }
+    bool append(const CounterEventV1& e,const CounterViewV1&,U) noexcept override {
+      const bool checked=admitted;
+      admitted=false;
+      if (e.action!=reject) return true;
+      assert(checked && gtrader::runtime::HotPathIoScopeV1::active());
+      ++misses;
+      reject={};
+      return false;
+    }
+  };
+  auto sink=std::make_shared<Sink>();
+  const auto b=I::binding();
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                         902,1,802,602,8,91,43,1,{}};
+  p.order_capacity=p.strategy.max_sequence=c.active_slots=2;
+  c.partitions.push_back(p);
+  MemoryBusinessGroupV1::Replay::Funding terms{c.group,10,b.reference.currency,90000,100,2};
+  Routes::Route route{b,4,8};
+  auto group=Routes::start(c,{c.group,20241128,1,90},{2,1ULL<<30,18,100},{&terms,1},
+                           root/"owner",{&route,1},1,sink);
+  assert(group);
+  auto* g=group->attach<IbkrProtocol>(0);
+  const auto instrument=I::instrument();
+  Request request{Query::Instrument,11,1};
+  assert(g && g->connect(11) && g->login(11,I::login()) && g->query(request));
+  assert(g->page({request,true,0},&instrument));
+  assert(g->activate({b.scope,7,11,701,true}) && g->subscribe());
+  gtrader::runtime::HotPathIoScopeV1 hot;
+  Ticket live{},next{};
+  assert(g->depth({11,1,103,104},I::depth(),105,105,live)==Step::Reserved);
+  assert(g->submit(live,Id("000001"),106)==Step::Submitted);
+  sink->reject=action;
+  const auto step=g->depth({11,2,105,106},I::depth(),107,107,next);
+  if (action==Action::Reserve) {
+    assert(step==Step::Isolated && !next.order);
+  } else {
+    assert(step==Step::Reserved && next.order);
+    assert(g->submit(next,Id("000002"),108)==Step::Isolated);
+    const auto tip=group->owner().published(7);
+    assert(g->submit(next,Id("000002"),109)==Step::Refused);
+    assert(g->submit(next,Id("000003"),109)==Step::Refused);
+    assert(g->withdraw_unsent(next,109)==Step::Refused && group->owner().published(7)==tip);
+  }
+  assert(sink->misses==1 && group->evidence_lost());
+  assert(g->protocol().last_number()==1 && g->protocol().input.order_id==1);
+  assert(group->owner().exposure(10)->held==8 && g->positions().position(Direction::Long).pending_open==8);
+  // Losing the second command must not disconnect the first order.
+  assert(g->order(11,I::order("000001","1001",State::Working,0),110)==Outcome::Applied);
+  assert(g->cancel(live,801,111)==Step::CancelRequested && g->protocol().action.order_id==1);
+  assert(g->trade(11,I::trade("000001","1001","41",1),112)==Outcome::Applied);
+  const auto cash=group->owner().exposure(10);
+  assert(cash && cash->held==7 && cash->filled==1 && group->owner().position(10,7,99)==1);
+  assert(g->positions().position(Direction::Long).pending_open==7 && group->evidence_lost());
+}
+
 static void shared_ibkr(const std::filesystem::path& root) {
   using I=IbkrFixture;
   auto b=I::binding();
@@ -429,6 +495,8 @@ int main() {
   char tmp[]="/tmp/counter-rotation-XXXXXX";
   assert(mkdtemp(tmp));
   shared_ibkr(std::filesystem::path(tmp)/"ibkr");
+  refused_publication(std::filesystem::path(tmp)/"reject-submit",CounterActionV1::Submit);
+  refused_publication(std::filesystem::path(tmp)/"reject-reserve",CounterActionV1::Reserve);
   exercise(tmp);
   contracts(tmp);
   pressure(tmp,Pressure::Incoming);

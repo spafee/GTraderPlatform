@@ -26,17 +26,18 @@ public:
   void stage(const CounterEventV1& e) noexcept {
     if (!sink_->append(e,{},0)) lost_=true;
   }
-  void append(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
+  bool append(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
               CounterEventV1& e,U now) noexcept {
     const auto& s=e.scope;
     const auto a=owner.exposure(s.account_id);
     const auto pos=owner.position(s.account_id,s.venue_id,s.instrument_id);
     e.day=day;
     e.published=owner.published(e.segment);
-    if (!a || !pos || !e.published || !sink_->append(e,
+    const bool accepted=a && pos && e.published && sink_->append(e,
         {a->held,a->filled,a->commission,a->used_margin,a->frozen_margin,a->frozen_fees,
-         a->available,*pos,risk.position(Direction::Long),risk.position(Direction::Short)},now))
-      lost_=true;
+         a->available,*pos,risk.position(Direction::Long),risk.position(Direction::Short)},now);
+    if (!accepted) lost_=true;
+    return accepted;
   }
   void bind(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
             const MemoryBusinessGroupV1::Replay::Funding& f,CounterPositionRiskV1::Initial initial,
@@ -231,8 +232,8 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
     e.offset=offset_;
     return e;
   }
-  void emit(CounterEventV1& e,U now) const {
-    if (bound()) capture_->append(*owner_,*positions_,e,now);
+  bool emit(CounterEventV1& e,U now) const {
+    return !capture_ || (bound() && capture_->append(*owner_,*positions_,e,now));
   }
   bool status_id(const Id& id,U order) override {
     return !shared_ids_ || shared_ids_->status(id,order);
@@ -585,12 +586,14 @@ public:
         return Step::Isolated;
       }
       unreserved_-=lots_;
-      t=ticket;
       if (capture_) {
-        auto e=event(Action::Reserve,t.order);
+        auto e=event(Action::Reserve,ticket.order);
         e.lots=lots_;
-        emit(e,now);
+        // The owner has a live hold. Keep it for reconciliation without
+        // granting a submission ticket for an unrecorded reservation.
+        if (!emit(e,now)) return Step::Isolated;
       }
+      t=ticket;
     }
     return step;
   }
@@ -646,7 +649,9 @@ public:
       auto e=event(Action::Submit,t.order);
       e.reference=reference; e.event=command.event_id; e.state=bool(gateway_.amendments_);
       e.lots=command.lots; e.ticks=command.plan.limit_price_ticks;
-      emit(e,now);
+      // The owner has already marked this intent sent. A failed enqueue
+      // cannot be retried or released. Leave other live orders serviceable.
+      if (!emit(e,now)) return Step::Isolated;
     }
     if (!prior && last_number_) *last_number_=number;
     if (!prior && (!shared_ids_ || shared_ids_->submitted(reference,t.order)) &&
