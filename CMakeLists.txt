@@ -335,6 +335,11 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    if(TARGET gtrader_counter_routes_load_v1)
+      add_test(NAME settlement_turnover_v1 COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/settlement_turnover_test.py"
+        "$<TARGET_FILE:gtrader_counter_routes_load_v1>")
+    endif()
     add_test(NAME daily_soak_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_soak_guard_test.py")
     add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
