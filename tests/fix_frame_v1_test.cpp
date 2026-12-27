@@ -63,6 +63,29 @@ void vectors() {
   assert(View(f.view()).get(58)=="  x=y  ");
 }
 
+void envelope() {
+  // BodyLength is a decimal value. Preserve its spelling and the borrowed
+  // slices even when the sender pads the length or uses the maximum tag.
+  auto body=std::string("35=U1234567|1= |4294967295=x=y|");
+  const auto length=std::string(25,'0')+std::to_string(body.size());
+  const auto framed=packet(body,length);
+  const View v(framed);
+  assert(v.valid() && v.size()==6 && v.at(0).value.data()==framed.data()+2);
+  assert(v.get(9)==length && v.get(35)=="U1234567" && v.at(3).value==" ");
+  assert(v.get(4294967295U)=="x=y" && v.at(5).tag==10);
+  assert(v.get(10).data()==framed.data()+framed.size()-4);
+  for (auto wrong:{"-5","+5","5 "," 5","5x","4294967295","4294967296"})
+    reject(packet("35=D|",wrong));
+  for (auto invalid:{"35=A","35=123456789|","35=A|1=x","35=A|1=|","35=A|10=000|",
+                     "35=A|4294967296=x|","35=A|99999999999=y|","35=A|0001=z|",
+                     "35=A|1=ok|9=3|","35=A|1=z|8=FIX.4.4|","35=A|35=Z|"})
+    reject(packet(invalid));
+  // Include every prefix with the correct length and checksum, so a
+  // truncated body cannot borrow its delimiter from tag 10.
+  for (std::size_t i=0;i<body.size();++i)
+    if (!i || body[i-1]!='|') reject(packet(body.substr(0,i)));
+}
+
 void groups() {
   auto expected=wire("8=FIX.4.4|9=101|35=W|49=S|56=T|34=17|52=20241128-09:30:00.001|"
                      "55=ES|268=2|269=0|270=24.5|271=2|269=1|270=24.75|271=4|10=240|");
@@ -194,6 +217,7 @@ void limits() {
 
 int main() {
   vectors();
+  envelope();
   groups();
   duplicate_tags();
   bad_fields();

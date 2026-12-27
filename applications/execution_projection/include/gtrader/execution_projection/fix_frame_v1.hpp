@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 
 namespace gtrader::execution_projection::counter::fix {
@@ -120,42 +121,65 @@ class View {
   static_assert(max_fields<=255);
   std::array<unsigned char,detail::first_group_tag> first_{};
   std::size_t size_{};
+  void remember(unsigned tag,std::string_view value) {
+    fields_[size_++]={tag,static_cast<std::uint16_t>(value.data()-base_),
+                     static_cast<std::uint16_t>(value.size())};
+    if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
+  }
   bool parse(std::string_view bytes) {
-    if (bytes.size()>max_bytes || !bytes.starts_with(detail::prefix)) return false;
-    auto rest=bytes;
+    constexpr auto prefix=detail::prefix;
+    constexpr std::size_t trailer=7;
+    if (bytes.size()>max_bytes || !bytes.starts_with(prefix)) return false;
+    // The prefix fixes BeginString and the start of BodyLength. Preserve
+    // the original slices, including any padding in the decimal length.
+    auto rest=bytes.substr(prefix.size());
     unsigned length{};
+    const auto last=rest.data()+rest.size();
+    const auto parsed=std::from_chars(rest.data(),last,length);
+    if (parsed.ec!=std::errc{} || parsed.ptr==last || *parsed.ptr!=detail::soh ||
+        length>max_bytes || std::size_t(last-parsed.ptr-1)!=length+trailer) return false;
+    remember(8,bytes.substr(2,prefix.find(detail::soh)-2));
+    remember(9,rest.substr(0,std::size_t(parsed.ptr-rest.data())));
+    rest={parsed.ptr+1,length};
+    if (!rest.starts_with("35=")) return false;
+    rest.remove_prefix(3);
+    const auto boundary=rest.find(detail::soh);
+    const auto type=rest.substr(0,boundary);
+    if (boundary==std::string_view::npos || !detail::message_type(type)) return false;
+    remember(35,type);
+    rest.remove_prefix(boundary+1);
     detail::Body body;
-    while (!rest.empty() && size_<max_fields) {
-      unsigned tag{};
-      const auto last=rest.data()+rest.size();
-      const auto parsed=std::from_chars(rest.data(),last,tag);
-      if (rest.front()=='0' || parsed.ec!=std::errc{} ||
-          parsed.ptr==last || *parsed.ptr!='=') return false;
-      const auto offset=bytes.size()-rest.size();
-      rest.remove_prefix(std::size_t(parsed.ptr-rest.data())+1);
-      // Check ASCII while locating the delimiter, including short values.
-      std::size_t end{};
-      while (end<rest.size() && detail::printable(rest[end])) ++end;
-      if (end==rest.size() || rest[end]!=detail::soh) return false;
-      auto value=rest.substr(0,end);
-      rest.remove_prefix(end+1);
-      fields_[size_++]={tag,static_cast<std::uint16_t>(value.data()-base_),
-                       static_cast<std::uint16_t>(value.size())};
-      if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
-      if (size_==1) continue; // prefix already checked
-      if (size_==2) {
-        if (!detail::decimal(value,length) || rest.size()<7 || length!=rest.size()-7)
-          return false;
-      } else if (size_==3) {
-        if (tag!=35 || !detail::message_type(value)) return false;
-        body.start(value);
-      } else if (tag==10) {
-        unsigned sum{};
-        return rest.empty() && body.complete() && value.size()==3 &&
-               detail::decimal(value,sum) && sum==detail::checksum(bytes.substr(0,offset));
-      } else if (!body.append_printable(tag,value)) return false;
+    body.start(type);
+    // Each field needs a tag, '=', a nonempty value and SOH. Body limits
+    // their count to max_fields-4, leaving room for the final CheckSum.
+    while (!rest.empty()) {
+      if (rest.size()<4 || rest.front()<'1' || rest.front()>'9') return false;
+      unsigned tag=unsigned(rest.front()-'0');
+      std::size_t width=1;
+      while (width<rest.size() && rest[width]!='=') {
+        const auto digit=unsigned(rest[width]-'0');
+        if (digit>9 || tag>(std::numeric_limits<unsigned>::max()-digit)/10) return false;
+        tag=tag*10+digit;
+        ++width;
+      }
+      if (width==rest.size()) return false;
+      rest.remove_prefix(width+1);
+      std::size_t n{};
+      while (n<rest.size() && detail::printable(rest[n])) ++n;
+      if (n==rest.size() || rest[n]!=detail::soh) return false;
+      const auto value=rest.substr(0,n);
+      if (!body.append_printable(tag,value)) return false;
+      remember(tag,value);
+      rest.remove_prefix(n+1);
     }
-    return false;
+    const auto tail=bytes.substr(bytes.size()-trailer);
+    const auto digits=tail.substr(3,3);
+    unsigned sum{};
+    if (!body.complete() || !tail.starts_with("10=") || tail.back()!=detail::soh ||
+        !detail::decimal(digits,sum) || sum!=detail::checksum(bytes.substr(0,bytes.size()-trailer)))
+      return false;
+    remember(10,digits);
+    return true;
   }
 public:
   explicit View(std::string_view bytes):base_(bytes.data()) { if (!parse(bytes)) size_=0; }

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cassert>
 #include <limits>
+#include <type_traits>
 
 namespace {
 using namespace gtrader::execution_projection::counter;
@@ -91,7 +92,29 @@ struct Fixture {
   }
 };
 
+void native_ids() {
+  static_assert(sizeof(Id)==81 && std::is_trivially_copyable_v<Id>);
+  Id previous;
+  assert(!previous && previous.view().empty());
+  for (std::size_t n=1;n<=80;++n) {
+    std::string text(n,'0');
+    if (n>1) text[0]=' ';
+    if (n>2) text.back()=char(0x80+n);
+    const Id value(text);
+    assert(value && value.view()==text && value!=previous);
+    previous=value;
+    text.back()='x';
+    assert(previous==value && previous.view()==value.view() && previous!=Id(text));
+    text.back()='\0';
+    assert(!Id(text) && Id(text).view().empty());
+  }
+  assert(!Id(std::string(81,'0')) && Id(std::string(81,'0'))==Id{});
+  previous=Id("001");
+  assert(previous.view()=="001" && previous!=Id("1") && previous!=Id("01"));
+}
+
 void model() {
+  native_ids();
   auto b=binding();
   assert(b.valid() && ticks(b,19.8)==99 && !ticks(b,19.81));
   assert(money(b,-1.23)==-123 && money(b,0)==0 && !money(b,0.001));
