@@ -106,3 +106,15 @@ periodic_images 是写成的后台镜像数，suffix_rows 是从可信检查点�
 ## 核心时延分布
 
 生产者退出后，按原始 B、C 单调时钟读数输出每路 `binding_core_phase`。每项为 BC 超过 10 μs 笔数 / 总笔数，依次是 B 位于毫秒内前 950 μs 且未跨毫秒、前 950 μs 且跨毫秒、最后 50 μs 且未跨毫秒、最后 50 μs 且跨毫秒。分母合计等于该路样本数，分子合计等于同路 BC 的 `over_budget`。跨界与超限可能同时发生，不能据此判断调度或中断是根因。整体及每路 P99 仍用全量样本。
+
+### 三段容量周转与结算计时
+
+混压和联合压力沿用原三段额度及验收线。每次切换关闭一段，末段保持未决。所有时长单位为纳秒。只在后台及交易循环外的交接点采样，不移动订单计时起点。
+
+- 按结算顺序将 settlement_generation 和 settlement_term 对齐。前者使用业务代次，后者从 1 开始。total_ns 等于 drain_ns、copy_ns、replay_and_origin_ns、reconciliation_ns 之和。
+- replay_and_origin_ns 包含启动异步副本和核验回演 launch_verify_replay_ns、接收端证据整理 evidence_ns、等待副本剩余时间 origin_wait_ns。origin_parallel_ns 是并发复制自身耗时，不能再次累加。
+- reconciliation_ns 包含准备及核账 compare_ns、提交与查询 receipt_ns、逐市场复算 ledger_ns。
+- turnover_ns 从换段后到旧票据析构完成，等于 queue_ns、background_ns、publish_wait_ns、cleanup_ns 之和。它覆盖等待调度、后台处理、等待所有者发布及后台释放。实际额度还需由所有者收集。successor_ns 记录本次切换前的后继准备工作，ready_margin_ns 为进入切换检查时刻减去准备完成时刻，负值代表准备晚于检查。两者与周转时间分列。
+- 强制验收时缺额度仍立即失败。credit_failure_term 同时报告保留段数、确认次数及等待处理、结算和清理任务的存在状态。失败时整轮周转统计可能不完整，缺失不能按零处理。
+
+settlement_continuity_v1 用信号量同时阻塞第一段的回执查询与第二段的写入同步。第三段仍能成交，第四段在写入追平和已发布但尚未释放两个时点均不可占用额度。回收后只允许复用一个额度，并核对三笔成交的持仓及可用资金。

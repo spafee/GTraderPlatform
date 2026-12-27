@@ -469,6 +469,88 @@ void daily(const Path& dir,bool late_correction,bool revise=false,bool rebook=fa
           !session->status(0)->isolated,"new order still fills");
 }
 
+// Keep the second writer parked while day one waits for its receipt.
+// Deadlines guard against deadlock only. The permits determine the ordering.
+void three_segments(const Path& dir) {
+  struct Gate {
+    std::binary_semaphore entered{0},resume{0};
+    bool first=true;
+    static int sync(void* context,int fd) noexcept {
+      auto& gate=*static_cast<Gate*>(context);
+      if (gate.first) {
+        gate.first=false;
+        gate.entered.release();
+        if (!gate.resume.try_acquire_for(timeout)) return -1;
+      }
+      return ::fsync(fd);
+    }
+  } gate;
+  require(std::filesystem::create_directory(dir),"three segment directory");
+  auto a=initial();
+  auto& p=a.partitions.front();
+  p.order_capacity=p.strategy.max_sequence=2;
+  const R::Funding funding{a.group,10,p.reference.currency,opening,100,2};
+  auto session=S::start(a,{a.group,20241128,1,100},{3,1ULL<<30,18,10},{&funding,1},dir/"a");
+  const auto b=S::successor(a,20241129).value();
+  const auto c=S::successor(b,20241202).value();
+  const auto d=S::successor(c,20241203).value();
+  auto second=S::prepare(b,{b.group,20241129,2,200},dir/"b",{&gate,nullptr,Gate::sync});
+  auto third=S::prepare(c,{c.group,20241202,3,300},dir/"c");
+  auto fourth=S::prepare(d,{d.group,20241203,4,400},dir/"d");
+  require(session && second && third && fourth,"prepare candidates");
+  FencedCounterV1 prior(p.scope,p.limit,2,8);
+  const auto before=prior.activate(*prior.cut(),1,0,1).value();
+  const auto old=dispatch(*session,p,prior,before,1,1,100);
+  complete(*session,p,prior,old,105);
+  require(prior.revoke(before) && session->arm(*second) && session->advance(200),"second day");
+  auto ticket=session->capture_retirement(old.handle.segment);
+  require(bool(ticket),"capture first day");
+  DelayedConsumer consumer(dir);
+  auto background=std::async(std::launch::async,[&,source=session->source(old.handle.segment).value()]() mutable {
+    auto receipt=settle(std::move(source),dir,a,funding,old,prior,consumer);
+    const D* ptr=receipt.get();
+    const RollingAccountsV1::Mark flat{p.reference.instrument,99};
+    require(S::prepare_retirement(*ticket,{&ptr,1},{&flat,1}),"prepare first day");
+  });
+  require(consumer.entered.try_acquire_for(timeout),"receipt stalled");
+  const auto trade=[&](const Config& config,U term,U now) {
+    const auto& binding=config.partitions.front();
+    FencedCounterV1 venue(binding.scope,binding.limit,2,8);
+    const auto channel=venue.activate(*venue.cut(),term,0,1).value();
+    const auto order=dispatch(*session,binding,venue,channel,term,1,now);
+    complete(*session,binding,venue,order,now+5);
+    require(venue.revoke(channel),"revoke test venue");
+  };
+  trade(b,2,200);
+  require(gate.entered.try_acquire_for(timeout),"writer stalled");
+  require(session->arm(*third) && session->advance(300),"roll during stalled write");
+  trade(c,3,300);
+  const auto full=session->monitor(0,1).value();
+  require(full.state.live_segments==3 && !full.free_segments && full.backlog &&
+          !session->arm(*fourth) && session->settled().accounts().empty(),"three credits in use");
+  gate.resume.release();
+  const auto deadline=std::chrono::steady_clock::now()+timeout;
+  while (session->monitor(0,1).value().backlog) {
+    require(std::chrono::steady_clock::now()<deadline,"writer catch-up");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  require(!session->arm(*fourth),"writer catch-up alone cannot retire a segment");
+  consumer.resume.release();
+  background.get();
+  require(session->publish_retirement(*ticket),"publish only first day");
+  session->poll_drains();
+  const auto charged=session->monitor(0,1).value();
+  require(charged.draining==1 && !charged.free_segments && !session->arm(*fourth),
+          "retirement still owns its credit");
+  std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();}).get();
+  session->poll_drains();
+  require(session->monitor(0,1)->free_segments==1 && session->arm(*fourth) &&
+          !session->monitor(0,1)->free_segments,"reuse exactly one credit");
+  const auto cash=session->exposure(10).value();
+  require(session->position(10,7,99)==3 && cash.filled==2 && cash.available==opening-306 &&
+          session->settled().position(10,7,99)==1,"three fills counted once");
+}
+
 void exercise(const Path& dir,bool late_correction) {
   exercise(dir,late_correction,false);
   exercise(dir.string()+"-pressure",late_correction,true);
@@ -643,6 +725,7 @@ int main() try {
     change_rates(Path(root)/"rates");
     portfolio(Path(root)/"portfolio");
     portfolio(Path(root)/"short",true);
+    three_segments(Path(root)/"three");
     exercise(Path(root)/"publish",false);
     exercise(Path(root)/"correct",true);
     daily(Path(root)/"daily",false);

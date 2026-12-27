@@ -116,6 +116,11 @@ struct MixedLoad {
     for (const auto& p:first.partitions) result.push_back({p.reference.instrument,99});
     return result;
   }
+  // One row per closed segment. Read only after both futures have joined.
+  struct Turnover {
+    U closed{},started{},prepared{},published{},released{};
+    U successor_start{},successor_ready{},barrier{};
+  };
   using Audit=api::CounterAuditV1;
   std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
                              Audit::Archive* saved=nullptr) const {
@@ -131,12 +136,19 @@ struct MixedLoad {
     auto copy=source.copy(dir/"copy");
     require(copy && copy->cut.attempted==tip,"copy seal");
     const auto copied=elapsed_ns();
-    auto independent=std::async(std::launch::async,[&]{return source.copy(dir/"origin");});
+    U origin_ns=0;
+    auto independent=std::async(std::launch::async,[&] {
+      const auto start=elapsed_ns();
+      auto result=source.copy(dir/"origin");
+      origin_ns=elapsed_ns()-start;
+      return result;
+    });
     const auto& pool=resources.readers();
     auto replay=source.verify(dir/"copy",*copy,tip,pool);
     require(bool(replay),"verify asynchronous archive");
-    replay->advance(UINT64_MAX);
+    // Source::verify already advances to the complete published prefix.
     require(replay->complete() && !replay->difference(),"segment replay");
+    const auto replayed=elapsed_ns();
     std::vector<R::AccountCut> accounts;
     std::vector<R::PositionCut> positions;
     std::vector<R::OrderCut> orders;
@@ -157,6 +169,7 @@ struct MixedLoad {
       positions.push_back({s.account_id,s.venue_id,s.instrument_id,std::int64_t(n)});
       orders.insert(orders.end(),peer.orders.begin(),peer.orders.end());
     }
+    const auto collected=elapsed_ns();
     auto origin=independent.get();
     const auto compared=elapsed_ns();
     require(origin && origin->cut.attempted==tip,"independent seal");
@@ -170,17 +183,25 @@ struct MixedLoad {
       return live && live->progress().published==tip ? origin : std::nullopt;
     },pool,budget);
     require(bool(item),"independent settlement comparison");
+    const auto reconciled=elapsed_ns();
     Sink sink(dir,budget);
     (void)item->submit_once(sink,dir);
     require(item->resolve(sink)==D::Status::Confirmed,"settlement confirmation");
+    const auto resolved=elapsed_ns();
     require(gtrader::test::verify_counter_daily_v1(*item->projection(),c,scene.rounds*lots,
                                                     funds),
             "per-market daily ledger");
+    const auto finished=elapsed_ns();
     if (saved) *saved={dir/"copy",*copy,tip};
     else std::cout<<"settlement_generation="<<c.group.generation<<" rows="<<tip
                   <<" drain_ns="<<drained-begun<<" copy_ns="<<copied-drained
                   <<" replay_and_origin_ns="<<compared-copied
-                  <<" reconciliation_ns="<<elapsed_ns()-compared<<std::endl;
+                  <<" reconciliation_ns="<<finished-compared
+                  <<" launch_verify_replay_ns="<<replayed-copied
+                  <<" evidence_ns="<<collected-replayed<<" origin_wait_ns="<<compared-collected
+                  <<" compare_ns="<<reconciled-compared<<" receipt_ns="<<resolved-reconciled
+                  <<" ledger_ns="<<finished-resolved<<" total_ns="<<finished-begun
+                  <<" origin_parallel_ns="<<origin_ns<<std::endl;
     return item;
   }
   template<class F>
@@ -515,6 +536,7 @@ struct MixedLoad {
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
     Config current=first;
+    std::vector<Turnover> times(segments-1);
     std::future<Ticket> settlement;
     std::future<void> cleanup;
     using Prepared=std::pair<std::unique_ptr<Routes::Prepared>,Peers>;
@@ -537,10 +559,14 @@ struct MixedLoad {
         previous={};
         require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
                 "exactly one retirement");
+        times.at(confirmed).published=elapsed_ns();
         ++confirmed;
         if (confirmed+1<segments)
           require(snapshots.request(log->cut().attempted),"checkpoint request");
-        cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
+        cleanup=std::async(std::launch::async,[old=std::move(ticket),&row=times.at(confirmed-1)]() mutable {
+          old.reset();
+          row.released=elapsed_ns();
+        });
       }
       if (!waiting || settlement.valid()) return;
       const auto generation=waiting->config.group.generation;
@@ -549,11 +575,14 @@ struct MixedLoad {
       previous=std::move(waiting->pin);
       settlement=std::async(std::launch::async,[&,cut=std::move(*waiting),
           source=group->owner().source(generation).value(),ticket=std::move(ticket)]() mutable {
+        auto& row=times.at(cut.term-1);
+        row.started=elapsed_ns();
         const auto dir=path/("cut"+std::to_string(cut.term));
         auto item=receipt(source,cut.config,std::move(cut.peers),dir);
         require(ticket->prepare(*item,marks()),"confirmed settlement preparation");
         std::filesystem::remove_all(dir/"copy");
         std::filesystem::remove_all(dir/"origin");
+        row.prepared=elapsed_ns();
         return std::move(ticket);
       });
       waiting.reset();
@@ -563,6 +592,8 @@ struct MixedLoad {
       const auto next=S::successor(current,scene.trading_day(term+1)).value();
       std::future<Prepared> ready;
       auto prepare_next=[&] { ready=std::async(std::launch::async,[&,next,n=term+1] {
+        auto& row=times.at(n-2);
+        row.successor_start=elapsed_ns();
         std::array<api::Offset,route_count> offsets;
         for (U i=0;i<route_count;++i) offsets[i]=offset(i,n);
         auto plan=group->prepare(next,{next.group,scene.trading_day(n),n,scene.start(n)},
@@ -578,6 +609,7 @@ struct MixedLoad {
                     Fixture::vendor==api::Vendor::Ibkr),"stage adapter");
           },types.lanes[k]);
         }
+        row.successor_ready=elapsed_ns();
         return Prepared{std::move(plan),std::move(standby)};
       }); };
       auto service=[&] {
@@ -689,6 +721,13 @@ struct MixedLoad {
       require(state && !state->denials && state->available_slots+state->active==scene.capacity(),"mixed capacity");
       // Untimed fixtures may run without a producer interval. The timed
       // driver never waits for storage: exhaustion fails the run.
+      if (term<segments) {
+        times.at(term-1).barrier=elapsed_ns();
+        if (enforce && !ready.valid())
+          std::cerr<<"credit_failure_term="<<term<<" retained="<<group->retained()
+                   <<" confirmed="<<confirmed<<" queued="<<bool(waiting)
+                   <<" settling="<<settlement.valid()<<" cleaning="<<cleanup.valid()<<std::endl;
+      }
       while (!ready.valid() && term<segments) {
         require(!enforce,"segment credits exhausted");
         service();
@@ -700,6 +739,7 @@ struct MixedLoad {
         require(prepared && group->arm(*prepared) && group->advance(scene.start(term+1)),
                 "mixed switch");
         require(!waiting,"bounded settlement queue");
+        times.at(term-1).closed=elapsed_ns();
         waiting.emplace(Cut{current,term,std::move(*peers),leases.front()});
         leases={};
         peers.emplace(std::move(standby));
@@ -709,6 +749,22 @@ struct MixedLoad {
     while (waiting || settlement.valid() || cleanup.valid()) {
       service_cuts();
       std::this_thread::sleep_for(100us);
+    }
+    U released=0,term_number=0;
+    for (const auto& row:times) {
+      require(row.closed && row.closed<=row.started && row.started<=row.prepared &&
+              row.prepared<=row.published && row.published<=row.released &&
+              released<=row.published,"invalid settlement turnover");
+      require(row.successor_start && row.successor_start<=row.successor_ready &&
+              row.successor_ready<=row.closed && row.barrier<=row.closed,"invalid successor clock");
+      released=row.released;
+      std::cout<<"settlement_term="<<++term_number<<" queue_ns="<<row.started-row.closed
+               <<" background_ns="<<row.prepared-row.started
+               <<" publish_wait_ns="<<row.published-row.prepared
+               <<" cleanup_ns="<<row.released-row.published
+               <<" successor_ns="<<row.successor_ready-row.successor_start
+               <<" ready_margin_ns="<<std::int64_t(row.barrier)-std::int64_t(row.successor_ready)
+               <<" turnover_ns="<<row.released-row.closed<<'\n';
     }
     const auto& owner=group->owner();
     for (U k=0;k<route_count;++k) {
