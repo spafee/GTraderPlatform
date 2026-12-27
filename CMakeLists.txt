@@ -1721,6 +1721,7 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME simulated_quorum_fence_v1
     COMMAND gtrader_simulated_quorum_fence_v1_test)
+  set_tests_properties(simulated_quorum_fence_v1 PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(gtrader_simulated_etcd_gateway_txn_v1_test
     tests/simulated_etcd_gateway_txn_v1_test.cpp)
   target_link_libraries(gtrader_simulated_etcd_gateway_txn_v1_test PRIVATE

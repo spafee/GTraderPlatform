@@ -1,5 +1,6 @@
 #include <gtrader/runtime/simulated_quorum_fence_v1.hpp>
 #include <gtrader/runtime/simulated_quorum_identity_file_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 
 #include <cassert>
 #include <cstdlib>
@@ -413,7 +414,157 @@ static void authority_lineage() {
   }
 }
 
+static void missing_effect_cannot_be_recovered_or_reapplied() {
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  const std::string prefix="/gtrader/simulated-quorum/v1/manifest/71/72/73/";
+  for (const int damage:{0,1,2}) {
+    InMemoryQuorumTxnStoreV1 store(5015);
+    SimulatedQuorumFenceV1 actor(store,scope,"manifest",5015,1004);
+    assert(actor.initialize());
+    const auto receiver=actor.grant_receiver(0,111,1);
+    const auto writer=actor.grant_writer(0,222,2);
+    assert(receiver && writer && actor.effect_snapshot());
+    assert(actor.submit(*receiver,*writer,3,"original")==SimulatedFenceSubmitV1::Applied);
+    const auto identity=actor.identity();
+    assert(identity);
+    const auto key=prefix+"effect/3";
+    if (damage!=1) assert(store.erase_for_test(key));
+    if (damage!=0) {
+      const QuorumTxnRequestV1 rewrite{{},
+          {{QuorumTxnOpV1::Kind::Put,key,"original"}},{}};
+      assert(store.transact(rewrite)->succeeded);
+    }
+    assert(actor.submit(*receiver,*writer,3,"original")==SimulatedFenceSubmitV1::Unavailable);
+    SimulatedQuorumFenceV1 recovered(store,*identity);
+    assert(!recovered.effect_snapshot() && !recovered.identity());
+  }
+}
+
+static void effect_prefix_cannot_roll_back_or_diverge() {
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  InMemoryQuorumTxnStoreV1 live(5016),empty(5016),diverged(5016);
+  SwitchableStore transport(live);
+  SimulatedQuorumFenceV1 first(transport,scope,"prefix",5016,1005);
+  SimulatedQuorumFenceV1 old(empty,scope,"prefix",5016,1005);
+  SimulatedQuorumFenceV1 other(diverged,scope,"prefix",5016,1005);
+  assert(first.initialize() && old.initialize() && other.initialize());
+  const auto receiver=first.grant_receiver(0,111,1);
+  const auto writer=first.grant_writer(0,222,2);
+  assert(receiver && writer && first.effect_snapshot());
+  assert(old.grant_receiver(0,111,1) && old.grant_writer(0,222,2));
+  const auto r=other.grant_receiver(0,111,1);
+  const auto w=other.grant_writer(0,222,2);
+  assert(r && w && other.effect_snapshot());
+  assert(first.submit(*receiver,*writer,3,"original")==SimulatedFenceSubmitV1::Applied);
+  const auto identity=first.identity();
+  assert(identity && identity->highest_effect_count==1);
+  assert(other.submit(*r,*w,3,"different")==SimulatedFenceSubmitV1::Applied);
+  assert(other.submit(*r,*w,4,"later")==SimulatedFenceSubmitV1::Applied);
+  for (int i=0;i<10;++i) {
+    const QuorumTxnRequestV1 bump{{},
+        {{QuorumTxnOpV1::Kind::Put,"/unrelated",std::to_string(i)}},{}};
+    assert(empty.transact(bump)->succeeded);
+  }
+  SimulatedQuorumFenceV1 rollback(empty,*identity);
+  assert(!rollback.recover() && !rollback.identity());
+  SimulatedQuorumFenceV1 forked(diverged,*identity);
+  assert(forked.recover());
+  assert(!forked.effect_snapshot() && !forked.identity());
+  transport.store=&diverged;
+  assert(first.submit(*receiver,*writer,5,"blocked")==SimulatedFenceSubmitV1::Unavailable);
+}
+
+class BeforeEffect final : public QuorumTxnTransportV1 {
+  InMemoryQuorumTxnStoreV1& store_;
+public:
+  std::function<void()> action;
+  explicit BeforeEffect(InMemoryQuorumTxnStoreV1& store):store_(store) {}
+  std::optional<QuorumTxnReplyV1> transact(
+      const QuorumTxnRequestV1& request) override {
+    if (action && !request.success.empty() &&
+        request.success[0].kind==QuorumTxnOpV1::Kind::Put &&
+        request.success[0].key.find("/effect/")!=std::string::npos) {
+      auto run=std::move(action);
+      action={};
+      run();
+    }
+    return store_.transact(request);
+  }
+  std::optional<QuorumRangeReplyV1> range(
+      const QuorumRangeRequestV1& request) override {
+    return store_.range(request);
+  }
+};
+
+static void concurrent_effects_require_a_verified_cut() {
+  using R=SimulatedFenceSubmitV1;
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  InMemoryQuorumTxnStoreV1 store(5017);
+  BeforeEffect transport(store);
+  SimulatedQuorumFenceV1 first(transport,scope,"race",5017,1006);
+  assert(first.initialize());
+  const auto receiver=first.grant_receiver(0,111,1);
+  const auto writer=first.grant_writer(0,222,2);
+  const auto identity=first.identity();
+  assert(receiver && writer && identity && first.effect_snapshot());
+  SimulatedQuorumFenceV1 second(store,*identity);
+  assert(second.recover() && second.effect_snapshot());
+  transport.action=[&] {
+    assert(second.submit(*receiver,*writer,3,"first")==R::Applied);
+  };
+  assert(first.submit(*receiver,*writer,4,"second")==R::Unavailable);
+  assert(first.submit(*receiver,*writer,3,"first")==R::Unavailable);
+  const auto cut=first.effect_snapshot(1);
+  assert(cut && cut->size()==1 && (*cut)[0].value=="first");
+  assert(first.submit(*receiver,*writer,3,"first")==R::Replay);
+  assert(first.submit(*receiver,*writer,4,"second")==R::Applied);
+  const auto final=first.effect_snapshot(1);
+  assert(final && final->size()==2 && (*final)[1].value=="second");
+}
+
+static void head_rewrite_cannot_authorize_an_effect() {
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  for (const bool race:{false,true}) {
+    InMemoryQuorumTxnStoreV1 store(5019);
+    RewriteBeforeTxn transport(store);
+    SimulatedQuorumFenceV1 actor(transport,scope,"head",5019,1008);
+    assert(actor.initialize());
+    const auto receiver=actor.grant_receiver(0,111,1);
+    const auto writer=actor.grant_writer(0,222,2);
+    assert(receiver && writer && actor.effect_snapshot());
+    const std::string key="/gtrader/simulated-quorum/v1/head/71/72/73/effect-head";
+    auto end=key; end.push_back('\0');
+    const auto original=store.range({key,end,0,1});
+    assert(original && original->records.size()==1);
+    const auto value=original->records[0].value;
+    if (race) transport.arm(key,value,"/effect/");
+    else {
+      const QuorumTxnRequestV1 rewrite{{},{{QuorumTxnOpV1::Kind::Put,key,value}},{}};
+      assert(store.transact(rewrite)->succeeded);
+    }
+    assert(actor.submit(*receiver,*writer,3,"blocked")==
+           SimulatedFenceSubmitV1::Unavailable);
+    assert(!actor.identity());
+  }
+}
 int main() {
+  const std::array<std::uint8_t,1> probe{1};
+  std::array<std::uint8_t,32> digest{};
+  if (!plugin_sha256_bytes_v1(probe,digest)) {
+    InMemoryQuorumTxnStoreV1 store(5018);
+    SimulatedQuorumFenceV1 actor(store,{71,72,73},"no-crypto",5018,1007);
+    assert(actor.initialize());
+    const auto receiver=actor.grant_receiver(0,111,1);
+    const auto writer=actor.grant_writer(0,222,2);
+    assert(receiver && writer && actor.effect_snapshot());
+    assert(actor.submit(*receiver,*writer,3,"blocked")==
+           SimulatedFenceSubmitV1::Unavailable);
+    return 77; // CTest reports the digest-dependent suite as skipped.
+  }
+  missing_effect_cannot_be_recovered_or_reapplied();
+  effect_prefix_cannot_roll_back_or_diverge();
+  concurrent_effects_require_a_verified_cut();
+  head_rewrite_cannot_authorize_an_effect();
   authority_lineage();
   observed_grants_do_not_roll_back();
   immutable_results_do_not_replay_after_rewrite();
@@ -485,6 +636,8 @@ int main() {
   loss.arm();
   assert(uncertain.submit(*reconciled,*uncertain_writer,12,"lost-effect")==
          SimulatedFenceSubmitV1::Unavailable);
+  const auto recovered_effect=uncertain.effect_snapshot();
+  assert(recovered_effect && recovered_effect->size()==1);
   assert(uncertain.submit(*reconciled,*uncertain_writer,12,"lost-effect")==
          SimulatedFenceSubmitV1::Replay);
 
@@ -520,7 +673,9 @@ int main() {
   const auto loaded=SimulatedQuorumIdentityFileV1::read(witness);
   assert(loaded && loaded->highest_revision==identity->highest_revision &&
          loaded->highest_receiver_term==identity->highest_receiver_term &&
-         loaded->highest_writer_term==identity->highest_writer_term);
+         loaded->highest_writer_term==identity->highest_writer_term &&
+         loaded->highest_effect_count==identity->highest_effect_count &&
+         loaded->highest_effect_digest==identity->highest_effect_digest);
   auto higher=*identity;
   ++higher.highest_revision;
   assert(SimulatedQuorumIdentityFileV1::append(witness,higher));
@@ -529,6 +684,9 @@ int main() {
   ++lower_witness_term.highest_revision;
   --lower_witness_term.highest_receiver_term;
   assert(!SimulatedQuorumIdentityFileV1::append(witness,lower_witness_term));
+  auto altered_digest=higher;
+  altered_digest.highest_effect_digest[0]^=1;
+  assert(!SimulatedQuorumIdentityFileV1::append(witness,altered_digest));
   const int fd=::open(witness.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC);
   assert(fd>=0);
   const char torn='x';
