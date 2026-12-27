@@ -2,6 +2,7 @@
 
 #include <gtrader/runtime/async_archive_worker_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/owner_replay_v1.hpp>
 #include <gtrader/runtime/verified_file_cut_v1.hpp>
 
@@ -99,6 +100,37 @@ bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
 bool read_archive_range_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&,std::uint64_t preceding);
+bool read_confirmed_range_v1(const std::filesystem::path&,ReplayManifestV1,
+    std::size_t,std::uint64_t after,std::uint64_t end,const ArchiveReadV1&,
+    ArchiveDiagnosticV1&,JournalCrc32V1&,VerifiedFileCutV1&);
+
+template<class Input,class Observation,class Codec,class Stage,class Scan>
+bool scan_ordinal_rows_v1(ReplayManifestV1 requested,Codec& codec,Stage& stage,
+    ArchiveDiagnosticV1& diagnostic,std::uint64_t boundary,Scan scan) noexcept {
+  std::uint64_t last=0;
+  ReplayDifferenceV1 problem{};
+  try {
+    const bool ok=scan([&](const ArchiveRowV1& r) {
+      const auto& e=r.event;
+      const auto reject=[&](std::string_view name) { problem={r.ordinal,name};return false; };
+      if (!e.valid() || e.tenant_id!=requested.scope.tenant ||
+          e.partition_key!=requested.scope.partition) return reject("envelope");
+      if (e.event_id!=r.ordinal || e.producer_sequence!=r.ordinal) return reject("identity");
+      if (r.owner_ns<last) return reject("owner_ns");
+      last=r.owner_ns;
+      // A growing file supplies the preceding frame only to check the join.
+      if (r.ordinal==boundary) return true;
+      OwnerRecordV1<Input,Observation> row{requested.scope,e,r.ordinal,r.source_ns,r.owner_ns,{},{}};
+      if (!codec.decode(r.payload,row.input,row.expected) ||
+          !std::ranges::equal(codec.encode(row.input,row.expected),r.payload)) return reject("payload");
+      if constexpr (requires {row.input.matches_source(e,r.source_ns);})
+        if (!row.input.matches_source(e,r.source_ns)) return reject("source");
+      return stage(std::as_const(row)) || reject("transition");
+    });
+    if (problem) diagnostic.first=problem;
+    return ok;
+  } catch (...) { return false; }
+}
 } // namespace detail
 
 // A stronger contract for logs that assign one new identity and source
@@ -118,27 +150,30 @@ template<class Input,class Observation,class Codec,class Stage>
   if (HotPathIoScopeV1::active() || !requested.valid() || requested!=seal.manifest ||
       requested.domain!=Codec::domain || requested.schema!=Codec::schema ||
       seal.cut.attempted>max_records) return false;
-  std::uint64_t last=0;
-  ReplayDifferenceV1 problem{};
-  try {
-    const bool ok=detail::read_archive_range_v1(path,seal,Codec::width,[&](const detail::ArchiveRowV1& r) {
-      const auto& e=r.event;
-      const auto reject=[&](std::string_view name) { problem={r.ordinal,name};return false; };
-      if (!e.valid() || e.tenant_id!=requested.scope.tenant ||
-          e.partition_key!=requested.scope.partition) return reject("envelope");
-      if (e.event_id!=r.ordinal || e.producer_sequence!=r.ordinal) return reject("identity");
-      if (r.owner_ns<last) return reject("owner_ns");
-      last=r.owner_ns;
-      OwnerRecordV1<Input,Observation> row{requested.scope,e,r.ordinal,r.source_ns,r.owner_ns,{},{}};
-      if (!codec.decode(r.payload,row.input,row.expected) ||
-          !std::ranges::equal(codec.encode(row.input,row.expected),r.payload)) return reject("payload");
-      if constexpr (requires {row.input.matches_source(e,r.source_ns);})
-        if (!row.input.matches_source(e,r.source_ns)) return reject("source");
-      return stage(std::as_const(row)) || reject("transition");
-    },diagnostic,preceding);
-    if (problem) diagnostic.first=problem;
-    return ok;
-  } catch (...) { return false; }
+  return detail::scan_ordinal_rows_v1<Input,Observation>(requested,codec,stage,diagnostic,0,
+      [&](const detail::ArchiveReadV1& read) {
+        return detail::read_archive_range_v1(path,seal,Codec::width,read,diagnostic,preceding);
+      });
+}
+
+// Speculative, cold scan of an append-only stream. The caller independently
+// confirms end before entry. Stage only (after,end] into private state and
+// discard it on failure. On the first call both accumulators must be empty.
+// A prefix describes bytes consumed so far, not a seal. Bind the accumulated
+// checksum, identity and extent to a trusted final seal before any recovery.
+template<class Input,class Observation,class Codec,class Stage>
+[[nodiscard]] bool scan_confirmed_ordinal_range_v1(const std::filesystem::path& path,
+    ReplayManifestV1 requested,Codec codec,std::uint64_t max_records,
+    std::uint64_t after,std::uint64_t end,Stage&& stage,ArchiveDiagnosticV1& diagnostic,
+    JournalCrc32V1& cumulative,VerifiedFileCutV1& prefix) noexcept {
+  diagnostic={};
+  if (HotPathIoScopeV1::active() || !requested.valid() || requested.domain!=Codec::domain ||
+      requested.schema!=Codec::schema || after>=end || end>max_records) return false;
+  return detail::scan_ordinal_rows_v1<Input,Observation>(requested,codec,stage,diagnostic,after,
+      [&](const detail::ArchiveReadV1& read) {
+        return detail::read_confirmed_range_v1(path,requested,Codec::width,after,end,
+                                               read,diagnostic,cumulative,prefix);
+      });
 }
 
 // The seal must come from the independent completed run. Never infer the
