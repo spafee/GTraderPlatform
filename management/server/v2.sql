@@ -21,3 +21,5 @@ CREATE TABLE IF NOT EXISTS manager_v2_checks(
  run text PRIMARY KEY, observed numeric(20) NOT NULL, segments bigint NOT NULL,
  confirmed bigint NOT NULL, frozen boolean NOT NULL, captured_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+-- Existing checks retain their original cut. Null means no verified summary.
+ALTER TABLE manager_v2_checks ADD COLUMN IF NOT EXISTS summary jsonb;

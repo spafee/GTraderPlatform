@@ -56,12 +56,18 @@ func TestActualEventWindow(t *testing.T) {
 		}
 		raw := c.call("GET", "monitor/evidence?kind=fill&account=10", "", 200)
 		var snapshot struct {
-			Cut   string
-			Total int
-			Items []observation
+			Summary map[string]string
+			Cut     string
+			Total   int
+			Items   []observation
 		}
 		if err = json.Unmarshal(raw.Body.Bytes(), &snapshot); err != nil || snapshot.Total == 0 || snapshot.Cut == "" {
 			t.Fatal(err, snapshot.Total)
+		}
+		if s := snapshot.Summary; s["basis"] != "segment_projection" || s["segments"] != "4" ||
+			s["orders"] != "320" || s["fills"] != "428" || s["confirmed"] != "4" ||
+			s["unknown"] != "0" || s["conflicts"] != "0" || s["frozen_lots"] != "0" || s["unsettled_lots"] != "0" {
+			t.Fatal("full-run summary changed by account and fill filters", s)
 		}
 		for _, r := range snapshot.Items {
 			if r.text("account") != "10" || r.text("kind") != "fill" || r.text("comparison") != "matched" {

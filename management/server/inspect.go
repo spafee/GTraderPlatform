@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -63,20 +63,21 @@ func inspectRun(parent context.Context, db *pgxpool.Pool) error {
 		}
 		scanner := bufio.NewScanner(stream)
 		var end map[string]string
+		var totals inspectionTotals
 		var line int64
 		n, err := tx.CopyFrom(ctx, pgx.Identifier{"checked"}, []string{"line", "body"}, pgx.CopyFromFunc(func() ([]any, error) {
 			if !scanner.Scan() {
 				return nil, scanner.Err()
 			}
 			var v map[string]string
-			if end != nil || json.Unmarshal(scanner.Bytes(), &v) != nil {
+			if end != nil || !uniqueRuntimeFields(json.NewDecoder(bytes.NewReader(scanner.Bytes())), 0) || json.Unmarshal(scanner.Bytes(), &v) != nil {
 				return nil, errObservation
 			}
 			if v["kind"] == "end" {
 				end = v
 				return nil, nil
 			}
-			if v["tenant"] != "1" || v["partition"] != snap["partition"] || v["revision"] != "11" || v["consumer"] != "18" || v["projection"] != "2" || v["account"] == "" || v["cut"] == "" {
+			if v["tenant"] != "1" || v["partition"] != snap["partition"] || v["revision"] != "11" || v["consumer"] != "18" || v["projection"] != "2" || v["account"] == "" || v["cut"] == "" || !totals.add(v) {
 				return nil, errObservation
 			}
 			line++
@@ -92,23 +93,28 @@ func inspectRun(parent context.Context, db *pgxpool.Pool) error {
 		if err = cmd.Wait(); err != nil {
 			return errors.New("independent history or receipt verification failed")
 		}
-		segments, e := strconv.ParseInt(end["segments"], 10, 64)
-		confirmed, e2 := strconv.ParseInt(end["confirmed"], 10, 64)
-		if e != nil || e2 != nil || segments < 1 || confirmed < 0 || confirmed > segments || end["frozen"] != "0" && end["frozen"] != "1" {
-			return errObservation
+		summary, err := totals.validate(end)
+		if err != nil {
+			return err
 		}
 		var conflict bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_v2_proofs p LEFT JOIN checked c USING(line)
-   WHERE p.run=$1 AND p.kind NOT IN ('capital','fifo') AND p.comparison<>'extra' AND (c.body IS NULL OR (p.body-'receipt'<>c.body-'receipt' AND NOT (p.kind='effective' AND NOT p.body?'side' AND p.body-'receipt'=c.body-'receipt'-'side')) OR
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(
+   SELECT FROM checked GROUP BY body->>'term',body->>'account'
+   HAVING count(*) FILTER (WHERE body->>'kind'='funds')<>1
+  ) OR (EXISTS(SELECT FROM manager_v2_checks WHERE run=$1) AND EXISTS(
+   SELECT FROM (SELECT line,body,kind FROM manager_v2_proofs WHERE run=$1 AND kind NOT IN ('capital','fifo') AND comparison<>'extra') p
+   FULL JOIN checked c USING(line)
+   WHERE p.line IS NULL OR c.line IS NULL OR (p.body-'receipt'<>c.body-'receipt' AND NOT (p.kind='effective' AND NOT p.body?'side' AND p.body-'receipt'=c.body-'receipt'-'side')) OR
     (p.body->>'receipt'<>'unknown' AND p.body->>'receipt'<>c.body->>'receipt')))`, id).Scan(&conflict); err != nil {
 			return err
 		}
 		if conflict {
 			return errors.New("recorded evidence changed; preserve the original snapshot")
 		}
-		if tag, err := tx.Exec(ctx, `INSERT INTO manager_v2_checks(run,observed,segments,confirmed,frozen) VALUES($1,$2::text::numeric,$3,$4,$5)
-  ON CONFLICT(run) DO UPDATE SET confirmed=excluded.confirmed,frozen=excluded.frozen,captured_at=clock_timestamp()
-  WHERE manager_v2_checks.observed=excluded.observed AND manager_v2_checks.segments=excluded.segments`, id, seq, segments, confirmed, end["frozen"] == "1" || confirmed != segments); err != nil {
+		if tag, err := tx.Exec(ctx, `INSERT INTO manager_v2_checks(run,observed,segments,confirmed,frozen,summary) VALUES($1,$2::text::numeric,$3,$4,$5,NULLIF($6::jsonb,'null'::jsonb))
+  ON CONFLICT(run) DO UPDATE SET confirmed=excluded.confirmed,frozen=excluded.frozen,summary=excluded.summary,captured_at=clock_timestamp()
+  WHERE manager_v2_checks.observed=excluded.observed AND manager_v2_checks.segments=excluded.segments
+  AND (manager_v2_checks.summary IS NULL OR excluded.summary IS NOT NULL)`, id, seq, totals.segments, totals.confirmed, end["frozen"] == "1", summary); err != nil {
 			return err
 		} else if tag.RowsAffected() != 1 {
 			return errObservation

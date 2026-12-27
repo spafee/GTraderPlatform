@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter, type LocationQuery } from 'vue-route
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import TradingPage from './TradingPage.vue'
+import ObservedEvents from './ObservedEvents.vue'
 import TradeTable from './TradeTable.vue'
 import { parseRoute, routeQuery, endpoint, trace, titles, display, type Page, type Row } from './model'
 
@@ -229,4 +230,55 @@ it('keeps the requested account visible during one refresh, then clears any inva
   await flushPromises()
   expect(page.get('tbody').text()).toBe('')
   expect(page.text()).toContain('范围不可用')
+})
+
+it('keeps whole-run receipt totals distinct from filtered evidence and missing legacy data', async () => {
+  const data = {
+    configured: true,
+    run: 'offline',
+    cut: 'c1',
+    items: [],
+    total: 0,
+    differences: 0,
+    frozen: true,
+    confirmed: 2,
+    segments: 4,
+  }
+  const summary = {
+    basis: 'segment_projection',
+    orders: '320',
+    fills: '428',
+    unknown: '1',
+    conflicts: '1',
+    frozen_lots: '9007199254740993',
+    unsettled_lots: '160',
+  }
+  const replies = [{ configured: false }, { ...data, summary }, { ...data, summary: null }]
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => Response.json(replies.shift())),
+  )
+  const page = mount(ObservedEvents, { global: { plugins: [createPinia(), ElementPlus] } })
+  await flushPromises()
+  await page
+    .findAll('button')
+    .find((b) => b.text() === '独立核账')!
+    .trigger('click')
+  await flushPromises()
+  for (const text of [
+    '此筛选 0 行',
+    '委托 320 笔',
+    '成交记录 428 条',
+    '回执未知 1 段',
+    '回执冲突 1 段',
+    '在途冻结 9007199254740993 手',
+    '未决成交 160 手',
+    '未决冻结',
+  ]) {
+    expect(page.text()).toContain(text)
+  }
+  await page.get('form').trigger('submit')
+  await flushPromises()
+  expect(page.text()).toContain('此批次无分段汇总')
+  expect(page.text()).not.toContain('未决成交')
 })

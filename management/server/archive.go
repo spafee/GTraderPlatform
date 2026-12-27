@@ -39,7 +39,8 @@ type archiveManifest struct {
 	Files   []archiveFile
 }
 
-const archiveFormat = "manager-business-v4-copy1"
+const archiveFormat = "manager-business-v5-copy1"
+const legacyArchiveFormat = "manager-business-v4-copy1"
 
 var errArchive = errors.New("incomplete or inconsistent manager archive")
 
@@ -128,7 +129,7 @@ func rehearseArchive(ctx context.Context, db *pgxpool.Pool, dir, digest string) 
 	}
 	var m archiveManifest
 	names := strings.Fields(archiveTables)
-	if checksum(raw) != digest || json.Unmarshal(raw, &m) != nil || m.Format != archiveFormat || len(m.Files) != len(names) {
+	if checksum(raw) != digest || json.Unmarshal(raw, &m) != nil || (m.Format != archiveFormat && m.Format != legacyArchiveFormat) || len(m.Files) != len(names) {
 		return "", errArchive
 	}
 	schema := "drill_" + strings.ToLower(rand.Text())
@@ -144,7 +145,13 @@ func rehearseArchive(ctx context.Context, db *pgxpool.Pool, dir, digest string) 
 			}
 			target := pgx.Identifier{schema, "manager_" + name}.Sanitize()
 			source := pgx.Identifier{"manager_" + name}.Sanitize()
-			if _, e := tx.Exec(ctx, "CREATE TABLE "+target+" AS SELECT * FROM "+source+" WITH NO DATA"); e != nil {
+			columns := "*"
+			// Binary COPY is positional. Reconstruct the v4 shape before
+			// checking its digest, leaving the restored archive read-only.
+			if name == "v2_checks" && m.Format == legacyArchiveFormat {
+				columns = "run,observed,segments,confirmed,frozen,captured_at"
+			}
+			if _, e := tx.Exec(ctx, "CREATE TABLE "+target+" AS SELECT "+columns+" FROM "+source+" WITH NO DATA"); e != nil {
 				return e
 			}
 			input, e := root.Open(name + ".copy")

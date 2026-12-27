@@ -84,6 +84,15 @@ type Snapshot =
       segments?: number
       confirmed?: number
       frozen?: boolean
+      summary?: {
+        basis: 'segment_projection'
+        orders: string
+        fills: string
+        unknown: string
+        conflicts: string
+        frozen_lots: string
+        unsettled_lots: string
+      } | null
       items: Row[]
       more: boolean
     }
@@ -306,6 +315,12 @@ function describe(r: Row) {
         批次 {{ data.run }} · 采样序号 {{ data.cut }} · {{ timestamp(data.at) }} 北京时间
         <strong v-if="data.stale" class="warn">历史或已过期</strong>
       </p>
+      <p v-if="proof && data.summary?.basis === 'segment_projection'">
+        全批次分段汇总 · 委托 {{ data.summary.orders }} 笔 · 成交记录 {{ data.summary.fills }} 条 ·
+        回执未知 {{ data.summary.unknown }} 段 · 回执冲突 {{ data.summary.conflicts }} 段 ·
+        在途冻结 {{ data.summary.frozen_lots }} 手 · 未决成交 {{ data.summary.unsettled_lots }} 手
+      </p>
+      <p v-else-if="proof" class="warn">此批次无分段汇总，仍可核对原始明细。</p>
       <p v-if="data.issues && Object.keys(data.issues).length" role="status" class="warn">
         <span v-for="(n, k) in data.issues" :key="k">{{ k }} × {{ n }}　</span>
       </p>

@@ -52,7 +52,8 @@ func (a accounts) evidence(c *gin.Context) {
 	var terms, confirmed int64
 	var frozen bool
 	var at time.Time
-	err = tx.QueryRow(ctx, `SELECT segments,confirmed,frozen,captured_at FROM manager_v2_checks WHERE run=$1`, id).Scan(&terms, &confirmed, &frozen, &at)
+	var summary json.RawMessage
+	err = tx.QueryRow(ctx, `SELECT segments,confirmed,frozen,captured_at,summary FROM manager_v2_checks WHERE run=$1`, id).Scan(&terms, &confirmed, &frozen, &at, &summary)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(c, 409, "此批次尚无独立核账结果")
 		return
@@ -113,5 +114,5 @@ func (a accounts) evidence(c *gin.Context) {
 		c.Data(200, "text/csv; charset=utf-8", buf.Bytes())
 		return
 	}
-	c.JSON(200, gin.H{"configured": true, "run": id, "cut": pin, "at": at, "segments": terms, "confirmed": confirmed, "frozen": frozen, "total": count, "differences": differences, "items": items[:min(len(items), 50)], "more": len(items) > 50})
+	c.JSON(200, gin.H{"configured": true, "run": id, "cut": pin, "at": at, "segments": terms, "confirmed": confirmed, "frozen": frozen, "summary": summary, "total": count, "differences": differences, "items": items[:min(len(items), 50)], "more": len(items) > 50})
 }
