@@ -244,7 +244,8 @@ public:
   void start(const Config& c,const Path& primary,const Terms& snapshot) {
     auto first=std::make_unique<Segment>(c,1,snapshot);
     const auto terms=funding(c,snapshot);
-    const S::Limits limits{slots,slots*budget,consumer,capacity*slots};
+    S::Limits limits{slots,slots*budget,consumer,capacity*slots};
+    limits.history_days=RollingAccountsV1::maximum_history;
     turn([&] {
       active_=std::move(first);
       live_=snapshot?S::start_daily(c,active_->permit,limits,terms,snapshot->tariff,primary):
@@ -433,7 +434,7 @@ struct Changes {
 
   bool parse(std::string_view chain,const Snapshot& active) {
     while (!chain.empty()) {
-      if (days.size()>=Book::revision_limit) return false;
+      if (days.size()>=Book::maximum_history) return false;
       const auto split=chain.find(';');
       auto row=chain.substr(0,split);
       std::array<std::string_view,3> fields{};
@@ -742,7 +743,7 @@ void multiplexed(std::unique_ptr<Controller>& control,const Path& root,U start,
         serve(control,root,start,market,line,false,true);
         line.clear();
       } else {
-        require(line.size()<(1U<<20),"control size");
+        require(line.size()<(4U<<20),"control size");
         line.push_back(c);
       }
     }

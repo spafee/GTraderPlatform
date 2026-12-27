@@ -16,7 +16,7 @@ type RevisionDay struct {
 	Bill            Settlement
 }
 
-const MaxRevisionDays = 512
+const MaxRevisionDays = 2048
 
 // Evidence reproduces the owner's canonical settlement record. Neither dates
 // nor variable text are interpolated into this numeric portion of the pipe.

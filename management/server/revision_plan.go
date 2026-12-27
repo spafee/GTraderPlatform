@@ -29,7 +29,7 @@ type revisionPlan struct {
 const currentSQL = `SELECT coalesce(substring(d.evidence from '[|]adjustment=(-?[0-9]+)$'),'0'),d.day::text,d.version::text,d.card#>>'{View,mark}',d.card#>>'{View,version}',
  d.revision,o.account_id,o.contract,d.card#>>'{View,currency}',a.group_name,d.statement,d.published
  FROM manager_effective_days d JOIN manager_daily_owners o ON o.market=d.market
- JOIN manager_accounts a ON a.id=o.account_id WHERE d.market=$1 ORDER BY d.day DESC LIMIT 512`
+ JOIN manager_accounts a ON a.id=o.account_id WHERE d.market=$1 ORDER BY d.day DESC LIMIT 2048`
 
 func revisionScope(ctx context.Context, tx pgx.Tx, q revisionInput) (string, error) {
 	var account, group string
@@ -115,7 +115,7 @@ func computeRevision(ctx context.Context, tx pgx.Tx, j revisionJob) (p revisionP
  EXISTS (SELECT FROM manager_daily_terms prev JOIN manager_revision_entries h ON h.run=prev.run
  WHERE prev.market=d.market AND prev.day<d.day AND h.evidence LIKE '%|adjustment=%')
  FROM manager_effective_days d LEFT JOIN manager_market_intents i ON i.run=d.run AND i.step='settle'
- WHERE d.market=$1 AND d.day>=$2::date ORDER BY d.day LIMIT 513`, j.Market, j.Day)
+ WHERE d.market=$1 AND d.day>=$2::date ORDER BY d.day LIMIT 2049`, j.Market, j.Day)
 	if err != nil {
 		return p, err
 	}
@@ -161,7 +161,7 @@ func computeRevision(ctx context.Context, tx pgx.Tx, j revisionJob) (p revisionP
 		return p, dailyError("起始日尚无完整结算单")
 	}
 	if len(history) > marketwire.MaxRevisionDays {
-		return p, dailyError("超出交易端可独立核验的 512 个结算日")
+		return p, dailyError("超出交易端可独立核验的 2048 个结算日")
 	}
 	if err = tx.QueryRow(ctx, `SELECT coalesce(max(serial),0) FROM manager_revision_receipts WHERE market=$1`, j.Market).Scan(&p.Previous); err != nil {
 		return p, err

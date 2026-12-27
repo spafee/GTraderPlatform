@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"gtrader/manager/internal/marketwire"
 )
@@ -161,5 +162,26 @@ func TestRevisionChainRejectsBrokenHistory(t *testing.T) {
 		if _, _, err := reviseChain(chain, dailyCard{}, 0); err == nil {
 			t.Fatal("unsupported revision length", len(chain))
 		}
+	}
+}
+
+func TestLongRevisionChain(t *testing.T) {
+	start := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	date := func(i int) string { return start.AddDate(0, 0, i).Format(time.DateOnly) }
+	var source []revisionSource
+	a := marketwire.Settlement{First: 12, Through: 12, Segments: 1, Opening: 100000, Opened: 2, Lots: 2, Position: 2}
+	for i := 0; i < 514; i++ {
+		row := revisionFixtureSource(t, revisionFixtureCard(t, date(i), "100", "100"), a, date(i+1))
+		source = append(source, row)
+		a = marketwire.Settlement{First: a.Through + 1, Through: a.Through + 2, Segments: 2, Opening: row.Bill.Balance, PriorLots: 2, PriorTicks: 100, Position: 2}
+	}
+	first := revisionFixtureCard(t, date(0), "100", "105")
+	rows, days, err := reviseChain(source, first, 0)
+	if err != nil || len(days) != len(source) || len(rows) != len(source) || days[1].Bill.PriorTicks != 105 || days[513].Bill.Balance != source[513].Bill.Balance {
+		t.Fatal(len(rows), len(days), err)
+	}
+	source[512].Next = date(514)
+	if _, _, err := reviseChain(source, first, 0); err == nil {
+		t.Fatal("gap accepted")
 	}
 }

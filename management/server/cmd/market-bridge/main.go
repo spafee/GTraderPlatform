@@ -120,7 +120,7 @@ func (b *bridge) handle(c net.Conn, lane string) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	var q marketwire.Request
-	if json.NewDecoder(io.LimitReader(c, 2<<20)).Decode(&q) != nil || !q.Valid() {
+	if json.NewDecoder(io.LimitReader(c, 6<<20)).Decode(&q) != nil || !q.Valid() {
 		return
 	}
 	// Dedicated sockets reject a command from the other process, even a

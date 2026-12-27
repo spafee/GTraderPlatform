@@ -180,6 +180,22 @@ void daily() {
                            {tariff,201,2,rounding},protected_today);
   };
   Book::Tariff first{9,2,10,100,110,3,7,5};
+  {
+    book=Book(999,Book::maximum_history);
+    std::vector<Book::RevisionDay> chain;
+    for (U i=0;i<514;++i) {
+      auto t=first;
+      t.day+=i;
+      t.version+=i;
+      assert(settle(t.day,i+1,t,{},105));
+      chain.push_back({i+1,t.version,{t,201,2,Book::Rounding::HalfUp},I(i?105:106)});
+    }
+    const auto amended=book.revised(0,chain);
+    assert(amended && amended->revision()==1 && book.revision()==0);
+    chain.erase(chain.begin()+500);
+    assert(!book.revised(0,chain));
+    book=Book{};
+  }
   assert(settle(10,1,first,{trade(1,Side::Buy,1,100),trade(2,Side::Buy,1,100)},105));
   auto s=*book.statement();
   assert(s.opening==10000 && s.prior_lots==0 && s.opened==2 && !s.close_today &&

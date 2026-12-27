@@ -48,6 +48,8 @@ void observe(U term,const R::Projection& projection,D::Status status) {
   for (const auto& l:h.lines) {
     const auto& x=l.original;
     auto put=start("effective",x.account_id);
+    require(x.side==contracts::Side::Buy || x.side==contracts::Side::Sell,"execution side");
+    put("side",x.side==contracts::Side::Buy?"buy":"sell");
     put("order",x.order_id); put("venue",x.venue_id); put("instrument",x.instrument_id);
     put("session",x.venue_session_id); put("execution",x.execution_id);
     put("original",x.quantity_lots); put("original_ticks",x.price_ticks);

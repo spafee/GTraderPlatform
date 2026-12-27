@@ -102,6 +102,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     const runtime::ReplaySealV1* seal,std::span<const Tariff> tariffs) try {
   business::Budget budget;
   if (!valid(c,permit) || limits.segments<2 || !limits.consumer ||
+      !limits.history_days || limits.history_days>RollingAccountsV1::maximum_history ||
       !limits.max_open_layers || !budget.compute(c) || budget.bytes>limits.bytes ||
       budget.fills>(limits.bytes-budget.bytes)/sizeof(U)) return {};
   if (!limits.high_rows) {
@@ -135,7 +136,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     result->positions_[*group->instruments_.find({s.account_id,s.venue_id,s.instrument_id})]=
         {s.account_id,s.venue_id,s.instrument_id,0};
   }
-  result->book_=std::make_shared<RollingAccountsV1>(limits.max_open_layers);
+  result->book_=std::make_shared<RollingAccountsV1>(limits.max_open_layers,limits.history_days);
   result->live_.push_back({std::move(group),permit,std::make_shared<std::vector<U>>()});
   result->live_.back().sequence->reserve(budget.fills);
   if (result->live_.back().sequence->capacity()>(limits.bytes-budget.bytes)/sizeof(U)) return {};
@@ -1150,6 +1151,19 @@ bool Session::protect_offsets(Revision::Change& r,U skip) const {
   const bool short_side=r.prior<0 || r.corrected<0;
   auto balance=short_side ? -r.prior : r.prior;
   const auto delta=(short_side ? -r.corrected : r.corrected)-balance;
+  // Only a strictly ordered series of disjoint execution ranges can
+  // credit a preceding segment's net opens to the next segment's prefix.
+  // Interleaving or corrections retain the conservative sum of extrema.
+  bool ordered=true;
+  U last=0;
+  for (U i=skip;i<live_.size();++i) {
+    const auto& s=live_[i];
+    if (!s.daily || r.index>=s.daily->instruments.size() || !s.sequence) return false;
+    if (s.daily->instruments[r.index].reordered) ordered=false;
+    if (s.sequence->empty()) continue;
+    if (s.sequence->front()<=last) ordered=false;
+    last=s.sequence->back();
+  }
   U day=0,overnight=0,held=0,cushion=0;
   for (U i=skip;i<live_.size();++i) {
     const auto& s=live_[i];
@@ -1160,6 +1174,7 @@ bool Session::protect_offsets(Revision::Change& r,U skip) const {
       overnight=U(balance);
       cushion=U(std::min(balance,balance+delta));
     }
+    if (ordered) cushion=U(std::min(balance,balance+delta));
     const auto raw=s.group->positions_[r.index];
     if (raw==INT64_MIN || item.gross>U(INT64_MAX)) return false;
     const U magnitude=U(raw<0 ? -raw : raw);

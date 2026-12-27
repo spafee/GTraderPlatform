@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <tuple>
+#include <stdexcept>
 
 namespace gtrader::execution_projection {
 
@@ -67,6 +68,7 @@ public:
   // Keep the actual fill PnL and revalue just the changed carry and marks.
   // No execution rows, active account references or writer pins are retained.
   static constexpr std::size_t revision_limit=512;
+  static constexpr std::size_t maximum_history=2048;
   static constexpr I position_limit=1'000'000'000;
   struct Close {
     U first{},through{},segments{};
@@ -120,7 +122,10 @@ public:
       if (layer.lots>U(INT64_MAX) || !add(lots,I(layer.lots))) return {};
     return found->second.side==Side::Buy ? lots : -lots;
   }
-  explicit RollingAccountsV1(U max_open_layers=UINT64_MAX):limit_(max_open_layers) {}
+  explicit RollingAccountsV1(U max_open_layers=UINT64_MAX,U history=revision_limit)
+      :limit_(max_open_layers),history_limit_(history) {
+    if (!history || history>maximum_history) throw std::invalid_argument("daily history capacity");
+  }
 
   // Call only after explicit finality, including closure of corrections.
   // Rebuild from a preceding checkpoint for any restatement.
@@ -191,7 +196,7 @@ private:
   std::map<U,Account> cash_;
   std::map<U,contracts::CurrencyV1> currencies_;
   runtime::ReplayScopeV1 scope_{};
-  U day_{},layers_{},limit_;
+  U day_{},layers_{},limit_,history_limit_;
   bool provisional_{};
   std::optional<Statement> statement_;
   struct Ledger {
@@ -536,7 +541,7 @@ private:
           row.opening=rows.back().row.balance;
         } else ledger.instrument=m.instrument;
         const Side prior_side=rows.empty() ? Side{} : rows.back().carry_side;
-        if (rows.size()==revision_limit) rows.erase(rows.begin());
+        if (rows.size()==history_limit_) rows.erase(rows.begin());
         rows.push_back({cuts.front()->cut->origin.cut.scope.generation,
                         scope_.generation,cuts.size(),ends[j],row,false,false,prior_side});
       }
