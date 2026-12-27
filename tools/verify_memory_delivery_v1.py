@@ -72,7 +72,7 @@ def main() -> None:
     if args.with_replay:
         for name in ("async_archive_worker_v1.hpp", "owner_archive_v1.hpp", "owner_replay_v1.hpp", "replay_source_v1.hpp",
                      "replay_snapshot_v1.hpp", "replay_join_v1.hpp", "fixed_index_v1.hpp",
-                     "bounded_spsc_queue_v1.hpp"):
+                     "bounded_spsc_queue_v1.hpp", "service_thread_v1.hpp", "checkpoint_service_v1.hpp"):
             rel = Path("include/gtrader/runtime") / name
             header = sdk / rel
             if (not header.is_file() or not header.resolve(strict=True).is_relative_to(sdk) or
