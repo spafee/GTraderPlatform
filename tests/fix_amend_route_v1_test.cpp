@@ -82,6 +82,54 @@ struct Lane {
   }
 };
 
+// The session and the receiving route index the same ClOrdID. A replay
+// must not claim a fresh ID, and a pending rename already owns its alias.
+void submission_ids(const Path& root,bool shared,Id first,Id next) {
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  c.active_slots=2;
+  Fixture f;
+  std::array<CounterRoutesV1::Route,2> routes;
+  for (U i=0;i<=U(shared);++i) {
+    auto b=Fixture::binding();
+    b.scope.feed_partition+=i;
+    b.scope.partition_key+=i;
+    routes[i]={b,4,0};
+    auto p=route_partition(b,i,shared ? 1 : 2);
+    p.limit=8;
+    c.partitions.push_back(p);
+  }
+  const MemoryBusinessGroupV1::Replay::Funding funds{c.group,10,routes[0].binding.reference.currency,90000,100,2};
+  auto group=CounterRoutesV1::start(c,{c.group,20241128,1,90},{2,1ULL<<27,18,100},
+      {&funds,1},root,{routes.data(),c.partitions.size()},1);
+  assert(group);
+  auto* a=group->attach<FixProtocol>(0);
+  auto* b=shared ? group->attach<FixProtocol>(1) : a;
+  assert(a && b && f.start(*a,routes[0].binding,7,11,10000,true));
+  if (shared) assert(f.start(*b,routes[1].binding,7,11,11000,true));
+  Ticket one{},two{};
+  gtrader::runtime::HotPathIoScopeV1 hot;
+  assert(f.depth(*a,{11,1,103,104},105,105,one)==Step::Reserved);
+  assert(a->submit(one,first,106)==Step::Submitted);
+  const auto ack=FixRouteFixture::report(a->protocol(),first.view(),1,0,0);
+  assert(a->order(11,{ack.view()},107)==Outcome::Applied);
+  const Id alias("Replacement");
+  assert(a->amend({one,701,1,3,99,alias},108)==Result::Requested);
+  assert(f.depth(*b,{11,shared ? 1U : 2U,109,110},111,111,two)==Step::Reserved);
+  const auto tip=group->owner().published(7);
+  const auto before=std::string(b->protocol().outbound());
+  assert(a->submit(one,next,112)==Step::Replay);
+  assert(b->submit(two,first,113)==Step::Refused);
+  assert(b->submit(two,alias,114)==Step::Refused);
+  assert(group->owner().published(7)==tip && b->protocol().outbound()==before);
+  assert(b->submit(two,next,115)==Step::Submitted);
+  const fix::View wire(b->protocol().outbound());
+  assert(wire.valid() && wire.get(11)==next.view() && wire.get(34)==(shared ? "4" : "6"));
+  const auto reply=FixRouteFixture::report(b->protocol(),next.view(),2,0,0);
+  assert(b->order(11,{reply.view()},116)==Outcome::Applied);
+  const auto live=b->working(two);
+  assert(live && live->reference==next);
+}
+
 // The writer can fail after a successful admission check. The old order
 // remains in the market. A failed change must not claim a FIX sequence.
 void lost_change(const Path& root) {
@@ -402,6 +450,9 @@ void isolation(const Path& root) {
 int main() {
   char root[]="/tmp/fix-amend-route-XXXXXX";
   assert(mkdtemp(root));
+  submission_ids(Path(root)/"single",false,Id("000001"),Id("1"));
+  const std::string prefix(49,'x');
+  submission_ids(Path(root)/"siblings",true,Id(prefix+"A"),Id(prefix+"B"));
   alias_ownership(Path(root)/"aliases");
   lifecycle(root);
   lost_change(Path(root)/"lost-change");
