@@ -19,14 +19,17 @@ public:
   CheckpointServiceV1(Progress progress,Persist persist) {
     worker_.start([this,progress,persist](const auto& stop) noexcept {
       try {
-        U done=0;
+        U done=0,observed=0;
         for (;;) {
           const bool draining=stop.load();
           const U next=target_.load();
           if (next==done && draining) return;
           if (next>done) {
             const auto cursor=progress();
-            if (!cursor || (draining && *cursor<next)) break;
+            // A confirmed prefix cannot shrink within one journal, even
+            // when the shorter prefix still covers the requested image.
+            if (!cursor || *cursor<observed || (draining && *cursor<next)) break;
+            observed=*cursor;
             if (*cursor>=next) {
               if (!persist(done,next)) break;
               completed_=done=next;
