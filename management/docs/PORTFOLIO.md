@@ -62,3 +62,9 @@ MANAGER_PORTFOLIO_LOAD=8 go test -v -timeout 15m -count=1 -run '^TestPortfolioLo
 仅加速模拟记录 intervals.tsv。每次回执由控制线程写出上个区间的合成成交耗时、相对计划执行时刻的最大迟到、控制回调最大用时。交易线程只更新定长计数器。阶段名为区间结束时的操作。每次换代的首笔成交计入累计成交数，不计入定时样本。p99_interval_peak_ns 取非空区间最大值的第 99 百分位，不能当作逐笔 p99。数据库和回执耗时单列。丢失回执只能按原意图查证，禁止重发。
 
 在 Linux 私有测试目录，用 go test -c 编译 manager.test 后，可用 `MANAGER_PORTFOLIO_LOAD=8 python3 ../deploy/measure_portfolio.py /私有路径/新文件.csv` 单次测量。采样周期一秒。RSS 为本次独立进程组之和，含共享页重复计数，不含单独启动的 PostgreSQL。/tmp 可用空间变化受同文件系统其他任务影响，不作为独占归档字节数。只有输出中明确出现 TestPortfolioLoad 通过才算完成。
+
+## 结算版本报表
+
+在组合账簿点击已上场行的日期与版本即可查看。按账簿编号、结算日固定原始结算和更正历史。原版未单独上场时明确标记。首版没有相邻版本差额，后续每版显示与上一版的持仓、盈亏、手续费、保证金、余额和可用资金变化。支持窄屏横向查看。
+
+GET /api/market-schedule/portfolio/versions 需要原分市场调度查询权限和 report.read。stream、day 必填。每次查询在单条 SQL 快照读取，验证原成交、归档参数、版本连续性与上场回执后逐版复算。单次最多 2000 版。未决或有差异不生成结果。附加 export=1 与原查询 snapshot 导出 CSV，另需账户、资金、结算及报表导出权限。快照改变须重新核对，导出另记操作日志。CSV 中账户号和费率版本请按文本导入，以免电子表格截断长编号。

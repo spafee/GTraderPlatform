@@ -6203,6 +6203,19 @@
         }
       }
     },
+    "/market-schedule/portfolio/versions": {
+      "get": {
+        "operationId": "getLedgerVersions",
+        "summary": "按组合账簿和结算日复核原始结算及历次更正，按快照导出。",
+        "parameters": [
+          {"name":"stream","in":"query","required":true,"schema":{"type":"string"}},
+          {"name":"day","in":"query","required":true,"schema":{"type":"string","format":"date"}},
+          {"name":"export","in":"query","schema":{"type":"string","enum":["1"]}},
+          {"name":"snapshot","in":"query","schema":{"type":"string"}}
+        ],
+        "responses": {"200":{"description":"版本报表或 CSV"},"400":{"description":"参数错误"},"403":{"description":"权限不足"},"404":{"description":"无记录"},"409":{"description":"版本不一致或未决"},"413":{"description":"版本过多"}}
+      }
+    },
     "/market-schedule/portfolio": {
       "get": {
         "operationId": "getPortfolio",

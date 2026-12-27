@@ -15,6 +15,7 @@ import {
   type Ledger,
   type Portfolio,
 } from './portfolio'
+import VersionReport from './VersionReport.vue'
 import PortfolioDialog from './PortfolioDialog.vue'
 import ScheduleDialog from './ScheduleDialog.vue'
 import type { Snapshot } from './schedule'
@@ -53,6 +54,7 @@ const valid = computed(() => {
     return
   return v
 })
+const reporting = shallowRef<Ledger>()
 const picked = shallowRef<Ledger[]>([])
 const modal = shallowRef<Ledger[]>()
 const planning = shallowRef<Ledger[]>()
@@ -215,7 +217,22 @@ function ledgerPath(row: Ledger, revisions = false) {
                 >
                   {{ streamStates[item.state] }}
                 </td>
-                <td>{{ item.day || '—' }}{{ item.version ? ' · V' + item.version : '' }}</td>
+                <td>
+                  <button
+                    class="link"
+                    v-if="
+                      item.state === 'published' &&
+                      item.day &&
+                      item.version &&
+                      session.can('report.read')
+                    "
+                    @click="reporting = item"
+                  >
+                    {{ item.day }} · V{{ item.version }}</button
+                  ><template v-else
+                    >{{ item.day || '—' }}{{ item.version ? ' · V' + item.version : '' }}</template
+                  >
+                </td>
                 <td class="numeric">{{ decimalLabel(item.position) }}</td>
                 <td>{{ item.currency }}</td>
                 <td class="numeric">{{ decimalLabel(item.allocation) }}</td>
@@ -319,6 +336,7 @@ function ledgerPath(row: Ledger, revisions = false) {
         }}
       </p></el-dialog
     >
+    <VersionReport v-if="reporting" :row="reporting" @close="reporting = undefined" />
     <PortfolioDialog v-if="modal" :rows="modal" @close="close" />
   </div>
 </template>

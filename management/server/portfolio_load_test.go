@@ -416,6 +416,23 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		}
 		t.Logf("revision_registration_to_applied count=%d p50_ms=%.3f p99_ms=%.3f max_ms=%.3f", count, median, p99, worst)
 	}
+	if !stress {
+		for _, key := range keys {
+			for _, day := range dates[:2] {
+				path := portfolioAPI + "/versions?stream=" + key + "&day=" + day
+				reviewer.call("GET", path, "", 403)
+				r := decodePortfolio[ledgerHistory](t, a.call("GET", path, "", 200))
+				if len(r.Items) != 3 || r.Items[0].Delta != nil || r.Items[1].Delta == nil || r.Items[1].Delta.ClosingLots != "128" || r.Items[2].Delta == nil || r.Items[2].Delta.ClosingLots != "-2" || r.Snapshot == "" {
+					t.Fatal("version deltas", r)
+				}
+				a.call("GET", path+"&export=1&snapshot=stale", "", 409)
+				out := a.call("GET", path+"&export=1&snapshot="+r.Snapshot, "", 200)
+				if out.Header().Get("Content-Type") != "text/csv; charset=utf-8" {
+					t.Fatal("snapshot export")
+				}
+			}
+		}
+	}
 	// Recreate a lost response on just one of the accounts. Even if the
 	// old statement is visible, the subtotal must not claim completeness.
 	if !stress {
@@ -423,6 +440,7 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
   VALUES($1,'frozen','{"day":"2026-12-24","through":"2026-12-25","nonce":"unknown"}')`, keys[0]); err != nil {
 			t.Fatal(err)
 		}
+		a.call("GET", portfolioAPI+"/versions?stream="+keys[0]+"&day="+dates[1], "", 409)
 		r := decodePortfolio[portfolioResponse](t, a.call("GET", portfolioAPI+"?day="+dates[1], "", 200))
 		if len(r.Totals) != accounts || r.Totals[0].Complete || r.Totals[0].Available != "" || !r.Totals[1].Complete || r.Items[0].State != "frozen" {
 			t.Fatal("unconfirmed subtotal", r.Totals)

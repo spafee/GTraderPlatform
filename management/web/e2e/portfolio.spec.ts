@@ -104,6 +104,26 @@ async function fixture(page: Page, published = false) {
       if (pathname.endsWith('/revisions/preview')) return route.fulfill({ json: { id: '901' } })
       return route.fulfill({ json: { ids: ['301', '302'] } })
     }
+    if (pathname.endsWith('/portfolio/versions'))
+      return route.fulfill({
+        json: {
+          ...first,
+          day,
+          run: '23',
+          snapshot: 'pinned',
+          items: [
+            {
+              version: '1',
+              job: '',
+              posted: true,
+              at: '2026-12-24T08:00:00.000Z',
+              mark: '100',
+              rate: '101',
+              bill: statement,
+            },
+          ],
+        },
+      })
     if (pathname.endsWith('/portfolio')) {
       const selected = items.filter(
         (r) => !searchParams.has('stream') || r.stream === searchParams.get('stream'),
@@ -249,4 +269,16 @@ test('mocked mobile portfolio separates batch marking and single-ledger position
     rates: false,
     scope: 'account',
   })
+})
+
+test('mobile published ledger links to the exact verified report', async ({ page }) => {
+  const { table } = await fixture(page, true)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await table
+    .getByRole('button', { name: day + ' · V1' })
+    .first()
+    .click()
+  await expect(page.getByRole('table', { name: '结算版本差额' })).toContainText('99,900.00')
+  await expect(page.getByRole('button', { name: '导出全部版本' })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 })
