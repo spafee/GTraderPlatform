@@ -33,12 +33,14 @@ struct Session {
     assert(std::filesystem::create_directories(path));
     return path;
   }
-  Session(const Path& path,bool grant=true,std::size_t changes=0):evidence(cfg.group,prepare(path)) {
+  Session(const Path& path,bool grant=true,std::size_t changes=0,
+          std::shared_ptr<ICounterEvidenceV1> sink={},U slots=1):evidence(cfg.group,prepare(path)) {
     route.history.amendments=changes;
-    cfg.active_slots=1;
+    cfg.active_slots=slots;
+    cfg.partitions.front().limit=cfg.partitions.front().strategy.lots*slots;
     cfg.memory_budget_bytes=1ULL<<23;
     group=CounterRoutesV1::start(cfg,{cfg.group,20241128,1,90},{2,1ULL<<27,18,8},
-        {&funding,1},path/"primary",{&route,1},2,evidence.journal);
+        {&funding,1},path/"primary",{&route,1},2,sink ? sink : evidence.journal);
     assert(group);
     g=group->borrow<IbkrProtocol>(lease,0);
     assert(g && f.start(*g,binding,7,11,701,grant));
@@ -138,12 +140,34 @@ void reduced(const Path& path) {
 // The independent receiver tracks original business quantities. A native
 // reduction changes neither its old ledger nor the immutable receipt. Cash
 // is released only when BOTH that cut and the scoped final order agree.
-void settled_reduction(const Path& path) {
+enum class RetirementCase { Normal,Retry,Receipt,Retire,Writer };
+void settled_reduction(const Path& path,RetirementCase fault=RetirementCase::Normal) {
   using Kind=MemoryRouteKindV1;
   using Replay=MemoryBusinessGroupV1::Replay;
   using D=MemorySettlementDeliveryV1;
   using Proof=Route::Bridge::TerminalProof;
-  Session s(path,true,3);
+  using Status=CounterRoutesV1::Retirement::Status;
+  struct Evidence final:ICounterEvidenceV1 {
+    RetirementCase fault{};
+    U receipts{},retires{};
+    bool room{},lost{};
+    bool failed() const noexcept override { return lost; }
+    bool can_checkpoint(U n) const noexcept override { return room && n==2; }
+    bool append(const CounterEventV1& e,const CounterViewV1&,U) noexcept override {
+      if (e.action==CounterActionV1::Receipt) {
+        ++receipts;
+        return fault!=RetirementCase::Receipt;
+      }
+      if (e.action==CounterActionV1::Retire) {
+        ++retires;
+        lost=fault==RetirementCase::Writer;
+        return fault!=RetirementCase::Retire;
+      }
+      return !lost;
+    }
+  };
+  const auto evidence=fault==RetirementCase::Normal ? nullptr : std::make_shared<Evidence>();
+  Session s(path,true,3,evidence,evidence ? 2 : 1);
   auto& group=*s.group;
   const auto& owner=group.owner();
   assert(s.request()==R::Requested && s.g->amend_report(11,s.ack(0),++s.now)==R::Accepted);
@@ -217,7 +241,7 @@ void settled_reduction(const Path& path) {
     assert(receiver.revoke(connection));
     auto history=receiver.history().value();
     FencedCounterV1* peer=&receiver;
-    const Replay::AccountCut account{s.funding,{tip,3,1,89994,89592,300,100,6,2},3};
+    const Replay::AccountCut account{s.funding,{tip,3,1,89994,89592,300,100,6,2},p.limit-1};
     const Replay::PositionCut position{10,7,99,3};
     const Replay::OrderCut order{10,7,99,902,802,100,{0,3,1,297,0,3,true,true}};
     const Replay::Reconciliation cut{*origin,7,20241128,{&account,1},{&position,1},
@@ -243,9 +267,46 @@ void settled_reduction(const Path& path) {
   ticket=group.capture_retirement(7);
   assert(ticket && ticket->prepare(*delivery,{&mark,1}));
   assert(!group.publish_retirement(*ticket)); // adapter still leased
+  assert(ticket->status()==Status::Pending);
   s.g=nullptr;
   s.lease={};
+  if (evidence) {
+    // A successor order remains live while the old reservation is settled.
+    Ticket live{};
+    assert(f.depth(*fresh,{12,1,122,123},124,124,live)==Step::Reserved);
+    assert(f.submit(*fresh,live,2,125)==Step::Submitted && f.accept(*fresh,2,126)==Outcome::Applied);
+    assert(!group.publish_retirement(*ticket) && !group.evidence_lost());
+    assert(ticket->status()==Status::Deferred && !evidence->receipts && !evidence->retires);
+    auto stale=group.capture_retirement(7);
+    assert(stale && stale->prepare(*delivery,{&mark,1}));
+    assert(!group.publish_retirement(*stale) && stale->status()==Status::Deferred);
+    assert(group.retained()==2);
+    assert(owner.exposure(10)->held==5 && owner.exposure(10)->filled==3);
+    evidence->room=true;
+    evidence->fault=fault;
+    const bool retry=fault==RetirementCase::Retry;
+    const auto expected=retry ? Status::Published : Status::EvidenceLost;
+    assert(group.publish_retirement(*ticket)==retry && group.evidence_lost()!=retry);
+    assert(ticket->status()==expected && group.retained()==1);
+    assert(owner.exposure(10)->held==4 && !owner.exposure(10)->filled);
+    assert(owner.exposure(10)->available==89694-408 && owner.position(10,7,99)==3);
+    assert(!group.publish_retirement(*ticket) && !group.capture_retirement(7));
+    assert(ticket->status()==expected);
+    assert(!group.publish_retirement(*stale) && stale->status()==Status::Pending);
+    assert(evidence->receipts==1 && evidence->retires==U(fault!=RetirementCase::Receipt));
+    const auto changed=fresh->amend({live,901,1,3,99,Id("000002")},127);
+    if (retry) {
+      assert(changed==R::Requested);
+      return;
+    }
+    assert(changed==R::Refused);
+    assert(fresh->cancel(live,990,128)==Step::CancelRequested);
+    assert(f.fill(*fresh,2,102,1,129)==Outcome::Applied);
+    assert(owner.exposure(10)->held==3 && owner.position(10,7,99)==4);
+    return;
+  }
   assert(group.publish_retirement(*ticket) && !group.publish_retirement(*ticket));
+  assert(ticket->status()==Status::Published);
   assert(group.retained()==1 && !owner.exposure(10)->held && !owner.exposure(10)->filled);
   assert(owner.exposure(10)->available==89694 && owner.position(10,7,99)==3);
   assert(delivery->projection()->cut->accounts.front().cash.working_lots==1);
@@ -417,6 +478,10 @@ int main() {
   corrected_terminal(dir/"corrected-terminal");
   reduced(dir/"reduced");
   settled_reduction(dir/"settled");
+  settled_reduction(dir/"rejected-retire",RetirementCase::Retire);
+  settled_reduction(dir/"rejected-receipt",RetirementCase::Receipt);
+  settled_reduction(dir/"failed-writer",RetirementCase::Writer);
+  settled_reduction(dir/"retry-after-pressure",RetirementCase::Retry);
   uncertainty(dir/"lost",false);
   uncertainty(dir/"late",true);
   conflicts(dir/"conflicts");
