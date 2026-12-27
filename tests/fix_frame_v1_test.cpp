@@ -99,6 +99,10 @@ void groups() {
   assert(v.valid() && v.get(35)=="W" && v.get(268)=="2" && v.count(269)==2 &&
          v.count(270)==2 && v.count(271)==2 && v.get(270).empty());
   assert(v.at(9).tag==269 && v.at(10).value=="24.5" && v.at(13).value=="24.75");
+  assert(v.first_index(268)==8 && v.first_index(269)==9 && v.first_index(270)==10 &&
+         v.first_index(9999)==v.size());
+  const View invalid("invalid");
+  assert(invalid.first_index(268)==invalid.size());
   const auto extended=packet("35=W|268=1|269=0|270=1|271=2|9001=3|");
   const View single(extended);
   assert(single.valid() && single.count(268)==1 && single.get(268)=="1" &&

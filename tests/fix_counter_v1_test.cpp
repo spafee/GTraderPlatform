@@ -154,7 +154,30 @@ void bad_acknowledgement(const Path& path,Text bytes) {
 }
 }
 
+void depth_groups() {
+  const auto b=binding();
+  for (bool reverse:{false,true}) {
+    FixProtocol protocol;
+    const auto login=inbound("A","1",{{98,"0"},{108,"30"}});
+    assert(protocol.login(b,{login.view(),utc,1,1,30,9001,9002}) && protocol.subscription(b,true));
+    auto frame=reverse ?
+      inbound("W","2",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},{9003,"extra"},
+          {268,"2"},{269,"1"},{270,"24.75"},{271,"4"},{269,"0"},{270,"24.5"},{271,"2"},{9004,"end"}}) :
+      inbound("W","2",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},{9003,"extra"},
+          {268,"2"},{269,"0"},{270,"24.5"},{271,"2"},{269,"1"},{270,"24.75"},{271,"4"},{9004,"end"}});
+    const auto book=protocol.decode(b,FixProtocol::Depth{frame.view()});
+    assert(book && book->bid==24.5 && book->ask==24.75 && book->bid_lots==2 && book->ask_lots==4);
+    const auto single=inbound("W","3",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},
+        {268,"1"},{269,"0"},{270,"24.5"},{271,"2"}});
+    assert(!protocol.decode(b,FixProtocol::Depth{single.view()}));
+    const auto crossed=inbound("W","4",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},
+        {268,"2"},{269,"0"},{270,"25"},{271,"2"},{269,"1"},{270,"24.75"},{271,"4"}});
+    assert(!protocol.decode(b,FixProtocol::Depth{crossed.view()}));
+  }
+}
+
 int main() {
+  depth_groups();
   char dir[]="/tmp/fix-counter-XXXXXX";
   assert(mkdtemp(dir));
   const Path root(dir);

@@ -186,6 +186,14 @@ public:
   bool valid() const { return size_!=0; }
   std::size_t size() const { return size_; }
   Field at(std::size_t i) const { return i<size_ ? Field{fields_[i].tag,value_at(i)} : Field{}; }
+  // Return the first field position, or size() for an invalid/missing tag.
+  // Low tags are indexed during validation; repeated group tags use wire order.
+  std::size_t first_index(unsigned tag) const {
+    if (!valid()) return size_;
+    if (tag<first_.size()) return first_[tag] ? first_[tag]-1 : size_;
+    for (std::size_t i=0;i<size_;++i) if (fields_[i].tag==tag) return i;
+    return size_;
+  }
   std::size_t count(unsigned tag) const {
     if (tag<first_.size()) return valid() && first_[tag];
     std::size_t n{};
