@@ -2,8 +2,10 @@
 // Output is provisional until the final record AND a successful exit.
 #include "recovery_v2.hpp"
 
+#include <string_view>
+
 namespace {
-void observe(U term,const R::Projection& projection,D::Status status) {
+void observe(U term,const R::Projection& projection,D::Status status,bool extended) {
   const auto& h=*projection.cut;
   const auto& s=h.origin.cut.scope;
   require(status==D::Status::Confirmed || status==D::Status::Unknown ||
@@ -25,9 +27,13 @@ void observe(U term,const R::Projection& projection,D::Status status) {
     // Funding belongs to this segment's cut. It is not a daily tariff schedule.
     const auto& currency=a.terms.currency;
     require(currency.valid() && a.terms.group==s,"funding scope");
+    // The existing manager persists and compares every detail field.
+    require(extended || (currency.code=="USD" && currency.minor_units==2),"legacy currency");
     auto put=start("funds",a.terms.account);
-    put("currency",currency.code); put("currency_id",currency.id);
-    put("currency_revision",currency.revision); put("minor_units",U(currency.minor_units));
+    if (extended) {
+      put("currency",currency.code); put("currency_id",currency.id);
+      put("currency_revision",currency.revision); put("minor_units",U(currency.minor_units));
+    }
     put("opening",a.terms.opening_balance); put("margin_rate",a.terms.margin_per_lot);
     put("fee_rate",a.terms.fee_per_lot); put("balance",a.cash.balance);
     put("available",a.cash.available); put("used_margin",a.cash.used_margin);
@@ -42,14 +48,18 @@ void observe(U term,const R::Projection& projection,D::Status status) {
   for (const auto& o:h.orders) {
     auto put=start("order",o.account);
     put("venue",o.venue); put("instrument",o.instrument); put("order",o.order);
-    put("intent",o.intent); put("sent",o.balance.sent); put("accepted",o.balance.accepted);
+    if (extended) {
+      put("intent",o.intent); put("sent",o.balance.sent); put("accepted",o.balance.accepted);
+    }
     put("internal",o.balance.internal); put("external",o.balance.external);
     put("reserved",o.balance.reserved); put("withdrawn",o.balance.withdrawn);
     put("rejected",o.balance.rejected); put("cancelled",o.balance.cancelled); end();
   }
   for (const auto& a:projection.amounts) {
     auto put=start("cost",a.account); put("order",a.order);
-    put("currency_id",a.currency);
+    if (extended) {
+      put("currency_id",a.currency);
+    }
     put("notional",a.notional_minor); put("fee",a.commission_minor); put("used_margin",a.used_margin_minor);
     put("frozen_margin",a.frozen_margin_minor); put("frozen_fees",a.frozen_commission_minor); end();
   }
@@ -60,14 +70,18 @@ void observe(U term,const R::Projection& projection,D::Status status) {
     put("side",x.side==contracts::Side::Buy?"buy":"sell");
     put("order",x.order_id); put("venue",x.venue_id); put("instrument",x.instrument_id);
     put("session",x.venue_session_id); put("execution",x.execution_id);
-    put("original_producer",x.envelope.producer_id); put("original_partition",x.envelope.partition_key);
-    put("original_epoch",l.source_epoch); put("original_event",x.envelope.event_id);
+    if (extended) {
+      put("original_producer",x.envelope.producer_id); put("original_partition",x.envelope.partition_key);
+      put("original_epoch",l.source_epoch); put("original_event",x.envelope.event_id);
+    }
     put("original",x.quantity_lots); put("original_ticks",x.price_ticks);
     put("lots",l.effective_lots); if(l.effective_price_ticks) put("ticks",*l.effective_price_ticks);
     if(l.correction) {
-      put("change",l.correction->kind==execution::CorrectionKindV2::Reverse?"reverse":"replace");
-      put("change_partition",l.correction->source_key.partition_key);
-      put("change_event",l.correction->source_key.event_id);
+      if (extended) {
+        put("change",l.correction->kind==execution::CorrectionKindV2::Reverse?"reverse":"replace");
+        put("change_partition",l.correction->source_key.partition_key);
+        put("change_event",l.correction->source_key.event_id);
+      }
       put("correction",l.correction->correction_id); put("producer",l.correction->producer_id);
       put("epoch",l.correction->source_epoch); put("source_sequence",l.correction->producer_sequence);
       put("prior",l.correction->predecessor_revision); put("change_revision",l.correction->revision);
@@ -80,8 +94,10 @@ void observe(U term,const R::Projection& projection,D::Status status) {
       const auto& p=f.plan;
       const U k=U(f.kind);require(k && k<std::size(names),"kind");
       auto put=start(names[k],p.account_id);
-      put("producer",r.cut.scope.producer_id); put("source_partition",r.cut.scope.partition_key);
-      put("epoch",r.cut.scope.epoch); put("intent",p.intent_id);
+      if (extended) {
+        put("producer",r.cut.scope.producer_id); put("source_partition",r.cut.scope.partition_key);
+        put("epoch",r.cut.scope.epoch); put("intent",p.intent_id);
+      }
       put("book",r.cut.scope.book_id); put("venue",p.venue_id); put("instrument",p.instrument_id);
       put("order",p.order_id); put("order_revision",p.order_revision); put("session",p.expected_venue_session_id);
       put("event",f.event_id); put("source_sequence",f.source_sequence); put("order_lots",p.lots);
@@ -95,9 +111,11 @@ void observe(U term,const R::Projection& projection,D::Status status) {
 }
 
 int main(int argc,char** argv) try {
-  require(argc==3,"expected run and scenario");
+  const bool extended=argc==4 && std::string_view(argv[3])=="--extended";
+  require(argc==3 || extended,"expected run and scenario [--extended]");
   const auto s=Scenario::parse(argv[2]);
-  const auto report=RecoveryV2::inspect(argv[1],RecoveryV2::control(argv[1]),s,observe);
+  const auto report=RecoveryV2::inspect(argv[1],RecoveryV2::control(argv[1]),s,
+      [extended](U term,const R::Projection& p,D::Status status){observe(term,p,status,extended);});
   require(!report.submits && report.lookups==report.segments &&
           report.confirmed+report.unknown+report.conflicts==report.segments &&
           (report.frozen || report.confirmed==report.segments),"lookup only");

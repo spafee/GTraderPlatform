@@ -84,9 +84,9 @@ def exercise(reader, simulator, scenario, root):
     run = root / "run"
     subprocess.run([simulator, "--run", run, scenario], check=True, timeout=20)
 
-    def inspect(rejected=False):
+    def inspect(*args, rejected=False):
         before = inventory(root)
-        result = subprocess.run([reader, run, scenario], capture_output=True, text=True, timeout=10)
+        result = subprocess.run([reader, run, scenario, *args], capture_output=True, text=True, timeout=10)
         assert inventory(root) == before, "inspection modified evidence"
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         if rejected:
@@ -97,14 +97,37 @@ def exercise(reader, simulator, scenario, root):
         assert end["kind"] == "end" and all(r["kind"] != "end" for r in rows)
         return rows, end
 
-    original = inspect()
+    # Existing consumers compare full JSON objects except receipt. Even a new
+    # field on one kind would invalidate the old run during receipt lookup.
+    def paired():
+        legacy, end = inspect()
+        rows, extended_end = inspect("--extended")
+        assert end == extended_end and len(legacy) == len(rows) == 2060
+        for old, row in zip(legacy, rows):
+            kind = row["kind"]
+            extra = {
+                "funds": {"currency", "currency_id", "currency_revision", "minor_units"},
+                "position": set(),
+                "order": {"intent", "sent", "accepted"},
+                "cost": {"currency_id"},
+                "effective": {"original_producer", "original_partition", "original_epoch", "original_event"},
+            }.get(kind, {"producer", "source_partition", "epoch", "intent"})
+            if kind == "effective" and "correction" in row:
+                extra.update(("change", "change_partition", "change_event"))
+            assert row.keys() - old.keys() == extra, kind
+            assert old == {k: v for k, v in row.items() if k not in extra}, kind
+        return rows, end
+
+    bad = subprocess.run([reader, run, scenario, "--unknown"], capture_output=True, timeout=10)
+    assert bad.returncode != 0 and not bad.stdout
+    original = paired()
     verify(*original)
     # Rotating telemetry is not an authoritative execution history.
     (run / "telemetry").rename(root / "telemetry")
-    assert inspect() == original
+    assert paired() == original
 
     def check_frozen(state):
-        rows, end = inspect()
+        rows, end = paired()
         assert (end["confirmed"], end["frozen"], end["unsettled_lots"]) == ("3", "1", "160")
         assert end["frozen_lots"] == "0"  # No live working lots in this fixture.
         assert end["unknown" if state == "unknown" else "conflicts"] == "1"
@@ -114,7 +137,7 @@ def exercise(reader, simulator, scenario, root):
     saved = receipt.rename(root / "saved")
     check_frozen("unknown")
     saved.rename(receipt)
-    assert inspect() == original
+    assert paired() == original
     data = receipt.read_bytes()
     receipt.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     check_frozen("conflict")
@@ -122,13 +145,14 @@ def exercise(reader, simulator, scenario, root):
     # Confirmed segments alone cannot prove a complete run.
     closed = root / "run.control/closed"
     closed.rename(saved)
-    _, end = inspect()
+    _, end = paired()
     assert (end["confirmed"], end["frozen"]) == ("4", "1")
     saved.rename(closed)
     # The first three segments may have been streamed before the tail fails.
     tail = root / "run.control/4.owner"
     tail.write_bytes(tail.read_bytes()[:-1])
     inspect(rejected=True)
+    inspect("--extended", rejected=True)
 
 
 if __name__ == "__main__":
