@@ -118,6 +118,9 @@ struct Segment {
     const auto& p=config.partitions[binding];
     auto& lane=*lanes[binding];
     if (lane.count==p.order_capacity) return false;
+#ifdef MANAGER_PENDING_ORDER_FIXTURE
+    if (permit.term==1 && lane.count) return false; // Exactly one order on the first day.
+#endif
     runtime::HotPathIoScopeV1 hot;
     if (terms) {
       const auto& f=terms->tariff;
@@ -139,6 +142,14 @@ struct Segment {
             live.submit(handle,t+4,submit)==B::Submitted,"simulation admission");
     require(lane.venue.try_command(*lane.channel,permit.term,p.scope,submit,
             {t+1,t+2,t+3,p.strategy.max_age_ns},t+4)==CounterDispatchV1::Applied,"venue admission");
+#ifdef MANAGER_PENDING_ORDER_FIXTURE
+    // The private counter accepted the order. Leave it open without
+    // fabricating a fill or advancing the owner's completed trade count.
+    if (permit.term==1) {
+      ++lane.count;
+      return false;
+    }
+#endif
     const auto& plan=submit.plan;
     MemoryRouteFactV1 trade{0,MemoryRouteKindV1::Fill,plan,seq,seq+1,plan.order_id,plan.order_id,0,1,ticks};
     require(lane.venue.try_report(p.scope,trade)==CounterDispatchV1::Applied &&
@@ -280,7 +291,11 @@ public:
       if (stress_) { result.timing=timing_; timing_={}; }
       if (active_->terms) {
         result.version=active_->terms->tariff.version;
-        result.available=live_->exposure(active_->terms->tariff.account).value().available;
+        const auto risk=live_->exposure(active_->terms->tariff.account).value();
+#ifdef MANAGER_PENDING_ORDER_FIXTURE
+        require(risk.held==1 && risk.filled==fills_,"pending old order lost");
+#endif
+        result.available=risk.available;
       }
     });
     return result;
