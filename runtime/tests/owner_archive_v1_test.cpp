@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include <gtrader/runtime/owner_archive_v1.hpp>
+#include <gtrader/runtime/detail/message_byte_order_v1.hpp>
 
 #include <cassert>
 #include <cstdlib>
@@ -53,6 +54,129 @@ struct Gate {
   }
 };
 
+void confirmed_ranges(const Path& source,const ReplaySealV1& seal) {
+  const Path path=source.string()+".growing",old=source.string()+".old";
+  constexpr U size=owner_frame_header_and_trailer_v1+8*Codec::width;
+  std::string bytes(seal.file.length,'\0');
+  assert(std::ifstream(source,std::ios::binary).read(bytes.data(),bytes.size()));
+  assert(std::ofstream(path,std::ios::binary).write(bytes.data(),64*size));
+  ArchiveDiagnosticV1 report;
+  JournalCrc32V1 crc;
+  VerifiedFileCutV1 prefix{};
+  U seen=0;
+  std::function<bool(U)> stage;
+  const auto scan=[&](U after,U end,U limit=129) {
+    const auto before=prefix;
+    const auto prior=crc.value();
+    seen=0;
+    const bool ok=scan_confirmed_ordinal_range_v1<U,U>(path,scenario,Codec{},limit,after,end,
+        [&](const auto& row) {
+          assert(row.ordinal==after+(++seen) && row.expected==row.ordinal);
+          return !stage || stage(row.ordinal);
+        },report,crc,prefix);
+    if (!ok) assert(prefix==before && crc.value()==prior);
+    return ok;
+  };
+  assert(!scan(0,0) && !scan(0,65) && report.first.ordinal==65 && report.missing);
+  assert(!scan(0,UINT64_MAX,UINT64_MAX) && !seen);
+  prefix.inode=1;
+  assert(!scan(0,64) && !seen);
+  prefix={};
+  {
+    HotPathIoScopeV1 hot;
+    assert(!scan(0,64) && !seen);
+  }
+  // A complete next batch and a torn tail may arrive while staging this one.
+  stage=[&](U n) {
+    if (n==1) {
+      std::ofstream append(path,std::ios::app|std::ios::binary);
+      assert(append.write(bytes.data()+64*size,65*size).put('x'));
+    }
+    return true;
+  };
+  assert(scan(0,64) && seen==64 && !report.first && !report.confirmed_through);
+  const auto first=verified_file_cut_v1(path,{64*size,{}}).value();
+  assert(prefix==first && prefix.file_size==129*size+1 && crc.value()==first.crc32);
+  stage={};
+  assert(!scan(63,129) && !scan(65,129) && !scan(64,129,128) && !seen);
+  for (auto field:{&prefix.device,&prefix.inode,&prefix.length,&prefix.crc32,&prefix.file_size}) {
+    ++*field;
+    assert(!scan(64,129) && !seen);
+    prefix=first;
+  }
+  const auto saved=crc;
+  crc={};
+  assert(!scan(64,129) && !seen);
+  crc=saved;
+
+  // Corrupt the join frame or the last frame of a multi-batch scan.
+  for (U n:{64,129}) {
+    const auto pos=n*size-1;
+    auto write=[&](char v) {
+      std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+      assert(file.seekp(pos).put(v));
+    };
+    write('x');
+    assert(!scan(64,129) && report.first.field=="frame" && report.first.ordinal==n);
+    write(bytes[pos]);
+  }
+  // Change a word in frame 65 and recompute its checksum. The framing alone
+  // must not permit a clock regression across the interval boundary.
+  const auto change=[&](U index,U value) {
+    auto frame=bytes.substr(64*size,size);
+    auto raw=std::span{reinterpret_cast<std::uint8_t*>(frame.data()),size};
+    auto word=raw.subspan(10+8*index,8);
+    detail::put_be(word,value);
+    auto trailer=raw.last(8);
+    detail::put_be(trailer,journal_crc32_v1(raw.first(size-8)));
+    std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+    assert(file.seekp(64*size).write(frame.data(),frame.size()));
+  };
+  change(22,131);
+  assert(!scan(64,129) && !seen && report.first.ordinal==65 && report.first.field=="owner_ns");
+  change(16,9);
+  assert(!scan(64,129) && !seen && report.first.field=="identity");
+  change(20,66);
+  assert(!scan(64,129) && !seen && report.first.field=="ordinal");
+  change(23,0);
+  assert(!scan(64,129) && !seen && report.first.field=="payload");
+  change(22,132);
+  stage=[](U n) {return n!=128;};
+  assert(!scan(64,129) && seen==64 && report.first.field=="transition");
+  stage=[](U)->bool {throw 1;};
+  assert(!scan(64,129) && seen==1);
+
+  // Even after the last callback, reject a different inode at the same path.
+  stage=[&](U n) {
+    if (n==129) {
+      std::filesystem::rename(path,old);
+      assert(std::filesystem::copy_file(old,path));
+    }
+    return true;
+  };
+  assert(!scan(64,129) && seen==65);
+  stage={};
+  assert(!scan(64,129) && !seen);
+  std::filesystem::remove(path);
+  std::filesystem::create_symlink(old,path);
+  assert(!scan(64,129) && !seen);
+  std::filesystem::rename(old,path);
+  stage=[&](U n) {
+    if (n==129) std::filesystem::resize_file(path,129*size-1);
+    return true;
+  };
+  assert(!scan(64,129) && seen==65);
+  assert(!scan(64,129) && !seen);
+  {
+    std::ofstream append(path,std::ios::app|std::ios::binary);
+    assert(append.put(bytes.back()).put('x'));
+  }
+  stage={};
+  assert(scan(64,129) && seen==65 && !report.first && !report.missing);
+  assert(prefix.length==seal.file.length && prefix.file_size==prefix.length+1 &&
+         prefix.crc32==seal.file.crc32 && crc.value()==seal.file.crc32);
+}
+
 void exercise(const Path& path,bool overflow) {
   Recorder recorder(scenario.scope,128);
   Gate gate;
@@ -94,6 +218,7 @@ void exercise(const Path& path,bool overflow) {
   const auto load=[&](ReplaySealV1 proof) {
     return load_owner_archive_v1<U,U>(path,proof.manifest,proof,Codec{});
   };
+  confirmed_ranges(path,seal);
   auto rows=load(seal);
   assert(rows && rows->size()==129);
   U seen=0;
@@ -189,6 +314,48 @@ void interrupted(const Path& dir) {
                                    fault==Time ? "owner_ns" : "producer_sequence"));
     }
   }
+}
+
+// Both forms must produce identical frames. A bad direct encoding is
+// rejected before the next batch can be committed, even if it decodes.
+void reusable_payload(const Path& dir) {
+  struct Direct:Codec {
+    const U* storage{};
+    U calls{},corrupt{};
+    void encode_into(std::span<U,width> out,U lots,U filled) {
+      if (!calls) storage=out.data();
+      assert(storage==out.data());
+      out[0]=lots;
+      out[1]=filled+(++calls==corrupt);
+    }
+  };
+  const auto save=[&](const Path& file,auto& codec,bool valid) {
+    Recorder recorder(scenario.scope,65);
+    for (U i=1;i<=65;++i) assert(publish(recorder,i,100+i));
+    std::atomic<bool> stopped{true};
+    ArchiveDiagnosticV1 report;
+    ArchiveResultV1 result;
+    std::thread worker([&] {
+      result=archive_owner_v1(file,scenario,recorder,stopped,codec,{},report,
+                              nullptr,ArchiveBatchV1::Standard);
+    });
+    worker.join();
+    if (!valid) {
+      assert(!result.seal && report.confirmed_through==64 &&
+             report.first.ordinal==65 && report.first.field=="payload");
+      return std::string{};
+    }
+    assert(result.seal && report.confirmed_through==65);
+    std::string bytes(result.seal->file.length,'\0');
+    assert(std::ifstream(file,std::ios::binary).read(bytes.data(),bytes.size()));
+    return bytes;
+  };
+  Codec original;
+  Direct direct,wrong;
+  assert(save(dir/"original",original,true)==save(dir/"direct",direct,true));
+  assert(direct.calls==65);
+  wrong.corrupt=65;
+  save(dir/"wrong-direct",wrong,false);
 }
 
 // A duplicate of row one in the next batch is legal in the general
@@ -340,6 +507,7 @@ int main() {
   const Path dir{tmp};
   exercise(dir/"good",false);
   exercise(dir/"full",true);
+  reusable_payload(dir);
   interrupted(dir);
   strict_stream(dir/"wrong-id");
   rejected_scope_preserves_queue(dir/"retry");

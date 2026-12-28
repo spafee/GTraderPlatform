@@ -16,9 +16,8 @@ class CounterSnapshotV1 final {
   struct Image {
     Path path;
     C::Receipt receipt;
-    Seal local;
+    File prefix;
     Crc cumulative;
-    U device{},inode{};
   };
   Path source_,directory_;
   runtime::ReplayManifestV1 manifest_;
@@ -27,54 +26,60 @@ class CounterSnapshotV1 final {
   U peak_orders_{},peak_entries_{};
   runtime::CheckpointServiceV1 service_;
 
-  // Copy only confirmed whole frames. A growing file may change length.
-  // The accumulated bytes must later agree with the sealed source CRC.
-  bool copy(const Image* previous,U end,const Path& path,Image& out) {
-    const U start=previous ? previous->receipt.ordinal : 0;
-    if (start>=end || end>budget_.records || end>INT64_MAX/stride) return false;
+  // Only the final, independently sealed suffix is copied to another file.
+  bool copy_tail(const Image& previous,const Seal& seal,const Path& path,File& out) const {
+    const U start=previous.receipt.ordinal,end=seal.cut.attempted;
+    if (start>=end || end>budget_.records || previous.prefix.length!=start*stride ||
+        previous.prefix.device!=seal.file.device || previous.prefix.inode!=seal.file.inode ||
+        path.native().find('\0')!=std::string::npos) return false;
     C::Descriptor input{::open(source_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY)};
-    struct stat st{};
-    if (input.fd<0 || ::fstat(input.fd,&st) || !S_ISREG(st.st_mode) ||
-        st.st_size<0 || U(st.st_size)<end*stride) return false;
-    out.device=st.st_dev;
-    out.inode=st.st_ino;
-    if (previous) {
-      if (previous->device!=out.device || previous->inode!=out.inode) return false;
-      out.cumulative=previous->cumulative;
-    }
+    if (!input.matches(seal.file)) return false;
     C::Descriptor output{::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600)};
     if (output.fd<0) return false;
-    Crc part;
+    Crc part,cumulative=previous.cumulative;
     std::array<std::uint8_t,65536> bytes;
     for (U i=start*stride;i<end*stride;) {
       auto buf=std::span{bytes}.first(std::min<U>(bytes.size(),end*stride-i));
       if (!runtime::journal_read_exact_v1(input.fd,i,buf.data(),buf.size()) ||
           !runtime::journal_write_exact_v1(output.fd,buf.data(),buf.size())) return false;
       part.update(buf);
-      out.cumulative.update(buf);
+      cumulative.update(buf);
       i+=buf.size();
     }
-    if (::fsync(output.fd)) return false;
+    if (cumulative.value()!=seal.file.crc32 || !input.matches(seal.file) || ::fsync(output.fd)) return false;
     const auto file=runtime::verified_file_cut_v1(path);
+    struct stat named{};
+    if (::lstat(source_.c_str(),&named) || !S_ISREG(named.st_mode) || named.st_size<0 ||
+        U(named.st_dev)!=seal.file.device || U(named.st_ino)!=seal.file.inode ||
+        U(named.st_size)!=seal.file.file_size || !input.matches(seal.file)) return false;
     if (!file || !output.matches(*file) || file->length!=(end-start)*stride ||
         file->crc32!=part.value() || ::close(std::exchange(output.fd,-1))) return false;
-    out.local={manifest_,{manifest_.scope,end,0},*file};
+    out=*file;
     return true;
   }
   bool advance(U after,U end) {
+    if (after>=end || end>budget_.records || end>INT64_MAX/stride ||
+        (images_.empty()?0:images_.back().receipt.ordinal)!=after) return false;
     Image next;
-    const auto prefix=directory_/("prefix-"+std::to_string(end));
-    const auto* old=images_.empty()?nullptr:&images_.back();
-    if ((old?old->receipt.ordinal:0)!=after || !copy(old,end,prefix,next)) return false;
     CounterReplayV1::State state;
     File unused{};
-    if (old && !C::load(old->path,old->receipt,old->local,budget_,state,unused)) return false;
-    auto part=C::replay(prefix,manifest_,next.local,budget_,after,end,std::move(state),after);
-    if (!part.complete || !std::filesystem::remove(prefix)) return false;
+    if (!images_.empty()) {
+      const auto& old=images_.back();
+      if (!C::load(old.path,old.receipt,{manifest_,after,old.prefix},budget_,state,unused)) return false;
+      next.prefix=old.prefix;
+      next.cumulative=old.cumulative;
+    }
+    auto part=C::apply(manifest_,budget_,after,end,std::move(state),nullptr,
+        [&](auto stage,auto& diagnostic) {
+          return runtime::scan_confirmed_ordinal_range_v1<CounterEventV1,CounterViewV1>(
+              source_,manifest_,CounterCodecV1{},budget_.records,after,end,stage,diagnostic,
+              next.cumulative,next.prefix);
+        });
+    if (!part.complete) return false;
     peak_orders_=std::max(peak_orders_,part.peak_orders);
     peak_entries_=std::max(peak_entries_,part.peak_entries);
     next.path=directory_/("image-"+std::to_string(end));
-    if (!C::save(next.path,next.local,end,part.state,budget_,next.receipt,{})) return false;
+    if (!C::save(next.path,{manifest_,end,next.prefix},end,part.state,budget_,next.receipt,{})) return false;
     images_.push_back(std::move(next));
     if (images_.size()>2) {
       if (!std::filesystem::remove(images_.front().path)) return false;
@@ -102,19 +107,23 @@ public:
         sealed.manifest!=manifest_ || !manifest_.valid() || manifest_.experiment ||
         sealed.cut.scope!=manifest_.scope || sealed.cut.first_loss ||
         sealed.cut.attempted>INT64_MAX/stride || sealed.file.length!=stride*sealed.cut.attempted ||
-        sealed.file.file_size!=sealed.file.length) return {};
+        sealed.file.file_size!=sealed.file.length || images_.empty()) return {};
+    // A damaged image may be skipped, but the source may never rewind,
+    // even to an otherwise valid earlier file size on the same inode.
+    const auto& newest=images_.back();
+    if (newest.receipt.ordinal>sealed.cut.attempted ||
+        newest.prefix.file_size>sealed.file.file_size ||
+        newest.prefix.device!=sealed.file.device || newest.prefix.inode!=sealed.file.inode) return {};
     for (auto i=images_.rbegin();i!=images_.rend();++i) {
       const U n=i->receipt.ordinal;
       if (n>=sealed.cut.attempted) continue;
       CounterReplayV1::State state;
       File unused{};
-      if (!C::load(i->path,i->receipt,i->local,budget_,state,unused)) continue;
-      Image delta;
+      if (!C::load(i->path,i->receipt,{manifest_,n,i->prefix},budget_,state,unused)) continue;
+      File suffix;
       C::Receipt receipt;
-      if (!copy(&*i,sealed.cut.attempted,tail,delta) ||
-          delta.device!=sealed.file.device || delta.inode!=sealed.file.inode ||
-          delta.cumulative.value()!=sealed.file.crc32 ||
-          !C::save(image,sealed,n,state,budget_,receipt,delta.local.file)) return {};
+      if (!copy_tail(*i,sealed,tail,suffix) ||
+          !C::save(image,sealed,n,state,budget_,receipt,suffix)) return {};
       return receipt;
     }
     return {};
