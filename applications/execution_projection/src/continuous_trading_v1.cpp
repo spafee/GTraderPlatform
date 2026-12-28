@@ -409,16 +409,20 @@ std::optional<Session::Status> Session::status(U binding) const {
 std::optional<Session::Exposure> Session::exposure(U account) const {
   if (!active().on_owner()) return {};
   const auto index=active().accounts_.find({account});
-  if (!index) return {};
-  const auto& a=capital_[*index];
+  return index ? exposure_at(*index) : std::nullopt;
+}
+
+std::optional<Session::Exposure> Session::exposure_at(U index) const {
+  if (index>=capital_.size()) return {};
+  const auto& a=capital_[index];
   if (live_.back().daily) {
     // Bounded by the configured number of live segments. Never apply
     // today's fee or margin retroactively to an older reservation or fill.
     Exposure x{};
     for (const auto& s:live_) {
       if (!s.daily) return {};
-      const auto& r=s.daily->accounts[*index].risk;
-      if (r.held!=s.group->reserved_[*index] || !add(x.held,r.held) || !add(x.filled,r.filled) ||
+      const auto& r=s.daily->accounts[index].risk;
+      if (r.held!=s.group->reserved_[index] || !add(x.held,r.held) || !add(x.filled,r.filled) ||
           !add(x.commission,r.commission) || !add(x.used_margin,r.used_margin) ||
           !add(x.frozen_margin,r.frozen_margin) || !add(x.frozen_fees,r.frozen_fees)) return {};
     }
@@ -429,7 +433,7 @@ std::optional<Session::Exposure> Session::exposure(U account) const {
     return x;
   }
   U held=0;
-  for (const auto& s:live_) if (!add(held,s.group->reserved_[*index])) return {};
+  for (const auto& s:live_) if (!add(held,s.group->reserved_[index])) return {};
   const auto cash=detail::counter_cash({a.base_available,a.terms.margin_per_lot,a.terms.fee_per_lot},
       a.filled,held,detail::PendingFees::ReserveWorking);
   if (!cash) return {};
@@ -456,10 +460,10 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   auto& s=live_.back();
   const auto& p=s.group->history_->config.partitions[binding];
   const auto available=free_slots(s.group->slot_capacity());
-  const auto cash=exposure(p.scope.account_id);
+  const auto account=s.group->lanes_[binding]->account;
+  const auto cash=exposure_at(account);
   if (!available || q.exchange_time_ns<s.permit.valid_from_ns ||
       q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
-  const auto account=s.group->lanes_[binding]->account;
   const auto& terms=capital_[account].terms;
   const auto* rate=s.daily ? &s.daily->instruments[s.group->lanes_[binding]->instrument].tariff : nullptr;
   const auto margin=rate?rate->risk_margin:terms.margin_per_lot;
@@ -498,7 +502,7 @@ Step Session::submit(Handle h,U now,Fact& out) {
   auto* g=find(h.segment);
   if (!safe() || protect() || g!=&active() || now<live_.back().permit.valid_from_ns) return record(Step::Refused);
   const auto lane=g->find_order(h.order);
-  if (!lane || !exposure(g->lanes_[*lane]->cfg.scope.account_id) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
+  if (!lane || !exposure_at(g->lanes_[*lane]->account) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
   return record(g->submit(*lane,now,out));
 }
 

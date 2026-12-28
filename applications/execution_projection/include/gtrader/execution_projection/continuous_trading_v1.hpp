@@ -342,6 +342,8 @@ private:
   bool isolated_{},protecting_{};
   U last_ns_{},last_pending_{},last_active_{},last_oldest_{};
   std::optional<U> free_slots(U limit) const;
+  // Owner-only callers already hold the validated lane account index.
+  std::optional<Exposure> exposure_at(U account_index) const;
   bool protect();
   ContinuousTradingV1()=default;
   ContinuousTradingV1(const ContinuousTradingV1&)=delete;
