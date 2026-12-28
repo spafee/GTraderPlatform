@@ -18,22 +18,26 @@ public:
   void warm_next() const noexcept { sink_->warm_next(); }
   bool lost() const { return lost_ || sink_->failed(); }
   bool writable() const { return !lost_ && sink_->writable(); }
+  bool can_admit(bool replay=false) const {
+    return !lost_ && (replay ? sink_->writable() : sink_->can_admit());
+  }
   bool can_checkpoint(U n) const { return writable() && sink_->can_checkpoint(n); }
   // Non-final rows attest to a receipt or mark, never an intermediate wallet.
   void stage(const CounterEventV1& e) noexcept {
     if (!sink_->append(e,{},0)) lost_=true;
   }
-  void append(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
+  bool append(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
               CounterEventV1& e,U now) noexcept {
     const auto& s=e.scope;
     const auto a=owner.exposure(s.account_id);
     const auto pos=owner.position(s.account_id,s.venue_id,s.instrument_id);
     e.day=day;
     e.published=owner.published(e.segment);
-    if (!a || !pos || !e.published || !sink_->append(e,
+    const bool accepted=a && pos && e.published && sink_->append(e,
         {a->held,a->filled,a->commission,a->used_margin,a->frozen_margin,a->frozen_fees,
-         a->available,*pos,risk.position(Direction::Long),risk.position(Direction::Short)},now))
-      lost_=true;
+         a->available,*pos,risk.position(Direction::Long),risk.position(Direction::Short)},now);
+    if (!accepted) lost_=true;
+    return accepted;
   }
   void bind(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
             const MemoryBusinessGroupV1::Replay::Funding& f,CounterPositionRiskV1::Initial initial,
@@ -219,7 +223,9 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   using Origin=CounterOriginV1;
   std::shared_ptr<CounterCaptureV1> capture_;
   bool bound() const { return !segment_gate_ || segment_gate_->bound; }
-  bool stopped() const { return (account_stop_ && *account_stop_) || (capture_ && !capture_->writable()); }
+  bool stopped(bool replay=false) const {
+    return (account_stop_ && *account_stop_) || (capture_ && !capture_->can_admit(replay));
+  }
   CounterEventV1 event(Action a,U order=0,Origin origin=Origin::Owner) const {
     CounterEventV1 e{};
     e.scope=gateway_.binding().scope;
@@ -234,8 +240,8 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
     e.offset=offset_;
     return e;
   }
-  void emit(CounterEventV1& e,U now) const {
-    if (bound()) capture_->append(*owner_,*positions_,e,now);
+  bool emit(CounterEventV1& e,U now) const {
+    return !capture_ || (bound() && capture_->append(*owner_,*positions_,e,now));
   }
   bool status_id(const Id& id,U order) override {
     return !shared_ids_ || shared_ids_->status(id,order);
@@ -413,8 +419,7 @@ public:
 private:
   bool reconcile(Ticket t,Risk::Finality proof,const TerminalProof* strict) {
     const auto slot=gateway_.tickets_.find({t.order});
-    if (!owns(t) || !slot || gateway_.pending(*slot) || gateway_.applying_ ||
-        (capture_ && !capture_->writable())) return false;
+    if (!owns(t) || !slot || gateway_.pending(*slot) || gateway_.applying_) return false;
     const auto& scope=gateway_.binding().scope;
     auto* o=positions_->lookup(scope,t.segment,t.order);
     const auto& live=gateway_.slots_[*slot];
@@ -431,14 +436,17 @@ private:
           (!o->terminal && o->lots-o->filled>UINT64_MAX-positions_->terminal_lots_)) return false;
     }
     const bool repeated_terminal=strict && o->terminal && o->proof==proof;
+    if (capture_ && !capture_->can_admit(repeated_terminal)) return false;
+    // Final carries the post-confirmation inventory. Only one bucket and
+    // this order's release and proof can change before the owner appends it.
+    auto& bucket=positions_->ledger_->book[std::size_t(o->inventory())];
+    const auto before=bucket;
+    const auto previous=o->proof;
+    const auto released=o->released;
+    const bool was_full=o->was_full;
     if (!positions_->confirm(scope,t.segment,t.order,proof)) return false;
     // Ordinary reconciliation records every observation, even repeats.
-    // A terminal hold is a single authorization against those observations.
     if (repeated_terminal) return true;
-    if (strict && !o->terminal) {
-      positions_->terminal_lots_+=o->lots-o->filled;
-      o->terminal=true;
-    }
     if (capture_) {
       auto e=event(Action::Final,t.order);
       e.finality=proof;
@@ -452,7 +460,18 @@ private:
         e.lots=strict->lots;
         e.ticks=strict->limit_ticks;
       }
-      emit(e,0);
+      if (!emit(e,0)) {
+        bucket=before;
+        o->proof=previous;
+        o->released=released;
+        o->was_full=was_full;
+        return false;
+      }
+    }
+    // Publish retirement authority only once the Final row is accepted.
+    if (strict && !o->terminal) {
+      positions_->terminal_lots_+=o->lots-o->filled;
+      o->terminal=true;
     }
     return true;
   }
@@ -469,7 +488,7 @@ public:
       const auto& next=*c.replacement;
       const auto limit=original->amendment ?
           gateway_.amendments_->terms(original->amendment).limit_ticks :
-          slot.request.command.plan.limit_price_ticks;
+          slot.original_command().plan.limit_price_ticks;
       if (!contracts::within_positive_limit_v1(side_,limit,next.price_ticks)) return Step::Refused;
     }
     if (!positions_->adjust(gateway_.binding().scope,t.segment,t.order,c,true)) {
@@ -588,23 +607,25 @@ public:
         return Step::Isolated;
       }
       unreserved_-=lots_;
-      t=ticket;
       if (capture_) {
-        auto e=event(Action::Reserve,t.order);
+        auto e=event(Action::Reserve,ticket.order);
         e.lots=lots_;
-        emit(e,now);
+        // The owner has a live hold. Keep it for reconciliation without
+        // granting a submission ticket for an unrecorded reservation.
+        if (!emit(e,now)) return Step::Isolated;
       }
+      t=ticket;
     }
     return step;
   }
   // Only local, never transmitted reservations. A repeated withdrawal
   // must not release another hold or generate a second notification.
   Step withdraw_unsent(Ticket t,U now) {
-    if ((capture_ && !capture_->writable()) || !bound() || !owns(t) || gateway_.submitted(t))
-      return Step::Refused;
+    if (!bound() || !owns(t) || gateway_.submitted(t)) return Step::Refused;
     const auto slot=positions_->order_index_.find({t.segment,t.order});
     auto& o=positions_->orders_[*slot];
-    if (o.ack || o.filled || !positions_->change(o,0,o.lots,true)) return Step::Refused;
+    if (o.ack || o.filled || (capture_ && !capture_->can_admit(o.released==o.lots)) ||
+        !positions_->change(o,0,o.lots,true)) return Step::Refused;
     const auto step=owner_->withdraw({t.segment,t.order},now);
     if (step==Step::Withdrawn) {
       if (!positions_->change(o,0,o.lots)) {
@@ -624,11 +645,12 @@ public:
   }
   Step submit(Ticket t,Id reference,U now) {
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready() || !reference ||
-        !owns(t) || stopped() || positions_->frozen() || !gateway_.supports(offset_) ||
+        !owns(t) || positions_->frozen() || !gateway_.supports(offset_) ||
         reference.view().size()>50) return Step::Refused;
     // A replay never binds another client reference or consumes a slot
     // reserved for a later acknowledgement or trade.
     const bool prior=gateway_.submitted(t);
+    if (stopped(prior)) return Step::Refused;
     // Only the fresh-submission path computes this key. Reuse it for
     // both the session claim and the local report index on this turn.
     CounterSessionIdsV1::ReferenceKey id;
@@ -651,7 +673,9 @@ public:
       auto e=event(Action::Submit,t.order);
       e.reference=reference; e.event=command.event_id; e.state=bool(gateway_.amendments_);
       e.lots=command.lots; e.ticks=command.plan.limit_price_ticks;
-      emit(e,now);
+      // The owner has already marked this intent sent. A failed enqueue
+      // cannot be retried or released. Leave other live orders serviceable.
+      if (!emit(e,now)) return Step::Isolated;
     }
     if (!prior && last_number_) *last_number_=number;
     if (!prior && (!shared_ids_ || shared_ids_->submit_key(id,t.order)) &&
@@ -709,18 +733,30 @@ public:
     if (!valid_amend_command(command) ||
         !owner_->authorize_amend({t.segment,t.order},b.scope,live.filled,a.lots,a.limit_ticks,now))
       return AmendResult::Refused;
-    if constexpr (requires { gateway_.protocol_.amend(b,command); }) {
-      if (!gateway_.protocol_.amend(b,command)) return AmendResult::Refused;
+    // The protocol validates and encodes privately. Only publish its
+    // message and consume its sequence after this owner-side commit.
+    auto refused=AmendResult::Refused;
+    const auto commit=[&] {
+      if (capture_) {
+        auto e=event(Action::Amend,t.order);
+        e.request=a.id; e.revision=a.revision; e.reference=a.reference;
+        e.system=live.system; e.server=live.server;
+        e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
+        if (!emit(e,now)) {
+          // Keep the original order live for fills and protective cancels.
+          refused=AmendResult::Frozen;
+          return false;
+        }
+      }
+      if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename))) {
+        refused=freeze_amend();
+        return false;
+      }
+      return true;
+    };
+    if constexpr (requires { gateway_.protocol_.amend_if(b,command,commit); }) {
+      if (!gateway_.protocol_.amend_if(b,command,commit)) return refused;
     } else return AmendResult::Refused;
-    if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename)))
-      return freeze_amend();
-    if (capture_) {
-      auto e=event(Action::Amend,t.order);
-      e.request=a.id; e.revision=a.revision; e.reference=a.reference;
-      e.system=live.system; e.server=live.server;
-      e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
-      emit(e,now);
-    }
     return AmendResult::Requested;
   }
 
@@ -766,8 +802,7 @@ private:
         r.state==AmendState::Accepted && !shared_ids_->new_system(r.native_system,order)))
       return freeze_amend();
     U id{};
-    auto result=book.notice(n,r,slot.accepted,slot.matched(),gateway_.executions_,id);
-    if (result==AmendResult::Frozen) return freeze_amend();
+    const auto result=book.notice(n,r,slot.accepted,slot.matched(),slot.completed,gateway_.executions_,id);
     if (result==AmendResult::Replay) return result;
     if (result==AmendResult::Accepted)
       positions_->lookup(gateway_.binding().scope,segment_,order)->live_lots=slot.lots();
@@ -775,15 +810,19 @@ private:
       gateway_.restrict_new(Restriction::UncertainAction);
       if (account_stop_) *account_stop_=1;
     }
-    if (capture_) {
-      auto e=event(Action::AmendNotice,slot.request.ticket.order,origin);
+    if (capture_ && id) {
+      // A conflicting reply to a known request is evidence of isolation,
+      // never an applied amendment. Keep the normalized terms for audit.
+      const bool conflict=result==AmendResult::Frozen;
+      auto e=event(conflict ? Action::Isolated : Action::AmendNotice,order,origin);
       e.request=id; e.revision=book.request(id)->revision; e.reference=r.reference;
       e.system=r.system; e.server=r.server; e.execution=r.native_system ? r.native_system : r.report_id;
       e.state=U(r.state); e.target=U(r.error);
       e.lots=r.lots; e.ticks=r.limit_ticks; e.cumulative=r.lots ? r.filled : slot.matched();
       emit(e,now);
+      if (conflict) reported_isolation_=true;
     }
-    return result;
+    return result==AmendResult::Frozen ? freeze_amend() : result;
   }
 public:
   Step cancel(Ticket t,U id,U now) {

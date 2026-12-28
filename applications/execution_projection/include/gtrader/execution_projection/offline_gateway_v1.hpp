@@ -27,7 +27,14 @@ inline U next_ticket_issuer() {
 template<class Protocol>
 class OfflineGatewayV1 final:public ICounterGateway {
   struct Slot final:offline::OfflineOrderV1 {
-    Submit request{};
+    // begin() owns the original command for the lifetime of the slot.
+    // Amendments change the accepted terms, never this submission.
+    struct Submission {
+      Ticket ticket{};
+      Id reference;
+      Offset offset{};
+    } request;
+    const Fact& original_command() const { return order_; }
     Order accepted{};
     using OfflineOrderV1::begin;
     using OfflineOrderV1::cancel_id;
@@ -35,9 +42,9 @@ class OfflineGatewayV1 final:public ICounterGateway {
     bool rejected{},completed{};
     unsigned char status_mask{};
     const Id& reference() const { return acknowledged() ? accepted.reference : request.reference; }
-    U lots() const { return acknowledged() ? accepted.lots : request.command.lots; }
+    U lots() const { return acknowledged() ? accepted.lots : order_.lots; }
     Amount limit() const {
-      return acknowledged() ? accepted.limit_ticks : request.command.plan.limit_price_ticks;
+      return acknowledged() ? accepted.limit_ticks : order_.plan.limit_price_ticks;
     }
     std::optional<Order> deferred;
     using OfflineOrderV1::acknowledged;
@@ -253,7 +260,9 @@ public:
     if (stage_!=Stage::Synchronizing || halted_ || querying_ || !grant.exclusive || grant.scope!=binding_.scope ||
         grant.connection!=connection_ || !grant.segment || !grant.first_event) return false;
     if (grant.atomic_amend) {
-      if constexpr (!requires { protocol_.amend(binding_,AmendCommand{}); }) return false;
+      // Immediate-only encoders cannot keep rejected amendments private.
+      if constexpr (!requires { protocol_.amend_if(binding_,AmendCommand{},[]{return true;}); })
+        return false;
       if (!capabilities(binding_.vendor).amend) return false;
       try {
         amendments_=spare_amendments_ ? std::move(spare_amendments_) :
@@ -447,7 +456,7 @@ private:
         !references_.insert(id,used_) ||
         !plans_.insert({f.plan.plan_id},used_) ||
         !reservations_.insert({f.plan.reservation_id},used_)) return fail();
-    slot.request=s;
+    slot.request={s.ticket,s.reference,s.offset};
     ++used_;
     return true;
   }
@@ -471,7 +480,7 @@ public:
     auto& slot=slots_[*index];
     const bool submit=e.kind==MemoryRouteKindV1::Submit;
     if (e.reference!=slot.reference() || (!submit && e.kind!=MemoryRouteKindV1::CancelRequest) ||
-        (submit ? slot.request.command.event_id : slot.cancel_id())!=e.request_id)
+        (submit ? slot.original_command().event_id : slot.cancel_id())!=e.request_id)
       return isolate();
     auto& prior=submit ? slot.submit_error : slot.cancel_error;
     if (prior) return *prior==e ? Outcome::Duplicate : isolate();
@@ -550,14 +559,15 @@ private:
   Outcome post_trade(std::size_t n,const Trade& trade) {
     auto& slot=slots_[n];
     const auto* r=&trade;
-    if (r->side!=slot.request.command.plan.side || r->offset!=slot.request.offset)
+    const auto& original=slot.original_command();
+    if (r->side!=original.plan.side || r->offset!=slot.request.offset)
       return isolate();
     const auto* previous=executions_.find(r->execution.view());
     const auto version=previous ? previous->amendment : amendments_ ? amendments_->version(n) : 0;
     const auto* change=version ? &amendments_->terms(version) : nullptr;
     const auto& reference=change ? change->reference : slot.request.reference;
-    const U total=change ? change->lots : slot.request.command.lots;
-    const auto limit=change ? change->limit_ticks : slot.request.command.plan.limit_price_ticks;
+    const U total=change ? change->lots : original.lots;
+    const auto limit=change ? change->limit_ticks : original.plan.limit_price_ticks;
     if ((version ? amendments_->native_system(version)!=r->native_system : bool(r->native_system)) ||
         (r->reference && reference!=r->reference) ||
         (r->terms && (!r->terms->cumulative || r->terms->original!=total ||

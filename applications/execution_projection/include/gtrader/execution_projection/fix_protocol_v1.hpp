@@ -229,6 +229,10 @@ public:
     });
   }
   bool amend(const Binding& b,const AmendCommand& c) {
+    return amend_if(b,c,[]{return true;});
+  }
+  template<class Commit>
+  bool amend_if(const Binding& b,const AmendCommand& c,Commit commit) {
     const auto& o=c.current;
     if (!valid_amend_command(c) || o.offset!=Offset::Open || o.server ||
         !valid_reference(o.reference) || !valid_reference(c.reference) ||
@@ -240,7 +244,7 @@ public:
              f.add(54,o.side==Side::Buy ? "1" : "2") && f.add(60,now) &&
              fix::add(f,38,c.lots) && f.add(40,"2") && fix::add_price(f,b,c.limit_ticks) &&
              f.add(15,b.reference.currency.code) && f.add(59,"0") && f.add(77,"O");
-    });
+    },commit);
   }
   std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& row) {
     View v(row.bytes);
