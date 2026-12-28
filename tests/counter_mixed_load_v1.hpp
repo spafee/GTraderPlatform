@@ -247,10 +247,17 @@ struct MixedLoad {
       if (id%4==2) {
         using Peer=api::NativeAmendLoadV1<F>;
         api::Amend change{ticket,700000+id,1,lots,99,Fixture::reference(id)};
-        require(g.amend(change,t+4)==api::AmendResult::Requested &&
-                Peer::received(g,change,id,segments*scene.rounds) &&
-                Peer::accept(g,change,id,lane.connection,t+5) &&
-                Peer::fill(g,change,id,lane.connection,t+6),"mixed price change");
+        const auto failure=[&](const char* step,U result) {
+          throw std::runtime_error(std::string("mixed price change step=")+step+
+              " term="+std::to_string(term)+" id="+std::to_string(id)+
+              " route="+std::to_string(k)+" time="+std::to_string(t)+
+              " result="+std::to_string(result));
+        };
+        const auto request=g.amend(change,t+4);
+        if (request!=api::AmendResult::Requested) failure("request",U(request));
+        if (!Peer::received(g,change,id,segments*scene.rounds)) failure("wire",0);
+        if (!Peer::accept(g,change,id,lane.connection,t+5)) failure("accept",0);
+        if (!Peer::fill(g,change,id,lane.connection,t+6)) failure("fill",0);
         ++amended;
         peer.match(p,term,q,ticket.order,t,false);
         return;
