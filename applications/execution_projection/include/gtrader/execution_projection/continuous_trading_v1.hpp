@@ -36,6 +36,9 @@ public:
     U segments,bytes,consumer,max_open_layers;
     // Business rows only. Zero high selects one full segment of headroom.
     U high_rows{},resume_rows{},lead_ns{};
+    // Cold closing history per account and instrument. Existing sessions keep
+    // the 512-day bound; the independent manager simulator opts in explicitly.
+    U history_days{RollingAccountsV1::revision_limit};
   };
   struct Status {
     U day,segment,term,live_segments,active,available_slots,planned_bytes;
