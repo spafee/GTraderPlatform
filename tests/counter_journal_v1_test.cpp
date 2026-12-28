@@ -3,6 +3,8 @@
 #endif
 #include <gtrader/execution_projection/counter_journal_v1.hpp>
 #include <gtrader/runtime/replay_source_v1.hpp>
+#include "counter_failure_diagnostic_v1.hpp"
+#include <sstream>
 #include <cassert>
 #include <cerrno>
 #include <cstdlib>
@@ -38,6 +40,20 @@ void codec() {
   Codec c;
   const auto e=notice('A');
   const auto words=c.encode(e,view);
+  // Shorter IDs must clear unused bytes from every previous row.
+  Codec::Words reused;
+  reused.fill(UINT64_MAX);
+  for (std::size_t n=0;n<=80;++n) {
+    auto changing=e;
+    changing.reference=Id(std::string(n,'R'));
+    changing.system=Id(std::string(80-n,'S'));
+    changing.execution=Id(std::string(n%9,'E'));
+    c.encode_into(reused,changing,view);
+    CounterEventV1 event{};
+    CounterViewV1 state{};
+    assert(reused==c.encode(changing,view));
+    assert(c.decode(reused,event,state) && event==changing && state==view);
+  }
   CounterEventV1 out{};
   CounterViewV1 v{};
   assert(c.decode(words,out,v) && out==e && v==view);
@@ -140,6 +156,7 @@ void slow(const Path& path,bool overflow) {
   error.scope=a.scope;
   error.state=U(gtrader::execution_projection::MemoryRouteKindV1::CancelRequest);
   error.ticks=-37;
+  std::ostringstream description;
   assert(journal.append(a,view,0));
   assert(gate.entered.try_acquire_for(20s));
   assert(!journal.failed() && !journal.progress().confirmed && journal.can_checkpoint(2));
@@ -149,18 +166,42 @@ void slow(const Path& path,bool overflow) {
     assert(journal.append(b,view,123));
     assert(journal.append(error,view,0));
     journal.warm_next();
-    assert(!journal.can_checkpoint(1));
+    assert(!journal.can_checkpoint(1) && !journal.first_miss());
     assert(journal.finish().status==Status::Forbidden);
     if (overflow) {
-      assert(!journal.append(a,view,123) && !journal.append(b,view,124));
+      assert(!journal.append(a,view,123) && !journal.append(error,view,124));
       assert(journal.cut().attempted==5 && journal.cut().first_loss==4);
+      gtrader::test::describe_counter_failure_v1(description,journal);
+      assert(description.str().empty());
+      const auto gap=journal.first_miss();
+      assert(gap && gap->ordinal==4 && gap->segment==a.segment && gap->route==a.route &&
+             gap->order==a.order && gap->action==a.action && gap->origin==a.origin &&
+             gap->confirmed==0 && gap->queued==2);
     }
+  }
+  gtrader::test::describe_counter_failure_v1(description,journal);
+  const auto output=description.str();
+  assert(output.find("native_confirmed=0 native_uncertain=1 native_queued=2")!=std::string::npos);
+  if (overflow) {
+    assert(output.find("native_rejected=2 native_first_loss=4 first_action=11 first_origin=2 "
+                       "first_segment=7 first_route=8 first_order=902 first_seen_confirmed=0 "
+                       "first_seen_queued=2")!=std::string::npos);
+  } else {
+    assert(output.find("native_rejected=0 native_first_loss=0")!=std::string::npos);
+    assert(output.find("first_action=")==std::string::npos);
   }
   gate.resume.release();
   const auto result=journal.finish();
   const auto& d=journal.diagnostic();
   assert(!journal.append(a,view,125) && journal.finish().status==result.status);
   assert(d.confirmed_through==3 && !d.uncertain);
+  const auto missed=journal.first_miss();
+  assert(bool(missed)==overflow);
+  if (missed) {
+    assert(missed->ordinal==4 && missed->action==a.action && missed->queued==2 && !missed->confirmed);
+    std::thread other([&] { assert(!journal.first_miss()); });
+    other.join();
+  }
   const auto progress=journal.progress();
   assert(progress.confirmed==3 && progress.verified==(overflow ? 0U : 3U));
   assert(journal.failed()==overflow && !journal.can_checkpoint(1));
@@ -238,7 +279,7 @@ void write_failure(const Path& path,bool partial) {
   assert(!journal.progress().confirmed && !journal.progress().verified);
   const auto result=journal.finish();
   const auto& d=journal.diagnostic();
-  assert(result.status==Status::Unknown && !result.seal && !d.confirmed_through);
+  assert(result.status==Status::Unknown && !result.seal && !d.confirmed_through && !journal.first_miss());
   assert(d.uncertain && d.uncertain->first==1 && d.uncertain->last==1 && !d.missing);
   assert(f.calls==(partial ? 2U : 1U) && std::filesystem::file_size(path)==(partial ? 9U : 0U));
 }
@@ -251,7 +292,7 @@ void invalid(const Path& path,bool regression) {
   assert(!journal.append(event,view,regression ? 11 : 12));
   assert(!journal.append(notice('B'),view,13));
   auto result=journal.finish();
-  assert(!result.seal && result.status==Status::Invalid);
+  assert(!result.seal && result.status==Status::Invalid && !journal.first_miss());
   auto first=journal.diagnostic().first;
   assert(first.ordinal==2 && first.field==(regression ? "owner_ns" : "payload"));
 }
@@ -332,10 +373,59 @@ void wrong_thread(const Path& path) {
   assert(journal.append(notice('A'),view,12));
   std::thread other([&] { assert(!journal.append(notice('B'),view,13)); });
   other.join();
-  assert(journal.cut().first_loss && journal.cut().attempted==1);
+  assert(journal.cut().first_loss && journal.cut().attempted==1 && !journal.first_miss());
   auto result=journal.finish();
   assert(!result.seal && result.status==Status::Loss);
 }
+// The owner cut, queue depth and writer cursor describe disjoint ranges.
+// Enumerate boundary combinations without relying on filesystem timing.
+void exposure_matrix() {
+  using Worker=AsyncArchiveWorkerV1;
+  using Exposure=ArchiveExposureV1;
+  auto range=[](const std::optional<Exposure::Range>& value,U first,U last) {
+    if (first>last) assert(!value);
+    else assert(value && value->first==first && value->last==last);
+  };
+  for (U attempted=0;attempted<=8;++attempted)
+    for (U loss=0;loss<=attempted+1;++loss)
+      for (U pending=0;pending<=attempted+1;++pending)
+        for (U confirmed=0;confirmed<=attempted+1;++confirmed)
+          for (auto state:{Worker::State::Starting,Worker::State::Running,
+                           Worker::State::Failed,Worker::State::Drained})
+            for (U verified:{U(0),U(1),confirmed}) {
+              const auto sample=Exposure::observe({manifest.scope,attempted,loss},
+                                                   {state,confirmed,verified},pending);
+              const U accepted=loss ? loss-1 : attempted;
+              const bool valid=loss<=attempted && pending<=accepted &&
+                  confirmed<=accepted-pending &&
+                  (state!=Worker::State::Starting || !confirmed) &&
+                  (state==Worker::State::Drained ?
+                    verified==confirmed && confirmed==attempted : verified==0);
+              assert(bool(sample)==valid);
+              if (!sample) continue;
+              assert(sample->confirmed==confirmed && sample->verified==verified);
+              // Empty ranges use first > last, including when the cut is zero.
+              const U taken=accepted-pending;
+              range(sample->uncertain,confirmed+1,taken);
+              range(sample->queued,taken+1,accepted);
+              range(sample->rejected,loss ? loss : attempted+1,attempted);
+            }
+  // At the maximum ordinal, form successors only for nonempty ranges.
+  constexpr U top=UINT64_MAX;
+  auto final=Exposure::observe({manifest.scope,top,0},{Worker::State::Drained,top,top},0);
+  assert(final && final->verified==top && !final->uncertain && !final->queued && !final->rejected);
+  auto lost=Exposure::observe({manifest.scope,top,top},{Worker::State::Failed,top-2,0},1);
+  assert(lost && !lost->uncertain);
+  range(lost->queued,top-1,top-1);
+  range(lost->rejected,top,top);
+  auto inflight=Exposure::observe({manifest.scope,top,0},{Worker::State::Running,top-1,0},0);
+  assert(inflight && !inflight->queued && !inflight->rejected);
+  range(inflight->uncertain,top,top);
+  auto bad=manifest.scope;
+  bad.tenant=0;
+  assert(!Exposure::observe({bad,0,0},{Worker::State::Starting,0,0},0));
+}
+
 }
 
 int main() {
@@ -346,6 +436,7 @@ int main() {
   for (int phase=0;phase<3;++phase) crash(root/("crash"+std::to_string(phase)),phase);
   assert(std::filesystem::file_size(root/"crash1")==std::filesystem::file_size(root/"crash2"));
   assert(std::filesystem::file_size(root/"crash0")==std::filesystem::file_size(root/"crash1")/2+9);
+  exposure_matrix();
   using Worker=AsyncArchiveWorkerV1;
   assert(!ArchiveExposureV1::observe({manifest.scope,3,2},{Worker::State::Running,2,0},0));
   assert(!ArchiveExposureV1::observe({manifest.scope,3,0},{Worker::State::Drained,2,2},0));

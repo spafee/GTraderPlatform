@@ -4,6 +4,7 @@
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 
 #include <fcntl.h>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -156,6 +157,65 @@ bool read_archive_v1(const std::filesystem::path& path,const ReplaySealV1& seal,
   return read_archive_range_v1(path,seal,width,read,diagnostic,0);
 }
 
+namespace {
+// A sealed suffix starts at byte zero with an absolute ordinal. A growing
+// input starts at its physical offset and may include one prior clock sample.
+struct FrameRange {
+  U offset,preceding,complete;
+  bool boundary;
+};
+
+bool read_frames(const File& input,const ReplayManifestV1& manifest,std::size_t width,
+                 FrameRange range,const ArchiveReadV1& read,ReplayDifferenceV1& first,
+                 JournalCrc32V1* consumed) {
+  const auto complete=range.complete;
+  ArchiveRowV1 row;
+  row.payload.resize(width);
+  const auto size=fixed+width*8;
+  // GOA1 has exactly one fixed, schema-pinned frame width. Read a
+  // bounded batch without allocating or issuing two preads per record.
+  // Check each individual header, commit marker and checksum before use.
+  constexpr U batch_rows=64;
+  std::vector<Byte> buffer(std::min(batch_rows,complete)*size);
+  for (U i=0;i<complete;++i) {
+    const auto ordinal=range.preceding+i+1;
+    if (i%batch_rows==0 && !journal_read_exact_v1(input.fd,(range.offset+i)*size,buffer.data(),
+        std::min(batch_rows,complete-i)*size)) return false;
+    const auto frame=std::span<const Byte>{buffer}.subspan((i%batch_rows)*size,size);
+    auto header=frame.subspan(4,6);
+    auto trailer=frame.last(8);
+    if (!std::ranges::equal(frame.first(4),layout.magic) ||
+        take_be<std::uint32_t>(header)!=size || take_be<std::uint16_t>(header)!=1 ||
+        take_be<std::uint32_t>(trailer)!=journal_crc32_v1(frame.first(size-8)) ||
+        take_be<std::uint32_t>(trailer)!=kJournalCommitMarkerV1 ||
+        !unpack(frame,manifest,row)) {
+      first={ordinal,"frame"};
+      break;
+    }
+    // A shorter file may have lost a middle frame. Verify physical
+    // positions before interpreting the remaining length as a suffix.
+    if (row.ordinal!=ordinal) {
+      first={ordinal,"ordinal"};
+      break;
+    }
+    if (!consumed) continue;
+    if (!read(row)) {
+      first={ordinal,"payload"};
+      break;
+    }
+    if (!range.boundary || i) consumed->update(frame);
+  }
+  return true;
+}
+
+// The path and descriptor must still name this regular file. Additional
+// unconfirmed tail bytes are permitted, including incomplete frames.
+bool growing(const struct stat& prior,const struct stat& next) {
+  return S_ISREG(next.st_mode) && prior.st_dev==next.st_dev && prior.st_ino==next.st_ino &&
+      next.st_size>=prior.st_size;
+}
+} // namespace
+
 bool read_archive_range_v1(const std::filesystem::path& path,const ReplaySealV1& seal,
     std::size_t width,const ArchiveReadV1& read,ArchiveDiagnosticV1& diagnostic,U preceding) {
   const auto& cut=seal.cut;
@@ -174,43 +234,10 @@ bool read_archive_range_v1(const std::filesystem::path& path,const ReplaySealV1&
   File input{::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY)};
   if (!input.matches(*observed)) return false;
   JournalCrc32V1 consumed;
-  ArchiveRowV1 row;
-  row.payload.resize(width);
   ReplayDifferenceV1 first;
   const auto complete=observed->length/size;
-  // GOA1 has exactly one fixed, seal-pinned frame width. Read a
-  // bounded batch without allocating or issuing two preads per record.
-  // Check each individual header, commit marker and checksum before use.
-  constexpr U batch_rows=64;
-  std::vector<Byte> buffer(std::min(batch_rows,complete)*size);
-  for (U i=0;i<complete;++i) {
-    const auto ordinal=preceding+i+1;
-    if (i%batch_rows==0 && !journal_read_exact_v1(input.fd,i*size,buffer.data(),
-        std::min(batch_rows,complete-i)*size)) return false;
-    const auto frame=std::span<const Byte>{buffer}.subspan((i%batch_rows)*size,size);
-    auto header=frame.subspan(4,6);
-    auto trailer=frame.last(8);
-    if (!std::ranges::equal(frame.first(4),layout.magic) ||
-        take_be<std::uint32_t>(header)!=size || take_be<std::uint16_t>(header)!=1 ||
-        take_be<std::uint32_t>(trailer)!=journal_crc32_v1(frame.first(size-8)) ||
-        take_be<std::uint32_t>(trailer)!=kJournalCommitMarkerV1 ||
-        !unpack(frame,seal.manifest,row)) {
-      first={ordinal,"frame"};
-      break;
-    }
-    // A shorter file may have lost a middle frame. Verify physical
-    // positions before interpreting the remaining length as a suffix.
-    if (row.ordinal!=ordinal) {
-      first={ordinal,"ordinal"};
-      break;
-    }
-    if (!sealed) continue;
-    if (!read(row)) {
-      first={ordinal,"payload"};
-      break;
-    }
-    consumed.update(frame);
-  }
+  if (!read_frames(input,seal.manifest,width,{0,preceding,complete,false},
+                   read,first,sealed ? &consumed : nullptr)) return false;
   if (!input.matches(*observed) || verified_file_cut_v1(path)!=observed) return false;
   if (!first && complete<cut.attempted-preceding) {
     diagnostic.missing=ArchiveDiagnosticV1::Range{preceding+complete+1,cut.attempted};
@@ -218,6 +245,38 @@ bool read_archive_range_v1(const std::filesystem::path& path,const ReplaySealV1&
   }
   diagnostic.first=first;
   return sealed && !first && consumed.value()==file.crc32;
+}
+
+bool read_confirmed_range_v1(const std::filesystem::path& path,ReplayManifestV1 manifest,
+    std::size_t width,U after,U end,const ArchiveReadV1& read,ArchiveDiagnosticV1& diagnostic,
+    JournalCrc32V1& cumulative,VerifiedFileCutV1& prefix) {
+  if (HotPathIoScopeV1::active() || !width || width>max_words || after>=end ||
+      path.empty() || path.native().find('\0')!=std::string::npos) return false;
+  const U size=fixed+width*8;
+  if (end>U(std::numeric_limits<off_t>::max())/size ||
+      (!after && prefix!=VerifiedFileCutV1{}) || prefix.length!=after*size ||
+      prefix.length>prefix.file_size || cumulative.value()!=prefix.crc32) return false;
+  struct stat named{},before{},last{};
+  if (::lstat(path.c_str(),&named) || !S_ISREG(named.st_mode) || named.st_size<0 ||
+      (after && (U(named.st_dev)!=prefix.device || U(named.st_ino)!=prefix.inode ||
+                 U(named.st_size)<prefix.file_size))) return false;
+  File input{::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY)};
+  if (input.fd<0 || ::fstat(input.fd,&before) || !growing(named,before)) return false;
+  if (U(before.st_size)<end*size) {
+    const auto missing=U(before.st_size)/size+1;
+    diagnostic.missing=ArchiveDiagnosticV1::Range{missing,end};
+    diagnostic.first={missing,"coverage"};
+    return false;
+  }
+  auto next=cumulative;
+  const U start=after ? after-1 : 0;
+  if (!read_frames(input,manifest,width,{start,start,end-start,after!=0},read,
+                   diagnostic.first,&next) || diagnostic.first) return false;
+  if (::fstat(input.fd,&last) || !growing(before,last) ||
+      ::lstat(path.c_str(),&named) || !growing(last,named)) return false;
+  prefix={U(last.st_dev),U(last.st_ino),end*size,next.value(),U(named.st_size)};
+  cumulative=next;
+  return true;
 }
 
 ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
