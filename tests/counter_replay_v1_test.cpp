@@ -6,8 +6,12 @@
 #include <gtrader/execution_projection/counter_snapshot_v1.hpp>
 #include <gtrader/execution_projection/counter_resources_v1.hpp>
 #include <cassert>
+#include <cerrno>
+#include <chrono>
 #include <fstream>
+#include <semaphore>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <type_traits>
 
@@ -576,6 +580,72 @@ constexpr rt::ReplayManifestV1 native{group,CounterCodecV1::domain,CounterCodecV
 constexpr Checkpoint::Budget budget{64,1<<20};
 constexpr U through=20,base=12;
 
+void wait_image(const CounterSnapshotV1& service,U ordinal) {
+  using namespace std::chrono_literals;
+  const auto deadline=std::chrono::steady_clock::now()+10s;
+  while (service.completed()!=ordinal && std::chrono::steady_clock::now()<deadline)
+    std::this_thread::sleep_for(1ms);
+  assert(service.completed()==ordinal);
+}
+
+// Pin the first two batches to rows [1] and [2,base]. A physically readable
+// second batch must not become a checkpoint before its own sync succeeds.
+void pending_image(const Path& dir,const Rows& rows,bool fail) {
+  using namespace std::chrono_literals;
+  struct Gate {
+    std::binary_semaphore entered{0},resume{0};
+    unsigned batch{};
+    bool fail{};
+    static int sync(void* context,int fd) noexcept {
+      auto& gate=*static_cast<Gate*>(context);
+      if (++gate.batch<=2) {
+        gate.entered.release();
+        assert(gate.resume.try_acquire_for(30s));
+        if (gate.batch==2 && gate.fail) { errno=EIO; return -1; }
+      }
+      return ::fsync(fd);
+    }
+  } gate;
+  gate.fail=fail;
+  assert(std::filesystem::create_directory(dir));
+  const auto file=dir/"native",image=dir/"public",tail=dir/"tail";
+  CounterJournalV1 log(native,64,file,{&gate,nullptr,Gate::sync});
+  CounterSnapshotV1 service(log,native,budget,file,dir);
+  const auto append=[&](U i) {
+    assert(log.append(rows[i].input,rows[i].expected,rows[i].owner_ns));
+  };
+  append(0);
+  assert(gate.entered.try_acquire_for(10s));
+  for (U i=1;i<base;++i) append(i);
+  gate.resume.release();
+  assert(gate.entered.try_acquire_for(10s));
+  const auto observed=rt::verified_file_cut_v1(file).value();
+  assert(observed.length==base*(rt::owner_frame_header_and_trailer_v1+8*CounterCodecV1::width));
+  assert(log.progress().confirmed==1 && service.request(1));
+  wait_image(service,1);
+  assert(service.request(base) && service.completed()==1);
+  if (!fail) for (U i=base;i<through;++i) append(i);
+  gate.resume.release();
+  const auto result=log.finish();
+  if (fail) {
+    assert(!result.seal && log.failed() && log.progress().confirmed==1);
+    const auto gap=log.diagnostic().uncertain;
+    assert(gap && gap->first==2 && gap->last==base);
+    // A cut inferred from the fully written bytes cannot substitute for a seal.
+    assert(!service.finalize({native,log.cut(),observed},image,tail));
+    assert(service.completed()==1 && service.images()==1);
+    assert(!std::filesystem::exists(image) && !std::filesystem::exists(tail));
+    return;
+  }
+  assert(result.seal && log.progress().verified==through);
+  const auto receipt=service.finalize(*result.seal,image,tail);
+  assert(receipt && receipt->ordinal==base && service.images()==2);
+  const auto restored=Checkpoint::recover(tail,native,*result.seal,budget,image,&*receipt);
+  const auto full=Checkpoint::recover(file,native,*result.seal,budget);
+  assert(restored.complete && full.complete && restored.transitions==through-base &&
+         restored.state==full.state);
+}
+
 void subprocess(const Path& dir) {
   rt::ReplaySealV1 seal{native,{group,through,0},{}};
   Checkpoint::Receipt receipt;
@@ -598,6 +668,8 @@ void checkpoint(const char* self) {
   const Path dir=mkdtemp(tmp);
   const auto file=dir/"log",image=dir/"image";
   auto rows=lifecycle(false);
+  pending_image(dir/"blocked",rows,false);
+  pending_image(dir/"failed",rows,true);
   CounterJournalV1 journal(native,64,file);
   for (U i=0;i<through;++i) assert(journal.append(rows[i].input,rows[i].expected,rows[i].owner_ns));
   const auto seal=journal.finish().seal.value();
@@ -625,15 +697,18 @@ void checkpoint(const char* self) {
     assert(!shared.admit(plan));
   }
   {
+    // No scratch copy may be created, overwritten or unlinked. A foreign
+    // entry in the old scratch namespace is not part of the snapshot.
+    const auto sentinel=dir/"prefix-12";
+    std::ofstream(sentinel)<<"unrelated";
+    const auto held=rt::verified_file_cut_v1(sentinel);
+    assert(held);
     CounterSnapshotV1 service(journal,native,budget,file,dir);
     for (U n:{base-2,base,base+2}) {
       assert(service.request(n) && !service.request(n));
-      const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-      while (service.completed()!=n && std::chrono::steady_clock::now()<deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      assert(service.completed()==n);
+      wait_image(service,n);
     }
-    assert(!std::filesystem::exists(dir/"image-10"));
+    assert(!std::filesystem::exists(dir/"image-10") && rt::verified_file_cut_v1(sentinel)==held);
     std::filesystem::resize_file(dir/"image-14",1);
     const auto good=service.finalize(seal,dir/"safe",dir/"remaining");
     assert(good && good->ordinal==base && service.images()==3);
@@ -648,6 +723,35 @@ void checkpoint(const char* self) {
     auto wrong=seal;
     ++wrong.file.crc32;
     assert(!service.finalize(wrong,dir/"wrong",dir/"bad-tail"));
+  }
+  {
+    // All pins (including the byte length and CRC) can match the final
+    // source. A worker image is still not a public recovery receipt.
+    const auto complete=dir/"complete";
+    assert(std::filesystem::create_directory(complete));
+    CounterSnapshotV1 service(journal,native,budget,file,complete);
+    assert(service.request(through));
+    assert(!service.finalize(seal,complete/"safe",complete/"tail") && service.completed()==through);
+    const auto interim=complete/("image-"+std::to_string(through));
+    const Checkpoint::Receipt speculative{through,rt::verified_file_cut_v1(interim).value()};
+    assert(!Checkpoint::recover(file,native,seal,budget,interim,&speculative).complete);
+  }
+  {
+    // The seen extent may exceed the requested cut. A shorter, internally
+    // consistent seal must not turn that observation into a successful rewind.
+    const auto shrink=dir/"shrink",source=shrink/"native";
+    assert(std::filesystem::create_directory(shrink));
+    CounterJournalV1 log(native,64,source);
+    for (U i=0;i<through;++i) assert(log.append(rows[i].input,rows[i].expected,rows[i].owner_ns));
+    auto earlier=log.finish().seal.value();
+    CounterSnapshotV1 service(log,native,budget,source,shrink);
+    assert(service.request(base));
+    wait_image(service,base);
+    earlier.cut.attempted=base+2;
+    std::filesystem::resize_file(source,earlier.file.length/through*earlier.cut.attempted);
+    earlier.file=rt::verified_file_cut_v1(source).value();
+    assert(!service.finalize(earlier,shrink/"safe",shrink/"tail"));
+    assert(!std::filesystem::exists(shrink/"safe") && !std::filesystem::exists(shrink/"tail"));
   }
   assert(full.peak_entries && full.peak_orders);
   auto bounded=budget;

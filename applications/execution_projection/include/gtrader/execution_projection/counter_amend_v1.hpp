@@ -25,6 +25,7 @@ struct CounterHistoryBudgetV1 {
 // Index zero denotes the immutable original submission.
 class CounterAmendBookV1 final {
   friend struct CounterHistoryBudgetV1;
+  template<class> friend class OfflineGatewayV1;
   struct Entry {
     Amend command{};
     Id previous;
@@ -42,6 +43,9 @@ class CounterAmendBookV1 final {
   runtime::FixedIndexV1<1> requests_;
   runtime::FixedIndexV1<7> aliases_;
   runtime::FixedIndexV1<11> systems_;
+  bool reserved_key(const runtime::FixedIndexV1<7>::Key& k) const {
+    return aliases_.find(k).has_value();
+  }
 public:
   CounterAmendBookV1(std::size_t orders,std::size_t changes)
       :cursors_(orders),history_(changes),requests_(history_.size()),aliases_(history_.size()),
@@ -82,7 +86,7 @@ public:
   bool known_system(const Id& id) const {
     return systems_.find(offline::native_id_key<11>(id.view())).has_value();
   }
-  bool reserved(const Id& ref) const { return aliases_.find(key(ref)).has_value(); }
+  bool reserved(const Id& ref) const { return reserved_key(key(ref)); }
   std::optional<std::size_t> resolve(const Id& ref) const {
     auto i=aliases_.find(key(ref));
     if (!i || !history_[*i].answer || history_[*i].answer->state!=AmendState::Accepted)
@@ -100,7 +104,7 @@ public:
     return true;
   }
   // No mutation on a mismatch. The caller isolates the account on Frozen.
-  AmendResult notice(std::size_t n,const AmendReport& r,Order& live,U filled,
+  AmendResult notice(std::size_t n,const AmendReport& r,Order& live,U filled,bool completed,
                      offline::ExecutionLedgerV1& ledger,U& id) {
     auto i=r.id ? requests_.find({r.id}) : aliases_.find(key(r.reference));
     if (!i || history_[*i].slot!=n) return AmendResult::Frozen;
@@ -119,11 +123,13 @@ public:
       row.uncertain=true;
       return AmendResult::Unknown;
     }
+    // A correction can reduce matched lots after a full fill. It cannot
+    // reopen the order for a pending amendment. Exact repeats above are safe.
     const bool accepted=r.state==AmendState::Accepted;
     if ((!accepted && r.native_system!=live.native_system) ||
         (r.partial && *r.partial!=(filled!=0)) ||
         (r.state==AmendState::Rejected)!=bool(r.error) ||
-        (accepted && (!r.lots || filled>=a.lots || filled>=live.lots)) ||
+        (accepted && (completed || !r.lots || filled>=a.lots || filled>=live.lots)) ||
         (r.lots && (r.filled!=filled || r.lots!=(accepted ? a.lots : live.lots) ||
                      r.limit_ticks!=(accepted ? a.limit_ticks : live.limit_ticks))) ||
         (r.report_id && !ledger.status(r.report_id.view(),

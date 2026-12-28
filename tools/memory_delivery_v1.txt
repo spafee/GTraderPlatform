@@ -110,6 +110,7 @@ tests/counter_cold_takeover_v1_test.py
 tests/counter_contention_v1_test.cpp
 tests/counter_cut_v1_test.cpp
 tests/counter_dense_recovery_v1_test.cpp
+tests/counter_failure_diagnostic_v1.hpp
 tests/counter_guard_v1_test.cpp
 tests/counter_host_loss_v1_test.py
 tests/counter_isolation_v1_test.cpp

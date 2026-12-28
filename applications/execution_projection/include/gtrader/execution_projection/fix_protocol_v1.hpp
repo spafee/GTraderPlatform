@@ -229,6 +229,10 @@ public:
     });
   }
   bool amend(const Binding& b,const AmendCommand& c) {
+    return amend_if(b,c,[]{return true;});
+  }
+  template<class Commit>
+  bool amend_if(const Binding& b,const AmendCommand& c,Commit commit) {
     const auto& o=c.current;
     if (!valid_amend_command(c) || o.offset!=Offset::Open || o.server ||
         !valid_reference(o.reference) || !valid_reference(c.reference) ||
@@ -240,7 +244,7 @@ public:
              f.add(54,o.side==Side::Buy ? "1" : "2") && f.add(60,now) &&
              fix::add(f,38,c.lots) && f.add(40,"2") && fix::add_price(f,b,c.limit_ticks) &&
              f.add(15,b.reference.currency.code) && f.add(59,"0") && f.add(77,"O");
-    });
+    },commit);
   }
   std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& row) {
     View v(row.bytes);
@@ -272,16 +276,21 @@ public:
     View v(d.bytes);
     if (!subscribed_ || !inbound(v,"W") || !symbol(b,v) ||
         !echo(v.get(262),md_id_) || v.get(268)!="2") return {};
+    // Body validation requires the two groups to be contiguous immediately
+    // after 268, with distinct sides and the 269/270/271 field order.
+    const auto start=v.first_index(268);
+    if (start==v.size() || v.size()-start<7) return {};
     Book book{};
-    for (std::size_t i=0;i<v.size();++i) {
-      if (v.at(i).tag!=269) continue;
-      auto px=fix::price(b,v.at(i+1).value);
-      auto qty=fix::number(v.at(i+2).value);
+    for (std::size_t i=start+1;i<start+7;i+=3) {
+      const auto side=v.at(i),px_field=v.at(i+1),qty_field=v.at(i+2);
+      if (side.tag!=269 || px_field.tag!=270 || qty_field.tag!=271) return {};
+      auto px=fix::price(b,px_field.value);
+      auto qty=fix::number(qty_field.value);
       if (!px || !qty || !*qty) return {};
       auto price=decimal(b.reference.instrument.price_tick) * (*px);
-      if (v.at(i).value=="0") { book.bid=price; book.bid_lots=*qty; }
-      else { book.ask=price; book.ask_lots=*qty; }
-      i+=2;
+      if (side.value=="0") { book.bid=price; book.bid_lots=*qty; }
+      else if (side.value=="1") { book.ask=price; book.ask_lots=*qty; }
+      else return {};
     }
     if (!book.bid_lots || !book.ask_lots || book.bid>=book.ask) return {};
     return book;

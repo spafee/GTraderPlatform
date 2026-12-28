@@ -52,6 +52,18 @@ private:
   // Explicit, canonical big endian values. Do not persist object layouts,
   // handles, enum widths, padding or addresses. Every collection is bounded
   // by bytes remaining, and must have unique keys.
+  // Internal images are bound to a growing prefix. They must never be
+  // mistaken for GCC1, even when the prefix happens to end at the final row.
+  struct ImageSource {
+    runtime::ReplayManifestV1 manifest;
+    U end;
+    File file;
+    bool staged;
+    ImageSource(const Seal& seal):manifest(seal.manifest),end(seal.cut.attempted),
+        file(seal.file),staged(false) {}
+    ImageSource(runtime::ReplayManifestV1 m,U n,File prefix)
+        :manifest(m),end(n),file(prefix),staged(true) {}
+  };
   struct Invalid {};
   template<bool Read> struct Archive {
     Bytes& bytes;
@@ -165,14 +177,14 @@ private:
       if constexpr (requires {x.first;}) return x.first;
       else return x;
     }
-    template<class State> void image(const Seal& seal,U ordinal,State& s,File& suffix) {
-      const auto& m=seal.manifest;
-      const auto& f=seal.file;
-      pin(0x47434331); // GCC1
+    template<class State> void image(const ImageSource& source,U ordinal,State& s,File& suffix) {
+      const auto& m=source.manifest;
+      const auto& f=source.file;
+      pin(source.staged ? 0x47435031 : 0x47434331); // private GCP1 or finalized GCC1
       pin(1);
       for (U v:std::array<U,19>{m.scope.tenant,m.scope.partition,m.scope.generation,m.scope.revision,
           m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
-          seal.cut.attempted,f.device,f.inode,f.file_size,f.length,f.crc32,ordinal}) pin(v);
+          source.end,f.device,f.inode,f.file_size,f.length,f.crc32,ordinal}) pin(v);
       fields(suffix.device,suffix.inode,suffix.file_size,suffix.length,suffix.crc32);
       require(s.pending.empty());
       fields(s.day,s.segment,s.view,s.accounts,s.contracts,s.settled,s.routes,s.orders,s.fills,s.commands,
@@ -215,11 +227,11 @@ private:
     out=*file;
     return true;
   }
-  static bool save(const Path& path,const Seal& seal,U n,const Domain::State& state,
+  static bool save(const Path& path,const ImageSource& source,U n,const Domain::State& state,
                    Budget budget,Receipt& receipt,File suffix) {
     if (path.empty() || path.native().find('\0')!=std::string::npos) return false;
     Bytes bytes;
-    Archive<false>{bytes,budget.checkpoint_bytes,budget.index_entries}.image(seal,n,state,suffix);
+    Archive<false>{bytes,budget.checkpoint_bytes,budget.index_entries}.image(source,n,state,suffix);
     Descriptor file{::open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};
     if (file.fd<0 || runtime::journal_commit_bytes_v1(file.fd,bytes)!=
         runtime::JournalCommitStatusV1::Durable) return false;
@@ -229,10 +241,10 @@ private:
     receipt={n,*f};
     return true;
   }
-  static bool load(const Path& path,const Receipt& receipt,const Seal& seal,
+  static bool load(const Path& path,const Receipt& receipt,const ImageSource& source,
                    Budget budget,Domain::State& state,File& suffix) {
     const auto& file=receipt.checkpoint;
-    if (!receipt.ordinal || receipt.ordinal>seal.cut.attempted || !file.length ||
+    if (!receipt.ordinal || receipt.ordinal>source.end || !file.length ||
         file.length!=file.file_size || file.length>budget.checkpoint_bytes ||
         runtime::verified_file_cut_v1(path)!=file) return false;
     Descriptor input{::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY)};
@@ -241,11 +253,20 @@ private:
     if (!runtime::journal_read_exact_v1(input.fd,0,bytes.data(),bytes.size()) ||
         runtime::journal_crc32_v1(bytes)!=file.crc32 || !input.matches(file) ||
         runtime::verified_file_cut_v1(path)!=file) return false;
-    Archive<true>{bytes,file.length,budget.index_entries}.image(seal,receipt.ordinal,state,suffix);
+    Archive<true>{bytes,file.length,budget.index_entries}.image(source,receipt.ordinal,state,suffix);
     return true;
   }
   static Result replay(const Path& log,runtime::ReplayManifestV1 requested,const Seal& seal,
                        Budget budget,U after,U until,Domain::State initial,U preceding=0,Progress* progress=nullptr) {
+    return apply(requested,budget,after,until,std::move(initial),progress,
+        [&](auto stage,auto& diagnostic) {
+          return runtime::scan_ordinal_archive_v1<CounterEventV1,CounterViewV1>(
+              log,requested,seal,CounterCodecV1{},budget.records,stage,diagnostic,preceding);
+        });
+  }
+  template<class Scan>
+  static Result apply(runtime::ReplayManifestV1 requested,Budget budget,U after,U until,
+                      Domain::State initial,Progress* progress,Scan scan) {
     Result result;
     if (progress) {
       progress->total=until-after;
@@ -272,8 +293,7 @@ private:
     runtime::ReplayDifferenceV1 first{};
     U now=0;
     runtime::BusinessClockV1 clock{&now,[](const void* p) noexcept {return *static_cast<const U*>(p);}};
-    const bool ok=runtime::scan_ordinal_archive_v1<CounterEventV1,CounterViewV1>(
-        log,requested,seal,CounterCodecV1{},budget.records,[&](const auto& row) {
+    const bool ok=scan([&](const auto& row) {
       const auto& e=row.event;
       if (e.producer_id!=requested.scope.generation || e.correlation_id!=row.input.order ||
           e.causation_id!=U(row.input.action) || row.source_ns!=row.owner_ns) return false;
@@ -290,7 +310,7 @@ private:
       ++result.transitions;
       if (progress) progress->applied.store(result.transitions,std::memory_order_relaxed);
       return true;
-    },diagnostic,preceding);
+    },diagnostic);
     if (!ok || result.transitions!=until-after || !domain.state().pending.empty()) {
       result.difference=first ? first : diagnostic.first;
       if (!result.difference) result.difference={until,"incomplete_cut"};

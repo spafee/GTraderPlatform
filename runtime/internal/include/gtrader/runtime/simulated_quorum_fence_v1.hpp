@@ -3,12 +3,14 @@
 #include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
 
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace gtrader::runtime {
@@ -94,6 +96,8 @@ struct SimulatedQuorumIdentityV1 {
   std::uint64_t cluster_id{},genesis_nonce{};
   std::uint64_t genesis_create_revision{},highest_revision{};
   std::uint64_t highest_receiver_term{},highest_writer_term{};
+  std::uint64_t highest_effect_count{};
+  std::array<std::uint8_t,32> highest_effect_digest{};
 };
 
 // Offline effect authority. Every decision goes through one Txn transport.
@@ -108,6 +112,11 @@ private:
   std::uint64_t genesis_nonce_{};
   std::uint64_t cluster_id_{},genesis_create_revision_{},observed_revision_{};
   std::uint64_t observed_receiver_term_{},observed_writer_term_{};
+  std::uint64_t observed_effect_count_{};
+  std::array<std::uint8_t,32> observed_effect_digest_{};
+  // Rebuilt only from a verified cold cut, then updated on successful writes.
+  std::unordered_set<std::uint64_t> effect_ids_;
+  bool effect_index_ready_{true};
   std::uint64_t prepared_receiver_term_{},prepared_receiver_id_{};
   bool healthy_{true};
 
@@ -115,6 +124,7 @@ private:
   [[nodiscard]] bool persist_identity();
   [[nodiscard]] bool reconcile_initialization();
   [[nodiscard]] std::optional<std::vector<QuorumTxnRecordV1>> read_state();
+  [[nodiscard]] std::optional<QuorumTxnRecordV1> read_effect_head();
   [[nodiscard]] std::optional<SimulatedFenceTokenV1> grant_receiver_or_writer(
       bool receiver,std::uint64_t expected_term,std::uint64_t id,
       std::uint64_t request_id);

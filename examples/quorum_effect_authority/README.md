@@ -2,7 +2,7 @@
 
 `gtrader_manual_etcd_quorum_fence_v1` is an opt-in integration executable. It
 uses three existing local etcd v3 endpoints and forks separate receiver and
-writer processes. It creates a fresh namespace and local `GQW1` actor witness
+writer processes. It creates a fresh namespace and local `GQW2` actor witness
 files for each run, then verifies receiver promotion, writer rotation, stale
 token rejection, immutable replay, fixed-revision paginated snapshots and CAS
 races. It never submits a trading order.
@@ -10,7 +10,7 @@ races. It never submits a trading order.
 ## Local run
 
 Build from the repository root with a C++20 compiler, CMake and libcurl
-development files:
+development files and the platform SHA-256 backend:
 
 ```sh
 cmake -S . -B /tmp/gtrader-quorum-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
@@ -53,7 +53,7 @@ as an effect commit decision.
 
 ## Actor recovery and rollback
 
-One actor retains its own absolute `GQW1` witness path across restarts. Load
+One actor retains its own absolute `GQW2` witness path across restarts. Load
 that file before constructing a recovered actor, and pass its append callback
 to every state-changing operation. A missing or malformed witness, wrong
 namespace/scope/cluster ID, lower etcd revision or changed genesis stops the

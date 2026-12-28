@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 
 namespace gtrader::execution_projection::counter::fix {
@@ -48,7 +49,14 @@ inline bool message_type(Text t) {
 // repeat in the MD request (V) or the full-refresh snapshot (W). The
 // optional groups must be contiguous, in order and exactly match the count.
 class Body {
-  std::array<unsigned,max_fields-4> tags_{};
+  // Only the written prefix is read. Byte storage keeps Frame trivially
+  // copyable without initializing unused extension slots on each message.
+  std::array<std::byte,(max_fields-4)*sizeof(unsigned)> tags_;
+  unsigned extension(std::size_t i) const {
+    unsigned tag;
+    std::memcpy(&tag,tags_.data()+i*sizeof(tag),sizeof(tag));
+    return tag;
+  }
   std::bitset<first_group_tag> seen_;
   std::size_t used_{},extensions_{};
   unsigned expected_{},left_{},sides_{};
@@ -61,7 +69,7 @@ public:
   }
   bool complete() const { return !expected_; }
   bool append_printable(unsigned tag,Text value) {
-    if (!tag || used_==tags_.size() || value.empty())
+    if (!tag || used_==max_fields-4 || value.empty())
       return false;
     if (expected_) {
       if (tag!=expected_) return false;
@@ -93,8 +101,9 @@ public:
         if (seen_[tag]) return false;
         seen_[tag]=true;
       } else {
-        for (std::size_t i=0;i<extensions_;++i) if (tags_[i]==tag) return false;
-        tags_[extensions_++]=tag;
+        for (std::size_t i=0;i<extensions_;++i) if (extension(i)==tag) return false;
+        std::memcpy(tags_.data()+extensions_*sizeof(tag),&tag,sizeof(tag));
+        ++extensions_;
       }
     }
     ++used_;
@@ -110,9 +119,17 @@ class View {
   static_assert(max_bytes<=UINT16_MAX);
   struct Slice { unsigned tag; std::uint16_t offset,length; };
   const char* base_;
-  std::array<Slice,max_fields> fields_{};
+  // Only [0, size_) is initialized. Copy slices through bytes so the view
+  // remains trivially copyable without clearing the unused tail per frame.
+  std::array<std::byte,sizeof(Slice)*max_fields> fields_;
+  Slice field_at(std::size_t i) const {
+    Slice field;
+    std::memcpy(&field,fields_.data()+i*sizeof(field),sizeof(field));
+    return field;
+  }
   std::string_view value_at(std::size_t i) const {
-    return {base_+fields_[i].offset,fields_[i].length};
+    const auto field=field_at(i);
+    return {base_+field.offset,field.length};
   }
   // The validated profile permits repetitions only starting at 269.
   // Index common single-valued tags once. Keep the entire ordered group
@@ -120,52 +137,85 @@ class View {
   static_assert(max_fields<=255);
   std::array<unsigned char,detail::first_group_tag> first_{};
   std::size_t size_{};
+  void remember(unsigned tag,std::string_view value) {
+    const Slice field{tag,static_cast<std::uint16_t>(value.data()-base_),
+                      static_cast<std::uint16_t>(value.size())};
+    std::memcpy(fields_.data()+size_*sizeof(field),&field,sizeof(field));
+    ++size_;
+    if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
+  }
   bool parse(std::string_view bytes) {
-    if (bytes.size()>max_bytes || !bytes.starts_with(detail::prefix)) return false;
-    auto rest=bytes;
+    constexpr auto prefix=detail::prefix;
+    constexpr std::size_t trailer=7;
+    if (bytes.size()>max_bytes || !bytes.starts_with(prefix)) return false;
+    // The prefix fixes BeginString and the start of BodyLength. Preserve
+    // the original slices, including any padding in the decimal length.
+    auto rest=bytes.substr(prefix.size());
     unsigned length{};
+    const auto last=rest.data()+rest.size();
+    const auto parsed=std::from_chars(rest.data(),last,length);
+    if (parsed.ec!=std::errc{} || parsed.ptr==last || *parsed.ptr!=detail::soh ||
+        length>max_bytes || std::size_t(last-parsed.ptr-1)!=length+trailer) return false;
+    remember(8,bytes.substr(2,prefix.find(detail::soh)-2));
+    remember(9,rest.substr(0,std::size_t(parsed.ptr-rest.data())));
+    rest={parsed.ptr+1,length};
+    if (!rest.starts_with("35=")) return false;
+    rest.remove_prefix(3);
+    const auto boundary=rest.find(detail::soh);
+    const auto type=rest.substr(0,boundary);
+    if (boundary==std::string_view::npos || !detail::message_type(type)) return false;
+    remember(35,type);
+    rest.remove_prefix(boundary+1);
     detail::Body body;
-    while (!rest.empty() && size_<max_fields) {
-      unsigned tag{};
-      const auto last=rest.data()+rest.size();
-      const auto parsed=std::from_chars(rest.data(),last,tag);
-      if (rest.front()=='0' || parsed.ec!=std::errc{} ||
-          parsed.ptr==last || *parsed.ptr!='=') return false;
-      const auto offset=bytes.size()-rest.size();
-      rest.remove_prefix(std::size_t(parsed.ptr-rest.data())+1);
-      // Check ASCII while locating the delimiter, including short values.
-      std::size_t end{};
-      while (end<rest.size() && detail::printable(rest[end])) ++end;
-      if (end==rest.size() || rest[end]!=detail::soh) return false;
-      auto value=rest.substr(0,end);
-      rest.remove_prefix(end+1);
-      fields_[size_++]={tag,static_cast<std::uint16_t>(value.data()-base_),
-                       static_cast<std::uint16_t>(value.size())};
-      if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
-      if (size_==1) continue; // prefix already checked
-      if (size_==2) {
-        if (!detail::decimal(value,length) || rest.size()<7 || length!=rest.size()-7)
-          return false;
-      } else if (size_==3) {
-        if (tag!=35 || !detail::message_type(value)) return false;
-        body.start(value);
-      } else if (tag==10) {
-        unsigned sum{};
-        return rest.empty() && body.complete() && value.size()==3 &&
-               detail::decimal(value,sum) && sum==detail::checksum(bytes.substr(0,offset));
-      } else if (!body.append_printable(tag,value)) return false;
+    body.start(type);
+    // Each field needs a tag, '=', a nonempty value and SOH. Body limits
+    // their count to max_fields-4, leaving room for the final CheckSum.
+    while (!rest.empty()) {
+      if (rest.size()<4 || rest.front()<'1' || rest.front()>'9') return false;
+      unsigned tag=unsigned(rest.front()-'0');
+      std::size_t width=1;
+      while (width<rest.size() && rest[width]!='=') {
+        const auto digit=unsigned(rest[width]-'0');
+        if (digit>9 || tag>(std::numeric_limits<unsigned>::max()-digit)/10) return false;
+        tag=tag*10+digit;
+        ++width;
+      }
+      if (width==rest.size()) return false;
+      rest.remove_prefix(width+1);
+      std::size_t n{};
+      while (n<rest.size() && detail::printable(rest[n])) ++n;
+      if (n==rest.size() || rest[n]!=detail::soh) return false;
+      const auto value=rest.substr(0,n);
+      if (!body.append_printable(tag,value)) return false;
+      remember(tag,value);
+      rest.remove_prefix(n+1);
     }
-    return false;
+    const auto tail=bytes.substr(bytes.size()-trailer);
+    const auto digits=tail.substr(3,3);
+    unsigned sum{};
+    if (!body.complete() || !tail.starts_with("10=") || tail.back()!=detail::soh ||
+        !detail::decimal(digits,sum) || sum!=detail::checksum(bytes.substr(0,bytes.size()-trailer)))
+      return false;
+    remember(10,digits);
+    return true;
   }
 public:
   explicit View(std::string_view bytes):base_(bytes.data()) { if (!parse(bytes)) size_=0; }
   bool valid() const { return size_!=0; }
   std::size_t size() const { return size_; }
-  Field at(std::size_t i) const { return i<size_ ? Field{fields_[i].tag,value_at(i)} : Field{}; }
+  Field at(std::size_t i) const { return i<size_ ? Field{field_at(i).tag,value_at(i)} : Field{}; }
+  // Return the first field position, or size() for an invalid/missing tag.
+  // Low tags are indexed during validation; repeated group tags use wire order.
+  std::size_t first_index(unsigned tag) const {
+    if (!valid()) return size_;
+    if (tag<first_.size()) return first_[tag] ? first_[tag]-1 : size_;
+    for (std::size_t i=0;i<size_;++i) if (field_at(i).tag==tag) return i;
+    return size_;
+  }
   std::size_t count(unsigned tag) const {
     if (tag<first_.size()) return valid() && first_[tag];
     std::size_t n{};
-    for (std::size_t i=0;i<size_;++i) n+=fields_[i].tag==tag;
+    for (std::size_t i=0;i<size_;++i) n+=field_at(i).tag==tag;
     return n;
   }
   std::string_view get(unsigned tag) const {
@@ -174,7 +224,7 @@ public:
       return value_at(first_[tag]-1);
     }
     std::string_view found;
-    for (std::size_t i=0;i<size_;++i) if (fields_[i].tag==tag) {
+    for (std::size_t i=0;i<size_;++i) if (field_at(i).tag==tag) {
       if (!found.empty()) return {};
       found=value_at(i);
     }
@@ -194,9 +244,18 @@ class Frame {
   bool fail() { building_=complete_=false; return false; }
   bool field(unsigned tag,std::string_view value) {
     auto* start=bytes_.data();
-    auto converted=std::to_chars(start+pos_,start+max_bytes-trailer,tag);
-    if (converted.ec!=std::errc{}) return fail();
-    pos_=std::size_t(converted.ptr-start);
+    // All fields need at least one tag digit, '=', a value and SOH.
+    // That also guarantees space for all three digits of a common tag.
+    if (max_bytes-trailer-pos_<4) return fail();
+    if (tag<1000) {
+      if (tag>=100) bytes_[pos_++]=char('0'+tag/100);
+      if (tag>=10) bytes_[pos_++]=char('0'+tag/10%10);
+      bytes_[pos_++]=char('0'+tag%10);
+    } else {
+      auto converted=std::to_chars(start+pos_,start+max_bytes-trailer,tag);
+      if (converted.ec!=std::errc{}) return fail();
+      pos_=std::size_t(converted.ptr-start);
+    }
     if (value.size()+2>max_bytes-trailer-pos_) return fail();
     bytes_[pos_++]='=';
     if (value.size()==1) bytes_[pos_]=value.front();

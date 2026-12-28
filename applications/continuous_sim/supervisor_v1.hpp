@@ -104,6 +104,23 @@ public:
     proof.receivers=histories;
     return Session::resume(config,file,seal,proof,receivers,std::move(latest),pool,restart,channels);
   } catch (...) { return {}; }
+  // A controller restart is one transaction across every retained segment.
+  // Revoke all reachable old channels before inspecting potentially stale data.
+  static std::unique_ptr<Session> recover_daily(std::span<const Session::DailyArchive> archives,
+      const Session::DailyRestart& plan,const MemoryBusinessGroupV1::Replay::BudgetPool& pool,
+      const Session::DailyAuthority& trusted,std::vector<FencedCounterV1::Channel>& channels) try {
+    if (runtime::HotPathIoScopeV1::active() || archives.empty() || !channels.empty()) return {};
+    bool fenced=true;
+    for (const auto& a:archives) {
+      if (a.receivers.empty() || a.receivers.size()!=a.prior.size()) fenced=false;
+      for (std::size_t i=0;i<a.receivers.size();++i) {
+        auto venue=a.receivers[i];
+        if (!venue || i>=a.prior.size() || (!venue->revoke(a.prior[i]) && !venue->cut())) fenced=false;
+      }
+    }
+    if (!fenced) return {};
+    return Session::resume_daily(archives,plan,pool,trusted,channels);
+  } catch (...) { return {}; }
   bool blocked() const { return blocked_->load(); }
   const Measurement& reason(Cause c) const { return reasons_.at(std::size_t(c)); }
   Counts events() const {

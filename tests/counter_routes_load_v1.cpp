@@ -395,9 +395,12 @@ struct Workload {
     placement.producer();
     feed.publish(scenario.interval_us,placement.dedicated_feed());
     placement.enter();
+    const auto scheduling_start=owner_scheduling();
     if (amendments) drive_changes(*group,feed);
     else drive(*group,feed);
+    const auto scheduling_end=owner_scheduling();
     placement.leave();
+    report_owner_scheduling(scheduling_start,scheduling_end);
     check_live(group->owner());
     const auto deadline=Clock::now()+60s;
     for (;;) {
@@ -438,6 +441,7 @@ struct Workload {
     return !full || feed.validate(enforce,scenario,true);
   }
 };
+#include "counter_continuation_v1.hpp"
 #include "counter_mixed_load_v1.hpp"
 }
 
