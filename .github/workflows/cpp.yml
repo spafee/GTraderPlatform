@@ -13,14 +13,16 @@ jobs:
       - name: Compare wall and thread CPU time on identical offline workloads
         run: |
           set -u
+          for round in 1 2 3 4; do
           for mode in normal mixed contention; do
             args=()
             program=build/gtrader_counter_routes_load_v1
             if [[ "$mode" == mixed ]]; then args=(--mixed); fi
             if [[ "$mode" == contention ]]; then program=build/gtrader_counter_contention_v1_test; fi
-            echo "diagnostic_workload=$mode"
+            echo "diagnostic_workload=$mode round=$round"
             status=0
             "$program" "${args[@]}" --application-capacity > "$RUNNER_TEMP/$mode.log" 2>&1 || status=$?
             echo "diagnostic_exit=$status"
-            grep -E '^(cpu_diagnostic |cpu_example |application_orders=|allowed_cpus=|owner_scheduling )' "$RUNNER_TEMP/$mode.log" || true
+            grep -E '^(clock_read_diagnostic |clock_read_example |application_orders=|allowed_cpus=|owner_scheduling )' "$RUNNER_TEMP/$mode.log" || true
+          done
           done

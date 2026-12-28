@@ -213,12 +213,12 @@ struct MixedLoad {
     auto& f=lane.fixture;
     const U id=(term-1)*scene.rounds+q.sequence,t=q.receive_time_ns;
     api::Ticket ticket{};
-    const auto cpu_start=counter_cpu_diagnostic::now();
     sample.b=elapsed_ns();
     require(f.depth(g,{lane.connection,q.sequence,t-1,t},t+1,t+1,ticket)==B::Reserved,"mixed reserve");
     require(f.submit(g,ticket,id,t+2)==B::Submitted,"mixed submit");
-    sample.c=elapsed_ns();
-    counter_cpu_diagnostic::finish(cpu_start,sample.b,sample.c);
+    const auto end_stamp=counter_clock_diagnostic::read();
+    sample.c=end_stamp.ns;
+    counter_clock_diagnostic::finish(sample.b,end_stamp);
     require(f.received(g,id),"mixed native command");
     sample.d=elapsed_ns();
     sample.order=ticket.order;
