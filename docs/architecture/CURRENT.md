@@ -26,11 +26,11 @@
 | P1/P2 | A7 异步运行监控，A8 交易侧配置和只读消费协议 | #456、#457 |
 | Linux 6 部分通过 | 测试组 CPU、直接写盘及指定网络流已验证。补共享物理出口和进程内异步写线程隔离，复测交易长尾 | #399、#398、#397 |
 | Linux 7 已通过（0fa983a8） | [24 小时离线长稳与遗留项](../verification/linux-20261227/README.md)。保留调度抖动跟踪，不外推到后续提交 | #397、#396 |
-| Linux 8 等待环境 | 第三台独立故障域服务器具备后再验收，暂不执行 | #399 |
+| Linux 8 部分验证 | [三机离线演练](../verification/linux-399-1228/README.md)已执行，存在故障前心跳超时。独立故障域与整机丢失待验 | #399 |
 
 所有结论仅限离线模拟。无法证明独立截止、恢复完整性或发送权时保护未决，不放行新增风险。生产接入须另行评审。
 
-架构依据见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)、[0035](ADR-0035-RETIRE-GRO1.md)、[0036](ADR-0036-MEMORY-BUSINESS-GROUP.md)、[0037](ADR-0037-CONTINUOUS-MEMORY.md)、[0038](ADR-0038-ORDER-CAPACITY.md) 和 [0039](ADR-0039-MEMORY-CONVERGENCE.md)。下图表示目标职责，跨主机接管等待第三台独立服务器。
+架构依据见 [ADR 0034](ADR-0034-MEMORY-ONLY-EXECUTION.md)、[0035](ADR-0035-RETIRE-GRO1.md)、[0036](ADR-0036-MEMORY-BUSINESS-GROUP.md)、[0037](ADR-0037-CONTINUOUS-MEMORY.md)、[0038](ADR-0038-ORDER-CAPACITY.md) 和 [0039](ADR-0039-MEMORY-CONVERGENCE.md)。下图表示目标职责，跨主机接管已开展三机离线验证。
 
 ```mermaid
 flowchart LR
@@ -61,7 +61,7 @@ flowchart LR
 | --- | --- | --- |
 | P0 并行 | [#397](https://github.com/spafee/GTraderPlatform/issues/397) 交易与风险。提供同一批订单、跨代回报、故障时点和分段计时 | 满池、单路、多路、停写、跨日分别留证。逐单核对共享额度、撤余、迟到成交与更正 |
 | P0 并行 | [#398](https://github.com/spafee/GTraderPlatform/issues/398) Runtime 与恢复。消费 #397 事件，输出可信前缀、缺口和回演差异 | 短写、写满、同步未知、二次失败与重启。全量回放与快照增量逐事件、逐笔经济结果一致 |
-| Linux 待验 | [#399](https://github.com/spafee/GTraderPlatform/issues/399) 唯一授权与异机接管。第三台服务器就绪后先核实独立故障域和接收端，再联合 #397、#398 | 三独立故障域，旧主存活分区、整机及旁路丢失、丢回复和双故障分测。单域可恢复核心事实 RPO 0，故障至首笔有效模拟新单被接收 RTO ≤10 秒 |
+| Linux 待验 | [#399](https://github.com/spafee/GTraderPlatform/issues/399) 唯一授权与异机接管。继续核实独立故障域，联合 #397、#398 排查提前超时并验证整机故障 | 三独立故障域，旧主存活分区、整机及旁路丢失、丢回复和双故障分测。单域可恢复核心事实 RPO 0，故障至首笔有效模拟新单被接收 RTO ≤10 秒 |
 | P0 全程 | [#396](https://github.com/spafee/GTraderPlatform/issues/396) 业务等价、依赖、独立评审和交付 | 按准确提交检查旧路径隔离、SDK、功能与性能。保留缺口，合并后在 main 复验 |
 | P1 | 统一存量消费者与结算交付，明确保留的外部确认。优化归档、增量恢复和内存预算 | 使用 P0 的对账样本及资源基线。任何数据差异、双主或越权立即升为 P0 |
 | P2 | 清理淘汰的构建依赖、工具、旧派工和过期示例，补可复现实验索引 | 先由 #396 确定替代覆盖和保留证据。不得删掉只读历史检查或反例 |
