@@ -197,6 +197,33 @@ void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::Repl
   assert(read().first.field=="order.reference");
 }
 
+void alias_ownership(const Path& root) {
+  Lane lane(root,true,{}, {8,40});
+  auto& g=*lane.g;
+  const auto change_other=[&](Text ref) {
+    return g.amend({lane.b,702,1,3,99,Id(ref)},++lane.now);
+  };
+  const auto blocked=[&](Text ref) {
+    const auto before=std::string(g.protocol().outbound());
+    const auto room=g.remaining_history().amendments;
+    return change_other(ref)==Result::Refused && g.protocol().outbound()==before &&
+           g.remaining_history().amendments==room && g.stage()==Stage::Ready;
+  };
+  assert(blocked("000001"));
+  assert(lane.request()==Result::Requested);
+  assert(blocked("R1"));
+  assert(lane.ack()==Result::Accepted);
+  assert(blocked("000001") && blocked("R1"));
+  lane.reject_second_change();
+  assert(blocked("R2"));
+  assert(change_other("R3")==Result::Requested);
+  const fix::View sent(g.protocol().outbound());
+  // Logon, instrument query, subscription, two original orders and three changes.
+  assert(sent.valid() && sent.get(35)=="G" && sent.get(34)=="8" &&
+         sent.get(11)=="R3" && sent.get(41)=="000002" && sent.get(37)=="000002");
+  lane.exposure(1);
+}
+
 void lifecycle(const Path& root) {
   CounterAuditFixtureV1 archive({1,99,7,11},root);
   Lane lane(root,true,archive.journal);
@@ -356,6 +383,30 @@ void status_budget(const Path& root) {
   }
 }
 
+void original_fill(const Path& root) {
+  Lane lane(root);
+  auto& g=*lane.g;
+  assert(lane.request()==Result::Requested && lane.ack()==Result::Accepted);
+  const auto live=g.working(lane.a);
+  assert(live && live->reference==Id("R1") && live->limit_ticks==99 && live->lots==3);
+  constexpr U fill=10002; // Two initial acknowledgements precede this fill.
+  const auto& p=lane.config.partitions.front();
+  const auto& s=p.scope;
+  gtrader::execution::ExecutionCorrectionV2 change{911,s.tenant_id,s.venue_id,
+      p.correction_producer,p.correction_epoch,1,911,fill,
+      {s.tenant_id,s.venue_id,s.venue_session_id,fill},0,1,gtrader::execution::CorrectionKindV2::Replace,
+      {s.tenant_id,p.correction_producer,s.partition_key,p.correction_epoch,911},
+      {s.tenant_id,s.producer_id,s.partition_key,s.epoch,fill},
+      gtrader::contracts::ReplacementTradeV2{s.account_id,s.instrument_id,Side::Buy,lane.a.order,1,1,101}};
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Refused);
+  change.replacement->price_ticks=100;
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Corrected);
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Replay);
+  assert(lane.fixture.fill(g,1,123,1,++lane.now)==Outcome::Duplicate);
+  assert(g.working(lane.a)==live && g.stage()==Stage::Ready);
+  lane.exposure(1);
+}
+
 void isolation(const Path& root) {
   {
     Lane disabled(root/"disabled",false);
@@ -395,6 +446,8 @@ int main() {
   const std::string prefix(49,'x');
   submission_ids(Path(root)/"siblings",true,Id(prefix+"A"),Id(prefix+"B"));
   alias_ownership(Path(root)/"aliases");
+  lost_change(Path(root)/"lost-change");
+  original_fill(Path(root)/"original-fill");
   lifecycle(root);
   shared_statuses(root);
   status_budget(root);
