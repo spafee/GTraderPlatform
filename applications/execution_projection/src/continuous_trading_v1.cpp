@@ -354,7 +354,10 @@ bool Session::advance(U now) {
   if (!tick(now) || !safe() || !next_.group || now<next_.permit.valid_from_ns) return false;
   auto& previous=*live_.back().group;
   // Give an idle segment an auditable final record, without revoking the successor.
-  if (previous.history_->rows.empty() && previous.revoke(0,now)!=Step::Revoked) return false;
+  // A nonzero id names the successor. Ordinary session revocations have id zero.
+  if (previous.history_->rows.empty() &&
+      previous.turn({business::Op::Revoke,0,now,0,next_.permit.scope.generation})!=Step::Revoked)
+    return false;
   // Both groups were constructed ahead of time. No registry release, heap
   // operation, thread creation, join or I/O at the boundary.
   next_.group->reservation_=std::move(previous.reservation_);
@@ -906,7 +909,8 @@ std::unique_ptr<Session> Session::resume(const Config& config,
 
 // Reconstruct each unretired segment separately. The gross replay proof uses
 // the account ceiling, whereas the live book charges the original instrument.
-bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,std::vector<U>& ids) {
+bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
+                                 U successor_generation,std::vector<U>& ids) {
   auto& s=live_.back();
   auto& g=*s.group;
   auto& rates=*s.daily;
@@ -920,7 +924,12 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,std:
     const auto e=Group::Event::decode(g.history_->rows[i].input);
     if (e.op==business::Op::Revoke) {
       if (e.lane>=revoked_.size()) return false;
-      revoked_[e.lane]=1;
+      if (e.id) {
+        if (e.lane || e.peer || g.history_->rows.size()!=1 || e.id!=successor_generation)
+          return false;
+      } else {
+        revoked_[e.lane]=1;
+      }
     }
   }
   for (const auto& lane:g.lanes_) {
@@ -949,6 +958,15 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,std:
 // Rebuild the signed-off baseline first, then use exactly the live revision
 // path, including its protection of existing today/yesterday offsets.
 bool Session::restore_daily_book(const DailyRestart& plan) {
+  if (plan.history.empty()) {
+    if (!plan.retired_revoked.empty()) return false;
+  } else {
+    if (plan.retired_revoked.size()!=revoked_.size()) return false;
+    for (U i=0;i<revoked_.size();++i) {
+      if (plan.retired_revoked[i]>1) return false;
+      if (plan.retired_revoked[i]) revoked_[i]=1;
+    }
+  }
   if (!plan.history.empty()) {
     auto book=std::make_shared<RollingAccountsV1>(limits_.max_open_layers);
     const auto first=live_.front().permit.scope;
@@ -989,6 +1007,12 @@ bool Session::restore_daily_book(const DailyRestart& plan) {
     Revision revision;
     if (!capture_revision(revision) ||
         !prepare_history(revision,book_->revision(),plan.history,plan.edits) ||
+        !publish_revision(revision)) return false;
+  }
+  for (const auto& batch:plan.revisions) {
+    Revision revision;
+    if (!capture_revision(revision) ||
+        !prepare_revision(revision,batch.predecessor,batch.changes) ||
         !publish_revision(revision)) return false;
   }
   if (book_->revision()!=plan.revision || plan.accounts.size()!=capital_.size() ||
@@ -1084,8 +1108,9 @@ std::unique_ptr<Session> Session::resume_daily(
           !out->advance(a.permit.valid_from_ns)) return {};
     }
     auto& segment=out->live_.back();
+    const U successor=index+1<archives.size()?archives[index+1].config.group.generation:0;
     if (segment.group->now_>plan.grant.valid_from_ns ||
-        !out->restore_daily_risk(a,*replay,ids)) return {};
+        !out->restore_daily_risk(a,*replay,successor,ids)) return {};
     if (index+1<archives.size()) {
       segment.group->reports_only_=true;
       replay.reset();

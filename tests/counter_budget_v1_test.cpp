@@ -42,6 +42,8 @@ void admission(const Path& dir) {
     const auto reader=process.readers().reserve(room);
     auto peer=process;
     assert(reader && !peer.admit(plan,dir,{room,0},observed));
+    const auto bytes=Resources(room,room).admit(plan).memory_bytes;
+    assert(bytes && !peer.admit(plan,dir,{room+bytes,0},observed));
     assert(peer.readers().available()==room && peer.storage_left()==room);
   }
   {

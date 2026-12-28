@@ -57,7 +57,46 @@ void unresolved(const Path& dir) {
           "verified hold survives with no new dispatch, recovery output or blind resend");
 }
 
-enum class Scenario { Intraday, Reverse, Replace };
+void check_blocked(S& owner,const Segment& s) {
+  S::Handle order{};
+  strategy_sim::NormalizedTopOfBookV1 tick{s.p.strategy.source,2,7,99,411,412,
+      {2,1,std::uint32_t(s.p.scope.trading_day)},98,99,2,4};
+  require(owner.quote(0,tick,413,413,order)==B::Refused,"session revocation lost");
+}
+
+void idle_restart(const Path& dir,bool revoke) {
+  require(std::filesystem::create_directory(dir),"idle directory");
+  auto c=initial();
+  c.partitions[0].strategy.threshold_ticks=99;
+  c.partitions[0].order_capacity=c.partitions[0].strategy.max_sequence=2;
+  Segment old(c,1,first,dir),tail(S::successor(c,day).value(),2,updated,dir);
+  auto prior=S::start_daily(c,old.permit,limits,old.account.terms,first,old.dir/"primary");
+  require(bool(prior),"idle start");
+  tail.roll(*prior);
+  tail.submit(*prior,tail.channel,2,1,200);
+  tail.fill(*prior,205);
+  if (revoke) require(prior->revoke(0,210)==B::Revoked,"revoke prior binding");
+  old.snapshot(*prior);
+  tail.snapshot(*prior);
+  prior.reset();
+  old.account.cash={old.origin.cut.attempted,0,0,opening,opening,0,0,0,0};
+  old.position.lots=0;
+  tail.closed.balance.revoked=revoke;
+  std::array segments{old.archive(),tail.archive()};
+  segments.front().proof.orders={};
+  for (auto& seg:segments) seg.fresh=seg.local.parent_path()/"new";
+  R::BudgetPool pool(1<<26);
+  const S::DailyCash cash{10,{0,1,9,150,0,0,opening-159}};
+  const S::DailyRestart plan{{tail.config.group,day,4,400},limits,c.group,65536,{},{},0,
+                             {&cash,1},{&tail.position,1}};
+  std::vector<Venue::Channel> channels;
+  auto owner=SupervisorV1::recover_daily(segments,plan,pool,[](auto,const auto&){return true;},channels);
+  require(owner && channels.size()==1,"restore idle predecessor");
+  if (revoke) check_blocked(*owner,tail);
+  else tail.submit(*owner,channels.front(),4,2,410);
+}
+
+enum class Scenario { Intraday, Reverse, Replace, RetiredRevocation };
 
 void exercise(const Path& root,Scenario scenario) {
   const bool history=scenario!=Scenario::Intraday;
@@ -114,19 +153,32 @@ void exercise(const Path& root,Scenario scenario) {
   auto& a=history?tail:old;
   auto& b=history?*tomorrow_segment:tail;
   std::array segments{a.archive(),b.archive()};
-  const U base=replace?9901:opening;
+  const bool revoked=scenario==Scenario::RetiredRevocation;
+  const std::array<unsigned char,1> mask{static_cast<unsigned char>(revoked)};
+  auto v51=terms[0],v52=terms[0];
+  v51.tariff.version=51;
+  v51.numerator=198;
+  v52.tariff.version=52;
+  v52.numerator=199;
+  const Book::RevisionDay one{c.group.generation,41,v51,98,0},two{c.group.generation,51,v52,98,0};
+  std::array revisions{S::DailyRevision{1,{&one,1}},S::DailyRevision{2,{&two,1}}};
+  const U revision=replace?3:U(history);
+  const U base=replace?9899:opening;
   const U fee=history?18:11,margin=history?300:250,available=base-margin-fee;
   const std::int64_t lots=replace?3:2;
   S::DailyCash cash{10,{0,2,fee,margin,0,0,available}};
   R::PositionCut position{10,7,99,lots};
   S::Permit grant{b.config.group,b.permit.day,4,400};
   S::DailyRestart plan{grant,limits,c.group,65536,{&previous,U(history)},{&edit,U(history)},
-                       U(history),{&cash,1},{&position,1},{&receipt,U(history)}};
+                       revision,{&cash,1},{&position,1},{&receipt,U(history)}};
+  if (history) plan.retired_revoked=mask;
+  if (replace) plan.revisions=revisions;
 
   const S::DailyAuthority approve=[&,expected=edit](auto inputs,const S::DailyRestart& p) {
     if (p.grant.scope!=grant.scope || p.grant.day!=grant.day || p.grant.term!=grant.term ||
         p.grant.valid_from_ns!=grant.valid_from_ns || p.initial_scope!=c.group || inputs.size()!=2 ||
-        p.revision!=U(history) || p.history.size()!=U(history) || p.edits.size()!=U(history)) return false;
+        p.revision!=revision || p.revisions.size()!=(replace?2U:0U) ||
+        (history && !std::ranges::equal(p.retired_revoked,mask)) || p.history.size()!=U(history) || p.edits.size()!=U(history)) return false;
     if (history && (p.history.front().cuts.front()!=confirmed->projection() ||
         p.edits.front().tie()!=expected.tie())) return false;
     for (U i=0;i<2;++i) {
@@ -158,6 +210,14 @@ void exercise(const Path& root,Scenario scenario) {
     reject(accept,"regressed tariff version");
     b.rate.version=version;
   } else {
+    plan.retired_revoked={};
+    reject(accept,"missing retired binding evidence");
+    plan.retired_revoked=mask;
+    if (replace) {
+      revisions.back().predecessor=1;
+      reject(accept,"skipped revision");
+      revisions.back().predecessor=2;
+    }
     plan.receipts={};
     reject(approve,"no historical receipt");
     plan.receipts={&receipt,1};
@@ -216,7 +276,7 @@ void exercise(const Path& root,Scenario scenario) {
   require(reads==3,"final approval check");
   auto next=recover(approve);
   require(next && channels.size()==1 && next->exposure(10)->available==available &&
-          next->position(10,7,99)==lots && next->settled().revision()==U(history) &&
+          next->position(10,7,99)==lots && next->settled().revision()==revision &&
           a.venue.cut() && !b.venue.cut(),"fresh grant only on active segment");
   if (history) {
     const auto row=next->settled().statement().value();
@@ -228,6 +288,10 @@ void exercise(const Path& root,Scenario scenario) {
   for (auto* seg:{&a,&b})
     require(seg->venue.try_command(seg->channel,4,seg->p.scope,seg->command,{},401)
             ==CounterDispatchV1::Fenced,"no command under previous channel");
+  if (revoked) {
+    check_blocked(*next,b);
+    return;
+  }
   b.submit(*next,channels.front(),4,2,410);
   const auto held=next->exposure(10).value();
   require(held.frozen_fees==9 && held.frozen_margin==150 && held.held==1 &&
@@ -277,7 +341,7 @@ void exercise(const Path& root,Scenario scenario) {
   std::vector<Venue::Channel> renewed;
   const auto again=SupervisorV1::recover_daily(segments,plan,pool,approve,renewed);
   require(again && renewed.size()==1 && again->exposure(10)==cash.risk &&
-          again->position(10,7,99)==lots+1 && again->settled().revision()==U(history) &&
+          again->position(10,7,99)==lots+1 && again->settled().revision()==revision &&
           !reader.submissions && a.venue.cut() &&
           b.venue.try_command(channels.front(),5,b.p.scope,b.command,{},501)==CounterDispatchV1::Fenced,
           "second restart fenced previous authority without duplicate economic effect");
@@ -289,6 +353,9 @@ int main() try {
   require(mkdtemp(root)!=nullptr,"test directory");
   try {
     unresolved(Path(root)/"unresolved");
+    idle_restart(Path(root)/"idle",false);
+    idle_restart(Path(root)/"revoked",true);
+    exercise(Path(root)/"retired",Scenario::RetiredRevocation);
     exercise(Path(root)/"intraday",Scenario::Intraday);
     exercise(Path(root)/"reverse",Scenario::Reverse);
     exercise(Path(root)/"replace",Scenario::Replace);

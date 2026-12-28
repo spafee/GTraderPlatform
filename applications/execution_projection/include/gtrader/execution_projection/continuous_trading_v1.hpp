@@ -191,6 +191,10 @@ public:
     MemorySettlementDeliveryV1* delivery;
     MemorySettlementDeliveryV1::Consumer* sink;
   };
+  struct DailyRevision {
+    U predecessor;
+    std::span<const RollingAccountsV1::RevisionDay> changes;
+  };
   struct DailyRestart {
     Permit grant;
     Limits limits;
@@ -202,6 +206,9 @@ public:
     std::span<const DailyCash> accounts;
     std::span<const Replay::PositionCut> positions;
     std::span<const DailyReceipt> receipts{};
+    // One independent revocation bit per binding at the retired cutoff.
+    std::span<const unsigned char> retired_revoked{};
+    std::span<const DailyRevision> revisions{};
   };
   // Independent controller authority for the exact ordered cuts, approvals,
   // receipts, corrections and new grant. An archive alone conveys no rights.
@@ -273,7 +280,7 @@ private:
       runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*,
       std::span<const Tariff> tariffs={},std::span<const Tariff> closing={});
   bool restore_daily_book(const DailyRestart&);
-  bool restore_daily_risk(const DailyArchive&,const Replay&,std::vector<U>&);
+  bool restore_daily_risk(const DailyArchive&,const Replay&,U,std::vector<U>&);
   struct DailySegment {
     struct Instrument {
       Tariff tariff;

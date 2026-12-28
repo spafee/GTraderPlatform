@@ -163,10 +163,10 @@ private:
     // Retained files already consume disk blocks. Conservatively include
     // all active scratch commitments, including other cold workers.
     const U active=disk_->capacity-left-disk_->retained;
-    // Check resident growth and the process-wide logical live set separately.
-    // Existing resident pages may already belong to other leases or readers.
-    if (sample && (bytes+sample->rss_bytes>limits.rss_ceiling ||
-        memory_capacity_-memory_.available()>limits.rss_ceiling ||
+    // Charge all leases as potential growth. Some pages can already be
+    // resident, but unfaulted reader reservations must never be ignored.
+    const U committed=memory_capacity_-memory_.available();
+    if (sample && (__uint128_t(committed)+sample->rss_bytes>limits.rss_ceiling ||
         space+active+limits.disk_floor>sample->disk_available)) return {};
     disk_->left.fetch_sub(U(space));
     std::shared_ptr<const void> disk(disk_.get(),Reservation{disk_,U(space),U(source)});
