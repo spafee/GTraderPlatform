@@ -101,7 +101,25 @@ void test(const Path& base,const char* binary) {
   run_process(binary,dir,config,false,0);
   run_process(binary,dir,config,true,0);
   auto inspect=[&]{return Recovery::inspect(dir,controller,s);};
-  const auto ok=inspect();
+  U seen{};
+  auto readout=[&](D::Status last_status=D::Status::Confirmed) {
+    seen=0;
+    U orders=0,fills=0;
+    const auto report=Recovery::inspect(dir,controller,s,
+        [&](U term,const R::Projection& p,D::Status status) {
+      require(term==++seen && p.cut->trading_day==s.trading_day(term) &&
+              status==(term==s.segments ? last_status : D::Status::Confirmed) &&
+              !p.ingress.empty() && p.amounts.size()==p.cut->orders.size(),"inspection cut");
+      for (const auto& source:p.ingress)
+        require(source.cut.inspection_only && source.cut.term==term,"inspection source");
+      orders+=p.cut->orders.size();
+      fills+=p.cut->lines.size();
+    });
+    require(seen==report.segments && orders==report.orders && fills==report.fills,
+            "inspection detail differs from reconciliation");
+    return report;
+  };
+  const auto ok=readout();
   require(!ok.frozen && ok.segments==5 && ok.warm==2 && ok.cold==3 && ok.orders==240 &&
           ok.fills>ok.orders && ok.interleaved==2 && ok.accounts==2 && ok.positions==4 &&
           ok.confirmed==5 && ok.lookups==5 && !ok.submits && !ok.frozen_lots &&
@@ -109,7 +127,8 @@ void test(const Path& base,const char* binary) {
   detached(s,controller,dir/"cold/1");
   {
     runtime::HotPathIoScopeV1 hot;
-    expect_frozen(inspect);
+    expect_frozen(readout);
+    require(!seen,"hot inspection callback");
   }
   const auto first=dir/"cold/1",last=dir/"warm/5";
   const auto committed=last/"committed",pending=last/"pending";
@@ -119,7 +138,7 @@ void test(const Path& base,const char* binary) {
   // over repeated process restarts. A subsequent independent ACK can resolve it.
   const auto before=inventory(base);
   run_process(binary,dir,config,true,2);
-  const auto missing=inspect();
+  const auto missing=readout(D::Status::Unknown);
   require(missing.frozen && missing.unknown==1 && missing.confirmed==4 &&
           missing.lookups==5 && missing.submits==0 && missing.unsettled_lots==s.count()*2 &&
           !missing.frozen_lots &&
@@ -127,7 +146,7 @@ void test(const Path& base,const char* binary) {
   fs::rename(saved,committed);
   require(!inspect().frozen,"late independent receipt");
   flip(committed);
-  const auto conflict=inspect();
+  const auto conflict=readout(D::Status::Conflict);
   require(conflict.frozen && conflict.conflicts==1 && conflict.lookups==5 &&
           !conflict.submits && fs::equivalent(committed,pending),"receipt conflict");
   flip(committed);
@@ -148,6 +167,10 @@ void test(const Path& base,const char* binary) {
                          controller/"closed",first/"local",last/"origin",last/"primary"}) {
     flip(path);
     expect_frozen(inspect);
+    if (path==controller/"2.owner") {
+      expect_frozen(readout);
+      require(!seen,"incomplete overlapping batch observed");
+    }
     flip(path);
   }
   fs::rename(first/"primary",first/"standby");
@@ -175,7 +198,11 @@ void test(const Path& base,const char* binary) {
   auto closing=control_v2::read(saved,s.budget());
   closing.at(3+10)^=1; // First account's cumulative available balance.
   control_v2::write(controller/"closed",std::move(closing));
-  expect_frozen(inspect);
+  bool rejected=false;
+  try { readout(); } catch (const std::runtime_error& e) {
+    rejected=std::string_view(e.what())=="control closing cut";
+  }
+  require(rejected && seen==ok.segments,"invalid closing cut accepted");
   fs::remove(controller/"closed");
   fs::rename(saved,controller/"closed");
   Path intent;
