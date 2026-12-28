@@ -1,0 +1,74 @@
+admission_rss_bytes=13959168 disk_available_bytes=58141179904
+reserved_bytes=578514176 archive_budget=11219763200 native_inflight_rows=12800 reader_credit=8011420416
+settlement_generation=7 rows=11397 drain_ns=12629333 copy_ns=36496500 replay_and_origin_ns=31386042 reconciliation_ns=12574208
+settlement_generation=8 rows=11397 drain_ns=958 copy_ns=34138375 replay_and_origin_ns=36191875 reconciliation_ns=11744833
+settlement_generation=9 rows=11397 drain_ns=750 copy_ns=38802417 replay_and_origin_ns=33317875 reconciliation_ns=11509417
+settlement_generation=10 rows=11397 drain_ns=875 copy_ns=31657917 replay_and_origin_ns=33804542 reconciliation_ns=11745708
+settlement_generation=11 rows=11397 drain_ns=833 copy_ns=23948083 replay_and_origin_ns=37291625 reconciliation_ns=10277125
+settlement_generation=12 rows=11397 drain_ns=791 copy_ns=25984334 replay_and_origin_ns=39742541 reconciliation_ns=10480625
+settlement_generation=13 rows=11397 drain_ns=834 copy_ns=31822916 replay_and_origin_ns=32901167 reconciliation_ns=10681000
+settlement_generation=14 rows=11397 drain_ns=1375 copy_ns=30118791 replay_and_origin_ns=36320125 reconciliation_ns=10949750
+settlement_generation=15 rows=11397 drain_ns=917 copy_ns=31783000 replay_and_origin_ns=39841458 reconciliation_ns=11304917
+settlement_generation=16 rows=11397 drain_ns=1208 copy_ns=30579667 replay_and_origin_ns=42722208 reconciliation_ns=10601250
+settlement_generation=17 rows=11397 drain_ns=709 copy_ns=30278041 replay_and_origin_ns=37060500 reconciliation_ns=10557417
+settlement_generation=18 rows=11397 drain_ns=791 copy_ns=34406417 replay_and_origin_ns=35698792 reconciliation_ns=18079833
+settlement_generation=19 rows=11397 drain_ns=792 copy_ns=29527541 replay_and_origin_ns=34681459 reconciliation_ns=11567458
+settlement_generation=20 rows=11397 drain_ns=1000 copy_ns=39086042 replay_and_origin_ns=31558208 reconciliation_ns=11162375
+settlement_generation=21 rows=11397 drain_ns=708 copy_ns=24590042 replay_and_origin_ns=36938833 reconciliation_ns=12443417
+settlement_generation=22 rows=11397 drain_ns=750 copy_ns=29512417 replay_and_origin_ns=34836541 reconciliation_ns=12152417
+settlement_generation=23 rows=11397 drain_ns=666 copy_ns=28670167 replay_and_origin_ns=42984542 reconciliation_ns=12050250
+settlement_generation=24 rows=11397 drain_ns=750 copy_ns=34853375 replay_and_origin_ns=38244750 reconciliation_ns=12015417
+settlement_generation=25 rows=11397 drain_ns=875 copy_ns=33890250 replay_and_origin_ns=40115542 reconciliation_ns=16018791
+settlement_generation=26 rows=11397 drain_ns=500 copy_ns=31579333 replay_and_origin_ns=37711917 reconciliation_ns=10279875
+settlement_generation=27 rows=11397 drain_ns=583 copy_ns=28318042 replay_and_origin_ns=46533333 reconciliation_ns=10768208
+settlement_generation=28 rows=11397 drain_ns=667 copy_ns=25744500 replay_and_origin_ns=38077875 reconciliation_ns=12100375
+settlement_generation=29 rows=11397 drain_ns=750 copy_ns=29130292 replay_and_origin_ns=50056750 reconciliation_ns=10744791
+settlement_generation=30 rows=11397 drain_ns=667 copy_ns=36778750 replay_and_origin_ns=32829250 reconciliation_ns=10296000
+settlement_generation=31 rows=11397 drain_ns=667 copy_ns=34439500 replay_and_origin_ns=30778833 reconciliation_ns=10109042
+settlement_generation=32 rows=11397 drain_ns=583 copy_ns=37608417 replay_and_origin_ns=32735166 reconciliation_ns=10214542
+settlement_generation=33 rows=11397 drain_ns=667 copy_ns=24395333 replay_and_origin_ns=38898292 reconciliation_ns=10846792
+settlement_generation=34 rows=11397 drain_ns=875 copy_ns=24382792 replay_and_origin_ns=35649708 reconciliation_ns=14180583
+settlement_generation=35 rows=11397 drain_ns=791 copy_ns=23997000 replay_and_origin_ns=40038042 reconciliation_ns=10370958
+settlement_generation=36 rows=11397 drain_ns=709 copy_ns=27240291 replay_and_origin_ns=37496250 reconciliation_ns=9857375
+settlement_generation=37 rows=11397 drain_ns=666 copy_ns=34146375 replay_and_origin_ns=33719917 reconciliation_ns=12976875
+settlement_generation=38 rows=11397 drain_ns=1125 copy_ns=34844792 replay_and_origin_ns=34289833 reconciliation_ns=10932500
+settlement_generation=39 rows=11397 drain_ns=750 copy_ns=33233417 replay_and_origin_ns=33518500 reconciliation_ns=10483083
+settlement_generation=40 rows=11397 drain_ns=667 copy_ns=35880625 replay_and_origin_ns=32951458 reconciliation_ns=10852458
+settlement_generation=41 rows=11397 drain_ns=625 copy_ns=33375875 replay_and_origin_ns=31518917 reconciliation_ns=10388625
+settlement_generation=42 rows=11397 drain_ns=1000 copy_ns=34795292 replay_and_origin_ns=31751375 reconciliation_ns=10773417
+settlement_generation=43 rows=11397 drain_ns=625 copy_ns=25743959 replay_and_origin_ns=35073875 reconciliation_ns=11949375
+settlement_generation=44 rows=11397 drain_ns=625 copy_ns=27824416 replay_and_origin_ns=33375625 reconciliation_ns=12169084
+settlement_generation=45 rows=11397 drain_ns=666 copy_ns=30101250 replay_and_origin_ns=33319709 reconciliation_ns=10721500
+settlement_generation=46 rows=11397 drain_ns=1209 copy_ns=25744500 replay_and_origin_ns=35886875 reconciliation_ns=10717541
+settlement_generation=47 rows=11397 drain_ns=750 copy_ns=27007750 replay_and_origin_ns=37240917 reconciliation_ns=10899000
+settlement_generation=48 rows=11397 drain_ns=708 copy_ns=32924584 replay_and_origin_ns=33061166 reconciliation_ns=10536792
+settlement_generation=49 rows=11397 drain_ns=792 copy_ns=41396583 replay_and_origin_ns=30615875 reconciliation_ns=11223875
+settlement_generation=50 rows=11397 drain_ns=917 copy_ns=25110750 replay_and_origin_ns=36197875 reconciliation_ns=12676083
+settlement_generation=51 rows=11397 drain_ns=625 copy_ns=37447500 replay_and_origin_ns=34028666 reconciliation_ns=10945167
+settlement_generation=52 rows=11397 drain_ns=709 copy_ns=34013708 replay_and_origin_ns=35909542 reconciliation_ns=10473916
+settlement_generation=53 rows=11397 drain_ns=792 copy_ns=40835625 replay_and_origin_ns=47019583 reconciliation_ns=12918417
+settlement_generation=54 rows=11397 drain_ns=834 copy_ns=37218000 replay_and_origin_ns=31965583 reconciliation_ns=10394417
+settlement_generation=55 rows=11397 drain_ns=875 copy_ns=35550417 replay_and_origin_ns=32125375 reconciliation_ns=10885875
+settlement_generation=56 rows=11397 drain_ns=875 copy_ns=32722209 replay_and_origin_ns=36246916 reconciliation_ns=10890417
+settlement_generation=57 rows=11397 drain_ns=750 copy_ns=26167083 replay_and_origin_ns=43706625 reconciliation_ns=10402292
+settlement_generation=58 rows=11397 drain_ns=667 copy_ns=35189875 replay_and_origin_ns=32547917 reconciliation_ns=9870875
+settlement_generation=59 rows=11397 drain_ns=709 copy_ns=25384208 replay_and_origin_ns=34528250 reconciliation_ns=11934917
+settlement_generation=60 rows=11397 drain_ns=666 copy_ns=25836959 replay_and_origin_ns=33925083 reconciliation_ns=10707750
+settlement_generation=61 rows=11397 drain_ns=1042 copy_ns=40570541 replay_and_origin_ns=32789417 reconciliation_ns=10408333
+settlement_generation=62 rows=11397 drain_ns=750 copy_ns=24330875 replay_and_origin_ns=34029792 reconciliation_ns=10513917
+settlement_generation=63 rows=11397 drain_ns=750 copy_ns=29420417 replay_and_origin_ns=37926375 reconciliation_ns=11880000
+settlement_generation=64 rows=11397 drain_ns=958 copy_ns=29357000 replay_and_origin_ns=36349708 reconciliation_ns=11968125
+settlement_generation=65 rows=11397 drain_ns=708 copy_ns=23943917 replay_and_origin_ns=36747333 reconciliation_ns=10392958
+settlement_generation=66 rows=11397 drain_ns=1042 copy_ns=24678750 replay_and_origin_ns=36972125 reconciliation_ns=12331958
+settlement_generation=67 rows=11397 drain_ns=792 copy_ns=24896958 replay_and_origin_ns=35307000 reconciliation_ns=10394167
+settlement_generation=68 rows=11397 drain_ns=792 copy_ns=30300083 replay_and_origin_ns=36581958 reconciliation_ns=10631167
+settlement_generation=69 rows=11397 drain_ns=709 copy_ns=24916791 replay_and_origin_ns=29312542 reconciliation_ns=10090667
+periodic_images=61 suffix_rows=6 recovery_ns=11758208
+retention_segments=64 order_high_water=7680 entry_high_water=92609 entry_limit=245760 checkpoint_limit=41943040
+native_verified=1163961 checkpoint_at=1163955 checkpoint_bytes=5399891 checkpoint_ns=31318959 resume_ns=11758208 native_peak_gap=42550 native_replay=matched
+mixed_peak_switch_ns=79134209 mixed_peak_service_ns=0 mixed_peak_backlog=8844 mixed_active_sampled=1280 peak_rss_bytes=447578112
+mixed_protocols=5 orders=163840 slots=1300 segments=64 confirmed=63 retained=1 partial=40960 duplicates=32768 amended=8192 cancelled_late=16384 rejected=1 reversed=1 frozen=8 replay=matched
+retained_native_bytes=1231470738
+slow_writer_cut=533 progress_after_drain=158720
+joint_recovery_orders=163840 full_state=matched
+post_recovery_orders=192 fresh_routes=3 held_lots=8 duplicate_fills=128 state=matched

@@ -1,0 +1,8 @@
+{
+  "exit": 0,
+  "samples": 39,
+  "max_rss_bytes": 447578112,
+  "peak_observed_file_bytes": 2312578482,
+  "peak_observed_allocated_bytes": 2324320256,
+  "observed_directories": 1
+}
