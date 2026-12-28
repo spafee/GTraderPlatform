@@ -570,7 +570,7 @@ struct MixedLoad {
     if (!full && !joint && segments==10) sink=pressure=std::make_shared<Pressure>(*log,confirmed);
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {live_slots,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,sink);
+        {live_slots,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,live_slots,sink);
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
