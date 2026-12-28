@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+export QEMU_MODULE_DIR="$PWD/vm/portable"
+ulimit -c 0
+exec nice -n 15 vm/portable/libs/ld-linux-x86-64.so.2 --library-path vm/portable/libs vm/portable/qemu -L vm/portable -bios bios-256k.bin -no-user-config -nodefaults -machine pc,accel=tcg -cpu max -m 384 -smp 1 -display none -nic none -monitor none -serial stdio -no-reboot -kernel kernel -initrd ram.gz -append "console=ttyS0,115200 quiet loglevel=0 panic=1 random.trust_cpu=on role=$1"
