@@ -661,7 +661,7 @@ struct MixedLoad {
       }); };
       auto service=[&] {
         if (can_resume()) service_cuts();
-        if (!ready.valid() && term<segments && group->retained()<live_slots && !cleanup.valid())
+        if (!ready.valid() && term<segments && !waiting && group->retained()<live_slots && !cleanup.valid())
           prepare_next();
       };
       service();
