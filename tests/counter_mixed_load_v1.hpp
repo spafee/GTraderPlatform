@@ -302,6 +302,22 @@ struct MixedLoad {
     // Leave exactly one new order's credit after two filled segments.
     // One adverse tick on either end of the route list then consumes it.
     for (auto& f:funds) f.opening_balance=(f.margin_per_lot+f.fee_per_lot)*lots*(2*scene.rounds+1);
+    // A delayed cold retirement may overlap three successors. The fourth
+    // slot is usable, and a fifth cannot be armed before a prefix retires.
+    {
+      auto bounded=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
+          {4,scene.memory(),18,samples.size()},funds,path/"bounded-1",routes,4);
+      require(bool(bounded),"bounded start");
+      auto c=first;
+      for (U term=2;term<=5;++term) {
+        c=S::successor(c,scene.day).value();
+        const auto now=scene.start(term);
+        const bool armed=bounded->arm(c,{c.group,scene.day,term,now},
+                                      path/("bounded-"+std::to_string(term)));
+        if (term==5) require(!armed && bounded->retained()==4,"bounded fifth slot");
+        else require(armed && bounded->advance(now),"bounded successor");
+      }
+    }
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),16384,path/"crossed-journal");
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
         {3,scene.memory(),18,samples.size()},funds,path/"primary1",routes,3,log);
@@ -519,6 +535,10 @@ struct MixedLoad {
     // Keep execution and native journal writers runnable concurrently.
     // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
+    // A joint run may still be verifying the oldest generation when the
+    // next successor must be staged. Reserve one additional bounded slot;
+    // never wait for storage on the trading path.
+    const U live_slots=joint ? 4 : 3;
     const U journal_capacity=full || joint ? 65536 : 16384;
     const U window=(joint?256:2)*route_count;
     // Per live order, allow four pairs (working, partial, cancel report,
@@ -526,7 +546,7 @@ struct MixedLoad {
     const U inflight_rows=10*window;
     using Check=api::CounterCheckpointV1;
     const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
-    api::CounterResourcesV1::Plan budget{3,first.memory_budget_bytes,journal_capacity,
+    api::CounterResourcesV1::Plan budget{live_slots,first.memory_budget_bytes,journal_capacity,
                                         scene.count()*32768,384,limits};
     api::CounterResourcesV1::Observation observed{};
     const auto lease=resources.admit(budget,path,{scene.memory(),64ULL<<20},observed);
@@ -550,7 +570,7 @@ struct MixedLoad {
     if (!full && !joint && segments==10) sink=pressure=std::make_shared<Pressure>(*log,confirmed);
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,sink);
+        {live_slots,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,live_slots,sink);
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
@@ -641,7 +661,7 @@ struct MixedLoad {
       }); };
       auto service=[&] {
         if (can_resume()) service_cuts();
-        if (!ready.valid() && term<segments && group->retained()<3 && !cleanup.valid())
+        if (!ready.valid() && term<segments && !waiting && group->retained()<live_slots && !cleanup.valid())
           prepare_next();
       };
       service();
@@ -760,6 +780,19 @@ struct MixedLoad {
       require(state && !state->denials && state->available_slots+state->active==scene.capacity(),"mixed capacity");
       // Untimed fixtures may run without a producer interval. The timed
       // driver never waits for storage: exhaustion fails the run.
+      if (enforce && term<segments &&
+          (!ready.valid() || ready.wait_for(0s)!=std::future_status::ready)) {
+        const auto observation=log->monitor();
+        std::cerr<<"segment_barrier term="<<term<<" retained="<<group->retained()
+                 <<" limit="<<live_slots<<" confirmed="<<confirmed
+                 <<" ready_started="<<ready.valid()<<" waiting="<<bool(waiting)
+                 <<" settlement="<<settlement.valid()<<" settlement_done="<<done(settlement)
+                 <<" cleanup="<<cleanup.valid()<<" cleanup_done="<<done(cleanup)
+                 <<" publishing="<<bool(publishing);
+        if (observation) std::cerr<<" native_pending="<<observation->outstanding()
+                                  <<" native_fault="<<observation->fault;
+        std::cerr<<std::endl;
+      }
       while (!ready.valid() && term<segments) {
         require(!enforce,"segment credits exhausted");
         service();
