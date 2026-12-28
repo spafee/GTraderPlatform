@@ -15,6 +15,7 @@ public:
   }
   bool failed() const noexcept override { return current_->failed(); }
   bool writable() const noexcept override { return current_->writable(); }
+  bool can_admit() const noexcept override { return current_->can_admit(); }
   bool can_checkpoint(U n) const noexcept override { return current_->can_checkpoint(n); }
   void warm_next() const noexcept override { current_->warm_next(); }
   bool append(const api::CounterEventV1& event,const api::CounterViewV1& view,U now) noexcept override {
