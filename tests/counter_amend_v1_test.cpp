@@ -330,6 +330,82 @@ void settled_reduction(const Path& path,RetirementCase fault=RetirementCase::Nor
 
 // The correction stream has a different producer. Its event number can
 // legitimately equal the fill's event number, even for a price-only change.
+void legacy_adapter() {
+  struct Legacy:IbkrProtocol {
+  private:
+    using IbkrProtocol::amend_if;
+  };
+  struct Sink final:IReportSink {
+    bool apply(const Report&) override {return false;}
+  } sink;
+  const auto binding=F::binding();
+  OfflineGatewayV1<Legacy> g(binding,sink,1,4,4);
+  assert(g.connect(11) && g.login(11,F::login()));
+  assert(!g.activate({binding.scope,7,11,701,true,true}));
+  assert(g.activate({binding.scope,7,11,701,true,false}));
+}
+
+void final_admission(const Path& path,bool strict,bool reject) {
+  struct Sink final:ICounterEvidenceV1 {
+    bool room{true},reject{};
+    U attempts{};
+    bool can_admit() const noexcept override { return room; }
+    bool append(const CounterEventV1& e,const CounterViewV1& v,U) noexcept override {
+      if (e.action!=CounterActionV1::Final) return true;
+      assert(runtime::HotPathIoScopeV1::active());
+      ++attempts;
+      assert(!v.longs.pending_open && v.held==1);
+      return !reject;
+    }
+  };
+  auto sink=std::make_shared<Sink>();
+  Session s(path,true,0,sink);
+  auto& g=*s.g;
+  runtime::HotPathIoScopeV1 hot;
+  assert(s.request()==R::Requested && g.amend_report(11,s.ack(0),++s.now)==R::Accepted);
+  auto fill=F::trade("000001","1","000101",3);
+  fill.price=24.50;
+  assert(g.trade(11,fill,++s.now)==Outcome::Applied);
+  const Route::Bridge::TerminalProof proof{s.binding.scope,7,902,11,Id("000001"),Id("1"),
+                                          0,2,3,98,{702,3,3,true,true}};
+  const auto confirm=[&] {
+    return strict ? g.confirm_terminal(s.t,proof) : g.confirm(s.t,proof.finality);
+  };
+  const auto held=g.positions().position(Direction::Long);
+  assert(held.pending_open==1);
+  sink->room=reject;
+  sink->reject=reject;
+  assert(!confirm());
+  assert(g.positions().position(Direction::Long)==held);
+  assert(g.owner().exposure(10)->held==1);
+  assert(s.group->evidence_lost()==reject && sink->attempts==U(reject));
+  sink->room=true;
+  sink->reject=false;
+  if (reject) {
+    assert(!confirm() && !g.confirm_terminal(s.t,proof));
+    assert(sink->attempts==1 && g.positions().position(Direction::Long)==held);
+    return;
+  }
+  assert(confirm() && sink->attempts==1);
+  assert(!g.positions().position(Direction::Long).pending_open);
+  sink->room=false;
+  assert(!g.confirm(s.t,proof.finality));
+  assert(g.confirm_terminal(s.t,proof)==strict);
+  auto mismatch=proof;
+  ++mismatch.revision;
+  assert(!g.confirm_terminal(s.t,mismatch));
+  auto newer=proof;
+  ++newer.finality.cut;
+  assert(!g.confirm_terminal(s.t,newer));
+  assert(sink->attempts==1 && !s.group->evidence_lost());
+  sink->room=true;
+  assert(g.confirm_terminal(s.t,proof));
+  assert(sink->attempts==(strict ? 1U : 2U));
+  assert(g.confirm(s.t,proof.finality));
+  assert(sink->attempts==(strict ? 2U : 3U));
+  assert(g.owner().exposure(10)->held==1);
+}
+
 void corrected_terminal(const Path& path) {
   Session s(path);
   auto& g=*s.g;
@@ -469,6 +545,11 @@ int main() {
   assert(mkdtemp(tmp));
   Path dir(tmp);
   { Session s(dir/"disabled",false); assert(s.request()==R::Refused); }
+  legacy_adapter();
+  final_admission(dir/"terminal-full",true,false);
+  final_admission(dir/"position-full",false,false);
+  final_admission(dir/"terminal-rejected",true,true);
+  final_admission(dir/"position-rejected",false,true);
   shared_ids();
   lifecycle(dir/"lifecycle");
   budget(dir/"budget");
