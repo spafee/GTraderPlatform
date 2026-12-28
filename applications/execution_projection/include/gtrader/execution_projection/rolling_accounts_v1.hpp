@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <functional>
 #include <set>
 
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
@@ -202,12 +204,12 @@ public:
 
   // Load one authenticated day at a time. The provider owns all spans up to
   // the next call. Neither the hot ledger nor its window is enlarged.
-  template<class Source>
+  using DayLoader=std::function<const HistoryDay*(U)>;
   [[nodiscard]] std::shared_ptr<const RollingAccountsV1> corrected_stream(
-      U expected,U count,Source load,
+      U expected,U count,const DayLoader& load,
       std::span<const execution::ExecutionCorrectionV2> edits) const try {
     if (runtime::HotPathIoScopeV1::active() || provisional_ || expected!=revision_ ||
-        revision_==UINT64_MAX || !count || edits.empty() || ledgers_.empty()) return {};
+        revision_==UINT64_MAX || !count || !load || edits.empty() || ledgers_.empty()) return {};
     RollingAccountsV1 baseline(limit_,history_limit_);
     auto next=std::make_shared<RollingAccountsV1>(limit_,history_limit_);
     std::map<execution::SourceEventKeyV2,std::vector<const execution::ExecutionCorrectionV2*>> targets;
@@ -245,7 +247,7 @@ public:
           auto a=std::ranges::find_if(cut->accounts,[&](const auto& row){
             return row.terms.account==f.account_id;
           });
-          if (a==cut->accounts.end() || a->cash.filled_lots<old ||
+          if (a==cut->accounts.end() || a->cash.filled_lots < old ||
               line.effective_lots>UINT64_MAX-(a->cash.filled_lots-old)) return {};
           a->cash.filled_lots=a->cash.filled_lots-old+line.effective_lots;
         }

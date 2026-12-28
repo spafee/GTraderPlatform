@@ -282,7 +282,7 @@ public:
   [[nodiscard]] static bool prepare_history(Revision&,U expected,
       std::span<const RollingAccountsV1::HistoryDay>,
       std::span<const execution::ExecutionCorrectionV2>);
-  using DayLoader=std::function<const RollingAccountsV1::HistoryDay*(U)>;
+  using DayLoader=RollingAccountsV1::DayLoader;
   [[nodiscard]] static bool prepare_history_stream(Revision&,U expected,U days,
       const DayLoader&,std::span<const execution::ExecutionCorrectionV2>);
   [[nodiscard]] bool publish_revision(Revision&,Retirement* =nullptr);
