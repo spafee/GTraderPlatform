@@ -257,6 +257,7 @@ public:
     // The last two states have consumed the ticket. Neither can be retried.
     enum class Status { Pending,Deferred,Published,EvidenceLost };
     [[nodiscard]] Status status() const noexcept { return status_; }
+    [[nodiscard]] std::size_t checkpoint_rows() const noexcept { return checkpoint_.size(); }
   private:
     friend class CounterRoutesV1;
     Status status_{Status::Pending};

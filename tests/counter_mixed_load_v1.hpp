@@ -19,6 +19,26 @@ struct MixedLoad {
       return ::fsync(fd);
     }
   };
+  // Untimed fixture only. Deny the initial check and the next service
+  // probe for each retirement, including the last one during cold drain.
+  // Bind groups never exceed the route count.
+  struct Pressure final:api::ICounterEvidenceV1 {
+    api::CounterJournalV1& journal;
+    const U& published;
+    mutable U held{};
+    Pressure(api::CounterJournalV1& log,const U& count):journal(log),published(count) {}
+    void warm_next() const noexcept override { journal.warm_next(); }
+    bool failed() const noexcept override { return journal.failed(); }
+    bool writable() const noexcept override { return journal.writable(); }
+    bool can_admit() const noexcept override { return journal.can_admit(); }
+    bool can_checkpoint(U n) const noexcept override {
+      if (n>route_count && held<2*(published+1)) { ++held; return false; }
+      return journal.can_checkpoint(n);
+    }
+    bool append(const api::CounterEventV1& e,const api::CounterViewV1& v,U now) noexcept override {
+      return journal.append(e,v,now);
+    }
+  };
   Scenario scene;
   Config first;
   api::CounterResourcesV1 resources;
@@ -526,6 +546,8 @@ struct MixedLoad {
       joint_log=std::make_shared<JointEvidence>(log);
       sink=joint_log;
     }
+    std::shared_ptr<Pressure> pressure;
+    if (!full && !joint && segments==10) sink=pressure=std::make_shared<Pressure>(*log,confirmed);
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
         {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,sink);
@@ -534,6 +556,8 @@ struct MixedLoad {
     QuoteFeed feed(scene,first,1,segments);
     Config current=first;
     std::future<Ticket> settlement;
+    Ticket publishing;
+    auto deferred_at=Clock::now();
     std::future<void> cleanup;
     using Prepared=std::pair<std::unique_ptr<Routes::Prepared>,Peers>;
     std::optional<Peers> peers{std::in_place};
@@ -545,20 +569,37 @@ struct MixedLoad {
     struct Cut { Config config; U term; Peers peers; Routes::Lease pin; };
     std::optional<Cut> waiting;
     auto done=[](auto& f){return f.valid() && f.wait_for(0s)==std::future_status::ready;};
-    // At most one snapshot is computed against a given opening book.
-    // A second closed segment may wait while its successor keeps trading.
+    // Probe on the owner before leaving the trading CPU. A deferred
+    // ticket retains its original deadline and blocks later retirements.
+    auto can_resume=[&] {
+      if (!publishing) return true;
+      const auto rows=publishing->checkpoint_rows();
+      require(rows && rows<=journal_capacity-inflight_rows && log->writable() &&
+              !group->evidence_lost() && Clock::now()-deferred_at<60s,"invalid deferred retirement");
+      return sink->can_checkpoint(rows);
+    };
     auto service_cuts=[&] {
       if (done(cleanup)) cleanup.get();
       if (!cleanup.valid() && done(settlement)) {
-        auto ticket=settlement.get();
-        require(!group->publish_retirement(*ticket),"leased generation reclaimed");
+        publishing=settlement.get();
+        require(!group->publish_retirement(*publishing),"leased generation reclaimed");
         previous={};
-        require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
+        deferred_at=Clock::now();
+      }
+      if (publishing) {
+        using Status=Routes::Retirement::Status;
+        const bool retry=publishing->status()==Status::Deferred;
+        if (!group->publish_retirement(*publishing)) {
+          require(!retry && publishing->status()==Status::Deferred && !group->evidence_lost(),
+                  "retirement publication failed");
+          return;
+        }
+        require(publishing->status()==Status::Published && !group->publish_retirement(*publishing),
                 "exactly one retirement");
         ++confirmed;
         if (confirmed+1<segments)
           require(snapshots.request(log->cut().attempted),"checkpoint request");
-        cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
+        cleanup=std::async(std::launch::async,[old=std::move(publishing)]() mutable {old.reset();});
       }
       if (!waiting || settlement.valid()) return;
       const auto generation=waiting->config.group.generation;
@@ -599,7 +640,7 @@ struct MixedLoad {
         return Prepared{std::move(plan),std::move(standby)};
       }); };
       auto service=[&] {
-        service_cuts();
+        if (can_resume()) service_cuts();
         if (!ready.valid() && term<segments && group->retained()<3 && !cleanup.valid())
           prepare_next();
       };
@@ -649,7 +690,7 @@ struct MixedLoad {
           if (m->outstanding() && slow.blocking.load()) slow_cut=m->cut.attempted;
         }
         if (!(i%128)) {
-          if (done(settlement) || done(cleanup)) {
+          if ((publishing || done(settlement) || done(cleanup)) && can_resume()) {
             const auto begin=elapsed_ns();
             placement.leave();
             service();
@@ -736,10 +777,11 @@ struct MixedLoad {
         current=next;
       }
     }
-    while (waiting || settlement.valid() || cleanup.valid()) {
-      service_cuts();
+    while (waiting || publishing || settlement.valid() || cleanup.valid()) {
+      if (can_resume()) service_cuts();
       std::this_thread::sleep_for(100us);
     }
+    require(!pressure || pressure->held==2*(segments-1),"deferred retirement coverage");
     const auto& owner=group->owner();
     for (U k=0;k<route_count;++k) {
       const auto& s=current.partitions[k].scope;
