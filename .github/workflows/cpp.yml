@@ -21,5 +21,5 @@ jobs:
             echo "diagnostic_workload=$mode"
             "$program" "${args[@]}" --application-capacity > "$RUNNER_TEMP/$mode.log" 2>&1
             echo "diagnostic_exit=$?"
-            grep -E '^(cpu_diagnostic|cpu_example|application_orders|allowed_cpus|owner_scheduling)=' "$RUNNER_TEMP/$mode.log" || true
+            grep -E '^(cpu_diagnostic |cpu_example |application_orders=|allowed_cpus=|owner_scheduling )' "$RUNNER_TEMP/$mode.log" || true
           done

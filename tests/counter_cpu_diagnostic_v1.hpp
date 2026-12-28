@@ -31,12 +31,12 @@ struct Stats {
     ++count;
   }
   ~Stats() {
-    std::printf("cpu_diagnostic samples=%llu wall_slow=%llu slow_cpu=%llu wall_minus_cpu_5us=%llu\\n",
+    std::printf("cpu_diagnostic samples=%llu wall_slow=%llu slow_cpu=%llu wall_minus_cpu_5us=%llu\n",
       (unsigned long long)count,(unsigned long long)slow,(unsigned long long)slow_cpu,
       (unsigned long long)wall_minus_cpu_5us);
     for (N i=0;i<shown;++i) {
       const auto e=examples[i];
-      std::printf("cpu_example index=%llu wall_ns=%llu cpu_ns=%llu phase_ns=%llu\\n",
+      std::printf("cpu_example index=%llu wall_ns=%llu cpu_ns=%llu phase_ns=%llu\n",
         (unsigned long long)e.index,(unsigned long long)e.wall,(unsigned long long)e.cpu,
         (unsigned long long)e.phase);
     }
