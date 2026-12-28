@@ -4,11 +4,43 @@
 
 #include "placement_v1.hpp"
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 namespace {
 using gtrader::continuous_sim::Placement;
 U elapsed_ns() {
   return U(std::chrono::duration_cast<std::chrono::nanoseconds>(
       Clock::now().time_since_epoch()).count());
+}
+// Cold samples around the complete owner loop. These do not alter the
+// per-order timing boundaries or the acceptance samples.
+struct OwnerScheduling {
+  U wall{},cpu{},voluntary{},involuntary{};
+  bool valid{};
+};
+inline OwnerScheduling owner_scheduling() {
+#if defined(__linux__)
+  rusage r{};
+  if (getrusage(RUSAGE_THREAD,&r)) return {};
+  const auto ns=[](const timeval& t) { return U(t.tv_sec)*1000000000+U(t.tv_usec)*1000; };
+  return {elapsed_ns(),ns(r.ru_utime)+ns(r.ru_stime),U(r.ru_nvcsw),U(r.ru_nivcsw),true};
+#else
+  return {};
+#endif
+}
+inline void report_owner_scheduling(OwnerScheduling a,OwnerScheduling b) {
+#if defined(__linux__)
+  if (a.valid && b.valid && b.wall>=a.wall && b.cpu>=a.cpu &&
+      b.voluntary>=a.voluntary && b.involuntary>=a.involuntary)
+    std::cout<<"owner_scheduling wall_ns="<<b.wall-a.wall<<" cpu_ns="<<b.cpu-a.cpu
+             <<" voluntary_switches="<<b.voluntary-a.voluntary
+             <<" involuntary_switches="<<b.involuntary-a.involuntary<<'\n';
+  else std::cout<<"owner_scheduling unavailable=1\n";
+#else
+  (void)a; (void)b;
+#endif
 }
 inline void relax_cpu() {
 #if defined(__x86_64__)
@@ -126,6 +158,16 @@ public:
     }
     std::cout<<"application_core_over_10us_by_phase_50us=";
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<slow[i]<<"/"<<total[i];
+    std::cout<<'\n';
+    // The first slow indices help distinguish periodic stalls from binding
+    // or index-dependent work. All samples above still determine the gate.
+    U shown=0;
+    std::cout<<"application_slow_bc=";
+    for (U i=0;i<count && shown<64;++i) {
+      const auto& m=samples_[i];
+      if (!CorePhase::over(m.b,m.c)) continue;
+      std::cout<<(shown++ ? "," : "")<<i<<":"<<m.c-m.b<<":"<<m.b%1000000;
+    }
     std::cout<<'\n';
     require(s.routes() && !(count%s.routes()),"incomplete routing cycle");
     bool routes_ok=true;
