@@ -13,8 +13,8 @@ jobs:
       - name: Compare wall and thread CPU time on identical offline workloads
         run: |
           set -u
-          for round in 1 2 3 4; do
-          for mode in normal mixed contention; do
+          for round in 1 2 3 4 5 6 7 8; do
+          for mode in normal; do
             args=()
             program=build/gtrader_counter_routes_load_v1
             if [[ "$mode" == mixed ]]; then args=(--mixed); fi

@@ -71,12 +71,15 @@ template<class F> struct Channel {
     api::Ticket ticket{};
     const auto now=q.receive_time_ns+1;
     sample.b=elapsed_ns();
+    const auto quote_begin=counter_clock_diagnostic::tsc_begin();
     require(fixture.depth(*gateway,{connection,q.sequence,q.exchange_time_ns,q.receive_time_ns},
                           now,now,ticket)==B::Reserved,"route quote");
+    const auto quote_end=counter_clock_diagnostic::tsc_end();
     require(fixture.submit(*gateway,ticket,id,now+1)==B::Submitted,"route submit");
+    const auto submit_end=counter_clock_diagnostic::tsc_end();
     const auto end_stamp=counter_clock_diagnostic::read();
     sample.c=end_stamp.ns;
-    counter_clock_diagnostic::finish(sample.b,end_stamp);
+    counter_clock_diagnostic::finish(sample.b,end_stamp,quote_end-quote_begin,submit_end-quote_end);
     // Verify the actual outbound vendor representation before taking D.
     require(fixture.received(*gateway,id),"counter did not receive the expected order");
     sample.d=elapsed_ns();
