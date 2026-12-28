@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "counter_cpu_diagnostic_v1.hpp"
 #include "counter_amend_fix_load_v1.hpp"
 #include "counter_amend_native_load_v1.hpp"
 #include "../applications/continuous_sim/timing_v2.hpp"
@@ -69,11 +70,13 @@ template<class F> struct Channel {
     const auto id=q.sequence;
     api::Ticket ticket{};
     const auto now=q.receive_time_ns+1;
+    const auto cpu_start=counter_cpu_diagnostic::now();
     sample.b=elapsed_ns();
     require(fixture.depth(*gateway,{connection,q.sequence,q.exchange_time_ns,q.receive_time_ns},
                           now,now,ticket)==B::Reserved,"route quote");
     require(fixture.submit(*gateway,ticket,id,now+1)==B::Submitted,"route submit");
     sample.c=elapsed_ns();
+    counter_cpu_diagnostic::finish(cpu_start,sample.b,sample.c);
     // Verify the actual outbound vendor representation before taking D.
     require(fixture.received(*gateway,id),"counter did not receive the expected order");
     sample.d=elapsed_ns();
@@ -215,10 +218,12 @@ struct Workload {
       {
         runtime::HotPathIoScopeV1 hot;
         auto& m=samples[i];
+        const auto cpu_start=counter_cpu_diagnostic::now();
         m.b=elapsed_ns();
         m.ack=std::visit([&](auto& lane) {
           return lane.change(requests[i],i/route_count+1,scenario.rounds,now,m);
         },lanes[i%route_count]);
+        counter_cpu_diagnostic::finish(cpu_start,m.b,m.c);
         m.a=feed.record(i,m.b,m.c,m.d);
         now+=3;
         require(m.ack>=m.d && (!i || samples[i-1].ack<=m.b),"amendment clock");
@@ -248,6 +253,7 @@ struct Workload {
         q.trading_day=routes[k].binding.day();
         auto& m=samples[i];
         std::visit([&](auto& lane){lane.send(q,m);},lanes[k]);
+        counter_cpu_diagnostic::finish(cpu_start,m.b,m.c);
         m.a=feed.record(i,m.b,m.c,m.d);
         now=q.receive_time_ns+3;
         if (i+1-done==depth*route_count) {

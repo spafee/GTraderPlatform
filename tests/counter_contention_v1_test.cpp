@@ -7,6 +7,7 @@
 #include <cstdio>
 #ifdef GTRADER_COUNTER_CONTENTION_LOAD
 #include "../applications/continuous_sim/timing_v2.hpp"
+#include "counter_cpu_diagnostic_v1.hpp"
 #endif
 
 namespace {
@@ -201,12 +202,14 @@ bool timed(const Path& root,bool full) {
     const auto& q=feed.tick(i);
     now=q.receive_time_ns+1;
     Ticket t{};
+    const auto cpu_start=counter_cpu_diagnostic::now();
     const auto begin=elapsed_ns();
     assert(gateway.depth({11,q.sequence,q.exchange_time_ns,q.receive_time_ns},
                          F::depth(),now,now,t)==Step::Reserved);
     const auto reference=Fixture::reference(number(i));
     assert(gateway.submit(t,reference,++now)==Step::Submitted);
     const auto sent=elapsed_ns();
+    counter_cpu_diagnostic::finish(cpu_start,begin,sent);
     const auto& r=gateway.protocol().input;
     assert(r.account==lane.account && r.order_ref==reference && r.order_id==int(number(i)) &&
            r.contract==lane.contract && r.action==Id("BUY") && r.order_type==Id("LMT") &&
