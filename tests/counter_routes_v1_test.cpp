@@ -17,6 +17,21 @@ using Step=BusinessStepV1;
 using Change=gtrader::execution::ExecutionCorrectionV2;
 using Path=std::filesystem::path;
 
+void independent_fix_inputs() {
+  RouteFixtureV1<FixRouteFixture> first,other;
+  const auto before=other.snapshot(47);
+  const std::string saved(before);
+  for (U seq:{9u,10u,1000000u,1u,999u,1000u}) {
+    const auto bytes=first.snapshot(seq);
+    const auto fresh=FixRouteFixture::inbound("W",seq,{{262,"1"},{55,"ESZ4"},
+      {167,"FUT"},{207,"XCME"},{268,"2"},{269,"0"},{270,"24.5"},{271,"2"},
+      {269,"1"},{270,"24.75"},{271,"4"}});
+    assert(bytes==fresh.view() && before==saved && bytes.data()!=before.data());
+    const fix::View decoded(bytes);
+    assert(decoded.valid() && decoded.get(34)==std::to_string(seq) && decoded.count(269)==2);
+  }
+}
+
 template<class F> struct Lane {
   using Fixture=RouteFixtureV1<F>;
   using Protocol=typename F::Protocol;
@@ -308,6 +323,7 @@ void run(const Path& dir) {
 }
 }
 int main() {
+  independent_fix_inputs();
   char tmp[]="/tmp/counter-routes-XXXXXX";
   assert(mkdtemp(tmp));
   run(tmp);
