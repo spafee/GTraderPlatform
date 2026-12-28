@@ -1,0 +1,52 @@
+.scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+.scroll table {
+  width: 100%;
+  text-align: left;
+  white-space: nowrap;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.scroll th {
+  background: var(--soft);
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--text);
+}
+.scroll td,
+.scroll th {
+  text-align: left;
+  height: 37px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+}
+.scroll :is(td, th):first-child {
+  padding-left: var(--pad);
+}
+.scroll :is(td, th):last-child {
+  padding-right: var(--pad);
+}
+.scroll .numeric {
+  text-align: right;
+}
+.scroll tbody tr:hover {
+  background: var(--soft);
+}
+.scroll .code {
+  color: var(--ink);
+  font-weight: 600;
+}
+.state {
+  color: var(--muted);
+}
+.state.open {
+  color: #087762;
+}
+.empty {
+  padding: 35px var(--pad);
+  text-align: center;
+  color: var(--muted);
+}

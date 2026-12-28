@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GTrader offline management projection v2",
+  "type": "object",
+  "required": ["schema", "source", "version", "tenant", "partition", "generation", "day", "sequence", "kind"],
+  "properties": {
+    "schema": {"const": 2},
+    "source": {"const": "offline"},
+    "version": {"const": "11"},
+    "tenant": {"const": "1"},
+    "partition": {"$ref": "#/$defs/id"},
+    "generation": {"$ref": "#/$defs/id"},
+    "day": {"$ref": "#/$defs/day"},
+    "sequence": {"$ref": "#/$defs/id"},
+    "account": {"$ref": "#/$defs/id"},
+    "book": {"$ref": "#/$defs/id"},
+    "venue": {"$ref": "#/$defs/id"},
+    "venue_session": {"$ref": "#/$defs/id"},
+    "instrument": {"$ref": "#/$defs/id"},
+    "order": {"$ref": "#/$defs/id"},
+    "reservation": {"$ref": "#/$defs/id"},
+    "intent": {"$ref": "#/$defs/id"},
+    "execution": {"$ref": "#/$defs/id"},
+    "event": {"$ref": "#/$defs/id"},
+    "cancel_request": {"$ref": "#/$defs/id"},
+    "revision": {"$ref": "#/$defs/id"},
+    "producer": {"$ref": "#/$defs/id"},
+    "epoch": {"$ref": "#/$defs/id"},
+    "correction": {"$ref": "#/$defs/id"},
+    "prior": {"$ref": "#/$defs/unsigned"},
+    "quote_sequence": {"$ref": "#/$defs/id"},
+    "source_sequence": {"$ref": "#/$defs/unsigned"},
+    "side": {"enum": ["buy", "sell"]},
+    "order_lots": {"$ref": "#/$defs/id"},
+    "lots": {"$ref": "#/$defs/unsigned"},
+    "price_ticks": {"$ref": "#/$defs/id"},
+    "limit_ticks": {"$ref": "#/$defs/id"},
+    "currency": {"const": "USD"},
+    "a_ns": {"$ref": "#/$defs/unsigned"},
+    "b_ns": {"$ref": "#/$defs/unsigned"},
+    "c_ns": {"$ref": "#/$defs/unsigned"},
+    "d_ns": {"$ref": "#/$defs/unsigned"}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {"const": "binding"},
+        "reference_version": {"const": "1"},
+        "tick": {"$ref": "#/$defs/decimal"},
+        "lot_size": {"$ref": "#/$defs/decimal"},
+        "multiplier": {"$ref": "#/$defs/decimal"},
+        "minor_units": {"const": 2},
+        "margin_per_lot": {"const": "100"},
+        "fee_per_lot": {"const": "2"},
+        "buy_allowed": {"const": true},
+        "threshold_ticks": {"$ref": "#/$defs/id"},
+        "account_limit_lots": {"$ref": "#/$defs/id"},
+        "max_order_lots": {"$ref": "#/$defs/id"},
+        "max_account_lots": {"$ref": "#/$defs/id"},
+        "valid_from": {"$ref": "#/$defs/day"},
+        "valid_through": {"$ref": "#/$defs/day"},
+        "policy_source": {"enum": ["file", "builtin"]}
+      },
+      "required": ["account", "book", "venue", "instrument", "reference_version", "tick", "lot_size",
+        "multiplier", "currency", "minor_units", "margin_per_lot", "fee_per_lot", "buy_allowed",
+        "order_lots", "threshold_ticks", "account_limit_lots", "max_order_lots", "max_account_lots",
+        "valid_from", "valid_through", "policy_source"]
+    },
+    {
+      "properties": {
+        "kind": {"const": "funds"},
+        "exposure": {
+          "type": ["object", "null"],
+          "required": ["held_lots", "filled_lots", "commission", "used_margin", "frozen_margin", "frozen_fees", "available"],
+          "additionalProperties": {"$ref": "#/$defs/unsigned"}
+        }
+      },
+      "required": ["account", "currency", "exposure"]
+    },
+    {
+      "properties": {
+        "kind": {"const": "position"},
+        "net_lots": {"type": ["string", "null"], "pattern": "^(0|-?[1-9][0-9]*)$"}
+      },
+      "required": ["account", "venue", "instrument", "net_lots"]
+    },
+    {
+      "properties": {"kind": {"enum": ["submit", "accepted", "fill", "cancel_request", "cancelled", "rejected"]}},
+      "required": ["account", "book", "venue", "venue_session", "instrument", "order", "revision", "reservation",
+        "intent", "side", "order_lots", "limit_ticks", "quote_sequence", "source_sequence", "event", "lots"],
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "submit"}}}, "then": {"required": ["a_ns", "b_ns", "c_ns", "d_ns"]}},
+        {"if": {"properties": {"kind": {"const": "fill"}}}, "then": {"required": ["execution", "price_ticks"]}},
+        {"if": {"properties": {"kind": {"enum": ["cancel_request", "cancelled"]}}}, "then": {"required": ["cancel_request"]}}
+      ]
+    },
+    {
+      "properties": {"kind": {"const": "correction"}, "change": {"enum": ["replace", "reverse"]}},
+      "required": ["book", "venue", "venue_session", "execution", "producer", "epoch", "source_sequence",
+        "correction", "prior", "revision", "change"],
+      "if": {"properties": {"change": {"const": "replace"}}},
+      "then": {"required": ["account", "instrument", "order", "lots", "price_ticks"]}
+    },
+    {
+      "properties": {"kind": {"const": "refusal"}, "reason": {"enum": ["quote", "submit", "dispatch", "report", "pressure", "cancel"]}},
+      "required": ["reason"]
+    },
+    {
+      "properties": {
+        "kind": {"const": "runtime"},
+        "state": {"enum": ["running", "closed", "aborted"]},
+        "elapsed_ns": {"$ref": "#/$defs/unsigned"},
+        "orders_per_second": {"type": ["number", "null"], "minimum": 0},
+        "monitor": {
+          "type": ["object", "null"],
+          "properties": {
+            "term": {"$ref": "#/$defs/id"},
+            "alarm": {"enum": ["healthy", "lagging", "failed", "isolated", "exhausted", "protecting"]},
+            "protecting": {"type": "boolean"},
+            "isolated": {"type": "boolean"},
+            "armed": {"type": "boolean"},
+            "fits_next": {"type": "boolean"}
+          },
+          "required": ["term", "live_segments", "active_slots", "free_slots", "planned_bytes", "free_bytes",
+            "next_bytes", "free_segments", "denials", "draining", "published_rows", "confirmed_rows", "backlog",
+            "pending_business", "high_rows", "resume_rows", "failed_writers", "protecting", "isolated", "armed",
+            "fits_next", "alarm"],
+          "additionalProperties": {"$ref": "#/$defs/count"}
+        },
+        "refusals": {
+          "type": "object",
+          "required": ["quote", "submit", "dispatch", "report", "pressure", "cancel"],
+          "additionalProperties": {"$ref": "#/$defs/count"}
+        },
+        "a_b_ns": {"$ref": "#/$defs/latency"},
+        "b_c_ns": {"$ref": "#/$defs/latency"},
+        "a_c_ns": {"$ref": "#/$defs/latency"},
+        "a_d_ns": {"$ref": "#/$defs/latency"}
+      },
+      "patternProperties": {
+        "^(orders|reports|corrections|fills|cancel_requests|venue_rejects|invalid_times|dropped|queue_depth|queue_capacity|queue_peak|peak_backlog|peak_pending|peak_active|peak_planned_bytes|switches|failures|warnings|timed|window)$": {"$ref": "#/$defs/count"}
+      },
+      "required": ["state", "orders", "elapsed_ns", "orders_per_second", "corrections", "reports", "fills",
+        "cancel_requests", "venue_rejects", "invalid_times", "dropped", "queue_depth", "queue_capacity", "queue_peak",
+        "peak_backlog", "peak_pending", "peak_active", "peak_planned_bytes", "switches", "failures", "warnings",
+        "refusals", "monitor", "timed", "window", "a_b_ns", "b_c_ns", "a_c_ns", "a_d_ns"]
+    }
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+    "unsigned": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+    "count": {"type": "integer", "minimum": 0},
+    "day": {"type": "string", "pattern": "^[0-9]{8}$"},
+    "decimal": {
+      "type": "object",
+      "required": ["coefficient", "scale"],
+      "properties": {"coefficient": {"$ref": "#/$defs/id"}, "scale": {"type": "integer", "minimum": 0, "maximum": 9}}
+    },
+    "latency": {
+      "type": ["object", "null"],
+      "required": ["p50", "p99", "p999", "max"],
+      "additionalProperties": {"$ref": "#/$defs/count"}
+    }
+  }
+}

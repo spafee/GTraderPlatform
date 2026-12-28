@@ -1,0 +1,52 @@
+# 基础数据和分市场日历
+
+[基础数据](reference-1440.png) · [交易日历](calendar-1440.png) · [手机预览](calendar-390.png)
+
+## 录入顺序
+
+1. 先建国家地区、品种类别及币种。币种指定结算小数位数和取整方式。历史库留下的待补全币种必须补录精度与规则才能参与计算。
+2. 交易所选择地区并指定 IANA 时区，例如 Asia/Shanghai。品种引用交易所、类别与计价币种。合约引用品种，填写乘数、最小变动价位与到期日。已有品种不可换市场或计价币种，已有合约不可换品种。
+3. 合约的事件、期权、交易规则及日价格单独维护。柜台映射分别指定交易所、品种或合约。同一柜台同类外部代码不可重复。
+4. 先录入市场交易日，再录入所属时段。日盘、夜盘、集合竞价和休市均有独立起讫日期及当地时间。每段包含开始时刻，不包含结束时刻。同一市场不能重叠，夏令时导致的缺失时刻或重复时刻须重新选取。
+5. 汇率按基础币、报价币、日期和口径区分。实时快照来自手工维护或文件导入，没有接入行情源。历史未分类记录不作实时或结算汇率，也不从反向报价推算。空结果代表缺失。
+
+## 核对示例
+
+在交易日历选择 SHFE，将 UTC 时刻设为 2026-12-24 13:00。离线样本当地为 12 月 24 日 21:00，夜盘归属 12 月 25 日。改成 18:30 UTC 时夜盘刚刚结束，此时交易日归属不可用。所属日临时休市时，原有时段保留，时钟优先显示休市。前后交易日取最近已录入且开市的日期，无权替代系统日切检查。
+
+在汇率页分别查询 2026-12-25 的 USD/CNY 结算汇率、实时快照和历史未分类。三个示例值依次为 7.20190000、7.20210000 和 7.20150000。上述市场、时段、汇率及价格均为合成样本。
+
+## 批量处理与恢复
+
+- 以导出的 CSV 或 Excel 作为模板。保留表头和顺序，编号、日期、小数按文本填写。使用 UTF-8 CSV 或单工作表 XLSX。每批最多 1,000 行、2 MiB。导出覆盖当前筛选的全部匹配记录，超限请缩小范围。
+- 新行 version 填 0，修改行保留原版本，主键不变。同一批中同一业务键只能出现一次。金额和汇率均按十进制文本传输。
+- 预览在回滚事务中执行引用、版本及冲突校验。核对变化后填写原因，在五分钟内提交同一文件。同一操作员、同一类资料只保留最近一次有效预览。校验、版本或审计失败时整批回滚。结果未知先查看日志及最新值。
+- 历史恢复引用原审计快照和当前版本，再走一次校验。成功后创建新版本，保留原历史。恢复历史值不会绕开父级限制或覆盖他人刚保存的修改。
+- 查询需 reference.read，新增、编辑、批量导入及恢复另需 reference.write，导出另需 reference.export。参数草稿不支持上述批量操作。全局日志仍受独立授权和数据范围限制。
+
+## 接口速查
+
+所有路径前加 /api。GET /ops/{kind} 接收 q、page 及同名字段精确过滤。POST 新建，PUT 更新，提交 fields、version、reason。fields 内的值为字符串，复合主键的各项均需提供。默认每页 20 条。
+
+| kind | 主键 | 其余字段 |
+| --- | --- | --- |
+| region | code | country, area, regulator |
+| category | code | name |
+| currency | code | name, digits, rounding |
+| exchange | code | name, timezone, region |
+| product | code | market, name, currency, category |
+| contract | code | product, expires, multiplier, tick |
+| lifecycle | contract, day | stage, note |
+| option | contract | underlying, strike, side, exercise |
+| rule | contract, day | minlots, maxlots, lowerlimit, upperlimit |
+| price | contract, day | prevclose, prevsettle, settlement |
+| mapping | counter, entity, internal | external |
+| fx | base, quote, day, basis | rate |
+| calendar | market, day | state, note, daytype |
+| session | market, day, slot | phase, startday, starttime, endday, endtime |
+
+- GET /ops/fx?base=USD&quote=CNY&day=2026-12-25&basis=settlement
+- GET /market-clock?market=SHFE&at=2026-12-24T13:00:00Z。传入带时区的 RFC 3339 时刻。
+- GET /ops/{kind}/export?format=xlsx 支持 csv 或 xlsx。
+- POST /ops/{kind}/import/preview 传 format 与 Base64 编码的 content，/import/apply 额外传 previewId、reason。
+- GET /ops/{kind}/versions 传完整主键。POST /ops/{kind}/rollback/{id} 传当前字段、当前版本和理由。历史字段由服务端从审计快照提取。
