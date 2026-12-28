@@ -58,6 +58,13 @@ struct Lane {
   Amend change() const { return {a,701,1,3,99,Id("R1")}; }
   Result request() { return g->amend(change(),++now); }
 
+  void reject_second_change() {
+    assert(g->amend({a,703,2,3,98,Id("R2")},++now)==Result::Requested);
+    auto rejected=FixRouteFixture::inbound("9",seq(),{{1,"A"},{37,"000001"},
+        {11,"R2"},{41,"R1"},{39,"1"},{434,"2"},{102,"2"}});
+    assert(g->amend_report(connection,{rejected.view()},++now)==Result::Rejected);
+  }
+
   Result ack(Text previous="000001",Text system="000001",Text exec="Replacement",
              Text side="1",Text px="24.75") {
     auto f=FixRouteFixture::inbound("8",seq(),{{1,"A"},{37,system},{11,"R1"},{41,previous},
