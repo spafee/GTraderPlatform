@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <sstream>
 #include <cstdlib>
 #include <optional>
 #include <semaphore>
@@ -189,9 +190,26 @@ void reject_undersized_future_order() {
   assert(owner.healthy() && f.directory() && !owner.bind_gateway(venue,f.directory()));
 }
 
+// Isolated two-guest fixture. The surviving coordinator holds the actual
+// accepted transcript, never a grant. All 23 logical fields must agree.
+std::string wire(Word reference,const Fact& fact) {
+  std::ostringstream out;
+  out<<"FACT "<<reference;
+  for (auto word:memory_route_words_v1(fact)) out<<' '<<word;
+  return out.str();
+}
+
+bool read_exact(const std::string& expected) {
+  std::string row;
+  return std::getline(std::cin>>std::ws,row) && row==expected;
+}
+
+Fact vm_fill() { return {0,Kind::Fill,submit(1,0).plan,1,2,702,0x4631,0,4,99}; }
+Fact vm_working() { return {0,Kind::Accepted,submit(4,1).plan,4,3,703}; }
+
 // No sidecar consumer. A local limit rejection records no external order.
 // After the first fill the next success must still take slot 1, not 2.
-void submit_across_local_rejections(const Fixture& f) {
+void submit_across_local_rejections(const Fixture& f,bool remote=false) {
   auto owner=f.owner();
   SimulatedCounterV1 empty(scope,4,1,1),venue(scope,4,64,512);
   assert(empty.fence_and_close({0,0,1,0,account}) && owner.start_empty(empty,99)==Recovery::Ready);
@@ -213,10 +231,19 @@ void submit_across_local_rejections(const Fixture& f) {
     Word ref{};
     assert(venue.bind_receiver(permit) && venue.try_receive(107,got)==Receive::Rejected);
     assert(venue.try_receive(107,got,&ref)==Receive::Accepted && got==submit(1,0) && ref==first);
+    if (remote) {
+      std::cout<<wire(ref,got)<<std::endl;
+      assert(read_exact(wire(first,fill)));
+    }
     assert(venue.record(scope,fill));
     filled.release();
     sent_second.acquire();
     assert(venue.try_receive(108,got,&ref)==Receive::Accepted && got==submit(4,1) && ref==second);
+    if (remote) {
+      std::cout<<wire(ref,got)<<std::endl;
+      assert(read_exact(wire(second,vm_working())));
+      assert(venue.record(scope,vm_working()));
+    }
     assert(venue.try_receive(108,got,&ref)==Receive::Empty && !ref);
   });
   filled.acquire();
@@ -224,6 +251,7 @@ void submit_across_local_rejections(const Fixture& f) {
   assert(owner.try_route(f.quote(4),108,sent,alpha)==Status::HandedOff && sent==submit(4,1));
   sent_second.release();
   receiver.join();
+  if (remote) assert(owner.try_report(scope,vm_working())==Status::ReportApplied);
   // A verified quote tail larger than the order capacity must not burn
   // every remaining slot on the next handoff.
   for (Word q=5;q<70;++q) {
@@ -232,6 +260,11 @@ void submit_across_local_rejections(const Fixture& f) {
     assert(owner.try_route(quiet,104+q,none,beta)==Status::NoSignal);
   }
   assert(owner.try_route(f.quote(70),174,none,beta)==Status::RiskRejected);
+  if (remote) {
+    assert(owner.pending()==4 && owner.position_lots()==4 && owner.reserved_lots()==4);
+    std::cout<<"ISSUER 70 4 4"<<std::endl;
+    for (;;) ::pause();
+  }
   assert(owner.pending()==3 && !owner.delivered() && owner.retire_gateway());
   assert(venue.orders().size()==2 && venue.facts().size()==3);
 }
@@ -337,7 +370,7 @@ using Receiver=LeasedCounterV1;
 using Dispatch=CounterDispatchV1;
 using Clock=std::chrono::steady_clock;
 Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::Anchor id,
-                                bool wait_for_fence=false) {
+                                bool wait_for_fence=false,bool remote=false) {
   int control[2];
   assert(!::socketpair(AF_UNIX,SOCK_STREAM,0,control));
   const auto pid=::fork();
@@ -354,12 +387,18 @@ Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::An
       return MemoryDispatchTimeV1{q.exchange_time_ns,q.receive_time_ns,104+q.sequence,
                                   f.strategy.max_age_ns};
     };
+    if (remote) assert(read_exact(wire(first,first_order)));
     assert(live && prior.try_command(*live,1,scope,first_order,first,ref,timing(first_order),105)==
            Dispatch::Applied);
     assert(prior.try_report(scope,{0,Kind::Fill,first_order.plan,1,2,702,0x4631,0,4,99})==
            Dispatch::Applied);
+    if (remote) {
+      std::cout<<wire(first,vm_fill())<<std::endl;
+      assert(read_exact(wire(second,working)));
+    }
     assert(prior.try_command(*live,1,scope,working,second,ref,timing(working),108)==Dispatch::Applied);
     assert(prior.try_report(scope,{0,Kind::Accepted,working.plan,4,3,703})==Dispatch::Applied);
+    if (remote) std::cout<<wire(second,vm_working())<<std::endl;
     assert(::write(control[1],"Y",1)==1);
     char stop;
     // Only controller loss closes the socket before the forced termination.
@@ -530,6 +569,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     a.parent_continuation.emplace(CounterAuthorityV1::ParentContinuation{
         a.issued_parent_binding,a.strategy,a.cut,a.exclusive_epoch,a.last_quote,a.quote_barrier,2,3});
   };
+  const bool origin=host=="--vm-origin",arrival=host=="--vm-arrive";
   auto pinned=Receiver::migration_terms(config);
   Receiver::Anchor id{};
   auto start=Clock::now();
@@ -537,7 +577,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
   // After independent isolation, another fresh deployment must advance it.
   const Word term=host=="--rehome" ? 3 : 2;
   const Word principal=50+term;
-  if (host=="--arrive" || host=="--lost-grant" || host=="--rehome") {
+  if (arrival || host=="--arrive" || host=="--lost-grant" || host=="--rehome") {
     // The controller sends the original, fixed-size binary binding before
     // any grant. Never reconstruct the lost anchor on the new host.
     std::string original(pinned.size(),'\0');
@@ -545,16 +585,22 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
       std::filesystem::remove_all(path);
       std::exit(2);
     }
+    if (arrival && !(read_exact(wire(first,submit(1,0))) && read_exact(wire(first,vm_fill())) &&
+                     read_exact(wire(second,submit(4,1))) && read_exact(wire(second,vm_working())) &&
+                     read_exact("ISSUER 70 4 4"))) {
+      std::filesystem::remove_all(path);
+      std::exit(2);
+    }
     pinned=std::move(original);
   } else {
-    if (host=="--depart" || host=="--partition") {
+    if (origin || host=="--depart" || host=="--partition") {
       assert(!pinned.empty());
       std::cout<<pinned.size()<<'\n'<<pinned<<std::flush;
     }
     id=Receiver::provision(config).value();
-    start=receiver_exit(config,id,host=="--partition");
+    start=receiver_exit(config,id,origin || host=="--partition",origin);
     if (relocate) assert(std::filesystem::remove(config.path));
-    if (host=="--depart" || host=="--partition") {
+    if (origin || host=="--depart" || host=="--partition") {
       // Only a reaped SIGKILL and a clean controller exit permit arrival.
       std::filesystem::remove_all(path);
       return;
@@ -746,6 +792,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     mark("GTRADER_HOT_BEGIN:restart_receive_order\n");
     assert(final.try_receive(*live,term+1,175,got,ref)==Dispatch::Fenced && !ref);
     assert(final.try_receive(*active,term+1,175,got,ref)==Dispatch::Applied && got==sent && ref==base+141);
+    if (arrival) std::cout<<"RECEIVED "<<ref<<std::endl;
     assert(final.try_report(scope,fill)==Dispatch::Applied);
     assert(final.try_report(scope,fill)==Dispatch::Replay);
     mark("GTRADER_HOT_END:restart_receive_order\n");
@@ -775,6 +822,7 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false,bool pooled=fals
     expected[i].delivery_sequence=i+1;
     assert(check.facts()[i]==expected[i]);
   }
+  if (arrival) std::cout<<"VERIFIED "<<check.facts().size()<<" 8 0"<<std::endl;
   if (measure && !witnessed && !relocate) {
     const auto us=[&](auto t) {
       return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(t-start).count());
@@ -1293,7 +1341,14 @@ void reject_incomplete_or_changed_cut(bool enumerate) {
 } // namespace
 
 int main(int argc,char** argv) {
-  if (argc==2 && (std::string_view(argv[1])=="--partition" ||
+  if (argc==2 && std::string_view(argv[1])=="--vm-issuer") {
+    ::alarm(40);
+    submit_across_local_rejections(Fixture{},true);
+    return 1;
+  }
+  if (argc==2 && (std::string_view(argv[1])=="--vm-origin" ||
+                  std::string_view(argv[1])=="--vm-arrive" ||
+                  std::string_view(argv[1])=="--partition" ||
                   std::string_view(argv[1])=="--depart" ||
                   std::string_view(argv[1])=="--lost-grant" ||
                   std::string_view(argv[1])=="--rehome" ||
