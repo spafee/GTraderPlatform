@@ -1,4 +1,5 @@
 #include "../applications/continuous_sim/simulation_v1.hpp"
+#include "../applications/continuous_sim/supervisor_v1.hpp"
 #include <cstdlib>
 #include <semaphore>
 
@@ -92,7 +93,7 @@ std::unique_ptr<D> settle(S::Source source,const Path& dir,const Config& config,
 
 // One owner, two independent accounts, two venues, and three economic
 // positions. Verify the same receipt and publication paths as single-day use.
-void portfolio(const Path& dir,bool short_account=false) {
+void portfolio(const Path& dir,bool short_account=false,bool restart=false) {
   require(std::filesystem::create_directory(dir),"portfolio directory");
   auto c=initial();
   c.memory_budget_bytes=1ULL<<23;
@@ -141,6 +142,7 @@ void portfolio(const Path& dir,bool short_account=false) {
   require(bool(owner),"portfolio owner");
   std::array<std::unique_ptr<FencedCounterV1>,3> venues;
   std::vector<FencedCounterV1*> receivers;
+  std::vector<FencedCounterV1::Channel> prior;
   std::vector<FencedCounterV1::History> histories;
   std::vector<R::PositionCut> positions;
   std::vector<R::OrderCut> orders;
@@ -169,6 +171,7 @@ void portfolio(const Path& dir,bool short_account=false) {
     require(venue.try_report(s,fill)==CounterDispatchV1::Applied &&
             owner->report(h,s,fill,now+5)==B::Reported && venue.revoke(*channel),
             "portfolio fill");
+    prior.push_back(std::move(*channel));
     histories.push_back(venue.history().value());
     const auto filled=(p.strategy.side==contracts::Side::Sell ? -1 : 1)*std::int64_t(sizes[i]);
     positions.push_back({s.account_id,s.venue_id,s.instrument_id,filled});
@@ -177,6 +180,43 @@ void portfolio(const Path& dir,bool short_account=false) {
   }
   require(owner->exposure(10)->available==opening-2*104-3*125 &&
           owner->exposure(20)->available==opening-4*93,"per-contract reservation rates");
+  if (restart) {
+    const auto [local,origin]=std::async(std::launch::async,
+        [&,source=owner->source(c.group.generation).value()] {
+      auto copy=source.copy(dir/"local"),tip=source.copy(dir/"origin");
+      require(copy && tip,"restart copies");
+      return std::pair{*copy,*tip};
+    }).get();
+    owner.reset();
+    const auto tip=origin.cut.attempted;
+    // Replay uses the conservative per-account ceiling. The resumed owner
+    // must charge both instruments independently, even in reversed key order.
+    const std::array accounts{R::AccountCut{funding[0],{tip,4,0,9988,9628,360,0,12,0},15},
+                              R::AccountCut{funding[1],{tip,5,0,9975,9375,600,0,25,0},15}};
+    std::array cash{S::DailyCash{20,{0,4,12,360,0,0,9628}},
+                    S::DailyCash{10,{0,5,23,560,0,0,9417}}};
+    const R::Reconciliation proof{origin,c.group.generation,day,accounts,positions,orders,{}};
+    const S::DailyArchive a{c,{c.group,day,1,100},rates,dir/"local",dir/"restored",
+                            local,proof,receivers,prior,[&]{return origin;}};
+    const S::DailyRestart plan{{c.group,day,2,200},limits,c.group,65536,{},{},0,cash,positions};
+    R::BudgetPool pool(1ULL<<27);
+    std::vector<FencedCounterV1::Channel> next;
+    const auto restart_owner=[&] {
+      return SupervisorV1::recover_daily({&a,1},plan,pool,[&](auto segments,const auto& request) {
+        return segments.size()==1 && std::ranges::equal(segments.front().tariffs,rates) &&
+               request.grant.scope==c.group && request.grant.term==2;
+      },next);
+    };
+    ++cash[1].risk.commission;
+    require(!restart_owner() && next.empty(),"one bad account blocks all grants");
+    --cash[1].risk.commission;
+    auto restored=restart_owner();
+    require(restored && next.size()==3 && restored->exposure(10)==cash[1].risk &&
+            restored->exposure(20)==cash[0].risk && restored->position(20,7,99)==-4 &&
+            restored->position(10,8,101)==3 && restored->position(10,7,99)==2,
+            "portfolio restart with distinct per-instrument costs");
+    return;
+  }
   auto next=S::successor(c,day).value();
   auto tail=S::prepare(next,{next.group,day,2,200},dir/"next");
   auto newer=rates;
@@ -643,6 +683,7 @@ int main() try {
     change_rates(Path(root)/"rates");
     portfolio(Path(root)/"portfolio");
     portfolio(Path(root)/"short",true);
+    portfolio(Path(root)/"restart",true,true);
     exercise(Path(root)/"publish",false);
     exercise(Path(root)/"correct",true);
     daily(Path(root)/"daily",false);

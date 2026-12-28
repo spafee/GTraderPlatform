@@ -387,6 +387,11 @@ jobs:
           set -euo pipefail
           result="$RUNNER_TEMP/joint-results"
           build/gtrader_counter_routes_load_v1 --joint --application-capacity | tee "$result"
+          grep -Eq '^admission_rss_bytes=[1-9][0-9]* disk_available_bytes=[1-9][0-9]*$' "$result"
+          grep -Eq '^retained_native_bytes=[1-9][0-9]*$' "$result"
+          grep -Eq '^slow_writer_cut=[1-9][0-9]* progress_after_drain=[1-9][0-9]*$' "$result"
+          grep -Fx 'joint_recovery_orders=200000 full_state=matched' "$result"
+          grep -Fx 'post_recovery_orders=192 fresh_routes=3 held_lots=8 duplicate_fills=128 state=matched' "$result"
           grep -F 'mixed_active_sampled=1280' "$result"
           grep -F 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$result"
           grep -F 'native_replay=matched' "$result"

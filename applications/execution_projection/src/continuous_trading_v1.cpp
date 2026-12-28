@@ -99,7 +99,8 @@ std::unique_ptr<Session> Session::start(Config c,Permit permit,Limits limits,
 std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits,
     std::span<const Replay::Funding> terms,const std::filesystem::path& path,
     runtime::JournalCommitIoV1 io,const std::filesystem::path* archive,
-    const runtime::ReplaySealV1* seal,std::span<const Tariff> tariffs) try {
+    const runtime::ReplaySealV1* seal,std::span<const Tariff> tariffs,
+    std::span<const Tariff> closing) try {
   business::Budget budget;
   if (!valid(c,permit) || limits.segments<2 || !limits.consumer ||
       !limits.max_open_layers || !budget.compute(c) || budget.bytes>limits.bytes ||
@@ -117,7 +118,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
   auto group=std::unique_ptr<Group>(new Group(c));
   if (!group->claim_accounts()) return {};
   if (archive) {
-    if (!tariffs.empty() || !seal || !group->restore(*archive,*seal,nullptr)) return {};
+    if (!seal || !group->restore(*archive,*seal,nullptr)) return {};
   } else if (!group->initialize()) return {};
   if (group->accounts_.size()!=terms.size()) return {};
   result->capital_.resize(terms.size());
@@ -143,7 +144,11 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
   auto& initial=result->live_.back();
   if (!tariffs.empty()) {
     auto& rates=initial.daily.emplace();
-    if (!bind_daily(rates,*initial.group,tariffs,permit.day,nullptr,0) ||
+    DailySegment prior;
+    if (!closing.empty() &&
+        !bind_daily(prior,*initial.group,closing,permit.day,nullptr,0)) return {};
+    if (!bind_daily(rates,*initial.group,tariffs,permit.day,
+                    closing.empty()?nullptr:&prior,permit.day) ||
         rates.bytes()>limits.bytes-result->bytes_) return {};
     for (U i=0;i<result->capital_.size();++i) {
       const auto& f=result->capital_[i].terms;
@@ -152,6 +157,8 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     }
     result->bytes_+=rates.bytes();
   }
+  // Daily restart validates the entire candidate before starting any writer.
+  if (archive && !tariffs.empty()) return result;
   // No partial archive for an invalid funding schedule or missing tariff.
   if (!initial.group->start_writer(path,io)) return {};
   return result;
@@ -893,6 +900,224 @@ std::unique_ptr<Session> Session::resume(const Config& config,
   if (!evidence->current()) return {};
   auto next=g.reauthorize(*replay,{proof,receivers,grant.term,grant.valid_from_ns});
   if (next.empty()) return {};
+  channels.swap(next);
+  return out;
+} catch (...) { return {}; }
+
+// Reconstruct each unretired segment separately. The gross replay proof uses
+// the account ceiling, whereas the live book charges the original instrument.
+bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,std::vector<U>& ids) {
+  auto& s=live_.back();
+  auto& g=*s.group;
+  auto& rates=*s.daily;
+  if (!g.recovered_ || g.active_count() ||
+      std::ranges::any_of(g.reserved_,[](U n){return n!=0;})) return false;
+  auto order=replay.execution_sequence();
+  if (!order || order->size()>s.sequence->capacity()) return false;
+  ids.insert(ids.end(),order->begin(),order->end());
+  s.sequence->assign(order->begin(),order->end());
+  for (U i=0;i<g.history_->rows.size();++i) {
+    const auto e=Group::Event::decode(g.history_->rows[i].input);
+    if (e.op==business::Op::Revoke) {
+      if (e.lane>=revoked_.size()) return false;
+      revoked_[e.lane]=1;
+    }
+  }
+  for (const auto& lane:g.lanes_) {
+    const auto& p=*lane;
+    U lots=p.view.internal;
+    // Reconstruct the final gross position without assuming any particular
+    // execution order for offset protection. Count all adverse fills.
+    if (!add(lots,p.view.external) || p.prior_reserved ||
+        (lots && !rates.adjust(p.account,p.instrument,0,0,lots,0,
+                               g.positions_[p.instrument],true))) return false;
+  }
+  for (const auto& row:a.proof.accounts) {
+    const auto i=g.accounts_.find({row.terms.account});
+    if (!i) return false;
+    auto& capital=capital_[*i];
+    const auto& r=rates.accounts[*i];
+    if (row.terms.currency!=capital.terms.currency ||
+        row.terms.opening_balance!=capital.terms.opening_balance ||
+        row.terms.margin_per_lot!=r.margin || row.terms.fee_per_lot!=r.fee ||
+        row.cash.working_lots || row.cash.filled_lots!=r.risk.filled ||
+        !add(capital.filled,r.risk.filled)) return false;
+  }
+  return true;
+}
+
+// Rebuild the signed-off baseline first, then use exactly the live revision
+// path, including its protection of existing today/yesterday offsets.
+bool Session::restore_daily_book(const DailyRestart& plan) {
+  if (!plan.history.empty()) {
+    auto book=std::make_shared<RollingAccountsV1>(limits_.max_open_layers);
+    const auto first=live_.front().permit.scope;
+    bool opening=true;
+    for (const auto& d:plan.history) {
+      if (d.cuts.empty() || d.terms.size()!=positions_.size()) return false;
+      for (auto p:d.cuts) {
+        if (!p || !p->cut) return false;
+        const auto& cut=*p->cut;
+        const auto& scope=cut.origin.cut.scope;
+        if ((opening && scope!=plan.initial_scope) || !scope.valid() ||
+            scope.tenant!=first.tenant || scope.partition!=first.partition ||
+            scope.generation>=first.generation || cut.consumer!=limits_.consumer ||
+            cut.origin.cut.first_loss || cut.local.cut.first_loss ||
+            cut.accounts.size()!=capital_.size() || !add(sequence_,cut.lines.size())) return false;
+        opening=false;
+        for (const auto& row:cut.accounts) {
+          const auto index=active().accounts_.find({row.terms.account});
+          if (!index || row.terms.currency!=capital_[*index].terms.currency ||
+              row.terms.opening_balance!=capital_[*index].terms.opening_balance) return false;
+        }
+      }
+      if (!book->settle_day(d.cuts,d.marks,d.order,d.terms,d.protected_today)) return false;
+    }
+    if (book->daily_size()!=positions_.size()) return false;
+    for (auto& p:positions_) {
+      const auto value=book->position(p.account,p.venue,p.instrument);
+      if (!value || !book->statement({p.account,p.venue,p.instrument})) return false;
+      p.carried=*value;
+    }
+    for (auto& c:capital_) {
+      const auto& a=book->accounts().at(c.terms.account);
+      c.base_available=a.available>0 ? U(a.available) : 0;
+    }
+    book_=std::move(book);
+  } else if (plan.initial_scope!=live_.front().permit.scope) return false;
+  if (!plan.edits.empty()) {
+    Revision revision;
+    if (!capture_revision(revision) ||
+        !prepare_history(revision,book_->revision(),plan.history,plan.edits) ||
+        !publish_revision(revision)) return false;
+  }
+  if (book_->revision()!=plan.revision || plan.accounts.size()!=capital_.size() ||
+      plan.positions.size()!=positions_.size()) return false;
+  std::vector<bool> cash_seen(capital_.size()),position_seen(positions_.size());
+  for (const auto& row:plan.accounts) {
+    const auto i=active().accounts_.find({row.account});
+    if (!i || cash_seen[*i] || exposure(row.account)!=row.risk) return false;
+    cash_seen[*i]=true;
+  }
+  for (const auto& row:plan.positions) {
+    const auto i=active().instruments_.find({row.account,row.venue,row.instrument});
+    if (!i || position_seen[*i] || position(row.account,row.venue,row.instrument)!=row.lots)
+      return false;
+    position_seen[*i]=true;
+  }
+  return true;
+}
+
+std::unique_ptr<Session> Session::resume_daily(
+    std::span<const DailyArchive> archives,const DailyRestart& plan,const Replay::BudgetPool& pool,
+    const DailyAuthority& trusted,std::vector<FencedCounterV1::Channel>& channels) try {
+  if (runtime::HotPathIoScopeV1::active() || !channels.empty() || archives.empty() ||
+      !plan.payload_bytes || archives.size()>plan.limits.segments ||
+      !valid(archives.back().config,plan.grant) || !trusted || !trusted(archives,plan)) return {};
+  // Require an exact lookup-only downstream receipt per projection, in
+  // history order. An absent or uncertain receipt cannot authorize a retry.
+  std::size_t checked=0;
+  for (const auto& day:plan.history) for (auto projection:day.cuts) {
+    if (!projection || checked>=plan.receipts.size()) return {};
+    const auto& entry=plan.receipts[checked++];
+    if (!entry.delivery || !entry.sink || entry.delivery->projection()!=projection ||
+        entry.delivery->resolve(*entry.sink)!=MemorySettlementDeliveryV1::Status::Confirmed)
+      return {};
+  }
+  if (checked!=plan.receipts.size()) return {};
+  std::vector<Tariff> closing;
+  if (!plan.history.empty()) {
+    for (const auto& t:plan.history.back().terms) closing.push_back(t.tariff);
+    if (closing.empty()) return {};
+  }
+  std::unique_ptr<Session> out;
+  std::vector<std::unique_ptr<MemorySettlementDeliveryV1>> evidence;
+  std::vector<std::vector<FencedCounterV1::History>> ends(archives.size());
+  std::vector<U> ids;
+  std::unique_ptr<Replay> replay;
+  std::set<std::filesystem::path> paths;
+  for (std::size_t index=0;index<archives.size();++index) {
+    const auto& a=archives[index];
+    if (!valid(a.config,a.permit) || a.permit.term>=plan.grant.term ||
+        a.permit.valid_from_ns>=plan.grant.valid_from_ns || !a.latest ||
+        a.tariffs.empty() || a.local.empty() || a.fresh.empty() ||
+        a.fresh.native().find('\0')!=std::string::npos ||
+        !std::filesystem::is_directory(std::filesystem::absolute(a.fresh).parent_path()) ||
+        !paths.insert(std::filesystem::weakly_canonical(a.fresh)).second ||
+        std::filesystem::exists(std::filesystem::symlink_status(a.fresh)) ||
+        a.seal.cut.scope!=a.config.group || a.seal.cut.first_loss ||
+        (a.seal.file.device==a.proof.origin.file.device && a.seal.file.inode==a.proof.origin.file.inode))
+      return {};
+    for (auto receiver:a.receivers) {
+      if (!receiver) return {};
+      auto h=receiver->history();
+      if (!h || h->cut.inspection_only || h->cut.term!=a.permit.term ||
+          h->cut.receiver_ns>plan.grant.valid_from_ns) return {};
+      ends[index].push_back(std::move(*h));
+    }
+    auto proof=a.proof;
+    proof.receivers=ends[index];
+    replay=open_budgeted(a.config,a.local,a.seal,pool,0);
+    if (!replay) return {};
+    replay->advance(UINT64_MAX);
+    auto receipt=MemorySettlementDeliveryV1::prepare_current(*replay,plan.limits.consumer,
+        a.local,proof,a.receivers,a.latest,pool,plan.payload_bytes);
+    if (!receipt) return {};
+    evidence.push_back(std::move(receipt));
+    if (!out) {
+      std::vector<Replay::Funding> funding;
+      for (const auto& row:proof.accounts) funding.push_back(row.terms);
+      out=bootstrap(a.config,a.permit,plan.limits,funding,a.fresh,{},&a.local,&a.seal,
+                    a.tariffs,closing);
+      if (!out) return {};
+    } else {
+      business::Budget budget;
+      if (!budget.compute(a.config) || budget.bytes>plan.limits.bytes-out->bytes_ ||
+          budget.fills>(plan.limits.bytes-out->bytes_-budget.bytes)/sizeof(U)) return {};
+      Prepared next;
+      next.permit=a.permit;
+      next.sequence=std::make_shared<std::vector<U>>();
+      next.sequence->reserve(budget.fills);
+      next.group.reset(new Group(a.config));
+      if (!next.group->restore(a.local,a.seal,nullptr) ||
+          out->active().history_->rows.empty() || !out->arm(next,a.tariffs) ||
+          !out->advance(a.permit.valid_from_ns)) return {};
+    }
+    auto& segment=out->live_.back();
+    if (segment.group->now_>plan.grant.valid_from_ns ||
+        !out->restore_daily_risk(a,*replay,ids)) return {};
+    if (index+1<archives.size()) {
+      segment.group->reports_only_=true;
+      replay.reset();
+    }
+  }
+  if (!out->restore_daily_book(plan)) return {};
+  // Late fills interleave across segments. No hole or duplicate in the
+  // combined owner sequence is permitted, even when gross balances agree.
+  std::ranges::sort(ids);
+  for (auto id:ids) if (!add(out->sequence_,1) || id!=out->sequence_) return {};
+  if (!trusted(archives,plan)) return {};
+  for (std::size_t i=0;i<archives.size();++i)
+    if (!out->live_[i].group->start_writer(archives[i].fresh,{})) return {};
+  for (const auto& entry:plan.receipts) {
+    const auto& approved=*entry.delivery->candidate_;
+    const auto now=entry.sink->lookup(approved.key);
+    if (!now || now->key!=approved.key || now->committed!=approved.committed) return {};
+  }
+  for (const auto& item:evidence) if (!item->current()) return {};
+  if (!trusted(archives,plan)) return {};
+  for (std::size_t i=0;i<archives.size();++i)
+    for (std::size_t k=0;k<ends[i].size();++k)
+      if (archives[i].receivers[k]->cut()!=ends[i][k].cut) return {};
+  auto proof=archives.back().proof;
+  proof.receivers=ends.back();
+  auto& live=out->live_.back();
+  auto next=live.group->reauthorize(*replay,{proof,archives.back().receivers,
+                                            plan.grant.term,plan.grant.valid_from_ns});
+  if (next.empty()) return {};
+  out->now_=plan.grant.valid_from_ns;
+  out->last_term_=plan.grant.term;
+  live.permit=plan.grant;
   channels.swap(next);
   return out;
 } catch (...) { return {}; }

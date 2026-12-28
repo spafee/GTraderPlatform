@@ -438,6 +438,7 @@ struct Workload {
     return !full || feed.validate(enforce,scenario,true);
   }
 };
+#include "counter_continuation_v1.hpp"
 #include "counter_mixed_load_v1.hpp"
 }
 
