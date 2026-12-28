@@ -50,7 +50,7 @@ for trial in range(int(sys.argv[2])):
     for a, b, c in itertools.permutations(range(3)):
         cases = ["partition", "loss", "zero_partition"]
         if not trial:
-            cases += ["rollback", "corrupt", "no_proof", "fresh_disk", "zero_prefix",
+            cases += ["loss_corrupt", "rollback", "corrupt", "no_proof", "fresh_disk", "zero_prefix",
                       "zero_no_proof", "zero_missing_clock", "zero_cash", "zero_reference",
                       "zero_changed", "zero_lost_grant", "zero_loss_no_proof"]
         for case in cases:

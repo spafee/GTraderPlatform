@@ -38,6 +38,12 @@ for fd in readers:
     os.close(fd)
 try:
     for line in iter(getattr(sys.stdin, "buffer", sys.stdin).readline, b""):
+        if line == b"DROP_RECEIVER\n":
+            child.kill()
+            if child.wait() != -signal.SIGKILL:
+                sys.exit(5)
+            os.write(1, b"RECEIVER_OFF\n")
+            sys.exit(0)
         if line[:1] in (b"0", b"1"):
             if os.write(pipes[int(line[:1])][1], line[1:]) != len(line)-1:
                 sys.exit(4)
