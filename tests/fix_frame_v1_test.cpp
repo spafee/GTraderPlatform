@@ -63,6 +63,29 @@ void vectors() {
   assert(View(f.view()).get(58)=="  x=y  ");
 }
 
+void envelope() {
+  // BodyLength is a decimal value. Preserve its spelling and the borrowed
+  // slices even when the sender pads the length or uses the maximum tag.
+  auto body=std::string("35=U1234567|1= |4294967295=x=y|");
+  const auto length=std::string(25,'0')+std::to_string(body.size());
+  const auto framed=packet(body,length);
+  const View v(framed);
+  assert(v.valid() && v.size()==6 && v.at(0).value.data()==framed.data()+2);
+  assert(v.get(9)==length && v.get(35)=="U1234567" && v.at(3).value==" ");
+  assert(v.get(4294967295U)=="x=y" && v.at(5).tag==10);
+  assert(v.get(10).data()==framed.data()+framed.size()-4);
+  for (auto wrong:{"-5","+5","5 "," 5","5x","4294967295","4294967296"})
+    reject(packet("35=D|",wrong));
+  for (auto invalid:{"35=A","35=123456789|","35=A|1=x","35=A|1=|","35=A|10=000|",
+                     "35=A|4294967296=x|","35=A|99999999999=y|","35=A|0001=z|",
+                     "35=A|1=ok|9=3|","35=A|1=z|8=FIX.4.4|","35=A|35=Z|"})
+    reject(packet(invalid));
+  // Include every prefix with the correct length and checksum, so a
+  // truncated body cannot borrow its delimiter from tag 10.
+  for (std::size_t i=0;i<body.size();++i)
+    if (!i || body[i-1]!='|') reject(packet(body.substr(0,i)));
+}
+
 void groups() {
   auto expected=wire("8=FIX.4.4|9=101|35=W|49=S|56=T|34=17|52=20241128-09:30:00.001|"
                      "55=ES|268=2|269=0|270=24.5|271=2|269=1|270=24.75|271=4|10=240|");
@@ -76,6 +99,10 @@ void groups() {
   assert(v.valid() && v.get(35)=="W" && v.get(268)=="2" && v.count(269)==2 &&
          v.count(270)==2 && v.count(271)==2 && v.get(270).empty());
   assert(v.at(9).tag==269 && v.at(10).value=="24.5" && v.at(13).value=="24.75");
+  assert(v.first_index(268)==8 && v.first_index(269)==9 && v.first_index(270)==10 &&
+         v.first_index(9999)==v.size());
+  const View invalid("invalid");
+  assert(invalid.first_index(268)==invalid.size());
   const auto extended=packet("35=W|268=1|269=0|270=1|271=2|9001=3|");
   const View single(extended);
   assert(single.valid() && single.count(268)==1 && single.get(268)=="1" &&
@@ -171,13 +198,33 @@ void limits() {
   for (unsigned i=0;i<max_fields-4;++i) assert(f.add(5000+i,"x"));
   assert(!f.add(6000,"x") && !f.finish());
 }
+
+void copy_written_prefix() {
+  Frame original;
+  assert(original.start("D") && original.add(55,"ES") &&
+         original.add(9001,"one"));
+  Frame copied=original;
+  assert(!copied.add(9001,"duplicate"));
+  copied=original;
+  assert(copied.add(9002,"two") && copied.finish());
+  const View view(copied.view());
+  assert(view.valid() && view.get(9001)=="one" && view.get(9002)=="two");
+  View assigned("invalid");
+  assigned=view;
+  assert(assigned.valid() && assigned.at(4).value=="one" &&
+         assigned.get(9002)=="two");
+  assert(original.add(9003,"three") && original.finish());
+  assert(View(original.view()).get(9002).empty());
+}
 }
 
 int main() {
   vectors();
+  envelope();
   groups();
   duplicate_tags();
   bad_fields();
   checksums();
   limits();
+  copy_written_prefix();
 }

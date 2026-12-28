@@ -99,9 +99,11 @@ std::unique_ptr<Session> Session::start(Config c,Permit permit,Limits limits,
 std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits,
     std::span<const Replay::Funding> terms,const std::filesystem::path& path,
     runtime::JournalCommitIoV1 io,const std::filesystem::path* archive,
-    const runtime::ReplaySealV1* seal,std::span<const Tariff> tariffs) try {
+    const runtime::ReplaySealV1* seal,std::span<const Tariff> tariffs,
+    std::span<const Tariff> closing) try {
   business::Budget budget;
   if (!valid(c,permit) || limits.segments<2 || !limits.consumer ||
+      !limits.history_days || limits.history_days>RollingAccountsV1::maximum_history ||
       !limits.max_open_layers || !budget.compute(c) || budget.bytes>limits.bytes ||
       budget.fills>(limits.bytes-budget.bytes)/sizeof(U)) return {};
   if (!limits.high_rows) {
@@ -117,7 +119,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
   auto group=std::unique_ptr<Group>(new Group(c));
   if (!group->claim_accounts()) return {};
   if (archive) {
-    if (!tariffs.empty() || !seal || !group->restore(*archive,*seal,nullptr)) return {};
+    if (!seal || !group->restore(*archive,*seal,nullptr)) return {};
   } else if (!group->initialize()) return {};
   if (group->accounts_.size()!=terms.size()) return {};
   result->capital_.resize(terms.size());
@@ -135,7 +137,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     result->positions_[*group->instruments_.find({s.account_id,s.venue_id,s.instrument_id})]=
         {s.account_id,s.venue_id,s.instrument_id,0};
   }
-  result->book_=std::make_shared<RollingAccountsV1>(limits.max_open_layers);
+  result->book_=std::make_shared<RollingAccountsV1>(limits.max_open_layers,limits.history_days);
   result->live_.push_back({std::move(group),permit,std::make_shared<std::vector<U>>()});
   result->live_.back().sequence->reserve(budget.fills);
   if (result->live_.back().sequence->capacity()>(limits.bytes-budget.bytes)/sizeof(U)) return {};
@@ -143,7 +145,11 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
   auto& initial=result->live_.back();
   if (!tariffs.empty()) {
     auto& rates=initial.daily.emplace();
-    if (!bind_daily(rates,*initial.group,tariffs,permit.day,nullptr,0) ||
+    DailySegment prior;
+    if (!closing.empty() &&
+        !bind_daily(prior,*initial.group,closing,permit.day,nullptr,0)) return {};
+    if (!bind_daily(rates,*initial.group,tariffs,permit.day,
+                    closing.empty()?nullptr:&prior,permit.day) ||
         rates.bytes()>limits.bytes-result->bytes_) return {};
     for (U i=0;i<result->capital_.size();++i) {
       const auto& f=result->capital_[i].terms;
@@ -152,6 +158,8 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     }
     result->bytes_+=rates.bytes();
   }
+  // Daily restart validates the entire candidate before starting any writer.
+  if (archive && !tariffs.empty()) return result;
   // No partial archive for an invalid funding schedule or missing tariff.
   if (!initial.group->start_writer(path,io)) return {};
   return result;
@@ -347,7 +355,10 @@ bool Session::advance(U now) {
   if (!tick(now) || !safe() || !next_.group || now<next_.permit.valid_from_ns) return false;
   auto& previous=*live_.back().group;
   // Give an idle segment an auditable final record, without revoking the successor.
-  if (previous.history_->rows.empty() && previous.revoke(0,now)!=Step::Revoked) return false;
+  // A nonzero id names the successor. Ordinary session revocations have id zero.
+  if (previous.history_->rows.empty() &&
+      previous.turn({business::Op::Revoke,0,now,0,next_.permit.scope.generation})!=Step::Revoked)
+    return false;
   // Both groups were constructed ahead of time. No registry release, heap
   // operation, thread creation, join or I/O at the boundary.
   next_.group->reservation_=std::move(previous.reservation_);
@@ -398,16 +409,20 @@ std::optional<Session::Status> Session::status(U binding) const {
 std::optional<Session::Exposure> Session::exposure(U account) const {
   if (!active().on_owner()) return {};
   const auto index=active().accounts_.find({account});
-  if (!index) return {};
-  const auto& a=capital_[*index];
+  return index ? exposure_at(*index) : std::nullopt;
+}
+
+std::optional<Session::Exposure> Session::exposure_at(U index) const {
+  if (index>=capital_.size()) return {};
+  const auto& a=capital_[index];
   if (live_.back().daily) {
     // Bounded by the configured number of live segments. Never apply
     // today's fee or margin retroactively to an older reservation or fill.
     Exposure x{};
     for (const auto& s:live_) {
       if (!s.daily) return {};
-      const auto& r=s.daily->accounts[*index].risk;
-      if (r.held!=s.group->reserved_[*index] || !add(x.held,r.held) || !add(x.filled,r.filled) ||
+      const auto& r=s.daily->accounts[index].risk;
+      if (r.held!=s.group->reserved_[index] || !add(x.held,r.held) || !add(x.filled,r.filled) ||
           !add(x.commission,r.commission) || !add(x.used_margin,r.used_margin) ||
           !add(x.frozen_margin,r.frozen_margin) || !add(x.frozen_fees,r.frozen_fees)) return {};
     }
@@ -418,7 +433,7 @@ std::optional<Session::Exposure> Session::exposure(U account) const {
     return x;
   }
   U held=0;
-  for (const auto& s:live_) if (!add(held,s.group->reserved_[*index])) return {};
+  for (const auto& s:live_) if (!add(held,s.group->reserved_[index])) return {};
   const auto cash=detail::counter_cash({a.base_available,a.terms.margin_per_lot,a.terms.fee_per_lot},
       a.filled,held,detail::PendingFees::ReserveWorking);
   if (!cash) return {};
@@ -445,10 +460,10 @@ Step Session::quote(U binding,const strategy_sim::NormalizedTopOfBookV1& q,U eva
   auto& s=live_.back();
   const auto& p=s.group->history_->config.partitions[binding];
   const auto available=free_slots(s.group->slot_capacity());
-  const auto cash=exposure(p.scope.account_id);
+  const auto account=s.group->lanes_[binding]->account;
+  const auto cash=exposure_at(account);
   if (!available || q.exchange_time_ns<s.permit.valid_from_ns ||
       q.receive_time_ns<=s.permit.valid_from_ns) return record(Step::Refused);
-  const auto account=s.group->lanes_[binding]->account;
   const auto& terms=capital_[account].terms;
   const auto* rate=s.daily ? &s.daily->instruments[s.group->lanes_[binding]->instrument].tariff : nullptr;
   const auto margin=rate?rate->risk_margin:terms.margin_per_lot;
@@ -487,7 +502,7 @@ Step Session::submit(Handle h,U now,Fact& out) {
   auto* g=find(h.segment);
   if (!safe() || protect() || g!=&active() || now<live_.back().permit.valid_from_ns) return record(Step::Refused);
   const auto lane=g->find_order(h.order);
-  if (!lane || !exposure(g->lanes_[*lane]->cfg.scope.account_id) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
+  if (!lane || !exposure_at(g->lanes_[*lane]->account) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
   return record(g->submit(*lane,now,out));
 }
 
@@ -897,6 +912,246 @@ std::unique_ptr<Session> Session::resume(const Config& config,
   return out;
 } catch (...) { return {}; }
 
+// Reconstruct each unretired segment separately. The gross replay proof uses
+// the account ceiling, whereas the live book charges the original instrument.
+bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
+                                 U successor_generation,std::vector<U>& ids) {
+  auto& s=live_.back();
+  auto& g=*s.group;
+  auto& rates=*s.daily;
+  if (!g.recovered_ || g.active_count() ||
+      std::ranges::any_of(g.reserved_,[](U n){return n!=0;})) return false;
+  auto order=replay.execution_sequence();
+  if (!order || order->size()>s.sequence->capacity()) return false;
+  ids.insert(ids.end(),order->begin(),order->end());
+  s.sequence->assign(order->begin(),order->end());
+  for (U i=0;i<g.history_->rows.size();++i) {
+    const auto e=Group::Event::decode(g.history_->rows[i].input);
+    if (e.op==business::Op::Revoke) {
+      if (e.lane>=revoked_.size()) return false;
+      if (e.id) {
+        if (e.lane || e.peer || g.history_->rows.size()!=1 || e.id!=successor_generation)
+          return false;
+      } else {
+        revoked_[e.lane]=1;
+      }
+    }
+  }
+  for (const auto& lane:g.lanes_) {
+    const auto& p=*lane;
+    U lots=p.view.internal;
+    // Reconstruct the final gross position without assuming any particular
+    // execution order for offset protection. Count all adverse fills.
+    if (!add(lots,p.view.external) || p.prior_reserved ||
+        (lots && !rates.adjust(p.account,p.instrument,0,0,lots,0,
+                               g.positions_[p.instrument],true))) return false;
+  }
+  for (const auto& row:a.proof.accounts) {
+    const auto i=g.accounts_.find({row.terms.account});
+    if (!i) return false;
+    auto& capital=capital_[*i];
+    const auto& r=rates.accounts[*i];
+    if (row.terms.currency!=capital.terms.currency ||
+        row.terms.opening_balance!=capital.terms.opening_balance ||
+        row.terms.margin_per_lot!=r.margin || row.terms.fee_per_lot!=r.fee ||
+        row.cash.working_lots || row.cash.filled_lots!=r.risk.filled ||
+        !add(capital.filled,r.risk.filled)) return false;
+  }
+  return true;
+}
+
+// Rebuild the signed-off baseline first, then use exactly the live revision
+// path, including its protection of existing today/yesterday offsets.
+bool Session::restore_daily_book(const DailyRestart& plan) {
+  if (plan.history.empty()) {
+    if (!plan.retired_revoked.empty()) return false;
+  } else {
+    if (plan.retired_revoked.size()!=revoked_.size()) return false;
+    for (U i=0;i<revoked_.size();++i) {
+      if (plan.retired_revoked[i]>1) return false;
+      if (plan.retired_revoked[i]) revoked_[i]=1;
+    }
+  }
+  if (!plan.history.empty()) {
+    auto book=std::make_shared<RollingAccountsV1>(limits_.max_open_layers,limits_.history_days);
+    const auto first=live_.front().permit.scope;
+    bool opening=true;
+    for (const auto& d:plan.history) {
+      if (d.cuts.empty() || d.terms.size()!=positions_.size()) return false;
+      for (auto p:d.cuts) {
+        if (!p || !p->cut) return false;
+        const auto& cut=*p->cut;
+        const auto& scope=cut.origin.cut.scope;
+        if ((opening && scope!=plan.initial_scope) || !scope.valid() ||
+            scope.tenant!=first.tenant || scope.partition!=first.partition ||
+            scope.generation>=first.generation || cut.consumer!=limits_.consumer ||
+            cut.origin.cut.first_loss || cut.local.cut.first_loss ||
+            cut.accounts.size()!=capital_.size() || !add(sequence_,cut.lines.size())) return false;
+        opening=false;
+        for (const auto& row:cut.accounts) {
+          const auto index=active().accounts_.find({row.terms.account});
+          if (!index || row.terms.currency!=capital_[*index].terms.currency ||
+              row.terms.opening_balance!=capital_[*index].terms.opening_balance) return false;
+        }
+      }
+      if (!book->settle_cut(d.cuts,d.marks,d.order,d.terms,d.protected_today,true)) return false;
+    }
+    if (book->daily_size()!=positions_.size()) return false;
+    for (auto& p:positions_) {
+      const auto value=book->position(p.account,p.venue,p.instrument);
+      if (!value || !book->statement({p.account,p.venue,p.instrument})) return false;
+      p.carried=*value;
+    }
+    for (auto& c:capital_) {
+      const auto& a=book->accounts().at(c.terms.account);
+      c.base_available=a.available>0 ? U(a.available) : 0;
+    }
+    book_=std::move(book);
+  } else if (plan.initial_scope!=live_.front().permit.scope) return false;
+  if (!plan.edits.empty()) {
+    Revision revision;
+    if (!capture_revision(revision) ||
+        !prepare_history(revision,book_->revision(),plan.history,plan.edits) ||
+        !publish_revision(revision)) return false;
+  }
+  for (const auto& batch:plan.revisions) {
+    Revision revision;
+    if (!capture_revision(revision) ||
+        !prepare_revision(revision,batch.predecessor,batch.changes) ||
+        !publish_revision(revision)) return false;
+  }
+  if (book_->revision()!=plan.revision || plan.accounts.size()!=capital_.size() ||
+      plan.positions.size()!=positions_.size()) return false;
+  std::vector<bool> cash_seen(capital_.size()),position_seen(positions_.size());
+  for (const auto& row:plan.accounts) {
+    const auto i=active().accounts_.find({row.account});
+    if (!i || cash_seen[*i] || exposure(row.account)!=row.risk) return false;
+    cash_seen[*i]=true;
+  }
+  for (const auto& row:plan.positions) {
+    const auto i=active().instruments_.find({row.account,row.venue,row.instrument});
+    if (!i || position_seen[*i] || position(row.account,row.venue,row.instrument)!=row.lots)
+      return false;
+    position_seen[*i]=true;
+  }
+  return true;
+}
+
+std::unique_ptr<Session> Session::resume_daily(
+    std::span<const DailyArchive> archives,const DailyRestart& plan,const Replay::BudgetPool& pool,
+    const DailyAuthority& trusted,std::vector<FencedCounterV1::Channel>& channels) try {
+  if (runtime::HotPathIoScopeV1::active() || !channels.empty() || archives.empty() ||
+      !plan.payload_bytes || archives.size()>plan.limits.segments ||
+      !valid(archives.back().config,plan.grant) || !trusted || !trusted(archives,plan)) return {};
+  // Require an exact lookup-only downstream receipt per projection, in
+  // history order. An absent or uncertain receipt cannot authorize a retry.
+  std::size_t checked=0;
+  for (const auto& day:plan.history) for (auto projection:day.cuts) {
+    if (!projection || checked>=plan.receipts.size()) return {};
+    const auto& entry=plan.receipts[checked++];
+    if (!entry.delivery || !entry.sink || entry.delivery->projection()!=projection ||
+        entry.delivery->resolve(*entry.sink)!=MemorySettlementDeliveryV1::Status::Confirmed)
+      return {};
+  }
+  if (checked!=plan.receipts.size()) return {};
+  std::vector<Tariff> closing;
+  if (!plan.history.empty()) {
+    for (const auto& t:plan.history.back().terms) closing.push_back(t.tariff);
+    if (closing.empty()) return {};
+  }
+  std::unique_ptr<Session> out;
+  std::vector<std::unique_ptr<MemorySettlementDeliveryV1>> evidence;
+  std::vector<std::vector<FencedCounterV1::History>> ends(archives.size());
+  std::vector<U> ids;
+  std::unique_ptr<Replay> replay;
+  std::set<std::filesystem::path> paths;
+  for (std::size_t index=0;index<archives.size();++index) {
+    const auto& a=archives[index];
+    if (!valid(a.config,a.permit) || a.permit.term>=plan.grant.term ||
+        a.permit.valid_from_ns>=plan.grant.valid_from_ns || !a.latest ||
+        a.tariffs.empty() || a.local.empty() || a.fresh.empty() ||
+        a.fresh.native().find('\0')!=std::string::npos ||
+        !std::filesystem::is_directory(std::filesystem::absolute(a.fresh).parent_path()) ||
+        !paths.insert(std::filesystem::weakly_canonical(a.fresh)).second ||
+        std::filesystem::exists(std::filesystem::symlink_status(a.fresh)) ||
+        a.seal.cut.scope!=a.config.group || a.seal.cut.first_loss ||
+        (a.seal.file.device==a.proof.origin.file.device && a.seal.file.inode==a.proof.origin.file.inode))
+      return {};
+    for (auto receiver:a.receivers) {
+      if (!receiver) return {};
+      auto h=receiver->history();
+      if (!h || h->cut.inspection_only || h->cut.term!=a.permit.term ||
+          h->cut.receiver_ns>plan.grant.valid_from_ns) return {};
+      ends[index].push_back(std::move(*h));
+    }
+    auto proof=a.proof;
+    proof.receivers=ends[index];
+    replay=open_budgeted(a.config,a.local,a.seal,pool,0);
+    if (!replay) return {};
+    replay->advance(UINT64_MAX);
+    auto receipt=MemorySettlementDeliveryV1::prepare_current(*replay,plan.limits.consumer,
+        a.local,proof,a.receivers,a.latest,pool,plan.payload_bytes);
+    if (!receipt) return {};
+    evidence.push_back(std::move(receipt));
+    if (!out) {
+      std::vector<Replay::Funding> funding;
+      for (const auto& row:proof.accounts) funding.push_back(row.terms);
+      out=bootstrap(a.config,a.permit,plan.limits,funding,a.fresh,{},&a.local,&a.seal,
+                    a.tariffs,closing);
+      if (!out) return {};
+    } else {
+      business::Budget budget;
+      if (!budget.compute(a.config) || budget.bytes>plan.limits.bytes-out->bytes_ ||
+          budget.fills>(plan.limits.bytes-out->bytes_-budget.bytes)/sizeof(U)) return {};
+      Prepared next;
+      next.permit=a.permit;
+      next.sequence=std::make_shared<std::vector<U>>();
+      next.sequence->reserve(budget.fills);
+      next.group.reset(new Group(a.config));
+      if (!next.group->restore(a.local,a.seal,nullptr) ||
+          out->active().history_->rows.empty() || !out->arm(next,a.tariffs) ||
+          !out->advance(a.permit.valid_from_ns)) return {};
+    }
+    auto& segment=out->live_.back();
+    const U successor=index+1<archives.size()?archives[index+1].config.group.generation:0;
+    if (segment.group->now_>plan.grant.valid_from_ns ||
+        !out->restore_daily_risk(a,*replay,successor,ids)) return {};
+    if (index+1<archives.size()) {
+      segment.group->reports_only_=true;
+      replay.reset();
+    }
+  }
+  if (!out->restore_daily_book(plan)) return {};
+  // Late fills interleave across segments. No hole or duplicate in the
+  // combined owner sequence is permitted, even when gross balances agree.
+  std::ranges::sort(ids);
+  for (auto id:ids) if (!add(out->sequence_,1) || id!=out->sequence_) return {};
+  if (!trusted(archives,plan)) return {};
+  for (std::size_t i=0;i<archives.size();++i)
+    if (!out->live_[i].group->start_writer(archives[i].fresh,{})) return {};
+  for (const auto& entry:plan.receipts) {
+    const auto& approved=*entry.delivery->candidate_;
+    const auto now=entry.sink->lookup(approved.key);
+    if (!now || now->key!=approved.key || now->committed!=approved.committed) return {};
+  }
+  for (const auto& item:evidence) if (!item->current()) return {};
+  if (!trusted(archives,plan)) return {};
+  for (std::size_t i=0;i<archives.size();++i)
+    for (std::size_t k=0;k<ends[i].size();++k)
+      if (archives[i].receivers[k]->cut()!=ends[i][k].cut) return {};
+  auto proof=archives.back().proof;
+  proof.receivers=ends.back();
+  auto& live=out->live_.back();
+  auto next=live.group->reauthorize(*replay,{proof,archives.back().receivers,
+                                            plan.grant.term,plan.grant.valid_from_ns});
+  if (next.empty()) return {};
+  out->now_=plan.grant.valid_from_ns;
+  out->last_term_=plan.grant.term;
+  live.permit=plan.grant;
+  channels.swap(next);
+  return out;
+} catch (...) { return {}; }
+
 bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1& seal,
     U published_through,const std::filesystem::path& fresh) try {
   if (runtime::HotPathIoScopeV1::active() || !active().on_owner() || !safe() ||
@@ -1080,7 +1335,7 @@ bool Session::prepare_retirement(Retirement& ticket,
     })) return false;
   auto book=std::make_shared<RollingAccountsV1>(*prior);
   if (daily) {
-    if (!book->settle_day(cuts,marks,order,ends,protected_today)) return false;
+    if (!book->settle_cut(cuts,marks,order,ends,protected_today,true)) return false;
   } else if (std::ranges::any_of(ticket.parts_,[](const auto& p){return !p.terminal.empty();})) {
     if (!book->apply_terminal(cuts,marks,order)) return false;
   } else if (!book->apply_ordered(cuts,marks,order)) return false;
@@ -1175,6 +1430,19 @@ bool Session::protect_offsets(Revision::Change& r,U skip) const {
   const bool short_side=r.prior<0 || r.corrected<0;
   auto balance=short_side ? -r.prior : r.prior;
   const auto delta=(short_side ? -r.corrected : r.corrected)-balance;
+  // Only a strictly ordered series of disjoint execution ranges can
+  // credit a preceding segment's net opens to the next segment's prefix.
+  // Interleaving or corrections retain the conservative sum of extrema.
+  bool ordered=true;
+  U last=0;
+  for (U i=skip;i<live_.size();++i) {
+    const auto& s=live_[i];
+    if (!s.daily || r.index>=s.daily->instruments.size() || !s.sequence) return false;
+    if (s.daily->instruments[r.index].reordered) ordered=false;
+    if (s.sequence->empty()) continue;
+    if (s.sequence->front()<=last) ordered=false;
+    last=s.sequence->back();
+  }
   U day=0,overnight=0,held=0,cushion=0;
   for (U i=skip;i<live_.size();++i) {
     const auto& s=live_[i];
@@ -1185,6 +1453,7 @@ bool Session::protect_offsets(Revision::Change& r,U skip) const {
       overnight=U(balance);
       cushion=U(std::min(balance,balance+delta));
     }
+    if (ordered) cushion=U(std::min(balance,balance+delta));
     const auto raw=s.group->positions_[r.index];
     if (raw==INT64_MIN || item.gross>U(INT64_MAX)) return false;
     const U magnitude=U(raw<0 ? -raw : raw);

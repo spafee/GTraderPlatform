@@ -47,15 +47,23 @@ private:
   std::unique_ptr<CounterNativeNumbersV1> numbers_;
   std::shared_ptr<CounterCaptureV1> capture_;
   std::map<U,Funding> terms_;
-  void bind(U now) {
-    if (!capture_) return;
+  // The owner is the only producer. Only the writer can change the free
+  // space between this check and Bind, and it can only add space.
+  bool can_bind() const {
+    return !capture_ || (routes_.size()==1 ? capture_->can_admit() :
+                         capture_->can_checkpoint(routes_.size()));
+  }
+  bool bind(U now) {
+    if (!capture_) return true;
     const auto& c=segments_[active_]->config;
     capture_->day=c.partitions.front().scope.trading_day;
     for (std::size_t i=0;i<routes_.size();++i) {
       const auto& s=c.partitions[i].scope;
       capture_->bind(*owner_,*segments_[active_]->risks[book_[i]],terms_.at(s.account_id),
           routes_[i].initial,i,c.group.generation,routes_[i].binding.vendor,c.partitions[i],now);
+      if (capture_->lost()) return false;
     }
+    return true;
   }
   std::vector<Route> routes_;
   std::vector<std::unique_ptr<Segment>> segments_;
@@ -157,10 +165,12 @@ private:
     return true;
   }
 public:
+  // Optional offline storage hooks are used only by the segment writer.
+  // Their context must outlive the owner and any retained source leases.
   static std::unique_ptr<CounterRoutesV1> start(Config c,Owner::Permit permit,
       Owner::Limits limits,std::span<const Funding> funds,const std::filesystem::path& path,
       std::span<const Route> routes,std::size_t retained=0,
-      std::shared_ptr<ICounterEvidenceV1> evidence={}) try {
+      std::shared_ptr<ICounterEvidenceV1> evidence={},runtime::JournalCommitIoV1 io={}) try {
     if (runtime::HotPathIoScopeV1::active() || routes.empty() || routes.size()!=c.partitions.size() ||
         !limits.segments || retained>limits.segments || permit.scope!=c.group) return {};
     auto r=std::unique_ptr<CounterRoutesV1>(new CounterRoutesV1);
@@ -171,15 +181,14 @@ public:
     r->numbers_=std::make_unique<CounterNativeNumbersV1>(routes.size()*r->retained_);
     r->segments_.reserve(r->retained_);
     if (!r->sessions(*r->segments_.front())) return {};
-    r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
-    r->owner_=Owner::start(std::move(c),permit,limits,funds,path);
-    if (!r->owner_) return {};
     if (evidence) {
       for (const auto& f:funds) r->terms_.emplace(f.account,f);
       r->capture_=std::make_shared<CounterCaptureV1>(std::move(evidence),permit.day);
-      r->bind(permit.valid_from_ns);
-      if (r->capture_->lost()) return {};
+      if (!r->can_bind()) return {};
     }
+    r->owner_=Owner::start(std::move(c),permit,limits,funds,path,io);
+    if (!r->owner_ || !r->bind(permit.valid_from_ns)) return {};
+    r->segments_.front()->gate.active=r->segments_.front()->gate.bound=true;
     return r;
   } catch (...) { return {}; }
 
@@ -253,7 +262,14 @@ private:
 
 public:
   class Retirement final {
+  public:
+    // The last two states have consumed the ticket. Neither can be retried.
+    enum class Status { Pending,Deferred,Published,EvidenceLost };
+    [[nodiscard]] Status status() const noexcept { return status_; }
+    [[nodiscard]] std::size_t checkpoint_rows() const noexcept { return checkpoint_.size(); }
+  private:
     friend class CounterRoutesV1;
+    Status status_{Status::Pending};
     std::unique_ptr<Owner::Retirement> ticket_;
     std::vector<std::unique_ptr<Segment>> retired_;
     U first_{};
@@ -349,11 +365,16 @@ public:
     }
     return {};
   }
+  // False may also mean the owner committed but the evidence did not.
+  // Inspect the ticket before considering a retry.
   bool publish_retirement(Retirement& r) {
+    using Status=Retirement::Status;
     const auto count=r.retired_.size();
     if (std::this_thread::get_id()!=owner_thread_ || runtime::HotPathIoScopeV1::active() ||
-        !count || count>active_ || !r.ticket_ || r.retired_.front() ||
-        segments_.front()->config.group.generation!=r.first_ ||
+        !count || !r.ticket_ || r.retired_.front()) return false;
+    // A different ticket may have retired this prefix since the last check.
+    r.status_=Status::Pending;
+    if (count>active_ || segments_.front()->config.group.generation!=r.first_ ||
         std::ranges::any_of(stops_,[](const auto& x){return x.second!=0;}) ||
         std::ranges::any_of(inventory_,[](const auto& i){return i.ledger->frozen;})) return false;
     for (std::size_t i=0;i<count;++i) {
@@ -366,17 +387,24 @@ public:
     // Preflight the whole in-memory group. No other producer can consume
     // these slots. A full queue leaves the prepared ticket retryable.
     if (capture_) {
-      if (!capture_->can_checkpoint(r.checkpoint_.size())) return false;
+      if (r.checkpoint_.size()<count || r.checkpoint_.size()-count!=routes_.size()) return false;
       for (U i=0;i<count;++i) {
         const auto& row=r.checkpoint_[i];
         if (!row.request || !row.published ||
             row.published!=owner_->published(row.segment)) return false;
       }
+      if (!capture_->can_checkpoint(r.checkpoint_.size())) {
+        if (capture_->writable()) r.status_=Status::Deferred;
+        return false;
+      }
     }
     if (!owner_->publish_checked_retirement(*r.ticket_,bool(capture_))) return false;
+    // The owner has already moved this prefix. Finish the same transition
+    // even if the writer fails, but never send a suffix after a missing row.
     if (capture_) {
       const auto& c=segments_[active_]->config;
       for (auto& row:r.checkpoint_) {
+        if (capture_->lost()) break;
         row.day=capture_->day;
         if (row.action==CounterActionV1::Receipt) {
           capture_->stage(row);
@@ -391,7 +419,6 @@ public:
           capture_->append(*owner_,*segments_[active_]->risks[book_[row.route]],row,0);
         else capture_->stage(row);
       }
-      retired_through_=r.checkpoint_.back().target;
     }
     for (std::size_t i=0;i<count;++i) {
       segments_[i]->gate.bound=false;
@@ -399,6 +426,12 @@ public:
     }
     segments_.erase(segments_.begin(),segments_.begin()+count);
     active_-=count;
+    if (evidence_lost()) {
+      r.status_=Status::EvidenceLost;
+      return false;
+    }
+    if (capture_) retired_through_=r.checkpoint_.back().target;
+    r.status_=Status::Published;
     return true;
   }
   class Prepared final {
@@ -412,7 +445,8 @@ public:
   // remains the sole authority for successor identity and activation.
   std::unique_ptr<Prepared> prepare(const Config& c,Owner::Permit permit,
                                    const std::filesystem::path& path,
-                                   std::span<const Offset> offsets={}) const {
+                                   std::span<const Offset> offsets={},
+                                   runtime::JournalCommitIoV1 io={}) const {
     if (runtime::HotPathIoScopeV1::active() || c.partitions.size()!=routes_.size()) return {};
     auto out=std::make_unique<Prepared>();
     out->origin=owner_;
@@ -430,7 +464,7 @@ public:
       }
       s->offsets.assign(offsets.begin(),offsets.end());
     }
-    out->owner=Owner::prepare(c,permit,path);
+    out->owner=Owner::prepare(c,permit,path,io);
     if (!out->owner) return {};
     for (const auto& inv:inventory_) {
       const auto k=inv.lanes.front();
@@ -489,8 +523,13 @@ public:
   }
 
   bool advance(U now) {
-    if (std::this_thread::get_id()!=owner_thread_ ||
-        segments_.size()!=active_+2 || !owner_->advance(now)) return false;
+    if (std::this_thread::get_id()!=owner_thread_ || segments_.size()!=active_+2) return false;
+    if (!can_bind()) {
+      // Keep the armed successor retryable without admitting stale old-day work.
+      owner_->tick(now);
+      return false;
+    }
+    if (!owner_->advance(now)) return false;
     segments_[active_]->gate.active=false;
     auto& s=*segments_[++active_];
     for (auto& inv:inventory_) {
@@ -504,8 +543,10 @@ public:
       }
       ledger.day=day;
     }
+    // Owner and positions have crossed the barrier. On writer failure keep
+    // the successor closed, never retry the batch or restore old send rights.
+    if (!bind(now)) return false;
     s.gate.active=s.gate.bound=true;
-    bind(now);
     return true;
   }
 };

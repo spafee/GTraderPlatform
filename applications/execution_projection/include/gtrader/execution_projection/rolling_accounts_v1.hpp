@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <tuple>
+#include <stdexcept>
 
 namespace gtrader::execution_projection {
 
@@ -72,6 +73,7 @@ public:
   // Keep the actual fill PnL and revalue just the changed carry and marks.
   // No execution rows, active account references or writer pins are retained.
   static constexpr std::size_t revision_limit=512;
+  static constexpr std::size_t maximum_history=2048;
   static constexpr I position_limit=1'000'000'000;
   struct Close {
     U first{},through{},segments{};
@@ -81,6 +83,8 @@ public:
     // reversal that returned to the same side before the settlement cut.
     bool opened_buy{},opened_sell{};
     Side carry_side{};
+    // A corrected history must reproduce the original venue-day boundary.
+    U first_venue_day{};
     bool operator==(const Close&) const=default;
   };
   struct RevisionDay {
@@ -126,7 +130,10 @@ public:
       if (layer.lots>U(INT64_MAX) || !add(lots,I(layer.lots))) return {};
     return found->second.side==Side::Buy ? lots : -lots;
   }
-  explicit RollingAccountsV1(U max_open_layers=UINT64_MAX):limit_(max_open_layers) {}
+  explicit RollingAccountsV1(U max_open_layers=UINT64_MAX,U history=revision_limit)
+      :limit_(max_open_layers),history_limit_(history) {
+    if (!history || history>maximum_history) throw std::invalid_argument("daily history capacity");
+  }
 
   // Call only after explicit finality, including closure of corrections.
   // Rebuild from a preceding checkpoint for any restatement.
@@ -151,10 +158,7 @@ public:
   [[nodiscard]] bool settle_day(std::span<const Replay::Projection* const> cuts,
       std::span<const Mark> marks,std::span<const std::pair<U,U>> line_order,
       std::span<const DayEnd> ends,std::span<const U> protected_today={}) {
-    if (provisional_ || ends.empty() || cuts.empty() || !cuts.back() || !cuts.back()->cut ||
-        (!protected_today.empty() && protected_today.size()!=ends.size()) ||
-        (day_ && (ledgers_.empty() || cuts.back()->cut->trading_day<=day_))) return false;
-    return append_many(cuts,marks,false,line_order,ends,protected_today);
+    return settle_cut(cuts,marks,line_order,ends,protected_today,false);
   }
   // Each changed key must provide its entire chronological suffix. Reprice
   // account totals once across all contracts, then publish the whole batch.
@@ -195,8 +199,8 @@ public:
       std::span<const execution::ExecutionCorrectionV2> edits) const try {
     if (runtime::HotPathIoScopeV1::active() || provisional_ || expected!=revision_ ||
         revision_==UINT64_MAX || days.empty() || edits.empty() || ledgers_.empty()) return {};
-    RollingAccountsV1 baseline(limit_);
-    auto next=std::make_shared<RollingAccountsV1>(limit_);
+    RollingAccountsV1 baseline(limit_,history_limit_);
+    auto next=std::make_shared<RollingAccountsV1>(limit_,history_limit_);
     std::map<execution::SourceEventKeyV2,const execution::ExecutionCorrectionV2*> targets;
     std::set<execution::SourceEventKeyV2> events;
     for (const auto& edit:edits)
@@ -204,7 +208,7 @@ public:
           !events.insert(edit.source_key).second) return {};
     std::set<execution::SourceEventKeyV2> consumed;
     for (const auto& d:days) {
-      if (!baseline.settle_day(d.cuts,d.marks,d.order,d.terms,d.protected_today)) return {};
+      if (!baseline.settle_cut(d.cuts,d.marks,d.order,d.terms,d.protected_today,true)) return {};
       std::vector<Replay::Projection> private_cuts(d.cuts.size());
       std::vector<const Replay::Projection*> inputs;
       for (std::size_t i=0;i<d.cuts.size();++i) {
@@ -231,7 +235,7 @@ public:
         private_cuts[i].cut=std::move(cut);
         inputs.push_back(&private_cuts[i]);
       }
-      if (!next->settle_day(inputs,d.marks,d.order,d.terms,d.protected_today)) return {};
+      if (!next->settle_cut(inputs,d.marks,d.order,d.terms,d.protected_today,true)) return {};
     }
     if (consumed.size()!=targets.size() || baseline.scope_!=scope_ || baseline.day_!=day_ ||
         baseline.cash_!=cash_ || baseline.currencies_!=currencies_ ||
@@ -260,7 +264,7 @@ private:
   std::map<U,Account> cash_;
   std::map<U,contracts::CurrencyV1> currencies_;
   runtime::ReplayScopeV1 scope_{};
-  U day_{},layers_{},limit_;
+  U day_{},layers_{},limit_,history_limit_;
   bool provisional_{};
   std::optional<Statement> statement_;
   struct Ledger {
@@ -504,6 +508,28 @@ private:
     return append_many({&one,1},marks,preview,std::nullopt);
   }
   friend class ContinuousTradingV1;
+  // Only a verified owner prefix or a complete reconciled history may
+  // contain a post-cutoff segment from the last settled venue day. The
+  // first segment after the venue roll must keep its exact tariff.
+  bool settle_cut(std::span<const Replay::Projection* const> cuts,
+      std::span<const Mark> marks,std::span<const std::pair<U,U>> line_order,
+      std::span<const DayEnd> ends,std::span<const U> protected_today,bool verified) {
+    if (runtime::HotPathIoScopeV1::active() || provisional_ || ends.empty() ||
+        cuts.empty() || !cuts.back() || !cuts.back()->cut ||
+        (!protected_today.empty() && protected_today.size()!=ends.size())) return false;
+    const U closing=cuts.back()->cut->trading_day;
+    if (day_ && (ledgers_.empty() || closing<=day_)) return false;
+    for (U i=0;i<cuts.size();++i) {
+      if (!cuts[i] || !cuts[i]->cut) return false;
+      const U venue_day=cuts[i]->cut->trading_day;
+      if (venue_day==closing) continue;
+      if (!verified || i || !day_ || venue_day!=day_ || cuts.size()<2) return false;
+      for (const auto& end:ends)
+        if (!end.schedule.empty() && (end.schedule.size()!=cuts.size() ||
+            end.schedule[0]!=end.schedule[1])) return false;
+    }
+    return append_many(cuts,marks,false,line_order,ends,protected_today);
+  }
   // Confirmed native finality and an independently confirmed receipt
   // have both covered this exact prefix. Keep the sealed evidence intact.
   [[nodiscard]] bool apply_terminal(std::span<const Replay::Projection* const> cuts,
@@ -603,7 +629,6 @@ private:
         for (U part=0;part<cuts.size();++part) {
           const auto& rate=ends[j].at(part);
           if (!rate.valid() || rate.key()!=t.key() || rate.day!=day_ ||
-              cuts[part]->cut->trading_day!=day_ ||
               (part && rate!=ends[j].at(part-1) && rate.version<=ends[j].at(part-1).version))
             return false;
           auto& [margin,fee]=ceilings[part][id];
@@ -623,9 +648,10 @@ private:
           row.opening=rows.back().row.balance;
         } else ledger.instrument=m.instrument;
         const Side prior_side=rows.empty() ? Side{} : rows.back().carry_side;
-        if (rows.size()==revision_limit) rows.erase(rows.begin());
+        if (rows.size()==history_limit_) rows.erase(rows.begin());
         rows.push_back({cuts.front()->cut->origin.cut.scope.generation,
-                        scope_.generation,cuts.size(),ends[j],row,false,false,prior_side});
+                        scope_.generation,cuts.size(),ends[j],row,false,false,prior_side,
+                        cuts.front()->cut->trading_day});
       }
       if (work.size()!=ledgers_.size() || required.size()!=prices.size() ||
           ceilings.front().size()!=rates.size()) return false;

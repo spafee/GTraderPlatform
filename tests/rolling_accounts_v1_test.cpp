@@ -180,6 +180,22 @@ void daily() {
                            {tariff,201,2,rounding},protected_today);
   };
   Book::Tariff first{9,2,10,100,110,3,7,5};
+  {
+    book=Book(999,Book::maximum_history);
+    std::vector<Book::RevisionDay> chain;
+    for (U i=0;i<514;++i) {
+      auto t=first;
+      t.day+=i;
+      t.version+=i;
+      assert(settle(t.day,i+1,t,{},105));
+      chain.push_back({i+1,t.version,{t,201,2,Book::Rounding::HalfUp},I(i?105:106)});
+    }
+    const auto amended=book.revised(0,chain);
+    assert(amended && amended->revision()==1 && book.revision()==0);
+    chain.erase(chain.begin()+500);
+    assert(!book.revised(0,chain));
+    book=Book{};
+  }
   assert(settle(10,1,first,{trade(1,Side::Buy,1,100),trade(2,Side::Buy,1,100)},105));
   auto s=*book.statement();
   assert(s.opening==10000 && s.prior_lots==0 && s.opened==2 && !s.close_today &&
@@ -565,6 +581,11 @@ void short_offsets() {
 }
 
 void limits() {
+  for (U bad:{U(0),U(Book::maximum_history+1)}) {
+    bool refused=false;
+    try { Book invalid(1,bad); } catch (const std::invalid_argument&) { refused=true; }
+    assert(refused);
+  }
   Book book(1);
   std::array marks{mark};
   assert(!book.apply(batch(1,1,{trade(1,Side::Buy,1,100),trade(2,Side::Buy,1,101)}),marks));
@@ -597,6 +618,24 @@ void correct_history() {
   Book book;
   for (const auto& d:days) assert(book.settle_day(d.cuts,d.marks,d.order,d.terms));
   assert(book.statement()->position==5);
+  // A complete external history must replay under the same retention limit
+  // as the original book. The corrected book keeps that limit on the next day.
+  {
+    Book small(999,1);
+    for (const auto& d:days) assert(small.settle_day(d.cuts,d.marks,d.order,d.terms));
+    const auto corrected_line=corrected(1,6,100);
+    const auto edit=*corrected_line.correction;
+    const auto result=small.corrected_history(0,days,std::array{edit});
+    assert(result && result->closings().size()==1 && result->statement()->position==2);
+    assert(small.closings().size()==1 && small.statement()->position==5);
+    Book next=*result;
+    auto third=batch(3,12,{trade(3,Side::Sell,1,104)});
+    auto d3=d2;
+    d3[0].tariff.version=12;
+    d3[0].tariff.day=12;
+    assert(next.settle_day(std::array{&third},prices,order,d3));
+    assert(next.closings().size()==1 && next.statement()->position==1);
+  }
   for (U lots:{0,2,6}) {
     const auto line=corrected(1,lots,100);
     const std::array edits{*line.correction};
@@ -615,6 +654,35 @@ void correct_history() {
     assert(!book.corrected_history(0,days,stale));
     assert(book.statement()->position==5 && first.cut->lines.front().effective_lots==9);
   }
+}
+
+// Daily settlement must not guess a post-cutoff tail from a date alone.
+// Replaying a different first venue day cannot silently change that boundary,
+// even when the generation, terms and every economic total are identical.
+void venue_day_boundary() {
+  auto first=batch(1,10,{trade(1,Side::Buy,9,200)});
+  auto open=batch(2,11,{trade(2,Side::Sell,4,104)});
+  auto tail=batch(2,10,{trade(2,Side::Sell,4,104)});
+  auto last=batch(3,11,{});
+  const std::array prices{mark};
+  const std::array order{std::pair<U,U>{0,0}};
+  const std::array d1{Book::DayEnd{{10,2,10,200,100,3,2,1},100,1,Book::Rounding::HalfUp}};
+  const std::array d2{Book::DayEnd{{11,2,11,104,100,3,2,1},100,1,Book::Rounding::HalfUp}};
+  const std::array a{&first};
+  const std::array plain{&open,&last},crossed{&tail,&last};
+  Book book;
+  assert(book.settle_day(a,prices,order,d1));
+  const auto initial=book.accounts();
+  assert(!book.settle_day(crossed,prices,order,d2) && book.accounts()==initial);
+  assert(book.settle_day(plain,prices,order,d2));
+  const auto edits=std::array{*corrected(1,6,100).correction};
+  std::array days{Book::HistoryDay{a,prices,order,d1},Book::HistoryDay{plain,prices,order,d2}};
+  const auto candidate=book.corrected_history(0,days,edits);
+  assert(candidate && candidate->statement()->position==2);
+  days[1].cuts=crossed;
+  assert(!book.corrected_history(0,days,edits));
+  assert(book.revision()==0 && book.statement()->position==5 &&
+         book.closings().back().first_venue_day==11);
 }
 
 void intraday_rates() {
@@ -642,6 +710,7 @@ void intraday_rates() {
 }
 
 int main() {
+  venue_day_boundary();
   intraday_rates();
   correct_history();
   accounting();

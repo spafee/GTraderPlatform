@@ -188,6 +188,7 @@ bool timed(const Path& root,bool full) {
   placement.producer();
   feed.publish(full ? scene.interval_us : 0,placement.dedicated_feed());
   placement.enter();
+  const auto scheduling_start=owner_scheduling();
   for (U i=0;i<scene.count();++i) {
     const U j=i%bindings;
     if (!feed.arrived(i)) {
@@ -226,7 +227,9 @@ bool timed(const Path& root,bool full) {
       ++done;
     }
   }
+  const auto scheduling_end=owner_scheduling();
   placement.leave();
+  report_owner_scheduling(scheduling_start,scheduling_end);
   const auto final=owner.published(7);
   assert(final==published+4*scene.count());
   assert(!owner.status(0)->active && owner.status(0)->available_slots==scene.capacity() &&

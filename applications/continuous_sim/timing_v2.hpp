@@ -4,11 +4,43 @@
 
 #include "placement_v1.hpp"
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 namespace {
 using gtrader::continuous_sim::Placement;
 U elapsed_ns() {
   return U(std::chrono::duration_cast<std::chrono::nanoseconds>(
       Clock::now().time_since_epoch()).count());
+}
+// Cold samples around the complete owner loop. These do not alter the
+// per-order timing boundaries or the acceptance samples.
+struct OwnerScheduling {
+  U wall{},cpu{},voluntary{},involuntary{};
+  bool valid{};
+};
+inline OwnerScheduling owner_scheduling() {
+#if defined(__linux__)
+  rusage r{};
+  if (getrusage(RUSAGE_THREAD,&r)) return {};
+  const auto ns=[](const timeval& t) { return U(t.tv_sec)*1000000000+U(t.tv_usec)*1000; };
+  return {elapsed_ns(),ns(r.ru_utime)+ns(r.ru_stime),U(r.ru_nvcsw),U(r.ru_nivcsw),true};
+#else
+  return {};
+#endif
+}
+inline void report_owner_scheduling(OwnerScheduling a,OwnerScheduling b) {
+#if defined(__linux__)
+  if (a.valid && b.valid && b.wall>=a.wall && b.cpu>=a.cpu &&
+      b.voluntary>=a.voluntary && b.involuntary>=a.involuntary)
+    std::cout<<"owner_scheduling wall_ns="<<b.wall-a.wall<<" cpu_ns="<<b.cpu-a.cpu
+             <<" voluntary_switches="<<b.voluntary-a.voluntary
+             <<" involuntary_switches="<<b.involuntary-a.involuntary<<'\n';
+  else std::cout<<"owner_scheduling unavailable=1\n";
+#else
+  (void)a; (void)b;
+#endif
 }
 inline void relax_cpu() {
 #if defined(__x86_64__)
@@ -25,6 +57,16 @@ constexpr bool latency_pass(U bc,U ac,U ad) {
 }
 static_assert(latency_pass(10000,50000,100000) && !latency_pass(10001,10001,10001) &&
               !latency_pass(1,50001,50001) && !latency_pass(1,1,100001));
+
+// Compare complete BC samples and empty clock gaps with identical boundaries.
+// The four categories distinguish a late start from a millisecond crossing.
+struct CorePhase {
+  static constexpr U window(U b) { return b%1000000/50000; }
+  static constexpr U bucket(U b,U c) {
+    return 2*(window(b)==19)+(b/1000000!=c/1000000);
+  }
+  static constexpr bool over(U b,U c) { return c-b>10000; }
+};
 
 class QuoteFeed {
   struct Sample { U a{},b{},c{},d{}; };
@@ -110,12 +152,22 @@ public:
     // uses every sample, including timeouts and boundary transitions.
     std::array<U,20> total{},slow{};
     for (const auto& m:samples_) {
-      const auto bin=(m.b%1000000)/50000;
+      const auto bin=CorePhase::window(m.b);
       ++total[bin];
-      slow[bin]+=m.c-m.b>10000;
+      slow[bin]+=CorePhase::over(m.b,m.c);
     }
     std::cout<<"application_core_over_10us_by_phase_50us=";
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<slow[i]<<"/"<<total[i];
+    std::cout<<'\n';
+    // The first slow indices help distinguish periodic stalls from binding
+    // or index-dependent work. All samples above still determine the gate.
+    U shown=0;
+    std::cout<<"application_slow_bc=";
+    for (U i=0;i<count && shown<64;++i) {
+      const auto& m=samples_[i];
+      if (!CorePhase::over(m.b,m.c)) continue;
+      std::cout<<(shown++ ? "," : "")<<i<<":"<<m.c-m.b<<":"<<m.b%1000000;
+    }
     std::cout<<'\n';
     require(s.routes() && !(count%s.routes()),"incomplete routing cycle");
     bool routes_ok=true;
@@ -126,9 +178,9 @@ public:
       std::array<U,4> starts{},over{};
       for (U i=k;i<count;i+=s.routes()) {
         const auto& m=samples_[i];
-        const auto bin=2*(m.b%1000000>=950000)+(m.b/1000000!=m.c/1000000);
+        const auto bin=CorePhase::bucket(m.b,m.c);
         ++starts[bin];
-        over[bin]+=m.c-m.b>10000;
+        over[bin]+=CorePhase::over(m.b,m.c);
       }
       std::cout<<"binding_core_phase="<<k<<" over_total=";
       for (U i=0;i<starts.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<starts[i];

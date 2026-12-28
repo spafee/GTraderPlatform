@@ -36,6 +36,9 @@ public:
     U segments,bytes,consumer,max_open_layers;
     // Business rows only. Zero high selects one full segment of headroom.
     U high_rows{},resume_rows{},lead_ns{};
+    // Cold closing history per account and instrument. Existing sessions keep
+    // the 512-day bound; the independent manager simulator opts in explicitly.
+    U history_days{RollingAccountsV1::revision_limit};
   };
   struct Status {
     U day,segment,term,live_segments,active,available_slots,planned_bytes;
@@ -44,6 +47,7 @@ public:
   };
   struct Exposure {
     U held,filled,commission,used_margin,frozen_margin,frozen_fees,available;
+    bool operator==(const Exposure&) const=default;
   };
   struct Prepared {
   private:
@@ -172,6 +176,49 @@ public:
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
       MemorySettlementDeliveryV1::Latest,const Replay::BudgetPool&,const Restart&,
       std::vector<FencedCounterV1::Channel>&);
+  // Cold restart. All spans are borrowed for this call only. The controller
+  // supplies the entire signed-off history, followed by all unretired segments.
+  struct DailyArchive {
+    BusinessGroupConfigV1 config;
+    Permit permit;
+    std::span<const Tariff> tariffs;
+    std::filesystem::path local,fresh;
+    runtime::ReplaySealV1 seal;
+    Replay::Reconciliation proof;
+    std::span<FencedCounterV1* const> receivers;
+    std::span<const FencedCounterV1::Channel> prior;
+    MemorySettlementDeliveryV1::Latest latest;
+  };
+  struct DailyCash { U account; Exposure risk; };
+  struct DailyReceipt {
+    MemorySettlementDeliveryV1* delivery;
+    MemorySettlementDeliveryV1::Consumer* sink;
+  };
+  struct DailyRevision {
+    U predecessor;
+    std::span<const RollingAccountsV1::RevisionDay> changes;
+  };
+  struct DailyRestart {
+    Permit grant;
+    Limits limits;
+    runtime::ReplayScopeV1 initial_scope;
+    U payload_bytes;
+    std::span<const RollingAccountsV1::HistoryDay> history;
+    std::span<const execution::ExecutionCorrectionV2> edits;
+    U revision;
+    std::span<const DailyCash> accounts;
+    std::span<const Replay::PositionCut> positions;
+    std::span<const DailyReceipt> receipts{};
+    // One independent revocation bit per binding at the retired cutoff.
+    std::span<const unsigned char> retired_revoked{};
+    std::span<const DailyRevision> revisions{};
+  };
+  // Independent controller authority for the exact ordered cuts, approvals,
+  // receipts, corrections and new grant. An archive alone conveys no rights.
+  using DailyAuthority=std::function<bool(std::span<const DailyArchive>,const DailyRestart&)>;
+  [[nodiscard]] static std::unique_ptr<ContinuousTradingV1> resume_daily(
+      std::span<const DailyArchive>,const DailyRestart&,const Replay::BudgetPool&,
+      const DailyAuthority&,std::vector<FencedCounterV1::Channel>&);
   // Rebuild a retained predecessor from an independent prefix and the
   // complete in-memory tail. Never reopen dispatch or touch a live grant.
   bool rebuild(U segment,const std::filesystem::path& prefix,const runtime::ReplaySealV1&,
@@ -234,7 +281,9 @@ private:
   static std::unique_ptr<ContinuousTradingV1> bootstrap(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
       runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*,
-      std::span<const Tariff> tariffs={});
+      std::span<const Tariff> tariffs={},std::span<const Tariff> closing={});
+  bool restore_daily_book(const DailyRestart&);
+  bool restore_daily_risk(const DailyArchive&,const Replay&,U,std::vector<U>&);
   struct DailySegment {
     struct Instrument {
       Tariff tariff;
@@ -293,6 +342,8 @@ private:
   bool isolated_{},protecting_{};
   U last_ns_{},last_pending_{},last_active_{},last_oldest_{};
   std::optional<U> free_slots(U limit) const;
+  // Owner-only callers already hold the validated lane account index.
+  std::optional<Exposure> exposure_at(U account_index) const;
   bool protect();
   ContinuousTradingV1()=default;
   ContinuousTradingV1(const ContinuousTradingV1&)=delete;

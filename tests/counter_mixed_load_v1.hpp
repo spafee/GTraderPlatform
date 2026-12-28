@@ -6,14 +6,37 @@ struct MixedLoad {
   const U segments;
   const bool joint;
   struct SlowArchive {
+    std::atomic<bool> armed{},blocking{};
     std::atomic<U> stalls{};
     static int sync(void* p,int fd) noexcept {
       auto& self=*static_cast<SlowArchive*>(p);
-      if (!self.stalls.load()) {
-        ++self.stalls;
+      if (self.armed.load() && !self.stalls.load()) {
+        self.blocking=true;
         std::this_thread::sleep_for(20ms);
+        self.blocking=false;
+        ++self.stalls;
       }
       return ::fsync(fd);
+    }
+  };
+  // Untimed fixture only. Deny the initial check and the next service
+  // probe for each retirement, including the last one during cold drain.
+  // Bind groups never exceed the route count.
+  struct Pressure final:api::ICounterEvidenceV1 {
+    api::CounterJournalV1& journal;
+    const U& published;
+    mutable U held{};
+    Pressure(api::CounterJournalV1& log,const U& count):journal(log),published(count) {}
+    void warm_next() const noexcept override { journal.warm_next(); }
+    bool failed() const noexcept override { return journal.failed(); }
+    bool writable() const noexcept override { return journal.writable(); }
+    bool can_admit() const noexcept override { return journal.can_admit(); }
+    bool can_checkpoint(U n) const noexcept override {
+      if (n>route_count && held<2*(published+1)) { ++held; return false; }
+      return journal.can_checkpoint(n);
+    }
+    bool append(const api::CounterEventV1& e,const api::CounterViewV1& v,U now) noexcept override {
+      return journal.append(e,v,now);
     }
   };
   Scenario scene;
@@ -23,6 +46,7 @@ struct MixedLoad {
   std::vector<R::Funding> funds;
   std::vector<Sample> samples;
   U confirmed{},partial{},duplicates{},amended{},cancelled{},reversed{},rejected{};
+  api::Ticket rejected_ticket{};
   explicit MixedLoad(bool full,U generations=10,bool stress=false)
       :segments(generations),joint(stress),scene{route_count,1,1,full?20000/route_count:(stress?512:16),segments,3,250,20241128,20241129,
              stress?260:depth,0,full?500000ULL:0,8192,0},first(layout(scene)),resources(scene.memory(),16ULL<<30),
@@ -212,6 +236,7 @@ struct MixedLoad {
         auto row=F::order(ref.view(),ref.view(),api::State::Rejected,0);
         row.terms.account=f.account;
         require(g.order(lane.connection,row,t+3)==api::Outcome::Applied,"mixed rejection");
+        rejected_ticket=ticket;
         ++rejected;
         return;
       }
@@ -495,27 +520,44 @@ struct MixedLoad {
     // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
     const U journal_capacity=full || joint ? 65536 : 16384;
+    const U window=(joint?256:2)*route_count;
+    // Per live order, allow four pairs (working, partial, cancel report,
+    // fill), one protective cancel request and one duplicate notice.
+    const U inflight_rows=10*window;
     using Check=api::CounterCheckpointV1;
     const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
     api::CounterResourcesV1::Plan budget{3,first.memory_budget_bytes,journal_capacity,
                                         scene.count()*32768,384,limits};
-    const auto lease=resources.admit(budget);
+    api::CounterResourcesV1::Observation observed{};
+    const auto lease=resources.admit(budget,path,{scene.memory(),64ULL<<20},observed);
+    std::cout<<"admission_rss_bytes="<<observed.rss_bytes
+             <<" disk_available_bytes="<<observed.disk_available<<std::endl;
     require(bool(lease),"shared process admission");
     std::cout<<"reserved_bytes="<<lease.memory_bytes<<" archive_budget="<<lease.disk_bytes
-             <<" reader_credit="<<resources.readers().available()<<std::endl;
+             <<" native_inflight_rows="<<inflight_rows<<" reader_credit="<<resources.readers().available()<<std::endl;
     SlowArchive slow;
     runtime::JournalCommitIoV1 io{};
     if (joint) io={&slow,nullptr,SlowArchive::sync};
-    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io);
-    U peak_native_gap=0;
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io,inflight_rows);
+    U peak_native_gap=0,slow_cut=0,after_drain=0;
+    std::shared_ptr<api::ICounterEvidenceV1> sink=log;
+    std::shared_ptr<JointEvidence> joint_log;
+    if (joint) {
+      joint_log=std::make_shared<JointEvidence>(log);
+      sink=joint_log;
+    }
+    std::shared_ptr<Pressure> pressure;
+    if (!full && !joint && segments==10) sink=pressure=std::make_shared<Pressure>(*log,confirmed);
     api::CounterSnapshotV1 snapshots(*log,manifest(),limits,path/"native",path);
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,log);
+        {3,lease.owner_bytes,18,samples.size()},funds,path/"1",routes,3,sink);
     require(bool(group),"mixed start");
     Workload w(false,false);
     QuoteFeed feed(scene,first,1,segments);
     Config current=first;
     std::future<Ticket> settlement;
+    Ticket publishing;
+    auto deferred_at=Clock::now();
     std::future<void> cleanup;
     using Prepared=std::pair<std::unique_ptr<Routes::Prepared>,Peers>;
     std::optional<Peers> peers{std::in_place};
@@ -527,20 +569,37 @@ struct MixedLoad {
     struct Cut { Config config; U term; Peers peers; Routes::Lease pin; };
     std::optional<Cut> waiting;
     auto done=[](auto& f){return f.valid() && f.wait_for(0s)==std::future_status::ready;};
-    // At most one snapshot is computed against a given opening book.
-    // A second closed segment may wait while its successor keeps trading.
+    // Probe on the owner before leaving the trading CPU. A deferred
+    // ticket retains its original deadline and blocks later retirements.
+    auto can_resume=[&] {
+      if (!publishing) return true;
+      const auto rows=publishing->checkpoint_rows();
+      require(rows && rows<=journal_capacity-inflight_rows && log->writable() &&
+              !group->evidence_lost() && Clock::now()-deferred_at<60s,"invalid deferred retirement");
+      return sink->can_checkpoint(rows);
+    };
     auto service_cuts=[&] {
       if (done(cleanup)) cleanup.get();
       if (!cleanup.valid() && done(settlement)) {
-        auto ticket=settlement.get();
-        require(!group->publish_retirement(*ticket),"leased generation reclaimed");
+        publishing=settlement.get();
+        require(!group->publish_retirement(*publishing),"leased generation reclaimed");
         previous={};
-        require(group->publish_retirement(*ticket) && !group->publish_retirement(*ticket),
+        deferred_at=Clock::now();
+      }
+      if (publishing) {
+        using Status=Routes::Retirement::Status;
+        const bool retry=publishing->status()==Status::Deferred;
+        if (!group->publish_retirement(*publishing)) {
+          require(!retry && publishing->status()==Status::Deferred && !group->evidence_lost(),
+                  "retirement publication failed");
+          return;
+        }
+        require(publishing->status()==Status::Published && !group->publish_retirement(*publishing),
                 "exactly one retirement");
         ++confirmed;
         if (confirmed+1<segments)
           require(snapshots.request(log->cut().attempted),"checkpoint request");
-        cleanup=std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();});
+        cleanup=std::async(std::launch::async,[old=std::move(publishing)]() mutable {old.reset();});
       }
       if (!waiting || settlement.valid()) return;
       const auto generation=waiting->config.group.generation;
@@ -581,7 +640,7 @@ struct MixedLoad {
         return Prepared{std::move(plan),std::move(standby)};
       }); };
       auto service=[&] {
-        service_cuts();
+        if (can_resume()) service_cuts();
         if (!ready.valid() && term<segments && group->retained()<3 && !cleanup.valid())
           prepare_next();
       };
@@ -607,7 +666,6 @@ struct MixedLoad {
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);
       // Two or 256 live orders per route before the first response. Only
       // issue timestamps belong to the original command on the mirror.
-      const U window=(joint?256:2)*route_count;
       std::vector<api::Ticket> pending(window);
       U completed=0,now=0;
       auto complete=[&] {
@@ -624,8 +682,15 @@ struct MixedLoad {
           group->warm_next(k);
           while (!feed.arrived(index)) relax_cpu();
         }
+        // Capture the owner's outstanding prefix *during* the single slow
+        // sync. No extra clock, waiting or sample selection on the producer.
+        if (joint && index>128 && !slow_cut && !(index%8) && slow.blocking.load()) {
+          const auto m=log->monitor();
+          require(m && !m->fault,"archive stalled prefix");
+          if (m->outstanding() && slow.blocking.load()) slow_cut=m->cut.attempted;
+        }
         if (!(i%128)) {
-          if (done(settlement) || done(cleanup)) {
+          if ((publishing || done(settlement) || done(cleanup)) && can_resume()) {
             const auto begin=elapsed_ns();
             placement.leave();
             service();
@@ -638,6 +703,12 @@ struct MixedLoad {
           const auto observation=log->monitor();
           require(observation && !observation->fault,"owner archive exposure");
           peak_native_gap=std::max(peak_native_gap,observation->outstanding());
+          if (joint) {
+            // Stall during actual trading, never while writing the initial bindings.
+            if (index==128) slow.armed=true;
+            if (slow_cut && !after_drain && observation->exposure.confirmed>=slow_cut)
+              after_drain=index;
+          }
           require(!log->failed() && !group->evidence_lost(),"native writer health");
           peak_active=std::max(peak_active,m->state.active);
         }
@@ -706,10 +777,11 @@ struct MixedLoad {
         current=next;
       }
     }
-    while (waiting || settlement.valid() || cleanup.valid()) {
-      service_cuts();
+    while (waiting || publishing || settlement.valid() || cleanup.valid()) {
+      if (can_resume()) service_cuts();
       std::this_thread::sleep_for(100us);
     }
+    require(!pressure || pressure->held==2*(segments-1),"deferred retirement coverage");
     const auto& owner=group->owner();
     for (U k=0;k<route_count;++k) {
       const auto& s=current.partitions[k].scope;
@@ -780,7 +852,7 @@ struct MixedLoad {
     require(bool(image),"mixed checkpoint");
     const auto checkpoint_at=image->ordinal;
     const auto resume=elapsed_ns();
-    const auto restored=Check::recover(tail,manifest(),*raw.seal,limits,file,&*image);
+    auto restored=Check::recover(tail,manifest(),*raw.seal,limits,file,&*image);
     const auto resumed=elapsed_ns();
     std::cout<<"periodic_images="<<snapshots.images()<<" suffix_rows="<<restored.transitions
              <<" recovery_ns="<<resumed-resume<<std::endl;
@@ -809,10 +881,6 @@ struct MixedLoad {
                 pos.shorts==risk.position(api::Direction::Short),"native pending offsets");
       },w.lanes[k]);
     }
-    if (!full) {
-      auto baseline=Check::recover(path/"native",manifest(),*raw.seal,limits);
-      require(baseline.complete && baseline.state==restored.state,"mixed snapshot equivalence");
-    }
     const U peak_orders=std::max(restored.peak_orders,snapshots.peak_orders());
     const U peak_entries=std::max(restored.peak_entries,snapshots.peak_entries());
     require(peak_orders<=3*scene.count() && peak_entries<=limits.index_entries,
@@ -832,6 +900,30 @@ struct MixedLoad {
              <<" partial="<<partial<<" duplicates="<<duplicates<<" amended="<<amended
              <<" cancelled_late="<<cancelled<<" rejected="<<rejected<<" reversed="<<reversed
              <<" frozen=8 replay=matched"<<std::endl;
-    return !full || feed.validate(enforce,scene,true);
+    // Freeze the ordinary workload report before exercising a separate
+    // post-recovery permit. No follow-on traffic enters latency statistics.
+    const bool passed=!full || feed.validate(enforce,scene,true);
+    const auto custody=resources.retain(lease,path/"native",raw.seal->file);
+    require(bool(custody),"retain full native archive");
+    std::cout<<"retained_native_bytes="<<raw.seal->file.file_size<<std::endl;
+    if (!full || joint) {
+      // The independently replayed full index coexists with the restored
+      // index. Charge this second copy against the shared cold-reader pool.
+      auto credit=resources.readers().reserve(limits.index_entries*budget.index_entry_bytes);
+      require(bool(credit),"full replay reader credit");
+      auto baseline=Check::recover(path/"native",manifest(),*raw.seal,limits);
+      require(baseline.complete && baseline.transitions==raw.seal->cut.attempted &&
+              baseline.state==restored.state,"mixed snapshot equivalence");
+      if (joint) {
+        require(!full || (slow_cut && after_drain && after_drain<samples.size()),
+                "slow archive did not catch up before end of trading");
+        std::cout<<"slow_writer_cut="<<slow_cut<<" progress_after_drain="
+                 <<(after_drain?samples.size()-after_drain:0)<<'\n';
+        std::cout<<"joint_recovery_orders="<<samples.size()<<" full_state=matched"<<std::endl;
+        JointContinuation::run(path,current,scene,routes,*group,*joint_log,manifest(),w,rejected_ticket,
+                               std::move(restored.state),std::move(baseline.state));
+      }
+    }
+    return passed;
   }
 };

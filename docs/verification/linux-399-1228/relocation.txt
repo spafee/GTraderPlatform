@@ -1,0 +1,6 @@
+terms=3 verified=8
+lost_term=2 isolated=1 final_term=4 verified=8
+terms=3 verified=8
+lost_term=2 isolated=1 final_term=4 verified=8
+terms=3 verified=8
+lost_term=2 isolated=1 final_term=4 verified=8

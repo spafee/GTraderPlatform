@@ -1,4 +1,5 @@
 #include "../applications/continuous_sim/simulation_v1.hpp"
+#include "../applications/continuous_sim/supervisor_v1.hpp"
 #include <cstdlib>
 #include <semaphore>
 
@@ -92,7 +93,7 @@ std::unique_ptr<D> settle(S::Source source,const Path& dir,const Config& config,
 
 // One owner, two independent accounts, two venues, and three economic
 // positions. Verify the same receipt and publication paths as single-day use.
-void portfolio(const Path& dir,bool short_account=false) {
+void portfolio(const Path& dir,bool short_account=false,bool restart=false) {
   require(std::filesystem::create_directory(dir),"portfolio directory");
   auto c=initial();
   c.memory_budget_bytes=1ULL<<23;
@@ -141,6 +142,7 @@ void portfolio(const Path& dir,bool short_account=false) {
   require(bool(owner),"portfolio owner");
   std::array<std::unique_ptr<FencedCounterV1>,3> venues;
   std::vector<FencedCounterV1*> receivers;
+  std::vector<FencedCounterV1::Channel> prior;
   std::vector<FencedCounterV1::History> histories;
   std::vector<R::PositionCut> positions;
   std::vector<R::OrderCut> orders;
@@ -169,6 +171,7 @@ void portfolio(const Path& dir,bool short_account=false) {
     require(venue.try_report(s,fill)==CounterDispatchV1::Applied &&
             owner->report(h,s,fill,now+5)==B::Reported && venue.revoke(*channel),
             "portfolio fill");
+    prior.push_back(std::move(*channel));
     histories.push_back(venue.history().value());
     const auto filled=(p.strategy.side==contracts::Side::Sell ? -1 : 1)*std::int64_t(sizes[i]);
     positions.push_back({s.account_id,s.venue_id,s.instrument_id,filled});
@@ -177,6 +180,43 @@ void portfolio(const Path& dir,bool short_account=false) {
   }
   require(owner->exposure(10)->available==opening-2*104-3*125 &&
           owner->exposure(20)->available==opening-4*93,"per-contract reservation rates");
+  if (restart) {
+    const auto [local,origin]=std::async(std::launch::async,
+        [&,source=owner->source(c.group.generation).value()] {
+      auto copy=source.copy(dir/"local"),tip=source.copy(dir/"origin");
+      require(copy && tip,"restart copies");
+      return std::pair{*copy,*tip};
+    }).get();
+    owner.reset();
+    const auto tip=origin.cut.attempted;
+    // Replay uses the conservative per-account ceiling. The resumed owner
+    // must charge both instruments independently, even in reversed key order.
+    const std::array accounts{R::AccountCut{funding[0],{tip,4,0,9988,9628,360,0,12,0},15},
+                              R::AccountCut{funding[1],{tip,5,0,9975,9375,600,0,25,0},15}};
+    std::array cash{S::DailyCash{20,{0,4,12,360,0,0,9628}},
+                    S::DailyCash{10,{0,5,23,560,0,0,9417}}};
+    const R::Reconciliation proof{origin,c.group.generation,day,accounts,positions,orders,{}};
+    const S::DailyArchive a{c,{c.group,day,1,100},rates,dir/"local",dir/"restored",
+                            local,proof,receivers,prior,[&]{return origin;}};
+    const S::DailyRestart plan{{c.group,day,2,200},limits,c.group,65536,{},{},0,cash,positions};
+    R::BudgetPool pool(1ULL<<27);
+    std::vector<FencedCounterV1::Channel> next;
+    const auto restart_owner=[&] {
+      return SupervisorV1::recover_daily({&a,1},plan,pool,[&](auto segments,const auto& request) {
+        return segments.size()==1 && std::ranges::equal(segments.front().tariffs,rates) &&
+               request.grant.scope==c.group && request.grant.term==2;
+      },next);
+    };
+    ++cash[1].risk.commission;
+    require(!restart_owner() && next.empty(),"one bad account blocks all grants");
+    --cash[1].risk.commission;
+    auto restored=restart_owner();
+    require(restored && next.size()==3 && restored->exposure(10)==cash[1].risk &&
+            restored->exposure(20)==cash[0].risk && restored->position(20,7,99)==-4 &&
+            restored->position(10,8,101)==3 && restored->position(10,7,99)==2,
+            "portfolio restart with distinct per-instrument costs");
+    return;
+  }
   auto next=S::successor(c,day).value();
   auto tail=S::prepare(next,{next.group,day,2,200},dir/"next");
   auto newer=rates;
@@ -469,6 +509,88 @@ void daily(const Path& dir,bool late_correction,bool revise=false,bool rebook=fa
           !session->status(0)->isolated,"new order still fills");
 }
 
+// Keep the second writer parked while day one waits for its receipt.
+// Deadlines guard against deadlock only. The permits determine the ordering.
+void three_segments(const Path& dir) {
+  struct Gate {
+    std::binary_semaphore entered{0},resume{0};
+    bool first=true;
+    static int sync(void* context,int fd) noexcept {
+      auto& gate=*static_cast<Gate*>(context);
+      if (gate.first) {
+        gate.first=false;
+        gate.entered.release();
+        if (!gate.resume.try_acquire_for(timeout)) return -1;
+      }
+      return ::fsync(fd);
+    }
+  } gate;
+  require(std::filesystem::create_directory(dir),"three segment directory");
+  auto a=initial();
+  auto& p=a.partitions.front();
+  p.order_capacity=p.strategy.max_sequence=2;
+  const R::Funding funding{a.group,10,p.reference.currency,opening,100,2};
+  auto session=S::start(a,{a.group,20241128,1,100},{3,1ULL<<30,18,10},{&funding,1},dir/"a");
+  const auto b=S::successor(a,20241129).value();
+  const auto c=S::successor(b,20241202).value();
+  const auto d=S::successor(c,20241203).value();
+  auto second=S::prepare(b,{b.group,20241129,2,200},dir/"b",{&gate,nullptr,Gate::sync});
+  auto third=S::prepare(c,{c.group,20241202,3,300},dir/"c");
+  auto fourth=S::prepare(d,{d.group,20241203,4,400},dir/"d");
+  require(session && second && third && fourth,"prepare candidates");
+  FencedCounterV1 prior(p.scope,p.limit,2,8);
+  const auto before=prior.activate(*prior.cut(),1,0,1).value();
+  const auto old=dispatch(*session,p,prior,before,1,1,100);
+  complete(*session,p,prior,old,105);
+  require(prior.revoke(before) && session->arm(*second) && session->advance(200),"second day");
+  auto ticket=session->capture_retirement(old.handle.segment);
+  require(bool(ticket),"capture first day");
+  DelayedConsumer consumer(dir);
+  auto background=std::async(std::launch::async,[&,source=session->source(old.handle.segment).value()]() mutable {
+    auto receipt=settle(std::move(source),dir,a,funding,old,prior,consumer);
+    const D* ptr=receipt.get();
+    const RollingAccountsV1::Mark flat{p.reference.instrument,99};
+    require(S::prepare_retirement(*ticket,{&ptr,1},{&flat,1}),"prepare first day");
+  });
+  require(consumer.entered.try_acquire_for(timeout),"receipt stalled");
+  const auto trade=[&](const Config& config,U term,U now) {
+    const auto& binding=config.partitions.front();
+    FencedCounterV1 venue(binding.scope,binding.limit,2,8);
+    const auto channel=venue.activate(*venue.cut(),term,0,1).value();
+    const auto order=dispatch(*session,binding,venue,channel,term,1,now);
+    complete(*session,binding,venue,order,now+5);
+    require(venue.revoke(channel),"revoke test venue");
+  };
+  trade(b,2,200);
+  require(gate.entered.try_acquire_for(timeout),"writer stalled");
+  require(session->arm(*third) && session->advance(300),"roll during stalled write");
+  trade(c,3,300);
+  const auto full=session->monitor(0,1).value();
+  require(full.state.live_segments==3 && !full.free_segments && full.backlog &&
+          !session->arm(*fourth) && session->settled().accounts().empty(),"three credits in use");
+  gate.resume.release();
+  const auto deadline=std::chrono::steady_clock::now()+timeout;
+  while (session->monitor(0,1).value().backlog) {
+    require(std::chrono::steady_clock::now()<deadline,"writer catch-up");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  require(!session->arm(*fourth),"writer catch-up alone cannot retire a segment");
+  consumer.resume.release();
+  background.get();
+  require(session->publish_retirement(*ticket),"publish only first day");
+  session->poll_drains();
+  const auto charged=session->monitor(0,1).value();
+  require(charged.draining==1 && !charged.free_segments && !session->arm(*fourth),
+          "retirement still owns its credit");
+  std::async(std::launch::async,[old=std::move(ticket)]() mutable {old.reset();}).get();
+  session->poll_drains();
+  require(session->monitor(0,1)->free_segments==1 && session->arm(*fourth) &&
+          !session->monitor(0,1)->free_segments,"reuse exactly one credit");
+  const auto cash=session->exposure(10).value();
+  require(session->position(10,7,99)==3 && cash.filled==2 && cash.available==opening-306 &&
+          session->settled().position(10,7,99)==1,"three fills counted once");
+}
+
 void exercise(const Path& dir,bool late_correction) {
   exercise(dir,late_correction,false);
   exercise(dir.string()+"-pressure",late_correction,true);
@@ -605,6 +727,93 @@ void exercise(const Path& dir,bool late_correction,bool pressure) {
 }
 }
 
+// The same two fills and receipt can describe different execution orders.
+// Only the old-first order proves a disjoint prefix for daily publication.
+void daily_overlap(const Path& dir,bool new_first) {
+  require(std::filesystem::create_directory(dir),"overlap directory");
+  auto c=initial();
+  auto& p=c.partitions.front();
+  p.strategy.threshold_ticks=99;
+  p.order_capacity=p.strategy.max_sequence=2;
+  const R::Funding funding{c.group,10,p.reference.currency,opening,100,2};
+  const S::Tariff old_rate{41,10,20241128,99,100,2,1,2};
+  const S::Tariff new_rate{42,10,20241129,99,150,4,9,6};
+  auto owner=S::start_daily(c,{c.group,old_rate.day,1,100},{4,1ULL<<30,18,10},
+                            funding,old_rate,dir/"primary");
+  require(bool(owner),"overlap owner");
+  FencedCounterV1 prior(p.scope,p.limit,2,8);
+  const auto before=prior.activate(*prior.cut(),1,0,1).value();
+  const auto old=dispatch(*owner,p,prior,before,1,1,100);
+  const auto through=old.handle.segment;
+  const auto tail=S::successor(c,old_rate.day).value();
+  auto cutoff=S::prepare(tail,{tail.group,old_rate.day,2,200},dir/"tail");
+  const auto next=S::successor(tail,new_rate.day).value();
+  auto roll=S::prepare(next,{next.group,new_rate.day,3,300},dir/"next");
+  require(prior.revoke(before) && cutoff && owner->arm(*cutoff,&new_rate) && owner->advance(200) &&
+          roll && owner->arm(*roll,&new_rate) && owner->advance(300) &&
+          !owner->capture_retirement(through),"unfinished prior order survives both boundaries");
+
+  const auto& n=next.partitions.front();
+  FencedCounterV1 venue(n.scope,n.limit,2,8);
+  const auto channel=venue.activate(*venue.cut(),3,0,1).value();
+  const auto fresh=dispatch(*owner,n,venue,channel,3,1,300);
+  const auto held=owner->exposure(10).value();
+  require(held.held==2 && !held.filled && held.frozen_margin==250 && held.frozen_fees==11 &&
+          held.available==opening-102-159 && owner->position(10,7,99)==0,"both rates reserved");
+  if (new_first) {
+    complete(*owner,n,venue,fresh,305);
+    const auto x=owner->exposure(10).value();
+    require(!owner->capture_retirement(through) && x.held==1 && x.filled==1 &&
+            x.used_margin==150 && x.commission==9 && x.frozen_margin==100 && x.frozen_fees==2 &&
+            x.available==held.available && owner->position(10,7,99)==1,"old hold survives new fill");
+    complete(*owner,p,prior,old,306);
+  } else {
+    complete(*owner,p,prior,old,305);
+    const auto released=owner->exposure(10).value();
+    require(released.held==1 && released.filled==1 && released.frozen_margin==150 &&
+            released.frozen_fees==9 && released.used_margin==100 && released.commission==2 &&
+            released.available==opening-102-159 && owner->position(10,7,99)==1,
+            "late old fill releases only its own hold at the original tariff");
+    require(owner->report(old.handle,p.scope,old.fill(),305)==B::Replay &&
+            owner->exposure(10)->available==released.available,
+            "duplicate old fill cannot release or charge twice");
+    complete(*owner,n,venue,fresh,306);
+  }
+  require(owner->report(old.handle,p.scope,old.fill(),307)==B::Replay,"duplicate prior fill");
+  auto ticket=owner->capture_retirement(through);
+  require(bool(ticket),"terminal prior order");
+  DelayedConsumer consumer(dir);
+  consumer.resume.release();
+  std::async(std::launch::async,[&,source=owner->source(through).value()]() mutable {
+    auto receipt=settle(std::move(source),dir,c,funding,old,prior,consumer);
+    const D* ptr=receipt.get();
+    const RollingAccountsV1::Mark mark{p.reference.instrument,98};
+    const RollingAccountsV1::DayEnd close{old_rate,197,1,RollingAccountsV1::Rounding::HalfEven};
+    require(S::prepare_retirement(*ticket,{&ptr,1},{&mark,1},&close),"verified prior-day cut");
+    const auto row=ticket->statement().value();
+    require(row.day==old_rate.day && row.version==old_rate.version && row.position==1 &&
+            row.commission==2 && row.available==9701,"same prior-day candidate");
+  }).get();
+  const auto working=dispatch(*owner,n,venue,channel,3,2,310);
+  require(owner->publish_retirement(*ticket)==(!new_first) && !owner->publish_retirement(*ticket),
+          "only a disjoint daily prefix publishes once");
+  const auto x=owner->exposure(10).value();
+  require(x.held==1 && x.frozen_margin==150 && x.frozen_fees==9 && owner->position(10,7,99)==2 &&
+          consumer.submits==1 && consumer.lookups==2,"publication preserves in-flight order");
+  if (new_first) {
+    require(!owner->settled().statement() && owner->status(0)->live_segments==3 &&
+            x.filled==2 && x.used_margin==250 && x.commission==11 && x.available==opening-102-2*159,
+            "interleaved fills remain charged to their own segments");
+  } else {
+    require(owner->settled().statement().value().version==41 && owner->status(0)->live_segments==2 &&
+            x.filled==1 && x.used_margin==150 && x.commission==9 && x.available==9701-2*159,
+            "only the prior day retires");
+  }
+  complete(*owner,n,venue,working,315);
+  require(owner->position(10,7,99)==3 && !owner->exposure(10)->held &&
+          owner->exposure(10)->available==x.available,"new order remains fillable");
+}
+
 void change_rates(const Path& dir) {
   require(std::filesystem::create_directory(dir),"rate directory");
   auto c=initial();
@@ -641,8 +850,12 @@ int main() try {
   require(mkdtemp(root)!=nullptr,"test directory");
   try {
     change_rates(Path(root)/"rates");
+    daily_overlap(Path(root)/"old-first",false);
+    daily_overlap(Path(root)/"new-first",true);
     portfolio(Path(root)/"portfolio");
     portfolio(Path(root)/"short",true);
+    portfolio(Path(root)/"restart",true,true);
+    three_segments(Path(root)/"three");
     exercise(Path(root)/"publish",false);
     exercise(Path(root)/"correct",true);
     daily(Path(root)/"daily",false);

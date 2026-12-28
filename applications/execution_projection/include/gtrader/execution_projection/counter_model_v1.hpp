@@ -29,15 +29,19 @@ enum class Outcome { Applied,Duplicate,Pending,Frozen };
 
 // Fixed, owning bytes. Keep leading blanks and zeros. Never truncate an ID.
 class Id {
-  std::array<char,81> data{};
+  // The full 80 bytes are payload. Use view() with its explicit length.
+  std::array<char,80> data{};
+  unsigned char size_{};
 public:
   Id()=default;
   explicit Id(Text value) {
-    if (value.size()<data.size() && value.find('\0')==Text::npos)
+    if (value.size()<=data.size() && value.find('\0')==Text::npos) {
       std::copy(value.begin(),value.end(),data.begin());
+      size_=static_cast<unsigned char>(value.size());
+    }
   }
-  Text view() const { return {data.data(),std::size_t(std::find(data.begin(),data.end(),0)-data.begin())}; }
-  explicit operator bool() const { return data[0]!=0; }
+  Text view() const { return {data.data(),size_}; }
+  explicit operator bool() const { return size_!=0; }
   bool operator==(const Id&) const=default;
 };
 

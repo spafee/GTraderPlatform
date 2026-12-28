@@ -958,6 +958,14 @@ void standby(std::string_view mode) {
     assert(reopened.healthy() && reopened.facts().size()==1 && reopened.facts()[0]==confirmed);
     std::cout<<"SYNCED "<<confirmed.delivery_sequence<<' '<<original<<std::endl;
   }
+  // No authority while the coordinator is still attaching the old sender
+  // and staging in-flight traffic. The process watchdog bounds this barrier.
+  std::string arm;
+  if (!std::getline(std::cin,arm) || arm!="ARM") {
+    std::filesystem::remove_all(dir);
+    std::cout<<"BLOCKED UNARMED"<<std::endl;
+    return;
+  }
   monitor_sender();
   // The independent receipt outlives both old endpoints. An explicitly
   // fresh journal has no local credit. Never retry an invalid file as fresh.

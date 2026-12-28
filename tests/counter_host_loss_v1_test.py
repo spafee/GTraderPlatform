@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import threading
@@ -39,7 +40,7 @@ def observe_shutdown(old, guest, evidence):
     evidence.append(time.monotonic_ns())
 
 
-LOSS_CASES = {"loss", "fresh_disk", "zero_prefix", "zero_loss_no_proof"}
+LOSS_CASES = {"loss_corrupt", "loss", "fresh_disk", "zero_prefix", "zero_loss_no_proof"}
 
 
 def verify_shutdown(monitor, evidence, start, suspect, result):
@@ -58,7 +59,7 @@ def check_rto(elapsed_ns, detail, enforce):
 def run(old_program, new_program, broker, guest, case, enforce):
     no_receipt = case.startswith("zero_")
     loss = case in LOSS_CASES
-    blocked = case in ("rollback", "corrupt")
+    blocked = case in ("rollback", "corrupt", "loss_corrupt")
     control = "host_loss" if loss else "host_partition"
     # Use the same final receiver modes with and without an archived prefix.
     if blocked:
@@ -68,6 +69,8 @@ def run(old_program, new_program, broker, guest, case, enforce):
     elif no_receipt and case not in ("zero_partition", "zero_prefix"):
         control = case.removeprefix("zero_")
     standby = case if blocked or case == "fresh_disk" else "standby"
+    if case == "loss_corrupt":
+        standby = "corrupt"
     if no_receipt:
         standby = "zero_prefix"
     result = dict(case=case, fault="guest_off" if guest else "kill" if loss else "partition")
@@ -97,6 +100,7 @@ def run(old_program, new_program, broker, guest, case, enforce):
             # them only after the replacement has acknowledged its write.
             resume(old, old_pipe, result)
 
+        send(new, "ARM")
         for token in (1, 2, 3):
             expect(new, "PING", token)
             send(old, "PING", token)
@@ -247,6 +251,27 @@ def run(old_program, new_program, broker, guest, case, enforce):
     return result
 
 
+def check_readiness(actor):
+    with process(actor, "zero_prefix") as child:
+        expect(child, "UNWRITTEN")
+        send(child, "INVALID")
+        expect(child, "BLOCKED", "UNARMED")
+    with process(actor, "zero_prefix") as child:
+        expect(child, "UNWRITTEN")
+        # Exceed the normal deadline before attaching the control channel.
+        check(not select.select([child.stdout], [], [], 0.5)[0], "premature challenge")
+        send(child, "ARM")
+        expect(child, "PING", 1)
+        send(child, "PONG", 1)
+        expect(child, "PING", 2)
+        child.stdin.write("PO")
+        child.stdin.flush()
+        reply = receive(child)
+        check(reply[0] == "SUSPECT" and int(reply[1]) >= 300, reply)
+        send(child, "NO_PROOF")
+        expect(child, "BLOCKED", "NO_PROOF")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("actor", type=Path)
@@ -263,6 +288,9 @@ def main():
         parser.error("GTRADER_ENFORCE_PERFORMANCE must be 0 or 1")
     enforce = policy == "1"
     signal.signal(signal.SIGALRM, expired)
+    signal.alarm(15)
+    check_readiness(args.actor.resolve(strict=True))
+    signal.alarm(0)
     actors = [(args.actor.resolve(strict=True), args.guest)]
     if args.peer:
         actors.append((args.peer.resolve(strict=True), args.peer_guest))

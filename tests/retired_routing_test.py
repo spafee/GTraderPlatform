@@ -1,4 +1,5 @@
 """Fail CI if a retired sender, storage worker or build switch returns."""
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -63,17 +64,36 @@ def strip_archive_commands(source):
     return source
 
 
+CPP_SUFFIXES = (".h", ".hpp", ".hh", ".ipp", ".inl", ".inc", ".c", ".cc", ".cpp", ".cxx")
+SOURCE_SUFFIXES = CPP_SUFFIXES + (".py", ".cmake", ".in", ".sh", ".yml", ".yaml")
+MANAGEMENT_SUFFIXES = SOURCE_SUFFIXES + (".go", ".sql", ".proto", ".ts", ".tsx", ".js",
+                                         ".mjs", ".vue", ".html", ".json")
+
+
+def management_sources(root):
+    # A local client build must check the same inputs as a clean CI checkout.
+    generated = {"node_modules", "dist", "playwright-report", "test-results"}
+    for folder, dirs, names in os.walk(root / "management"):
+        base = Path(folder)
+        if base == root / "management/web":
+            dirs[:] = [d for d in dirs if d not in generated]
+        for name in names:
+            path = base / name
+            if (path.suffix in MANAGEMENT_SUFFIXES or
+                    name in ("CMakeLists.txt", "Dockerfile", "go.mod", "go.work", "Makefile")):
+                yield path
+
+
 def check(root):
     files = [root / "CMakeLists.txt", root / "tools/memory_delivery_v1.txt"]
     for tree in ("applications", "runtime", "tools", ".github/workflows", "examples"):
         files.extend(path for path in (root / tree).rglob("*")
-                     if path.suffix in (".h", ".hpp", ".hh", ".ipp", ".inl", ".inc", ".c", ".cc",
-                                        ".cpp", ".cxx", ".py", ".cmake", ".in", ".sh", ".yml", ".yaml")
+                     if path.suffix in SOURCE_SUFFIXES
                      or path.name == "CMakeLists.txt")
+    files.extend(management_sources(root))
     # Include C++ tests so a new fixture cannot silently import an old sender.
     files.extend(path for path in (root / "tests").rglob("*")
-                 if path.suffix in (".h", ".hpp", ".hh", ".ipp", ".inl", ".inc", ".c", ".cc",
-                                    ".cpp", ".cxx"))
+                 if path.suffix in CPP_SUFFIXES)
     violations = []
     for path in files:
         rel = path.relative_to(root).as_posix()
@@ -82,6 +102,9 @@ def check(root):
         oms_archive = rel.startswith("applications/legacy_archive/oms/")
         archive = (rel.startswith("applications/legacy_archive/") and not oms_archive) or rel in FIXTURES
         source = path.read_text()
+        if rel == "management/web/package-lock.json":
+            # Opaque integrity payloads are not package names or dependencies.
+            source = re.sub(r'("integrity"\s*:\s*")[^"]*"', r'\1"', source)
         if rel == "CMakeLists.txt":
             source = strip_archive_commands(source)
         for i, line in enumerate([path.name, *source.splitlines()]):
@@ -120,11 +143,31 @@ def check_rejections():
         "tests/bad.cpp": "#include <gtrader/legacy_archive/oms_archive_v1.hpp>",
         "runtime/bad.c": "GRO2",
         "examples/CMakeLists.txt": "add_subdirectory(legacy_archive/src)",
+        "management/platform/CMakeLists.txt": "target_link_libraries(manager_inspect PRIVATE gtrader_legacy_archive)",
+        "management/platform/source.cpp": "class Gro2Sender;",
+        "management/server/cmd/bridge/main.go": "var old DurableRouteOutboxV1",
+        "management/server/go.mod": "require example.invalid/gro1_sender v1.0.0",
+        "management/server/report.sql": "SELECT * FROM gro2_wal",
+        "management/web/src/TradingPage.vue": "import Gro2Worker from './old'",
+        "management/web/src/bridge.ts": "export type Route = CrossingRouteOwnerV1",
+        "management/web/package.json": '{"scripts":{"build":"gro1_worker"}}',
+        "management/web/package-lock.json": '{"packages":{"node_modules/gro2_sender":{}}}',
+        "management/contracts/service.proto": "message Gro2Frame {}",
+        "management/deploy/Dockerfile": "COPY gro2_sender /app/",
+        "management/deploy/compose.yaml": "image: gro2_sender",
     }
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "tools").mkdir()
         (root / "tools/memory_delivery_v1.txt").touch()
+        # Generated bundles and installed packages are absent on a clean checkout.
+        (root / "CMakeLists.txt").touch()
+        for name in ("web/node_modules/dep/index.js", "web/dist/app.js", "web/test-results/run.json"):
+            path = root / "management" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("Gro2Worker")
+        (root / "management/web/package-lock.json").write_text('{"integrity":"sha512-gRo2"}')
+        check(root)
         for name, line in cases.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)

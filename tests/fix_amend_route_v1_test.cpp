@@ -58,6 +58,13 @@ struct Lane {
   Amend change() const { return {a,701,1,3,99,Id("R1")}; }
   Result request() { return g->amend(change(),++now); }
 
+  void reject_second_change() {
+    assert(g->amend({a,703,2,3,98,Id("R2")},++now)==Result::Requested);
+    auto rejected=FixRouteFixture::inbound("9",seq(),{{1,"A"},{37,"000001"},
+        {11,"R2"},{41,"R1"},{39,"1"},{434,"2"},{102,"2"}});
+    assert(g->amend_report(connection,{rejected.view()},++now)==Result::Rejected);
+  }
+
   Result ack(Text previous="000001",Text system="000001",Text exec="Replacement",
              Text side="1",Text px="24.75") {
     auto f=FixRouteFixture::inbound("8",seq(),{{1,"A"},{37,system},{11,"R1"},{41,previous},
@@ -74,6 +81,89 @@ struct Lane {
     return g->trade(connection,{f.view()},++now);
   }
 };
+
+// The session and the receiving route index the same ClOrdID. A replay
+// must not claim a fresh ID, and a pending rename already owns its alias.
+void submission_ids(const Path& root,bool shared,Id first,Id next) {
+  BusinessGroupConfigV1 c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+  c.active_slots=2;
+  Fixture f;
+  std::array<CounterRoutesV1::Route,2> routes;
+  for (U i=0;i<=U(shared);++i) {
+    auto b=Fixture::binding();
+    b.scope.feed_partition+=i;
+    b.scope.partition_key+=i;
+    routes[i]={b,4,0};
+    auto p=route_partition(b,i,shared ? 1 : 2);
+    p.limit=8;
+    c.partitions.push_back(p);
+  }
+  const MemoryBusinessGroupV1::Replay::Funding funds{c.group,10,routes[0].binding.reference.currency,90000,100,2};
+  auto group=CounterRoutesV1::start(c,{c.group,20241128,1,90},{2,1ULL<<27,18,100},
+      {&funds,1},root,{routes.data(),c.partitions.size()},1);
+  assert(group);
+  auto* a=group->attach<FixProtocol>(0);
+  auto* b=shared ? group->attach<FixProtocol>(1) : a;
+  assert(a && b && f.start(*a,routes[0].binding,7,11,10000,true));
+  if (shared) assert(f.start(*b,routes[1].binding,7,11,11000,true));
+  Ticket one{},two{};
+  gtrader::runtime::HotPathIoScopeV1 hot;
+  assert(f.depth(*a,{11,1,103,104},105,105,one)==Step::Reserved);
+  assert(a->submit(one,first,106)==Step::Submitted);
+  const auto ack=FixRouteFixture::report(a->protocol(),first.view(),1,0,0);
+  assert(a->order(11,{ack.view()},107)==Outcome::Applied);
+  const Id alias("Replacement");
+  assert(a->amend({one,701,1,3,99,alias},108)==Result::Requested);
+  assert(f.depth(*b,{11,shared ? 1U : 2U,109,110},111,111,two)==Step::Reserved);
+  const auto tip=group->owner().published(7);
+  const auto before=std::string(b->protocol().outbound());
+  assert(a->submit(one,next,112)==Step::Replay);
+  assert(b->submit(two,first,113)==Step::Refused);
+  assert(b->submit(two,alias,114)==Step::Refused);
+  assert(group->owner().published(7)==tip && b->protocol().outbound()==before);
+  assert(b->submit(two,next,115)==Step::Submitted);
+  const fix::View wire(b->protocol().outbound());
+  assert(wire.valid() && wire.get(11)==next.view() && wire.get(34)==(shared ? "4" : "6"));
+  const auto reply=FixRouteFixture::report(b->protocol(),next.view(),2,0,0);
+  assert(b->order(11,{reply.view()},116)==Outcome::Applied);
+  const auto live=b->working(two);
+  assert(live && live->reference==next);
+}
+
+// The writer can fail after a successful admission check. The old order
+// remains in the market. A failed change must not claim a FIX sequence.
+void lost_change(const Path& root) {
+  struct Sink final:ICounterEvidenceV1 {
+    U changes{};
+    bool append(const CounterEventV1& e,const CounterViewV1&,U) noexcept override {
+      if (e.action!=CounterActionV1::Amend) return true;
+      ++changes;
+      return false;
+    }
+  };
+  auto sink=std::make_shared<Sink>();
+  Lane lane(root,true,sink);
+  auto& g=*lane.g;
+  const auto previous=std::string(g.protocol().outbound());
+  const auto before=g.working(lane.a);
+  const auto room=g.remaining_history().amendments;
+  gtrader::runtime::HotPathIoScopeV1 hot;
+  auto bad=lane.change();
+  bad.reference=Id("bad\x01ref");
+  assert(g.amend(bad,++lane.now)==Result::Refused && !sink->changes);
+  assert(lane.request()==Result::Frozen);
+  assert(sink->changes==1 && lane.routes->evidence_lost());
+  assert(g.stage()==Stage::Ready && g.protocol().outbound()==previous);
+  assert(g.working(lane.a)==before && g.remaining_history().amendments==room);
+  assert(lane.request()==Result::Refused && sink->changes==1);
+  lane.exposure(1);
+  assert(lane.fixture.fill(g,2,124,1,++lane.now)==Outcome::Applied);
+  lane.exposure(2);
+  assert(g.cancel(lane.a,801,++lane.now)==Step::CancelRequested);
+  const fix::View cancel(g.protocol().outbound());
+  assert(cancel.valid() && cancel.get(35)=="F" && cancel.get(34)=="6" &&
+         cancel.get(41)=="000001" && cancel.get(37)=="000001");
+}
 
 // Independent answers retain the versions that were active at each fill,
 // even though the final order snapshot uses only the last accepted version.
@@ -112,6 +202,33 @@ void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::Repl
   std::get<Trade>(trades[0]).terms->limit=100;
   std::get<Order>(orders[0]).reference=a;
   assert(read().first.field=="order.reference");
+}
+
+void alias_ownership(const Path& root) {
+  Lane lane(root,true,{}, {8,40});
+  auto& g=*lane.g;
+  const auto change_other=[&](Text ref) {
+    return g.amend({lane.b,702,1,3,99,Id(ref)},++lane.now);
+  };
+  const auto blocked=[&](Text ref) {
+    const auto before=std::string(g.protocol().outbound());
+    const auto room=g.remaining_history().amendments;
+    return change_other(ref)==Result::Refused && g.protocol().outbound()==before &&
+           g.remaining_history().amendments==room && g.stage()==Stage::Ready;
+  };
+  assert(blocked("000001"));
+  assert(lane.request()==Result::Requested);
+  assert(blocked("R1"));
+  assert(lane.ack()==Result::Accepted);
+  assert(blocked("000001") && blocked("R1"));
+  lane.reject_second_change();
+  assert(blocked("R2"));
+  assert(change_other("R3")==Result::Requested);
+  const fix::View sent(g.protocol().outbound());
+  // Logon, instrument query, subscription, two original orders and three changes.
+  assert(sent.valid() && sent.get(35)=="G" && sent.get(34)=="8" &&
+         sent.get(11)=="R3" && sent.get(41)=="000002" && sent.get(37)=="000002");
+  lane.exposure(1);
 }
 
 void lifecycle(const Path& root) {
@@ -273,6 +390,30 @@ void status_budget(const Path& root) {
   }
 }
 
+void original_fill(const Path& root) {
+  Lane lane(root);
+  auto& g=*lane.g;
+  assert(lane.request()==Result::Requested && lane.ack()==Result::Accepted);
+  const auto live=g.working(lane.a);
+  assert(live && live->reference==Id("R1") && live->limit_ticks==99 && live->lots==3);
+  constexpr U fill=10002; // Two initial acknowledgements precede this fill.
+  const auto& p=lane.config.partitions.front();
+  const auto& s=p.scope;
+  gtrader::execution::ExecutionCorrectionV2 change{911,s.tenant_id,s.venue_id,
+      p.correction_producer,p.correction_epoch,1,911,fill,
+      {s.tenant_id,s.venue_id,s.venue_session_id,fill},0,1,gtrader::execution::CorrectionKindV2::Replace,
+      {s.tenant_id,p.correction_producer,s.partition_key,p.correction_epoch,911},
+      {s.tenant_id,s.producer_id,s.partition_key,s.epoch,fill},
+      gtrader::contracts::ReplacementTradeV2{s.account_id,s.instrument_id,Side::Buy,lane.a.order,1,1,101}};
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Refused);
+  change.replacement->price_ticks=100;
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Corrected);
+  assert(g.correct(lane.a,"000123",change,++lane.now)==Step::Replay);
+  assert(lane.fixture.fill(g,1,123,1,++lane.now)==Outcome::Duplicate);
+  assert(g.working(lane.a)==live && g.stage()==Stage::Ready);
+  lane.exposure(1);
+}
+
 void isolation(const Path& root) {
   {
     Lane disabled(root/"disabled",false);
@@ -308,6 +449,12 @@ void isolation(const Path& root) {
 int main() {
   char root[]="/tmp/fix-amend-route-XXXXXX";
   assert(mkdtemp(root));
+  submission_ids(Path(root)/"single",false,Id("000001"),Id("1"));
+  const std::string prefix(49,'x');
+  submission_ids(Path(root)/"siblings",true,Id(prefix+"A"),Id(prefix+"B"));
+  alias_ownership(Path(root)/"aliases");
+  lost_change(Path(root)/"lost-change");
+  original_fill(Path(root)/"original-fill");
   lifecycle(root);
   shared_statuses(root);
   status_budget(root);
