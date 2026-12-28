@@ -16,7 +16,7 @@ using Owner=ContinuousTradingV1;
 using Routes=CounterRoutesV1;
 using Adapter=ContinuousCounterV1<CqgProtocol>;
 
-static void ready(Adapter& a,const BusinessGroupConfigV1& c,std::size_t index,U first) {
+static void ready(Adapter& a,const BusinessGroupConfigV1& c,std::size_t index,U first,bool amend=false) {
   auto login=F::login();
   const auto& scope=c.partitions[index].scope;
   login.day=scope.trading_day;
@@ -25,6 +25,7 @@ static void ready(Adapter& a,const BusinessGroupConfigV1& c,std::size_t index,U 
   auto inst=F::instrument();
   assert(a.query(r) && a.page({r,true,0},&inst));
   Permit p{scope,c.group.generation,11,first,true};
+  p.atomic_amend=amend;
   if (index) {
     auto clash=p;
     clash.first_event=705;
@@ -159,10 +160,71 @@ static void pressure(const std::filesystem::path& root,Pressure mode) {
   assert(group && gate.entered.try_acquire_for(std::chrono::seconds(30)));
   auto* a=group->attach<CqgProtocol>(0);
   assert(a);
-  ready(*a,c,0,701);
+  ready(*a,c,0,701,mode==Pressure::Amend);
+  auto drain=[&](U expected) {
+    assert(!gtrader::runtime::HotPathIoScopeV1::active());
+    gate.resume.release();
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (log->progress().confirmed<expected && std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(log->progress().confirmed==expected);
+  };
+  if (mode==Pressure::Amend) {
+    Ticket t{};
+    {
+      gtrader::runtime::HotPathIoScopeV1 hot;
+      assert(quote(*a,1,105,t)==Step::Reserved);
+      assert(a->submit(t,Id("000001"),106)==Step::Submitted);
+      assert(a->order(11,F::order("000001","1001",State::Working,0),107)==Outcome::Applied);
+      assert(log->cut().attempted==5 && !log->cut().first_loss);
+      assert(a->amend({t,901,1,3,98,Id("000002")},108)==AmendResult::Refused);
+      assert(!group->evidence_lost() && log->cut().attempted==5);
+    }
+    drain(5);
+    // A fresh request with the same reference is admissible once there is space.
+    assert(a->amend({t,902,1,3,98,Id("000002")},109)==AmendResult::Requested);
+    assert(log->finish().seal && !group->evidence_lost());
+    return;
+  }
+  if (mode==Pressure::Reserve || mode==Pressure::Submit) {
+    Ticket t{},blocked{};
+    {
+      gtrader::runtime::HotPathIoScopeV1 hot;
+      assert(quote(*a,1,105,t)==Step::Reserved);
+      // A real query response takes the last slot between reserve and send.
+      Request funds{Query::Funds,11,2};
+      auto row=F::funds();
+      assert(a->query(funds) && a->page({funds,true,0},&row));
+      assert(log->cut().attempted==3 && !log->cut().first_loss && log->writable());
+      const auto before=group->owner().published(t.segment);
+      if (mode==Pressure::Reserve)
+        assert(quote(*a,2,107,blocked)==Step::Observed && !blocked.order);
+      else
+        assert(a->submit(t,Id("000001"),107)==Step::Refused);
+      // A failed submit must not turn into an unrecorded local release.
+      assert(a->withdraw_unsent(t,107)==Step::Refused);
+      const auto cash=group->owner().exposure(10);
+      assert(cash && cash->held==4 && !cash->filled && cash->available==90000-4*102);
+      assert(a->positions().position(Direction::Long).pending_open==4);
+      // Observed publishes one market observation on the business stream.
+      // A refused submit has no publication on either stream.
+      assert(group->owner().published(t.segment)==before+(mode==Pressure::Reserve ? 1 : 0));
+      assert(!group->evidence_lost() && log->cut().attempted==3 && !log->cut().first_loss);
+    }
+    drain(3);
+    {
+      gtrader::runtime::HotPathIoScopeV1 hot;
+      // Draining is not an instruction to send a stale order.
+      assert(a->withdraw_unsent(t,108)==Step::Withdrawn);
+      assert(group->owner().exposure(10)->held==0);
+    }
+    const auto result=log->finish();
+    assert(result.seal && result.seal->cut.attempted==4 && !group->evidence_lost());
+    return;
+  }
+  Ticket t{},blocked{};
   {
     gtrader::runtime::HotPathIoScopeV1 hot;
-    Ticket t{},blocked{};
     assert(quote(*a,1,105,t)==Step::Reserved);
     assert(a->submit(t,Id("000001"),106)==Step::Submitted && !group->evidence_lost());
     // A duplicate has no new row, even while the queue is full.
@@ -404,7 +466,7 @@ int main() {
   pressure(std::filesystem::path(tmp)/"full-submit",Pressure::Submit);
   auto full=std::filesystem::path(tmp)/"sync-failed";
   assert(std::filesystem::create_directory(full));
-  pressure(full,true);
+  pressure(full,Pressure::WriterFailed);
   const auto sealed=std::filesystem::path(tmp)/"sealed";
   assert(std::filesystem::create_directory(sealed));
   sealed_before_submit(sealed);
