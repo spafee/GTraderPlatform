@@ -607,6 +607,50 @@ void limits() {
 }
 
 void correct_history() {
+  // A cold source can cross the in-memory maximum without retaining days.
+  {
+    Book tiny(999,3);
+    const std::array prices{mark};
+    const std::array order{std::pair<U,U>{0,0}};
+    const std::array empty=std::array<std::pair<U,U>,0>{};
+    Replay::Projection p{};
+    const std::array cuts{&p};
+    std::array terms{Book::DayEnd{{10,2,10,200,100,3,2,1},100,1,Book::Rounding::HalfUp}};
+    Book::HistoryDay row{cuts,prices,empty,terms};
+    auto load=[&](U i) {
+      terms[0].tariff.version=terms[0].tariff.day=10+i;
+      p=batch(i+1,i+10,i ? std::vector<Line>{}:std::vector<Line>{trade(1,Side::Buy,9,200)});
+      row.order=i ? std::span<const std::pair<U,U>>(empty) : std::span<const std::pair<U,U>>(order);
+      return &row;
+    };
+    constexpr U count=Book::maximum_history+2;
+    for (U i=0;i<count;++i) {
+      load(i);
+      assert(tiny.settle_day(row.cuts,row.marks,row.order,row.terms));
+    }
+    std::array chain{*corrected(1,9,198).correction,*corrected(1,6,198).correction,
+                     *corrected(1,0,0).correction};
+    for (U i=0;i<chain.size();++i) {
+      auto& edit=chain[i];
+      edit.predecessor_revision=i;
+      edit.revision=i+1;
+      edit.correction_id+=i;
+      edit.producer_sequence+=i;
+      edit.source_event_id+=i;
+      edit.source_key.event_id+=i;
+    }
+    auto partial=tiny.corrected_stream(0,count,load,std::span(chain).first(2));
+    assert(partial && partial->statement()->position==6);
+    auto result=tiny.corrected_stream(0,count,load,chain);
+    assert(result && result->closings().size()==3 && !result->statement()->position &&
+           tiny.statement()->position==9 && tiny.closings().size()==3);
+    assert(!tiny.corrected_stream(0,count,[&](U i){return i==20?nullptr:load(i);},chain));
+    auto conflict=chain;
+    conflict[1].correction_id=conflict[0].correction_id;
+    assert(!tiny.corrected_stream(0,count,load,conflict));
+    std::swap(chain[0],chain[1]);
+    assert(!tiny.corrected_stream(0,count,load,chain));
+  }
   auto first=batch(1,10,{trade(1,Side::Buy,9,200)});
   auto second=batch(2,11,{trade(2,Side::Sell,4,104)});
   const std::array a{&first},b{&second};

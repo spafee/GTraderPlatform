@@ -1,4 +1,5 @@
 #include "controller_v1.hpp"
+#include "daily_controller_v1.hpp"
 
 namespace {
 R::Funding terms(const Config& c,U opening) {
@@ -114,6 +115,8 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
 }
 }
 int main(int argc,char** argv) try {
+  if (argc>1 && (std::string_view(argv[1])=="--daily-controller" ||
+                 std::string_view(argv[1])=="--daily-owner")) return daily_app::run_daily(argc,argv);
   if ((argc==2 || argc==3) && std::string_view(argv[1])=="--application-capacity") {
     require(argc==2 || std::string_view(argv[2])=="--functional-only","capacity policy");
     application_capacity(argc==2);

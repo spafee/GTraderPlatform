@@ -197,17 +197,33 @@ public:
   [[nodiscard]] std::shared_ptr<const RollingAccountsV1> corrected_history(
       U expected,std::span<const HistoryDay> days,
       std::span<const execution::ExecutionCorrectionV2> edits) const try {
+    return corrected_stream(expected,days.size(),[days](U n){return &days[n];},edits);
+  } catch (...) { return {}; }
+
+  // Load one authenticated day at a time. The provider owns all spans up to
+  // the next call. Neither the hot ledger nor its window is enlarged.
+  template<class Source>
+  [[nodiscard]] std::shared_ptr<const RollingAccountsV1> corrected_stream(
+      U expected,U count,Source load,
+      std::span<const execution::ExecutionCorrectionV2> edits) const try {
     if (runtime::HotPathIoScopeV1::active() || provisional_ || expected!=revision_ ||
-        revision_==UINT64_MAX || days.empty() || edits.empty() || ledgers_.empty()) return {};
+        revision_==UINT64_MAX || !count || edits.empty() || ledgers_.empty()) return {};
     RollingAccountsV1 baseline(limit_,history_limit_);
     auto next=std::make_shared<RollingAccountsV1>(limit_,history_limit_);
-    std::map<execution::SourceEventKeyV2,const execution::ExecutionCorrectionV2*> targets;
+    std::map<execution::SourceEventKeyV2,std::vector<const execution::ExecutionCorrectionV2*>> targets;
     std::set<execution::SourceEventKeyV2> events;
-    for (const auto& edit:edits)
-      if (!targets.emplace(edit.target_source_key,&edit).second ||
-          !events.insert(edit.source_key).second) return {};
+    std::set<std::array<U,4>> corrections;
+    for (const auto& edit:edits) {
+      if (!events.insert(edit.source_key).second ||
+          !corrections.insert({edit.tenant_id,edit.producer_id,edit.source_epoch,edit.correction_id}).second)
+        return {};
+      targets[edit.target_source_key].push_back(&edit);
+    }
     std::set<execution::SourceEventKeyV2> consumed;
-    for (const auto& d:days) {
+    for (U day=0;day<count;++day) {
+      const auto* row=load(day);
+      if (!row) return {};
+      const auto& d=*row;
       if (!baseline.settle_cut(d.cuts,d.marks,d.order,d.terms,d.protected_today,true)) return {};
       std::vector<Replay::Projection> private_cuts(d.cuts.size());
       std::vector<const Replay::Projection*> inputs;
@@ -223,8 +239,9 @@ public:
           const auto target=targets.find(source);
           if (target==targets.end()) continue;
           const U old=line.effective_lots;
-          if (!consumed.insert(source).second ||
-              !settlement::apply_settlement_correction_v1(line,*target->second)) return {};
+          if (!consumed.insert(source).second) return {};
+          for (const auto* edit:target->second)
+            if (!settlement::apply_settlement_correction_v1(line,*edit,true)) return {};
           auto a=std::ranges::find_if(cut->accounts,[&](const auto& row){
             return row.terms.account==f.account_id;
           });

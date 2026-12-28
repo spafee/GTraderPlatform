@@ -89,6 +89,11 @@ class ExecutionCorrectionLedgerV2 {
 
 public:
   static bool valid_event(const ExecutionCorrectionV2& event) noexcept {
+    return valid_revision(event,false);
+  }
+  // Additional replacement revisions are only for an independently approved
+  // cold settlement chain. Online ledgers retain their original policy.
+  static bool valid_revision(const ExecutionCorrectionV2& event,bool history) noexcept {
     return event.source_event_id && event.tenant_id && event.venue_id &&
         event.producer_id && event.source_epoch && event.producer_sequence &&
         event.correction_id && event.target_source_event_id &&
@@ -103,7 +108,7 @@ public:
         event.target_source_key.event_id==event.target_source_event_id &&
         ((event.kind==CorrectionKindV2::Reverse && !event.replacement) ||
          (event.kind==CorrectionKindV2::Replace && event.replacement &&
-          event.predecessor_revision==0 && event.revision==1 &&
+          (history || (event.predecessor_revision==0 && event.revision==1)) &&
           event.replacement->account_id &&
           event.replacement->instrument_id &&
           (event.replacement->side==contracts::Side::Buy ||

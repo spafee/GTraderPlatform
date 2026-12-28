@@ -182,6 +182,11 @@ public:
   // independent end-of-cut proof and the original revoked final receivers.
   [[nodiscard]] std::vector<FencedCounterV1::Channel> reauthorize(
       const Replay&,const Authorization&);
+private:
+  // Only the daily controller can attest an exact working set.
+  std::vector<FencedCounterV1::Channel> activate_reconciled(
+      const Replay&,const Authorization&,bool working);
+public:
   // A complete immutable snapshot, captured with the owner quiescent. Retain
   // this separately from the archive. A partial local file is never a cut.
   class Cut {
