@@ -19,7 +19,8 @@ jobs:
             if [[ "$mode" == mixed ]]; then args=(--mixed); fi
             if [[ "$mode" == contention ]]; then program=build/gtrader_counter_contention_v1_test; fi
             echo "diagnostic_workload=$mode"
-            "$program" "${args[@]}" --application-capacity > "$RUNNER_TEMP/$mode.log" 2>&1
-            echo "diagnostic_exit=$?"
+            status=0
+            "$program" "${args[@]}" --application-capacity > "$RUNNER_TEMP/$mode.log" 2>&1 || status=$?
+            echo "diagnostic_exit=$status"
             grep -E '^(cpu_diagnostic |cpu_example |application_orders=|allowed_cpus=|owner_scheduling )' "$RUNNER_TEMP/$mode.log" || true
           done
