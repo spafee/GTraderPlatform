@@ -253,7 +253,6 @@ struct Workload {
         q.trading_day=routes[k].binding.day();
         auto& m=samples[i];
         std::visit([&](auto& lane){lane.send(q,m);},lanes[k]);
-        counter_cpu_diagnostic::finish(cpu_start,m.b,m.c);
         m.a=feed.record(i,m.b,m.c,m.d);
         now=q.receive_time_ns+3;
         if (i+1-done==depth*route_count) {
