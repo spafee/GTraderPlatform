@@ -296,7 +296,7 @@ jobs:
       - name: Build the five protocols and offline counter audits
         run: |
           cmake --build build --parallel 2 --target \
-            gtrader_counter_routes_load_v1 gtrader_counter_contention_v1_test gtrader_five_counters_v1_test \
+            gtrader_counter_clock_v1_test gtrader_counter_routes_load_v1 gtrader_counter_contention_v1_test gtrader_five_counters_v1_test \
             gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
             gtrader_CTP_offline_test gtrader_TAP_offline_test \
             gtrader_counter_account_cut_v1_test gtrader_counter_amend_v1_test \
@@ -402,3 +402,10 @@ jobs:
           build/gtrader_counter_routes_load_v1 --joint-retention | tee "$RUNNER_TEMP/long-results"
           grep -F 'segments=64 confirmed=63 retained=1' "$RUNNER_TEMP/long-results"
           grep -F 'native_replay=matched' "$RUNNER_TEMP/long-results"
+
+      - name: Compare counter latency with the idle clock
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          build/gtrader_counter_clock_v1_test --idle-clock | tee "$RUNNER_TEMP/idle-clock"
+          python3 -B tools/compare_counter_clock.py "$RUNNER_TEMP"
