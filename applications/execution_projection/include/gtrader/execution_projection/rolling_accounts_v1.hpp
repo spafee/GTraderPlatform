@@ -247,8 +247,21 @@ public:
       std::vector<const Replay::Projection*> inputs;
       for (std::size_t i=0;i<d.cuts.size();++i) {
         auto cut=std::make_unique<Replay::JointHandoff>(*d.cuts[i]->cut);
+        // Order ids are unique within this projection. Only external fills
+        // of an amended order consume its final native quantity.
+        struct Quantity { U limit{},filled{}; };
+        struct Change { std::size_t index; U order,before; };
+        std::map<U,Quantity> amended;
+        std::vector<Change> changes;
         for (auto& line:cut->lines) {
           const auto& f=line.original;
+          if (line.final_order_lots) {
+            auto& q=amended[f.order_id];
+            if ((q.limit && q.limit!=line.final_order_lots) ||
+                line.effective_lots>line.final_order_lots-q.filled) return {};
+            q.limit=line.final_order_lots;
+            q.filled+=line.effective_lots;
+          }
           const auto& e=f.envelope;
           const execution::SourceEventKeyV2 source{e.tenant_id,e.producer_id,e.partition_key,
                                                   line.source_epoch,e.event_id};
@@ -280,14 +293,28 @@ public:
           if (target==targets.end()) continue;
           const U old=line.effective_lots;
           if (!consumed.insert(source).second) return {};
-          for (const auto* edit:target->second)
+          for (const auto* edit:target->second) {
+            if (line.final_order_lots)
+              changes.push_back({std::size_t(edit-edits.data()),f.order_id,line.effective_lots});
             if (!settlement::apply_settlement_correction_v1(line,*edit,true)) return {};
+          }
           auto a=std::ranges::find_if(cut->accounts,[&](const auto& row){
             return row.terms.account==f.account_id;
           });
           if (a==cut->accounts.end() || a->cash.filled_lots < old ||
               line.effective_lots>UINT64_MAX-(a->cash.filled_lots-old)) return {};
           a->cash.filled_lots=a->cash.filled_lots-old+line.effective_lots;
+        }
+        // Per-target chains were checked in original fill order above.
+        // Check the cumulative quantity in the supplied edit order, so a
+        // later reversal cannot retroactively legitimize an overfill.
+        std::ranges::sort(changes,{},&Change::index);
+        for (const auto& change:changes) {
+          auto& q=amended.at(change.order);
+          const auto& replacement=edits[change.index].replacement;
+          const U after=replacement ? replacement->quantity_lots : 0;
+          if (change.before>q.filled || after>q.limit-(q.filled-change.before)) return {};
+          q.filled=q.filled-change.before+after;
         }
         private_cuts[i].cut=std::move(cut);
         inputs.push_back(&private_cuts[i]);

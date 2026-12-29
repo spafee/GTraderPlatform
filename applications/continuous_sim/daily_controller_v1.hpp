@@ -502,12 +502,21 @@ struct Controller {
     // Always compare two storage objects. A killed writer can leave an
     // arbitrary byte prefix. Keep it immutable and compare it to the
     // independent in-memory handoff before allowing any recovery request.
-    origin=S::Source::archive_image(c,flight.image(),dir/"origin").value();
+    const auto rows=flight.image();
+    std::future<Seal> copy;
     if (interrupted) {
       require(flight.intact(writer_path,true),"unconfirmed writer");
+      // The owner is reaped. Seal the immutable image into separate files
+      // concurrently, but never publish a copy without the original writer.
+      copy=std::async(std::launch::async,[&,rows] {
+        return S::Source::archive_image(c,rows,dir/"recovered").value();
+      });
+    }
+    origin=S::Source::archive_image(c,rows,dir/"origin").value();
+    if (interrupted) {
       writer_pin=check_writer(writer_path,dir/"origin");
+      local=copy.get();
       require(flight.intact(writer_path,true),"writer substitution");
-      local=S::Source::archive_image(c,flight.image(),dir/"recovered").value();
       require(!::link((dir/"recovered").c_str(),(dir/"copy").c_str()) &&
               !::unlink((dir/"recovered").c_str()),"conflicting interrupted copy");
     }

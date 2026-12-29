@@ -12,6 +12,11 @@ struct SettlementExecutionLineV1 {
   // Empty after Reverse; the original immutable price remains in original.
   std::optional<std::int64_t> effective_price_ticks;
   std::optional<execution::ExecutionCorrectionV2> correction;
+  // Derived from verified owner rows for amended external orders only.
+  // The limit is per execution, the final total covers all sibling fills.
+  // Neither field is part of the durable execution or receipt format.
+  std::int64_t fill_limit_ticks{};
+  std::uint64_t final_order_lots{};
 };
 
 // Apply a validated, consecutive correction while retaining the immutable
@@ -38,7 +43,9 @@ inline bool apply_settlement_correction_v1(SettlementExecutionLineV1& line,
     const auto& next=*change.replacement;
     if (next.order_id!=trade.order_id || next.order_revision!=trade.order_revision ||
         next.side!=trade.side || next.instrument_id!=trade.instrument_id ||
-        next.account_id!=trade.account_id) return false;
+        next.account_id!=trade.account_id ||
+        (line.fill_limit_ticks && !contracts::within_positive_limit_v1(
+            trade.side,line.fill_limit_ticks,next.price_ticks))) return false;
     line.effective_lots=next.quantity_lots;
     line.effective_price_ticks=change.replacement->price_ticks;
   } else return false;

@@ -1,4 +1,5 @@
 #include "daily_restart_fixture_v1.hpp"
+#include "amend_history_v1.hpp"
 
 namespace {
 struct Lookup final:D::Consumer {
@@ -174,6 +175,22 @@ void completed_change(const Path& dir,bool changed) {
   };
   require(!resume() && channels.empty() && s.venue.cut() && !std::filesystem::exists(archive.fresh),
           "completed order still needs the amendment reply");
+  // Replaying a settled projection after a full fill requires the same
+  // independent answers as restoring an unretired segment.
+  auto confirmed=s.receipt(pool,false);
+  Lookup reader(s.dir);
+  S::DailyReceipt historical{confirmed.get(),&reader};
+  const auto* projection=confirmed->projection();
+  require(!historical.matches(projection),"missing historical reply");
+  auto other=reply;
+  historical.amendments={&other,1};
+  other.outcome=S::AmendOutcome::Rejected;
+  require(!historical.matches(projection),"conflicting historical reply");
+  other=reply;
+  ++other.request.revision;
+  require(!historical.matches(projection),"changed historical version");
+  historical.amendments={&reply,1};
+  require(historical.matches(projection),"complete historical reply");
   archive.amendments={&reply,1};
   auto restored=resume();
   require(restored && channels.size()==1 && restored->exposure(10)==cash.risk,
@@ -709,6 +726,8 @@ int main() try {
     change_cut(Path(root)/"amend-cancel",ChangeCut::PendingCancel);
     change_cut(Path(root)/"amend-excess",ChangeCut::Overfill);
     change_cut(Path(root)/"amend-reduced",ChangeCut::ReducedFull);
+    amend_history(Path(root)/"history-plain",false);
+    amend_history(Path(root)/"history-amended",true);
     idle_restart(Path(root)/"idle",false);
     idle_restart(Path(root)/"revoked",true);
     stream_restart(Path(root)/"stream");

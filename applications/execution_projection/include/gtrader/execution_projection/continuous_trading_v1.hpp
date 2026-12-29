@@ -241,6 +241,9 @@ public:
   struct DailyReceipt {
     MemorySettlementDeliveryV1* delivery;
     MemorySettlementDeliveryV1::Consumer* sink;
+    // Independent ordered answers for this retired segment, including rejects.
+    std::span<const DailyAmendment> amendments{};
+    [[nodiscard]] bool matches(const Replay::Projection*) const;
   };
   // A page pins all borrowed spans, projections, deliveries and sinks for
   // one business day. No pointers from a page survive that day's processing.

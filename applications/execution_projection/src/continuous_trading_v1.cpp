@@ -3,6 +3,7 @@
 #include "counter_cash_v1.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <algorithm>
+#include <future>
 #include <limits>
 
 namespace gtrader::execution_projection {
@@ -1052,6 +1053,19 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
   return true;
 }
 
+bool Session::DailyReceipt::matches(const Replay::Projection* projection) const {
+  if (!projection || !projection->cut || !delivery || !sink ||
+      delivery->projection()!=projection || amendments.size()!=projection->amendments.size())
+    return false;
+  for (U i=0;i<amendments.size();++i) {
+    const auto& row=projection->amendments[i];
+    if (amendments[i]!=DailyAmendment{{projection->cut->generation,row.order},
+          row.request,row.filled,row.accepted ? AmendOutcome::Accepted : AmendOutcome::Rejected})
+      return false;
+  }
+  return true;
+}
+
 // Do not accept cached confirmations. Each read, including the final one
 // after writer startup, rechecks the exact committed snapshot, lookup only.
 std::shared_ptr<const Session::DailyPage> Session::read_daily_page(
@@ -1062,8 +1076,7 @@ std::shared_ptr<const Session::DailyPage> Session::read_daily_page(
   for (std::size_t n=0;n<page->receipts.size();++n) {
     const auto& entry=page->receipts[n];
     const auto* projection=page->history.cuts[n];
-    if (!projection || !projection->cut || !entry.delivery || !entry.sink ||
-        entry.delivery->projection()!=projection) return {};
+    if (!entry.matches(projection)) return {};
   }
   if (!stream.verify(index,*page)) return {};
   for (const auto& entry:page->receipts) {
@@ -1202,7 +1215,7 @@ std::unique_ptr<Session> Session::resume_daily(
   for (const auto& day:plan.history) for (auto projection:day.cuts) {
     if (!projection || checked>=plan.receipts.size()) return {};
     const auto& entry=plan.receipts[checked++];
-    if (!entry.delivery || !entry.sink || entry.delivery->projection()!=projection ||
+    if (!entry.matches(projection) ||
         entry.delivery->resolve(*entry.sink)!=MemorySettlementDeliveryV1::Status::Confirmed)
       return {};
   }
@@ -1320,6 +1333,7 @@ std::unique_ptr<Session> Session::resume_daily(
     for (U day=0;day<plan.stream->days;++day)
       if (!read_daily_page(*plan.stream,day)) return {};
   for (const auto& entry:plan.receipts) {
+    if (!entry.matches(entry.delivery->projection())) return {};
     const auto& approved=*entry.delivery->candidate_;
     const auto now=entry.sink->lookup(approved.key);
     if (!now || now->key!=approved.key || now->committed!=approved.committed) return {};
@@ -1334,7 +1348,14 @@ std::unique_ptr<Session> Session::resume_daily(
   };
   for (std::size_t i=0;i<archives.size();++i) {
     const auto& a=archives[i];
-    if (!matches(a.local,a.seal.file) || !matches(a.origin_path,a.proof.origin.file)) return {};
+    // Only independent, immutable file reads may overlap. All control and
+    // receiver callbacks stay on the owner, before this final pair of checks.
+    if (a.seal.file.length>=(4ULL<<20)) {
+      auto original=std::async(std::launch::async,[&] {
+        return matches(a.origin_path,a.proof.origin.file);
+      });
+      if (!matches(a.local,a.seal.file) || !original.get()) return {};
+    } else if (!matches(a.local,a.seal.file) || !matches(a.origin_path,a.proof.origin.file)) return {};
     for (std::size_t k=0;k<ends[i].size();++k)
       if (archives[i].receivers[k]->cut()!=ends[i][k].cut) return {};
   }
