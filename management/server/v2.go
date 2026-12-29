@@ -199,7 +199,10 @@ func (w *eventWindow) check() error {
 		case "correction":
 			identity = "correction/" + r.key("producer", "epoch", "source_sequence")
 			f := fills[exec]
-			if f == nil || f.text("book") != r.text("book") || r.text("prior") != revisions[exec] || r.text("change") == "replace" && f.key("account", "instrument", "order") != r.key("account", "instrument", "order") {
+			// Late reports retain the execution's scope even after rollover.
+			if f == nil || f.key("day", "generation", "book") != r.key("day", "generation", "book") ||
+				r.text("prior") != revisions[exec] ||
+				r.text("change") == "replace" && f.key("account", "instrument", "order") != r.key("account", "instrument", "order") {
 				w.Issues["更正目标或前序不符"]++
 			} else {
 				revisions[exec] = r.text("revision")

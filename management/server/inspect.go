@@ -164,8 +164,8 @@ WITH corrections AS (
 )
 UPDATE manager_v2_proofs p SET comparison=CASE
  WHEN b IS NULL THEN 'missing' WHEN copies<>1 THEN 'duplicate'
- WHEN (b->>'venue',b->>'venue_session',b->>'execution',b->>'correction',b->>'prior',b->>'revision')
- IS DISTINCT FROM (f->>'venue',f->>'session',f->>'execution',f->>'correction',f->>'prior',f->>'change_revision') THEN 'mismatch'
+ WHEN (b->>'day',b->>'generation',b->>'venue',b->>'venue_session',b->>'execution',b->>'correction',b->>'prior',b->>'revision')
+ IS DISTINCT FROM (f->>'day',f->>'generation',f->>'venue',f->>'session',f->>'execution',f->>'correction',f->>'prior',f->>'change_revision') THEN 'mismatch'
  WHEN b->>'change'='reverse' THEN CASE WHEN f->>'lots'='0' AND NOT f?'ticks' THEN 'matched' ELSE 'mismatch' END
  WHEN (b->>'account',b->>'instrument',b->>'order',b->>'lots',b->>'price_ticks')
  IS DISTINCT FROM (f->>'account',f->>'instrument',f->>'order',f->>'lots',f->>'ticks') THEN 'mismatch'

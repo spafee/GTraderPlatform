@@ -104,6 +104,73 @@ func TestEventWindowProblems(t *testing.T) {
 		t.Fatal("conflict accepted")
 	}
 }
+
+func TestCorrectionScope(t *testing.T) {
+	for _, change := range []string{"replace", "reverse"} {
+		for _, tc := range []struct {
+			name, day, generation, account, comparison string
+			issues                                     int
+		}{
+			{"late", "20261224", "7", "11", "matched", 0},
+			{"wrong-day", "20261225", "7", "", "mismatch", 1},
+			{"wrong-generation", "20261224", "8", "", "mismatch", 1},
+		} {
+			t.Run(change+"/"+tc.name, func(t *testing.T) {
+				// Order 949 belongs to yesterday's segment. Its correction arrives
+				// after the first order of the new day, as in an overlapping run.
+				r := observation{"kind": "correction", "sequence": "5", "day": tc.day, "generation": tc.generation,
+					"book": "301", "venue": "7", "venue_session": "107", "execution": "15",
+					"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
+					"prior": "0", "revision": "1", "change": change}
+				f := observation{"kind": "effective", "day": "20261224", "generation": "7", "account": "11",
+					"instrument": "100", "order": "949", "venue": "7", "session": "107", "execution": "15",
+					"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
+					"prior": "0", "change_revision": "1", "lots": "0", "receipt": "unknown"}
+				if change == "replace" {
+					r["account"], r["instrument"], r["order"], r["lots"], r["price_ticks"] = "11", "100", "949", "2", "99"
+					f["lots"], f["ticks"] = "2", "99"
+				}
+				w := eventWindow{Cut: 6, Issues: map[string]int{}, Rows: []observation{
+					{"kind": "binding", "sequence": "1", "account": "11", "book": "301", "venue": "7", "instrument": "100"},
+					{"kind": "submit", "sequence": "2", "day": "20261224", "generation": "7", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "949"},
+					{"kind": "submit", "sequence": "3", "day": "20261225", "generation": "8", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "950"},
+					{"kind": "fill", "sequence": "4", "day": "20261224", "generation": "7", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "949", "venue_session": "107", "execution": "15"},
+					r,
+				}}
+				if err := w.check(); err != nil || r.text("resolved_account") != tc.account || w.Issues["更正目标或前序不符"] != tc.issues {
+					t.Errorf("observation account=%q issues=%v err=%v", r.text("resolved_account"), w.Issues, err)
+				}
+				t.Run("proof", func(t *testing.T) {
+					ctx := t.Context()
+					tx, err := testDB(t).Begin(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer tx.Rollback(ctx)
+					if _, err = tx.Exec(ctx, "CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err = tx.Exec(ctx, "INSERT INTO checked VALUES (1,$1)", f); err != nil {
+						t.Fatal(err)
+					}
+					if _, err = tx.Exec(ctx, "INSERT INTO manager_v2_events VALUES ('a',5,$1::text::date,$2,'correction',$3)", tc.day, r.text("resolved_account"), r); err != nil {
+						t.Fatal(err)
+					}
+					for _, sql := range []string{matchOrdersSQL, matchCorrectionsSQL} {
+						if _, err = tx.Exec(ctx, sql, "a"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var comparison, receipt string
+					if err = tx.QueryRow(ctx, "SELECT comparison,body->>'receipt' FROM manager_v2_proofs WHERE run='a' AND line=1").Scan(&comparison, &receipt); err != nil || comparison != tc.comparison || receipt != "unknown" {
+						t.Errorf("comparison=%q receipt=%q err=%v", comparison, receipt, err)
+					}
+				})
+			})
+		}
+	}
+}
+
 func TestEventFileIsolation(t *testing.T) {
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
