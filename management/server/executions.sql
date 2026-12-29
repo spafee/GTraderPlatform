@@ -53,7 +53,9 @@ WITH sealed AS (
    ('observations',previous_gaps,gaps),
    (concat('source/',b->>'producer','/',b->>'epoch'),previous_free,free_slots)
  ) slot(stream,lo,hi)
- WHERE missing>0 AND missing<=hi-lo
+ -- A claim that cannot fit on its own still competes with every
+ -- overlapping claim. Only empty or reversed windows share no ranks.
+ WHERE missing>0 AND hi>lo
 ), boundaries AS (
  -- Disjoint windows cannot compete. Do not propagate a mismatch into
  -- another group or into a revision with no missing predecessor.
