@@ -98,6 +98,38 @@ class CounterAcceptanceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(rows[:-1] + [rows[-1] + " performance=missed"], 5)
 
+    def test_final_acceptance_cannot_precede_last_quote(self):
+        rows = report(5)
+        for duration, fails in ((0, True), (49_999_749_999, True), (49_999_750_000, False)):
+            with self.subTest(duration=duration):
+                summary = rows[-1].replace("50999999999", str(duration))
+                self.assertEqual(bool(check([*rows[:-1], summary], 5)[1]), fails)
+
+    def test_stage_order_with_consistent_route_and_aggregate_bounds(self):
+        for count in (5, 16):
+            # Keep each route's tail and summary in agreement, and the
+            # overall values inside the range of their respective bindings.
+            for bad in ("route", "overall"):
+                rows = report(count)
+                for i, row in enumerate(rows):
+                    if row.startswith(("binding_tail=0 stage=AD ", "application_route=0 ")):
+                        rows[i] = row.replace("100000 ", "49999 ", 1)
+                    if bad == "overall":
+                        if row.startswith(("binding_tail=0 stage=AC ", "application_route=0 ")):
+                            rows[i] = rows[i].replace("50000 ", "49999 ", 1)
+                        if row.startswith("application_stage=AD "):
+                            rows[i] = row.replace("p99_ns=100000 ", "p99_ns=49999 ")
+                with self.subTest(count=count, bad=bad):
+                    reason = "stage_order@0" if bad == "route" else "overall_stage_order"
+                    self.assertEqual(check(rows, count)[1], [reason])
+
+    def test_indentation_cannot_hide_duplicate_records(self):
+        rows = report(5)
+        for prefix in ("binding_tail=0 stage=AC", "application_route=0 ", "application_orders="):
+            item = next(row for row in rows if row.startswith(prefix))
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                check([*rows, "  " + item], 5)
+
     def test_reject_inconsistent_evidence_and_failed_summary(self):
         for old, new in [
             ("n=40000", "n=40001"), ("stage=BC n=200000", "stage=BC n=199999"),

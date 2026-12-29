@@ -6,6 +6,9 @@ from compare_counter_clock import read_rows, single, workloads
 
 
 ORDERS = 200000
+# QuoteFeed starts at index zero. Even instantaneous processing cannot
+# accept the final quote before its absolute 250 us release deadline.
+LAST_QUOTE_NS = (ORDERS - 1) * 250_000
 BUDGET_NS = {"BC": 10000, "AC": 50000, "AD": 100000}
 
 
@@ -18,9 +21,11 @@ def by_binding(lines, prefix, count, **filters):
 
 def check(lines, count):
     """Return the slowest binding P99s and discrepancies for one full workload."""
+    lines = [line.strip() for line in lines]
     routes = by_binding(lines, "application_route", count)
     n = ORDERS // count
     worst, failures = [], []
+    overall_p99 = {}
     missed = set()
 
     def expect(condition, label):
@@ -52,11 +57,16 @@ def check(lines, count):
         worst.append(f"{stage}={peak}@{values.index(peak)}")
         overall = single(lines, "application_stage", application_stage=stage)
         p99, over = tail(overall, ORDERS, budget, f"overall_{stage}")
+        overall_p99[stage] = p99
         # Every binding has the same number of samples, divisible by 100.
         # The combined P99 must fall within the range of binding P99s.
         expect(total == over and min(values) <= p99 <= peak, f"{stage}_aggregate")
 
+    # A <= B <= C <= D for every order. Quantiles of the same sample
+    # preserve BC <= AC <= AD, both per binding and across all orders.
+    expect(overall_p99["BC"] <= overall_p99["AC"] <= overall_p99["AD"], "overall_stage_order")
     for k, row in enumerate(routes):
+        expect(int(row["BC_ns"]) <= int(row["AC_ns"]) <= int(row["AD_ns"]), f"stage_order@{k}")
         expect(int(row["n"]) == n and row["route_performance"] ==
                ("missed" if k in missed else "passed"), f"route@{k}")
     gate = single(lines, "binding_count")
@@ -65,7 +75,8 @@ def check(lines, count):
     summary = single(lines, "application_orders")
     expect(int(summary["application_orders"]) == ORDERS and int(summary["slots"]) == 500000, "capacity")
     expect(4000 <= int(summary["peak_accepted"]) <= ORDERS, f"peak_accepted={summary['peak_accepted']}")
-    expect(0 <= int(summary["accepted_ns"]) < 51000000000, f"accepted_ns={summary['accepted_ns']}")
+    expect(LAST_QUOTE_NS <= int(summary["accepted_ns"]) < 51_000_000_000,
+           f"accepted_ns={summary['accepted_ns']}")
     for field, needed in (("application_functional", "passed"), ("performance", "passed"),
                           ("enforce_performance", "1")):
         expect(summary[field] == needed, f"{field}={summary[field]}")
