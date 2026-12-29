@@ -33,6 +33,9 @@ int main() {
   assert(!p.sibling_feed);
   assert(p.owner==12 && p.publisher==8 && p.workers==std::vector<int>({2,5}));
   assert(plan_placement({{3,1,1}}).owner==-1 && plan_placement({}).owner==-1);
+  Placement disabled(false);
+  int attempts=0;
+  assert(!disabled.launch_worker([&] { ++attempts;return false; }) && attempts==1);
 #if defined(__linux__)
   cpu_set_t initial{},workers{},owner{},restored{};
   assert(!sched_getaffinity(0,sizeof(initial),&initial));
@@ -47,10 +50,32 @@ int main() {
     };
     const auto archive=inherited();
     assert(CPU_EQUAL(&archive,&workers));
+    // The supervisor can launch a replacement both before the polling
+    // loop and on an active owner turn. Preserve the caller in either case.
+    auto check_replacement=[&](const cpu_set_t& previous) {
+      for (bool success:{true,false}) {
+        int launches=0;
+        const auto launch=[&] {
+          ++launches;
+          const auto standby=inherited();
+          assert(CPU_EQUAL(&standby,&workers));
+          return success;
+        };
+        assert(live.launch_worker(launch)==success && launches==1);
+        assert(!sched_getaffinity(0,sizeof(restored),&restored) && CPU_EQUAL(&previous,&restored));
+      }
+      try {
+        live.launch_worker([]() -> bool { throw 42; });
+        assert(false);
+      } catch (int value) { assert(value==42); }
+      assert(!sched_getaffinity(0,sizeof(restored),&restored) && CPU_EQUAL(&previous,&restored));
+    };
+    check_replacement(workers);
     live.producer();
     const auto feed=inherited();
     live.enter();
     assert(!sched_getaffinity(0,sizeof(owner),&owner));
+    check_replacement(owner);
     if (CPU_COUNT(&initial)>1) {
       assert(CPU_COUNT(&owner)==1 && CPU_COUNT(&workers)>0);
       if (live.dedicated_feed()) {

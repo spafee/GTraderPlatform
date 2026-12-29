@@ -365,11 +365,8 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   };
   auto service=[&](bool driving=false) {
     auto standby=[&](U segment,const Path& file) {
-      // A replacement archive writer must not inherit the polling CPU.
-      if (driving) placement.leave();
-      const bool started=session->standby(segment,file);
-      if (driving) placement.enter();
-      return started;
+      auto start=[&] { return session->standby(segment,file); };
+      return driving ? placement.launch_worker(start) : start();
     };
     watch.telemetry_drops(metrics.dropped());
     require(watch.poll(false,standby),"supervisor");

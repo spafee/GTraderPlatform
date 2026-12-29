@@ -640,7 +640,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   d.rates=calendar.rates(s,0);
   auto owner=d.start();
   auto guard=std::make_unique<Guard>(*owner,d.root,d.options,Guard::Files{},
-                                      [&history] {return history.retained.audit();});
+                                      [&history] {return history.retained.audit();},&placement);
   U archive_backlog=0,peak_live=0;
   History::First first;
   Controller::Closing closing;

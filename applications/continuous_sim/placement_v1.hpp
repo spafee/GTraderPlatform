@@ -115,6 +115,27 @@ public:
     if (changed_) apply(workers_);
 #endif
   }
+  // Standby threads inherit the launching thread's mask. A supervisor
+  // may launch one before, during or after the polling loop.
+  template<class Launch>
+  bool launch_worker(Launch launch) const {
+#if defined(__linux__)
+    if (changed_) {
+      cpu_set_t previous{};
+      if (sched_getaffinity(0,sizeof(previous),&previous))
+        throw std::runtime_error("worker placement");
+      if (!CPU_EQUAL(&previous,&workers_)) {
+        apply(workers_);
+        bool started;
+        try { started=launch(); }
+        catch (...) { apply(previous);throw; }
+        apply(previous);
+        return started;
+      }
+    }
+#endif
+    return launch();
+  }
   ~Placement() {
 #if defined(__linux__)
     if (changed_) (void)sched_setaffinity(0,sizeof(inherited_),&inherited_);

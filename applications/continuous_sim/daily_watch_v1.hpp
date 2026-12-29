@@ -92,6 +92,8 @@ std::optional<Metadata> sealed_metadata(const Path& path) {
 
 struct Guard {
   SupervisorV1 supervisor;
+  S& session;
+  const Placement* placement;
   using Cause=SupervisorV1::Cause;
   struct Pin {
     Path path;
@@ -110,14 +112,18 @@ struct Guard {
   };
   using Files=std::vector<Pin>;
   Guard(S& owner,const Path& dir,const DailyOptions& policy,Files files={},
-        std::function<bool()> history={})
+        std::function<bool()> history={},const Placement* placement=nullptr)
       :supervisor(owner,dir,{10,policy.silence_ms,200,2,policy.min_disk,
           [pins=std::move(files),history=std::move(history)] {
             for (const auto& pin:pins) if (!pin.intact()) return false;
             return !history || history();
-          },1000}) {}
+          },1000}),session(owner),placement(placement) {}
   void check(bool force=false) {
-    require(supervisor.poll(force) && !supervisor.blocked(),"daily supervisor blocked");
+    auto standby=[this](U segment,const Path& file) {
+      auto start=[&] { return session.standby(segment,file); };
+      return placement ? placement->launch_worker(start) : start();
+    };
+    require(supervisor.poll(force,standby) && !supervisor.blocked(),"daily supervisor blocked");
     // Stall starts a standby. Keep the ordinary session high-watermark and
     // fail closed on a failed switch or loss of evidence.
     for (auto reason:{Cause::Writer,Cause::Disk,Cause::Isolated,Cause::CopyLost,Cause::Stalled})
