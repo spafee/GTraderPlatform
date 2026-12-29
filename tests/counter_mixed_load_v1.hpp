@@ -207,16 +207,27 @@ struct MixedLoad {
                   <<" reconciliation_ns="<<elapsed_ns()-compared<<std::endl;
     return item;
   }
-  template<class F>
-  api::Ticket send(Channel<F>& lane,const Quote& q,U term,Sample& sample) {
+  template<bool trace=false,class F>
+  api::Ticket send(Channel<F>& lane,const Quote& q,U term,Sample& sample,
+                   std::span<MixedTrace> probes={}) {
     auto& g=*lane.gateway;
     auto& f=lane.fixture;
     const U id=(term-1)*scene.rounds+q.sequence,t=q.receive_time_ns;
     api::Ticket ticket{};
+    constexpr bool instrument=trace && Channel<F>::Fixture::vendor==api::Vendor::Fix;
+    if constexpr (instrument) probes[id-1].begin();
     sample.b=elapsed_ns();
-    require(f.depth(g,{lane.connection,q.sequence,t-1,t},t+1,t+1,ticket)==B::Reserved,"mixed reserve");
+    if constexpr (instrument) {
+      const auto bytes=f.snapshot(g.protocol().expected_inbound());
+      probes[id-1].frame=elapsed_ns();
+      require(g.depth({lane.connection,q.sequence,t-1,t},{bytes},t+1,t+1,ticket)==B::Reserved,"mixed reserve");
+      probes[id-1].reserved=elapsed_ns();
+    } else {
+      require(f.depth(g,{lane.connection,q.sequence,t-1,t},t+1,t+1,ticket)==B::Reserved,"mixed reserve");
+    }
     require(f.submit(g,ticket,id,t+2)==B::Submitted,"mixed submit");
     sample.c=elapsed_ns();
+    if constexpr (instrument) probes[id-1].end();
     require(f.received(g,id),"mixed native command");
     sample.d=elapsed_ns();
     sample.order=ticket.order;
@@ -531,7 +542,11 @@ struct MixedLoad {
     require(inspect().difference=="settlement_mark","independent mark");
   }
 
+  template<bool trace=false>
   bool run(const Path& path,bool full,bool enforce) {
+    require(!trace || !enforce,"mixed tracing is diagnostic only");
+    std::vector<MixedTrace> probes(trace ? samples.size()/route_count : 0);
+    std::vector<unsigned char> warm(samples.size());
     // Keep execution and native journal writers runnable concurrently.
     // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
@@ -699,6 +714,7 @@ struct MixedLoad {
       for (U i=0;i<scene.count();++i) {
         const U index=(term-1)*scene.count()+i,k=i%route_count;
         if (!feed.arrived(index)) {
+          warm[index]=1;
           group->warm_next(k);
           while (!feed.arrived(index)) relax_cpu();
         }
@@ -739,7 +755,7 @@ struct MixedLoad {
           q.venue=current.partitions[k].scope.venue_id;
           q.trading_day=routes[k].binding.day(); q.trading_day.yyyymmdd=std::uint32_t(scene.trading_day(term));
           auto& m=samples[index];
-          pending[i%window]=std::visit([&](auto& lane){return send(lane,q,term,m);},w.lanes[k]);
+          pending[i%window]=std::visit([&](auto& lane){return send<trace>(lane,q,term,m,probes);},w.lanes[k]);
           (*peers)[k].submit(current.partitions[k],term,q,m.order);
           m.a=feed.record(index,m.b,m.c,m.d);
           now=q.receive_time_ns;
@@ -936,6 +952,9 @@ struct MixedLoad {
     // Freeze the ordinary workload report before exercising a separate
     // post-recovery permit. No follow-on traffic enters latency statistics.
     const bool passed=!full || feed.validate(enforce,scene,true);
+    for (U k=0;k<route_count;++k)
+      if (routes[k].binding.vendor==api::Vendor::Fix)
+        mixed_tail(samples,k,scene.count(),warm,probes);
     const auto custody=resources.retain(lease,path/"native",raw.seal->file);
     require(bool(custody),"retain full native archive");
     std::cout<<"retained_native_bytes="<<raw.seal->file.file_size<<std::endl;

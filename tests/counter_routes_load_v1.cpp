@@ -54,6 +54,7 @@ struct Sample {
 };
 
 #include "counter_amend_trace_v1.hpp"
+#include "counter_mixed_trace_v1.hpp"
 
 template<class F> struct Channel {
   using Fixture=api::RouteFixtureV1<F>;
@@ -467,15 +468,16 @@ int main(int argc,char** argv) try {
   const bool retention=argc==2 && std::string_view(argv[1])=="--retention";
   const bool trace=argc>=2 && std::string_view(argv[1])=="--amend-trace";
   const bool amendments=trace || (argc>=2 && std::string_view(argv[1])=="--amend");
-  const bool mixed=argc>=2 && std::string_view(argv[1])=="--mixed";
+  const bool mixed_trace=argc>=2 && std::string_view(argv[1])=="--mixed-trace";
+  const bool mixed=mixed_trace || (argc>=2 && std::string_view(argv[1])=="--mixed");
   if (amendments || mixed || retention || joint || long_run) { --argc; ++argv; }
   const bool full=argc>=2 && std::string_view(argv[1])=="--application-capacity";
-  require(!trace || !full || (argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "confirmation tracing is diagnostic only");
+  require(!(trace || mixed_trace) || !full || (argc==3 && std::string_view(argv[2])=="--functional-only"),
+          "tracing is diagnostic only");
   const char* gate=std::getenv("GTRADER_ENFORCE_PERFORMANCE");
   const bool enforce=full && argc==2 && (!amendments || (gate && std::string_view(gate)=="1"));
   require(argc==1 || (full && argc==2) || (full && argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "usage: gtrader_counter_routes_load_v1 [--amend|--amend-trace|--mixed|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]]");
+          "usage: gtrader_counter_routes_load_v1 [--amend|--amend-trace|--mixed|--mixed-trace|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]]");
   char tmp[]="/tmp/counter-routes-XXXXXX";
   require(mkdtemp(tmp)!=nullptr,"temporary directory");
   struct Cleanup {
@@ -486,6 +488,7 @@ int main(int argc,char** argv) try {
   if (joint) return MixedLoad(full,10,true).run(cleanup.path,full,enforce) ? 0 : 1;
   if (retention) return MixedLoad(false,64).run(cleanup.path,false,false) ? 0 : 1;
   if (mixed && !full) MixedLoad(false).interleaved(cleanup.path);
+  if (mixed_trace) return MixedLoad(full).run<true>(cleanup.path,full,false) ? 0 : 1;
   if (mixed) return MixedLoad(full).run(cleanup.path,full,enforce) ? 0 : 1;
   return Workload(full,amendments).run(cleanup.path,full,enforce,trace) ? 0 : 1;
 } catch (const std::exception& error) {

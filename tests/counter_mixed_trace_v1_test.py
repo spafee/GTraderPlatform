@@ -1,0 +1,61 @@
+"""Mixed FIX tail diagnostics must use complete, same-order samples."""
+from pathlib import Path
+import subprocess
+import sys
+
+
+def check(output, traced, full=False):
+    rows = [dict(field.split("=", 1) for field in line.split())
+            for line in output.splitlines() if line.startswith("fix_mixed_")]
+    summary, = [r for r in rows if "fix_mixed_samples" in r]
+    assert int(summary["traced"]) == traced
+    n = 40000 if full else 160
+    assert int(summary["fix_mixed_samples"]) == n
+    assert int(summary["warm"]) + int(summary["ready"]) == n
+    ranks = [r for r in rows if "fix_mixed_rank" in r]
+    assert len(ranks) == len({r["index"] for r in ranks}) == 10
+    assert ranks[0]["bc_ns"] == summary["max_ns"]
+    assert ranks[n - 1 - n * 9999 // 10000]["bc_ns"] == summary["p9999_ns"]
+    if full:
+        binding, = [dict(field.split("=", 1) for field in line.split())
+                    for line in output.splitlines() if line.startswith("binding_tail=2 stage=BC ")]
+        for key in ("p99_ns", "p999_ns", "p9999_ns", "max_ns"):
+            assert summary[key] == binding[key], key
+        assert summary["over_10us"] == binding["over_budget"]
+        assert "native_replay=matched" in output
+        assert "mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1" in output
+        assert f"enforce_performance={int(not traced)}" in output
+    else:
+        assert ranks[0]["bc_ns"] == summary["p999_ns"]
+        assert ranks[1]["bc_ns"] == summary["p99_ns"]
+    assert ranks == sorted(ranks, key=lambda r: (-int(r["bc_ns"]), int(r["index"])))
+    for i, row in enumerate(ranks):
+        assert int(row["fix_mixed_rank"]) == i + 1
+        index, route, routes = (int(row[k]) for k in ("index", "route", "routes"))
+        assert 0 <= index < n * routes and route == 2 and (routes == 5 if full else routes in (4, 5))
+        assert index % routes == route and index // routes == int(row["seq"]) - 1
+        assert int(row["segment"]) == index // (n // 10 * routes) + 1
+        assert int(row["ad_ns"]) == sum(int(row[k]) for k in ("ab_ns", "bc_ns", "cd_ns"))
+        assert int(row["cross_ms"]) == (int(row["b_phase_ns"]) + int(row["bc_ns"]) >= 1000000)
+        assert ("reserve_ns" in row) == traced
+        if traced:
+            assert int(row["bc_ns"]) == sum(int(row[k]) for k in ("frame_ns", "reserve_ns", "submit_ns"))
+        if sys.platform.startswith("linux"):
+            for key in ("cpu_enclosing_ns", "voluntary", "involuntary", "minor", "major"):
+                assert (key in row) == traced
+                if traced:
+                    assert int(row[key]) >= 0
+
+
+if sys.argv[1] == "--full":
+    for log in ("mixed-1", "mixed-2", "mixed-results", "joint-results", "fix-mixed-trace"):
+        check((Path(sys.argv[2]) / log).read_text(), log == "fix-mixed-trace", True)
+    sys.exit(0)
+
+for mode in ("--mixed", "--mixed-trace"):
+    result = subprocess.run([sys.argv[1], mode], check=True, text=True, capture_output=True)
+    check(result.stdout, mode == "--mixed-trace")
+
+denied = subprocess.run([sys.argv[1], "--mixed-trace", "--application-capacity"],
+                        capture_output=True, text=True)
+assert denied.returncode and "diagnostic only" in denied.stderr
