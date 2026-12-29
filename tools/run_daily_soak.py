@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ import time
 
 
 MAX_SECONDS = 87120
+CHECKPOINT = re.compile(r"completed=([0-9]{1,20}) pending=([0-9]{1,20})")
 
 
 def launch(command, work, metrics, report):
@@ -123,7 +125,64 @@ def business_metrics(data):
     return dict(totals=totals, stages=stages, bindings=routes, threads=threads)
 
 
-def run(binary, config, summary):
+def capture_progress(metrics, report):
+    # pread does not move the child's writer offset. Keep only complete
+    # records and never copy arbitrary child fields into supervisor state.
+    data = os.pread(metrics.fileno(), 16384, 0).decode(errors="replace")
+    for line in data.split("\n")[:-1]:
+        checkpoint = CHECKPOINT.fullmatch(line)
+        if checkpoint:
+            report.update(completed=int(checkpoint[1]), pending=int(checkpoint[2]))
+        elif report["workload"] == "mixed32" and line.startswith(("route=", "receive=")):
+            report["last_rejection"] = {
+                key: int(value) for key, value in re.findall(
+                    r"\b(route|receive|index|age_ns|wait_ns)=([0-9]{1,20})\b", line)}
+
+
+def mixed_metrics(data):
+    """Verify mixed execution, cold reconciliation and asynchronous closeout."""
+    if not data.endswith("\n"):
+        raise ValueError("incomplete mixed output")
+    checkpoints, totals = [], {}
+    for line in data.splitlines():
+        checkpoint = CHECKPOINT.fullmatch(line)
+        if checkpoint:
+            completed, pending = map(int, checkpoint.groups())
+            # Every four closed orders generate fourteen facts. Up to 32
+            # outstanding orders may already have a submit and cancel queued.
+            closed = completed * 7 // 2
+            if (completed != (len(checkpoints) + 1) * 5000 or
+                    not closed <= pending <= min(closed + 64, 700000) or
+                    "workload_ns" in totals):
+                raise ValueError("invalid mixed checkpoint")
+            checkpoints.append(dict(completed=completed, pending=pending))
+            continue
+        for field in line.split():
+            name, raw = field.split("=")
+            if name in totals or name in ("completed", "functional_only", "route", "receive"):
+                raise ValueError("duplicate or disallowed mixed metric " + name)
+            values = [int(value) for value in raw.split(",")]
+            totals[name] = values[0] if len(values) == 1 else values
+    if len(checkpoints) != 40:
+        raise ValueError("incomplete mixed checkpoints")
+    expected = dict(full_day=1, slots=500000, depth=32, orders=200000, expansions=0, failure=0,
+                    facts=700000, count=700000, pending=700000, reserved=150000, position=250000,
+                    peak_cancel=150000, online_release=0, reconciled=200000, remaining=300000,
+                    cold_reserved=0, confirmed_residual=150000, stored=700000, post_close_pending=0,
+                    reopened_facts=700000, duplicate_claim_rejected=1)
+    for name, value in expected.items():
+        if totals.get(name) != value:
+            raise ValueError("missing or incorrect " + name)
+    if not (86400 * 10**9 <= totals["workload_ns"] <= MAX_SECONDS * 10**9 and
+            0 < totals["high"] <= 32 and 0 < totals["peak_open"] <= 2 * totals["high"]):
+        raise ValueError("mixed duration or outstanding risk mismatch")
+    return dict(checkpoints=checkpoints, totals=totals)
+
+
+def run(binary, config, summary, mixed32=False):
+    business = config is None
+    if mixed32 and business:
+        raise ValueError("mixed32 requires a session config")
     # The operator also checks the effective cgroup limits before launch.
     initial = memory()
     if initial["MemTotal"] < 16384 or initial["MemAvailable"] < 12288 or initial["MemFree"] < 5120:
@@ -141,13 +200,14 @@ def run(binary, config, summary):
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     # The mixed workload reserves over 6 GiB before replay and SDK overhead.
-    business = config is None
     limit = (12 if business else 4) << 30
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     os.nice(10)
     with tempfile.TemporaryDirectory(dir=summary.parent) as work, tempfile.TemporaryFile() as metrics:
-        command = [binary, "--soak-24h"] if business else [binary, "--daily-soak", config]
-        report.update(workload="business" if business else "session", binary=str(binary))
+        mode = "--daily-mixed32-soak" if mixed32 else "--daily-soak"
+        command = [binary, "--soak-24h"] if business else [binary, mode, config]
+        workload = "business" if business else "mixed32" if mixed32 else "session"
+        report.update(workload=workload, binary=str(binary))
         child, start = launch(command, work, metrics, report)
         report.update(state="running", pid=child.pid)
         last = -60
@@ -171,12 +231,7 @@ def run(binary, config, summary):
                         report.update(state="guard_stop", guard_reasons=reasons,
                                       guard_available_mib=available, guard_free_mib=current["MemFree"],
                                       guard_elapsed_seconds=int(elapsed))
-                    # pread leaves the child writer's offset untouched.
-                    data = os.pread(metrics.fileno(), 16384, 0).decode(errors="replace")
-                    for line in data.split("\n")[:-1]:
-                        if line.startswith("completed="):
-                            report.update({k: int(v) for k, v in
-                                           (field.split("=") for field in line.split())})
+                    capture_progress(metrics, report)
                     publish()
                     if reasons:
                         break
@@ -193,18 +248,21 @@ def run(binary, config, summary):
             if report["state"] == "running" and duration > MAX_SECONDS:
                 report.update(state="guard_stop", guard_reasons=["timeout"],
                               guard_elapsed_seconds=int(duration))
+            capture_progress(metrics, report)
             report["peak_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
             if report["state"] == "running":
                 report["state"] = "failed" if child.returncode else "verifying"
             publish()
-        if business:
+        if business or mixed32:
             metrics.seek(0)
             data = metrics.read().decode(errors="replace")
             report["output"] = data
             try:
-                report["business"] = business_metrics(data)
+                report[workload] = business_metrics(data) if business else mixed_metrics(data)
                 if duration < 86400:
                     raise ValueError("supervisor observed less than 24 hours")
+                if mixed32 and report[workload]["totals"]["workload_ns"] > duration * 10**9:
+                    raise ValueError("workload longer than observed process lifetime")
             except (KeyError, TypeError, ValueError) as exc:
                 report["validation_error"] = str(exc)
             if report["state"] == "verifying":
@@ -232,7 +290,9 @@ def run(binary, config, summary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--business", action="store_true", help="group workload with built-in config")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--business", action="store_true", help="group workload with built-in config")
+    mode.add_argument("--mixed32", action="store_true", help="mixed orders and sidecar closeout with session config")
     parser.add_argument("config", type=Path, nargs="?")
     parser.add_argument("summary", type=Path)
     args = parser.parse_args()
@@ -240,4 +300,4 @@ if __name__ == "__main__":
         parser.error("supply a session config or select --business without a config")
     config = None if args.business else args.config.resolve(strict=True)
     raise SystemExit(run(args.binary.resolve(strict=True), config,
-                         args.summary.absolute()))
+                         args.summary.absolute(), args.mixed32))
