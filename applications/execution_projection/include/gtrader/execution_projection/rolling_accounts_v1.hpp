@@ -217,7 +217,8 @@ public:
     std::set<std::array<U,4>> corrections;
     for (const auto& edit:edits) {
       if (!events.insert(edit.source_key).second ||
-          !corrections.insert({edit.tenant_id,edit.producer_id,edit.source_epoch,edit.correction_id}).second)
+          !corrections.insert({edit.tenant_id,edit.venue_id,edit.target.venue_session_id,
+                               edit.correction_id}).second)
         return {};
       targets[edit.target_source_key].push_back(&edit);
     }

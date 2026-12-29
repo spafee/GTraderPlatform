@@ -648,6 +648,11 @@ void correct_history() {
     auto conflict=chain;
     conflict[1].correction_id=conflict[0].correction_id;
     assert(!tiny.corrected_stream(0,count,load,conflict));
+    // Correction identity is scoped by venue session, even when a
+    // different producer supplies the next revision.
+    ++conflict[1].producer_id;
+    ++conflict[1].source_key.producer_id;
+    assert(!tiny.corrected_stream(0,count,load,conflict));
     std::swap(chain[0],chain[1]);
     assert(!tiny.corrected_stream(0,count,load,chain));
   }
