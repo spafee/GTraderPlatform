@@ -45,6 +45,21 @@ jobs:
       - name: Daily owner loss and continuation at application capacity
         if: matrix.os == 'ubuntu-24.04' && matrix.build_type == 'Release'
         run: python3 -B tests/daily_controller_test.py build/gtrader_continuous_sim capacity
+      - name: Verify repeated owner losses, incremental recovery and next-day capacity
+        if: matrix.os == 'ubuntu-24.04' && matrix.build_type == 'Release'
+        run: python3 -B tests/daily_controller_test.py build/gtrader_continuous_sim lifecycle
+      - name: Reopen all 700000 mixed facts after asynchronous catch-up (functional preview)
+        if: matrix.os == 'ubuntu-24.04' && matrix.build_type == 'Release'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/mixed-closeout.log"
+          # Exercise the same per-process address-space limit as --mixed32.
+          (ulimit -v 4194304 && exec build/gtrader_memory_generation_v1_test \
+            --daily-mixed32-preview-functional config/system.conf) 2>&1 | tee "$log"
+          grep -q '^functional_only=1 slots=500000 orders=200000 ' "$log"
+          grep -q '^stored=700000 post_close_pending=0 ' "$log"
+          grep -q '^reopened_facts=700000 duplicate_claim_rejected=1 ' "$log"
+          test "$(grep -c '^completed=' "$log")" -eq 40
       - name: Verify simulated host loss coverage and report raw timings
         run: python3 -B tools/check_host_loss_evidence.py build/Testing/Temporary/LastTest.log '${{ matrix.os }}' '${{ matrix.build_type }}'
       - name: Verify operator owned plugin promotion fixture

@@ -159,6 +159,8 @@ class MemoryBusinessGroupV1 final {
   Step revise(const Event&);
   bool publish(const Event&,Step,const Fact&);
   bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1,bool replica=false);
+  [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_published(
+      const std::filesystem::path&,runtime::JournalCommitIoV1,std::optional<Word>) const;
 public:
   // A read-only settlement view. A match carries both legs at one ordinal.
   // Notional is in tick-lots, not a converted currency or a cash balance.
@@ -323,6 +325,7 @@ public:
 // step() yields every result in order. advance() is for paced inspection.
 class MemoryBusinessGroupV1::Replay final {
   friend class MemoryBusinessGroupV1;
+  friend class ContinuousTradingV1;
   struct Domain;
   std::unique_ptr<Domain> domain_;
   Replay();
@@ -333,12 +336,24 @@ public:
   // Share one process budget across concurrent offline recovery workers.
   // Reservations follow retained snapshots, including report-only resumes.
   class BudgetPool {
+    friend class Replay;
     std::shared_ptr<std::atomic<Word>> free_;
   public:
     explicit BudgetPool(Word bytes):free_(std::make_shared<std::atomic<Word>>(bytes)) {}
     [[nodiscard]] Word available() const noexcept { return free_->load(); }
     [[nodiscard]] std::shared_ptr<const void> reserve(Word bytes) const;
   };
+private:
+  // The retained owner is strictly private. No prefix, writer or claim can
+  // escape until the controller has validated the entire final archive.
+  static std::unique_ptr<Replay> open_impl(const BusinessGroupConfigV1&,
+      const std::filesystem::path&,const runtime::ReplaySealV1&,const BudgetPool*,
+      std::unique_ptr<MemoryBusinessGroupV1>* retained);
+  bool extend_daily(MemoryBusinessGroupV1&,const std::filesystem::path&,
+                    const runtime::ReplaySealV1&,const BudgetPool&);
+  bool timeline_from(Word offset);
+  Word business_rows() const;
+public:
   static std::unique_ptr<Replay> open(const BusinessGroupConfigV1&,
       const std::filesystem::path&,const runtime::ReplaySealV1&,const BudgetPool* pool=nullptr);
   [[nodiscard]] bool can_resume(const BusinessGroupConfigV1&) const;

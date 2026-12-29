@@ -1,0 +1,10 @@
+daily_ready owner=73194 orders=256 peak=256 term=1 working=256
+daily_ready owner=73199 orders=512 peak=256 term=2 working=256
+daily_ready owner=73204 orders=200000 peak=4001 term=3 working=256
+daily_resumed owner=73193 slots=500000 new=200016 T1_ns=13848939 T2_ns=2598289363 T3_ns=654186021 T4_ns=1907118389 T5_ns=1410778646 T6_ns=958165497 T7_ns=7558138008 peak_rss_bytes=7808356352 files_bytes=4964715426 archive_bytes=582030070 disk_available=44560322560 checkpoint_ns=0 prefix_rows=0 delta_rows=599744 losses=3 post_peak=4001 recovery_read_bytes=7562887774 read_sample=1 working_peak=256 segments=2 day=20241129 orders=400016 lots=400016 settled=200008
+a09bc212c7565c75d41d70f20a43ad776158a58c4d43ca196f8e82014db426cc  daily/continuation
+a09bc212c7565c75d41d70f20a43ad776158a58c4d43ca196f8e82014db426cc  cold/continuation
+fef0c242edae288717f5bd405c7b623fcebffe9737d17b19bcf1b4b854ebd453  daily/continuation-2
+fef0c242edae288717f5bd405c7b623fcebffe9737d17b19bcf1b4b854ebd453  cold/continuation-2
+3d54e4388fc590c1b34d3efe583d2eddac7a1dcce258265439d3c85b824b819f  daily/settlement/committed
+3d54e4388fc590c1b34d3efe583d2eddac7a1dcce258265439d3c85b824b819f  cold/settlement/committed

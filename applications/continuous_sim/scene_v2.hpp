@@ -20,6 +20,7 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> interrupted{};
 inline void interrupt_run(int) { interrupted.store(true); }
 
+struct DailyOptions { U enabled{},losses{},checkpoint{}; };
 struct Scenario {
   U accounts,strategies,contracts,rounds,segments,slots,interval_us,day,next_day;
   U depth=1,mixed{},order_slots{},budget_mib=1024,overlap{};
@@ -34,7 +35,7 @@ struct Scenario {
     return segments && term>segments/2 ? next_day : day;
   }
   U start(U term) const { return 100+(term-1)*(count()*10+100+drain_ticks); }
-  static Scenario parse(const Path& path) {
+  static Scenario parse(const Path& path,DailyOptions* daily=nullptr) {
     std::ifstream file(path);
     std::map<std::string,U> fields;
     std::string line;
@@ -61,6 +62,15 @@ struct Scenario {
     if (fields.contains("mixed")) s.mixed=take("mixed");
     if (fields.contains("budget_mib")) s.budget_mib=take("budget_mib");
     if (fields.contains("overlap")) s.overlap=take("overlap");
+    if (daily && fields.contains("daily")) {
+      daily->enabled=take("daily");
+      if (fields.contains("owner_losses")) daily->losses=take("owner_losses");
+      if (fields.contains("checkpoint")) daily->checkpoint=take("checkpoint");
+      require(daily->enabled==1 && daily->checkpoint<=1 && (!daily->checkpoint || daily->losses) &&
+              !s.overlap && s.depth && s.rounds && daily->losses<=(s.rounds-1)/s.depth &&
+              s.segments && s.segments<=s.slots && (s.segments==1 || s.next_day>s.day),
+              "invalid daily lifecycle");
+    }
     const auto date=[](U n){return n>=10000000 && n<=99999999 &&
         gtrader::contracts::TradingDayV1{2,1,std::uint32_t(n)}.valid();};
     require(fields.empty() && date(s.day) && date(s.next_day) && s.next_day>=s.day &&
@@ -76,6 +86,10 @@ struct Scenario {
     for (U n:{s.accounts,s.strategies,s.contracts,s.rounds}) {
       require(n && n<=left,"scenario exceeds working memory");
       left/=n;
+    }
+    if (daily && daily->checkpoint) {
+      const auto final_rounds=s.rounds-1-(daily->losses-1)*s.depth;
+      require(final_rounds*s.routes()>=2,"checkpoint needs a prefix and a suffix");
     }
     require(s.capacity()>=s.depth*s.routes() &&
             s.capacity()<=(allowance-(s.count()<<15))/192,"order slot budget");

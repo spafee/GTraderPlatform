@@ -8,6 +8,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <set>
 
 namespace gtrader::execution_projection {
 using runtime::ServiceThreadV1;
@@ -110,6 +111,49 @@ public:
       const Session::DailyRestart& plan,const MemoryBusinessGroupV1::Replay::BudgetPool& pool,
       const Session::DailyAuthority& trusted,std::vector<FencedCounterV1::Channel>& channels) try {
     if (runtime::HotPathIoScopeV1::active() || archives.empty() || !channels.empty()) return {};
+    if (!fence_daily(archives)) return {};
+    return Session::resume_daily(archives,plan,pool,trusted,channels);
+  } catch (...) { return {}; }
+
+  // Existing sessions only. Never split one account or an existing economic
+  // group because some bindings are unresolved. The controller must attest
+  // that this is a complete partition of the affected risk and settlement
+  // books, with no cross-group claims. All evidence is immutable for the call.
+  struct DailyGroup {
+    std::span<const Session::DailyArchive> archives;
+    const Session::DailyRestart& plan;
+    Session::DailyAuthority trusted;
+  };
+  using Independent=std::function<bool(std::span<const DailyGroup>)>;
+  struct GroupRecovery {
+    std::unique_ptr<Session> owner;
+    std::vector<FencedCounterV1::Channel> channels;
+  };
+
+  // Empty means independence could not be established. Otherwise results
+  // follow group order. An empty owner stays fenced until a new independent
+  // query and grant pass recover_daily for that entire group.
+  [[nodiscard]] static std::vector<GroupRecovery> recover_independent(
+      std::span<const DailyGroup> groups,const MemoryBusinessGroupV1::Replay::BudgetPool& pool,
+      const Independent& independent) try {
+    if (runtime::HotPathIoScopeV1::active() || groups.empty()) return {};
+    bool fenced=true;
+    for (const auto& g:groups)
+      if (!fence_daily(g.archives)) fenced=false;
+    if (!fenced || !independent || !disjoint(groups) || !independent(groups)) return {};
+    // Allocate all result slots before any new channel is issued. Each
+    // resume is the ordinary atomic daily recovery with its own authority.
+    std::vector<GroupRecovery> out(groups.size());
+    for (std::size_t i=0;i<groups.size();++i) {
+      const auto& g=groups[i];
+      out[i].owner=Session::resume_daily(g.archives,g.plan,pool,g.trusted,out[i].channels);
+    }
+    return out;
+  } catch (...) { return {}; }
+
+private:
+  static bool fence_daily(std::span<const Session::DailyArchive> archives) {
+    if (archives.empty()) return false;
     bool fenced=true;
     for (const auto& a:archives) {
       if (a.receivers.empty() || a.receivers.size()!=a.prior.size()) fenced=false;
@@ -118,9 +162,52 @@ public:
         if (!venue || i>=a.prior.size() || (!venue->revoke(a.prior[i]) && !venue->cut())) fenced=false;
       }
     }
-    if (!fenced) return {};
-    return Session::resume_daily(archives,plan,pool,trusted,channels);
-  } catch (...) { return {}; }
+    return fenced;
+  }
+
+  static bool disjoint(std::span<const DailyGroup> groups) {
+    std::set<std::pair<U,U>> accounts,partitions;
+    std::set<const FencedCounterV1*> receivers;
+    std::set<Path> writers;
+    for (const auto& group:groups) {
+      const auto& grant=group.plan.grant.scope;
+      if (!grant.valid() || !partitions.emplace(grant.tenant,grant.partition).second) return false;
+      std::set<U> declared;
+      for (const auto& row:group.plan.accounts) {
+        if (!row.account || !accounts.emplace(grant.tenant,row.account).second) return false;
+        declared.insert(row.account);
+      }
+      if (declared.empty()) return false;
+      const auto outside=[&](const auto& row){return !declared.contains(row.account);};
+      if (std::ranges::any_of(group.plan.positions,outside)) return false;
+      for (const auto& a:group.archives) {
+        const auto& scope=a.config.group;
+        if (scope.tenant!=grant.tenant || scope.partition!=grant.partition ||
+            a.fresh.empty() || !writers.insert(std::filesystem::weakly_canonical(a.fresh)).second)
+          return false;
+        std::set<U> members;
+        for (const auto& p:a.config.partitions) {
+          if (p.scope.tenant_id!=grant.tenant) return false;
+          members.insert(p.scope.account_id);
+        }
+        // Missing evidence will freeze this group in resume_daily. Evidence
+        // referring to another account invalidates the partition itself.
+        if (members!=declared || std::ranges::any_of(a.tariffs,outside) ||
+            std::ranges::any_of(a.proof.positions,outside) ||
+            std::ranges::any_of(a.proof.orders,outside)) return false;
+        for (const auto& row:a.proof.accounts)
+          if (row.terms.group!=scope || outside(row.terms)) return false;
+        for (auto* end:a.receivers) {
+          if (!receivers.insert(end).second) return false;
+          const auto cut=end->cut();
+          if (!cut || cut->inspection_only || cut->scope.tenant_id!=grant.tenant ||
+              !declared.contains(cut->scope.account_id)) return false;
+        }
+      }
+    }
+    return true;
+  }
+public:
   bool blocked() const { return blocked_->load(); }
   const Measurement& reason(Cause c) const { return reasons_.at(std::size_t(c)); }
   Counts events() const {

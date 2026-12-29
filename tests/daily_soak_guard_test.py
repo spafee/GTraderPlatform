@@ -14,7 +14,7 @@ import run_daily_soak as soak
 
 class GuardTest(unittest.TestCase):
     def supervise(self, free, available, seconds, rc=0, count=200000, reopened=1,
-                  position=199999, working=1, business=None, finish=None, published=None):
+                  position=199999, working=1, business=None, finish=None, published=None, mixed=None):
         initial = dict(MemTotal=65536, MemAvailable=32000, MemFree=8192)
         current = dict(MemAvailable=available, MemFree=free)
         child = Mock(pid=123, returncode=rc)
@@ -31,6 +31,9 @@ class GuardTest(unittest.TestCase):
             if business is not None:
                 self.assertEqual(args[0], [binary, "--soak-24h"])
                 stdout.write(business.encode())
+            elif mixed is not None:
+                self.assertEqual(args[0], [binary, "--daily-mixed32-soak", Path("unused")])
+                stdout.write(mixed.encode())
             else:
                 stdout.write(f"completed=200000 pending=400000\ncount={count} reopened={reopened} position={position} working={working}\n".encode())
             stdout.flush()
@@ -49,7 +52,8 @@ class GuardTest(unittest.TestCase):
             summary = Path(root) / "summary.json"
             binary = Path(root) / "binary"
             binary.write_bytes(b"original")
-            status = soak.run(binary, None if business is not None else Path("unused"), summary)
+            status = soak.run(binary, None if business is not None else Path("unused"), summary,
+                              mixed32=mixed is not None)
             report = json.loads(summary.read_text())
             self.assertEqual(status == 0, report["state"] == "passed")
             return report
@@ -125,6 +129,208 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.supervise(3072, 8192, 86400, rc=1, business=valid)["state"], "failed")
         self.assertEqual(self.supervise(3071, 8192, 86400, business=valid)["state"], "guard_stop")
         self.assertEqual(self.supervise(3072, 8192, 86400, business="")["state"], "failed")
+
+    @staticmethod
+    def mixed_day():
+        # Generated parser input, never a wall-clock duration sample.
+        rows = ["setup_ns=1000"]
+        rows += [f"completed={i} pending={i*7//2 + (13 if i < 200000 else 0)}"
+                 for i in range(5000, 200001, 5000)]
+        rows += [
+            "workload_ns=86400000000000 full_day=1",
+            "count=700000 pending=700000 reserved=150000 position=250000",
+            "slots=500000 orders=200000 depth=32 high=32 expansions=0 failure=0 facts=700000 "
+            "peak_open=64 peak_cancel=150000 online_release=0 peak_reserved=150024 "
+            "source_in_window=200000 venue_in_window=200000 report_in_window=200000 drain_ns=0 "
+            "total_p50=500 total=1000,5250000,6000000,1339",
+            "reconciled=200000 remaining=300000 cold_reserved=0",
+            "cold_ns=1000 confirmed_residual=150000",
+            "stored=700000 post_close_pending=0 catchup_ns=2000",
+            "reopened_facts=700000 duplicate_claim_rejected=1 reopen_ns=3000",
+        ]
+        return "\n".join(rows) + "\n"
+
+    def test_mixed_day(self):
+        data = self.mixed_day()
+        report = self.supervise(3072, 8192, 86401, mixed=data)
+        self.assertEqual(report["state"], "passed")
+        self.assertEqual(report["binary_sha256"], hashlib.sha256(b"original").hexdigest())
+        self.assertEqual(report["workload"], "mixed32")
+        self.assertEqual(len(report["mixed32"]["checkpoints"]), 40)
+        self.assertEqual(report["mixed32"]["totals"]["reopened_facts"], 700000)
+        self.assertEqual(report["mixed32"]["totals"]["total"], [1000, 5250000, 6000000, 1339])
+        self.assertEqual(self.supervise(3072, 8192, 86399, mixed=data)["state"], "failed")
+        self.assertEqual(self.supervise(3072, 8192, 86401, rc=1, mixed=data)["state"], "failed")
+        self.assertEqual(self.supervise(3071, 8192, 86401, mixed=data)["state"], "guard_stop")
+        self.assertEqual(self.supervise(3072, 8192, 87119, mixed=data, finish=87120.5)["state"],
+                         "guard_stop")
+        self.assertEqual(self.supervise(3072, 8192, 86401, mixed=data[:-1])["state"], "failed")
+        future = data.replace("workload_ns=86400000000000", "workload_ns=86402000000000")
+        self.assertEqual(self.supervise(3072, 8192, 86401, mixed=future)["state"], "failed")
+
+    def test_mixed_evidence(self):
+        data = self.mixed_day()
+        for old, new in (("completed=5000 pending=17513\n", ""),
+                         ("completed=10000", "completed=5000"),
+                         ("pending=17513", "pending=17499"),
+                         ("pending=17513", "pending=700000"),
+                         ("completed=200000 pending=700000", "completed=200000 pending=700001"),
+                         ("full_day=1", "full_day=0"),
+                         ("workload_ns=86400000000000", "workload_ns=86399999999999"),
+                         ("orders=200000", "orders=200000 functional_only=1"),
+                         ("expansions=0", "expansions=1"),
+                         ("high=32", "high=33"),
+                         ("peak_open=64", "peak_open=65"),
+                         ("reconciled=200000", "reconciled=199999"),
+                         ("reserved=150000", "reserved=0"),
+                         ("position=250000", "position=249999"),
+                         ("cold_reserved=0", "cold_reserved=1"),
+                         ("failure=0", "failure=1"),
+                         ("remaining=300000", "remaining=0"),
+                         ("stored=700000", ""),
+                         ("stored=700000", "stored=699999"),
+                         ("post_close_pending=0", "post_close_pending=1"),
+                         ("reopened_facts=700000", "reopened_facts=699999"),
+                         ("duplicate_claim_rejected=1", "duplicate_claim_rejected=0"),
+                         ("orders=200000", "orders=1 orders=200000"),
+                         ("orders=200000", "orders=1\norders=200000"),
+                         ("setup_ns=1000", "receive=2 index=93 age_ns=112840417"),
+                         ("setup_ns=1000", "route=12 index=135999 age_ns=58513833 wait_ns=57813208")):
+            with self.subTest(old=old, new=new):
+                with self.assertRaises((KeyError, ValueError)):
+                    soak.mixed_metrics(data.replace(old, new, 1))
+
+    def test_mixed_checkpoint_includes_only_issued_commands_after_the_final_report(self):
+        data = self.mixed_day()
+        # A complete group of four adds six commands. The last two
+        # submissions are visible to the receiver only with their cancels.
+        for pending in (17500, 17501, 17502, 17504, 17506, 17546):
+            with self.subTest(pending=pending):
+                result = soak.mixed_metrics(data.replace("pending=17513", f"pending={pending}"))
+                self.assertEqual(result["checkpoints"][0]["pending"], pending)
+        for pending in (17503, 17505, 17547, 17548, 17564):
+            with self.subTest(pending=pending):
+                with self.assertRaises(ValueError):
+                    soak.mixed_metrics(data.replace("pending=17513", f"pending={pending}"))
+
+        # Thirteen queued commands require nine later orders plus the one
+        # whose final report triggered the checkpoint.
+        smaller = (data.replace("high=32", "high=10").replace("peak_open=64", "peak_open=20")
+                   .replace("peak_reserved=150024", "peak_reserved=150006"))
+        self.assertEqual(soak.mixed_metrics(smaller)["totals"]["high"], 10)
+        with self.assertRaises(ValueError):
+            soak.mixed_metrics(smaller.replace("high=10", "high=9").replace("peak_open=20", "peak_open=18"))
+
+    def test_mixed_rejects_impossible_risk_and_timing(self):
+        data = self.mixed_day()
+        for old, new in (("peak_open=64", "peak_open=1"),
+                         ("peak_open=64", "peak_open=62"),
+                         ("peak_reserved=150024", "peak_reserved=0"),
+                         ("peak_reserved=150024", "peak_reserved=150065"),
+                         ("source_in_window=200000", "source_in_window=200001"),
+                         ("venue_in_window=200000", "venue_in_window=199999"),
+                         ("report_in_window=200000", "report_in_window=-1"),
+                         ("drain_ns=0", "drain_ns=-1"),
+                         ("drain_ns=0", "drain_ns=1"),
+                         ("catchup_ns=2000", "catchup_ns=-1"),
+                         ("total=1000,5250000,6000000,1339", "total=1000,7000000,6000000,1339")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                soak.mixed_metrics(data.replace(old, new))
+
+    def test_mixed_allows_reports_draining_after_the_window(self):
+        data = (self.mixed_day().replace("report_in_window=200000 drain_ns=0",
+                                        "report_in_window=199999 drain_ns=100")
+                .replace("total=1000,5250000,6000000,1339", "total=1000,5250000,863750100,1340"))
+        with self.assertRaises(ValueError):
+            soak.mixed_metrics(data)
+        delayed = data.replace("workload_ns=86400000000000", "workload_ns=86400000000100")
+        self.assertEqual(soak.mixed_metrics(delayed)["totals"]["drain_ns"], 100)
+        boundary = data.replace("drain_ns=100", "drain_ns=0").replace("863750100", "863750000")
+        self.assertEqual(soak.mixed_metrics(boundary)["totals"]["report_in_window"], 199999)
+
+    def test_mixed_window_and_final_report_must_agree(self):
+        day = self.mixed_day()
+        for reports in (199999, 0):
+            bad = day.replace("report_in_window=200000", f"report_in_window={reports}")
+            self.assertEqual(self.supervise(3072, 8192, 86401, mixed=bad)["state"], "failed")
+
+        # Last two due times are 2 and 1 sparse intervals before the cutoff.
+        boundary = (day.replace("report_in_window=200000", "report_in_window=199998")
+                    .replace("total=1000,5250000,6000000,1339", "total=1000,5250000,1727500000,1341"))
+        self.assertEqual(soak.mixed_metrics(boundary)["totals"]["report_in_window"], 199998)
+        for old, new in (("1727500000,1341", "1727499999,1341"),
+                         ("1727500000,1341", "1727500000,1340"),
+                         ("source_in_window=200000 venue_in_window=200000",
+                          "source_in_window=199999 venue_in_window=199999")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                soak.mixed_metrics(boundary.replace(old, new))
+        for outside in (32, 33):
+            tail = (boundary.replace("report_in_window=199998", f"report_in_window={200000-outside}")
+                    .replace("1727500000,1341", f"{outside*863750000},{1339+outside}"))
+            if outside == 32:
+                self.assertEqual(soak.mixed_metrics(tail)["totals"]["report_in_window"], 199968)
+            else:
+                with self.assertRaises(ValueError):
+                    soak.mixed_metrics(tail)
+        drained = (day.replace("report_in_window=200000 drain_ns=0",
+                               "report_in_window=199999 drain_ns=1")
+                   .replace("86400000000000", "86400000000001")
+                   .replace("6000000,1339", "863750000,1340"))
+        with self.assertRaises(ValueError):
+            soak.mixed_metrics(drained)
+
+    def test_mixed_slow_counts_match_sorted_latency_ranks(self):
+        for slow in (1999, 2000):
+            for p99 in (999999, 1000000):
+                data = self.mixed_day().replace("1000,5250000,6000000,1339",
+                                                f"{p99},5250000,6000000,{slow}")
+                with self.subTest(p99=p99, slow=slow):
+                    if (slow == 2000) != (p99 == 1000000):
+                        with self.assertRaises(ValueError):
+                            soak.mixed_metrics(data)
+                    else:
+                        self.assertEqual(soak.mixed_metrics(data)["totals"]["total"][3], slow)
+
+    def test_mixed_fixed_pauses_and_flight_limit(self):
+        day = self.mixed_day()
+        # Even with no scheduling overhead, injected pauses delay later
+        # reports in the same burst. A slow tail adds distinct samples.
+        for old, new in (("total_p50=500", "total_p50=1001"),
+                         ("total_p50=500", ""),
+                         ("5250000", "5249999"),
+                         ("6000000,1339", "5999999,1339"),
+                         ("6000000,1339", "6000000,1338"),
+                         ("6000000,1339", "27690000001,1339"),
+                         ("1000,5250000,6000000,1339", "1000,2000,3000,0")):
+            with self.subTest(new=new):
+                report = self.supervise(3072, 8192, 86401, mixed=day.replace(old, new))
+                self.assertEqual(report["state"], "failed")
+        limit = day.replace("6000000,1339", "27690000000,1339")
+        self.assertEqual(soak.mixed_metrics(limit)["totals"]["total"][2], 27690000000)
+
+    def test_mixed_serial_phases_fit_observed_lifetime(self):
+        day = self.mixed_day()
+        # One second beyond the offer window includes all four cold phases.
+        exact = day.replace("reopen_ns=3000", "reopen_ns=999996000")
+        self.assertEqual(self.supervise(3072, 8192, 86401, mixed=exact)["state"], "passed")
+        for field in ("setup_ns=1000", "cold_ns=1000", "catchup_ns=2000", "reopen_ns=3000"):
+            name = field.split("=")[0]
+            for bad in ("", name + "=1000000000", name + "=87121000000000"):
+                with self.subTest(field=field, bad=bad):
+                    report = self.supervise(3072, 8192, 86401, mixed=day.replace(field, bad))
+                    self.assertEqual(report["state"], "failed")
+                    self.assertIn("validation_error", report)
+
+    def test_mixed_guard_partial_progress(self):
+        output = "completed=5000 pending=17513\ncompleted=10000 pending=350"
+        report = self.supervise(3071, 8192, 100, -9, mixed=output)
+        self.assertEqual(report["state"], "guard_stop")
+        self.assertEqual((report["completed"], report["pending"]), (5000, 17513))
+        diagnostic = "receive=2 index=93 age_ns=112840417\nAssertion failed\n"
+        report = self.supervise(3072, 8192, 120, -6, mixed=diagnostic)
+        self.assertEqual(report["state"], "failed")
+        self.assertIn(diagnostic, report["output"])
+        self.assertEqual(report["last_rejection"], dict(receive=2, index=93, age_ns=112840417))
 
     def test_low_free(self):
         r = self.supervise(3071, 23060, 22734, -9)
