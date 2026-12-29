@@ -114,15 +114,22 @@ def check_timing(row, enforce):
 
 def verify(log, enforce):
     remaining = EXPECTED.copy()
-    active = False
+    seen = active = False
     for line in log:
-        if re.match(r'^\d+/\d+ Test: ', line):
-            active = line.rstrip().endswith(' Test: counter_host_loss_v1')
+        line = line.strip()
+        header = re.fullmatch(r'\d+/\d+\s+Test:\s+(.+)', line)
+        if header:
+            active = header[1] == 'counter_host_loss_v1'
+            if active:
+                # Two partial executions must never constitute one complete run.
+                if seen:
+                    raise ValueError('multiple counter_host_loss_v1 test sections')
+                seen = True
         elif line.startswith('<end of output>'):
             active = False
         elif active and line.startswith('{'):
             row = parse_evidence(line)
-            print('counter_host_loss_sample', line.rstrip(), flush=True)
+            print('counter_host_loss_sample', line, flush=True)
             case = row['case']
             if (any(type(row[k]) is not int or row[k] != 0 for k in ('direction', 'trial'))
                     or case not in remaining

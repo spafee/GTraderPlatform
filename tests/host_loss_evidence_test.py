@@ -39,6 +39,27 @@ class HeartbeatLoss(unittest.TestCase):
         with patch.object(evidence, "EXPECTED", expected), redirect_stdout(io.StringIO()):
             evidence.verify(["1/1 Test: counter_host_loss_v1", json.dumps(dict(row, **changes))], True)
 
+    def test_one_ctest_section(self):
+        header = "82/233 Test: counter_host_loss_v1"
+        end = "<end of output>"
+        expected = {"no_proof": "NO_PROOF", "zero_no_proof": "NO_PROOF"}
+        common = dict(direction=0, trial=0, enforce_performance=True, result="NO_PROOF",
+                      detect_us=300_000, fault="partition", fresh=None)
+        first = json.dumps(dict(common, case="no_proof", confirmed_prefix=1))
+        second = json.dumps(dict(common, case="zero_no_proof", confirmed_prefix=0))
+        with patch.object(evidence, "EXPECTED", expected), redirect_stdout(io.StringIO()):
+            for log in ([header, first, end, header, second, end],
+                        [header, first, second, end, "  " + header, end],
+                        [header, first, second, "  " + first, end]):
+                with self.subTest(log=log), self.assertRaises(ValueError):
+                    evidence.verify(log, True)
+            # Ignore other tests' JSON. Whitespace around the actual header
+            # and records must not hide a sample or turn it into a duplicate.
+            evidence.verify(["81/233 Test: other", first, end,
+                             "82/233 Testing: counter_host_loss_v1", "  " + header + "\r\n",
+                             "Output:", "----", "  " + first, "\t" + second, end,
+                             "83/233 Test: other", second, end], True)
+
     def test_ambiguous_evidence(self):
         for raw in ('{"verified": 2, "verified": 8}',
                     '{"phase_ns": {"grant": 0, "grant": 10}}'):
