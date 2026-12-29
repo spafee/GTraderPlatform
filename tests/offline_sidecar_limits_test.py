@@ -1,6 +1,7 @@
 """Portable checks of the offline mirror evidence. No host configuration."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +70,15 @@ class MirrorLimits(unittest.TestCase):
         for mode in ("baseline", "disk", "cpu", "network"):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 probe.check(mode, self.row)
+
+    def test_target_cgroup_cannot_silently_change_affinity(self):
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(probe.os, "sched_setaffinity", create=True), \
+                patch.object(probe.os, "sched_getaffinity", create=True) as affinity:
+            member = Path(work) / "cgroup.procs"
+            affinity.side_effect = lambda _: {1} if member.exists() else {5}
+            with self.assertRaisesRegex(RuntimeError, "CPU affinity"):
+                probe.bind({5}, Path(work))
 
     def test_namespace_failure_cannot_change_host_network(self):
         with patch.object(probe.os, "stat"), \

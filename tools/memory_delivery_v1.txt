@@ -139,6 +139,7 @@ tests/fix_counter_v1_test.cpp
 tests/fix_frame_v1_test.cpp
 tests/fix_query_v1_test.cpp
 tests/grc2_owner_allocation_probe.cpp
+tests/host_loss_evidence_test.py
 tests/ibkr_counter_v1_test.cpp
 tests/ibkr_protocol_fixture_v1.hpp
 tests/in_memory_execution_dependencies.cmake
@@ -176,6 +177,7 @@ tests/simulated_epoch_fence_v1_test.cpp
 tests/simulated_receiver_lease_v1_test.cpp
 tests/system_config_v1_test.cpp
 tests/unified_counter_v1_test.cpp
+tools/check_host_loss_evidence.py
 tools/offline_partition_peer.py
 tools/offline_sidecar_limits.py
 tools/run_daily_soak.py

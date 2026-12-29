@@ -148,12 +148,7 @@ def mixed_metrics(data):
         checkpoint = CHECKPOINT.fullmatch(line)
         if checkpoint:
             completed, pending = map(int, checkpoint.groups())
-            # Every four closed orders generate fourteen facts. Up to 32
-            # outstanding orders may already have a submit and cancel queued.
-            closed = completed * 7 // 2
-            if (completed != (len(checkpoints) + 1) * 5000 or
-                    not closed <= pending <= min(closed + 64, 700000) or
-                    "workload_ns" in totals):
+            if completed != (len(checkpoints) + 1) * 5000 or "workload_ns" in totals:
                 raise ValueError("invalid mixed checkpoint")
             checkpoints.append(dict(completed=completed, pending=pending))
             continue
@@ -162,6 +157,8 @@ def mixed_metrics(data):
             if name in totals or name in ("completed", "functional_only", "route", "receive"):
                 raise ValueError("duplicate or disallowed mixed metric " + name)
             values = [int(value) for value in raw.split(",")]
+            if min(values) < 0:
+                raise ValueError("negative mixed metric " + name)
             totals[name] = values[0] if len(values) == 1 else values
     if len(checkpoints) != 40:
         raise ValueError("incomplete mixed checkpoints")
@@ -173,9 +170,31 @@ def mixed_metrics(data):
     for name, value in expected.items():
         if totals.get(name) != value:
             raise ValueError("missing or incorrect " + name)
-    if not (86400 * 10**9 <= totals["workload_ns"] <= MAX_SECONDS * 10**9 and
-            0 < totals["high"] <= 32 and 0 < totals["peak_open"] <= 2 * totals["high"]):
-        raise ValueError("mixed duration or outstanding risk mismatch")
+    # Reports are applied in pairs, in order. Only the oldest open order
+    # can have a partial fill, and the first submit always reserves two lots.
+    high, peak = totals["high"], totals["peak_open"]
+    if not (1 <= high <= totals["depth"] and max(2, 2 * high - 1) <= peak <= 2 * high and
+            totals["reserved"] <= totals["peak_reserved"] <= totals["peak_cancel"] + peak):
+        raise ValueError("mixed outstanding risk mismatch")
+
+    # Each checkpoint closes a multiple of four orders before applying the
+    # next report. At most high-1 orders remain. An offer requires all prior
+    # reports applied. Until its paired cancel is issued the hidden submit
+    # keeps the gateway queue nonempty, blocking new reports.
+    extras = {6 * (n // 4) + (0, 1, 2, 4)[n % 4] for n in range(high)}
+    for row in checkpoints:
+        closed = row["completed"] // 4 * 14
+        if row["pending"] > totals["facts"] or row["pending"] - closed not in extras:
+            raise ValueError("mixed pending facts mismatch")
+
+    # A report exactly on the deadline is outside the window with zero drain.
+    reports, drain = totals["report_in_window"], totals["drain_ns"]
+    p99, p999, maximum, slow = totals["total"]
+    if not (reports <= totals["venue_in_window"] <= totals["source_in_window"] <= totals["orders"]
+            and (not drain or reports < totals["orders"])
+            and 86400 * 10**9 + drain <= totals["workload_ns"] <= MAX_SECONDS * 10**9
+            and p99 <= p999 <= maximum <= totals["workload_ns"] and slow <= totals["orders"]):
+        raise ValueError("mixed timing mismatch")
     return dict(checkpoints=checkpoints, totals=totals)
 
 

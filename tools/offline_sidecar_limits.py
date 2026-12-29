@@ -104,13 +104,14 @@ def isolate_network():
 def bind(cpus, group=None):
     """Called before exec in a single-threaded supervisor, never in the owner."""
     os.sched_setaffinity(0, cpus)
-    if os.sched_getaffinity(0) != cpus:
-        raise RuntimeError("unexpected CPU affinity")
     if group:
         membership = group / "cgroup.procs"
         membership.write_text(str(os.getpid()))
         if str(os.getpid()) not in membership.read_text().split():
             raise RuntimeError("cgroup migration failed")
+    # Moving into the cgroup can itself restrict the requested cpuset.
+    if os.sched_getaffinity(0) != cpus:
+        raise RuntimeError("unexpected CPU affinity")
 
 
 def stop(child):

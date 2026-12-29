@@ -40,13 +40,23 @@ def verify(log, enforce):
             if case in ('partition', 'zero_partition'):
                 # The default CI relay drops one UDP probe in user space.
                 # Guest netem and physical failures have separate evidence.
-                required = dict(heartbeat_link='loopback_relay', dropped_ping=4,
-                                reconnected_pong=5, confirmed_prefix=int(case == 'partition'),
+                prefix = int(case == 'partition')
+                required = dict(fault='partition', heartbeat_link='loopback_relay',
+                                dropped_ping=4, reconnected_pong=5,
+                                confirmed_prefix=prefix, local_at_start=prefix,
+                                recovered=4 - prefix, reconstructed_from_receiver=4 - prefix,
                                 old_submit=904, old_cancel_order=903, old_cancel_request=91,
-                                stale_rejected=2, verified=8)
+                                stale_rejected=2, fresh='100000000325', new_facts=4,
+                                verified=8, late_hold=4, final_hold=0)
                 for key, expected in required.items():
-                    if row.get(key) != expected:
+                    if type(row.get(key)) is not type(expected) or row[key] != expected:
                         raise ValueError(f'inconsistent partition evidence: {case} {key}')
+                drop = row.get('drop_observed_ns')
+                detection = row['phase_ns'].get('detection')
+                if (type(drop) is not int or type(detection) is not int
+                        or not 0 < drop < 300_000_000 <= detection
+                        or row.get('detect_us') != detection // 1000):
+                    raise ValueError(f'inconsistent partition timing: {case}')
             first, ack = row['fault_to_accept_ns'], row['rto_ns']
             phases = row['phase_ns']
             if (not 0 < first <= ack or set(phases) != {

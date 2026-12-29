@@ -13,7 +13,7 @@
 | 异步补写 | 故意让交易期间的交付确认停在零。网关退役并完成核账后，独立写线程通过 MemorySidecarV1 每批最多写入 32 条。确认 70 万条均已写入且无待写 |
 | 重开 | 销毁写端和交易所有者，子进程重开数据和见证文件。逐条对照模拟柜台原始事实与交付顺序，第二次领取同一恢复凭据必须失败。此处复用已领取的模拟柜台状态，不证明整机失效后的授权安全 |
 
-默认 CTest 的 memory_generation_v1 用 64 笔覆盖补写、重开和重复领取，daily_soak_guard 检查监督器拒绝路径。GitHub 托管 Ubuntu Release 另跑日量功能回归。
+默认 CTest 的 memory_generation_v1 用 64 笔覆盖补写、重开和重复领取，daily_soak_guard 检查监督器拒绝路径。GitHub 托管 Ubuntu Release 按与混合全天监督器相同的单进程 4 GiB 地址空间上限运行日量功能回归。
 
 ```sh
 build/gtrader_memory_generation_v1_test --daily-mixed32-preview-functional config/system.conf
@@ -31,7 +31,7 @@ python3 -B tools/run_daily_soak.py --mixed32 build/gtrader_memory_generation_v1_
 
 ## 分区与复联
 
-counter_host_loss_v1 分别测有确认前缀和零前缀。默认通过本机 UDP 回环转发，丢弃第 4 次探测。接管后旧主提交和撤单均遭拒绝，接收端重开核对后旧主仍能回答第 5 次探测。保留迟到心跳拒绝、无证明拒绝、回滚、损坏、未决冻结、失去本地文件及新授权接管等检查。
+counter_host_loss_v1 分别测有确认前缀和零前缀。默认通过本机 UDP 回环转发，丢弃第 4 次探测。丢包证据须在 300 毫秒超时前单独到达，超时后补交或无法判明先后顺序的样本均拒绝。接管后旧主提交和撤单均遭拒绝，接收端重开核对后旧主仍能回答第 5 次探测。保留迟到心跳拒绝、无证明拒绝、回滚、损坏、未决冻结、失去本地文件及新授权接管等检查。
 
 独立 Linux 来宾机可用 --partition-peer 指定接受 live 参数的启动器，在来宾机中执行 `python3 -u tools/offline_partition_peer.py "$ACTOR"` 并转发标准输入输出。要求 Python 3.12、ip、tc、netem 及创建独立网络命名空间的权限。只在该空间的回环接口注入丢包，核对实际丢包计数后解除。上述两类心跳验证均不证明物理网络或机房失效。
 

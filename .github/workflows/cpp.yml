@@ -50,7 +50,9 @@ jobs:
         shell: bash
         run: |
           log="$RUNNER_TEMP/mixed-closeout.log"
-          build/gtrader_memory_generation_v1_test --daily-mixed32-preview-functional config/system.conf 2>&1 | tee "$log"
+          # Exercise the same per-process address-space limit as --mixed32.
+          (ulimit -v 4194304 && exec build/gtrader_memory_generation_v1_test \
+            --daily-mixed32-preview-functional config/system.conf) 2>&1 | tee "$log"
           grep -q '^functional_only=1 slots=500000 orders=200000 ' "$log"
           grep -q '^stored=700000 post_close_pending=0 ' "$log"
           grep -q '^reopened_facts=700000 duplicate_claim_rejected=1 ' "$log"

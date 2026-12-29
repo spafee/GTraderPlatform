@@ -354,6 +354,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME daily_soak_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_soak_guard_test.py")
+    add_test(NAME host_loss_evidence COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/host_loss_evidence_test.py")
     add_test(NAME offline_sidecar_limits COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_sidecar_limits_test.py")
     add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B

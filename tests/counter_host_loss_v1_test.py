@@ -46,6 +46,22 @@ def observe_shutdown(old, guest, evidence):
 
 
 LOSS_CASES = {"loss_corrupt", "loss", "fresh_disk", "zero_prefix", "zero_loss_no_proof"}
+HEARTBEAT_NS = 300_000_000
+
+
+def observe_probe_loss(old, standby, link, start):
+    # Use the same coordinator clock as detection. The standby starts its
+    # timer after the last PONG, so start + HEARTBEAT_NS is a conservative
+    # deadline even if a guest or the relay is descheduled.
+    send(old, "PING", 4)
+    remaining = start + HEARTBEAT_NS - time.monotonic_ns()
+    check(remaining > 0, "fourth probe sent too late to establish loss")
+    ready, _, _ = select.select([old.stdout, standby.stdout], [], [], remaining / 1e9)
+    check(ready == [old.stdout], "loss not observed before standby timeout")
+    expect(old, "DROPPED", 4, link)
+    elapsed = time.monotonic_ns() - start
+    check(0 < elapsed < HEARTBEAT_NS, "late heartbeat loss evidence")
+    return elapsed
 
 
 def verify_shutdown(monitor, evidence, start, suspect, result):
@@ -137,15 +153,14 @@ def run(old_program, new_program, broker, guest, case, enforce, *,
         send(new, *pong)
         expect(new, "PING", 4)
         if loopback or netem:
-            send(old, "PING", 4)
             link = "netem" if netem else "loopback_relay"
-            expect(old, "DROPPED", 4, link)
-            result.update(heartbeat_link=link, dropped_ping=4)
+            drop = observe_probe_loss(old, new, link, start)
+            result.update(heartbeat_link=link, dropped_ping=4, drop_observed_ns=drop)
         # Only the standby times out. Never forward diagnostic evidence to it.
         detected = receive(new)
         check(detected[0] == "SUSPECT" and int(detected[1]) >= 300, detected)
         suspect = time.monotonic_ns()
-        check(suspect - start >= 300_000_000, "premature timeout")
+        check(suspect - start >= HEARTBEAT_NS, "premature timeout")
         result.update(detect_us=(suspect - start) // 1000, confirmed_prefix=int(not no_receipt))
         send(end, "REVOKE", 5, 105)
         proof = receive(end)

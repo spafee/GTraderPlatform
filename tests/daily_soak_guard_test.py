@@ -200,6 +200,54 @@ class GuardTest(unittest.TestCase):
                 with self.assertRaises((KeyError, ValueError)):
                     soak.mixed_metrics(data.replace(old, new, 1))
 
+    def test_mixed_checkpoint_includes_only_issued_commands_after_the_final_report(self):
+        data = self.mixed_day()
+        # A complete group of four adds six commands. The last two
+        # submissions are visible to the receiver only with their cancels.
+        for pending in (17500, 17501, 17502, 17504, 17506, 17546):
+            with self.subTest(pending=pending):
+                result = soak.mixed_metrics(data.replace("pending=17513", f"pending={pending}"))
+                self.assertEqual(result["checkpoints"][0]["pending"], pending)
+        for pending in (17503, 17505, 17547, 17548, 17564):
+            with self.subTest(pending=pending):
+                with self.assertRaises(ValueError):
+                    soak.mixed_metrics(data.replace("pending=17513", f"pending={pending}"))
+
+        # Thirteen queued commands require nine later orders plus the one
+        # whose final report triggered the checkpoint.
+        smaller = (data.replace("high=32", "high=10").replace("peak_open=64", "peak_open=20")
+                   .replace("peak_reserved=150024", "peak_reserved=150006"))
+        self.assertEqual(soak.mixed_metrics(smaller)["totals"]["high"], 10)
+        with self.assertRaises(ValueError):
+            soak.mixed_metrics(smaller.replace("high=10", "high=9").replace("peak_open=20", "peak_open=18"))
+
+    def test_mixed_rejects_impossible_risk_and_timing(self):
+        data = self.mixed_day()
+        for old, new in (("peak_open=64", "peak_open=1"),
+                         ("peak_open=64", "peak_open=62"),
+                         ("peak_reserved=150024", "peak_reserved=0"),
+                         ("peak_reserved=150024", "peak_reserved=150065"),
+                         ("source_in_window=200000", "source_in_window=200001"),
+                         ("venue_in_window=200000", "venue_in_window=199999"),
+                         ("report_in_window=200000", "report_in_window=-1"),
+                         ("drain_ns=0", "drain_ns=-1"),
+                         ("drain_ns=0", "drain_ns=1"),
+                         ("catchup_ns=2000", "catchup_ns=-1"),
+                         ("total=1000,2000,3000,0", "total=1000,4000,3000,0")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                soak.mixed_metrics(data.replace(old, new))
+
+    def test_mixed_allows_reports_draining_after_the_window(self):
+        data = (self.mixed_day().replace("report_in_window=200000 drain_ns=0",
+                                        "report_in_window=199999 drain_ns=100")
+                .replace("total=1000,2000,3000,0", "total=1000,2000,863750100,1"))
+        with self.assertRaises(ValueError):
+            soak.mixed_metrics(data)
+        delayed = data.replace("workload_ns=86400000000000", "workload_ns=86400000000100")
+        self.assertEqual(soak.mixed_metrics(delayed)["totals"]["drain_ns"], 100)
+        boundary = data.replace("drain_ns=100", "drain_ns=0").replace("863750100", "863750000")
+        self.assertEqual(soak.mixed_metrics(boundary)["totals"]["report_in_window"], 199999)
+
     def test_mixed_guard_partial_progress(self):
         output = "completed=5000 pending=17513\ncompleted=10000 pending=350"
         report = self.supervise(3071, 8192, 100, -9, mixed=output)

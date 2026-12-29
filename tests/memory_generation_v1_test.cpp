@@ -1828,9 +1828,18 @@ void mixed_window(Word capacity,Word n,Feedback feedback,Word depth,Run run,Quot
   // The writer and owner are gone. Compare the reopened archive with the
   // independent simulated venue and reject its already claimed recovery cut.
   const auto before=now();
+#ifdef __linux__
+  const auto parent=::getpid();
+#endif
   const auto reader=::fork();
   assert(reader>=0);
   if (!reader) {
+#ifdef __linux__
+    // The supervisor can stop the parent during recovery. Do not retain
+    // the archive or allocate a new owner after a resource guard stop.
+    if (::prctl(PR_SET_PDEATHSIG,SIGKILL,0UL,0UL,0UL)!=0 || ::getppid()!=parent)
+      ::_exit(1);
+#endif
     ::alarm(180);
     MemorySidecarV1 store(log,scope,Mode::RecoverExisting);
     const auto saved=store.facts();
