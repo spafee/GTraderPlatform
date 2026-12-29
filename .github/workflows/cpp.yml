@@ -443,6 +443,7 @@ jobs:
           set -euo pipefail
           trace="$RUNNER_TEMP/fix-confirmation-trace"
           build/gtrader_counter_routes_load_v1 --amend-trace --application-capacity --functional-only | tee "$trace"
+          python3 -B tests/counter_amend_trace_v1_test.py --full "$trace"
           grep -qF 'fix_confirmation_samples=40000 traced=1 ' "$trace"
           grep -qF 'replay=matched enforce_performance=0' "$trace"
           grep -qE '^fix_confirmation_rank=1 .* cpu_enclosing_ns=[0-9]+ .* major=[0-9]+$' "$trace"

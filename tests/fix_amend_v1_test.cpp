@@ -164,6 +164,15 @@ void replies() {
     for (unsigned tag:{2U,433U,435U,9001U,UINT_MAX})
       assert(!decode({tag,"x"}));
   }
+  // An extension is never part of the low-tag bitmap. An otherwise
+  // valid frame still consumes its session sequence on profile rejection.
+  for (unsigned tag:{63U,64U,128U,256U,266U,272U,434U,9001U,UINT_MAX}) {
+    auto session=start();
+    assert(!session.decode_amend(b,{accepted("2",{tag,"2"}).view()}));
+    if (tag==128) continue; // disallowed session header, deactivates session
+    assert(session.expected_inbound()==3);
+    assert(session.decode_amend(b,{accepted("3").view()}));
+  }
   assert(!start().decode(b,FixProtocol::NativeOrder{accepted("2").view()}));
   assert(!start().decode(b,FixProtocol::NativeTrade{accepted("2").view()}));
   assert(!p.decode_amend(b,{accepted("5").view()}) && p.outbound().empty());

@@ -94,23 +94,29 @@ class FixProtocol final:private fix::Session {
     return Order{Id(ref),Id(sys),0,dir,Offset::Open,state,px,qty,done,
                  0,0,status.front(),exec.front(),cancellation,Id(v.get(17))};
   }
+  inline static const auto amend_tags_=[] {
+    std::bitset<fix::detail::first_group_tag> mask;
+    for (auto tag:{49,56,34,52,1,37,11,41,39,58,60,17,150,55,167,207,54,
+                  77,38,40,44,59,15,75,14,151,6}) mask.set(tag);
+    return mask;
+  }();
   // Do not accept a mix of rejection, execution, fill or query fields
   // as proof of a replacement. Extensions require a new peer profile.
-  static bool amend_fields(const View& v,Text type) {
-    // A byte per supported tag keeps the whitelist exact and avoids
-    // dispatching through a sparse switch for each execution report field.
-    static constexpr auto allowed=[] {
-      std::array<unsigned char,435> mask{};
-      for (auto tag:{8,9,35,49,56,34,52,10,1,37,11,41,39,58,60}) mask[tag]=3;
-      for (auto tag:{17,150,55,167,207,54,77,38,40,44,59,15,75,14,151,6}) mask[tag]=1;
-      for (auto tag:{434,102}) mask[tag]=2;
-      return mask;
-    }();
-    const unsigned kind=type=="8" ? 1 : type=="9" ? 2 : 0;
-    if (!kind) return false;
+  static bool amend_fields(const View& v,const fix::detail::Body& body,Text type) {
+    // Header and trailer are fixed by View. Use the existing duplicate
+    // bitmap for execution reports, without another walk over all tags.
+    if (type=="8") {
+      return body.only(amend_tags_);
+    }
+    // OrderCancelReject requires high tag 434. Check the full dictionary.
+    if (type!="9") return false;
     for (std::size_t i=0;i<v.size();++i) {
-      const auto tag=v.at(i).tag;
-      if (tag>=allowed.size() || !(allowed[tag]&kind)) return false;
+      switch (v.at(i).tag) {
+        case 8: case 9: case 35: case 49: case 56: case 34: case 52: case 10:
+        case 1: case 37: case 11: case 41: case 39: case 58: case 60:
+        case 434: case 102: break;
+        default: return false;
+      }
     }
     return true;
   }
@@ -247,9 +253,10 @@ public:
     },commit);
   }
   std::optional<AmendReport> decode_amend(const Binding& b,const NativeAmend& row) {
-    View v(row.bytes);
+    fix::detail::Body body;
+    View v(row.bytes,body);
     const Text type=v.get(35),prev=v.get(41),next=v.get(11),system=v.get(37);
-    if (!inbound(v,type) || !amend_fields(v,type) ||
+    if (!inbound(v,type) || !amend_fields(v,body,type) ||
         !reference(prev) || !reference(next) || prev==next ||
         !id(system) || v.get(1)!=b.investor.view() ||
         (v.count(60) && !fix::timestamp(v.get(60)))) return {};

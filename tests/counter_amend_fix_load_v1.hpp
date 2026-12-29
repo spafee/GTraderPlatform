@@ -33,8 +33,8 @@ public:
            v.get(59)=="0" && v.get(77)=="O";
   }
 
-  template<class Encoded>
-  static bool accept(Bridge& g,const Amend& a,U seq,U conn,U now,Encoded encoded) {
+  template<class Apply>
+  static bool accept(Bridge& g,const Amend& a,U seq,Apply apply) {
     if (!expected(a,seq)) return false;
     const auto original=Lane::reference(seq),report=Lane::reference(seq,"R");
     const Text lots=a.lots==3 ? "3" : "4";
@@ -43,12 +43,11 @@ public:
         {17,report.view()},{150,"5"},{39,"0"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},
         {54,"1"},{77,"O"},{38,lots},{40,"2"},{44,"24.75"},{59,"0"},{15,"USD"},
         {75,"20241128"},{14,"0"},{151,lots},{6,"0"}});
-    encoded();
-    return g.amend_report(conn,{f.view()},now)==AmendResult::Accepted;
+    return apply(FixProtocol::NativeAmend{f.view()})==AmendResult::Accepted;
   }
 
   static bool accept(Bridge& g,const Amend& a,U seq,U conn,U now) {
-    return accept(g,a,seq,conn,now,[]{});
+    return accept(g,a,seq,[&](const auto& raw){return g.amend_report(conn,raw,now);});
   }
 
   static bool fill(Bridge& g,const Amend& a,U seq,U conn,U now) {

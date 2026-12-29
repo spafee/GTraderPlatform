@@ -60,6 +60,12 @@ struct Lane {
 
   void reject_second_change() {
     assert(g->amend({a,703,2,3,98,Id("R2")},++now)==Result::Requested);
+    // A duplicate of the first acceptance must not consume the current
+    // pending request, its reservation or a new status slot.
+    const auto before=g->working(a);
+    const auto room=g->remaining_history();
+    assert(before && before->pending==703 && ack()==Result::Replay);
+    assert(g->working(a)==before && g->remaining_history().fix_statuses==room.fix_statuses);
     auto rejected=FixRouteFixture::inbound("9",seq(),{{1,"A"},{37,"000001"},
         {11,"R2"},{41,"R1"},{39,"1"},{434,"2"},{102,"2"}});
     assert(g->amend_report(connection,{rejected.view()},++now)==Result::Rejected);

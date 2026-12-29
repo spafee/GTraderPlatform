@@ -106,7 +106,17 @@ public:
   // No mutation on a mismatch. The caller isolates the account on Frozen.
   AmendResult notice(std::size_t n,const AmendReport& r,Order& live,U filled,bool completed,
                      offline::ExecutionLedgerV1& ledger,U& id) {
-    auto i=r.id ? requests_.find({r.id}) : aliases_.find(key(r.reference));
+    if (n>=cursors_.size()) return AmendResult::Frozen;
+    // record() binds a changed reference before publishing the pending
+    // cursor. A matching FIX report can use that exact row. A late report
+    // still needs the historical alias, even during a newer amendment.
+    const auto pending_index=cursors_[n].pending;
+    std::optional<std::size_t> i;
+    if (r.id) i=requests_.find({r.id});
+    else if (pending_index && history_[pending_index-1].command.reference==r.reference &&
+             history_[pending_index-1].previous!=r.reference)
+      i=pending_index-1;
+    else i=aliases_.find(key(r.reference));
     if (!i || history_[*i].slot!=n) return AmendResult::Frozen;
     auto& row=history_[*i];
     const auto& a=row.command;
