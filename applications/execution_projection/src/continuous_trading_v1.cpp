@@ -1008,10 +1008,11 @@ bool Session::restore_daily_book(const DailyRestart& plan) {
     }
     book_=std::move(book);
   } else if (plan.initial_scope!=live_.front().permit.scope) return false;
+  if (plan.edits.empty() && !plan.prior_edits.empty()) return false;
   if (!plan.edits.empty()) {
     Revision revision;
     if (!capture_revision(revision) ||
-        !prepare_history(revision,book_->revision(),plan.history,plan.edits) ||
+        !prepare_history(revision,book_->revision(),plan.history,plan.edits,plan.prior_edits) ||
         !publish_revision(revision)) return false;
   }
   for (const auto& batch:plan.revisions) {
@@ -1396,19 +1397,21 @@ bool Session::capture_revision(Revision& r,const Retirement* pending) const {
 
 bool Session::prepare_history(Revision& r,U expected,
     std::span<const RollingAccountsV1::HistoryDay> days,
-    std::span<const execution::ExecutionCorrectionV2> edits) try {
-  return prepare_history_stream(r,expected,days.size(),[days](U i){return &days[i];},edits);
+    std::span<const execution::ExecutionCorrectionV2> edits,
+    std::span<const execution::ExecutionCorrectionV2> prior) try {
+  return prepare_history_stream(r,expected,days.size(),[days](U i){return &days[i];},edits,prior);
 } catch (...) { return false; }
 
 bool Session::prepare_history_stream(Revision& r,U expected,U count,const DayLoader& source,
-    std::span<const execution::ExecutionCorrectionV2> edits) try {
+    std::span<const execution::ExecutionCorrectionV2> edits,
+    std::span<const execution::ExecutionCorrectionV2> prior) try {
   if (!source || runtime::HotPathIoScopeV1::active() || !r.prior_ || r.attempted_) return false;
   r.attempted_=true;
   const RollingAccountsV1::HistoryDay* last=nullptr;
   auto candidate=r.prior_->corrected_stream(expected,count,[&](U i) {
     last=source(i);
     return last;
-  },edits);
+  },edits,prior);
   if (!candidate || !last) return false;
   for (const auto& terms:last->terms) {
     const auto key=terms.tariff.key();

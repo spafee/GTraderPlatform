@@ -225,6 +225,8 @@ public:
     // implicit opt-in. An unresolved amendment must not be approved.
     std::span<const WorkingOrder> working{};
     DailyTimings* timings{};
+    // Complete ordered evidence for previously corrected historical lines.
+    std::span<const execution::ExecutionCorrectionV2> prior_edits{};
   };
   // Independent controller authority for the exact ordered cuts, approvals,
   // receipts, corrections and new grant. An archive alone conveys no rights.
@@ -281,10 +283,12 @@ public:
       std::span<const RollingAccountsV1::RevisionDay>);
   [[nodiscard]] static bool prepare_history(Revision&,U expected,
       std::span<const RollingAccountsV1::HistoryDay>,
-      std::span<const execution::ExecutionCorrectionV2>);
+      std::span<const execution::ExecutionCorrectionV2>,
+      std::span<const execution::ExecutionCorrectionV2> prior={});
   using DayLoader=RollingAccountsV1::DayLoader;
   [[nodiscard]] static bool prepare_history_stream(Revision&,U expected,U days,
-      const DayLoader&,std::span<const execution::ExecutionCorrectionV2>);
+      const DayLoader&,std::span<const execution::ExecutionCorrectionV2>,
+      std::span<const execution::ExecutionCorrectionV2> prior={});
   [[nodiscard]] bool publish_revision(Revision&,Retirement* =nullptr);
   // Synchronous convenience for offline, non-serving callers only.
   [[nodiscard]] bool retire(const MemorySettlementDeliveryV1&,U final_through,
