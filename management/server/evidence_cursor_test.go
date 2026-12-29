@@ -30,7 +30,9 @@ func TestUnpairedCorrections(t *testing.T) {
 	r["sequence"], r["source_sequence"], r["correction"], r["execution"] = "6", "3", "3", "777"
 	r["internal_note"], r["receipt"], r["cut"] = "private-marker", "confirmed", "20"
 	if _, err = tx.Exec(ctx, `INSERT INTO manager_v2_events VALUES
-    ('sim1',5,'2026-12-24','','correction',$1),('sim1',6,'2026-12-24','','correction',$2),
+    ('sim1',2,'2026-12-24','11','fill','{"kind":"fill","day":"20261224","generation":"7","book":"301","instrument":"100","order":"949","event":"2","sequence":"2","lots":"2","side":"buy","price_ticks":"100","account":"11","venue":"7","venue_session":"107","execution":"777"}'),
+    ('sim1',3,'2026-12-24','12','fill','{"kind":"fill","day":"20261224","generation":"7","book":"301","instrument":"100","order":"949","event":"3","sequence":"3","lots":"2","side":"buy","price_ticks":"100","account":"12","venue":"7","venue_session":"107","execution":"777"}'),
+    ('sim1',5,'2026-12-24','','correction',$1),('sim1',6,'2026-12-24','11','correction',$2),
     ('other',6,'2026-12-24','','correction',$2)`, correctionObservation("replace"), r); err != nil {
 		t.Fatal(err)
 	}

@@ -258,6 +258,11 @@ func TestExecutionPair(t *testing.T) {
 		{"before-original", `UPDATE manager_v2_events SET seq=2,body=body||'{"sequence":"2"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
 		{"no-room-after-fill", terminal + `UPDATE manager_v2_events SET seq=4,body=body||'{"sequence":"4"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
 		{"chain", chain, "matched,independent,matched,matched"},
+		{"prior-producer", chain + `UPDATE manager_v2_events SET body=body||'{"producer":"1017"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-epoch", chain + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-out-of-order", chain + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"3"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"source-gap", chain + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"10"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"source_sequence":"10"}' WHERE line=4`, "matched,independent,matched,matched"},
 		{"third", third, "matched,independent,matched,matched"},
 		{"prior-conflicting-source", third + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"1"}' WHERE seq=5`, "matched,independent,matched,duplicate"},
 		{"prior-conflicting-id", third + `UPDATE manager_v2_events SET body=body||'{"correction":"1"}' WHERE seq=5`, "matched,independent,matched,duplicate"},
