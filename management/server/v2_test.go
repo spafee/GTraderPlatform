@@ -120,19 +120,20 @@ func correctionObservation(change string) observation {
 func TestCorrectionScope(t *testing.T) {
 	for _, change := range []string{"replace", "reverse"} {
 		for _, tc := range []struct {
-			name, day, generation, book, account string
-			issues                               int
+			name, day, generation, book, revision, account string
+			issues                                         int
 		}{
-			{"late", "20261224", "7", "301", "11", 0},
-			{"wrong-day", "20261225", "7", "301", "", 1},
-			{"wrong-generation", "20261224", "8", "301", "", 1},
-			{"wrong-book", "20261224", "7", "300", "", 1},
+			{"late", "20261224", "7", "301", "1", "11", 0},
+			{"wrong-day", "20261225", "7", "301", "1", "", 1},
+			{"wrong-generation", "20261224", "8", "301", "1", "", 1},
+			{"wrong-book", "20261224", "7", "300", "1", "", 1},
+			{"skipped-revision", "20261224", "7", "301", "2", "", 1},
 		} {
 			t.Run(change+"/"+tc.name, func(t *testing.T) {
 				// Order 949 belongs to yesterday's segment. Its correction arrives
 				// after the first order of the new day, as in an overlapping run.
 				r := correctionObservation(change)
-				r["day"], r["generation"], r["book"] = tc.day, tc.generation, tc.book
+				r["day"], r["generation"], r["book"], r["revision"] = tc.day, tc.generation, tc.book, tc.revision
 				w := eventWindow{Cut: 6, Issues: map[string]int{}, Rows: []observation{
 					{"kind": "binding", "sequence": "1", "account": "11", "book": "301", "venue": "7", "instrument": "100"},
 					{"kind": "submit", "sequence": "2", "day": "20261224", "generation": "7", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "949"},
@@ -166,7 +167,8 @@ func TestCorrectionProofScope(t *testing.T) {
 		f := observation{"kind": "effective", "term": "1", "cut": "207", "day": "20261224", "generation": "7",
 			"account": "11", "instrument": "100", "order": "949", "venue": "7", "session": "107", "execution": "15",
 			"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
-			"prior": "0", "change_revision": "1", "lots": "0", "receipt": "unknown"}
+			"prior": "0", "change_revision": "1", "lots": "0", "receipt": "unknown",
+			"original": "2", "original_ticks": "100", "side": "buy"}
 		if change == "replace" {
 			f["lots"], f["ticks"] = "2", "99"
 		}
@@ -223,6 +225,64 @@ func TestCorrectionProofScope(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Totals alone cannot detect an equal-quantity substitution or a fork of
+// the same correction. Check the first import before any prior snapshot exists.
+func TestExecutionPair(t *testing.T) {
+	ctx, db := t.Context(), testDB(t)
+	for _, tc := range []struct{ name, mutate, want string }{
+		{"original", "", "matched,independent,matched,matched"},
+		{"sell", `UPDATE manager_v2_events SET body=body||'{"side":"sell"}' WHERE seq=1`, "mismatch,independent,matched,matched"},
+		{"corrected-side", `UPDATE manager_v2_events SET body=body||'{"side":"sell"}' WHERE seq=3`, "matched,independent,mismatch,matched"},
+		{"substitution", `UPDATE checked SET body=(SELECT body FROM checked WHERE line=4) WHERE line=2`, "missing,duplicate,duplicate,duplicate"},
+		{"missing-original", `UPDATE checked SET body=body-'original' WHERE line=4`, "matched,independent,matched,missing"},
+		{"wrong-original", `UPDATE checked SET body=body||'{"original":"199","original_ticks":"777"}' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"uncorrected-price", `UPDATE checked SET body=body||'{"ticks":"77"}' WHERE line=2`, "matched,mismatch,matched,matched"},
+		{"no-id", `UPDATE checked SET body=body-'correction' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"no-terminal", `UPDATE checked SET body=(body-ARRAY['correction','prior','change_revision','producer','epoch','source_sequence'])||'{"ticks":"100"}' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"fork", `INSERT INTO manager_v2_events SELECT run,6,day,account,kind,body||'{"correction":"3","source_sequence":"3"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,duplicate"},
+		{"skipped-revision", `UPDATE manager_v2_events SET body=body||'{"revision":"2"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"change_revision":"2"}' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"stale-terminal", `INSERT INTO manager_v2_events SELECT run,6,day,account,kind,body||'{"correction":"3","source_sequence":"3","prior":"1","revision":"2"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,mismatch"},
+		{"chain", `UPDATE manager_v2_events SET body=body||'{"prior":"1","revision":"2"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"prior":"1","change_revision":"2"}' WHERE line=4;
+          INSERT INTO manager_v2_events SELECT run,4,day,account,kind,body||'{"correction":"1","source_sequence":"1","prior":"0","revision":"1"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,matched"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			_, err = tx.Exec(ctx, `CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP;
+ INSERT INTO checked SELECT i,'{"kind":"fill","term":"1","cut":"207","day":"20261224","generation":"7","account":"11","book":"301","instrument":"100","venue":"7","session":"107","lots":"2","ticks":"100","receipt":"unknown"}'::jsonb
+   || jsonb_build_object('order',(943+2*i)::text,'event',i::text,'execution',(12+i)::text) FROM generate_series(1,3,2) i;
+ INSERT INTO manager_v2_events SELECT 'a',line,'2026-12-24','11','fill',body||'{"venue_session":"107","side":"buy","price_ticks":"100"}' FROM checked;
+ INSERT INTO checked SELECT line+1,(body-'book')||'{"kind":"effective","side":"buy","original":"2","original_ticks":"100"}'
+   || CASE WHEN line=3 THEN '{"ticks":"99","correction":"2","prior":"0","change_revision":"1","producer":"1015","epoch":"43","source_sequence":"2"}'::jsonb ELSE '{}' END FROM checked;`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO manager_v2_events VALUES('a',5,'2026-12-24','11','correction',$1)`, correctionObservation("replace")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mutate != "" {
+				if _, err = tx.Exec(ctx, tc.mutate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, sql := range []string{matchOrdersSQL, matchCorrectionsSQL} {
+				if _, err = tx.Exec(ctx, sql, "a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got string
+			if err = tx.QueryRow(ctx, `SELECT string_agg(comparison,',' ORDER BY line) FROM manager_v2_proofs WHERE run='a' AND body->>'receipt'='unknown'`).Scan(&got); err != nil || got != tc.want {
+				t.Fatalf("got %q want %q err=%v", got, tc.want, err)
+			}
+		})
 	}
 }
 
