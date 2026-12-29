@@ -18,6 +18,7 @@ struct LogicalCpu {
 struct CpuPlan {
   int owner=-1,publisher=-1;
   std::vector<int> workers;
+  bool sibling_feed{};
 };
 // Input is the inherited affinity in ascending CPU order. If the owner
 // has a whole physical core available, keep its SMT siblings off storage.
@@ -40,18 +41,21 @@ inline CpuPlan plan_placement(const std::vector<LogicalCpu>& allowed,
     // background CPUs. The independent polling feed must not sleep on a
     // saturated writer queue. Use the otherwise idle owner sibling only.
     for (const auto& cpu:allowed)
-      if (cpu.id!=owner.id && owner.sibling(cpu)) plan.publisher=cpu.id;
+      if (cpu.id!=owner.id && owner.sibling(cpu)) {
+        plan.publisher=cpu.id;
+        plan.sibling_feed=true;
+      }
   }
   return plan;
 }
 
-// Preserve the inherited mask. In the capacity run only, keep the busy
+// Preserve the inherited mask. When enabled, keep the busy
 // polling order loop off the CPUs used by asynchronous workers. This is
 // user-space affinity within the runner, not resource isolation.
 class Placement final {
+  bool changed_{},sibling_feed_{};
 #if defined(__linux__)
   cpu_set_t inherited_{},owner_{},producer_{},workers_{};
-  bool changed_{};
   static void apply(const cpu_set_t& cpus) {
     if (sched_setaffinity(0,sizeof(cpus),&cpus)) throw std::runtime_error("thread placement");
   }
@@ -74,9 +78,10 @@ public:
     if (plan.publisher>=0) CPU_SET(plan.publisher,&producer_);
     for (int cpu:plan.workers) CPU_SET(cpu,&workers_);
     changed_=sched_setaffinity(0,sizeof(workers_),&workers_)==0;
-    std::printf("allowed_cpus=%d placement=%d dedicated_feed=%d owner_cpu=%d publisher_cpu=%d worker_cpus=%d\n",
+    sibling_feed_=changed_ && plan.sibling_feed;
+    std::printf("allowed_cpus=%d placement=%d dedicated_feed=%d owner_cpu=%d publisher_cpu=%d worker_cpus=%d sibling_feed=%d\n",
                 CPU_COUNT(&inherited_),int(changed_),int(changed_ && CPU_COUNT(&producer_)),
-                plan.owner,plan.publisher,CPU_COUNT(&workers_));
+                plan.owner,plan.publisher,CPU_COUNT(&workers_),int(sibling_feed_));
 #else
     (void)enabled;
     (void)writer_cpus;
@@ -84,7 +89,8 @@ public:
   }
   Placement(const Placement&)=delete;
   Placement& operator=(const Placement&)=delete;
-  // Set the inherited mask immediately before creating the feed thread.
+  bool applied() const noexcept { return changed_; }
+  bool sibling_feed() const noexcept { return sibling_feed_; }
   bool dedicated_feed() const noexcept {
 #if defined(__linux__)
     return changed_ && CPU_COUNT(&producer_);
@@ -92,6 +98,7 @@ public:
     return false;
 #endif
   }
+  // Set the inherited mask immediately before creating the feed thread.
   void producer() const {
 #if defined(__linux__)
     if (changed_ && CPU_COUNT(&producer_))

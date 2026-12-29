@@ -3,6 +3,9 @@
 #include "supervisor_v1.hpp"
 
 #include "placement_v1.hpp"
+#include <algorithm>
+#include <span>
+#include <vector>
 
 #if defined(__linux__)
 #include <sys/resource.h>
@@ -61,11 +64,52 @@ static_assert(latency_pass(10000,50000,100000) && !latency_pass(10001,10001,1000
 // Compare complete BC samples and empty clock gaps with identical boundaries.
 // The four categories distinguish a late start from a millisecond crossing.
 struct CorePhase {
+  static constexpr U threshold=10000;
   static constexpr U window(U b) { return b%1000000/50000; }
   static constexpr U bucket(U b,U c) {
     return 2*(window(b)==19)+(b/1000000!=c/1000000);
   }
-  static constexpr bool over(U b,U c) { return c-b>10000; }
+  static constexpr bool over(U b,U c) { return c-b>threshold; }
+};
+
+// Analyze all slow start times after the run. Each event gets at most one
+// hit per lag, even if several earlier events fall within +/-20 us.
+struct CoreCadence {
+  U n{},lag5{},lag10{},lag15{},fixed{},drifted{};
+  explicit CoreCadence(std::span<const U> starts):n(starts.size()) {
+    require(std::is_sorted(starts.begin(),starts.end()),"nonmonotonic cadence");
+    constexpr U width=20000;
+    const auto matches=[&](U lag) {
+      U hits=0,prev=0;
+      for (U i=0;i<n;++i) {
+        while (prev<i && starts[i]-starts[prev]>lag+width) ++prev;
+        hits+=prev<i && starts[i]-starts[prev]>=lag-width;
+      }
+      return hits;
+    };
+    lag5=matches(5000000);
+    lag10=matches(10000000);
+    lag15=matches(15000000);
+    // Densest closed 20 us arc, including windows spanning phase zero.
+    // Compare two fixed hypotheses without fitting the period to the run.
+    std::vector<U> phase(n);
+    const auto fold=[&](U period) {
+      for (U i=0;i<n;++i) phase[i]=starts[i]%period;
+      std::sort(phase.begin(),phase.end());
+      U best=0,end=0;
+      for (U i=0;i<n;++i) {
+        while (end<i+n && (end<n ? phase[end] : phase[end-n]+period)<=phase[i]+width) ++end;
+        best=std::max(best,end-i);
+      }
+      return best;
+    };
+    fixed=fold(10000000);
+    drifted=fold(10000225);
+  }
+  void print(const char* kind) const {
+    std::cout<<"core_cadence="<<kind<<" n="<<n<<" lag5="<<lag5<<" lag10="<<lag10
+             <<" lag15="<<lag15<<" fold_10000000="<<fixed<<" fold_10000225="<<drifted<<'\n';
+  }
 };
 
 class QuoteFeed {
@@ -89,16 +133,21 @@ public:
       }
     }
   }
-  void publish(U us,bool dedicated=false) {
+  void publish(U us,bool dedicated=false,bool sibling=false) {
     // A dedicated short-period publisher can poll its own clock without
     // 4000 timer wakeups/s. Shared CPUs and long waits retain the sleep.
-    thread_.start([this,us,dedicated](const std::atomic<bool>& stop){
+    thread_.start([this,us,dedicated,sibling](const std::atomic<bool>& stop){
       const auto start=Clock::now();
       start_=U(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count());
       for (U i=0;i<ticks_.size() && !stop;++i) {
         if (us) {
           const auto target=start+std::chrono::microseconds(i*us);
           if (us>=150 && (!dedicated || us>250)) std::this_thread::sleep_until(target-100us);
+          // On an SMT sibling leave execution bandwidth to the owner.
+          // Poll normally near the unchanged absolute release deadline.
+          if (dedicated && sibling && us==250)
+            while (Clock::now()<target-10us)
+              for (int spin=0;spin<8;++spin) relax_cpu();
           while (Clock::now()<target) relax_cpu();
         }
         samples_[i].a=elapsed_ns();
@@ -151,14 +200,19 @@ public:
     // Diagnose periodic interference offline. The gate above always
     // uses every sample, including timeouts and boundary transitions.
     std::array<U,20> total{},slow{};
+    U late_count=0;
     for (const auto& m:samples_) {
       const auto bin=CorePhase::window(m.b);
       ++total[bin];
-      slow[bin]+=CorePhase::over(m.b,m.c);
+      if (CorePhase::over(m.b,m.c)) {
+        ++slow[bin];
+        if (per_binding) distribution[late_count++]=m.b;
+      }
     }
     std::cout<<"application_core_over_10us_by_phase_50us=";
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<slow[i]<<"/"<<total[i];
     std::cout<<'\n';
+    if (per_binding) CoreCadence(std::span<const U>(distribution).first(late_count)).print("bc");
     // The first slow indices help distinguish periodic stalls from binding
     // or index-dependent work. All samples above still determine the gate.
     U shown=0;

@@ -11,13 +11,17 @@ int main() {
   // Simulate the four logical processors of the hosted Linux build.
   // Reintroducing the owner's sibling into the writer pool must fail.
   auto p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}});
+  assert(!p.sibling_feed);
   assert(p.owner==3 && p.publisher==1 && p.workers==std::vector<int>{0});
   // Business and native audit writers must both be schedulable during rollover.
   p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}},2);
+  assert(p.sibling_feed);
   assert(p.owner==3 && p.publisher==2 && p.workers==std::vector<int>({0,1}));
   p=plan_placement({{0,0,0},{1,0,1},{2,0,0},{3,0,1}},2);
+  assert(p.sibling_feed);
   assert(p.owner==3 && p.publisher==1 && p.workers==std::vector<int>({0,2}));
   p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1},{4,0,2},{5,0,2}},2);
+  assert(!p.sibling_feed);
   assert(p.owner==5 && p.publisher==3 && p.workers==std::vector<int>({0,1,2}));
   p=plan_placement({{1,0,0},{3,0,1},{5,1,0},{7,1,1}});
   assert(p.owner==7 && p.publisher==5 && p.workers==std::vector<int>({1,3}));
@@ -26,6 +30,7 @@ int main() {
   p=plan_placement({{4,0,0},{5,0,0}});
   assert(p.owner==5 && p.publisher==-1 && p.workers==std::vector<int>{4});
   p=plan_placement({{2,-1,-1},{5,-1,-1},{8,-1,-1},{12,-1,-1}});
+  assert(!p.sibling_feed);
   assert(p.owner==12 && p.publisher==8 && p.workers==std::vector<int>({2,5}));
   assert(plan_placement({{3,1,1}}).owner==-1 && plan_placement({}).owner==-1);
 #if defined(__linux__)

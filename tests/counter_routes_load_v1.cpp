@@ -145,6 +145,13 @@ using Lane=std::variant<Channel<api::IbkrFixture>,Channel<api::CqgFixture>,Chann
 #endif
                         >;
 
+// Both paced paths construct the private FIX W frame inside B-C. Hint
+// only its existing storage while idle, without reading a future quote.
+void warm_snapshot(Lane& lane) noexcept {
+  if (auto* fix=std::get_if<Channel<api::FixRouteFixture>>(&lane))
+    fix->fixture.input.warm_encode();
+}
+
 struct Workload {
   std::array<Lane,route_count> lanes{Channel<api::IbkrFixture>{},Channel<api::CqgFixture>{},
                                     Channel<api::FixRouteFixture>{},
@@ -251,6 +258,7 @@ struct Workload {
       const auto k=i%route_count;
       if (!feed.arrived(i)) {
         group.warm_next(k);
+        warm_snapshot(lanes[k]);
         while (!feed.arrived(i)) relax_cpu();
       }
       {
@@ -465,26 +473,30 @@ struct Workload {
 
 int main(int argc,char** argv) try {
   const bool long_run=argc==2 && std::string_view(argv[1])=="--joint-retention";
+  const bool inherited=argc==3 && std::string_view(argv[2])=="--inherit-cpus";
+  const bool burst_trace=(argc==2 || inherited) && std::string_view(argv[1])=="--joint-retention-trace";
   const bool joint=argc>=2 && std::string_view(argv[1])=="--joint";
   const bool retention=argc==2 && std::string_view(argv[1])=="--retention";
   const bool trace=argc>=2 && std::string_view(argv[1])=="--amend-trace";
   const bool amendments=trace || (argc>=2 && std::string_view(argv[1])=="--amend");
   const bool mixed_trace=argc>=2 && std::string_view(argv[1])=="--mixed-trace";
   const bool mixed=mixed_trace || (argc>=2 && std::string_view(argv[1])=="--mixed");
-  if (amendments || mixed || retention || joint || long_run) { --argc; ++argv; }
+  if (burst_trace) argc=1;
+  else if (amendments || mixed || retention || joint || long_run) { --argc; ++argv; }
   const bool full=argc>=2 && std::string_view(argv[1])=="--application-capacity";
   require(!(trace || mixed_trace) || !full || (argc==3 && std::string_view(argv[2])=="--functional-only"),
           "tracing is diagnostic only");
   const char* gate=std::getenv("GTRADER_ENFORCE_PERFORMANCE");
   const bool enforce=full && argc==2 && (!amendments || (gate && std::string_view(gate)=="1"));
   require(argc==1 || (full && argc==2) || (full && argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "usage: gtrader_counter_routes_load_v1 [--amend|--amend-trace|--mixed|--mixed-trace|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]]");
+          "usage: gtrader_counter_routes_load_v1 [--amend|--amend-trace|--mixed|--mixed-trace|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]] or --joint-retention-trace [--inherit-cpus]");
   char tmp[]="/tmp/counter-routes-XXXXXX";
   require(mkdtemp(tmp)!=nullptr,"temporary directory");
   struct Cleanup {
     Path path;
     ~Cleanup() { std::error_code error; std::filesystem::remove_all(path,error); }
   } cleanup{tmp};
+  if (burst_trace) return MixedLoad(false,64,true).run<true>(cleanup.path,false,false,inherited) ? 0 : 1;
   if (long_run) return MixedLoad(false,64,true).run(cleanup.path,false,false) ? 0 : 1;
   if (joint) return MixedLoad(full,10,true).run(cleanup.path,full,enforce) ? 0 : 1;
   if (retention) return MixedLoad(false,64).run(cleanup.path,false,false) ? 0 : 1;
