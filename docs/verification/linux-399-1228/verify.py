@@ -1,12 +1,11 @@
 """Validate every placement, including blocked cases, independently of runner status."""
 import collections
 import itertools
-import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from check_host_loss_evidence import EXPECTED, check_recovery
+from check_host_loss_evidence import EXPECTED, check_recovery, parse_evidence
 
 
 def verify_dual(path):
@@ -15,7 +14,7 @@ def verify_dual(path):
     numbers = {"old", "standby", "receiver", "prefix", "both_off_ns", "detected_ns", "blocked_ns"}
     times = []
     for line in path.read_text().splitlines():
-        r = json.loads(line)
+        r = parse_evidence(line)
         key = ((r["old"], r["standby"], r["receiver"]), r["prefix"])
         if (r.keys() != numbers | {"result", "fresh"} or any(type(r[k]) is not int for k in numbers)
                 or r["result"] != "BLOCKED" or r["fresh"] is not None
@@ -39,7 +38,7 @@ def verify(path, rounds, legacy=False):
     outcomes = collections.Counter()
     times = []
     for line in path.read_text().splitlines():
-        row = json.loads(line)
+        row = parse_evidence(line)
         case, result = row["case"], row["result"]
         key = (row["old"], row["standby"], row["receiver"], row["trial"], case)
         if any(type(n) is not int for n in key[:-1]):
@@ -63,6 +62,10 @@ def verify(path, rounds, legacy=False):
                 if tag != wanted or type(at) is not int or at < previous:
                     raise ValueError(key)
                 previous = at
+            # The coordinator starts the timer before PING 4 and stops it
+            # after SUSPECT. Subtracting truncated timestamps can add 1 us.
+            if events[-1][1] - events[-2][1] > row["detect_us"] + 1:
+                raise ValueError(key)
         if result == "ACK":
             times.append(row["fault_to_accept_ns"])
     if pending:

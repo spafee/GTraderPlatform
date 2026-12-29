@@ -1,17 +1,16 @@
 """Recheck the 2026-12-29 mirror and heartbeat evidence without starting a guest."""
 import itertools
-import json
 from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2] / "tools"))
-from check_host_loss_evidence import check_recovery
+from check_host_loss_evidence import check_recovery, parse_evidence
 from offline_sidecar_limits import MODES, ORDERS, check, fields
 
 
 def load(name):
-    return [json.loads(line) for line in (HERE / name).read_text().splitlines()]
+    return [parse_evidence(line) for line in (HERE / name).read_text().splitlines()]
 
 
 def verify():

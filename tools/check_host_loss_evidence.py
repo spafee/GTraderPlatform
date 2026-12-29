@@ -17,6 +17,17 @@ EXPECTED = {
 }
 
 
+def parse_evidence(line):
+    """Reject conflicting fields before JSON decoding can discard any value."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate evidence field")
+        return result
+
+    return json.loads(line, object_pairs_hook=unique)
+
+
 def check_recovery(row, *, enforce, heartbeat, kill_fault='kill'):
     """Check one expected outcome. The caller fixes the transport, never the sample."""
     case, result = row['case'], row['result']
@@ -110,7 +121,7 @@ def verify(log, enforce):
         elif line.startswith('<end of output>'):
             active = False
         elif active and line.startswith('{'):
-            row = json.loads(line)
+            row = parse_evidence(line)
             print('counter_host_loss_sample', line.rstrip(), flush=True)
             case = row['case']
             if (any(type(row[k]) is not int or row[k] != 0 for k in ('direction', 'trial'))

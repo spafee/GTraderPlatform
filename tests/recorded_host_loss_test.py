@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 EARLY = ROOT / "docs/verification/linux-399-1228"
@@ -50,6 +50,30 @@ class RecordedTakeovers(unittest.TestCase):
             lines[i] = json.dumps(dict(json.loads(lines[i]), **change))
             with self.subTest(case=case, change=change), self.assertRaises(ValueError):
                 matrix.verify(self.recording(lines), 3)
+
+    def test_observation_within_detection(self):
+        lines = (LATE / "late-matrix.jsonl").read_text().splitlines()
+        row = json.loads(lines[0])
+        events = row["observed_us"]
+        # Both event timestamps and the detection duration truncate to us.
+        events[-1][1] = events[-2][1] + row["detect_us"] + 1
+        lines[0] = json.dumps(row)
+        with redirect_stdout(io.StringIO()):
+            matrix.verify(self.recording(lines), 3)
+        events[-1][1] += 1
+        lines[0] = json.dumps(row)
+        with self.assertRaises(ValueError):
+            matrix.verify(self.recording(lines), 3)
+
+    def test_duplicate_archive_fields(self):
+        for name, check, field in (("late-dual.jsonl", matrix.verify_dual, "blocked_ns"),
+                                   ("late-matrix.jsonl", lambda p: matrix.verify(p, 3), "grant_us"),
+                                   ("netem.jsonl", verify_limits.load, "verified")):
+            lines = (LATE / name).read_text().splitlines()
+            lines[0] = '{"' + field + '": 0, ' + lines[0][1:]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "duplicate"):
+                with patch.object(Path, "read_text", return_value="\n".join(lines)):
+                    check(LATE / name)
 
     def test_dual_exit(self):
         lines = (LATE / "late-dual.jsonl").read_text().splitlines()

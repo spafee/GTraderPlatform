@@ -39,6 +39,12 @@ class HeartbeatLoss(unittest.TestCase):
         with patch.object(evidence, "EXPECTED", expected), redirect_stdout(io.StringIO()):
             evidence.verify(["1/1 Test: counter_host_loss_v1", json.dumps(dict(row, **changes))], True)
 
+    def test_ambiguous_evidence(self):
+        for raw in ('{"verified": 2, "verified": 8}',
+                    '{"phase_ns": {"grant": 0, "grant": 10}}'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "duplicate"):
+                evidence.verify(["1/1 Test: counter_host_loss_v1", raw], True)
+
     def verify(self, case, **changes):
         confirmed = int(not case.startswith("zero_"))
         row = dict(direction=0, trial=0, enforce_performance=True, case=case, result="ACK",
