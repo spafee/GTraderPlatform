@@ -1,4 +1,6 @@
 #include <ThostFtdcTraderApiEx.h>
+#include <ThostFtdcTraderReplay.h>
+#include <optional>
 #include "internal/offline_trader_v1.hpp"
 
 #include <algorithm>
@@ -55,12 +57,13 @@ CThostFtdcRspInfoField info(Error error) {
   return out;
 }
 
-class Api final : public CThostFtdcTraderApi, private TraderSpi {
+class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, private TraderSpi {
 #include "ctp_methods.inc"
   std::mutex mutex;
   std::condition_variable changed;
   std::deque<std::function<void()>> jobs;
   std::thread worker;
+  bool replayOnly{};
   bool started{}, stop{}, finished{}, connected{}, partial{}, releaseOnExit{};
   int joining{};
   std::recursive_mutex callbacks;
@@ -95,9 +98,14 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     if constexpr (requires { value.AuthCode; }) std::memset(value.AuthCode, 0, sizeof value.AuthCode);
     return enqueue([this, value, id]() mutable { handle(value, id); });
   }
-  int enqueue(std::function<void()> job) {
+  template<class T> static std::optional<T> snapshot(const T* value) {
+    return value ? std::optional<T>(*value) : std::nullopt;
+  }
+#include "ctp_replay.inc"
+  int enqueue(std::function<void()> job, bool replayEvent = false) {
     std::lock_guard lock(mutex);
     if (!started || stop || !connected || finished) return -1;
+    if (replayOnly != replayEvent) return -4;
     if (jobs.size() >= 128) return -2;
     jobs.emplace_back(std::move(job));
     changed.notify_all();
@@ -113,7 +121,7 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     });
   }
   void run() {
-    engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, maxOrderLots);
+    if (!replayOnly) engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, maxOrderLots);
     orders.reserve(256);
     trades.reserve(4096);
     {
@@ -258,6 +266,7 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     spi->OnRspUserLogin(err.ErrorID ? nullptr : &out, &err, id, true);
     if (!err.ErrorID) {
       publishContract();
+      emitNotices();
       publishBalances();
     }
   }
@@ -419,13 +428,14 @@ public:
     if (started) return;
     const Text url = address ? address : "";
     partial = url == "sim://partial";
-    connected = partial || url == "sim://offline";
+    replayOnly = url == "sim://replay";
+    connected = partial || replayOnly || url == "sim://offline";
   }
   void GetFrontInfo(CThostFtdcFrontInfoField* out) override {
     if (!out) return;
     std::lock_guard lock(mutex);
     *out = {};
-    if (connected) put(out->FrontAddr, partial ? "sim://partial" : "sim://offline");
+    if (connected) put(out->FrontAddr, replayOnly ? "sim://replay" : partial ? "sim://partial" : "sim://offline");
   }
   void RegisterNameServer(char*) override { RegisterFront(nullptr); }
   void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
@@ -502,6 +512,8 @@ public:
   REQUEST(QryUserSession, QryUserSession)
 #endif
 #include "ctp_parked.inc"
+#include "ctp_notices.inc"
+#include "ctp_empty_queries.inc"
 #undef REQUEST
 };
 } // namespace

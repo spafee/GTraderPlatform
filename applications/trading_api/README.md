@@ -10,8 +10,8 @@
 build="$HOME/Library/Caches/GTraderPlatform/trading-api/client"
 cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
   -DGTRADER_TRADER_API_INCLUDE="$SDK"
-cmake --build "$build" --target thosttraderapi_se ctp_client_example gtrader_trading_api_test ctp_query_test ctp_portfolio_test ctp_parked_test ctp_negative_test
-ctest --test-dir "$build" -R '^(ctp_(client_example|query|portfolio|parked|negative)|gtrader_trading_api)$' --output-on-failure
+cmake --build "$build" --target thosttraderapi_se ctp_client_example gtrader_trading_api_test ctp_query_test ctp_portfolio_test ctp_parked_test ctp_negative_test ctp_notice_test ctp_empty_queries_test ctp_replay_test
+ctest --test-dir "$build" -R '^(ctp_(client_example|query|portfolio|parked|negative|notice|empty_queries|replay)|gtrader_trading_api)$' --output-on-failure
 "$build/applications/trading_api/ctp_client_example"
 ```
 
@@ -53,7 +53,39 @@ struct Client : CThostFtdcTraderSpiEx {
 
 ## 接口覆盖与错误处理
 
-构建产物 `applications/trading_api/ctp_interfaces.md` 按目标头文件列出每个请求的输入、应答、输出和实现状态。6.7.10 有 117 个请求，其中 28 个处理离线业务。6.7.13 有 125 个请求，其中 29 个处理离线业务，增量为用户会话查询。其余请求分别有 89 和 96 个，通过对应的 OnRsp 回调返回空行、非零 ErrorID、原始请求编号和末包标志。验证码、短信和 OTP 登录请求共用 OnRspUserLogin。仅声明的原版主动回报不会凭空产生。
+每版开发包的 `ctp_interfaces.md` 逐项列出请求、输入结构、对应应答、输出结构、业务状态和回放入口。SDK 声明与业务支持分开计数。
+
+| SDK | 全部 Req | 离线处理 | 仅空记录查询 | 异步不可用 | 原版 SPI | 可回放回调 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6.7.10 | 117 | 30 | 13 | 74 | 163 | 161 |
+| 6.7.13 | 125 | 31 | 13 | 81 | 178 | 176 |
+
+离线处理包含报撤单、结算确认、账户及参考数据、预埋单和通知等，6.7.13 多一项用户会话查询。13 项空集合查询只覆盖本模拟账户没有记录的类别，包括组合腿、行权和转账流水。通过登录、作用域和筛选校验后返回空末包，不授予对应操作能力。参见[空记录测试](empty_queries_test.cpp)。其余请求通过各自的 OnRsp 返回空行、非零 ErrorID、原请求编号和末包标志。验证码、短信和 OTP 登录共用 OnRspUserLogin。系统公告与交易通知通过公共流和私有流分别推送，支持 ReqQryNotice 和 ReqQryTradingNotice 查询，见[订阅测试](notice_test.cpp)。
+
+### 枚举和版本
+
+业务代码直接使用原版 `ThostFtdcUserApiDataType.h`。买卖为字符 `'0'` 和 `'1'`，开仓为 `'0'`，限价为 `'2'`。不要把字符型常量转换成同值整数。每版的 `ctp_values.tsv` 记录 THOST_FTDC 常量及 THOST_TERT 订阅枚举。构建从相应头文件生成断言，对多字符字面量只核对原始拼写。6.7.10 有 1,328 个宏和 4 个订阅值，6.7.13 有 1,348 个宏和 5 个订阅值。两版共有值一致。枚举存在不意味着该业务在模拟前置可用。
+
+### 只读回放
+
+用独立 API 实例注册 `sim://replay`，配合**同一版本**的 `ThostFtdcTraderReplay.h`。该实例不创建交易引擎，拒绝普通 Req 请求。正常模拟实例也拒绝回放注入。使用合成数据，切勿输入真实凭据和客户信息。回放只验证客户如何接收消息，不代表柜台、资金或风控已接受事实。
+
+```cpp
+#include <ThostFtdcTraderReplay.h>
+
+// api 已经 RegisterSpi、RegisterFront("sim://replay") 并 Init。
+auto* replay = dynamic_cast<CThostFtdcTraderReplay*>(api);
+CThostFtdcTradeField fill{};
+fill.Direction = THOST_FTDC_D_Buy;
+fill.OffsetFlag = THOST_FTDC_OF_Open;
+fill.Price = 100;
+fill.Volume = 1;
+int result = replay ? replay->ReplayRtnTrade(&fill) : -4;
+```
+
+回放复制入参，在同一工作线程按入队顺序调用对应 SPI。返回 0 表示入队，-2 表示队列满，-4 表示实例类型不匹配。可用 ReplayRsp、ReplayRtn、ReplayErrRtn 系列以及 ReplayHeartBeatWarning。两种连接回调由前置生命周期触发。参见[回放测试](replay_test.cpp)。
+
+### 常用查询
 
 | 查询入口 | 应答 | 数据来源 |
 | --- | --- | --- |
@@ -90,7 +122,7 @@ struct Client : CThostFtdcTraderSpiEx {
 
 ## 最小联调流程
 
-1. 通过 `CreateFtdcTraderApi()` 创建实例，使用 `RegisterSpi` 注册对象。用 `RegisterFront` 选择 `sim://offline`（挂单）或 `sim://partial`（每笔受理后按限价成交一手）。其他地址触发 `OnFrontDisconnected`，不会发起网络请求。版本串为 `GTrader Offline Trader v1`。
+1. 通过 `CreateFtdcTraderApi()` 创建实例，使用 `RegisterSpi` 注册对象。交易模式用 `RegisterFront` 选择 `sim://offline`（挂单）或 `sim://partial`（每笔受理后按限价成交一手）。除专用回放地址外，其他地址触发 `OnFrontDisconnected`，不会发起网络请求。版本串为 `GTrader Offline Trader v1`。
 2. 在 `Init()` 前订阅 `THOST_TERT_QUICK`。新实例没有历史私有流，RESTART 从空会话开始。RESUME 和指定序号恢复不可用。流目录、生产模式参数、公共流订阅、FENS 不授予交易权限。
 3. 在 `OnFrontConnected` 中可先 `ReqAuthenticate`，再 `ReqUserLogin`。仅校验合成身份 `BrokerID=9999`、`UserID=InvestorID=10`，不校验口令或授权码。不要传入真实凭据。交易日固定为 20261229。可调用 `ReqSettlementInfoConfirm` 验证消息流程，无真实结算效力。
 4. `ReqQryInstrument` 返回模拟合约 TEST99，交易所 SIM，最小变动价位和合约乘数均为 1。报单使用 1 至 12 位正十进制 OrderRef，保留前导零，按数值去重。首版只接受投机、立即、当日有效、任意数量成交的限价开仓，买卖均支持。限价为 1 至 10 亿的整数，账户预占上限 100 手。
@@ -98,7 +130,7 @@ struct Client : CThostFtdcTraderSpiEx {
 6. `ReqQryOrder`、`ReqQryTrade`、`ReqQryInvestorPosition` 返回内存明细，空结果回调空指针且 bIsLast 为真。持仓按多空分列，只包含当前实例的开仓成交。资金查询与主动推送共用相同快照。时间范围过滤、投资单元和历史查询不支持。
 7. `ReqUserLogout` 不清空内存账簿。同实例重登后主动查询，勿重发在途委托。结束前停止提交、注销 SPI，调用一次 `Release()`。正常连接的 `Join()` 会等待线程退出。SPI 指针需保持有效至注销完成，回调参数只在本次回调有效。Qt 客户端复制字段后以排队连接交给 UI 线程。
 
-请求返回 0 仅表示入队。-1 表示空参数或前置不可用，-2 表示队列已满，-4 仅用于没有对应应答的四个系统信息注册与提交方法。同步失败没有应答。异步错误使用本地 9000 段错误码，非厂商错误码。回调在单一工作线程串行执行，可从回调继续提交。禁止阻塞等待同一线程的下一次回调。
+请求返回 0 仅表示入队。-1 表示空参数或前置不可用，-2 表示队列已满，-4 在交易模拟模式中用于没有对应应答的四个系统信息注册与提交方法。同步失败没有应答。异步错误使用本地 9000 段错误码，非厂商错误码。回调在单一工作线程串行执行，可从回调继续提交。禁止阻塞等待同一线程的下一次回调。
 
 ## 适用范围
 
