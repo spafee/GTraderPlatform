@@ -1,6 +1,6 @@
 #pragma once
 // Included only by the offline five-counter driver. Probe timestamps are
-// collected in --mixed-trace, never in the enforced specialization.
+// collected only in independent mixed and joint-retention diagnostics.
 struct MixedTrace:ThreadTrace {
   U frame{},reserved{};
 };
@@ -15,7 +15,7 @@ void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
   std::vector<U> order(n);
   U warmed{},slow{},slow_warm{},spikes{},crossed{};
 #if defined(__linux__)
-  U switched{},faults{},slow_switch{},slow_fault{};
+  U switched{},faults{},slow_switch{},slow_fault{},spike_switch{},spike_fault{};
 #endif
   for (U i=0;i<n;++i) {
     order[i]=i;
@@ -38,6 +38,8 @@ void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
     faults+=fault;
     slow_switch+=late && interrupted;
     slow_fault+=late && fault;
+    spike_switch+=bc(i)>100000 && interrupted;
+    spike_fault+=bc(i)>100000 && fault;
 #endif
   }
   // Descending with deterministic ties. Match the existing ascending
@@ -56,7 +58,8 @@ void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
            <<" warm="<<warmed<<" ready="<<n-warmed<<" slow_warm="<<slow_warm;
 #if defined(__linux__)
   if (!traces.empty()) std::cout<<" with_switch="<<switched<<" with_fault="<<faults
-                               <<" slow_switch="<<slow_switch<<" slow_fault="<<slow_fault;
+                               <<" slow_switch="<<slow_switch<<" slow_fault="<<slow_fault
+                               <<" spike_switch="<<spike_switch<<" spike_fault="<<spike_fault;
 #endif
   std::cout<<'\n';
   for (U rank=0;rank<limit;++rank) {
@@ -66,6 +69,7 @@ void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
              <<" routes="<<route_count<<" segment="<<index/per_segment+1<<" seq="<<i+1
              <<" warm="<<U(warm[index])<<" ab_ns="<<m.b-m.a<<" bc_ns="<<bc(i)
              <<" cd_ns="<<m.d-m.c<<" ad_ns="<<m.d-m.a<<" b_phase_ns="<<m.b%1000000
+             <<" b_phase_10ms_ns="<<m.b%10000000
              <<" cross_ms="<<(m.b/1000000!=m.c/1000000);
     if (index) std::cout<<" prev_bc_ns="<<samples[index-1].c-samples[index-1].b;
     if (index+1<samples.size()) std::cout<<" next_ab_ns="<<samples[index+1].b-samples[index+1].a;

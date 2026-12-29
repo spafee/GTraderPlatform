@@ -543,13 +543,16 @@ struct MixedLoad {
   }
 
   template<bool trace=false>
-  bool run(const Path& path,bool full,bool enforce) {
+  bool run(const Path& path,bool full,bool enforce,bool inherit_cpus=false) {
     require(!trace || !enforce,"mixed tracing is diagnostic only");
+    const bool burst=joint && !full && segments==64;
+    require(!inherit_cpus || (trace && burst),"inherited CPUs only for burst diagnostics");
     std::vector<MixedTrace> probes(trace ? samples.size()/route_count : 0);
     std::vector<unsigned char> warm(samples.size());
     // Keep execution and native journal writers runnable concurrently.
     // A dedicated polling publisher must not wait for either writer.
-    Placement placement(full,2);
+    Placement placement(full || (burst && !inherit_cpus),2);
+    if (burst) std::cout<<"burst_placement="<<!inherit_cpus<<" applied="<<placement.applied()<<'\n';
     // A joint run may still be verifying the oldest generation when the
     // next successor must be staged. Reserve one additional bounded slot;
     // never wait for storage on the trading path.
@@ -696,7 +699,7 @@ struct MixedLoad {
       }
       if (term==1) {
         placement.producer();
-        feed.publish(full?scene.interval_us:0,placement.dedicated_feed());
+        feed.publish(full?scene.interval_us:0,placement.dedicated_feed(),placement.sibling_feed());
       }
       placement.enter();
       if (switching) peak_switch=std::max(peak_switch,elapsed_ns()-switching);

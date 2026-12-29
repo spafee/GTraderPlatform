@@ -4,12 +4,12 @@ import subprocess
 import sys
 
 
-def check(output, traced, full=False):
+def check(output, traced, full=False, burst=False):
     rows = [dict(field.split("=", 1) for field in line.split())
             for line in output.splitlines() if line.startswith("fix_mixed_")]
     summary, = [r for r in rows if "fix_mixed_samples" in r]
     assert int(summary["traced"]) == traced
-    n = 40000 if full else 160
+    n = 32768 if burst else 40000 if full else 160
     assert int(summary["fix_mixed_samples"]) == n
     assert int(summary["warm"]) + int(summary["ready"]) == n
     slow = int(summary["over_10us"])
@@ -19,11 +19,20 @@ def check(output, traced, full=False):
     if traced and sys.platform.startswith("linux"):
         for kind in ("fault", "switch"):
             assert 0 <= int(summary["slow_" + kind]) <= min(slow, int(summary["with_" + kind]))
+            assert 0 <= int(summary["spike_" + kind]) <= min(int(summary["over_100us"]),
+                                                              int(summary["slow_" + kind]))
     ranks = [r for r in rows if "fix_mixed_rank" in r]
     assert len(ranks) == len({r["index"] for r in ranks}) == 10
     assert ranks[0]["bc_ns"] == summary["max_ns"]
     assert ranks[n - 1 - n * 9999 // 10000]["bc_ns"] == summary["p9999_ns"]
-    if full:
+    if burst:
+        # Even a zero-interval producer may be descheduled before publishing.
+        assert "mixed_active_sampled=1280" in output
+        assert "mixed_protocols=5 orders=163840 slots=1300 segments=64 confirmed=63 retained=1" in output
+        assert "native_replay=matched" in output and "joint_recovery_orders=163840 full_state=matched" in output
+        assert "post_recovery_orders=192 fresh_routes=3 held_lots=8 duplicate_fills=128 state=matched" in output
+        assert "enforce_performance=1" not in output
+    elif full:
         binding, = [dict(field.split("=", 1) for field in line.split())
                     for line in output.splitlines() if line.startswith("binding_tail=2 stage=BC ")]
         for key in ("p99_ns", "p999_ns", "p9999_ns", "max_ns"):
@@ -43,9 +52,11 @@ def check(output, traced, full=False):
     for i, row in enumerate(ranks):
         assert int(row["fix_mixed_rank"]) == i + 1
         index, route, routes = (int(row[k]) for k in ("index", "route", "routes"))
-        assert 0 <= index < n * routes and route == 2 and (routes == 5 if full else routes in (4, 5))
+        assert 0 <= index < n * routes and route == 2 and (routes == 5 if full or burst else routes in (4, 5))
         assert index % routes == route and index // routes == int(row["seq"]) - 1
-        assert int(row["segment"]) == index // (n // 10 * routes) + 1
+        assert int(row["segment"]) == index // (n // (64 if burst else 10) * routes) + 1
+        assert int(row["b_phase_10ms_ns"]) % 1000000 == int(row["b_phase_ns"])
+        assert 0 <= int(row["b_phase_10ms_ns"]) < 10000000
         assert int(row["ad_ns"]) == sum(int(row[k]) for k in ("ab_ns", "bc_ns", "cd_ns"))
         assert int(row["cross_ms"]) == (int(row["b_phase_ns"]) + int(row["bc_ns"]) >= 1000000)
         assert ("reserve_ns" in row) == traced
@@ -57,6 +68,17 @@ def check(output, traced, full=False):
                 if traced:
                     assert int(row[key]) >= 0
 
+
+if sys.argv[1] == "--burst":
+    for name, traced, requested in (("long-results", False, 1), ("shared", True, 0), ("isolated", True, 1)):
+        output = (Path(sys.argv[2]) / name).read_text()
+        check(output, traced, burst=True)
+        placement, = [dict(x.split("=", 1) for x in line.split()) for line in output.splitlines()
+                      if line.startswith("burst_placement=")]
+        assert int(placement["burst_placement"]) == requested
+        assert 0 <= int(placement["applied"]) <= requested
+        assert (placement["applied"] == "1") == (" placement=1 " in output)
+    sys.exit(0)
 
 if sys.argv[1] == "--full":
     for log in ("mixed-1", "mixed-2", "mixed-results", "joint-results", "fix-mixed-trace"):
@@ -70,3 +92,8 @@ for mode in ("--mixed", "--mixed-trace"):
 denied = subprocess.run([sys.argv[1], "--mixed-trace", "--application-capacity"],
                         capture_output=True, text=True)
 assert denied.returncode and "diagnostic only" in denied.stderr
+
+for args in (["--joint-retention-trace", "--application-capacity"],
+             ["--joint-retention", "--inherit-cpus"], ["--mixed", "--inherit-cpus"]):
+    result = subprocess.run([sys.argv[1], *args], capture_output=True, text=True)
+    assert result.returncode and "usage:" in result.stderr

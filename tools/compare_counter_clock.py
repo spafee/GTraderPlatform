@@ -61,6 +61,21 @@ def verify_windows(text, bins, expected):
         raise ValueError("phase counts disagree with the full sample")
 
 
+def verify_cadence(lines, kind, over):
+    row = single(lines, "core_cadence")
+    lags = ("lag5", "lag10", "lag15")
+    folds = ("fold_10000000", "fold_10000225")
+    if (row.pop("core_cadence") != kind or set(row) != {"n", *lags, *folds}
+            or any(not (v.isascii() and v.isdecimal()) for v in row.values())):
+        raise ValueError(f"invalid {kind} cadence fields")
+    # The first event has no predecessor. A nonempty phase window can
+    # always cover at least one event. Neither statistic is a latency gate.
+    if (int(row["n"]) != over
+            or any(int(row[k]) > max(0, over - 1) for k in lags)
+            or any(not int(over > 0) <= int(row[k]) <= over for k in folds)):
+        raise ValueError(f"{kind} cadence disagrees with the slow sample")
+
+
 def baseline(lines):
     clock = single(lines, "idle_clock_ns")
     if int(clock["idle_clock_ns"]) < 5_000_000_000 or int(clock["n"]) <= 0:
@@ -68,6 +83,7 @@ def baseline(lines):
     bins = histogram(single(lines, "idle_core_phase")["idle_core_phase"], 4)
     key = "idle_core_over_10us_by_phase_50us"
     verify_windows(single(lines, key)[key], bins, (int(clock["over_budget"]), int(clock["n"])))
+    verify_cadence(lines, "idle", int(clock["over_budget"]))
     return owner(lines), bins
 
 
@@ -98,6 +114,7 @@ def compare(lines, bindings, control):
     key = "application_core_over_10us_by_phase_50us"
     verify_windows(single(lines, key)[key], [totals(group) for group in zip(*routes.values())],
                    (int(stage["over_budget"]), int(stage["n"])))
+    verify_cadence(lines, "bc", int(stage["over_budget"]))
     for k, bins in sorted(routes.items()):
         # Four pairs of raw fractions. An empty bin (0/0) is not a zero rate.
         pairs = ",".join(f"{a}/{b}:{c}/{d}" for (a, b), (c, d) in zip(bins, idle))
