@@ -293,10 +293,19 @@ func TestExecutionPair(t *testing.T) {
           UPDATE manager_v2_events SET body=body||'{"source_sequence":"1"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
 		{"shared-source-no-slot", shared, "matched,matched,matched,mismatch"},
 		{"shared-source-double-use", competing, "matched,mismatch,matched,mismatch"},
+		{"shared-source-oversized-claim", competing + `
+          UPDATE manager_v2_events SET seq=7,body=body||'{"sequence":"7","prior":"2","revision":"3"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"prior":"2","change_revision":"3"}' WHERE line=4;`, "matched,mismatch,matched,mismatch"},
 		{"shared-source-exact-room", enough, "matched,matched,matched,matched"},
 		{"shared-source-other-epoch", competing + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=6;
           UPDATE checked SET body=body||'{"epoch":"44"}' WHERE line=4;`, "matched,matched,matched,matched"},
 		{"shared-observation-double-use", enough + `UPDATE manager_v2_events SET seq=2 WHERE seq=1;`, "matched,mismatch,matched,mismatch"},
+		{"shared-observation-oversized-claim", enough + `
+          UPDATE manager_v2_events SET seq=2 WHERE seq=1;
+          UPDATE manager_v2_events SET body=body||'{"source_sequence":"5","prior":"2","revision":"3"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"source_sequence":"5","prior":"2","change_revision":"3"}' WHERE line=4;`, "matched,mismatch,matched,mismatch"},
+		{"empty-observation-window", enough + `
+          INSERT INTO manager_v2_events VALUES ('a',4,'2026-12-24','11','refusal','{"kind":"refusal","reason":"quote","sequence":"4"}');`, "matched,matched,matched,mismatch"},
 		{"shared-source-after-prior", bounded, "matched,mismatch,matched,mismatch"},
 		{"shared-source-after-prior-room", bounded + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"15"}' WHERE seq=9;
           UPDATE checked SET body=body||'{"source_sequence":"15"}' WHERE line=4;`, "matched,matched,matched,matched"},
