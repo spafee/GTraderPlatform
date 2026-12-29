@@ -618,7 +618,10 @@ std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar
 
 void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   const auto& s=d.s;
-  Placement placement(s.interval_us && feed.rows.size()>=200000);
+  // Keep two background CPUs for the live journal and the retiring
+  // pair. With two SMT cores this shares the owner core with the feed,
+  // never with archive, verification or destructor work.
+  Placement placement(s.interval_us && feed.rows.size()>=200000,2);
   History history(d,calendar);
   Expected expected(s.accounts);
   std::vector<Expected::Day> reports(days);
@@ -632,6 +635,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   History::First first;
   Controller::Closing closing;
   std::future<void> cleanup;
+  U cleanup_started{},cleanup_max{},cleaned{},preparing_since{};
   std::future<Successor> next;
   Controller::FenceOnError revoke_before_join{d};
   guard->check(true);
@@ -657,6 +661,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         if (hold || !ready(closing)) return;
         auto ticket=closing.get();
         require(owner->publish_retirement(*ticket),"rolling publication");
+        cleanup_started=elapsed_ns();
         cleanup=std::async(std::launch::async,[&placement,ticket=std::move(ticket)]() mutable {
           placement.leave();
           ticket.reset();
@@ -669,8 +674,13 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         const auto state=owner->monitor(0,1).value();
         require(state.free_segments==2 && state.state.live_segments==1 && !state.draining,
                 "rolling slot leak");
+        cleanup_max=std::max(cleanup_max,elapsed_ns()-cleanup_started);
+        ++cleaned;
       }
-      if (!tail && !next.valid()) next=prepare_next(d,calendar,placement,mode);
+      if (!tail && !next.valid()) {
+        preparing_since=elapsed_ns();
+        next=prepare_next(d,calendar,placement,mode);
+      }
     };
     feed.trade(d,*owner,*guard,service);
     const auto before=elapsed_ns();
@@ -689,6 +699,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       if (closing.valid() || cleanup.valid() || !next.valid() || !ready(next)) {
         std::cerr<<"rolling_boundary term="<<term<<" closing="<<closing.valid()
                  <<" cleanup="<<cleanup.valid()<<" prepared="<<next.valid()
+                 <<" cleanup_age_ns="<<(cleanup.valid() ? elapsed_ns()-cleanup_started : 0)
+                 <<" cleanup_max_ns="<<cleanup_max
+                 <<" preparation_age_ns="<<(next.valid() ? elapsed_ns()-preparing_since : 0)
                  <<" pending_rows="<<after.pending_business<<" archive_backlog="<<after.backlog
                  <<" queue_peak="<<feed.backlog<<" prior_close_max_ns="<<(closing.valid() ? 0 : history.close_max)
                  <<" standby="<<guard->supervisor.switches()<<std::endl;
@@ -735,7 +748,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   placement.leave();
   feed.thread.join();
   if (mode!=Mode::Fixture) for (const auto& day:reports) day.print();
-  require(peak_live==3,"missing three-slot overlap");
+  require(peak_live==3 && cleaned==days,"missing three-slot overlap or cleanup");
   d.s.day=calendar.dates[days-1];
   d.s.next_day=calendar.dates[days];
   d.funds=balances(d.c,d.s);
@@ -775,6 +788,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
            <<" first_wait_max_ns="<<history.first_wait_max<<" second_cut_max_ns="<<history.second_max
            <<" delivery_max_ns="<<history.delivery_max<<" ledger_max_ns="<<history.ledger_max
            <<" close_max_ns="<<history.close_max
+           <<" cleanups="<<cleaned<<" cleanup_max_ns="<<cleanup_max
            <<" recovery_ns="<<recovery<<" peak_rss_bytes="<<rss<<" files_bytes="<<bytes
            <<" standby_switches="<<switches<<" archive_backlog_peak="<<archive_backlog<<" recovered=1 frozen=0";
   feed.report();

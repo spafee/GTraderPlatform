@@ -61,7 +61,12 @@ def rolling(root, capacity):
     options = dict(rounds=rounds, depth=32, mixed=0, budget_mib=8192,
                    order_slots=500000) if capacity else {}
     cmd = command(root, days, test=None if capacity else "fixture", **options)
-    output = subprocess.check_output(cmd, text=True, timeout=480).splitlines()
+    # Keep CPU placement and partial progress on a failed boundary as well.
+    result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, timeout=480)
+    if result.returncode:
+        print(result.stdout, flush=True)
+        result.check_returncode()
+    output = result.stdout.splitlines()
     if output[0].startswith("allowed_cpus="):
         print(output.pop(0), flush=True)
     current, balance = date(2024, 11, 28), 10**15
@@ -88,6 +93,7 @@ def rolling(root, capacity):
     assert result["settled"] == 8 * rounds * 100 and result["orders"] == 8 * rounds * 101
     assert result["recovery_ns"] > 0 and result["peak_rss_bytes"] and result["files_bytes"]
     assert result["samples"] == result["orders"] and result["active_samples"] <= result["orders"]
+    assert result["cleanups"] == days and result["cleanup_max_ns"] > 0
     assert result["prepare_max_ns"] >= result["prepare_p99_ns"] > 0
     assert result["rotations"] == 100 and result["rotation_max_ns"] >= result["rotation_p99_ns"] > 0
     assert result["boundaries"] == result["rotations"]
