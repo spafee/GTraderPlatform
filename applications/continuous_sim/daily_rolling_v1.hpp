@@ -43,7 +43,7 @@ struct Calendar {
 };
 
 // One independent publisher, one absolute schedule. No restart of the clock
-// after a rollover or while the owner is waiting for a free segment.
+// after a rollover. Only small, explicit replay fixtures can wait for slots.
 struct Feed {
   struct alignas(64) Sample {
     Quote quote;
@@ -250,7 +250,15 @@ struct Feed {
 struct Expected {
   std::vector<I> balances;
   explicit Expected(U accounts):balances(accounts,I(capital)) {}
-  void check(const Controller& d,const S& owner,const Calendar& calendar,U index) {
+  struct Day {
+    U day;
+    I fees,mtm,balance;
+    void print() const {
+      std::cout<<"rolling_day day="<<day<<" fees="<<fees
+               <<" mtm="<<mtm<<" receipts=2 balance_first="<<balance<<std::endl;
+    }
+  };
+  Day check(const Controller& d,const S& owner,const Calendar& calendar,U index) {
     const auto& s=d.s;
     const auto& book=owner.settled();
     const U per=s.strategies*s.rounds*d.lots();
@@ -287,8 +295,7 @@ struct Expected {
       total_fee+=fee;
       total_pnl+=pnl;
     }
-    std::cout<<"rolling_day day="<<calendar.dates[index]<<" fees="<<total_fee
-             <<" mtm="<<total_pnl<<" receipts=2 balance_first="<<balances.front()<<std::endl;
+    return {calendar.dates[index],total_fee,total_pnl,balances.front()};
   }
 };
 
@@ -596,9 +603,12 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed;
 };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
-                                    const Placement& placement) {
-  return std::async(std::launch::async,[&calendar,&placement,root=d.root,s=d.s,prior=d.c,
+                                    const Placement& placement,Mode mode) {
+  // An unstarted job gives the fault test a deterministic missed barrier.
+  const auto policy=mode==Mode::HoldNext ? std::launch::deferred : std::launch::async;
+  return std::async(policy,[&calendar,&placement,root=d.root,s=d.s,prior=d.c,
       term=d.term+1,barrier=d.clock_at(d.s.count())] {
     placement.leave();
     const auto before=elapsed_ns(),day=calendar.venue(term);
@@ -611,11 +621,12 @@ std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar
   });
 }
 
-void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
+void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   const auto& s=d.s;
   Placement placement(s.interval_us && feed.rows.size()>=200000);
   History history(d,calendar);
   Expected expected(s.accounts);
+  std::vector<Expected::Day> reports(days);
   d.limits.max_open_layers=2*s.accounts*s.contracts;
   d.limits.history_days=days;
   d.rates=calendar.rates(s,0);
@@ -635,6 +646,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   placement.enter();
   for (U term=1;term<=2*days+1;++term) {
     const bool tail=term==2*days+1,retiring=closing.valid();
+    // Let the first two fixture segments finish, then withhold publication
+    // of the closed pair until the three-slot boundary is reached.
+    const bool hold=mode==Mode::HoldClose && retiring && !tail;
     guard->check(true);
     const auto m=owner->monitor(0,1).value();
     peak_live=std::max(peak_live,m.state.live_segments);
@@ -645,7 +659,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
     auto service=[&] {
       require(!history.failed.load(),"rolling first cut failed");
       if (closing.valid()) {
-        if (!ready(closing)) return;
+        if (hold || !ready(closing)) return;
         auto ticket=closing.get();
         require(owner->publish_retirement(*ticket),"rolling publication");
         cleanup=std::async(std::launch::async,[&placement,ticket=std::move(ticket)]() mutable {
@@ -661,7 +675,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
         require(state.free_segments==2 && state.state.live_segments==1 && !state.draining,
                 "rolling slot leak");
       }
-      if (!tail && !next.valid()) next=prepare_next(d,calendar,placement);
+      if (!tail && !next.valid()) next=prepare_next(d,calendar,placement,mode);
     };
     feed.trade(d,*owner,*guard,service);
     const auto before=elapsed_ns();
@@ -669,18 +683,34 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
     require(!after.failed_writers && !after.state.denials && !after.state.active,
             "rolling order reconciliation");
     archive_backlog=std::max(archive_backlog,after.backlog);
-    while (closing.valid() || cleanup.valid()) {
-      if (closing.valid()) (void)closing.wait_for(2ms);
-      else (void)cleanup.wait_for(2ms);
-      guard->check();
-      service();
+    // trade() has drained outstanding reports and revoked this window.
+    // Never queue the next segment behind settlement, writer cleanup or
+    // preparation. Joining a cold worker during teardown grants no rights.
+    const bool fixture=mode==Mode::Fixture || (mode==Mode::HoldClose && !retiring);
+    if (!tail && !fixture) {
+      require(!closing.valid() && !cleanup.valid(),"rolling segment credits exhausted");
+      require(next.valid() && ready(next),"rolling successor missed barrier");
+    } else {
+      // Final drain has no next order. Small functional fixtures also
+      // exercise replay with just one order in a segment and no pacing.
+      while (closing.valid() || cleanup.valid()) {
+        if (closing.valid()) (void)closing.wait_for(2ms);
+        else (void)cleanup.wait_for(2ms);
+        guard->check();
+        service();
+      }
+      while (!tail && !ready(next)) {
+        (void)next.wait_for(2ms);
+        guard->check();
+      }
     }
-    if (retiring) expected.check(d,*owner,calendar,(term-3)/2);
+    if (retiring) {
+      const U day=(term-3)/2;
+      reports[day]=expected.check(d,*owner,calendar,day);
+      // The missing-receipt fixture uses this signal for fault injection.
+      if (mode==Mode::Fixture) reports[day].print();
+    }
     if (tail) break;
-    while (!ready(next)) {
-      (void)next.wait_for(2ms);
-      guard->check();
-    }
     auto successor=next.get();
     feed.preparation.push_back(successor.elapsed);
     require(owner->arm(*successor.prepared,successor.rates) &&
@@ -699,6 +729,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   }
   placement.leave();
   feed.thread.join();
+  if (mode!=Mode::Fixture) for (const auto& day:reports) day.print();
   require(peak_live==3,"missing three-slot overlap");
   d.s.day=calendar.dates[days-1];
   d.s.next_day=calendar.dates[days];
@@ -746,15 +777,16 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
 }
 } // namespace rolling
 
-int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy={}) try {
+int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::Mode mode) try {
   require(s.slots==3 && s.segments==2 && !s.overlap && s.next_day>s.day &&
           days && days<=RollingAccountsV1::maximum_history,"rolling scenario");
   const U terms=2*days+1;
   const auto orders=__uint128_t(terms)*s.count();
+  require(mode==rolling::Mode::Continuous || orders<200000,"rolling fixture too large");
   // The owner, candidate and staged append can coexist. Allow vector
   // growth for each full history. This fixture has no intraday schedules.
   const auto history=__uint128_t(days)*s.accounts*s.contracts*6*sizeof(rolling::Book::Close);
-  const auto bytes=history+orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+
+  const auto bytes=history+days*sizeof(rolling::Expected::Day)+orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+
                    terms*(2048+sizeof(U)+7*root.native().size());
   require(bytes<s.memory() && orders*std::max<U>(s.interval_us,1)<INT64_MAX/1000 &&
           orders*(s.mixed+1)<=capital/400,"rolling workload budget");
@@ -773,7 +805,7 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy={}) try {
       {s.count()*12,2<<20,s.count()*2}},root,{s.memory(),policy.min_disk},d.sample);
   require(bool(slots),"rolling slot budget");
   rolling::Feed feed(d,calendar,terms);
-  try { rolling::run(d,calendar,feed,days); }
+  try { rolling::run(d,calendar,feed,days,mode); }
   catch (...) {
     std::cerr<<"rolling_stopped completed="<<feed.completed
              <<" refused="<<feed.refused<<"\n";

@@ -26,6 +26,10 @@
 
 独立组使用普通配置，segments=1、next_day=day、rounds 大于 depth，去掉日交易控制选项。使用 `--daily-groups 新目录 配置`，输入 `--resume-groups`。离线故障演练可输入 `--resume-incomplete` 注入两组缺证与错账，再用 `--requery-groups` 补证。输入 `--resume-shared` 检查共享账户冲突。多日模式使用 `--daily-rolling 新目录 配置 50`，segments=2、slots=3、next_day 大于 day，不同时注入退出。
 
+正式滚动负载在每段末处理完在途回报并撤销旧通道。还有行情要处理时，检查前两段是否已经核验、发布并释放槽位，下一段是否已预建。任一未就绪立即冻结，不等待结算、写者或预建后再接旧行情。首段的独立核验仍可与次段交易并行。逐日核算在内存完成，输出预留在启动预算中，最后一笔完成后再打印。失败退出时后台仍需安全清理，清理耗时不代表仍持有交易权。
+
+`--test-daily-rolling 新目录 配置 天数 fixture` 只供小样回演及故障注入，允许段间排空和输出日结信号。末参数改为 `hold-next` 或 `hold-close`，分别验证预建未完成、前两段尚未释放时的收权。测试入口拒绝总笔数达到 20 万的配置。正式 202000 笔使用原入口、独立行情时钟、全部样本和原门槛。
+
 ```sh
 ctest --test-dir build -R 'daily_|supervisor_v1|counter_amend_v1' --output-on-failure
 python3 -B tests/daily_failover_test.py build/gtrader_continuous_sim capacity

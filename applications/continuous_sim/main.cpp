@@ -117,14 +117,24 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
 }
 }
 int main(int argc,char** argv) try {
-  if (argc==5 && std::string_view(argv[1])=="--daily-rolling") {
+  const bool rolling_test=argc==6 && std::string_view(argv[1])=="--test-daily-rolling";
+  if (rolling_test || (argc==5 && std::string_view(argv[1])=="--daily-rolling")) {
     DailyOptions daily;
     auto config=Scenario::parse(argv[3],&daily);
     const auto end=argv[4]+std::strlen(argv[4]);
     U days{};
     const auto r=std::from_chars(argv[4],end,days);
     require(r.ec==std::errc{} && r.ptr==end && !daily.losses && !daily.carry && !daily.kill_after,"rolling daily options");
-    return daily_app::run_rolling(argv[2],config,days,daily);
+    using Mode=daily_app::rolling::Mode;
+    auto mode=Mode::Continuous;
+    if (rolling_test) {
+      const std::string_view test=argv[5];
+      if (test=="fixture") mode=Mode::Fixture;
+      else if (test=="hold-next") mode=Mode::HoldNext;
+      else if (test=="hold-close" && days>=2) mode=Mode::HoldClose;
+      else throw std::invalid_argument("rolling fixture selection");
+    }
+    return daily_app::run_rolling(argv[2],config,days,daily,mode);
   }
   if (argc==5 && std::string_view(argv[1])=="--test-daily-loss") {
     DailyOptions daily;

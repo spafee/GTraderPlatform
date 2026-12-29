@@ -13,14 +13,17 @@ def fields(line, prefix):
     return {k: int(v) for k, v in (item.split("=") for item in items)}
 
 
-def command(root, days, **updates):
+def command(root, days, *, test="fixture", **updates):
     config = root.with_suffix(".cfg")
     values = dict(accounts=2, strategies=2, contracts=2, rounds=4, segments=2,
                   slots=3, interval_us=250, day=20241128, next_day=20241129,
                   depth=2, mixed=1, daily=1, budget_mib=512)
     values.update(updates)
     config.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
-    return [sys.argv[1], "--daily-rolling", str(root), str(config), str(days)]
+    args = [str(root), str(config), str(days)]
+    if test:
+        return [sys.argv[1], "--test-daily-rolling", *args, test]
+    return [sys.argv[1], "--daily-rolling", *args]
 
 
 def diagnostics(lines, routes, orders):
@@ -57,7 +60,7 @@ def rolling(root, capacity):
     rounds, lots = (250, 1) if capacity else (4, 2)
     options = dict(rounds=rounds, depth=32, mixed=0, budget_mib=8192,
                    order_slots=500000) if capacity else {}
-    cmd = command(root, days, **options)
+    cmd = command(root, days, test=None if capacity else "fixture", **options)
     output = subprocess.check_output(cmd, text=True, timeout=480).splitlines()
     if output[0].startswith("allowed_cpus="):
         print(output.pop(0), flush=True)
@@ -128,6 +131,30 @@ def extended_history(root):
     assert run.returncode == 1 and "rolling workload budget" in run.stderr and not small.exists(), run
 
 
+def missed_barrier(root):
+    # The next segment is never prepared. Revoke the first window and
+    # stop before the second quote batch, even with enforcement disabled.
+    cmd = command(root, 2, test="hold-next", interval_us=0)
+    run = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    assert run.returncode == 1 and "rolling successor missed barrier" in run.stderr, run
+    assert "rolling_stopped completed=32 refused=0" in run.stderr and "frozen=1" in run.stderr, run
+    assert "rolling_completed" not in run.stdout and not (root / "new").exists(), run
+    assert not (root / "manifest").exists() and not list(root.glob("segments/*/committed"))
+    # Keep the first pair in retirement. Complete all in-flight reports
+    # in segment three but never open a fourth window or publish a restart.
+    busy = root.with_name("busy")
+    run = subprocess.run(command(busy, 2, test="hold-close", interval_us=0),
+                         capture_output=True, text=True, timeout=15)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr, run
+    assert "rolling_completed" not in run.stdout and not (busy / "new").exists(), run
+    assert not (busy / "manifest").exists() and not (busy / "segments" / "3").exists()
+    large = root.with_name("large-fixture")
+    run = subprocess.run(command(large, 50, rounds=250, budget_mib=8192),
+                         capture_output=True, text=True, timeout=15)
+    assert run.returncode == 1 and "rolling fixture too large" in run.stderr and not large.exists(), run
+
+
 def missing(root, target):
     # The first settlement has been published before the day line appears.
     # Leave the producer running while removing one previously confirmed input.
@@ -156,6 +183,7 @@ with tempfile.TemporaryDirectory() as folder:
     capacity = bool(sys.argv[2:])
     rolling(base / "long", capacity)
     if not capacity:
+        missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
