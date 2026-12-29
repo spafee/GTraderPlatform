@@ -68,6 +68,7 @@ type Row = {
   venue_session?: string
   prior?: string
   source_sequence?: string
+  observed_sequence?: string
 }
 type Snapshot =
   | { configured: false }
@@ -115,6 +116,7 @@ const evidenceLabels: Record<string, string> = {
   order: '委托核对',
   cost: '逐笔费用',
   effective: '有效成交',
+  correction: '多余更正',
 }
 const kinds = computed(() =>
   proof.value
@@ -164,6 +166,15 @@ function next() {
   cursors.value.push(data.value.items.at(-1)!.sequence)
 }
 function describe(r: Row) {
+  if (r.kind === 'correction') {
+    const change =
+      r.change === 'reverse'
+        ? '冲销'
+        : r.change === 'replace'
+          ? `替换为 ${r.lots || '—'} 手 × ${r.price_ticks || '—'} 跳`
+          : '更正类型未知'
+    return `${change} · 修订 ${r.prior || '—'} → ${r.revision || '—'} · 更正号 ${r.correction || '—'}`
+  }
   if (proof.value) {
     if (r.kind === 'fifo')
       return (
@@ -238,14 +249,6 @@ function describe(r: Row) {
       : '资金不可用'
   }
   if (r.kind === 'position') return r.net_lots == null ? '持仓不可用' : '净持仓 ' + r.net_lots + ' 手'
-  if (r.kind === 'correction')
-    return (
-      (r.change === 'reverse' ? '冲销' : '替换为 ' + r.lots + ' 手 × ' + r.price_ticks + ' 跳') +
-      ' · 修订 ' +
-      r.prior +
-      ' → ' +
-      r.revision
-    )
   if (r.kind === 'refusal') return r.reason
   if (r.kind === 'binding') return '策略簿 ' + r.book
   if (r.kind === 'fill') return r.lots + ' 手 × ' + r.price_ticks + ' 跳'
@@ -273,7 +276,7 @@ function describe(r: Row) {
       离线监控 · 仅展示已采集的事件。序号可能因采样覆盖或文件轮转不连续，不能据此确认结算入账。
     </p>
     <form class="toolbar" @submit.prevent="search">
-      <input type="date" aria-label="观测交易日" v-model="draft.day" />
+      <input type="date" :aria-label="proof ? '核账交易日' : '观测交易日'" v-model="draft.day" />
       <input
         v-model.trim="draft.account"
         aria-label="模拟账户号"
@@ -296,7 +299,7 @@ function describe(r: Row) {
       <el-button type="primary" native-type="submit">查询最新</el-button>
     </form>
     <p v-if="error" role="alert" class="warn">{{ error }}</p>
-    <p v-else-if="!data">正在读取观测记录…</p>
+    <p v-else-if="!data">正在读取{{ proof ? '核账' : '观测' }}记录…</p>
     <p v-else-if="!data.configured">尚未绑定离线运行批次</p>
     <template v-else>
       <p v-if="proof">
@@ -325,7 +328,7 @@ function describe(r: Row) {
         <span v-for="(n, k) in data.issues" :key="k">{{ k }} × {{ n }}　</span>
       </p>
       <div class="window">
-        <table aria-label="观测事件明细">
+        <table :aria-label="proof ? '独立核账明细' : '观测事件明细'">
           <thead>
             <tr>
               <th>序号 / 代</th>
@@ -342,20 +345,29 @@ function describe(r: Row) {
             <tr v-for="row in data.items" :key="data.run + '/' + row.sequence">
               <td>{{ row.sequence }} / {{ row.generation }}</td>
               <td>{{ row.day }}</td>
-              <td>{{ row.resolved_account || row.account || '—' }}</td>
+              <td v-if="row.kind === 'correction'">
+                {{ (proof ? row.account : row.resolved_account) || '未解析' }}
+              </td>
+              <td v-else>{{ row.account || '—' }}</td>
               <td>{{ row.venue || '—' }} / {{ row.instrument || '—' }}</td>
               <td>{{ kinds[row.kind] }}</td>
               <td v-if="proof">
-                {{ row.cut }} / {{ receipts[row.receipt ?? ''] }} /
+                {{ row.cut || '—' }} / {{ receipts[row.receipt ?? ''] || '—' }} /
                 {{ comparison[row.comparison ?? ''] }}
               </td>
               <td>{{ row.order || '—' }} / {{ row.execution || '—' }}</td>
-              <td>{{ describe(row) }}</td>
+              <td>
+                {{ describe(row) }}
+                <div v-if="proof && row.kind === 'correction'" class="muted">
+                  无封存目标 · 会话 {{ row.venue_session || '—' }} · 策略簿 {{ row.book || '—' }}<br />
+                  来源序号 {{ row.source_sequence || '—' }} · 观测序号 {{ row.observed_sequence || '—' }}
+                </div>
+              </td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p v-if="!data.items.length">此筛选范围无观测记录</p>
+      <p v-if="!data.items.length">此筛选范围无{{ proof ? '核账' : '观测' }}记录</p>
       <div class="toolbar">
         <el-button :disabled="!cursors.length" @click="cursors.pop()">上一页</el-button
         ><span>第 {{ cursors.length + 1 }} 页</span

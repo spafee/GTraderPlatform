@@ -64,11 +64,21 @@ public:
   public:
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy(
         const std::filesystem::path& path,runtime::JournalCommitIoV1 io={}) const;
+    // Cold only. Copy the same fixed tip into independent local, origin
+    // and controller files. No progress or delivery is implied by the set.
+    [[nodiscard]] std::optional<std::array<runtime::ReplaySealV1,3>> copy_set(
+        const std::array<std::filesystem::path,3>& paths,U published_through) const;
     // Copy an earlier observed progress().published, inclusive of pins.
     // Requires at least one business row and never follows a moving tip.
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_through(
         const std::filesystem::path&,U published_through,runtime::JournalCommitIoV1 io={}) const;
     [[nodiscard]] Group::ArchiveProgress progress() const;
+    // Pointer-free business rows for a surviving, same-host controller.
+    // Only the owner publishes. Neither rows nor a sealed image grant authority.
+    using Image=std::array<U,96>;
+    [[nodiscard]] std::optional<U> mirror(std::span<Image> buffer,U prior) const noexcept;
+    [[nodiscard]] static std::optional<runtime::ReplaySealV1> archive_image(
+        const BusinessGroupConfigV1&,std::span<const Image>,const std::filesystem::path&);
     // Reconstruct and compare every row to the independently published owner.
     // The extent is sampled by the controller, never inferred from the file.
     // Pass a cold replay cap for configurations with no explicit byte limit.
@@ -90,7 +100,8 @@ public:
   static std::unique_ptr<ContinuousTradingV1> start_daily(BusinessGroupConfigV1,Permit,
       Limits,const Replay::Funding&,const Tariff&,const std::filesystem::path&);
   static std::unique_ptr<ContinuousTradingV1> start_daily(BusinessGroupConfigV1,Permit,
-      Limits,std::span<const Replay::Funding>,std::span<const Tariff>,const std::filesystem::path&);
+      Limits,std::span<const Replay::Funding>,std::span<const Tariff>,const std::filesystem::path&,
+      runtime::JournalCommitIoV1 io={});
   // Generate non-overlapping identity ranges. A controller must separately
   // approve the resulting source epochs, receiver sessions and time barrier.
   static std::optional<BusinessGroupConfigV1> successor(const BusinessGroupConfigV1&,U day);
@@ -114,6 +125,13 @@ public:
   // Checks authority against the original reservation without changing it.
   [[nodiscard]] bool authorize_amend(Handle,const MemoryScopeV1&,U filled,U total,
                                      std::int64_t limit,U now);
+  // Opt-in normalized requests and definitive replies only. A missing
+  // response leaves the request pending, with its original reservation.
+  using Amendment=BusinessAmendmentV1;
+  enum class AmendOutcome { Unknown,Accepted,Rejected };
+  [[nodiscard]] Step request_amend(Handle,const MemoryScopeV1&,const Amendment&,U filled,U now);
+  [[nodiscard]] Step resolve_amend(Handle,const MemoryScopeV1&,const Amendment&,U filled,
+                                   AmendOutcome,U now);
   [[nodiscard]] Step confirm(Handle,Handle,const InternalPairV1&,U now);
   [[nodiscard]] Step withdraw(Handle,U now);
   [[nodiscard]] Step cancel(Handle,U request,U now,Fact&);
@@ -192,6 +210,15 @@ public:
   [[nodiscard]] static std::unique_ptr<DailyCheckpoint> prepare_daily_checkpoint(
       const BusinessGroupConfigV1&,const std::filesystem::path&,
       const runtime::ReplaySealV1&,const Replay::BudgetPool&);
+  // The controller attests all replies in final notice order, including
+  // rejected changes, using the cumulative quantity at that notice.
+  struct DailyAmendment {
+    Handle handle;
+    Amendment request;
+    U filled;
+    AmendOutcome outcome;
+    bool operator==(const DailyAmendment&) const=default;
+  };
   // Cold restart. All spans are borrowed for this call only. The controller
   // supplies the entire signed-off history, followed by all unretired segments.
   struct DailyArchive {
@@ -210,11 +237,17 @@ public:
     // Optional. Must have been built on the same thread and pool. Once
     // consumed even an unsuccessful retry requires a fresh checkpoint.
     DailyCheckpoint* checkpoint{};
+    std::span<const DailyAmendment> amendments{};
+    // Optional cold writer observer. Its context must outlive the session.
+    runtime::JournalCommitIoV1 writer_io{};
   };
   struct DailyCash { U account; Exposure risk; };
   struct DailyReceipt {
     MemorySettlementDeliveryV1* delivery;
     MemorySettlementDeliveryV1::Consumer* sink;
+    // Independent ordered answers for this retired segment, including rejects.
+    std::span<const DailyAmendment> amendments{};
+    [[nodiscard]] bool matches(const Replay::Projection*) const;
   };
   // A page pins all borrowed spans, projections, deliveries and sinks for
   // one business day. No pointers from a page survive that day's processing.
@@ -241,6 +274,14 @@ public:
     Handle handle;
     U remaining,cancel_id;
     QueryTerms terms{};
+    // Changed terms must identify the *resulting* version and the request
+    // that established it. Remaining is the native open quantity, which
+    // may be smaller than the conservative owner hold.
+    U revision{},request{},total{};
+    std::int64_t limit_ticks{};
+    // A cancelled order needs a separate independent finality assertion,
+    // bound to the exact acknowledgement and last receiver source sequence.
+    U cancel_event{},final_through{};
   };
   struct DailyTimings {
     U load{},replay{},rebuild{},reconcile{},authorize{};
@@ -260,8 +301,8 @@ public:
     // One independent revocation bit per binding at the retired cutoff.
     std::span<const unsigned char> retired_revoked{};
     std::span<const DailyRevision> revisions{};
-    // Independently approved open orders in segment and proof order. No
-    // implicit opt-in. An unresolved amendment must not be approved.
+    // Every original hold and every confirmed cancellation requires its
+    // own query in segment and proof order. No implicit opt-in.
     std::span<const WorkingOrder> working{};
     DailyTimings* timings{};
     // Complete ordered evidence for previously corrected historical lines.
@@ -348,6 +389,7 @@ private:
   static std::shared_ptr<const DailyPage> read_daily_page(const DailyHistoryStream&,U);
   bool restore_daily_book(const DailyRestart&);
   bool restore_daily_risk(const DailyArchive&,const Replay&,U,std::vector<U>&);
+  bool verify_daily_orders(const DailyArchive&,std::span<const WorkingOrder>,U&);
   struct DailySegment {
     struct Instrument {
       Tariff tariff;
@@ -414,6 +456,9 @@ private:
   ContinuousTradingV1& operator=(const ContinuousTradingV1&)=delete;
   const Group& active() const { return *live_.back().group; }
   Group* find(U) const;
+  bool tracks_amendments_{};
+  [[nodiscard]] Step request_amend_if(Handle,const MemoryScopeV1&,const Amendment&,U filled,U now,
+                                      const Group::AmendCapture&);
   template<class> friend class counter::ContinuousCounterV1;
   friend class counter::CounterRoutesV1;
   // Only the attached counter controller can attest terminal order versions.
@@ -432,6 +477,10 @@ private:
 class ContinuousTradingV1::Retirement final {
   friend class ContinuousTradingV1;
 public:
+  // Optional daily supervision on the exclusive cold reclamation worker.
+  // Joins only stopped primaries after publication. Verified-copy retirement
+  // elsewhere does not require a successful primary seal.
+  [[nodiscard]] bool finish_daily_primaries();
   // A copied value, valid only after preparation and before publication.
   [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
     return replacement_ && !published_ ? replacement_->statement() : std::nullopt;

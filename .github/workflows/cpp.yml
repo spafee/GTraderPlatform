@@ -302,6 +302,25 @@ jobs:
           done
           exit "$result"
 
+  daily-acceptance:
+    runs-on: ubuntu-24.04
+    env:
+      GTRADER_ENFORCE_PERFORMANCE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build offline daily controller
+        id: daily_build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGTRADER_TEST_OWNER_REPLAY=ON
+          cmake --build build --parallel 2 --target gtrader_continuous_sim
+      - name: Measure 100 settled segments under continuous input
+        run: python3 -B tests/daily_rolling_test.py build/gtrader_continuous_sim --capacity
+      - name: Verify unsealed owner loss with mixed orders and incremental recovery
+        if: ${{ !cancelled() && steps.daily_build.outcome == 'success' }}
+        run: python3 -B tests/daily_failover_test.py build/gtrader_continuous_sim capacity
+
   counter-acceptance:
     runs-on: ubuntu-24.04
     env:
@@ -409,6 +428,7 @@ jobs:
           build/gtrader_counter_contention_v1_test --application-capacity | tee "$RUNNER_TEMP/depth-results"
           grep -Fx 'binding_count=16 binding_gate=passed' "$RUNNER_TEMP/depth-results"
       - name: Verify concurrent backlog, fees, deep orders and rolling checkpoints
+        id: joint
         if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -430,6 +450,10 @@ jobs:
           grep -F 'segments=64 confirmed=63 retained=1' "$RUNNER_TEMP/long-results"
           grep -F 'native_replay=matched' "$RUNNER_TEMP/long-results"
 
+      - name: Cross-check all 13 counter workloads and 98 binding decisions
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: python3 -B tools/check_counter_acceptance.py "$RUNNER_TEMP"
+
       - name: Compare counter latency with the idle clock
         if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
         run: |
@@ -443,6 +467,7 @@ jobs:
           set -euo pipefail
           trace="$RUNNER_TEMP/fix-confirmation-trace"
           build/gtrader_counter_routes_load_v1 --amend-trace --application-capacity --functional-only | tee "$trace"
+          python3 -B tests/counter_amend_trace_v1_test.py --full "$trace"
           grep -qF 'fix_confirmation_samples=40000 traced=1 ' "$trace"
           grep -qF 'replay=matched enforce_performance=0' "$trace"
           grep -qE '^fix_confirmation_rank=1 .* cpu_enclosing_ns=[0-9]+ .* major=[0-9]+$' "$trace"
@@ -454,6 +479,14 @@ jobs:
           trace="$RUNNER_TEMP/fix-mixed-trace"
           build/gtrader_counter_routes_load_v1 --mixed-trace --application-capacity --functional-only | tee "$trace"
           python3 -B tests/counter_mixed_trace_v1_test.py --full "$RUNNER_TEMP"
+
+      - name: Compare FIX burst submissions with inherited and separated CPUs
+        if: ${{ !cancelled() && steps.joint.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          build/gtrader_counter_routes_load_v1 --joint-retention-trace --inherit-cpus | tee "$RUNNER_TEMP/shared"
+          build/gtrader_counter_routes_load_v1 --joint-retention-trace | tee "$RUNNER_TEMP/isolated"
+          python3 -B tests/counter_mixed_trace_v1_test.py --burst "$RUNNER_TEMP"
 
       - name: Check out the PR base for an optional paired FIX comparison
         if: ${{ !cancelled() && steps.counters.outcome == 'success' && github.event_name == 'pull_request' && (contains(github.event.pull_request.body, '[compare-fix-amend]') || contains(github.event.pull_request.body, '[compare-fix-mixed]')) }}
@@ -497,4 +530,32 @@ jobs:
             grep -qF 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$RUNNER_TEMP/mixed-paired"
             grep -qF 'native_replay=matched' "$RUNNER_TEMP/mixed-paired"
             grep -qF 'enforce_performance=0' "$RUNNER_TEMP/mixed-paired"
+          done
+
+      - name: Compare unpaced FIX submissions without probes on the same runner
+        if: ${{ !cancelled() && steps.fix_base.outcome == 'success' && contains(github.event.pull_request.body, '[compare-fix-mixed]') }}
+        run: |
+          set -euo pipefail
+          for version in base candidate candidate base; do
+            dir=build
+            if [[ "$version" == base ]]; then dir=build-base; fi
+            echo "burst_comparison=$version"
+            "$dir/gtrader_counter_routes_load_v1" --joint-retention | tee "$RUNNER_TEMP/paired-burst"
+            grep -qF 'fix_mixed_samples=32768 traced=0 ' "$RUNNER_TEMP/paired-burst"
+            grep -qF 'joint_recovery_orders=163840 full_state=matched' "$RUNNER_TEMP/paired-burst"
+            grep -qF 'native_replay=matched' "$RUNNER_TEMP/paired-burst"
+          done
+
+      - name: Compare ordinary FIX submission with the same snapshot warmup as mixed
+        if: ${{ !cancelled() && steps.fix_base.outcome == 'success' && contains(github.event.pull_request.body, '[compare-fix-mixed]') }}
+        run: |
+          set -euo pipefail
+          for version in base candidate candidate base; do
+            dir=build
+            if [[ "$version" == base ]]; then dir=build-base; fi
+            echo "normal_comparison=$version"
+            "$dir/gtrader_counter_routes_load_v1" --application-capacity --functional-only | tee "$RUNNER_TEMP/paired-normal"
+            grep -qF 'counter_protocols=5 routes=5 samples=200000 slots=500000' "$RUNNER_TEMP/paired-normal"
+            grep -qF 'binding_tail=2 stage=BC n=40000 ' "$RUNNER_TEMP/paired-normal"
+            grep -qF 'replay=matched enforce_performance=0' "$RUNNER_TEMP/paired-normal"
           done

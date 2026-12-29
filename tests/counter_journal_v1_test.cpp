@@ -167,6 +167,7 @@ void slow(const Path& path,bool overflow) {
     assert(journal.append(error,view,0));
     journal.warm_next();
     assert(!journal.can_checkpoint(1) && !journal.first_miss());
+    assert(!journal.last_admission_pressure() && !journal.can_admit());
     assert(journal.finish().status==Status::Forbidden);
     if (overflow) {
       assert(!journal.append(a,view,123) && !journal.append(error,view,124));
@@ -181,6 +182,7 @@ void slow(const Path& path,bool overflow) {
   }
   gtrader::test::describe_counter_failure_v1(description,journal);
   const auto output=description.str();
+  assert(output.find("last_denied_at=3 last_denied_queued=2 last_denied_limit=2")!=std::string::npos);
   assert(output.find("native_confirmed=0 native_uncertain=1 native_queued=2")!=std::string::npos);
   if (overflow) {
     assert(output.find("native_rejected=2 native_first_loss=4 first_action=11 first_origin=2 "

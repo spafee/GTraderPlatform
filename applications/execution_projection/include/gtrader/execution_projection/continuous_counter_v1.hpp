@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <map>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <gtrader/execution_projection/offline_gateway_v1.hpp>
@@ -27,12 +28,19 @@ public:
     if (!sink_->append(e,{},0)) lost_=true;
   }
   bool append(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
-              CounterEventV1& e,U now) noexcept {
+              CounterEventV1& e,U now,U amendment_tip=0) noexcept {
     const auto& s=e.scope;
     const auto a=owner.exposure(s.account_id);
     const auto pos=owner.position(s.account_id,s.venue_id,s.instrument_id);
     e.day=day;
     e.published=owner.published(e.segment);
+    if (amendment_tip) {
+      if (e.action!=CounterActionV1::Amend || !e.published || amendment_tip!=e.published+1) {
+        lost_=true;
+        return false;
+      }
+      e.published=amendment_tip;
+    }
     const bool accepted=a && pos && e.published && sink_->append(e,
         {a->held,a->filled,a->commission,a->used_margin,a->frozen_margin,a->frozen_fees,
          a->available,*pos,risk.position(Direction::Long),risk.position(Direction::Short)},now);
@@ -240,8 +248,8 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
     e.offset=offset_;
     return e;
   }
-  bool emit(CounterEventV1& e,U now) const {
-    return !capture_ || (bound() && capture_->append(*owner_,*positions_,e,now));
+  bool emit(CounterEventV1& e,U now,U amendment_tip=0) const {
+    return !capture_ || (bound() && capture_->append(*owner_,*positions_,e,now,amendment_tip));
   }
   bool status_id(const Id& id,U order) override {
     return !shared_ids_ || shared_ids_->status(id,order);
@@ -743,18 +751,27 @@ public:
     // The protocol validates and encodes privately. Only publish its
     // message and consume its sequence after this owner-side commit.
     auto refused=AmendResult::Refused;
-    const auto commit=[&] {
+    const auto capture=[&](U tip) {
       if (capture_) {
         auto e=event(Action::Amend,t.order);
         e.request=a.id; e.revision=a.revision; e.reference=a.reference;
         e.system=live.system; e.server=live.server;
         e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
-        if (!emit(e,now)) {
+        if (!emit(e,now,tip)) {
           // Keep the original order live for fills and protective cancels.
           refused=AmendResult::Frozen;
           return false;
         }
       }
+      return true;
+    };
+    const auto commit=[&] {
+      // Borrow the stack callback only for this synchronous in-memory turn.
+      if (owner_->tracks_amendments_) {
+        if (owner_->request_amend_if({t.segment,t.order},b.scope,
+            {a.id,a.revision,a.lots,a.limit_ticks},live.filled,now,std::cref(capture))!=Step::AmendRequested)
+          return false;
+      } else if (!capture(0)) return false;
       if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename))) {
         refused=freeze_amend();
         return false;
@@ -780,16 +797,35 @@ public:
 
   template<class P=Protocol>
   AmendResult amend_report(U connection,const typename P::NativeAmend& raw,U now) {
+    return receive_amend<P,false>(connection,raw,now,nullptr);
+  }
+  // Offline attribution only. The normal specialization has no clock reads.
+  struct AmendTiming { U decoded{},located{}; };
+  template<class P=Protocol>
+  AmendResult trace_amend_report(U connection,const typename P::NativeAmend& raw,U now,
+                                 AmendTiming& timing) {
+    timing={};
+    return receive_amend<P,true>(connection,raw,now,&timing);
+  }
+private:
+  template<class P,bool Trace>
+  AmendResult receive_amend(U connection,const typename P::NativeAmend& raw,U now,
+                            AmendTiming* timing) {
     if (!gateway_.amendments_ || !gateway_.servicing() || gateway_.applying_ ||
         connection!=gateway_.connection_ || !owner_->tick(now)) return freeze_amend();
     auto r=gateway_.protocol_.decode_amend(gateway_.binding(),raw);
+    if constexpr (Trace) timing->decoded=trace_time();
     if (!r || !r->system || !r->previous || !r->reference ||
         r->reference.view().size()>50 || r->previous.view().size()>50) return freeze_amend();
     auto n=gateway_.systems_.find(offline::native_id_key<11>(r->system.view(),r->server));
     if (!n || !owns(gateway_.slots_[*n].request.ticket)) return freeze_amend();
+    if constexpr (Trace) timing->located=trace_time();
     return amended(*n,*r,now,Origin::Push);
   }
-private:
+  static U trace_time() noexcept {
+    using namespace std::chrono;
+    return U(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+  }
   AmendResult freeze_amend() {
     gateway_.fail();
     check_account();
@@ -811,6 +847,15 @@ private:
     U id{};
     const auto result=book.notice(n,r,slot.accepted,slot.matched(),slot.completed,gateway_.executions_,id);
     if (result==AmendResult::Replay) return result;
+    if (owner_->tracks_amendments_ &&
+        (result==AmendResult::Accepted || result==AmendResult::Rejected)) {
+      const auto& a=*book.request(id);
+      const bool accepted=result==AmendResult::Accepted;
+      if (owner_->resolve_amend({segment_,order},gateway_.binding().scope,
+          {id,a.revision,a.lots,a.limit_ticks},slot.matched(),
+          accepted ? Owner::AmendOutcome::Accepted : Owner::AmendOutcome::Rejected,now)!=
+          (accepted ? Step::AmendAccepted : Step::AmendRejected)) return freeze_amend();
+    }
     if (result==AmendResult::Accepted)
       positions_->lookup(gateway_.binding().scope,segment_,order)->live_lots=slot.lots();
     if (result==AmendResult::Unknown) {

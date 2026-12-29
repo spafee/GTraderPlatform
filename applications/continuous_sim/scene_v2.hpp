@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <csignal>
+#include <climits>
 #include <deque>
 #include <map>
 
@@ -20,7 +21,9 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> interrupted{};
 inline void interrupt_run(int) { interrupted.store(true); }
 
-struct DailyOptions { U enabled{},losses{},checkpoint{}; };
+struct DailyOptions {
+  U enabled{},losses{},checkpoint{},carry{},kill_after{},silence_ms{5000},min_disk{64ULL<<20},checkpoint_every{};
+};
 struct Scenario {
   U accounts,strategies,contracts,rounds,segments,slots,interval_us,day,next_day;
   U depth=1,mixed{},order_slots{},budget_mib=1024,overlap{};
@@ -66,6 +69,15 @@ struct Scenario {
       daily->enabled=take("daily");
       if (fields.contains("owner_losses")) daily->losses=take("owner_losses");
       if (fields.contains("checkpoint")) daily->checkpoint=take("checkpoint");
+      if (fields.contains("checkpoint_every")) daily->checkpoint_every=take("checkpoint_every");
+      require(!daily->checkpoint_every || daily->checkpoint,"missing checkpoint option");
+      if (fields.contains("carry")) daily->carry=take("carry");
+      if (fields.contains("kill_after")) daily->kill_after=take("kill_after");
+      if (fields.contains("silence_ms")) daily->silence_ms=take("silence_ms");
+      if (fields.contains("min_disk")) daily->min_disk=take("min_disk");
+      require(daily->silence_ms>10 && daily->silence_ms<=INT_MAX && daily->min_disk>0 &&
+              daily->carry<=1 && (!daily->carry || (s.mixed && s.depth>=2 && daily->losses>=3)),
+              "invalid daily supervision");
       require(daily->enabled==1 && daily->checkpoint<=1 && (!daily->checkpoint || daily->losses) &&
               !s.overlap && s.depth && s.rounds && daily->losses<=(s.rounds-1)/s.depth &&
               s.segments && s.segments<=s.slots && (s.segments==1 || s.next_day>s.day),
@@ -87,6 +99,9 @@ struct Scenario {
       require(n && n<=left,"scenario exceeds working memory");
       left/=n;
     }
+    if (daily && daily->kill_after)
+      require(daily->losses && daily->kill_after>(daily->losses-1)*s.depth*s.routes() &&
+              daily->kill_after<=(s.rounds-1)*s.routes(),"invalid interruption");
     if (daily && daily->checkpoint) {
       const auto final_rounds=s.rounds-1-(daily->losses-1)*s.depth;
       require(final_rounds*s.routes()>=2,"checkpoint needs a prefix and a suffix");

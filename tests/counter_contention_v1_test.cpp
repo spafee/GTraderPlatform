@@ -173,7 +173,8 @@ bool timed(const Path& root,bool full) {
   c.memory_budget_bytes=scene.memory();
   c.prefault_rows=4*scene.count();
   c.coalesce_archive=true;
-  Placement placement(full);
+  // Use the same writer CPU budget as the other paced order feeds.
+  Placement placement(full,2);
   auto group=CounterRoutesV1::start(c,{c.group,20241128,1,90},{2,scene.memory(),18,scene.count()},
                                      funds,root/"stream",routes);
   assert(group);
@@ -186,7 +187,7 @@ bool timed(const Path& root,bool full) {
   std::vector<U> ids(scene.count());
   U done=0,now=0;
   placement.producer();
-  feed.publish(full ? scene.interval_us : 0,placement.dedicated_feed());
+  feed.publish(full ? scene.interval_us : 0,placement.dedicated_feed(),placement.sibling_feed());
   placement.enter();
   const auto scheduling_start=owner_scheduling();
   for (U i=0;i<scene.count();++i) {

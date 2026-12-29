@@ -144,6 +144,11 @@ public:
     CounterOriginV1 origin;
     U confirmed,queued;
   };
+  // The most recent owner admission check denied for queue space.
+  // The cursor identifies the sample, not a lost row or a retry right.
+  struct AdmissionPressure {
+    U attempted,queued,limit;
+  };
 private:
   std::optional<FirstMiss> missed_;
   const runtime::ReplayManifestV1 manifest_;
@@ -156,6 +161,19 @@ private:
   const std::size_t admission_limit_;
   U last_{1};
   bool rejected_{};
+  mutable std::optional<AdmissionPressure> pressure_;
+
+  bool room(U n,bool admission) const noexcept {
+    if (!recorder_.on_owner_thread() || !n || n>admission_limit_ || rejected_ || !writable()) return false;
+    const auto cut=recorder_.cut();
+    if (cut.first_loss || n>UINT64_MAX-cut.attempted) return false;
+    // The consumer may drain before diagnostics run. Keep the exact depth
+    // used here, excluding rows already handed to the writer.
+    const auto queued=recorder_.pending();
+    if (queued<=admission_limit_-n) return true;
+    if (admission) pressure_=AdmissionPressure{cut.attempted,queued,admission_limit_};
+    return false;
+  }
 
   void stop() {
     writer_.request_stop();
@@ -220,13 +238,12 @@ public:
   [[nodiscard]] bool writable() const noexcept override {
     return !stopped_.load(std::memory_order_acquire) && !failed();
   }
-  [[nodiscard]] bool can_admit() const noexcept override { return can_checkpoint(1); }
-  [[nodiscard]] bool can_checkpoint(U n) const noexcept override {
-    if (!recorder_.on_owner_thread() || !n || n>admission_limit_ || rejected_ || !writable()) return false;
-    const auto cut=recorder_.cut();
-    // The only concurrent access can remove records, never consume space.
-    return !cut.first_loss && n<=UINT64_MAX-cut.attempted && recorder_.pending()<=admission_limit_-n;
+  [[nodiscard]] std::optional<AdmissionPressure> last_admission_pressure() const noexcept {
+    if (!recorder_.on_owner_thread()) return {};
+    return pressure_;
   }
+  [[nodiscard]] bool can_admit() const noexcept override { return room(1,true); }
+  [[nodiscard]] bool can_checkpoint(U n) const noexcept override { return room(n,false); }
   bool append(const CounterEventV1& e,const CounterViewV1& v,U now) noexcept override {
     if (!writable()) return false;
     // The recorder latches cross-thread writes without touching its owner cursor.

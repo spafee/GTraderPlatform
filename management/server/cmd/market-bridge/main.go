@@ -62,16 +62,20 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 		if json.Unmarshal(raw, &r) != nil || r.Key != q.Key {
 			return r, errors.New("unconfirmed receipt")
 		}
-		return r, nil
+		// A lookup can observe the rename before the writer finishes its
+		// directory sync. Confirm the entry before reporting it as saved.
+		return r, syncDir(dir)
 	}
 	// A durable claim precedes any pipe write. A missing receipt is never a
 	// license to repeat the command, even following a manager or bridge crash.
+	start := time.Now()
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return r, err
 	}
 	if err = syncDir(b.root); err != nil {
 		return r, err
 	}
+	claimed := time.Now()
 	entry, _ := b.markets.LoadOrStore(q.Market, &process{})
 	p := entry.(*process)
 	p.mu.Lock()
@@ -94,10 +98,11 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 		line += q.Current.Token() + " " + q.Following.Token()
 	}
 	reply, err := p.exchange(head, line)
+	replied := time.Now()
 	if err != nil {
 		return r, err
 	}
-	f := strings.Fields(reply)
+	f := strings.Fields(reply.line)
 	if (len(f) != 9 && len(f) != 10) || f[1] != q.Action || f[2] != q.Market || f[3] != compact(q.Day) || f[4] != q.Version ||
 		(f[0] != "ok" && f[0] != "error") || (f[0] == "ok") != (f[8] == "applied") {
 		return r, errors.New("invalid offline response")
@@ -106,7 +111,7 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 	if err != nil {
 		return r, err
 	}
-	r = marketwire.Receipt{Key: q.Key, ActiveDay: active.Format(time.DateOnly), Fills: f[6], Generation: f[7], Code: f[8], At: time.Now().UTC()}
+	r = marketwire.Receipt{Key: q.Key, ActiveDay: active.Format(time.DateOnly), Fills: f[6], Generation: f[7], Code: f[8], At: reply.at}
 	decode := r.DecodeControl
 	if q.Action == "revise" {
 		decode = r.DecodeRevision
@@ -114,7 +119,14 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 	if r.Code == "applied" && (len(f) != 10 || !decode(f[9])) {
 		return r, errors.New("unmatched rate versions or invalid balance")
 	}
-	return r, writeReceipt(dir, r)
+	err = writeReceipt(dir, r)
+	// Keep slow bridge work visible even when the client stopped waiting.
+	// The middle interval includes per-market locking and process startup.
+	if end := time.Now(); err != nil || end.Sub(start) >= 4*time.Second {
+		log.Printf("market bridge stream=%s step=%s claim_ms=%d exchange_ms=%d receipt_ms=%d stored=%t",
+			q.Market, q.Action, claimed.Sub(start).Milliseconds(), replied.Sub(claimed).Milliseconds(), end.Sub(replied).Milliseconds(), err == nil)
+	}
+	return r, err
 }
 func (b *bridge) handle(c net.Conn, lane string) {
 	defer c.Close()
@@ -202,7 +214,7 @@ func (b *bridge) start(p *process, q marketwire.Request) error {
 		return e
 	}
 	p.input = in
-	p.pending = make(map[string]chan string)
+	p.pending = make(map[string]chan pipeReply)
 
 	go func() {
 		p.receive(out)

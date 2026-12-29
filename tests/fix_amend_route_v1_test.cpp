@@ -16,6 +16,13 @@ using Path=std::filesystem::path;
 using Step=BusinessStepV1;
 using Result=AmendResult;
 
+fix::Frame pending_frame(U seq,Text previous,Text next,Text exec,bool filled) {
+  return FixRouteFixture::inbound("8",seq,{{1,"A"},{37,previous},{11,next},
+      {41,previous},{17,exec},{150,"E"},{39,"E"},{55,"ESZ4"},{167,"FUT"},
+      {207,"XCME"},{54,"1"},{77,"O"},{38,"4"},{40,"2"},{44,"25"},{59,"0"},
+      {15,"USD"},{75,"20241128"},{14,filled ? "1" : "0"},{151,filled ? "3" : "4"},{6,filled ? "24.75" : "0"}});
+}
+
 struct Lane {
   Fixture fixture;
   BusinessGroupConfigV1 config{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
@@ -27,8 +34,10 @@ struct Lane {
   U now{100};
   static constexpr U connection=11;
 
-  Lane(const Path& dir,bool allow=true,std::shared_ptr<ICounterEvidenceV1> journal={},CounterHistoryBudgetV1 history={}) {
+  Lane(const Path& dir,bool allow=true,std::shared_ptr<ICounterEvidenceV1> journal={},
+       CounterHistoryBudgetV1 history={},U normalized=0) {
     route.history=history;
+    config.amendment_capacity=normalized;
     config.active_slots=2;
     config.partitions.push_back(route_partition(route.binding,0,2));
     routes=CounterRoutesV1::start(config,{config.group,20241128,1,90},{3,1ULL<<30,18,100},
@@ -60,9 +69,20 @@ struct Lane {
 
   void reject_second_change() {
     assert(g->amend({a,703,2,3,98,Id("R2")},++now)==Result::Requested);
+    // A duplicate of the first acceptance must not consume the current
+    // pending request, its reservation or a new status slot.
+    const auto before=g->working(a);
+    const auto room=g->remaining_history();
+    assert(before && before->pending==703 && ack()==Result::Replay);
+    assert(g->working(a)==before && g->remaining_history().fix_statuses==room.fix_statuses);
     auto rejected=FixRouteFixture::inbound("9",seq(),{{1,"A"},{37,"000001"},
         {11,"R2"},{41,"R1"},{39,"1"},{434,"2"},{102,"2"}});
     assert(g->amend_report(connection,{rejected.view()},++now)==Result::Rejected);
+  }
+
+  Result pending(Text exec) {
+    auto pending=pending_frame(seq(),"000001","R1",exec,true);
+    return g->amend_report(connection,{pending.view()},++now);
   }
 
   Result ack(Text previous="000001",Text system="000001",Text exec="Replacement",
@@ -128,11 +148,25 @@ void submission_ids(const Path& root,bool shared,Id first,Id next) {
   assert(b->order(11,{reply.view()},116)==Outcome::Applied);
   const auto live=b->working(two);
   assert(live && live->reference==next);
+  if (!shared) return;
+  // A conflicting status must still bar that ExecID from a sibling fill.
+  const auto pending=[&](Text exec,U now) {
+    auto p=pending_frame(a->protocol().expected_inbound(),first.view(),alias.view(),exec,false);
+    return a->amend_report(11,{p.view()},now);
+  };
+  assert(pending("P1",117)==Result::Pending);
+  assert(pending("P2",118)==Result::Frozen);
+  const auto fill=FixRouteFixture::report(b->protocol(),next.view(),2,1,0,1,"T1");
+  assert(b->trade(11,{fill.view()},119)==Outcome::Applied);
+  const auto through=group->owner().published(7);
+  const auto conflict=FixRouteFixture::report(b->protocol(),next.view(),2,2,0,1,"P2");
+  assert(b->trade(11,{conflict.view()},120)==Outcome::Frozen);
+  assert(group->owner().published(7)==through && group->owner().exposure(10)->filled==1);
 }
 
 // The writer can fail after a successful admission check. The old order
 // remains in the market. A failed change must not claim a FIX sequence.
-void lost_change(const Path& root) {
+void lost_change(const Path& root,U normalized) {
   struct Sink final:ICounterEvidenceV1 {
     U changes{};
     bool append(const CounterEventV1& e,const CounterViewV1&,U) noexcept override {
@@ -142,10 +176,11 @@ void lost_change(const Path& root) {
     }
   };
   auto sink=std::make_shared<Sink>();
-  Lane lane(root,true,sink);
+  Lane lane(root,true,sink,{},normalized);
   auto& g=*lane.g;
   const auto previous=std::string(g.protocol().outbound());
   const auto before=g.working(lane.a);
+  const auto tip=g.owner().published(lane.a.segment);
   const auto room=g.remaining_history().amendments;
   gtrader::runtime::HotPathIoScopeV1 hot;
   auto bad=lane.change();
@@ -154,6 +189,7 @@ void lost_change(const Path& root) {
   assert(lane.request()==Result::Frozen);
   assert(sink->changes==1 && lane.routes->evidence_lost());
   assert(g.stage()==Stage::Ready && g.protocol().outbound()==previous);
+  assert(g.owner().published(lane.a.segment)==tip);
   assert(g.working(lane.a)==before && g.remaining_history().amendments==room);
   assert(lane.request()==Result::Refused && sink->changes==1);
   lane.exposure(1);
@@ -168,9 +204,9 @@ void lost_change(const Path& root) {
 // Independent answers retain the versions that were active at each fill,
 // even though the final order snapshot uses only the last accepted version.
 void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::ReplaySealV1& seal,
-               const Binding& b) {
+               const Binding& b,U published) {
   using Cut=CounterCutV1;
-  const Cut::Window window{archive.manifest.scope,7,0,1,11,71,12,8001,22};
+  const Cut::Window window{archive.manifest.scope,7,0,1,11,71,published,8001,22};
   const Cut::Anchor pin{b,window,seal,512,{21,22,23,24}};
   const Id a("000001"),next("R1"),other("000002");
   std::array<Row,2> orders{
@@ -245,9 +281,9 @@ void alias_ownership(const Path& root) {
   lane.exposure(1);
 }
 
-void lifecycle(const Path& root) {
+void lifecycle(const Path& root,U normalized) {
   CounterAuditFixtureV1 archive({1,99,7,11},root);
-  Lane lane(root,true,archive.journal);
+  Lane lane(root,true,archive.journal,{},normalized);
   auto& g=*lane.g;
   {
     gtrader::runtime::HotPathIoScopeV1 hot;
@@ -264,11 +300,7 @@ void lifecycle(const Path& root) {
     assert(g.cancel(lane.a,801,++lane.now)==Step::Refused);
     assert(g.amend({lane.b,702,1,3,99,Id("R1")},++lane.now)==Result::Refused);
     assert(g.protocol().outbound()==sent);
-    auto pending=FixRouteFixture::inbound("8",lane.seq(),{{1,"A"},{37,"000001"},{11,"R1"},
-        {41,"000001"},{17,"Pending"},{150,"E"},{39,"E"},{55,"ESZ4"},{167,"FUT"},
-        {207,"XCME"},{54,"1"},{77,"O"},{38,"4"},{40,"2"},{44,"25"},{59,"0"},
-        {15,"USD"},{75,"20241128"},{14,"1"},{151,"3"},{6,"24.75"}});
-    assert(g.amend_report(lane.connection,{pending.view()},++lane.now)==Result::Pending);
+    assert(lane.pending("Pending")==Result::Pending);
     auto original=g.working(lane.a);
     assert(original && original->reference==Id("000001") && original->revision==1 &&
            original->pending==701 && original->lots==4 && original->limit_ticks==100);
@@ -286,6 +318,13 @@ void lifecycle(const Path& root) {
     assert(g.amend_report(lane.connection,{rejected.view()},++lane.now)==Result::Rejected);
     live->filled=2;
     assert(g.working(lane.a)==live);
+    if (normalized) {
+      // A full business request index cannot leave an extra counter record.
+      const auto tip=g.owner().published(lane.a.segment);
+      const auto previous=std::string(g.protocol().outbound());
+      assert(g.amend({lane.a,704,2,3,98,Id("R3")},++lane.now)==Result::Refused);
+      assert(g.owner().published(lane.a.segment)==tip && g.protocol().outbound()==previous);
+    }
     assert(g.cancel(lane.a,801,++lane.now)==Step::CancelRequested);
     fix::View cancel(g.protocol().outbound());
     assert(cancel.get(35)=="F" && cancel.get(11)=="C801" && cancel.get(41)=="R1" &&
@@ -299,7 +338,8 @@ void lifecycle(const Path& root) {
     lane.exposure(2);
   }
   const auto seal=archive.verify(g.owner(),{&lane.config,1},{&lane.route,1},{&lane.funds,1},2);
-  reconcile(archive,seal,lane.route.binding);
+  // Two requests and two definitive replies add four business records.
+  reconcile(archive,seal,lane.route.binding,normalized ? 16 : 12);
   lane.exposure(2);
 }
 
@@ -369,6 +409,33 @@ void shared_statuses(const Path& root) {
     assert(g.stage()==Stage::Ready);
   }
   assert(group->owner().exposure(10)->held==8);
+}
+
+// A conflicting pending report must not spend the slot reserved for the
+// final result. Preserve the isolation evidence and the original fill.
+void pending_conflict(const Path& root) {
+  assert(std::filesystem::create_directory(root));
+  CounterAuditFixtureV1 archive({1,99,7,11},root);
+  Lane lane(root,true,archive.journal,{20,10});
+  auto& g=*lane.g;
+  assert(lane.request()==Result::Requested);
+  assert(lane.pending("P1")==Result::Pending);
+  const auto left=g.remaining_history().fix_statuses;
+  assert(left==7);
+  const auto rows=archive.journal->cut().attempted;
+  assert(lane.pending("P1")==Result::Replay);
+  assert(g.remaining_history().fix_statuses==left && archive.journal->cut().attempted==rows);
+  assert(lane.pending("P2")==Result::Frozen);
+  assert(g.stage()==Stage::Frozen && archive.journal->cut().attempted==rows+1);
+  lane.exposure(1);
+  const auto seal=archive.verify(g.owner(),{&lane.config,1},{&lane.route,1},{&lane.funds,1},1,true);
+  using Source=gtrader::runtime::ReplaySourceV1<CounterEventV1,CounterViewV1>;
+  const auto input=Source::load(archive.path,seal,CounterCodecV1{});
+  assert(input && input->records().size()==rows+1);
+  const auto& last=input->records().back().input;
+  assert(last.action==CounterActionV1::Isolated && last.origin==CounterOriginV1::Push &&
+         last.request==701 && last.execution==Id("P2"));
+  assert(g.remaining_history().fix_statuses==left);
 }
 
 void status_budget(const Path& root) {
@@ -467,10 +534,15 @@ int main() {
   const std::string prefix(49,'x');
   submission_ids(Path(root)/"siblings",true,Id(prefix+"A"),Id(prefix+"B"));
   alias_ownership(Path(root)/"aliases");
-  lost_change(Path(root)/"lost-change");
+  lost_change(Path(root)/"lost-change",0);
+  lost_change(Path(root)/"lost-change-normalized",3);
   original_fill(Path(root)/"original-fill");
-  lifecycle(root);
+  lifecycle(root,0);
+  const auto normalized=Path(root)/"normalized";
+  assert(std::filesystem::create_directory(normalized));
+  lifecycle(normalized,2);
   shared_statuses(root);
+  pending_conflict(Path(root)/"pending-conflict");
   status_budget(root);
   isolation(root);
   std::filesystem::remove_all(root);

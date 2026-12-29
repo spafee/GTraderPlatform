@@ -71,6 +71,13 @@ public:
     return std::nullopt;
   }
 
+  // For a lookup immediately following insertion, even when interleaved
+  // sequences have left the dense prefix. Rotations never move the nodes.
+  [[nodiscard]] std::optional<std::size_t> find_recent(const Key& key) const noexcept {
+    if (used_ && nodes_[used_-1].key==key) return nodes_[used_-1].value;
+    return find(key);
+  }
+
   // A duplicate keeps its original slot. A full index never evicts evidence.
   [[nodiscard]] bool insert(const Key& key,std::size_t value) noexcept {
     if (size()==capacity() || direct(key)) return false;

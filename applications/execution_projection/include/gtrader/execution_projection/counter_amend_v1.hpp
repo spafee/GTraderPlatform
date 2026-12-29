@@ -106,7 +106,17 @@ public:
   // No mutation on a mismatch. The caller isolates the account on Frozen.
   AmendResult notice(std::size_t n,const AmendReport& r,Order& live,U filled,bool completed,
                      offline::ExecutionLedgerV1& ledger,U& id) {
-    auto i=r.id ? requests_.find({r.id}) : aliases_.find(key(r.reference));
+    if (n>=cursors_.size()) return AmendResult::Frozen;
+    // record() binds a changed reference before publishing the pending
+    // cursor. A matching FIX report can use that exact row. A late report
+    // still needs the historical alias, even during a newer amendment.
+    const auto pending_index=cursors_[n].pending;
+    std::optional<std::size_t> i;
+    if (r.id) i=requests_.find({r.id});
+    else if (pending_index && history_[pending_index-1].command.reference==r.reference &&
+             history_[pending_index-1].previous!=r.reference)
+      i=pending_index-1;
+    else i=aliases_.find(key(r.reference));
     if (!i || history_[*i].slot!=n) return AmendResult::Frozen;
     auto& row=history_[*i];
     const auto& a=row.command;
@@ -123,6 +133,9 @@ public:
       row.uncertain=true;
       return AmendResult::Unknown;
     }
+    // An exact pending replay returned above. A conflict must not spend
+    // the local status slot reserved for the definitive response.
+    if (r.state==AmendState::Pending && row.pending) return AmendResult::Frozen;
     // A correction can reduce matched lots after a full fill. It cannot
     // reopen the order for a pending amendment. Exact repeats above are safe.
     const bool accepted=r.state==AmendState::Accepted;
@@ -135,7 +148,6 @@ public:
         (r.report_id && !ledger.status(r.report_id.view(),
             cursors_.size()*(std::size_t(State::CancelPending)+1)+*i*4+std::size_t(r.state)))) return AmendResult::Frozen;
     if (r.state==AmendState::Pending) {
-      if (row.pending) return AmendResult::Frozen;
       --pending_statuses_;
       row.pending=r;
       return AmendResult::Pending;

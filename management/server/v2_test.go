@@ -232,6 +232,36 @@ func TestCorrectionProofScope(t *testing.T) {
 // the same correction. Check the first import before any prior snapshot exists.
 func TestExecutionPair(t *testing.T) {
 	ctx, db := t.Context(), testDB(t)
+	const terminal = `UPDATE manager_v2_events SET body=body||'{"prior":"1","revision":"2"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"prior":"1","change_revision":"2"}' WHERE line=4;`
+	const chain = terminal + `
+          INSERT INTO manager_v2_events SELECT run,4,day,account,kind,body||'{"sequence":"4","correction":"1","source_sequence":"1","prior":"0","revision":"1","price_ticks":"98"}' FROM manager_v2_events WHERE seq=5;`
+	const reverse = chain + `UPDATE manager_v2_events SET body=(body-ARRAY['account','instrument','order','lots','price_ticks'])||'{"change":"reverse"}' WHERE seq=4;`
+	const third = chain + `INSERT INTO manager_v2_events SELECT run,6,day,account,kind,
+          body||'{"sequence":"6","correction":"3","source_sequence":"3","prior":"2","revision":"3"}' FROM manager_v2_events WHERE seq=5;
+          UPDATE checked SET body=body||'{"prior":"2","change_revision":"3","correction":"3","source_sequence":"3"}' WHERE line=4;`
+	// Execution 13 occupies the first slot on the same correction source.
+	const shared = terminal + `
+          INSERT INTO manager_v2_events SELECT run,2,day,account,kind,
+          body||'{"sequence":"2","execution":"13","order":"945","prior":"0","revision":"1","source_sequence":"1","correction":"1"}' FROM manager_v2_events WHERE seq=5;
+          UPDATE checked SET body=body||'{"correction":"1","prior":"0","change_revision":"1","producer":"1015","epoch":"43","source_sequence":"1","ticks":"99"}' WHERE line=2;`
+	// Both executions first show revision 2. Observations 2 and 4 can
+	// cover both predecessors, but the source has just one free number.
+	const competing = terminal + `
+          UPDATE manager_v2_events SET seq=6,body=body||'{"sequence":"6","source_sequence":"3"}' WHERE seq=5;
+          INSERT INTO manager_v2_events SELECT run,5,day,account,kind,
+          body||'{"sequence":"5","execution":"13","order":"945","source_sequence":"2","correction":"1"}' FROM manager_v2_events WHERE seq=6;
+          UPDATE checked SET body=body||'{"correction":"1","prior":"1","change_revision":"2","producer":"1015","epoch":"43","source_sequence":"2","ticks":"99"}' WHERE line=2;
+          UPDATE checked SET body=body||'{"source_sequence":"3"}' WHERE line=4;`
+	const enough = competing + `
+          UPDATE manager_v2_events SET body=body||'{"source_sequence":"4"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"source_sequence":"4"}' WHERE line=4;`
+	// A long unused prefix cannot host a revision after an observed predecessor.
+	const bounded = competing + `
+          UPDATE manager_v2_events SET seq=seq+3,body=body||jsonb_build_object('sequence',(seq+3)::text,'source_sequence',(seq+8)::text,'prior','2','revision','3') WHERE seq IN (5,6);
+          UPDATE checked SET body=body||jsonb_build_object('source_sequence',(line/2+12)::text,'prior','2','change_revision','3') WHERE line IN (2,4);
+          INSERT INTO manager_v2_events SELECT run,seq-4,day,account,kind,
+          body||jsonb_build_object('sequence',(seq-4)::text,'source_sequence',(seq+2)::text,'prior','0','revision','1','correction',seq::text) FROM manager_v2_events WHERE seq IN (8,9);`
 	for _, tc := range []struct{ name, mutate, want string }{
 		{"original", "", "matched,independent,matched,matched"},
 		{"sell", `UPDATE manager_v2_events SET body=body||'{"side":"sell"}' WHERE seq=1`, "mismatch,independent,matched,matched"},
@@ -246,9 +276,57 @@ func TestExecutionPair(t *testing.T) {
 		{"skipped-revision", `UPDATE manager_v2_events SET body=body||'{"revision":"2"}' WHERE seq=5;
           UPDATE checked SET body=body||'{"change_revision":"2"}' WHERE line=4`, "matched,independent,matched,mismatch"},
 		{"stale-terminal", `INSERT INTO manager_v2_events SELECT run,6,day,account,kind,body||'{"correction":"3","source_sequence":"3","prior":"1","revision":"2"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,mismatch"},
-		{"chain", `UPDATE manager_v2_events SET body=body||'{"prior":"1","revision":"2"}' WHERE seq=5;
-          UPDATE checked SET body=body||'{"prior":"1","change_revision":"2"}' WHERE line=4;
-          INSERT INTO manager_v2_events SELECT run,4,day,account,kind,body||'{"correction":"1","source_sequence":"1","prior":"0","revision":"1"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,matched"},
+		{"visible-terminal", terminal, "matched,independent,matched,matched"},
+		{"before-original", `UPDATE manager_v2_events SET seq=2,body=body||'{"sequence":"2"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
+		{"no-room-after-fill", terminal + `UPDATE manager_v2_events SET seq=4,body=body||'{"sequence":"4"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
+		{"chain", chain, "matched,independent,matched,matched"},
+		{"prior-producer", chain + `UPDATE manager_v2_events SET body=body||'{"producer":"1017"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-epoch", chain + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-out-of-order", chain + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"3"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"source-gap", chain + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"10"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"source_sequence":"10"}' WHERE line=4`, "matched,independent,matched,matched"},
+		{"third", third, "matched,independent,matched,matched"},
+		{"prior-conflicting-source", third + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"1"}' WHERE seq=5`, "matched,independent,matched,duplicate"},
+		{"prior-conflicting-id", third + `UPDATE manager_v2_events SET body=body||'{"correction":"1"}' WHERE seq=5`, "matched,independent,matched,duplicate"},
+		{"first-visible-second", third + `DELETE FROM manager_v2_events WHERE seq=4`, "matched,independent,matched,matched"},
+		{"first-visible-source-too-early", third + `DELETE FROM manager_v2_events WHERE seq=4;
+          UPDATE manager_v2_events SET body=body||'{"source_sequence":"1"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
+		{"shared-source-no-slot", shared, "matched,matched,matched,mismatch"},
+		{"shared-source-double-use", competing, "matched,mismatch,matched,mismatch"},
+		{"shared-source-oversized-claim", competing + `
+          UPDATE manager_v2_events SET seq=7,body=body||'{"sequence":"7","prior":"2","revision":"3"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"prior":"2","change_revision":"3"}' WHERE line=4;`, "matched,mismatch,matched,mismatch"},
+		{"shared-source-exact-room", enough, "matched,matched,matched,matched"},
+		{"shared-source-other-epoch", competing + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"epoch":"44"}' WHERE line=4;`, "matched,matched,matched,matched"},
+		{"shared-observation-double-use", enough + `UPDATE manager_v2_events SET seq=2 WHERE seq=1;`, "matched,mismatch,matched,mismatch"},
+		{"shared-observation-oversized-claim", enough + `
+          UPDATE manager_v2_events SET seq=2 WHERE seq=1;
+          UPDATE manager_v2_events SET body=body||'{"source_sequence":"5","prior":"2","revision":"3"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"source_sequence":"5","prior":"2","change_revision":"3"}' WHERE line=4;`, "matched,mismatch,matched,mismatch"},
+		{"empty-observation-window", enough + `
+          INSERT INTO manager_v2_events VALUES ('a',4,'2026-12-24','11','refusal','{"kind":"refusal","reason":"quote","sequence":"4"}');`, "matched,matched,matched,mismatch"},
+		{"shared-source-after-prior", bounded, "matched,mismatch,matched,mismatch"},
+		{"shared-source-after-prior-room", bounded + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"15"}' WHERE seq=9;
+          UPDATE checked SET body=body||'{"source_sequence":"15"}' WHERE line=4;`, "matched,matched,matched,matched"},
+		{"shared-source-room", shared + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"3"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"source_sequence":"3"}' WHERE line=4`, "matched,matched,matched,matched"},
+		{"separate-source", shared + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=2;
+          UPDATE checked SET body=body||'{"epoch":"44"}' WHERE line=2`, "matched,matched,matched,matched"},
+		{"prior-gap", third + `DELETE FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,matched"},
+		{"prior-occupied-gap", third + `UPDATE manager_v2_events SET kind='refusal',body='{"kind":"refusal","reason":"quote","sequence":"5"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
+		{"prior-impossible-gap", third + `DELETE FROM manager_v2_events WHERE seq=5;
+          UPDATE manager_v2_events SET seq=5,body=body||'{"sequence":"5"}' WHERE seq=6`, "matched,independent,matched,mismatch"},
+		{"prior-account", chain + `UPDATE manager_v2_events SET body=body||'{"account":"10"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-instrument", chain + `UPDATE manager_v2_events SET body=body||'{"instrument":"101"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-order", chain + `UPDATE manager_v2_events SET body=body||'{"order":"945"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-day", chain + `UPDATE manager_v2_events SET body=body||'{"day":"20261225"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-quantity", chain + `UPDATE manager_v2_events SET body=body||'{"lots":"0"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-source-zero", chain + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"0"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-reverse-replacement", chain + `UPDATE manager_v2_events SET body=body||'{"change":"reverse"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-reverse", reverse, "matched,independent,matched,matched"},
+		{"prior-book", reverse + `UPDATE manager_v2_events SET body=body||'{"book":"302"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
+		{"prior-generation", reverse + `UPDATE manager_v2_events SET body=body||'{"generation":"8"}' WHERE seq=4`, "matched,independent,matched,mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx, err := db.Begin(ctx)
@@ -279,7 +357,7 @@ func TestExecutionPair(t *testing.T) {
 				}
 			}
 			var got string
-			if err = tx.QueryRow(ctx, `SELECT string_agg(comparison,',' ORDER BY line) FROM manager_v2_proofs WHERE run='a' AND body->>'receipt'='unknown'`).Scan(&got); err != nil || got != tc.want {
+			if err = tx.QueryRow(ctx, `SELECT string_agg(comparison,',' ORDER BY line) FROM manager_v2_proofs WHERE run='a' AND (body->>'receipt'='unknown' OR line<0)`).Scan(&got); err != nil || got != tc.want {
 				t.Fatalf("got %q want %q err=%v", got, tc.want, err)
 			}
 		})

@@ -276,6 +276,23 @@ void competing_closes() {
   assert(!inventory.available() && !risk.frozen());
 }
 
+void interleaved_ownership() {
+  const auto b=binding(Vendor::Ibkr);
+  auto other=b.scope;
+  ++other.producer_id;
+  Risk risk(b,{},128,128,{&other,1});
+  for (U i=0;i<128;++i) {
+    const auto& scope=i%2 ? other : b.scope;
+    const Ticket t{7,1+(i%2)*1000+i/2,90+i%2};
+    assert(risk.reserve(scope,t.segment,t.order,Side::Buy,Offset::Open,1,t.issuer));
+    assert(risk.owns(scope,t) && !risk.owns(i%2 ? b.scope : other,t));
+    assert(!risk.owns(scope,{8,t.order,t.issuer}));
+    assert(!risk.owns(scope,{7,t.order,t.issuer+1}));
+    assert(risk.owns(b.scope,{7,1,90}));
+  }
+  assert(!risk.frozen() && risk.position(Direction::Long).pending_open==128);
+}
+
 void prefault_preserves_reservations() {
   const auto b=binding(Vendor::Fix);
   for (std::size_t warm:{0ULL,1ULL,3ULL,1000000ULL}) {
@@ -353,6 +370,7 @@ int main() {
   wrong_issuer_and_invalid_capacity();
   thirty_five_fills();
   competing_closes();
+  interleaved_ownership();
   prefault_preserves_reservations();
   reservation_first_write();
   conflicting_replay();

@@ -77,6 +77,11 @@ public:
     md_=type=="V" ? 'V' : type=="W" ? 'W' : 0;
   }
   bool complete() const { return !expected_; }
+  // For a validated, non-grouped message the duplicate bitmap already
+  // contains the exact set of low body tags. Never ignore extensions.
+  bool only(const std::bitset<first_group_tag>& allowed) const noexcept {
+    return !md_ && !extensions_ && (seen_ & ~allowed).none();
+  }
   bool append_printable(unsigned tag,Text value) {
     if (!tag || used_==max_fields-4 || value.empty())
       return false;
@@ -153,7 +158,7 @@ class View {
     ++size_;
     if (tag<first_.size()) first_[tag]=static_cast<unsigned char>(size_);
   }
-  bool parse(std::string_view bytes) {
+  bool parse(std::string_view bytes,detail::Body& body) {
     constexpr auto prefix=detail::prefix;
     constexpr std::size_t trailer=7;
     if (bytes.size()>max_bytes || !bytes.starts_with(prefix)) return false;
@@ -175,7 +180,6 @@ class View {
     if (boundary==std::string_view::npos || !detail::message_type(type)) return false;
     remember(35,type);
     rest.remove_prefix(boundary+1);
-    detail::Body body;
     body.start(type);
     // Each field needs a tag, '=', a nonempty value and SOH. Body limits
     // their count to max_fields-4, leaving room for the final CheckSum.
@@ -209,7 +213,14 @@ class View {
     return true;
   }
 public:
-  explicit View(std::string_view bytes):base_(bytes.data()) { if (!parse(bytes)) size_=0; }
+  explicit View(std::string_view bytes):base_(bytes.data()) {
+    detail::Body body;
+    if (!parse(bytes,body)) size_=0;
+  }
+  // Only consult the body after valid(). It is scratch, never borrowed.
+  View(std::string_view bytes,detail::Body& body):base_(bytes.data()) {
+    if (!parse(bytes,body)) size_=0;
+  }
   bool valid() const { return size_!=0; }
   std::size_t size() const { return size_; }
   Field at(std::size_t i) const { return i<size_ ? Field{field_at(i).tag,value_at(i)} : Field{}; }

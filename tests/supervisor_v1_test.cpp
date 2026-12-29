@@ -6,6 +6,77 @@
 #include <semaphore>
 
 namespace {
+void mirrored_owner(const Path& dir) {
+  auto c=initial();
+  c.partitions[0].strategy.threshold_ticks=99;
+  c.partitions[0].order_capacity=c.partitions[0].strategy.max_sequence=2;
+  Segment part(c,1,first,dir);
+  using Source=S::Source;
+  std::array<Source::Image,3> image{};
+  {
+    auto owner=S::start_daily(c,part.permit,limits,part.account.terms,first,part.dir/"primary");
+    assert(owner);
+    const auto source=owner->source(c.group.generation).value();
+    assert(source.mirror(image,0)==0);
+    part.submit(*owner,part.channel,1,1,100);
+    const auto untouched=image;
+    assert(!std::async(std::launch::async,[&]{return source.mirror(image,0);}).get());
+    assert(!source.mirror(std::span{image}.first(1),0) && !source.mirror(image,3));
+    assert(image==untouched);
+    {
+      runtime::HotPathIoScopeV1 hot;
+      assert(source.mirror(image,0)==2 && image[2]==untouched[2]);
+      // A suffix update neither re-reads nor overwrites the published prefix.
+      const auto saved=image;
+      image[0].back()^=1;
+      const auto prefix=image[0];
+      image[1]={};
+      assert(source.mirror(image,1)==2 && image[0]==prefix && image[1]==saved[1]);
+      image[0]=saved[0];
+      assert(!Source::archive_image(c,std::span{image}.first(2),part.dir/"hot"));
+    }
+    assert(!std::filesystem::exists(part.dir/"hot"));
+    part.snapshot(*owner);
+  }
+  const auto original=part.local;
+  part.account.cash={original.cut.attempted,0,1,opening,opening-102,0,100,0,2};
+  part.account.available_lots=part.p.limit-1;
+  part.position.lots=0;
+  part.closed.balance={0,0,1,0,0,0,true,false,false,false,false,0};
+  S::DailyCash cash{10,{1,0,0,0,100,2,opening-102}};
+  S::DailyRestart plan{{c.group,day,2,200},limits,c.group,65536,{},{},0,
+                       {&cash,1},{&part.position,1}};
+  S::WorkingOrder query{part.order,1,0,S::QueryTerms::Original};
+  plan.working={&query,1};
+  R::BudgetPool pool(1<<27);
+  std::vector<Venue::Channel> channels;
+  const auto fresh=part.dir/"new";
+  auto recover=[&](const Path& path) {
+    assert(std::filesystem::create_directory(path));
+    auto rows=std::span{image}.first(2);
+    part.local=Source::archive_image(c,rows,path/"copy").value();
+    part.origin=Source::archive_image(c,rows,path/"origin").value();
+    assert(part.local.file.inode!=part.origin.file.inode &&
+           part.local.file.crc32==part.origin.file.crc32 &&
+           part.local.cut.attempted==original.cut.attempted);
+    auto archive=part.archive();
+    archive.local=path/"copy";
+    archive.origin_path=path/"origin";
+    archive.fresh=fresh;
+    return SupervisorV1::recover_daily({&archive,1},plan,pool,[](auto,const auto&){return true;},channels);
+  };
+  // A changed result is sealed twice with matching checksums. Replaying
+  // the original input must still reject it and preserve the actual hold.
+  image[1].back()^=1;
+  assert(!recover(part.dir/"altered") && channels.empty() && !std::filesystem::exists(fresh));
+  assert(part.venue.cut()->reserved==1 && !part.venue.active_reserved(part.channel));
+  image[1].back()^=1;
+  auto restored=recover(part.dir/"intact");
+  assert(restored && channels.size()==1 && part.local.file.crc32==original.file.crc32 &&
+         restored->exposure(10)==cash.risk && part.venue.active_reserved(channels[0])==1);
+  part.fill(*restored,210);
+  assert(restored->position(10,7,99)==1 && restored->exposure(10)->held==0);
+}
 void independent_groups(const Path& dir) {
   // The controller declares two separately funded sessions. Both carry
   // the same instrument. A pending amendment belongs to the first only.
@@ -111,6 +182,7 @@ int main() {
          measurement.peak==5 && measurement.last_recovery_ns==10 && measurement.active);
   char tmp[]="/tmp/supervisor-XXXXXX";
   const Path dir=mkdtemp(tmp);
+  mirrored_owner(dir);
   independent_groups(dir);
   using R=MemoryBusinessGroupV1::Replay;
   test::MemoryFixture f;

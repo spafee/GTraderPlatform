@@ -3,6 +3,7 @@
 #endif
 #include "counter_amend_fix_load_v1.hpp"
 #include "counter_amend_native_load_v1.hpp"
+#include "counter_failure_diagnostic_v1.hpp"
 #include "../applications/continuous_sim/timing_v2.hpp"
 #include <gtrader/execution_projection/counter_routes_v1.hpp>
 #include <gtrader/execution_projection/counter_audit_v1.hpp>
@@ -116,8 +117,14 @@ template<class F> struct Channel {
             "amendment committed before acceptance");
     if constexpr (observe) {
       trace->checked=elapsed_ns();
-      require(Peer::accept(g,a,seq,connection,now+1,[&]{trace->encoded=elapsed_ns();}),
-              "amendment not accepted");
+      require(Peer::accept(g,a,seq,[&](const auto& raw) {
+        typename Fixture::Bridge::AmendTiming timing;
+        trace->encoded=elapsed_ns();
+        const auto result=g.trace_amend_report(connection,raw,now+1,timing);
+        trace->decoded=timing.decoded;
+        trace->located=timing.located;
+        return result;
+      }),"amendment not accepted");
     } else require(Peer::accept(g,a,seq,connection,now+1),"amendment not accepted");
     const U ack=elapsed_ns();
     if constexpr (observe) trace->end();
@@ -144,6 +151,13 @@ using Lane=std::variant<Channel<api::IbkrFixture>,Channel<api::CqgFixture>,Chann
                         ,Channel<api::CtpFixture>,Channel<api::TapFixture>
 #endif
                         >;
+
+// Both paced paths construct the private FIX W frame inside B-C. Hint
+// only its existing storage while idle, without reading a future quote.
+void warm_snapshot(Lane& lane) noexcept {
+  if (auto* fix=std::get_if<Channel<api::FixRouteFixture>>(&lane))
+    fix->fixture.input.warm_encode();
+}
 
 struct Workload {
   std::array<Lane,route_count> lanes{Channel<api::IbkrFixture>{},Channel<api::CqgFixture>{},
@@ -251,6 +265,7 @@ struct Workload {
       const auto k=i%route_count;
       if (!feed.arrived(i)) {
         group.warm_next(k);
+        warm_snapshot(lanes[k]);
         while (!feed.arrived(i)) relax_cpu();
       }
       {
@@ -393,7 +408,9 @@ struct Workload {
 
   bool run(const Path& path,bool full,bool enforce,bool trace) {
     if (trace) traces.resize(scenario.rounds);
-    Placement placement(full);
+    // Keep a full core available for the asynchronous writer on two-core
+    // SMT hosts. The amendment driver retains its original placement.
+    Placement placement(full,amendments ? 1 : 2);
     auto group=Routes::start(config,{config.group,scenario.day,1,scenario.start(1)},
                              {2,scenario.memory(),18,scenario.count()},funds,path/"primary",routes,1);
     require(bool(group),"start shared owner");
@@ -410,7 +427,7 @@ struct Workload {
     QuoteFeed feed(scenario,config,1,1);
     if (amendments) prepare_changes(*group,feed);
     placement.producer();
-    feed.publish(scenario.interval_us,placement.dedicated_feed());
+    feed.publish(scenario.interval_us,placement.dedicated_feed(),placement.sibling_feed());
     placement.enter();
     const auto scheduling_start=owner_scheduling();
     if (trace) drive_changes<true>(*group,feed);
@@ -465,26 +482,30 @@ struct Workload {
 
 int main(int argc,char** argv) try {
   const bool long_run=argc==2 && std::string_view(argv[1])=="--joint-retention";
+  const bool inherited=argc==3 && std::string_view(argv[2])=="--inherit-cpus";
+  const bool burst_trace=(argc==2 || inherited) && std::string_view(argv[1])=="--joint-retention-trace";
   const bool joint=argc>=2 && std::string_view(argv[1])=="--joint";
   const bool retention=argc==2 && std::string_view(argv[1])=="--retention";
   const bool trace=argc>=2 && std::string_view(argv[1])=="--amend-trace";
   const bool amendments=trace || (argc>=2 && std::string_view(argv[1])=="--amend");
   const bool mixed_trace=argc>=2 && std::string_view(argv[1])=="--mixed-trace";
   const bool mixed=mixed_trace || (argc>=2 && std::string_view(argv[1])=="--mixed");
-  if (amendments || mixed || retention || joint || long_run) { --argc; ++argv; }
+  if (burst_trace) argc=1;
+  else if (amendments || mixed || retention || joint || long_run) { --argc; ++argv; }
   const bool full=argc>=2 && std::string_view(argv[1])=="--application-capacity";
   require(!(trace || mixed_trace) || !full || (argc==3 && std::string_view(argv[2])=="--functional-only"),
           "tracing is diagnostic only");
   const char* gate=std::getenv("GTRADER_ENFORCE_PERFORMANCE");
   const bool enforce=full && argc==2 && (!amendments || (gate && std::string_view(gate)=="1"));
   require(argc==1 || (full && argc==2) || (full && argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "usage: gtrader_counter_routes_load_v1 [--amend|--amend-trace|--mixed|--mixed-trace|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]]");
+          "usage: gtrader_counter_routes_load_v1 [--amend|--amend-trace|--mixed|--mixed-trace|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]] or --joint-retention-trace [--inherit-cpus]");
   char tmp[]="/tmp/counter-routes-XXXXXX";
   require(mkdtemp(tmp)!=nullptr,"temporary directory");
   struct Cleanup {
     Path path;
     ~Cleanup() { std::error_code error; std::filesystem::remove_all(path,error); }
   } cleanup{tmp};
+  if (burst_trace) return MixedLoad(false,64,true).run<true>(cleanup.path,false,false,inherited) ? 0 : 1;
   if (long_run) return MixedLoad(false,64,true).run(cleanup.path,false,false) ? 0 : 1;
   if (joint) return MixedLoad(full,10,true).run(cleanup.path,full,enforce) ? 0 : 1;
   if (retention) return MixedLoad(false,64).run(cleanup.path,false,false) ? 0 : 1;

@@ -1,6 +1,9 @@
 // No order producer, connection, writer or business state. The control runs
 // after the counter loads, on the same runner with the same owner placement.
 #include "../applications/continuous_sim/timing_v2.hpp"
+#if defined(__linux__)
+#include <time.h>
+#endif
 
 namespace {
 static_assert(CorePhase::window(1000000)==0 && CorePhase::window(999999)==19);
@@ -8,15 +11,58 @@ static_assert(CorePhase::bucket(949999,950000)==0 && CorePhase::bucket(949999,10
 static_assert(CorePhase::bucket(950000,999999)==2 && CorePhase::bucket(950000,2000000)==3);
 static_assert(!CorePhase::over(990000,1000000) && CorePhase::over(989999,1000000));
 
+void check_cadence() {
+  const CoreCadence empty(std::span<const U>{});
+  require(!empty.lag10 && !empty.fixed && !empty.drifted,"empty cadence");
+  const U one[]{1234};
+  const CoreCadence single(one);
+  require(!single.lag10 && single.fixed==1 && single.drifted==1,"single event");
+  for (U delta:{9979999,9980000,10020000,10020001}) {
+    const U pair[]{0,delta};
+    const CoreCadence c(pair);
+    const bool inside=delta>=9980000 && delta<=10020000;
+    require(c.lag10==inside && c.fixed==1U+inside,"closed lag and fold boundaries");
+  }
+  const U wrapped[]{9990000,10010000,19990000};
+  const CoreCadence c(wrapped);
+  require(c.fixed==3 && c.lag10==1,"phase wrap and multiple matching predecessors");
+  std::array<U,100> t{};
+  for (U i=0;i<t.size();++i) t[i]=i*10000225;
+  const CoreCadence drifting(t);
+  require(!drifting.lag5 && drifting.lag10==99 && !drifting.lag15 &&
+          drifting.fixed==89 && drifting.drifted==100,"drifting cadence");
+  for (U i=0;i<t.size();++i) t[i]=i*1000000;
+  const CoreCadence tick(t);
+  require(tick.lag5==95 && tick.lag10==90 && tick.lag15==85 &&
+          tick.fixed==10,"one millisecond also matches ten");
+}
+
+#if defined(__linux__)
+struct ClockPair {
+  U steady{},raw{},width{};
+  static ClockPair sample() {
+    timespec t{};
+    const U before=elapsed_ns();
+    if (clock_gettime(CLOCK_MONOTONIC_RAW,&t)) return {};
+    const U width=elapsed_ns()-before;
+    return {before+width/2,U(t.tv_sec)*1000000000+U(t.tv_nsec),width};
+  }
+};
+#endif
+
 struct ClockGaps {
   std::array<U,4> counts{},over{};
   std::array<U,20> starts{},slow{};
+  // Successive intervals are disjoint. Each late one spans more than
+  // 10,000 ns; at most one more interval can cross the end of the run.
+  std::vector<U> late_starts;
+  explicit ClockGaps(U duration):late_starts(duration/CorePhase::threshold+1) {}
   U n{},misses{},maximum{};
   void record(U b,U c) {
     const auto slot=CorePhase::bucket(b,c),window=CorePhase::window(b);
     const auto late=CorePhase::over(b,c);
     ++n;
-    misses+=late;
+    if (late) late_starts[misses++]=b;
     ++counts[slot];
     over[slot]+=late;
     ++starts[window];
@@ -34,9 +80,14 @@ struct ClockGaps {
 int main(int argc,char** argv) try {
   const bool full=argc==2 && std::string_view(argv[1])=="--idle-clock";
   require(full || argc==1,"expected --idle-clock or no arguments");
+  check_cadence();
   Placement placement(true);
-  ClockGaps gaps;
+  const U duration=full ? 5000000000ULL : 20000000ULL;
+  ClockGaps gaps(duration);
   placement.enter();
+#if defined(__linux__)
+  const auto begin=ClockPair::sample();
+#endif
   const auto start=elapsed_ns();
   auto prev=start;
   do {
@@ -44,7 +95,10 @@ int main(int argc,char** argv) try {
     require(next>=prev,"clock regression");
     gaps.record(prev,next);
     prev=next;
-  } while (prev-start<(full ? 5000000000ULL : 20000000ULL));
+  } while (prev-start<duration);
+#if defined(__linux__)
+  const auto end=ClockPair::sample();
+#endif
   placement.leave();
   std::cout<<"idle_clock_ns="<<prev-start<<" n="<<gaps.n
            <<" over_budget="<<gaps.misses<<" max_ns="<<gaps.maximum<<'\n';
@@ -52,6 +106,13 @@ int main(int argc,char** argv) try {
   ClockGaps::print(gaps.over,gaps.counts);
   std::cout<<"idle_core_over_10us_by_phase_50us=";
   ClockGaps::print(gaps.slow,gaps.starts);
+  CoreCadence(std::span<const U>(gaps.late_starts).first(gaps.misses)).print("idle");
+#if defined(__linux__)
+  if (begin.raw && end.raw>begin.raw && end.steady>begin.steady)
+    std::cout<<"idle_clock_pair=1 steady_ns="<<end.steady-begin.steady
+             <<" raw_ns="<<end.raw-begin.raw<<" bracket_ns="<<begin.width+end.width<<'\n';
+  else std::cout<<"idle_clock_pair=0\n";
+#endif
 } catch (const std::exception& error) {
   std::cerr<<error.what()<<'\n';
   return 1;

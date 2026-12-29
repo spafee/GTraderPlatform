@@ -34,9 +34,10 @@ struct Session {
     return path;
   }
   Session(const Path& path,bool grant=true,std::size_t changes=0,
-          std::shared_ptr<ICounterEvidenceV1> sink={},U slots=1):evidence(cfg.group,prepare(path)) {
+          std::shared_ptr<ICounterEvidenceV1> sink={},U slots=1,U normalized=0):evidence(cfg.group,prepare(path)) {
     route.history.amendments=changes;
     cfg.active_slots=slots;
+    cfg.amendment_capacity=normalized;
     cfg.partitions.front().limit=cfg.partitions.front().strategy.lots*slots;
     cfg.memory_budget_bytes=1ULL<<23;
     group=CounterRoutesV1::start(cfg,{cfg.group,20241128,1,90},{2,1ULL<<27,18,8},
@@ -61,8 +62,8 @@ struct Session {
   }
 };
 
-void lifecycle(const Path& path) {
-  Session s(path);
+void lifecycle(const Path& path,U normalized=0) {
+  Session s(path,true,0,{},1,normalized);
   auto& g=*s.g;
   IAmendGateway& api=g;
   auto& a=s.a;
@@ -552,6 +553,7 @@ int main() {
   final_admission(dir/"position-rejected",false,true);
   shared_ids();
   lifecycle(dir/"lifecycle");
+  lifecycle(dir/"normalized",3);
   budget(dir/"budget");
   budget(dir/"small",1);
   budget(dir/"large",31);
