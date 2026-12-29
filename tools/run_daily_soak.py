@@ -192,11 +192,12 @@ def mixed_metrics(data):
     # published by the cutoff, and at most one window can still be open.
     orders = totals["orders"]
     reports, drain = totals["report_in_window"], totals["drain_ns"]
+    p50 = totals["total_p50"]
     p99, p999, maximum, slow = totals["total"]
     if not (totals["source_in_window"] == orders
             and orders - high <= reports <= totals["venue_in_window"] <= orders
             and 86400 * 10**9 + drain <= totals["workload_ns"] <= MAX_SECONDS * 10**9
-            and p99 <= p999 <= maximum <= totals["workload_ns"] and slow <= orders):
+            and p50 <= p99 <= p999 <= maximum <= totals["workload_ns"] and slow <= orders):
         raise ValueError("mixed timing mismatch")
 
     # Final reports are applied in order. The first outside the window
@@ -204,14 +205,28 @@ def mixed_metrics(data):
     # Exactly on the boundary counts as outside with zero drain.
     outside = orders - reports
     interval = (4320 * 10**9 - 5000 * 250_000) // 5000
+    # Report j precedes routing j+high, whose quote expires in 50 ms.
+    # The final high orders instead finish by cutoff + drain.
+    if maximum > high * interval + max(50_000_000, drain):
+        raise ValueError("mixed report exceeds outstanding window")
     if outside:
-        if slow < outside or maximum < max(outside * interval, interval + drain):
+        if maximum < max(outside * interval, interval + drain):
             raise ValueError("inconsistent mixed report tail")
     elif drain:
         raise ValueError("drain without an outstanding report")
 
+    # pipeline_day pauses every 1,000th order except the last. In each
+    # burst, 3/6 ms stalls at 250 us spacing force 9/21 reports >= 1 ms.
+    # Stall 5 also delays the first sparse order. Stalls 6-10 affect one
+    # each. None overlap the final outstanding window.
+    forced = orders // 10000 * (9 + 21 + 9 + 21 + 2 + 5) - 1
+    # 99 six-ms stalls plus three successors to each of the 40 burst
+    # six-ms stalls give at least 219 reports >= 5.25 ms (rank 200).
+    if slow < forced + outside or p999 < 5_250_000 or maximum < 6_000_000:
+        raise ValueError("mixed report omits mandatory pauses")
+
     # show() uses zero-based sorted ranks and counts every value >= 1 ms.
-    ranks = ((p99, orders * 99 // 100), (p999, orders * 999 // 1000), (maximum, orders - 1))
+    ranks = ((p50, orders // 2), (p99, orders * 99 // 100))
     for value, rank in ranks:
         if (value >= 1000000) != (slow >= orders - rank):
             raise ValueError("mixed latency rank disagrees with slow count")

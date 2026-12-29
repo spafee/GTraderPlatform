@@ -142,7 +142,7 @@ class GuardTest(unittest.TestCase):
             "slots=500000 orders=200000 depth=32 high=32 expansions=0 failure=0 facts=700000 "
             "peak_open=64 peak_cancel=150000 online_release=0 peak_reserved=150024 "
             "source_in_window=200000 venue_in_window=200000 report_in_window=200000 drain_ns=0 "
-            "total=1000,2000,3000,0",
+            "total_p50=500 total=1000,5250000,6000000,1339",
             "reconciled=200000 remaining=300000 cold_reserved=0",
             "cold_ns=1000 confirmed_residual=150000",
             "stored=700000 post_close_pending=0 catchup_ns=2000",
@@ -158,7 +158,7 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(report["workload"], "mixed32")
         self.assertEqual(len(report["mixed32"]["checkpoints"]), 40)
         self.assertEqual(report["mixed32"]["totals"]["reopened_facts"], 700000)
-        self.assertEqual(report["mixed32"]["totals"]["total"], [1000, 2000, 3000, 0])
+        self.assertEqual(report["mixed32"]["totals"]["total"], [1000, 5250000, 6000000, 1339])
         self.assertEqual(self.supervise(3072, 8192, 86399, mixed=data)["state"], "failed")
         self.assertEqual(self.supervise(3072, 8192, 86401, rc=1, mixed=data)["state"], "failed")
         self.assertEqual(self.supervise(3071, 8192, 86401, mixed=data)["state"], "guard_stop")
@@ -233,14 +233,14 @@ class GuardTest(unittest.TestCase):
                          ("drain_ns=0", "drain_ns=-1"),
                          ("drain_ns=0", "drain_ns=1"),
                          ("catchup_ns=2000", "catchup_ns=-1"),
-                         ("total=1000,2000,3000,0", "total=1000,4000,3000,0")):
+                         ("total=1000,5250000,6000000,1339", "total=1000,7000000,6000000,1339")):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 soak.mixed_metrics(data.replace(old, new))
 
     def test_mixed_allows_reports_draining_after_the_window(self):
         data = (self.mixed_day().replace("report_in_window=200000 drain_ns=0",
                                         "report_in_window=199999 drain_ns=100")
-                .replace("total=1000,2000,3000,0", "total=1000,2000,863750100,1"))
+                .replace("total=1000,5250000,6000000,1339", "total=1000,5250000,863750100,1340"))
         with self.assertRaises(ValueError):
             soak.mixed_metrics(data)
         delayed = data.replace("workload_ns=86400000000000", "workload_ns=86400000000100")
@@ -256,17 +256,17 @@ class GuardTest(unittest.TestCase):
 
         # Last two due times are 2 and 1 sparse intervals before the cutoff.
         boundary = (day.replace("report_in_window=200000", "report_in_window=199998")
-                    .replace("total=1000,2000,3000,0", "total=1000,2000,1727500000,2"))
+                    .replace("total=1000,5250000,6000000,1339", "total=1000,5250000,1727500000,1341"))
         self.assertEqual(soak.mixed_metrics(boundary)["totals"]["report_in_window"], 199998)
-        for old, new in (("1727500000,2", "1727499999,2"),
-                         ("1727500000,2", "1727500000,1"),
+        for old, new in (("1727500000,1341", "1727499999,1341"),
+                         ("1727500000,1341", "1727500000,1340"),
                          ("source_in_window=200000 venue_in_window=200000",
                           "source_in_window=199999 venue_in_window=199999")):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 soak.mixed_metrics(boundary.replace(old, new))
         for outside in (32, 33):
             tail = (boundary.replace("report_in_window=199998", f"report_in_window={200000-outside}")
-                    .replace("1727500000,2", f"{outside*863750000},{outside}"))
+                    .replace("1727500000,1341", f"{outside*863750000},{1339+outside}"))
             if outside == 32:
                 self.assertEqual(soak.mixed_metrics(tail)["totals"]["report_in_window"], 199968)
             else:
@@ -275,21 +275,38 @@ class GuardTest(unittest.TestCase):
         drained = (day.replace("report_in_window=200000 drain_ns=0",
                                "report_in_window=199999 drain_ns=1")
                    .replace("86400000000000", "86400000000001")
-                   .replace("3000,0", "863750000,1"))
+                   .replace("6000000,1339", "863750000,1340"))
         with self.assertRaises(ValueError):
             soak.mixed_metrics(drained)
 
     def test_mixed_slow_counts_match_sorted_latency_ranks(self):
-        for rank, count in ((0, 2000), (1, 200), (2, 1)):
-            for slow in (count - 1, count):
-                summary = ",".join(map(str, [999999] * rank + [1000000] * (3 - rank) + [slow]))
-                data = self.mixed_day().replace("1000,2000,3000,0", summary)
-                with self.subTest(summary=summary):
-                    if slow < count:
+        for slow in (1999, 2000):
+            for p99 in (999999, 1000000):
+                data = self.mixed_day().replace("1000,5250000,6000000,1339",
+                                                f"{p99},5250000,6000000,{slow}")
+                with self.subTest(p99=p99, slow=slow):
+                    if (slow == 2000) != (p99 == 1000000):
                         with self.assertRaises(ValueError):
                             soak.mixed_metrics(data)
                     else:
                         self.assertEqual(soak.mixed_metrics(data)["totals"]["total"][3], slow)
+
+    def test_mixed_fixed_pauses_and_flight_limit(self):
+        day = self.mixed_day()
+        # Even with no scheduling overhead, injected pauses delay later
+        # reports in the same burst. A slow tail adds distinct samples.
+        for old, new in (("total_p50=500", "total_p50=1001"),
+                         ("total_p50=500", ""),
+                         ("5250000", "5249999"),
+                         ("6000000,1339", "5999999,1339"),
+                         ("6000000,1339", "6000000,1338"),
+                         ("6000000,1339", "27690000001,1339"),
+                         ("1000,5250000,6000000,1339", "1000,2000,3000,0")):
+            with self.subTest(new=new):
+                report = self.supervise(3072, 8192, 86401, mixed=day.replace(old, new))
+                self.assertEqual(report["state"], "failed")
+        limit = day.replace("6000000,1339", "27690000000,1339")
+        self.assertEqual(soak.mixed_metrics(limit)["totals"]["total"][2], 27690000000)
 
     def test_mixed_serial_phases_fit_observed_lifetime(self):
         day = self.mixed_day()
