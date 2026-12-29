@@ -352,7 +352,7 @@ void snapshot_batches(const Path& dir) {
   using Worker=AsyncArchiveWorkerV1;
   static_assert(unsigned(Batch::Standard)==64 && unsigned(Batch::Burst)==512 &&
                 unsigned(Batch::Snapshot)==8192);
-  constexpr U count=2*8192+3,frame=owner_frame_header_and_trailer_v1+8*Codec::width;
+  static constexpr U count=2*8192+3,frame=owner_frame_header_and_trailer_v1+8*Codec::width;
   const auto save=[&](const Path& path,Batch batch,U fail=0) {
     Recorder recorder(scenario.scope,count);
     for (U i=1;i<=count;++i)
