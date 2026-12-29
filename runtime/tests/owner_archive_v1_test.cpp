@@ -178,7 +178,7 @@ void confirmed_ranges(const Path& source,const ReplaySealV1& seal) {
          prefix.crc32==seal.file.crc32 && crc.value()==seal.file.crc32);
 }
 
-void exercise(const Path& path,bool overflow) {
+void exercise(const Path& path,bool overflow,ArchiveBatchV1 mode=ArchiveBatchV1::Standard) {
   Recorder recorder(scenario.scope,128);
   Gate gate;
   std::atomic<bool> finished{};
@@ -189,7 +189,7 @@ void exercise(const Path& path,bool overflow) {
   assert(!std::filesystem::exists(path));
   std::thread worker([&] {
     result=archive_owner_v1(path,scenario,recorder,stopped,Codec{},
-                            {&gate,nullptr,Gate::sync},report);
+                            {&gate,nullptr,Gate::sync},report,nullptr,mode);
     finished.store(true);
   });
   assert(publish(recorder,1,100));
@@ -204,7 +204,7 @@ void exercise(const Path& path,bool overflow) {
   stopped.store(true,std::memory_order_release);
   gate.resume.store(true);
   worker.join();
-  assert(gate.syncs==3);
+  assert(gate.syncs==(mode==ArchiveBatchV1::Burst ? 2u : 3u));
   assert(report.confirmed_through==129 && !report.uncertain);
   if (overflow) {
     assert(result.status==Status::Loss && !result.seal);
@@ -314,6 +314,34 @@ void interrupted(const Path& dir) {
       assert(report.first.field==(fault==Payload ? "payload" :
                                    fault==Time ? "owner_ns" : "producer_sequence"));
     }
+  }
+}
+
+void rejected_batch_preserves_queue(const Path& dir) {
+  using Batch=ArchiveBatchV1;
+  for (auto mode:{static_cast<Batch>(1024),Batch::Snapshot}) {
+    const auto path=dir/("rejected-"+std::to_string(unsigned(mode)));
+    Recorder recorder(scenario.scope,2);
+    assert(publish(recorder,1,101));
+    const std::atomic<bool> not_stopped{false},stopped{true};
+    std::thread worker([&] {
+      // If the live request is admitted by mistake, fail its first short
+      // commit immediately so the worker cannot wait for another row.
+      JournalCommitIoV1 io{nullptr,nullptr,[](void*,int) noexcept { errno=EIO;return -1; }};
+      ArchiveDiagnosticV1 report;
+      const auto& state=mode==Batch::Snapshot ? not_stopped : stopped;
+      const auto rejected=archive_owner_v1(path,scenario,recorder,state,Codec{},io,report,nullptr,mode);
+      assert(rejected.status==Status::Invalid && !rejected.seal);
+      assert(!report.confirmed_through && !report.uncertain && !report.first && !report.missing);
+      assert(!std::filesystem::exists(path) && recorder.pending()==1);
+      // A different thread must still be able to claim the consumer.
+      std::thread retry([&] {
+        const auto saved=archive_owner_v1(path,scenario,recorder,stopped,Codec{});
+        assert(saved.seal && saved.seal->cut.attempted==1 && !recorder.pending());
+      });
+      retry.join();
+    });
+    worker.join();
   }
 }
 
@@ -565,7 +593,9 @@ int main() {
   const Path dir{tmp};
   exercise(dir/"good",false);
   exercise(dir/"full",true);
+  exercise(dir/"live-burst",false,ArchiveBatchV1::Burst);
   reusable_payload(dir);
+  rejected_batch_preserves_queue(dir);
   snapshot_batches(dir);
   interrupted(dir);
   strict_stream(dir/"wrong-id");

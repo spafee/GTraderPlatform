@@ -76,8 +76,8 @@ struct ArchiveExposureV1 {
 
 // Upper bounds only. An empty producer always triggers a short commit.
 // A failed commit leaves the entire submitted range uncertain.
-// Snapshot is reserved for a fixed, already published prefix. It is never
-// the default for a live writer or a queue that can receive new commands.
+// Snapshot requires a fixed, already published prefix. The recorder's
+// producer must have signalled its final stop before the worker binds.
 enum class ArchiveBatchV1 : unsigned { Standard=64, Burst=512, Snapshot=8192 };
 
 namespace detail {
@@ -232,6 +232,10 @@ template<class Input,class Observation,class Codec>
   diagnostic={};
   if (HotPathIoScopeV1::active() || recorder.on_owner_thread())
     return {ArchiveStatusV1::Forbidden};
+  // A rejected batch policy must leave the single consumer slot unclaimed.
+  if (batch==ArchiveBatchV1::Snapshot) {
+    if (!stopped.load(std::memory_order_acquire)) return {};
+  } else if (batch!=ArchiveBatchV1::Standard && batch!=ArchiveBatchV1::Burst) return {};
   if (manifest.domain!=Layout::domain || manifest.schema!=Layout::schema ||
       !manifest.valid() || manifest.scope!=recorder.scope() || !recorder.bind_archive()) return {};
   try {
