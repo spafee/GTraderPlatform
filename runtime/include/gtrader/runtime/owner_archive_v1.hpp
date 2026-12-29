@@ -76,7 +76,9 @@ struct ArchiveExposureV1 {
 
 // Upper bounds only. An empty producer always triggers a short commit.
 // A failed commit leaves the entire submitted range uncertain.
-enum class ArchiveBatchV1 : unsigned { Standard=64, Burst=512 };
+// Snapshot is reserved for a fixed, already published prefix. It is never
+// the default for a live writer or a queue that can receive new commands.
+enum class ArchiveBatchV1 : unsigned { Standard=64, Burst=512, Snapshot=8192 };
 
 namespace detail {
 struct ArchiveRowV1 {

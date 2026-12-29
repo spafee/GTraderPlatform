@@ -4,6 +4,7 @@
 #include <gtrader/runtime/owner_archive_v1.hpp>
 #include <gtrader/runtime/detail/message_byte_order_v1.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <fstream>
@@ -316,6 +317,63 @@ void interrupted(const Path& dir) {
   }
 }
 
+// A closed prefix has deterministic batch boundaries. The sync hook sees
+// all bytes of the next batch, but only the preceding confirmed prefix.
+void snapshot_batches(const Path& dir) {
+  using Batch=ArchiveBatchV1;
+  using Worker=AsyncArchiveWorkerV1;
+  static_assert(unsigned(Batch::Standard)==64 && unsigned(Batch::Burst)==512 &&
+                unsigned(Batch::Snapshot)==8192);
+  constexpr U count=2*8192+3,frame=owner_frame_header_and_trailer_v1+8*Codec::width;
+  const auto save=[&](const Path& path,Batch batch,U fail=0) {
+    Recorder recorder(scenario.scope,count);
+    for (U i=1;i<=count;++i)
+      assert(recorder.record({i,1,7,9,i,80,81},i,100+i,1,i));
+    std::atomic<bool> stopped{true};
+    ArchiveResultV1 result;
+    ArchiveDiagnosticV1 report;
+    Worker worker;
+    struct Sync {
+      Worker& worker;
+      U limit,fail,calls{};
+    } sync{worker,unsigned(batch),fail};
+    JournalCommitIoV1 io{&sync,nullptr,[](void* context,int fd) noexcept {
+      auto& s=*static_cast<Sync*>(context);
+      const U prior=s.calls*s.limit;
+      const auto progress=s.worker.progress();
+      assert(progress.confirmed==prior && !progress.verified && prior<count);
+      const U through=prior+std::min(s.limit,count-prior);
+      assert(::lseek(fd,0,SEEK_CUR)==static_cast<off_t>(through*frame));
+      if (++s.calls==s.fail) { errno=EIO;return -1; }
+      return ::fsync(fd);
+    }};
+    worker.start([&](Worker& progress) {
+      progress.request_stop();
+      result=archive_owner_v1(path,scenario,recorder,stopped,Strict{},io,report,&progress,batch);
+      return result.status==Status::Sealed;
+    });
+    worker.join();
+    const auto progress=worker.progress();
+    assert(!report.first && !report.missing && report.confirmed_through==progress.confirmed);
+    if (fail) {
+      const U prior=(fail-1)*sync.limit,through=prior+std::min(sync.limit,count-prior);
+      assert(sync.calls==fail && result.status==Status::Unknown && !result.seal);
+      assert(progress.state==Worker::State::Failed && progress.confirmed==prior && !progress.verified);
+      assert(report.uncertain && report.uncertain->first==prior+1 && report.uncertain->last==through);
+      assert(recorder.pending()==count-through);
+      return std::string{};
+    }
+    assert(sync.calls==(count+sync.limit-1)/sync.limit && !report.uncertain && !recorder.pending());
+    assert(progress.state==Worker::State::Drained && progress.confirmed==count && progress.verified==count);
+    assert(result.seal && result.seal->cut.attempted==count && result.seal->file.length==count*frame);
+    std::string bytes(result.seal->file.length,'\0');
+    assert(std::ifstream(path,std::ios::binary).read(bytes.data(),bytes.size()));
+    return bytes;
+  };
+  assert(save(dir/"snapshot",Batch::Snapshot)==save(dir/"burst",Batch::Burst));
+  for (U fail:{1,2,3}) save(dir/("snapshot-fail-"+std::to_string(fail)),Batch::Snapshot,fail);
+}
+
 // Both forms must produce identical frames. A bad direct encoding is
 // rejected before the next batch can be committed, even if it decodes.
 void reusable_payload(const Path& dir) {
@@ -508,6 +566,7 @@ int main() {
   exercise(dir/"good",false);
   exercise(dir/"full",true);
   reusable_payload(dir);
+  snapshot_batches(dir);
   interrupted(dir);
   strict_stream(dir/"wrong-id");
   rejected_scope_preserves_queue(dir/"retry");

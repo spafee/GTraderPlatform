@@ -196,7 +196,7 @@ std::optional<runtime::ReplaySealV1> ContinuousTradingV1::Source::archive_image(
         render_row(out,config.group,row,i,pin);
         ++i;
         return Poll::Row;
-      },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Burst).seal;
+      },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Snapshot).seal;
 } catch (...) { return {}; }
 
 void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem::path& path,
@@ -225,8 +225,8 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       U count=w.pins.size();
       // A local immutable cut is already published in full. Amortize its
       // syncs without changing the live confirmation window or relay frames.
-      const auto limit=through && !io.write ? runtime::ArchiveBatchV1::Burst
-                                           : runtime::ArchiveBatchV1::Standard;
+      const auto limit=!through || io.write ? runtime::ArchiveBatchV1::Standard :
+          (coalesce && !io.sync ? runtime::ArchiveBatchV1::Snapshot : runtime::ArchiveBatchV1::Burst);
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();

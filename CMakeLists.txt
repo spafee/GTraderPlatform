@@ -51,7 +51,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       worker.request_stop();
       ArchiveDiagnosticV1 diagnostic;
       // Link the exact SDK overload, including the progress cursor.
-      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker, ArchiveBatchV1::Burst);
+      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker, ArchiveBatchV1::Snapshot);
       JournalCrc32V1 cumulative;
       VerifiedFileCutV1 prefix{};
       const auto scan=detail::read_confirmed_range_v1({}, {}, 0, 0, 0, {}, diagnostic, cumulative, prefix);
@@ -70,7 +70,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with scan_confirmed_ordinal_range_v1, ArchiveBatchV1::Burst, async archive progress, FixedIndexV1::warm_next, strided FixedIndexV1 and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with scan_confirmed_ordinal_range_v1, ArchiveBatchV1::Burst and Snapshot, async archive progress, FixedIndexV1::warm_next, strided FixedIndexV1 and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
