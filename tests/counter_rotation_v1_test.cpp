@@ -236,7 +236,11 @@ static void pressure(const std::filesystem::path& root,Pressure mode) {
     // commands already queued must leave room for actual inbound work.
     {
       gtrader::runtime::HotPathIoScopeV1 hot;
+      assert(!log->last_admission_pressure());
+      assert(!log->can_checkpoint(1) && !log->last_admission_pressure());
       assert(quote(*a,2,107,blocked)==Step::Observed && !blocked.order);
+      const auto pressure=log->last_admission_pressure();
+      assert(pressure && pressure->attempted==3 && pressure->queued==2 && pressure->limit==2);
       assert(!log->can_admit() && !log->can_checkpoint(2) && log->writable());
       assert(log->cut().attempted==3 && !group->evidence_lost());
       assert(a->order(11,F::order("000001","1001",State::Working,0),108)==Outcome::Applied);
@@ -247,6 +251,13 @@ static void pressure(const std::filesystem::path& root,Pressure mode) {
     }
     drain(8);
     assert(log->can_checkpoint(2) && !log->can_checkpoint(3) && log->can_admit());
+    // The five report rows were accepted. A later probe has room but must
+    // not make the earlier denied quote look like an admission success.
+    const auto pressure=log->last_admission_pressure();
+    assert(pressure && pressure->attempted==3 && pressure->queued==2 && pressure->limit==2);
+    assert(!log->monitor()->outstanding() && !log->first_miss());
+    std::thread other([&]{ assert(!log->last_admission_pressure()); });
+    other.join();
     const auto result=log->finish();
     assert(result.seal && result.seal->cut.attempted==8 && !group->evidence_lost());
     return;

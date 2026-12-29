@@ -799,9 +799,8 @@ struct MixedLoad {
         std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
                  <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
                  <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
-                 <<" native_admit="<<log->can_admit()<<" native_limit="<<journal_capacity-inflight_rows
-                 <<" native_attempted="<<log->cut().attempted
-                 <<" native_confirmed="<<log->progress().confirmed;
+                 <<" native_admit="<<log->can_checkpoint(1)<<" native_limit="<<journal_capacity-inflight_rows;
+        gtrader::test::describe_counter_failure_v1(std::cerr,*log);
         if (snapshot)
           std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
                    <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting

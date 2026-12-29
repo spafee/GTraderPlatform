@@ -23,5 +23,9 @@ inline void describe_counter_failure_v1(std::ostream& out,
        <<" first_segment="<<miss->segment<<" first_route="<<miss->route<<" first_order="<<miss->order
        <<" first_seen_confirmed="<<miss->confirmed<<" first_seen_queued="<<miss->queued;
   }
+  if (const auto pressure=journal.last_admission_pressure()) {
+    out<<" last_denied_at="<<pressure->attempted<<" last_denied_queued="<<pressure->queued
+       <<" last_denied_limit="<<pressure->limit;
+  }
 }
 }
