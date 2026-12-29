@@ -12,6 +12,13 @@ def check(output, traced, full=False):
     n = 40000 if full else 160
     assert int(summary["fix_mixed_samples"]) == n
     assert int(summary["warm"]) + int(summary["ready"]) == n
+    slow = int(summary["over_10us"])
+    assert 0 <= int(summary["over_100us"]) <= slow <= n
+    assert 0 <= int(summary["slow_warm"]) <= min(slow, int(summary["warm"]))
+    assert 0 <= slow - int(summary["slow_warm"]) <= int(summary["ready"])
+    if traced and sys.platform.startswith("linux"):
+        for kind in ("fault", "switch"):
+            assert 0 <= int(summary["slow_" + kind]) <= min(slow, int(summary["with_" + kind]))
     ranks = [r for r in rows if "fix_mixed_rank" in r]
     assert len(ranks) == len({r["index"] for r in ranks}) == 10
     assert ranks[0]["bc_ns"] == summary["max_ns"]

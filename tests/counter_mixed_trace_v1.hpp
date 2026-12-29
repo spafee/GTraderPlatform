@@ -13,13 +13,18 @@ void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
   const auto sample=[&](U i)->const Sample& { return samples[i*route_count+route]; };
   const auto bc=[&](U i) { return sample(i).c-sample(i).b; };
   std::vector<U> order(n);
-  U warmed{},slow{},spikes{},crossed{},switched{},faults{};
+  U warmed{},slow{},slow_warm{},spikes{},crossed{};
+#if defined(__linux__)
+  U switched{},faults{},slow_switch{},slow_fault{};
+#endif
   for (U i=0;i<n;++i) {
     order[i]=i;
     const auto& m=sample(i);
     require(m.a<=m.b && m.b<=m.c && m.c<=m.d,"mixed tail clock");
     warmed+=warm[i*route_count+route];
-    slow+=CorePhase::over(m.b,m.c);
+    const bool late=CorePhase::over(m.b,m.c);
+    slow+=late;
+    slow_warm+=late && warm[i*route_count+route];
     spikes+=bc(i)>100000;
     crossed+=m.b/1000000!=m.c/1000000;
     if (traces.empty()) continue;
@@ -27,8 +32,12 @@ void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
     require(m.b<=t.frame && t.frame<=t.reserved && t.reserved<=m.c &&
             t.cpu_end>=t.cpu_start,"mixed probe clock");
 #if defined(__linux__)
-    switched+=t.after.ru_nivcsw!=t.before.ru_nivcsw || t.after.ru_nvcsw!=t.before.ru_nvcsw;
-    faults+=t.after.ru_minflt!=t.before.ru_minflt || t.after.ru_majflt!=t.before.ru_majflt;
+    const bool interrupted=t.after.ru_nivcsw!=t.before.ru_nivcsw || t.after.ru_nvcsw!=t.before.ru_nvcsw;
+    const bool fault=t.after.ru_minflt!=t.before.ru_minflt || t.after.ru_majflt!=t.before.ru_majflt;
+    switched+=interrupted;
+    faults+=fault;
+    slow_switch+=late && interrupted;
+    slow_fault+=late && fault;
 #endif
   }
   // Descending with deterministic ties. Match the existing ascending
@@ -44,12 +53,10 @@ void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
            <<" p99_ns="<<bc(order[p99])<<" p999_ns="<<bc(order[p999])
            <<" p9999_ns="<<bc(order[p9999])<<" max_ns="<<bc(order.front())
            <<" over_10us="<<slow<<" over_100us="<<spikes<<" cross_ms="<<crossed
-           <<" warm="<<warmed<<" ready="<<n-warmed;
+           <<" warm="<<warmed<<" ready="<<n-warmed<<" slow_warm="<<slow_warm;
 #if defined(__linux__)
-  if (!traces.empty()) std::cout<<" with_switch="<<switched<<" with_fault="<<faults;
-#else
-  (void)switched;
-  (void)faults;
+  if (!traces.empty()) std::cout<<" with_switch="<<switched<<" with_fault="<<faults
+                               <<" slow_switch="<<slow_switch<<" slow_fault="<<slow_fault;
 #endif
   std::cout<<'\n';
   for (U rank=0;rank<limit;++rank) {

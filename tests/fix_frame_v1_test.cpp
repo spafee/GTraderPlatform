@@ -90,10 +90,12 @@ void groups() {
   auto expected=wire("8=FIX.4.4|9=101|35=W|49=S|56=T|34=17|52=20241128-09:30:00.001|"
                      "55=ES|268=2|269=0|270=24.5|271=2|269=1|270=24.75|271=4|10=240|");
   Frame f;
+  f.warm_encode();
   assert(f.start("W") && f.add(49,"S") && f.add(56,"T") && f.add(34,"17") &&
          f.add(52,"20241128-09:30:00.001") && f.add(55,"ES") && f.add(268,"2") &&
          f.add(269,"0") && f.add(270,"24.5") && f.add(271,"2") &&
          f.add(269,"1") && f.add(270,"24.75") && f.add(271,"4") && f.finish());
+  f.warm_encode();
   assert(f.view()==expected);
   const View v(expected);
   assert(v.valid() && v.get(35)=="W" && v.get(268)=="2" && v.count(269)==2 &&
@@ -225,6 +227,7 @@ void copy_written_prefix() {
   Frame original;
   assert(original.start("D") && original.add(55,"ES") &&
          original.add(9001,"one"));
+  original.warm_encode();
   Frame copied=original;
   assert(!copied.add(9001,"duplicate"));
   copied=original;
