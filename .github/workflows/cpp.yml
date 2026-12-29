@@ -291,6 +291,7 @@ jobs:
       - name: Prepare versioned offline counter data types
         run: |
           sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")
+          echo "COUNTER_SDK=$sdk" >> "$GITHUB_ENV"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
       - name: Build the five protocols and offline counter audits
@@ -421,3 +422,29 @@ jobs:
           grep -qF 'fix_confirmation_samples=40000 traced=1 ' "$trace"
           grep -qF 'replay=matched enforce_performance=0' "$trace"
           grep -qE '^fix_confirmation_rank=1 .* cpu_enclosing_ns=[0-9]+ .* major=[0-9]+$' "$trace"
+
+      - name: Check out the PR base for an optional paired FIX comparison
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' && github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[compare-fix-amend]') }}
+        id: fix_base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: fix-base
+          persist-credentials: false
+      - name: Compare atomic amendments on one runner after acceptance
+        if: ${{ !cancelled() && steps.fix_base.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          echo "base=$(git -C fix-base rev-parse HEAD) candidate=$(git rev-parse HEAD)"
+          cmake -S fix-base -B build-base -DCMAKE_BUILD_TYPE=Release \
+            -DGTRADER_CTP_INCLUDE="$COUNTER_SDK/ctp" -DGTRADER_TAP_INCLUDE="$COUNTER_SDK/tap"
+          cmake --build build-base --parallel 2 --target gtrader_counter_routes_load_v1
+          for version in base candidate candidate base; do
+            dir=build
+            if [[ "$version" == base ]]; then dir=build-base; fi
+            echo "amend_comparison=$version"
+            "$dir/gtrader_counter_routes_load_v1" --amend --application-capacity --functional-only | tee "$RUNNER_TEMP/paired"
+            grep -qF 'vendor=FIX stage=DE n=40000 ' "$RUNNER_TEMP/paired"
+            grep -qF 'confirmed=200000 fills=200000' "$RUNNER_TEMP/paired"
+            grep -qF 'replay=matched enforce_performance=0' "$RUNNER_TEMP/paired"
+          done
