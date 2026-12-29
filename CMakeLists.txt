@@ -366,6 +366,8 @@ if(BUILD_TESTING)
         "$<TARGET_FILE:gtrader_counter_routes_load_v1>")
       add_test(NAME counter_clock_comparison COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_clock_comparison_test.py")
+      add_test(NAME counter_acceptance_evidence COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_counter_acceptance_test.py")
     endif()
     add_test(NAME daily_soak_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_soak_guard_test.py")

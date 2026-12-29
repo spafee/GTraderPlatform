@@ -55,6 +55,12 @@ build-routes/gtrader_counter_routes_load_v1 --application-capacity --functional-
 
 同一提交的独立托管运行分开报告。功能检查、归档追平和回演通过后，仍以 20 万笔全样本实际时延和峰值判断性能。不同提交、不同协议数或不同运行器的结果不平均。
 
+## 正式负载的交付复核
+
+托管 Ubuntu Release 的 `counter-acceptance` 在负载结束后使用 [验收复核脚本](../../tools/check_counter_acceptance.py) 读取原始输出。普通报单、原子改单、十段混压、共享账户争用各跑三轮，联合恢复另跑一轮，共 13 轮、98 个绑定。每轮保留 20 万笔和 50 万槽。五路每路 4 万笔，争用十六路每路 12,500 笔。每一轮和每一路都要独立达标。
+
+脚本逐项核对 BC、AC、AD 的样本数、预算、超限笔数、P99 和判定，复核整体峰值及耗时。按零基下标 `floor(n × 99 / 100)` 取 P99。恰有 400 笔超过预算时，4 万笔中的 P99 已超限。日志中 `BC=10009@2` 表示该轮最慢的第 2 路 BC P99 为 10,009 ns，路号从 0 开始。缺项、重复、数值矛盾或超限均保留失败，并继续核对其他轮次。`reported_bindings` 只表示已读到的绑定数，`failed` 和 `unavailable` 按负载轮次计数。原有进程退出码、独立时钟对照及其他功能检查仍需分别通过。AB 只用于诊断。
+
 ## 原子改单专项
 
 [统一改单接口](COUNTER_AMEND_V1.md)沿用 [#482](https://github.com/spafee/GTraderPlatform/issues/482) 的交易负载与门槛。GitHub 托管 Ubuntu 24.04 Release 的 `counter-acceptance` 分步执行常规报单和原子改单，使用各自的进程、输入、归档和全样本统计。必须单看改单步骤，不能引用常规报单结果代替。该步骤要求 `GTRADER_ENFORCE_PERFORMANCE=1`，核对五路明细、样本与确认总数、持仓预占、归档回演和性能判定。常规报单性能未达标时，前置功能检查通过仍执行改单，保留两项独立结果。
