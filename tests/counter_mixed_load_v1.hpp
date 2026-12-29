@@ -258,10 +258,10 @@ struct MixedLoad {
       if (id%4==2) {
         using Peer=api::NativeAmendLoadV1<F>;
         api::Amend change{ticket,700000+id,1,lots,99,Fixture::reference(id)};
-        require(g.amend(change,t+4)==api::AmendResult::Requested &&
-                Peer::received(g,change,id,segments*scene.rounds) &&
-                Peer::accept(g,change,id,lane.connection,t+5) &&
-                Peer::fill(g,change,id,lane.connection,t+6),"mixed price change");
+        require(g.amend(change,t+4)==api::AmendResult::Requested,"mixed amend request");
+        require(Peer::received(g,change,id,segments*scene.rounds),"mixed amend command");
+        require(Peer::accept(g,change,id,lane.connection,t+5),"mixed amend acceptance");
+        require(Peer::fill(g,change,id,lane.connection,t+6),"mixed amend fill");
         ++amended;
         peer.match(p,term,q,ticket.order,t,false);
         return;
@@ -558,7 +558,8 @@ struct MixedLoad {
     const U window=(joint?256:2)*route_count;
     // Per live order, allow four pairs (working, partial, cancel report,
     // fill), one protective cancel request and one duplicate notice.
-    const U inflight_rows=10*window;
+    constexpr U report_rows=10;
+    const U inflight_rows=report_rows*window;
     using Check=api::CounterCheckpointV1;
     const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
     api::CounterResourcesV1::Plan budget{live_slots,first.memory_budget_bytes,journal_capacity,
@@ -600,7 +601,7 @@ struct MixedLoad {
     std::array<Routes::Lease,route_count> leases;
     Routes::Lease previous;
     U peak_switch=0,peak_lag=0,peak_wait=0,peak_active=0;
-    U switching=0;
+    U switching=0,fixture_deferrals=0;
     struct Cut { Config config; U term; Peers peers; Routes::Lease pin; };
     std::optional<Cut> waiting;
     auto done=[](auto& f){return f.valid() && f.wait_for(0s)==std::future_status::ready;};
@@ -711,6 +712,21 @@ struct MixedLoad {
         },w.lanes[k]);
         ++completed;
       };
+      auto diagnose=[&](bool reporting,U failed) {
+        // Only inspect the cold snapshot after unwinding the hot path.
+        const auto snapshot=group->owner().monitor(0,scene.count());
+        std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
+                 <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
+                 <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
+                 <<" native_admit="<<log->can_admit()<<" native_limit="<<journal_capacity-inflight_rows
+                 <<" native_attempted="<<log->cut().attempted
+                 <<" native_confirmed="<<log->progress().confirmed;
+        if (snapshot)
+          std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
+                   <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
+                   <<" failed_writers="<<snapshot->failed_writers;
+        std::cerr<<std::endl;
+      };
       for (U i=0;i<scene.count();++i) {
         const U index=(term-1)*scene.count()+i,k=i%route_count;
         if (!feed.arrived(index)) {
@@ -773,26 +789,19 @@ struct MixedLoad {
             complete();
           }
         } catch (...) {
-          // Only inspect the cold snapshot after unwinding the hot path.
-          const auto snapshot=group->owner().monitor(0,scene.count());
-          const auto failed=reporting ? completed : i;
-          std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
-                   <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
-                   <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
-                   <<" native_attempted="<<log->cut().attempted
-                   <<" native_confirmed="<<log->progress().confirmed;
-          if (snapshot)
-            std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
-                     <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
-                     <<" failed_writers="<<snapshot->failed_writers;
-          std::cerr<<std::endl;
+          diagnose(reporting,reporting ? completed : i);
           throw;
         }
       }
-      while (completed<scene.count()) {
-        runtime::HotPathIoScopeV1 hot;
-        now+=10;
-        complete();
+      try {
+        while (completed<scene.count()) {
+          runtime::HotPathIoScopeV1 hot;
+          now+=10;
+          complete();
+        }
+      } catch (...) {
+        diagnose(true,completed);
+        throw;
       }
       switching=elapsed_ns();
       placement.leave();
@@ -821,6 +830,23 @@ struct MixedLoad {
       if (term<segments) {
         require(!enforce || ready.wait_for(0s)==std::future_status::ready,"successor missed barrier");
         auto [prepared,standby]=ready.get();
+        // A zero-interval fixture schedules a whole burst at once. Between
+        // bursts, budget reserve + submit, reports, bindings and all possible
+        // retirements. No live order waits here. All paced runs skip this,
+        // including --application-capacity --functional-only.
+        if (joint && !full) {
+          const U rows=(2+report_rows)*scene.count()+route_count+live_slots*(route_count+1);
+          require(!runtime::HotPathIoScopeV1::active() && rows<=journal_capacity-inflight_rows,
+                  "invalid joint fixture preflight");
+          const auto deadline=Clock::now()+60s;
+          for (bool first_probe=true;;first_probe=false) {
+            require(log->writable() && !group->evidence_lost() && Clock::now()<deadline,
+                    "joint fixture native credit unavailable");
+            if (log->can_checkpoint(rows)) break;
+            if (first_probe) ++fixture_deferrals;
+            std::this_thread::sleep_for(100us);
+          }
+        }
         require(prepared && group->arm(*prepared) && group->advance(scene.start(term+1)),
                 "mixed switch");
         require(!waiting,"bounded settlement queue");
@@ -945,6 +971,7 @@ struct MixedLoad {
              <<" checkpoint_bytes="<<image->checkpoint.length<<" checkpoint_ns="<<resume-started
              <<" resume_ns="<<resumed-resume<<" native_peak_gap="<<peak_native_gap
              <<" native_replay=matched"<<std::endl;
+    if (joint && !full) std::cout<<"joint_fixture_deferrals="<<fixture_deferrals<<'\n';
     std::cout<<"mixed_peak_switch_ns="<<peak_switch<<" mixed_peak_service_ns="<<peak_wait
              <<" mixed_peak_backlog="<<peak_lag<<" mixed_active_sampled="<<peak_active
              <<" peak_rss_bytes="<<peak_rss()<<std::endl;

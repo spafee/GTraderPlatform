@@ -115,8 +115,7 @@ void run(const Path& dir,std::span<const U> days,bool loss=false) {
 }
 }
 int main(int argc,char** argv) try {
-  if (argc>1 && (std::string_view(argv[1])=="--daily-controller" ||
-                 std::string_view(argv[1])=="--daily-owner")) return daily_app::run_daily(argc,argv);
+  if (argc>1 && std::string_view(argv[1])=="--daily-controller") return daily_app::run_daily(argc,argv);
   if ((argc==2 || argc==3) && std::string_view(argv[1])=="--application-capacity") {
     require(argc==2 || std::string_view(argv[2])=="--functional-only","capacity policy");
     application_capacity(argc==2);
@@ -140,7 +139,12 @@ int main(int argc,char** argv) try {
   }
   if ((argc==4 || argc==5) && std::string_view(argv[1])=="--run") {
     require(argc!=5 || *argv[4],"missing policy path");
-    const auto config=Scenario::parse(argv[3]);
+    DailyOptions daily;
+    const auto config=Scenario::parse(argv[3],&daily);
+    if (daily.enabled) {
+      require(argc==4,"daily run uses the pinned daily tariff policy");
+      return daily_app::execute(argv[2],config,daily,config.memory());
+    }
     require(std::filesystem::create_directory(argv[2]),"new directory required");
     std::signal(SIGINT,interrupt_run);
     std::signal(SIGTERM,interrupt_run);

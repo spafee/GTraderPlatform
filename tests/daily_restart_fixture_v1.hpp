@@ -78,7 +78,7 @@ struct Segment {
   S::DailyArchive archive() {
     return {config,permit,{&rate,1},dir/"copy",{},local,
         {origin,config.group.generation,permit.day,{&account,1},{&position,1},{&closed,1},{}},
-        endpoints,{&channel,1},[this]{return origin;}};
+        endpoints,{&channel,1},dir/"origin",[this]{return origin;}};
   }
 
   std::unique_ptr<D> receipt(const R::BudgetPool& pool,bool lookup_only) {

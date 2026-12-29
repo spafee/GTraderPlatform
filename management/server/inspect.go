@@ -20,6 +20,9 @@ import (
 //go:embed capital.sql
 var matchCapitalSQL string
 
+//go:embed executions.sql
+var matchCorrectionsSQL string
+
 // A separate, operator-invoked process. The API and trading owner have no
 // access to this entrypoint. No submit operation exists in the helper.
 func inspectRun(parent context.Context, db *pgxpool.Pool) error {
@@ -152,23 +155,3 @@ INSERT INTO manager_v2_proofs
  IS DISTINCT FROM (f->>'day',f->>'book',f->>'venue',f->>'session',f->>'instrument',f->>'order_revision',f->>'lots',f->>'order_lots',f->>'limit_ticks',f->>'source_sequence',f->>'execution',f->>'ticks',f->>'cancel_request')
  THEN 'mismatch' ELSE 'matched' END
  FROM facts FULL JOIN observed ON g=f->>'generation' AND a=f->>'account' AND k=kind AND o=f->>'order' AND e=f->>'event'`
-
-// Only the terminal correction appears on a sealed economic line. Compare
-// against its exact producer and target, never just the last observed price.
-const matchCorrectionsSQL = `
-WITH corrections AS (
- SELECT body->>'producer' producer,body->>'epoch' epoch,body->>'source_sequence' seq,count(*) copies,(array_agg(body ORDER BY seq))[1] b
- FROM manager_v2_events WHERE run=$1 AND kind='correction' GROUP BY 1,2,3
-), lines AS (
- SELECT line,body f FROM checked WHERE body->>'kind'='effective' AND body?'correction'
-)
-UPDATE manager_v2_proofs p SET comparison=CASE
- WHEN b IS NULL THEN 'missing' WHEN copies<>1 THEN 'duplicate'
- WHEN (b->>'venue',b->>'venue_session',b->>'execution',b->>'correction',b->>'prior',b->>'revision')
- IS DISTINCT FROM (f->>'venue',f->>'session',f->>'execution',f->>'correction',f->>'prior',f->>'change_revision') THEN 'mismatch'
- WHEN b->>'change'='reverse' THEN CASE WHEN f->>'lots'='0' AND NOT f?'ticks' THEN 'matched' ELSE 'mismatch' END
- WHEN (b->>'account',b->>'instrument',b->>'order',b->>'lots',b->>'price_ticks')
- IS DISTINCT FROM (f->>'account',f->>'instrument',f->>'order',f->>'lots',f->>'ticks') THEN 'mismatch'
- ELSE 'matched' END
- FROM lines l LEFT JOIN corrections ON producer=f->>'producer' AND epoch=f->>'epoch' AND seq=f->>'source_sequence'
- WHERE p.run=$1 AND p.line=l.line`
