@@ -359,6 +359,11 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME daily_soak_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_soak_guard_test.py")
+    # Only the repository includes archived drills and their independent readers.
+    if(NOT GTRADER_MEMORY_SIM_ONLY)
+      add_test(NAME recorded_host_loss COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/recorded_host_loss_test.py")
+    endif()
     add_test(NAME host_loss_evidence COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/host_loss_evidence_test.py")
     add_test(NAME offline_sidecar_limits COMMAND "${Python3_EXECUTABLE}" -B
