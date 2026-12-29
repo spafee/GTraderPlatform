@@ -420,6 +420,9 @@ void daily(const Path& dir,bool late_correction,bool revise=false,bool rebook=fa
   S::Revision historical;
   if (rebook) {
     require(session->capture_revision(historical,ticket.get()),"capture historical execution");
+    S::Revision duplicate,stream_duplicate;
+    require(session->capture_revision(duplicate,ticket.get()) &&
+            session->capture_revision(stream_duplicate,ticket.get()),"capture duplicate evidence");
     require(std::async(std::launch::async,[&] {
       const execution::ExecutionCorrectionV2 change{901,1,7,91,43,1,1001,702,{1,7,31,501},0,1,
           execution::CorrectionKindV2::Replace,{1,91,7,43,901},{1,90,7,42,702},
@@ -429,6 +432,10 @@ void daily(const Path& dir,bool late_correction,bool revise=false,bool rebook=fa
       const std::array schedule{RollingAccountsV1::DayEnd{initial_terms,197,1,mode}};
       const std::array sequence{std::pair<U,U>{0,0}};
       const std::array days{RollingAccountsV1::HistoryDay{cuts,marks,sequence,schedule}};
+      const std::array edits{change};
+      if (S::prepare_history(duplicate,0,days,edits,edits) ||
+          S::prepare_history_stream(stream_duplicate,0,days.size(),
+              [&](U i){return &days.at(i);},edits,edits)) return false;
       return S::prepare_history(historical,0,days,std::array{change}) &&
              historical.candidate()->statement()->balance==10098;
     }).get(),"prepare historical execution");

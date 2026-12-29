@@ -607,6 +607,55 @@ void limits() {
 }
 
 void correct_history() {
+  // A cold source can cross the in-memory maximum without retaining days.
+  {
+    Book tiny(999,3);
+    const std::array prices{mark};
+    const std::array order{std::pair<U,U>{0,0}};
+    const std::array empty=std::array<std::pair<U,U>,0>{};
+    Replay::Projection p{};
+    const std::array cuts{&p};
+    std::array terms{Book::DayEnd{{10,2,10,200,100,3,2,1},100,1,Book::Rounding::HalfUp}};
+    Book::HistoryDay row{cuts,prices,empty,terms};
+    auto load=[&](U i) {
+      terms[0].tariff.version=terms[0].tariff.day=10+i;
+      p=batch(i+1,i+10,i ? std::vector<Line>{}:std::vector<Line>{trade(1,Side::Buy,9,200)});
+      row.order=i ? std::span<const std::pair<U,U>>(empty) : std::span<const std::pair<U,U>>(order);
+      return &row;
+    };
+    constexpr U count=Book::maximum_history+2;
+    for (U i=0;i<count;++i) {
+      load(i);
+      assert(tiny.settle_day(row.cuts,row.marks,row.order,row.terms));
+    }
+    std::array chain{*corrected(1,9,198).correction,*corrected(1,6,198).correction,
+                     *corrected(1,0,0).correction};
+    for (U i=0;i<chain.size();++i) {
+      auto& edit=chain[i];
+      edit.predecessor_revision=i;
+      edit.revision=i+1;
+      edit.correction_id+=i;
+      edit.producer_sequence+=i;
+      edit.source_event_id+=i;
+      edit.source_key.event_id+=i;
+    }
+    auto partial=tiny.corrected_stream(0,count,load,std::span(chain).first(2));
+    assert(partial && partial->statement()->position==6);
+    auto result=tiny.corrected_stream(0,count,load,chain);
+    assert(result && result->closings().size()==3 && !result->statement()->position &&
+           tiny.statement()->position==9 && tiny.closings().size()==3);
+    assert(!tiny.corrected_stream(0,count,[&](U i){return i==20?nullptr:load(i);},chain));
+    auto conflict=chain;
+    conflict[1].correction_id=conflict[0].correction_id;
+    assert(!tiny.corrected_stream(0,count,load,conflict));
+    // Correction identity is scoped by venue session, even when a
+    // different producer supplies the next revision.
+    ++conflict[1].producer_id;
+    ++conflict[1].source_key.producer_id;
+    assert(!tiny.corrected_stream(0,count,load,conflict));
+    std::swap(chain[0],chain[1]);
+    assert(!tiny.corrected_stream(0,count,load,chain));
+  }
   auto first=batch(1,10,{trade(1,Side::Buy,9,200)});
   auto second=batch(2,11,{trade(2,Side::Sell,4,104)});
   const std::array a{&first},b{&second};
@@ -615,6 +664,59 @@ void correct_history() {
   const std::array d1{Book::DayEnd{{10,2,10,200,100,3,2,1},100,1,Book::Rounding::HalfUp}};
   const std::array d2{Book::DayEnd{{11,2,11,104,100,3,2,1},100,1,Book::Rounding::HalfUp}};
   const std::array days{Book::HistoryDay{a,prices,order,d1},Book::HistoryDay{b,prices,order,d2}};
+  // A previously applied correction identity cannot be reused for a new revision.
+  {
+    auto prior=corrected(1,6,100);
+    auto snapshot=batch(1,10,{prior});
+    const std::array cuts{&snapshot};
+    const std::array history{Book::HistoryDay{cuts,prices,order,d1}};
+    Book corrected_book;
+    assert(corrected_book.settle_day(cuts,prices,order,d1));
+    auto edit=*prior.correction;
+    edit.predecessor_revision=1;
+    edit.revision=2;
+    ++edit.producer_sequence;
+    ++edit.source_event_id;
+    ++edit.source_key.event_id;
+    edit.replacement->quantity_lots=5;
+    auto unique=edit;
+    ++unique.correction_id;
+    assert(corrected_book.corrected_history(0,history,std::array{unique}));
+    assert(!corrected_book.corrected_history(0,history,std::array{edit}));
+    // The same identity is also forbidden on another execution.
+    auto mixed=batch(1,10,{prior,trade(2,Side::Buy,9,200)});
+    const std::array mixed_cuts{&mixed};
+    const std::array mixed_order{std::pair<U,U>{0,0},std::pair<U,U>{0,1}};
+    const std::array mixed_days{Book::HistoryDay{mixed_cuts,prices,mixed_order,d1}};
+    Book mixed_book;
+    assert(mixed_book.settle_day(mixed_cuts,prices,mixed_order,d1));
+    auto other=*corrected(2,5,100).correction;
+    other.correction_id=prior.correction->correction_id;
+    assert(!mixed_book.corrected_history(0,mixed_days,std::array{other}));
+    // A latest-only line at revision two needs the complete prior chain.
+    const auto first_edit=*prior.correction;
+    assert(settlement::apply_settlement_correction_v1(prior,unique,true));
+    auto incomplete=batch(1,10,{prior});
+    const std::array incomplete_cuts{&incomplete};
+    const std::array incomplete_history{Book::HistoryDay{incomplete_cuts,prices,order,d1}};
+    Book incomplete_book;
+    assert(incomplete_book.settle_day(incomplete_cuts,prices,order,d1));
+    auto third=unique;
+    third.predecessor_revision=2;
+    third.revision=3;
+    third.correction_id+=2;
+    ++third.producer_sequence;
+    ++third.source_event_id;
+    ++third.source_key.event_id;
+    assert(!incomplete_book.corrected_history(0,incomplete_history,std::array{third}));
+    const std::array evidence{first_edit,unique};
+    assert(incomplete_book.corrected_history(0,incomplete_history,std::array{third},evidence));
+    assert(!incomplete_book.corrected_history(0,incomplete_history,std::array{third},
+                                              std::span(evidence).last(1)));
+    auto reused=third;
+    reused.correction_id=first_edit.correction_id;
+    assert(!incomplete_book.corrected_history(0,incomplete_history,std::array{reused},evidence));
+  }
   Book book;
   for (const auto& d:days) assert(book.settle_day(d.cuts,d.marks,d.order,d.terms));
   assert(book.statement()->position==5);

@@ -21,27 +21,41 @@ struct Lookup final:D::Consumer {
 
 // An accepted order with no terminal report is independently reconcilable.
 // Matching every row does not authorize a resend or release its hold.
-void unresolved(const Path& dir) {
+void unresolved(const Path& dir,bool partial=false) {
   require(std::filesystem::create_directory(dir),"unresolved directory");
   auto config=initial();
   auto& p=config.partitions.front();
   p.strategy.threshold_ticks=99;
   p.order_capacity=p.strategy.max_sequence=2;
+  if (partial) p.strategy.lots=p.limit=2;
   Segment pending(config,1,first,dir);
   auto session=S::start_daily(config,pending.permit,limits,pending.account.terms,first,
                               pending.dir/"primary");
   require(bool(session),"pending session");
   pending.submit(*session,pending.channel,1,1,100);
+  if (partial) {
+    pending.fill(*session,105);
+    Fact cancel{};
+    require(session->cancel(pending.order,950,106,cancel)==B::CancelRequested &&
+            pending.venue.try_command(pending.channel,1,p.scope,cancel,{},106)==CounterDispatchV1::Applied,
+            "partial cancel pending");
+  }
   pending.snapshot(*session);
   session.reset();
   pending.account.cash={pending.origin.cut.attempted,0,1,opening,opening-102,0,100,0,2};
   pending.account.available_lots=p.limit-1;
   pending.position.lots=0;
   pending.closed.balance={0,0,1,0,0,0,true,false,false,false,false,0};
+  if (partial) {
+    pending.account.cash={pending.origin.cut.attempted,1,1,opening-2,opening-204,100,100,2,2};
+    pending.position.lots=1;
+    pending.closed.balance={0,1,1,99,950,1,true,false,false,false,false,0};
+  }
   auto archive=pending.archive();
   archive.fresh=dir/"new";
   R::BudgetPool pool(1<<26);
-  const S::DailyCash cash{10,{1,0,0,0,100,2,opening-102}};
+  S::DailyCash cash{10,{1,0,0,0,100,2,opening-102}};
+  if (partial) cash.risk={1,1,2,100,100,2,opening-204};
   const S::DailyRestart plan{{config.group,day,2,200},limits,config.group,65536,{},{},0,
                               {&cash,1},{&pending.position,1},{}};
   std::vector<Venue::Channel> channels;
@@ -53,8 +67,40 @@ void unresolved(const Path& dir) {
   require(bool(replay),"unresolved archive");
   replay->advance(UINT64_MAX);
   require(replay->reconcile(archive.proof).complete && h.cut.reserved==1 &&
-          h.cut.orders==1 && h.cut.facts==1 && !std::filesystem::exists(archive.fresh),
+          h.cut.orders==1 && h.cut.facts==(partial?3U:1U) && !std::filesystem::exists(archive.fresh),
           "verified hold survives with no new dispatch, recovery output or blind resend");
+  auto approved=plan;
+  S::Handle working=pending.order;
+  S::WorkingOrder query{working,1,partial?950U:0U,S::QueryTerms::Original};
+  approved.working={&query,1};
+  ++query.handle.order;
+  require(!SupervisorV1::recover_daily({&archive,1},approved,pool,[](auto,const auto&){return true;},
+                                      channels),"wrong working order");
+  --query.handle.order;
+  for (auto terms:{S::QueryTerms::PendingAmend,S::QueryTerms::Changed,S::QueryTerms::Unknown}) {
+    query.terms=terms;
+    require(!SupervisorV1::recover_daily({&archive,1},approved,pool,[](auto,const auto&){return true;},
+        channels) && channels.empty() && !std::filesystem::exists(archive.fresh),"unverified amendment");
+  }
+  query.terms=S::QueryTerms::Original;
+  auto resumed=SupervisorV1::recover_daily({&archive,1},approved,pool,[](auto,const auto&){return true;},
+                                          channels);
+  require(resumed && channels.size()==1 && resumed->exposure(10)==cash.risk,"restore held order");
+  Fact duplicate{};
+  require(resumed->submit(working,202,duplicate)==B::Replay,"never resubmit");
+  if (partial) {
+    require(resumed->cancel(working,950,203,duplicate)==B::Replay && duplicate==Fact{},
+            "outstanding cancel not resent");
+    const Fact fill{0,MemoryRouteKindV1::Fill,pending.command.plan,1,3,703,503,0,1,99};
+    require(pending.venue.try_report(p.scope,fill)==CounterDispatchV1::Applied &&
+            resumed->report(working,p.scope,fill,205)==B::Reported &&
+            resumed->report(working,p.scope,fill,206)==B::Replay &&
+            resumed->exposure(10)==S::Exposure{0,2,4,200,0,0,opening-204},"late partial fill");
+    return;
+  }
+  pending.fill(*resumed,205);
+  require(resumed->exposure(10)->held==0 && resumed->exposure(10)->filled==1 &&
+          resumed->position(10,7,99)==1,"late report releases only matching hold");
 }
 
 void check_blocked(S& owner,const Segment& s) {
@@ -353,6 +399,7 @@ int main() try {
   require(mkdtemp(root)!=nullptr,"test directory");
   try {
     unresolved(Path(root)/"unresolved");
+    unresolved(Path(root)/"partial",true);
     idle_restart(Path(root)/"idle",false);
     idle_restart(Path(root)/"revoked",true);
     exercise(Path(root)/"retired",Scenario::RetiredRevocation);

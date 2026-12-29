@@ -195,7 +195,7 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate_impl(
 // terms unchanged. Allocation and validation precede the first install.
 std::vector<FencedCounterV1::Channel> FencedCounterV1::activate_group(
     std::span<const History> cuts,std::span<FencedCounterV1* const> receivers,
-    Word next_term,Word now) {
+    Word next_term,Word now,bool working) {
   if (runtime::HotPathIoScopeV1::active() || cuts.empty() || cuts.size()!=receivers.size())
     return {};
   std::vector<Channel> channels;
@@ -204,11 +204,12 @@ std::vector<FencedCounterV1::Channel> FencedCounterV1::activate_group(
   for (std::size_t i=0;i<cuts.size();++i) {
     auto* end=receivers[i];
     const auto& cut=cuts[i].cut;
-    if (!end || !cut.term || next_term<=cut.term || cut.reserved || cut.isolated ||
+    if (!end || !cut.term || next_term<=cut.term || (!working && cut.reserved) || cut.isolated ||
         !cut.quote_barrier || now<cut.receiver_ns || now<cut.quote_barrier) return {};
     turns.emplace_back(end->venue_);
     if (!turns.back() || end->active_ || end->guard_ || end->venue_.gateway_ ||
-        end->window_.held || cut!=Cut(*end)) return {};
+        (end->window_.held && (!working || !cut.reserved || end->window_.late)) ||
+        cut!=Cut(*end)) return {};
   }
   for (std::size_t i=0;i<cuts.size();++i) {
     const auto& cut=cuts[i].cut;

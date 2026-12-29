@@ -198,6 +198,15 @@ public:
     U predecessor;
     std::span<const RollingAccountsV1::RevisionDay> changes;
   };
+  // The independent live query must resolve any amendment before the
+  // old plan can be admitted. A changed native plan needs new evidence.
+  enum class QueryTerms { Unknown,Original,PendingAmend,Changed };
+  struct WorkingOrder {
+    Handle handle;
+    U remaining,cancel_id;
+    QueryTerms terms{};
+  };
+  struct DailyTimings { U load{},replay{},rebuild{},reconcile{},authorize{}; };
   struct DailyRestart {
     Permit grant;
     Limits limits;
@@ -212,6 +221,12 @@ public:
     // One independent revocation bit per binding at the retired cutoff.
     std::span<const unsigned char> retired_revoked{};
     std::span<const DailyRevision> revisions{};
+    // Independently approved open orders in segment and proof order. No
+    // implicit opt-in. An unresolved amendment must not be approved.
+    std::span<const WorkingOrder> working{};
+    DailyTimings* timings{};
+    // Complete ordered evidence for previously corrected historical lines.
+    std::span<const execution::ExecutionCorrectionV2> prior_edits{};
   };
   // Independent controller authority for the exact ordered cuts, approvals,
   // receipts, corrections and new grant. An archive alone conveys no rights.
@@ -268,7 +283,12 @@ public:
       std::span<const RollingAccountsV1::RevisionDay>);
   [[nodiscard]] static bool prepare_history(Revision&,U expected,
       std::span<const RollingAccountsV1::HistoryDay>,
-      std::span<const execution::ExecutionCorrectionV2>);
+      std::span<const execution::ExecutionCorrectionV2>,
+      std::span<const execution::ExecutionCorrectionV2> prior={});
+  using DayLoader=RollingAccountsV1::DayLoader;
+  [[nodiscard]] static bool prepare_history_stream(Revision&,U expected,U days,
+      const DayLoader&,std::span<const execution::ExecutionCorrectionV2>,
+      std::span<const execution::ExecutionCorrectionV2> prior={});
   [[nodiscard]] bool publish_revision(Revision&,Retirement* =nullptr);
   // Synchronous convenience for offline, non-serving callers only.
   [[nodiscard]] bool retire(const MemorySettlementDeliveryV1&,U final_through,
