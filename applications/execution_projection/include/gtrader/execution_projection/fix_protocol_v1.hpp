@@ -97,20 +97,20 @@ class FixProtocol final:private fix::Session {
   // Do not accept a mix of rejection, execution, fill or query fields
   // as proof of a replacement. Extensions require a new peer profile.
   static bool amend_fields(const View& v,Text type) {
-    if (type!="8" && type!="9") return false;
+    // A byte per supported tag keeps the whitelist exact and avoids
+    // dispatching through a sparse switch for each execution report field.
+    static constexpr auto allowed=[] {
+      std::array<unsigned char,435> mask{};
+      for (auto tag:{8,9,35,49,56,34,52,10,1,37,11,41,39,58,60}) mask[tag]=3;
+      for (auto tag:{17,150,55,167,207,54,77,38,40,44,59,15,75,14,151,6}) mask[tag]=1;
+      for (auto tag:{434,102}) mask[tag]=2;
+      return mask;
+    }();
+    const unsigned kind=type=="8" ? 1 : type=="9" ? 2 : 0;
+    if (!kind) return false;
     for (std::size_t i=0;i<v.size();++i) {
-      switch (v.at(i).tag) {
-        case 8: case 9: case 35: case 49: case 56: case 34: case 52: case 10:
-        case 1: case 37: case 11: case 41: case 39: case 58: case 60: break;
-        case 434: case 102:
-          if (type!="9") return false;
-          break;
-        case 17: case 150: case 55: case 167: case 207: case 54: case 77: case 38:
-        case 40: case 44: case 59: case 15: case 75: case 14: case 151: case 6:
-          if (type!="8") return false;
-          break;
-        default: return false;
-      }
+      const auto tag=v.at(i).tag;
+      if (tag>=allowed.size() || !(allowed[tag]&kind)) return false;
     }
     return true;
   }

@@ -207,6 +207,17 @@ void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::Repl
 void alias_ownership(const Path& root) {
   Lane lane(root,true,{}, {8,40});
   auto& g=*lane.g;
+  const auto idle=[&] {
+    const auto terms=g.working(lane.a);
+    const auto budget=g.remaining_history();
+    const auto output=std::string(g.protocol().outbound());
+    const auto next=g.protocol().expected_inbound();
+    g.warm_amend_writer();
+    g.warm_amend_writer();
+    assert(g.working(lane.a)==terms && g.remaining_history().amendments==budget.amendments &&
+           g.remaining_history().fix_statuses==budget.fix_statuses &&
+           g.protocol().outbound()==output && g.protocol().expected_inbound()==next);
+  };
   const auto change_other=[&](Text ref) {
     return g.amend({lane.b,702,1,3,99,Id(ref)},++lane.now);
   };
@@ -217,9 +228,12 @@ void alias_ownership(const Path& root) {
            g.remaining_history().amendments==room && g.stage()==Stage::Ready;
   };
   assert(blocked("000001"));
+  idle();
   assert(lane.request()==Result::Requested);
+  idle();
   assert(blocked("R1"));
   assert(lane.ack()==Result::Accepted);
+  idle();
   assert(blocked("000001") && blocked("R1"));
   lane.reject_second_change();
   assert(blocked("R2"));

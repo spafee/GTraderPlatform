@@ -33,11 +33,12 @@ void confirmation_tail(std::span<const Sample> samples,U route,
   const auto latency=[&](U i) { return sample(i).ack-sample(i).d; };
   require(n && (traces.empty() || traces.size()==n),"invalid confirmation sample count");
   std::vector<U> order(n);
-  U crossed{},above{},switched{},faults{};
+  U crossed{},above{},switched{},faults{},slowest{};
   for (U i=0;i<n;++i) {
     order[i]=i;
     const auto& m=sample(i);
     require(m.ack>=m.d,"invalid confirmation");
+    if (m.ack-m.a>sample(slowest).ack-sample(slowest).a) slowest=i;
     crossed+=m.d/1000000!=m.ack/1000000;
     above+=latency(i)>10000;
     if (traces.empty()) continue;
@@ -62,6 +63,11 @@ void confirmation_tail(std::span<const Sample> samples,U route,
   (void)faults;
 #endif
   std::cout<<'\n';
+  // The slowest end-to-end sample may have waited before it reached D.
+  const auto& peak=sample(slowest);
+  std::cout<<"fix_end_to_end_peak="<<slowest+1<<" ae_ns="<<peak.ack-peak.a
+           <<" ab_ns="<<peak.b-peak.a<<" bc_ns="<<peak.c-peak.b
+           <<" cd_ns="<<peak.d-peak.c<<" de_ns="<<peak.ack-peak.d<<'\n';
   for (U rank=0;rank<limit;++rank) {
     const auto i=order[rank];
     const auto& m=sample(i);

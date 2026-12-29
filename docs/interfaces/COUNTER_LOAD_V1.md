@@ -78,6 +78,20 @@ ctest --test-dir build-routes-five -R '^counter_amend_load_v1$' --no-tests=error
 build-routes-five/gtrader_counter_routes_load_v1 --amend --application-capacity --functional-only
 ```
 
+### 定位 FIX 确认峰值
+
+先看正式 `--amend` 日志的 `fix_confirmation_samples=40000 traced=0`。收尾时从原始时钟记录分别选出 D→E 和 A→E 最慢的一笔，并列时取该路序号最小者。`fix_confirmation_rank=1` 给出 D→E 峰值、同一笔 A→E 和 D 在当前毫秒内的位置。`fix_end_to_end_peak` 单独给出 A→E 峰值及对应的 AB、BC、CD、DE 分段。两笔可能不同。不得对各段的最大值或 P99 直接相加或相减。
+
+独立诊断在常规负载和空闲时钟对照之后启动新进程。小样可以直接运行 `--amend-trace`。全量诊断使用下列命令，缺少 `--functional-only` 会拒绝启动。
+
+```sh
+build-routes-five/gtrader_counter_routes_load_v1 --amend-trace --application-capacity --functional-only
+```
+
+- 诊断保留完整五路确认与成交。仅对 FIX 额外采样，列出 D→E 最慢的十笔。每笔的 `check_ns`、`frame_ns`、`apply_ns` 分别是旧条款核对、模拟确认生成、统一接口处理（含解码与登记），三段之和等于该笔 DE。诊断时钟本身会增加耗时。
+- Linux 在 D 前、E 后读取当前线程 CPU 时间和资源计数。`cpu_enclosing_ns` 包围 DE，`voluntary`、`involuntary`、`minor`、`major` 是同一笔外围窗口的切换和缺页计数差。CPU 时间明显短于 DE 可提示线程未运行的间隔。计数无变化无法排除宿主机干扰，计数变化也不能精确指认段内哪条指令被打断。
+- `over_10us` 仅用于统计确认分布，未增加或替代任一性能门槛。禁止从正式结果中扣除抖动或以带探针的运行替代正式验收。历史汇总只能用于比较分布，无法回推某笔的中断原因。
+
 ## 十段混合验收
 
 在已核实两组厂商数据头的构建中运行下列命令。无数据头的三协议回归仅作功能补充。

@@ -237,31 +237,34 @@ class Frame {
   static constexpr std::size_t begin=detail::prefix.size()+4+1;
   static constexpr std::size_t trailer=7;
   static_assert(max_bytes<10000);
-  std::array<char,max_bytes> bytes_{};
+  // Only a finished frame exposes [first_,pos_). Its header, fields and
+  // trailer are all written before publication. Do not clear the unused
+  // portion of a 4 KiB frame when building a short execution report.
+  std::array<std::byte,max_bytes> bytes_;
   detail::Body body_;
   std::size_t pos_{},first_{};
   bool building_{},complete_{};
   bool fail() { building_=complete_=false; return false; }
   bool field(unsigned tag,std::string_view value) {
-    auto* start=bytes_.data();
+    auto* start=reinterpret_cast<char*>(bytes_.data());
     // All fields need at least one tag digit, '=', a value and SOH.
     // That also guarantees space for all three digits of a common tag.
     if (max_bytes-trailer-pos_<4) return fail();
     if (tag<1000) {
-      if (tag>=100) bytes_[pos_++]=char('0'+tag/100);
-      if (tag>=10) bytes_[pos_++]=char('0'+tag/10%10);
-      bytes_[pos_++]=char('0'+tag%10);
+      if (tag>=100) start[pos_++]=char('0'+tag/100);
+      if (tag>=10) start[pos_++]=char('0'+tag/10%10);
+      start[pos_++]=char('0'+tag%10);
     } else {
       auto converted=std::to_chars(start+pos_,start+max_bytes-trailer,tag);
       if (converted.ec!=std::errc{}) return fail();
       pos_=std::size_t(converted.ptr-start);
     }
     if (value.size()+2>max_bytes-trailer-pos_) return fail();
-    bytes_[pos_++]='=';
-    if (value.size()==1) bytes_[pos_]=value.front();
+    start[pos_++]='=';
+    if (value.size()==1) start[pos_]=value.front();
     else std::memmove(start+pos_,value.data(),value.size());
     pos_+=value.size();
-    bytes_[pos_++]=detail::soh;
+    start[pos_++]=detail::soh;
     return true;
   }
 public:
@@ -294,10 +297,10 @@ public:
     if (length.ec!=std::errc{}) return fail();
     auto n=std::size_t(length.ptr-digits);
     first_=4-n;
-    auto* start=bytes_.data()+first_;
+    auto* start=reinterpret_cast<char*>(bytes_.data()+first_);
     std::memcpy(start,detail::prefix.data(),detail::prefix.size());
     std::memcpy(start+detail::prefix.size(),digits,n);
-    bytes_[begin-1]=detail::soh;
+    start[detail::prefix.size()+n]=detail::soh;
     auto sum=detail::checksum({start,pos_-first_});
     const char tail[trailer]={'1','0','=',char('0'+sum/100),char('0'+sum/10%10),
                               char('0'+sum%10),detail::soh};
@@ -308,7 +311,8 @@ public:
     return true;
   }
   std::string_view view() const {
-    return complete_ ? std::string_view(bytes_.data()+first_,pos_-first_) : std::string_view{};
+    return complete_ ? std::string_view(reinterpret_cast<const char*>(bytes_.data()+first_),
+                                        pos_-first_) : std::string_view{};
   }
 };
 }

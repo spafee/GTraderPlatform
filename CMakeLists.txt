@@ -344,6 +344,9 @@ if(BUILD_TESTING)
   endif()
   if(Python3_Interpreter_FOUND)
     if(TARGET gtrader_counter_clock_v1_test)
+      add_test(NAME counter_amend_trace_v1 COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_amend_trace_v1_test.py"
+        "$<TARGET_FILE:gtrader_counter_routes_load_v1>")
       add_test(NAME counter_clock_comparison COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_clock_comparison_test.py")
     endif()
