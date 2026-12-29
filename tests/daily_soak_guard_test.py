@@ -248,6 +248,62 @@ class GuardTest(unittest.TestCase):
         boundary = data.replace("drain_ns=100", "drain_ns=0").replace("863750100", "863750000")
         self.assertEqual(soak.mixed_metrics(boundary)["totals"]["report_in_window"], 199999)
 
+    def test_mixed_window_and_final_report_must_agree(self):
+        day = self.mixed_day()
+        for reports in (199999, 0):
+            bad = day.replace("report_in_window=200000", f"report_in_window={reports}")
+            self.assertEqual(self.supervise(3072, 8192, 86401, mixed=bad)["state"], "failed")
+
+        # Last two due times are 2 and 1 sparse intervals before the cutoff.
+        boundary = (day.replace("report_in_window=200000", "report_in_window=199998")
+                    .replace("total=1000,2000,3000,0", "total=1000,2000,1727500000,2"))
+        self.assertEqual(soak.mixed_metrics(boundary)["totals"]["report_in_window"], 199998)
+        for old, new in (("1727500000,2", "1727499999,2"),
+                         ("1727500000,2", "1727500000,1"),
+                         ("source_in_window=200000 venue_in_window=200000",
+                          "source_in_window=199999 venue_in_window=199999")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                soak.mixed_metrics(boundary.replace(old, new))
+        for outside in (32, 33):
+            tail = (boundary.replace("report_in_window=199998", f"report_in_window={200000-outside}")
+                    .replace("1727500000,2", f"{outside*863750000},{outside}"))
+            if outside == 32:
+                self.assertEqual(soak.mixed_metrics(tail)["totals"]["report_in_window"], 199968)
+            else:
+                with self.assertRaises(ValueError):
+                    soak.mixed_metrics(tail)
+        drained = (day.replace("report_in_window=200000 drain_ns=0",
+                               "report_in_window=199999 drain_ns=1")
+                   .replace("86400000000000", "86400000000001")
+                   .replace("3000,0", "863750000,1"))
+        with self.assertRaises(ValueError):
+            soak.mixed_metrics(drained)
+
+    def test_mixed_slow_counts_match_sorted_latency_ranks(self):
+        for rank, count in ((0, 2000), (1, 200), (2, 1)):
+            for slow in (count - 1, count):
+                summary = ",".join(map(str, [999999] * rank + [1000000] * (3 - rank) + [slow]))
+                data = self.mixed_day().replace("1000,2000,3000,0", summary)
+                with self.subTest(summary=summary):
+                    if slow < count:
+                        with self.assertRaises(ValueError):
+                            soak.mixed_metrics(data)
+                    else:
+                        self.assertEqual(soak.mixed_metrics(data)["totals"]["total"][3], slow)
+
+    def test_mixed_serial_phases_fit_observed_lifetime(self):
+        day = self.mixed_day()
+        # One second beyond the offer window includes all four cold phases.
+        exact = day.replace("reopen_ns=3000", "reopen_ns=999996000")
+        self.assertEqual(self.supervise(3072, 8192, 86401, mixed=exact)["state"], "passed")
+        for field in ("setup_ns=1000", "cold_ns=1000", "catchup_ns=2000", "reopen_ns=3000"):
+            name = field.split("=")[0]
+            for bad in ("", name + "=1000000000", name + "=87121000000000"):
+                with self.subTest(field=field, bad=bad):
+                    report = self.supervise(3072, 8192, 86401, mixed=day.replace(field, bad))
+                    self.assertEqual(report["state"], "failed")
+                    self.assertIn("validation_error", report)
+
     def test_mixed_guard_partial_progress(self):
         output = "completed=5000 pending=17513\ncompleted=10000 pending=350"
         report = self.supervise(3071, 8192, 100, -9, mixed=output)

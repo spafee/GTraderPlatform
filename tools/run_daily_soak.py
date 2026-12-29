@@ -187,14 +187,34 @@ def mixed_metrics(data):
         if row["pending"] > totals["facts"] or row["pending"] - closed not in extras:
             raise ValueError("mixed pending facts mismatch")
 
-    # A report exactly on the deadline is outside the window with zero drain.
+    # The last 5,000 offers in soak_offset are 863.75 ms apart. A new
+    # quote older than 50 ms cannot be routed. Thus all offers have been
+    # published by the cutoff, and at most one window can still be open.
+    orders = totals["orders"]
     reports, drain = totals["report_in_window"], totals["drain_ns"]
     p99, p999, maximum, slow = totals["total"]
-    if not (reports <= totals["venue_in_window"] <= totals["source_in_window"] <= totals["orders"]
-            and (not drain or reports < totals["orders"])
+    if not (totals["source_in_window"] == orders
+            and orders - high <= reports <= totals["venue_in_window"] <= orders
             and 86400 * 10**9 + drain <= totals["workload_ns"] <= MAX_SECONDS * 10**9
-            and p99 <= p999 <= maximum <= totals["workload_ns"] and slow <= totals["orders"]):
+            and p99 <= p999 <= maximum <= totals["workload_ns"] and slow <= orders):
         raise ValueError("mixed timing mismatch")
+
+    # Final reports are applied in order. The first outside the window
+    # waits at least until the cutoff. The last waits through the drain.
+    # Exactly on the boundary counts as outside with zero drain.
+    outside = orders - reports
+    interval = (4320 * 10**9 - 5000 * 250_000) // 5000
+    if outside:
+        if slow < outside or maximum < max(outside * interval, interval + drain):
+            raise ValueError("inconsistent mixed report tail")
+    elif drain:
+        raise ValueError("drain without an outstanding report")
+
+    # show() uses zero-based sorted ranks and counts every value >= 1 ms.
+    ranks = ((p99, orders * 99 // 100), (p999, orders * 999 // 1000), (maximum, orders - 1))
+    for value, rank in ranks:
+        if (value >= 1000000) != (slow >= orders - rank):
+            raise ValueError("mixed latency rank disagrees with slow count")
     return dict(checkpoints=checkpoints, totals=totals)
 
 
@@ -218,7 +238,8 @@ def run(binary, config, summary, mixed32=False):
         os.replace(out.name, summary)
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    # The mixed workload reserves over 6 GiB before replay and SDK overhead.
+    # Only the business group uses the larger address-space budget.
+    # The mixed32 preview and the full session both use 4 GiB.
     limit = (12 if business else 4) << 30
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     os.nice(10)
@@ -280,8 +301,11 @@ def run(binary, config, summary, mixed32=False):
                 report[workload] = business_metrics(data) if business else mixed_metrics(data)
                 if duration < 86400:
                     raise ValueError("supervisor observed less than 24 hours")
-                if mixed32 and report[workload]["totals"]["workload_ns"] > duration * 10**9:
-                    raise ValueError("workload longer than observed process lifetime")
+                if mixed32:
+                    # Each measured phase completes before the next begins.
+                    phases = ("setup_ns", "workload_ns", "cold_ns", "catchup_ns", "reopen_ns")
+                    if sum(report[workload]["totals"][key] for key in phases) > duration * 10**9:
+                        raise ValueError("mixed phases exceed observed process lifetime")
             except (KeyError, TypeError, ValueError) as exc:
                 report["validation_error"] = str(exc)
             if report["state"] == "verifying":
