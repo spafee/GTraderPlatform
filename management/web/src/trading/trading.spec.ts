@@ -282,3 +282,117 @@ it('keeps whole-run receipt totals distinct from filtered evidence and missing l
   expect(page.text()).toContain('此批次无分段汇总')
   expect(page.text()).not.toContain('未决成交')
 })
+
+it('filters extra corrections without assigning a receipt, account or effective fill', async () => {
+  const correction = {
+    kind: 'correction',
+    day: '20261224',
+    generation: '7',
+    book: '301',
+    venue: '7',
+    venue_session: '107',
+    execution: '15',
+    correction: '42',
+    change: 'reverse',
+    prior: '0',
+    revision: '1',
+    source_sequence: '9007199254740993',
+  }
+  const extra = {
+    ...correction,
+    comparison: 'extra',
+    sequence: '-9007199254740993',
+    observed_sequence: '56',
+    account: '',
+    reported_account: '99',
+  }
+  const replaced = {
+    ...extra,
+    sequence: '-1',
+    observed_sequence: '55',
+    change: 'replace',
+    account: '11',
+    lots: '2',
+    price_ticks: '99',
+  }
+  const data = { configured: true, run: 'offline', cut: 'c1', confirmed: 1, segments: 1 }
+  const events = { ...data, items: [{ ...correction, sequence: '56', account: '99' }] }
+  const evidence = { ...data, items: [replaced, extra], total: 3, differences: 3, more: true }
+  const effective = {
+    kind: 'effective',
+    sequence: '1',
+    original: '1',
+    original_ticks: '88',
+    ticks: '89',
+    lots: '1',
+    receipt: 'confirmed',
+    cut: '22',
+    comparison: 'matched',
+    correction: '41',
+  }
+  const replies = [
+    events,
+    { ...data, items: [effective] },
+    evidence,
+    { ...evidence, items: [], more: false },
+    events,
+  ]
+  const fetch = vi.fn(async (_path: string) => Response.json(replies.shift()))
+  vi.stubGlobal('fetch', fetch)
+  const page = mount(ObservedEvents, { global: { plugins: [createPinia(), ElementPlus] } })
+  const click = async (text: string) => {
+    await page
+      .findAll('button')
+      .find((b) => b.text() === text)!
+      .trigger('click')
+    await flushPromises()
+  }
+  await flushPromises()
+  expect(page.get('option[value="correction"]').text()).toBe('成交更正')
+  await click('独立核账')
+  expect(page.get('tbody').text()).toContain('原 1 手 × 88 跳 → 1 手 × 89 跳 · 更正号 41')
+  expect(page.get('option[value="correction"]').text()).toBe('多余更正')
+  expect(page.get('option[value="effective"]').text()).toBe('有效成交')
+  await page.get('select').setValue('correction')
+  await page.get('input[type="checkbox"]').setValue(true)
+  await page.get('form').trigger('submit')
+  await flushPromises()
+  const request = () => new URL(fetch.mock.calls.at(-1)![0], 'https://local.invalid')
+  expect(request().pathname).toBe('/api/monitor/evidence')
+  expect(Object.fromEntries(request().searchParams)).toMatchObject({
+    kind: 'correction',
+    differences: '1',
+  })
+  const [replace, reverse] = page.findAll('tbody tr')
+  expect(replace.findAll('td')[2].text()).toBe('11')
+  expect(replace.text()).toContain('替换为 2 手 × 99 跳')
+  expect(reverse.findAll('td')[2].text()).toBe('未解析')
+  for (const text of [
+    '多余更正',
+    '— / — / 多余观测',
+    '冲销',
+    '更正号 42',
+    '修订 0 → 1',
+    '会话 107',
+    '策略簿 301',
+    '来源序号 9007199254740993',
+    '观测序号 56',
+  ]) {
+    expect(reverse.text()).toContain(text)
+  }
+  expect(page.get('tbody').text()).not.toMatch(/undefined|已确认|有效成交/)
+  await click('下一页')
+  expect(page.text()).toContain('此筛选范围无核账记录')
+  expect(Object.fromEntries(request().searchParams)).toMatchObject({
+    before: extra.sequence,
+    cut: data.cut,
+    kind: 'correction',
+    differences: '1',
+  })
+  await click('观测记录')
+  expect(request().pathname).toBe('/api/monitor/events')
+  expect(Object.fromEntries(request().searchParams)).toMatchObject({ kind: '', differences: '0' })
+  expect(page.get('tbody').text()).toContain('成交更正')
+  expect(page.get('tbody tr').findAll('td')[2].text()).toBe('未解析')
+  expect(page.text()).not.toContain('多余更正')
+})

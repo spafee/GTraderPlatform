@@ -137,7 +137,7 @@ test('sealed proof and monitoring pages remain separate on a phone', async ({ pa
   await expect(dialog.locator('tbody tr').first()).toContainText('已确认 / 一致')
   await dialog.getByText('只看差异').check()
   await dialog.getByRole('button', { name: '查询最新' }).click()
-  await expect(dialog.getByText('此筛选范围无观测记录')).toBeVisible()
+  await expect(dialog.getByText('此筛选范围无核账记录')).toBeVisible()
   await expect(wholeRun).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
