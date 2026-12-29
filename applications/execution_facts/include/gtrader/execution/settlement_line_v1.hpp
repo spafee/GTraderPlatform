@@ -18,7 +18,7 @@ struct SettlementExecutionLineV1 {
 // original execution. Both the journal reader and cold memory projection
 // use the same target binding and effective price convention.
 inline bool apply_settlement_correction_v1(SettlementExecutionLineV1& line,
-    const execution::ExecutionCorrectionV2& change) {
+    const execution::ExecutionCorrectionV2& change,bool history=false) {
   const auto& trade=line.original;
   const auto& event=trade.envelope;
   const execution::ExecutionTargetKeyV2 target{event.tenant_id,trade.venue_id,
@@ -26,7 +26,8 @@ inline bool apply_settlement_correction_v1(SettlementExecutionLineV1& line,
   const execution::SourceEventKeyV2 source{event.tenant_id,event.producer_id,
       event.partition_key,line.source_epoch,event.event_id};
   const auto prior=line.correction ? line.correction->revision : 0;
-  if (!execution::ExecutionCorrectionLedgerV2::valid_event(change) ||
+  if (!execution::ExecutionCorrectionLedgerV2::valid_revision(change,history) ||
+      (history && line.correction && line.correction->kind==execution::CorrectionKindV2::Reverse) ||
       change.target.tie()!=target.tie() || change.target_source_key.tie()!=source.tie() ||
       change.predecessor_revision!=prior || prior==UINT64_MAX || change.revision!=prior+1)
     return false;

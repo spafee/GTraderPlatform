@@ -1,3 +1,4 @@
+#include <chrono>
 #include "memory_business_internal.hpp"
 #include "counter_cash_v1.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
@@ -919,8 +920,7 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
   auto& s=live_.back();
   auto& g=*s.group;
   auto& rates=*s.daily;
-  if (!g.recovered_ || g.active_count() ||
-      std::ranges::any_of(g.reserved_,[](U n){return n!=0;})) return false;
+  if (!g.recovered_) return false;
   auto order=replay.execution_sequence();
   if (!order || order->size()>s.sequence->capacity()) return false;
   ids.insert(ids.end(),order->begin(),order->end());
@@ -942,8 +942,8 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
     U lots=p.view.internal;
     // Reconstruct the final gross position without assuming any particular
     // execution order for offset protection. Count all adverse fills.
-    if (!add(lots,p.view.external) || p.prior_reserved ||
-        (lots && !rates.adjust(p.account,p.instrument,0,0,lots,0,
+    if (!add(lots,p.view.external) || (p.prior_reserved && !p.view.sent) ||
+        ((lots || p.prior_reserved) && !rates.adjust(p.account,p.instrument,0,0,lots,p.prior_reserved,
                                g.positions_[p.instrument],true))) return false;
   }
   for (const auto& row:a.proof.accounts) {
@@ -954,7 +954,7 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
     if (row.terms.currency!=capital.terms.currency ||
         row.terms.opening_balance!=capital.terms.opening_balance ||
         row.terms.margin_per_lot!=r.margin || row.terms.fee_per_lot!=r.fee ||
-        row.cash.working_lots || row.cash.filled_lots!=r.risk.filled ||
+        row.cash.working_lots!=r.risk.held || row.cash.filled_lots!=r.risk.filled ||
         !add(capital.filled,r.risk.filled)) return false;
   }
   return true;
@@ -1008,10 +1008,11 @@ bool Session::restore_daily_book(const DailyRestart& plan) {
     }
     book_=std::move(book);
   } else if (plan.initial_scope!=live_.front().permit.scope) return false;
+  if (plan.edits.empty() && !plan.prior_edits.empty()) return false;
   if (!plan.edits.empty()) {
     Revision revision;
     if (!capture_revision(revision) ||
-        !prepare_history(revision,book_->revision(),plan.history,plan.edits) ||
+        !prepare_history(revision,book_->revision(),plan.history,plan.edits,plan.prior_edits) ||
         !publish_revision(revision)) return false;
   }
   for (const auto& batch:plan.revisions) {
@@ -1043,6 +1044,14 @@ std::unique_ptr<Session> Session::resume_daily(
   if (runtime::HotPathIoScopeV1::active() || !channels.empty() || archives.empty() ||
       !plan.payload_bytes || archives.size()>plan.limits.segments ||
       !valid(archives.back().config,plan.grant) || !trusted || !trusted(archives,plan)) return {};
+  DailyTimings times;
+  using Timer=std::chrono::steady_clock;
+  auto start=Timer::now();
+  auto mark=[&](U& sum) {
+    const auto now=Timer::now();
+    sum+=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count();
+    start=now;
+  };
   // Require an exact lookup-only downstream receipt per projection, in
   // history order. An absent or uncertain receipt cannot authorize a retry.
   std::size_t checked=0;
@@ -1054,6 +1063,19 @@ std::unique_ptr<Session> Session::resume_daily(
       return {};
   }
   if (checked!=plan.receipts.size()) return {};
+  U pending=0;
+  for (const auto& a:archives) {
+    for (const auto& row:a.proof.orders) {
+      if (!row.balance.reserved) continue;
+      if (!row.balance.sent || row.balance.rejected || row.balance.cancelled ||
+          pending==plan.working.size()) return {};
+      const auto& query=plan.working[pending++];
+      if (query.handle!=Handle{a.config.group.generation,row.order} ||
+          query.remaining!=row.balance.reserved || query.cancel_id!=row.balance.cancel_id ||
+          query.terms!=QueryTerms::Original) return {};
+    }
+  }
+  if (pending!=plan.working.size()) return {};
   std::vector<Tariff> closing;
   if (!plan.history.empty()) {
     for (const auto& t:plan.history.back().terms) closing.push_back(t.tariff);
@@ -1086,12 +1108,16 @@ std::unique_ptr<Session> Session::resume_daily(
     }
     auto proof=a.proof;
     proof.receivers=ends[index];
+    mark(times.reconcile);
     replay=open_budgeted(a.config,a.local,a.seal,pool,0);
     if (!replay) return {};
+    mark(times.load);
     replay->advance(UINT64_MAX);
+    mark(times.replay);
     auto receipt=MemorySettlementDeliveryV1::prepare_current(*replay,plan.limits.consumer,
         a.local,proof,a.receivers,a.latest,pool,plan.payload_bytes);
     if (!receipt) return {};
+    mark(times.reconcile);
     evidence.push_back(std::move(receipt));
     if (!out) {
       std::vector<Replay::Funding> funding;
@@ -1121,11 +1147,13 @@ std::unique_ptr<Session> Session::resume_daily(
       replay.reset();
     }
   }
+  mark(times.rebuild);
   if (!out->restore_daily_book(plan)) return {};
   // Late fills interleave across segments. No hole or duplicate in the
   // combined owner sequence is permitted, even when gross balances agree.
   std::ranges::sort(ids);
   for (auto id:ids) if (!add(out->sequence_,1) || id!=out->sequence_) return {};
+  mark(times.rebuild);
   if (!trusted(archives,plan)) return {};
   for (std::size_t i=0;i<archives.size();++i)
     if (!out->live_[i].group->start_writer(archives[i].fresh,{})) return {};
@@ -1142,12 +1170,14 @@ std::unique_ptr<Session> Session::resume_daily(
   auto proof=archives.back().proof;
   proof.receivers=ends.back();
   auto& live=out->live_.back();
-  auto next=live.group->reauthorize(*replay,{proof,archives.back().receivers,
-                                            plan.grant.term,plan.grant.valid_from_ns});
+  auto next=live.group->activate_reconciled(*replay,{proof,archives.back().receivers,
+                                            plan.grant.term,plan.grant.valid_from_ns},pending!=0);
   if (next.empty()) return {};
   out->now_=plan.grant.valid_from_ns;
   out->last_term_=plan.grant.term;
   live.permit=plan.grant;
+  mark(times.authorize);
+  if (plan.timings) *plan.timings=times;
   channels.swap(next);
   return out;
 } catch (...) { return {}; }
@@ -1367,12 +1397,23 @@ bool Session::capture_revision(Revision& r,const Retirement* pending) const {
 
 bool Session::prepare_history(Revision& r,U expected,
     std::span<const RollingAccountsV1::HistoryDay> days,
-    std::span<const execution::ExecutionCorrectionV2> edits) try {
-  if (runtime::HotPathIoScopeV1::active() || !r.prior_ || r.attempted_) return false;
+    std::span<const execution::ExecutionCorrectionV2> edits,
+    std::span<const execution::ExecutionCorrectionV2> prior) try {
+  return prepare_history_stream(r,expected,days.size(),[days](U i){return &days[i];},edits,prior);
+} catch (...) { return false; }
+
+bool Session::prepare_history_stream(Revision& r,U expected,U count,const DayLoader& source,
+    std::span<const execution::ExecutionCorrectionV2> edits,
+    std::span<const execution::ExecutionCorrectionV2> prior) try {
+  if (!source || runtime::HotPathIoScopeV1::active() || !r.prior_ || r.attempted_) return false;
   r.attempted_=true;
-  auto candidate=r.prior_->corrected_history(expected,days,edits);
-  if (!candidate) return false;
-  for (const auto& terms:days.back().terms) {
+  const RollingAccountsV1::HistoryDay* last=nullptr;
+  auto candidate=r.prior_->corrected_stream(expected,count,[&](U i) {
+    last=source(i);
+    return last;
+  },edits,prior);
+  if (!candidate || !last) return false;
+  for (const auto& terms:last->terms) {
     const auto key=terms.tariff.key();
     const auto before=terms.tariff.venue?r.prior_->statement(key):r.prior_->statement();
     const auto after=terms.tariff.venue?candidate->statement(key):candidate->statement();

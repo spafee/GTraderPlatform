@@ -343,6 +343,11 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    if(TARGET gtrader_continuous_sim)
+      add_test(NAME daily_controller COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_controller_test.py" $<TARGET_FILE:gtrader_continuous_sim>)
+      set_tests_properties(daily_controller PROPERTIES TIMEOUT 90)
+    endif()
     if(TARGET gtrader_counter_clock_v1_test)
       add_test(NAME counter_clock_comparison COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_clock_comparison_test.py")

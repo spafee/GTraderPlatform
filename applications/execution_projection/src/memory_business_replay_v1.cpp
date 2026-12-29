@@ -380,20 +380,25 @@ Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const tr
 } catch (const std::bad_alloc&) { return {}; }
 
 std::vector<FencedCounterV1::Channel> Group::reauthorize(
-    const Replay& replay,const Authorization& grant) try {
+    const Replay& replay,const Authorization& grant) {
+  return activate_reconciled(replay,grant,false);
+}
+
+std::vector<FencedCounterV1::Channel> Group::activate_reconciled(
+    const Replay& replay,const Authorization& grant,bool working) try {
   if (runtime::HotPathIoScopeV1::active() || !on_owner() || !reservation_ ||
-      !recovered_ || reports_only_ || stopped_ || closed_ || isolated_ || active_count() ||
+      !recovered_ || reports_only_ || stopped_ || closed_ || isolated_ || (!working && active_count()) ||
       !grant.now_ns || grant.now_ns<now_ || !replay.complete() ||
       !replay.reconcile(grant.proof).complete) return {};
   // The replay may be from a different file. Require exact rows, including
   // internal decisions that never reached a receiver, and no unresolved risk.
   const auto& source=*replay.domain_->source;
   if (source.config!=history_->config || source.rows.size()!=history_->rows.size() ||
-      std::ranges::any_of(reserved_,[](Word n){ return n!=0; })) return {};
+      (!working && std::ranges::any_of(reserved_,[](Word n){ return n!=0; }))) return {};
   for (Word i=0;i<source.rows.size();++i)
     if (source.rows[i]!=history_->rows[i]) return {};
   auto channels=FencedCounterV1::activate_group(grant.proof.receivers,grant.receivers,
-                                                grant.term,grant.now_ns);
+                                                grant.term,grant.now_ns,working);
   if (!channels.empty()) {
     now_=takeover_barrier_=grant.now_ns;
     recovered_=false;
