@@ -321,7 +321,7 @@ jobs:
       - name: Build the five protocols and offline counter audits
         run: |
           cmake --build build --parallel 2 --target \
-            gtrader_counter_clock_v1_test gtrader_counter_routes_load_v1 gtrader_counter_contention_v1_test gtrader_five_counters_v1_test \
+            gtrader_counter_clock_v1_test gtrader_counter_routes_load_v1 gtrader_counter_position_risk_v1_test gtrader_counter_contention_v1_test gtrader_five_counters_v1_test \
             gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
             gtrader_CTP_offline_test gtrader_TAP_offline_test \
             gtrader_counter_account_cut_v1_test gtrader_counter_amend_v1_test \
@@ -332,7 +332,7 @@ jobs:
         id: counters
         run: |
           ctest --test-dir build -V --no-tests=error \
-            -R '^(counter_amend_trace_v1|counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(joint|retention|contention|shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
+            -R '^(counter_(amend|mixed)_trace_v1|counter_(routes|amend|mixed)_load_v1|five_counters_v1|CTP_offline|TAP_offline|(native_amend|fix_amend|fix_amend_route|counter_(joint|retention|contention|position_risk|shared_close|rotation|cut|guard|journal|replay|account_cut|amend))_v1)$'
       - name: Measure the five offline counter protocols with independent input
         run: |
           set -euo pipefail
@@ -447,15 +447,23 @@ jobs:
           grep -qF 'replay=matched enforce_performance=0' "$trace"
           grep -qE '^fix_confirmation_rank=1 .* cpu_enclosing_ns=[0-9]+ .* major=[0-9]+$' "$trace"
 
+      - name: Trace mixed FIX submission spikes independently of acceptance
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          trace="$RUNNER_TEMP/fix-mixed-trace"
+          build/gtrader_counter_routes_load_v1 --mixed-trace --application-capacity --functional-only | tee "$trace"
+          python3 -B tests/counter_mixed_trace_v1_test.py --full "$RUNNER_TEMP"
+
       - name: Check out the PR base for an optional paired FIX comparison
-        if: ${{ !cancelled() && steps.counters.outcome == 'success' && github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[compare-fix-amend]') }}
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' && github.event_name == 'pull_request' && (contains(github.event.pull_request.body, '[compare-fix-amend]') || contains(github.event.pull_request.body, '[compare-fix-mixed]')) }}
         id: fix_base
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: fix-base
           persist-credentials: false
-      - name: Compare atomic amendments on one runner after acceptance
+      - name: Build the comparison baseline after acceptance
         if: ${{ !cancelled() && steps.fix_base.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -463,6 +471,10 @@ jobs:
           cmake -S fix-base -B build-base -DCMAKE_BUILD_TYPE=Release \
             -DGTRADER_CTP_INCLUDE="$COUNTER_SDK/ctp" -DGTRADER_TAP_INCLUDE="$COUNTER_SDK/tap"
           cmake --build build-base --parallel 2 --target gtrader_counter_routes_load_v1
+      - name: Compare atomic amendments on one runner after acceptance
+        if: ${{ !cancelled() && steps.fix_base.outcome == 'success' && contains(github.event.pull_request.body, '[compare-fix-amend]') }}
+        run: |
+          set -euo pipefail
           for version in base candidate candidate base; do
             dir=build
             if [[ "$version" == base ]]; then dir=build-base; fi
@@ -471,4 +483,18 @@ jobs:
             grep -qF 'vendor=FIX stage=DE n=40000 ' "$RUNNER_TEMP/paired"
             grep -qF 'confirmed=200000 fills=200000' "$RUNNER_TEMP/paired"
             grep -qF 'replay=matched enforce_performance=0' "$RUNNER_TEMP/paired"
+          done
+
+      - name: Compare mixed FIX tails on one runner after acceptance
+        if: ${{ !cancelled() && steps.fix_base.outcome == 'success' && contains(github.event.pull_request.body, '[compare-fix-mixed]') }}
+        run: |
+          set -euo pipefail
+          for version in base candidate candidate base; do
+            dir=build
+            if [[ "$version" == base ]]; then dir=build-base; fi
+            echo "mixed_comparison=$version"
+            "$dir/gtrader_counter_routes_load_v1" --mixed --application-capacity --functional-only | tee "$RUNNER_TEMP/mixed-paired"
+            grep -qF 'mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1' "$RUNNER_TEMP/mixed-paired"
+            grep -qF 'native_replay=matched' "$RUNNER_TEMP/mixed-paired"
+            grep -qF 'enforce_performance=0' "$RUNNER_TEMP/mixed-paired"
           done
