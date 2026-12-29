@@ -354,11 +354,18 @@ if(BUILD_TESTING)
       add_test(NAME counter_amend_trace_v1 COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_amend_trace_v1_test.py"
         "$<TARGET_FILE:gtrader_counter_routes_load_v1>")
+      add_test(NAME counter_mixed_trace_v1 COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_mixed_trace_v1_test.py"
+        "$<TARGET_FILE:gtrader_counter_routes_load_v1>")
       add_test(NAME counter_clock_comparison COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_clock_comparison_test.py")
     endif()
     add_test(NAME daily_soak_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_soak_guard_test.py")
+    add_test(NAME host_loss_evidence COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/host_loss_evidence_test.py")
+    add_test(NAME offline_sidecar_limits COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_sidecar_limits_test.py")
     add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/sidecar_sync_parser_test.py"
       "$<TARGET_FILE:gtrader_memory_sidecar_flow_v1_test>")

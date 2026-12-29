@@ -124,7 +124,10 @@ installation prefix, then builds and runs that consumer using the moved
 package. A second test verifies the archive checksum, unpacks the SDK and
 runs the same consumer against the extracted files. Both tests reject an
 incompatible version and a missing package. They also check that exported
-targets omit the source path and platform-internal fencing headers are absent.
+targets omit the source path. Both compare the relocated include tree with
+the public headers in `runtime/include` by relative path and file content.
+Missing, modified, linked or extra files, including private fencing headers,
+fail verification before the sample consumer builds.
 Platform CI builds and runs Strategy and execution owner tests against the
 installed SDK on Linux and macOS in Debug and Release.
 

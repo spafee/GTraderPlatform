@@ -2,18 +2,104 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
-#include <gtrader/execution_projection/continuous_trading_v1.hpp>
-#include <future>
+#include "daily_restart_fixture_v1.hpp"
 #include <semaphore>
-using namespace gtrader;
-using Path=std::filesystem::path;
-using namespace execution_projection;
-using S=ContinuousTradingV1;
-using B=BusinessStepV1;
-using U=std::uint64_t;
-using Fact=MemoryRouteFactV1;
-using Config=BusinessGroupConfigV1;
-#include "../applications/continuous_sim/supervisor_v1.hpp"
+
+namespace {
+void independent_groups(const Path& dir) {
+  // The controller declares two separately funded sessions. Both carry
+  // the same instrument. A pending amendment belongs to the first only.
+  auto a=initial();
+  a.partitions[0].strategy.threshold_ticks=99;
+  a.partitions[0].order_capacity=a.partitions[0].strategy.max_sequence=2;
+  auto b=a;
+  ++b.group.partition;
+  auto& p=b.partitions[0];
+  p.reference.book.account_id=p.strategy.account=p.scope.account_id=11;
+  p.scope.venue_session_id=33;
+  ++p.scope.partition_key;
+  auto terms=first;
+  terms.account=11;
+  assert(std::filesystem::create_directory(dir/"a") && std::filesystem::create_directory(dir/"b"));
+  Segment held(a,1,first,dir/"a"),clear(b,1,terms,dir/"b");
+  clear.account.terms.account=clear.position.account=11;
+  for (auto* part:{&held,&clear}) {
+    auto owner=S::start_daily(part->config,part->permit,limits,part->account.terms,
+                              part->rate,part->dir/"primary");
+    assert(owner);
+    part->submit(*owner,part->channel,1,1,100);
+    if (part==&clear) part->fill(*owner,105);
+    part->snapshot(*owner);
+  }
+  clear.closed.account=11;
+  held.account.cash={held.origin.cut.attempted,0,1,opening,opening-102,0,100,0,2};
+  held.account.available_lots=held.p.limit-1;
+  held.position.lots=0;
+  held.closed.balance={0,0,1,0,0,0,true,false,false,false,false,0};
+  auto x=held.archive(),y=clear.archive();
+  x.fresh=held.dir/"new";
+  y.fresh=clear.dir/"new";
+  S::DailyCash frozen{10,{1,0,0,0,100,2,opening-102}},filled{11,{0,1,2,100,0,0,opening-102}};
+  S::DailyRestart left{{a.group,day,2,200},limits,a.group,65536,{},{},0,
+                       {&frozen,1},{&held.position,1}};
+  S::DailyRestart right{{b.group,day,2,200},limits,b.group,65536,{},{},0,
+                        {&filled,1},{&clear.position,1}};
+  S::WorkingOrder query{held.order,1,0,S::QueryTerms::PendingAmend};
+  left.working={&query,1};
+  using Group=SupervisorV1::DailyGroup;
+  R::BudgetPool pool(1<<27);
+  auto approved=[](auto,const auto&){return true;};
+  const std::array groups{Group{{&x,1},left,approved},Group{{&y,1},right,approved}};
+  auto recover=[&](bool independent=true) {
+    return SupervisorV1::recover_independent(groups,pool,[&](auto items){
+      return independent && items.size()==2 && items.data()==groups.data();
+    });
+  };
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(recover().empty());
+  }
+  assert(!held.venue.cut() && !clear.venue.cut());
+  assert(recover(false).empty() && held.venue.cut() && clear.venue.cut());
+  filled.account=10;
+  assert(recover().empty());
+  filled.account=11;
+  held.closed.account=11;
+  assert(recover().empty());
+  held.closed.account=10;
+  right.grant.scope.partition=left.grant.scope.partition;
+  assert(recover().empty());
+  right.grant.scope=b.group;
+  y.receivers=x.receivers;
+  assert(recover().empty());
+  y.receivers=clear.endpoints;
+  y.fresh=x.fresh;
+  assert(recover().empty() && !std::filesystem::exists(x.fresh));
+  y.fresh=clear.dir/"new";
+
+  auto result=recover();
+  assert(result.size()==2 && !result[0].owner && result[0].channels.empty() &&
+         !std::filesystem::exists(x.fresh) && held.venue.cut()->reserved==1 &&
+         result[1].owner && result[1].channels.size()==1);
+  assert(held.venue.try_command(held.channel,1,held.p.scope,held.command,{},201)
+         ==CounterDispatchV1::Fenced);
+  // Stale credentials cannot take a second turn or revoke the new one.
+  assert(recover().empty());
+  clear.submit(*result[1].owner,result[1].channels.front(),2,2,210);
+  clear.fill(*result[1].owner,215);
+  assert(result[1].owner->position(11,7,99)==2 && held.venue.cut()->reserved==1);
+
+  // The old authority remains dead. A fresh query permits an ordinary
+  // daily recovery of just this group, preserving the original hold.
+  query.terms=S::QueryTerms::Original;
+  auto& retry=result[0];
+  retry.owner=SupervisorV1::recover_daily({&x,1},left,pool,approved,retry.channels);
+  assert(retry.owner && retry.channels.size()==1 && retry.owner->exposure(10)==frozen.risk);
+  held.fill(*retry.owner,220);
+  assert(retry.owner->exposure(10)->held==0 && retry.owner->position(10,7,99)==1 &&
+         result[1].owner->position(11,7,99)==2);
+}
+}
 int main() {
   using Cause=SupervisorV1::Cause;
   SupervisorV1::Measurement measurement;
@@ -25,6 +111,7 @@ int main() {
          measurement.peak==5 && measurement.last_recovery_ns==10 && measurement.active);
   char tmp[]="/tmp/supervisor-XXXXXX";
   const Path dir=mkdtemp(tmp);
+  independent_groups(dir);
   using R=MemoryBusinessGroupV1::Replay;
   test::MemoryFixture f;
   Config c{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};

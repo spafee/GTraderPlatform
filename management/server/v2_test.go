@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -104,6 +105,187 @@ func TestEventWindowProblems(t *testing.T) {
 		t.Fatal("conflict accepted")
 	}
 }
+
+func correctionObservation(change string) observation {
+	r := observation{"kind": "correction", "sequence": "5", "day": "20261224", "generation": "7",
+		"book": "301", "venue": "7", "venue_session": "107", "execution": "15",
+		"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
+		"prior": "0", "revision": "1", "change": change}
+	if change == "replace" {
+		r["account"], r["instrument"], r["order"], r["lots"], r["price_ticks"] = "11", "100", "949", "2", "99"
+	}
+	return r
+}
+
+func TestCorrectionScope(t *testing.T) {
+	for _, change := range []string{"replace", "reverse"} {
+		for _, tc := range []struct {
+			name, day, generation, book, revision, account string
+			issues                                         int
+		}{
+			{"late", "20261224", "7", "301", "1", "11", 0},
+			{"wrong-day", "20261225", "7", "301", "1", "", 1},
+			{"wrong-generation", "20261224", "8", "301", "1", "", 1},
+			{"wrong-book", "20261224", "7", "300", "1", "", 1},
+			{"skipped-revision", "20261224", "7", "301", "2", "", 1},
+		} {
+			t.Run(change+"/"+tc.name, func(t *testing.T) {
+				// Order 949 belongs to yesterday's segment. Its correction arrives
+				// after the first order of the new day, as in an overlapping run.
+				r := correctionObservation(change)
+				r["day"], r["generation"], r["book"], r["revision"] = tc.day, tc.generation, tc.book, tc.revision
+				w := eventWindow{Cut: 6, Issues: map[string]int{}, Rows: []observation{
+					{"kind": "binding", "sequence": "1", "account": "11", "book": "301", "venue": "7", "instrument": "100"},
+					{"kind": "submit", "sequence": "2", "day": "20261224", "generation": "7", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "949"},
+					{"kind": "submit", "sequence": "3", "day": "20261225", "generation": "8", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "950"},
+					{"kind": "fill", "sequence": "4", "day": "20261224", "generation": "7", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "949", "venue_session": "107", "execution": "15"},
+					r,
+				}}
+				if err := w.check(); err != nil || r.text("resolved_account") != tc.account || w.Issues["更正目标或前序不符"] != tc.issues {
+					t.Errorf("observation account=%q issues=%v err=%v", r.text("resolved_account"), w.Issues, err)
+				}
+			})
+		}
+	}
+}
+
+func TestCorrectionProofScope(t *testing.T) {
+	db := testDB(t)
+	fill := observation{"kind": "fill", "term": "1", "cut": "207", "day": "20261224", "generation": "7",
+		"account": "11", "book": "301", "instrument": "100", "order": "949", "order_revision": "1",
+		"venue": "7", "session": "107", "execution": "15", "event": "15", "source_sequence": "15",
+		"lots": "2", "ticks": "100", "order_lots": "2", "limit_ticks": "100", "receipt": "unknown"}
+	changed := func(row observation, key, value string) observation {
+		modified := maps.Clone(row)
+		modified[key] = value
+		return modified
+	}
+	noBook := maps.Clone(fill)
+	delete(noBook, "book")
+	for _, change := range []string{"replace", "reverse"} {
+		r := correctionObservation(change)
+		f := observation{"kind": "effective", "term": "1", "cut": "207", "day": "20261224", "generation": "7",
+			"account": "11", "instrument": "100", "order": "949", "venue": "7", "session": "107", "execution": "15",
+			"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
+			"prior": "0", "change_revision": "1", "lots": "0", "receipt": "unknown",
+			"original": "2", "original_ticks": "100", "side": "buy"}
+		if change == "replace" {
+			f["lots"], f["ticks"] = "2", "99"
+		}
+		for _, tc := range []struct {
+			name      string
+			event     observation
+			originals []observation
+			want      string
+		}{
+			{"late", r, []observation{fill}, "matched"},
+			{"wrong-day", changed(r, "day", "20261225"), []observation{fill}, "mismatch"},
+			{"wrong-generation", changed(r, "generation", "8"), []observation{fill}, "mismatch"},
+			{"wrong-book", changed(r, "book", "300"), []observation{fill}, "mismatch"},
+			{"other-source", changed(r, "producer", "1017"), []observation{fill}, "missing"},
+			{"missing-fill", r, nil, "missing"},
+			{"missing-book", r, []observation{noBook}, "missing"},
+			{"conflicting-book", r, []observation{fill, changed(fill, "book", "300")}, "duplicate"},
+			{"other-order", r, []observation{changed(fill, "order", "950")}, "mismatch"},
+			{"other-account", r, []observation{changed(fill, "account", "10")}, "mismatch"},
+			{"other-instrument", r, []observation{changed(fill, "instrument", "99")}, "mismatch"},
+			{"other-day", r, []observation{changed(fill, "day", "20261225")}, "mismatch"},
+			{"other-generation", r, []observation{changed(fill, "generation", "8")}, "mismatch"},
+			{"other-cut", r, []observation{changed(fill, "cut", "208")}, "mismatch"},
+			{"other-term", r, []observation{changed(fill, "term", "2")}, "mismatch"},
+			{"other-session", r, []observation{changed(fill, "session", "110")}, "missing"},
+		} {
+			t.Run(change+"/"+tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				tx, err := db.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback(ctx)
+				if _, err = tx.Exec(ctx, "CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP"); err != nil {
+					t.Fatal(err)
+				}
+				for i, body := range append([]observation{f}, tc.originals...) {
+					if _, err = tx.Exec(ctx, "INSERT INTO checked VALUES ($1,$2)", i+1, body); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// No observed fill is needed. Only the independent, sealed fill can prove the book.
+				if _, err = tx.Exec(ctx, "INSERT INTO manager_v2_events VALUES ('a',5,$1::text::date,'11','correction',$2)", tc.event.text("day"), tc.event); err != nil {
+					t.Fatal(err)
+				}
+				for _, sql := range []string{matchOrdersSQL, matchCorrectionsSQL} {
+					if _, err = tx.Exec(ctx, sql, "a"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var comparison, receipt string
+				if err = tx.QueryRow(ctx, "SELECT comparison,body->>'receipt' FROM manager_v2_proofs WHERE run='a' AND line=1").Scan(&comparison, &receipt); err != nil || comparison != tc.want || receipt != "unknown" {
+					t.Errorf("comparison=%q want %q receipt=%q err=%v", comparison, tc.want, receipt, err)
+				}
+			})
+		}
+	}
+}
+
+// Totals alone cannot detect an equal-quantity substitution or a fork of
+// the same correction. Check the first import before any prior snapshot exists.
+func TestExecutionPair(t *testing.T) {
+	ctx, db := t.Context(), testDB(t)
+	for _, tc := range []struct{ name, mutate, want string }{
+		{"original", "", "matched,independent,matched,matched"},
+		{"sell", `UPDATE manager_v2_events SET body=body||'{"side":"sell"}' WHERE seq=1`, "mismatch,independent,matched,matched"},
+		{"corrected-side", `UPDATE manager_v2_events SET body=body||'{"side":"sell"}' WHERE seq=3`, "matched,independent,mismatch,matched"},
+		{"substitution", `UPDATE checked SET body=(SELECT body FROM checked WHERE line=4) WHERE line=2`, "missing,duplicate,duplicate,duplicate"},
+		{"missing-original", `UPDATE checked SET body=body-'original' WHERE line=4`, "matched,independent,matched,missing"},
+		{"wrong-original", `UPDATE checked SET body=body||'{"original":"199","original_ticks":"777"}' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"uncorrected-price", `UPDATE checked SET body=body||'{"ticks":"77"}' WHERE line=2`, "matched,mismatch,matched,matched"},
+		{"no-id", `UPDATE checked SET body=body-'correction' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"no-terminal", `UPDATE checked SET body=(body-ARRAY['correction','prior','change_revision','producer','epoch','source_sequence'])||'{"ticks":"100"}' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"fork", `INSERT INTO manager_v2_events SELECT run,6,day,account,kind,body||'{"correction":"3","source_sequence":"3"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,duplicate"},
+		{"skipped-revision", `UPDATE manager_v2_events SET body=body||'{"revision":"2"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"change_revision":"2"}' WHERE line=4`, "matched,independent,matched,mismatch"},
+		{"stale-terminal", `INSERT INTO manager_v2_events SELECT run,6,day,account,kind,body||'{"correction":"3","source_sequence":"3","prior":"1","revision":"2"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,mismatch"},
+		{"chain", `UPDATE manager_v2_events SET body=body||'{"prior":"1","revision":"2"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"prior":"1","change_revision":"2"}' WHERE line=4;
+          INSERT INTO manager_v2_events SELECT run,4,day,account,kind,body||'{"correction":"1","source_sequence":"1","prior":"0","revision":"1"}' FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,matched"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			_, err = tx.Exec(ctx, `CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP;
+ INSERT INTO checked SELECT i,'{"kind":"fill","term":"1","cut":"207","day":"20261224","generation":"7","account":"11","book":"301","instrument":"100","venue":"7","session":"107","lots":"2","ticks":"100","receipt":"unknown"}'::jsonb
+   || jsonb_build_object('order',(943+2*i)::text,'event',i::text,'execution',(12+i)::text) FROM generate_series(1,3,2) i;
+ INSERT INTO manager_v2_events SELECT 'a',line,'2026-12-24','11','fill',body||'{"venue_session":"107","side":"buy","price_ticks":"100"}' FROM checked;
+ INSERT INTO checked SELECT line+1,(body-'book')||'{"kind":"effective","side":"buy","original":"2","original_ticks":"100"}'
+   || CASE WHEN line=3 THEN '{"ticks":"99","correction":"2","prior":"0","change_revision":"1","producer":"1015","epoch":"43","source_sequence":"2"}'::jsonb ELSE '{}' END FROM checked;`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tx.Exec(ctx, `INSERT INTO manager_v2_events VALUES('a',5,'2026-12-24','11','correction',$1)`, correctionObservation("replace")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mutate != "" {
+				if _, err = tx.Exec(ctx, tc.mutate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, sql := range []string{matchOrdersSQL, matchCorrectionsSQL} {
+				if _, err = tx.Exec(ctx, sql, "a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got string
+			if err = tx.QueryRow(ctx, `SELECT string_agg(comparison,',' ORDER BY line) FROM manager_v2_proofs WHERE run='a' AND body->>'receipt'='unknown'`).Scan(&got); err != nil || got != tc.want {
+				t.Fatalf("got %q want %q err=%v", got, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestEventFileIsolation(t *testing.T) {
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)

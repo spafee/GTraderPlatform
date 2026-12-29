@@ -60,6 +60,11 @@ Config initial_config() {
   auto plan=S::prepare(b,{b.group,day,2,200},root/"2/primary");
   require(plan && owner->arm(*plan,&updated) && owner->advance(200),"child rate change");
   const auto current=issue(b,200);
+  // Sample while both orders are working. Force the cold worker to begin
+  // only after the fill, then copy exactly the earlier business cutoff.
+  const auto src=owner->source(a.group.generation).value();
+  const auto tip=src.progress().published;
+  require(!src.copy_through(root/"owner",tip),"owner must not copy");
   auto report=[&](S::Handle handle,const Config& c,U now) {
     const auto trade=memory_route_from_words_v1(receive_fixture<MemoryRouteWordsV1>(STDIN_FILENO));
     runtime::HotPathIoScopeV1 hot;
@@ -67,6 +72,13 @@ Config initial_config() {
   };
   report(current,b,205);
   report(old,a,210);
+  std::async(std::launch::async,[&] {
+    const auto invalid=root/"bad-cut";
+    require(src.progress().published==tip+1 && !src.copy_through(invalid,tip-2) &&
+            !src.copy_through(invalid,tip+2) && !src.copy_through(invalid,0) &&
+            !std::filesystem::exists(invalid),"invalid cut");
+    send_fixture(STDOUT_FILENO,src.copy_through(root/"1/prefix",tip).value());
+  }).get();
   for (const auto* config:{&a,&b}) {
     const auto dir=root/(config==&a?"1":"2");
     std::async(std::launch::async,[&,source=owner->source(config->group.generation).value()] {
@@ -78,7 +90,8 @@ Config initial_config() {
   ::_exit(73); // Deliberately skip owner and writer destructors.
 }
 
-void lose_owner(const char* self,const Path& root,Segment& a,Segment& b) {
+runtime::ReplaySealV1 lose_owner(const char* self,const Path& root,Segment& a,Segment& b) {
+  runtime::ReplaySealV1 prefix{};
   int orders[2],reports[2];
   require(!::pipe(orders) && !::pipe(reports),"pipes");
   const auto pid=::fork();
@@ -104,6 +117,7 @@ void lose_owner(const char* self,const Path& root,Segment& a,Segment& b) {
       require(s->venue.try_report(s->p.scope,trade)==CounterDispatchV1::Applied,"parent fill");
       send_fixture(reports[1],memory_route_words_v1(trade));
     }
+    prefix=receive_fixture<runtime::ReplaySealV1>(orders[0]);
     for (auto* s:{&a,&b}) {
       s->local=receive_fixture<runtime::ReplaySealV1>(orders[0]);
       s->origin=receive_fixture<runtime::ReplaySealV1>(orders[0]);
@@ -127,17 +141,19 @@ void lose_owner(const char* self,const Path& root,Segment& a,Segment& b) {
   pid_t child{};
   do { child=::waitpid(pid,&status,0); } while (child<0 && errno==EINTR);
   require(child==pid && WIFEXITED(status) && WEXITSTATUS(status)==73,"child lost after ack");
+  return prefix;
 }
 
-void exercise(const char* self,const Path& root) {
+void exercise(const char* self,const Path& root,bool incremental) {
+  require(std::filesystem::create_directory(root),"process scenario");
   Segment a(initial_config(),1,first,root);
   Segment b(S::successor(a.config,day).value(),2,updated,root);
-  lose_owner(self,root,a,b);
+  const auto prefix=lose_owner(self,root,a,b);
   std::array segments{a.archive(),b.archive()};
   for (auto& input:segments) input.fresh=input.local.parent_path()/"restart";
   const S::DailyCash cash{10,{0,2,11,250,0,0,opening-261}};
   const R::PositionCut position{10,7,99,2};
-  const S::DailyRestart plan{{b.config.group,day,4,400},limits,a.config.group,65536,
+  S::DailyRestart plan{{b.config.group,day,4,400},limits,a.config.group,65536,
                              {},{},0,{&cash,1},{&position,1}};
   const auto approved=[&](auto inputs,const S::DailyRestart& p) {
     return p.grant.scope==b.config.group && p.grant.term==4 && p.grant.day==day &&
@@ -148,9 +164,138 @@ void exercise(const char* self,const Path& root) {
   };
   R::BudgetPool pool(1<<26);
   std::vector<Venue::Channel> channels;
-  auto next=SupervisorV1::recover_daily(segments,plan,pool,approved,channels);
+  S::DailyTimings times;
+  plan.timings=&times;
+  std::unique_ptr<S::DailyCheckpoint> early,exact;
+  if (incremental) {
+    auto prepare=[&](const R::BudgetPool& credit) {
+      return S::prepare_daily_checkpoint(a.config,a.dir/"prefix",prefix,credit);
+    };
+    R::BudgetPool short_pool(a.config.memory_budget_bytes);
+    require(!prepare(short_pool) && short_pool.available()==a.config.memory_budget_bytes,
+            "both provisional owner and independent replay require credit");
+    auto reject=[&](auto& checkpoint) {
+      segments[0].checkpoint=checkpoint.get();
+      require(checkpoint && !SupervisorV1::recover_daily(segments,plan,pool,approved,channels) &&
+              channels.empty() && !std::filesystem::exists(segments[0].fresh),
+              "bad checkpoint stays frozen");
+      segments[0].checkpoint=nullptr;
+    };
+    R::BudgetPool other(1<<26);
+    auto wrong_pool=prepare(other);
+    reject(wrong_pool);
+    require(other.available()==(1<<26),"consumed checkpoint releases memory on failure");
+    reject(wrong_pool);
+    auto wrong_scope=S::prepare_daily_checkpoint(b.config,b.dir/"copy",b.local,pool);
+    reject(wrong_scope);
+    auto invalid=prepare(pool);
+    ++segments[0].seal.file.crc32;
+    reject(invalid);
+    --segments[0].seal.file.crc32;
+    reject(invalid);
+    // Same scope, count and account but a different quote time in the
+    // checkpoint. The final file must match every single prefix row.
+    auto divergent=S::start_daily(a.config,a.permit,limits,a.account.terms,first,root/"different");
+    require(bool(divergent),"private divergent prefix");
+    S::Handle h{};
+    Fact command{};
+    strategy_sim::NormalizedTopOfBookV1 quote{a.p.strategy.source,1,7,99,111,112,
+        {2,1,day},98,99,2,4};
+    require(divergent->quote(0,quote,113,113,h)==B::Reserved &&
+            divergent->submit(h,114,command)==B::Submitted,"other clock");
+    const auto alt=std::async(std::launch::async,
+        [&,source=divergent->source(a.config.group.generation).value()] {
+          return source.copy(root/"different-copy").value();
+        }).get();
+    divergent.reset();
+    auto mismatch=S::prepare_daily_checkpoint(a.config,root/"different-copy",alt,pool);
+    reject(mismatch);
+    // The final origin lookup may discover a revocation. A current row
+    // count alone cannot preserve a grant that has since been withdrawn.
+    auto revoked=segments;
+    for (auto& item:revoked) item.fresh=item.local.parent_path()/"revoked-writer";
+    auto revoked_point=prepare(pool);
+    revoked.front().checkpoint=revoked_point.get();
+    U approvals=0;
+    bool withdrawn=false;
+    revoked.front().latest=[&] {
+      if (approvals>=2) withdrawn=true;
+      return a.origin;
+    };
+    require(revoked_point && !SupervisorV1::recover_daily(revoked,plan,pool,[&](auto inputs,const auto& p) {
+      ++approvals;
+      return !withdrawn && approved(inputs,p);
+    },channels) && withdrawn && channels.empty() && a.venue.cut() && b.venue.cut(),
+            "recheck authority after origin lookup");
+    // Replace either path after the last tip check, during final approval.
+    for (bool origin:{false,true}) {
+      auto substituted=segments;
+      for (auto& item:substituted) item.fresh=item.local.parent_path()/(origin?"swapped-origin":"swapped-local");
+      auto attempt=prepare(pool);
+      substituted.front().checkpoint=attempt.get();
+      const auto& file=origin?substituted.front().origin_path:substituted.front().local;
+      const auto prior=root/"previous";
+      U calls=0;
+      require(attempt && !SupervisorV1::recover_daily(substituted,plan,pool,[&](auto inputs,const auto& p) {
+        if (++calls==3) {
+          std::filesystem::rename(file,prior);
+          std::filesystem::copy_file(prior,file);
+        }
+        return approved(inputs,p);
+      },channels) && calls==3 && channels.empty() && a.venue.cut() && b.venue.cut(),
+              "replacement between projection and activation");
+      std::filesystem::rename(prior,file);
+      require(pool.available()==(1<<26),"failed candidate leaked credit");
+    }
+    early=prepare(pool);
+    exact=S::prepare_daily_checkpoint(b.config,b.dir/"copy",b.local,pool);
+    require(early && exact && prefix.cut.attempted+1==a.local.cut.attempted,
+            "one-row suffix and exact checkpoint");
+    segments[0].checkpoint=early.get();
+    segments[1].checkpoint=exact.get();
+  }
+  U required=0;
+  if (!incremental) {
+    auto tiny=plan;
+    tiny.limits.bytes=1;
+    auto observed=segments;
+    U lookups=0;
+    observed[0].latest=[&] { ++lookups; return a.origin; };
+    require(!SupervisorV1::recover_daily(observed,tiny,pool,approved,channels) &&
+            !lookups && channels.empty() && pool.available()==(1<<26),
+            "reject an unfunded live candidate before projection");
+    // Two independently verified cuts account for the cursor and receipt
+    // credits. Live owners are already covered by the session limit.
+    {
+      auto first_cut=a.receipt(pool,true),second_cut=b.receipt(pool,true);
+      require(first_cut && second_cut,"cold credit reference");
+      required=(1<<26)-pool.available();
+      require(required>0,"cold reference holds both cuts");
+    }
+    R::BudgetPool short_pool(required-1);
+    require(!SupervisorV1::recover_daily(segments,plan,short_pool,approved,channels) &&
+            short_pool.available()==required-1 && channels.empty() &&
+            !std::filesystem::exists(segments[0].fresh) && !std::filesystem::exists(segments[1].fresh),
+            "second cut needs its own replay and receipt credit");
+    auto retry=segments;
+    for (auto& input:retry) input.fresh=input.local.parent_path()/"withdrawn";
+    U approvals=0;
+    bool held=false;
+    R::BudgetPool exact_pool(required);
+    require(!SupervisorV1::recover_daily(retry,plan,exact_pool,[&](auto inputs,const auto& p) {
+      if (++approvals<3) return approved(inputs,p);
+      held=!exact_pool.available();
+      return false;
+    },channels) && approvals==3 && held && channels.empty() && a.venue.cut() && b.venue.cut() &&
+        exact_pool.available()==required,"withdrawn cold grant releases all credits");
+  }
+  R::BudgetPool cold(required);
+  auto next=SupervisorV1::recover_daily(segments,plan,incremental?pool:cold,approved,channels);
   require(next && channels.size()==1 && next->exposure(10)==cash.risk &&
           next->position(10,7,99)==2 && a.venue.cut() && !b.venue.cut(),"restart both rates");
+  require(times.prefix_rows==(incremental?5U:0U) && times.delta_rows==(incremental?1U:6U),
+          "incremental and cold application counts");
+  require(incremental || cold.available()==required,"live session must not pin cold replay credit");
   for (auto* s:{&a,&b})
     require(s->venue.try_command(s->channel,4,s->p.scope,s->command,{},401)
         ==CounterDispatchV1::Fenced,"old connection fenced");
@@ -171,7 +316,10 @@ int main(int argc,char** argv) try {
   if (argc==3 && std::string_view(argv[1])=="--owner") trade_until_loss(argv[2]);
   char tmp[]="/tmp/daily-process-XXXXXX";
   require(::mkdtemp(tmp),"process test directory");
-  try { exercise(argv[0],tmp); }
+  try {
+    exercise(argv[0],Path(tmp)/"cold",false);
+    exercise(argv[0],Path(tmp)/"warm",true);
+  }
   catch (...) { std::filesystem::remove_all(tmp); throw; }
   std::filesystem::remove_all(tmp);
 } catch (const std::exception& error) {

@@ -9,6 +9,8 @@ def run(mode):
             for line in result.stdout.splitlines()]
     traced = mode == "--amend-trace"
     stages = {row["stage"]: row for row in rows if row.get("vendor") == "FIX" and "stage" in row}
+    for stage in stages.values():
+        assert int(stage["p99_ns"]) <= int(stage["p999_ns"]) <= int(stage["p9999_ns"]) <= int(stage["max_ns"])
     summary, = [r for r in rows if "fix_confirmation_samples" in r]
     assert summary["traced"] == str(int(traced))
     assert summary["fix_confirmation_samples"] == stages["DE"]["n"] == "32"

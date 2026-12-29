@@ -207,16 +207,27 @@ struct MixedLoad {
                   <<" reconciliation_ns="<<elapsed_ns()-compared<<std::endl;
     return item;
   }
-  template<class F>
-  api::Ticket send(Channel<F>& lane,const Quote& q,U term,Sample& sample) {
+  template<bool trace=false,class F>
+  api::Ticket send(Channel<F>& lane,const Quote& q,U term,Sample& sample,
+                   std::span<MixedTrace> probes={}) {
     auto& g=*lane.gateway;
     auto& f=lane.fixture;
     const U id=(term-1)*scene.rounds+q.sequence,t=q.receive_time_ns;
     api::Ticket ticket{};
+    constexpr bool instrument=trace && Channel<F>::Fixture::vendor==api::Vendor::Fix;
+    if constexpr (instrument) probes[id-1].begin();
     sample.b=elapsed_ns();
-    require(f.depth(g,{lane.connection,q.sequence,t-1,t},t+1,t+1,ticket)==B::Reserved,"mixed reserve");
+    if constexpr (instrument) {
+      const auto bytes=f.snapshot(g.protocol().expected_inbound());
+      probes[id-1].frame=elapsed_ns();
+      require(g.depth({lane.connection,q.sequence,t-1,t},{bytes},t+1,t+1,ticket)==B::Reserved,"mixed reserve");
+      probes[id-1].reserved=elapsed_ns();
+    } else {
+      require(f.depth(g,{lane.connection,q.sequence,t-1,t},t+1,t+1,ticket)==B::Reserved,"mixed reserve");
+    }
     require(f.submit(g,ticket,id,t+2)==B::Submitted,"mixed submit");
     sample.c=elapsed_ns();
+    if constexpr (instrument) probes[id-1].end();
     require(f.received(g,id),"mixed native command");
     sample.d=elapsed_ns();
     sample.order=ticket.order;
@@ -247,10 +258,10 @@ struct MixedLoad {
       if (id%4==2) {
         using Peer=api::NativeAmendLoadV1<F>;
         api::Amend change{ticket,700000+id,1,lots,99,Fixture::reference(id)};
-        require(g.amend(change,t+4)==api::AmendResult::Requested &&
-                Peer::received(g,change,id,segments*scene.rounds) &&
-                Peer::accept(g,change,id,lane.connection,t+5) &&
-                Peer::fill(g,change,id,lane.connection,t+6),"mixed price change");
+        require(g.amend(change,t+4)==api::AmendResult::Requested,"mixed amend request");
+        require(Peer::received(g,change,id,segments*scene.rounds),"mixed amend command");
+        require(Peer::accept(g,change,id,lane.connection,t+5),"mixed amend acceptance");
+        require(Peer::fill(g,change,id,lane.connection,t+6),"mixed amend fill");
         ++amended;
         peer.match(p,term,q,ticket.order,t,false);
         return;
@@ -531,7 +542,11 @@ struct MixedLoad {
     require(inspect().difference=="settlement_mark","independent mark");
   }
 
+  template<bool trace=false>
   bool run(const Path& path,bool full,bool enforce) {
+    require(!trace || !enforce,"mixed tracing is diagnostic only");
+    std::vector<MixedTrace> probes(trace ? samples.size()/route_count : 0);
+    std::vector<unsigned char> warm(samples.size());
     // Keep execution and native journal writers runnable concurrently.
     // A dedicated polling publisher must not wait for either writer.
     Placement placement(full,2);
@@ -543,7 +558,8 @@ struct MixedLoad {
     const U window=(joint?256:2)*route_count;
     // Per live order, allow four pairs (working, partial, cancel report,
     // fill), one protective cancel request and one duplicate notice.
-    const U inflight_rows=10*window;
+    constexpr U report_rows=10;
+    const U inflight_rows=report_rows*window;
     using Check=api::CounterCheckpointV1;
     const Check::Budget limits{samples.size()*32,scene.count()*16384,scene.count()*96};
     api::CounterResourcesV1::Plan budget{live_slots,first.memory_budget_bytes,journal_capacity,
@@ -585,7 +601,7 @@ struct MixedLoad {
     std::array<Routes::Lease,route_count> leases;
     Routes::Lease previous;
     U peak_switch=0,peak_lag=0,peak_wait=0,peak_active=0;
-    U switching=0;
+    U switching=0,fixture_deferrals=0;
     struct Cut { Config config; U term; Peers peers; Routes::Lease pin; };
     std::optional<Cut> waiting;
     auto done=[](auto& f){return f.valid() && f.wait_for(0s)==std::future_status::ready;};
@@ -696,10 +712,30 @@ struct MixedLoad {
         },w.lanes[k]);
         ++completed;
       };
+      auto diagnose=[&](bool reporting,U failed) {
+        // Only inspect the cold snapshot after unwinding the hot path.
+        const auto snapshot=group->owner().monitor(0,scene.count());
+        std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
+                 <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
+                 <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
+                 <<" native_admit="<<log->can_admit()<<" native_limit="<<journal_capacity-inflight_rows
+                 <<" native_attempted="<<log->cut().attempted
+                 <<" native_confirmed="<<log->progress().confirmed;
+        if (snapshot)
+          std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
+                   <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
+                   <<" failed_writers="<<snapshot->failed_writers;
+        std::cerr<<std::endl;
+      };
       for (U i=0;i<scene.count();++i) {
         const U index=(term-1)*scene.count()+i,k=i%route_count;
         if (!feed.arrived(index)) {
+          warm[index]=1;
           group->warm_next(k);
+          // Only the private W scratch space. The actual quote, session
+          // sequence and frame construction remain inside the original turn.
+          if (auto* fix=std::get_if<Channel<api::FixRouteFixture>>(&w.lanes[k]))
+            fix->fixture.input.warm_encode();
           while (!feed.arrived(index)) relax_cpu();
         }
         // Capture the owner's outstanding prefix *during* the single slow
@@ -739,7 +775,7 @@ struct MixedLoad {
           q.venue=current.partitions[k].scope.venue_id;
           q.trading_day=routes[k].binding.day(); q.trading_day.yyyymmdd=std::uint32_t(scene.trading_day(term));
           auto& m=samples[index];
-          pending[i%window]=std::visit([&](auto& lane){return send(lane,q,term,m);},w.lanes[k]);
+          pending[i%window]=std::visit([&](auto& lane){return send<trace>(lane,q,term,m,probes);},w.lanes[k]);
           (*peers)[k].submit(current.partitions[k],term,q,m.order);
           m.a=feed.record(index,m.b,m.c,m.d);
           now=q.receive_time_ns;
@@ -753,26 +789,19 @@ struct MixedLoad {
             complete();
           }
         } catch (...) {
-          // Only inspect the cold snapshot after unwinding the hot path.
-          const auto snapshot=group->owner().monitor(0,scene.count());
-          const auto failed=reporting ? completed : i;
-          std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
-                   <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
-                   <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
-                   <<" native_attempted="<<log->cut().attempted
-                   <<" native_confirmed="<<log->progress().confirmed;
-          if (snapshot)
-            std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
-                     <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
-                     <<" failed_writers="<<snapshot->failed_writers;
-          std::cerr<<std::endl;
+          diagnose(reporting,reporting ? completed : i);
           throw;
         }
       }
-      while (completed<scene.count()) {
-        runtime::HotPathIoScopeV1 hot;
-        now+=10;
-        complete();
+      try {
+        while (completed<scene.count()) {
+          runtime::HotPathIoScopeV1 hot;
+          now+=10;
+          complete();
+        }
+      } catch (...) {
+        diagnose(true,completed);
+        throw;
       }
       switching=elapsed_ns();
       placement.leave();
@@ -801,6 +830,23 @@ struct MixedLoad {
       if (term<segments) {
         require(!enforce || ready.wait_for(0s)==std::future_status::ready,"successor missed barrier");
         auto [prepared,standby]=ready.get();
+        // A zero-interval fixture schedules a whole burst at once. Between
+        // bursts, budget reserve + submit, reports, bindings and all possible
+        // retirements. No live order waits here. All paced runs skip this,
+        // including --application-capacity --functional-only.
+        if (joint && !full) {
+          const U rows=(2+report_rows)*scene.count()+route_count+live_slots*(route_count+1);
+          require(!runtime::HotPathIoScopeV1::active() && rows<=journal_capacity-inflight_rows,
+                  "invalid joint fixture preflight");
+          const auto deadline=Clock::now()+60s;
+          for (bool first_probe=true;;first_probe=false) {
+            require(log->writable() && !group->evidence_lost() && Clock::now()<deadline,
+                    "joint fixture native credit unavailable");
+            if (log->can_checkpoint(rows)) break;
+            if (first_probe) ++fixture_deferrals;
+            std::this_thread::sleep_for(100us);
+          }
+        }
         require(prepared && group->arm(*prepared) && group->advance(scene.start(term+1)),
                 "mixed switch");
         require(!waiting,"bounded settlement queue");
@@ -925,6 +971,7 @@ struct MixedLoad {
              <<" checkpoint_bytes="<<image->checkpoint.length<<" checkpoint_ns="<<resume-started
              <<" resume_ns="<<resumed-resume<<" native_peak_gap="<<peak_native_gap
              <<" native_replay=matched"<<std::endl;
+    if (joint && !full) std::cout<<"joint_fixture_deferrals="<<fixture_deferrals<<'\n';
     std::cout<<"mixed_peak_switch_ns="<<peak_switch<<" mixed_peak_service_ns="<<peak_wait
              <<" mixed_peak_backlog="<<peak_lag<<" mixed_active_sampled="<<peak_active
              <<" peak_rss_bytes="<<peak_rss()<<std::endl;
@@ -936,6 +983,9 @@ struct MixedLoad {
     // Freeze the ordinary workload report before exercising a separate
     // post-recovery permit. No follow-on traffic enters latency statistics.
     const bool passed=!full || feed.validate(enforce,scene,true);
+    for (U k=0;k<route_count;++k)
+      if (routes[k].binding.vendor==api::Vendor::Fix)
+        mixed_tail(samples,k,scene.count(),warm,probes);
     const auto custody=resources.retain(lease,path/"native",raw.seal->file);
     require(bool(custody),"retain full native archive");
     std::cout<<"retained_native_bytes="<<raw.seal->file.file_size<<std::endl;

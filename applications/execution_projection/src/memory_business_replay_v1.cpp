@@ -194,53 +194,97 @@ std::shared_ptr<const void> Replay::BudgetPool::reserve(Word bytes) const {
 }
 
 std::unique_ptr<Replay> Replay::open(const BusinessGroupConfigV1& config,
-    const std::filesystem::path& path,const runtime::ReplaySealV1& seal,const BudgetPool* pool) try {
+    const std::filesystem::path& path,const runtime::ReplaySealV1& seal,const BudgetPool* pool) {
+  return open_impl(config,path,seal,pool,nullptr);
+}
+
+namespace {
+constexpr U cursor_bytes=640;
+}
+
+std::unique_ptr<Replay> Replay::open_impl(const BusinessGroupConfigV1& config,
+    const std::filesystem::path& path,const runtime::ReplaySealV1& seal,const BudgetPool* pool,
+    std::unique_ptr<Group>* retained,std::optional<Word> live_bytes) try {
   if (runtime::HotPathIoScopeV1::active()) return {};
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group)) return {};
-  // Reserve cursor records and validation maps before loading the archive.
-  // The two reconstructed owners are never alive together.
-  constexpr U cursor_bytes=640;
   const auto spare=budget.ceiling-budget.bytes;
   if (seal.cut.attempted>spare/cursor_bytes) return {};
-  std::shared_ptr<const void> reservation;
+  if (live_bytes && (!retained || budget.bytes>*live_bytes ||
+      budget.fills>(*live_bytes-budget.bytes)/sizeof(Word))) return {};
+  std::shared_ptr<const void> reservation,owner_credit;
   if (pool) {
     if (!config.memory_budget_bytes || !(reservation=pool->reserve(config.memory_budget_bytes))) return {};
-  }
+    if (retained && !live_bytes && !(owner_credit=pool->reserve(budget.bytes))) return {};
+  } else if (retained) return {};
   auto original=std::unique_ptr<Group>(new Group(config));
   if (!original->restore(path,seal,nullptr) || original->history_->rows.empty()) return {};
   auto result=std::unique_ptr<Replay>(new Replay);
   auto& d=*result->domain_;
   d.archive=seal;
   d.pins=original->writer_->pins.size();
-  // Transfer the verified pages, not another full uncompressed copy.
-  // The forward replay keeps its own writable tail for resume_reports.
-  original->history_->rows.freeze();
+  // Public inspection cursors own an immutable image. The private daily
+  // cursor retains the original owner. Only a preloaded checkpoint needs
+  // an additional owner reservation while waiting for the final cut.
+  if (!retained) original->history_->rows.freeze();
   original->history_->rows.retire(original->history_->rows.size());
-  original->history_->recovery_reservation=reservation;
+  original->history_->recovery_reservation=owner_credit ? owner_credit : reservation;
   d.source=original->history_;
-  original.reset();
-  const auto& image=d.source->rows;
-  if (image.retained_bound()>spare-seal.cut.attempted*cursor_bytes) return {};
-  std::vector<runtime::OwnerRecordV1<Word,Word>> records;
-  records.reserve(image.size());
-  const auto scope=config.group;
-  for (Word i=0;i<image.size();++i) {
-    const auto input=image[i].input;
-    const auto id=d.pins+i+1;
-    runtime::EventEnvelopeV1 envelope{id,scope.tenant,scope.partition,scope.generation,
-                                     id,input[1]+1,input[0],1};
-    records.push_back({scope,envelope,i+1,input[2],input[2],i,i});
-  }
-  d.timeline=std::make_unique<runtime::OwnerReplayV1<Word,Word>>(
-      scope,runtime::ReplayCutV1{scope,image.size(),0},records);
-  if (d.timeline->difference()) return {};
+  if (!retained) original.reset();
+  if (!owner_credit && d.source->rows.retained_bound(true)>spare-seal.cut.attempted*cursor_bytes)
+    return {};
+  if (!result->timeline_from(0)) return {};
   d.owner.reset(new Group(config));
   if (!d.owner->initialize()) return {};
   d.owner->history_->recovery_reservation=reservation;
   d.filled.resize(d.owner->reserved_.size());
+  if (retained) *retained=std::move(original);
   return result;
 } catch (...) { return {}; }
+
+bool Replay::timeline_from(Word offset) {
+  auto& d=*domain_;
+  const auto& image=d.source->rows;
+  if (offset>=image.size()) return false;
+  d.timeline.reset();
+  std::vector<runtime::OwnerRecordV1<Word,Word>> records;
+  records.reserve(image.size()-offset);
+  const auto scope=d.source->config.group;
+  for (Word i=offset;i<image.size();++i) {
+    const auto input=image[i].input;
+    const auto id=d.pins+i+1;
+    runtime::EventEnvelopeV1 envelope{id,scope.tenant,scope.partition,scope.generation,
+                                     id,input[1]+1,input[0],1};
+    // Cursor ordinals are local to this interval. Input, observation and
+    // envelope retain absolute identities across equal-time boundaries.
+    records.push_back({scope,envelope,i-offset+1,input[2],input[2],i,i});
+  }
+  d.timeline=std::make_unique<runtime::OwnerReplayV1<Word,Word>>(
+      scope,runtime::ReplayCutV1{scope,records.size(),0},records);
+  return !d.timeline->difference();
+}
+
+Group::Word Replay::business_rows() const { return domain_->source->rows.size(); }
+
+bool Replay::extend_daily(Group& candidate,const std::filesystem::path& path,
+                          const runtime::ReplaySealV1& seal,const BudgetPool& pool) {
+  auto& d=*domain_;
+  const auto offset=business_rows();
+  Budget budget;
+  if (!complete() || !candidate.on_owner() || !candidate.recovered_ || candidate.reservation_ ||
+      candidate.history_!=d.source || d.owner->history_->rows.size()!=offset ||
+      d.source->recovery_reservation.get()!=pool.free_.get() ||
+      !budget.compute(d.source->config) || seal.manifest!=d.archive.manifest ||
+      seal.cut.attempted<d.archive.cut.attempted ||
+      seal.cut.attempted>(budget.ceiling-budget.bytes)/cursor_bytes) return false;
+  // This owner is private, unclaimed and never activated. restore verifies
+  // every final frame and compares every old row before applying any delta.
+  // The independent cursor then replays just that same validated suffix.
+  candidate.recovered_=false;
+  if (!candidate.restore(path,seal,nullptr)) return false;
+  d.archive=seal;
+  return business_rows()==offset || timeline_from(offset);
+}
 
 Replay::Prefix Replay::verified_prefix() const {
   Prefix result;
@@ -390,9 +434,10 @@ std::vector<FencedCounterV1::Channel> Group::activate_reconciled(
       !recovered_ || reports_only_ || stopped_ || closed_ || isolated_ || (!working && active_count()) ||
       !grant.now_ns || grant.now_ns<now_ || !replay.complete() ||
       !replay.reconcile(grant.proof).complete) return {};
-  // The replay may be from a different file. Require exact rows, including
-  // internal decisions that never reached a receiver, and no unresolved risk.
-  const auto& source=*replay.domain_->source;
+  // Compare to the independently advanced cursor, including internal
+  // decisions that never reached a receiver. A warm checkpoint's source
+  // is the retained candidate itself and cannot act as this witness.
+  const auto& source=*replay.domain_->owner->history_;
   if (source.config!=history_->config || source.rows.size()!=history_->rows.size() ||
       (!working && std::ranges::any_of(reserved_,[](Word n){ return n!=0; }))) return {};
   for (Word i=0;i<source.rows.size();++i)

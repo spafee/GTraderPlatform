@@ -101,7 +101,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     std::span<const Replay::Funding> terms,const std::filesystem::path& path,
     runtime::JournalCommitIoV1 io,const std::filesystem::path* archive,
     const runtime::ReplaySealV1* seal,std::span<const Tariff> tariffs,
-    std::span<const Tariff> closing) try {
+    std::span<const Tariff> closing,std::unique_ptr<Group> checked) try {
   business::Budget budget;
   if (!valid(c,permit) || limits.segments<2 || !limits.consumer ||
       !limits.history_days || limits.history_days>RollingAccountsV1::maximum_history ||
@@ -117,9 +117,12 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
   result->live_.reserve(limits.segments);
   result->draining_.reserve(limits.segments);
   result->revoked_.resize(c.partitions.size());
-  auto group=std::unique_ptr<Group>(new Group(c));
+  const bool prebuilt=bool(checked);
+  auto group=prebuilt ? std::move(checked) : std::unique_ptr<Group>(new Group(c));
   if (!group->claim_accounts()) return {};
-  if (archive) {
+  if (prebuilt) {
+    if (!archive || !seal || !group->recovered_ || group->history_->config!=c) return {};
+  } else if (archive) {
     if (!seal || !group->restore(*archive,*seal,nullptr)) return {};
   } else if (!group->initialize()) return {};
   if (group->accounts_.size()!=terms.size()) return {};
@@ -633,6 +636,10 @@ std::optional<runtime::ReplaySealV1> Session::Source::copy(
     const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const {
   return group_->copy_prefix(path,io);
 }
+std::optional<runtime::ReplaySealV1> Session::Source::copy_through(
+    const std::filesystem::path& path,U published_through,runtime::JournalCommitIoV1 io) const {
+  return group_->copy_published(path,io,published_through);
+}
 Group::ArchiveProgress Session::Source::progress() const { return group_->archive_progress(); }
 namespace {
 std::unique_ptr<Group::Replay> open_budgeted(const Config& config,
@@ -965,10 +972,38 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
   return true;
 }
 
+// Do not accept cached confirmations. Each read, including the final one
+// after writer startup, rechecks the exact committed snapshot, lookup only.
+std::shared_ptr<const Session::DailyPage> Session::read_daily_page(
+    const DailyHistoryStream& stream,U index) {
+  auto page=stream.load(index);
+  if (!page || page->history.cuts.empty() || page->history.terms.empty() ||
+      page->history.cuts.size()!=page->receipts.size()) return {};
+  for (std::size_t n=0;n<page->receipts.size();++n) {
+    const auto& entry=page->receipts[n];
+    const auto* projection=page->history.cuts[n];
+    if (!projection || !projection->cut || !entry.delivery || !entry.sink ||
+        entry.delivery->projection()!=projection) return {};
+  }
+  if (!stream.verify(index,*page)) return {};
+  for (const auto& entry:page->receipts) {
+    using Status=MemorySettlementDeliveryV1::Status;
+    if (entry.delivery->status()!=Status::Confirmed) {
+      if (entry.delivery->resolve(*entry.sink)!=Status::Confirmed) return {};
+      continue;
+    }
+    const auto& approved=*entry.delivery->candidate_;
+    const auto now=entry.sink->lookup(approved.key);
+    if (!now || now->key!=approved.key || now->committed!=approved.committed) return {};
+  }
+  return page;
+}
+
 // Rebuild the signed-off baseline first, then use exactly the live revision
 // path, including its protection of existing today/yesterday offsets.
 bool Session::restore_daily_book(const DailyRestart& plan) {
-  if (plan.history.empty()) {
+  const U days=plan.stream?plan.stream->days:plan.history.size();
+  if (!days) {
     if (!plan.retired_revoked.empty()) return false;
   } else {
     if (plan.retired_revoked.size()!=revoked_.size()) return false;
@@ -977,11 +1012,14 @@ bool Session::restore_daily_book(const DailyRestart& plan) {
       if (plan.retired_revoked[i]) revoked_[i]=1;
     }
   }
-  if (!plan.history.empty()) {
+  if (days) {
     auto book=std::make_shared<RollingAccountsV1>(limits_.max_open_layers,limits_.history_days);
     const auto first=live_.front().permit.scope;
     bool opening=true;
-    for (const auto& d:plan.history) {
+    for (U index=0;index<days;++index) {
+      const auto page=plan.stream?read_daily_page(*plan.stream,index):nullptr;
+      if (plan.stream && !page) return false;
+      const auto& d=page?page->history:plan.history[index];
       if (d.cuts.empty() || d.terms.size()!=positions_.size()) return false;
       for (auto p:d.cuts) {
         if (!p || !p->cut) return false;
@@ -1016,8 +1054,15 @@ bool Session::restore_daily_book(const DailyRestart& plan) {
   if (plan.edits.empty() && !plan.prior_edits.empty()) return false;
   if (!plan.edits.empty()) {
     Revision revision;
+    std::shared_ptr<const DailyPage> page;
+    const auto load=[&](U index) -> const RollingAccountsV1::HistoryDay* {
+      if (!plan.stream) return &plan.history[index];
+      page.reset();
+      page=read_daily_page(*plan.stream,index);
+      return page?&page->history:nullptr;
+    };
     if (!capture_revision(revision) ||
-        !prepare_history(revision,book_->revision(),plan.history,plan.edits,plan.prior_edits) ||
+        !prepare_history_stream(revision,book_->revision(),days,load,plan.edits,plan.prior_edits) ||
         !publish_revision(revision)) return false;
   }
   for (const auto& batch:plan.revisions) {
@@ -1043,6 +1088,18 @@ bool Session::restore_daily_book(const DailyRestart& plan) {
   return true;
 }
 
+std::unique_ptr<Session::DailyCheckpoint> Session::prepare_daily_checkpoint(
+    const Config& config,const std::filesystem::path& path,
+    const runtime::ReplaySealV1& seal,const Replay::BudgetPool& pool) try {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  auto point=std::unique_ptr<DailyCheckpoint>(new DailyCheckpoint);
+  point->cursor_=Replay::open_impl(config,path,seal,&pool,&point->candidate_);
+  if (!point->cursor_) return {};
+  point->cursor_->advance(UINT64_MAX);
+  if (!point->cursor_->complete()) return {};
+  return point;
+} catch (...) { return {}; }
+
 std::unique_ptr<Session> Session::resume_daily(
     std::span<const DailyArchive> archives,const DailyRestart& plan,const Replay::BudgetPool& pool,
     const DailyAuthority& trusted,std::vector<FencedCounterV1::Channel>& channels) try {
@@ -1059,6 +1116,8 @@ std::unique_ptr<Session> Session::resume_daily(
   };
   // Require an exact lookup-only downstream receipt per projection, in
   // history order. An absent or uncertain receipt cannot authorize a retry.
+  if (plan.stream && (!plan.history.empty() || !plan.receipts.empty() ||
+      !plan.stream->days || !plan.stream->load || !plan.stream->verify)) return {};
   std::size_t checked=0;
   for (const auto& day:plan.history) for (auto projection:day.cuts) {
     if (!projection || checked>=plan.receipts.size()) return {};
@@ -1082,11 +1141,23 @@ std::unique_ptr<Session> Session::resume_daily(
   }
   if (pending!=plan.working.size()) return {};
   std::vector<Tariff> closing;
-  if (!plan.history.empty()) {
-    for (const auto& t:plan.history.back().terms) closing.push_back(t.tariff);
+  if (plan.stream || !plan.history.empty()) {
+    if (plan.stream) {
+      for (U day=0;day<plan.stream->days;++day) {
+        const auto page=read_daily_page(*plan.stream,day);
+        if (!page) return {};
+        if (day+1==plan.stream->days)
+          for (const auto& t:page->history.terms) closing.push_back(t.tariff);
+      }
+    } else {
+      for (const auto& t:plan.history.back().terms) closing.push_back(t.tariff);
+    }
     if (closing.empty()) return {};
   }
   std::unique_ptr<Session> out;
+  // A cold prefix stays charged through the last approval, even when its
+  // cursor has gone away. The live session never inherits that lease.
+  std::vector<std::shared_ptr<const void>> cold_credits;
   std::vector<std::unique_ptr<MemorySettlementDeliveryV1>> evidence;
   std::vector<std::vector<FencedCounterV1::History>> ends(archives.size());
   std::vector<U> ids;
@@ -1096,7 +1167,7 @@ std::unique_ptr<Session> Session::resume_daily(
     const auto& a=archives[index];
     if (!valid(a.config,a.permit) || a.permit.term>=plan.grant.term ||
         a.permit.valid_from_ns>=plan.grant.valid_from_ns || !a.latest ||
-        a.tariffs.empty() || a.local.empty() || a.fresh.empty() ||
+        a.tariffs.empty() || a.local.empty() || a.origin_path.empty() || a.fresh.empty() ||
         a.fresh.native().find('\0')!=std::string::npos ||
         !std::filesystem::is_directory(std::filesystem::absolute(a.fresh).parent_path()) ||
         !paths.insert(std::filesystem::weakly_canonical(a.fresh)).second ||
@@ -1114,8 +1185,23 @@ std::unique_ptr<Session> Session::resume_daily(
     auto proof=a.proof;
     proof.receivers=ends[index];
     mark(times.reconcile);
-    replay=open_budgeted(a.config,a.local,a.seal,pool,0);
-    if (!replay) return {};
+    std::unique_ptr<Group> checked;
+    U prefix=0;
+    if (auto* cp=a.checkpoint) {
+      if (cp->consumed_.exchange(true)) return {};
+      checked=std::move(cp->candidate_);
+      replay=std::move(cp->cursor_);
+      if (!replay || !checked || !replay->can_resume(a.config)) return {};
+      prefix=replay->business_rows();
+      if (!replay->extend_daily(*checked,a.local,a.seal,pool)) return {};
+    } else {
+      const auto available=plan.limits.bytes-(out?out->bytes_:0);
+      replay=Replay::open_impl(a.config,a.local,a.seal,&pool,&checked,available);
+      if (!replay || !checked) return {};
+      cold_credits.push_back(std::move(checked->history_->recovery_reservation));
+    }
+    if (!add(times.prefix_rows,prefix) ||
+        !add(times.delta_rows,replay->business_rows()-prefix)) return {};
     mark(times.load);
     replay->advance(UINT64_MAX);
     mark(times.replay);
@@ -1128,7 +1214,7 @@ std::unique_ptr<Session> Session::resume_daily(
       std::vector<Replay::Funding> funding;
       for (const auto& row:proof.accounts) funding.push_back(row.terms);
       out=bootstrap(a.config,a.permit,plan.limits,funding,a.fresh,{},&a.local,&a.seal,
-                    a.tariffs,closing);
+                    a.tariffs,closing,std::move(checked));
       if (!out) return {};
     } else {
       business::Budget budget;
@@ -1138,9 +1224,8 @@ std::unique_ptr<Session> Session::resume_daily(
       next.permit=a.permit;
       next.sequence=std::make_shared<std::vector<U>>();
       next.sequence->reserve(budget.fills);
-      next.group.reset(new Group(a.config));
-      if (!next.group->restore(a.local,a.seal,nullptr) ||
-          out->active().history_->rows.empty() || !out->arm(next,a.tariffs) ||
+      next.group=std::move(checked);
+      if (out->active().history_->rows.empty() || !out->arm(next,a.tariffs) ||
           !out->advance(a.permit.valid_from_ns)) return {};
     }
     auto& segment=out->live_.back();
@@ -1162,6 +1247,9 @@ std::unique_ptr<Session> Session::resume_daily(
   if (!trusted(archives,plan)) return {};
   for (std::size_t i=0;i<archives.size();++i)
     if (!out->live_[i].group->start_writer(archives[i].fresh,{})) return {};
+  if (plan.stream)
+    for (U day=0;day<plan.stream->days;++day)
+      if (!read_daily_page(*plan.stream,day)) return {};
   for (const auto& entry:plan.receipts) {
     const auto& approved=*entry.delivery->candidate_;
     const auto now=entry.sink->lookup(approved.key);
@@ -1169,9 +1257,18 @@ std::unique_ptr<Session> Session::resume_daily(
   }
   for (const auto& item:evidence) if (!item->current()) return {};
   if (!trusted(archives,plan)) return {};
-  for (std::size_t i=0;i<archives.size();++i)
+  // Do not call latest again after approval: it can revoke the grant.
+  // Check both paths directly, rejecting a substituted file before reading.
+  const auto matches=[](const auto& path,const runtime::VerifiedFileCutV1& file) {
+    const std::array identity{file.device,file.inode,file.file_size};
+    return runtime::verified_file_cut_v1(path,{{},identity})==file;
+  };
+  for (std::size_t i=0;i<archives.size();++i) {
+    const auto& a=archives[i];
+    if (!matches(a.local,a.seal.file) || !matches(a.origin_path,a.proof.origin.file)) return {};
     for (std::size_t k=0;k<ends[i].size();++k)
       if (archives[i].receivers[k]->cut()!=ends[i][k].cut) return {};
+  }
   auto proof=archives.back().proof;
   proof.receivers=ends.back();
   auto& live=out->live_.back();

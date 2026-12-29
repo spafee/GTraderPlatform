@@ -197,7 +197,7 @@ void portfolio(const Path& dir,bool short_account=false,bool restart=false) {
                     S::DailyCash{10,{0,5,23,560,0,0,9417}}};
     const R::Reconciliation proof{origin,c.group.generation,day,accounts,positions,orders,{}};
     const S::DailyArchive a{c,{c.group,day,1,100},rates,dir/"local",dir/"restored",
-                            local,proof,receivers,prior,[&]{return origin;}};
+                            local,proof,receivers,prior,dir/"origin",[&]{return origin;}};
     const S::DailyRestart plan{{c.group,day,2,200},limits,c.group,65536,{},{},0,cash,positions};
     R::BudgetPool pool(1ULL<<27);
     std::vector<FencedCounterV1::Channel> next;
