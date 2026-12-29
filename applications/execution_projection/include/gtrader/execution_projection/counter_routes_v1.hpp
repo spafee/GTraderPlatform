@@ -109,6 +109,13 @@ private:
   static U orders(const BusinessPartitionV1& p) {
     return p.order_capacity ? p.order_capacity : p.strategy.max_sequence;
   }
+  // Match the owner's cold quote budget. Divide the remaining prefix
+  // among inventory books, counting shared strategies only once.
+  static std::size_t warm_orders(U& remaining,std::size_t books,U count) {
+    const auto n=std::min(count,remaining/books);
+    remaining-=n;
+    return n;
+  }
   bool initialize(const Config& c,std::span<const Funding> funds) {
     using Key=std::array<U,3>;
     std::set<Key> streams;
@@ -143,6 +150,7 @@ private:
       book_.push_back(g->second);
       inventory_[g->second].lanes.push_back(i);
     }
+    U warm=c.prefault_rows/3;
     for (auto& inv:inventory_) {
       const auto& base=routes_[inv.lanes.front()];
       std::vector<Scope> others;
@@ -156,7 +164,9 @@ private:
         events+=m;
         if (i!=inv.lanes.front()) others.push_back(p.scope);
       }
-      auto risk=std::make_shared<Risk>(base.binding,base.initial,total,events,others);
+      const auto books=inventory_.size()-segments_.front()->risks.size();
+      auto risk=std::make_shared<Risk>(base.binding,base.initial,total,events,others,
+                                       warm_orders(warm,books,total));
       inv.ledger=risk->ledger_;
       segments_.front()->risks.push_back(risk);
       for (const auto i:inv.lanes)
@@ -466,6 +476,7 @@ public:
     }
     out->owner=Owner::prepare(c,permit,path,io);
     if (!out->owner) return {};
+    U warm=c.prefault_rows/3;
     for (const auto& inv:inventory_) {
       const auto k=inv.lanes.front();
       auto binding=routes_[k].binding;
@@ -482,7 +493,9 @@ public:
         events+=routes_[i].fill_budget+2*n*p.correction_capacity;
         if (i!=k) others.push_back(p.scope);
       }
-      auto risk=std::make_shared<Risk>(binding,routes_[k].initial,total,events,others);
+      const auto books=inventory_.size()-s->risks.size();
+      auto risk=std::make_shared<Risk>(binding,routes_[k].initial,total,events,others,
+                                       warm_orders(warm,books,total));
       if (risk->frozen()) return {};
       s->risks.push_back(std::move(risk));
     }

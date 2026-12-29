@@ -346,9 +346,11 @@ public:
 private:
   // The retained owner is strictly private. No prefix, writer or claim can
   // escape until the controller has validated the entire final archive.
+  // A cold restart has a live segment budget. A checkpoint prepared in
+  // advance must instead reserve a second owner in the replay pool.
   static std::unique_ptr<Replay> open_impl(const BusinessGroupConfigV1&,
       const std::filesystem::path&,const runtime::ReplaySealV1&,const BudgetPool*,
-      std::unique_ptr<MemoryBusinessGroupV1>* retained);
+      std::unique_ptr<MemoryBusinessGroupV1>* retained,std::optional<Word> live_bytes={});
   bool extend_daily(MemoryBusinessGroupV1&,const std::filesystem::path&,
                     const runtime::ReplaySealV1&,const BudgetPool&);
   bool timeline_from(Word offset);

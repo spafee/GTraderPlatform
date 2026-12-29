@@ -425,6 +425,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
         "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
         "-Druntime_source=${CMAKE_CURRENT_SOURCE_DIR}"
         "-Dconsumer_dir=${CMAKE_INSTALL_DOCDIR}/tests/consumer"
+        "-Druntime_includedir=${CMAKE_INSTALL_INCLUDEDIR}"
         "-Druntime_bindir=${CMAKE_INSTALL_BINDIR}"
         "-Dpackage_dir=${runtime_package_dir}"
         "-Dconfig=$<CONFIG>"

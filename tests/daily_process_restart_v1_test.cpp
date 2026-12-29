@@ -254,11 +254,48 @@ void exercise(const char* self,const Path& root,bool incremental) {
     segments[0].checkpoint=early.get();
     segments[1].checkpoint=exact.get();
   }
-  auto next=SupervisorV1::recover_daily(segments,plan,pool,approved,channels);
+  U required=0;
+  if (!incremental) {
+    auto tiny=plan;
+    tiny.limits.bytes=1;
+    auto observed=segments;
+    U lookups=0;
+    observed[0].latest=[&] { ++lookups; return a.origin; };
+    require(!SupervisorV1::recover_daily(observed,tiny,pool,approved,channels) &&
+            !lookups && channels.empty() && pool.available()==(1<<26),
+            "reject an unfunded live candidate before projection");
+    // Two independently verified cuts account for the cursor and receipt
+    // credits. Live owners are already covered by the session limit.
+    {
+      auto first_cut=a.receipt(pool,true),second_cut=b.receipt(pool,true);
+      require(first_cut && second_cut,"cold credit reference");
+      required=(1<<26)-pool.available();
+      require(required>0,"cold reference holds both cuts");
+    }
+    R::BudgetPool short_pool(required-1);
+    require(!SupervisorV1::recover_daily(segments,plan,short_pool,approved,channels) &&
+            short_pool.available()==required-1 && channels.empty() &&
+            !std::filesystem::exists(segments[0].fresh) && !std::filesystem::exists(segments[1].fresh),
+            "second cut needs its own replay and receipt credit");
+    auto retry=segments;
+    for (auto& input:retry) input.fresh=input.local.parent_path()/"withdrawn";
+    U approvals=0;
+    bool held=false;
+    R::BudgetPool exact_pool(required);
+    require(!SupervisorV1::recover_daily(retry,plan,exact_pool,[&](auto inputs,const auto& p) {
+      if (++approvals<3) return approved(inputs,p);
+      held=!exact_pool.available();
+      return false;
+    },channels) && approvals==3 && held && channels.empty() && a.venue.cut() && b.venue.cut() &&
+        exact_pool.available()==required,"withdrawn cold grant releases all credits");
+  }
+  R::BudgetPool cold(required);
+  auto next=SupervisorV1::recover_daily(segments,plan,incremental?pool:cold,approved,channels);
   require(next && channels.size()==1 && next->exposure(10)==cash.risk &&
           next->position(10,7,99)==2 && a.venue.cut() && !b.venue.cut(),"restart both rates");
   require(times.prefix_rows==(incremental?5U:0U) && times.delta_rows==(incremental?1U:6U),
           "incremental and cold application counts");
+  require(incremental || cold.available()==required,"live session must not pin cold replay credit");
   for (auto* s:{&a,&b})
     require(s->venue.try_command(s->channel,4,s->p.scope,s->command,{},401)
         ==CounterDispatchV1::Fenced,"old connection fenced");

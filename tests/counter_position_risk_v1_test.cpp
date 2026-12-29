@@ -3,6 +3,10 @@
 #endif
 #include <gtrader/execution_projection/counter_position_risk_v1.hpp>
 #include <cassert>
+#include <cstdio>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 namespace {
 using namespace gtrader::execution_projection;
@@ -272,6 +276,60 @@ void competing_closes() {
   assert(!inventory.available() && !risk.frozen());
 }
 
+void prefault_preserves_reservations() {
+  const auto b=binding(Vendor::Fix);
+  for (std::size_t warm:{0ULL,1ULL,3ULL,1000000ULL}) {
+    Risk risk(b,{},3,16,{},warm);
+    const auto& position=risk.position(Direction::Long);
+    assert(!risk.frozen() && !position.pending_open);
+    for (U i=1;i<=3;++i) {
+      const Ticket ticket{7,i,123};
+      assert(!risk.owns(b.scope,ticket));
+      assert(risk.reserve(b.scope,7,i,Side::Buy,Offset::Open,4,123));
+      assert(risk.owns(b.scope,ticket) && !risk.owns(b.scope,{7,i,234}));
+      assert(!risk.reserve(b.scope,7,i,Side::Buy,Offset::Open,4,123));
+      assert(position.pending_open==4*i);
+    }
+    assert(!risk.can_reserve(b.scope,Side::Buy,Offset::Open,1));
+    assert(!risk.frozen() && position.pending_open==12);
+  }
+}
+
+// Keep both books alive to avoid page reuse between measurements. The
+// allocator and operating system control fault counts, never pass/fail.
+void reservation_first_write() {
+  constexpr U n=4000;
+  const auto b=binding(Vendor::Fix);
+  Risk cold(b,{},n,4*n),prepared(b,{},n,4*n,{},n);
+  const auto faults=[]() -> long {
+#if defined(__linux__) || defined(__APPLE__)
+    rusage usage{};
+#if defined(__linux__)
+    constexpr auto target=RUSAGE_THREAD;
+#else
+    constexpr auto target=RUSAGE_SELF;
+#endif
+    if (!getrusage(target,&usage)) return usage.ru_minflt;
+#endif
+    return -1;
+  };
+  const auto exercise=[&](Risk& risk) {
+    const auto start=faults();
+    for (U i=1;i<=n;++i)
+      assert(risk.reserve(b.scope,7,i,Side::Buy,Offset::Open,4,123));
+    const auto end=faults();
+    assert(!risk.frozen() && risk.position(Direction::Long).pending_open==4*n);
+    assert(!risk.can_reserve(b.scope,Side::Buy,Offset::Open,1));
+    for (U i=1;i<=n;++i) assert(risk.owns(b.scope,{7,i,123}));
+    return start>=0 && end>=start ? end-start : -1L;
+  };
+  const auto baseline=exercise(cold);
+  const auto warmed=exercise(prepared);
+  if (baseline>=0 && warmed>=0)
+    std::printf("reservation_samples=%zu cold_minor=%ld prepared_minor=%ld\n",
+                size_t(n),baseline,warmed);
+}
+
 void conflicting_replay() {
   auto b=binding();
   Risk r(b,{},3,8);
@@ -295,5 +353,7 @@ int main() {
   wrong_issuer_and_invalid_capacity();
   thirty_five_fills();
   competing_closes();
+  prefault_preserves_reservations();
+  reservation_first_write();
   conflicting_replay();
 }
