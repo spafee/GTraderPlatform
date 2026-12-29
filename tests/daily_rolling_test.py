@@ -23,6 +23,35 @@ def command(root, days, **updates):
     return [sys.argv[1], "--daily-rolling", str(root), str(config), str(days)]
 
 
+def diagnostics(lines, routes, orders):
+    def counts(raw, bins, samples):
+        pairs = [tuple(map(int, pair.split("/"))) for pair in raw.split(",")]
+        assert len(pairs) == bins and all(0 <= slow <= n for slow, n in pairs), pairs
+        assert sum(n for _, n in pairs) == samples, pairs
+        return sum(slow for slow, _ in pairs)
+
+    assert len(lines) == 5 * routes + 1 and orders % routes == 0, lines
+    total_slow, n = 0, orders // routes
+    stages = [("AB", 50000), ("BC", 10000), ("AC", 50000), ("AD", 100000)]
+    for k in range(routes):
+        label, phases = lines[5 * k].split(" over_total=")
+        assert label == f"binding_core_phase={k}"
+        slow = counts(phases, 4, n)
+        for i, (stage, budget) in enumerate(stages, 1):
+            label, row = lines[5 * k + i].split(" ", 1)
+            assert label == f"binding_tail={k}", label
+            tail = fields(row, f"stage={stage}")
+            assert tail["n"] == n and tail["budget_ns"] == budget
+            assert 0 <= tail["p99_ns"] <= tail["p999_ns"] <= tail["p9999_ns"] <= tail["max_ns"]
+            assert 0 <= tail["over_budget"] <= n
+            if stage == "BC":
+                assert slow == tail["over_budget"]
+                total_slow += slow
+    label, phases = lines[-1].split("=")
+    assert label == "application_core_over_10us_by_phase_50us"
+    assert counts(phases, 20, orders) == total_slow
+
+
 def rolling(root, capacity):
     days = 50
     rounds, lots = (250, 1) if capacity else (4, 2)
@@ -32,10 +61,9 @@ def rolling(root, capacity):
     output = subprocess.check_output(cmd, text=True, timeout=480).splitlines()
     if output[0].startswith("allowed_cpus="):
         print(output.pop(0), flush=True)
-    assert len(output) == days + 1
     current, balance = date(2024, 11, 28), 10**15
     opened = 2 * 2 * rounds * lots
-    for i, line in enumerate(output[:-1]):
+    for i, line in enumerate(output[:days]):
         result = fields(line, "rolling_day")
         pnl = 0
         for k in range(2):
@@ -47,9 +75,11 @@ def rolling(root, capacity):
         assert result == dict(day=int(current.strftime("%Y%m%d")), fees=2 * fee,
                               mtm=2 * pnl, receipts=2, balance_first=balance), result
         current += timedelta(days=3 if current.weekday() == 4 else 1)
-    print(output[-1], flush=True)
+    print("\n".join(output[days:]), flush=True)
     result = fields(output[-1], "rolling_completed")
+    diagnostics(output[days:-1], 8, result["orders"])
     assert result["days"] == days and result["segments"] == result["receipts"] == 100
+    assert result["history_days"] == days and result["history_keys"] == 4
     assert result["slots"] == result["peak_live"] == 3 and result["active_tail"] == 1
     assert result["lookups"] == 300 and result["recovered"] == 1
     assert result["settled"] == 8 * rounds * 100 and result["orders"] == 8 * rounds * 101
@@ -57,6 +87,11 @@ def rolling(root, capacity):
     assert result["samples"] == result["orders"] and result["active_samples"] <= result["orders"]
     assert result["prepare_max_ns"] >= result["prepare_p99_ns"] > 0
     assert result["rotations"] == 100 and result["rotation_max_ns"] >= result["rotation_p99_ns"] > 0
+    assert result["boundaries"] == result["rotations"]
+    assert result["boundary_max_ns"] >= result["boundary_p99_ns"] >= result["rotation_p99_ns"]
+    assert result["boundary_max_ns"] >= result["rotation_max_ns"]
+    assert 0 <= result["wakeup_p99_ns"] <= result["wakeup_p999_ns"] <= result["wakeup_p9999_ns"]
+    assert result["wakeup_p9999_ns"] <= result["wakeup_max_ns"]
     assert result["refused"] == result["frozen"] == 0
     assert 0 < result["BC_p99_ns"] <= result["AC_p99_ns"] <= result["AD_p99_ns"]
     assert result["max_queue_ns"] > 0 and 0 <= result["backlog_peak"] < result["orders"]
@@ -70,6 +105,27 @@ def rolling(root, capacity):
             assert result["AC_p99_ns"] <= 50000
             assert result["AD_p99_ns"] <= 100000
         assert 0 < result["active_BC_p99_ns"] <= result["active_AC_p99_ns"] <= result["active_AD_p99_ns"]
+
+
+def extended_history(root):
+    # One order per segment crosses the default 512-day correction window
+    # with fewer total orders than the regular functional scenario.
+    days = 513
+    cmd = command(root, days, accounts=1, strategies=1, contracts=1, rounds=1,
+                  depth=1, interval_us=0, mixed=0)
+    lines = subprocess.check_output(cmd, text=True, timeout=210).splitlines()
+    result = fields(lines[-1], "rolling_completed")
+    assert result["history_keys"] == 1 and result["history_days"] == result["days"] == days
+    assert result["recovered"] == 1 and result["orders"] == 2 * days + 1
+    assert result["lookups"] == 6 * days and result["boundaries"] == 2 * days
+    diagnostics(lines[days:-1], 1, result["orders"])
+
+    # The quote samples fit, but the full per-key financial histories do not.
+    small = root.with_name("history_budget")
+    cmd = command(small, days, accounts=8, strategies=1, contracts=6, rounds=1,
+                  depth=1, interval_us=0, mixed=0, budget_mib=40)
+    run = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    assert run.returncode == 1 and "rolling workload budget" in run.stderr and not small.exists(), run
 
 
 def missing(root, target):
@@ -93,6 +149,9 @@ def missing(root, target):
 
 with tempfile.TemporaryDirectory() as folder:
     base = Path(folder)
+    if sys.argv[2:] == ["--history"]:
+        extended_history(base / "history")
+        sys.exit(0)
     assert sys.argv[2:] in ([], ["--capacity"], ["capacity"])
     capacity = bool(sys.argv[2:])
     rolling(base / "long", capacity)

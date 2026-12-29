@@ -52,7 +52,7 @@ struct Feed {
     bool active{};
   };
   std::vector<Sample> rows;
-  std::vector<U> pauses,preparation;
+  std::vector<U> pauses,preparation,boundaries;
   alignas(64) std::atomic<U> published{};
   alignas(64) U backlog{},lag{},first{},completed{},peak{},refused{},start_ns{},step_ns{};
   ServiceThreadV1 thread;
@@ -62,6 +62,7 @@ struct Feed {
     rows.reserve(s.count()*terms);
     pauses.reserve(terms-1);
     preparation.reserve(terms-1);
+    boundaries.reserve(terms-1);
     U t=100;
     for (U term=1;term<=terms;++term) {
       if (term>1) c=S::successor(c,calendar.venue(term)).value();
@@ -152,10 +153,59 @@ struct Feed {
     d.w.close();
     guard.check(true);
     d.count=s.count();
+    // Entry to trade follows the new segment's admission and supervisor
+    // checks. Reuse its timestamp, without waiting for the next scheduled A.
+    if (offset) boundaries.push_back(active);
   }
-  void report() {
+  // All routes are complete round robins, including the active tail.
+  // Reuse one route's scratch across stages, after the producer has stopped.
+  void diagnostics(const Scenario& s) {
     thread.join();
     require(published==rows.size() && completed==rows.size() && !refused,"incomplete rolling feed");
+    require((boundaries.size()+1)*s.count()==rows.size() && boundaries.size()==pauses.size(),
+            "rolling boundary coverage");
+    for (U i=0;i<boundaries.size();++i) {
+      const auto next=(i+1)*s.count(),last=rows[next-1].d;
+      require(last<=boundaries[i] && boundaries[i]<=rows[next].b,"rolling boundary order");
+      boundaries[i]-=last;
+      require(boundaries[i]>=pauses[i],"rolling transition coverage");
+    }
+    std::array<U,20> total{},over{};
+    const auto routes=s.routes(),n=rows.size()/routes;
+    std::vector<U> values(n);
+    for (U k=0;k<routes;++k) {
+      std::array<U,4> starts{},slow{};
+      for (U i=k;i<rows.size();i+=routes) {
+        const auto& x=rows[i];
+        require(x.a>=start_ns+i*step_ns && x.a<=x.b && x.b<=x.c && x.c<=x.d &&
+                (!i || rows[i-1].d<=x.d),"rolling clock order");
+        const auto bin=CorePhase::window(x.b),bucket=CorePhase::bucket(x.b,x.c);
+        ++total[bin];
+        ++starts[bucket];
+        if (CorePhase::over(x.b,x.c)) { ++over[bin];++slow[bucket]; }
+      }
+      std::cout<<"binding_core_phase="<<k<<" over_total=";
+      for (U i=0;i<starts.size();++i) std::cout<<(i?",":"")<<slow[i]<<"/"<<starts[i];
+      std::cout<<'\n';
+      auto tail=[&](const char* name,U budget,auto duration) {
+        for (U i=0;i<n;++i) values[i]=duration(rows[i*routes+k]);
+        std::ranges::sort(values);
+        std::cout<<"binding_tail="<<k<<" stage="<<name<<" n="<<n
+                 <<" p99_ns="<<values[n*99/100]<<" p999_ns="<<values[n*999/1000]
+                 <<" p9999_ns="<<values[n*9999/10000]<<" max_ns="<<values.back()
+                 <<" budget_ns="<<budget<<" over_budget="
+                 <<(values.end()-std::upper_bound(values.begin(),values.end(),budget))<<'\n';
+      };
+      tail("AB",50000,[](const Sample& x){return x.b-x.a;});
+      tail("BC",10000,[](const Sample& x){return x.c-x.b;});
+      tail("AC",50000,[](const Sample& x){return x.c-x.a;});
+      tail("AD",100000,[](const Sample& x){return x.d-x.a;});
+    }
+    std::cout<<"application_core_over_10us_by_phase_50us=";
+    for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<total[i];
+    std::cout<<'\n';
+  }
+  void report() {
     const auto p99=[](auto& values) {
       std::ranges::sort(values);
       return values.at(values.size()*99/100);
@@ -163,13 +213,17 @@ struct Feed {
     {
       std::vector<U> wakeup(rows.size());
       for (U i=0;i<rows.size();++i) wakeup[i]=rows[i].a-start_ns-i*step_ns;
-      std::cout<<" wakeup_p99_ns="<<p99(wakeup)<<" wakeup_max_ns="<<wakeup.back();
+      std::cout<<" wakeup_p99_ns="<<p99(wakeup)<<" wakeup_p999_ns="<<wakeup[wakeup.size()*999/1000]
+               <<" wakeup_p9999_ns="<<wakeup[wakeup.size()*9999/10000]
+               <<" wakeup_max_ns="<<wakeup.back();
     }
     std::cout<<" orders="<<completed<<" peak="<<peak<<" refused="<<refused
              <<" backlog_peak="<<backlog<<" max_queue_ns="<<lag
              <<" rotations="<<pauses.size()<<" rotation_p99_ns="<<p99(pauses)
              <<" rotation_max_ns="<<pauses.back()<<" prepare_p99_ns="<<p99(preparation)
-             <<" prepare_max_ns="<<preparation.back();
+             <<" prepare_max_ns="<<preparation.back()
+             <<" boundaries="<<boundaries.size()<<" boundary_p99_ns="<<p99(boundaries)
+             <<" boundary_max_ns="<<boundaries.back();
     // Every publication counts in the primary distribution. The diagnostic
     // subset includes all quotes published after their segment was ready,
     // even those delayed behind a burst from the previous boundary.
@@ -177,7 +231,6 @@ struct Feed {
       std::vector<U> bc,ac,ad;
       for (auto* v:{&bc,&ac,&ad}) v->reserve(rows.size());
       for (const auto& x:rows) {
-        require(x.a && x.a<=x.b && x.b<=x.c && x.c<=x.d,"rolling clock order");
         if (active && !x.active) continue;
         bc.push_back(x.c-x.b);
         ac.push_back(x.c-x.a);
@@ -524,8 +577,9 @@ public:
     guard.check(true);
     for (const auto& row:cumulative) {
       const Book::Key key{row.account,row.venue,row.instrument};
+      const auto history=restored->settled().closings(key);
       require(restored->position(row.account,row.venue,row.instrument)==row.lots &&
-              std::ranges::equal(restored->settled().closings(key),baseline.closings(key)),
+              history.size()==days && std::ranges::equal(history,baseline.closings(key)),
               "rolling recovered statements");
     }
     for (U k=0;k<d.w.channels.size();++k)
@@ -563,6 +617,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   History history(d,calendar);
   Expected expected(s.accounts);
   d.limits.max_open_layers=2*s.accounts*s.contracts;
+  d.limits.history_days=days;
   d.rates=calendar.rates(s,0);
   auto owner=d.start();
   auto guard=std::make_unique<Guard>(*owner,d.root,d.options,Guard::Files{},
@@ -675,8 +730,10 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   U bytes=0;
   for (const auto& file:std::filesystem::recursive_directory_iterator(d.root))
     if (file.is_regular_file() && file.path().filename()!="pending") bytes+=file.file_size();
+  feed.diagnostics(s);
   std::cout<<"rolling_completed days="<<days<<" segments="<<2*days<<" active_tail=1"
            <<" slots="<<s.slots<<" peak_live="<<peak_live<<" receipts="<<2*days
+           <<" history_keys="<<baseline.daily_size()<<" history_days="<<d.limits.history_days
            <<" settled="<<2*days*s.count()<<" lookups="<<history.lookups
            <<" first_ready="<<history.overlapped<<" first_cut_max_ns="<<history.first_max
            <<" first_wait_max_ns="<<history.first_wait_max<<" second_cut_max_ns="<<history.second_max
@@ -694,7 +751,11 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy={}) try {
           days && days<=RollingAccountsV1::maximum_history,"rolling scenario");
   const U terms=2*days+1;
   const auto orders=__uint128_t(terms)*s.count();
-  const auto bytes=orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+terms*(2048+7*root.native().size());
+  // The owner, candidate and staged append can coexist. Allow vector
+  // growth for each full history. This fixture has no intraday schedules.
+  const auto history=__uint128_t(days)*s.accounts*s.contracts*6*sizeof(rolling::Book::Close);
+  const auto bytes=history+orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+
+                   terms*(2048+sizeof(U)+7*root.native().size());
   require(bytes<s.memory() && orders*std::max<U>(s.interval_us,1)<INT64_MAX/1000 &&
           orders*(s.mixed+1)<=capital/400,"rolling workload budget");
   rolling::Calendar calendar(s,days);

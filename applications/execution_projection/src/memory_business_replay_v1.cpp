@@ -517,6 +517,18 @@ Replay::settlement_lines() const try {
       if (!append(gateway_sim::simulated_fill_v1(f.plan,
           {s.tenant_id,s.producer_id,s.partition_key,s.epoch},f.source_sequence,
           f.event_id,f.execution_id,s.venue_session_id,f.lots,f.price_ticks),s.epoch)) return {};
+      if (!owner.amendments_.empty()) {
+        const auto& final=owner.amendments_[event.lane].effective;
+        if (final.request) {
+          // An execution crossing a request still belongs to the version
+          // in force at execution. Only the aggregate uses the final size.
+          const auto at=owner.executions_.find({s.venue_id,s.venue_session_id,f.execution_id});
+          if (!at || *at>=owner.fill_limits_.size() || *at>=owner.fills_.size() ||
+              owner.fills_[*at].lane!=event.lane) return {};
+          lines.back().fill_limit_ticks=owner.fill_limits_[*at];
+          lines.back().final_order_lots=final.lots;
+        }
+      }
     }
   }
   // Reconcile the projected effective lines against each parent's final
@@ -586,6 +598,19 @@ std::unique_ptr<const Replay::Projection> Replay::project(Word consumer,
   auto cut=ordered_handoff(consumer,2,local,proof,receivers,HandoffOrder::Identity);
   if (!cut) return {};
   auto result=std::make_unique<Projection>();
+  const auto notices=domain_->owner->amendment_answers_.size();
+  if (notices) {
+    result->amendments.reserve(notices);
+    for (Word i=0;i<domain_->source->rows.size();++i) {
+      const auto row=domain_->source->rows[i];
+      const auto op=Op(row.input[0]);
+      if (op!=Op::AmendAccepted && op!=Op::AmendRejected) continue;
+      const auto e=Group::Event::decode(row.input);
+      result->amendments.push_back({domain_->owner->lanes_[e.lane]->order,
+                                    e.amendment,e.peer,op==Op::AmendAccepted});
+    }
+    if (result->amendments.size()!=notices) return {};
+  }
   result->ingress.reserve(proof.receivers.size());
   // Histories have immutable cuts. Sort indices, not the histories.
   std::vector<Word> indices(proof.receivers.size());
@@ -639,6 +664,9 @@ std::unique_ptr<const Replay::JointHandoff> Replay::ordered_handoff(
   if (order!=HandoffOrder::Identity && order!=HandoffOrder::Evidence) return {};
   if (runtime::HotPathIoScopeV1::active() || !consumer || !version || local.empty() ||
       !complete() || receivers.empty() || receivers.size()!=proof.receivers.size()) return {};
+  // A terminal fill does not resolve a request whose outcome is unknown.
+  if (domain_->owner->amendment_requests_.size()!=domain_->owner->amendment_answers_.size())
+    return {};
   const auto& archive=domain_->archive;
   // A caller may have kept the image open across a change in the live cut.
   // Recheck the actual local file and the original revoked endpoints on

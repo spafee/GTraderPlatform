@@ -467,6 +467,15 @@ public:
     std::unique_ptr<const JointHandoff> cut;
     std::vector<FencedCounterV1::History> ingress;
     std::vector<Money> amounts;
+    // Derived from the verified immutable owner rows. These notices are
+    // compared with independent receiver evidence before restoring authority.
+    struct AmendmentReply {
+      Word order;
+      BusinessAmendmentV1 request;
+      Word filled;
+      bool accepted;
+    };
+    std::vector<AmendmentReply> amendments{};
   };
   [[nodiscard]] Word projection_scratch() const noexcept;
   [[nodiscard]] std::unique_ptr<const Projection> project(
