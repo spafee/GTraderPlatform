@@ -20,15 +20,16 @@ set(GTRADER_TRADER_API_INCLUDE "${GTRADER_CTP_INCLUDE}" CACHE PATH
 if(EXISTS "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h")
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   set(methods "${CMAKE_CURRENT_BINARY_DIR}/ctp_methods.inc")
+  file(GLOB handler_files CONFIGURE_DEPENDS src/ctp_*.inc)
   add_custom_command(OUTPUT "${methods}"
-    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/ctp_negative.inc" "${CMAKE_CURRENT_BINARY_DIR}/ctp_interfaces.md"
+    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/ctp_features.inc" "${CMAKE_CURRENT_BINARY_DIR}/ctp_negative.inc" "${CMAKE_CURRENT_BINARY_DIR}/ctp_interfaces.md"
       "${CMAKE_CURRENT_BINARY_DIR}/ctp_values.inc" "${CMAKE_CURRENT_BINARY_DIR}/ctp_values.tsv"
       "${CMAKE_CURRENT_BINARY_DIR}/ThostFtdcTraderReplay.h"
       "${CMAKE_CURRENT_BINARY_DIR}/ctp_replay.inc" "${CMAKE_CURRENT_BINARY_DIR}/ctp_replay_test.inc"
     COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/ctp_methods.py"
       "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h" "${methods}"
-    DEPENDS ctp_methods.py ctp_contract.py src/ctp_notices.inc src/ctp_empty_queries.inc
-      "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcUserApiDataType.h" src/ctp_trader.cpp src/ctp_parked.inc src/ctp_reference.inc
+    DEPENDS ctp_methods.py ctp_contract.py ${handler_files} src/ctp_trader.cpp
+      "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcUserApiDataType.h"
       "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h"
       "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcUserApiStruct.h"
     VERBATIM)
@@ -47,14 +48,15 @@ if(EXISTS "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h")
   if(BUILD_TESTING)
     add_test(NAME ctp_client_example COMMAND ctp_client_example)
     set_tests_properties(ctp_client_example PROPERTIES TIMEOUT 15)
-    foreach(test IN ITEMS query parked portfolio negative notice empty_queries replay)
+    add_custom_target(trading_api_tests DEPENDS ctp_client_example gtrader_trading_api_test)
+    foreach(test IN ITEMS query parked portfolio negative notice empty_queries replay derivatives margin_models bank auth catalog)
       add_executable(ctp_${test}_test ${test}_test.cpp)
       set_target_properties(ctp_${test}_test PROPERTIES CXX_STANDARD 17)
       target_link_libraries(ctp_${test}_test PRIVATE GTrader::TradingApi Threads::Threads)
+      add_dependencies(ctp_${test}_test thosttraderapi_se)
+      add_dependencies(trading_api_tests ctp_${test}_test)
       add_test(NAME ctp_${test} COMMAND ctp_${test}_test)
       set_tests_properties(ctp_${test} PROPERTIES TIMEOUT 15)
     endforeach()
-    add_dependencies(ctp_replay_test thosttraderapi_se)
-    add_dependencies(ctp_negative_test thosttraderapi_se)
   endif()
 endif()

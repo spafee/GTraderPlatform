@@ -80,6 +80,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
   std::array<std::int64_t, 2> costs{};
   std::array<int, 2> reserved{};
   std::int64_t mark{};
+  std::int64_t depositCents{}, withdrawCents{};
   bool fillPending{};
   static constexpr int maxOrderLots = 100;
   static constexpr int marginPerLot = 1000;
@@ -177,11 +178,13 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     row.OrderStatus = order.status == Status::Cancelled ? THOST_FTDC_OST_Canceled :
         order.status == Status::Filled ? THOST_FTDC_OST_AllTraded :
         order.filled ? THOST_FTDC_OST_PartTradedQueueing : THOST_FTDC_OST_NoTradeQueueing;
+    if (order.status == Status::Cancelled) put(row.CancelTime, confirmationTime);
     if (order.status == Status::Working)
       reserved[row.Direction == THOST_FTDC_D_Sell] += row.VolumeTotalOriginal;
     auto copy = row;
     if (spi && privateStream) spi->OnRtnOrder(&copy);
     notifySequence();
+    if (order.status == Status::Cancelled) put(row.CancelTime, confirmationTime);
     if (order.status == Status::Working) publishBalances(row.Direction == THOST_FTDC_D_Sell ? 1 : 0);
     if (fillPending) {
       fillPending = false;
@@ -198,10 +201,12 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     CThostFtdcTradeField row{};
     put(row.TradingDay, day);
     put(row.TradeDate, day);
+    put(row.TradeTime, confirmationTime);
     put(row.BrokerID, broker);
     put(row.InvestorID, account);
     put(row.UserID, account);
     put(row.InstrumentID, instrument);
+    put(row.InvestUnitID, "UNIT1");
     put(row.ExchangeID, exchange);
     put(row.OrderRef, readField(o.OrderRef));
     put(row.OrderSysID, readField(o.OrderSysID));
@@ -236,7 +241,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     if constexpr (requires { r.CurrencyID; })
       if (!matches(readField(r.CurrencyID), currency)) return Error::Unavailable;
     if constexpr (requires { r.InvestUnitID; })
-      if (!readField(r.InvestUnitID).empty()) return Error::Unavailable;
+      if (!matches(readField(r.InvestUnitID), "UNIT1")) return Error::Unavailable;
     return Error::Ok;
   }
   void handle(CThostFtdcReqAuthenticateField& r, int id) {
@@ -250,10 +255,9 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     out.AppType = THOST_FTDC_APP_TYPE_Investor;
     spi->OnRspAuthenticate(err.ErrorID ? nullptr : &out, &err, id, true);
   }
-  void handle(CThostFtdcReqUserLoginField& r, int id) {
-    auto err = info(unsupportedResume ? Error::Unavailable :
-        readField(r.BrokerID) == broker && readField(r.UserID) == account ?
-        dispatch(engine->ReqUserLogin(10, 1)) : Error::WrongAccount);
+  void login(int id, Error auth) {
+    auto err = info(auth != Error::Ok ? auth : unsupportedResume ? Error::Unavailable :
+        dispatch(engine->ReqUserLogin(10, 1)));
     CThostFtdcRspUserLoginField out{};
     put(out.TradingDay, day);
     put(out.BrokerID, broker);
@@ -262,13 +266,14 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     put(out.LoginTime, confirmationTime);
     put(out.MaxOrderRef, std::to_string(maxRef));
     out.FrontID = out.SessionID = 1;
-    if (!err.ErrorID) logged = true;
-    spi->OnRspUserLogin(err.ErrorID ? nullptr : &out, &err, id, true);
-    if (!err.ErrorID) {
-      publishContract();
-      emitNotices();
-      publishBalances();
-    }
+    const bool success = !err.ErrorID;
+    if (success) { logged = true; textIssued = captchaIssued = false; }
+    auto* receiver = spi;
+    receiver->OnRspUserLogin(success ? &out : nullptr, &err, id, true);
+    if (!success || spi != receiver) return;
+    publishContract();
+    if (spi == receiver) emitNotices();
+    if (spi == receiver) publishBalances();
   }
   void handle(CThostFtdcUserLogoutField& r, int id) {
     auto err = info(readField(r.BrokerID) == broker && readField(r.UserID) == account ?
@@ -319,10 +324,12 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
       put(row.UserID, account);
       put(row.TradingDay, day);
       put(row.InsertDate, day);
+      put(row.InsertTime, confirmationTime);
       put(row.OrderRef, readField(r.OrderRef));
       put(row.OrderSysID, std::to_string(ref));
       put(row.ExchangeID, exchange);
       put(row.InstrumentID, instrument);
+      put(row.InvestUnitID, "UNIT1");
       put(row.AccountID, account);
       put(row.CurrencyID, currency);
       put(row.ExchangeInstID, instrument);
@@ -392,27 +399,36 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     auto err = info(error);
     const typename Rows::value_type* last = nullptr;
     if (!err.ErrorID) for (const auto& row : rows) if (match(row)) last = &row;
-    if (!last) (spi->*callback)(nullptr, &err, id, true);
+    auto* receiver = spi;
+    if (!last) (receiver->*callback)(nullptr, &err, id, true);
     else for (const auto& row : rows) {
-      if (!spi || !match(row)) continue;
+      if (spi != receiver) return;
+      if (!match(row)) continue;
       auto copy = row;
-      (spi->*callback)(&copy, &err, id, &row == last);
+      auto response = err;
+      (receiver->*callback)(&copy, &response, id, &row == last);
     }
   }
   void handle(CThostFtdcQryOrderField& r, int id) {
     auto e = scope(r);
-    if (e == Error::Ok && (r.InsertTimeStart[0] || r.InsertTimeEnd[0])) e = Error::Unavailable;
+    const auto from = readField(r.InsertTimeStart), to = readField(r.InsertTimeEnd);
+    if (e == Error::Ok && (!specialTime(from) || !specialTime(to) || (!to.empty() && from > to)))
+      e = Error::InvalidOrder;
     query(orders, [&](const auto& row) {
       return matches(readField(r.ExchangeID), exchange) && matches(readField(r.InstrumentID), instrument)
-          && matches(readField(r.OrderSysID), readField(row.OrderSysID));
+          && matches(readField(r.OrderSysID), readField(row.OrderSysID))
+          && from <= readField(row.InsertTime) && (to.empty() || readField(row.InsertTime) <= to);
     }, &CThostFtdcTraderSpi::OnRspQryOrder, e, id);
   }
   void handle(CThostFtdcQryTradeField& r, int id) {
     auto e = scope(r);
-    if (e == Error::Ok && (r.TradeTimeStart[0] || r.TradeTimeEnd[0])) e = Error::Unavailable;
+    const auto from = readField(r.TradeTimeStart), to = readField(r.TradeTimeEnd);
+    if (e == Error::Ok && (!specialTime(from) || !specialTime(to) || (!to.empty() && from > to)))
+      e = Error::InvalidOrder;
     query(trades, [&](const auto& row) {
       return matches(readField(r.ExchangeID), exchange) && matches(readField(r.InstrumentID), instrument)
-          && matches(readField(r.TradeID), readField(row.TradeID));
+          && matches(readField(r.TradeID), readField(row.TradeID))
+          && from <= readField(row.TradeTime) && (to.empty() || readField(row.TradeTime) <= to);
     }, &CThostFtdcTraderSpi::OnRspQryTrade, e, id);
   }
 #include "ctp_portfolio.inc"
@@ -487,7 +503,6 @@ public:
   }
 #define REQUEST(name, type) int Req##name(CThostFtdc##type##Field* r, int id) override { return submit(r, id); }
   REQUEST(Authenticate, ReqAuthenticate)
-  REQUEST(UserLogin, ReqUserLogin)
   REQUEST(UserLogout, UserLogout)
   REQUEST(SettlementInfoConfirm, SettlementInfoConfirm)
   REQUEST(OrderInsert, InputOrder)
@@ -513,7 +528,12 @@ public:
 #endif
 #include "ctp_parked.inc"
 #include "ctp_notices.inc"
-#include "ctp_empty_queries.inc"
+#include "ctp_auth.inc"
+#include "ctp_catalog.inc"
+#include "ctp_rates.inc"
+#include "ctp_bank.inc"
+#include "ctp_derivatives.inc"
+#include "ctp_margin_models.inc"
 #undef REQUEST
 };
 } // namespace

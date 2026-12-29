@@ -157,6 +157,7 @@ struct Client final : CThostFtdcTraderSpi {
     assert(!r && statusReceived);
     CThostFtdcQryInstrumentField q{};
     std::strcpy(q.ProductID, "TEST");
+    std::strcpy(q.InstrumentID, "TEST99");
     assert(api->ReqQryInstrument(&q, 13) == 0);
     std::strcpy(q.ExchangeID, "OTHER");
     assert(api->ReqQryInstrument(&q, 14) == 0);

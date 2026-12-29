@@ -13,13 +13,16 @@
     const int held = reserved[0] + reserved[1];
     const int opened = positions[0] + positions[1];
     row.PreBalance = initialBalance;
+    row.Deposit = double(depositCents) / 100;
+    row.Withdraw = double(withdrawCents) / 100;
     row.FrozenMargin = held * marginPerLot;
     row.FrozenCommission = held * feePerLot;
     row.ExchangeMargin = row.CurrMargin = opened * marginPerLot;
     row.Commission = opened * feePerLot;
     row.PositionProfit = double(profit(0) + profit(1));
-    row.Balance = row.PreBalance + row.PositionProfit - row.Commission;
+    row.Balance = row.PreBalance + double(depositCents - withdrawCents) / 100 + row.PositionProfit - row.Commission;
     row.Available = row.Balance - row.CurrMargin - row.FrozenMargin - row.FrozenCommission;
+    row.WithdrawQuota = std::max(0.0, row.Available);
     return row;
   }
   int affordableLots() const {
@@ -30,6 +33,7 @@
     CThostFtdcInvestorPositionField row{};
     put(row.BrokerID, broker);
     put(row.InvestorID, account);
+    put(row.InvestUnitID, "UNIT1");
     put(row.InstrumentID, instrument);
     put(row.ExchangeID, exchange);
     put(row.TradingDay, day);
@@ -80,11 +84,13 @@
     }
     // Every execution opens one lot record. No synthetic aggregation or
     // inferred trade IDs. A later close implementation must allocate lots.
+    auto* receiver = spi;
     for (const auto& t : trades) {
-      if (!spi) return;
+      if (spi != receiver) return;
       CThostFtdcInvestorPositionDetailField row{};
       put(row.BrokerID, broker);
       put(row.InvestorID, account);
+      put(row.InvestUnitID, "UNIT1");
       put(row.ExchangeID, exchange);
       put(row.InstrumentID, instrument);
       put(row.TradingDay, day);
@@ -100,12 +106,37 @@
       row.LastSettlementPrice = row.SettlementPrice = DBL_MAX;
       row.PositionProfitByDate = row.PositionProfitByTrade =
           (double(mark) - row.OpenPrice) * row.Volume * (row.Direction == THOST_FTDC_D_Buy ? 1 : -1);
-      spi->OnRspQryInvestorPositionDetail(&row, &err, id, &t == &trades.back());
+      auto response = err;
+      receiver->OnRspQryInvestorPositionDetail(&row, &response, id, &t == &trades.back());
     }
   }
   void handle(CThostFtdcQryInvestorPositionCombineDetailField& r, int id) {
-    auto err = info(scope(r));
-    spi->OnRspQryInvestorPositionCombineDetail(nullptr, &err, id, true);
+    std::array<CThostFtdcInvestorPositionCombineDetailField,4> rows{};
+    int n = 0;
+    for (bool sell : {false, true}) {
+      const auto lots = combinedLots(sell);
+      if (!lots) continue;
+      for (const auto& leg : legs()) {
+        auto& row = rows[n++];
+        identify(row);
+        put(row.InvestUnitID, "UNIT1");
+        put(row.InstrumentID, readField(leg.LegInstrumentID));
+        put(row.CombInstrumentID, readField(leg.CombInstrumentID));
+        put(row.TradingDay, day);
+        put(row.OpenDate, day);
+        row.TradeGroupID = sell ? 2 : 1;
+        row.Direction = (sell != (leg.Direction == THOST_FTDC_D_Sell)) ? THOST_FTDC_D_Sell : THOST_FTDC_D_Buy;
+        row.HedgeFlag = THOST_FTDC_HF_Speculation;
+        row.LegID = leg.LegID;
+        row.LegMultiple = leg.LegMultiple;
+        row.TotalAmt = lots * leg.LegMultiple;
+        row.Margin = row.ExchMargin = row.MarginRateByMoney = row.MarginRateByVolume = DBL_MAX;
+      }
+    }
+    query(rows, [&](const auto& row) {
+      return row.TotalAmt && matches(readField(r.CombInstrumentID), spreadContract) &&
+             matches(readField(r.ExchangeID), exchange);
+    }, &CThostFtdcTraderSpi::OnRspQryInvestorPositionCombineDetail, scope(r), id);
   }
   void handle(CThostFtdcQryMaxOrderVolumeField& r, int id) {
     auto e = scope(r);

@@ -52,32 +52,55 @@
                matches(readField(r.ExchangeID), exchange) && (!r.ProductClass || r.ProductClass == row.ProductClass),
                &CThostFtdcTraderSpi::OnRspQryProduct, id);
   }
-  static CThostFtdcInstrumentField contractRow() {
-    CThostFtdcInstrumentField row{};
-    unavailable(row);
-    productTerms(row);
-    put(row.InstrumentID, instrument);
-    put(row.ExchangeInstID, instrument);
-    put(row.InstrumentName, "Offline TEST99");
-    row.IsTrading = 1;
-    row.InstLifePhase = THOST_FTDC_IP_Started;
-    row.LongMarginRatio = row.ShortMarginRatio = 0; // fixed per lot
-    return row;
+  static constexpr std::array<Text,4> symbols{instrument, "TEST98", "TEST99-C-100", "TEST-SPD"};
+  static char productClass(Text symbol) {
+    if (symbol == optionContract) return THOST_FTDC_PC_Options;
+    if (symbol == spreadContract) return THOST_FTDC_PC_Combination;
+    return THOST_FTDC_PC_Futures;
   }
-  static bool matchesInstrument(const auto& r) {
-    return contractMatches(r) && matches(readField(r.ProductID), "TEST") &&
-           matches(readField(r.ExchangeInstID), instrument);
+  static auto contracts() {
+    std::array<CThostFtdcInstrumentField,4> rows{};
+    for (std::size_t i=0; i<symbols.size(); ++i) {
+      auto& row = rows[i];
+      const auto symbol = symbols[i];
+      unavailable(row);
+      productTerms(row);
+      put(row.InstrumentID, symbol);
+      put(row.ExchangeInstID, symbol);
+      put(row.InstrumentName, symbol);
+      row.ProductClass = productClass(symbol);
+      row.IsTrading = symbol != "TEST98";
+      row.InstLifePhase = THOST_FTDC_IP_Started;
+      row.LongMarginRatio = row.ShortMarginRatio = 0;
+      if (symbol == optionContract) {
+        put(row.UnderlyingInstrID, instrument);
+        row.StrikePrice = 100;
+        row.UnderlyingMultiple = 1;
+        row.OptionsType = THOST_FTDC_CP_CallOptions;
+      }
+      if (symbol == spreadContract) row.CombinationType = THOST_FTDC_COMBT_Future;
+    }
+    return rows;
+  }
+  static bool matchesInstrument(const auto& r, const CThostFtdcInstrumentField& row) {
+    if constexpr (requires { r.ClassType; }) {
+      char type = row.ProductClass == THOST_FTDC_PC_Futures ? THOST_FTDC_INS_FUTURE :
+          row.ProductClass == THOST_FTDC_PC_Options ? THOST_FTDC_INS_OPTION : THOST_FTDC_INS_COMB;
+      if (r.ClassType && r.ClassType != THOST_FTDC_INS_ALL && r.ClassType != type) return false;
+      if (r.TradingType && r.TradingType != THOST_FTDC_TD_ALL &&
+          r.TradingType != (row.IsTrading ? THOST_FTDC_TD_TRADE : THOST_FTDC_TD_UNTRADE)) return false;
+    }
+    return matches(readField(r.ExchangeID), exchange) && matches(readField(r.ProductID), readField(row.ProductID)) &&
+           matches(readField(r.InstrumentID), readField(row.InstrumentID)) &&
+           matches(readField(r.ExchangeInstID), readField(row.ExchangeInstID));
   }
   void handle(CThostFtdcQryInstrumentField& r, int id) {
-    respondOne(contractRow(), sessionStatus(), matchesInstrument(r),
-               &CThostFtdcTraderSpi::OnRspQryInstrument, id);
+    query(contracts(), [&](const auto& row) { return matchesInstrument(r, row); },
+          &CThostFtdcTraderSpi::OnRspQryInstrument, sessionStatus(), id);
   }
   void handle(CThostFtdcQryClassifiedInstrumentField& r, int id) {
-    const bool found = matchesInstrument(r) &&
-        (!r.ClassType || r.ClassType == THOST_FTDC_INS_ALL || r.ClassType == THOST_FTDC_INS_FUTURE) &&
-        (!r.TradingType || r.TradingType == THOST_FTDC_TD_ALL || r.TradingType == THOST_FTDC_TD_TRADE);
-    respondOne(contractRow(), sessionStatus(), found,
-               &CThostFtdcTraderSpi::OnRspQryClassifiedInstrument, id);
+    query(contracts(), [&](const auto& row) { return matchesInstrument(r, row); },
+          &CThostFtdcTraderSpi::OnRspQryClassifiedInstrument, sessionStatus(), id);
   }
   void handle(CThostFtdcQryInvestorField& r, int id) {
     CThostFtdcInvestorField row{};

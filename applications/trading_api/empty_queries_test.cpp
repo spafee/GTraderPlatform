@@ -49,6 +49,13 @@ struct Client final : CThostFtdcTraderSpi {
     std::strcpy(registration.BrokerID, "9999");
     std::strcpy(registration.AccountID, "10");
     std::strcpy(contracts.BrokerID, "9999");
+    // Existing records have genuine filters. Exercise a non-matching page for each.
+    std::strcpy(warrant.InstrumentID, "OTHER");
+    std::strcpy(unit.InvestUnitID, "OTHER");
+    std::strcpy(legs.LegInstrumentID, "OTHER");
+    std::strcpy(registration.BankID, "X");
+    std::strcpy(contracts.BankID, "X");
+    std::strcpy(banks.BankID, "X");
     assert(api->ReqQryExecOrder(&exec, 3) == 0);
     assert(api->ReqQryQuote(&quote, 4) == 0);
     assert(api->ReqQryForQuote(&forQuote, 5) == 0);
@@ -76,7 +83,7 @@ struct Client final : CThostFtdcTraderSpi {
   }
   void verify(int expected, CThostFtdcRspInfoField* e, int id, bool last) {
     assert(last && e && next++ == id && id == expected);
-    const int error = id == 1 ? 9001 : id <= 15 ? 0 : id <= 18 ? 9003 : 9011;
+    const int error = id == 1 ? 9001 : (id <= 15 || id == 20) ? 0 : id <= 18 ? 9003 : 9011;
     assert(e->ErrorID == error);
     if (id == 20) done.set_value();
   }

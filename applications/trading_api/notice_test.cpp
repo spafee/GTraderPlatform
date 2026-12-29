@@ -30,6 +30,7 @@ struct Client final : CThostFtdcTraderSpi {
                       int id, bool last) override {
     assert(id == 2 && last && r && e && !e->ErrorID && responses == 1);
     logged = true;
+    e->ErrorID = -1; // A receiver can modify its copy without changing login state.
     if (detach) return;
     CThostFtdcQryNoticeField notice{};
     std::strcpy(notice.BrokerID, "9999");
