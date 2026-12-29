@@ -1,0 +1,449 @@
+#include <ThostFtdcTraderApi.h>
+#include <gtrader/offline_trader_v1.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <cmath>
+#include <cfloat>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+using namespace gtrader::client::v1;
+using Text = std::string_view;
+constexpr char day[] = "20261229";
+constexpr char instrument[] = "TEST99";
+constexpr char exchange[] = "SIM";
+constexpr char broker[] = "9999";
+constexpr char account[] = "10";
+
+template<std::size_t N> Text readField(const char (&s)[N]) {
+  return {s, static_cast<std::size_t>(std::find(s, s+N, '\0') - s)};
+}
+template<std::size_t N> void put(char (&dest)[N], Text source) {
+  const auto n = std::min(N-1, source.size());
+  std::copy_n(source.begin(), n, dest);
+  dest[n] = 0;
+}
+Id number(Text s) {
+  Id value{};
+  if (s.empty() || s.size() > 12) return 0;
+  const auto result = std::from_chars(s.data(), s.data()+s.size(), value);
+  return result.ptr == s.data()+s.size() && result.ec == std::errc{} ? value : 0;
+}
+bool matches(Text key, Text value) { return key.empty() || key == value; }
+CThostFtdcRspInfoField info(Error error) {
+  CThostFtdcRspInfoField out{};
+  if (error != Error::Ok) {
+    out.ErrorID = 9000 + int(error);
+    constexpr Text names[]{"OK", "Not logged in", "Already logged in", "Scope mismatch",
+        "Unsupported or invalid order", "Duplicate order ref", "Risk limit", "Capacity",
+        "Unknown order", "Not cancellable", "Frozen", "Unavailable in offline simulation"};
+    put(out.ErrorMsg, names[int(error)]);
+  }
+  return out;
+}
+
+class Api final : public CThostFtdcTraderApi, private TraderSpi {
+#include "ctp_methods.inc"
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::deque<std::function<void()>> jobs;
+  std::thread worker;
+  bool started{}, stop{}, finished{}, connected{}, partial{}, releaseOnExit{};
+  int joining{};
+  std::recursive_mutex callbacks;
+  CThostFtdcTraderSpi* spi{};
+  std::atomic<bool> logged{};
+  std::unique_ptr<OfflineTrader> engine;
+  Error result{};
+  Id maxRef{}, nextTrade{};
+  using NativeOrder = CThostFtdcOrderField;
+  using NativeTrade = CThostFtdcTradeField;
+  std::vector<NativeOrder> orders;
+  std::vector<NativeTrade> trades;
+  std::array<int, 2> positions{};
+  bool privateStream{true}, unsupportedResume{};
+
+  template<class T> int submit(T* input, int id) {
+    if (!input) return -1;
+    std::lock_guard lock(mutex);
+    if (!started || stop || !connected || finished) return -1;
+    if (jobs.size() >= 128) return -2;
+    // No application callback or caller-owned buffer crosses the queue.
+    T value = *input;
+    if constexpr (requires { value.Password; }) std::memset(value.Password, 0, sizeof value.Password);
+    if constexpr (requires { value.AuthCode; }) std::memset(value.AuthCode, 0, sizeof value.AuthCode);
+    jobs.emplace_back([this, value, id]() mutable { handle(value, id); });
+    changed.notify_all();
+    return 0;
+  }
+  void run() {
+    engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, 100);
+    orders.reserve(256);
+    trades.reserve(4096);
+    {
+      std::lock_guard lock(callbacks);
+      if (spi) {
+        if (connected) spi->OnFrontConnected();
+        else spi->OnFrontDisconnected(0x1001);
+      }
+    }
+    while (connected) {
+      std::unique_lock lock(mutex);
+      changed.wait(lock, [&] { return stop || !jobs.empty(); });
+      if (stop) break;
+      auto job = std::move(jobs.front());
+      jobs.pop_front();
+      lock.unlock();
+      std::lock_guard guard(callbacks);
+      if (spi) job();
+    }
+    std::unique_lock lock(mutex);
+    finished = true;
+    changed.notify_all();
+    if (releaseOnExit) {
+      changed.wait(lock, [&] { return joining == 0; });
+      worker.detach();
+      lock.unlock();
+      delete this;
+    }
+  }
+  Error dispatch(Submit s) {
+    result = Error::Unavailable;
+    if (s == Submit::Queued) engine->DispatchOne();
+    return result;
+  }
+  void OnRspUserLogin(const Session*, Error e, Id) noexcept override { result = e; }
+  void OnRspUserLogout(Error e, Id) noexcept override { result = e; }
+  void OnRspOrderInsert(const InputOrder&, Error e, Id) noexcept override { result = e; }
+  void OnRspOrderAction(Id, Error e, Id) noexcept override { result = e; }
+  void OnRspError(Error e, Id) noexcept override {
+    auto error = info(e);
+    if (spi) spi->OnRspError(&error, 0, true);
+  }
+  NativeOrder* find(Id ref) {
+    for (auto& row : orders) if (number(readField(row.OrderRef)) == ref) return &row;
+    return nullptr;
+  }
+  void OnRtnOrder(const Order& order) noexcept override {
+    auto& row = *find(order.input.order_ref);
+    row.VolumeTraded = int(order.filled);
+    row.VolumeTotal = int(order.input.lots - order.filled - order.cancelled);
+    row.OrderSubmitStatus = order.status == Status::CancelPending ?
+        THOST_FTDC_OSS_CancelSubmitted : THOST_FTDC_OSS_Accepted;
+    row.OrderStatus = order.status == Status::Cancelled ? THOST_FTDC_OST_Canceled :
+        order.status == Status::Filled ? THOST_FTDC_OST_AllTraded :
+        order.filled ? THOST_FTDC_OST_PartTradedQueueing : THOST_FTDC_OST_NoTradeQueueing;
+    auto copy = row;
+    if (spi && privateStream) spi->OnRtnOrder(&copy);
+  }
+  void OnRtnTrade(const Trade& t) noexcept override {
+    const auto& o = *find(t.order_ref);
+    NativeTrade row{};
+    put(row.TradingDay, day);
+    put(row.TradeDate, day);
+    put(row.BrokerID, broker);
+    put(row.InvestorID, account);
+    put(row.UserID, account);
+    put(row.InstrumentID, instrument);
+    put(row.ExchangeID, exchange);
+    put(row.OrderRef, readField(o.OrderRef));
+    put(row.OrderSysID, readField(o.OrderSysID));
+    put(row.TradeID, std::to_string(t.trade_id));
+    row.Direction = o.Direction;
+    row.OffsetFlag = THOST_FTDC_OF_Open;
+    row.HedgeFlag = THOST_FTDC_HF_Speculation;
+    row.Volume = int(t.lots);
+    row.Price = double(t.price_ticks);
+    positions[row.Direction == THOST_FTDC_D_Sell] += row.Volume;
+    trades.push_back(row);
+    if (spi && privateStream) spi->OnRtnTrade(&row);
+  }
+
+  template<class T> Error scope(const T& r) const {
+    if (!logged) return Error::NotLoggedIn;
+    if (readField(r.BrokerID) != broker || readField(r.InvestorID) != account)
+      return Error::WrongAccount;
+    if constexpr (requires { r.InvestUnitID; })
+      if (!readField(r.InvestUnitID).empty()) return Error::Unavailable;
+    return Error::Ok;
+  }
+  void handle(CThostFtdcReqAuthenticateField& r, int id) {
+    auto err = info(readField(r.BrokerID) == broker && readField(r.UserID) == account ?
+                    Error::Ok : Error::WrongAccount);
+    CThostFtdcRspAuthenticateField out{};
+    put(out.BrokerID, broker);
+    put(out.UserID, account);
+    put(out.AppID, readField(r.AppID));
+    spi->OnRspAuthenticate(err.ErrorID ? nullptr : &out, &err, id, true);
+  }
+  void handle(CThostFtdcReqUserLoginField& r, int id) {
+    auto err = info(unsupportedResume ? Error::Unavailable :
+        readField(r.BrokerID) == broker && readField(r.UserID) == account ?
+        dispatch(engine->ReqUserLogin(10, 1)) : Error::WrongAccount);
+    CThostFtdcRspUserLoginField out{};
+    put(out.TradingDay, day);
+    put(out.BrokerID, broker);
+    put(out.UserID, account);
+    put(out.SystemName, "GTrader Offline");
+    put(out.MaxOrderRef, std::to_string(maxRef));
+    out.FrontID = out.SessionID = 1;
+    if (!err.ErrorID) logged = true;
+    spi->OnRspUserLogin(err.ErrorID ? nullptr : &out, &err, id, true);
+  }
+  void handle(CThostFtdcUserLogoutField& r, int id) {
+    auto err = info(readField(r.BrokerID) == broker && readField(r.UserID) == account ?
+                    dispatch(engine->ReqUserLogout(1)) : Error::WrongAccount);
+    if (!err.ErrorID) logged = false;
+    spi->OnRspUserLogout(&r, &err, id, true);
+  }
+  void handle(CThostFtdcSettlementInfoConfirmField& r, int id) {
+    auto err = info(scope(r));
+    if (!err.ErrorID) put(r.ConfirmDate, day);
+    spi->OnRspSettlementInfoConfirm(&r, &err, id, true);
+  }
+  void handle(CThostFtdcInputOrderField& r, int id) {
+    const auto ref = number(readField(r.OrderRef));
+    Error e = scope(r);
+    if (e == Error::Ok && (!ref || readField(r.InstrumentID) != instrument ||
+        !matches(readField(r.ExchangeID), exchange) || !matches(readField(r.UserID), account) ||
+        !matches(readField(r.AccountID), account) ||
+        r.OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
+        (r.Direction != THOST_FTDC_D_Buy && r.Direction != THOST_FTDC_D_Sell) ||
+        readField(r.CombOffsetFlag) != "0" || readField(r.CombHedgeFlag) != "1" ||
+        r.TimeCondition != THOST_FTDC_TC_GFD || r.VolumeCondition != THOST_FTDC_VC_AV ||
+        r.ContingentCondition != THOST_FTDC_CC_Immediately ||
+        r.ForceCloseReason != THOST_FTDC_FCC_NotForceClose || r.IsAutoSuspend ||
+        r.UserForceClose || r.IsSwapOrder || r.MinVolume > 1 || r.MinVolume < 0 ||
+        r.VolumeTotalOriginal <= 0 || !std::isfinite(r.LimitPrice) ||
+        r.LimitPrice < 1 || r.LimitPrice > 1e9 || std::trunc(r.LimitPrice) != r.LimitPrice))
+      e = Error::InvalidOrder;
+    if (e == Error::Ok && find(ref)) e = Error::DuplicateRef;
+    if (e == Error::Ok && orders.size() == 256) e = Error::Capacity;
+    if (e == Error::Ok) {
+      auto& row = orders.emplace_back();
+      put(row.BrokerID, broker);
+      put(row.InvestorID, account);
+      put(row.UserID, account);
+      put(row.TradingDay, day);
+      put(row.InsertDate, day);
+      put(row.OrderRef, readField(r.OrderRef));
+      put(row.OrderSysID, std::to_string(ref));
+      put(row.ExchangeID, exchange);
+      put(row.InstrumentID, instrument);
+      put(row.CombOffsetFlag, readField(r.CombOffsetFlag));
+      put(row.CombHedgeFlag, readField(r.CombHedgeFlag));
+      row.FrontID = row.SessionID = 1;
+      row.RequestID = r.RequestID;
+      row.Direction = r.Direction;
+      row.OrderPriceType = r.OrderPriceType;
+      row.TimeCondition = r.TimeCondition;
+      row.VolumeCondition = r.VolumeCondition;
+      row.MinVolume = r.MinVolume;
+      row.ContingentCondition = r.ContingentCondition;
+      row.ForceCloseReason = r.ForceCloseReason;
+      row.LimitPrice = r.LimitPrice;
+      row.VolumeTotalOriginal = r.VolumeTotalOriginal;
+      const auto side = r.Direction == THOST_FTDC_D_Buy ? Side::Buy : Side::Sell;
+      e = dispatch(engine->ReqOrderInsert({ref, 99, side, std::int64_t(r.LimitPrice),
+                                         Id(r.VolumeTotalOriginal)}, 1));
+      if (e != Error::Ok) orders.pop_back();
+      else {
+        maxRef = std::max(maxRef, ref);
+        if (partial) engine->Fill({++nextTrade, ref, 1, std::int64_t(r.LimitPrice)});
+      }
+    }
+    if (e != Error::Ok) {
+      auto err = info(e);
+      spi->OnRspOrderInsert(&r, &err, id, true);
+    }
+  }
+  void handle(CThostFtdcInputOrderActionField& r, int id) {
+    Error e = scope(r);
+    const auto sys = readField(r.OrderSysID);
+    const auto ref = readField(r.OrderRef);
+    auto* row = find(number(sys.empty() ? ref : sys));
+    if (e == Error::Ok && (!row || r.ActionFlag != THOST_FTDC_AF_Delete ||
+        !matches(readField(r.InstrumentID), instrument) || !matches(readField(r.UserID), account) ||
+        !matches(readField(r.ExchangeID), exchange) || !matches(ref, readField(row->OrderRef)) ||
+        !matches(sys, readField(row->OrderSysID)) || (!sys.empty() && readField(r.ExchangeID) != exchange) ||
+        ((sys.empty() || r.FrontID || r.SessionID) && (r.FrontID != 1 || r.SessionID != 1))))
+      e = Error::InvalidOrder;
+    if (e == Error::Ok) {
+      const auto key = number(readField(row->OrderRef));
+      e = dispatch(engine->ReqOrderAction(key, 1));
+      if (e == Error::Ok) engine->ConfirmCancel(key, row->VolumeTotal);
+    }
+    if (e != Error::Ok) {
+      auto err = info(e);
+      spi->OnRspOrderAction(&r, &err, id, true);
+    }
+  }
+
+  template<class Rows, class Match, class Callback>
+  void query(const Rows& rows, Match match, Callback callback, Error error, int id) {
+    auto err = info(error);
+    const typename Rows::value_type* last = nullptr;
+    if (!err.ErrorID) for (const auto& row : rows) if (match(row)) last = &row;
+    if (!last) (spi->*callback)(nullptr, &err, id, true);
+    else for (const auto& row : rows) {
+      if (!spi || !match(row)) continue;
+      auto copy = row;
+      (spi->*callback)(&copy, &err, id, &row == last);
+    }
+  }
+  void handle(CThostFtdcQryOrderField& r, int id) {
+    auto e = scope(r);
+    if (e == Error::Ok && (r.InsertTimeStart[0] || r.InsertTimeEnd[0])) e = Error::Unavailable;
+    query(orders, [&](const auto& row) {
+      return matches(readField(r.ExchangeID), exchange) && matches(readField(r.InstrumentID), instrument)
+          && matches(readField(r.OrderSysID), readField(row.OrderSysID));
+    }, &CThostFtdcTraderSpi::OnRspQryOrder, e, id);
+  }
+  void handle(CThostFtdcQryTradeField& r, int id) {
+    auto e = scope(r);
+    if (e == Error::Ok && (r.TradeTimeStart[0] || r.TradeTimeEnd[0])) e = Error::Unavailable;
+    query(trades, [&](const auto& row) {
+      return matches(readField(r.ExchangeID), exchange) && matches(readField(r.InstrumentID), instrument)
+          && matches(readField(r.TradeID), readField(row.TradeID));
+    }, &CThostFtdcTraderSpi::OnRspQryTrade, e, id);
+  }
+  void handle(CThostFtdcQryInvestorPositionField& r, int id) {
+    std::array<CThostFtdcInvestorPositionField, 2> rows{};
+    for (int i = 0; i < 2; ++i) {
+      auto& row = rows[i];
+      unavailable(row);
+      put(row.BrokerID, broker);
+      put(row.InvestorID, account);
+      put(row.InstrumentID, instrument);
+      put(row.ExchangeID, exchange);
+      put(row.TradingDay, day);
+      row.PosiDirection = i ? THOST_FTDC_PD_Short : THOST_FTDC_PD_Long;
+      row.HedgeFlag = THOST_FTDC_HF_Speculation;
+      row.PositionDate = THOST_FTDC_PSD_Today;
+      row.Position = row.TodayPosition = row.OpenVolume = positions[i];
+    }
+    query(rows, [&](const auto& row) {
+      return row.Position && matches(readField(r.InstrumentID), instrument)
+          && matches(readField(r.ExchangeID), exchange);
+    }, &CThostFtdcTraderSpi::OnRspQryInvestorPosition, scope(r), id);
+  }
+  void handle(CThostFtdcQryTradingAccountField& r, int id) {
+    const auto e = scope(r);
+    auto err = info(e == Error::Ok ? Error::Unavailable : e);
+    spi->OnRspQryTradingAccount(nullptr, &err, id, true);
+  }
+  void handle(CThostFtdcQryInstrumentField& r, int id) {
+    CThostFtdcInstrumentField row{};
+    unavailable(row);
+    put(row.InstrumentID, instrument);
+    put(row.ExchangeInstID, instrument);
+    put(row.ExchangeID, exchange);
+    put(row.ProductID, "TEST");
+    row.ProductClass = THOST_FTDC_PC_Futures;
+    row.PriceTick = row.VolumeMultiple = row.IsTrading = row.MinLimitOrderVolume = 1;
+    row.MaxLimitOrderVolume = 100;
+    auto err = info(logged ? Error::Ok : Error::NotLoggedIn);
+    const bool found = !err.ErrorID && matches(readField(r.InstrumentID), instrument) &&
+        matches(readField(r.ExchangeID), exchange) && matches(readField(r.ProductID), "TEST") &&
+        matches(readField(r.ExchangeInstID), instrument);
+    spi->OnRspQryInstrument(found ? &row : nullptr, &err, id, true);
+  }
+
+public:
+  void RegisterSpi(CThostFtdcTraderSpi* receiver) override {
+    std::lock_guard lock(callbacks);
+    spi = receiver;
+  }
+  void RegisterFront(char* address) override {
+    std::lock_guard lock(mutex);
+    if (started) return;
+    const Text url = address ? address : "";
+    partial = url == "sim://partial";
+    connected = partial || url == "sim://offline";
+  }
+  void GetFrontInfo(CThostFtdcFrontInfoField* out) override {
+    if (!out) return;
+    std::lock_guard lock(mutex);
+    *out = {};
+    if (connected) put(out->FrontAddr, partial ? "sim://partial" : "sim://offline");
+  }
+  void RegisterNameServer(char*) override { RegisterFront(nullptr); }
+  void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
+  void SubscribePublicTopic(THOST_TE_RESUME_TYPE) override {}
+#ifdef GTRADER_CTP_SEQUENCE
+  void SubscribePrivateTopic(THOST_TE_RESUME_TYPE mode, int) override {
+#else
+  void SubscribePrivateTopic(THOST_TE_RESUME_TYPE mode) override {
+#endif
+    std::lock_guard lock(mutex);
+    if (!started) {
+      unsupportedResume = mode != THOST_TERT_QUICK && mode != THOST_TERT_RESTART;
+      privateStream = !unsupportedResume;
+    }
+  }
+  const char* GetTradingDay() override { return logged ? day : ""; }
+  void Init() override {
+    std::lock_guard lock(mutex);
+    if (started) return;
+    started = true;
+    worker = std::thread([this] { run(); });
+  }
+  int Join() override {
+    std::unique_lock lock(mutex);
+    if (!started || stop || worker.get_id() == std::this_thread::get_id()) return -1;
+    ++joining;
+    changed.wait(lock, [&] { return finished; });
+    --joining;
+    changed.notify_all();
+    return 0;
+  }
+  void Release() override {
+    {
+      std::unique_lock lock(mutex);
+      stop = true;
+      changed.notify_all();
+      if (worker.get_id() == std::this_thread::get_id()) {
+        spi = nullptr;
+        releaseOnExit = true;
+        return;
+      }
+      changed.wait(lock, [&] { return joining == 0; });
+    }
+    if (worker.joinable()) worker.join();
+    delete this;
+  }
+#define REQUEST(name, type) int Req##name(CThostFtdc##type##Field* r, int id) override { return submit(r, id); }
+  REQUEST(Authenticate, ReqAuthenticate)
+  REQUEST(UserLogin, ReqUserLogin)
+  REQUEST(UserLogout, UserLogout)
+  REQUEST(SettlementInfoConfirm, SettlementInfoConfirm)
+  REQUEST(OrderInsert, InputOrder)
+  REQUEST(OrderAction, InputOrderAction)
+  REQUEST(QryOrder, QryOrder)
+  REQUEST(QryTrade, QryTrade)
+  REQUEST(QryTradingAccount, QryTradingAccount)
+  REQUEST(QryInvestorPosition, QryInvestorPosition)
+  REQUEST(QryInstrument, QryInstrument)
+#undef REQUEST
+};
+} // namespace
+
+#ifdef GTRADER_CTP_PRODUCTION_FLAG
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
+#else
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*) {
+#endif
+  return new Api;
+}
+const char* CThostFtdcTraderApi::GetApiVersion() { return "GTrader Offline Trader v1"; }
