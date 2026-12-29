@@ -38,12 +38,18 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
   R::BudgetPool pool(2*s.budget());
   auto replay=src.verify(dir/"local",*local,tip,pool);
   require(bool(replay),"verify published segment");
-  replay->advance(UINT64_MAX);
+  // Source::verify has already replayed and compared the entire prefix.
+  // Size these buffers from the admitted scenario, not the receiver data.
   std::vector<R::AccountCut> accounts;
   std::vector<R::PositionCut> positions;
   std::vector<R::OrderCut> orders;
   std::vector<End::History> evidence;
   std::vector<End*> endpoints;
+  accounts.reserve(s.accounts);
+  positions.reserve(s.accounts*s.contracts);
+  orders.reserve(s.count());
+  evidence.reserve(venues.size());
+  endpoints.reserve(venues.size());
   for (auto& venue:venues) {
     endpoints.push_back(venue.get());
     evidence.push_back(venue->history().value());

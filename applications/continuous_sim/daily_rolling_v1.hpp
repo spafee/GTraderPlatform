@@ -444,6 +444,9 @@ public:
   };
   using First=std::future<Prepared>;
   std::atomic<bool> failed{};
+  // Sample only after missing a boundary. Never read the closing worker's
+  // unfinished timing counters or use this observation to grant a slot.
+  std::atomic<const char*> close_stage{"idle"};
   U first_max{},second_max{},first_wait_max{},delivery_max{},ledger_max{},close_max{};
   U overlapped{};
 
@@ -484,6 +487,7 @@ public:
     auto ticket=owner.capture_retirement(last.config.group.generation);
     require(ticket && first.valid(),"rolling retirement cut");
     auto source=owner.source(last.config.group.generation).value();
+    close_stage="queued";
     return std::async(std::launch::async,[this,&placement,day,first=std::move(first),
         last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
       placement.leave();
@@ -491,10 +495,13 @@ public:
       if (ready(first)) ++overlapped;
       // The second cut does not depend on completion of the first. Only
       // the ordered delivery below requires both fully reconciled snapshots.
+      close_stage="second_cut";
       const auto ending=calendar.closing(last.config,scenario,day);
       auto second=prepare(std::move(source),std::move(last));
+      close_stage="first_wait";
       const auto wait_start=elapsed_ns();
       std::array batch{first.get(),std::move(second)};
+      close_stage="audit";
       first_wait_max=std::max(first_wait_max,elapsed_ns()-wait_start);
       first_max=std::max(first_max,batch[0].elapsed);
       second_max=std::max(second_max,batch[1].elapsed);
@@ -505,6 +512,7 @@ public:
       std::array<std::unique_ptr<D>,2> receipts;
       const std::atomic<bool> single_lookup{true};
       for (U j=0;j<2;++j) {
+        close_stage=j ? "second_receipt" : "first_receipt";
         auto& prepared=batch[j];
         const auto dir=root/std::to_string(prepared.term);
         auto result=confirm_segment(std::move(prepared.item),scenario,dir,single_lookup);
@@ -521,6 +529,7 @@ public:
         retained.append({dir/"committed",dir/"pending",dir/marker});
         receipts[j]=std::move(result.receipt);
       }
+      close_stage="ledger";
       const auto ledger=elapsed_ns();
       delivery_max=std::max(delivery_max,ledger-submit);
       const std::array<const D*,2> items{receipts[0].get(),receipts[1].get()};
@@ -528,6 +537,7 @@ public:
       const auto end=elapsed_ns();
       ledger_max=std::max(ledger_max,end-ledger);
       close_max=std::max(close_max,end-start);
+      close_stage="ready";
       return std::move(ticket);
     });
   }
@@ -697,6 +707,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       // Consume its result once without waiting or changing any timestamp.
       service();
       if (closing.valid() || cleanup.valid() || !next.valid() || !ready(next)) {
+        const auto& stall=guard->supervisor.reason(Guard::Cause::Stalled);
+        const char* stage=closing.valid() ? history.close_stage.load() : "idle";
+        const auto windows=owner->windows();
         std::cerr<<"rolling_boundary term="<<term<<" closing="<<closing.valid()
                  <<" cleanup="<<cleanup.valid()<<" prepared="<<next.valid()
                  <<" cleanup_age_ns="<<(cleanup.valid() ? elapsed_ns()-cleanup_started : 0)
@@ -704,7 +717,15 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
                  <<" preparation_age_ns="<<(next.valid() ? elapsed_ns()-preparing_since : 0)
                  <<" pending_rows="<<after.pending_business<<" archive_backlog="<<after.backlog
                  <<" queue_peak="<<feed.backlog<<" prior_close_max_ns="<<(closing.valid() ? 0 : history.close_max)
-                 <<" standby="<<guard->supervisor.switches()<<std::endl;
+                 <<" standby="<<guard->supervisor.switches()
+                 <<" close_stage="<<stage<<" stalled_samples="<<stall.samples
+                 <<" stalled_events="<<stall.events<<" stalled_ns="<<stall.duration_ns<<std::endl;
+        for (const auto& w:windows)
+          std::cerr<<"rolling_writer segment="<<w.segment<<" published="<<w.published
+                   <<" confirmed="<<w.primary_confirmed<<" gap="<<w.primary_gap
+                   <<" failed="<<w.failed<<" verified="<<w.verified_copy
+                   <<" standby_attempt="<<w.backup_attempt
+                   <<" standby_confirmed="<<w.backup_confirmed<<" standby_failed="<<w.backup_failed<<'\n';
         require(!closing.valid() && !cleanup.valid(),"rolling segment credits exhausted");
         throw std::runtime_error("rolling successor missed barrier");
       }

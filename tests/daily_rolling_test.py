@@ -137,12 +137,31 @@ def extended_history(root):
     assert run.returncode == 1 and "rolling workload budget" in run.stderr and not small.exists(), run
 
 
+def check_boundary(stderr, term, closing):
+    boundary, = [line for line in stderr.splitlines() if line.startswith("rolling_boundary ")]
+    row = dict(pair.split("=") for pair in boundary.split()[1:])
+    assert int(row["term"]) == term and int(row["closing"]) == closing
+    assert (row["close_stage"] != "idle") == bool(closing)
+    assert int(row["stalled_samples"]) >= int(row["stalled_events"]) >= 0
+    assert int(row["stalled_ns"]) >= 0
+    # A producer may still advance between the monitor and the window scan.
+    # Verify each window's own accounting without subtracting different snapshots.
+    windows = [fields(line, "rolling_writer") for line in stderr.splitlines()
+               if line.startswith("rolling_writer ")]
+    assert len(windows) == len({w["segment"] for w in windows}) == term
+    for w in windows:
+        assert w["published"] == w["confirmed"] + w["gap"]
+        assert 0 <= w["standby_confirmed"] <= w["published"]
+        assert 0 <= w["verified"] <= w["published"]
+
+
 def missed_barrier(root):
     # The next segment is never prepared. Revoke the first window and
     # stop before the second quote batch, even with enforcement disabled.
     cmd = command(root, 2, test="hold-next", interval_us=0)
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     assert run.returncode == 1 and "rolling successor missed barrier" in run.stderr, run
+    check_boundary(run.stderr, 1, 0)
     assert "rolling_stopped completed=32 refused=0" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (root / "new").exists(), run
     assert not (root / "manifest").exists() and not list(root.glob("segments/*/committed"))
@@ -152,6 +171,7 @@ def missed_barrier(root):
     run = subprocess.run(command(busy, 2, test="hold-close", interval_us=0),
                          capture_output=True, text=True, timeout=15)
     assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    check_boundary(run.stderr, 3, 1)
     assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (busy / "new").exists(), run
     assert not (busy / "manifest").exists() and not (busy / "segments" / "3").exists()
