@@ -154,6 +154,7 @@ func (w *eventWindow) check() error {
 	})
 	seen := map[string]observation{}
 	fills := map[string]observation{}
+	var corrections []observation
 	revisions := map[string]string{}
 	orders := map[string]bool{}
 	bound := map[string]bool{}
@@ -189,7 +190,9 @@ func (w *eventWindow) check() error {
 			}
 			if r.text("kind") == "fill" {
 				identity = "fill/" + exec
-				if fills[exec] == nil {
+				if _, exists := fills[exec]; exists {
+					fills[exec] = nil // Ambiguous even if both reports name the same account.
+				} else {
 					fills[exec] = r
 					revisions[exec] = "0"
 				}
@@ -208,7 +211,7 @@ func (w *eventWindow) check() error {
 				w.Issues["更正目标或前序不符"]++
 			} else {
 				revisions[exec] = r.text("revision")
-				r["resolved_account"] = f.text("account")
+				corrections = append(corrections, r)
 			}
 		case "position":
 			if r["net_lots"] == nil {
@@ -232,6 +235,12 @@ func (w *eventWindow) check() error {
 		keep = append(keep, r)
 	}
 	w.Rows = keep
+	// A second fill may follow the correction in this same window.
+	for _, r := range corrections {
+		if f := fills[r.key("venue", "venue_session", "execution")]; f != nil {
+			r["resolved_account"] = f.text("account")
+		}
+	}
 	if last+1 < w.Cut {
 		w.Issues["尾部观测缺口"]++
 	}
@@ -379,8 +388,24 @@ func (a accounts) events(c *gin.Context) {
 	}
 	current, _, err := readRuntimeFile(dir)
 	stale := err != nil || current["partition"] != part || current["sequence"] != cut || time.Since(at) > 30*time.Second || at.After(time.Now().Add(2*time.Second)) || state != "running"
-	rows, err := tx.Query(ctx, `SELECT body FROM manager_v2_events WHERE run=$1 AND seq<$2::text::numeric AND ($3='' OR day=NULLIF($3,'')::date)
- AND ($4='' OR account=$4) AND ($5='' OR kind=$5) ORDER BY seq DESC LIMIT 51`, run, before, day, account, kind)
+	// A later window can disprove an earlier resolution. Check the whole run
+	// before filtering or paging, without changing the originally reported body.
+	rows, err := tx.Query(ctx, `
+ SELECT CASE WHEN e.kind='correction' AND target.account IS NULL
+             THEN e.body-'resolved_account' ELSE e.body END
+ FROM manager_v2_events e
+ LEFT JOIN LATERAL (
+   SELECT min(account) account FROM (
+     SELECT f.account FROM manager_v2_events f
+     WHERE e.kind='correction' AND e.account<>'' AND f.run=e.run AND f.kind='fill'
+       AND (f.body->>'venue',f.body->>'venue_session',f.body->>'execution')
+         = (e.body->>'venue',e.body->>'venue_session',e.body->>'execution')
+     LIMIT 2
+   ) fills HAVING count(*)=1
+ ) target ON target.account=e.account
+ WHERE e.run=$1 AND e.seq<$2::text::numeric AND ($3='' OR e.day=NULLIF($3,'')::date)
+   AND ($4='' OR (e.account=$4 AND (e.kind<>'correction' OR target.account IS NOT NULL)))
+   AND ($5='' OR e.kind=$5) ORDER BY e.seq DESC LIMIT 51`, run, before, day, account, kind)
 	if err != nil {
 		internal(c, err)
 		return
