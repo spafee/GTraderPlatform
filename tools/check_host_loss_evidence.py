@@ -88,6 +88,25 @@ def check_recovery(row, *, enforce, heartbeat, kill_fault='kill'):
             raise ValueError(f'inconsistent recovery evidence: {case} {key}')
 
 
+def check_observations(row):
+    """Validate the coordinator's startup and heartbeat trace for one placement."""
+    initial = 'SYNCED' if row['confirmed_prefix'] else 'UNWRITTEN'
+    tags = ['LIVE', initial, 'LIVE'] + ['PING', 'PONG'] * 3 + ['PING', 'SUSPECT']
+    events = row.get('observed_us')
+    if not isinstance(events, list) or len(events) != len(tags):
+        raise ValueError('missing heartbeat observations')
+    previous = 0
+    for event, wanted in zip(events, tags):
+        if (not isinstance(event, list) or len(event) != 2 or event[0] != wanted
+                or type(event[1]) is not int or event[1] < previous):
+            raise ValueError(f'invalid heartbeat observation: {wanted}')
+        previous = event[1]
+    # The coordinator starts the timer before PING 4 and stops it
+    # after SUSPECT. Subtracting truncated timestamps can add 1 us.
+    if events[-1][1] - events[-2][1] > row['detect_us'] + 1:
+        raise ValueError('heartbeat observation outside detection interval')
+
+
 def check_timing(row, enforce):
     case = row['case']
     first, ack = row.get('fault_to_accept_ns'), row.get('rto_ns')

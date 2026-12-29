@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from check_host_loss_evidence import EXPECTED, check_recovery, parse_evidence
+from check_host_loss_evidence import EXPECTED, check_observations, check_recovery, parse_evidence
 
 
 def verify_dual(path):
@@ -52,20 +52,7 @@ def verify(path, rounds, legacy=False):
             raise ValueError(key)
         check_recovery(row, enforce=True, heartbeat=None, kill_fault="sender_process_sigkill")
         if not legacy or "observed_us" in row:
-            initial = "SYNCED" if row["confirmed_prefix"] else "UNWRITTEN"
-            tags = ["LIVE", initial, "LIVE"] + ["PING", "PONG"] * 3 + ["PING", "SUSPECT"]
-            events = row["observed_us"]
-            previous = 0
-            if len(events) != len(tags):
-                raise ValueError(key)
-            for (tag, at), wanted in zip(events, tags):
-                if tag != wanted or type(at) is not int or at < previous:
-                    raise ValueError(key)
-                previous = at
-            # The coordinator starts the timer before PING 4 and stops it
-            # after SUSPECT. Subtracting truncated timestamps can add 1 us.
-            if events[-1][1] - events[-2][1] > row["detect_us"] + 1:
-                raise ValueError(key)
+            check_observations(row)
         if result == "ACK":
             times.append(row["fault_to_accept_ns"])
     if pending:
