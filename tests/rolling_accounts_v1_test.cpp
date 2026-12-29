@@ -664,6 +664,51 @@ void correct_history() {
   const std::array d1{Book::DayEnd{{10,2,10,200,100,3,2,1},100,1,Book::Rounding::HalfUp}};
   const std::array d2{Book::DayEnd{{11,2,11,104,100,3,2,1},100,1,Book::Rounding::HalfUp}};
   const std::array days{Book::HistoryDay{a,prices,order,d1},Book::HistoryDay{b,prices,order,d2}};
+  // A previously applied correction identity cannot be reused for a new revision.
+  {
+    auto prior=corrected(1,6,100);
+    auto snapshot=batch(1,10,{prior});
+    const std::array cuts{&snapshot};
+    const std::array history{Book::HistoryDay{cuts,prices,order,d1}};
+    Book corrected_book;
+    assert(corrected_book.settle_day(cuts,prices,order,d1));
+    auto edit=*prior.correction;
+    edit.predecessor_revision=1;
+    edit.revision=2;
+    ++edit.producer_sequence;
+    ++edit.source_event_id;
+    ++edit.source_key.event_id;
+    edit.replacement->quantity_lots=5;
+    auto unique=edit;
+    ++unique.correction_id;
+    assert(corrected_book.corrected_history(0,history,std::array{unique}));
+    assert(!corrected_book.corrected_history(0,history,std::array{edit}));
+    // The same identity is also forbidden on another execution.
+    auto mixed=batch(1,10,{prior,trade(2,Side::Buy,9,200)});
+    const std::array mixed_cuts{&mixed};
+    const std::array mixed_order{std::pair<U,U>{0,0},std::pair<U,U>{0,1}};
+    const std::array mixed_days{Book::HistoryDay{mixed_cuts,prices,mixed_order,d1}};
+    Book mixed_book;
+    assert(mixed_book.settle_day(mixed_cuts,prices,mixed_order,d1));
+    auto other=*corrected(2,5,100).correction;
+    other.correction_id=prior.correction->correction_id;
+    assert(!mixed_book.corrected_history(0,mixed_days,std::array{other}));
+    // A latest-only line at revision two cannot prove older identities.
+    assert(settlement::apply_settlement_correction_v1(prior,unique,true));
+    auto incomplete=batch(1,10,{prior});
+    const std::array incomplete_cuts{&incomplete};
+    const std::array incomplete_history{Book::HistoryDay{incomplete_cuts,prices,order,d1}};
+    Book incomplete_book;
+    assert(incomplete_book.settle_day(incomplete_cuts,prices,order,d1));
+    auto third=unique;
+    third.predecessor_revision=2;
+    third.revision=3;
+    third.correction_id+=2;
+    ++third.producer_sequence;
+    ++third.source_event_id;
+    ++third.source_key.event_id;
+    assert(!incomplete_book.corrected_history(0,incomplete_history,std::array{third}));
+  }
   Book book;
   for (const auto& d:days) assert(book.settle_day(d.cuts,d.marks,d.order,d.terms));
   assert(book.statement()->position==5);

@@ -239,6 +239,13 @@ public:
                                                   line.source_epoch,e.event_id};
           if (events.contains(source) || (line.correction && events.contains(line.correction->source_key)))
             return {};
+          if (line.correction) {
+            const auto& prior=*line.correction;
+            // A line retains only its latest correction. Earlier identities
+            // cannot be checked without replaying the complete chain.
+            if (prior.revision!=1 || corrections.contains({prior.tenant_id,prior.venue_id,
+                    prior.target.venue_session_id,prior.correction_id})) return {};
+          }
           const auto target=targets.find(source);
           if (target==targets.end()) continue;
           const U old=line.effective_lots;
