@@ -693,7 +693,8 @@ void correct_history() {
     auto other=*corrected(2,5,100).correction;
     other.correction_id=prior.correction->correction_id;
     assert(!mixed_book.corrected_history(0,mixed_days,std::array{other}));
-    // A latest-only line at revision two cannot prove older identities.
+    // A latest-only line at revision two needs the complete prior chain.
+    const auto first_edit=*prior.correction;
     assert(settlement::apply_settlement_correction_v1(prior,unique,true));
     auto incomplete=batch(1,10,{prior});
     const std::array incomplete_cuts{&incomplete};
@@ -708,6 +709,13 @@ void correct_history() {
     ++third.source_event_id;
     ++third.source_key.event_id;
     assert(!incomplete_book.corrected_history(0,incomplete_history,std::array{third}));
+    const std::array evidence{first_edit,unique};
+    assert(incomplete_book.corrected_history(0,incomplete_history,std::array{third},evidence));
+    assert(!incomplete_book.corrected_history(0,incomplete_history,std::array{third},
+                                              std::span(evidence).last(1)));
+    auto reused=third;
+    reused.correction_id=first_edit.correction_id;
+    assert(!incomplete_book.corrected_history(0,incomplete_history,std::array{reused},evidence));
   }
   Book book;
   for (const auto& d:days) assert(book.settle_day(d.cuts,d.marks,d.order,d.terms));

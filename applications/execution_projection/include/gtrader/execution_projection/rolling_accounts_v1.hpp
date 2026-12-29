@@ -198,8 +198,9 @@ public:
   };
   [[nodiscard]] std::shared_ptr<const RollingAccountsV1> corrected_history(
       U expected,std::span<const HistoryDay> days,
-      std::span<const execution::ExecutionCorrectionV2> edits) const try {
-    return corrected_stream(expected,days.size(),[days](U n){return &days[n];},edits);
+      std::span<const execution::ExecutionCorrectionV2> edits,
+      std::span<const execution::ExecutionCorrectionV2> prior={}) const try {
+    return corrected_stream(expected,days.size(),[days](U n){return &days[n];},edits,prior);
   } catch (...) { return {}; }
 
   // Load one authenticated day at a time. The provider owns all spans up to
@@ -207,7 +208,8 @@ public:
   using DayLoader=std::function<const HistoryDay*(U)>;
   [[nodiscard]] std::shared_ptr<const RollingAccountsV1> corrected_stream(
       U expected,U count,const DayLoader& load,
-      std::span<const execution::ExecutionCorrectionV2> edits) const try {
+      std::span<const execution::ExecutionCorrectionV2> edits,
+      std::span<const execution::ExecutionCorrectionV2> prior={}) const try {
     if (runtime::HotPathIoScopeV1::active() || provisional_ || expected!=revision_ ||
         revision_==UINT64_MAX || !count || !load || edits.empty() || ledgers_.empty()) return {};
     RollingAccountsV1 baseline(limit_,history_limit_);
@@ -215,12 +217,25 @@ public:
     std::map<execution::SourceEventKeyV2,std::vector<const execution::ExecutionCorrectionV2*>> targets;
     std::set<execution::SourceEventKeyV2> events;
     std::set<std::array<U,4>> corrections;
+    const auto identity=[](const execution::ExecutionCorrectionV2& e) {
+      return std::array<U,4>{e.tenant_id,e.venue_id,e.target.venue_session_id,e.correction_id};
+    };
     for (const auto& edit:edits) {
       if (!events.insert(edit.source_key).second ||
-          !corrections.insert({edit.tenant_id,edit.venue_id,edit.target.venue_session_id,
-                               edit.correction_id}).second)
+          !corrections.insert(identity(edit)).second)
         return {};
       targets[edit.target_source_key].push_back(&edit);
+    }
+    // A projected line retains only its latest correction. For a longer
+    // existing chain, the caller must supply its complete ordered evidence.
+    std::map<execution::SourceEventKeyV2,std::vector<const execution::ExecutionCorrectionV2*>> prior_targets;
+    std::set<execution::SourceEventKeyV2> prior_events;
+    std::set<std::array<U,4>> prior_ids;
+    for (const auto& edit:prior) {
+      if (events.contains(edit.source_key) || corrections.contains(identity(edit)) ||
+          !prior_events.insert(edit.source_key).second || !prior_ids.insert(identity(edit)).second)
+        return {};
+      prior_targets[edit.target_source_key].push_back(&edit);
     }
     std::set<execution::SourceEventKeyV2> consumed;
     for (U day=0;day<count;++day) {
@@ -237,15 +252,30 @@ public:
           const auto& e=f.envelope;
           const execution::SourceEventKeyV2 source{e.tenant_id,e.producer_id,e.partition_key,
                                                   line.source_epoch,e.event_id};
-          if (events.contains(source) || (line.correction && events.contains(line.correction->source_key)))
+          if (events.contains(source) || prior_events.contains(source) ||
+              (line.correction && events.contains(line.correction->source_key)))
             return {};
+          const auto evidence=prior_targets.find(source);
           if (line.correction) {
-            const auto& prior=*line.correction;
-            // A line retains only its latest correction. Earlier identities
-            // cannot be checked without replaying the complete chain.
-            if (prior.revision!=1 || corrections.contains({prior.tenant_id,prior.venue_id,
-                    prior.target.venue_session_id,prior.correction_id})) return {};
-          }
+            const auto& latest=*line.correction;
+            if (corrections.contains(identity(latest))) return {};
+            auto verified=line;
+            verified.correction.reset();
+            verified.effective_lots=f.quantity_lots;
+            verified.effective_price_ticks=f.price_ticks;
+            if (evidence==prior_targets.end()) {
+              if (latest.revision!=1 || prior_ids.contains(identity(latest)) ||
+                  prior_events.contains(latest.source_key) ||
+                  !settlement::apply_settlement_correction_v1(verified,latest,true)) return {};
+            } else {
+              for (const auto* edit:evidence->second)
+                if (!settlement::apply_settlement_correction_v1(verified,*edit,true)) return {};
+              prior_targets.erase(evidence);
+            }
+            if (!verified.correction || verified.correction->tie()!=latest.tie() ||
+                verified.effective_lots!=line.effective_lots ||
+                verified.effective_price_ticks!=line.effective_price_ticks) return {};
+          } else if (evidence!=prior_targets.end()) return {};
           const auto target=targets.find(source);
           if (target==targets.end()) continue;
           const U old=line.effective_lots;
@@ -264,7 +294,7 @@ public:
       }
       if (!next->settle_cut(inputs,d.marks,d.order,d.terms,d.protected_today,true)) return {};
     }
-    if (consumed.size()!=targets.size() || baseline.scope_!=scope_ || baseline.day_!=day_ ||
+    if (!prior_targets.empty() || consumed.size()!=targets.size() || baseline.scope_!=scope_ || baseline.day_!=day_ ||
         baseline.cash_!=cash_ || baseline.currencies_!=currencies_ ||
         baseline.ledgers_.size()!=ledgers_.size()) return {};
     for (const auto& [key,ledger]:ledgers_) {
