@@ -1,8 +1,8 @@
 #pragma once
 // Included by the offline load driver only. No clock or resource probes
 // from this diagnostic run in the ordinary --amend specialization.
-struct FixTrace {
-  U checked{},encoded{},cpu_start{},cpu_end{};
+struct ThreadTrace {
+  U cpu_start{},cpu_end{};
 #if defined(__linux__)
   rusage before{},after{};
   static U cpu() {
@@ -11,18 +11,28 @@ struct FixTrace {
     return U(t.tv_sec)*1000000000+U(t.tv_nsec);
   }
   void begin() {
-    require(!getrusage(RUSAGE_THREAD,&before),"thread resources before confirmation");
+    require(!getrusage(RUSAGE_THREAD,&before),"thread resources before probe");
     cpu_start=cpu();
   }
   void end() {
     cpu_end=cpu();
-    require(!getrusage(RUSAGE_THREAD,&after),"thread resources after confirmation");
+    require(!getrusage(RUSAGE_THREAD,&after),"thread resources after probe");
   }
 #else
   void begin() {}
   void end() {}
 #endif
+  void print() const {
+#if defined(__linux__)
+      std::cout<<" cpu_enclosing_ns="<<cpu_end-cpu_start
+               <<" voluntary="<<after.ru_nvcsw-before.ru_nvcsw
+               <<" involuntary="<<after.ru_nivcsw-before.ru_nivcsw
+               <<" minor="<<after.ru_minflt-before.ru_minflt
+               <<" major="<<after.ru_majflt-before.ru_majflt;
+#endif
+  }
 };
+struct FixTrace:ThreadTrace { U checked{},encoded{}; };
 
 // Use raw D and E from the same order. The CPU and rusage observations
 // enclose this interval; never subtract their overhead from the gate.
@@ -78,13 +88,7 @@ void confirmation_tail(std::span<const Sample> samples,U route,
       const auto& t=traces[i];
       std::cout<<" check_ns="<<t.checked-m.d<<" frame_ns="<<t.encoded-t.checked
                <<" apply_ns="<<m.ack-t.encoded;
-#if defined(__linux__)
-      std::cout<<" cpu_enclosing_ns="<<t.cpu_end-t.cpu_start
-               <<" voluntary="<<t.after.ru_nvcsw-t.before.ru_nvcsw
-               <<" involuntary="<<t.after.ru_nivcsw-t.before.ru_nivcsw
-               <<" minor="<<t.after.ru_minflt-t.before.ru_minflt
-               <<" major="<<t.after.ru_majflt-t.before.ru_majflt;
-#endif
+      t.print();
     }
     std::cout<<'\n';
   }

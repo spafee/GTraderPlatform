@@ -62,6 +62,15 @@ class Body {
   unsigned expected_{},left_{},sides_{};
   char md_{};
 public:
+  // The leading extension array is cold on W and D. Warm the duplicate
+  // bitmap and group counters used by every frame, without reading a tag.
+  void warm_encode() const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(&seen_,1);
+    __builtin_prefetch(&used_,1);
+    __builtin_prefetch(&md_,1);
+#endif
+  }
   void start(Text type) {
     used_=extensions_=expected_=left_=sides_=0;
     seen_.reset();
@@ -275,7 +284,7 @@ public:
   void warm_encode() const noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     for (std::size_t i=0;i<256;i+=64) __builtin_prefetch(bytes_.data()+i,1);
-    __builtin_prefetch(&body_,1);
+    body_.warm_encode();
     __builtin_prefetch(&pos_,1);
 #endif
   }

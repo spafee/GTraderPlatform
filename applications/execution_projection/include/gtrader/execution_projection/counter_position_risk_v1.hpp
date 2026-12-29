@@ -208,7 +208,7 @@ private:
 
 public:
   CounterPositionRiskV1(const Binding& b,Initial initial,std::size_t orders,std::size_t events,
-                        std::span<const Scope> approved={})
+                        std::span<const Scope> approved={},std::size_t prefault_orders=0)
       : binding_(b),rule_(initial.close_rule),
         strategy_index_(1+approved.size()),order_index_(orders),event_index_(events) {
     ledger_->day=b.scope.trading_day;
@@ -222,6 +222,13 @@ public:
          rule_!=CloseRule::TodayFirst)) {
       ledger_->frozen=true;
       return;
+    }
+    // Reserve alone leaves the first write to the trading thread whenever
+    // a quote is already queued and the idle warm-up is skipped. Touch only
+    // the configured prefix of this new book. Publish no reservation or ID.
+    if (prefault_orders) {
+      orders_.resize(std::min(orders,prefault_orders));
+      orders_.clear();
     }
     strategies_.push_back(b.scope);
     if (!strategy_index_.insert(strategy_key(b.scope),0)) ledger_->frozen=true;
