@@ -132,6 +132,16 @@ func (r clockRun) stepIn(state string) string {
 	return ""
 }
 
+// Roll and settlement can progress independently. Their shared status text
+// must not lose an unresolved step's warning when the other one succeeds.
+func (r *clockRun) progress(step, state string) {
+	r.Steps[step] = state
+	r.Deferred = ""
+	if r.stepIn("frozen") == "" {
+		r.Detail = ""
+	}
+}
+
 func lockedRun(ctx context.Context, tx pgx.Tx, id string) (r clockRun, err error) {
 	var market string
 	err = tx.QueryRow(ctx, "SELECT market FROM manager_market_runs WHERE id=$1::text::bigint", id).Scan(&market)
@@ -213,6 +223,7 @@ func operateRun(ctx context.Context, tx pgx.Tx, user string, id string, in runOp
 			}
 		}
 		r.Detail = "只查原回执，不重发"
+		r.Deferred = ""
 	case "approve":
 		if user == r.Proposer || user == r.Settler {
 			return rollIssue{403, "申请人或结算执行人不能复核本批次"}
@@ -229,8 +240,7 @@ func operateRun(ctx context.Context, tx pgx.Tx, user string, id string, in runOp
 		if r.mode(step) != "manual" || r.Steps[step] != "waiting" || !r.ready(step) {
 			return rollIssue{409, "请核对前置步骤、上场复核及执行模式"}
 		}
-		r.Steps[step] = "queued"
-		r.Detail = ""
+		r.progress(step, "queued")
 		r.Actors[step] = user
 	}
 	if err = r.save(ctx, tx); err != nil {

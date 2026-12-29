@@ -173,8 +173,63 @@ func TestMarketIntentRecovery(t *testing.T) {
 	}
 	run = next
 	action(&a, "roll", 200)
+	switched := lose("roll")
+	reason := latest().Detail
+	action(&a, "roll", 409)
+	action(&a, "settle", 200)
+	if reason == "" || latest().Detail != reason {
+		t.Fatal("unresolved roll lost its reason while queuing settlement")
+	}
+	// A preflight failure is independent of the unknown rollover result.
+	setZone := func(zone string) {
+		t.Helper()
+		if _, err := db.Exec(ctx, "UPDATE manager_ops_exchange SET timezone=$1 WHERE code=$2", zone, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setZone("UTC")
 	tick()
+	waiting := latest()
+	if waiting.Steps["settle"] != "waiting" || waiting.Steps["roll"] != "frozen" || waiting.Detail != reason ||
+		waiting.Deferred != "日历或市场时区已变化" {
+		t.Fatal("deferred settlement displaced the rollover warning", waiting.Steps, waiting.Detail)
+	}
+	// Repeat the same preflight as a scheduled worker would. No duplicate
+	// audit or execution intent is allowed while the calendar is invalid.
+	if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		cmd, err := claimStep(ctx, tx, waiting, "settle")
+		if cmd.id != "" {
+			t.Error("dispatched despite timezone mismatch")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM manager_audit WHERE target=$1
+		AND action='暂缓分市场调度 settle' AND reason='日历或市场时区已变化'`, run.target()).Scan(&n); err != nil || n != 1 {
+		t.Fatal("missing settlement deferral audit", n, err)
+	}
+	setZone(run.Zone)
+	action(&a, "settle", 200)
 	tick()
+	newer := latest()
+	if newer.Steps["roll"] != "frozen" || newer.Steps["settle"] != "done" ||
+		newer.Detail != reason || newer.Deferred != "" || !newer.OwnerAt.After(switched.At) {
+		t.Fatal("settlement must leave the earlier roll frozen with its reason", newer)
+	}
+	action(&a, "resolve", 200)
+	tick()
+	recovered := latest()
+	if recovered.Steps["roll"] != "done" || recovered.Detail != "" || !recovered.At["roll"].Equal(switched.At) ||
+		!recovered.OwnerAt.Equal(newer.OwnerAt) || recovered.Fills != newer.Fills || recovered.Available != newer.Available ||
+		recovered.ActiveVersion != newer.ActiveVersion || recovered.ActiveDay != newer.ActiveDay {
+		t.Fatal("late roll receipt rewound the newer settlement", recovered)
+	}
+	var matched int
+	if err := db.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE nonce=$2::text::uuid AND response IS NOT NULL)
+		FROM manager_market_intents WHERE run=$1::text::bigint AND step='roll'`, run.ID, switched.Nonce).Scan(&n, &matched); err != nil || n != 1 || matched != 1 {
+		t.Fatal("expected the original roll receipt", n, matched, err)
+	}
 	if r = scheduleRead(&a, m).Runs[0]; r.Day != "2026-12-25" || r.ActiveDay != "2026-12-28" {
 		t.Fatal("suspension skipped", r)
 	}
