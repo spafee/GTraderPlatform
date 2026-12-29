@@ -62,7 +62,9 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 		if json.Unmarshal(raw, &r) != nil || r.Key != q.Key {
 			return r, errors.New("unconfirmed receipt")
 		}
-		return r, nil
+		// A lookup can observe the rename before the writer finishes its
+		// directory sync. Confirm the entry before reporting it as saved.
+		return r, syncDir(dir)
 	}
 	// A durable claim precedes any pipe write. A missing receipt is never a
 	// license to repeat the command, even following a manager or bridge crash.
@@ -100,7 +102,7 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 	if err != nil {
 		return r, err
 	}
-	f := strings.Fields(reply)
+	f := strings.Fields(reply.line)
 	if (len(f) != 9 && len(f) != 10) || f[1] != q.Action || f[2] != q.Market || f[3] != compact(q.Day) || f[4] != q.Version ||
 		(f[0] != "ok" && f[0] != "error") || (f[0] == "ok") != (f[8] == "applied") {
 		return r, errors.New("invalid offline response")
@@ -109,7 +111,7 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 	if err != nil {
 		return r, err
 	}
-	r = marketwire.Receipt{Key: q.Key, ActiveDay: active.Format(time.DateOnly), Fills: f[6], Generation: f[7], Code: f[8], At: time.Now().UTC()}
+	r = marketwire.Receipt{Key: q.Key, ActiveDay: active.Format(time.DateOnly), Fills: f[6], Generation: f[7], Code: f[8], At: reply.at}
 	decode := r.DecodeControl
 	if q.Action == "revise" {
 		decode = r.DecodeRevision
@@ -212,7 +214,7 @@ func (b *bridge) start(p *process, q marketwire.Request) error {
 		return e
 	}
 	p.input = in
-	p.pending = make(map[string]chan string)
+	p.pending = make(map[string]chan pipeReply)
 
 	go func() {
 		p.receive(out)

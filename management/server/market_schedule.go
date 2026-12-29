@@ -61,6 +61,7 @@ type clockRun struct {
 	Settler      string               `json:"settler"`
 	Reviewer     string               `json:"reviewer"`
 	Detail       string               `json:"detail"`
+	Deferred     string               `json:"deferred,omitempty"`
 	Evidence     string               `json:"evidence"`
 	Fills        string               `json:"fills"`
 	Generation   string               `json:"generation"`

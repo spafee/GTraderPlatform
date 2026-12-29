@@ -136,6 +136,7 @@ func (r clockRun) stepIn(state string) string {
 // must not lose an unresolved step's warning when the other one succeeds.
 func (r *clockRun) progress(step, state string) {
 	r.Steps[step] = state
+	r.Deferred = ""
 	if r.stepIn("frozen") == "" {
 		r.Detail = ""
 	}
@@ -222,6 +223,7 @@ func operateRun(ctx context.Context, tx pgx.Tx, user string, id string, in runOp
 			}
 		}
 		r.Detail = "只查原回执，不重发"
+		r.Deferred = ""
 	case "approve":
 		if user == r.Proposer || user == r.Settler {
 			return rollIssue{403, "申请人或结算执行人不能复核本批次"}

@@ -297,14 +297,20 @@ func claimStep(ctx context.Context, tx pgx.Tx, r clockRun, step string) (cmd mar
 			if !errors.As(e, &issue) {
 				return cmd, e
 			}
+			// Repeated preflight failures use a separate slot when the
+			// other lane has an unresolved receipt, even for the same reason.
+			detail := &r.Detail
+			if r.stepIn("frozen") != "" {
+				detail = &r.Deferred
+			}
 			if r.Steps[step] == "queued" {
 				r.Steps[step] = "waiting"
 				delete(r.Actors, step)
-			} else if r.Detail == issue.reason {
+			} else if *detail == issue.reason {
 				return cmd, nil
 			}
-			r.Detail = issue.reason
-			return cmd, r.update(ctx, tx, user, reason, r.Detail, before)
+			*detail = issue.reason
+			return cmd, r.update(ctx, tx, user, reason, issue.reason, before)
 		}
 		if e = r.validateDispatch(ctx, tx, step, user); e != nil {
 			return deferStep(e, "暂缓分市场调度 "+step)

@@ -180,10 +180,41 @@ func TestMarketIntentRecovery(t *testing.T) {
 	if reason == "" || latest().Detail != reason {
 		t.Fatal("unresolved roll lost its reason while queuing settlement")
 	}
+	// A preflight failure is independent of the unknown rollover result.
+	setZone := func(zone string) {
+		t.Helper()
+		if _, err := db.Exec(ctx, "UPDATE manager_ops_exchange SET timezone=$1 WHERE code=$2", zone, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setZone("UTC")
+	tick()
+	waiting := latest()
+	if waiting.Steps["settle"] != "waiting" || waiting.Steps["roll"] != "frozen" || waiting.Detail != reason ||
+		waiting.Deferred != "日历或市场时区已变化" {
+		t.Fatal("deferred settlement displaced the rollover warning", waiting.Steps, waiting.Detail)
+	}
+	// Repeat the same preflight as a scheduled worker would. No duplicate
+	// audit or execution intent is allowed while the calendar is invalid.
+	if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		cmd, err := claimStep(ctx, tx, waiting, "settle")
+		if cmd.id != "" {
+			t.Error("dispatched despite timezone mismatch")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM manager_audit WHERE target=$1
+		AND action='暂缓分市场调度 settle' AND reason='日历或市场时区已变化'`, run.target()).Scan(&n); err != nil || n != 1 {
+		t.Fatal("missing settlement deferral audit", n, err)
+	}
+	setZone(run.Zone)
+	action(&a, "settle", 200)
 	tick()
 	newer := latest()
 	if newer.Steps["roll"] != "frozen" || newer.Steps["settle"] != "done" ||
-		newer.Detail != reason || !newer.OwnerAt.After(switched.At) {
+		newer.Detail != reason || newer.Deferred != "" || !newer.OwnerAt.After(switched.At) {
 		t.Fatal("settlement must leave the earlier roll frozen with its reason", newer)
 	}
 	action(&a, "resolve", 200)
