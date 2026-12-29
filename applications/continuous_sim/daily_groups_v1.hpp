@@ -90,14 +90,13 @@ struct GroupQuery {
     d.next_term();
     // Other groups can take time to finish. Verify the whole pinned cut
     // again before applying any delayed fill, including same-size changes.
-    auto pins=d.retained();
-    for (const auto& [path,file]:pins) {
-      if (runtime::verified_file_cut_v1(path,{{},{{file.device,file.inode,file.file_size}}})!=file) {
+    for (const auto& pin:d.pins) {
+      if (!pin.current()) {
         d.w.close();
         return;
       }
     }
-    Guard guard(owner,d.dir,d.options,std::move(pins));
+    Guard guard(owner,d.dir,d.options,d.pins);
     Controller::FenceOnError revoke_before_join{d};
     guard.check(true);
     for (const auto& item:d.pending) {

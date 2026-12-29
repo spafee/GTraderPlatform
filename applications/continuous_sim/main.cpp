@@ -143,6 +143,7 @@ int main(int argc,char** argv) try {
     require(daily.losses && (fault=="stall" || fault=="partial" || fault=="writer" ||
             (daily.losses>=2 && fault=="resume-stall") ||
             (daily.checkpoint && fault=="checkpoint") ||
+            (daily.kill_after && daily.losses>=2 && fault=="lost-prior") ||
             (daily.kill_after && (fault=="gap" || fault=="replace-writer" || fault=="missing-identity"))),"offline fault selection");
     return daily_app::execute(argv[2],config,daily,config.memory(),fault);
   }

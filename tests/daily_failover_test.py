@@ -1,5 +1,6 @@
 """Real owner loss, IPC deadlines and exact continuation of outstanding orders."""
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -39,7 +40,7 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
         options.update(owner_losses=0, checkpoint=0, carry=0)
     config.write_text("".join(f"{k}={v}\n" for k, v in options.items()))
     inject = fault in ("gap", "partial", "stall", "resume-stall", "writer", "checkpoint",
-                       "replace-writer", "missing-identity")
+                       "replace-writer", "missing-identity", "lost-prior")
     args = [sys.argv[1], "--test-daily-loss" if inject else "--run", root, config]
     if inject:
         args.append(fault)
@@ -68,6 +69,10 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
             assert original.read_bytes() == replaced.read_bytes()
             assert not (original.parent / "new").exists()
             assert not (original.parent / "manifest").exists()
+        elif fault == "lost-prior":
+            assert result.stdout.count("daily_ready ") == 2
+            assert "lost predecessor evidence" in result.stderr
+            assert (root / "cut-3/withdrawn").is_file() and not (root / "cut-3/manifest").exists()
         elif fault == "missing-identity":
             assert "missing writer identity" in result.stderr
             assert (root / "cut-2/new").stat().st_size and not (root / "cut-3/manifest").exists()
@@ -87,6 +92,13 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
                 assert ready["working"] >= 8
                 if mutate == "settlement":
                     (root / "settlement").mkdir()
+                elif mutate == "restamp":
+                    # The sealed proof is immutable, even if its bytes still agree.
+                    # Do not learn new metadata when the next owner is created.
+                    target = root / "cut-3/copy"
+                    before = target.stat()
+                    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+                    assert target.stat().st_mtime_ns != before.st_mtime_ns
                 elif mutate:
                     target = root / ("cut-2/new" if mutate == "writer" else "cut-3/" + mutate)
                     assert target.is_file() and target.stat().st_size
@@ -122,8 +134,8 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
         return summary
 
 
-def remove_live_copy(base, writer=False):
-    root = base / ("lost-writer" if writer else "lost-replica")
+def lose_live_evidence(base, name, rewrite=False):
+    root = base / (("rewrite-" if rewrite else "lost-") + name)
     config = base / "lost-replica.cfg"
     settings = dict(accounts=2, strategies=2, contracts=2, rounds=100, depth=2, slots=3,
                     segments=1, mixed=1, day=20241128, interval_us=1000, daily=1,
@@ -141,13 +153,27 @@ def remove_live_copy(base, writer=False):
         while not (root / "cut-3/early").exists():
             assert time.monotonic() < until and p.poll() is None
             time.sleep(.005)
-        target = root / ("cut-2/new" if writer else "cut-2/copy")
-        target.rename(root / "detached")
-        if writer:
-            # Identical bytes on another inode do not replace the writer.
-            target.write_bytes((root / "detached").read_bytes())
+        target = root / "cut-2" / name
+        if rewrite:
+            # Keep the inode, length and mtime. The affected generation
+            # must stop before it can publish a new recovery manifest.
+            before = target.stat()
+            with target.open("r+b") as f:
+                first = f.read(1)
+                f.seek(0)
+                f.write(bytes([first[0] ^ 1]))
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = target.stat()
+            assert after.st_ino == before.st_ino and after.st_size == before.st_size
+            assert after.st_mtime_ns == before.st_mtime_ns
+        else:
+            target.rename(root / "detached")
+            if name == "new":
+                # Identical bytes on another inode do not replace the writer.
+                target.write_bytes((root / "detached").read_bytes())
         out, err = p.communicate(timeout=15)
         assert p.returncode == 1 and "daily supervisor blocked" in err and not out, (out, err)
+        assert not (root / "cut-3/manifest").exists()
         assert not (root / "continuation").exists()
 
 
@@ -157,15 +183,18 @@ with tempfile.TemporaryDirectory() as work:
         proof = run(base, "capacity", kill=200000, big=True)
         assert proof["checkpoints"] == 2 and proof["prefix_rows"] and proof["delta_rows"]
     else:
-        remove_live_copy(base)
-        remove_live_copy(base, True)
+        for name in ("copy", "origin", "manifest"):
+            lose_live_evidence(base, name, rewrite=True)
+        lose_live_evidence(base, "copy")
+        lose_live_evidence(base, "new")
         for fault in ("stall", "partial", "resume-stall", "disk", "local-disk", "writer", "checkpoint", "gap"):
             run(base, fault, kill=75 if fault == "gap" else 0, fault=fault)
-        for file in ("writer", "copy", "origin", "early", "manifest"):
+        for file in ("writer", "copy", "origin", "early", "manifest", "restamp"):
             run(base, "bad-" + file, kill=75, mutate=file)
         run(base, "replace-primary", kill=75, fault="replace-writer", primary=True)
         run(base, "replace-new", kill=75, fault="replace-writer")
         run(base, "missing-identity", kill=75, fault="missing-identity")
+        run(base, "lost-prior", kill=75, fault="lost-prior")
         for slots in (2, 3):
             run(base, f"settlement-{slots}", slots=slots, mutate="settlement")
         assert run(base, "before", kill=55)["prefix_rows"] == 0

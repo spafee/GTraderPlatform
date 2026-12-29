@@ -50,6 +50,7 @@ struct Controller {
   U term=1,begin=0,count=0,barrier=100,peak=0,elapsed=0;
   std::string text;
   runtime::VerifiedFileCutV1 pin{};
+  Guard::Files pins;
   U post_peak{},read_before{},read_bytes{},warm_ns{},t1{},t7{},recovered{},peak_working{};
   S::DailyTimings times{};
   U early_fenced{},lost_at{},fenced_at{},ready_at{},detected_at{},checkpoint_count{},crashes{},late{},carried{};
@@ -262,15 +263,14 @@ struct Controller {
     require(folder>=0 && !::fsync(folder) && !::close(folder),"sync directory");
     pin=runtime::verified_file_cut_v1(path).value();
     require(bool(resources.retain(path,pin)),"manifest retention");
-  }
-  Guard::Files retained() const {
-    if (!pin.length) return {};
-    Guard::Files pins{{dir/"manifest",pin},{dir/"copy",local.file},{dir/"origin",origin.file}};
+    // Bind at publication, before any resume request. Re-capturing these
+    // stamps when the replacement starts could bless an intervening edit.
+    pins={{path,pin},{dir/"copy",local.file},{dir/"origin",origin.file}};
     if (writer_pin) pins.emplace_back(writer_path,*writer_pin);
     if (prefix.file.length) pins.emplace_back(prefix_path,prefix.file);
-    return pins;
   }
   bool current() const {
+    for (const auto& file:pins) if (!file.intact()) return false;
     const auto path=dir/"manifest";
     auto audit=[&] {return !writer_pin || runtime::verified_file_cut_v1(writer_path)==writer_pin;};
     std::future<bool> writer;
@@ -403,7 +403,7 @@ struct Controller {
     const auto writer=count ? dir/"new" : root/"primary";
     const auto io=flight.writer(fault!="missing-identity");
     auto owner=!count ? start(io) : recover(nullptr,true,io);
-    Guard guard(*owner,output,options,retained(),[&] {return flight.intact(writer);});
+    Guard guard(*owner,output,options,pins,[&] {return flight.intact(writer);});
     guard.check(true);
     dir=output;
     const auto source=owner->source(c.group.generation).value();
@@ -642,6 +642,11 @@ struct Controller {
           prefix={};
         }
       } else receive();
+      if (fault=="lost-prior" && crashes && !pins.empty())
+        std::filesystem::rename(pins.front().path,output/"withdrawn");
+      // The child can die between audit ticks. Check the predecessor once
+      // more after revocation and before replacing its recovery manifest.
+      for (const auto& file:pins) require(file.current(),"lost predecessor evidence");
       publish();
       ready_at=elapsed_ns();
     } catch (...) {
@@ -665,7 +670,7 @@ struct Controller {
   void trade(S& owner,U from,U to,Guard* existing=nullptr) {
     std::optional<Guard> watch;
     FenceOnError revoke{*this};
-    if (!existing) existing=&watch.emplace(owner,root,options,retained());
+    if (!existing) existing=&watch.emplace(owner,root,options,pins);
     existing->check(true);
     std::deque<U> arrivals;
     const auto started=Clock::now();
@@ -861,7 +866,7 @@ struct Controller {
         require(current(),"stale restart");
       }
     }
-    Guard guard(*owner,root,options,retained());
+    Guard guard(*owner,root,options,pins);
     trade(*owner,begin,s.count(),&guard);
     verify(*owner,1);
     seal(*owner,root/"continuation",s.segments>1,&guard);

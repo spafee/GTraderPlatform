@@ -305,30 +305,18 @@ struct Expected {
 // entry is visible to the supervisor after the release store, even while
 // the next segment is being recorded. The owner never scans this list.
 class Retained {
-  using Metadata=std::array<U,8>;
   struct Entry { Path path; Metadata expected; };
   std::vector<Entry> entries;
   std::atomic<U> published{};
   std::mutex append_mutex; // cold publishers only, never the owner or supervisor
   std::atomic<bool> lost{};
   U cursor{}; // one supervisor at a time
-  static std::optional<Metadata> metadata(const Path& path) {
-    struct stat st{};
-    if (::lstat(path.c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0) return {};
-#ifdef __APPLE__
-    const auto changed=st.st_ctimespec,modified=st.st_mtimespec;
-#else
-    const auto changed=st.st_ctim,modified=st.st_mtim;
-#endif
-    return Metadata{U(st.st_dev),U(st.st_ino),U(st.st_size),U(st.st_nlink),
-                    U(changed.tv_sec),U(changed.tv_nsec),U(modified.tv_sec),U(modified.tv_nsec)};
-  }
 public:
   explicit Retained(U segments):entries(1+7*segments) {}
   void append(std::initializer_list<Path> files) {
     std::lock_guard lock(append_mutex);
     U n=published.load();
-    for (const auto& path:files) entries.at(n++)={path,metadata(path).value()};
+    for (const auto& path:files) entries.at(n++)={path,sealed_metadata(path).value()};
     published.store(n,std::memory_order_release);
   }
   // At most 64 lstat calls per tick. No payload read on a live session.
@@ -340,7 +328,7 @@ public:
     for (U left=full?n:std::min<U>(n,64);left;--left) {
       const auto& e=entries[cursor];
       cursor=(cursor+1)%n;
-      if (metadata(e.path)!=e.expected) { lost=true;return false; }
+      if (sealed_metadata(e.path)!=e.expected) { lost=true;return false; }
     }
     return true;
   }
@@ -586,7 +574,7 @@ public:
     Controller::FenceOnError revoke{d};
     require(restored && d.w.channels.size()==s.routes() && previous.expired() &&
             restored->settled().accounts()==baseline.accounts(),"rolling recovery");
-    Guard guard(*restored,d.root,d.options,{},[this] {return retained.audit();});
+    Guard guard(*restored,d.root,d.options,d.pins,[this] {return retained.audit();});
     Controller::FenceOnError revoke_before_join{d};
     guard.check(true);
     for (const auto& row:cumulative) {
@@ -758,7 +746,6 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   guard->check(true);
   require(d.local.cut.attempted==owner->published(d.c.group.generation) &&
           d.origin.cut.attempted==d.local.cut.attempted,"rolling tail");
-  d.publish();
   const auto baseline=owner->settled();
   archive_backlog=std::max(archive_backlog,guard->supervisor.reason(Guard::Cause::Backlog).peak);
   const auto switches=guard->supervisor.switches();
@@ -766,6 +753,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   owner.reset();
   d.writer_path=d.root/("generation-"+std::to_string(d.c.group.generation));
   d.writer_pin=check_writer(d.writer_path,d.root/"origin");
+  d.publish();
   const auto start=elapsed_ns();
   history.recover(d,expected,baseline);
   const auto recovery=elapsed_ns()-start;

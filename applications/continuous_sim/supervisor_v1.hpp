@@ -309,6 +309,9 @@ public:
     { std::lock_guard lock(mutex_);tickets_.swap(tickets); }
     heartbeat_=t;
     *blocked_=missing_ || pressure_ || stale(checked_) || stale(t);
+    // The worker may latch a loss between our load and store. The sole
+    // owner cannot submit again until this poll has returned.
+    if (missing_) *blocked_=true;
     return true;
   }
 };

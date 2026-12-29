@@ -74,20 +74,46 @@ struct OwnerProcess {
   }
 };
 
+// The immutable handoff and retired days use the same cold file checks.
+// Reading timestamps never replaces the full proof required for restart.
+using Metadata=std::array<U,8>;
+std::optional<Metadata> sealed_metadata(const Path& path) {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  struct stat st{};
+  if (::lstat(path.c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0) return {};
+#ifdef __APPLE__
+  const auto changed=st.st_ctimespec,modified=st.st_mtimespec;
+#else
+  const auto changed=st.st_ctim,modified=st.st_mtim;
+#endif
+  return Metadata{U(st.st_dev),U(st.st_ino),U(st.st_size),U(st.st_nlink),
+                  U(changed.tv_sec),U(changed.tv_nsec),U(modified.tv_sec),U(modified.tv_nsec)};
+}
+
 struct Guard {
   SupervisorV1 supervisor;
   using Cause=SupervisorV1::Cause;
-  using Files=std::vector<std::pair<Path,runtime::VerifiedFileCutV1>>;
+  struct Pin {
+    Path path;
+    runtime::VerifiedFileCutV1 file;
+    Metadata stamp;
+    Pin(Path name,runtime::VerifiedFileCutV1 cut)
+        :path(std::move(name)),file(cut),stamp(sealed_metadata(path).value()) {
+      require(stamp[0]==file.device && stamp[1]==file.inode && stamp[2]==file.file_size,
+              "changed handoff file");
+    }
+    bool intact() const { return sealed_metadata(path)==stamp; }
+    bool current() const {
+      const std::array identity{file.device,file.inode,file.file_size};
+      return intact() && runtime::verified_file_cut_v1(path,{{},identity})==file && intact();
+    }
+  };
+  using Files=std::vector<Pin>;
   Guard(S& owner,const Path& dir,const DailyOptions& policy,Files files={},
         std::function<bool()> history={})
       :supervisor(owner,dir,{10,policy.silence_ms,200,2,policy.min_disk,
           [pins=std::move(files),history=std::move(history)] {
-            for (const auto& [path,file]:pins) {
-              struct stat st{};
-              if (::lstat(path.c_str(),&st) || !S_ISREG(st.st_mode) ||
-                  U(st.st_dev)!=file.device || U(st.st_ino)!=file.inode ||
-                  st.st_size<0 || U(st.st_size)!=file.file_size) return false;
-            }
+            for (const auto& pin:pins) if (!pin.intact()) return false;
             return !history || history();
           },1000}) {}
   void check(bool force=false) {
