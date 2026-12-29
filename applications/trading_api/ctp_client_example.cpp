@@ -151,12 +151,13 @@ struct Client final : CThostFtdcTraderSpi {
   }
   void OnRspQryInvestorPosition(CThostFtdcInvestorPositionField* r, CThostFtdcRspInfoField* e,
                                 int id, bool last) override {
-    assert(last && id == 8 && !e->ErrorID && r && r->Position == 1 && r->PositionProfit == DBL_MAX && r->PosiDirection == THOST_FTDC_PD_Long);
+    assert(last && id == 8 && !e->ErrorID && r && r->Position == 1 && r->PositionProfit == 0 && r->PosiDirection == THOST_FTDC_PD_Long);
     ++queries;
   }
   void OnRspQryTradingAccount(CThostFtdcTradingAccountField* r, CThostFtdcRspInfoField* e,
                               int id, bool last) override {
-    assert(id == 9 && last && !r && e->ErrorID);
+    assert(id == 9 && last && r && !e->ErrorID);
+    assert(r->Available == 996997 && r->FrozenMargin == 2000 && r->CurrMargin == 1000);
     ++queries;
   }
 };

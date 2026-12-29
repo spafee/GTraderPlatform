@@ -8,6 +8,7 @@ enum class Delivery { Applied, Replay, Busy, WrongThread, Frozen };
 
 // Only the simulator host supplies venue evidence. Give clients TraderApi&.
 struct OfflineTrader : TraderApi {
+  virtual Id RemainingOpenLots() const = 0;
   virtual Delivery Fill(Trade trade) = 0;
   virtual Delivery ConfirmCancel(Id order_ref, Id cancelled_lots) = 0;
 };

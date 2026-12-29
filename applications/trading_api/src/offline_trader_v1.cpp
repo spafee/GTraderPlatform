@@ -1,6 +1,7 @@
 #include "internal/offline_trader_v1.hpp"
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <stdexcept>
@@ -32,6 +33,7 @@ struct Guard {
 class OfflineTraderImpl final : public OfflineTrader {
   TraderSpi& spi;
   const Session scope;
+  const Id maxReserved;
   const std::thread::id owner = std::this_thread::get_id();
   sim::PreallocatedRiskOmsV1 oms{1, 2*orders, orders, orders, orders, 1, fills, 1};
   std::array<Request, 128> queue{};
@@ -151,7 +153,7 @@ class OfflineTraderImpl final : public OfflineTrader {
   }
 
 public:
-  OfflineTraderImpl(TraderSpi& sink, Session s, Id limit) : spi(sink), scope(s) {
+  OfflineTraderImpl(TraderSpi& sink, Session s, Id limit) : spi(sink), scope(s), maxReserved(limit) {
     const auto day = s.trading_day;
     const std::chrono::year_month_day date{std::chrono::year(int(day/10000)),
         std::chrono::month(day/100%100), std::chrono::day(day%100)};
@@ -171,6 +173,12 @@ public:
     oms.causal_transition_frozen_ = true;
   }
 
+  Id RemainingOpenLots() const override {
+    if (owner != std::this_thread::get_id() || !logged || frozen || book.size() == orders) return 0;
+    const auto reserved = oms.reserved_lots({1, scope.account, scope.instrument});
+    if (!reserved || *reserved > maxReserved) return 0;
+    return std::min(budget, maxReserved - *reserved);
+  }
   Submit ReqUserLogin(Id account, Id id) override { return enqueue({Kind::Login, id, account}); }
   Submit ReqUserLogout(Id id) override { return enqueue({Kind::Logout, id}); }
   Submit ReqOrderInsert(InputOrder in, Id id) override { return enqueue({Kind::Insert, id, 0, in}); }

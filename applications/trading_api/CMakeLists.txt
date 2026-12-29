@@ -21,9 +21,11 @@ if(EXISTS "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h")
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   set(methods "${CMAKE_CURRENT_BINARY_DIR}/ctp_methods.inc")
   add_custom_command(OUTPUT "${methods}"
+    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/ctp_negative.inc" "${CMAKE_CURRENT_BINARY_DIR}/ctp_interfaces.md"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/ctp_methods.py"
       "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h" "${methods}"
-    DEPENDS ctp_methods.py "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h"
+    DEPENDS ctp_methods.py src/ctp_trader.cpp src/ctp_parked.inc src/ctp_reference.inc
+      "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h"
       "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcUserApiStruct.h"
     VERBATIM)
   set_target_properties(gtrader_offline_trader_core gtrader_memory_execution_sim
@@ -31,6 +33,7 @@ if(EXISTS "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h")
   add_library(thosttraderapi_se SHARED src/ctp_trader.cpp "${methods}")
   add_library(GTrader::TradingApi ALIAS thosttraderapi_se)
   set_target_properties(thosttraderapi_se PROPERTIES PREFIX "")
+  target_include_directories(thosttraderapi_se PUBLIC include)
   target_include_directories(thosttraderapi_se PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_include_directories(thosttraderapi_se SYSTEM PUBLIC "${GTRADER_TRADER_API_INCLUDE}")
   target_link_libraries(thosttraderapi_se PRIVATE gtrader_offline_trader_core Threads::Threads)
@@ -40,5 +43,14 @@ if(EXISTS "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h")
   if(BUILD_TESTING)
     add_test(NAME ctp_client_example COMMAND ctp_client_example)
     set_tests_properties(ctp_client_example PROPERTIES TIMEOUT 15)
+    foreach(test IN ITEMS query parked portfolio negative)
+      add_executable(ctp_${test}_test ${test}_test.cpp)
+      set_target_properties(ctp_${test}_test PROPERTIES CXX_STANDARD 17)
+      target_link_libraries(ctp_${test}_test PRIVATE GTrader::TradingApi Threads::Threads)
+      add_test(NAME ctp_${test} COMMAND ctp_${test}_test)
+      set_tests_properties(ctp_${test} PROPERTIES TIMEOUT 15)
+    endforeach()
+    target_include_directories(ctp_negative_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    add_dependencies(ctp_negative_test thosttraderapi_se)
   endif()
 endif()

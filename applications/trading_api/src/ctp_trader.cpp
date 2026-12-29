@@ -1,4 +1,4 @@
-#include <ThostFtdcTraderApi.h>
+#include <ThostFtdcTraderApiEx.h>
 #include "internal/offline_trader_v1.hpp"
 
 #include <algorithm>
@@ -72,23 +72,48 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
   std::vector<CThostFtdcOrderField> orders;
   std::vector<CThostFtdcTradeField> trades;
   std::array<int, 2> positions{};
-  bool privateStream{true}, unsupportedResume{};
+  bool privateStream{true}, publicStream{}, unsupportedResume{};
+  CThostFtdcSettlementInfoConfirmField confirmation{};
+  std::array<std::int64_t, 2> costs{};
+  std::array<int, 2> reserved{};
+  std::int64_t mark{};
+  bool fillPending{};
+  static constexpr int maxOrderLots = 100;
+  static constexpr int marginPerLot = 1000;
+  static constexpr int feePerLot = 1;
+  static constexpr int initialBalance = 1000000;
+#ifdef GTRADER_CTP_SEQUENCE
+  int privateSequence{};
+#endif
 
   template<class T> int submit(T* input, int id) {
     if (!input) return -1;
-    std::lock_guard lock(mutex);
-    if (!started || stop || !connected || finished) return -1;
-    if (jobs.size() >= 128) return -2;
+
     // No application callback or caller-owned buffer crosses the queue.
     T value = *input;
     if constexpr (requires { value.Password; }) std::memset(value.Password, 0, sizeof value.Password);
     if constexpr (requires { value.AuthCode; }) std::memset(value.AuthCode, 0, sizeof value.AuthCode);
-    jobs.emplace_back([this, value, id]() mutable { handle(value, id); });
+    return enqueue([this, value, id]() mutable { handle(value, id); });
+  }
+  int enqueue(std::function<void()> job) {
+    std::lock_guard lock(mutex);
+    if (!started || stop || !connected || finished) return -1;
+    if (jobs.size() >= 128) return -2;
+    jobs.emplace_back(std::move(job));
     changed.notify_all();
     return 0;
   }
+  // Unsupported requests carry no user payload into the worker.
+  using Rejection = void (*)(CThostFtdcTraderSpi&, CThostFtdcRspInfoField*, int);
+  int rejectRequest(const void* request, int id, Rejection respond) {
+    if (!request) return -1;
+    return enqueue([this, id, respond] {
+      auto error = info(Error::Unavailable);
+      respond(*spi, &error, id);
+    });
+  }
   void run() {
-    engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, 100);
+    engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, maxOrderLots);
     orders.reserve(256);
     trades.reserve(4096);
     {
@@ -144,8 +169,21 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     row.OrderStatus = order.status == Status::Cancelled ? THOST_FTDC_OST_Canceled :
         order.status == Status::Filled ? THOST_FTDC_OST_AllTraded :
         order.filled ? THOST_FTDC_OST_PartTradedQueueing : THOST_FTDC_OST_NoTradeQueueing;
+    if (order.status == Status::Working)
+      reserved[row.Direction == THOST_FTDC_D_Sell] += row.VolumeTotalOriginal;
     auto copy = row;
     if (spi && privateStream) spi->OnRtnOrder(&copy);
+    notifySequence();
+    if (order.status == Status::Working) publishBalances(row.Direction == THOST_FTDC_D_Sell ? 1 : 0);
+    if (fillPending) {
+      fillPending = false;
+      publishBalances();
+    }
+  }
+  void notifySequence() {
+#ifdef GTRADER_CTP_SEQUENCE
+    if (spi && privateStream) spi->OnRtnPrivateSeqNo(++privateSequence);
+#endif
   }
   void OnRtnTrade(const Trade& t) noexcept override {
     const auto& o = *find(t.order_ref);
@@ -170,9 +208,15 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     row.TradeSource = THOST_FTDC_TSRC_NORMAL;
     row.Volume = int(t.lots);
     row.Price = double(t.price_ticks);
-    positions[row.Direction == THOST_FTDC_D_Sell] += row.Volume;
+    const int side = row.Direction == THOST_FTDC_D_Sell;
+    positions[side] += row.Volume;
+    costs[side] += t.price_ticks * row.Volume;
+    reserved[side] -= row.Volume;
+    mark = t.price_ticks;
+    fillPending = true;
     trades.push_back(row);
     if (spi && privateStream) spi->OnRtnTrade(&row);
+    notifySequence();
   }
 
   template<class T> Error scope(const T& r) const {
@@ -207,10 +251,15 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     put(out.BrokerID, broker);
     put(out.UserID, account);
     put(out.SystemName, "GTrader Offline");
+    put(out.LoginTime, confirmationTime);
     put(out.MaxOrderRef, std::to_string(maxRef));
     out.FrontID = out.SessionID = 1;
     if (!err.ErrorID) logged = true;
     spi->OnRspUserLogin(err.ErrorID ? nullptr : &out, &err, id, true);
+    if (!err.ErrorID) {
+      publishContract();
+      publishBalances();
+    }
   }
   void handle(CThostFtdcUserLogoutField& r, int id) {
     auto err = info(readField(r.BrokerID) == broker && readField(r.UserID) == account ?
@@ -225,14 +274,16 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
       put(r.ConfirmTime, confirmationTime);
       put(r.AccountID, account);
       put(r.CurrencyID, currency);
+      confirmation = r;
     }
     spi->OnRspSettlementInfoConfirm(&r, &err, id, true);
   }
-  void handle(CThostFtdcInputOrderField& r, int id) {
+  template<class T> Error validateOrder(const T& r) const {
     const auto ref = number(readField(r.OrderRef));
     Error e = scope(r);
     if (e == Error::Ok && (!ref || readField(r.InstrumentID) != instrument ||
         !matches(readField(r.ExchangeID), exchange) || !matches(readField(r.UserID), account) ||
+        !matches(readField(r.ClientID), account) ||
         r.OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
         (r.Direction != THOST_FTDC_D_Buy && r.Direction != THOST_FTDC_D_Sell) ||
         r.CombOffsetFlag[0] != THOST_FTDC_OF_Open || r.CombOffsetFlag[1] ||
@@ -244,7 +295,13 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
         r.VolumeTotalOriginal <= 0 || !std::isfinite(r.LimitPrice) ||
         r.LimitPrice < 1 || r.LimitPrice > 1e9 || std::trunc(r.LimitPrice) != r.LimitPrice))
       e = Error::InvalidOrder;
+    return e;
+  }
+  void handle(CThostFtdcInputOrderField& r, int id) {
+    auto e = validateOrder(r);
+    const auto ref = number(readField(r.OrderRef));
     if (e == Error::Ok && find(ref)) e = Error::DuplicateRef;
+    if (e == Error::Ok && r.VolumeTotalOriginal > affordableLots()) e = Error::RiskLimit;
     if (e == Error::Ok && orders.size() == 256) e = Error::Capacity;
     if (e == Error::Ok) {
       auto& row = orders.emplace_back();
@@ -260,7 +317,7 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
       put(row.AccountID, account);
       put(row.CurrencyID, currency);
       put(row.ExchangeInstID, instrument);
-      put(row.ClientID, readField(r.ClientID));
+      put(row.ClientID, account);
       put(row.BusinessUnit, readField(r.BusinessUnit));
       put(row.OrderMemo, readField(r.OrderMemo));
       row.SessionReqSeq = r.SessionReqSeq;
@@ -294,7 +351,7 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
       spi->OnRspOrderInsert(&r, &err, id, true);
     }
   }
-  void handle(CThostFtdcInputOrderActionField& r, int id) {
+  template<class T> Error validateAction(const T& r) {
     Error e = scope(r);
     const auto sys = readField(r.OrderSysID);
     const auto ref = readField(r.OrderRef);
@@ -305,8 +362,13 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
         !matches(sys, readField(row->OrderSysID)) || (!sys.empty() && readField(r.ExchangeID) != exchange) ||
         ((sys.empty() || r.FrontID || r.SessionID) && (r.FrontID != 1 || r.SessionID != 1))))
       e = Error::InvalidOrder;
+    return e;
+  }
+  void handle(CThostFtdcInputOrderActionField& r, int id) {
+    auto e = validateAction(r);
     if (e == Error::Ok) {
-      const auto key = number(readField(row->OrderRef));
+      const auto key = number(r.OrderSysID[0] ? readField(r.OrderSysID) : readField(r.OrderRef));
+      auto* row = find(key);
       e = dispatch(engine->ReqOrderAction(key, 1));
       if (e == Error::Ok) engine->ConfirmCancel(key, row->VolumeTotal);
     }
@@ -344,47 +406,8 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
           && matches(readField(r.TradeID), readField(row.TradeID));
     }, &CThostFtdcTraderSpi::OnRspQryTrade, e, id);
   }
-  void handle(CThostFtdcQryInvestorPositionField& r, int id) {
-    std::array<CThostFtdcInvestorPositionField, 2> rows{};
-    for (int i = 0; i < 2; ++i) {
-      auto& row = rows[i];
-      unavailable(row);
-      put(row.BrokerID, broker);
-      put(row.InvestorID, account);
-      put(row.InstrumentID, instrument);
-      put(row.ExchangeID, exchange);
-      put(row.TradingDay, day);
-      row.PosiDirection = i ? THOST_FTDC_PD_Short : THOST_FTDC_PD_Long;
-      row.HedgeFlag = THOST_FTDC_HF_Speculation;
-      row.PositionDate = THOST_FTDC_PSD_Today;
-      row.Position = row.TodayPosition = row.OpenVolume = positions[i];
-    }
-    query(rows, [&](const auto& row) {
-      return row.Position && matches(readField(r.InstrumentID), instrument)
-          && matches(readField(r.ExchangeID), exchange);
-    }, &CThostFtdcTraderSpi::OnRspQryInvestorPosition, scope(r), id);
-  }
-  void handle(CThostFtdcQryTradingAccountField& r, int id) {
-    const auto e = scope(r);
-    auto err = info(e == Error::Ok ? Error::Unavailable : e);
-    spi->OnRspQryTradingAccount(nullptr, &err, id, true);
-  }
-  void handle(CThostFtdcQryInstrumentField& r, int id) {
-    CThostFtdcInstrumentField row{};
-    unavailable(row);
-    put(row.InstrumentID, instrument);
-    put(row.ExchangeInstID, instrument);
-    put(row.ExchangeID, exchange);
-    put(row.ProductID, "TEST");
-    row.ProductClass = THOST_FTDC_PC_Futures;
-    row.PriceTick = row.VolumeMultiple = row.IsTrading = row.MinLimitOrderVolume = 1;
-    row.MaxLimitOrderVolume = 100;
-    auto err = info(logged ? Error::Ok : Error::NotLoggedIn);
-    const bool found = !err.ErrorID && matches(readField(r.InstrumentID), instrument) &&
-        matches(readField(r.ExchangeID), exchange) && matches(readField(r.ProductID), "TEST") &&
-        matches(readField(r.ExchangeInstID), instrument);
-    spi->OnRspQryInstrument(found ? &row : nullptr, &err, id, true);
-  }
+#include "ctp_portfolio.inc"
+#include "ctp_reference.inc"
 
 public:
   void RegisterSpi(CThostFtdcTraderSpi* receiver) override {
@@ -406,7 +429,10 @@ public:
   }
   void RegisterNameServer(char*) override { RegisterFront(nullptr); }
   void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
-  void SubscribePublicTopic(THOST_TE_RESUME_TYPE) override {}
+  void SubscribePublicTopic(THOST_TE_RESUME_TYPE mode) override {
+    std::lock_guard lock(mutex);
+    if (!started) publicStream = mode == THOST_TERT_QUICK || mode == THOST_TERT_RESTART;
+  }
 #ifdef GTRADER_CTP_SEQUENCE
   void SubscribePrivateTopic(THOST_TE_RESUME_TYPE mode, int) override {
 #else
@@ -414,8 +440,8 @@ public:
 #endif
     std::lock_guard lock(mutex);
     if (!started) {
-      unsupportedResume = mode != THOST_TERT_QUICK && mode != THOST_TERT_RESTART;
-      privateStream = !unsupportedResume;
+      privateStream = mode == THOST_TERT_QUICK || mode == THOST_TERT_RESTART;
+      unsupportedResume = !privateStream && mode != THOST_TERT_NONE;
     }
   }
   const char* GetTradingDay() override { return logged ? day : ""; }
@@ -461,6 +487,21 @@ public:
   REQUEST(QryTradingAccount, QryTradingAccount)
   REQUEST(QryInvestorPosition, QryInvestorPosition)
   REQUEST(QryInstrument, QryInstrument)
+  REQUEST(QryInvestorPositionDetail, QryInvestorPositionDetail)
+  REQUEST(QryInvestorPositionCombineDetail, QryInvestorPositionCombineDetail)
+  REQUEST(QryInvestor, QryInvestor)
+  REQUEST(QryTradingCode, QryTradingCode)
+  REQUEST(QrySettlementInfoConfirm, QrySettlementInfoConfirm)
+  REQUEST(QryInstrumentMarginRate, QryInstrumentMarginRate)
+  REQUEST(QryInstrumentCommissionRate, QryInstrumentCommissionRate)
+  REQUEST(QryMaxOrderVolume, QryMaxOrderVolume)
+  REQUEST(QryClassifiedInstrument, QryClassifiedInstrument)
+  REQUEST(QryProduct, QryProduct)
+  REQUEST(QryExchange, QryExchange)
+#ifdef GTRADER_CTP_USER_SESSION
+  REQUEST(QryUserSession, QryUserSession)
+#endif
+#include "ctp_parked.inc"
 #undef REQUEST
 };
 } // namespace
