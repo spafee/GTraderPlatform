@@ -25,15 +25,25 @@ WITH sealed AS (
    1+gaps-lag(gaps) OVER target distance
  FROM numbered WHERE kind IN ('fill','correction')
  WINDOW target AS (PARTITION BY body->>'venue',body->>'venue_session',body->>'execution' ORDER BY seq)
+), source_slots AS (
+ -- Other executions may occupy the same correction stream. A duplicate
+ -- occupies one number and is still diagnosed by source_copies below.
+ SELECT *, (body->>'source_sequence')::numeric - dense_rank() OVER (
+   PARTITION BY body->>'producer',body->>'epoch' ORDER BY (body->>'source_sequence')::numeric
+ ) free_slots
+ FROM history WHERE kind='correction'
 ), changes AS (
  -- A sealed execution has only its last revision. Associate every visible
  -- change by target before comparing the terminal change by source.
  -- A second fill can invalidate the account resolved by an earlier snapshot.
  SELECT seq,day,CASE WHEN fill_count=1 THEN account ELSE '' END account,
    body b,previous_revision,previous_change,distance,
+   free_slots - lag(free_slots,1,0::numeric) OVER (
+     PARTITION BY body->>'venue',body->>'venue_session',body->>'execution' ORDER BY seq
+   ) available,
    count(*) OVER (PARTITION BY body->>'producer',body->>'epoch',body->>'source_sequence') source_copies,
    count(*) OVER (PARTITION BY body->>'venue',body->>'venue_session',body->>'correction') id_copies
- FROM history WHERE kind='correction'
+ FROM source_slots
 ), targets AS MATERIALIZED (
  -- Pair both sets once, even before PostgreSQL has statistics for this run.
  -- Missing observations and missing targets are different outcomes.
@@ -59,13 +69,12 @@ WITH sealed AS (
    bool_and(((b->>'revision')::numeric=(b->>'prior')::numeric+1
      -- Gaps may hide revisions, but each would consume an observation number.
      AND (previous_revision IS NULL OR (b->>'revision')::numeric-previous_revision BETWEEN 1 AND distance)
-     AND b->>'source_sequence'<>'0'
-     -- A correction lane can also carry other executions. Its sequence
-     -- advances at least once per revision of this target.
+     -- Even before the first visible change, each missing revision
+     -- requires an unoccupied number in this producer epoch.
+     AND (b->>'prior')::numeric-coalesce(previous_revision,0) BETWEEN 0 AND available
      AND (previous_change IS NULL OR (
        (b->>'producer',b->>'epoch')=(previous_change->>'producer',previous_change->>'epoch')
-       AND (b->>'source_sequence')::numeric-(previous_change->>'source_sequence')::numeric
-           >= (b->>'revision')::numeric-previous_revision))
+       AND (b->>'source_sequence')::numeric>(previous_change->>'source_sequence')::numeric))
      AND (b->>'day',b->>'generation',b->>'book')=(f->>'day',f->>'generation',f->>'book')
      AND CASE b->>'change'
        WHEN 'reverse' THEN NOT b ?| ARRAY['account','instrument','order','lots','price_ticks']

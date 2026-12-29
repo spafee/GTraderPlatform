@@ -240,6 +240,11 @@ func TestExecutionPair(t *testing.T) {
 	const third = chain + `INSERT INTO manager_v2_events SELECT run,6,day,account,kind,
           body||'{"sequence":"6","correction":"3","source_sequence":"3","prior":"2","revision":"3"}' FROM manager_v2_events WHERE seq=5;
           UPDATE checked SET body=body||'{"prior":"2","change_revision":"3","correction":"3","source_sequence":"3"}' WHERE line=4;`
+	// Execution 13 occupies the first slot on the same correction source.
+	const shared = terminal + `
+          INSERT INTO manager_v2_events SELECT run,2,day,account,kind,
+          body||'{"sequence":"2","execution":"13","order":"945","prior":"0","revision":"1","source_sequence":"1","correction":"1"}' FROM manager_v2_events WHERE seq=5;
+          UPDATE checked SET body=body||'{"correction":"1","prior":"0","change_revision":"1","producer":"1015","epoch":"43","source_sequence":"1","ticks":"99"}' WHERE line=2;`
 	for _, tc := range []struct{ name, mutate, want string }{
 		{"original", "", "matched,independent,matched,matched"},
 		{"sell", `UPDATE manager_v2_events SET body=body||'{"side":"sell"}' WHERE seq=1`, "mismatch,independent,matched,matched"},
@@ -266,6 +271,14 @@ func TestExecutionPair(t *testing.T) {
 		{"third", third, "matched,independent,matched,matched"},
 		{"prior-conflicting-source", third + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"1"}' WHERE seq=5`, "matched,independent,matched,duplicate"},
 		{"prior-conflicting-id", third + `UPDATE manager_v2_events SET body=body||'{"correction":"1"}' WHERE seq=5`, "matched,independent,matched,duplicate"},
+		{"first-visible-second", third + `DELETE FROM manager_v2_events WHERE seq=4`, "matched,independent,matched,matched"},
+		{"first-visible-source-too-early", third + `DELETE FROM manager_v2_events WHERE seq=4;
+          UPDATE manager_v2_events SET body=body||'{"source_sequence":"1"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
+		{"shared-source-no-slot", shared, "matched,matched,matched,mismatch"},
+		{"shared-source-room", shared + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"3"}' WHERE seq=5;
+          UPDATE checked SET body=body||'{"source_sequence":"3"}' WHERE line=4`, "matched,matched,matched,matched"},
+		{"separate-source", shared + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=2;
+          UPDATE checked SET body=body||'{"epoch":"44"}' WHERE line=2`, "matched,matched,matched,matched"},
 		{"prior-gap", third + `DELETE FROM manager_v2_events WHERE seq=5`, "matched,independent,matched,matched"},
 		{"prior-occupied-gap", third + `UPDATE manager_v2_events SET kind='refusal',body='{"kind":"refusal","reason":"quote","sequence":"5"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
 		{"prior-impossible-gap", third + `DELETE FROM manager_v2_events WHERE seq=5;
