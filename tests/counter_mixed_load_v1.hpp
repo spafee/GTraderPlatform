@@ -299,9 +299,26 @@ struct MixedLoad {
     }
   }
 
+  // Sample once. A late completion during diagnostics cannot reopen a missed cut.
+  static const char* barrier_failure(bool paced,const auto& ready) {
+    if (!paced) return nullptr;
+    if (!ready.valid()) return "segment credits exhausted";
+    return ready.wait_for(0s)==std::future_status::ready ? nullptr : "successor missed barrier";
+  }
+
   // Deliver the final term-one execution after term two has already filled.
   // Neither the older receipt alone nor two out-of-order receipts suffice.
   void interleaved(const Path& path) {
+    {
+      std::future<void> next;
+      require(!barrier_failure(false,next) && barrier_failure(true,next),"missing segment credit");
+      std::promise<void> prepare;
+      next=prepare.get_future();
+      const auto* missed=barrier_failure(true,next);
+      prepare.set_value();
+      require(missed && !barrier_failure(true,next) && next.valid(),"late preparation at barrier");
+      next.get();
+    }
     api::CounterNativeNumbersV1 numbers(3);
     for (U session=1;session<=10;++session) {
       auto* high=numbers.bind({1,10,3,session},session);
@@ -807,10 +824,9 @@ struct MixedLoad {
       placement.leave();
       const auto state=group->owner().status(0);
       require(state && !state->denials && state->available_slots+state->active==scene.capacity(),"mixed capacity");
-      // Untimed fixtures may run without a producer interval. The timed
-      // driver never waits for storage: exhaustion fails the run.
-      if (enforce && term<segments &&
-          (!ready.valid() || ready.wait_for(0s)!=std::future_status::ready)) {
+      // The feed is paced by full, independently of latency enforcement.
+      if (term==segments) continue;
+      if (const auto* failure=barrier_failure(full,ready)) {
         const auto observation=log->monitor();
         std::cerr<<"segment_barrier term="<<term<<" retained="<<group->retained()
                  <<" limit="<<live_slots<<" confirmed="<<confirmed
@@ -821,14 +837,14 @@ struct MixedLoad {
         if (observation) std::cerr<<" native_pending="<<observation->outstanding()
                                   <<" native_fault="<<observation->fault;
         std::cerr<<std::endl;
+        throw std::runtime_error(failure);
       }
-      while (!ready.valid() && term<segments) {
-        require(!enforce,"segment credits exhausted");
+      // Only zero-interval fixtures may wait for a free slot or preparation.
+      while (!ready.valid()) {
         service();
         if (!ready.valid()) std::this_thread::sleep_for(100us);
       }
-      if (term<segments) {
-        require(!enforce || ready.wait_for(0s)==std::future_status::ready,"successor missed barrier");
+      {
         auto [prepared,standby]=ready.get();
         // A zero-interval fixture schedules a whole burst at once. Between
         // bursts, budget reserve + submit, reports, bindings and all possible
