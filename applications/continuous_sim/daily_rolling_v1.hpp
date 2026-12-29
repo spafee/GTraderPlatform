@@ -608,7 +608,7 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,LostPrimary };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -644,6 +644,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   U archive_backlog=0,peak_live=0;
   History::First first;
   Controller::Closing closing;
+  // Keep the ticket outside the launch closure. If thread creation fails,
+  // FenceOnError below must revoke the live window before destruction joins.
+  std::unique_ptr<S::Retirement> retired;
   std::future<void> cleanup;
   U cleanup_started{},cleanup_max{},cleaned{},preparing_since{};
   std::future<Successor> next;
@@ -669,12 +672,14 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       require(!history.failed.load(),"rolling first cut failed");
       if (closing.valid()) {
         if (hold || !ready(closing)) return;
-        auto ticket=closing.get();
-        require(owner->publish_retirement(*ticket),"rolling publication");
+        retired=closing.get();
+        guard->check(true); // Last live sample before both primaries leave supervision.
+        require(owner->publish_retirement(*retired),"rolling publication");
         cleanup_started=elapsed_ns();
-        cleanup=std::async(std::launch::async,[&placement,ticket=std::move(ticket)]() mutable {
+        cleanup=std::async(std::launch::async,[&placement,&retired] {
           placement.leave();
-          ticket.reset();
+          require(retired->finish_daily_primaries(),"rolling primary seal");
+          retired.reset();
         });
       }
       if (cleanup.valid()) {
@@ -701,7 +706,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
-    const bool fixture=mode==Mode::Fixture || (mode==Mode::HoldClose && !retiring);
+    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
+                       (mode==Mode::HoldClose && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
       // Consume its result once without waiting or changing any timestamp.
@@ -746,6 +752,18 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     if (retiring) {
       const U day=(term-3)/2;
       reports[day]=expected.check(d,*owner,calendar,day);
+      // Small test only. The third window has been revoked and its writer
+      // cannot seal until the next window closes. Avoid a race with Python.
+      if (mode==Mode::LostPrimary && term==3) {
+        const auto primary=d.root/("generation-"+std::to_string(d.c.group.generation));
+        const auto deadline=Clock::now()+2s;
+        while (!std::filesystem::exists(primary)) {
+          require(Clock::now()<deadline,"missing fixture writer");
+          guard->check();
+          std::this_thread::sleep_for(1ms);
+        }
+        std::filesystem::rename(primary,d.root/"detached");
+      }
       // The missing-receipt fixture uses this signal for fault injection.
       if (mode==Mode::Fixture) reports[day].print();
     }

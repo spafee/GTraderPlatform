@@ -1774,6 +1774,21 @@ bool Session::publish_retirement(Retirement& ticket) {
   return publish_checked_retirement(ticket,false);
 }
 
+bool Session::Retirement::finish_daily_primaries() {
+  if (runtime::HotPathIoScopeV1::active() || !published_ || retired_.empty()) return false;
+  for (const auto& segment:retired_) {
+    const auto& group=*segment.group;
+    if (!segment.daily || !group.in_process() || group.on_owner() || !group.stopped_) return false;
+    // request_archive_stop ran on the owner. No live source remains, so
+    // this worker exclusively owns the same join as the ticket destructor.
+    group.writer_->snapshot()->worker.join();
+    const auto p=group.archive_progress();
+    if (p.local.state!=runtime::AsyncArchiveWorkerV1::State::Drained ||
+        p.local.verified!=p.published) return false;
+  }
+  return true;
+}
+
 bool Session::publish_checked_retirement(Retirement& ticket,bool checkpoint) {
   if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
       !active().on_owner() || !safe() ||

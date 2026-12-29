@@ -477,6 +477,10 @@ private:
 class ContinuousTradingV1::Retirement final {
   friend class ContinuousTradingV1;
 public:
+  // Optional daily supervision on the exclusive cold reclamation worker.
+  // Joins only stopped primaries after publication. Verified-copy retirement
+  // elsewhere does not require a successful primary seal.
+  [[nodiscard]] bool finish_daily_primaries();
   // A copied value, valid only after preparation and before publication.
   [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
     return replacement_ && !published_ ? replacement_->statement() : std::nullopt;

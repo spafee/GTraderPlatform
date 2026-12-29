@@ -441,7 +441,7 @@ void stream_restart(const Path& root) {
   require(next->position(10,7,99)==5,"continue after streamed history");
 }
 
-enum class Scenario { Intraday, Reverse, Replace, RetiredRevocation };
+enum class Scenario { Intraday, Reverse, Replace, RetiredRevocation, FailedPrimary };
 
 void exercise(const Path& root,Scenario scenario) {
   const bool history=scenario!=Scenario::Intraday;
@@ -456,6 +456,10 @@ void exercise(const Path& root,Scenario scenario) {
   const std::array marks{Book::Mark{old.p.reference.instrument,98}};
   const std::array terms{Book::DayEnd{first,197,1,Book::Rounding::HalfEven}};
   const std::array sequence{std::pair<U,U>{0,0}};
+  // Only the primary open fails. Both immutable copies and the independently
+  // reconciled receipt must still permit ordinary retirement.
+  const bool failed_primary=scenario==Scenario::FailedPrimary;
+  if (failed_primary) require(std::filesystem::create_directory(old.dir/"primary"),"block primary");
   auto prior=S::start_daily(c,old.permit,limits,old.account.terms,first,old.dir/"primary");
   require(bool(prior),"start daily owner");
   old.submit(*prior,old.channel,1,1,100);
@@ -475,6 +479,10 @@ void exercise(const Path& root,Scenario scenario) {
     require(ticket && S::prepare_retirement(*ticket,{&receipt,1},marks,terms) &&
             prior->publish_retirement(*ticket) && prior->settled().statement()->available==9701,
             "settled opening carry");
+    require(!ticket->finish_daily_primaries(),"owner must not join retired writers");
+    const auto sealed=std::async(std::launch::async,[&] {return ticket->finish_daily_primaries();}).get();
+    require(sealed==!failed_primary,"daily retirement must preserve primary outcome");
+    if (failed_primary) return;
     tomorrow_segment=std::make_unique<Segment>(S::successor(tail.config,day+1).value(),3,tomorrow,root);
     tomorrow_segment->roll(*prior);
     tomorrow_segment->submit(*prior,tomorrow_segment->channel,3,1,300);
@@ -732,6 +740,7 @@ int main() try {
     idle_restart(Path(root)/"revoked",true);
     stream_restart(Path(root)/"stream");
     exercise(Path(root)/"retired",Scenario::RetiredRevocation);
+    exercise(Path(root)/"failed-primary",Scenario::FailedPrimary);
     exercise(Path(root)/"intraday",Scenario::Intraday);
     exercise(Path(root)/"reverse",Scenario::Reverse);
     exercise(Path(root)/"replace",Scenario::Replace);

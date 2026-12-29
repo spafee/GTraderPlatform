@@ -200,6 +200,20 @@ def missing(root, target):
     assert len(list((root / "segments" / "1").glob("settlement-v1-*"))) == 1
 
 
+def lost_primary(root):
+    # The third segment's primary can still write to the open descriptor.
+    # Both receipts succeed, but sealing reopens the missing path.
+    run = subprocess.run(command(root, 5, test="lost-primary", interval_us=0),
+                         capture_output=True, text=True, timeout=15)
+    assert run.returncode == 1 and "rolling primary seal" in run.stderr and "frozen=1" in run.stderr, run
+    assert "rolling_completed" not in run.stdout and not (root / "new").exists(), run
+    assert (root / "detached").is_file() and not (root / "generation-9").exists()
+    stopped = next(line for line in run.stderr.splitlines() if line.startswith("rolling_stopped "))
+    assert 4 * 32 <= fields(stopped, "rolling_stopped")["completed"] <= 5 * 32, run
+    assert all((root / "segments" / str(n) / "committed").is_file() for n in range(1, 5))
+    assert not (root / "segments" / "5").exists() and not (root / "manifest").exists()
+
+
 with tempfile.TemporaryDirectory() as folder:
     base = Path(folder)
     if sys.argv[2:] == ["--history"]:
@@ -212,6 +226,7 @@ with tempfile.TemporaryDirectory() as folder:
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
+        lost_primary(base / "primary-seal")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
                                     ("disk", 5, {"min_disk": 2**63})]:
             run = subprocess.run(command(base / name, days, **options), capture_output=True,
