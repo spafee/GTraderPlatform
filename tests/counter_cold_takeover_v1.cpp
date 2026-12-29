@@ -352,9 +352,9 @@ bool authority(CounterAuthorityV1& a,const test::MemoryFixture& f,bool successor
     // No submit list survives at the relay. No attempted cancels crossed
     // the old channel in this fixture.
     std::string proof;
-    assert(std::cin>>proof);
-    if (proof=="NO_PROOF") return false;
-    assert(proof=="FROZEN");
+    // A late heartbeat (or its unread suffix) can still be in this pipe.
+    // Reject the session at the first unexpected token, without resyncing.
+    if (!(std::cin>>proof) || proof!="FROZEN") return false;
     auto& e=a.enumerated.emplace(CounterEnumerationV1{range,3,7,a.cut,11,12,false,false,false,{}});
     assert(std::cin>>a.retired_epoch>>a.exclusive_epoch>>a.last_quote>>a.quote_barrier
                    >>a.receiver_barrier_ns>>e.cut>>a.order_count>>a.trade_count>>e.all_submissions>>e.all_trades
