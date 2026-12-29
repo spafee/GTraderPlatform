@@ -145,6 +145,9 @@ struct Report {
   Offset offset{};
 };
 struct Book { double bid{},ask{}; U bid_lots{},ask_lots{}; };
+// An adapter that already validated both prices against this binding's
+// price tick can hand the integer levels directly to the gateway.
+struct TickBook { Amount bid{},ask{}; U bid_lots{},ask_lots{}; };
 struct Clock {
   U connection{},sequence{},exchange_ns{},receive_ns{};
 };

@@ -6,6 +6,12 @@
 
 Release 运行 gtrader_memory_business_group_v1_test。原四轮保留，再分别运行 --controller-multi-capacity、--controller-daily-capacity、--controller-lag-capacity、--controller-generation-recovery。每轮 50 万槽、20 万委托、峰值至少 4000 笔/秒。由 ContinuousTradingV1 接单、提交、接收回报并采样，按全样本 P99 验 B→C 10、A→C 50、A→D 100 微秒。跨日含旧回报与离线回放核账，不计为重新授权、归档搬迁或完整应用的时延验收。仅 GitHub 托管 Ubuntu Release 强制性能。其他平台追加 --functional-only。
 
+### 提交长尾诊断
+
+在计时结束后，`business_core_over_10us_by_ms_crossing` 用每笔原始 B、提交前、C 三个时间点统计超过 10 μs 的笔数和总笔数。`neither`、`quote`、`submit`、`both` 依次表示均未跨毫秒、仅行情段跨界、仅提交段跨界、两段均跨界。按 B 时刻分布的 50 μs 分桶与这四组独立统计。全量样本仍参与原有门槛。
+
+Linux 在整轮开始和结束读取交易线程的缺页、抢占和自愿切换累计值。托管 Ubuntu Release 在控制器四轮结束后，使用相同的 CPU 放置策略另测 5 秒无业务时钟间隔。该对照只能说明运行器独立出现停顿的可能性，无法归因到某一笔委托，也不能用于扣减时延。
+
 ## 2 离线应用
 
 执行以下命令，目标目录必须不存在。
