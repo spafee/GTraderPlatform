@@ -251,7 +251,7 @@ public:
 
   bool matches(const Binding& b) const { return same_source(b) && authorized(b.scope); }
   bool owns(const Scope& s,Ticket t) const {
-    const auto i=order_index_.find({t.segment,t.order});
+    const auto i=order_index_.find_recent({t.segment,t.order});
     return i && orders_[*i].scope==s && orders_[*i].issuer==t.issuer;
   }
   bool frozen() const { return ledger_->frozen; }

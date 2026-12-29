@@ -18,6 +18,7 @@ static_assert(std::is_nothrow_swappable_v<Index>);
 void check_empty(Index& index) {
   assert(!index.size() && !index.capacity());
   assert(!index.find({0,0}) && !index.insert({0,0},0));
+  assert(!index.find_recent({0,0}));
 }
 
 void transfer_slots() {
@@ -113,6 +114,24 @@ void strided_native_ids() {
          width.find({3,17})==5 && width.find({2,33})==6);
 }
 
+void interleaved_reservations() {
+  Index index(1024);
+  for (std::size_t i=0;i<1024;++i) {
+    // Independent strategies issue from disjoint ranges in the same segment.
+    const Index::Key key{7,1+(i%4)*10000+i/4};
+    assert(!index.find_recent(key));
+    assert(index.insert(key,1023-i));
+    assert(index.find_recent(key)==1023-i);
+    assert(!index.find_recent({8,key.back()}));
+    assert(!index.insert(key,42) && index.find_recent(key)==1023-i);
+    assert(index.find_recent({7,1})==1023);
+  }
+  auto moved=std::move(index);
+  check_empty(index);
+  for (std::size_t i=0;i<1024;++i)
+    assert(moved.find_recent({7,1+(i%4)*10000+i/4})==1023-i);
+}
+
 void retained_keys() {
   constexpr std::size_t count=4096;
   for (const bool descending:{false,true}) {
@@ -156,6 +175,7 @@ int main() {
   transfer_slots();
   dense_then_sparse();
   strided_native_ids();
+  interleaved_reservations();
   retained_keys();
   published_batch();
 }

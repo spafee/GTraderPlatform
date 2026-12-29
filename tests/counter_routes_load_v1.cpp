@@ -408,7 +408,9 @@ struct Workload {
 
   bool run(const Path& path,bool full,bool enforce,bool trace) {
     if (trace) traces.resize(scenario.rounds);
-    Placement placement(full);
+    // Keep a full core available for the asynchronous writer on two-core
+    // SMT hosts. The amendment driver retains its original placement.
+    Placement placement(full,amendments ? 1 : 2);
     auto group=Routes::start(config,{config.group,scenario.day,1,scenario.start(1)},
                              {2,scenario.memory(),18,scenario.count()},funds,path/"primary",routes,1);
     require(bool(group),"start shared owner");
@@ -425,7 +427,7 @@ struct Workload {
     QuoteFeed feed(scenario,config,1,1);
     if (amendments) prepare_changes(*group,feed);
     placement.producer();
-    feed.publish(scenario.interval_us,placement.dedicated_feed());
+    feed.publish(scenario.interval_us,placement.dedicated_feed(),placement.sibling_feed());
     placement.enter();
     const auto scheduling_start=owner_scheduling();
     if (trace) drive_changes<true>(*group,feed);
