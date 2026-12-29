@@ -51,7 +51,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       worker.request_stop();
       ArchiveDiagnosticV1 diagnostic;
       // Link the exact SDK overload, including the progress cursor.
-      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker, ArchiveBatchV1::Burst);
+      const auto probe=detail::write_archive_v1({}, {}, 0, {}, {}, diagnostic, &worker, ArchiveBatchV1::Snapshot);
       JournalCrc32V1 cumulative;
       VerifiedFileCutV1 prefix{};
       const auto scan=detail::read_confirmed_range_v1({}, {}, 0, 0, 0, {}, diagnostic, cumulative, prefix);
@@ -70,7 +70,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with scan_confirmed_ordinal_range_v1, ArchiveBatchV1::Burst, async archive progress, FixedIndexV1::warm_next, strided FixedIndexV1 and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with scan_confirmed_ordinal_range_v1, ArchiveBatchV1::Burst and Snapshot, async archive progress, FixedIndexV1::warm_next, strided FixedIndexV1 and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
@@ -348,7 +348,14 @@ if(BUILD_TESTING)
     if(TARGET gtrader_continuous_sim)
       add_test(NAME daily_controller COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_controller_test.py" $<TARGET_FILE:gtrader_continuous_sim>)
-      set_tests_properties(daily_controller PROPERTIES TIMEOUT 90)
+      foreach(item IN ITEMS daily_groups daily_rolling daily_failover)
+        add_test(NAME ${item} COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/${item}_test.py" $<TARGET_FILE:gtrader_continuous_sim>)
+      endforeach()
+      set_tests_properties(daily_controller daily_groups daily_rolling daily_failover PROPERTIES TIMEOUT 90)
+      add_test(NAME daily_rolling_history COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_rolling_test.py" $<TARGET_FILE:gtrader_continuous_sim> --history)
+      set_tests_properties(daily_rolling_history PROPERTIES TIMEOUT 240)
     endif()
     if(TARGET gtrader_counter_clock_v1_test)
       add_test(NAME counter_amend_trace_v1 COMMAND "${Python3_EXECUTABLE}" -B

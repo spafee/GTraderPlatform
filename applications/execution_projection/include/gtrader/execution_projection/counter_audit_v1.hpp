@@ -50,8 +50,15 @@ private:
     return a.published && a.published==a.seal.cut.attempted && !a.seal.cut.first_loss &&
            !a.seal.manifest.experiment && a.seal.cut.scope==a.seal.manifest.scope;
   }
-  static std::optional<Step> expected(Action a) {
-    switch (a) {
+  static std::optional<Step> expected(const Cursor& c,const CounterEventV1& e) {
+    if (c.segment->config.amendment_capacity) {
+      if (e.action==Action::Amend) return Step::AmendRequested;
+      if (e.action==Action::AmendNotice) {
+        if (e.state==U(AmendState::Accepted)) return Step::AmendAccepted;
+        if (e.state==U(AmendState::Rejected)) return Step::AmendRejected;
+      }
+    }
+    switch (e.action) {
       case Action::Reserve: return Step::Reserved;
       case Action::Withdraw: return Step::Withdrawn;
       case Action::Submit: return Step::Submitted;
@@ -65,7 +72,7 @@ private:
   static Text economic(Cursor& c,const CounterRecordV1& row,const CounterReplayV1::State& state) {
     const auto& e=row.input;
     if (e.published<c.through || e.published>c.segment->archive.published) return "business_cut";
-    const auto op=expected(e.action);
+    const auto op=expected(c,e);
     bool matched=false;
     while (c.through<e.published) {
       auto turn=c.reader->step();
@@ -81,6 +88,14 @@ private:
       const auto& order=state.orders.at({e.segment,e.order});
       if (b.internal || b.external!=order.filled || b.notional_ticks!=order.notional_ticks)
         return "order_economics";
+      if (e.action==Action::Amend || e.action==Action::AmendNotice) {
+        const auto& a=turn->amendment;
+        // A rejected notice carries the previous terms (or none). The
+        // corresponding request already pinned the proposed price and size.
+        if (a.request!=e.request || a.revision!=e.revision || b.external!=e.cumulative ||
+            (*op!=Step::AmendRejected && (a.lots!=e.lots || a.limit_ticks!=e.ticks)))
+          return "order_amendment";
+      }
       if ((e.action==Action::Withdraw && (b.withdrawn!=e.lots || b.reserved || b.sent)) ||
           (e.action==Action::Submit && !b.sent) || (e.action==Action::Accepted && !b.accepted) ||
           (e.action==Action::Rejected && !b.rejected) ||
@@ -225,7 +240,7 @@ public:
       if (!session.step(domain)) return fail(session.difference().field);
       if (auto field=economic(cursor,row,domain.state()); !field.empty()) return fail(field);
       if (e.action==Action::Fill) ++out.fills;
-      if (!expected(e.action)) continue;
+      if (!expected(cursor,e)) continue;
       const auto state=cursor.reader->current();
       if (!state || !state->primary) return fail("missing_leg");
       positions[{e.segment,s.account_id,s.venue_id,s.instrument_id}]=state->primary->instrument_position;

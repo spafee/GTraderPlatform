@@ -57,6 +57,7 @@ std::vector<Row> business::header(const BusinessGroupConfigV1& c) {
   }
   if (c.active_slots!=default_daily_order_slots_v1 || c.generation_orders)
     put(0x4d424733,c.active_slots,c.generation_orders);
+  if (c.amendment_capacity) put(0x4d424734,c.amendment_capacity);
   std::vector<Row> rows;
   for (std::size_t offset=0;offset<words.size();offset+=Codec::width-2) {
     std::array<U,Codec::width> block{words.size(),offset};
@@ -78,6 +79,8 @@ void Group::Event::encode(Input& w) const noexcept {
     put(q.source.tenant,q.source.feed,q.source.partition,q.source.epoch,q.sequence,q.venue,q.instrument,
         q.exchange_time_ns,q.receive_time_ns,q.trading_day.calendar_id,q.trading_day.calendar_revision,
         q.trading_day.yyyymmdd,q.bid_ticks,q.ask_ticks,q.bid_lots,q.ask_lots,evaluated,generation,signal);
+  } else if (op==Op::Amend || op==Op::AmendAccepted || op==Op::AmendRejected) {
+    put(amendment.request,amendment.revision,amendment.lots,amendment.limit_ticks);
   } else if (op==Op::Cancel) {
     // Peer is the receiver's open quantity. Ordinary cancels keep both
     // words at zero, preserving their original canonical layout.
@@ -114,6 +117,8 @@ Group::Event Group::Event::decode(const Input& w) noexcept {
     e.evaluated=get();
     e.generation=get();
     e.signal=bool(get());
+  } else if (e.op==Op::Amend || e.op==Op::AmendAccepted || e.op==Op::AmendRejected) {
+    e.amendment={get(),get(),get(),price()};
   } else if (e.op==Op::Cancel) {
     e.generation=get();
   } else if (e.op==Op::Pair) {
@@ -145,6 +150,55 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
   return true;
 }
 
+namespace {
+void render_row(runtime::detail::ArchiveRowV1& out,const runtime::ReplayScopeV1& scope,
+                const Row& src,U i,bool pin) {
+  const auto& input=src.input;
+  out.ordinal=i+1;
+  out.event={i+1,scope.tenant,scope.partition,scope.generation,i+1,
+             pin ? 0 : input[1]+1,pin ? 0 : input[0],1};
+  out.source_ns=out.owner_ns=pin ? 0 : input[2];
+  auto words=Codec{}.encode(input,src.result);
+  out.payload.assign(words.begin(),words.end());
+}
+}
+
+std::optional<U> ContinuousTradingV1::Source::mirror(std::span<Image> buffer,U prior) const noexcept {
+  static_assert(Codec::width==std::tuple_size_v<Image>);
+  if (!group_ || !group_->on_owner() || group_->isolated_) return {};
+  const auto end=group_->writer_->published.load(std::memory_order_acquire);
+  if (end<prior || end>buffer.size()) return {};
+  for (auto i=prior;i<end;++i) {
+    const auto row=group_->history_->rows[i];
+    buffer[i]=Codec{}.encode(row.input,row.result);
+  }
+  return end;
+}
+
+std::optional<runtime::ReplaySealV1> ContinuousTradingV1::Source::archive_image(
+    const BusinessGroupConfigV1& config,std::span<const Image> rows,
+    const std::filesystem::path& path) try {
+  if (runtime::HotPathIoScopeV1::active() || rows.empty()) return {};
+  const auto pins=header(config);
+  U i=0;
+  using Poll=runtime::detail::ArchivePollV1;
+  runtime::ArchiveDiagnosticV1 diagnostic;
+  return runtime::detail::write_archive_v1(path,manifest(config.group),Codec::width,
+      [&](runtime::detail::ArchiveRowV1& out,runtime::ReplayCutV1& cut) {
+        if (i==pins.size()+rows.size()) {
+          cut={config.group,i,0};
+          return Poll::Finished;
+        }
+        const bool pin=i<pins.size();
+        Row row;
+        if (pin) row=pins[i];
+        else if (!Codec{}.decode(rows[i-pins.size()],row.input,row.result)) return Poll::Invalid;
+        render_row(out,config.group,row,i,pin);
+        ++i;
+        return Poll::Row;
+      },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Snapshot).seal;
+} catch (...) { return {}; }
+
 void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem::path& path,
                            runtime::JournalCommitIoV1 io,bool mirror,std::optional<Word> through) {
   sink.worker.start([&w=*this,&sink,&rows=history.rows,path,scope=history.config.group,io,mirror,
@@ -158,14 +212,7 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
     };
     const auto render=[&](Record& out,U i) {
       const auto& src=row(i);
-      const auto& input=src.input;
-      const bool pin=i<w.pins.size();
-      out.ordinal=i+1;
-      out.event={i+1,scope.tenant,scope.partition,scope.generation,i+1,
-                 pin ? 0 : input[1]+1,pin ? 0 : input[0],1};
-      out.source_ns=out.owner_ns=pin ? 0 : input[2];
-      auto words=Codec{}.encode(input,src.result);
-      out.payload.assign(words.begin(),words.end());
+      render_row(out,scope,src,i,i<w.pins.size());
     };
     try {
       // Never retire a partial or unsynced block. Reading the worker's
@@ -178,8 +225,8 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       U count=w.pins.size();
       // A local immutable cut is already published in full. Amortize its
       // syncs without changing the live confirmation window or relay frames.
-      const auto limit=through && !io.write ? runtime::ArchiveBatchV1::Burst
-                                           : runtime::ArchiveBatchV1::Standard;
+      const auto limit=!through || io.write ? runtime::ArchiveBatchV1::Standard :
+          (coalesce && !io.sync ? runtime::ArchiveBatchV1::Snapshot : runtime::ArchiveBatchV1::Burst);
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();
@@ -220,6 +267,42 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
     return sink.result.seal.has_value();
   });
 }
+
+std::optional<std::array<runtime::ReplaySealV1,3>> ContinuousTradingV1::Source::copy_set(
+    const std::array<std::filesystem::path,3>& paths,U tip) const try {
+  if (runtime::HotPathIoScopeV1::active() || !group_ || !group_->in_process() ||
+      group_->on_owner() || group_->isolated_) return {};
+  auto& writer=*group_->writer_;
+  if (writer.copying.test_and_set()) return {};
+  struct Release {
+    std::atomic_flag& flag;
+    ~Release() { flag.clear(); }
+  } release{writer.copying};
+  const auto rows=writer.published.load(std::memory_order_acquire);
+  if (!rows || tip!=writer.pins.size()+rows) return {};
+  // One copy lease across all three readers. Each writes from the same
+  // immutable owner rows and independently reads its own complete file back.
+  // Destruction joins every launched worker before releasing the lease.
+  Group::Writer::Attempt local(1),origin(1),control(1);
+  const std::array attempts{&local,&origin,&control};
+  for (U i=0;i<paths.size();++i)
+    writer.launch(*attempts[i],*group_->history_,paths[i],{},true,rows);
+  std::array<runtime::ReplaySealV1,3> seals;
+  for (U i=0;i<attempts.size();++i) {
+    auto& copy=*attempts[i];
+    copy.worker.join();
+    if (copy.worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained ||
+        !copy.result.seal || copy.result.seal->cut.attempted!=tip) return {};
+    seals[i]=*copy.result.seal;
+    const auto& file=seals[i].file;
+    if (seals[i].manifest!=seals.front().manifest || file.length!=seals.front().file.length ||
+        file.crc32!=seals.front().file.crc32) return {};
+    for (U j=0;j<i;++j)
+      if (file.device==seals[j].file.device && file.inode==seals[j].file.inode) return {};
+  }
+  if (group_->isolated_ || writer.published.load(std::memory_order_acquire)!=rows) return {};
+  return seals;
+} catch (...) { return {}; }
 
 std::optional<runtime::ReplaySealV1> Group::copy_prefix(
     const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const {

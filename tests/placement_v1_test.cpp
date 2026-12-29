@@ -31,8 +31,8 @@ int main() {
 #if defined(__linux__)
   cpu_set_t initial{},workers{},owner{},restored{};
   assert(!sched_getaffinity(0,sizeof(initial),&initial));
-  {
-    Placement live(true);
+  for (unsigned writers : {1u,2u}) {
+    Placement live(true,writers);
     assert(!sched_getaffinity(0,sizeof(workers),&workers));
     const auto inherited=[] {
       cpu_set_t child{};

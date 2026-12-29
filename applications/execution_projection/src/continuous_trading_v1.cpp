@@ -3,6 +3,7 @@
 #include "counter_cash_v1.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <algorithm>
+#include <future>
 #include <limits>
 
 namespace gtrader::execution_projection {
@@ -114,6 +115,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
   if (limits.resume_rows>=limits.high_rows) return {};
   auto result=std::unique_ptr<Session>(new Session);
   result->limits_=limits;
+  result->tracks_amendments_=c.amendment_capacity!=0;
   result->live_.reserve(limits.segments);
   result->draining_.reserve(limits.segments);
   result->revoked_.resize(c.partitions.size());
@@ -124,6 +126,9 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     if (!archive || !seal || !group->recovered_ || group->history_->config!=c) return {};
   } else if (archive) {
     if (!seal || !group->restore(*archive,*seal,nullptr)) return {};
+    // Ordinary resume has no independent amendment replies. Reject before
+    // starting a writer, even when a price change ended in a full fill.
+    if (tariffs.empty() && group->amendment_requests_.size()) return {};
   } else if (!group->initialize()) return {};
   if (group->accounts_.size()!=terms.size()) return {};
   result->capital_.resize(terms.size());
@@ -189,9 +194,9 @@ std::unique_ptr<Session> Session::start_daily(Config c,Permit permit,Limits limi
 
 std::unique_ptr<Session> Session::start_daily(Config c,Permit permit,Limits limits,
     std::span<const Replay::Funding> funding,std::span<const Tariff> tariffs,
-    const std::filesystem::path& path) {
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
   if (tariffs.empty()) return {};
-  return bootstrap(std::move(c),permit,limits,funding,path,{},nullptr,nullptr,tariffs);
+  return bootstrap(std::move(c),permit,limits,funding,path,io,nullptr,nullptr,tariffs);
 }
 
 bool Session::bind_daily(DailySegment& rates,const Group& g,std::span<const Tariff> tariffs,
@@ -529,6 +534,35 @@ bool Session::authorize_amend(Handle h,const MemoryScopeV1& scope,U filled,U tot
       v.sent && v.accepted && !v.cancel_id && !v.rejected && !v.cancelled && !v.revoked &&
       v.external==filled && total>filled && total<=p.plan.lots &&
       contracts::within_positive_limit_v1(p.plan.side,p.plan.limit_price_ticks,limit);
+}
+
+Step Session::request_amend(Handle h,const MemoryScopeV1& scope,const Amendment& a,U filled,U now) {
+  return request_amend_if(h,scope,a,filled,now,{});
+}
+
+Step Session::request_amend_if(Handle h,const MemoryScopeV1& scope,const Amendment& a,U filled,U now,
+                               const Group::AmendCapture& capture) {
+  if (!tracks_amendments_ || !authorize_amend(h,scope,filled,a.lots,a.limit_ticks,now))
+    return Step::Refused;
+  auto& g=*live_.back().group;
+  Group::Event event{business::Op::Amend,*g.find_order(h.order),now,filled};
+  event.amendment=a;
+  return record(g.turn(event,nullptr,capture ? &capture : nullptr));
+}
+
+Step Session::resolve_amend(Handle h,const MemoryScopeV1& scope,const Amendment& a,U filled,
+                            AmendOutcome outcome,U now) {
+  if (!tracks_amendments_ || !tick(now) ||
+      (outcome!=AmendOutcome::Accepted && outcome!=AmendOutcome::Rejected)) return Step::Refused;
+  auto* g=find(h.segment);
+  if (!g) return record(Step::Refused);
+  const auto lane=g->find_order(h.order);
+  if (!lane || g->lanes_[*lane]->cfg.scope!=scope) return record(Step::Refused);
+  using Op=business::Op;
+  Group::Event event{outcome==AmendOutcome::Accepted ? Op::AmendAccepted : Op::AmendRejected,
+                     *lane,now,filled};
+  event.amendment=a;
+  return record(g->turn(event));
 }
 
 template<class Action>
@@ -925,6 +959,46 @@ std::unique_ptr<Session> Session::resume(const Config& config,
   return out;
 } catch (...) { return {}; }
 
+// The independent order query is in proof order. Reconciliation has
+// already matched the original immutable plans and conservative balances.
+// Do not confuse the native leaves after a reduction with that cash hold.
+bool Session::verify_daily_orders(const DailyArchive& a,std::span<const WorkingOrder> queries,
+                                  U& pending) {
+  auto& g=*live_.back().group;
+  for (const auto& row:a.proof.orders) {
+    const auto& b=row.balance;
+    if (!b.reserved && !b.cancelled) continue;
+    if (!b.sent || b.rejected || pending==queries.size()) return false;
+    const auto& query=queries[pending++];
+    if (query.handle!=Handle{a.config.group.generation,row.order} || query.cancel_id!=b.cancel_id)
+      return false;
+    const auto index=g.find_order(row.order);
+    if (!index) return false;
+    auto& lane=*g.lanes_[*index];
+    const auto effective=g.amendments_.empty() ? Amendment{} : g.amendments_[*index].effective;
+    U remaining=b.reserved;
+    if (effective.request) {
+      if (query.terms!=QueryTerms::Changed || query.request!=effective.request ||
+          query.revision!=effective.revision+1 || query.total!=effective.lots ||
+          query.limit_ticks!=effective.limit_ticks || b.external>effective.lots ||
+          (lane.amended_full && b.external!=effective.lots) ||
+          (b.cancel_id && !b.cancelled)) return false;
+      remaining=effective.lots-b.external;
+    } else if (query.terms!=QueryTerms::Original || query.request || query.revision ||
+               query.total || query.limit_ticks) return false;
+    if (b.cancelled) {
+      if (!b.cancel_id || !query.cancel_event ||
+          g.acknowledgements_.find({row.venue,lane.cfg.scope.venue_session_id,query.cancel_event})!=index ||
+          query.final_through!=g.sources_[lane.reports_source].next()-1 || query.remaining)
+        return false;
+      // Never release the cash here. Only mark this privately checked
+      // candidate final, preventing a conflicting new fill after takeover.
+      lane.cancel_final=true;
+    } else if (query.cancel_event || query.final_through || query.remaining!=remaining) return false;
+  }
+  return true;
+}
+
 // Reconstruct each unretired segment separately. The gross replay proof uses
 // the account ceiling, whereas the live book charges the original instrument.
 bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
@@ -932,13 +1006,24 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
   auto& s=live_.back();
   auto& g=*s.group;
   auto& rates=*s.daily;
-  if (!g.recovered_) return false;
+  // Every issued request needs a definitive independent reply, including
+  // fully filled and cancelled orders no longer in the working set.
+  if (!g.recovered_ || g.amendment_requests_.size()!=a.amendments.size() ||
+      g.amendment_answers_.size()!=a.amendments.size()) return false;
+  U notices=0;
   auto order=replay.execution_sequence();
   if (!order || order->size()>s.sequence->capacity()) return false;
   ids.insert(ids.end(),order->begin(),order->end());
   s.sequence->assign(order->begin(),order->end());
   for (U i=0;i<g.history_->rows.size();++i) {
     const auto e=Group::Event::decode(g.history_->rows[i].input);
+    if (e.op==business::Op::AmendAccepted || e.op==business::Op::AmendRejected) {
+      const auto outcome=e.op==business::Op::AmendAccepted ?
+          AmendOutcome::Accepted : AmendOutcome::Rejected;
+      if (notices>=a.amendments.size() ||
+          a.amendments[notices++]!=DailyAmendment{{a.config.group.generation,g.lanes_[e.lane]->order},
+                                                  e.amendment,e.peer,outcome}) return false;
+    }
     if (e.op==business::Op::Revoke) {
       if (e.lane>=revoked_.size()) return false;
       if (e.id) {
@@ -949,6 +1034,7 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
       }
     }
   }
+  if (notices!=a.amendments.size()) return false;
   for (const auto& lane:g.lanes_) {
     const auto& p=*lane;
     U lots=p.view.internal;
@@ -972,6 +1058,19 @@ bool Session::restore_daily_risk(const DailyArchive& a,const Replay& replay,
   return true;
 }
 
+bool Session::DailyReceipt::matches(const Replay::Projection* projection) const {
+  if (!projection || !projection->cut || !delivery || !sink ||
+      delivery->projection()!=projection || amendments.size()!=projection->amendments.size())
+    return false;
+  for (U i=0;i<amendments.size();++i) {
+    const auto& row=projection->amendments[i];
+    if (amendments[i]!=DailyAmendment{{projection->cut->generation,row.order},
+          row.request,row.filled,row.accepted ? AmendOutcome::Accepted : AmendOutcome::Rejected})
+      return false;
+  }
+  return true;
+}
+
 // Do not accept cached confirmations. Each read, including the final one
 // after writer startup, rechecks the exact committed snapshot, lookup only.
 std::shared_ptr<const Session::DailyPage> Session::read_daily_page(
@@ -982,8 +1081,7 @@ std::shared_ptr<const Session::DailyPage> Session::read_daily_page(
   for (std::size_t n=0;n<page->receipts.size();++n) {
     const auto& entry=page->receipts[n];
     const auto* projection=page->history.cuts[n];
-    if (!projection || !projection->cut || !entry.delivery || !entry.sink ||
-        entry.delivery->projection()!=projection) return {};
+    if (!entry.matches(projection)) return {};
   }
   if (!stream.verify(index,*page)) return {};
   for (const auto& entry:page->receipts) {
@@ -1122,24 +1220,12 @@ std::unique_ptr<Session> Session::resume_daily(
   for (const auto& day:plan.history) for (auto projection:day.cuts) {
     if (!projection || checked>=plan.receipts.size()) return {};
     const auto& entry=plan.receipts[checked++];
-    if (!entry.delivery || !entry.sink || entry.delivery->projection()!=projection ||
+    if (!entry.matches(projection) ||
         entry.delivery->resolve(*entry.sink)!=MemorySettlementDeliveryV1::Status::Confirmed)
       return {};
   }
   if (checked!=plan.receipts.size()) return {};
   U pending=0;
-  for (const auto& a:archives) {
-    for (const auto& row:a.proof.orders) {
-      if (!row.balance.reserved) continue;
-      if (!row.balance.sent || row.balance.rejected || row.balance.cancelled ||
-          pending==plan.working.size()) return {};
-      const auto& query=plan.working[pending++];
-      if (query.handle!=Handle{a.config.group.generation,row.order} ||
-          query.remaining!=row.balance.reserved || query.cancel_id!=row.balance.cancel_id ||
-          query.terms!=QueryTerms::Original) return {};
-    }
-  }
-  if (pending!=plan.working.size()) return {};
   std::vector<Tariff> closing;
   if (plan.stream || !plan.history.empty()) {
     if (plan.stream) {
@@ -1231,14 +1317,15 @@ std::unique_ptr<Session> Session::resume_daily(
     auto& segment=out->live_.back();
     const U successor=index+1<archives.size()?archives[index+1].config.group.generation:0;
     if (segment.group->now_>plan.grant.valid_from_ns ||
-        !out->restore_daily_risk(a,*replay,successor,ids)) return {};
+        !out->restore_daily_risk(a,*replay,successor,ids) ||
+        !out->verify_daily_orders(a,plan.working,pending)) return {};
     if (index+1<archives.size()) {
       segment.group->reports_only_=true;
       replay.reset();
     }
   }
   mark(times.rebuild);
-  if (!out->restore_daily_book(plan)) return {};
+  if (pending!=plan.working.size() || !out->restore_daily_book(plan)) return {};
   // Late fills interleave across segments. No hole or duplicate in the
   // combined owner sequence is permitted, even when gross balances agree.
   std::ranges::sort(ids);
@@ -1246,11 +1333,12 @@ std::unique_ptr<Session> Session::resume_daily(
   mark(times.rebuild);
   if (!trusted(archives,plan)) return {};
   for (std::size_t i=0;i<archives.size();++i)
-    if (!out->live_[i].group->start_writer(archives[i].fresh,{})) return {};
+    if (!out->live_[i].group->start_writer(archives[i].fresh,archives[i].writer_io)) return {};
   if (plan.stream)
     for (U day=0;day<plan.stream->days;++day)
       if (!read_daily_page(*plan.stream,day)) return {};
   for (const auto& entry:plan.receipts) {
+    if (!entry.matches(entry.delivery->projection())) return {};
     const auto& approved=*entry.delivery->candidate_;
     const auto now=entry.sink->lookup(approved.key);
     if (!now || now->key!=approved.key || now->committed!=approved.committed) return {};
@@ -1265,7 +1353,14 @@ std::unique_ptr<Session> Session::resume_daily(
   };
   for (std::size_t i=0;i<archives.size();++i) {
     const auto& a=archives[i];
-    if (!matches(a.local,a.seal.file) || !matches(a.origin_path,a.proof.origin.file)) return {};
+    // Only independent, immutable file reads may overlap. All control and
+    // receiver callbacks stay on the owner, before this final pair of checks.
+    if (a.seal.file.length>=(4ULL<<20)) {
+      auto original=std::async(std::launch::async,[&] {
+        return matches(a.origin_path,a.proof.origin.file);
+      });
+      if (!matches(a.local,a.seal.file) || !original.get()) return {};
+    } else if (!matches(a.local,a.seal.file) || !matches(a.origin_path,a.proof.origin.file)) return {};
     for (std::size_t k=0;k<ends[i].size();++k)
       if (archives[i].receivers[k]->cut()!=ends[i][k].cut) return {};
   }
@@ -1313,6 +1408,10 @@ bool Session::rebuild(U segment,const std::filesystem::path& prefix,const runtim
             (index==s.sequence->size() || (*s.sequence)[index++]!=e.id+1)) return false;
       }
     }
+    // A local writer rebuild reuses the same verified owner. Cancellation
+    // finality is an independent approval and never inferred from a row.
+    for (U i=0;i<g.lanes_.size();++i)
+      restored->lanes_[i]->cancel_final=g.lanes_[i]->cancel_final;
     if (index!=s.sequence->size() || !restored->start_writer(fresh,{})) return false;
     bytes_+=restored->planned_bytes_;
     drain(s.group);
@@ -1360,6 +1459,7 @@ std::unique_ptr<Session::Retirement> Session::capture_terminal(
   for (U i=0;i+1<live_.size();++i) {
     const auto& s=live_[i];
     const auto& g=*s.group;
+    if (g.amendment_requests_.size()!=g.amendment_answers_.size()) return {};
     std::vector<U> verified;
     while (!terminal.empty() && terminal.front().generation==s.permit.scope.generation) {
       const auto& h=terminal.front();

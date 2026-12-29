@@ -32,9 +32,9 @@ struct Segment {
   R::PositionCut position{10,7,99,1};
   R::OrderCut closed{};
 
-  Segment(Config c,U term,S::Tariff t,const Path& root)
+  Segment(Config c,U term,S::Tariff t,const Path& root,U facts=8)
       :config(std::move(c)),permit{config.group,config.partitions.front().scope.trading_day,term,100*term},
-       rate(t),dir(root/std::to_string(term)),p(config.partitions.front()),venue(p.scope,p.limit,2,8),
+       rate(t),dir(root/std::to_string(term)),p(config.partitions.front()),venue(p.scope,p.limit,2,facts),
        channel(venue.activate(*venue.cut(),term,0,1).value()) {
     require(std::filesystem::create_directory(dir),"segment directory");
     account.terms={config.group,10,p.reference.currency,opening,rate.risk_margin,rate.reserve_fee()};

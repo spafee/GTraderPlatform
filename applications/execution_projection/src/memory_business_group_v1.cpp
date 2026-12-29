@@ -14,7 +14,7 @@ using Kind=MemoryRouteKindV1;
 using Side=contracts::Side;
 
 bool BusinessGroupConfigV1::operator==(const BusinessGroupConfigV1& o) const {
-  return active_slots==o.active_slots && generation_orders==o.generation_orders &&
+  return amendment_capacity==o.amendment_capacity && active_slots==o.active_slots && generation_orders==o.generation_orders &&
       group==o.group && partitions==o.partitions && policy.version==o.policy.version &&
       std::ranges::equal(policy.permitted_pairs,o.policy.permitted_pairs,[](const auto& a,const auto& b){
         return a.tenant_id==b.tenant_id && a.account_a==b.account_a && a.account_b==b.account_b &&
@@ -150,6 +150,9 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
   if (!add(reports,fills,1) || !add(reports,slots,2) ||
       !add(events,quotes,1) || !add(events,reports,1) || !add(events,corrections,1) ||
       !add(events,slots,3) || !add(events,c.partitions.size(),1) || !add(events,1,1) ||
+      !add(events,c.amendment_capacity,2) ||
+      (c.amendment_capacity && (!add(bytes,slots,2*sizeof(BusinessAmendmentV1)) ||
+          !add(bytes,fills,sizeof(std::int64_t)) || !add(bytes,c.amendment_capacity,128))) ||
       !add(bytes,c.active_slots,192) || !add(bytes,events,sizeof(Row)) ||
       !add(bytes,(events-1)/HistoryRows::block_size+1,HistoryRows::metadata) ||
       !add(bytes,std::min<U>(events,HistoryRows::block_size),sizeof(Row)) ||
@@ -178,6 +181,12 @@ bool Group::initialize() {
   segments_.reserve((budget.slots-1)/window_+1);
   work_.reserve(c.active_slots);
   free_.reserve(c.active_slots);
+  if (c.amendment_capacity) {
+    amendments_.resize(budget.slots);
+    fill_limits_.reserve(budget.fills);
+    amendment_requests_=runtime::FixedIndexV1<1>(c.amendment_capacity);
+    amendment_answers_=runtime::FixedIndexV1<1>(c.amendment_capacity);
+  }
   fills_.reserve(budget.fills);
   fills_.resize(std::min(c.prefault_rows/3,budget.fills));
   fills_.clear();
@@ -546,7 +555,7 @@ Step Group::withdraw(Word lane,Word now) { return turn({Op::Withdraw,lane,now});
 Step Group::revoke(Word lane,Word now) { return turn({Op::Revoke,lane,now}); }
 Step Group::close_day(Word day,Word now) { return turn({Op::Close,0,now,0,day}); }
 
-Step Group::turn(const Event& e,Fact* output) {
+Step Group::turn(const Event& e,Fact* output,const AmendCapture* capture) {
   if (output) *output={};
   if (!on_owner() || stopped_ || e.lane>=lanes_.size() || !e.now || e.now<now_) return Step::Refused;
   runtime::HotPathIoScopeV1 hot;
@@ -561,7 +570,8 @@ Step Group::turn(const Event& e,Fact* output) {
     return Step::Isolated;
   }
   Fact request{};
-  const auto result=transition(e,request);
+  const auto result=e.op==Op::Amend || e.op==Op::AmendAccepted || e.op==Op::AmendRejected ?
+      amend(e,capture) : transition(e,request);
   if (result==Step::Refused || result==Step::Replay) return result;
   if (result==Step::Isolated || !publish(e,result,request)) {
     isolated_=true;
@@ -663,7 +673,9 @@ Step Group::transition(const Event& e,Fact& out) {
     if (reports_only_ || !b.sent || !e.id || e.id==l.plan_id || b.rejected || b.cancelled ||
         b.external==l.plan.lots) return Step::Refused;
     if (b.cancel_id) return b.cancel_id==e.id ? Step::Replay : Step::Refused;
-    if (cancel_ids_.find({e.id})) return Step::Refused;
+    if (l.amended_full || cancel_ids_.find({e.id}) || (!amendments_.empty() &&
+        (amendment_requests_.find({e.id}) || amendments_[e.lane].pending.request)))
+      return Step::Refused;
     if (l.oms.begin_external_cancel(s.tenant_id,l.reservation,e.id)!=CancelRequestStatusV1::Accepted ||
         !cancel_ids_.insert({e.id},e.lane)) return Step::Isolated;
     b.cancel_id=e.id;

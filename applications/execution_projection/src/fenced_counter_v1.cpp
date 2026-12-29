@@ -208,7 +208,10 @@ std::vector<FencedCounterV1::Channel> FencedCounterV1::activate_group(
         !cut.quote_barrier || now<cut.receiver_ns || now<cut.quote_barrier) return {};
     turns.emplace_back(end->venue_);
     if (!turns.back() || end->active_ || end->guard_ || end->venue_.gateway_ ||
-        (end->window_.held && (!working || !cut.reserved || end->window_.late)) ||
+        // Only daily recovery can attest the entire working set and a
+        // separate finality cutoff for each cancelled residual. An active
+        // grant closes exactly this verified prefix, never an unseen tail.
+        (end->window_.held && (!working || (!cut.reserved && end->window_.held!=end->window_.late))) ||
         cut!=Cut(*end)) return {};
   }
   for (std::size_t i=0;i<cuts.size();++i) {

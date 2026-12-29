@@ -12,6 +12,7 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <memory>
 #include <atomic>
+#include <functional>
 #include <thread>
 
 namespace gtrader::execution_projection {
@@ -46,6 +47,9 @@ struct BusinessGroupConfigV1 {
   // Startup and writer scheduling hints. Neither changes event identity.
   std::uint64_t prefault_rows{};
   bool coalesce_archive{};
+  // Explicitly enable normalized atomic amendment evidence. Two bounded
+  // owner rows per request (request and definitive reply). Zero disables it.
+  std::uint64_t amendment_capacity{};
   void configure_slots(const SystemConfigV1& system) { active_slots=system.daily_order_slots; }
   bool operator==(const BusinessGroupConfigV1&) const;
 };
@@ -61,6 +65,14 @@ struct InternalPairV1 {
   bool operator==(const InternalPairV1&) const=default;
 };
 
+// Revision is the currently effective native version named by the request.
+// The original route plan, reservation and settlement identity never change.
+struct BusinessAmendmentV1 {
+  std::uint64_t request{},revision{},lots{};
+  std::int64_t limit_ticks{};
+  bool operator==(const BusinessAmendmentV1&) const=default;
+};
+
 struct BusinessBalanceV1 {
   std::uint64_t internal{},external{},reserved{},notional_ticks{},cancel_id{};
   std::int64_t position{};
@@ -71,7 +83,8 @@ struct BusinessBalanceV1 {
 
 enum class BusinessStepV1 {
   Refused,Replay,Observed,Reserved,Matched,Submitted,CancelRequested,
-  Reported,Corrected,Revoked,DayClosed,Isolated,Withdrawn
+  Reported,Corrected,Revoked,DayClosed,Isolated,Withdrawn,
+  AmendRequested,AmendAccepted,AmendRejected
 };
 
 // A single owner serializes turns across partitions. Only submit/cancel
@@ -97,6 +110,12 @@ class MemoryBusinessGroupV1 final {
   Word window_{},generation_{};
   struct Fill { Word lane,lots,price; };
   std::vector<Fill> fills_;
+  struct AmendmentState {
+    BusinessAmendmentV1 pending{},effective{};
+  };
+  std::vector<AmendmentState> amendments_;
+  std::vector<std::int64_t> fill_limits_;
+  runtime::FixedIndexV1<1> amendment_requests_,amendment_answers_;
   struct Event;
   struct History;
   struct Writer;
@@ -152,10 +171,12 @@ class MemoryBusinessGroupV1 final {
   bool in_process() const noexcept;
   Step evaluate_quote(Word,const Quote&,Word,Word,const Evidence*,bool observe_only);
   bool on_owner() const noexcept;
-  Step turn(const Event&,Fact* output=nullptr);
+  using AmendCapture=std::function<bool(Word)>;
+  Step turn(const Event&,Fact* output=nullptr,const AmendCapture* capture=nullptr);
   Step transition(const Event&,Fact&);
   Step match(const Event&);
   Step receive(const Event&);
+  Step amend(const Event&,const AmendCapture*);
   Step revise(const Event&);
   bool publish(const Event&,Step,const Fact&);
   bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1,bool replica=false);
@@ -176,6 +197,7 @@ public:
     Word archive_ordinal,owner_ns,generation,trading_day;
     BusinessStepV1 step;
     std::optional<SettlementLeg> primary,peer;
+    BusinessAmendmentV1 amendment{};
     bool operator==(const SettlementEvent&) const=default;
   };
   class Replay;
@@ -445,6 +467,15 @@ public:
     std::unique_ptr<const JointHandoff> cut;
     std::vector<FencedCounterV1::History> ingress;
     std::vector<Money> amounts;
+    // Derived from the verified immutable owner rows. These notices are
+    // compared with independent receiver evidence before restoring authority.
+    struct AmendmentReply {
+      Word order;
+      BusinessAmendmentV1 request;
+      Word filled;
+      bool accepted;
+    };
+    std::vector<AmendmentReply> amendments{};
   };
   [[nodiscard]] Word projection_scratch() const noexcept;
   [[nodiscard]] std::unique_ptr<const Projection> project(

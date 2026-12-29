@@ -87,7 +87,8 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
     std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
     ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker,ArchiveBatchV1 limit) {
   if (HotPathIoScopeV1::active()) return {Status::Forbidden};
-  if (limit!=ArchiveBatchV1::Standard && limit!=ArchiveBatchV1::Burst) return {};
+  if (limit!=ArchiveBatchV1::Standard && limit!=ArchiveBatchV1::Burst &&
+      limit!=ArchiveBatchV1::Snapshot) return {};
   if (!width || width>max_words || !m.valid() || path.empty() ||
       path.native().find('\0')!=std::string::npos) return {};
   File file{::open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};

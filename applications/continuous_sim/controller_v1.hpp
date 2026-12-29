@@ -12,11 +12,28 @@ struct Confirmed {
   U stamp;
 };
 using Venues=std::vector<std::unique_ptr<End>>;
-Confirmed reconcile_run(S::Source src,Config c,Venues venues,Scenario s,Path dir,
-                        const std::atomic<bool>& stop) {
+// Keep the owner cutoff pinned until the one permitted submit. Preparation
+// alone creates no intent and transfers no receipt to the consumer.
+struct ReconciledSegment {
+  std::shared_ptr<S::Source> source;
+  std::unique_ptr<D> receipt;
+};
+ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenario s,const Path& dir,
+                                    bool parallel_copies=false) {
   require(std::filesystem::create_directory(dir),"segment directory");
   const auto tip=src.progress().published;
-  auto local=src.copy(dir/"local"),origin=src.copy(dir/"origin");
+  std::optional<runtime::ReplaySealV1> local,origin,controller;
+  if (parallel_copies) {
+    const auto path=RecoveryV2::control(dir.parent_path())/(dir.filename().string()+".owner");
+    auto files=src.copy_set({dir/"local",dir/"origin",path},tip);
+    require(bool(files),"fixed segment copies");
+    local=files->at(0);
+    origin=files->at(1);
+    controller=files->at(2);
+  } else {
+    local=src.copy(dir/"local");
+    origin=src.copy(dir/"origin");
+  }
   require(local && origin && tip==origin->cut.attempted,"cold archive");
   R::BudgetPool pool(2*s.budget());
   auto replay=src.verify(dir/"local",*local,tip,pool);
@@ -43,10 +60,21 @@ Confirmed reconcile_run(S::Source src,Config c,Venues venues,Scenario s,Path dir
                origin : std::nullopt;
       },pool,s.budget()/8);
   require(bool(receipt),"counter reconciliation");
-  RecoveryV2::retain(dir,s,c,proof,src);
+  RecoveryV2::retain(dir,s,c,proof,src,controller);
+  return {std::move(pin),std::move(receipt)};
+}
+
+Confirmed confirm_segment(ReconciledSegment item,const Scenario& s,const Path& dir,
+                          const std::atomic<bool>& stop) {
   Sink sink(dir,s.budget()/8+6*sizeof(U));
-  require(submit_and_resolve(*receipt,sink,dir,stop)==D::Status::Confirmed,"settlement unresolved");
-  return {std::move(receipt),sink.stamp};
+  require(submit_and_resolve(*item.receipt,sink,dir,stop)==D::Status::Confirmed,"settlement unresolved");
+  return {std::move(item.receipt),sink.stamp};
+}
+
+Confirmed reconcile_run(S::Source src,Config c,Venues venues,Scenario s,Path dir,
+                        const std::atomic<bool>& stop) {
+  auto item=reconcile_segment(std::move(src),std::move(c),std::move(venues),s,dir);
+  return confirm_segment(std::move(item),s,dir,stop);
 }
 
 bool ready(auto& task) {
@@ -69,6 +97,8 @@ struct Window {
       venues.push_back(std::make_unique<End>(p.scope,p.limit,s.rounds,s.rounds*8));
   }
   void open() {
+    // Allocate before the first grant so a handle cannot be lost to growth.
+    channels.reserve(venues.size());
     for (auto& end:venues)
       channels.push_back(end->activate(end->cut().value(),term,0,1).value());
   }
