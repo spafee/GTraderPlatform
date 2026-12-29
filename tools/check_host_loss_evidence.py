@@ -1,4 +1,4 @@
-"""Print and validate the existing CTest simulated takeover samples without rerunning them."""
+"""Check recorded offline takeovers. The CLI reads a single CTest log."""
 import json
 from pathlib import Path
 import re
@@ -17,11 +17,11 @@ EXPECTED = {
 }
 
 
-def check_facts(row):
-    """Independently check the fixed one-round CTest scenario, including refusals."""
+def check_recovery(row, *, enforce, heartbeat, kill_fault='kill'):
+    """Check one expected outcome. The caller fixes the transport, never the sample."""
     case, result = row['case'], row['result']
     prefix = int(not case.startswith('zero_'))
-    killed = case in ('loss', 'fresh_disk', 'zero_prefix', 'zero_loss_no_proof')
+    killed = case in ('loss', 'fresh_disk', 'zero_prefix', 'zero_loss_no_proof', 'loss_corrupt')
     detect = row.get('detect_us')
     if type(detect) is not int or detect < 300_000:
         raise ValueError(f'invalid suspicion time: {case}')
@@ -29,20 +29,23 @@ def check_facts(row):
         off = row.get('off_us')
         if type(off) is not int or not 0 <= off <= detect:
             raise ValueError(f'unconfirmed process exit before suspicion: {case}')
+    elif 'off_us' in row:
+        raise ValueError(f'unexpected process exit: {case}')
 
-    required = dict(fault='kill' if killed else 'partition', confirmed_prefix=prefix)
+    required = dict(fault=kill_fault if killed else 'partition', confirmed_prefix=prefix)
     if result == 'ACK':
         # Fresh disk retains a confirmed prefix in the independent copy only.
         required.update(fresh='100000000325', local_at_start=int(case in ('partition', 'loss')),
                         recovered=4 - prefix, reconstructed_from_receiver=4 - prefix,
                         new_facts=4, verified=8, stale_rejected=0 if killed else 2,
                         late_hold=4, final_hold=0)
-        detection = row['phase_ns']['detection']
-        if type(detection) is not int or detect != detection // 1000:
-            raise ValueError(f'inconsistent recovery timing: {case}')
-        if not killed:
-            # Guest netem and physical failures have separate evidence.
-            required.update(heartbeat_link='loopback_relay', dropped_ping=4, reconnected_pong=5)
+        check_timing(row, enforce)
+        if not killed and heartbeat is not None:
+            # The three-host matrix withholds probes at the coordinator.
+            # Only loopback and netem independently observe the dropped probe.
+            if heartbeat == 'netem':
+                required['fault'] = 'heartbeat_netem'
+            required.update(heartbeat_link=heartbeat, dropped_ping=4, reconnected_pong=5)
             drop = row.get('drop_observed_ns')
             if type(drop) is not int or not 0 < drop < 300_000_000:
                 raise ValueError(f'inconsistent partition timing: {case}')
@@ -58,6 +61,9 @@ def check_facts(row):
             late = int(case == 'zero_changed')
             required.update(position=4 + late, held=4 - late, facts=4 + late, stale_rejected=2)
 
+    if 'heartbeat_link' not in required and row.keys() & {
+            'heartbeat_link', 'dropped_ping', 'reconnected_pong', 'drop_observed_ns'}:
+        raise ValueError(f'unexpected heartbeat evidence: {case}')
     if required.get('stale_rejected') == 2:
         required.update(old_submit=904, old_cancel_order=903, old_cancel_request=91)
     # Conflicting outcomes cannot coexist, even if one set of facts matches.
@@ -69,6 +75,30 @@ def check_facts(row):
     for key, expected in required.items():
         if type(row.get(key)) is not type(expected) or row[key] != expected:
             raise ValueError(f'inconsistent recovery evidence: {case} {key}')
+
+
+def check_timing(row, enforce):
+    case = row['case']
+    first, ack = row.get('fault_to_accept_ns'), row.get('rto_ns')
+    phases = row.get('phase_ns')
+    if (type(first) is not int or type(ack) is not int or not 0 < first <= ack
+            or not isinstance(phases, dict) or set(phases) != {
+            'detection', 'revoke', 'query', 'rebuild_and_reconcile', 'grant', 'first_accept'}
+            or any(type(t) is not int or t < 0 for t in phases.values())
+            or sum(phases.values()) != first or row['detect_us'] != phases['detection'] // 1000):
+        raise ValueError(f'inconsistent recovery timing: {case}')
+    # All four markers use the same clock, truncated to microseconds.
+    # The protective cancel is deliberately outside the ACK budget.
+    markers = ('grant_us', 'accepted_us', 'durable_us', 'protected_us')
+    if (any(type(row.get(key)) is not int for key in markers)
+            or row['grant_us'] != (first - phases['first_accept']) // 1000
+            or row['accepted_us'] != first // 1000
+            or not row['accepted_us'] <= row['durable_us'] <= ack // 1000 <= row['protected_us']):
+        raise ValueError(f'inconsistent receipt timeline: {case}')
+    for duration, field in [(first, 'accept_rto_met'), (ack, 'ack_rto_met')]:
+        met = duration <= 10_000_000_000
+        if row.get(field) is not met or (enforce and not met):
+            raise ValueError(f'inconsistent or failed recovery gate: {case} {field}')
 
 
 def verify(log, enforce):
@@ -83,32 +113,12 @@ def verify(log, enforce):
             row = json.loads(line)
             print('counter_host_loss_sample', line.rstrip(), flush=True)
             case = row['case']
-            if (row['direction'] != 0 or row['trial'] != 0 or case not in remaining
+            if (any(type(row[k]) is not int or row[k] != 0 for k in ('direction', 'trial'))
+                    or case not in remaining
                     or row['result'] != remaining.pop(case)
                     or row['enforce_performance'] is not enforce):
                 raise ValueError(f'inconsistent recovery sample or performance policy: {case}')
-            check_facts(row)
-            if row['result'] != 'ACK':
-                continue
-            first, ack = row['fault_to_accept_ns'], row['rto_ns']
-            phases = row['phase_ns']
-            if (type(first) is not int or type(ack) is not int or not 0 < first <= ack or set(phases) != {
-                    'detection', 'revoke', 'query', 'rebuild_and_reconcile', 'grant', 'first_accept'}
-                    or any(type(t) is not int or t < 0 for t in phases.values())
-                    or sum(phases.values()) != first):
-                raise ValueError(f'inconsistent recovery timing: {case}')
-            # All four markers use the same clock, truncated to microseconds.
-            # The protective cancel is deliberately outside the ACK budget.
-            markers = ('grant_us', 'accepted_us', 'durable_us', 'protected_us')
-            if (any(type(row.get(key)) is not int for key in markers)
-                    or row['grant_us'] != (first - phases['first_accept']) // 1000
-                    or row['accepted_us'] != first // 1000
-                    or not row['accepted_us'] <= row['durable_us'] <= ack // 1000 <= row['protected_us']):
-                raise ValueError(f'inconsistent receipt timeline: {case}')
-            for duration, field in [(first, 'accept_rto_met'), (ack, 'ack_rto_met')]:
-                met = duration <= 10_000_000_000
-                if row[field] is not met or (enforce and not met):
-                    raise ValueError(f'inconsistent or failed recovery gate: {case} {field}')
+            check_recovery(row, enforce=enforce, heartbeat='loopback_relay')
     if remaining:
         raise ValueError(f'missing recovery samples: {sorted(remaining)}')
 
