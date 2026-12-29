@@ -125,6 +125,88 @@ void unresolved(const Path& dir,bool partial=false) {
           resumed->position(10,7,99)==1,"late report releases only matching hold");
 }
 
+enum class ChangeCut { Pending,PendingCancel,Overfill,ReducedFull };
+
+void change_cut(const Path& dir,ChangeCut cut) {
+  require(std::filesystem::create_directory(dir),"amend directory");
+  auto c=initial();
+  c.amendment_capacity=1;
+  auto& p=c.partitions[0];
+  p.strategy.threshold_ticks=99;
+  p.strategy.lots=p.limit=3;
+  Segment s(c,1,first,dir);
+  auto owner=S::start_daily(c,s.permit,limits,s.account.terms,first,s.dir/"primary");
+  require(bool(owner),"amendment owner");
+  s.submit(*owner,s.channel,1,1,100);
+  const auto& plan=s.command.plan;
+  const Fact ack{0,MemoryRouteKindV1::Accepted,plan,1,2,702};
+  auto report=[&](const Fact& f,U now) {
+    require(s.venue.try_report(p.scope,f)==CounterDispatchV1::Applied &&
+            owner->report(s.order,p.scope,f,now)==B::Reported,"amend report");
+  };
+  report(ack,105);
+  const S::DailyAmendment answer{s.order,{940,1,2,98},0,S::AmendOutcome::Accepted};
+  const bool pending=cut==ChangeCut::Pending,cancelling=cut==ChangeCut::PendingCancel;
+  require(owner->request_amend(s.order,p.scope,{940,1,4,98},0,106)==B::Refused &&
+          owner->request_amend(s.order,p.scope,{940,1,2,100},0,107)==B::Refused &&
+          owner->request_amend(s.order,p.scope,answer.request,0,108)==B::AmendRequested,
+          "approval envelope and one request");
+  if (!pending) {
+    require(owner->resolve_amend(s.order,p.scope,answer.request,0,answer.outcome,109)==B::AmendAccepted &&
+            owner->request_amend(s.order,p.scope,{941,2,2,97},0,110)==B::Refused,
+            "request budget cannot consume future reports");
+  }
+  report({0,MemoryRouteKindV1::Fill,plan,1,3,703,501,0,1,98},111);
+  Fact command{};
+  if (cancelling) {
+    require(owner->cancel(s.order,950,112,command)==B::CancelRequested &&
+            s.venue.try_command(s.channel,1,p.scope,command,{},112)==CounterDispatchV1::Applied,
+            "pending cancel");
+  }
+  s.snapshot(*owner);
+  owner.reset();
+  s.account.cash={s.origin.cut.attempted,1,2,opening-2,opening-306,100,200,2,4};
+  s.account.available_lots=1;
+  s.closed.balance={0,1,2,98,cancelling?950U:0U,1,true,true,false,false,false,0};
+  auto a=s.archive();
+  if (!pending) a.amendments={&answer,1};
+  a.fresh=dir/"resumed";
+  S::DailyCash cash{10,{2,1,2,100,200,4,opening-306}};
+  S::DailyRestart restart{{c.group,day,2,200},limits,c.group,65536,{},{},0,
+                           {&cash,1},{&s.position,1}};
+  S::WorkingOrder query{s.order,1,cancelling?950U:0U,S::QueryTerms::Changed,2,940,2,98};
+  if (pending) query={s.order,2,0,S::QueryTerms::Original};
+  restart.working={&query,1};
+  R::BudgetPool pool(1<<26);
+  std::vector<Venue::Channel> channels;
+  auto restored=SupervisorV1::recover_daily({&a,1},restart,pool,
+      [](auto,const auto&){return true;},channels);
+  if (pending || cancelling) {
+    require(!restored && channels.empty() && s.venue.cut()->reserved==2 &&
+            !std::filesystem::exists(a.fresh),"unresolved change or cancel cannot reopen");
+    return;
+  }
+  require(restored && channels.size()==1 && restored->exposure(10)==cash.risk,"restore reduction");
+  const bool excess=cut==ChangeCut::Overfill;
+  const Fact fill{0,MemoryRouteKindV1::Fill,plan,1,4,704,502,0,excess?2U:1U,98};
+  if (excess) {
+    require(restored->report(s.order,p.scope,fill,205)==B::Isolated &&
+            restored->exposure(10)==cash.risk,"effective quantity enforced after restart");
+  } else {
+    require(s.venue.try_report(p.scope,fill)==CounterDispatchV1::Applied &&
+            restored->report(s.order,p.scope,fill,205)==B::Reported &&
+            restored->cancel(s.order,950,206,command)==B::Refused &&
+            restored->exposure(10)==S::Exposure{1,2,4,200,100,2,opening-306},
+            "reduced order completed without releasing the original residual");
+    const Edit reverse{901,1,7,91,43,1,1001,704,{1,7,31,502},0,1,
+                       execution::CorrectionKindV2::Reverse,{1,91,7,43,901},{1,90,7,42,704},{}};
+    require(restored->correct(s.order,reverse,207)==B::Corrected &&
+            restored->exposure(10)==cash.risk &&
+            restored->cancel(s.order,951,208,command)==B::Refused,
+            "reversal restores the held quantity without reopening the completed native order");
+  }
+}
+
 void check_blocked(S& owner,const Segment& s) {
   S::Handle order{};
   strategy_sim::NormalizedTopOfBookV1 tick{s.p.strategy.source,2,7,99,411,412,
@@ -565,6 +647,10 @@ int main() try {
   try {
     unresolved(Path(root)/"unresolved");
     unresolved(Path(root)/"partial",true);
+    change_cut(Path(root)/"amend-pending",ChangeCut::Pending);
+    change_cut(Path(root)/"amend-cancel",ChangeCut::PendingCancel);
+    change_cut(Path(root)/"amend-excess",ChangeCut::Overfill);
+    change_cut(Path(root)/"amend-reduced",ChangeCut::ReducedFull);
     idle_restart(Path(root)/"idle",false);
     idle_restart(Path(root)/"revoked",true);
     stream_restart(Path(root)/"stream");

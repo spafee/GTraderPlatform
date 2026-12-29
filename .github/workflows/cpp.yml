@@ -302,6 +302,25 @@ jobs:
           done
           exit "$result"
 
+  daily-acceptance:
+    runs-on: ubuntu-24.04
+    env:
+      GTRADER_ENFORCE_PERFORMANCE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build offline daily controller
+        id: daily_build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGTRADER_TEST_OWNER_REPLAY=ON
+          cmake --build build --parallel 2 --target gtrader_continuous_sim
+      - name: Measure 100 settled segments under continuous input
+        run: python3 -B tests/daily_rolling_test.py build/gtrader_continuous_sim --capacity
+      - name: Verify unsealed owner loss with mixed orders and incremental recovery
+        if: ${{ !cancelled() && steps.daily_build.outcome == 'success' }}
+        run: python3 -B tests/daily_failover_test.py build/gtrader_continuous_sim capacity
+
   counter-acceptance:
     runs-on: ubuntu-24.04
     env:

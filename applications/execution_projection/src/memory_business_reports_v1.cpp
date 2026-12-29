@@ -95,6 +95,50 @@ Step Group::match(const Event& e) {
   return Step::Matched;
 }
 
+// Changes are independent of the immutable submit and do not free cash.
+// Only the reply switches terms. Reports between the request and reply
+// are still checked against the preceding version.
+Step Group::amend(const Event& e) {
+  if (amendments_.empty() || e.id || !e.amendment.request) return Step::Refused;
+  const auto& l=*lanes_[e.lane];
+  const auto& b=l.view;
+  const auto& a=e.amendment;
+  auto& state=amendments_[e.lane];
+  const bool request=e.op==Op::Amend;
+  auto& rows=request ? amendment_requests_ : amendment_answers_;
+  if (const auto prior=rows.find({a.request})) {
+    const auto old=Event::decode(history_->rows[*prior].input);
+    if (old.op==e.op && old.lane==e.lane && old.amendment==a &&
+        (request || old.peer==e.peer)) return Step::Replay;
+    return request ? Step::Refused : Step::Isolated;
+  }
+  const auto& current=state.effective;
+  const auto total=current.request ? current.lots : l.plan.lots;
+  const auto limit=current.request ? current.limit_ticks : l.plan.limit_price_ticks;
+  if (request) {
+    if (isolated_ || closed_ || recovered_ || reports_only_ || lanes_[l.root]->view.revoked ||
+        rows.size()==rows.capacity() || cancel_ids_.find({a.request}) || !active_slot(e.lane) ||
+        !b.sent || !b.accepted || b.cancel_id || b.rejected || b.cancelled || state.pending.request ||
+        a.revision!=current.revision+1 || a.revision==UINT64_MAX || b.external!=e.peer ||
+        l.amended_full || b.external>=total || b.external>=a.lots || a.lots>l.plan.lots ||
+        (a.lots==total && a.limit_ticks==limit) ||
+        !contracts::within_positive_limit_v1(l.plan.side,l.plan.limit_price_ticks,a.limit_ticks))
+      return Step::Refused;
+    if (!rows.insert({a.request},history_->rows.size())) return Step::Isolated;
+    state.pending=a;
+    return Step::AmendRequested;
+  }
+  const bool accepted=e.op==Op::AmendAccepted;
+  if (a!=state.pending || e.peer!=b.external || b.cancel_id || b.rejected || b.cancelled ||
+      (accepted && (!active_slot(e.lane) || l.amended_full ||
+                    b.external>=a.lots || b.external>=total)) ||
+      !rows.insert({a.request},history_->rows.size())) return Step::Isolated;
+  state.pending={};
+  if (!accepted) return Step::AmendRejected;
+  state.effective=a;
+  return Step::AmendAccepted;
+}
+
 Step Group::receive(const Event& e) {
   auto& l=*lanes_[e.lane];
   auto& b=l.view;
@@ -109,7 +153,7 @@ Step Group::receive(const Event& e) {
     const auto old=Event::decode(history_->rows[*prior].input);
     return old.lane==e.lane && old.fact==f ? Step::Replay : Step::Isolated;
   }
-  if (f.source_sequence!=source.next() || n>=l.report_capacity || b.rejected ||
+  if (l.cancel_final || f.source_sequence!=source.next() || n>=l.report_capacity || b.rejected ||
       (b.cancelled && f.kind!=Kind::Fill) || source.events.find({f.event_id})) return Step::Isolated;
   const auto session=s.venue_session_id;
   switch (f.kind) {
@@ -135,6 +179,15 @@ Step Group::receive(const Event& e) {
       break;
     }
     case Kind::Fill: {
+      auto limit=p.limit_price_ticks;
+      if (!amendments_.empty()) {
+        const auto& active=amendments_[e.lane].effective;
+        if (active.request) {
+          limit=active.limit_ticks;
+          if (l.amended_full || b.external>=active.lots || f.lots>active.lots-b.external ||
+              !contracts::within_positive_limit_v1(p.side,limit,f.price_ticks)) return Step::Isolated;
+        }
+      }
       if (f.lots>p.lots-b.external || !fits(b.notional_ticks,f.lots,f.price_ticks) ||
           executions_.find({s.venue_id,session,f.execution_id})) return Step::Isolated;
       const auto trade=gateway_sim::simulated_fill_v1(p,
@@ -147,8 +200,11 @@ Step Group::receive(const Event& e) {
           fills_.size()==fills_.capacity() ||
           !executions_.insert({s.venue_id,session,f.execution_id},fills_.size())) return Step::Isolated;
       fills_.push_back({e.lane,f.lots,U(f.price_ticks)});
+      if (!amendments_.empty()) fill_limits_.push_back(limit);
       l.had_fill=true;
       b.external+=f.lots;
+      if (!amendments_.empty() && b.external==amendments_[e.lane].effective.lots)
+        l.amended_full=true;
       b.notional_ticks+=f.lots*U(f.price_ticks);
       break;
     }
@@ -183,12 +239,22 @@ Step Group::revise(const Event& e) {
   const U qty=c.replacement ? c.replacement->quantity_lots : 0;
   const U price=c.replacement ? U(c.replacement->price_ticks) : 0;
   if (qty>l.plan.lots-(b.external-fill.lots) || (qty && !fits(other,qty,price))) return Step::Isolated;
+  if (!amendments_.empty()) {
+    const auto& active=amendments_[e.lane].effective;
+    if ((active.request && b.external-fill.lots+qty>active.lots) ||
+        (qty && !contracts::within_positive_limit_v1(l.plan.side,fill_limits_[*which],
+                                                     c.replacement->price_ticks)))
+      return Step::Isolated;
+  }
   const auto prepared=l.oms.prepare_revision(c,l.plan.risk_token,true);
   if (l.oms.apply_correction(prepared)!=CorrectionApplyStatusV1::Applied ||
       !corrections_.insert(key,e.lane) ||
       !source.append(c.source_event_id,history_->rows.size())) return Step::Isolated;
   ++l.corrections;
   b.external=b.external-fill.lots+qty;
+  // A subsequent correction can restore risk, never a completed native order.
+  if (!amendments_.empty() && amendments_[e.lane].effective.request &&
+      b.external==amendments_[e.lane].effective.lots) l.amended_full=true;
   b.notional_ticks=other+qty*price;
   fill={e.lane,qty,price};
   return Step::Corrected;

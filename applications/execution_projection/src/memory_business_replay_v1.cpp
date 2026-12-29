@@ -135,7 +135,7 @@ struct Replay::Domain {
     const auto result=owner->turn(event);
     if (owner->history_->rows.size()!=index+1) return false;
     SettlementEvent next{owner->history_->config.group,envelope.event_id,event.now,
-        owner->generation_,owner->day_,result,{},{}};
+        owner->generation_,owner->day_,result,{},{},event.amendment};
     const auto leg=[&](Word lane)->std::optional<SettlementLeg> {
       const auto& p=*owner->lanes_[lane];
       const auto& s=p.cfg.scope;
@@ -432,6 +432,7 @@ std::vector<FencedCounterV1::Channel> Group::activate_reconciled(
     const Replay& replay,const Authorization& grant,bool working) try {
   if (runtime::HotPathIoScopeV1::active() || !on_owner() || !reservation_ ||
       !recovered_ || reports_only_ || stopped_ || closed_ || isolated_ || (!working && active_count()) ||
+      amendment_requests_.size()!=amendment_answers_.size() ||
       !grant.now_ns || grant.now_ns<now_ || !replay.complete() ||
       !replay.reconcile(grant.proof).complete) return {};
   // Compare to the independently advanced cursor, including internal

@@ -8,7 +8,8 @@
 namespace gtrader::execution_projection {
 namespace business {
 using U=std::uint64_t;
-enum class Op : U { Quote=1,Pair,Submit,Cancel,Report,Correction,Revoke,Close,Withdraw };
+enum class Op : U { Quote=1,Pair,Submit,Cancel,Report,Correction,Revoke,Close,Withdraw,
+                    Amend,AmendAccepted,AmendRejected };
 using Input=std::array<U,48>;
 using Result=std::array<U,48>;
 struct Row {
@@ -113,6 +114,7 @@ struct MemoryBusinessGroupV1::Event {
   InternalPairV1 pair{};
   Fact fact{};
   Correction correction{};
+  BusinessAmendmentV1 amendment{};
   void encode(business::Input& zeroed) const noexcept;
   static Event decode(const business::Input&) noexcept;
 };
@@ -179,7 +181,7 @@ struct MemoryBusinessGroupV1::Partition {
   ems::RoutePlanV1 plan{};
   Word quote{},reports{},corrections{},report_capacity{};
   BusinessBalanceV1 view{};
-  bool had_fill{};
+  bool had_fill{},cancel_final{},amended_full{};
   Partition(const BusinessPartitionV1& binding,const BusinessPartitionV1& p,
             std::shared_ptr<Book> shared)
       :cfg(binding),order(p.order),plan_id(p.plan),reservation(p.reservation),

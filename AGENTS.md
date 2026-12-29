@@ -2,6 +2,8 @@
 
 > 全项目所有现有及新增功能的性能验收只看 GitHub Actions 托管 Ubuntu Release。macOS、.4、.5 和其他环境仅提供性能诊断，不参与通过或否决。见[统一验收规则](docs/architecture/CURRENT.md#全项目性能验收)。
 
+> [ADR 0051](docs/architecture/ADR-0051-DAILY-FAILOVER.md) 规定日交易进程故障收权、独立组恢复、改单凭据和三槽多日结算。原始凭据不全时保留冻结。
+
 > [ADR 0045](docs/architecture/ADR-0045-KERNEL-RUNTIME.md) 规定 K1–K8 与 R1–R8 的多户结算、原生通知、跨进程检查点、回演及性能要求。
 
 > [ADR 0043](docs/architecture/ADR-0043-CONTINUOUS-APPLICATION.md) 规定 A1–A8 持续交易、完整应用负载、跨段只读核账和监控契约。第 6–8 项由独立 Linux 任务负责。沿用 [ADR 0042](docs/architecture/ADR-0042-CONTROLLER.md)。

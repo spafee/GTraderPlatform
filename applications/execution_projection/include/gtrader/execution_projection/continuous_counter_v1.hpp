@@ -744,6 +744,9 @@ public:
     // message and consume its sequence after this owner-side commit.
     auto refused=AmendResult::Refused;
     const auto commit=[&] {
+      if (owner_->tracks_amendments_ && owner_->request_amend({t.segment,t.order},b.scope,
+          {a.id,a.revision,a.lots,a.limit_ticks},live.filled,now)!=Step::AmendRequested)
+        return false;
       if (capture_) {
         auto e=event(Action::Amend,t.order);
         e.request=a.id; e.revision=a.revision; e.reference=a.reference;
@@ -811,6 +814,15 @@ private:
     U id{};
     const auto result=book.notice(n,r,slot.accepted,slot.matched(),slot.completed,gateway_.executions_,id);
     if (result==AmendResult::Replay) return result;
+    if (owner_->tracks_amendments_ &&
+        (result==AmendResult::Accepted || result==AmendResult::Rejected)) {
+      const auto& a=*book.request(id);
+      const bool accepted=result==AmendResult::Accepted;
+      if (owner_->resolve_amend({segment_,order},gateway_.binding().scope,
+          {id,a.revision,a.lots,a.limit_ticks},slot.matched(),
+          accepted ? Owner::AmendOutcome::Accepted : Owner::AmendOutcome::Rejected,now)!=
+          (accepted ? Step::AmendAccepted : Step::AmendRejected)) return freeze_amend();
+    }
     if (result==AmendResult::Accepted)
       positions_->lookup(gateway_.binding().scope,segment_,order)->live_lots=slot.lots();
     if (result==AmendResult::Unknown) {

@@ -1,0 +1,110 @@
+"""Real owner loss, IPC deadlines and exact continuation of outstanding orders."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def fields(line, tag):
+    print(line.rstrip(), flush=True)
+    name, *parts = line.split()
+    assert name == tag
+    return {k: int(v) for k, v in (part.split("=") for part in parts)}
+
+
+def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, every=0):
+    root = base / name
+    config = base / (name + ".cfg")
+    options = dict(accounts=2, strategies=2, contracts=2, rounds=25001 if big else 12,
+                   depth=32 if big else 2, slots=3, segments=2, mixed=1, day=20241128,
+                   next_day=20241129, order_slots=500000 if big else 16,
+                   interval_us=250 if big else 1000, budget_mib=65536 if big else 8192,
+                   daily=1, owner_losses=3, carry=1, checkpoint=int(warm), kill_after=kill)
+    if every:
+        options["checkpoint_every"] = every
+    if fault in ("partial", "stall"):
+        options["silence_ms"] = 250
+    if fault == "disk":
+        options["min_disk"] = 2**64 - 1
+    config.write_text("".join(f"{k}={v}\n" for k, v in options.items()))
+    inject = fault in ("gap", "partial", "stall", "writer", "checkpoint")
+    args = [sys.argv[1], "--test-daily-loss" if inject else "--run", root, config]
+    if inject:
+        args.append(fault)
+    start = time.monotonic()
+    if fault:
+        result = subprocess.run(args, text=True, input="--resume-daily\n" * 3,
+                                capture_output=True, timeout=15)
+        print(name, result.stderr.strip(), flush=True)
+        assert result.returncode == 1 and "frozen=1" in result.stderr
+        assert "daily_resumed" not in result.stdout and not (root / "continuation").exists()
+        if fault in ("partial", "stall"):
+            assert "timeout" in result.stderr and time.monotonic() - start < 8
+        elif fault == "checkpoint":
+            assert int(re.search(r"daily_stopped frozen=1 orders=(\d+)", result.stderr)[1]) < 88
+        elif fault == "gap":
+            assert "unverified loss boundary" in result.stderr
+        return
+    with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+        for i in range(3):
+            ready = fields(p.stdout.readline(), "daily_ready")
+            assert ready["term"] == i + 1 and ready["carried"] == i * 8
+            assert ready["unexpected"] == int(bool(kill) and i == 2)
+            if i:
+                assert all(ready[f"prior_T{j}_ns"] > 0 for j in range(1, 8))
+            if i == 2:
+                assert ready["orders"] == (kill or (options["rounds"] - 1) * 8)
+                assert ready["working"] >= 8
+                if mutate:
+                    target = root / ("cut-2/new" if mutate == "writer" else "cut-3/" + mutate)
+                    assert target.is_file() and target.stat().st_size
+                    with target.open("ab") as output:
+                        output.write(b"x")
+            p.stdin.write("--resume-daily\n")
+            p.stdin.flush()
+        out, _ = p.communicate(timeout=420 if big else 20)
+        if mutate:
+            assert p.returncode == 1 and not out
+            assert not (root / "cut-3/new").exists() and not (root / "continuation").exists()
+            return
+        assert p.returncode == 0
+        summary = fields(out, "daily_resumed")
+        assert summary["orders"] == 16 * options["rounds"] and summary["lots"] == 2 * summary["orders"]
+        assert summary["late"] == 8 and summary["carried"] == 16
+        assert summary["new"] + ready["orders"] == summary["orders"]
+        parts = ("detect_ns", "revoke_ns", "evidence_ns", "approval_wait_ns", "T7_ns")
+        assert summary["interruption_ns"] == sum(summary[key] for key in parts)
+        assert summary["unexpected"] == int(bool(kill))
+        if kill:
+            assert summary["detect_ns"] > 0
+        if big:
+            assert summary["slots"] == 500000 and ready["orders"] == 200000
+            assert min(ready["peak"], summary["post_peak"]) >= 4000
+        return summary
+
+
+with tempfile.TemporaryDirectory() as work:
+    base = Path(work)
+    if sys.argv[2:] == ["capacity"]:
+        proof = run(base, "capacity", kill=200000, big=True)
+        assert proof["checkpoints"] == 2 and proof["prefix_rows"] and proof["delta_rows"]
+    else:
+        for fault in ("stall", "partial", "disk", "writer", "checkpoint", "gap"):
+            run(base, fault, kill=75 if fault == "gap" else 0, fault=fault)
+        for file in ("writer", "copy", "origin", "early", "manifest"):
+            run(base, "bad-" + file, kill=75, mutate=file)
+        assert run(base, "before", kill=55)["prefix_rows"] == 0
+        cold = run(base, "cold", kill=75, warm=False)
+        delta = run(base, "middle", kill=75)
+        assert delta["checkpoints"] == 1 and delta["prefix_rows"] > 0
+        assert delta["prefix_rows"] + delta["delta_rows"] == cold["delta_rows"]
+        for path in ("continuation", "continuation-2", "settlement/committed"):
+            assert (base / "cold" / path).read_bytes() == (base / "middle" / path).read_bytes()
+        after = run(base, "after", kill=87)
+        assert after["checkpoints"] == 2 and after["prefix_rows"] and after["delta_rows"]
+        assert run(base, "planned")["checkpoints"] == 2
+        rolling = run(base, "rolling", kill=87, every=12)
+        assert rolling["checkpoints"] >= 2 and rolling["delta_rows"] and rolling["prefix_rows"]
+        assert len(list((base / "rolling/cut-3").glob("prefix-*"))) == 1

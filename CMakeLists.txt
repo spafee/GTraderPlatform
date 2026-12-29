@@ -348,7 +348,11 @@ if(BUILD_TESTING)
     if(TARGET gtrader_continuous_sim)
       add_test(NAME daily_controller COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/daily_controller_test.py" $<TARGET_FILE:gtrader_continuous_sim>)
-      set_tests_properties(daily_controller PROPERTIES TIMEOUT 90)
+      foreach(item IN ITEMS daily_groups daily_rolling daily_failover)
+        add_test(NAME ${item} COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/${item}_test.py" $<TARGET_FILE:gtrader_continuous_sim>)
+      endforeach()
+      set_tests_properties(daily_controller daily_groups daily_rolling daily_failover PROPERTIES TIMEOUT 90)
     endif()
     if(TARGET gtrader_counter_clock_v1_test)
       add_test(NAME counter_amend_trace_v1 COMMAND "${Python3_EXECUTABLE}" -B
