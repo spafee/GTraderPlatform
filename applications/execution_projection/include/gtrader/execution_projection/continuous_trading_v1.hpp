@@ -64,6 +64,10 @@ public:
   public:
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy(
         const std::filesystem::path& path,runtime::JournalCommitIoV1 io={}) const;
+    // Copy an earlier observed progress().published, inclusive of pins.
+    // Requires at least one business row and never follows a moving tip.
+    [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_through(
+        const std::filesystem::path&,U published_through,runtime::JournalCommitIoV1 io={}) const;
     [[nodiscard]] Group::ArchiveProgress progress() const;
     // Reconstruct and compare every row to the independently published owner.
     // The extent is sampled by the controller, never inferred from the file.
@@ -176,6 +180,18 @@ public:
       const Replay::Reconciliation&,std::span<FencedCounterV1* const>,
       MemorySettlementDeliveryV1::Latest,const Replay::BudgetPool&,const Restart&,
       std::vector<FencedCounterV1::Channel>&);
+  // A process-local, single-use checkpoint of two independently replayed
+  // prefix images. It conveys no claims, channels or rights to the issuer.
+  class DailyCheckpoint final {
+    friend class ContinuousTradingV1;
+    std::atomic<bool> consumed_{};
+    std::unique_ptr<Group> candidate_;
+    std::unique_ptr<Replay> cursor_;
+    DailyCheckpoint()=default;
+  };
+  [[nodiscard]] static std::unique_ptr<DailyCheckpoint> prepare_daily_checkpoint(
+      const BusinessGroupConfigV1&,const std::filesystem::path&,
+      const runtime::ReplaySealV1&,const Replay::BudgetPool&);
   // Cold restart. All spans are borrowed for this call only. The controller
   // supplies the entire signed-off history, followed by all unretired segments.
   struct DailyArchive {
@@ -187,12 +203,32 @@ public:
     Replay::Reconciliation proof;
     std::span<FencedCounterV1* const> receivers;
     std::span<const FencedCounterV1::Channel> prior;
+    // The final authority callback can run after the latest tip lookup.
+    // Bind both files independently before issuing any new channel.
+    std::filesystem::path origin_path;
     MemorySettlementDeliveryV1::Latest latest;
+    // Optional. Must have been built on the same thread and pool. Once
+    // consumed even an unsuccessful retry requires a fresh checkpoint.
+    DailyCheckpoint* checkpoint{};
   };
   struct DailyCash { U account; Exposure risk; };
   struct DailyReceipt {
     MemorySettlementDeliveryV1* delivery;
     MemorySettlementDeliveryV1::Consumer* sink;
+  };
+  // A page pins all borrowed spans, projections, deliveries and sinks for
+  // one business day. No pointers from a page survive that day's processing.
+  struct DailyPage {
+    RollingAccountsV1::HistoryDay history;
+    std::span<const DailyReceipt> receipts;
+  };
+  struct DailyHistoryStream {
+    U days;
+    // Each pass reads days [0,days) in order, at most one page at a time.
+    // The independent controller must bind days, order, rates, marks,
+    // projections and receipt identities to its approved immutable cutoff.
+    std::function<std::shared_ptr<const DailyPage>(U)> load;
+    std::function<bool(U,const DailyPage&)> verify;
   };
   struct DailyRevision {
     U predecessor;
@@ -206,7 +242,10 @@ public:
     U remaining,cancel_id;
     QueryTerms terms{};
   };
-  struct DailyTimings { U load{},replay{},rebuild{},reconcile{},authorize{}; };
+  struct DailyTimings {
+    U load{},replay{},rebuild{},reconcile{},authorize{};
+    U prefix_rows{},delta_rows{}; // business rows only, excluding configuration pins
+  };
   struct DailyRestart {
     Permit grant;
     Limits limits;
@@ -227,6 +266,9 @@ public:
     DailyTimings* timings{};
     // Complete ordered evidence for previously corrected historical lines.
     std::span<const execution::ExecutionCorrectionV2> prior_edits{};
+    // Mutually exclusive with history and receipts. DailyAuthority must
+    // approve this exact provider and day count for the whole call.
+    const DailyHistoryStream* stream{};
   };
   // Independent controller authority for the exact ordered cuts, approvals,
   // receipts, corrections and new grant. An archive alone conveys no rights.
@@ -301,7 +343,9 @@ private:
   static std::unique_ptr<ContinuousTradingV1> bootstrap(BusinessGroupConfigV1,Permit,
       Limits,std::span<const Replay::Funding>,const std::filesystem::path&,
       runtime::JournalCommitIoV1,const std::filesystem::path*,const runtime::ReplaySealV1*,
-      std::span<const Tariff> tariffs={},std::span<const Tariff> closing={});
+      std::span<const Tariff> tariffs={},std::span<const Tariff> closing={},
+      std::unique_ptr<Group> checked={});
+  static std::shared_ptr<const DailyPage> read_daily_page(const DailyHistoryStream&,U);
   bool restore_daily_book(const DailyRestart&);
   bool restore_daily_risk(const DailyArchive&,const Replay&,U,std::vector<U>&);
   struct DailySegment {

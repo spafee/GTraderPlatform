@@ -83,6 +83,28 @@ void unresolved(const Path& dir,bool partial=false) {
         channels) && channels.empty() && !std::filesystem::exists(archive.fresh),"unverified amendment");
   }
   query.terms=S::QueryTerms::Original;
+  // The final approval can outlive the last tip lookup. Even a byte-identical
+  // replacement must leave the working order fenced until a fresh attempt.
+  {
+    auto swapped=archive;
+    swapped.fresh=dir/"rejected-writer";
+    const auto original=pending.dir/"origin",saved=pending.dir/"saved";
+    swapped.latest=[&]() -> std::optional<runtime::ReplaySealV1> {
+      if (runtime::verified_file_cut_v1(original)!=pending.origin.file) return {};
+      return pending.origin;
+    };
+    U approvals=0;
+    auto owner=SupervisorV1::recover_daily({&swapped,1},approved,pool,[&](auto,const auto&) {
+      if (++approvals==3) {
+        std::filesystem::rename(original,saved);
+        std::filesystem::copy_file(saved,original);
+      }
+      return true;
+    },channels);
+    require(!owner && approvals==3 && !swapped.latest() && channels.empty() &&
+            pending.venue.cut()==h.cut,"origin replaced during final approval");
+    std::filesystem::rename(saved,original);
+  }
   auto resumed=SupervisorV1::recover_daily({&archive,1},approved,pool,[](auto,const auto&){return true;},
                                           channels);
   require(resumed && channels.size()==1 && resumed->exposure(10)==cash.risk,"restore held order");
@@ -140,6 +162,128 @@ void idle_restart(const Path& dir,bool revoke) {
   require(owner && channels.size()==1,"restore idle predecessor");
   if (revoke) check_blocked(*owner,tail);
   else tail.submit(*owner,channels.front(),4,2,410);
+}
+
+// Two settled days, three archived segments. The second economic day
+// starts with a post-cutoff fill under the first venue date.
+void stream_restart(const Path& root) {
+  require(std::filesystem::create_directory(root),"stream root");
+  auto c=initial();
+  c.partitions[0].strategy.threshold_ticks=99;
+  c.partitions[0].order_capacity=c.partitions[0].strategy.max_sequence=2;
+  auto second=first;
+  ++second.day;
+  ++second.version;
+  auto third=second;
+  third.day=20241202;
+  ++third.version;
+  Segment a(c,1,first,root);
+  Segment b(S::successor(c,day).value(),2,second,root);
+  Segment d(S::successor(b.config,day+1).value(),3,second,root);
+  Segment tail(S::successor(d.config,day+1).value(),4,third,root);
+  const std::array retired{&a,&b,&d};
+  R::BudgetPool pool(1<<26);
+  auto local=limits;
+  local.history_days=1;
+  auto owner=S::start_daily(c,a.permit,local,a.account.terms,first,a.dir/"primary");
+  require(bool(owner),"stream bootstrap");
+  for (auto* seg:{&a,&b,&d,&tail}) {
+    if (seg!=&a) seg->roll(*owner);
+    const auto t=seg->permit.valid_from_ns;
+    seg->submit(*owner,seg->channel,seg->permit.term,1,t);
+    seg->fill(*owner,t+5);
+    seg->snapshot(*owner);
+    if (seg!=&tail) {
+      require(seg->venue.revoke(seg->channel),"prior frozen");
+      (void)seg->receipt(pool,false);
+    }
+  }
+  owner.reset();
+
+  const std::array marks{Book::Mark{a.p.reference.instrument,99}};
+  const std::array ends{Book::DayEnd{first,100,1,Book::Rounding::HalfEven},
+                        Book::DayEnd{second,100,1,Book::Rounding::HalfEven}};
+  const std::array order{std::pair<U,U>{0,0},std::pair<U,U>{1,0}};
+  Lookup x(a.dir),y(b.dir),z(d.dir);
+  const std::array readers{&x,&y,&z};
+  struct Page:S::DailyPage {
+    std::array<std::unique_ptr<D>,2> deliveries;
+    std::array<S::DailyReceipt,2> evidence;
+    std::array<const R::Projection*,2> cuts;
+  };
+  U loads=0,fail_at=0;
+  bool omit=false,deny=false;
+  std::weak_ptr<const Page> held;
+  S::DailyHistoryStream source{2,[&](U i)->std::shared_ptr<const S::DailyPage> {
+    require(i<2 && held.expired(),"previous page released");
+    if (++loads==fail_at) return {};
+    auto page=std::make_shared<Page>();
+    held=page;
+    const U count=i+1;
+    for (U j=0;j<count;++j) {
+      auto& delivery=page->deliveries[j];
+      delivery=retired[i+j]->receipt(pool,true);
+      page->cuts[j]=delivery->projection();
+      page->evidence[j]={delivery.get(),readers[i+j]};
+    }
+    page->history={{page->cuts.data(),count},marks,{order.data(),count},{&ends[i],1}};
+    page->receipts={page->evidence.data(),count-U(omit && i)};
+    return page;
+  },[&](U i,const S::DailyPage& p) {
+    return !(deny && i) && p.history.cuts.front()->cut->origin.file==retired[i]->origin.file &&
+           p.history.terms.front()==ends[i];
+  }};
+  auto archive=tail.archive();
+  const S::DailyCash cash{10,{0,1,2,100,0,0,opening-408}};
+  const R::PositionCut position{10,7,99,4};
+  const std::array<unsigned char,1> mask{};
+  S::DailyRestart plan{{tail.config.group,day+1,5,500},local,c.group,65536,{},{},0,
+                       {&cash,1},{&position,1}};
+  plan.retired_revoked=mask;
+  plan.stream=&source;
+  std::vector<Venue::Channel> channels;
+  U attempt=0;
+  auto restart=[&] {
+    loads=0;
+    archive.fresh=root/("attempt"+std::to_string(++attempt));
+    return SupervisorV1::recover_daily({&archive,1},plan,pool,[&](auto,const auto& p) {
+      return p.stream==&source && p.stream->days==2;
+    },channels);
+  };
+  auto reject=[&](const char* reason) {
+    require(!restart() && channels.empty() && held.expired() && tail.venue.cut(),reason);
+  };
+  const S::DailyReceipt extra{};
+  plan.receipts={&extra,1};
+  reject("ambiguous receipt source");
+  plan.receipts={};
+  auto verify=std::move(source.verify);
+  source.verify={};
+  reject("unbound source");
+  source.verify=std::move(verify);
+  fail_at=2;
+  reject("missing second day");
+  fail_at=0;
+  omit=true;
+  reject("receipt omitted");
+  omit=false;
+  deny=true;
+  reject("unapproved day");
+  deny=false;
+  z.conflict=true;
+  reject("stream receipt conflict");
+  z.conflict=false;
+  fail_at=6;
+  reject("stream disappeared before activation");
+  require(loads==fail_at,"rechecked after writer startup");
+  fail_at=0;
+  auto next=restart();
+  require(next && channels.size()==1 && held.expired() && next->exposure(10)==cash.risk &&
+          next->position(10,7,99)==4 && next->settled().closings().size()==1 &&
+          !x.submissions && !y.submissions && !z.submissions,"stream restore lookup only");
+  tail.submit(*next,channels.front(),5,2,510);
+  tail.fill(*next,515);
+  require(next->position(10,7,99)==5,"continue after streamed history");
 }
 
 enum class Scenario { Intraday, Reverse, Replace, RetiredRevocation };
@@ -375,6 +519,7 @@ void exercise(const Path& root,Scenario scenario) {
   auto& active=segments.back();
   active=b.archive();
   active.local=root/"continued";
+  active.origin_path=root/"continued-origin";
   active.seal=seal;
   active.prior=channels;
   active.proof.orders=orders;
@@ -385,7 +530,27 @@ void exercise(const Path& root,Scenario scenario) {
   cash.risk={0,3,fee+9,margin+150,0,0,available-159};
   position.lots=lots+1;
   std::vector<Venue::Channel> renewed;
-  const auto again=SupervisorV1::recover_daily(segments,plan,pool,approve,renewed);
+  // The replacement and subsequent margin revisions must also replay from
+  // a stream. The original authority separately approves the pinned page.
+  S::DailyHistoryStream source{1,[&](U) {
+    return std::make_shared<S::DailyPage>(S::DailyPage{previous,{&receipt,1}});
+  },[&](U i,const S::DailyPage& page) {
+    return i==0 && page.history.cuts.front()==confirmed->projection();
+  }};
+  if (replace) {
+    plan.stream=&source;
+    plan.history={};
+    plan.receipts={};
+  }
+  auto authority=[&](auto items,const S::DailyRestart& p) {
+    if (!replace) return approve(items,p);
+    if (p.stream!=&source || !p.history.empty() || !p.receipts.empty()) return false;
+    auto equivalent=p;
+    equivalent.history={&previous,1};
+    equivalent.receipts={&receipt,1};
+    return approve(items,equivalent);
+  };
+  const auto again=SupervisorV1::recover_daily(segments,plan,pool,authority,renewed);
   require(again && renewed.size()==1 && again->exposure(10)==cash.risk &&
           again->position(10,7,99)==lots+1 && again->settled().revision()==revision &&
           !reader.submissions && a.venue.cut() &&
@@ -402,6 +567,7 @@ int main() try {
     unresolved(Path(root)/"partial",true);
     idle_restart(Path(root)/"idle",false);
     idle_restart(Path(root)/"revoked",true);
+    stream_restart(Path(root)/"stream");
     exercise(Path(root)/"retired",Scenario::RetiredRevocation);
     exercise(Path(root)/"intraday",Scenario::Intraday);
     exercise(Path(root)/"reverse",Scenario::Reverse);

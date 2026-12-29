@@ -7,6 +7,7 @@ from pathlib import Path
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -16,9 +17,13 @@ from counter_live_takeover_v1_test import (
 
 
 @contextlib.contextmanager
-def source(program, kill):
+def source(program, kill, loopback=False):
     if not kill:
-        with process(program, "live") as actor:
+        args = (program, "live")
+        if loopback:
+            peer = Path(__file__).resolve().parents[1] / "tools" / "offline_partition_peer.py"
+            args = (sys.executable, "-B", peer, "--loopback", program)
+        with process(*args) as actor:
             yield actor
         return
     with subprocess.Popen([program, "live"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -41,6 +46,22 @@ def observe_shutdown(old, guest, evidence):
 
 
 LOSS_CASES = {"loss_corrupt", "loss", "fresh_disk", "zero_prefix", "zero_loss_no_proof"}
+HEARTBEAT_NS = 300_000_000
+
+
+def observe_probe_loss(old, standby, link, start):
+    # Use the same coordinator clock as detection. The standby starts its
+    # timer after the last PONG, so start + HEARTBEAT_NS is a conservative
+    # deadline even if a guest or the relay is descheduled.
+    send(old, "PING", 4)
+    remaining = start + HEARTBEAT_NS - time.monotonic_ns()
+    check(remaining > 0, "fourth probe sent too late to establish loss")
+    ready, _, _ = select.select([old.stdout, standby.stdout], [], [], remaining / 1e9)
+    check(ready == [old.stdout], "loss not observed before standby timeout")
+    expect(old, "DROPPED", 4, link)
+    elapsed = time.monotonic_ns() - start
+    check(0 < elapsed < HEARTBEAT_NS, "late heartbeat loss evidence")
+    return elapsed
 
 
 def verify_shutdown(monitor, evidence, start, suspect, result):
@@ -56,7 +77,8 @@ def check_rto(elapsed_ns, detail, enforce):
     return within_budget
 
 
-def run(old_program, new_program, broker, guest, case, enforce):
+def run(old_program, new_program, broker, guest, case, enforce, *,
+        partition_peer=None, probe_loopback=False):
     no_receipt = case.startswith("zero_")
     loss = case in LOSS_CASES
     blocked = case in ("rollback", "corrupt", "loss_corrupt")
@@ -74,8 +96,16 @@ def run(old_program, new_program, broker, guest, case, enforce):
     if no_receipt:
         standby = "zero_prefix"
     result = dict(case=case, fault="guest_off" if guest else "kill" if loss else "partition")
+    # Remote matrix drivers have their own fault transport and observations.
+    # The CLI exercises the UDP relay with and without a confirmed local prefix.
+    partition = case in ("partition", "zero_partition")
+    netem = partition and partition_peer is not None
+    loopback = partition and not netem and probe_loopback
+    if netem:
+        old_program = partition_peer
+        result["fault"] = "heartbeat_netem"
     with channels(broker, control) as (end, old_pipe, new_pipe), \
-            source(guest or old_program, loss and not guest) as old, \
+            source(guest or old_program, loss and not guest, loopback) as old, \
             process(new_program, standby) as new:
         first = command(old, 1, 902, 1)
         relay(old_pipe, first)
@@ -122,12 +152,15 @@ def run(old_program, new_program, broker, guest, case, enforce):
             monitor.start()
         send(new, *pong)
         expect(new, "PING", 4)
-        # The test transport drops all further communication with the
-        # old endpoint, including heartbeat probes. Only the standby times out.
+        if loopback or netem:
+            link = "netem" if netem else "loopback_relay"
+            drop = observe_probe_loss(old, new, link, start)
+            result.update(heartbeat_link=link, dropped_ping=4, drop_observed_ns=drop)
+        # Only the standby times out. Never forward diagnostic evidence to it.
         detected = receive(new)
         check(detected[0] == "SUSPECT" and int(detected[1]) >= 300, detected)
         suspect = time.monotonic_ns()
-        check(suspect - start >= 300_000_000, "premature timeout")
+        check(suspect - start >= HEARTBEAT_NS, "premature timeout")
         result.update(detect_us=(suspect - start) // 1000, confirmed_prefix=int(not no_receipt))
         send(end, "REVOKE", 5, 105)
         proof = receive(end)
@@ -246,6 +279,12 @@ def run(old_program, new_program, broker, guest, case, enforce):
             verify_shutdown(monitor, evidence, start, suspect, result)
         else:
             check(old.poll() is None, "isolated sender exited")
+            if loopback or netem:
+                # The same actor still replies after the receiver has rejected
+                # its old submit and cancel and verified the successor's readback.
+                send(old, "PING", 5)
+                expect(old, "PONG", 5)
+                result.update(reconnected_pong=5)
             send(old, "STOP")
             expect(old, "STOPPED")
     return result
@@ -293,6 +332,8 @@ def main():
     parser.add_argument("--peer", type=Path)
     parser.add_argument("--guest", type=Path, help="disposable guest launcher for the first host")
     parser.add_argument("--peer-guest", type=Path)
+    parser.add_argument("--partition-peer", type=Path,
+                        help="launcher for tools/offline_partition_peer.py in the first Linux guest")
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
     if args.rounds < 1 or (args.peer and not (args.guest and args.peer_guest)):
@@ -320,7 +361,9 @@ def main():
                 signal.alarm(45)
                 try:
                     row = run(program, target, args.broker.resolve(strict=True),
-                              guest if case in LOSS_CASES else None, case, enforce)
+                              guest if case in LOSS_CASES else None, case, enforce,
+                              partition_peer=args.partition_peer if direction == 0 else None,
+                              probe_loopback=args.peer is None)
                 finally:
                     signal.alarm(0)
                 print(json.dumps(dict(direction=direction, trial=trial, enforce_performance=enforce, **row)), flush=True)

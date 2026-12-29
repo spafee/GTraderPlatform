@@ -78,6 +78,7 @@ void unpublished_rows() {
   }
   rows.retire(block);
   assert(rows.reclaimed() && rows[0].input[0]==1);
+  assert(rows.retained_bound(true)+2*sizeof(business::Row)==rows.retained_bound());
   assert(!rows.append([&](business::Row& row) {
     row.input.back()=123;
     row.result.front()=456;
@@ -85,6 +86,7 @@ void unpublished_rows() {
   }));
   assert(rows.size()==block && rows.back().input.front()==block);
   append(block);
+  assert(rows.retained_bound(true)==rows.retained_bound() && rows[0].input[0]==1);
   rows.warm_next(3); // Capacity ends inside this block.
   append(block+1);
   assert(!rows.append([](business::Row&) { return true; }));

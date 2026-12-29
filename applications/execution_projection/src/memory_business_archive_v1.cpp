@@ -222,15 +222,23 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
 }
 
 std::optional<runtime::ReplaySealV1> Group::copy_prefix(
-    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const try {
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const {
+  return copy_published(path,io,std::nullopt);
+}
+
+std::optional<runtime::ReplaySealV1> Group::copy_published(
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io,
+    std::optional<Word> requested) const try {
   if (runtime::HotPathIoScopeV1::active() || !in_process() || on_owner() ||
       path.empty() || isolated_ || writer_->copying.test_and_set()) return {};
   struct Release {
     std::atomic_flag& flag;
     ~Release() { flag.clear(); }
   } release{writer_->copying};
-  const auto through=writer_->published.load(std::memory_order_acquire);
-  if (!through) return {};
+  const auto published=writer_->published.load(std::memory_order_acquire);
+  const auto pins=writer_->pins.size();
+  if (!published || (requested && (*requested<=pins || *requested-pins>published))) return {};
+  const auto through=requested ? *requested-pins : published;
   Writer::Attempt copy(1);
   writer_->launch(copy,*history_,path,io,true,through);
   copy.worker.join();
