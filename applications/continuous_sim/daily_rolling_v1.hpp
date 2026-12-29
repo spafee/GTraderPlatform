@@ -1,5 +1,6 @@
 #pragma once
 #include "daily_controller_v1.hpp"
+#include <mutex>
 
 namespace {
 namespace daily_app {
@@ -104,7 +105,8 @@ struct Feed {
       const U k=i%s.routes(),index=offset+i;
       auto& row=rows[index];
       auto& ticket=tickets[i%tickets.size()];
-      if (i%8==0) { guard.check(); service(); }
+      if (i%8==0) guard.check();
+      if (i%8==0 || s.count()-i<8) service();
       // Warm the next lane and publication-independent storage only.
       // Do not read the quote until its release has been observed.
       owner.warm_next(k);
@@ -299,7 +301,7 @@ struct Expected {
   }
 };
 
-// Only the cold settlement worker publishes new entries. Each immutable
+// Only cold settlement workers publish new entries. Each immutable
 // entry is visible to the supervisor after the release store, even while
 // the next segment is being recorded. The owner never scans this list.
 class Retained {
@@ -307,6 +309,7 @@ class Retained {
   struct Entry { Path path; Metadata expected; };
   std::vector<Entry> entries;
   std::atomic<U> published{};
+  std::mutex append_mutex; // cold publishers only, never the owner or supervisor
   std::atomic<bool> lost{};
   U cursor{}; // one supervisor at a time
   static std::optional<Metadata> metadata(const Path& path) {
@@ -323,6 +326,7 @@ class Retained {
 public:
   explicit Retained(U segments):entries(1+7*segments) {}
   void append(std::initializer_list<Path> files) {
+    std::lock_guard lock(append_mutex);
     U n=published.load();
     for (const auto& path:files) entries.at(n++)={path,metadata(path).value()};
     published.store(n,std::memory_order_release);
@@ -460,7 +464,7 @@ public:
     const auto key=std::to_string(w.term);
     const auto dir=root/key;
     auto item=reconcile_segment(std::move(source),std::move(w.config),std::move(w.venues),
-                                at(w.term),dir);
+                                at(w.term),dir,true);
     const auto& cut=*item.receipt->projection()->cut;
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
@@ -497,10 +501,13 @@ public:
       placement.leave();
       const auto start=elapsed_ns();
       if (ready(first)) ++overlapped;
-      auto prior=first.get();
-      first_wait_max=std::max(first_wait_max,elapsed_ns()-start);
+      // The second cut does not depend on completion of the first. Only
+      // the ordered delivery below requires both fully reconciled snapshots.
       const auto ending=calendar.closing(last.config,scenario,day);
-      std::array batch{std::move(prior),prepare(std::move(source),std::move(last))};
+      auto second=prepare(std::move(source),std::move(last));
+      const auto wait_start=elapsed_ns();
+      std::array batch{first.get(),std::move(second)};
+      first_wait_max=std::max(first_wait_max,elapsed_ns()-wait_start);
       first_max=std::max(first_max,batch[0].elapsed);
       second_max=std::max(second_max,batch[1].elapsed);
       const auto submit=elapsed_ns();
@@ -688,8 +695,18 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // preparation. Joining a cold worker during teardown grants no rights.
     const bool fixture=mode==Mode::Fixture || (mode==Mode::HoldClose && !retiring);
     if (!tail && !fixture) {
-      require(!closing.valid() && !cleanup.valid(),"rolling segment credits exhausted");
-      require(next.valid() && ready(next),"rolling successor missed barrier");
+      // The final reports may have crossed the completion of a cold task.
+      // Consume its result once without waiting or changing any timestamp.
+      service();
+      if (closing.valid() || cleanup.valid() || !next.valid() || !ready(next)) {
+        std::cerr<<"rolling_boundary term="<<term<<" closing="<<closing.valid()
+                 <<" cleanup="<<cleanup.valid()<<" prepared="<<next.valid()
+                 <<" pending_rows="<<after.pending_business<<" archive_backlog="<<after.backlog
+                 <<" queue_peak="<<feed.backlog<<" prior_close_max_ns="<<(closing.valid() ? 0 : history.close_max)
+                 <<" standby="<<guard->supervisor.switches()<<std::endl;
+        require(!closing.valid() && !cleanup.valid(),"rolling segment credits exhausted");
+        throw std::runtime_error("rolling successor missed barrier");
+      }
     } else {
       // Final drain has no next order. Small functional fixtures also
       // exercise replay with just one order in a segment and no pacing.
@@ -786,7 +803,10 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   // The owner, candidate and staged append can coexist. Allow vector
   // growth for each full history. This fixture has no intraday schedules.
   const auto history=__uint128_t(days)*s.accounts*s.contracts*6*sizeof(rolling::Book::Close);
-  const auto bytes=history+days*sizeof(rolling::Expected::Day)+orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+
+  // Both immutable cuts can be pending. Allow three independent staging
+  // vectors per cut, including growth of the serialized row buffers.
+  const auto buffers=6*U(runtime::ArchiveBatchV1::Snapshot)*2048;
+  const auto bytes=history+buffers+days*sizeof(rolling::Expected::Day)+orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+
                    terms*(2048+sizeof(U)+7*root.native().size());
   require(bytes<s.memory() && orders*std::max<U>(s.interval_us,1)<INT64_MAX/1000 &&
           orders*(s.mixed+1)<=capital/400,"rolling workload budget");

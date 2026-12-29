@@ -268,6 +268,42 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
   });
 }
 
+std::optional<std::array<runtime::ReplaySealV1,3>> ContinuousTradingV1::Source::copy_set(
+    const std::array<std::filesystem::path,3>& paths,U tip) const try {
+  if (runtime::HotPathIoScopeV1::active() || !group_ || !group_->in_process() ||
+      group_->on_owner() || group_->isolated_) return {};
+  auto& writer=*group_->writer_;
+  if (writer.copying.test_and_set()) return {};
+  struct Release {
+    std::atomic_flag& flag;
+    ~Release() { flag.clear(); }
+  } release{writer.copying};
+  const auto rows=writer.published.load(std::memory_order_acquire);
+  if (!rows || tip!=writer.pins.size()+rows) return {};
+  // One copy lease across all three readers. Each writes from the same
+  // immutable owner rows and independently reads its own complete file back.
+  // Destruction joins every launched worker before releasing the lease.
+  Group::Writer::Attempt local(1),origin(1),control(1);
+  const std::array attempts{&local,&origin,&control};
+  for (U i=0;i<paths.size();++i)
+    writer.launch(*attempts[i],*group_->history_,paths[i],{},true,rows);
+  std::array<runtime::ReplaySealV1,3> seals;
+  for (U i=0;i<attempts.size();++i) {
+    auto& copy=*attempts[i];
+    copy.worker.join();
+    if (copy.worker.state()!=runtime::AsyncArchiveWorkerV1::State::Drained ||
+        !copy.result.seal || copy.result.seal->cut.attempted!=tip) return {};
+    seals[i]=*copy.result.seal;
+    const auto& file=seals[i].file;
+    if (seals[i].manifest!=seals.front().manifest || file.length!=seals.front().file.length ||
+        file.crc32!=seals.front().file.crc32) return {};
+    for (U j=0;j<i;++j)
+      if (file.device==seals[j].file.device && file.inode==seals[j].file.inode) return {};
+  }
+  if (group_->isolated_ || writer.published.load(std::memory_order_acquire)!=rows) return {};
+  return seals;
+} catch (...) { return {}; }
+
 std::optional<runtime::ReplaySealV1> Group::copy_prefix(
     const std::filesystem::path& path,runtime::JournalCommitIoV1 io) const {
   return copy_published(path,io,std::nullopt);

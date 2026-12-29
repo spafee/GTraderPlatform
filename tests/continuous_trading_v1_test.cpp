@@ -3,8 +3,11 @@
 #endif
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
+#include <array>
+#include <fstream>
 #include <future>
 #include <semaphore>
+#include <string>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -267,7 +270,39 @@ static void backlog(const Path& dir) {
     assert(!src.verify(dir/"other",*wrong,seal.cut.attempted,pool));
     return seal;
   }).get();
-  assert(!s->window(h.segment)->verified_copy);
+  // The primary is still blocked in its first sync. A cold copy set is
+  // neither a primary confirmation nor a verified replay.
+  const auto tip=src.progress().published;
+  const std::array<Path,3> files{dir/"set-local",dir/"set-origin",dir/"set-owner"};
+  assert(!src.copy_set(files,tip));
+  std::async(std::launch::async,[&] {
+    // The reservation alone is a valid older prefix, not the submitted tip.
+    assert(!src.copy_set({dir/"prior-a",dir/"prior-b",dir/"prior-c"},tip-1));
+    assert(!src.copy_set({dir/"ahead-a",dir/"ahead-b",dir/"ahead-c"},tip+1));
+    // The existing foreign file has the same scope and row count but
+    // different timestamps. Failure must preserve its bytes and inode.
+    assert(!src.copy_set({dir/"partial-a",dir/"other",dir/"partial-c"},tip));
+    assert(runtime::verified_file_cut_v1(dir/"other")==wrong->file);
+    const auto read=[](const Path& path,const runtime::VerifiedFileCutV1& pin) {
+      assert(runtime::verified_file_cut_v1(path)==pin && pin.length==pin.file_size);
+      std::string data(pin.length,'\0');
+      assert(std::ifstream(path,std::ios::binary).read(data.data(),data.size()));
+      return data;
+    };
+    const auto original=read(dir/"earlier",saved.file);
+    const auto copies=src.copy_set(files,tip).value();
+    for (U i=0;i<copies.size();++i) {
+      const auto& copy=copies[i];
+      assert(copy.manifest==saved.manifest && copy.cut.scope==saved.cut.scope &&
+             copy.cut.attempted==tip && tip==saved.cut.attempted && !copy.cut.first_loss);
+      assert(copy.file.device==saved.file.device && copy.file.inode!=saved.file.inode &&
+             read(files[i],copy.file)==original);
+      for (U j=0;j<i;++j) assert(copy.file.inode!=copies[j].file.inode);
+    }
+  }).get();
+  const auto paused=s->window(h.segment).value();
+  assert(paused.published==tip && !paused.verified_copy && !paused.primary_confirmed &&
+         paused.primary_gap==tip && !paused.receiver_ack);
   test::owner_allocations=test::owner_deallocations=0;
   test::count_owner_allocations=true;
   {

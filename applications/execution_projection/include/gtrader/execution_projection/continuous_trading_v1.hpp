@@ -64,6 +64,10 @@ public:
   public:
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy(
         const std::filesystem::path& path,runtime::JournalCommitIoV1 io={}) const;
+    // Cold only. Copy the same fixed tip into independent local, origin
+    // and controller files. No progress or delivery is implied by the set.
+    [[nodiscard]] std::optional<std::array<runtime::ReplaySealV1,3>> copy_set(
+        const std::array<std::filesystem::path,3>& paths,U published_through) const;
     // Copy an earlier observed progress().published, inclusive of pins.
     // Requires at least one business row and never follows a moving tip.
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_through(

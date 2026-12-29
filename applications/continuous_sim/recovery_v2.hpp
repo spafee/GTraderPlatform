@@ -36,7 +36,8 @@ public:
   // Called after independent receiver reconciliation and before any attempt
   // at settlement. Read the published owner directly, not the local archive.
   static void retain(const Path& segment,const Scenario& s,const Config& c,
-                     const R::Reconciliation& proof,const S::Source& src) {
+                     const R::Reconciliation& proof,const S::Source& src,
+                     std::optional<runtime::ReplaySealV1> seal={}) {
     using namespace control_v2;
     require(!runtime::HotPathIoScopeV1::active() && !proof.receivers.empty(),"control evidence");
     const auto root=control(segment.parent_path());
@@ -44,7 +45,12 @@ public:
     const auto key=std::to_string(term);
     require(segment.filename()==key && proof.trading_day==s.trading_day(term) &&
             directory(root),"control segment");
-    auto seal=src.copy(root/(key+".owner"));
+    const auto owner=root/(key+".owner");
+    if (seal) {
+      require(seal->manifest==proof.origin.manifest && seal->file.crc32==proof.origin.file.crc32 &&
+              seal->file.length==proof.origin.file.length &&
+              runtime::verified_file_cut_v1(owner)==seal->file,"changed independent owner cutoff");
+    } else seal=src.copy(owner);
     require(seal && seal->cut.attempted==src.progress().published,"independent owner cutoff");
     auto data=encode(c,proof,*seal);
     require(data.size()<s.budget()/8/sizeof(U),"control evidence budget");

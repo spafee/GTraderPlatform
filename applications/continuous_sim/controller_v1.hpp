@@ -18,10 +18,22 @@ struct ReconciledSegment {
   std::shared_ptr<S::Source> source;
   std::unique_ptr<D> receipt;
 };
-ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenario s,const Path& dir) {
+ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenario s,const Path& dir,
+                                    bool parallel_copies=false) {
   require(std::filesystem::create_directory(dir),"segment directory");
   const auto tip=src.progress().published;
-  auto local=src.copy(dir/"local"),origin=src.copy(dir/"origin");
+  std::optional<runtime::ReplaySealV1> local,origin,controller;
+  if (parallel_copies) {
+    const auto path=RecoveryV2::control(dir.parent_path())/(dir.filename().string()+".owner");
+    auto files=src.copy_set({dir/"local",dir/"origin",path},tip);
+    require(bool(files),"fixed segment copies");
+    local=files->at(0);
+    origin=files->at(1);
+    controller=files->at(2);
+  } else {
+    local=src.copy(dir/"local");
+    origin=src.copy(dir/"origin");
+  }
   require(local && origin && tip==origin->cut.attempted,"cold archive");
   R::BudgetPool pool(2*s.budget());
   auto replay=src.verify(dir/"local",*local,tip,pool);
@@ -48,7 +60,7 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
                origin : std::nullopt;
       },pool,s.budget()/8);
   require(bool(receipt),"counter reconciliation");
-  RecoveryV2::retain(dir,s,c,proof,src);
+  RecoveryV2::retain(dir,s,c,proof,src,controller);
   return {std::move(pin),std::move(receipt)};
 }
 
