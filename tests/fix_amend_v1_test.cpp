@@ -3,6 +3,7 @@
 #endif
 #include <gtrader/execution_projection/fix_protocol_v1.hpp>
 #include <cassert>
+#include <climits>
 #include <initializer_list>
 #include <string>
 
@@ -150,8 +151,19 @@ void replies() {
     assert(!start().decode_amend(b,{accepted("2",change).view()}));
   for (fix::Field change:std::initializer_list<fix::Field>{{1,"B"},{41,{}},{11,"000001"},
       {37,"NONE"},{39,"8"},{434,"1"},{434,{}},{102,{}},{102,"1"},{102,"4"},{102,"7"},
-      {150,"5"},{17,"R1"},{14,"1"},{32,"1"},{584,"2"}})
+      {150,"5"},{17,"R1"},{14,"1"},{207,"XCME"},{44,"24.75"},{32,"1"},{584,"2"}})
     assert(!start().decode_amend(b,{rejected("2",change).view()}));
+  // Optional Text and TransactTime preserve both acceptance and refusal.
+  for (auto reply:{accepted,rejected}) {
+    const auto decode=[&](fix::Field extra) {
+      return start().decode_amend(b,{reply("2",extra).view()});
+    };
+    const auto expected=decode({});
+    assert(expected && decode({58,"note"})==expected && decode({60,utc()})==expected);
+    assert(!decode({60,"20241128-25:00:00"}));
+    for (unsigned tag:{2U,433U,435U,9001U,UINT_MAX})
+      assert(!decode({tag,"x"}));
+  }
   assert(!start().decode(b,FixProtocol::NativeOrder{accepted("2").view()}));
   assert(!start().decode(b,FixProtocol::NativeTrade{accepted("2").view()}));
   assert(!p.decode_amend(b,{accepted("5").view()}) && p.outbound().empty());

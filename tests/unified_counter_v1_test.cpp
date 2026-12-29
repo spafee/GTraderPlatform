@@ -168,6 +168,24 @@ void admission() {
   assert(!duplicate.port.submit(clash));
 }
 
+struct TickProtocol : Protocol {
+  using Depth=TickBook;
+  std::optional<TickBook> decode_ticks(const Binding&,const Depth& row) const { return row; }
+};
+
+void native_ticks() {
+  for (const TickBook bad:{TickBook{0,99,2,4},TickBook{-1,99,2,4},TickBook{99,99,2,4},
+      TickBook{100,99,2,4},TickBook{98,1'000'000'001,2,4},TickBook{98,99,0,4}}) {
+    Sink sink;
+    OfflineGatewayV1<TickProtocol> g{binding(),sink,2,2,8};
+    assert(g.connect(11) && g.login(11,true) && g.subscribe());
+    assert(g.depth({11,1,103,104},{98,1'000'000'000,2,4}));
+    const Quote expected{{1,20,3,7},1,7,99,103,104,binding().day(),98,1'000'000'000,2,4};
+    assert(g.latest() && *g.latest()==expected);
+    assert(!g.depth({11,2,104,105},bad) && !g.latest());
+  }
+}
+
 void market() {
   Fixture f;
   f.ready();
@@ -322,6 +340,7 @@ void conflicts() {
 int main() {
   model();
   admission();
+  native_ticks();
   market();
   queries();
   interleaved();

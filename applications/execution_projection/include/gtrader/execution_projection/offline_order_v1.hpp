@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <optional>
 #include <vector>
 #include <stdexcept>
 #include <cmath>
@@ -78,6 +79,7 @@ public:
   };
 private:
   runtime::FixedIndexV1<11> index_;
+  std::optional<runtime::FixedIndexV1<11>::Key> last_status_;
   std::vector<Record> entries_;
   std::size_t reserved_{},used_{},statuses_{};
   static std::array<U,11> key(Text id) {
@@ -98,6 +100,17 @@ public:
       :index_(fills>SIZE_MAX-statuses ? throw std::length_error("execution budget") : fills+statuses),entries_(fills),statuses_(statuses) {}
   std::size_t remaining() const { return entries_.size()-reserved_; }
   std::size_t status_room() const noexcept { return statuses_; }
+  void warm_status_writer() noexcept {
+    if (!statuses_) return;
+    index_.warm_next();
+    if (last_status_) {
+      // Interleaved fills and statuses can leave the direct-address range.
+      // Touch the previous status path during idle time. The volatile sink
+      // keeps the reads observable, never authorizes a later ExecID.
+      const volatile auto owner=index_.find(*last_status_).value_or(SIZE_MAX);
+      (void)owner;
+    }
+  }
   bool reserve(U lots) {
     if (lots>remaining()) return false;
     reserved_+=lots;
@@ -110,6 +123,7 @@ public:
     const auto k=key(id);
     const auto n=entries_.size()+owner;
     if (statuses_>reserved && index_.insert(k,n)) {
+      last_status_=k;
       --statuses_;
       return true;
     }

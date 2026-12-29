@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include "../applications/execution_projection/src/memory_business_internal.hpp"
 #include "../applications/continuous_sim/placement_v1.hpp"
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <future>
@@ -54,6 +55,47 @@ using Kind=MemoryRouteKindV1;
 using Fact=MemoryRouteFactV1;
 using Side=contracts::Side;
 using Path=std::filesystem::path;
+
+void unpublished_rows() {
+  business::HistoryRows rows;
+  constexpr auto block=business::HistoryRows::block_size;
+  rows.reserve(block+2);
+  const business::Row blank{};
+  const auto append=[&](std::size_t n) {
+    assert(rows.append([&](business::Row& row) {
+      assert(rows.size()==n && row==blank);
+      row.input[0]=n+1;
+      row.result.back()=n+2;
+      return true;
+    }));
+    assert(rows.size()==n+1 && rows.back().result.back()==n+2);
+  };
+  append(0); // Cold path without any idle time.
+  for (std::size_t i=1;i<block;++i) {
+    rows.warm_next(3);
+    rows.warm_next(3);
+    append(i);
+  }
+  rows.retire(block);
+  assert(rows.reclaimed() && rows[0].input[0]==1);
+  assert(!rows.append([&](business::Row& row) {
+    row.input.back()=123;
+    row.result.front()=456;
+    return false;
+  }));
+  assert(rows.size()==block && rows.back().input.front()==block);
+  append(block);
+  rows.warm_next(3); // Capacity ends inside this block.
+  append(block+1);
+  assert(!rows.append([](business::Row&) { return true; }));
+  assert(rows.size()==block+2 && rows[block].input.back()==0);
+  business::HistoryRows closed;
+  closed.reserve(2);
+  closed.warm_next(2);
+  closed.freeze();
+  closed.warm_next(1);
+  assert(closed.empty() && !closed.append([](business::Row&) { return true; }));
+}
 
 BusinessGroupConfigV1 config() {
   test::MemoryFixture f;
@@ -2584,13 +2626,19 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     // Attribute each slow sample by its own split, never by subtracting
     // aggregate percentiles. Both halves remain in the full BC gate.
     std::array<U,20> population{},over{};
+    std::array<U,4> crossings{},slow_crossings{};
+    const auto epoch=ns(start.time_since_epoch());
     U slow_quote=0,slow_submit=0,slow_both=0,slow_combined=0,worst=0;
     for (U i=0;i<count;++i) {
       assert(input[i]<=before_submit[i] && before_submit[i]<=submitted[i]);
       if (submitted[i]-input[i]>submitted[worst]-input[worst]) worst=i;
-      const auto phase=((ns(start.time_since_epoch())+input[i])%1000000)/50000;
+      const auto b=epoch+input[i],split=epoch+before_submit[i],c=epoch+submitted[i];
+      const auto phase=(b%1000000)/50000;
+      const auto crossing=unsigned(b/1000000!=split/1000000)+2*unsigned(split/1000000!=c/1000000);
+      ++crossings[crossing];
       ++population[phase];
       if (submitted[i]-input[i]<=10000) continue;
+      ++slow_crossings[crossing];
       ++over[phase];
       const bool quote=before_submit[i]-input[i]>10000;
       const bool submit=submitted[i]-before_submit[i]>10000;
@@ -2602,6 +2650,11 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     std::printf("business_core_over_10us_by_phase_50us=");
     for (U i=0;i<population.size();++i)
       std::printf("%s%zu/%zu",i ? "," : "",size_t(over[i]),size_t(population[i]));
+    std::puts("");
+    std::printf("business_core_over_10us_by_ms_crossing");
+    constexpr std::array names{"neither","quote","submit","both"};
+    for (U i=0;i<crossings.size();++i)
+      std::printf(" %s=%zu/%zu",names[i],size_t(slow_crossings[i]),size_t(crossings[i]));
     std::puts("");
     std::printf("bc_quote_only=%zu bc_submit_only=%zu bc_both=%zu bc_combined=%zu "
                 "bc_worst_index=%zu bc_worst_quote_ns=%zu bc_worst_submit_ns=%zu\n",
@@ -2682,6 +2735,10 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     std::thread producer([&] { publish(configs.data()); });
     placement.enter();
     configure_latency_thread(0);
+#if defined(__linux__)
+    struct rusage owner_start{},owner_end{};
+    assert(!getrusage(RUSAGE_THREAD,&owner_start));
+#endif
     // Only business timestamps cross midnight. A-D always use real elapsed
     // time. The producer never waits for the previous day's final report.
     U shift=0;
@@ -2764,6 +2821,12 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     for (U i=count-depth+1;i<count;++i) fill(i);
     test::count_owner_allocations=false;
+#if defined(__linux__)
+    assert(!getrusage(RUSAGE_THREAD,&owner_end));
+    std::printf("owner_minor=%ld owner_major=%ld owner_preemptions=%ld owner_voluntary=%ld\n",
+        owner_end.ru_minflt-owner_start.ru_minflt,owner_end.ru_majflt-owner_start.ru_majflt,
+        owner_end.ru_nivcsw-owner_start.ru_nivcsw,owner_end.ru_nvcsw-owner_start.ru_nvcsw);
+#endif
     producer.join();
     assert(!test::owner_allocations && !test::owner_deallocations && !inbox.pending());
     assert(!session->status(0)->active && samples && (!lag || target));
@@ -3434,6 +3497,7 @@ int main(int argc,char** argv) {
     return (passed || functional) ? 0 : 1;
   }
   assert(argc==1);
+  unpublished_rows();
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);
   independent_counters(root);

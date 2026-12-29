@@ -45,6 +45,8 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
       const BoundedSpscQueueV1<int> queue(1);
       FixedIndexV1<1> index(1);
       index.warm_next();
+      FixedIndexV1<7,true> references(1);
+      references.warm_next();
       AsyncArchiveWorkerV1 worker;
       worker.request_stop();
       ArchiveDiagnosticV1 diagnostic;
@@ -68,7 +70,7 @@ if(GTRADER_USE_INSTALLED_RUNTIME)
   endif()
   cmake_pop_check_state()
   if(NOT GTRADER_INSTALLED_MEMORY_API)
-    message(FATAL_ERROR "Rebuild and install a Runtime SDK with scan_confirmed_ordinal_range_v1, ArchiveBatchV1::Burst, async archive progress, FixedIndexV1::warm_next and BoundedSpscQueueV1::peek")
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with scan_confirmed_ordinal_range_v1, ArchiveBatchV1::Burst, async archive progress, FixedIndexV1::warm_next, strided FixedIndexV1 and BoundedSpscQueueV1::peek")
   endif()
   if(NOT GTRADER_MEMORY_SIM_ONLY AND NOT GTRADER_INSTALLED_JOURNAL_COMPARE)
     message(FATAL_ERROR "Rebuild and install a Runtime SDK with journal_compare_range_v1")
@@ -349,6 +351,9 @@ if(BUILD_TESTING)
       set_tests_properties(daily_controller PROPERTIES TIMEOUT 90)
     endif()
     if(TARGET gtrader_counter_clock_v1_test)
+      add_test(NAME counter_amend_trace_v1 COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_amend_trace_v1_test.py"
+        "$<TARGET_FILE:gtrader_counter_routes_load_v1>")
       add_test(NAME counter_clock_comparison COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_clock_comparison_test.py")
     endif()

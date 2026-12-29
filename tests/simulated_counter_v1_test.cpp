@@ -3,6 +3,7 @@
 #endif
 #include <cassert>
 
+#include "../applications/execution_projection/src/counter_cash_v1.hpp"
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
@@ -35,6 +36,32 @@ constexpr Fact next{0,Kind::Submit,sell,2,0,302,0,0,4};
 constexpr CounterCoverageV1 accepted_cut{1,2,2,0,account};
 constexpr CounterCoverageV1 partial_cut{1,3,3,4,account};
 constexpr Fact partial_fill{0,Kind::Fill,buy,1,3,703,41,0,4,100};
+
+// Keep the division-based affordability check independent of the owner fast path.
+void cash_matches_division_limits() {
+  using U=std::uint64_t;
+  using execution_projection::detail::PendingFees;
+  constexpr std::array<U,11> values{0,1,2,3,7,10,12,UINT32_MAX,U{1}<<32,U{1}<<63,UINT64_MAX};
+  for (auto policy:{PendingFees::OnFillOnly,PendingFees::ReserveWorking})
+    for (U opening:values) for (U margin:values) for (U fee:values)
+      for (U fills:values) for (U held:values) {
+        const auto cash=execution_projection::detail::counter_cash({opening,margin,fee},fills,held,policy);
+        U remaining=opening;
+        const auto debit=[&](U quantity,U rate) {
+          if (rate && quantity>remaining/rate) return false;
+          remaining-=quantity*rate;
+          return true;
+        };
+        const U reserve_fee=policy==PendingFees::ReserveWorking ? fee : 0;
+        const bool funded=margin && debit(fills,fee) && debit(fills,margin) &&
+                          debit(held,margin) && debit(held,reserve_fee);
+        assert(bool(cash)==funded);
+        if (!funded) continue;
+        assert(cash->commission==fills*fee && cash->balance==opening-fills*fee &&
+               cash->used==fills*margin && cash->frozen==held*margin &&
+               cash->frozen_commission==held*reserve_fee && cash->available==remaining);
+      }
+}
 
 // A conflicting response cannot be cured by presenting the correct one
 // afterwards. An already claimed recovery cannot be revoked retrospectively.
@@ -501,6 +528,7 @@ void bounded_storage_never_loses_a_recorded_prefix() {
 } // namespace
 
 int main() {
+  cash_matches_division_limits();
   independent_evidence_cannot_mask_a_known_conflict();
   a_position_dispute_freezes_the_session();
   hot_path_cannot_close_a_session();
