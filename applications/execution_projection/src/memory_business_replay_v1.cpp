@@ -204,16 +204,18 @@ constexpr U cursor_bytes=640;
 
 std::unique_ptr<Replay> Replay::open_impl(const BusinessGroupConfigV1& config,
     const std::filesystem::path& path,const runtime::ReplaySealV1& seal,const BudgetPool* pool,
-    std::unique_ptr<Group>* retained) try {
+    std::unique_ptr<Group>* retained,std::optional<Word> live_bytes) try {
   if (runtime::HotPathIoScopeV1::active()) return {};
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group)) return {};
   const auto spare=budget.ceiling-budget.bytes;
   if (seal.cut.attempted>spare/cursor_bytes) return {};
+  if (live_bytes && (!retained || budget.bytes>*live_bytes ||
+      budget.fills>(*live_bytes-budget.bytes)/sizeof(Word))) return {};
   std::shared_ptr<const void> reservation,owner_credit;
   if (pool) {
     if (!config.memory_budget_bytes || !(reservation=pool->reserve(config.memory_budget_bytes))) return {};
-    if (retained && !(owner_credit=pool->reserve(budget.bytes))) return {};
+    if (retained && !live_bytes && !(owner_credit=pool->reserve(budget.bytes))) return {};
   } else if (retained) return {};
   auto original=std::unique_ptr<Group>(new Group(config));
   if (!original->restore(path,seal,nullptr) || original->history_->rows.empty()) return {};
@@ -222,16 +224,15 @@ std::unique_ptr<Replay> Replay::open_impl(const BusinessGroupConfigV1& config,
   d.archive=seal;
   d.pins=original->writer_->pins.size();
   // Public inspection cursors own an immutable image. The private daily
-  // cursor instead retains the original owner with a separately charged
-  // writable tail. Only extend_daily may append while that cursor exists.
+  // cursor retains the original owner. Only a preloaded checkpoint needs
+  // an additional owner reservation while waiting for the final cut.
   if (!retained) original->history_->rows.freeze();
   original->history_->rows.retire(original->history_->rows.size());
-  original->history_->recovery_reservation=retained ? owner_credit : reservation;
+  original->history_->recovery_reservation=owner_credit ? owner_credit : reservation;
   d.source=original->history_;
-  if (!retained) {
-    original.reset();
-    if (d.source->rows.retained_bound()>spare-seal.cut.attempted*cursor_bytes) return {};
-  }
+  if (!retained) original.reset();
+  if (!owner_credit && d.source->rows.retained_bound(true)>spare-seal.cut.attempted*cursor_bytes)
+    return {};
   if (!result->timeline_from(0)) return {};
   d.owner.reset(new Group(config));
   if (!d.owner->initialize()) return {};

@@ -63,11 +63,15 @@ void HistoryRows::freeze() noexcept {
   }
 }
 
-U HistoryRows::retained_bound() const noexcept {
+U HistoryRows::retained_bound(bool prefix_only) const noexcept {
   // reserve() and Budget::compute checked these products. Include one
   // transient block while an independent archive worker may still compact.
   const auto blocks=capacity_/block_size+(capacity_%block_size!=0);
-  const auto retained=capacity_-unused_rows_;
+  // Price the same prefix that freeze() would retain, without releasing
+  // the live owner's separately funded append space.
+  const auto retained=prefix_only ?
+      std::min(capacity_,(used_/block_size+(used_%block_size!=0))*block_size) :
+      capacity_-unused_rows_;
   return retained*sizeof(Row)-reclaimed()+blocks*metadata+
       std::min(retained,block_size)*sizeof(Row);
 }

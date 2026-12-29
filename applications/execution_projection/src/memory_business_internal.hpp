@@ -76,7 +76,7 @@ public:
   // published prefix. No writer ever compacts an unpublished block.
   void freeze() noexcept;
   U unused_bytes() const noexcept { return unused_rows_*sizeof(Row); }
-  U retained_bound() const noexcept;
+  U retained_bound(bool prefix_only=false) const noexcept;
   U reclaimed() const noexcept { return reclaimed_.load(std::memory_order_acquire); }
 };
 std::vector<Row> header(const BusinessGroupConfigV1&);
