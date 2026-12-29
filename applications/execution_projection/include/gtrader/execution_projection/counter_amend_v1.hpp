@@ -133,6 +133,9 @@ public:
       row.uncertain=true;
       return AmendResult::Unknown;
     }
+    // An exact pending replay returned above. A conflict must not spend
+    // the local status slot reserved for the definitive response.
+    if (r.state==AmendState::Pending && row.pending) return AmendResult::Frozen;
     // A correction can reduce matched lots after a full fill. It cannot
     // reopen the order for a pending amendment. Exact repeats above are safe.
     const bool accepted=r.state==AmendState::Accepted;
@@ -145,7 +148,6 @@ public:
         (r.report_id && !ledger.status(r.report_id.view(),
             cursors_.size()*(std::size_t(State::CancelPending)+1)+*i*4+std::size_t(r.state)))) return AmendResult::Frozen;
     if (r.state==AmendState::Pending) {
-      if (row.pending) return AmendResult::Frozen;
       --pending_statuses_;
       row.pending=r;
       return AmendResult::Pending;
