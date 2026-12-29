@@ -1,0 +1,12 @@
+{"old": 0, "standby": 1, "receiver": 2, "prefix": 0, "both_off_ns": 6740709, "detected_ns": 306718542, "blocked_ns": 315690250, "result": "BLOCKED", "fresh": null}
+{"old": 0, "standby": 1, "receiver": 2, "prefix": 1, "both_off_ns": 7541583, "detected_ns": 308762750, "blocked_ns": 315753333, "result": "BLOCKED", "fresh": null}
+{"old": 0, "standby": 2, "receiver": 1, "prefix": 0, "both_off_ns": 8503917, "detected_ns": 308161334, "blocked_ns": 319033167, "result": "BLOCKED", "fresh": null}
+{"old": 0, "standby": 2, "receiver": 1, "prefix": 1, "both_off_ns": 6303458, "detected_ns": 319023083, "blocked_ns": 324257333, "result": "BLOCKED", "fresh": null}
+{"old": 1, "standby": 0, "receiver": 2, "prefix": 0, "both_off_ns": 5997833, "detected_ns": 307283958, "blocked_ns": 313993500, "result": "BLOCKED", "fresh": null}
+{"old": 1, "standby": 0, "receiver": 2, "prefix": 1, "both_off_ns": 8776458, "detected_ns": 306289083, "blocked_ns": 314242875, "result": "BLOCKED", "fresh": null}
+{"old": 1, "standby": 2, "receiver": 0, "prefix": 0, "both_off_ns": 18566166, "detected_ns": 311684208, "blocked_ns": 318614333, "result": "BLOCKED", "fresh": null}
+{"old": 1, "standby": 2, "receiver": 0, "prefix": 1, "both_off_ns": 6767250, "detected_ns": 306287916, "blocked_ns": 311349333, "result": "BLOCKED", "fresh": null}
+{"old": 2, "standby": 0, "receiver": 1, "prefix": 0, "both_off_ns": 8138875, "detected_ns": 310613084, "blocked_ns": 320620375, "result": "BLOCKED", "fresh": null}
+{"old": 2, "standby": 0, "receiver": 1, "prefix": 1, "both_off_ns": 18027583, "detected_ns": 307715000, "blocked_ns": 319531833, "result": "BLOCKED", "fresh": null}
+{"old": 2, "standby": 1, "receiver": 0, "prefix": 0, "both_off_ns": 9224166, "detected_ns": 309921208, "blocked_ns": 315995666, "result": "BLOCKED", "fresh": null}
+{"old": 2, "standby": 1, "receiver": 0, "prefix": 1, "both_off_ns": 7019583, "detected_ns": 306867167, "blocked_ns": 314954167, "result": "BLOCKED", "fresh": null}
