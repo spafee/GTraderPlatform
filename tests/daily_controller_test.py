@@ -102,7 +102,7 @@ def compare(base, rounds, depth):
     cold = scenario(base, "cold", rounds, depth, 3, False)
     warm = scenario(base, "warm", rounds, depth, 3, True)
     assert cold["delta_rows"] == warm["prefix_rows"] + warm["delta_rows"]
-    for path in ("continuation", "continuation-2"):
+    for path in ("continuation", "continuation-2", "settlement/committed"):
         assert (base / "cold" / path).read_bytes() == (base / "warm" / path).read_bytes()
 
 
