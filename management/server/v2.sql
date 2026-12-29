@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS manager_v2_events(
  PRIMARY KEY(run,seq)
 );
 CREATE INDEX IF NOT EXISTS manager_v2_lookup ON manager_v2_events(run,day,account,seq DESC);
+CREATE INDEX IF NOT EXISTS manager_v2_fill_target ON manager_v2_events
+  (run,(body->>'venue'),(body->>'venue_session'),(body->>'execution')) WHERE kind='fill';
 
 -- Sealed controller evidence is never sourced from the rolling monitor pages.
 CREATE TABLE IF NOT EXISTS manager_v2_proofs(
