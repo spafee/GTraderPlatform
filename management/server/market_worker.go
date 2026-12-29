@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"os"
 	"sync"
 	"time"
@@ -330,8 +331,7 @@ func claimStep(ctx context.Context, tx pgx.Tx, r clockRun, step string) (cmd mar
 	if !q.Valid() {
 		return cmd, dailyError("执行登记与费率快照不匹配")
 	}
-	r.Steps[step] = "running"
-	r.Detail = ""
+	r.progress(step, "running")
 	action := "分市场调度 "
 	if q.Lookup {
 		action = "查证原回执 "
@@ -378,8 +378,7 @@ func confirmMarket(ctx context.Context, tx pgx.Tx, cmd marketCommand, res market
 	if tag.RowsAffected() != 1 {
 		return rollIssue{409, "回执不匹配"}
 	}
-	r.Detail = ""
-	r.Steps[step] = "done"
+	r.progress(step, "done")
 	r.At[step] = res.At
 	r.Generation = res.Generation
 	observeReceipt(&r, res)
@@ -450,7 +449,12 @@ func tickLane(ctx context.Context, db *pgxpool.Pool, m string, now time.Time, la
 	started := time.Now()
 	receipt, e := marketwire.Send(ctx, path, cmd.request)
 	if elapsed := time.Since(started); e != nil || !receipt.Confirms(cmd.request.Key) || elapsed >= 4*time.Second {
-		log.Printf("market receipt stream=%s step=%s lookup=%t waited_ms=%d transport=%T timeout=%t code=%q confirmed=%t", m, cmd.request.Action, cmd.request.Lookup, elapsed.Milliseconds(), e, os.IsTimeout(e), receipt.Code, receipt.Confirms(cmd.request.Key))
+		op := ""
+		var socket *net.OpError
+		if errors.As(e, &socket) {
+			op = socket.Op
+		}
+		log.Printf("market receipt stream=%s step=%s lookup=%t waited_ms=%d transport=%T timeout=%t code=%q confirmed=%t op=%q", m, cmd.request.Action, cmd.request.Lookup, elapsed.Milliseconds(), e, os.IsTimeout(e), receipt.Code, receipt.Confirms(cmd.request.Key), op)
 	}
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return confirmMarket(ctx, tx, cmd, receipt, e != nil) })
 }

@@ -66,12 +66,14 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 	}
 	// A durable claim precedes any pipe write. A missing receipt is never a
 	// license to repeat the command, even following a manager or bridge crash.
+	start := time.Now()
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return r, err
 	}
 	if err = syncDir(b.root); err != nil {
 		return r, err
 	}
+	claimed := time.Now()
 	entry, _ := b.markets.LoadOrStore(q.Market, &process{})
 	p := entry.(*process)
 	p.mu.Lock()
@@ -94,6 +96,7 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 		line += q.Current.Token() + " " + q.Following.Token()
 	}
 	reply, err := p.exchange(head, line)
+	replied := time.Now()
 	if err != nil {
 		return r, err
 	}
@@ -114,7 +117,14 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 	if r.Code == "applied" && (len(f) != 10 || !decode(f[9])) {
 		return r, errors.New("unmatched rate versions or invalid balance")
 	}
-	return r, writeReceipt(dir, r)
+	err = writeReceipt(dir, r)
+	// Keep slow bridge work visible even when the client stopped waiting.
+	// The middle interval includes per-market locking and process startup.
+	if end := time.Now(); err != nil || end.Sub(start) >= 4*time.Second {
+		log.Printf("market bridge stream=%s step=%s claim_ms=%d exchange_ms=%d receipt_ms=%d stored=%t",
+			q.Market, q.Action, claimed.Sub(start).Milliseconds(), replied.Sub(claimed).Milliseconds(), end.Sub(replied).Milliseconds(), err == nil)
+	}
+	return r, err
 }
 func (b *bridge) handle(c net.Conn, lane string) {
 	defer c.Close()

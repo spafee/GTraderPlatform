@@ -173,8 +173,32 @@ func TestMarketIntentRecovery(t *testing.T) {
 	}
 	run = next
 	action(&a, "roll", 200)
+	switched := lose("roll")
+	reason := latest().Detail
+	action(&a, "roll", 409)
+	action(&a, "settle", 200)
+	if reason == "" || latest().Detail != reason {
+		t.Fatal("unresolved roll lost its reason while queuing settlement")
+	}
 	tick()
+	newer := latest()
+	if newer.Steps["roll"] != "frozen" || newer.Steps["settle"] != "done" ||
+		newer.Detail != reason || !newer.OwnerAt.After(switched.At) {
+		t.Fatal("settlement must leave the earlier roll frozen with its reason", newer)
+	}
+	action(&a, "resolve", 200)
 	tick()
+	recovered := latest()
+	if recovered.Steps["roll"] != "done" || recovered.Detail != "" || !recovered.At["roll"].Equal(switched.At) ||
+		!recovered.OwnerAt.Equal(newer.OwnerAt) || recovered.Fills != newer.Fills || recovered.Available != newer.Available ||
+		recovered.ActiveVersion != newer.ActiveVersion || recovered.ActiveDay != newer.ActiveDay {
+		t.Fatal("late roll receipt rewound the newer settlement", recovered)
+	}
+	var matched int
+	if err := db.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE nonce=$2::text::uuid AND response IS NOT NULL)
+		FROM manager_market_intents WHERE run=$1::text::bigint AND step='roll'`, run.ID, switched.Nonce).Scan(&n, &matched); err != nil || n != 1 || matched != 1 {
+		t.Fatal("expected the original roll receipt", n, matched, err)
+	}
 	if r = scheduleRead(&a, m).Runs[0]; r.Day != "2026-12-25" || r.ActiveDay != "2026-12-28" {
 		t.Fatal("suspension skipped", r)
 	}
