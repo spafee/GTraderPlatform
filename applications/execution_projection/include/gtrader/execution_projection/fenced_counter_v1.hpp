@@ -109,7 +109,7 @@ private:
   friend class MemoryBusinessGroupV1;
   // The caller has checked the complete, disjoint scope set and the owner.
   static std::vector<Channel> activate_group(std::span<const History>,
-      std::span<FencedCounterV1* const>,Word,Word);
+      std::span<FencedCounterV1* const>,Word,Word,bool);
   // Independent in-memory evidence for a previously completed order. A
   // current channel and a matching live receiver order are both required.
   [[nodiscard]] Word protective_remaining(const Channel&,Word term,const MemoryScopeV1&,
