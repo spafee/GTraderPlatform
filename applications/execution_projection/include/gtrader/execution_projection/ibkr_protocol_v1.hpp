@@ -99,19 +99,23 @@ private:
     return Id(Text(buf,end.ptr-buf));
   }
   template<class T=int>
-  static T number(Id ref) {
+  static T number(const Id& ref) {
     auto value=ref.view();
     T id{};
     auto end=value.data()+value.size();
     auto parsed=std::from_chars(value.data(),end,id);
     return parsed.ec==std::errc{} && parsed.ptr==end && id>0 ? id : 0;
   }
-  bool matches(const Binding& b,const Contract& c) const {
-    return session_.connected && c==session_.contract && b.vendor==vendor &&
+  bool matches(const Binding& b) const {
+    const auto& c=session_.contract;
+    return session_.connected && b.vendor==vendor &&
            b.scope.trading_day==session_.trading_day && session_.managed_account==b.investor &&
            b.investor==b.cash_account && session_.user==b.user &&
            c.sec_type.view()=="FUT" && c.symbol==b.product && c.exchange==b.exchange &&
            c.currency.view()==b.reference.currency.code && c.local_symbol==b.contract;
+  }
+  bool matches(const Binding& b,const Contract& c) const {
+    return c==session_.contract && matches(b);
   }
   bool owns(const Binding& b,const auto& r) const {
     return matches(b,r.contract) && r.account==b.investor && r.client_id==session_.client_id &&
@@ -173,19 +177,19 @@ public:
         !l.connected || !l.exclusive_flat_start ||
         (l.opening_side!=Side::Buy && l.opening_side!=Side::Sell)) return false;
     session_=l;
-    if (!matches(b,l.contract)) { session_={}; return false; }
+    if (!matches(b)) { session_={}; return false; }
     last_id_=l.next_valid_id-1;
     return true;
   }
   bool subscription(const Binding& b,bool enable) {
     auto& r=subscription_request;
-    if (!matches(b,session_.contract) || enable==r.subscribe || (enable && r.ticker==INT32_MAX))
+    if (!matches(b) || enable==r.subscribe || (enable && r.ticker==INT32_MAX))
       return false;
     r={session_.contract,r.ticker+int(enable),enable};
     return true;
   }
   bool request(const Binding& b,Request r) {
-    if (!matches(b,session_.contract) || !r.id || !r.connection) return false;
+    if (!matches(b) || !r.id || !r.connection) return false;
     QueryRequest q{r,{},session_.contract,b.investor,{}};
     switch (r.kind) {
       case Query::Instrument: q.method=Method::ContractDetails; break;
@@ -201,7 +205,7 @@ public:
   bool insert(const Binding& b,const Submit& s) {
     const auto& p=s.command.plan;
     int id=number(s.reference);
-    if (!matches(b,session_.contract) || s.offset!=Offset::Open || p.side!=session_.opening_side ||
+    if (!matches(b) || s.offset!=Offset::Open || p.side!=session_.opening_side ||
         s.command.kind!=MemoryRouteKindV1::Submit || !valid_memory_route_fact_v1(s.command,b.scope,0,0) ||
         id<=last_id_ || p.lots>INT32_MAX || p.limit_price_ticks>1'000'000'000) return false;
     input={session_.contract,b.investor,s.reference,Id(p.side==Side::Buy ? "BUY" : "SELL"),
@@ -218,7 +222,7 @@ public:
     amendment={};
     const auto& o=c.current;
     const int id=number(o.reference);
-    if (!matches(b,session_.contract) || !valid_amend_command(c) ||
+    if (!matches(b) || !valid_amend_command(c) ||
         o.offset!=Offset::Open || o.side!=session_.opening_side || o.server ||
         c.reference!=o.reference || id<session_.next_valid_id || id>last_id_ ||
         identifier(number<std::int64_t>(o.system))!=o.system ||
@@ -249,16 +253,22 @@ public:
   }
   bool withdraw(const Binding& b,const Cancel& c,const Order& o) {
     int id=number(o.reference);
-    if (!matches(b,session_.contract) || !o.system || id<session_.next_valid_id || id>last_id_ ||
+    if (!matches(b) || !o.system || id<session_.next_valid_id || id>last_id_ ||
         c.command.kind!=MemoryRouteKindV1::CancelRequest ||
         !valid_memory_route_fact_v1(c.command,b.scope,0,0)) return false;
     action={id};
     return true;
   }
-  std::optional<Book> decode(const Binding& b,const Depth& d) const {
-    if (!matches(b,session_.contract) || !subscription_request.subscribe ||
+  std::optional<TickBook> decode_ticks(const Binding& b,const Depth& d) const {
+    if (!matches(b) || !subscription_request.subscribe ||
         subscription_request.ticker!=d.ticker || d.bid_past_low || d.ask_past_high ||
-        !d.bid_size || !d.ask_size || d.bid>=d.ask || !ticks(b,d.bid) || !ticks(b,d.ask)) return {};
+        !d.bid_size || !d.ask_size || d.bid>=d.ask) return {};
+    const auto bid=ticks(b,d.bid),ask=ticks(b,d.ask);
+    if (!bid || !ask) return {};
+    return TickBook{*bid,*ask,d.bid_size,d.ask_size};
+  }
+  std::optional<Book> decode(const Binding& b,const Depth& d) const {
+    if (!decode_ticks(b,d)) return {};
     return Book{d.bid,d.ask,d.bid_size,d.ask_size};
   }
   std::optional<Instrument> decode(const Binding& b,const NativeInstrument& r) const {
@@ -268,7 +278,7 @@ public:
     return Instrument{i.price_tick,i.contract_multiplier,r.tradable,'N'};
   }
   std::optional<Funds> decode(const Binding& b,const NativeFunds& r) const {
-    if (!matches(b,session_.contract) || r.account!=b.cash_account ||
+    if (!matches(b) || r.account!=b.cash_account ||
         r.currency.view()!=b.reference.currency.code || r.tag.view()!="AvailableFunds") return {};
     Funds result{};
     result.currency=r.currency;

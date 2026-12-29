@@ -157,22 +157,39 @@ void bad_acknowledgement(const Path& path,Text bytes) {
 void depth_groups() {
   const auto b=binding();
   for (bool reverse:{false,true}) {
-    FixProtocol protocol;
+    FixProtocol protocol,exact;
     const auto login=inbound("A","1",{{98,"0"},{108,"30"}});
-    assert(protocol.login(b,{login.view(),utc,1,1,30,9001,9002}) && protocol.subscription(b,true));
+    for (auto* p:{&protocol,&exact})
+      assert(p->login(b,{login.view(),utc,1,1,30,9001,9002}) && p->subscription(b,true));
     auto frame=reverse ?
       inbound("W","2",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},{9003,"extra"},
           {268,"2"},{269,"1"},{270,"24.75"},{271,"4"},{269,"0"},{270,"24.5"},{271,"2"},{9004,"end"}}) :
       inbound("W","2",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},{9003,"extra"},
           {268,"2"},{269,"0"},{270,"24.5"},{271,"2"},{269,"1"},{270,"24.75"},{271,"4"},{9004,"end"}});
+    const auto ticks=exact.decode_ticks(b,{frame.view()});
+    assert(ticks && ticks->bid==98 && ticks->ask==99 && ticks->bid_lots==2 && ticks->ask_lots==4);
     const auto book=protocol.decode(b,FixProtocol::Depth{frame.view()});
     assert(book && book->bid==24.5 && book->ask==24.75 && book->bid_lots==2 && book->ask_lots==4);
+    assert(exact.expected_inbound()==3 && protocol.expected_inbound()==3);
     const auto single=inbound("W","3",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},
         {268,"1"},{269,"0"},{270,"24.5"},{271,"2"}});
     assert(!protocol.decode(b,FixProtocol::Depth{single.view()}));
+    assert(!exact.decode_ticks(b,{single.view()}));
     const auto crossed=inbound("W","4",{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},
         {268,"2"},{269,"0"},{270,"25"},{271,"2"},{269,"1"},{270,"24.75"},{271,"4"}});
     assert(!protocol.decode(b,FixProtocol::Depth{crossed.view()}));
+    assert(!exact.decode_ticks(b,{crossed.view()}));
+    const auto depth=[](Text seq,Text ask) {
+      return inbound("W",seq,{{262,"1"},{55,"ESZ4"},{167,"FUT"},{207,"XCME"},
+          {268,"2"},{269,"0"},{270,"24.5"},{271,"2"},{269,"1"},{270,ask},{271,"4"}});
+    };
+    assert(!exact.decode_ticks(b,{depth("5","24.751").view()}));
+    assert(!exact.decode_ticks(b,{depth("6","24.74").view()}));
+    assert(!exact.decode_ticks(b,{depth("7","250000000.25").view()}));
+    const auto limit=exact.decode_ticks(b,{depth("8","250000000.00").view()});
+    assert(limit && limit->ask==1'000'000'000 && exact.expected_inbound()==9);
+    assert(!exact.decode_ticks(b,{depth("8","24.75").view()}));
+    assert(exact.expected_inbound()==9 && exact.outbound().empty());
   }
 }
 

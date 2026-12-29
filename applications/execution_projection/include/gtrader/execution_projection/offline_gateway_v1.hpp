@@ -310,17 +310,27 @@ public:
   bool depth(Clock c,const typename Protocol::Depth& native) {
     if (!logged_in() || !subscribed_) return false;
     if (c.connection!=connection_) return fail();
-    const auto b=protocol_.decode(binding_,native);
+    // Decode exactly once. FIX consumes its inbound sequence here and IBKR
+    // has already checked the tick grid while validating the native depth.
+    const auto b=[&]() -> std::optional<TickBook> {
+      if constexpr (requires { protocol_.decode_ticks(binding_,native); }) {
+        return protocol_.decode_ticks(binding_,native);
+      } else {
+        const auto book=protocol_.decode(binding_,native);
+        if (!book) return {};
+        return TickBook{ticks(binding_,book->bid).value_or(0),ticks(binding_,book->ask).value_or(0),
+                        book->bid_lots,book->ask_lots};
+      }
+    }();
     if (!b && Protocol::vendor==Vendor::Fix) return fail();
-    if (!b || !b->bid_lots || !b->ask_lots || !c.sequence ||
+    if (!b || b->bid<=0 || b->bid>=b->ask || b->ask>1'000'000'000 ||
+        !b->bid_lots || !b->ask_lots || !c.sequence ||
         c.sequence!=clock_.sequence+1 || !c.exchange_ns || c.exchange_ns>c.receive_ns ||
         c.exchange_ns<clock_.exchange_ns || c.receive_ns<clock_.receive_ns) return restrict_new(Restriction::MarketData);
-    auto bid=ticks(binding_,b->bid),ask=ticks(binding_,b->ask);
-    if (!bid || !ask || *bid>=*ask) return restrict_new(Restriction::MarketData);
     const auto& s=binding_.scope;
     book_=Quote{{s.tenant_id,s.feed_id,s.feed_partition,s.feed_epoch},c.sequence,
                 s.venue_id,s.instrument_id,c.exchange_ns,c.receive_ns,binding_.day(),
-                *bid,*ask,b->bid_lots,b->ask_lots};
+                b->bid,b->ask,b->bid_lots,b->ask_lots};
     clock_=c;
     return true;
   }

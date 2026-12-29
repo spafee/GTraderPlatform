@@ -500,11 +500,16 @@ Step Session::submit(Handle h,U now,Fact& out) {
   out={};
   if (!tick(now)) return Step::Refused;
   if (next_.group && now>=next_.permit.valid_from_ns && !advance(now)) return record(Step::Refused);
-  auto* g=find(h.segment);
-  if (!safe() || protect() || g!=&active() || now<live_.back().permit.valid_from_ns) return record(Step::Refused);
-  const auto lane=g->find_order(h.order);
-  if (!lane || !exposure_at(g->lanes_[*lane]->account) || revoked_[g->lanes_[*lane]->root]) return record(Step::Refused);
-  return record(g->submit(*lane,now,out));
+  // tick checked ownership. Only the active permit after any rollover may
+  // submit, even when a retained segment has the same order number.
+  const auto& current=live_.back();
+  if (!safe() || protect() || h.segment!=current.permit.scope.generation || now<current.permit.valid_from_ns)
+    return record(Step::Refused);
+  auto& g=*current.group;
+  const auto lane=g.find_order(h.order);
+  if (!lane || !exposure_at(g.lanes_[*lane]->account) || revoked_[g.lanes_[*lane]->root])
+    return record(Step::Refused);
+  return record(g.submit(*lane,now,out));
 }
 
 bool Session::authorize_amend(Handle h,const MemoryScopeV1& scope,U filled,U total,

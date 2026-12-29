@@ -272,7 +272,9 @@ public:
         t->lots,t->done,t->price,0,Id(v.get(17)),t->side,Offset::Open};
   }
 
-  std::optional<Book> decode(const Binding& b,const Depth& d) {
+  // FIX prices are already exact tick counts after decimal/grid validation.
+  // Keep them integral through admission, and project only for Book callers.
+  std::optional<TickBook> decode_ticks(const Binding& b,const Depth& d) {
     View v(d.bytes);
     if (!subscribed_ || !inbound(v,"W") || !symbol(b,v) ||
         !echo(v.get(262),md_id_) || v.get(268)!="2") return {};
@@ -280,20 +282,25 @@ public:
     // after 268, with distinct sides and the 269/270/271 field order.
     const auto start=v.first_index(268);
     if (start==v.size() || v.size()-start<7) return {};
-    Book book{};
+    TickBook book{};
     for (std::size_t i=start+1;i<start+7;i+=3) {
       const auto side=v.at(i),px_field=v.at(i+1),qty_field=v.at(i+2);
       if (side.tag!=269 || px_field.tag!=270 || qty_field.tag!=271) return {};
       auto px=fix::price(b,px_field.value);
       auto qty=fix::number(qty_field.value);
       if (!px || !qty || !*qty) return {};
-      auto price=decimal(b.reference.instrument.price_tick) * (*px);
-      if (side.value=="0") { book.bid=price; book.bid_lots=*qty; }
-      else if (side.value=="1") { book.ask=price; book.ask_lots=*qty; }
+      if (side.value=="0") { book.bid=*px; book.bid_lots=*qty; }
+      else if (side.value=="1") { book.ask=*px; book.ask_lots=*qty; }
       else return {};
     }
     if (!book.bid_lots || !book.ask_lots || book.bid>=book.ask) return {};
     return book;
+  }
+  std::optional<Book> decode(const Binding& b,const Depth& d) {
+    const auto ticks=decode_ticks(b,d);
+    if (!ticks) return {};
+    const auto tick=decimal(b.reference.instrument.price_tick);
+    return Book{tick*ticks->bid,tick*ticks->ask,ticks->bid_lots,ticks->ask_lots};
   }
   std::optional<Order> decode(const Binding& b,const NativeOrder& row) {
     View v(row.bytes);

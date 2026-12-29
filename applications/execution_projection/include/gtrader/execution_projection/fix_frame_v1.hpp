@@ -247,24 +247,27 @@ class Frame {
   bool fail() { building_=complete_=false; return false; }
   bool field(unsigned tag,std::string_view value) {
     auto* start=reinterpret_cast<char*>(bytes_.data());
+    // Keep the cursor local across byte stores and commit it once per field.
+    auto pos=pos_;
     // All fields need at least one tag digit, '=', a value and SOH.
     // That also guarantees space for all three digits of a common tag.
-    if (max_bytes-trailer-pos_<4) return fail();
+    if (max_bytes-trailer-pos<4) return fail();
     if (tag<1000) {
-      if (tag>=100) start[pos_++]=char('0'+tag/100);
-      if (tag>=10) start[pos_++]=char('0'+tag/10%10);
-      start[pos_++]=char('0'+tag%10);
+      if (tag>=100) start[pos++]=char('0'+tag/100);
+      if (tag>=10) start[pos++]=char('0'+tag/10%10);
+      start[pos++]=char('0'+tag%10);
     } else {
-      auto converted=std::to_chars(start+pos_,start+max_bytes-trailer,tag);
+      auto converted=std::to_chars(start+pos,start+max_bytes-trailer,tag);
       if (converted.ec!=std::errc{}) return fail();
-      pos_=std::size_t(converted.ptr-start);
+      pos=std::size_t(converted.ptr-start);
     }
-    if (value.size()+2>max_bytes-trailer-pos_) return fail();
-    start[pos_++]='=';
-    if (value.size()==1) start[pos_]=value.front();
-    else std::memmove(start+pos_,value.data(),value.size());
-    pos_+=value.size();
-    start[pos_++]=detail::soh;
+    if (value.size()+2>max_bytes-trailer-pos) return fail();
+    start[pos++]='=';
+    if (value.size()==1) start[pos]=value.front();
+    else std::memmove(start+pos,value.data(),value.size());
+    pos+=value.size();
+    start[pos++]=detail::soh;
+    pos_=pos;
     return true;
   }
 public:

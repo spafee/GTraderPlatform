@@ -255,6 +255,7 @@ jobs:
           done
           exit "$result"
       - name: Verify controller workloads with identical latency limits
+        id: controllers
         if: matrix.build_type == 'Release'
         run: |
           result=0
@@ -267,6 +268,11 @@ jobs:
             build/gtrader_memory_business_group_v1_test "--controller-$mode" "${args[@]}" || result=1
           done
           exit "$result"
+      - name: Observe idle clock gaps on the controller runner after measurement
+        if: >-
+          ${{ !cancelled() && runner.os == 'Linux' && matrix.build_type == 'Release' &&
+          (steps.controllers.outcome == 'success' || steps.controllers.outcome == 'failure') }}
+        run: build/gtrader_counter_clock_v1_test --idle-clock
       - name: Exercise high outstanding order depth and delayed fills
         if: runner.os == 'Linux' && matrix.build_type == 'Release'
         run: build/gtrader_memory_depth_v1_test --accounts 1000 --bindings 1000 --inflight 100000 --orders 200000 --rate 10000
