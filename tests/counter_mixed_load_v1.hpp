@@ -141,26 +141,53 @@ struct MixedLoad {
     return result;
   }
   using Audit=api::CounterAuditV1;
+  using State=runtime::AsyncArchiveWorkerV1::State;
+  struct PublishedCut {
+    U tip,attempt;
+    bool matches(const auto& progress) const {
+      return tip && attempt && progress.attempt==attempt && progress.published==tip &&
+          progress.local.state!=State::Failed && progress.local.confirmed<=tip &&
+          (progress.local.state!=State::Drained || progress.local.confirmed==tip);
+    }
+    bool confirmed(const auto& progress) const {
+      return matches(progress) && progress.local.confirmed==tip;
+    }
+  };
+  struct Copy {
+    PublishedCut cut;
+    runtime::ReplaySealV1 seal;
+    U copied;
+  };
+  // Cold coordinator only. Both writers read the same published memory prefix.
+  // Never register replay evidence or start settlement on a copy alone.
+  static Copy copy_cut(const S::Source& source,const Path& path) {
+    const auto start=source.progress();
+    const PublishedCut cut{start.published,start.attempt};
+    require(cut.matches(start),"unavailable primary");
+    const auto deadline=Clock::now()+60s;
+    const auto seal=source.copy_through(path,cut.tip);
+    require(seal && seal->cut.attempted==cut.tip,"copy seal");
+    const auto copied=elapsed_ns();
+    for (;;) {
+      const auto progress=source.progress();
+      require(cut.matches(progress) && progress.local.confirmed>=start.local.confirmed,
+              "primary changed during copy");
+      if (start.local.confirmed<cut.tip) require(Clock::now()<deadline,"writer timeout");
+      if (progress.local.confirmed==cut.tip) return {cut,*seal,copied};
+      std::this_thread::sleep_for(1ms);
+    }
+  }
   std::unique_ptr<D> receipt(S::Source source,const Config& c,Peers peers,const Path& dir,
                              Audit::Archive* saved=nullptr) const {
     require(std::filesystem::create_directory(dir),"settlement directory");
     const auto begun=elapsed_ns();
-    const auto tip=source.progress().published;
-    const auto deadline=Clock::now()+60s;
-    while (source.progress().local.confirmed<tip) {
-      require(Clock::now()<deadline,"writer timeout");
-      std::this_thread::sleep_for(1ms);
-    }
+    const auto [cut,copy,copied]=copy_cut(source,dir/"copy");
     const auto drained=elapsed_ns();
-    auto copy=source.copy(dir/"copy");
-    require(copy && copy->cut.attempted==tip,"copy seal");
-    const auto copied=elapsed_ns();
-    auto independent=std::async(std::launch::async,[&]{return source.copy(dir/"origin");});
+    const auto tip=cut.tip;
+    auto independent=std::async(std::launch::async,[&]{return source.copy_through(dir/"origin",tip);});
     const auto& pool=resources.readers();
-    auto replay=source.verify(dir/"copy",*copy,tip,pool);
-    require(bool(replay),"verify asynchronous archive");
-    replay->advance(UINT64_MAX);
-    require(replay->complete() && !replay->difference(),"segment replay");
+    auto replay=source.verify(dir/"copy",copy,tip,pool);
+    require(replay && replay->complete() && !replay->difference(),"segment replay");
     std::vector<R::AccountCut> accounts;
     std::vector<R::PositionCut> positions;
     std::vector<R::OrderCut> orders;
@@ -189,9 +216,9 @@ struct MixedLoad {
     const U budget=scene.count()*4096;
     auto pin=std::make_shared<S::Source>(source);
     auto item=D::prepare_current(*replay,18,dir/"copy",proof,ends,
-        [weak=std::weak_ptr<S::Source>(pin),tip,origin] {
+        [weak=std::weak_ptr<S::Source>(pin),cut,origin]() -> std::optional<runtime::ReplaySealV1> {
       const auto live=weak.lock();
-      return live && live->progress().published==tip ? origin : std::nullopt;
+      return live && cut.confirmed(live->progress()) ? origin : std::nullopt;
     },pool,budget);
     require(bool(item),"independent settlement comparison");
     Sink sink(dir,budget);
@@ -200,10 +227,10 @@ struct MixedLoad {
     require(gtrader::test::verify_counter_daily_v1(*item->projection(),c,scene.rounds*lots,
                                                     funds),
             "per-market daily ledger");
-    if (saved) *saved={dir/"copy",*copy,tip};
+    if (saved) *saved={dir/"copy",copy,tip};
     else std::cout<<"settlement_generation="<<c.group.generation<<" rows="<<tip
-                  <<" drain_ns="<<drained-begun<<" copy_ns="<<copied-drained
-                  <<" replay_and_origin_ns="<<compared-copied
+                  <<" copy_ns="<<copied-begun<<" remaining_drain_ns="<<drained-copied
+                  <<" replay_and_origin_ns="<<compared-drained
                   <<" reconciliation_ns="<<elapsed_ns()-compared<<std::endl;
     return item;
   }
@@ -299,9 +326,26 @@ struct MixedLoad {
     }
   }
 
+  // Sample once. A late completion during diagnostics cannot reopen a missed cut.
+  static const char* barrier_failure(bool paced,const auto& ready) {
+    if (!paced) return nullptr;
+    if (!ready.valid()) return "segment credits exhausted";
+    return ready.wait_for(0s)==std::future_status::ready ? nullptr : "successor missed barrier";
+  }
+
   // Deliver the final term-one execution after term two has already filled.
   // Neither the older receipt alone nor two out-of-order receipts suffice.
   void interleaved(const Path& path) {
+    {
+      std::future<void> next;
+      require(!barrier_failure(false,next) && barrier_failure(true,next),"missing segment credit");
+      std::promise<void> prepare;
+      next=prepare.get_future();
+      const auto* missed=barrier_failure(true,next);
+      prepare.set_value();
+      require(missed && !barrier_failure(true,next) && next.valid(),"late preparation at barrier");
+      next.get();
+    }
     api::CounterNativeNumbersV1 numbers(3);
     for (U session=1;session<=10;++session) {
       auto* high=numbers.bind({1,10,3,session},session);
@@ -329,9 +373,27 @@ struct MixedLoad {
         else require(armed && bounded->advance(now),"bounded successor");
       }
     }
+    // Hold the first primary sync until the cold coordinator opens its copy.
+    // The old drain-first order hits the bounded escape and fails the check.
+    struct Hold {
+      Path copy;
+      bool first{true};
+      std::atomic<bool> observed{};
+      static int sync(void* raw,int fd) noexcept {
+        auto& self=*static_cast<Hold*>(raw);
+        if (self.first) {
+          self.first=false;
+          const auto deadline=Clock::now()+15s;
+          while (::access(self.copy.c_str(),F_OK)!=0 && Clock::now()<deadline)
+            std::this_thread::sleep_for(1ms);
+          self.observed=::access(self.copy.c_str(),F_OK)==0;
+        }
+        return ::fsync(fd);
+      }
+    } hold{path/"joined1"/"copy"};
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),16384,path/"crossed-journal");
     auto group=Routes::start(first,{first.group,scene.day,1,scene.start(1)},
-        {3,scene.memory(),18,samples.size()},funds,path/"primary1",routes,3,log);
+        {3,scene.memory(),18,samples.size()},funds,path/"primary1",routes,3,log,{&hold,nullptr,Hold::sync});
     require(bool(group),"crossed start");
     const auto second=S::successor(first,scene.day).value();
     const auto third=S::successor(second,scene.day).value();
@@ -399,6 +461,25 @@ struct MixedLoad {
     std::async(std::launch::async,[&,a=group->owner().source(first.group.generation).value(),
                                    b=group->owner().source(second.group.generation).value()] {
       auto one=receipt(a,first,std::move(old_peers),path/"joined1",&history[0].archive);
+      require(hold.observed.load(),"copy must overlap unconfirmed primary");
+      auto progress=a.progress();
+      const PublishedCut cut{progress.published,progress.attempt};
+      require(cut.confirmed(progress),"primary confirmation");
+      ++progress.attempt;
+      require(!cut.matches(progress),"replacement primary");
+      --progress.attempt;
+      ++progress.published;
+      require(!cut.matches(progress),"stale copy");
+      --progress.published;
+      progress.local.state=State::Failed;
+      require(!cut.matches(progress),"failed primary");
+      progress.local.state=State::Drained;
+      --progress.local.confirmed;
+      require(!cut.matches(progress),"short primary");
+      progress.local.state=State::Running;
+      require(cut.matches(progress) && !cut.confirmed(progress),"primary still draining");
+      progress.local.confirmed=cut.tip+1;
+      require(!cut.matches(progress),"overshot primary");
       auto two=receipt(b,second,std::move(new_peers),path/"joined2",&history[1].archive);
       keys={one->key(),two->key()};
       const D* ordered[]{one.get(),two.get()};
@@ -721,9 +802,8 @@ struct MixedLoad {
         std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
                  <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
                  <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
-                 <<" native_admit="<<log->can_admit()<<" native_limit="<<journal_capacity-inflight_rows
-                 <<" native_attempted="<<log->cut().attempted
-                 <<" native_confirmed="<<log->progress().confirmed;
+                 <<" native_admit="<<log->can_checkpoint(1)<<" native_limit="<<journal_capacity-inflight_rows;
+        gtrader::test::describe_counter_failure_v1(std::cerr,*log);
         if (snapshot)
           std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
                    <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
@@ -807,10 +887,9 @@ struct MixedLoad {
       placement.leave();
       const auto state=group->owner().status(0);
       require(state && !state->denials && state->available_slots+state->active==scene.capacity(),"mixed capacity");
-      // Untimed fixtures may run without a producer interval. The timed
-      // driver never waits for storage: exhaustion fails the run.
-      if (enforce && term<segments &&
-          (!ready.valid() || ready.wait_for(0s)!=std::future_status::ready)) {
+      // The feed is paced by full, independently of latency enforcement.
+      if (term==segments) continue;
+      if (const auto* failure=barrier_failure(full,ready)) {
         const auto observation=log->monitor();
         std::cerr<<"segment_barrier term="<<term<<" retained="<<group->retained()
                  <<" limit="<<live_slots<<" confirmed="<<confirmed
@@ -821,14 +900,14 @@ struct MixedLoad {
         if (observation) std::cerr<<" native_pending="<<observation->outstanding()
                                   <<" native_fault="<<observation->fault;
         std::cerr<<std::endl;
+        throw std::runtime_error(failure);
       }
-      while (!ready.valid() && term<segments) {
-        require(!enforce,"segment credits exhausted");
+      // Only zero-interval fixtures may wait for a free slot or preparation.
+      while (!ready.valid()) {
         service();
         if (!ready.valid()) std::this_thread::sleep_for(100us);
       }
-      if (term<segments) {
-        require(!enforce || ready.wait_for(0s)==std::future_status::ready,"successor missed barrier");
+      {
         auto [prepared,standby]=ready.get();
         // A zero-interval fixture schedules a whole burst at once. Between
         // bursts, budget reserve + submit, reports, bindings and all possible
@@ -891,19 +970,10 @@ struct MixedLoad {
     }
     const auto final=owner.source(current.group.generation).value();
     std::async(std::launch::async,[&] {
-      const auto tip=final.progress().published;
-      const auto deadline=Clock::now()+60s;
-      while (final.progress().local.confirmed<tip) {
-        require(Clock::now()<deadline,"final drain");
-        std::this_thread::sleep_for(1ms);
-      }
-      auto copy=final.copy(path/"tail");
-      const auto& pool=resources.readers();
-      require(bool(copy),"final archive");
-      auto replay=final.verify(path/"tail",*copy,tip,pool);
-      require(bool(replay),"final verify");
-      replay->advance(UINT64_MAX);
-      require(replay->complete() && !replay->difference(),"final recovery");
+      const auto tail=copy_cut(final,path/"tail");
+      auto replay=final.verify(path/"tail",tail.seal,tail.cut.tip,resources.readers());
+      require(replay && replay->complete() && !replay->difference() && tail.cut.confirmed(final.progress()),
+              "final recovery");
       for (U k=0;k<route_count;++k) {
         auto f=funds[k];
         f.group=current.group;
