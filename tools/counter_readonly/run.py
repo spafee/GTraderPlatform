@@ -41,7 +41,7 @@ def run(name, executable):
             cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=90 if name == "ctp" else 60,
         )
-    pattern = rb"(ctp_md|ctp_trade|tap_trade|tap_quote)=([a-z_]{1,48}) code=(-?\d{1,10}) rows=\d{1,10}"
+    pattern = rb"(ctp_md|ctp_trade|tap_trade|tap_quote)=([a-z_]{1,48}) code=(-?\d{1,10}) rows=(\d{1,10})"
     lines = proc.stdout.splitlines()
     if not lines:
         return 1
@@ -56,6 +56,8 @@ def run(name, executable):
         if match[2] not in ERRORS[match[1]] and not any(match[2] in s.split() for s in sequence):
             return 1
         if not proc.returncode and match[3] != b"0":
+            return 1
+        if not proc.returncode and match[2] == b"commodities" and not int(match[4]):
             return 1
         stages.append(match[2])
     if proc.returncode and b"passed" in stages:

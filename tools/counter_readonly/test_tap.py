@@ -69,7 +69,23 @@ def mock(headers, trade):
         bodies["QryCommodity"] = """
             if (mode=="unavailable") { *sessionID=12; spi->OnRspQryCommodity(12,0,'Y',nullptr); return 0; }
             TapAPIQuoteCommodityInfo row{};
+            auto& key=row.Commodity;
+            strcpy(key.ExchangeNo,"CME");
+            key.CommodityType=TAPI_COMMODITY_TYPE_FUTURES;
+            strcpy(key.CommodityNo,"ES");
+            if (mode=="zero_row") row={};
+            if (mode=="no_exchange") key.ExchangeNo[0]=0;
+            if (mode=="blank_exchange") strcpy(key.ExchangeNo,"  ");
+            if (mode=="long_exchange") memset(key.ExchangeNo,'A',sizeof(key.ExchangeNo));
+            if (mode=="no_product") key.CommodityNo[0]=0;
+            if (mode=="control") key.CommodityNo[1]=31;
+            if (mode=="long_product") memset(key.CommodityNo,'B',sizeof(key.CommodityNo));
+            if (mode=="none") key.CommodityType=TAPI_COMMODITY_TYPE_NONE;
+            if (mode=="unknown") key.CommodityType='?';
             spi->OnRspQryCommodity(12,0,'N',&row);
+            if (mode=="empty_end") { *sessionID=12; spi->OnRspQryCommodity(12,0,'Y',nullptr); return 0; }
+            key.CommodityType=TAPI_COMMODITY_TYPE_OPTION;
+            if (mode=="invalid_last") row={};
             spi->OnRspQryCommodity(mode=="mixed" ? 90 : 12,0,'Y',&row);
             *sessionID=mode=="session" ? 91 : 12;
         """
@@ -107,7 +123,7 @@ def check(directory, headers, trade):
                            env={**os.environ, "TAP_CASE": mode}, text=True, input=data,
                            capture_output=True, timeout=5)
         lines = "".join(f"{name}={stage} code={code} rows={rows}\n" for stage, code, rows in expected)
-        rc = {"ok": 0, "input": 2}.get(mode, 1)
+        rc = {"ok": 0, "empty_end": 0, "input": 2}.get(mode, 1)
         if p.returncode != rc or p.stderr or p.stdout != lines:
             raise AssertionError(f"{name} {mode} unexpected exit or output")
 
@@ -129,6 +145,11 @@ def check(directory, headers, trade):
         run("multiple", ready + [("ambiguous_account", -1, 0)])
         run("empty", ready + [("no_account", -1, 0)])
         run("challenge", [("login", 0, 0), ("second_auth_required", 0, 0)])
+    else:
+        run("empty_end", ready + [("commodities", 0, 1), ("passed", 0, 0)])
+        for bad in ("zero_row", "no_exchange", "blank_exchange", "long_exchange",
+                    "no_product", "control", "long_product", "none", "unknown", "invalid_last"):
+            run(bad, ready + [("invalid_reply", -1, 0)])
     for old, new in [("12345", "0"), ("12345", "65536"), ("12345", "123q"),
                      ("user_fixture", "u" * 21), ("private_fixture", "a\0b"),
                      ("private_fixture", ""), ("xx\n", "xxx\n"), ("xx\n", "x\n")]:

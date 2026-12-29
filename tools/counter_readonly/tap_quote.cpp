@@ -1,5 +1,7 @@
 // One-shot read-only commodity query against the TAP quote simulator.
 // The caller provides a private working directory and a status pipe on fd 3.
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -23,6 +25,34 @@ bool field(char (&out)[N]) {
   if (!std::cin.getline(out,N) || !out[0]) return false;
   return std::strlen(out)+!std::cin.eof()==static_cast<std::size_t>(std::cin.gcount()) &&
          !std::strchr(out,'\r');
+}
+
+// A non-null callback can still carry a zeroed or incomplete commodity.
+// Check only the identity. Prices and contract economics are out of scope.
+template<std::size_t N>
+bool valid_code(const char (&code)[N]) {
+  bool nonblank=false;
+  for (unsigned char c:code) {
+    if (!c) return nonblank;
+    if (c<' ' || c==127) return false;
+    if (c!=' ') nonblank=true;
+  }
+  return false; // Missing terminator in the SDK field.
+}
+
+bool valid_commodity(const TapAPICommodity& key) {
+  static constexpr std::array types{
+    TAPI_COMMODITY_TYPE_SPOT,TAPI_COMMODITY_TYPE_FUTURES,TAPI_COMMODITY_TYPE_OPTION,
+    TAPI_COMMODITY_TYPE_SPREAD_MONTH,TAPI_COMMODITY_TYPE_SPREAD_COMMODITY,
+    TAPI_COMMODITY_TYPE_BUL,TAPI_COMMODITY_TYPE_BER,TAPI_COMMODITY_TYPE_STD,
+    TAPI_COMMODITY_TYPE_STG,TAPI_COMMODITY_TYPE_PRT,TAPI_COMMODITY_TYPE_BLT,
+    TAPI_COMMODITY_TYPE_BRT,TAPI_COMMODITY_TYPE_DIRECTFOREX,TAPI_COMMODITY_TYPE_INDIRECTFOREX,
+    TAPI_COMMODITY_TYPE_CROSSFOREX,TAPI_COMMODITY_TYPE_INDEX,TAPI_COMMODITY_TYPE_STOCK,
+    TAPI_COMMODITY_TYPE_SPOT_TRADINGDEFER,TAPI_COMMODITY_TYPE_FUTURE_LOCK,
+    TAPI_COMMODITY_TYPE_EFP,TAPI_COMMODITY_TYPE_TAS
+  };
+  return valid_code(key.ExchangeNo) && valid_code(key.CommodityNo) &&
+         std::find(types.begin(),types.end(),key.CommodityType)!=types.end();
 }
 
 struct Input {
@@ -125,7 +155,8 @@ public:
     if (closing_ || failed_) return;
     if (code) return fail("commodities",code);
     if (!querying_ || complete_ || (rows_ && id!=session_) ||
-        (last!=APIYNFLAG_YES && last!=APIYNFLAG_NO) || (!info && last!=APIYNFLAG_YES))
+        (last!=APIYNFLAG_YES && last!=APIYNFLAG_NO) ||
+        (info ? !valid_commodity(info->Commodity) : last!=APIYNFLAG_YES))
       return fail("invalid_reply",-1);
     session_=id;
     if (info) ++rows_;
