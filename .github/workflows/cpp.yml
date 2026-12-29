@@ -409,3 +409,24 @@ jobs:
           set -euo pipefail
           build/gtrader_counter_clock_v1_test --idle-clock | tee "$RUNNER_TEMP/idle-clock"
           python3 -B tools/compare_counter_clock.py "$RUNNER_TEMP"
+
+  fix-confirmation-diagnostic:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the instrumented offline diagnostic
+        run: |
+          set -euo pipefail
+          sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+          cmake --build build --parallel 2 --target gtrader_counter_routes_load_v1
+      - name: Attribute slow FIX confirmations outside acceptance
+        run: |
+          set -euo pipefail
+          for run in 1 2; do
+            build/gtrader_counter_routes_load_v1 --amend-trace --application-capacity --functional-only | tee "$RUNNER_TEMP/trace-$run"
+            grep -qF 'fix_confirmation_samples=40000 traced=1' "$RUNNER_TEMP/trace-$run"
+            grep -qF 'replay=matched enforce_performance=0' "$RUNNER_TEMP/trace-$run"
+          done
