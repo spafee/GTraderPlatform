@@ -155,20 +155,36 @@ INSERT INTO manager_v2_proofs
 
 // Only the terminal correction appears on a sealed economic line. Compare
 // against its exact producer and target, never just the last observed price.
+// The book is on the sealed fill. Group by execution identity within this
+// single-tenant run and use the fill only when that identity is unique.
 const matchCorrectionsSQL = `
 WITH corrections AS (
  SELECT body->>'producer' producer,body->>'epoch' epoch,body->>'source_sequence' seq,count(*) copies,(array_agg(body ORDER BY seq))[1] b
  FROM manager_v2_events WHERE run=$1 AND kind='correction' GROUP BY 1,2,3
+), fills AS (
+ SELECT body->>'venue' venue,body->>'session' venue_session,body->>'execution' execution,
+        count(*) originals,any_value(body) original_fill
+ FROM checked WHERE body->>'kind'='fill' GROUP BY 1,2,3
 ), lines AS (
  SELECT line,body f FROM checked WHERE body->>'kind'='effective' AND body?'correction'
+), candidates AS MATERIALIZED (
+ -- Pair the two streams once, even before the temporary table has statistics.
+ -- Unsealed observations have no line and cannot update a proof.
+ SELECT line,f,b,copies FROM lines FULL JOIN corrections
+ ON producer=f->>'producer' AND epoch=f->>'epoch' AND seq=f->>'source_sequence'
 )
 UPDATE manager_v2_proofs p SET comparison=CASE
- WHEN b IS NULL THEN 'missing' WHEN copies<>1 THEN 'duplicate'
+ WHEN b IS NULL THEN 'missing' WHEN copies<>1 OR originals>1 THEN 'duplicate'
+ WHEN NULLIF(original_fill->>'book','') IS NULL THEN 'missing'
+ WHEN ((original_fill->>'term',original_fill->>'cut',original_fill->>'day',original_fill->>'generation',
+        original_fill->>'account',original_fill->>'instrument',original_fill->>'order',original_fill->>'book')
+    = (f->>'term',f->>'cut',f->>'day',f->>'generation',f->>'account',f->>'instrument',f->>'order',b->>'book')) IS NOT TRUE THEN 'mismatch'
  WHEN (b->>'day',b->>'generation',b->>'venue',b->>'venue_session',b->>'execution',b->>'correction',b->>'prior',b->>'revision')
  IS DISTINCT FROM (f->>'day',f->>'generation',f->>'venue',f->>'session',f->>'execution',f->>'correction',f->>'prior',f->>'change_revision') THEN 'mismatch'
  WHEN b->>'change'='reverse' THEN CASE WHEN f->>'lots'='0' AND NOT f?'ticks' THEN 'matched' ELSE 'mismatch' END
  WHEN (b->>'account',b->>'instrument',b->>'order',b->>'lots',b->>'price_ticks')
  IS DISTINCT FROM (f->>'account',f->>'instrument',f->>'order',f->>'lots',f->>'ticks') THEN 'mismatch'
  ELSE 'matched' END
- FROM lines l LEFT JOIN corrections ON producer=f->>'producer' AND epoch=f->>'epoch' AND seq=f->>'source_sequence'
+ FROM candidates l
+ LEFT JOIN fills ON (venue,venue_session,execution)=(f->>'venue',f->>'session',f->>'execution')
  WHERE p.run=$1 AND p.line=l.line`

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -105,31 +106,33 @@ func TestEventWindowProblems(t *testing.T) {
 	}
 }
 
+func correctionObservation(change string) observation {
+	r := observation{"kind": "correction", "sequence": "5", "day": "20261224", "generation": "7",
+		"book": "301", "venue": "7", "venue_session": "107", "execution": "15",
+		"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
+		"prior": "0", "revision": "1", "change": change}
+	if change == "replace" {
+		r["account"], r["instrument"], r["order"], r["lots"], r["price_ticks"] = "11", "100", "949", "2", "99"
+	}
+	return r
+}
+
 func TestCorrectionScope(t *testing.T) {
 	for _, change := range []string{"replace", "reverse"} {
 		for _, tc := range []struct {
-			name, day, generation, account, comparison string
-			issues                                     int
+			name, day, generation, book, account string
+			issues                               int
 		}{
-			{"late", "20261224", "7", "11", "matched", 0},
-			{"wrong-day", "20261225", "7", "", "mismatch", 1},
-			{"wrong-generation", "20261224", "8", "", "mismatch", 1},
+			{"late", "20261224", "7", "301", "11", 0},
+			{"wrong-day", "20261225", "7", "301", "", 1},
+			{"wrong-generation", "20261224", "8", "301", "", 1},
+			{"wrong-book", "20261224", "7", "300", "", 1},
 		} {
 			t.Run(change+"/"+tc.name, func(t *testing.T) {
 				// Order 949 belongs to yesterday's segment. Its correction arrives
 				// after the first order of the new day, as in an overlapping run.
-				r := observation{"kind": "correction", "sequence": "5", "day": tc.day, "generation": tc.generation,
-					"book": "301", "venue": "7", "venue_session": "107", "execution": "15",
-					"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
-					"prior": "0", "revision": "1", "change": change}
-				f := observation{"kind": "effective", "day": "20261224", "generation": "7", "account": "11",
-					"instrument": "100", "order": "949", "venue": "7", "session": "107", "execution": "15",
-					"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
-					"prior": "0", "change_revision": "1", "lots": "0", "receipt": "unknown"}
-				if change == "replace" {
-					r["account"], r["instrument"], r["order"], r["lots"], r["price_ticks"] = "11", "100", "949", "2", "99"
-					f["lots"], f["ticks"] = "2", "99"
-				}
+				r := correctionObservation(change)
+				r["day"], r["generation"], r["book"] = tc.day, tc.generation, tc.book
 				w := eventWindow{Cut: 6, Issues: map[string]int{}, Rows: []observation{
 					{"kind": "binding", "sequence": "1", "account": "11", "book": "301", "venue": "7", "instrument": "100"},
 					{"kind": "submit", "sequence": "2", "day": "20261224", "generation": "7", "account": "11", "book": "301", "venue": "7", "instrument": "100", "order": "949"},
@@ -140,32 +143,84 @@ func TestCorrectionScope(t *testing.T) {
 				if err := w.check(); err != nil || r.text("resolved_account") != tc.account || w.Issues["更正目标或前序不符"] != tc.issues {
 					t.Errorf("observation account=%q issues=%v err=%v", r.text("resolved_account"), w.Issues, err)
 				}
-				t.Run("proof", func(t *testing.T) {
-					ctx := t.Context()
-					tx, err := testDB(t).Begin(ctx)
-					if err != nil {
+			})
+		}
+	}
+}
+
+func TestCorrectionProofScope(t *testing.T) {
+	db := testDB(t)
+	fill := observation{"kind": "fill", "term": "1", "cut": "207", "day": "20261224", "generation": "7",
+		"account": "11", "book": "301", "instrument": "100", "order": "949", "order_revision": "1",
+		"venue": "7", "session": "107", "execution": "15", "event": "15", "source_sequence": "15",
+		"lots": "2", "ticks": "100", "order_lots": "2", "limit_ticks": "100", "receipt": "unknown"}
+	changed := func(row observation, key, value string) observation {
+		modified := maps.Clone(row)
+		modified[key] = value
+		return modified
+	}
+	noBook := maps.Clone(fill)
+	delete(noBook, "book")
+	for _, change := range []string{"replace", "reverse"} {
+		r := correctionObservation(change)
+		f := observation{"kind": "effective", "term": "1", "cut": "207", "day": "20261224", "generation": "7",
+			"account": "11", "instrument": "100", "order": "949", "venue": "7", "session": "107", "execution": "15",
+			"producer": "1015", "epoch": "43", "source_sequence": "2", "correction": "2",
+			"prior": "0", "change_revision": "1", "lots": "0", "receipt": "unknown"}
+		if change == "replace" {
+			f["lots"], f["ticks"] = "2", "99"
+		}
+		for _, tc := range []struct {
+			name      string
+			event     observation
+			originals []observation
+			want      string
+		}{
+			{"late", r, []observation{fill}, "matched"},
+			{"wrong-day", changed(r, "day", "20261225"), []observation{fill}, "mismatch"},
+			{"wrong-generation", changed(r, "generation", "8"), []observation{fill}, "mismatch"},
+			{"wrong-book", changed(r, "book", "300"), []observation{fill}, "mismatch"},
+			{"other-source", changed(r, "producer", "1017"), []observation{fill}, "missing"},
+			{"missing-fill", r, nil, "missing"},
+			{"missing-book", r, []observation{noBook}, "missing"},
+			{"conflicting-book", r, []observation{fill, changed(fill, "book", "300")}, "duplicate"},
+			{"other-order", r, []observation{changed(fill, "order", "950")}, "mismatch"},
+			{"other-account", r, []observation{changed(fill, "account", "10")}, "mismatch"},
+			{"other-instrument", r, []observation{changed(fill, "instrument", "99")}, "mismatch"},
+			{"other-day", r, []observation{changed(fill, "day", "20261225")}, "mismatch"},
+			{"other-generation", r, []observation{changed(fill, "generation", "8")}, "mismatch"},
+			{"other-cut", r, []observation{changed(fill, "cut", "208")}, "mismatch"},
+			{"other-term", r, []observation{changed(fill, "term", "2")}, "mismatch"},
+			{"other-session", r, []observation{changed(fill, "session", "110")}, "missing"},
+		} {
+			t.Run(change+"/"+tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				tx, err := db.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback(ctx)
+				if _, err = tx.Exec(ctx, "CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP"); err != nil {
+					t.Fatal(err)
+				}
+				for i, body := range append([]observation{f}, tc.originals...) {
+					if _, err = tx.Exec(ctx, "INSERT INTO checked VALUES ($1,$2)", i+1, body); err != nil {
 						t.Fatal(err)
 					}
-					defer tx.Rollback(ctx)
-					if _, err = tx.Exec(ctx, "CREATE TEMP TABLE checked(line bigint,body jsonb) ON COMMIT DROP"); err != nil {
+				}
+				// No observed fill is needed. Only the independent, sealed fill can prove the book.
+				if _, err = tx.Exec(ctx, "INSERT INTO manager_v2_events VALUES ('a',5,$1::text::date,'11','correction',$2)", tc.event.text("day"), tc.event); err != nil {
+					t.Fatal(err)
+				}
+				for _, sql := range []string{matchOrdersSQL, matchCorrectionsSQL} {
+					if _, err = tx.Exec(ctx, sql, "a"); err != nil {
 						t.Fatal(err)
 					}
-					if _, err = tx.Exec(ctx, "INSERT INTO checked VALUES (1,$1)", f); err != nil {
-						t.Fatal(err)
-					}
-					if _, err = tx.Exec(ctx, "INSERT INTO manager_v2_events VALUES ('a',5,$1::text::date,$2,'correction',$3)", tc.day, r.text("resolved_account"), r); err != nil {
-						t.Fatal(err)
-					}
-					for _, sql := range []string{matchOrdersSQL, matchCorrectionsSQL} {
-						if _, err = tx.Exec(ctx, sql, "a"); err != nil {
-							t.Fatal(err)
-						}
-					}
-					var comparison, receipt string
-					if err = tx.QueryRow(ctx, "SELECT comparison,body->>'receipt' FROM manager_v2_proofs WHERE run='a' AND line=1").Scan(&comparison, &receipt); err != nil || comparison != tc.comparison || receipt != "unknown" {
-						t.Errorf("comparison=%q receipt=%q err=%v", comparison, receipt, err)
-					}
-				})
+				}
+				var comparison, receipt string
+				if err = tx.QueryRow(ctx, "SELECT comparison,body->>'receipt' FROM manager_v2_proofs WHERE run='a' AND line=1").Scan(&comparison, &receipt); err != nil || comparison != tc.want || receipt != "unknown" {
+					t.Errorf("comparison=%q want %q receipt=%q err=%v", comparison, tc.want, receipt, err)
+				}
 			})
 		}
 	}
