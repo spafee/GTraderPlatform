@@ -1,6 +1,7 @@
 name: C++ build and tests
 on:
   push:
+    branches-ignore: [codex/diag-562-clock-1229]
   pull_request:
 
 jobs:

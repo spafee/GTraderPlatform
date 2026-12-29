@@ -1,0 +1,53 @@
+name: Temporary paired latency diagnosis
+on:
+  push:
+    branches: [codex/diag-562-clock-1229]
+
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Prepare exact revisions
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+          git worktree add --detach "$RUNNER_TEMP/base" 30982ea857f3cd10d59588c1b8ce2fd4564e03e4
+          git worktree add --detach "$RUNNER_TEMP/candidate" b01b677f031c5e72d816717de4ba28a6ca252506
+          sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")
+          for rev in base candidate; do
+            cmake -S "$RUNNER_TEMP/$rev" -B "$RUNNER_TEMP/build-$rev" -DCMAKE_BUILD_TYPE=Release \
+              -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+            cmake --build "$RUNNER_TEMP/build-$rev" --parallel 2 --target gtrader_counter_routes_load_v1
+          done
+          cmake --build "$RUNNER_TEMP/build-candidate" --parallel 2 --target gtrader_counter_clock_v1_test
+      - name: Alternate original workloads on the same runner
+        env:
+          GTRADER_ENFORCE_PERFORMANCE: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/paired-results"
+          for trial in base-1 candidate-1 candidate-2 base-2 base-mixed candidate-mixed; do
+            rev=${trial%%-*}
+            args=()
+            if [[ "$trial" == *mixed ]]; then args+=(--mixed); fi
+            set +e
+            "$RUNNER_TEMP/build-$rev/gtrader_counter_routes_load_v1" "${args[@]}" --application-capacity \
+              > "$RUNNER_TEMP/paired-results/$trial" 2>&1
+            status=$?
+            set -e
+            echo "trial=$trial exit=$status"
+            grep -E 'application_stage=BC |application_route=.*missed|application_orders=' \
+              "$RUNNER_TEMP/paired-results/$trial" || true
+          done
+          "$RUNNER_TEMP/build-candidate/gtrader_counter_clock_v1_test" --idle-clock \
+            > "$RUNNER_TEMP/paired-results/idle-clock"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-latency-raw
+          path: ${{ runner.temp }}/paired-results
