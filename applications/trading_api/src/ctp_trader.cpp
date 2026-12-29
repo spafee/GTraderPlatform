@@ -1,5 +1,5 @@
 #include <ThostFtdcTraderApi.h>
-#include <gtrader/offline_trader_v1.hpp>
+#include "internal/offline_trader_v1.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +25,8 @@ constexpr char instrument[] = "TEST99";
 constexpr char exchange[] = "SIM";
 constexpr char broker[] = "9999";
 constexpr char account[] = "10";
+constexpr char currency[] = "CNY";
+constexpr char confirmationTime[] = "09:00:00"; // Synthetic session clock.
 
 template<std::size_t N> Text readField(const char (&s)[N]) {
   return {s, static_cast<std::size_t>(std::find(s, s+N, '\0') - s)};
@@ -67,10 +69,8 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
   std::unique_ptr<OfflineTrader> engine;
   Error result{};
   Id maxRef{}, nextTrade{};
-  using NativeOrder = CThostFtdcOrderField;
-  using NativeTrade = CThostFtdcTradeField;
-  std::vector<NativeOrder> orders;
-  std::vector<NativeTrade> trades;
+  std::vector<CThostFtdcOrderField> orders;
+  std::vector<CThostFtdcTradeField> trades;
   std::array<int, 2> positions{};
   bool privateStream{true}, unsupportedResume{};
 
@@ -131,7 +131,7 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     auto error = info(e);
     if (spi) spi->OnRspError(&error, 0, true);
   }
-  NativeOrder* find(Id ref) {
+  CThostFtdcOrderField* find(Id ref) {
     for (auto& row : orders) if (number(readField(row.OrderRef)) == ref) return &row;
     return nullptr;
   }
@@ -149,7 +149,7 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
   }
   void OnRtnTrade(const Trade& t) noexcept override {
     const auto& o = *find(t.order_ref);
-    NativeTrade row{};
+    CThostFtdcTradeField row{};
     put(row.TradingDay, day);
     put(row.TradeDate, day);
     put(row.BrokerID, broker);
@@ -161,8 +161,13 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     put(row.OrderSysID, readField(o.OrderSysID));
     put(row.TradeID, std::to_string(t.trade_id));
     row.Direction = o.Direction;
-    row.OffsetFlag = THOST_FTDC_OF_Open;
-    row.HedgeFlag = THOST_FTDC_HF_Speculation;
+    put(row.ExchangeInstID, readField(o.ExchangeInstID));
+    put(row.BusinessUnit, readField(o.BusinessUnit));
+    put(row.ClientID, readField(o.ClientID));
+    row.OffsetFlag = o.CombOffsetFlag[0];
+    row.HedgeFlag = o.CombHedgeFlag[0];
+    row.TradeType = THOST_FTDC_TRDT_Common;
+    row.TradeSource = THOST_FTDC_TSRC_NORMAL;
     row.Volume = int(t.lots);
     row.Price = double(t.price_ticks);
     positions[row.Direction == THOST_FTDC_D_Sell] += row.Volume;
@@ -174,6 +179,10 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     if (!logged) return Error::NotLoggedIn;
     if (readField(r.BrokerID) != broker || readField(r.InvestorID) != account)
       return Error::WrongAccount;
+    if constexpr (requires { r.AccountID; })
+      if (!matches(readField(r.AccountID), account)) return Error::WrongAccount;
+    if constexpr (requires { r.CurrencyID; })
+      if (!matches(readField(r.CurrencyID), currency)) return Error::Unavailable;
     if constexpr (requires { r.InvestUnitID; })
       if (!readField(r.InvestUnitID).empty()) return Error::Unavailable;
     return Error::Ok;
@@ -185,6 +194,8 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     put(out.BrokerID, broker);
     put(out.UserID, account);
     put(out.AppID, readField(r.AppID));
+    put(out.UserProductInfo, readField(r.UserProductInfo));
+    out.AppType = THOST_FTDC_APP_TYPE_Investor;
     spi->OnRspAuthenticate(err.ErrorID ? nullptr : &out, &err, id, true);
   }
   void handle(CThostFtdcReqUserLoginField& r, int id) {
@@ -209,7 +220,12 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
   }
   void handle(CThostFtdcSettlementInfoConfirmField& r, int id) {
     auto err = info(scope(r));
-    if (!err.ErrorID) put(r.ConfirmDate, day);
+    if (!err.ErrorID) {
+      put(r.ConfirmDate, day);
+      put(r.ConfirmTime, confirmationTime);
+      put(r.AccountID, account);
+      put(r.CurrencyID, currency);
+    }
     spi->OnRspSettlementInfoConfirm(&r, &err, id, true);
   }
   void handle(CThostFtdcInputOrderField& r, int id) {
@@ -217,10 +233,10 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
     Error e = scope(r);
     if (e == Error::Ok && (!ref || readField(r.InstrumentID) != instrument ||
         !matches(readField(r.ExchangeID), exchange) || !matches(readField(r.UserID), account) ||
-        !matches(readField(r.AccountID), account) ||
         r.OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
         (r.Direction != THOST_FTDC_D_Buy && r.Direction != THOST_FTDC_D_Sell) ||
-        readField(r.CombOffsetFlag) != "0" || readField(r.CombHedgeFlag) != "1" ||
+        r.CombOffsetFlag[0] != THOST_FTDC_OF_Open || r.CombOffsetFlag[1] ||
+        r.CombHedgeFlag[0] != THOST_FTDC_HF_Speculation || r.CombHedgeFlag[1] ||
         r.TimeCondition != THOST_FTDC_TC_GFD || r.VolumeCondition != THOST_FTDC_VC_AV ||
         r.ContingentCondition != THOST_FTDC_CC_Immediately ||
         r.ForceCloseReason != THOST_FTDC_FCC_NotForceClose || r.IsAutoSuspend ||
@@ -241,9 +257,19 @@ class Api final : public CThostFtdcTraderApi, private TraderSpi {
       put(row.OrderSysID, std::to_string(ref));
       put(row.ExchangeID, exchange);
       put(row.InstrumentID, instrument);
+      put(row.AccountID, account);
+      put(row.CurrencyID, currency);
+      put(row.ExchangeInstID, instrument);
+      put(row.ClientID, readField(r.ClientID));
+      put(row.BusinessUnit, readField(r.BusinessUnit));
+      put(row.OrderMemo, readField(r.OrderMemo));
+      row.SessionReqSeq = r.SessionReqSeq;
+      row.OrderType = THOST_FTDC_ORDT_Normal;
+      row.OrderSource = THOST_FTDC_OSRC_Participant;
       put(row.CombOffsetFlag, readField(r.CombOffsetFlag));
       put(row.CombHedgeFlag, readField(r.CombHedgeFlag));
       row.FrontID = row.SessionID = 1;
+      // RequestID belongs to the order. The API request ID correlates OnRsp*.
       row.RequestID = r.RequestID;
       row.Direction = r.Direction;
       row.OrderPriceType = r.OrderPriceType;

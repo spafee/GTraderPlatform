@@ -1,4 +1,4 @@
-#include <gtrader/offline_trader_v1.hpp>
+#include "src/internal/offline_trader_v1.hpp"
 #include <iostream>
 
 using namespace gtrader::client::v1;

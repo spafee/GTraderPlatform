@@ -1,4 +1,4 @@
-#include <gtrader/offline_trader_v1.hpp>
+#include "internal/offline_trader_v1.hpp"
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 
 #include <array>

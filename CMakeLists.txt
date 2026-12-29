@@ -119,7 +119,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_execution_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
 endif()
-add_subdirectory(applications/trading_api)
+if(NOT GTRADER_MEMORY_SIM_ONLY)
+  add_subdirectory(applications/trading_api)
+endif()
 # Cold receiver admission is separate from the memory-only execution target.
 add_library(gtrader_leased_counter_sim STATIC
   applications/execution_projection/src/leased_counter_v1.cpp)

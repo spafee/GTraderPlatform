@@ -22,6 +22,17 @@ struct Client final : CThostFtdcTraderSpi {
   std::promise<void> done;
   int front{}, session{}, trades{}, queries{};
   void OnFrontConnected() override {
+    CThostFtdcReqAuthenticateField auth{};
+    std::strcpy(auth.BrokerID, "9999");
+    std::strcpy(auth.UserID, "10");
+    std::strcpy(auth.UserProductInfo, "demo");
+    std::strcpy(auth.AppID, "offline");
+    assert(api->ReqAuthenticate(&auth, 11) == 0);
+  }
+  void OnRspAuthenticate(CThostFtdcRspAuthenticateField* r, CThostFtdcRspInfoField* e,
+                         int id, bool last) override {
+    assert(id == 11 && last && !e->ErrorID && r && r->AppType == THOST_FTDC_APP_TYPE_Investor);
+    assert(!std::strcmp(r->UserProductInfo, "demo") && !std::strcmp(r->AppID, "offline"));
     CThostFtdcReqUserLoginField login{};
     std::strcpy(login.BrokerID, "9999");
     std::strcpy(login.UserID, "10");
@@ -34,12 +45,19 @@ struct Client final : CThostFtdcTraderSpi {
     front = r->FrontID;
     session = r->SessionID;
     auto confirm = investor<CThostFtdcSettlementInfoConfirmField>();
+    std::strcpy(confirm.ConfirmTime, "invalid");
     assert(api->ReqSettlementInfoConfirm(&confirm, 2) == 0);
   }
-  void OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField*, CThostFtdcRspInfoField* e,
+  void OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField* r, CThostFtdcRspInfoField* e,
                                   int id, bool last) override {
     assert(id == 2 && last && !e->ErrorID);
+    assert(r && !std::strcmp(r->AccountID, "10") && !std::strcmp(r->CurrencyID, "CNY"));
+    assert(!std::strcmp(r->ConfirmDate, api->GetTradingDay()) && !std::strcmp(r->ConfirmTime, "09:00:00"));
     auto o = investor<CThostFtdcInputOrderField>();
+    std::strcpy(o.BusinessUnit, "client");
+    std::strcpy(o.OrderMemo, "user-note");
+    o.RequestID = 333;
+    o.SessionReqSeq = 321;
     std::strcpy(o.InstrumentID, "TEST99");
     std::strcpy(o.OrderRef, "000042");
     o.Direction = THOST_FTDC_D_Buy;
@@ -53,19 +71,40 @@ struct Client final : CThostFtdcTraderSpi {
     o.MinVolume = 1;
     o.ContingentCondition = THOST_FTDC_CC_Immediately;
     o.ForceCloseReason = THOST_FTDC_FCC_NotForceClose;
+    std::strcpy(o.CurrencyID, "USD");
+    assert(api->ReqOrderInsert(&o, 12) == 0);
+    std::strcpy(o.CurrencyID, "CNY");
     assert(api->ReqOrderInsert(&o, 3) == 0);
     assert(api->ReqOrderInsert(&o, 4) == 0);
   }
   void OnRspOrderInsert(CThostFtdcInputOrderField* r, CThostFtdcRspInfoField* e,
                         int id, bool last) override {
+    if (id == 12) {
+      assert(e->ErrorID && last && !std::strcmp(r->CurrencyID, "USD"));
+      ++queries;
+      return;
+    }
     assert(id == 4 && e->ErrorID && last && !std::strcmp(r->OrderRef, "000042"));
     ++queries;
   }
+  static void verifyTrade(const CThostFtdcTradeField& r) {
+    assert(r.TradeType == THOST_FTDC_TRDT_Common && r.OffsetFlag == THOST_FTDC_OF_Open);
+    assert(r.HedgeFlag == THOST_FTDC_HF_Speculation && !std::strcmp(r.BusinessUnit, "client"));
+    assert(!std::strcmp(r.OrderSysID, "42") && !std::strcmp(r.ExchangeInstID, "TEST99"));
+  }
+  static void verifyOrder(const CThostFtdcOrderField& r) {
+    assert(!std::strcmp(r.AccountID, "10") && !std::strcmp(r.CurrencyID, "CNY"));
+    assert(!std::strcmp(r.OrderMemo, "user-note") && !std::strcmp(r.BusinessUnit, "client"));
+    assert(r.SessionReqSeq == 321 && r.RequestID == 333 && r.OrderType == THOST_FTDC_ORDT_Normal);
+    assert(r.VolumeTotalOriginal == 3 && r.Direction == THOST_FTDC_D_Buy && r.LimitPrice == 100);
+  }
   void OnRtnTrade(CThostFtdcTradeField* r) override {
+    verifyTrade(*r);
     assert(!std::strcmp(r->OrderRef, "000042") && r->Volume == 1 && r->Price == 100);
     ++trades;
   }
   void OnRtnOrder(CThostFtdcOrderField* r) override {
+    verifyOrder(*r);
     assert(r->FrontID == front && r->SessionID == session && r->OrderSysID[0]);
     assert(!std::strcmp(r->OrderRef, "000042"));
     std::cout << r->OrderRef << " status=" << r->OrderStatus << " filled=" << r->VolumeTraded << '\n';
@@ -96,15 +135,18 @@ struct Client final : CThostFtdcTraderSpi {
   void OnRspQryOrder(CThostFtdcOrderField* r, CThostFtdcRspInfoField* e, int id, bool last) override {
     assert(last && !e->ErrorID);
     if (id == 6) {
+      assert(r);
+      verifyOrder(*r);
       assert(r && r->OrderStatus == THOST_FTDC_OST_Canceled && !std::strcmp(r->OrderRef, "000042"));
       ++queries;
     } else {
-      assert(id == 10 && !r && queries == 5);
+      assert(id == 10 && !r && queries == 6);
       done.set_value();
     }
   }
   void OnRspQryTrade(CThostFtdcTradeField* r, CThostFtdcRspInfoField* e, int id, bool last) override {
     assert(last && id == 7 && !e->ErrorID && r && r->Volume == 1);
+    verifyTrade(*r);
     ++queries;
   }
   void OnRspQryInvestorPosition(CThostFtdcInvestorPositionField* r, CThostFtdcRspInfoField* e,

@@ -1,5 +1,5 @@
 #include <cstdio>
-#include <gtrader/offline_trader_v1.hpp>
+#include "src/internal/offline_trader_v1.hpp"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

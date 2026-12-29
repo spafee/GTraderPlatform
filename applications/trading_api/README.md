@@ -15,9 +15,30 @@ ctest --test-dir "$build" -R '^(ctp_client_example|gtrader_trading_api)$' --outp
 "$build/applications/trading_api/ctp_client_example"
 ```
 
-Linux 生成 `thosttraderapi_se.so`，macOS 生成 `thosttraderapi_se.dylib`。CMake 目标为 `thosttraderapi_se`。Linux 可用 `-L目录 -l:thosttraderapi_se.so`，确保运行时搜索路径也指向隔离目录。构建只读 SDK 头文件，不链接厂商库。未提供 SDK 时仍可构建内存模拟器和内核回归。
+Linux 生成 `thosttraderapi_se.so`，macOS 生成 `thosttraderapi_se.dylib`。CMake 客户端链接 `GTrader::TradingApi`，它是 `thosttraderapi_se` 的别名。Linux 可用 `-L目录 -l:thosttraderapi_se.so`，确保运行时搜索路径也指向隔离目录。构建只读 SDK 头文件，不链接厂商库。未提供 SDK 时仍可构建内存模拟器和内核回归。
 
 按目标 SDK 单独构建和链接。已对照 Linux 6.7.10 和 macOS 6.7.13，两者的工厂参数与私有流订阅签名有差别。变更头文件或编译器后需重建。仅有同名库和符号无法保证任意已编译客户端可以直接替换。
+
+## 客户端结构体与字段
+
+客户代码只需包含 `ThostFtdcTraderApi.h`。请求、应答、推送和查询均使用所选 SDK 声明的 `CThostFtdc…Field`。字段拼写、大小写、类型、数组长度和顺序随该 SDK，不另设转换结构。新增业务优先复用 CTP 原有字段，平台扩展单独提供，避免改变原结构布局。
+
+| 业务 | CTP 结构体 | 常用字段 |
+| --- | --- | --- |
+| 认证 | `CThostFtdcReqAuthenticateField`、`CThostFtdcRspAuthenticateField` | BrokerID、UserID、AppID、UserProductInfo、AppType（应答） |
+| 登录 | `CThostFtdcReqUserLoginField`、`CThostFtdcRspUserLoginField` | BrokerID、UserID、TradingDay、FrontID、SessionID、MaxOrderRef |
+| 登出 | `CThostFtdcUserLogoutField` | BrokerID、UserID |
+| 结算确认 | `CThostFtdcSettlementInfoConfirmField` | InvestorID、AccountID、CurrencyID、ConfirmDate、ConfirmTime |
+| 报单 | `CThostFtdcInputOrderField` | InstrumentID、OrderRef、Direction、CombOffsetFlag、CombHedgeFlag、LimitPrice、VolumeTotalOriginal |
+| 撤单 | `CThostFtdcInputOrderActionField` | ActionFlag、FrontID、SessionID、OrderRef、ExchangeID、OrderSysID |
+| 委托 | `CThostFtdcQryOrderField` → `CThostFtdcOrderField` | OrderStatus、OrderSubmitStatus、VolumeTraded、VolumeTotal、OrderMemo、SessionReqSeq |
+| 成交 | `CThostFtdcQryTradeField` → `CThostFtdcTradeField` | TradeID、OrderSysID、OrderRef、TradeType、OffsetFlag、HedgeFlag、Price、Volume |
+| 持仓 | `CThostFtdcQryInvestorPositionField` → `CThostFtdcInvestorPositionField` | PosiDirection、PositionDate、Position、TodayPosition、YdPosition |
+| 合约 | `CThostFtdcQryInstrumentField` → `CThostFtdcInstrumentField` | InstrumentID、ExchangeID、ProductID、PriceTick、VolumeMultiple |
+| 资金 | `CThostFtdcQryTradingAccountField` → `CThostFtdcTradingAccountField` | 当前返回空行及错误，不能读取余额 |
+| 应答信息 | `CThostFtdcRspInfoField` | ErrorID、ErrorMsg |
+
+`RequestID` 随原委托保存，方法参数 `nRequestID` 关联请求和应答，两者独立。模拟资金账号为 `10`，币种为 `CNY`。输入留空时按此绑定返回，明确指定不匹配的值时拒绝请求。结算确认使用模拟时间 `09:00:00`。字段名一致不代表模拟器能够提供所有业务数据。
 
 ## 最小联调流程
 
@@ -35,4 +56,4 @@ Linux 生成 `thosttraderapi_se.so`，macOS 生成 `thosttraderapi_se.dylib`。C
 
 每实例独立模拟一个账户、一个合约、一个交易日。容量为 128 个排队请求、256 笔已受理委托、累计 4096 手成交预算。内核保留撤单确认后的风险预占以容纳迟到成交。冲突证据冻结实例，仍可查询。没有真实撮合、平仓、跨实例共享风控、异步归档、断点恢复或生产授权。不得将多实例用于同一真实账户。
 
-[内部离线驱动](include/gtrader/offline_trader_v1.hpp) 用于显式注入成交和撤单确认，复用 PreallocatedRiskOmsV1。其 [C++17 示例](example.cpp) 和 [回归](trading_api_test.cpp) 使用手动分发。CTP 客户端只链接上述动态库，由它管理工作线程。
+[内部离线驱动](src/internal/offline_trader_v1.hpp) 用于显式注入成交和撤单确认，复用 PreallocatedRiskOmsV1。其 [C++17 示例](example.cpp) 和 [回归](trading_api_test.cpp) 使用手动分发。CTP 客户端只链接上述动态库，由它管理工作线程。
