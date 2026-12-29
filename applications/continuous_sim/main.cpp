@@ -131,8 +131,9 @@ int main(int argc,char** argv) try {
     const auto config=Scenario::parse(argv[3],&daily);
     const std::string_view fault=argv[4];
     require(daily.losses && (fault=="stall" || fault=="partial" || fault=="writer" ||
+            (daily.losses>=2 && fault=="resume-stall") ||
             (daily.checkpoint && fault=="checkpoint") ||
-            (daily.kill_after && fault=="gap")),"offline fault selection");
+            (daily.kill_after && (fault=="gap" || fault=="replace-writer" || fault=="missing-identity"))),"offline fault selection");
     return daily_app::execute(argv[2],config,daily,config.memory(),fault);
   }
   if (argc==4 && std::string_view(argv[1])=="--daily-groups")

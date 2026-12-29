@@ -85,6 +85,8 @@ struct Window {
       venues.push_back(std::make_unique<End>(p.scope,p.limit,s.rounds,s.rounds*8));
   }
   void open() {
+    // Allocate before the first grant so a handle cannot be lost to growth.
+    channels.reserve(venues.size());
     for (auto& end:venues)
       channels.push_back(end->activate(end->cut().value(),term,0,1).value());
   }

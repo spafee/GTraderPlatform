@@ -77,15 +77,16 @@ struct GroupQuery {
       return;
     }
     auto& owner=*result.owner;
-    require(result.channels.size()==d.s.routes(),"partial group grant");
+    d.w.channels.swap(result.channels);
+    Controller::FenceOnError revoke{d};
+    require(d.w.channels.size()==d.s.routes(),"partial group grant");
     for (const auto& row:q.cash)
       require(owner.exposure(row.account)==row.risk,"group cash mismatch");
     for (const auto& row:q.positions)
       require(owner.position(row.account,row.venue,row.instrument)==row.lots,"group position mismatch");
     for (U k=0;k<q.ends.size();++k)
-      require(!q.ends[k]->active_reserved(d.w.channels[k]) &&
-              q.ends[k]->active_reserved(result.channels[k]).has_value(),"stale group grant");
-    d.w.channels.swap(result.channels);
+      require(!q.ends[k]->active_reserved(result.channels[k]) &&
+              q.ends[k]->active_reserved(d.w.channels[k]).has_value(),"stale group grant");
     d.next_term();
     // Other groups can take time to finish. Verify the whole pinned cut
     // again before applying any delayed fill, including same-size changes.
@@ -97,6 +98,8 @@ struct GroupQuery {
       }
     }
     Guard guard(owner,d.dir,d.options,std::move(pins));
+    Controller::FenceOnError revoke_before_join{d};
+    guard.check(true);
     for (const auto& item:d.pending) {
       guard.check();
       const auto trade=d.fill(item.lane,item.order,item.remaining);

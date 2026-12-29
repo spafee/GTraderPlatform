@@ -2,6 +2,8 @@
 #include "controller_v1.hpp"
 #include "supervisor_v1.hpp"
 #include <cerrno>
+#include <cstring>
+#include <sys/socket.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -87,9 +89,7 @@ struct Guard {
                   st.st_size<0 || U(st.st_size)!=file.file_size) return false;
             }
             return !history || history();
-          },1000}) {
-    check(true);
-  }
+          },1000}) {}
   void check(bool force=false) {
     require(supervisor.poll(force) && !supervisor.blocked(),"daily supervisor blocked");
     // Stall starts a standby. Keep the ordinary session high-watermark and
@@ -97,6 +97,54 @@ struct Guard {
     for (auto reason:{Cause::Writer,Cause::Disk,Cause::Isolated,Cause::CopyLost,Cause::Stalled})
       if (supervisor.reason(reason).active && (reason!=Cause::Stalled || supervisor.failures()))
         throw std::runtime_error("daily storage unavailable "+std::string(SupervisorV1::names[std::size_t(reason)]));
+  }
+};
+
+// One descriptor per owner, queued by the archive worker after its first
+// successful sync. The kernel keeps the original inode alive even if the owner dies
+// and its path is unlinked. Neither trading nor revocation waits for it.
+class WriterIdentity {
+  int sockets_[2],original_=-1;
+  struct Packet {
+    char tag{};
+    iovec data{&tag,1};
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    Packet() {
+      message.msg_iov=&data;
+      message.msg_iovlen=1;
+      message.msg_control=control;
+      message.msg_controllen=sizeof(control);
+    }
+  };
+public:
+  WriterIdentity() { require(!::socketpair(AF_UNIX,SOCK_DGRAM,0,sockets_),"writer socket"); }
+  WriterIdentity(const WriterIdentity&)=delete;
+  ~WriterIdentity() {
+    for (int fd:sockets_) ::close(fd);
+    if (original_>=0) ::close(original_);
+  }
+  void publish(int fd) noexcept {
+    Packet p;
+    auto* h=CMSG_FIRSTHDR(&p.message);
+    h->cmsg_level=SOL_SOCKET;
+    h->cmsg_type=SCM_RIGHTS;
+    h->cmsg_len=CMSG_LEN(sizeof(fd));
+    std::memcpy(CMSG_DATA(h),&fd,sizeof(fd));
+    // A missing descriptor bars crash recovery without changing the write.
+    (void)::sendmsg(sockets_[1],&p.message,MSG_DONTWAIT);
+  }
+  runtime::VerifiedFileCutOptionsV1 expected() {
+    Packet p;
+    require(original_<0 && ::recvmsg(sockets_[0],&p.message,MSG_DONTWAIT)==1 &&
+            !(p.message.msg_flags&(MSG_TRUNC|MSG_CTRUNC)),"missing writer identity");
+    const auto* h=CMSG_FIRSTHDR(&p.message);
+    require(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS &&
+            h->cmsg_len==CMSG_LEN(sizeof(int)),"invalid writer identity");
+    std::memcpy(&original_,CMSG_DATA(h),sizeof(original_));
+    struct stat st{};
+    require(!::fstat(original_,&st) && S_ISREG(st.st_mode) && st.st_size>0,"writer identity");
+    return {{},std::array{U(st.st_dev),U(st.st_ino),U(st.st_size)}};
   }
 };
 
@@ -113,6 +161,8 @@ class Flight {
   };
   U bytes_;
   State* state_;
+  WriterIdentity identity_;
+  bool transfer_{};
   std::span<Image> rows_;
 public:
   explicit Flight(U capacity):bytes_(sizeof(State)+capacity*sizeof(Image)) {
@@ -126,13 +176,17 @@ public:
   ~Flight() { ::munmap(state_,bytes_); }
   // Executed only by the existing asynchronous writer. Observe the open
   // descriptor, never a pathname sampled for the first time after death.
-  runtime::JournalCommitIoV1 writer() {
-    return {state_,nullptr,[](void* context,int fd) noexcept {
-      auto& s=*static_cast<State*>(context);
+  runtime::VerifiedFileCutOptionsV1 expected_writer() { return identity_.expected(); }
+  runtime::JournalCommitIoV1 writer(bool transfer) {
+    transfer_=transfer;
+    return {this,nullptr,[](void* context,int fd) noexcept {
+      auto& flight=*static_cast<Flight*>(context);
+      auto& s=*flight.state_;
       if (::fsync(fd)) return -1;
       struct stat st{};
       if (::fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size<=0 ||
           U(st.st_size)<s.synced.load()) return -1;
+      if (!s.synced.load() && flight.transfer_) flight.identity_.publish(fd);
       s.device.store(U(st.st_dev));
       s.inode.store(U(st.st_ino));
       s.synced.store(U(st.st_size));
@@ -174,8 +228,11 @@ public:
 
 // The dead writer may have stopped halfway through a frame. Require every
 // surviving byte to match and pin the original identity through activation.
-runtime::VerifiedFileCutV1 check_writer(const Path& writer,const Path& image) {
-  const auto file=runtime::verified_file_cut_v1(writer).value();
+runtime::VerifiedFileCutV1 check_writer(const Path& writer,const Path& image,
+                                       runtime::VerifiedFileCutOptionsV1 expected={}) {
+  const auto verified=runtime::verified_file_cut_v1(writer,expected);
+  require(bool(verified),"writer identity");
+  const auto file=*verified;
   require(file.length && file.length<=std::filesystem::file_size(image),"missing writer evidence");
   std::ifstream a(writer,std::ios::binary),b(image,std::ios::binary);
   std::array<char,32768> left,right;

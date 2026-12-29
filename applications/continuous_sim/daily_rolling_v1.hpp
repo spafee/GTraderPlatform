@@ -515,17 +515,21 @@ public:
           control_v2::read(control/"start",4096)==control_v2::header(root,control,scenario);
     };
     auto restored=SupervisorV1::recover_daily({&tail,1},plan,pool,trusted,fresh);
-    require(restored && fresh.size()==s.routes() && previous.expired() &&
+    d.w.channels.swap(fresh);
+    Controller::FenceOnError revoke{d};
+    require(restored && d.w.channels.size()==s.routes() && previous.expired() &&
             restored->settled().accounts()==baseline.accounts(),"rolling recovery");
     Guard guard(*restored,d.root,d.options,{},[this] {return retained.audit();});
+    Controller::FenceOnError revoke_before_join{d};
+    guard.check(true);
     for (const auto& row:cumulative) {
       const Book::Key key{row.account,row.venue,row.instrument};
       require(restored->position(row.account,row.venue,row.instrument)==row.lots &&
               std::ranges::equal(restored->settled().closings(key),baseline.closings(key)),
               "rolling recovered statements");
     }
-    for (U k=0;k<fresh.size();++k)
-      require(!q.ends[k]->active_reserved(d.w.channels[k]) && q.ends[k]->revoke(fresh[k]),
+    for (U k=0;k<d.w.channels.size();++k)
+      require(!q.ends[k]->active_reserved(fresh[k]) && q.ends[k]->revoke(d.w.channels[k]),
               "rolling grant closure");
   }
 };
@@ -568,6 +572,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   Controller::Closing closing;
   std::future<void> cleanup;
   std::future<Successor> next;
+  Controller::FenceOnError revoke_before_join{d};
+  guard->check(true);
   d.w.open();
   placement.producer();
   feed.start(s.interval_us,placement.dedicated_feed());

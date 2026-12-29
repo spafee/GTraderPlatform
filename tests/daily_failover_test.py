@@ -14,22 +14,32 @@ def fields(line, tag):
     return {k: int(v) for k, v in (part.split("=") for part in parts)}
 
 
-def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, every=0):
+def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, every=0, slots=3, primary=False):
     root = base / name
     config = base / (name + ".cfg")
     options = dict(accounts=2, strategies=2, contracts=2, rounds=25001 if big else 12,
-                   depth=32 if big else 2, slots=3, segments=2, mixed=1, day=20241128,
+                   depth=32 if big else 2, slots=slots, segments=2, mixed=1, day=20241128,
                    next_day=20241129, order_slots=500000 if big else 16,
                    interval_us=250 if big else 1000, budget_mib=65536 if big else 8192,
                    daily=1, owner_losses=3, carry=1, checkpoint=int(warm), kill_after=kill)
+    if primary:
+        options.update(owner_losses=1, carry=0)
     if every:
         options["checkpoint_every"] = every
     if fault in ("partial", "stall"):
         options["silence_ms"] = 250
-    if fault == "disk":
+    if fault == "resume-stall":
+        # The first owner leaves more outstanding reports than the IPC pipe
+        # can hold. Its successor validates and then stops reading them.
+        options.update(depth=128, rounds=390, order_slots=1024, silence_ms=500,
+                       interval_us=0, checkpoint=0)
+    if fault in ("disk", "local-disk"):
         options["min_disk"] = 2**64 - 1
+    if fault == "local-disk":
+        options.update(owner_losses=0, checkpoint=0, carry=0)
     config.write_text("".join(f"{k}={v}\n" for k, v in options.items()))
-    inject = fault in ("gap", "partial", "stall", "writer", "checkpoint")
+    inject = fault in ("gap", "partial", "stall", "resume-stall", "writer", "checkpoint",
+                       "replace-writer", "missing-identity")
     args = [sys.argv[1], "--test-daily-loss" if inject else "--run", root, config]
     if inject:
         args.append(fault)
@@ -40,14 +50,32 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
         print(name, result.stderr.strip(), flush=True)
         assert result.returncode == 1 and "frozen=1" in result.stderr
         assert "daily_resumed" not in result.stdout and not (root / "continuation").exists()
-        if fault in ("partial", "stall"):
+        if fault == "local-disk":
+            assert "daily_fenced frozen=1" in result.stderr and "daily supervisor blocked" in result.stderr
+            assert not result.stdout
+        elif fault == "resume-stall":
+            assert result.stdout.count("daily_ready ") == 1, result.stdout
+            assert "owner pipe timeout" in result.stderr, result.stderr
+        elif fault in ("partial", "stall"):
             assert "timeout" in result.stderr and time.monotonic() - start < 8
         elif fault == "checkpoint":
             assert int(re.search(r"daily_stopped frozen=1 orders=(\d+)", result.stderr)[1]) < 88
+        elif fault == "replace-writer":
+            assert "unconfirmed writer" in result.stderr
+            original = root / ("original-writer" if primary else "cut-3/original-writer")
+            replaced = root / ("primary" if primary else "cut-2/new")
+            assert original.stat().st_size and not original.samefile(replaced)
+            assert original.read_bytes() == replaced.read_bytes()
+            assert not (original.parent / "new").exists()
+            assert not (original.parent / "manifest").exists()
+        elif fault == "missing-identity":
+            assert "missing writer identity" in result.stderr
+            assert (root / "cut-2/new").stat().st_size and not (root / "cut-3/manifest").exists()
         elif fault == "gap":
             assert "unverified loss boundary" in result.stderr
         return
-    with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+    with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE if mutate == "settlement" else None) as p:
         for i in range(3):
             ready = fields(p.stdout.readline(), "daily_ready")
             assert ready["term"] == i + 1 and ready["carried"] == i * 8
@@ -57,14 +85,23 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
             if i == 2:
                 assert ready["orders"] == (kill or (options["rounds"] - 1) * 8)
                 assert ready["working"] >= 8
-                if mutate:
+                if mutate == "settlement":
+                    (root / "settlement").mkdir()
+                elif mutate:
                     target = root / ("cut-2/new" if mutate == "writer" else "cut-3/" + mutate)
                     assert target.is_file() and target.stat().st_size
                     with target.open("ab") as output:
                         output.write(b"x")
             p.stdin.write("--resume-daily\n")
             p.stdin.flush()
-        out, _ = p.communicate(timeout=420 if big else 20)
+        out, err = p.communicate(timeout=420 if big else 20)
+        if mutate == "settlement":
+            # Two slots await the receipt before installing a replacement
+            # window. Three slots may already have used the next window.
+            assert p.returncode == 1 and not out, (p.returncode, out, err)
+            assert "daily_fenced frozen=1" in err and "settlement directory" in err, err
+            assert not (root / "settlement/committed").exists()
+            return
         if mutate:
             assert p.returncode == 1 and not out
             assert not (root / "cut-3/new").exists() and not (root / "continuation").exists()
@@ -122,10 +159,15 @@ with tempfile.TemporaryDirectory() as work:
     else:
         remove_live_copy(base)
         remove_live_copy(base, True)
-        for fault in ("stall", "partial", "disk", "writer", "checkpoint", "gap"):
+        for fault in ("stall", "partial", "resume-stall", "disk", "local-disk", "writer", "checkpoint", "gap"):
             run(base, fault, kill=75 if fault == "gap" else 0, fault=fault)
         for file in ("writer", "copy", "origin", "early", "manifest"):
             run(base, "bad-" + file, kill=75, mutate=file)
+        run(base, "replace-primary", kill=75, fault="replace-writer", primary=True)
+        run(base, "replace-new", kill=75, fault="replace-writer")
+        run(base, "missing-identity", kill=75, fault="missing-identity")
+        for slots in (2, 3):
+            run(base, f"settlement-{slots}", slots=slots, mutate="settlement")
         assert run(base, "before", kill=55)["prefix_rows"] == 0
         cold = run(base, "cold", kill=75, warm=False)
         delta = run(base, "middle", kill=75)

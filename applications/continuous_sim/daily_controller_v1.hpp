@@ -4,6 +4,7 @@
 #include <gtrader/execution_projection/counter_resources_v1.hpp>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <sstream>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -56,6 +57,15 @@ struct Controller {
   std::optional<runtime::VerifiedFileCutV1> writer_pin;
   std::string_view fault;
 
+  // Install after resources that can join a worker on destruction. Revoke
+  // reachable channels before unwinding those resources on a local failure.
+  struct FenceOnError {
+    Controller& controller;
+    ~FenceOnError() {
+      if (std::uncaught_exceptions()) controller.fence();
+    }
+  };
+
   Controller(const Path& root_path,Scenario scenario,DailyOptions policy,U memory,const Resources* shared=nullptr)
       :root(root_path),dir(root),s(scenario),options(policy),c(layout(s)),funds(balances(c,s)),
        limits{s.slots,memory,18,s.count()},memory_limit(memory),resources(shared ? *shared : Resources(memory,memory)),
@@ -73,15 +83,21 @@ struct Controller {
   }
   U lots() const { return c.partitions.front().strategy.lots; }
   U clock_at(U i) const { return barrier+10*(i-begin+1); }
-  Window::Ticket issue(S& owner,U i,U t) const {
+  Window::Ticket issue(S& owner,U i,U t,const Guard& guard) const {
     const U k=i%s.routes();
     const auto& p=c.partitions[k];
     Quote tick{p.strategy.source,i/s.routes()+1,7,p.scope.instrument_id,t+1,t+2,
                {2,1,std::uint32_t(p.scope.trading_day)},98,99,2,4};
     Window::Ticket ticket;
     runtime::HotPathIoScopeV1 hot;
-    require(owner.quote(k,tick,t+3,t+3,ticket.handle)==B::Reserved,"daily reserve");
-    require(owner.submit(ticket.handle,t+4,ticket.command)==B::Submitted,"daily submit");
+    // A background revocation can race the preceding check. Read the
+    // supervisor flag only on refusal and retain the exact failed step.
+    if (owner.quote(k,tick,t+3,t+3,ticket.handle)!=B::Reserved)
+      throw std::runtime_error(guard.supervisor.blocked() ?
+          "daily supervisor blocked at daily reserve" : "daily reserve");
+    if (owner.submit(ticket.handle,t+4,ticket.command)!=B::Submitted)
+      throw std::runtime_error(guard.supervisor.blocked() ?
+          "daily supervisor blocked at daily submit" : "daily submit");
     return ticket;
   }
   void dispatch(U k,const Fact& order,U t) {
@@ -297,18 +313,19 @@ struct Controller {
     t1=elapsed_ns()-elapsed;
     auto owner=SupervisorV1::recover_daily({&archive,1},plan,resources.readers(),trusted,fresh);
     require(owner && fresh.size()==s.routes(),"daily recovery");
+    w.channels.swap(fresh);  // fresh now holds the revoked predecessor channels.
+    FenceOnError revoke{*this};
     for (const auto& row:q.cash) require(owner->exposure(row.account)==row.risk,"cash mismatch");
     for (const auto& row:q.positions)
       require(owner->position(row.account,row.venue,row.instrument)==row.lots,"position mismatch");
     for (const auto& item:pending) {
       const auto k=item.lane;
       Fact duplicate{};
-      require(q.ends[k]->try_command(w.channels[k],term,c.partitions[k].scope,item.order,{},next)
+      require(q.ends[k]->try_command(fresh[k],term,c.partitions[k].scope,item.order,{},next)
                 ==Dispatch::Fenced &&
               owner->submit({c.group.generation,item.order.plan.order_id},next+1,duplicate)==B::Replay,
               "old order cannot resend");
     }
-    w.channels.swap(fresh);
     if (remote) {
       // Only the parent has access to the actual IPC receiver. The child
       // inherited a revoked snapshot. Discard its validation channels before
@@ -317,6 +334,11 @@ struct Controller {
       send_packet(1,'V');
       send_packet(1,t1);
       send_packet(1,times);
+      if (fault=="resume-stall") {
+        // Stop reading the in-flight reports immediately after validation.
+        std::this_thread::sleep_for(3s);
+        ::_exit(77);
+      }
     }
     next_term();
     std::vector<Outstanding> carry;
@@ -379,8 +401,10 @@ struct Controller {
   [[noreturn]] void child(U end,const Path& output,Flight& flight) {
     timeout_ms=options.silence_ms;
     const auto writer=count ? dir/"new" : root/"primary";
-    auto owner=!count ? start(flight.writer()) : recover(nullptr,true,flight.writer());
+    const auto io=flight.writer(fault!="missing-identity");
+    auto owner=!count ? start(io) : recover(nullptr,true,io);
     Guard guard(*owner,output,options,retained(),[&] {return flight.intact(writer);});
+    guard.check(true);
     dir=output;
     const auto source=owner->source(c.group.generation).value();
     const auto started=Clock::now();
@@ -389,7 +413,7 @@ struct Controller {
       guard.check();
       flight.begin();
       const auto t=clock_at(i);
-      const auto ticket=issue(*owner,i,t);
+      const auto ticket=issue(*owner,i,t,guard);
       const auto command=memory_route_words_v1(ticket.command);
       if (i==begin && (fault=="partial" || fault=="stall")) {
         if (fault=="partial") send_packet(1,command.front());
@@ -419,6 +443,9 @@ struct Controller {
     times=receive_packet<S::DailyTimings>(commands);
     require(runtime::verified_file_cut_v1(dir/"copy")==local.file &&
             runtime::verified_file_cut_v1(dir/"origin")==origin.file && current(),"unverified owner");
+    // The long recovery deadline ends before granting any channel. Initial
+    // outstanding fills already travel under the active owner's deadline.
+    timeout_ms=options.silence_ms;
     std::vector<End::Channel> fresh;
     fresh.reserve(w.venues.size());
     const auto next=clock_at(count);
@@ -451,14 +478,13 @@ struct Controller {
                      const std::atomic<bool>& blocked) {
     // Recovery of a large previous generation may take longer than a
     // trading heartbeat. The old authority is already revoked here.
-    timeout_ms=std::max<U>(options.silence_ms,60000);
+    timeout_ms=count ? std::max<U>(options.silence_ms,60000) : options.silence_ms;
     const auto next_writer=!count?root/"primary":dir/"new";
     if (!count) w.open();
     else resume_link(peer.commands,peer.replies);
     writer_path=next_writer;
     writer_pin.reset();
     dir=output;
-    timeout_ms=options.silence_ms;
     t7=0;
     std::deque<U> arrivals;
     bool interrupted=false,revoked=false;
@@ -504,8 +530,13 @@ struct Controller {
     // independent in-memory handoff before allowing any recovery request.
     origin=S::Source::archive_image(c,flight.image(),dir/"origin").value();
     if (interrupted) {
+      if (fault=="replace-writer") {
+        std::filesystem::rename(writer_path,dir/"original-writer");
+        std::filesystem::copy_file(dir/"original-writer",writer_path);
+      }
       require(flight.intact(writer_path,true),"unconfirmed writer");
-      writer_pin=check_writer(writer_path,dir/"origin");
+      writer_pin=check_writer(writer_path,dir/"origin",flight.expected_writer());
+      require(bool(resources.retain(writer_path,*writer_pin)),"interrupted writer storage");
       require(flight.intact(writer_path,true),"writer substitution");
       local=S::Source::archive_image(c,flight.image(),dir/"recovered").value();
       require(!::link((dir/"recovered").c_str(),(dir/"copy").c_str()) &&
@@ -560,6 +591,7 @@ struct Controller {
     // Closed venues may already have moved into the settlement worker.
     for (U k=0;k<std::min(w.channels.size(),w.venues.size());++k)
       if (w.venues[k]) (void)w.venues[k]->revoke(w.channels[k]);
+    w.channels.clear();
   }
   // Fork only from the single-threaded supervisor with no active grant.
   pid_t lose(U end,bool warm,std::unique_ptr<S::DailyCheckpoint>& point) {
@@ -623,6 +655,7 @@ struct Controller {
   }
   void trade(S& owner,U from,U to,Guard* existing=nullptr) {
     std::optional<Guard> watch;
+    FenceOnError revoke{*this};
     if (!existing) existing=&watch.emplace(owner,root,options,retained());
     existing->check(true);
     std::deque<U> arrivals;
@@ -631,7 +664,7 @@ struct Controller {
       pace(started,i-from);
       existing->check();
       const U k=i%s.routes(),t=clock_at(i);
-      const auto ticket=issue(owner,i,t);
+      const auto ticket=issue(owner,i,t,*existing);
       dispatch(k,ticket.command,t);
       const auto now=elapsed_ns();
       if (elapsed && !t7) t7=now-elapsed;
@@ -708,6 +741,9 @@ struct Controller {
     auto ticket=owner.capture_retirement(old.group.generation);
     require(bool(ticket),"retirement cutoff");
     auto terms=std::exchange(rates,std::move(tomorrow));
+    // trade() has revoked this entire window. Do not retain channel
+    // handles after their receivers move to the asynchronous receipt.
+    w.channels.clear();
     return std::async(std::launch::async,[this,old,terms=std::move(terms),venues=std::move(w.venues),
         ticket=std::move(ticket),src=owner.source(old.group.generation).value()]() mutable {
       const auto path=root/"continuation";
@@ -773,6 +809,7 @@ struct Controller {
     Resources::Lease recovery;
     std::vector<Resources::Lease> successors;
     std::unique_ptr<S> owner;
+    FenceOnError revoke{*this};
     if (!options.losses) {
       owner=start();
       w.open();
@@ -786,7 +823,7 @@ struct Controller {
       const auto old=lose(end,warm,point);
       // Keep dead-writer storage charged. A partial journal can contradict
       // the independent evidence but can never authorize an order.
-      if (recovery && std::filesystem::file_size(writer)) {
+      if (recovery && !writer_pin && std::filesystem::file_size(writer)) {
         const auto file=runtime::verified_file_cut_v1(writer);
         require(file && resources.retain(writer,*file),"prior writer storage");
       }
@@ -834,6 +871,7 @@ struct Controller {
         if (segment>2 || (segment==2 && closing.valid())) reserve();
         roll(*owner,s.next_day,rates);
         w=Window(c,term,s);
+        FenceOnError revoke_window{*this};
         w.open();
         sources.assign(s.routes(),1);
         origin={};
