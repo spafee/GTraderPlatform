@@ -521,3 +521,17 @@ jobs:
             grep -qF 'joint_recovery_orders=163840 full_state=matched' "$RUNNER_TEMP/paired-burst"
             grep -qF 'native_replay=matched' "$RUNNER_TEMP/paired-burst"
           done
+
+      - name: Compare ordinary FIX submission with the same snapshot warmup as mixed
+        if: ${{ !cancelled() && steps.fix_base.outcome == 'success' && contains(github.event.pull_request.body, '[compare-fix-mixed]') }}
+        run: |
+          set -euo pipefail
+          for version in base candidate candidate base; do
+            dir=build
+            if [[ "$version" == base ]]; then dir=build-base; fi
+            echo "normal_comparison=$version"
+            "$dir/gtrader_counter_routes_load_v1" --application-capacity --functional-only | tee "$RUNNER_TEMP/paired-normal"
+            grep -qF 'counter_protocols=5 routes=5 samples=200000 slots=500000' "$RUNNER_TEMP/paired-normal"
+            grep -qF 'binding_tail=2 stage=BC n=40000 ' "$RUNNER_TEMP/paired-normal"
+            grep -qF 'replay=matched enforce_performance=0' "$RUNNER_TEMP/paired-normal"
+          done

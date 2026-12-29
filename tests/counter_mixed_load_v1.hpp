@@ -735,10 +735,7 @@ struct MixedLoad {
         if (!feed.arrived(index)) {
           warm[index]=1;
           group->warm_next(k);
-          // Only the private W scratch space. The actual quote, session
-          // sequence and frame construction remain inside the original turn.
-          if (auto* fix=std::get_if<Channel<api::FixRouteFixture>>(&w.lanes[k]))
-            fix->fixture.input.warm_encode();
+          warm_snapshot(w.lanes[k]);
           while (!feed.arrived(index)) relax_cpu();
         }
         // Capture the owner's outstanding prefix *during* the single slow

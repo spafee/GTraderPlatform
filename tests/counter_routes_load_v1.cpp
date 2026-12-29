@@ -145,6 +145,13 @@ using Lane=std::variant<Channel<api::IbkrFixture>,Channel<api::CqgFixture>,Chann
 #endif
                         >;
 
+// Both paced paths construct the private FIX W frame inside B-C. Hint
+// only its existing storage while idle, without reading a future quote.
+void warm_snapshot(Lane& lane) noexcept {
+  if (auto* fix=std::get_if<Channel<api::FixRouteFixture>>(&lane))
+    fix->fixture.input.warm_encode();
+}
+
 struct Workload {
   std::array<Lane,route_count> lanes{Channel<api::IbkrFixture>{},Channel<api::CqgFixture>{},
                                     Channel<api::FixRouteFixture>{},
@@ -251,6 +258,7 @@ struct Workload {
       const auto k=i%route_count;
       if (!feed.arrived(i)) {
         group.warm_next(k);
+        warm_snapshot(lanes[k]);
         while (!feed.arrived(i)) relax_cpu();
       }
       {

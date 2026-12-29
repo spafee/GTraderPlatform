@@ -153,7 +153,7 @@ FIX 通过十进制和最小变动单位校验后直接交付整数跳数。IBKR
 - `warm` 记录是否进入空闲预取分支，`ready` 统计已发布而跳过预取的笔数。只预取预分配存储地址，包括位图、分组游标、私有 W 输入和下一发送缓冲区。不接触下一行情或会话序号，不把编码移到 B 前。`slow_warm` 为进入该分支且 BC 超过 10 μs 的笔数，不能据此认定缓存命中。
 - 独立运行 `gtrader_counter_routes_load_v1 --mixed-trace --application-capacity --functional-only`。仅该轮 FIX 在 B、C 之间多取两次时钟。三段依次为 W 构帧、行情解析与风险预留、委托提交与 D 报文编码。三段纳秒数相加等于同笔 BC。Linux 在 B 前和 C 后读取线程 CPU 时间及资源计数。CPU 区间稍宽，切换和缺页可能同时出现。`slow_switch` 和 `slow_fault` 分别为超限且观测到线程切换或缺页的笔数。无计数变化不能排除中断和虚拟机停顿。
 - 无间隔 `--joint-retention` 也按双写者预算分配 CPU，交易线程与后台线程分开。仅在独立的 `--joint-retention-trace` 轮记录上述三段及线程计数，加 `--inherit-cpus` 对照原有调度。核对 `burst_placement` 请求和 `applied` 实际结果。`spike_switch` 与 `spike_fault` 分别记录超过 100 μs 且发生切换或缺页的笔数。最慢十笔同时列出 B 模 10 ms 的相位。无间隔场景每路 32,768 笔，A→B 可包含多段积压，仍只作功能、资源及尖峰诊断。
-- PR 正文带 `[compare-fix-mixed]` 时，正式验收后在同一运行器分别对 `--mixed --application-capacity --functional-only` 和 `--joint-retention` 按基线、候选、候选、基线各执行四轮，不启用线程探针。不将诊断轮合并进正式分布。
+- PR 正文带 `[compare-fix-mixed]` 时，正式验收后在同一运行器分别对定速混压、无间隔联合和普通报单按基线、候选、候选、基线各执行四轮。定速使用 `--application-capacity --functional-only`，无间隔使用 `--joint-retention`。三组均不启用线程探针，不将诊断轮合并进正式分布。普通报单与混压使用相同的私有 W 输入缓冲区预取，只在等待行情时发出地址提示，不预读报文。
 
 [历史无间隔尖峰](https://github.com/spafee/GTraderPlatform/actions/runs/52469539713/job/162317602845)发生于第 6 段全局索引 14092，B→C 为 2,039,923 ns，同笔 A→B 为 695,391,494 ns，C→D 为 2,174 ns。旧样本缺少线程与分段观测，不能从邻笔积压或跨毫秒直接推断该笔的暂停原因。
 
