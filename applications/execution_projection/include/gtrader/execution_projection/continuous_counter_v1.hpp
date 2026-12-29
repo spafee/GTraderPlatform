@@ -27,12 +27,19 @@ public:
     if (!sink_->append(e,{},0)) lost_=true;
   }
   bool append(const ContinuousTradingV1& owner,const CounterPositionRiskV1& risk,
-              CounterEventV1& e,U now) noexcept {
+              CounterEventV1& e,U now,U amendment_tip=0) noexcept {
     const auto& s=e.scope;
     const auto a=owner.exposure(s.account_id);
     const auto pos=owner.position(s.account_id,s.venue_id,s.instrument_id);
     e.day=day;
     e.published=owner.published(e.segment);
+    if (amendment_tip) {
+      if (e.action!=CounterActionV1::Amend || !e.published || amendment_tip!=e.published+1) {
+        lost_=true;
+        return false;
+      }
+      e.published=amendment_tip;
+    }
     const bool accepted=a && pos && e.published && sink_->append(e,
         {a->held,a->filled,a->commission,a->used_margin,a->frozen_margin,a->frozen_fees,
          a->available,*pos,risk.position(Direction::Long),risk.position(Direction::Short)},now);
@@ -240,8 +247,8 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
     e.offset=offset_;
     return e;
   }
-  bool emit(CounterEventV1& e,U now) const {
-    return !capture_ || (bound() && capture_->append(*owner_,*positions_,e,now));
+  bool emit(CounterEventV1& e,U now,U amendment_tip=0) const {
+    return !capture_ || (bound() && capture_->append(*owner_,*positions_,e,now,amendment_tip));
   }
   bool status_id(const Id& id,U order) override {
     return !shared_ids_ || shared_ids_->status(id,order);
@@ -743,22 +750,27 @@ public:
     // The protocol validates and encodes privately. Only publish its
     // message and consume its sequence after this owner-side commit.
     auto refused=AmendResult::Refused;
-    const auto commit=[&] {
-      if (owner_->tracks_amendments_ && owner_->request_amend({t.segment,t.order},b.scope,
-          {a.id,a.revision,a.lots,a.limit_ticks},live.filled,now)!=Step::AmendRequested)
-        return false;
+    const auto capture=[&](U tip) {
       if (capture_) {
         auto e=event(Action::Amend,t.order);
         e.request=a.id; e.revision=a.revision; e.reference=a.reference;
         e.system=live.system; e.server=live.server;
         e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
-        if (!emit(e,now)) {
-          // Continue to accept fills against the original hold. When
-          // recorded, an unresolved amendment blocks further changes.
+        if (!emit(e,now,tip)) {
+          // Keep the original order live for fills and protective cancels.
           refused=AmendResult::Frozen;
           return false;
         }
       }
+      return true;
+    };
+    const auto commit=[&] {
+      // Borrow the stack callback only for this synchronous in-memory turn.
+      if (owner_->tracks_amendments_) {
+        if (owner_->request_amend_if({t.segment,t.order},b.scope,
+            {a.id,a.revision,a.lots,a.limit_ticks},live.filled,now,std::cref(capture))!=Step::AmendRequested)
+          return false;
+      } else if (!capture(0)) return false;
       if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename))) {
         refused=freeze_amend();
         return false;

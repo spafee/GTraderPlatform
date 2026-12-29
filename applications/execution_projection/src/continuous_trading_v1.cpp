@@ -536,12 +536,17 @@ bool Session::authorize_amend(Handle h,const MemoryScopeV1& scope,U filled,U tot
 }
 
 Step Session::request_amend(Handle h,const MemoryScopeV1& scope,const Amendment& a,U filled,U now) {
+  return request_amend_if(h,scope,a,filled,now,{});
+}
+
+Step Session::request_amend_if(Handle h,const MemoryScopeV1& scope,const Amendment& a,U filled,U now,
+                               const Group::AmendCapture& capture) {
   if (!tracks_amendments_ || !authorize_amend(h,scope,filled,a.lots,a.limit_ticks,now))
     return Step::Refused;
   auto& g=*live_.back().group;
   Group::Event event{business::Op::Amend,*g.find_order(h.order),now,filled};
   event.amendment=a;
-  return record(g.turn(event));
+  return record(g.turn(event,nullptr,capture ? &capture : nullptr));
 }
 
 Step Session::resolve_amend(Handle h,const MemoryScopeV1& scope,const Amendment& a,U filled,

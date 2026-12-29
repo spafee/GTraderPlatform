@@ -12,6 +12,7 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <memory>
 #include <atomic>
+#include <functional>
 #include <thread>
 
 namespace gtrader::execution_projection {
@@ -170,11 +171,12 @@ class MemoryBusinessGroupV1 final {
   bool in_process() const noexcept;
   Step evaluate_quote(Word,const Quote&,Word,Word,const Evidence*,bool observe_only);
   bool on_owner() const noexcept;
-  Step turn(const Event&,Fact* output=nullptr);
+  using AmendCapture=std::function<bool(Word)>;
+  Step turn(const Event&,Fact* output=nullptr,const AmendCapture* capture=nullptr);
   Step transition(const Event&,Fact&);
   Step match(const Event&);
   Step receive(const Event&);
-  Step amend(const Event&);
+  Step amend(const Event&,const AmendCapture*);
   Step revise(const Event&);
   bool publish(const Event&,Step,const Fact&);
   bool start_writer(const std::filesystem::path&,runtime::JournalCommitIoV1,bool replica=false);

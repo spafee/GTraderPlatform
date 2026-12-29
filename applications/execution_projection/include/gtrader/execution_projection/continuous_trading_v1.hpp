@@ -450,6 +450,8 @@ private:
   const Group& active() const { return *live_.back().group; }
   Group* find(U) const;
   bool tracks_amendments_{};
+  [[nodiscard]] Step request_amend_if(Handle,const MemoryScopeV1&,const Amendment&,U filled,U now,
+                                      const Group::AmendCapture&);
   template<class> friend class counter::ContinuousCounterV1;
   friend class counter::CounterRoutesV1;
   // Only the attached counter controller can attest terminal order versions.

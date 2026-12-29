@@ -98,7 +98,7 @@ Step Group::match(const Event& e) {
 // Changes are independent of the immutable submit and do not free cash.
 // Only the reply switches terms. Reports between the request and reply
 // are still checked against the preceding version.
-Step Group::amend(const Event& e) {
+Step Group::amend(const Event& e,const AmendCapture* capture) {
   if (amendments_.empty() || e.id || !e.amendment.request) return Step::Refused;
   const auto& l=*lanes_[e.lane];
   const auto& b=l.view;
@@ -124,6 +124,9 @@ Step Group::amend(const Event& e) {
         (a.lots==total && a.limit_ticks==limit) ||
         !contracts::within_positive_limit_v1(l.plan.side,l.plan.limit_price_ticks,a.limit_ticks))
       return Step::Refused;
+    // The request does not change cash or positions. Bind its counter evidence
+    // to this turn's next ordinal before consuming the ID or blocking cancels.
+    if (capture && !(*capture)(writer_->pins.size()+history_->rows.size()+1)) return Step::Refused;
     if (!rows.insert({a.request},history_->rows.size())) return Step::Isolated;
     state.pending=a;
     return Step::AmendRequested;

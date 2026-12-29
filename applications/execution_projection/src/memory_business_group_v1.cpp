@@ -555,7 +555,7 @@ Step Group::withdraw(Word lane,Word now) { return turn({Op::Withdraw,lane,now});
 Step Group::revoke(Word lane,Word now) { return turn({Op::Revoke,lane,now}); }
 Step Group::close_day(Word day,Word now) { return turn({Op::Close,0,now,0,day}); }
 
-Step Group::turn(const Event& e,Fact* output) {
+Step Group::turn(const Event& e,Fact* output,const AmendCapture* capture) {
   if (output) *output={};
   if (!on_owner() || stopped_ || e.lane>=lanes_.size() || !e.now || e.now<now_) return Step::Refused;
   runtime::HotPathIoScopeV1 hot;
@@ -570,7 +570,8 @@ Step Group::turn(const Event& e,Fact* output) {
     return Step::Isolated;
   }
   Fact request{};
-  const auto result=transition(e,request);
+  const auto result=e.op==Op::Amend || e.op==Op::AmendAccepted || e.op==Op::AmendRejected ?
+      amend(e,capture) : transition(e,request);
   if (result==Step::Refused || result==Step::Replay) return result;
   if (result==Step::Isolated || !publish(e,result,request)) {
     isolated_=true;
@@ -657,7 +658,6 @@ Step Group::transition(const Event& e,Fact& out) {
   }
   if (e.op==Op::Report) return receive(e);
   if (e.op==Op::Correction) return revise(e);
-  if (e.op==Op::Amend || e.op==Op::AmendAccepted || e.op==Op::AmendRejected) return amend(e);
   if (e.op==Op::Withdraw) {
     if (b.withdrawn) return Step::Replay;
     if (isolated_ || recovered_ || b.sent || !l.plan.intent_id ||
