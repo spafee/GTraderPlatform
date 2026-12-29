@@ -87,6 +87,11 @@ insertion and preserves existing entries. A move transfers the nodes and
 leaves an empty, zero-capacity source. Copying may allocate.
 After an independent first key, a run with identical leading words and consecutive final words
 supports direct lookup. Later irregular keys use an independent AVL tree.
+For interleaved streams, `FixedIndexV1<N, true>` infers a positive stride
+from the final words of the second and third keys. The leading words may
+vary. Lookup uses the stride to select a candidate and compares all N words,
+including any width and source information. The first deviation ends the
+direct range permanently. No additional slots or storage are required.
 The owner may call `warm_next()` when idle to touch the next reserved node
 without inserting a key. Neither this hint nor reservation pins physical pages.
 

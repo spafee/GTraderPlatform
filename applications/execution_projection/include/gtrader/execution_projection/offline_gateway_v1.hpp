@@ -108,8 +108,11 @@ class OfflineGatewayV1 final:public ICounterGateway {
   // retain up to 80 bytes plus server identity.
   runtime::FixedIndexV1<1> tickets_,plans_,reservations_,cancels_;
   using ReferenceKey=runtime::FixedIndexV1<7>::Key;
-  runtime::FixedIndexV1<7> references_;
-  runtime::FixedIndexV1<11> systems_;
+  // IBKR strategies may alternate on one account's numeric ID stream.
+  // The account index still sees every ID, while this binding sees a stride.
+  static constexpr bool strided_ids=Protocol::vendor==Vendor::Ibkr;
+  runtime::FixedIndexV1<7,strided_ids> references_;
+  runtime::FixedIndexV1<11,strided_ids> systems_;
   offline::ExecutionLedgerV1 executions_;
   std::unique_ptr<CounterAmendBookV1> amendments_,spare_amendments_;
   bool pending(std::size_t n) const { return amendments_ && amendments_->pending(n); }

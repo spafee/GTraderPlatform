@@ -71,6 +71,48 @@ void dense_then_sparse() {
   assert(edge.insert({1,0},3) && edge.find({1,0})==3 && edge.find({1,UINT64_MAX})==2);
 }
 
+void strided_native_ids() {
+  using Strided=gtrader::runtime::FixedIndexV1<2,true>;
+  static_assert(sizeof(Strided)==sizeof(Index));
+  // Each account hands eight interleaved bindings one sequence of IDs.
+  // A different leading word denotes another width or server.
+  for (std::uint64_t stride:{1ULL,3ULL,8ULL,17ULL}) {
+    Strided ids(1024);
+    assert(ids.insert({91,UINT64_MAX},SIZE_MAX));
+    const auto first=UINT64_MAX-510*stride;
+    for (std::size_t i=0;i<=510;++i) {
+      Strided::Key key{6,first+i*stride};
+      ids.warm_next();
+      assert(!ids.find(key) && ids.insert(key,i) && !ids.insert(key,99));
+      assert(!ids.find({7,key.back()}));
+      if (stride>1 && i) assert(!ids.find({6,key.back()-1}));
+    }
+    // Wrapping or filling a gap must not disturb the immutable prefix.
+    assert(ids.insert({6,0},700) && ids.insert({7,UINT64_MAX},701));
+    if (stride>1) assert(ids.insert({6,UINT64_MAX-1},702));
+    auto copy=ids;
+    auto moved=std::move(copy);
+    assert(!copy.size() && !copy.capacity());
+    for (auto* x:{&ids,&moved}) {
+      for (std::size_t i=0;i<=510;++i)
+        assert(x->find({6,first+i*stride})==i);
+      assert(x->find({91,UINT64_MAX})==SIZE_MAX && x->find({6,0})==700);
+      if (stride>1) assert(x->find({6,UINT64_MAX-1})==702);
+      assert(x->find({7,UINT64_MAX})==701 && !x->insert({6,UINT64_MAX},0));
+    }
+  }
+  Strided wide(4);
+  assert(wide.insert({3,6},1) && wide.insert({4,0},2) &&
+         wide.insert({4,UINT64_MAX},3) && wide.insert({4,1},4));
+  assert(wide.find({4,0})==2 && wide.find({4,UINT64_MAX})==3 && wide.find({4,1})==4);
+  Strided width(6);
+  assert(width.insert({1,1},1) && width.insert({1,9},2) && width.insert({2,17},3) &&
+         width.insert({2,25},4) && !width.find({1,17}) && !width.find({3,25}));
+  assert(width.insert({3,17},5) && width.insert({2,33},6));
+  assert(width.find({1,9})==2 && width.find({2,17})==3 && width.find({2,25})==4 &&
+         width.find({3,17})==5 && width.find({2,33})==6);
+}
+
 void retained_keys() {
   constexpr std::size_t count=4096;
   for (const bool descending:{false,true}) {
@@ -113,6 +155,7 @@ void published_batch() {
 int main() {
   transfer_slots();
   dense_then_sparse();
+  strided_native_ids();
   retained_keys();
   published_batch();
 }
