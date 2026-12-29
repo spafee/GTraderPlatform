@@ -83,6 +83,28 @@ void unresolved(const Path& dir,bool partial=false) {
         channels) && channels.empty() && !std::filesystem::exists(archive.fresh),"unverified amendment");
   }
   query.terms=S::QueryTerms::Original;
+  // The final approval can outlive the last tip lookup. Even a byte-identical
+  // replacement must leave the working order fenced until a fresh attempt.
+  {
+    auto swapped=archive;
+    swapped.fresh=dir/"rejected-writer";
+    const auto original=pending.dir/"origin",saved=pending.dir/"saved";
+    swapped.latest=[&]() -> std::optional<runtime::ReplaySealV1> {
+      if (runtime::verified_file_cut_v1(original)!=pending.origin.file) return {};
+      return pending.origin;
+    };
+    U approvals=0;
+    auto owner=SupervisorV1::recover_daily({&swapped,1},approved,pool,[&](auto,const auto&) {
+      if (++approvals==3) {
+        std::filesystem::rename(original,saved);
+        std::filesystem::copy_file(saved,original);
+      }
+      return true;
+    },channels);
+    require(!owner && approvals==3 && !swapped.latest() && channels.empty() &&
+            pending.venue.cut()==h.cut,"origin replaced during final approval");
+    std::filesystem::rename(saved,original);
+  }
   auto resumed=SupervisorV1::recover_daily({&archive,1},approved,pool,[](auto,const auto&){return true;},
                                           channels);
   require(resumed && channels.size()==1 && resumed->exposure(10)==cash.risk,"restore held order");
@@ -497,6 +519,7 @@ void exercise(const Path& root,Scenario scenario) {
   auto& active=segments.back();
   active=b.archive();
   active.local=root/"continued";
+  active.origin_path=root/"continued-origin";
   active.seal=seal;
   active.prior=channels;
   active.proof.orders=orders;

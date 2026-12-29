@@ -227,25 +227,26 @@ void exercise(const char* self,const Path& root,bool incremental) {
       return !withdrawn && approved(inputs,p);
     },channels) && withdrawn && channels.empty() && a.venue.cut() && b.venue.cut(),
             "recheck authority after origin lookup");
-    // The local path is switched after projection, during final approval.
-    // The content still matches but a different inode invalidates the cut.
-    auto substituted=segments;
-    for (auto& item:substituted) item.fresh=item.local.parent_path()/"untrusted-writer";
-    auto attempt=prepare(pool);
-    substituted.front().checkpoint=attempt.get();
-    const auto& file=substituted.front().local;
-    const auto prior=root/"previous";
-    U calls=0;
-    require(attempt && !SupervisorV1::recover_daily(substituted,plan,pool,[&](auto inputs,const auto& p) {
-      if (++calls==3) {
-        std::filesystem::rename(file,prior);
-        std::filesystem::copy_file(prior,file);
-      }
-      return approved(inputs,p);
-    },channels) && calls==3 && channels.empty() && a.venue.cut() && b.venue.cut(),
-            "replacement between projection and activation");
-    std::filesystem::rename(prior,file);
-    require(pool.available()==(1<<26),"failed candidate leaked credit");
+    // Replace either path after the last tip check, during final approval.
+    for (bool origin:{false,true}) {
+      auto substituted=segments;
+      for (auto& item:substituted) item.fresh=item.local.parent_path()/(origin?"swapped-origin":"swapped-local");
+      auto attempt=prepare(pool);
+      substituted.front().checkpoint=attempt.get();
+      const auto& file=origin?substituted.front().origin_path:substituted.front().local;
+      const auto prior=root/"previous";
+      U calls=0;
+      require(attempt && !SupervisorV1::recover_daily(substituted,plan,pool,[&](auto inputs,const auto& p) {
+        if (++calls==3) {
+          std::filesystem::rename(file,prior);
+          std::filesystem::copy_file(prior,file);
+        }
+        return approved(inputs,p);
+      },channels) && calls==3 && channels.empty() && a.venue.cut() && b.venue.cut(),
+              "replacement between projection and activation");
+      std::filesystem::rename(prior,file);
+      require(pool.available()==(1<<26),"failed candidate leaked credit");
+    }
     early=prepare(pool);
     exact=S::prepare_daily_checkpoint(b.config,b.dir/"copy",b.local,pool);
     require(early && exact && prefix.cut.attempted+1==a.local.cut.attempted,

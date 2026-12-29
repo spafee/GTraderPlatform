@@ -283,7 +283,7 @@ struct Controller {
     auto q=query();
     R::Reconciliation proof{origin,c.group.generation,s.day,q.accounts,q.positions,q.orders,{}};
     S::DailyArchive archive{c,{c.group,s.day,term,barrier},rates,dir/"copy",dir/"new",local,proof,
-        q.ends,w.channels,[&]() -> std::optional<Seal> {
+        q.ends,w.channels,dir/"origin",[&]() -> std::optional<Seal> {
           if (runtime::verified_file_cut_v1(dir/"origin")!=origin.file) return {};
           return origin;
         }};

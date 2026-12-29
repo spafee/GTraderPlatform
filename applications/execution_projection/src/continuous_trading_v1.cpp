@@ -1159,7 +1159,7 @@ std::unique_ptr<Session> Session::resume_daily(
     const auto& a=archives[index];
     if (!valid(a.config,a.permit) || a.permit.term>=plan.grant.term ||
         a.permit.valid_from_ns>=plan.grant.valid_from_ns || !a.latest ||
-        a.tariffs.empty() || a.local.empty() || a.fresh.empty() ||
+        a.tariffs.empty() || a.local.empty() || a.origin_path.empty() || a.fresh.empty() ||
         a.fresh.native().find('\0')!=std::string::npos ||
         !std::filesystem::is_directory(std::filesystem::absolute(a.fresh).parent_path()) ||
         !paths.insert(std::filesystem::weakly_canonical(a.fresh)).second ||
@@ -1248,10 +1248,15 @@ std::unique_ptr<Session> Session::resume_daily(
   }
   for (const auto& item:evidence) if (!item->current()) return {};
   if (!trusted(archives,plan)) return {};
-  // Cold checks may invoke external controllers or receipt lookups. A
-  // replaced local archive, even with identical bytes, invalidates the cut.
+  // Do not call latest again after approval: it can revoke the grant.
+  // Check both paths directly, rejecting a substituted file before reading.
+  const auto matches=[](const auto& path,const runtime::VerifiedFileCutV1& file) {
+    const std::array identity{file.device,file.inode,file.file_size};
+    return runtime::verified_file_cut_v1(path,{{},identity})==file;
+  };
   for (std::size_t i=0;i<archives.size();++i) {
-    if (runtime::verified_file_cut_v1(archives[i].local)!=archives[i].seal.file) return {};
+    const auto& a=archives[i];
+    if (!matches(a.local,a.seal.file) || !matches(a.origin_path,a.proof.origin.file)) return {};
     for (std::size_t k=0;k<ends[i].size();++k)
       if (archives[i].receivers[k]->cut()!=ends[i][k].cut) return {};
   }

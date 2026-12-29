@@ -203,6 +203,9 @@ public:
     Replay::Reconciliation proof;
     std::span<FencedCounterV1* const> receivers;
     std::span<const FencedCounterV1::Channel> prior;
+    // The final authority callback can run after the latest tip lookup.
+    // Bind both files independently before issuing any new channel.
+    std::filesystem::path origin_path;
     MemorySettlementDeliveryV1::Latest latest;
     // Optional. Must have been built on the same thread and pool. Once
     // consumed even an unsuccessful retry requires a fresh checkpoint.
