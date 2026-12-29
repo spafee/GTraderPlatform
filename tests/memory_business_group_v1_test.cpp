@@ -2609,9 +2609,9 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         v[i]=to[i]-from[i];
       }
       std::sort(v.begin(),v.end());
-      std::printf("stage=%s n=%zu p50_ns=%zu p99_ns=%zu p999_ns=%zu max_ns=%zu over_1ms=%zu\n",
+      std::printf("stage=%s n=%zu p50_ns=%zu p99_ns=%zu p999_ns=%zu p9999_ns=%zu max_ns=%zu over_1ms=%zu\n",
           name,v.size(),size_t(v[count/2]),size_t(v[count*99/100]),
-          size_t(v[count*999/1000]),size_t(v.back()),
+          size_t(v[count*999/1000]),size_t(v[count*9999/10000]),size_t(v.back()),
           size_t(v.end()-std::lower_bound(v.begin(),v.end(),1000000)));
       return v[count*99/100];
     };
@@ -2629,9 +2629,14 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     std::array<U,4> crossings{},slow_crossings{};
     const auto epoch=ns(start.time_since_epoch());
     U slow_quote=0,slow_submit=0,slow_both=0,slow_combined=0,worst=0;
+    std::array<U,routes> worst_by_route{};
     for (U i=0;i<count;++i) {
       assert(input[i]<=before_submit[i] && before_submit[i]<=submitted[i]);
       if (submitted[i]-input[i]>submitted[worst]-input[worst]) worst=i;
+      if constexpr (Mixed) {
+        auto& peak=worst_by_route[i%routes];
+        if (i<routes || submitted[i]-input[i]>submitted[peak]-input[peak]) peak=i;
+      }
       const auto b=epoch+input[i],split=epoch+before_submit[i],c=epoch+submitted[i];
       const auto phase=(b%1000000)/50000;
       const auto crossing=unsigned(b/1000000!=split/1000000)+2*unsigned(split/1000000!=c/1000000);
@@ -2668,11 +2673,23 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         std::sort(samples.begin(),samples.end());
         return size_t(samples[per_route*99/100]);
       };
-      for (U r=0;r<routes;++r)
-        std::printf("route=%zu account=%zu strategy=%zu contract=%zu n=%zu BC_ns=%zu AC_ns=%zu AD_ns=%zu\n",
+      for (U r=0;r<routes;++r) {
+        const auto ac=route_p99(r,arrivals,submitted);
+        const auto ad=route_p99(r,arrivals,accepted);
+        // Keep the sorted BC values for the extra ranks. In a 6250-order
+        // binding the existing floor(n*p) convention puts P99.99 at max.
+        const auto bc=route_p99(r,input,submitted);
+        const auto index=worst_by_route[r];
+        assert(samples.back()==submitted[index]-input[index]);
+        std::printf("route=%zu account=%zu strategy=%zu contract=%zu n=%zu BC_ns=%zu AC_ns=%zu AD_ns=%zu "
+                    "BC_p999_ns=%zu BC_p9999_ns=%zu BC_max_ns=%zu BC_index=%zu "
+                    "BC_quote_ns=%zu BC_submit_ns=%zu\n",
             size_t(r),size_t(10+r%accounts),size_t(r/(accounts*contracts)),
-            size_t(99+r/accounts%contracts),size_t(per_route),route_p99(r,input,submitted),
-            route_p99(r,arrivals,submitted),route_p99(r,arrivals,accepted));
+            size_t(99+r/accounts%contracts),size_t(per_route),bc,ac,ad,
+            size_t(samples[per_route*999/1000]),size_t(samples[per_route*9999/10000]),
+            size_t(samples.back()),size_t(index),size_t(before_submit[index]-input[index]),
+            size_t(submitted[index]-before_submit[index]));
+      }
     }
     passed=core<=10000 && order<=50000 && counter<=100000;
     std::sort(elapsed.begin(),elapsed.end());

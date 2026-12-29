@@ -29,6 +29,10 @@ def check(output, traced, full=False):
         for key in ("p99_ns", "p999_ns", "p9999_ns", "max_ns"):
             assert summary[key] == binding[key], key
         assert summary["over_10us"] == binding["over_budget"]
+        peak, = [dict(field.split("=", 1) for field in line.split())
+                 for line in output.splitlines() if line.startswith("binding_bc_peak=2 ")]
+        for key in ("index", "ab_ns", "bc_ns", "cd_ns", "ad_ns", "b_phase_ns"):
+            assert peak[key] == ranks[0][key], key
         assert "native_replay=matched" in output
         assert "mixed_protocols=5 orders=200000 slots=500000 segments=10 confirmed=9 retained=1" in output
         assert f"enforce_performance={int(not traced)}" in output

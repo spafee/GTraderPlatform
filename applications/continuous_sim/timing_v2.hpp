@@ -176,11 +176,19 @@ public:
       // Rows partition all BC samples by start phase and crossing of a
       // millisecond boundary. A crossing alone does not establish cause.
       std::array<U,4> starts{},over{};
+      U worst=k;
       for (U i=k;i<count;i+=s.routes()) {
         const auto& m=samples_[i];
+        if (m.c-m.b>samples_[worst].c-samples_[worst].b) worst=i;
         const auto bin=CorePhase::bucket(m.b,m.c);
         ++starts[bin];
         over[bin]+=CorePhase::over(m.b,m.c);
+      }
+      if (per_binding) {
+        const auto& m=samples_[worst];
+        std::cout<<"binding_bc_peak="<<k<<" index="<<worst<<" ab_ns="<<m.b-m.a
+                 <<" bc_ns="<<m.c-m.b<<" cd_ns="<<m.d-m.c<<" ad_ns="<<m.d-m.a
+                 <<" b_phase_ns="<<m.b%1000000<<'\n';
       }
       std::cout<<"binding_core_phase="<<k<<" over_total=";
       for (U i=0;i<starts.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<starts[i];

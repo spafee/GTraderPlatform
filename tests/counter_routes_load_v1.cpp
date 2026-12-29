@@ -327,7 +327,7 @@ struct Workload {
                  <<" stage="<<label<<" n="<<values.size()
                  <<" p99_ns="<<values[values.size()*99/100]
                  <<" p999_ns="<<values[values.size()*999/1000]
-                 <<" max_ns="<<values.back()<<'\n';
+                 <<" p9999_ns="<<values[values.size()*9999/10000]<<" max_ns="<<values.back()<<'\n';
       };
       print("AB",[](const Sample& m){return m.b-m.a;});
       print("BC",[](const Sample& m){return m.c-m.b;});
@@ -346,7 +346,8 @@ struct Workload {
       std::ranges::sort(delays);
       std::cout<<"amend_confirmation=AE n="<<delays.size()
                <<" p50_ns="<<delays[delays.size()/2]<<" p99_ns="<<delays[delays.size()*99/100]
-               <<" p999_ns="<<delays[delays.size()*999/1000]<<" max_ns="<<delays.back()<<'\n';
+               <<" p999_ns="<<delays[delays.size()*999/1000]
+               <<" p9999_ns="<<delays[delays.size()*9999/10000]<<" max_ns="<<delays.back()<<'\n';
     }
   }
 
