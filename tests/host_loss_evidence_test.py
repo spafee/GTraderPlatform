@@ -1,4 +1,4 @@
-"""Verify heartbeat ordering and partition evidence without running a guest."""
+"""Verify heartbeat ordering and recovery evidence without running a guest."""
 from contextlib import redirect_stdout
 import io
 import json
@@ -34,22 +34,31 @@ class HeartbeatLoss(unittest.TestCase):
             with self.subTest(ready=ready, elapsed=elapsed), self.assertRaises(RuntimeError):
                 self.observe(ready, elapsed)
 
+    def check_row(self, row, **changes):
+        expected = {row["case"]: row["result"]}
+        with patch.object(evidence, "EXPECTED", expected), redirect_stdout(io.StringIO()):
+            evidence.verify(["1/1 Test: counter_host_loss_v1", json.dumps(dict(row, **changes))], True)
+
     def verify(self, case, **changes):
-        confirmed = int(case == "partition")
+        confirmed = int(not case.startswith("zero_"))
         row = dict(direction=0, trial=0, enforce_performance=True, case=case, result="ACK",
-                   fault="partition", heartbeat_link="loopback_relay", dropped_ping=4,
-                   drop_observed_ns=100_000, reconnected_pong=5, detect_us=300_000,
-                   old_submit=904, old_cancel_order=903, old_cancel_request=91, stale_rejected=2,
+                   detect_us=300_000,
                    fresh="100000000325", confirmed_prefix=confirmed, local_at_start=confirmed,
                    recovered=4 - confirmed, reconstructed_from_receiver=4 - confirmed,
                    new_facts=4, verified=8, late_hold=4, final_hold=0,
                    phase_ns=dict(detection=300_000_000, revoke=1, query=1,
                                  rebuild_and_reconcile=1, grant=1, first_accept=1),
                    fault_to_accept_ns=300_000_005, rto_ns=300_000_006,
+                   grant_us=300_000, accepted_us=300_000, durable_us=300_000, protected_us=300_000,
                    accept_rto_met=True, ack_rto_met=True)
-        row.update(changes)
-        with patch.object(evidence, "EXPECTED", {case: "ACK"}), redirect_stdout(io.StringIO()):
-            evidence.verify(["1/1 Test: counter_host_loss_v1", json.dumps(row)], True)
+        if case in ("partition", "zero_partition"):
+            row.update(fault="partition", heartbeat_link="loopback_relay", dropped_ping=4,
+                       drop_observed_ns=100_000, reconnected_pong=5, stale_rejected=2,
+                       old_submit=904, old_cancel_order=903, old_cancel_request=91)
+        else:
+            row.update(fault="kill", off_us=1234, stale_rejected=0,
+                       local_at_start=int(case == "loss"))
+        self.check_row(row, **changes)
 
     def test_partition_evidence(self):
         for case in ("partition", "zero_partition"):
@@ -61,6 +70,43 @@ class HeartbeatLoss(unittest.TestCase):
                                ("reconstructed_from_receiver", 2)):
                 with self.subTest(case=case, key=key, value=value), self.assertRaises(ValueError):
                     self.verify(case, **{key: value})
+
+    def test_process_exit_evidence(self):
+        for case in ("loss", "fresh_disk", "zero_prefix"):
+            self.verify(case)
+            for key, value in (("off_us", None), ("off_us", 300_001), ("detect_us", 1),
+                               ("fault", "partition"), ("verified", 7), ("recovered", 2),
+                               ("local_at_start", int(case != "loss")), ("final_hold", False),
+                               ("stale_rejected", 2), ("fresh", None)):
+                with self.subTest(case=case, key=key, value=value), self.assertRaises(ValueError):
+                    self.verify(case, **{key: value})
+
+    def test_receipt_timeline(self):
+        self.verify("loss", protected_us=11_000_000)  # Protection follows the timed acknowledgement.
+        for change in (dict(grant_us=0), dict(accepted_us=300_001), dict(durable_us=300_001),
+                       dict(protected_us=299_999), dict(durable_us=None), dict(protected_us=300_000.0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.verify("loss", **change)
+
+    def test_unresolved_preserves_exposure(self):
+        base = dict(direction=0, trial=0, enforce_performance=True, confirmed_prefix=0,
+                    detect_us=300_000, fresh=None)
+        lost = dict(base, case="zero_loss_no_proof", fault="kill", off_us=100, result="NO_PROOF")
+        self.check_row(lost)
+        for change in (dict(off_us=-1), dict(held=0), dict(stale_rejected=2)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check_row(lost, **change)
+        old = dict(base, fault="partition", old_submit=904, old_cancel_order=903,
+                   old_cancel_request=91, stale_rejected=2)
+        for row in (dict(old, case="zero_cash", result="BLOCKED", held=4, facts=4, reason="MISMATCH"),
+                    dict(old, case="zero_changed", result="REQUERY", held=3, facts=5, position=5),
+                    dict(old, case="zero_lost_grant", result="UNKNOWN", held=4, facts=4, position=4)):
+            self.check_row(row)
+            for change in (dict(held=0), dict(facts=0), dict(stale_rejected=0), dict(fresh="1"),
+                           dict(grant_us=1), dict(old_cancel_request=92),
+                           dict(new_facts=4, verified=8, final_hold=0)):
+                with self.subTest(case=row["case"], change=change), self.assertRaises(ValueError):
+                    self.check_row(row, **change)
 
 
 if __name__ == "__main__":
