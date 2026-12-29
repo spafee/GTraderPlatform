@@ -252,6 +252,20 @@ def run(old_program, new_program, broker, guest, case, enforce):
 
 
 def check_readiness(actor):
+    # A heartbeat can arrive after the standby has switched to waiting for
+    # revocation proof. Never skip a stale reply to find a later grant.
+    for prefix, late in (("", "PONG 1"), ("PO", "NG 1")):
+        with process(actor, "zero_prefix") as child:
+            expect(child, "UNWRITTEN")
+            send(child, "ARM")
+            expect(child, "PING", 1)
+            child.stdin.write(prefix)
+            child.stdin.flush()
+            reply = receive(child)
+            check(reply[0] == "SUSPECT" and int(reply[1]) >= 300, reply)
+            child.stdin.write(late + "\nFROZEN\n")
+            child.stdin.flush()
+            expect(child, "BLOCKED", "NO_PROOF")
     with process(actor, "zero_prefix") as child:
         expect(child, "UNWRITTEN")
         send(child, "INVALID")
