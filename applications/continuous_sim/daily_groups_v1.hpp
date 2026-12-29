@@ -105,7 +105,7 @@ struct GroupQuery {
     d.pending.clear();
     d.trade(owner,d.begin,d.s.count(),&guard);
     d.verify(owner,1);
-    d.seal(owner,d.root/"continuation",false);
+    d.seal(owner,d.root/"continuation",false,&guard);
   }
 };
 

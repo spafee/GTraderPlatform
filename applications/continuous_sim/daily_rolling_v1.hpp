@@ -45,11 +45,16 @@ struct Calendar {
 // One independent publisher, one absolute schedule. No restart of the clock
 // after a rollover or while the owner is waiting for a free segment.
 struct Feed {
-  struct Sample { Quote quote; U a{},b{},c{},d{}; bool active{}; };
+  struct alignas(64) Sample {
+    Quote quote;
+    alignas(64) U a{};
+    U b{},c{},d{};
+    bool active{};
+  };
   std::vector<Sample> rows;
   std::vector<U> pauses,preparation;
-  std::atomic<U> published{};
-  U backlog{},lag{},first{},completed{},peak{},refused{},start_ns{},step_ns{};
+  alignas(64) std::atomic<U> published{};
+  alignas(64) U backlog{},lag{},first{},completed{},peak{},refused{},start_ns{},step_ns{};
   ServiceThreadV1 thread;
   Feed(const Controller& d,const Calendar& calendar,U terms) {
     const auto& s=d.s;
@@ -99,12 +104,24 @@ struct Feed {
       auto& row=rows[index];
       auto& ticket=tickets[i%tickets.size()];
       if (i%8==0) { guard.check(); service(); }
+      // Warm the next lane and publication-independent storage only.
+      // Do not read the quote until its release has been observed.
       owner.warm_next(k);
-      U tip;
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(&row.quote);
+      __builtin_prefetch(&ticket,1);
+      __builtin_prefetch(d.w.venues[k].get());
+#endif
+      U tip,spins=0;
       while ((tip=published.load(std::memory_order_acquire))<=index) {
         require(!interrupted.load(),"rolling interrupted");
         if (s.interval_us>1000) { guard.check(); std::this_thread::sleep_for(100us); }
-        else relax_cpu();
+        else {
+          // The initial prefetch can precede A by an entire feed period.
+          // Keep the account, order and strategy working set resident.
+          if (++spins%1024==0) owner.warm_next(k);
+          relax_cpu();
+        }
       }
       require(!interrupted.load(),"rolling interrupted");
       backlog=std::max(backlog,tip-index-1);
@@ -366,44 +383,96 @@ public:
     pins.reserve(2*(plan.dates.size()-1));
   }
 
-  // Called only after the economic cutoff. Preparation can run in parallel
-  // with the next morning's orders in the third slot. An ambiguous response
-  // gets one lookup and no retry of the downstream submit.
-  Controller::Closing close(S& owner,U day,std::array<Window,2> batch,const Placement& placement) {
-    auto ticket=owner.capture_retirement(batch.back().config.group.generation);
-    require(bool(ticket),"rolling retirement cut");
-    std::array sources{owner.source(batch[0].config.group.generation).value(),
-                       owner.source(batch[1].config.group.generation).value()};
-    return std::async(std::launch::async,[this,&placement,day,batch=std::move(batch),ticket=std::move(ticket),
-        sources=std::move(sources)]() mutable {
+  struct Prepared {
+    U term;
+    ReconciledSegment item;
+    Pin pin;
+    std::unique_ptr<Retained> files;
+    U elapsed;
+  };
+  using First=std::future<Prepared>;
+  std::atomic<bool> failed{};
+  U first_max{},second_max{},first_wait_max{},delivery_max{},ledger_max{},close_max{};
+  U overlapped{};
+
+  Prepared prepare(S::Source source,Window w) {
+    const auto start=elapsed_ns();
+    const auto key=std::to_string(w.term);
+    const auto dir=root/key;
+    auto item=reconcile_segment(std::move(source),std::move(w.config),std::move(w.venues),
+                                at(w.term),dir);
+    const auto& cut=*item.receipt->projection()->cut;
+    const auto proof=control/(key+".proof"),owner=control/(key+".owner");
+    // Bind the delayed submission to these four immutable files. The
+    // supervisor observes the same paths as soon as the cut is prepared.
+    auto files=std::make_unique<Retained>(1);
+    files->append({dir/"origin",dir/"local",proof,owner});
+    Pin pin{cut.local,cut.origin,runtime::verified_file_cut_v1(proof).value(),
+            runtime::verified_file_cut_v1(owner).value(),0};
+    retained.append({dir/"origin",dir/"local",proof,owner});
+    return {w.term,std::move(item),pin,std::move(files),elapsed_ns()-start};
+  }
+
+  // The first counter window is already revoked. Seal it and reconcile
+  // its evidence while the second segment trades. No submission here.
+  First stage(S& owner,Window w,const Placement& placement) {
+    auto source=owner.source(w.config.group.generation).value();
+    return std::async(std::launch::async,[this,&placement,w=std::move(w),
+                                         source=std::move(source)]() mutable {
+      try {
+        placement.leave();
+        return prepare(std::move(source),std::move(w));
+      } catch (...) { failed=true;throw; }
+    });
+  }
+
+  // The controller has advanced the economic date and captured both cuts.
+  // An ambiguous delivery gets a single lookup and no resubmission.
+  Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement) {
+    auto ticket=owner.capture_retirement(last.config.group.generation);
+    require(ticket && first.valid(),"rolling retirement cut");
+    auto source=owner.source(last.config.group.generation).value();
+    return std::async(std::launch::async,[this,&placement,day,first=std::move(first),
+        last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
       placement.leave();
-      const auto ending=calendar.closing(batch[1].config,scenario,day);
+      const auto start=elapsed_ns();
+      if (ready(first)) ++overlapped;
+      auto prior=first.get();
+      first_wait_max=std::max(first_wait_max,elapsed_ns()-start);
+      const auto ending=calendar.closing(last.config,scenario,day);
+      std::array batch{std::move(prior),prepare(std::move(source),std::move(last))};
+      first_max=std::max(first_max,batch[0].elapsed);
+      second_max=std::max(second_max,batch[1].elapsed);
+      const auto submit=elapsed_ns();
+      require(batch[0].term==pins.size()+1 && batch[1].term==batch[0].term+1 &&
+              batch[0].files->audit(true) && batch[1].files->audit(true),
+              "rolling settlement cutoff changed");
       std::array<std::unique_ptr<D>,2> receipts;
       const std::atomic<bool> single_lookup{true};
       for (U j=0;j<2;++j) {
-        auto& w=batch[j];
-        const auto key=std::to_string(w.term);
-        require(w.term==pins.size()+1,"rolling cut order");
-        auto ready=reconcile_run(std::move(sources[j]),std::move(w.config),std::move(w.venues),
-                                 at(w.term),root/key,single_lookup);
-        const auto& cut=*ready.receipt->projection()->cut;
-        require(Storage::verify_receipt(root/key,ready.stamp),"rolling settlement receipt");
-        pins.push_back({cut.local,cut.origin,runtime::verified_file_cut_v1(control/(key+".proof")).value(),
-                        runtime::verified_file_cut_v1(control/(key+".owner")).value(),ready.stamp});
-        const auto& id=ready.receipt->key();
+        auto& prepared=batch[j];
+        const auto dir=root/std::to_string(prepared.term);
+        auto result=confirm_segment(std::move(prepared.item),scenario,dir,single_lookup);
+        require(Storage::verify_receipt(dir,result.stamp),"rolling settlement receipt");
+        prepared.pin.stamp=result.stamp;
+        pins.push_back(prepared.pin);
+        const auto& id=result.receipt->key();
         std::string marker="settlement-v1";
         for (U n:{id.consumer,id.scope.tenant,id.scope.partition,id.scope.generation,
                   id.scope.revision,id.ordinal}) {
           marker.push_back('-');
           marker+=std::to_string(n);
         }
-        const auto dir=root/key;
-        retained.append({dir/"committed",dir/"pending",dir/marker,dir/"origin",dir/"local",
-                         control/(key+".proof"),control/(key+".owner")});
-        receipts[j]=std::move(ready.receipt);
+        retained.append({dir/"committed",dir/"pending",dir/marker});
+        receipts[j]=std::move(result.receipt);
       }
+      const auto ledger=elapsed_ns();
+      delivery_max=std::max(delivery_max,ledger-submit);
       const std::array<const D*,2> items{receipts[0].get(),receipts[1].get()};
       require(S::prepare_retirement(*ticket,items,ending.marks,ending.terms),"rolling day end");
+      const auto end=elapsed_ns();
+      ledger_max=std::max(ledger_max,end-ledger);
+      close_max=std::max(close_max,end-start);
       return std::move(ticket);
     });
   }
@@ -495,7 +564,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   auto guard=std::make_unique<Guard>(*owner,d.root,d.options,Guard::Files{},
                                       [&history] {return history.retained.audit();});
   U archive_backlog=0,peak_live=0;
-  std::optional<Window> first;
+  History::First first;
   Controller::Closing closing;
   std::future<void> cleanup;
   std::future<Successor> next;
@@ -513,6 +582,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
     // Publish a verified pair in one owner turn. A cold worker drains both
     // writers before either slot can be used to prepare another successor.
     auto service=[&] {
+      require(!history.failed.load(),"rolling first cut failed");
       if (closing.valid()) {
         if (!ready(closing)) return;
         auto ticket=closing.get();
@@ -554,11 +624,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
     feed.preparation.push_back(successor.elapsed);
     require(owner->arm(*successor.prepared,successor.rates) &&
             owner->advance(successor.barrier),"rolling transition");
-    if (term%2) first.emplace(std::move(d.w));
-    else {
-      closing=history.close(*owner,term/2-1,{std::move(first.value()),std::move(d.w)},placement);
-      first.reset();
-    }
+    if (term%2) first=history.stage(*owner,std::move(d.w),placement);
+    else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement);
     d.w=std::move(successor.window);
     d.c=d.w.config;
     d.rates=std::move(successor.rates);
@@ -605,6 +672,10 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   std::cout<<"rolling_completed days="<<days<<" segments="<<2*days<<" active_tail=1"
            <<" slots="<<s.slots<<" peak_live="<<peak_live<<" receipts="<<2*days
            <<" settled="<<2*days*s.count()<<" lookups="<<history.lookups
+           <<" first_ready="<<history.overlapped<<" first_cut_max_ns="<<history.first_max
+           <<" first_wait_max_ns="<<history.first_wait_max<<" second_cut_max_ns="<<history.second_max
+           <<" delivery_max_ns="<<history.delivery_max<<" ledger_max_ns="<<history.ledger_max
+           <<" close_max_ns="<<history.close_max
            <<" recovery_ns="<<recovery<<" peak_rss_bytes="<<rss<<" files_bytes="<<bytes
            <<" standby_switches="<<switches<<" archive_backlog_peak="<<archive_backlog<<" recovered=1 frozen=0";
   feed.report();

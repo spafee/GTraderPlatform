@@ -649,10 +649,19 @@ struct Controller {
               "complete generation");
     }
   }
-  void seal(S& owner,const Path& path,bool more) {
+  void seal(S& owner,const Path& path,bool more,Guard* guard=nullptr) {
+    // The receiver has already been revoked. Keep sampling the primary,
+    // standby and evidence while the cold worker builds a large archive.
+    auto wait=[&](auto task) {
+      if (guard) {
+        while (task.wait_for(5ms)!=std::future_status::ready) guard->check();
+        guard->check(true);
+      }
+      return task.get();
+    };
     const auto tip=owner.published(c.group.generation);
     const auto src=owner.source(c.group.generation).value();
-    const auto result=std::async(std::launch::async,[&] {return src.copy(path);}).get();
+    const auto result=wait(std::async(std::launch::async,[&] {return src.copy(path);}));
     require(result && result->cut.attempted==tip && tip>origin.cut.attempted &&
             resources.retain(path,result->file),"continuation durability");
     local=*result;
@@ -666,11 +675,12 @@ struct Controller {
     // before the next sample can credit confirmations from either writer.
     const auto rows=3*s.count()+1;
     if (more && !owner.admission_room(rows)) {
-      const bool verified=std::async(std::launch::async,[&] {
+      const bool verified=wait(std::async(std::launch::async,[&] {
         return bool(src.verify(path,local,tip,resources.readers()));
-      }).get();
-      require(verified && owner.sample(0,1,elapsed_ns()) && owner.admission_room(rows),
-              "daily continuation credit");
+      }));
+      require(verified,"daily continuation replay");
+      require(owner.sample(0,1,elapsed_ns()).has_value(),"daily continuation progress");
+      require(owner.admission_room(rows),"daily continuation credit");
     }
   }
   void roll(S& owner,U venue_day,const std::vector<S::Tariff>& schedule) {
@@ -808,7 +818,7 @@ struct Controller {
     Guard guard(*owner,root,options,retained());
     trade(*owner,begin,s.count(),&guard);
     verify(*owner,1);
-    seal(*owner,root/"continuation",s.segments>1);
+    seal(*owner,root/"continuation",s.segments>1,&guard);
     if (s.segments>1) {
       const auto reserve=[&] {
         successors.push_back(resources.admit({1,s.budget(),s.count()*3,s.count()*2048,128,
@@ -830,7 +840,7 @@ struct Controller {
         trade(*owner,0,s.count(),&guard);
         if (closing.valid()) install(*owner,closing);
         verify(*owner,segment);
-        seal(*owner,root/("continuation-"+std::to_string(segment)),segment<s.segments);
+        seal(*owner,root/("continuation-"+std::to_string(segment)),segment<s.segments,&guard);
       }
     }
     struct rusage usage{};

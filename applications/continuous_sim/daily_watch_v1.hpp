@@ -87,7 +87,7 @@ struct Guard {
                   st.st_size<0 || U(st.st_size)!=file.file_size) return false;
             }
             return !history || history();
-          }}) {
+          },1000}) {
     check(true);
   }
   void check(bool force=false) {

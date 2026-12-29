@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sys/stat.h>
 
 namespace gtrader::execution_projection {
 using runtime::ServiceThreadV1;
@@ -32,6 +33,7 @@ public:
     U sample_ms=10,silence_ms=5000,stall_ms=200,retries=2,min_disk=64ULL<<20;
     // Immutable controller evidence. Only the cold audit worker probes paths.
     std::function<bool()> retained{};
+    U full_audit_ms{};
   };
 private:
   // Retrying a standby is not progress by the primary writer.
@@ -47,12 +49,41 @@ private:
   Tickets tickets_;
   U switches_{},failures_{},warnings_{},drops_{},previous_drops_{};
   std::array<Measurement,names.size()> reasons_{};
-  ServiceThreadV1 worker_;
   static U now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
   }
   bool stale(U stamp) const { return (now()-stamp)/1000000>=policy_.silence_ms; }
+  struct Stamp {
+    std::array<U,8> stat{};
+    U checked{};
+    std::weak_ptr<const Session::Evidence> proof;
+  };
+  // Private to the background audit loop. A stale pointer cannot match a
+  // new proof, even if its address and pathname have been reused.
+  std::map<const Session::Evidence*,Stamp> observations_;
+  // This must outlive no state accessed by audit().
+  ServiceThreadV1 worker_;
+  void audit_copy(const std::shared_ptr<const Session::Evidence>& copy) {
+    if (!policy_.full_audit_ms) { (void)copy->check();return; }
+    struct stat st{};
+    if (::lstat(copy->path.c_str(),&st) || !S_ISREG(st.st_mode)) {
+      copy->lost=true;
+      return;
+    }
+#if defined(__APPLE__)
+    const auto c=st.st_ctimespec,m=st.st_mtimespec;
+#else
+    const auto c=st.st_ctim,m=st.st_mtim;
+#endif
+    const std::array fields{U(st.st_dev),U(st.st_ino),U(st.st_size),U(st.st_nlink),
+                            U(c.tv_sec),U(c.tv_nsec),U(m.tv_sec),U(m.tv_nsec)};
+    auto& last=observations_[copy.get()];
+    const auto t=now();
+    if (last.proof.lock()==copy && last.stat==fields &&
+        (t-last.checked)/1000000<policy_.full_audit_ms) return;
+    if (copy->check()) last={fields,t,copy};
+  }
   void audit() {
     std::error_code ec;
     auto space=std::filesystem::space(dir_,ec);
@@ -60,7 +91,8 @@ private:
     Tickets snapshot;
     { std::lock_guard lock(mutex_);snapshot=tickets_; }
     for (auto& ticket:snapshot)
-      if (auto copy=ticket.lock()) (void)copy->check();
+      if (auto copy=ticket.lock()) audit_copy(copy);
+    std::erase_if(observations_,[](const auto& item){return item.second.proof.expired();});
     if (policy_.retained && !policy_.retained()) missing_=true;
     pressure_=low;
     checked_=now();
@@ -83,7 +115,11 @@ public:
       } catch (...) { pressure_=true;*blocked_=true; }
     });
   }
-  ~SupervisorV1() { *blocked_=true; }
+  ~SupervisorV1() {
+    *blocked_=true;
+    worker_.request_stop();
+    worker_.join();
+  }
   // A trusted loss detector provides the independently attested opening
   // scope and new grant. Fence all reachable receivers even on partial loss.
   static std::unique_ptr<Session> recover(const BusinessGroupConfigV1& config,
