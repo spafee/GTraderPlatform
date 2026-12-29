@@ -121,6 +121,9 @@ with tempfile.TemporaryDirectory() as folder:
             for losses in (0, 3):
                 scenario(base, f"progress-{slots}-{losses}", 10, 2, losses, bool(losses),
                          slots=slots, segments=5)
+        # A delayed idle-day rollover and four eight-order continuations
+        # can land exactly on the high watermark (1 + 4 * 24 == 97).
+        scenario(base, "progress-at-high", 1, 1, 0, False, slots=6, segments=6)
         compare(base, 10, 2)
         scenario(base, "failed-second", 10, 2, 3, True, fault=2)
         scenario(base, "failed-final", 10, 2, 3, True, fault=3)

@@ -502,15 +502,28 @@ struct Controller {
               "complete generation");
     }
   }
-  void seal(S& owner,const Path& path) {
-    const auto result=std::async(std::launch::async,
-        [&,src=owner.source(c.group.generation).value()] {return src.copy(path);}).get();
-    require(result && result->cut.attempted>origin.cut.attempted &&
+  void seal(S& owner,const Path& path,bool more) {
+    const auto tip=owner.published(c.group.generation);
+    const auto src=owner.source(c.group.generation).value();
+    const auto result=std::async(std::launch::async,[&] {return src.copy(path);}).get();
+    require(result && result->cut.attempted==tip && tip>origin.cut.attempted &&
             resources.retain(path,result->file),"continuation durability");
     local=*result;
     // At the cold segment boundary, credit only the progress already
     // confirmed by the session. A copied file alone cannot clear backlog.
     require(owner.sample(0,1,elapsed_ns()).has_value(),"daily archive progress");
+    // A continuation emits quote, submit and fill for each order. Only
+    // replay the sealed cut if those rows could trip protection. Keep one
+    // spare row because reaching the high watermark latches protection
+    // before the next sample can credit confirmations from either writer.
+    const auto rows=3*s.count()+1;
+    if (more && !owner.admission_room(rows)) {
+      const bool verified=std::async(std::launch::async,[&] {
+        return bool(src.verify(path,local,tip,resources.readers()));
+      }).get();
+      require(verified && owner.sample(0,1,elapsed_ns()) && owner.admission_room(rows),
+              "daily continuation credit");
+    }
   }
   void roll(S& owner,U venue_day,const std::vector<S::Tariff>& schedule) {
     const auto t=clock_at(count);
@@ -641,7 +654,7 @@ struct Controller {
     }
     trade(*owner,begin,s.count());
     verify(*owner,1);
-    seal(*owner,root/"continuation");
+    seal(*owner,root/"continuation",s.segments>1);
     if (s.segments>1) {
       const auto reserve=[&] {
         successors.push_back(resources.admit({1,s.budget(),s.count()*3,s.count()*2048,128,
@@ -663,7 +676,7 @@ struct Controller {
         trade(*owner,0,s.count());
         if (closing.valid()) install(*owner,closing);
         verify(*owner,segment);
-        seal(*owner,root/("continuation-"+std::to_string(segment)));
+        seal(*owner,root/("continuation-"+std::to_string(segment)),segment<s.segments);
       }
     }
     struct rusage usage{};
