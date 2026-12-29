@@ -117,10 +117,10 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
   result->live_.reserve(limits.segments);
   result->draining_.reserve(limits.segments);
   result->revoked_.resize(c.partitions.size());
-  const bool incremental=bool(checked);
-  auto group=incremental ? std::move(checked) : std::unique_ptr<Group>(new Group(c));
+  const bool prebuilt=bool(checked);
+  auto group=prebuilt ? std::move(checked) : std::unique_ptr<Group>(new Group(c));
   if (!group->claim_accounts()) return {};
-  if (incremental) {
+  if (prebuilt) {
     if (!archive || !seal || !group->recovered_ || group->history_->config!=c) return {};
   } else if (archive) {
     if (!seal || !group->restore(*archive,*seal,nullptr)) return {};
@@ -1155,6 +1155,9 @@ std::unique_ptr<Session> Session::resume_daily(
     if (closing.empty()) return {};
   }
   std::unique_ptr<Session> out;
+  // A cold prefix stays charged through the last approval, even when its
+  // cursor has gone away. The live session never inherits that lease.
+  std::vector<std::shared_ptr<const void>> cold_credits;
   std::vector<std::unique_ptr<MemorySettlementDeliveryV1>> evidence;
   std::vector<std::vector<FencedCounterV1::History>> ends(archives.size());
   std::vector<U> ids;
@@ -1191,8 +1194,13 @@ std::unique_ptr<Session> Session::resume_daily(
       if (!replay || !checked || !replay->can_resume(a.config)) return {};
       prefix=replay->business_rows();
       if (!replay->extend_daily(*checked,a.local,a.seal,pool)) return {};
-    } else replay=open_budgeted(a.config,a.local,a.seal,pool,0);
-    if (!replay || !add(times.prefix_rows,prefix) ||
+    } else {
+      const auto available=plan.limits.bytes-(out?out->bytes_:0);
+      replay=Replay::open_impl(a.config,a.local,a.seal,&pool,&checked,available);
+      if (!replay || !checked) return {};
+      cold_credits.push_back(std::move(checked->history_->recovery_reservation));
+    }
+    if (!add(times.prefix_rows,prefix) ||
         !add(times.delta_rows,replay->business_rows()-prefix)) return {};
     mark(times.load);
     replay->advance(UINT64_MAX);
@@ -1216,11 +1224,7 @@ std::unique_ptr<Session> Session::resume_daily(
       next.permit=a.permit;
       next.sequence=std::make_shared<std::vector<U>>();
       next.sequence->reserve(budget.fills);
-      if (checked) next.group=std::move(checked);
-      else {
-        next.group.reset(new Group(a.config));
-        if (!next.group->restore(a.local,a.seal,nullptr)) return {};
-      }
+      next.group=std::move(checked);
       if (out->active().history_->rows.empty() || !out->arm(next,a.tariffs) ||
           !out->advance(a.permit.valid_from_ns)) return {};
     }
