@@ -430,6 +430,10 @@ jobs:
           grep -F 'segments=64 confirmed=63 retained=1' "$RUNNER_TEMP/long-results"
           grep -F 'native_replay=matched' "$RUNNER_TEMP/long-results"
 
+      - name: Cross-check all 13 counter workloads and 98 binding decisions
+        if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
+        run: python3 -B tools/check_counter_acceptance.py "$RUNNER_TEMP"
+
       - name: Compare counter latency with the idle clock
         if: ${{ !cancelled() && steps.counters.outcome == 'success' }}
         run: |
