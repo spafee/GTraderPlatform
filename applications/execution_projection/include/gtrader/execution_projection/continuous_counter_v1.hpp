@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <map>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <gtrader/execution_projection/offline_gateway_v1.hpp>
@@ -796,16 +797,35 @@ public:
 
   template<class P=Protocol>
   AmendResult amend_report(U connection,const typename P::NativeAmend& raw,U now) {
+    return receive_amend<P,false>(connection,raw,now,nullptr);
+  }
+  // Offline attribution only. The normal specialization has no clock reads.
+  struct AmendTiming { U decoded{},located{}; };
+  template<class P=Protocol>
+  AmendResult trace_amend_report(U connection,const typename P::NativeAmend& raw,U now,
+                                 AmendTiming& timing) {
+    timing={};
+    return receive_amend<P,true>(connection,raw,now,&timing);
+  }
+private:
+  template<class P,bool Trace>
+  AmendResult receive_amend(U connection,const typename P::NativeAmend& raw,U now,
+                            AmendTiming* timing) {
     if (!gateway_.amendments_ || !gateway_.servicing() || gateway_.applying_ ||
         connection!=gateway_.connection_ || !owner_->tick(now)) return freeze_amend();
     auto r=gateway_.protocol_.decode_amend(gateway_.binding(),raw);
+    if constexpr (Trace) timing->decoded=trace_time();
     if (!r || !r->system || !r->previous || !r->reference ||
         r->reference.view().size()>50 || r->previous.view().size()>50) return freeze_amend();
     auto n=gateway_.systems_.find(offline::native_id_key<11>(r->system.view(),r->server));
     if (!n || !owns(gateway_.slots_[*n].request.ticket)) return freeze_amend();
+    if constexpr (Trace) timing->located=trace_time();
     return amended(*n,*r,now,Origin::Push);
   }
-private:
+  static U trace_time() noexcept {
+    using namespace std::chrono;
+    return U(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+  }
   AmendResult freeze_amend() {
     gateway_.fail();
     check_account();

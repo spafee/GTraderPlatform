@@ -116,8 +116,14 @@ template<class F> struct Channel {
             "amendment committed before acceptance");
     if constexpr (observe) {
       trace->checked=elapsed_ns();
-      require(Peer::accept(g,a,seq,connection,now+1,[&]{trace->encoded=elapsed_ns();}),
-              "amendment not accepted");
+      require(Peer::accept(g,a,seq,[&](const auto& raw) {
+        typename Fixture::Bridge::AmendTiming timing;
+        trace->encoded=elapsed_ns();
+        const auto result=g.trace_amend_report(connection,raw,now+1,timing);
+        trace->decoded=timing.decoded;
+        trace->located=timing.located;
+        return result;
+      }),"amendment not accepted");
     } else require(Peer::accept(g,a,seq,connection,now+1),"amendment not accepted");
     const U ack=elapsed_ns();
     if constexpr (observe) trace->end();
