@@ -75,8 +75,19 @@ struct OwnerProcess {
 struct Guard {
   SupervisorV1 supervisor;
   using Cause=SupervisorV1::Cause;
-  Guard(S& owner,const Path& dir,const DailyOptions& policy)
-      :supervisor(owner,dir,{10,policy.silence_ms,200,2,policy.min_disk}) {
+  using Files=std::vector<std::pair<Path,runtime::VerifiedFileCutV1>>;
+  Guard(S& owner,const Path& dir,const DailyOptions& policy,Files files={},
+        std::function<bool()> history={})
+      :supervisor(owner,dir,{10,policy.silence_ms,200,2,policy.min_disk,
+          [pins=std::move(files),history=std::move(history)] {
+            for (const auto& [path,file]:pins) {
+              struct stat st{};
+              if (::lstat(path.c_str(),&st) || !S_ISREG(st.st_mode) ||
+                  U(st.st_dev)!=file.device || U(st.st_ino)!=file.inode ||
+                  st.st_size<0 || U(st.st_size)!=file.file_size) return false;
+            }
+            return !history || history();
+          }}) {
     check(true);
   }
   void check(bool force=false) {
@@ -98,6 +109,7 @@ class Flight {
   struct State {
     std::atomic<U> committed{},busy{1},turn{},failed_at{};
     std::atomic<U> cuts[2]{},latest{};
+    std::atomic<U> device{},inode{},synced{};
   };
   U bytes_;
   State* state_;
@@ -112,6 +124,29 @@ public:
   }
   Flight(const Flight&)=delete;
   ~Flight() { ::munmap(state_,bytes_); }
+  // Executed only by the existing asynchronous writer. Observe the open
+  // descriptor, never a pathname sampled for the first time after death.
+  runtime::JournalCommitIoV1 writer() {
+    return {state_,nullptr,[](void* context,int fd) noexcept {
+      auto& s=*static_cast<State*>(context);
+      if (::fsync(fd)) return -1;
+      struct stat st{};
+      if (::fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size<=0 ||
+          U(st.st_size)<s.synced.load()) return -1;
+      s.device.store(U(st.st_dev));
+      s.inode.store(U(st.st_ino));
+      s.synced.store(U(st.st_size));
+      return 0;
+    }};
+  }
+  bool intact(const Path& path,bool mandatory=false) const {
+    const auto bytes=state_->synced.load();
+    if (!bytes) return !mandatory;
+    struct stat st{};
+    return !::lstat(path.c_str(),&st) && S_ISREG(st.st_mode) && st.st_size>0 &&
+        U(st.st_dev)==state_->device.load() && U(st.st_ino)==state_->inode.load() &&
+        U(st.st_size)>=bytes;
+  }
   void begin() { state_->busy.store(1); }
   void commit(const S::Source& src,U i,U from,U end,U every) {
     const U n=src.mirror(rows_,state_->committed.load()).value();

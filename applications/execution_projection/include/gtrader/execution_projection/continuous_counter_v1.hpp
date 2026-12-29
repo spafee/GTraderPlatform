@@ -753,7 +753,8 @@ public:
         e.system=live.system; e.server=live.server;
         e.lots=a.lots; e.ticks=a.limit_ticks; e.cumulative=live.filled;
         if (!emit(e,now)) {
-          // Keep the original order live for fills and protective cancels.
+          // Continue to accept fills against the original hold. When
+          // recorded, an unresolved amendment blocks further changes.
           refused=AmendResult::Frozen;
           return false;
         }

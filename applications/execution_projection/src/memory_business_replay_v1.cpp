@@ -425,6 +425,8 @@ Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const tr
 
 std::vector<FencedCounterV1::Channel> Group::reauthorize(
     const Replay& replay,const Authorization& grant) {
+  // Only daily recovery checks independent replies for every amendment.
+  if (!on_owner() || amendment_requests_.size()) return {};
   return activate_reconciled(replay,grant,false);
 }
 

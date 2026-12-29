@@ -37,14 +37,16 @@ struct GroupQuery {
   Controller::Query q;
   S::DailyArchive archive;
   S::DailyRestart plan;
+  Recovery result;
 
   // Each attempt takes a new receiver snapshot. No recovered balance, active
   // channel or operator-supplied account is an input to the next attempt.
-  explicit GroupQuery(Controller& session)
+  explicit GroupQuery(Controller& session,bool retry=false)
       :d(session),lease(d.resources.admit({1,d.s.budget(),d.s.count()*3,d.s.count()*2048,128,
           {d.s.count()*3,1<<20,d.s.count()}},d.dir,{d.memory_limit,64ULL<<20},d.sample)),
        q(d.query()),
-       archive{d.c,{d.c.group,d.s.day,d.term,d.barrier},d.rates,d.dir/"copy",d.dir/"new",d.local,
+       archive{d.c,{d.c.group,d.s.day,d.term,d.barrier},d.rates,d.dir/"copy",
+         d.dir/(retry ? "new-requery" : "new"),d.local,
          {d.origin,d.c.group.generation,d.s.day,q.accounts,q.positions,q.orders,{}},
          q.ends,d.w.channels,d.dir/"origin",[this]() -> std::optional<Seal> {
            if (runtime::verified_file_cut_v1(d.dir/"origin")!=d.origin.file) return {};
@@ -62,7 +64,14 @@ struct GroupQuery {
              approval.working.size()==d.pending.size() && d.current();
     }};
   }
-  void finish(Recovery& result) {
+  ~GroupQuery() {
+    // If any owner fails mid-continuation, revoke even the grants still
+    // waiting behind it. A channel may already have moved into the window.
+    if (!result.owner) return;
+    d.fence();
+    for (U k=0;k<result.channels.size();++k) (void)q.ends[k]->revoke(result.channels[k]);
+  }
+  void finish() {
     if (!result.owner) {
       require(result.channels.empty(),"frozen group received a channel");
       return;
@@ -78,12 +87,23 @@ struct GroupQuery {
               q.ends[k]->active_reserved(result.channels[k]).has_value(),"stale group grant");
     d.w.channels.swap(result.channels);
     d.next_term();
+    // Other groups can take time to finish. Verify the whole pinned cut
+    // again before applying any delayed fill, including same-size changes.
+    auto pins=d.retained();
+    for (const auto& [path,file]:pins) {
+      if (runtime::verified_file_cut_v1(path,{{},{{file.device,file.inode,file.file_size}}})!=file) {
+        d.w.close();
+        return;
+      }
+    }
+    Guard guard(owner,d.dir,d.options,std::move(pins));
     for (const auto& item:d.pending) {
+      guard.check();
       const auto trade=d.fill(item.lane,item.order,item.remaining);
       d.apply(owner,item.lane,{d.c.group.generation,item.order.plan.order_id},trade,d.barrier+2,true);
     }
     d.pending.clear();
-    d.trade(owner,d.begin,d.s.count());
+    d.trade(owner,d.begin,d.s.count(),&guard);
     d.verify(owner,1);
     d.seal(owner,d.root/"continuation",false);
   }
@@ -112,7 +132,8 @@ bool resume_groups(Sessions& groups,const Resources& pool,const std::string& com
     return true;
   });
   if (results.empty()) return false;
-  for (U i=0;i<groups.size();++i) evidence[i].finish(results[i]);
+  for (U i=0;i<groups.size();++i) evidence[i].result=std::move(results[i]);
+  for (auto& item:evidence) item.finish();
   return true;
 }
 
@@ -160,13 +181,14 @@ int run_groups(const Path& root,Scenario s) {
   const bool independent=resume_groups(groups,pool,command);
   if (group_progress(groups,"daily_groups_progress") && independent &&
       std::getline(std::cin,command) && command=="--requery-groups") {
-    for (auto& d:groups) if (!d.pending.empty()) {
-      GroupQuery evidence(d);
+    // A revoked post-activation term needs its own new cut. Never reuse
+    // the previous grant or rewrite a writer left by a failed first try.
+    for (auto& d:groups) if (!d.pending.empty() && d.term==d.w.term) {
+      GroupQuery evidence(d,true);
       const auto request=evidence.request();
-      Recovery result;
-      result.owner=SupervisorV1::recover_daily(request.archives,request.plan,pool.readers(),
-                                                request.trusted,result.channels);
-      evidence.finish(result);
+      evidence.result.owner=SupervisorV1::recover_daily(request.archives,request.plan,pool.readers(),
+                                                       request.trusted,evidence.result.channels);
+      evidence.finish();
     }
   }
   return group_progress(groups,"daily_groups_complete") ? 2 : 0;

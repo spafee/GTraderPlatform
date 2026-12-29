@@ -83,6 +83,11 @@ def missing(root, target):
         out, err = child.communicate(timeout=60)
     assert child.returncode == 1 and "frozen=1" in err, (out, err)
     assert "rolling_completed" not in out and not path.exists() and not (root / "new").exists()
+    # Detect the loss during the active run, before taking the terminal
+    # restart snapshot. A failure only when reopening history is too late.
+    stopped = next(line for line in err.splitlines() if line.startswith("rolling_stopped "))
+    assert fields(stopped, "rolling_stopped")["completed"] < 11 * 32, (out, err)
+    assert out.count("rolling_day ") < 4 and not (root / "manifest").exists(), (out, err)
     assert len(list((root / "segments" / "1").glob("settlement-v1-*"))) == 1
 
 

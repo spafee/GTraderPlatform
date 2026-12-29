@@ -103,8 +103,8 @@ struct Controller {
     require(owner.report(handle,scope,trade,now)==B::Reported,"owner fill");
     if (repeated) require(owner.report(handle,scope,trade,now)==B::Replay,"duplicate fill");
   }
-  std::unique_ptr<S> start() {
-    auto owner=S::start_daily(c,{c.group,s.day,1,100},limits,funds,rates,root/"primary");
+  std::unique_ptr<S> start(runtime::JournalCommitIoV1 io={}) {
+    auto owner=S::start_daily(c,{c.group,s.day,1,100},limits,funds,rates,root/"primary",io);
     require(bool(owner),"daily start");
     return owner;
   }
@@ -247,6 +247,13 @@ struct Controller {
     pin=runtime::verified_file_cut_v1(path).value();
     require(bool(resources.retain(path,pin)),"manifest retention");
   }
+  Guard::Files retained() const {
+    if (!pin.length) return {};
+    Guard::Files pins{{dir/"manifest",pin},{dir/"copy",local.file},{dir/"origin",origin.file}};
+    if (writer_pin) pins.emplace_back(writer_path,*writer_pin);
+    if (prefix.file.length) pins.emplace_back(prefix_path,prefix.file);
+    return pins;
+  }
   bool current() const {
     const auto path=dir/"manifest";
     auto audit=[&] {return !writer_pin || runtime::verified_file_cut_v1(writer_path)==writer_pin;};
@@ -264,7 +271,7 @@ struct Controller {
     begin=count;
     ++term;
   }
-  std::unique_ptr<S> recover(S::DailyCheckpoint* point,bool remote) {
+  std::unique_ptr<S> recover(S::DailyCheckpoint* point,bool remote,runtime::JournalCommitIoV1 io={}) {
     require(current(),"manifest mismatch");
     auto q=query();
     R::Reconciliation proof{origin,c.group.generation,s.day,q.accounts,q.positions,q.orders,{}};
@@ -274,6 +281,7 @@ struct Controller {
           return origin;
         }};
     archive.checkpoint=point;
+    archive.writer_io=io;
     const auto next=clock_at(count);
     S::DailyRestart plan{{c.group,s.day,term+1,next},limits,c.group,s.budget()/8,
                          {},{},0,q.cash,q.positions};
@@ -370,9 +378,10 @@ struct Controller {
   // is captured in memory and its immutable prefix is copied on a worker.
   [[noreturn]] void child(U end,const Path& output,Flight& flight) {
     timeout_ms=options.silence_ms;
-    auto owner=!count ? start() : recover(nullptr,true);
+    const auto writer=count ? dir/"new" : root/"primary";
+    auto owner=!count ? start(flight.writer()) : recover(nullptr,true,flight.writer());
+    Guard guard(*owner,output,options,retained(),[&] {return flight.intact(writer);});
     dir=output;
-    Guard guard(*owner,dir,options);
     const auto source=owner->source(c.group.generation).value();
     const auto started=Clock::now();
     for (U i=begin;i<end;++i) {
@@ -443,8 +452,11 @@ struct Controller {
     // Recovery of a large previous generation may take longer than a
     // trading heartbeat. The old authority is already revoked here.
     timeout_ms=std::max<U>(options.silence_ms,60000);
+    const auto next_writer=!count?root/"primary":dir/"new";
     if (!count) w.open();
     else resume_link(peer.commands,peer.replies);
+    writer_path=next_writer;
+    writer_pin.reset();
     dir=output;
     timeout_ms=options.silence_ms;
     t7=0;
@@ -492,7 +504,9 @@ struct Controller {
     // independent in-memory handoff before allowing any recovery request.
     origin=S::Source::archive_image(c,flight.image(),dir/"origin").value();
     if (interrupted) {
+      require(flight.intact(writer_path,true),"unconfirmed writer");
       writer_pin=check_writer(writer_path,dir/"origin");
+      require(flight.intact(writer_path,true),"writer substitution");
       local=S::Source::archive_image(c,flight.image(),dir/"recovered").value();
       require(!::link((dir/"recovered").c_str(),(dir/"copy").c_str()) &&
               !::unlink((dir/"recovered").c_str()),"conflicting interrupted copy");
@@ -543,13 +557,13 @@ struct Controller {
   }
   Path prefix_path;
   void fence() noexcept {
-    for (U k=0;k<w.channels.size();++k) (void)w.venues[k]->revoke(w.channels[k]);
+    // Closed venues may already have moved into the settlement worker.
+    for (U k=0;k<std::min(w.channels.size(),w.venues.size());++k)
+      if (w.venues[k]) (void)w.venues[k]->revoke(w.channels[k]);
   }
   // Fork only from the single-threaded supervisor with no active grant.
   pid_t lose(U end,bool warm,std::unique_ptr<S::DailyCheckpoint>& point) {
     const auto output=!count?root:root/("cut-"+std::to_string(term+1));
-    writer_path=!count?root/"primary":dir/"new";
-    writer_pin.reset();
     if (count) require(std::filesystem::create_directory(output),"cut directory");
     if (warm && fault=="checkpoint")
       require(std::filesystem::create_directory(output/"early"),"checkpoint conflict");
@@ -609,7 +623,7 @@ struct Controller {
   }
   void trade(S& owner,U from,U to,Guard* existing=nullptr) {
     std::optional<Guard> watch;
-    if (!existing) existing=&watch.emplace(owner,root,options);
+    if (!existing) existing=&watch.emplace(owner,root,options,retained());
     existing->check(true);
     std::deque<U> arrivals;
     const auto started=Clock::now();
@@ -791,7 +805,7 @@ struct Controller {
         require(current(),"stale restart");
       }
     }
-    Guard guard(*owner,root,options);
+    Guard guard(*owner,root,options,retained());
     trade(*owner,begin,s.count(),&guard);
     verify(*owner,1);
     seal(*owner,root/"continuation",s.segments>1);

@@ -222,6 +222,49 @@ struct Expected {
   }
 };
 
+// Only the cold settlement worker publishes new entries. Each immutable
+// entry is visible to the supervisor after the release store, even while
+// the next segment is being recorded. The owner never scans this list.
+class Retained {
+  using Metadata=std::array<U,8>;
+  struct Entry { Path path; Metadata expected; };
+  std::vector<Entry> entries;
+  std::atomic<U> published{};
+  std::atomic<bool> lost{};
+  U cursor{}; // one supervisor at a time
+  static std::optional<Metadata> metadata(const Path& path) {
+    struct stat st{};
+    if (::lstat(path.c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0) return {};
+#ifdef __APPLE__
+    const auto changed=st.st_ctimespec,modified=st.st_mtimespec;
+#else
+    const auto changed=st.st_ctim,modified=st.st_mtim;
+#endif
+    return Metadata{U(st.st_dev),U(st.st_ino),U(st.st_size),U(st.st_nlink),
+                    U(changed.tv_sec),U(changed.tv_nsec),U(modified.tv_sec),U(modified.tv_nsec)};
+  }
+public:
+  explicit Retained(U segments):entries(1+7*segments) {}
+  void append(std::initializer_list<Path> files) {
+    U n=published.load();
+    for (const auto& path:files) entries.at(n++)={path,metadata(path).value()};
+    published.store(n,std::memory_order_release);
+  }
+  // At most 64 lstat calls per tick. No payload read on a live session.
+  // Loss is sticky, including across the handoff to the restart guard.
+  bool audit(bool full=false) {
+    if (lost.load()) return false;
+    const U n=published.load(std::memory_order_acquire);
+    if (full) cursor=0;
+    for (U left=full?n:std::min<U>(n,64);left;--left) {
+      const auto& e=entries[cursor];
+      cursor=(cursor+1)%n;
+      if (metadata(e.path)!=e.expected) { lost=true;return false; }
+    }
+    return true;
+  }
+};
+
 // Retain file identities and receipts, never a retired source or its lease.
 // Rebuild the receiver from its own evidence for each historical lookup.
 class History {
@@ -312,12 +355,14 @@ class History {
     return page;
   }
 public:
+  Retained retained;
   U lookups{};
   History(const Controller& d,const Calendar& plan)
       :root(d.root/"segments"),control(RecoveryV2::control(root)),scenario(d.s),
-       calendar(plan),initial(d.c),pool(d.resources.readers()) {
+       calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)) {
     require(std::filesystem::create_directory(root),"rolling history directory");
     RecoveryV2::begin(root,scenario);
+    retained.append({control/"start"});
     pins.reserve(2*(plan.dates.size()-1));
   }
 
@@ -345,6 +390,16 @@ public:
         require(Storage::verify_receipt(root/key,ready.stamp),"rolling settlement receipt");
         pins.push_back({cut.local,cut.origin,runtime::verified_file_cut_v1(control/(key+".proof")).value(),
                         runtime::verified_file_cut_v1(control/(key+".owner")).value(),ready.stamp});
+        const auto& id=ready.receipt->key();
+        std::string marker="settlement-v1";
+        for (U n:{id.consumer,id.scope.tenant,id.scope.partition,id.scope.generation,
+                  id.scope.revision,id.ordinal}) {
+          marker.push_back('-');
+          marker+=std::to_string(n);
+        }
+        const auto dir=root/key;
+        retained.append({dir/"committed",dir/"pending",dir/marker,dir/"origin",dir/"local",
+                         control/(key+".proof"),control/(key+".owner")});
         receipts[j]=std::move(ready.receipt);
       }
       const std::array<const D*,2> items{receipts[0].get(),receipts[1].get()};
@@ -387,13 +442,13 @@ public:
     std::vector<End::Channel> fresh;
     auto trusted=[&](auto items,const auto& approval) {
       return items.size()==1 && items.data()==&tail && &approval==&plan &&
-          approval.stream==&stream && stream.days==days && d.current() &&
+          approval.stream==&stream && stream.days==days && d.current() && retained.audit(true) &&
           control_v2::read(control/"start",4096)==control_v2::header(root,control,scenario);
     };
     auto restored=SupervisorV1::recover_daily({&tail,1},plan,pool,trusted,fresh);
     require(restored && fresh.size()==s.routes() && previous.expired() &&
             restored->settled().accounts()==baseline.accounts(),"rolling recovery");
-    Guard guard(*restored,d.root,d.options);
+    Guard guard(*restored,d.root,d.options,{},[this] {return retained.audit();});
     for (const auto& row:cumulative) {
       const Book::Key key{row.account,row.venue,row.instrument};
       require(restored->position(row.account,row.venue,row.instrument)==row.lots &&
@@ -437,7 +492,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days) {
   d.limits.max_open_layers=2*s.accounts*s.contracts;
   d.rates=calendar.rates(s,0);
   auto owner=d.start();
-  auto guard=std::make_unique<Guard>(*owner,d.root,d.options);
+  auto guard=std::make_unique<Guard>(*owner,d.root,d.options,Guard::Files{},
+                                      [&history] {return history.retained.audit();});
   U archive_backlog=0,peak_live=0;
   std::optional<Window> first;
   Controller::Closing closing;
@@ -561,7 +617,7 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy={}) try {
           days && days<=RollingAccountsV1::maximum_history,"rolling scenario");
   const U terms=2*days+1;
   const auto orders=__uint128_t(terms)*s.count();
-  const auto bytes=orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+terms*1024;
+  const auto bytes=orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+terms*(2048+7*root.native().size());
   require(bytes<s.memory() && orders*std::max<U>(s.interval_us,1)<INT64_MAX/1000 &&
           orders*(s.mixed+1)<=capital/400,"rolling workload budget");
   rolling::Calendar calendar(s,days);

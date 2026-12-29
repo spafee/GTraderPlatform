@@ -96,7 +96,8 @@ public:
   static std::unique_ptr<ContinuousTradingV1> start_daily(BusinessGroupConfigV1,Permit,
       Limits,const Replay::Funding&,const Tariff&,const std::filesystem::path&);
   static std::unique_ptr<ContinuousTradingV1> start_daily(BusinessGroupConfigV1,Permit,
-      Limits,std::span<const Replay::Funding>,std::span<const Tariff>,const std::filesystem::path&);
+      Limits,std::span<const Replay::Funding>,std::span<const Tariff>,const std::filesystem::path&,
+      runtime::JournalCommitIoV1 io={});
   // Generate non-overlapping identity ranges. A controller must separately
   // approve the resulting source epochs, receiver sessions and time barrier.
   static std::optional<BusinessGroupConfigV1> successor(const BusinessGroupConfigV1&,U day);
@@ -233,6 +234,8 @@ public:
     // consumed even an unsuccessful retry requires a fresh checkpoint.
     DailyCheckpoint* checkpoint{};
     std::span<const DailyAmendment> amendments{};
+    // Optional cold writer observer. Its context must outlive the session.
+    runtime::JournalCommitIoV1 writer_io{};
   };
   struct DailyCash { U account; Exposure risk; };
   struct DailyReceipt {

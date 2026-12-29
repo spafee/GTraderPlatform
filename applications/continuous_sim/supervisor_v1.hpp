@@ -30,6 +30,8 @@ public:
   using Counts=std::array<U,names.size()>;
   struct Policy {
     U sample_ms=10,silence_ms=5000,stall_ms=200,retries=2,min_disk=64ULL<<20;
+    // Immutable controller evidence. Only the cold audit worker probes paths.
+    std::function<bool()> retained{};
   };
 private:
   // Retrying a standby is not progress by the primary writer.
@@ -40,7 +42,7 @@ private:
   std::map<U,Trend> trends_;
   std::shared_ptr<std::atomic<bool>> blocked_=std::make_shared<std::atomic<bool>>(true);
   std::atomic<U> heartbeat_{},checked_{};
-  std::atomic<bool> pressure_{true};
+  std::atomic<bool> pressure_{true},missing_{};
   std::mutex mutex_;
   Tickets tickets_;
   U switches_{},failures_{},warnings_{},drops_{},previous_drops_{};
@@ -59,9 +61,10 @@ private:
     { std::lock_guard lock(mutex_);snapshot=tickets_; }
     for (auto& ticket:snapshot)
       if (auto copy=ticket.lock()) (void)copy->check();
+    if (policy_.retained && !policy_.retained()) missing_=true;
     pressure_=low;
     checked_=now();
-    if (low || stale(heartbeat_)) *blocked_=true;
+    if (missing_ || low || stale(heartbeat_)) *blocked_=true;
   }
 public:
   SupervisorV1(Session& s,Path dir):SupervisorV1(s,std::move(dir),Policy{}) {}
@@ -70,7 +73,7 @@ public:
         !session_.attach_guard(blocked_)) throw std::invalid_argument("supervisor");
     heartbeat_=now();
     audit();
-    *blocked_=pressure_.load();
+    *blocked_=pressure_.load() || missing_.load();
     worker_.start([this](const std::atomic<bool>& stop){
       try {
         while (!stop.load()) {
@@ -235,6 +238,7 @@ public:
     auto set=[&](Cause c,U value) { values[std::size_t(c)]=value; };
     set(Cause::Backlog,m->backlog);
     set(Cause::Writer,m->failed_writers);
+    set(Cause::CopyLost,missing_.load());
     const auto& state=m->state;
     set(Cause::Capacity,!m->fits_next || !state.available_slots || !state.remaining_orders ||
                         !state.remaining_quotes || !state.remaining_rows);
@@ -268,7 +272,7 @@ public:
     auto tickets=session_.audits();
     { std::lock_guard lock(mutex_);tickets_.swap(tickets); }
     heartbeat_=t;
-    *blocked_=pressure_ || stale(checked_) || stale(t);
+    *blocked_=missing_ || pressure_ || stale(checked_) || stale(t);
     return true;
   }
 };

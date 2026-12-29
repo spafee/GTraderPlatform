@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def read_line(proc, expected):
@@ -35,10 +36,10 @@ def scenario(base, name, command, frozen, *, corrupt=None, retry=True, accounts=
     config.write_text("".join(f"{key}={value}\n" for key, value in settings.items()))
     args = [sys.argv[1], "--daily-groups", str(root), str(config)]
 
-    def check_files(held):
+    def check_files(held, resumed=()):
         for i in range(accounts):
             directory = root / str(10 + i)
-            for path in ["new", "continuation"]:
+            for path in ["new-requery" if i in resumed else "new", "continuation"]:
                 file = directory / path
                 if i in held:
                     assert not file.exists()
@@ -63,6 +64,11 @@ def scenario(base, name, command, frozen, *, corrupt=None, retry=True, accounts=
         shared = command == "--resume-shared"
         if frozen and not shared:
             if retry:
+                # A final rejection can leave a writer created before activation.
+                # Simulate this output even when this fixture rejected earlier.
+                old = root / "10" / "new"
+                old.write_bytes(b"abandoned writer")
+                identity = old.stat().st_ino
                 send(p, "--requery-groups")
             else:
                 p.stdin.close()
@@ -73,11 +79,51 @@ def scenario(base, name, command, frozen, *, corrupt=None, retry=True, accounts=
         assert final["orders"] == accounts * per_group - len(remaining) * continued
         assert final["held"] == len(remaining) * held_lots
         assert p.wait(timeout=60) == (2 if remaining else 0)
-        check_files(remaining)
+        check_files(remaining, frozen - remaining)
+        if frozen and retry and not shared:
+            assert old.stat().st_ino == identity and old.read_bytes() == b"abandoned writer"
+
+
+def lose_evidence(base, during_trade):
+    # Both groups have grants when the first owner starts appending fresh reports.
+    # Damage either the running group or the group waiting to use its authority.
+    root = base / ("running" if during_trade else "waiting")
+    config = root.with_suffix(".cfg")
+    config.write_text("accounts=2\nstrategies=1\ncontracts=1\nrounds=12\ndepth=2\n"
+                      "segments=1\nslots=3\ninterval_us=100000\nday=20241128\nbudget_mib=512\n")
+    with subprocess.Popen([sys.argv[1], "--daily-groups", str(root), str(config)], text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        ready = read_line(p, "daily_groups_ready")
+        send(p, "--resume-groups")
+        first = root / "10" / "new"
+        before = (root / "10" / "origin").stat().st_size
+        until = time.monotonic() + 20
+        while not first.exists() or first.stat().st_size <= before:
+            assert p.poll() is None and time.monotonic() < until
+            time.sleep(.002)
+        if during_trade:
+            (root / "10" / "origin").rename(root / "detached")
+            out, err = p.communicate(timeout=20)
+            assert p.returncode == 1 and "daily supervisor blocked" in err, (out, err)
+            assert not (root / "10" / "continuation").exists()
+        else:
+            # Same size and identity. A fresh checksum is needed after the wait.
+            with (root / "11" / "manifest").open("r+b") as file:
+                file.write(b"X")
+            progress = read_line(p, "daily_groups_progress")
+            assert progress["frozen"] == 1 and progress["new"] == 6
+            assert progress["held"] == ready["held"] // 2 and progress["working"] == 2
+            send(p, "--requery-groups")
+            assert read_line(p, "daily_groups_complete") == progress
+            assert p.wait(timeout=20) == 2
+            assert (root / "10" / "continuation").exists()
+        assert not (root / "11" / "continuation").exists()
 
 
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
+    lose_evidence(base, False)
+    lose_evidence(base, True)
     scenario(base, "normal", "--resume-groups", set(), accounts=1)
     scenario(base, "many", "--resume-incomplete", {0, 1}, accounts=33, large=True)
     scenario(base, "shared", "--resume-shared", set(range(4)))

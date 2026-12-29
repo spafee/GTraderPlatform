@@ -125,6 +125,62 @@ void unresolved(const Path& dir,bool partial=false) {
           resumed->position(10,7,99)==1,"late report releases only matching hold");
 }
 
+// A price-only change can end with no open lots. That does not turn the
+// archived reply into independent evidence of the effective native terms.
+void completed_change(const Path& dir,bool changed) {
+  require(std::filesystem::create_directory(dir),"completed change directory");
+  auto c=initial();
+  c.amendment_capacity=1;
+  auto& p=c.partitions.front();
+  p.strategy.threshold_ticks=99;
+  p.strategy.max_sequence=p.order_capacity=2;
+  Segment s(c,1,first,dir);
+  auto owner=S::start_daily(c,s.permit,limits,s.account.terms,first,s.dir/"primary");
+  require(bool(owner),"price change owner");
+  s.submit(*owner,s.channel,1,1,100);
+  const auto report=[&](const Fact& f,U now) {
+    require(s.venue.try_report(p.scope,f)==CounterDispatchV1::Applied &&
+            owner->report(s.order,p.scope,f,now)==B::Reported,"price change report");
+  };
+  report({0,MemoryRouteKindV1::Accepted,s.command.plan,1,2,702},105);
+  const S::DailyAmendment reply{s.order,{940,1,1,98},0,S::AmendOutcome::Accepted};
+  if (changed)
+    require(owner->request_amend(s.order,p.scope,reply.request,0,106)==B::AmendRequested &&
+            owner->resolve_amend(s.order,p.scope,reply.request,0,reply.outcome,107)==B::AmendAccepted,
+            "accepted price change");
+  report({0,MemoryRouteKindV1::Fill,s.command.plan,1,3,703,501,0,1,98},108);
+  s.snapshot(*owner);
+  owner.reset();
+  s.closed.balance.accepted=true;
+  s.closed.balance.notional_ticks=98;
+  auto archive=s.archive();
+  R::BudgetPool pool(1<<26);
+  std::vector<Venue::Channel> channels;
+  S::Restart plain{{c.group,day,2,200},limits,c.group,dir/"plain",65536};
+  auto result=SupervisorV1::recover(c,archive.local,archive.seal,archive.proof,archive.receivers,
+                                    archive.prior,archive.latest,pool,plain,channels);
+  if (!changed) {
+    require(result && channels.size()==1,"unused amendment capacity permits ordinary restart");
+    return;
+  }
+  require(!result && channels.empty() && s.venue.cut(),
+          "ordinary restart lacks independent amendment evidence");
+  require(!std::filesystem::exists(plain.fresh),"unverified change launched an ordinary writer");
+  S::DailyCash cash{10,{0,1,2,100,0,0,opening-102}};
+  S::DailyRestart daily{plain.grant,limits,c.group,65536,{},{},0,{&cash,1},{&s.position,1}};
+  archive.fresh=dir/"daily";
+  auto resume=[&] {
+    return SupervisorV1::recover_daily({&archive,1},daily,pool,[](auto,const auto&){return true;},channels);
+  };
+  require(!resume() && channels.empty() && s.venue.cut() && !std::filesystem::exists(archive.fresh),
+          "completed order still needs the amendment reply");
+  archive.amendments={&reply,1};
+  auto restored=resume();
+  require(restored && channels.size()==1 && restored->exposure(10)==cash.risk,
+          "independently verified amendment permits continuation");
+  s.submit(*restored,channels.front(),2,2,210);
+}
+
 enum class ChangeCut { Pending,PendingCancel,Overfill,ReducedFull };
 
 void change_cut(const Path& dir,ChangeCut cut) {
@@ -647,6 +703,8 @@ int main() try {
   try {
     unresolved(Path(root)/"unresolved");
     unresolved(Path(root)/"partial",true);
+    completed_change(Path(root)/"plain-restart",false);
+    completed_change(Path(root)/"changed-restart",true);
     change_cut(Path(root)/"amend-pending",ChangeCut::Pending);
     change_cut(Path(root)/"amend-cancel",ChangeCut::PendingCancel);
     change_cut(Path(root)/"amend-excess",ChangeCut::Overfill);

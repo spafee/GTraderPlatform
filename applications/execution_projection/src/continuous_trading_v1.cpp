@@ -125,6 +125,9 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
     if (!archive || !seal || !group->recovered_ || group->history_->config!=c) return {};
   } else if (archive) {
     if (!seal || !group->restore(*archive,*seal,nullptr)) return {};
+    // Ordinary resume has no independent amendment replies. Reject before
+    // starting a writer, even when a price change ended in a full fill.
+    if (tariffs.empty() && group->amendment_requests_.size()) return {};
   } else if (!group->initialize()) return {};
   if (group->accounts_.size()!=terms.size()) return {};
   result->capital_.resize(terms.size());
@@ -190,9 +193,9 @@ std::unique_ptr<Session> Session::start_daily(Config c,Permit permit,Limits limi
 
 std::unique_ptr<Session> Session::start_daily(Config c,Permit permit,Limits limits,
     std::span<const Replay::Funding> funding,std::span<const Tariff> tariffs,
-    const std::filesystem::path& path) {
+    const std::filesystem::path& path,runtime::JournalCommitIoV1 io) {
   if (tariffs.empty()) return {};
-  return bootstrap(std::move(c),permit,limits,funding,path,{},nullptr,nullptr,tariffs);
+  return bootstrap(std::move(c),permit,limits,funding,path,io,nullptr,nullptr,tariffs);
 }
 
 bool Session::bind_daily(DailySegment& rates,const Group& g,std::span<const Tariff> tariffs,
@@ -1312,7 +1315,7 @@ std::unique_ptr<Session> Session::resume_daily(
   mark(times.rebuild);
   if (!trusted(archives,plan)) return {};
   for (std::size_t i=0;i<archives.size();++i)
-    if (!out->live_[i].group->start_writer(archives[i].fresh,{})) return {};
+    if (!out->live_[i].group->start_writer(archives[i].fresh,archives[i].writer_io)) return {};
   if (plan.stream)
     for (U day=0;day<plan.stream->days;++day)
       if (!read_daily_page(*plan.stream,day)) return {};

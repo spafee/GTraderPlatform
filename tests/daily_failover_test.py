@@ -85,12 +85,43 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
         return summary
 
 
+def remove_live_copy(base, writer=False):
+    root = base / ("lost-writer" if writer else "lost-replica")
+    config = base / "lost-replica.cfg"
+    settings = dict(accounts=2, strategies=2, contracts=2, rounds=100, depth=2, slots=3,
+                    segments=1, mixed=1, day=20241128, interval_us=1000, daily=1,
+                    owner_losses=3, checkpoint=1, carry=1, budget_mib=1024)
+    config.write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
+    with subprocess.Popen([sys.argv[1], "--run", root, config], text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        for term in (1, 2):
+            assert fields(p.stdout.readline(), "daily_ready")["term"] == term
+            p.stdin.write("--resume-daily\n")
+            p.stdin.flush()
+        # The third owner is trading. Drop the replica after the first
+        # checkpoint has started, long after the initial authority check.
+        until = time.monotonic() + 15
+        while not (root / "cut-3/early").exists():
+            assert time.monotonic() < until and p.poll() is None
+            time.sleep(.005)
+        target = root / ("cut-2/new" if writer else "cut-2/copy")
+        target.rename(root / "detached")
+        if writer:
+            # Identical bytes on another inode do not replace the writer.
+            target.write_bytes((root / "detached").read_bytes())
+        out, err = p.communicate(timeout=15)
+        assert p.returncode == 1 and "daily supervisor blocked" in err and not out, (out, err)
+        assert not (root / "continuation").exists()
+
+
 with tempfile.TemporaryDirectory() as work:
     base = Path(work)
     if sys.argv[2:] == ["capacity"]:
         proof = run(base, "capacity", kill=200000, big=True)
         assert proof["checkpoints"] == 2 and proof["prefix_rows"] and proof["delta_rows"]
     else:
+        remove_live_copy(base)
+        remove_live_copy(base, True)
         for fault in ("stall", "partial", "disk", "writer", "checkpoint", "gap"):
             run(base, fault, kill=75 if fault == "gap" else 0, fault=fault)
         for file in ("writer", "copy", "origin", "early", "manifest"):
