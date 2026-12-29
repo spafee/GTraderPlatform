@@ -508,6 +508,9 @@ struct Controller {
     require(result && result->cut.attempted>origin.cut.attempted &&
             resources.retain(path,result->file),"continuation durability");
     local=*result;
+    // At the cold segment boundary, credit only the progress already
+    // confirmed by the session. A copied file alone cannot clear backlog.
+    require(owner.sample(0,1,elapsed_ns()).has_value(),"daily archive progress");
   }
   void roll(S& owner,U venue_day,const std::vector<S::Tariff>& schedule) {
     const auto t=clock_at(count);

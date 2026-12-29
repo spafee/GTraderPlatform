@@ -42,10 +42,11 @@ def exercise(root, mode, fault=None):
     assert subprocess.run(command, input="", text=True, check=False).returncode == 1
 
 
-def scenario(base, name, rounds, depth, losses, checkpoint, *, capacity=False, fault=0, slots=3):
+def scenario(base, name, rounds, depth, losses, checkpoint, *, capacity=False, fault=0,
+             slots=3, segments=2):
     root, config = base / name, base / (name + ".cfg")
     routes = 8
-    settings = dict(accounts=2, strategies=2, contracts=2, rounds=rounds, segments=2,
+    settings = dict(accounts=2, strategies=2, contracts=2, rounds=rounds, segments=segments,
                     slots=slots, interval_us=250 if capacity else 0, day=20241128,
                     next_day=20241129, depth=depth, mixed=int(not capacity), daily=1,
                     budget_mib=65536 if capacity else 8192,
@@ -74,13 +75,16 @@ def scenario(base, name, rounds, depth, losses, checkpoint, *, capacity=False, f
         assert p.returncode == 0
         result = fields(out, "daily_resumed" if losses else "daily_completed")
         assert result["losses"] == losses and result["owner"] not in owners
-        assert result["day"] == 20241129 and result["segments"] == 2
-        assert result["orders"] == routes * rounds * 2
+        assert result["day"] == 20241129 and result["segments"] == segments
+        assert result["orders"] == routes * rounds * segments
         assert result["lots"] == result["orders"] * (1 if capacity else 2)
         assert result["settled"] == routes * rounds
-        assert result["new"] == (routes * (rounds + 1) if losses else result["orders"])
+        recovered = routes * (rounds - 1) if losses else 0
+        assert result["new"] == result["orders"] - recovered
         assert (root / "settlement" / "committed").stat().st_size
-        assert (root / "continuation-2").stat().st_size
+        assert (root / "continuation").stat().st_size
+        for segment in range(2, segments + 1):
+            assert (root / f"continuation-{segment}").stat().st_size
         if losses:
             assert result["working_peak"] == routes * depth
             assert result["delta_rows"] > 0 and result["T7_ns"] > 0
@@ -111,6 +115,12 @@ with tempfile.TemporaryDirectory() as folder:
         scenario(base, "large", 25001, 32, 3, True, capacity=True)
     else:
         scenario(base, "normal", 10, 2, 0, False, slots=2)
+        # Five segments exceed the admission watermark if previous segments'
+        # already confirmed rows are still charged as outstanding.
+        for slots in (5, 6):
+            for losses in (0, 3):
+                scenario(base, f"progress-{slots}-{losses}", 10, 2, losses, bool(losses),
+                         slots=slots, segments=5)
         compare(base, 10, 2)
         scenario(base, "failed-second", 10, 2, 3, True, fault=2)
         scenario(base, "failed-final", 10, 2, 3, True, fault=3)
