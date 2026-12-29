@@ -45,6 +45,9 @@ jobs:
       - name: Daily owner loss and continuation at application capacity
         if: matrix.os == 'ubuntu-24.04' && matrix.build_type == 'Release'
         run: python3 -B tests/daily_controller_test.py build/gtrader_continuous_sim capacity
+      - name: Verify repeated owner losses, incremental recovery and next-day capacity
+        if: matrix.os == 'ubuntu-24.04' && matrix.build_type == 'Release'
+        run: python3 -B tests/daily_controller_test.py build/gtrader_continuous_sim lifecycle
       - name: Verify simulated host loss coverage and report raw timings
         run: python3 -B tools/check_host_loss_evidence.py build/Testing/Temporary/LastTest.log '${{ matrix.os }}' '${{ matrix.build_type }}'
       - name: Verify operator owned plugin promotion fixture
