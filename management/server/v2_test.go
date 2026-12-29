@@ -245,6 +245,23 @@ func TestExecutionPair(t *testing.T) {
           INSERT INTO manager_v2_events SELECT run,2,day,account,kind,
           body||'{"sequence":"2","execution":"13","order":"945","prior":"0","revision":"1","source_sequence":"1","correction":"1"}' FROM manager_v2_events WHERE seq=5;
           UPDATE checked SET body=body||'{"correction":"1","prior":"0","change_revision":"1","producer":"1015","epoch":"43","source_sequence":"1","ticks":"99"}' WHERE line=2;`
+	// Both executions first show revision 2. Observations 2 and 4 can
+	// cover both predecessors, but the source has just one free number.
+	const competing = terminal + `
+          UPDATE manager_v2_events SET seq=6,body=body||'{"sequence":"6","source_sequence":"3"}' WHERE seq=5;
+          INSERT INTO manager_v2_events SELECT run,5,day,account,kind,
+          body||'{"sequence":"5","execution":"13","order":"945","source_sequence":"2","correction":"1"}' FROM manager_v2_events WHERE seq=6;
+          UPDATE checked SET body=body||'{"correction":"1","prior":"1","change_revision":"2","producer":"1015","epoch":"43","source_sequence":"2","ticks":"99"}' WHERE line=2;
+          UPDATE checked SET body=body||'{"source_sequence":"3"}' WHERE line=4;`
+	const enough = competing + `
+          UPDATE manager_v2_events SET body=body||'{"source_sequence":"4"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"source_sequence":"4"}' WHERE line=4;`
+	// A long unused prefix cannot host a revision after an observed predecessor.
+	const bounded = competing + `
+          UPDATE manager_v2_events SET seq=seq+3,body=body||jsonb_build_object('sequence',(seq+3)::text,'source_sequence',(seq+8)::text,'prior','2','revision','3') WHERE seq IN (5,6);
+          UPDATE checked SET body=body||jsonb_build_object('source_sequence',(line/2+12)::text,'prior','2','change_revision','3') WHERE line IN (2,4);
+          INSERT INTO manager_v2_events SELECT run,seq-4,day,account,kind,
+          body||jsonb_build_object('sequence',(seq-4)::text,'source_sequence',(seq+2)::text,'prior','0','revision','1','correction',seq::text) FROM manager_v2_events WHERE seq IN (8,9);`
 	for _, tc := range []struct{ name, mutate, want string }{
 		{"original", "", "matched,independent,matched,matched"},
 		{"sell", `UPDATE manager_v2_events SET body=body||'{"side":"sell"}' WHERE seq=1`, "mismatch,independent,matched,matched"},
@@ -275,6 +292,14 @@ func TestExecutionPair(t *testing.T) {
 		{"first-visible-source-too-early", third + `DELETE FROM manager_v2_events WHERE seq=4;
           UPDATE manager_v2_events SET body=body||'{"source_sequence":"1"}' WHERE seq=5`, "matched,independent,matched,mismatch"},
 		{"shared-source-no-slot", shared, "matched,matched,matched,mismatch"},
+		{"shared-source-double-use", competing, "matched,mismatch,matched,mismatch"},
+		{"shared-source-exact-room", enough, "matched,matched,matched,matched"},
+		{"shared-source-other-epoch", competing + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=6;
+          UPDATE checked SET body=body||'{"epoch":"44"}' WHERE line=4;`, "matched,matched,matched,matched"},
+		{"shared-observation-double-use", enough + `UPDATE manager_v2_events SET seq=2 WHERE seq=1;`, "matched,mismatch,matched,mismatch"},
+		{"shared-source-after-prior", bounded, "matched,mismatch,matched,mismatch"},
+		{"shared-source-after-prior-room", bounded + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"15"}' WHERE seq=9;
+          UPDATE checked SET body=body||'{"source_sequence":"15"}' WHERE line=4;`, "matched,matched,matched,matched"},
 		{"shared-source-room", shared + `UPDATE manager_v2_events SET body=body||'{"source_sequence":"3"}' WHERE seq=5;
           UPDATE checked SET body=body||'{"source_sequence":"3"}' WHERE line=4`, "matched,matched,matched,matched"},
 		{"separate-source", shared + `UPDATE manager_v2_events SET body=body||'{"epoch":"44"}' WHERE seq=2;

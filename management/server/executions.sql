@@ -22,7 +22,7 @@ WITH sealed AS (
  SELECT *,lag(CASE WHEN kind='fill' THEN 0 ELSE (body->>'revision')::numeric END) OVER target previous_revision,
    lag(CASE WHEN kind='correction' THEN body END) OVER target previous_change,
    count(*) FILTER (WHERE kind='fill') OVER (target ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) fill_count,
-   1+gaps-lag(gaps) OVER target distance
+   lag(gaps,1,0::numeric) OVER target previous_gaps
  FROM numbered WHERE kind IN ('fill','correction')
  WINDOW target AS (PARTITION BY body->>'venue',body->>'venue_session',body->>'execution' ORDER BY seq)
 ), source_slots AS (
@@ -37,13 +37,37 @@ WITH sealed AS (
  -- change by target before comparing the terminal change by source.
  -- A second fill can invalidate the account resolved by an earlier snapshot.
  SELECT seq,day,CASE WHEN fill_count=1 THEN account ELSE '' END account,
-   body b,previous_revision,previous_change,distance,
-   free_slots - lag(free_slots,1,0::numeric) OVER (
+   body b,previous_revision,previous_change,gaps,previous_gaps,
+   (body->>'prior')::numeric-coalesce(previous_revision,0) missing,
+   free_slots,lag(free_slots,1,0::numeric) OVER (
      PARTITION BY body->>'venue',body->>'venue_session',body->>'execution' ORDER BY seq
-   ) available,
+   ) previous_free,
    count(*) OVER (PARTITION BY body->>'producer',body->>'epoch',body->>'source_sequence') source_copies,
    count(*) OVER (PARTITION BY body->>'venue',body->>'venue_session',body->>'correction') id_copies
  FROM source_slots
+), claims AS (
+ -- Each hidden revision needs a distinct observation and a distinct
+ -- source number. Use ranks among vacant numbers, never expand a gap.
+ SELECT seq,missing,stream,lo,hi
+ FROM changes CROSS JOIN LATERAL (VALUES
+   ('observations',previous_gaps,gaps),
+   (concat('source/',b->>'producer','/',b->>'epoch'),previous_free,free_slots)
+ ) slot(stream,lo,hi)
+ WHERE missing>0 AND missing<=hi-lo
+), boundaries AS (
+ -- Disjoint windows cannot compete. Do not propagate a mismatch into
+ -- another group or into a revision with no missing predecessor.
+ SELECT *,max(hi) OVER (PARTITION BY stream ORDER BY lo,seq
+   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) prior_end
+ FROM claims
+), groups_of_claims AS (
+ SELECT *,count(*) FILTER (WHERE prior_end IS NULL OR lo>=prior_end)
+   OVER (PARTITION BY stream ORDER BY lo,seq) component
+ FROM boundaries
+), disputed AS (
+ SELECT unnest(array_agg(seq)) seq FROM groups_of_claims
+ GROUP BY stream,component
+ HAVING count(*)>1 AND NOT manager_revision_slots_fit(array_agg(ARRAY[lo,hi,missing] ORDER BY hi,seq))
 ), targets AS MATERIALIZED (
  -- Pair both sets once, even before PostgreSQL has statistics for this run.
  -- Missing observations and missing targets are different outcomes.
@@ -67,11 +91,9 @@ WITH sealed AS (
  SELECT venue,session_id,execution,min(seq) first_change,count(*) nchanges,count(DISTINCT b->>'prior') predecessors,
    bool_or(source_copies>1 OR id_copies>1) repeated,
    bool_and(((b->>'revision')::numeric=(b->>'prior')::numeric+1
-     -- Gaps may hide revisions, but each would consume an observation number.
-     AND (previous_revision IS NULL OR (b->>'revision')::numeric-previous_revision BETWEEN 1 AND distance)
-     -- Even before the first visible change, each missing revision
-     -- requires an unoccupied number in this producer epoch.
-     AND (b->>'prior')::numeric-coalesce(previous_revision,0) BETWEEN 0 AND available
+     AND missing BETWEEN 0 AND gaps-previous_gaps
+     AND missing<=free_slots-previous_free
+     AND seq NOT IN (SELECT seq FROM disputed)
      AND (previous_change IS NULL OR (
        (b->>'producer',b->>'epoch')=(previous_change->>'producer',previous_change->>'epoch')
        AND (b->>'source_sequence')::numeric>(previous_change->>'source_sequence')::numeric))
