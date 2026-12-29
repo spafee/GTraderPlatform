@@ -10,24 +10,22 @@ struct CounterCashV1 {
   std::uint64_t balance{},available{},used{},frozen{},commission{},frozen_commission{};
 };
 
-// Cold reconciliation only. Check each liability against the remaining
-// balance before multiplying. No rounding, price conversion or netting.
+// Owner admission and reconciliation both debit each liability in order.
+// Reject products outside uint64_t before comparing against remaining cash.
 inline std::optional<CounterCashV1> counter_cash(CounterFundingV1 rates,
     std::uint64_t fills,std::uint64_t working,PendingFees policy) noexcept {
   const auto [opening,margin,fee]=rates;
-  if (!margin || (fee && fills>opening/fee)) return {};
   CounterCashV1 cash;
-  cash.commission=fills*fee;
+  if (!margin || __builtin_mul_overflow(fills,fee,&cash.commission) ||
+      cash.commission>opening) return {};
   cash.balance=opening-cash.commission;
-  if (fills>cash.balance/margin) return {};
-  cash.used=fills*margin;
+  if (__builtin_mul_overflow(fills,margin,&cash.used) || cash.used>cash.balance) return {};
   cash.available=cash.balance-cash.used;
-  if (working>cash.available/margin) return {};
-  cash.frozen=working*margin;
+  if (__builtin_mul_overflow(working,margin,&cash.frozen) || cash.frozen>cash.available) return {};
   cash.available-=cash.frozen;
   if (policy==PendingFees::ReserveWorking && fee) {
-    if (working>cash.available/fee) return {};
-    cash.frozen_commission=working*fee;
+    if (__builtin_mul_overflow(working,fee,&cash.frozen_commission) ||
+        cash.frozen_commission>cash.available) return {};
     cash.available-=cash.frozen_commission;
   }
   return cash;

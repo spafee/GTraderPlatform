@@ -77,6 +77,9 @@ static void exercise(const Path& path) {
     runtime::HotPathIoScopeV1 hot;
     assert(s->quote(0,q,114,114,second)==B::Reserved);
     assert(s->submit(first,115,z)==B::Refused);
+    // Even a valid active order number cannot be submitted on an old permit.
+    assert(s->submit({first.segment,second.order},115,z)==B::Refused && z==Fact{});
+    assert(s->submit({0,second.order},115,z)==B::Refused && z==Fact{});
     assert(s->submit(second,115,y)==B::Submitted);
     assert(s->exposure(10)->held==8 && !s->status(0)->available_slots);
   }

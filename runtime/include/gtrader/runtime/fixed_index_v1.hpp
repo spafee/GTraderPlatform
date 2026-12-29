@@ -13,12 +13,14 @@ namespace gtrader::runtime {
 // Append-only, single-owner map from a complete tuple of words to a slot.
 // Storage is reserved at construction. The caller-supplied first key
 // can be unrelated to generated IDs. Starting at the second key, a run
-// with equal leading words uses direct addressing. The first gap freezes
-// that range forever. All later keys use a disjoint AVL tree, so switching
+// with equal leading words uses direct addressing. The default step is one.
+// Strided indexes allow varying leading words and infer a positive step
+// from the final words of keys two and three. The first
+// break freezes the range. Later keys use a disjoint AVL tree, so switching
 // modes never rebuilds the prefix. AVL rotations change only index links,
 // never the caller's slots. Lookup and insertion are worst-case logarithmic
 // even for ordered or adversarial keys. No key or value is a sentinel.
-template<std::size_t Words> class FixedIndexV1 {
+template<std::size_t Words,bool Strided=false> class FixedIndexV1 {
   static_assert(Words>0);
 public:
   using Key=std::array<std::uint64_t,Words>;
@@ -52,6 +54,7 @@ public:
     };
     if (dense_) touch(0);
     if (dense_>1) touch(1);
+    if constexpr (Strided) if (dense_>2) touch(2);
     if (dense_>2) touch(dense_-1);
     touch(used_);
     (void)*static_cast<volatile int*>(&nodes_[used_].height);
@@ -73,8 +76,8 @@ public:
     if (size()==capacity() || direct(key)) return false;
     const auto before=size();
     if (before<2 || (before==dense_ && key.back()>nodes_[before-1].key.back() &&
-        key.back()-nodes_[before-1].key.back()==1 &&
-        std::equal(key.begin(),key.end()-1,nodes_[before-1].key.begin()))) {
+        ((Strided && before==2) || key.back()-nodes_[before-1].key.back()==step()) &&
+        (Strided || std::equal(key.begin(),key.end()-1,nodes_[before-1].key.begin())))) {
       nodes_[used_++]={key,value};
       ++dense_;
     } else {
@@ -93,11 +96,26 @@ private:
   std::vector<Node> nodes_;
   std::size_t root_{none},used_{},dense_{};
 
+  std::uint64_t step() const noexcept {
+    // Both endpoints are immutable. A third direct key is admitted only
+    // after a strict increase, so the divisor cannot be zero.
+    if constexpr (Strided)
+      if (dense_>2) return nodes_[2].key.back()-nodes_[1].key.back();
+    return 1;
+  }
+
   std::optional<std::size_t> direct(const Key& key) const noexcept {
     if (!dense_) return std::nullopt;
     if (nodes_[0].key==key) return 0;
     if (dense_<2 || key.back()<nodes_[1].key.back()) return std::nullopt;
-    const auto distance=key.back()-nodes_[1].key.back();
+    auto distance=key.back()-nodes_[1].key.back();
+    if constexpr (Strided) {
+      if (key.back()>nodes_[dense_-1].key.back()) return std::nullopt;
+      const auto stride=step();
+      if (stride!=1) distance/=stride;
+    }
+    // A quotient only selects a candidate. Compare the entire original
+    // key, including any remainder, before using that slot.
     if (distance<dense_-1 && nodes_[1+distance].key==key) return 1+distance;
     return std::nullopt;
   }

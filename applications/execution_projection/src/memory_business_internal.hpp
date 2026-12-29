@@ -1,5 +1,6 @@
 #pragma once
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
+#include <algorithm>
 #include <bit>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <mutex>
@@ -35,7 +36,7 @@ private:
     mutable std::atomic<std::size_t> readers{};
   };
   std::unique_ptr<Block[]> blocks_;
-  std::size_t capacity_{},used_{},retired_{};
+  std::size_t capacity_{},used_{},retired_{},warmed_{};
   std::atomic<U> reclaimed_{};
   std::size_t unused_rows_{};
   bool frozen_{};
@@ -47,18 +48,29 @@ public:
   bool empty() const noexcept { return !used_; }
   Row operator[](std::size_t i) const noexcept;
   Row back() const noexcept { return (*this)[used_-1]; }
-  Row& emplace_back() noexcept {
-    const auto i=used_++;
-    auto& row=blocks_[i/block_size].raw[i%block_size];
-    row={};
-    return row;
+  // Only the owner touches [used_,warmed_). These rows contain canonical
+  // zeros and are invisible to readers until a successful append.
+  void warm_next(std::size_t count) noexcept {
+    if (frozen_) return;
+    const auto end=used_+std::min(count,capacity_-used_);
+    while (warmed_<end) {
+      blocks_[warmed_/block_size].raw[warmed_%block_size]={};
+      ++warmed_;
+    }
   }
-  // Cold initialization or owner-only warmup of unpublished slots.
-  void resize(std::size_t n) noexcept {
-    while (used_<n) emplace_back();
-    used_=n;
+  template<class Fill> bool append(Fill fill) {
+    if (frozen_ || used_==capacity_) return false;
+    auto& row=blocks_[used_/block_size].raw[used_%block_size];
+    const auto end=warmed_;
+    if (used_==end) row={};
+    // A rejected or interrupted encoder must not leave partial contents
+    // eligible for reuse as canonical padding.
+    warmed_=used_;
+    if (!fill(row)) return false;
+    ++used_;
+    warmed_=std::max(used_,end);
+    return true;
   }
-  void clear() noexcept { used_=0; }
   void retire(std::size_t confirmed) noexcept;
   // Permanent owner stop only. An in-flight reader can see at most the
   // published prefix. No writer ever compacts an unpublished block.
@@ -109,8 +121,6 @@ struct MemoryBusinessGroupV1::History {
   std::shared_ptr<const void> recovery_reservation;
   BusinessGroupConfigV1 config;
   business::HistoryRows rows;
-  // Owner-only high-water mark. Not logical size or a publication cursor.
-  std::size_t warmed{};
   explicit History(BusinessGroupConfigV1 value):config(std::move(value)) {}
 };
 

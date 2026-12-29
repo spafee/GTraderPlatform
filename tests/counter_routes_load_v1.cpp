@@ -53,6 +53,8 @@ struct Sample {
   U a{},b{},c{},d{},order{},ack{};
 };
 
+#include "counter_amend_trace_v1.hpp"
+
 template<class F> struct Channel {
   using Fixture=api::RouteFixtureV1<F>;
   Fixture fixture{};
@@ -97,19 +99,27 @@ template<class F> struct Channel {
     return {t,700000+seq,1,lots-(seq%2),99,Fixture::reference((rename ? 100000 : 0)+seq)};
   }
 
-  U change(const api::Amend& a,U seq,U rounds,U now,Sample& m) {
+  template<bool Trace>
+  U change(const api::Amend& a,U seq,U rounds,U now,Sample& m,FixTrace* trace) {
+    constexpr bool observe=Trace && Fixture::vendor==api::Vendor::Fix;
     using Peer=std::conditional_t<Fixture::vendor==api::Vendor::Fix,
                                   api::FixAmendLoadV1,api::NativeAmendLoadV1<F>>;
     auto& g=*gateway;
     require(g.amend(a,now)==api::AmendResult::Requested,"amend refused or replayed");
     m.c=elapsed_ns();
     require(Peer::received(g,a,seq,rounds),"incorrect native amendment");
+    if constexpr (observe) trace->begin();
     m.d=elapsed_ns();
     // Neither encoding nor the peer receiving the message can switch terms.
     require(g.working(a.ticket)==api::WorkingTerms{Fixture::reference(seq),1,lots,0,a.id,100,false},
             "amendment committed before acceptance");
-    require(Peer::accept(g,a,seq,connection,now+1),"amendment not accepted");
+    if constexpr (observe) {
+      trace->checked=elapsed_ns();
+      require(Peer::accept(g,a,seq,connection,now+1,[&]{trace->encoded=elapsed_ns();}),
+              "amendment not accepted");
+    } else require(Peer::accept(g,a,seq,connection,now+1),"amendment not accepted");
     const U ack=elapsed_ns();
+    if constexpr (observe) trace->end();
     api::WorkingTerms expected{a.reference,2,a.lots,0,0,99,false};
     require(g.working(a.ticket)==expected,"wrong effective terms");
     require(Peer::fill(g,a,seq,connection,now+2),"amended execution lost");
@@ -151,6 +161,7 @@ struct Workload {
   std::vector<Sample> samples;
   U peak_backlog{},peak_pending{},published{};
   std::vector<api::Amend> requests;
+  std::vector<FixTrace> traces;
   U held() const { return amendments ? scenario.rounds/2 : 0; }
   U filled() const { return scenario.rounds*lots-held(); }
 
@@ -203,6 +214,7 @@ struct Workload {
     require(peak_pending==requests.size(),"missing working order");
   }
 
+  template<bool Trace>
   void drive_changes(Routes& group,QuoteFeed& feed) {
     // The independent producer publishes the index of an immutable change
     // request at A. Do not inspect the request or warm its order before A.
@@ -217,7 +229,8 @@ struct Workload {
         auto& m=samples[i];
         m.b=elapsed_ns();
         m.ack=std::visit([&](auto& lane) {
-          return lane.change(requests[i],i/route_count+1,scenario.rounds,now,m);
+          return lane.template change<Trace>(requests[i],i/route_count+1,scenario.rounds,now,m,
+              Trace ? &traces[i/route_count] : nullptr);
         },lanes[i%route_count]);
         m.a=feed.record(i,m.b,m.c,m.d);
         now+=3;
@@ -322,6 +335,7 @@ struct Workload {
       if (amendments) {
         print("DE",[](const Sample& m){return m.ack-m.d;});
         print("AE",[](const Sample& m){return m.ack-m.a;});
+        if (routes[k].binding.vendor==api::Vendor::Fix) confirmation_tail(samples,k,traces);
       }
     }
     if (amendments) {
@@ -375,7 +389,8 @@ struct Workload {
     return lines->size();
   }
 
-  bool run(const Path& path,bool full,bool enforce) {
+  bool run(const Path& path,bool full,bool enforce,bool trace) {
+    if (trace) traces.resize(scenario.rounds);
     Placement placement(full);
     auto group=Routes::start(config,{config.group,scenario.day,1,scenario.start(1)},
                              {2,scenario.memory(),18,scenario.count()},funds,path/"primary",routes,1);
@@ -396,7 +411,8 @@ struct Workload {
     feed.publish(scenario.interval_us,placement.dedicated_feed());
     placement.enter();
     const auto scheduling_start=owner_scheduling();
-    if (amendments) drive_changes(*group,feed);
+    if (trace) drive_changes<true>(*group,feed);
+    else if (amendments) drive_changes<false>(*group,feed);
     else drive(*group,feed);
     const auto scheduling_end=owner_scheduling();
     placement.leave();
@@ -449,14 +465,17 @@ int main(int argc,char** argv) try {
   const bool long_run=argc==2 && std::string_view(argv[1])=="--joint-retention";
   const bool joint=argc>=2 && std::string_view(argv[1])=="--joint";
   const bool retention=argc==2 && std::string_view(argv[1])=="--retention";
-  const bool amendments=argc>=2 && std::string_view(argv[1])=="--amend";
+  const bool trace=argc>=2 && std::string_view(argv[1])=="--amend-trace";
+  const bool amendments=trace || (argc>=2 && std::string_view(argv[1])=="--amend");
   const bool mixed=argc>=2 && std::string_view(argv[1])=="--mixed";
   if (amendments || mixed || retention || joint || long_run) { --argc; ++argv; }
   const bool full=argc>=2 && std::string_view(argv[1])=="--application-capacity";
+  require(!trace || !full || (argc==3 && std::string_view(argv[2])=="--functional-only"),
+          "confirmation tracing is diagnostic only");
   const char* gate=std::getenv("GTRADER_ENFORCE_PERFORMANCE");
   const bool enforce=full && argc==2 && (!amendments || (gate && std::string_view(gate)=="1"));
   require(argc==1 || (full && argc==2) || (full && argc==3 && std::string_view(argv[2])=="--functional-only"),
-          "usage: gtrader_counter_routes_load_v1 [--amend|--mixed|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]]");
+          "usage: gtrader_counter_routes_load_v1 [--amend|--amend-trace|--mixed|--retention|--joint|--joint-retention] [--application-capacity [--functional-only]]");
   char tmp[]="/tmp/counter-routes-XXXXXX";
   require(mkdtemp(tmp)!=nullptr,"temporary directory");
   struct Cleanup {
@@ -468,7 +487,7 @@ int main(int argc,char** argv) try {
   if (retention) return MixedLoad(false,64).run(cleanup.path,false,false) ? 0 : 1;
   if (mixed && !full) MixedLoad(false).interleaved(cleanup.path);
   if (mixed) return MixedLoad(full).run(cleanup.path,full,enforce) ? 0 : 1;
-  return Workload(full,amendments).run(cleanup.path,full,enforce) ? 0 : 1;
+  return Workload(full,amendments).run(cleanup.path,full,enforce,trace) ? 0 : 1;
 } catch (const std::exception& error) {
   std::cerr<<"counter routes failed: "<<error.what()<<'\n';
   return 1;

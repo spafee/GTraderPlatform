@@ -97,20 +97,20 @@ class FixProtocol final:private fix::Session {
   // Do not accept a mix of rejection, execution, fill or query fields
   // as proof of a replacement. Extensions require a new peer profile.
   static bool amend_fields(const View& v,Text type) {
-    if (type!="8" && type!="9") return false;
+    // A byte per supported tag keeps the whitelist exact and avoids
+    // dispatching through a sparse switch for each execution report field.
+    static constexpr auto allowed=[] {
+      std::array<unsigned char,435> mask{};
+      for (auto tag:{8,9,35,49,56,34,52,10,1,37,11,41,39,58,60}) mask[tag]=3;
+      for (auto tag:{17,150,55,167,207,54,77,38,40,44,59,15,75,14,151,6}) mask[tag]=1;
+      for (auto tag:{434,102}) mask[tag]=2;
+      return mask;
+    }();
+    const unsigned kind=type=="8" ? 1 : type=="9" ? 2 : 0;
+    if (!kind) return false;
     for (std::size_t i=0;i<v.size();++i) {
-      switch (v.at(i).tag) {
-        case 8: case 9: case 35: case 49: case 56: case 34: case 52: case 10:
-        case 1: case 37: case 11: case 41: case 39: case 58: case 60: break;
-        case 434: case 102:
-          if (type!="9") return false;
-          break;
-        case 17: case 150: case 55: case 167: case 207: case 54: case 77: case 38:
-        case 40: case 44: case 59: case 15: case 75: case 14: case 151: case 6:
-          if (type!="8") return false;
-          break;
-        default: return false;
-      }
+      const auto tag=v.at(i).tag;
+      if (tag>=allowed.size() || !(allowed[tag]&kind)) return false;
     }
     return true;
   }
@@ -272,7 +272,9 @@ public:
         t->lots,t->done,t->price,0,Id(v.get(17)),t->side,Offset::Open};
   }
 
-  std::optional<Book> decode(const Binding& b,const Depth& d) {
+  // FIX prices are already exact tick counts after decimal/grid validation.
+  // Keep them integral through admission, and project only for Book callers.
+  std::optional<TickBook> decode_ticks(const Binding& b,const Depth& d) {
     View v(d.bytes);
     if (!subscribed_ || !inbound(v,"W") || !symbol(b,v) ||
         !echo(v.get(262),md_id_) || v.get(268)!="2") return {};
@@ -280,20 +282,25 @@ public:
     // after 268, with distinct sides and the 269/270/271 field order.
     const auto start=v.first_index(268);
     if (start==v.size() || v.size()-start<7) return {};
-    Book book{};
+    TickBook book{};
     for (std::size_t i=start+1;i<start+7;i+=3) {
       const auto side=v.at(i),px_field=v.at(i+1),qty_field=v.at(i+2);
       if (side.tag!=269 || px_field.tag!=270 || qty_field.tag!=271) return {};
       auto px=fix::price(b,px_field.value);
       auto qty=fix::number(qty_field.value);
       if (!px || !qty || !*qty) return {};
-      auto price=decimal(b.reference.instrument.price_tick) * (*px);
-      if (side.value=="0") { book.bid=price; book.bid_lots=*qty; }
-      else if (side.value=="1") { book.ask=price; book.ask_lots=*qty; }
+      if (side.value=="0") { book.bid=*px; book.bid_lots=*qty; }
+      else if (side.value=="1") { book.ask=*px; book.ask_lots=*qty; }
       else return {};
     }
     if (!book.bid_lots || !book.ask_lots || book.bid>=book.ask) return {};
     return book;
+  }
+  std::optional<Book> decode(const Binding& b,const Depth& d) {
+    const auto ticks=decode_ticks(b,d);
+    if (!ticks) return {};
+    const auto tick=decimal(b.reference.instrument.price_tick);
+    return Book{tick*ticks->bid,tick*ticks->ask,ticks->bid_lots,ticks->ask_lots};
   }
   std::optional<Order> decode(const Binding& b,const NativeOrder& row) {
     View v(row.bytes);

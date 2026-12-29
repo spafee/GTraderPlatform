@@ -313,8 +313,7 @@ bool Group::initialize() {
   pair_executions_=runtime::FixedIndexV1<1>(slots);
   pairs_.resize(slots);
   history_->rows.reserve(budget.events);
-  history_->rows.resize(std::min(c.prefault_rows,budget.events));
-  history_->rows.clear();
+  history_->rows.warm_next(c.prefault_rows);
   writer_=std::make_unique<Writer>();
   writer_->pins=header(c);
   return true;
@@ -454,15 +453,7 @@ void Group::warm_next(Word strategy) noexcept {
   if (seen<quote_rows_[root.feed].size()) touch(quote_rows_[root.feed][seen]);
   // Never access unconstructed storage or modify the immutable prefix.
   // The writer only sees the released count and stable addresses.
-  auto& rows=history_->rows;
-  const auto n=rows.size();
-  const auto extra=std::min<std::size_t>(3,rows.capacity()-n);
-  if (extra && n+extra>history_->warmed) {
-    rows.resize(n+extra);
-    history_->warmed=n+extra;
-    touch(rows.back().result.back());
-    rows.resize(n);
-  }
+  history_->rows.warm_next(3);
 }
 
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
@@ -581,9 +572,7 @@ Step Group::turn(const Event& e,Fact* output) {
 }
 
 bool Group::publish(const Event& e,Step result,const Fact& request) {
-  Result r{U(result)};
-  auto at=r.begin()+1;
-  const auto record=[&](U i) {
+  const auto record=[&](U i,auto& at) {
     auto b=balance(i);
     if (!b) return false;
     const auto filled=b->internal+b->external;
@@ -616,18 +605,23 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
       *at++=w;
     return true;
   };
-  if (!record(e.lane) || (e.op==Op::Pair && !record(e.peer))) return false;
-  if (result==Step::Withdrawn) *at++=lanes_[e.lane]->view.withdrawn;
-  const auto words=memory_route_words_v1(request);
-  std::copy(words.begin(),words.end(),at);
-  if (result==Step::Reserved && (history_->config.generation_orders ||
-      history_->config.active_slots!=default_daily_order_slots_v1)) {
-    r[46]=generation_;
-    r[47]=lanes_[e.lane]->slot;
-  }
-  auto& row=history_->rows.emplace_back(); // value-initialize canonical padding
-  e.encode(row.input);
-  row.result=r;
+  const auto encode=[&](Row& row) {
+    auto& r=row.result;
+    auto at=r.begin();
+    *at++=U(result);
+    if (!record(e.lane,at) || (e.op==Op::Pair && !record(e.peer,at))) return false;
+    if (result==Step::Withdrawn) *at++=lanes_[e.lane]->view.withdrawn;
+    const auto words=memory_route_words_v1(request);
+    std::copy(words.begin(),words.end(),at);
+    if (result==Step::Reserved && (history_->config.generation_orders ||
+        history_->config.active_slots!=default_daily_order_slots_v1)) {
+      r[46]=generation_;
+      r[47]=lanes_[e.lane]->slot;
+    }
+    e.encode(row.input);
+    return true;
+  };
+  if (!history_->rows.append(encode)) return false;
   writer_->publish(history_->rows);
   return true;
 }

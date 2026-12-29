@@ -205,8 +205,11 @@ void limits() {
   assert(copy.get(58)==value && copy.at(3).value==value);
   assert(copy.at(copy.size()-1).value.data()+4==f.view().data()+max_bytes);
   assert(copy.at(copy.size()).value.empty());
+  const auto saved=f;
+  assert(f.start("0") && f.view().empty() && f.finish());
+  assert(f.view()==packet("35=0|") && saved.view()==packet("35=D|58="+value+"|"));
   value.push_back('x');
-  assert(f.start("D") && !f.add(58,value) && !f.finish());
+  assert(f.start("D") && !f.add(58,value) && !f.finish() && f.view().empty());
   reject(packet("35=D|58="+value+"|"));
   std::string body="35=D|";
   for (unsigned i=0;i<max_fields-4;++i) body+=std::to_string(5000+i)+"=x|";

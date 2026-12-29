@@ -688,7 +688,14 @@ public:
     return Step::Isolated;
   }
   void warm_amend_writer() noexcept {
-    if (gateway_.amendments_) gateway_.amendments_->warm_writer();
+    if (!gateway_.amendments_ || gateway_.applying_) return;
+    gateway_.amendments_->warm_writer();
+    if constexpr (Protocol::vendor==Vendor::Fix) {
+      // No future reference, request or reply is read during the idle wait.
+      // Warm preallocated storage for the G frame and incoming ExecID.
+      gateway_.protocol_.warm_output();
+      gateway_.executions_.warm_status_writer();
+    }
   }
   std::optional<WorkingTerms> working(Ticket t) const override {
     auto n=gateway_.tickets_.find({t.order});
