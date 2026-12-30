@@ -49,6 +49,17 @@ func runtimeAlarms(from, to map[string]any) bool {
 	const causes = "backlog stalled writer_failed standby capacity disk protected isolated copy_lost telemetry_dropped"
 	rawCounts, hasCounts := from["alarm_events"]
 	rawDetails, hasDetails := from["alarm_details"]
+	if _, ok := from["alarm_dropped_through"]; ok {
+		if !hasDetails || !runtimeCounts(from, to, "alarm_dropped_through") {
+			return false
+		}
+		cut, _ := strconv.ParseUint(to["alarm_dropped_through"].(string), 10, 64)
+		dropped, _ := to["dropped"].(string)
+		total, err := strconv.ParseUint(dropped, 10, 64)
+		if err != nil || cut > total {
+			return false
+		}
+	}
 	if !hasCounts {
 		return !hasDetails
 	}
@@ -114,7 +125,7 @@ func decodeObservation(raw []byte) (map[string]any, error) {
 		}
 		res[k] = text
 	}
-	if !runtimeAlarms(m, res) || !runtimeCounts(m, res, "orders reports corrections fills cancel_requests venue_rejects invalid_times dropped queue_depth queue_capacity queue_peak peak_backlog peak_pending peak_active peak_planned_bytes switches failures warnings timed window") {
+	if !runtimeCounts(m, res, "orders reports corrections fills cancel_requests venue_rejects invalid_times dropped queue_depth queue_capacity queue_peak peak_backlog peak_pending peak_active peak_planned_bytes switches failures warnings timed window") || !runtimeAlarms(m, res) {
 		return nil, errObservation
 	}
 	for _, key := range strings.Fields("a_b_ns b_c_ns a_d_ns a_c_ns monitor refusals") {

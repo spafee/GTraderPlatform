@@ -48,6 +48,7 @@ interface Runtime {
     warnings: string
     alarm_events?: Record<Cause, string>
     alarm_details?: Record<Cause, AlarmDetail>
+    alarm_dropped_through?: string
     orders_per_second?: string
     monitor: Record<string, string | boolean> | null
     a_b_ns: Record<string, string> | null
@@ -88,6 +89,13 @@ const alarms = computed(() => {
     const detail = snapshot?.alarm_details?.[key]
     let status = '不可用'
     if (data.value?.stale) status = '历史快照'
+    else if (
+      key === 'telemetry_dropped' &&
+      snapshot?.dropped &&
+      snapshot.dropped !== '0' &&
+      snapshot.dropped !== snapshot.alarm_dropped_through
+    )
+      status = '新丢弃待采样'
     else if (detail) status = detail.active ? '持续中' : events === '0' ? '未触发' : '已恢复'
     const recovered = events !== '0' && !(events === '1' && detail?.active)
     return {

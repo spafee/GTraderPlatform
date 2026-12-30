@@ -132,8 +132,14 @@ func TestRuntimeAlarmDetails(t *testing.T) {
 		t.Fatal("event-only snapshot", legacy, err)
 	}
 	m["alarm_details"] = details
+	m["dropped"] = 3
+	m["alarm_dropped_through"] = 4
+	if _, err := decode(); err == nil {
+		t.Fatal("alarm cutoff past dropped count")
+	}
+	m["alarm_dropped_through"] = 0
 	result, err := decode()
-	if err != nil || result["alarm_details"] == nil {
+	if err != nil || result["alarm_details"] == nil || result["alarm_dropped_through"] != "0" {
 		t.Fatal("missing alarm measurements", err)
 	}
 	backlog := result["alarm_details"].(map[string]any)["backlog"].(map[string]any)
@@ -163,6 +169,7 @@ func TestRuntimeAlarmDetails(t *testing.T) {
 		t.Fatal("incomplete details")
 	}
 	delete(m, "alarm_details")
+	delete(m, "alarm_dropped_through")
 	delete(events, "disk")
 	if _, err := decode(); err == nil {
 		t.Fatal("incomplete counts")

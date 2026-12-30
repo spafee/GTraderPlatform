@@ -60,6 +60,21 @@ it('keeps missing, event-only, stale, active and recovered alarms distinct', asy
   await refresh(full)
   expect(cells()[0]).toEqual(['异步积压', '持续中', '8', '1', '3', '18446744073709551615 行', '暂无'])
   expect(cells()[2][1]).toBe('未触发')
+  await refresh({ ...full, dropped: '3', alarm_dropped_through: '0' })
+  expect(cells()[9][1]).toBe('新丢弃待采样')
+  expect(cells()[0][1]).toBe('持续中')
+  events.telemetry_dropped = '1'
+  details.telemetry_dropped = {
+    active: false,
+    samples: '1',
+    duration_ns: '7',
+    peak: '3',
+    last_recovery_ns: '7',
+  }
+  await refresh({ ...full, dropped: '4', alarm_dropped_through: '3' })
+  expect(cells()[9][1]).toBe('新丢弃待采样')
+  await refresh({ ...full, dropped: '3', alarm_dropped_through: '3' })
+  expect(cells()[9][1]).toBe('已恢复')
   await refresh(full, true)
   expect(cells()[0][1]).toBe('历史快照')
   expect(panel.text()).not.toContain('持续中')

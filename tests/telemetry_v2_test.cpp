@@ -178,6 +178,7 @@ void check_output(const Path& dir,Policy policy) {
   }
   const auto running=read(root/"status.json");
   contains(running,"\"state\":\"running\"");
+  contains(running,"\"alarm_dropped_through\":0");
   contains(running,"\"alarm_events\":{\"backlog\":1,\"stalled\":0");
   contains(running,"\"alarm_details\":{\"backlog\":{\"samples\":2,\"duration_ns\":3,"
                    "\"peak\":16,\"last_recovery_ns\":0,\"active\":true}");
@@ -220,6 +221,15 @@ void check_failure(const Path& dir) {
   // Existing output is never replaced. The producer can saturate the
   // bounded queue even when the writer cannot start.
   const auto c=fixture();
+  const auto startup=dir/"startup";
+  std::filesystem::create_directory(startup);
+  {
+    Metrics initial(startup,c);
+    initial.sample(Session::Monitor{},0,0,0,{});
+    require(initial.close(),"startup observation");
+  }
+  const auto early=read(startup/"telemetry/status.json");
+  require(early.find("\"alarm_")==early.npos,"fabricated alarm before first supervisor poll");
   const auto failed=dir/"failed";
   std::filesystem::create_directories(failed/"telemetry");
   std::ofstream(failed/"telemetry/status.json")<<"original";
@@ -237,7 +247,7 @@ void check_failure(const Path& dir) {
   const auto status=read(aborted/"telemetry/status.json");
   contains(status,"\"state\":\"aborted\"");
   contains(status,"\"monitor\":null");
-  require(status.find("\"alarm_details\"")==status.npos,"unsampled alarm details");
+  require(status.find("\"alarm_")==status.npos,"unsampled alarm counters");
   contains(status,"\"a_d_ns\":null");
 }
 } // namespace

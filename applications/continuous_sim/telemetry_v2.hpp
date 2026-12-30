@@ -51,6 +51,7 @@ private:
     U pending{},peak_queue{},elapsed_ns{};
     Totals totals{};
     Supervisor::Measurements alarms{};
+    U sampled_drops{};
   };
   // A snapshot is much larger than an order. Keep the 100 ms observations
   // in a bounded FIFO and order them with the events via reserved markers.
@@ -255,10 +256,12 @@ private:
        <<",\"failures\":"<<o.failures<<",\"warnings\":"<<o.warnings<<",\"refusals\":{";
     for (std::size_t i=0;i<reasons.size();++i)
       out<<(i ? "," : "")<<'"'<<reasons[i]<<"\":"<<t.rejects[i];
-    out<<"},\"alarm_events\":{";
-    for (std::size_t i=0;i<Supervisor::names.size();++i)
-      out<<(i ? "," : "")<<'"'<<Supervisor::names[i]<<"\":"<<o.alarms[i].events;
-    if (o.monitor) {
+    // A control tick may precede the first supervisor poll. The final
+    // telemetry enqueue can also drop a record after the last poll.
+    if (std::any_of(o.alarms.begin(),o.alarms.end(),[](const auto& a){return a.last!=0;})) {
+      out<<"},\"alarm_dropped_through\":"<<o.sampled_drops<<",\"alarm_events\":{";
+      for (std::size_t i=0;i<Supervisor::names.size();++i)
+        out<<(i ? "," : "")<<'"'<<Supervisor::names[i]<<"\":"<<o.alarms[i].events;
       out<<"},\"alarm_details\":{";
       for (std::size_t i=0;i<Supervisor::names.size();++i) {
         const auto& a=o.alarms[i];
@@ -396,10 +399,11 @@ public:
     send(Position{account,venue,instrument,value},generation_,day_);
   }
   void sample(const Session::Monitor& m,U switches,U failures,U warnings,
-              const Supervisor::Measurements& alarms) noexcept {
+              const Supervisor::Measurements& alarms,U sampled_drops=0) noexcept {
     auto& o=latest_;
     o.monitor=m;
     o.alarms=alarms;
+    o.sampled_drops=sampled_drops;
     o.switches=switches;
     o.failures=failures;
     o.warnings=warnings;
