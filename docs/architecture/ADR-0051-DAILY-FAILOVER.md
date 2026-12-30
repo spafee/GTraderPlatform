@@ -46,4 +46,6 @@ python3 -B tests/daily_rolling_test.py build/gtrader_continuous_sim --capacity
 
 T1 至 T7 见 [ADR 0049](ADR-0049-DAILY-CONTROLLER.md)，prior_T1 至 prior_T7 报告上一任恢复。interruption_ns 为中断至柜台首笔合法新单，分为 detect_ns、revoke_ns、evidence_ns、approval_wait_ns 和 T7_ns。注入信号时从发出信号前计时，无法观察实际死亡时刻时从检测点计时，提前收权时检测后撤权耗时为零。checkpoint_ns 为预载累计耗时，与交易或故障处理可能重叠，不能重复相加。
 
+多日轮转在行情发布者退出后，按最初的绝对计划计算计划到 A 的唤醒延迟和计划到 D 的端到端延迟。分别列 P50、P99、P99.9、最大值和严格超过 1 ms 的笔数。计划到 D 最长的一笔同时保留从零起算的全局序号和绑定、从一起算的段号、计划及实际 A/B/C/D 单调时钟纳秒值。并列取首笔。该诊断不改变交易计时与验收门槛，也不推断抖动原因。
+
 macOS 和 Ubuntu Debug、Release 验证功能。托管 Ubuntu Release 运行两项容量测试和原有验收，包括 50 万订单槽位、每秒至少 4000 笔、交易全样本 P99 10/50/100 微秒。冷恢复 5 秒、预载恢复 2 秒作为 T7 优化目标，逐次记录，不将单次测量写成 P99。实际候选版本、未通过项和合后复验分别见 #337、#396。
