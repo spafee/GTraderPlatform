@@ -21,6 +21,7 @@ public:
     Offset offset{Offset::Open};
     Risk::Initial initial{};
     CounterHistoryBudgetV1 history{};
+    std::shared_ptr<const TapTraderModeV1> trader{};
   };
 private:
   struct Inventory {
@@ -35,6 +36,7 @@ private:
     std::vector<std::unique_ptr<CounterRouteEndpointV1>> staged;
     bool pinned{};
     std::vector<Offset> offsets;
+    std::map<std::tuple<U,Text,Text>,char> tap_modes;
     std::vector<std::shared_ptr<Risk>> risks;
     std::vector<std::shared_ptr<CounterSessionIdsV1>> ids;
     explicit Segment(Config c):config(std::move(c)),adapters(config.partitions.size()) {
@@ -121,6 +123,8 @@ private:
     std::set<Key> streams;
     std::map<Key,std::size_t> groups;
     std::map<std::tuple<Vendor,Text,Text>,U> accounts;
+    std::map<std::array<Text,4>,Key> tap_contracts;
+    std::map<std::pair<U,Text>,const TapTraderModeV1*> traders;
     std::map<U,contracts::CurrencyV1> currencies;
     for (const auto& f:funds)
       if (f.group!=c.group || !currencies.emplace(f.account,f.currency).second) return false;
@@ -135,12 +139,25 @@ private:
           b.scope!=p.scope || b.reference!=p.reference ||
           !currencies.contains(s.account_id) || currencies.at(s.account_id)!=b.reference.currency ||
           !capabilities(b.vendor).supports(route.offset) || !p.strategy.lots || !n ||
+          !Risk::compatible(route.initial.close_rule,route.offset) ||
           n>SIZE_MAX/p.strategy.lots || !streams.insert({s.producer_id,s.partition_key,s.epoch}).second ||
           (p.correction_capacity && !streams.insert({p.correction_producer,s.partition_key,p.correction_epoch}).second))
         return false;
       const auto [account,fresh]=accounts.emplace(
         std::tuple{b.vendor,b.broker.view(),b.cash_account.view()},s.account_id);
       if (!fresh && account->second!=s.account_id) return false;
+      if (route.trader) {
+        if (!route.trader->matches(b)) return false;
+        const auto [it,first]=traders.emplace(std::pair{s.tenant_id,route.trader->id().view()},route.trader.get());
+        if (!first && it->second!=route.trader.get()) return false;
+      }
+      if (b.vendor==Vendor::Tap) {
+        const std::array<Text,4> native{b.cash_account.view(),b.exchange.view(),
+                                        b.product.view(),b.contract.view()};
+        const Key internal{s.account_id,s.venue_id,s.instrument_id};
+        const auto [it,first]=tap_contracts.emplace(native,internal);
+        if (!first && it->second!=internal) return false;
+      }
       if (!route.fill_budget) route.fill_budget=n*p.strategy.lots;
       const auto fills=route.fill_budget;
       if (fills<p.strategy.lots || p.correction_capacity>(SIZE_MAX-fills)/n/2 ||
@@ -232,10 +249,15 @@ private:
     const auto& p=s->config.partitions[index];
     r.binding.scope=p.scope;
     if (!s->offsets.empty()) r.offset=s->offsets[index];
-    return std::unique_ptr<ContinuousCounterV1<Protocol>>(new ContinuousCounterV1<Protocol>(
+    auto adapter=std::unique_ptr<ContinuousCounterV1<Protocol>>(new ContinuousCounterV1<Protocol>(
       owner_,std::move(r.binding),s->config.group.generation,orders(p),r.query_rows,
       r.fill_budget,p.strategy.lots,p.strategy.side,r.offset,s->risks[book_[index]],
-      orders(p)*p.correction_capacity,r.history));
+      orders(p)*p.correction_capacity,r.history,r.trader));
+    if constexpr (Protocol::vendor==Vendor::Tap) {
+      const auto& b=routes_[index].binding;
+      adapter->product_mode_=&s->tap_modes[{b.scope.account_id,b.exchange.view(),b.product.view()}];
+    }
+    return adapter;
   }
   template<class Protocol>
   ContinuousCounterV1<Protocol>* install(std::size_t index,U generation,Lease* lease) {
@@ -431,6 +453,8 @@ public:
       }
     }
     for (std::size_t i=0;i<count;++i) {
+      for (const auto& risk:segments_[i]->risks)
+        risk->ledger_->unsettled-=risk->unsettled_;
       segments_[i]->gate.bound=false;
       r.retired_[i]=std::move(segments_[i]);
     }
@@ -548,13 +572,7 @@ public:
     for (auto& inv:inventory_) {
       auto& ledger=*inv.ledger;
       const U day=s.config.partitions[inv.lanes.front()].scope.trading_day;
-      if (day==ledger.day) continue;
-      for (auto& b:ledger.book) {
-        b.yesterday+=b.today;
-        b.frozen_yesterday+=b.frozen_today;
-        b.today=b.frozen_today=0;
-      }
-      ledger.day=day;
+      if (day!=ledger.day) ledger.advance(day);
     }
     // Owner and positions have crossed the barrier. On writer failure keep
     // the successor closed, never retry the batch or restore old send rights.

@@ -347,6 +347,63 @@ void reservation_first_write() {
                 size_t(n),baseline,warmed);
 }
 
+void tap_net_inventory() {
+  const auto b=binding(Vendor::Tap);
+  const Risk::Initial initial{0,0,1,2,Rule::NetYesterdayFirst};
+  Risk r(b,initial,8,32);
+  assert(!r.frozen());
+  const auto longs=[&]{return r.position(Direction::Long);};
+  const auto shorts=[&]{return r.position(Direction::Short);};
+  RequestData buy{b.scope,Side::Buy,Offset::Net,1,4};
+  RequestData sell{b.scope,Side::Sell,Offset::Net,2,2};
+  Risk gross(b,{},8,32);
+  assert(!buy.reserve(gross));
+  for (auto offset:{Offset::Open,Offset::Close,Offset::CloseToday,Offset::CloseYesterday})
+    assert(!r.can_reserve(b.scope,Side::Buy,offset,1));
+  assert(Risk(binding(),initial,8,32).frozen());
+  assert(Risk(b,{1,0,0,2,Rule::NetYesterdayFirst},8,32).frozen());
+  Risk max(b,{0,UINT64_MAX,0,0,Rule::NetYesterdayFirst},8,32);
+  assert(!max.frozen() && !buy.reserve(max) && !max.frozen());
+  Risk high(b,{UINT64_MAX,0,0,0,Rule::NetYesterdayFirst},8,32);
+  assert(sell.reserve(high));
+  assert(high.apply(sell.report(Kind::Accepted,2)));
+  assert(high.apply(sell.report(Kind::Fill,3,2)));
+  assert(!high.can_reserve(b.scope,Side::Buy,Offset::Net,1) && !high.frozen());
+  assert(buy.reserve(r) && sell.reserve(r));
+  assert((shorts()==Risk::Buckets{1,2,1,2,2}) && longs().pending_open==1);
+  assert(r.apply(buy.report(Kind::Accepted,2)) && r.apply(sell.report(Kind::Accepted,3)));
+  auto first=buy.report(Kind::Fill,4,2);
+  assert(r.apply(first) && r.apply(first));
+  assert((shorts()==Risk::Buckets{1,0,1,0,2}) && longs().pending_open==1);
+  // The sell arrives before the rest of the buy. Reassign the outstanding
+  // buy to the newly opened shorts without creating simultaneous holdings.
+  auto opposite=sell.report(Kind::Fill,5,2);
+  assert(r.apply(opposite));
+  assert((shorts()==Risk::Buckets{3,0,2,0,0}) && longs()==Risk::Buckets{});
+  const auto second=buy.report(Kind::Fill,6,2);
+  assert(r.apply(second));
+  assert((shorts()==Risk::Buckets{1}) && longs()==Risk::Buckets{});
+  const auto bust=correction(opposite,900,0);
+  assert(r.correct(b.scope,7,2,bust) && r.correct(b.scope,7,2,bust));
+  assert((longs()==Risk::Buckets{1,0,1}) && shorts().pending_open==1);
+  assert(r.correct(b.scope,7,1,correction(first,901,0)));
+  assert((shorts()==Risk::Buckets{1,0,1,0,2}) && longs().pending_open==1);
+  auto next=b;
+  ++next.scope.trading_day;
+  ++next.scope.venue_session_id;
+  assert(r.rollover(next) && (shorts()==Risk::Buckets{0,1,0,1,2}));
+  // Old-day correction changes the opening balance, never today's turnover.
+  assert(!r.correct(next.scope,7,1,correction(second,902,4)));
+  assert(r.correct(b.scope,7,1,correction(second,902,4)));
+  assert((longs()==Risk::Buckets{0,1,0,1}) && shorts().pending_open==1);
+  RequestData fresh{next.scope,Side::Sell,Offset::Net,3,3,8};
+  assert(fresh.reserve(r) && r.apply(fresh.report(Kind::Accepted,2)));
+  assert(r.apply(fresh.report(Kind::Fill,3,2)));
+  assert((shorts()==Risk::Buckets{1,0,0,0,3}) && longs()==Risk::Buckets{});
+  assert(r.apply(fresh.report(Kind::Cancelled,4,1)) && shorts().pending_open==3);
+  assert(r.confirm(next.scope,8,3,{304,2,4,true,true}) && shorts().pending_open==2);
+}
+
 void conflicting_replay() {
   auto b=binding();
   Risk r(b,{},3,8);
@@ -364,6 +421,9 @@ void conflicting_replay() {
 int main() {
   sharing_and_finality();
   capabilities_and_identity();
+  assert(capabilities(Vendor::Tap).supports(Offset::Net));
+  for (auto v:{Vendor::Ctp,Vendor::Fix,Vendor::Cqg,Vendor::Ibkr})
+    assert(!capabilities(v).supports(Offset::Net));
   correction_and_rollover();
   crossed_day_and_exhaustion();
   correction_after_reuse();
@@ -373,5 +433,6 @@ int main() {
   interleaved_ownership();
   prefault_preserves_reservations();
   reservation_first_write();
+  tap_net_inventory();
   conflicting_replay();
 }

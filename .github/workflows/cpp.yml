@@ -330,13 +330,17 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev
+          sudo apt-get install -y libcurl4-openssl-dev qt6-base-dev
       - name: Prepare versioned offline counter data types
         run: |
           sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")
           echo "COUNTER_SDK=$sdk" >> "$GITHUB_ENV"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+            -DGTRADER_TAP_TERMINAL=ON -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+      - name: Verify the offline trader terminal and persisted preferences
+        run: |
+          cmake --build build --parallel 2 --target gtrader_tap_terminal gtrader_tap_terminal_test gtrader_tap_trader_preferences_test gtrader_tap_offline_desk_test
+          ctest --test-dir build -V --no-tests=error -R '^tap_(terminal|terminal_protocol|trader_preferences|offline_desk)$'
       - name: Build the five protocols and offline counter audits
         run: |
           cmake --build build --parallel 2 --target \

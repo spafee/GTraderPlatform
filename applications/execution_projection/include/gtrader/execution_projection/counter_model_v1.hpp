@@ -97,19 +97,21 @@ inline std::optional<Amount> money(const Binding& b,double value) {
 struct Capabilities {
   bool close{},close_today{},close_yesterday{};
   bool amend{}; // One native request. A separate, explicit grant is mandatory.
+  bool net{}; // Explicit non-designated intent, never a fallback for open or close.
   bool supports(Offset offset) const {
     switch (offset) {
       case Offset::Open: return true;
       case Offset::Close: return close;
       case Offset::CloseToday: return close_today;
       case Offset::CloseYesterday: return close_yesterday;
+      case Offset::Net: return net;
       default: return false;
     }
   }
 };
 inline Capabilities capabilities(Vendor vendor) {
   if (vendor==Vendor::Ctp) return {true,true,true,true};
-  if (vendor==Vendor::Tap) return {true,true,false,true};
+  if (vendor==Vendor::Tap) return {true,true,false,true,true};
   if (vendor==Vendor::Ibkr || vendor==Vendor::Cqg || vendor==Vendor::Fix)
     return {false,false,false,true};
   return {};

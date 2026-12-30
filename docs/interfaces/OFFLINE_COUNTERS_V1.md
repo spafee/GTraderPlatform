@@ -46,7 +46,7 @@ FIX 解码先按原报文的 BodyLength 确定正文边界，正文内严格检�
 | 行情 | TradingDay、UpdateTime、UpdateMillisec、一档买卖价量 | 合约、币种、连续交易状态、DateTimeStamp、一档买卖价量。墙上日期可与交易日不同 |
 | 委托 | 原会话、1 至 12 位递增十进制 OrderRef。撤单再校验 OrderSysID | RefString 关联，撤单使用 ServerFlag 与 OrderNo |
 | 成交 | OrderRef、OrderSysID、TradeID | 无客户引用，按 ServerFlag 与 OrderNo 定位，以 MatchNo 去重 |
-| 原生开平字段 | 开、平、平今、平昨 | 开、平、平今。拒绝显式平昨和未核准的净仓模式 |
+| 原生开平字段 | 开、平、平今、平昨 | [N、开、平、平今](TAP_TRADER_MODES_V1.md)。按品种核对，拒绝显式平昨和未核准的净仓规则 |
 | 持仓 | 多空、今仓、期初昨仓、冻结量分列 | 按 PositionNo 分明细，保留历史仓标志。缺失冻结量与期初数量保持不可用 |
 | 资金 | 余额、可用、保证金、冻结保证金、冻结资金、冻结手续费、手续费 | 另保留独立权益和总冻结。缺少独立冻结资金字段时保持不可用 |
 

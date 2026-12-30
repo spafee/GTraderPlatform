@@ -144,6 +144,7 @@ private:
                x.partition_key,x.epoch,x.trading_day,x.book_id,x.feed_id,x.feed_partition,x.feed_epoch);
       } else if constexpr (std::is_same_v<T,Risk::Initial>) {
         fields(x.long_today,x.long_yesterday,x.short_today,x.short_yesterday,x.close_rule);
+        require(U(x.close_rule)<=U(Risk::CloseRule::NetYesterdayFirst));
       } else if constexpr (std::is_same_v<T,Risk::Buckets>) {
         fields(x.today,x.yesterday,x.frozen_today,x.frozen_yesterday,x.pending_open);
       } else if constexpr (std::is_same_v<T,Risk::Finality>) {
@@ -157,6 +158,9 @@ private:
         fields(x.quantity,x.notional,x.filled);
       } else if constexpr (std::is_same_v<T,Domain::Contract>) {
         fields(x.initial,x.longs,x.shorts,x.buys,x.sells);
+        // Gross contracts retain their existing byte layout.
+        if (x.initial.close_rule==Risk::CloseRule::NetYesterdayFirst)
+          fields(x.day_buys,x.day_sells,x.pending_buys,x.pending_sells);
       } else if constexpr (std::is_same_v<T,Domain::Stream>) {
         fields(x.scope,x.vendor,x.producer,x.epoch,x.reports,x.last_event,x.changes,x.connection,x.disconnected);
       } else if constexpr (std::is_same_v<T,Domain::OrderNotices>) {
@@ -191,7 +195,32 @@ private:
              s.events,s.actions,s.execution_routes,s.change_events,s.corrections,s.references,
              s.trades,s.reports,s.unresolved,s.unresolved_accounts,s.sources,s.native,
              s.retired_through,s.consumer);
-      if constexpr (Read) require(pos==bytes.size());
+      // Unfinalized includes full executions until Final or retirement.
+      // Derive the count on load. Only active conversions need extra bytes.
+      if constexpr (Read) {
+        for (const auto& [k,o]:s.orders) {
+          if (o.withdrawn || o.proof.late_window_closed) continue;
+          const auto& route=s.routes.at({k[0],o.route});
+          ++s.contracts.at(Domain::instrument(route.scope)).unfinalized;
+        }
+        while (pos<bytes.size()) {
+          pin(0x54415031); // TAP1
+          Domain::Key k{};
+          fields(k);
+          const auto& o=s.orders.at(k);
+          const auto& route=s.routes.at({k[0],o.route});
+          auto& c=s.contracts.at(Domain::instrument(route.scope));
+          require(k[1] && route.vendor==Vendor::Tap && !o.withdrawn &&
+                  !o.proof.late_window_closed && !c.conversion[1]);
+          c.conversion=k;
+        }
+      } else {
+        for (const auto& [instrument,c]:s.contracts) {
+          if (!c.conversion[1]) continue;
+          pin(0x54415031);
+          fields(c.conversion);
+        }
+      }
     }
   };
   // Produce an optional compact recovery artifact from the original bytes.

@@ -24,7 +24,9 @@ struct CounterCodecV1 {
         e.origin>=CounterOriginV1::Owner && e.origin<=CounterOriginV1::Query &&
         U(e.vendor)<=U(Vendor::Fix) && U(e.offset)<=U(Offset::Net) &&
         (e.side==Side{} || e.side==Side::Buy || e.side==Side::Sell) &&
-        U(e.initial.close_rule)<=U(Risk::CloseRule::TodayFirst) &&
+        (U(e.initial.close_rule)<=U(Risk::CloseRule::TodayFirst) ||
+         (e.initial.close_rule==Risk::CloseRule::NetYesterdayFirst &&
+          e.action==CounterActionV1::Bind && e.vendor==Vendor::Tap)) &&
         (e.action!=CounterActionV1::OrderNotice || e.state<=U(State::CancelPending)) &&
         (e.action!=CounterActionV1::QueryEvidence || e.state<=U(Query::Trade)) &&
         (e.action!=CounterActionV1::Failure || e.state==U(MemoryRouteKindV1::Submit) ||
@@ -109,7 +111,7 @@ struct CounterCodecV1 {
     take(e.revision,e.predecessor,e.correction,e.producer,e.epoch,e.day,e.opening,e.margin,e.fee,
          i.long_today,i.long_yesterday,i.short_today,i.short_yesterday);
     const auto rule=get();
-    if (rule>U(Risk::CloseRule::TodayFirst)) return false;
+    if (rule>U(Risk::CloseRule::NetYesterdayFirst)) return false;
     i.close_rule=Risk::CloseRule(rule);
     auto& f=e.finality;
     take(f.last_event,f.filled,f.cut);

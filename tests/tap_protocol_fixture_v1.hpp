@@ -155,6 +155,7 @@ struct TapFixture {
            x.OrderSide==ITapTrade::TAPI_SIDE_BUY && x.HedgeFlag==ITapTrade::TAPI_HEDGEFLAG_T &&
            x.AddOneIsValid==ITapTrade::APIYNFLAG_NO && offline::read(x.RefString)=="000001");
     switch (offset) {
+      case Offset::Net: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_NONE); break;
       case Offset::Open: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_OPEN); break;
       case Offset::Close: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_COVER); break;
       case Offset::CloseToday: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_COVER_TODAY); break;
@@ -320,7 +321,24 @@ struct TapFixture {
     assert(!p.decode(b,i));
     i=instrument();
     i.commodity.OpenCloseMode=ITapTrade::TAPI_CLOSE_MODE_NONE;
-    assert(!p.decode(b,i));
+    const auto net=p.decode(b,i);
+    assert(net && net->native_close_mode=='N' && Protocol::supports(*net,Offset::Net));
+    for (auto explicit_side:{Offset::Open,Offset::Close,Offset::CloseToday,
+                            Offset::CloseYesterday,Offset::Unknown})
+      assert(!Protocol::supports(*net,explicit_side));
+    assert(!Protocol::supports(*ordinary,Offset::Net));
+    for (char bad:{'U','?',char(0)}) {
+      i.commodity.OpenCloseMode=bad;
+      assert(!p.decode(b,i));
+    }
+    auto n=order("ref"," 001",State::Working,0);
+    auto fnet=trade("ref"," 001","0001",1);
+    n.PositionEffect=fnet.PositionEffect=ITapTrade::TAPI_PositionEffect_NONE;
+    auto decoded=p.decode(b,n);
+    auto match=p.decode(b,fnet);
+    assert(decoded && decoded->offset==Offset::Net && match && match->offset==Offset::Net);
+    n.PositionEffect=fnet.PositionEffect='?';
+    assert(!p.decode(b,n) && !p.decode(b,fnet));
     assert(p.request(b,Query::Order));
     const auto q=std::get<ITapTrade::TapAPIOrderQryReq>(p.query_request);
     assert(q.OrderQryType==ITapTrade::TAPI_ORDER_QRY_TYPE_ALL &&

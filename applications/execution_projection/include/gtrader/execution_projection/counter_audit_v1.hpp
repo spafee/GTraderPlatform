@@ -198,9 +198,18 @@ public:
       const auto offsets=cursor.segment->offsets;
       const auto offset=offsets.empty()?approved.offset:offsets[e.route];
       if (p.scope!=s || p.reference!=approved.binding.reference || approved.binding.vendor!=e.vendor ||
-          f.currency!=p.reference.currency || (e.action==Action::Reserve &&
-          (offset!=e.offset || p.strategy.lots!=e.lots || p.strategy.side!=e.side)))
-        return fail("binding");
+          f.currency!=p.reference.currency) return fail("binding");
+      if (e.action==Action::Reserve) {
+        if (p.strategy.lots!=e.lots || p.strategy.side!=e.side) return fail("binding");
+        // Replay independently checks the requested and native effects
+        // against the pre-reservation book. Never consult today's preference.
+        if (approved.trader) {
+          if (!approved.trader->matches(approved.binding) || approved.trader->id()!=e.reference ||
+              !CounterPositionRiskV1::compatible(approved.initial.close_rule,offset) ||
+              (e.state==U(TapTraderModeV1::Mode::FollowProduct) && offset!=e.offset))
+            return fail("trader");
+        } else if (e.reference || offset!=e.offset) return fail("binding");
+      }
       if (e.action==Action::Receipt || e.action==Action::Retire) {
         if (retiring>=retirements.size()) return fail("missing_retirement");
         const auto& proof=retirements[retiring];
