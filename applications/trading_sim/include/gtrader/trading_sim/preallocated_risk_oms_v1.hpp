@@ -13,6 +13,8 @@
 #include <thread>
 #include <vector>
 
+namespace gtrader::client::v1 { class OfflineTraderImpl; }
+
 namespace gtrader::execution_projection {
 class InMemoryExecutionV1;
 class MemoryBusinessGroupV1;
@@ -139,6 +141,7 @@ class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
   friend class execution_projection::InMemoryExecutionV1;
   friend class execution_projection::MemoryBusinessGroupV1;
+  friend class gtrader::client::v1::OfflineTraderImpl;
   // The group owns the sole dispatch flag and has verified no delivery.
   bool withdraw_unsent(std::uint64_t tenant,std::uint64_t reservation,std::uint64_t lots) noexcept;
   // Only the grouped owner has the complete ordered event/revision index.

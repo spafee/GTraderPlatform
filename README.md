@@ -16,6 +16,8 @@
 
 **任务入口**　[当前架构、优先级与交付条件](docs/architecture/CURRENT.md) · [GitHub 架构交接 #337](https://github.com/spafee/GTraderPlatform/issues/337) · [协作约定](AGENTS.md)
 
+**交易客户端**　[Trading API v1 接入说明与离线示例](applications/trading_api/README.md)
+
 Global Trading Platform · 全球统一交易平台
 
 > 项目阶段：架构与原型集成阶段。此仓库尚不代表已具备真实交易或生产部署能力。

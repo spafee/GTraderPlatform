@@ -207,17 +207,36 @@ struct Feed {
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<total[i];
     std::cout<<'\n';
   }
-  void report() {
+  void report(const Scenario& s) {
     const auto p99=[](auto& values) {
       std::ranges::sort(values);
       return values.at(values.size()*99/100);
     };
     {
-      std::vector<U> wakeup(rows.size());
-      for (U i=0;i<rows.size();++i) wakeup[i]=rows[i].a-start_ns-i*step_ns;
-      std::cout<<" wakeup_p99_ns="<<p99(wakeup)<<" wakeup_p999_ns="<<wakeup[wakeup.size()*999/1000]
-               <<" wakeup_p9999_ns="<<wakeup[wakeup.size()*9999/10000]
-               <<" wakeup_max_ns="<<wakeup.back();
+      // All samples passed the schedule and A/B/C/D order checks above.
+      // Reuse the wakeup scratch and join the maximum before sorting.
+      const U n=rows.size();
+      std::vector<U> values(n);
+      const auto due=[&](U i){ return start_ns+i*step_ns; };
+      const auto over_ms=[&] {
+        return values.end()-std::upper_bound(values.begin(),values.end(),1000000ULL);
+      };
+      for (U i=0;i<n;++i) values[i]=rows[i].a-due(i);
+      std::cout<<" wakeup_p99_ns="<<p99(values)<<" wakeup_p999_ns="<<values[n*999/1000]
+               <<" wakeup_p9999_ns="<<values[n*9999/10000]<<" wakeup_max_ns="<<values.back()
+               <<" wakeup_p50_ns="<<values[n/2]<<" wakeup_over_1ms="<<over_ms();
+      U peak_index=0;
+      for (U i=0;i<n;++i) {
+        values[i]=rows[i].d-due(i);
+        if (values[i]>values[peak_index]) peak_index=i;
+      }
+      const auto& x=rows[peak_index];
+      std::cout<<" plan_d_p99_ns="<<p99(values)<<" plan_d_p50_ns="<<values[n/2]
+               <<" plan_d_p999_ns="<<values[n*999/1000]<<" plan_d_max_ns="<<values.back()
+               <<" plan_d_over_1ms="<<over_ms()<<" plan_d_index="<<peak_index
+               <<" plan_d_term="<<1+peak_index/s.count()<<" plan_d_binding="<<peak_index%s.routes()
+               <<" plan_d_due_ns="<<due(peak_index)<<" plan_d_a_ns="<<x.a
+               <<" plan_d_b_ns="<<x.b<<" plan_d_c_ns="<<x.c<<" plan_d_d_ns="<<x.d;
     }
     std::cout<<" orders="<<completed<<" peak="<<peak<<" refused="<<refused
              <<" backlog_peak="<<backlog<<" max_queue_ns="<<lag
@@ -830,7 +849,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
            <<" cleanups="<<cleaned<<" cleanup_max_ns="<<cleanup_max
            <<" recovery_ns="<<recovery<<" peak_rss_bytes="<<rss<<" files_bytes="<<bytes
            <<" standby_switches="<<switches<<" archive_backlog_peak="<<archive_backlog<<" recovered=1 frozen=0";
-  feed.report();
+  feed.report(s);
   std::cout<<std::endl;
 }
 } // namespace rolling

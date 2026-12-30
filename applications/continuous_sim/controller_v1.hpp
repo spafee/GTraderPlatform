@@ -343,7 +343,8 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   SettlementWorker settlement(dir,s,storage,first,marks);
   U retired=0,rotation_wait=0,retire_ns=0;
   auto sample=[&] {
-    metrics.sample(session->monitor(0,1).value(),watch.switches(),watch.failures(),watch.warnings(),watch.events());
+    metrics.sample(session->monitor(0,1).value(),watch.switches(),watch.failures(),
+                   watch.warnings(),watch.measurements(),watch.sampled_drops());
   };
   auto accounts=[&] {
     for (U a=0;a<s.accounts;++a) {

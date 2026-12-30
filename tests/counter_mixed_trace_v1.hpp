@@ -5,6 +5,44 @@ struct MixedTrace:ThreadTrace {
   U frame{},reserved{};
 };
 
+// Join by steady-clock intervals after the writer stops. A native row
+// ordinal also counts reports and settlement, so it cannot index orders.
+void native_timeline(std::span<const Sample> samples,const gtrader::test::CounterArchiveIoV1& io,
+                     const gtrader::test::CounterArchiveIoV1::QueuePeak& q) {
+  const auto print=[&](U i) {
+    const auto& m=samples[i];
+    std::cout<<" index="<<i<<" route="<<i%route_count<<" order="<<m.order
+             <<" a_ns="<<m.a<<" b_ns="<<m.b<<" c_ns="<<m.c<<" d_ns="<<m.d
+             <<" bc_ns="<<m.c-m.b<<" ad_ns="<<m.d-m.a;
+  };
+  for (const auto* t:{&io.write,&io.sync}) {
+    U count=0,top=0;
+    for (U i=0;i<samples.size();++i) {
+      const auto& m=samples[i];
+      if (!t->overlaps(m.b,m.c)) continue;
+      if (!count || m.c-m.b>samples[top].c-samples[top].b) top=i;
+      ++count;
+    }
+    std::cout<<"native_window="<<(t==&io.write?"write":"sync")<<" through="<<t->end
+             <<" start_ns="<<t->start_ns<<" end_ns="<<t->end_ns<<" overlaps="<<count;
+    if (count) print(top);
+    std::cout<<'\n';
+  }
+  std::cout<<"native_window=queue queued="<<q.queued;
+  if (q.queued) {
+    print(q.index);
+    std::cout<<" cut="<<q.cut<<" confirmed="<<q.confirmed<<" covered="<<q.covered;
+    if (q.covered) {
+      const U b=samples[q.covered].b;
+      const U delta=b-samples[q.index].b;
+      require(delta>0,"native coverage sample clock");
+      std::cout<<" through="<<q.through<<" cover_b_ns="<<b
+               <<" rows_per_s="<<(q.through-q.confirmed)*1000000000/delta;
+    }
+  }
+  std::cout<<std::endl;
+}
+
 void mixed_tail(std::span<const Sample> samples,U route,U per_segment,
                 std::span<const unsigned char> warm,std::span<const MixedTrace> traces) {
   const U n=samples.size()/route_count;

@@ -54,6 +54,11 @@ stability check, or require an expected device/inode/file-size tuple. This
 evidence does not replace domain-specific checkpoint formats, writer
 serialization, directory synchronization or recovery policy.
 
+For cuts of at least 64 KiB the verifier requests one temporary 64 KiB heap
+buffer per active scan. Smaller cuts and allocation failures use the existing
+8 KiB stack buffer. No bytes persist between scans. Each call rereads the
+entire requested range and computes the same IEEE CRC-32 in file order.
+
 ## Build and install
 
 Use CMake 3.20 or later and a compiler with C++20 support. From this directory,

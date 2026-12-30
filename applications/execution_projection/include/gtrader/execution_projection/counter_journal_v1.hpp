@@ -87,15 +87,20 @@ struct CounterCodecV1 {
     e.offset=Offset(offset);
     for (auto* id:{&e.reference,&e.system,&e.execution}) {
       const auto length=get();
-      std::array<char,80> bytes{};
+      std::array<char,80> bytes;
       if (length>bytes.size()) return false;
-      for (std::size_t i=0;i<bytes.size();++i) {
+      // Validate the unused low bytes of the last big-endian word and
+      // all subsequent padding words without unpacking the full 80 bytes.
+      const auto tail=length%8;
+      if (tail && (at[length/8]<<(8*tail))) return false;
+      for (auto i=(length+7)/8;i<10;++i) if (at[i]) return false;
+      for (std::size_t i=0;i<length;++i) {
         auto byte=static_cast<unsigned char>(at[i/8]>>(56-8*(i%8)));
-        if ((i<length)!=(byte!=0)) return false;
         bytes[i]=std::bit_cast<char>(byte);
       }
       at+=10;
       *id=Id(Text(bytes.data(),length));
+      if (id->view().size()!=length) return false; // Id rejected an embedded NUL.
     }
     const auto server=get();
     if (server>255) return false;

@@ -1,6 +1,7 @@
 #include "memory_business_internal.hpp"
 #include "counter_cash_v1.hpp"
 #include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <numeric>
 #include <gtrader/gateway_sim/simulated_fill_v1.hpp>
@@ -64,6 +65,9 @@ Group::CounterComparison Group::compare_counter_image(
     auto& ordinal=next[route];
     if (ordinal==facts.size() || facts[ordinal]!=expected) {
       result.first_conflict=writer_->pins.size()+i+1;
+      const auto& plan=expected.plan;
+      result.first={{},0,result.first_conflict,plan.account_id,plan.venue_id,
+                    plan.instrument_id,plan.order_id,"receiver.fact"};
       return result;
     }
     auto& total=totals[route];
@@ -101,6 +105,8 @@ Group::CounterComparison Group::compare_counter_image(
     if (next[r]!=cut.facts || totals[r].orders!=cut.orders ||
         totals[r].position!=cut.position || totals[r].reserved!=cut.reserved) {
       result.first_conflict=writer_->pins.size()+history_->rows.size()+1;
+      // This is an end-state comparison, not an extra event in the archive.
+      result.first={{},0,0,cut.scope.account_id,cut.scope.venue_id,cut.scope.instrument_id,0,"receiver.cut"};
       return result;
     }
   }
@@ -380,47 +386,122 @@ Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const tr
       origin.file.length!=origin.file.file_size || origin.file.length!=d.archive.file.length ||
       origin.file.crc32!=d.archive.file.crc32 ||
       origin.cut.attempted!=d.observation->archive_ordinal ||
-      proof.generation!=d.observation->generation || proof.trading_day!=d.observation->trading_day ||
-      proof.accounts.size()!=owner.accounts_.size() ||
-      proof.positions.size()!=owner.instruments_.size() ||
-      proof.orders.size()>owner.lanes_.size()) return {};
+      proof.generation!=d.observation->generation || proof.trading_day!=d.observation->trading_day)
+    return {};
+  // Attach the cut only after it agrees with the independently replayed
+  // image. Values are formatted on the cold mismatch path only.
+  const auto fail=[&](std::string_view field,Word account=0,Word venue=0,Word instrument=0,Word order=0) {
+    CounterComparison out{};
+    out.first={origin.cut,proof.trading_day,0,account,venue,instrument,order,field};
+    return out;
+  };
+  const auto unequal=[&](std::string_view field,auto evidence,auto replay,Word account,
+                         Word venue=0,Word instrument=0,Word order=0) {
+    auto out=fail(field,account,venue,instrument,order);
+    out.first.evidence=std::to_string(evidence);
+    out.first.replay=std::to_string(replay);
+    return out;
+  };
+  if (proof.accounts.size()!=owner.accounts_.size()) return fail("funds.coverage");
+  if (proof.positions.size()!=owner.instruments_.size()) return fail("position.coverage");
+  if (proof.orders.size()>owner.lanes_.size()) return fail("order.coverage");
   std::vector<const AccountCut*> accounts(proof.accounts.size());
   for (const auto& account:proof.accounts) {
     const auto& terms=account.terms;
     const auto index=owner.accounts_.find({terms.account});
     if (!index || accounts[*index] || terms.group!=origin.cut.scope || !terms.currency.valid())
-      return {};
+      return fail("funds.identity");
     accounts[*index]=&account;
-    if (projected_cash(terms,origin.cut.attempted,d.filled[*index],owner.reserved_[*index])
-        !=account.cash) return {};
+  }
+  // Reject an ambiguous account or a wrong currency anywhere in the cut
+  // before comparing amounts, even on an earlier account.
+  for (const auto& route:owner.history_->config.partitions) {
+    const auto id=route.scope.account_id;
+    const auto index=owner.accounts_.find({id});
+    if (!index || !accounts[*index]) return fail("funds.identity");
+    if (route.reference.currency!=accounts[*index]->terms.currency) return fail("funds.currency",id);
+  }
+  for (const auto& account:proof.accounts) {
+    const auto& terms=account.terms;
+    const auto index=owner.accounts_.find({terms.account});
+    if (!index) return fail("funds.identity");
+    const auto cash=projected_cash(terms,origin.cut.attempted,d.filled[*index],owner.reserved_[*index]);
+    if (!cash) return fail("funds.unavailable",terms.account);
+    if (*cash!=account.cash) {
+      for (const auto& [key,member]:std::initializer_list<std::pair<std::string_view,Word Cash::*>>{
+          {"funds.cut",&Cash::archive_ordinal},{"funds.filled",&Cash::filled_lots},
+          {"funds.working",&Cash::working_lots},{"funds.balance",&Cash::balance},
+          {"funds.available",&Cash::available},{"funds.used_margin",&Cash::used_margin},
+          {"funds.frozen_margin",&Cash::frozen_margin},{"funds.fee",&Cash::commission},
+          {"funds.frozen_fees",&Cash::frozen_commission}})
+        if (account.cash.*member!=(*cash).*member)
+          return unequal(key,account.cash.*member,(*cash).*member,terms.account);
+      return fail("funds.cash",terms.account);
+    }
   }
   for (const auto& route:owner.history_->config.partitions) {
-    const auto index=owner.accounts_.find({route.scope.account_id});
-    if (!index || !accounts[*index] ||
-        route.reference.currency!=accounts[*index]->terms.currency ||
-        owner.reserved_[*index]>route.limit ||
-        accounts[*index]->available_lots!=route.limit-owner.reserved_[*index]) return {};
+    const auto id=route.scope.account_id;
+    const auto index=owner.accounts_.find({id});
+    if (!index || !accounts[*index] || owner.reserved_[*index]>route.limit) return fail("risk.scope",id);
+    const auto available=route.limit-owner.reserved_[*index];
+    if (accounts[*index]->available_lots!=available)
+      return unequal("risk.available_lots",accounts[*index]->available_lots,available,id);
   }
   std::vector<bool> instruments(proof.positions.size()),orders(owner.lanes_.size());
   for (const auto& position:proof.positions) {
     const auto index=owner.instruments_.find({position.account,position.venue,position.instrument});
-    if (!index || instruments[*index] || owner.positions_[*index]!=position.lots) return {};
+    if (!index || instruments[*index]) return fail("position.identity");
+    if (owner.positions_[*index]!=position.lots)
+      return unequal("position.lots",position.lots,owner.positions_[*index],
+                     position.account,position.venue,position.instrument);
     instruments[*index]=true;
   }
   Word issued=0;
   for (Word root=0;root<owner.strategies_;++root) issued+=owner.lanes_[root]->opened;
-  if (proof.orders.size()!=issued) return {};
+  if (proof.orders.size()!=issued) return fail("order.coverage");
   for (const auto& item:proof.orders) {
     const auto lane=owner.find_order(item.order);
-    if (!lane || orders[*lane]) return {};
+    if (!lane || orders[*lane]) return fail("order.identity");
     const auto& partition=*owner.lanes_[*lane];
     const auto& scope=partition.cfg.scope;
     if (scope.account_id!=item.account || scope.venue_id!=item.venue ||
-        scope.instrument_id!=item.instrument || partition.reservation!=item.reservation ||
-        partition.plan.intent_id!=item.intent || owner.balance(*lane)!=item.balance) return {};
+        scope.instrument_id!=item.instrument)
+      return fail("order.scope",scope.account_id,scope.venue_id,scope.instrument_id,item.order);
+    const auto mismatch=[&](std::string_view field,auto left,auto right) {
+      return unequal(field,left,right,item.account,item.venue,item.instrument,item.order);
+    };
+    if (partition.reservation!=item.reservation)
+      return mismatch("order.reservation",item.reservation,partition.reservation);
+    if (partition.plan.intent_id!=item.intent)
+      return mismatch("order.intent",item.intent,partition.plan.intent_id);
+    const auto balance=owner.balance(*lane);
+    if (!balance) return fail("order.unavailable",item.account,item.venue,item.instrument,item.order);
+    if (*balance!=item.balance) {
+      const auto& a=item.balance;
+      const auto& b=*balance;
+      if (a.internal!=b.internal) return mismatch("order.internal",a.internal,b.internal);
+      if (a.external!=b.external) return mismatch("order.external",a.external,b.external);
+      if (a.reserved!=b.reserved) return mismatch("order.reserved",a.reserved,b.reserved);
+      if (a.notional_ticks!=b.notional_ticks) return mismatch("order.notional_ticks",a.notional_ticks,b.notional_ticks);
+      if (a.cancel_id!=b.cancel_id) return mismatch("order.cancel_id",a.cancel_id,b.cancel_id);
+      if (a.position!=b.position) return mismatch("order.position",a.position,b.position);
+      if (a.sent!=b.sent) return mismatch("order.sent",a.sent,b.sent);
+      if (a.accepted!=b.accepted) return mismatch("order.accepted",a.accepted,b.accepted);
+      if (a.cancelled!=b.cancelled) return mismatch("order.cancelled",a.cancelled,b.cancelled);
+      if (a.rejected!=b.rejected) return mismatch("order.rejected",a.rejected,b.rejected);
+      if (a.revoked!=b.revoked) return mismatch("order.revoked",a.revoked,b.revoked);
+      if (a.withdrawn!=b.withdrawn) return mismatch("order.withdrawn",a.withdrawn,b.withdrawn);
+      return fail("order.balance",item.account,item.venue,item.instrument,item.order);
+    }
     orders[*lane]=true;
   }
-  return owner.compare_counter_image(proof.receivers);
+  auto result=owner.compare_counter_image(proof.receivers);
+  if (!result.complete) {
+    if (!result.first) return fail("receiver.unverified");
+    result.first.source=origin.cut;
+    result.first.day=proof.trading_day;
+  }
+  return result;
 } catch (const std::bad_alloc&) { return {}; }
 
 std::vector<FencedCounterV1::Channel> Group::reauthorize(

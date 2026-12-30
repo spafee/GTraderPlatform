@@ -1,6 +1,7 @@
 """Exercise the offline reader against an independently generated, stopped run."""
 from collections import Counter
 import json
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -91,7 +92,7 @@ def exercise(reader, simulator, scenario, root):
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         if rejected:
             assert result.returncode != 0 and rows and not any(r["kind"] == "end" for r in rows)
-            return
+            return result.stderr
         assert result.returncode == 0, result.stderr
         end = rows.pop()
         assert end["kind"] == "end" and all(r["kind"] != "end" for r in rows)
@@ -122,12 +123,70 @@ def exercise(reader, simulator, scenario, root):
     assert bad.returncode != 0 and not bad.stdout
     original = paired()
     verify(*original)
+    # A valid independent control envelope can still contain a conflicting
+    # economic observation. Only the opt-in diagnostic goes to stderr.
+    def difference(*args, rejected=False):
+        before = inventory(root)
+        proc = subprocess.run([reader, run, scenario, *args, "--difference"],
+                              capture_output=True, text=True, timeout=10)
+        assert inventory(root) == before
+        assert (proc.returncode != 0) == rejected, proc.stderr
+        out = [json.loads(line) for line in proc.stdout.splitlines()]
+        assert out and (out[-1]["kind"] != "end") == rejected
+        lines = [json.loads(line) for line in proc.stderr.splitlines() if line.startswith("{")]
+        assert len(lines) == 1, proc.stderr
+        return lines[0], out
+
+    proof = root / "run.control/4.proof"
+    raw = proof.read_bytes()
+    layout = struct.Struct("=" + str(len(raw) // 8) + "Q")
+    words = list(layout.unpack(raw))
+    assert words[21:23] == [2, 4]
+    account = 25
+    position = account + 14 * words[21]
+    order = position + 4 * words[22]
+    # Re-encode each modified business observation with the fixture's stamp.
+    def change(*indices):
+        values = words.copy()
+        for i in indices:
+            values[i] += 1
+        stamp = 14695981039346656037
+        for value in values[:-1]:
+            stamp = ((stamp ^ value) * 1099511628211) % 2**64
+        values[-1] = stamp
+        proof.write_bytes(layout.pack(*values))
+
+    for index, field, key in ((account + 8, "funds.available", account),
+                              (account + 13, "risk.available_lots", account),
+                              (position + 3, "position.lots", position),
+                              (order + 8, "order.reserved", order)):
+        change(index)
+        diff, _ = difference("--extended", rejected=True)
+        assert diff["kind"] == "replay_difference" and diff["field"] == field, diff
+        assert diff["account"] == str(words[key]) and diff["term"] == "4"
+        assert diff["generation"] == str(words[3]) and diff["day"] == str(words[5])
+        assert diff["cut"] == str(words[14]) and "ordinal" not in diff
+        assert diff["evidence"] == str(words[index] + 1) and diff["replay"] == str(words[index])
+        if key != account:
+            assert diff["venue"] == str(words[key + 1]) and diff["instrument"] == str(words[key + 2])
+        if key == order:
+            assert diff["order"] == str(words[key + 3])
+        inspect(rejected=True)
+    change(account + 8, position + 3, order + 8)
+    assert difference(rejected=True)[0]["field"] == "funds.available"
+    proof.write_bytes(raw)
+    assert paired() == original
+
     # Rotating telemetry is not an authoritative execution history.
     (run / "telemetry").rename(root / "telemetry")
     assert paired() == original
 
     def check_frozen(state):
         rows, end = paired()
+        diff, observed = difference("--extended")
+        assert observed == rows + [end]
+        assert diff["field"] == "settlement." + state and diff["term"] == "4"
+        assert "account" not in diff and "order" not in diff
         assert (end["confirmed"], end["frozen"], end["unsettled_lots"]) == ("3", "1", "160")
         assert end["frozen_lots"] == "0"  # No live working lots in this fixture.
         assert end["unknown" if state == "unknown" else "conflicts"] == "1"
@@ -153,6 +212,8 @@ def exercise(reader, simulator, scenario, root):
     tail.write_bytes(tail.read_bytes()[:-1])
     inspect(rejected=True)
     inspect("--extended", rejected=True)
+    # A truncated owner cannot establish a cut for economic attribution.
+    assert "replay_difference" not in inspect("--difference", rejected=True)
 
 
 if __name__ == "__main__":

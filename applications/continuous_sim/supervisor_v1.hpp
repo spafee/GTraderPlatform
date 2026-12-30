@@ -28,6 +28,7 @@ public:
       "backlog","stalled","writer_failed","standby","capacity","disk",
       "protected","isolated","copy_lost","telemetry_dropped"};
   using Measurement=runtime::ServiceAlarmV1;
+  using Measurements=std::array<Measurement,names.size()>;
   using Counts=std::array<U,names.size()>;
   struct Policy {
     U sample_ms=10,silence_ms=5000,stall_ms=200,retries=2,min_disk=64ULL<<20;
@@ -48,7 +49,7 @@ private:
   std::mutex mutex_;
   Tickets tickets_;
   U switches_{},failures_{},warnings_{},drops_{},previous_drops_{};
-  std::array<Measurement,names.size()> reasons_{};
+  Measurements reasons_{};
   static U now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -249,12 +250,14 @@ private:
 public:
   bool blocked() const { return blocked_->load(); }
   const Measurement& reason(Cause c) const { return reasons_.at(std::size_t(c)); }
+  const Measurements& measurements() const noexcept { return reasons_; }
   Counts events() const {
     Counts result{};
     for (std::size_t i=0;i<result.size();++i) result[i]=reasons_[i].events;
     return result;
   }
   void telemetry_drops(U total) { drops_=total; }
+  U sampled_drops() const noexcept { return previous_drops_; }
   U switches() const { return switches_; }
   U failures() const { return failures_; }
   U warnings() const { return warnings_; }
