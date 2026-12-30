@@ -111,6 +111,7 @@
         "state": {"enum": ["running", "closed", "aborted"]},
         "elapsed_ns": {"$ref": "#/$defs/unsigned"},
         "orders_per_second": {"type": ["number", "null"], "minimum": 0},
+        "alarm_dropped_through": {"$ref": "#/$defs/count"},
         "alarm_events": {
           "$ref": "#/$defs/alarmCauses",
           "additionalProperties": {"$ref": "#/$defs/count"}
@@ -153,7 +154,7 @@
       "patternProperties": {
         "^(orders|reports|corrections|fills|cancel_requests|venue_rejects|invalid_times|dropped|queue_depth|queue_capacity|queue_peak|peak_backlog|peak_pending|peak_active|peak_planned_bytes|switches|failures|warnings|timed|window)$": {"$ref": "#/$defs/count"}
       },
-      "dependentRequired": {"alarm_details": ["alarm_events"]},
+      "dependentRequired": {"alarm_details": ["alarm_events"], "alarm_dropped_through": ["alarm_details"]},
       "required": ["state", "orders", "elapsed_ns", "orders_per_second", "corrections", "reports", "fills",
         "cancel_requests", "venue_rejects", "invalid_times", "dropped", "queue_depth", "queue_capacity", "queue_peak",
         "peak_backlog", "peak_pending", "peak_active", "peak_planned_bytes", "switches", "failures", "warnings",

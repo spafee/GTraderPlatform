@@ -257,6 +257,7 @@ public:
     return result;
   }
   void telemetry_drops(U total) { drops_=total; }
+  U sampled_drops() const noexcept { return previous_drops_; }
   U switches() const { return switches_; }
   U failures() const { return failures_; }
   U warnings() const { return warnings_; }
