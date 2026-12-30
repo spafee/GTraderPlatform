@@ -265,6 +265,79 @@ struct TapFixture {
     ++wrong.scope.account_id;
     assert(!p.update(next,wrong,12,position()));
   }
+  static Protocol::Login simulator_login(const Binding& b,const Protocol::NativeInstrument& inst) {
+    auto l=login();
+    set(l.trader.LastSettleTime,"2024-11-27 17:00:00");
+    set(l.market.UserNo,"quote-only");
+    std::memset(l.market.TradeDate,0,sizeof l.market.TradeDate);
+    l.quote_authority={Id("sim-status"),5};
+    auto& s=l.simulator.emplace();
+    s.binding=b;
+    s.connection=11;
+    s.market_user=Id("quote-only");
+    s.calendar_request=61;
+    s.calendar_reply=61;
+    s.calendar_error=0;
+    set(s.calendar.CurrTradeDate,"2024-11-28");
+    set(s.calendar.LastSettlementDate,"2024-11-27");
+    s.instrument=inst;
+    return l;
+  }
+  static void simulator_fields() {
+    const auto b=binding();
+    auto l=simulator_login(b,instrument());
+    auto d=depth();
+    std::memset(d.CurrencyNo,0,sizeof d.CurrencyNo);
+    d.TradingState=0;
+    const Clock c{11,1,103,104};
+    Protocol p;
+    assert(p.login(b,l,11) && p.subscription(b,true));
+    assert(!p.decode(b,d,c));
+    // Even a native continuous status alone carries no trade day or currency.
+    d.TradingState='3';
+    assert(!p.decode(b,d,c));
+    d.TradingState=0;
+    d.state_evidence=TapQuoteStateV1{Id("sim-status"),b.scope,b.day(),b.exchange,b.product,
+        b.contract,Id(offline::read(d.DateTimeStamp)),c,103,107,'3',105};
+    assert(p.decode(b,d,c));
+    assert(!d.TradingState && !d.CurrencyNo[0] && !l.market.TradeDate[0]);
+    auto bad=d;
+    bad.TradingState='N';
+    assert(!p.decode(b,bad,c));
+    bad=d;bad.CurrencyNo[1]='X';
+    assert(!p.decode(b,bad,c));
+    bad=d;set(bad.CurrencyNo,"EUR");
+    assert(!p.decode(b,bad,c));
+    bad=d;++bad.state_evidence.value().quote_clock.sequence;
+    assert(!p.decode(b,bad,c));
+    auto changed=b;++changed.reference.instrument.revision;
+    assert(!p.decode(changed,d,c) && !p.login(changed,l,11));
+    auto reject=[&](auto change){
+      auto wrong=simulator_login(b,instrument());
+      change(wrong,wrong.simulator.value());
+      assert(!p.login(b,wrong,11) && !p.subscription(b,true) && !p.decode(b,d,c));
+    };
+    reject([](auto&,auto& s){ ++s.connection; });
+    reject([](auto&,auto& s){ ++s.calendar_reply; });
+    reject([](auto&,auto& s){ s.calendar_error=1; });
+    reject([](auto&,auto& s){ s.calendar_error.reset(); });
+    reject([](auto&,auto& s){ s.market_user=Id("foreign"); });
+    reject([](auto&,auto& s){ set(s.calendar.CurrTradeDate,"2024-11-29"); });
+    reject([](auto&,auto& s){ set(s.calendar.LastSettlementDate,"2024-11-26"); });
+    reject([](auto&,auto& s){ set(s.instrument.commodity.TradeCurrency,"EUR"); });
+    reject([](auto&,auto& s){ set(s.instrument.contract.ContractNo1,"2501"); });
+    reject([](auto&,auto& s){ s.instrument.tradable=false; });
+    reject([](auto& a,auto&){ set(a.trader.LastSettleTime,"2024-11-27 25:00:00"); });
+    reject([](auto& a,auto&){ set(a.market.TradeDate,"2024-11-27"); });
+    reject([](auto& a,auto&){ a.market.TradeDate[1]='X'; });
+    reject([](auto& a,auto&){ a.quote_authority={}; });
+    reject([](auto& a,auto&){ set(a.trader.LastSettleTime,"2024-11-28 17:00:00"); });
+    assert(!p.login(b,l,12));
+    l.simulator.reset();
+    assert(!p.login(b,l,11));
+    assert(p.login(b,login(),11) && p.subscription(b,true));
+    assert(!p.decode(b,d,c) && p.decode(b,depth(),c));
+  }
   static void quote_state() {
     const auto b=binding();
     const Clock c{11,1,105,110};
@@ -353,7 +426,7 @@ struct TapFixture {
     assert(gateway.restriction()==Restriction::MarketData);
   }
 #ifdef TEST_TAP
-  static void expired_quote() {
+  static void blocked_quote(bool missing_state) {
     using Bridge=ContinuousCounterV1<Protocol>;
     const auto b=binding();
     BusinessGroupConfigV1 group{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
@@ -367,7 +440,7 @@ struct TapFixture {
     assert(mkdtemp(path));
     auto g=Bridge::start(b,group,{group.group,20241128,1,90},{4,1ULL<<30,18,100},
                          funds,path,4,0,Offset::Open,{});
-    auto l=login();
+    auto l=missing_state ? simulator_login(b,instrument()) : login();
     l.quote_authority={Id("sim-status"),20};
     assert(g && g->connect(11) && g->login(11,l));
     const Request r{Query::Instrument,11,1};
@@ -380,7 +453,11 @@ struct TapFixture {
     d.state_evidence=TapQuoteStateV1{l.quote_authority.source,b.scope,b.day(),
       b.exchange,b.product,b.contract,Id(offline::read(d.DateTimeStamp)),c,100,105,'3',104};
     Ticket ticket{};
-    // Valid at reception, expired when the owner evaluates the same quote.
+    // Exercise missing data at the owner boundary as well as stale evidence.
+    if (missing_state) {
+      d.state_evidence.reset();
+      std::memset(d.CurrencyNo,0,sizeof d.CurrencyNo);
+    }
     assert(g->depth(c,d,105,105,ticket)==BusinessStepV1::Refused);
     assert(!g->latest() && g->restriction()==Restriction::MarketData);
     assert(ticket==Ticket{} && !g->owner().exposure(10)->held);
@@ -389,9 +466,11 @@ struct TapFixture {
   }
 #endif
   static void check_protocol() {
+    simulator_fields();
     quote_state();
 #ifdef TEST_TAP
-    expired_quote();
+    blocked_quote(false);
+    blocked_quote(true);
 #endif
     action_errors();
     sessions();
