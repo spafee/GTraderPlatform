@@ -283,6 +283,14 @@ struct CtpFixture {
     auto cash=f;
     cash.BizType=THOST_FTDC_BZTP_Stock;
     assert(bind(wrong,cash,i,ack) && !p.login(b,wrong,11));
+    auto changed=b;
+    ++changed.reference.calendar.revision;
+    wrong.simnow.emplace(b,wrong.trader,11,41,42,true);
+    auto& pending=wrong.simnow.value();
+    assert(pending.funds(11,3,4,42,&f,nullptr,true));
+    assert(pending.settlement(11,3,4,41,&s,nullptr,true));
+    assert(!pending.market(changed,11,b.broker,b.user,i,ack));
+    assert(!p.login(b,wrong,11));
     assert(bind(l,f,i,ack) && p.login(b,l,11));
     assert(!p.decode(b,d) && p.subscription(b,true) && p.decode(b,d));
     assert(!p.decode(b,o) && !p.decode(b,f)); // No unbound funding or order fallback.
@@ -299,7 +307,9 @@ struct CtpFixture {
     bad=o;set(bad.UserID,"other");assert(!p.decode(b,bad));
     auto bumped=b;++bumped.scope.epoch;
     assert(!p.decode(bumped,o) && !p.decode(bumped,d));
+    assert(!p.decode(changed,o) && !p.decode(changed,d));
     auto foreign=d;set(foreign.ExchangeID,"DCE");assert(!p.decode(b,foreign));
+    assert(!p.login(changed,l,11));
     wrong=l;set(wrong.market.UserID,"other");assert(!p.login(b,wrong,11));
     assert(!p.decode(b,o) && !p.decode(b,d));
     wrong=l;wrong.simnow.reset();assert(!p.login(b,wrong,11));

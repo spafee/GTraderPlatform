@@ -1,6 +1,6 @@
 # Trading API v1 · CTP 客户端离线接入
 
-[UAT 1.0 双柜台报撤核对](../../docs/interfaces/UAT_ORDERS_V1.md) 包含独立离线会话、客户端私有回报、平台封存事件与管理端只读核对。外部测试站点和在线业务页仍需另验。
+[UAT 1.0 双柜台报撤核对](../../docs/interfaces/UAT_ORDERS_V1.md) 包含独立离线会话、客户端私有回报、平台封存事件与管理端只读核对。管理员可在「交易查询」按固定批次比对三份记录。外部模拟站点、桌面操作和正式业务入账分别验收。
 
 已有 CTP 客户端使用自己的 `ThostFtdcTraderApi.h`、`ThostFtdcUserApiStruct.h` 和 `ThostFtdcUserApiDataType.h`。保持原来的 `CThostFtdcTraderApi`、`CThostFtdcTraderSpi`、字段名、枚举、虚函数顺序和调用形式。参考[完整 C++17 客户端](ctp_client_example.cpp)。此版本用于离线联调，不能连接交易前置。请单独部署，不要覆盖实盘目录或同时加载两套同名库。
 
@@ -175,4 +175,4 @@ int result = replay ? replay->ReplayRtnTrade(&fill) : -4;
 
 每实例独立模拟一个账户、一个交易日。普通开仓仍限 TEST99。容量为 128 个排队请求、256 笔已受理委托、累计 4096 手成交预算。内核保留撤单确认后的风险预占以容纳迟到成交。冲突证据冻结实例，仍可查询。没有真实撮合、平仓、跨实例共享风控、异步归档、断点恢复或生产授权。不得将多实例用于同一真实账户。
 
-[内部离线驱动](src/internal/offline_trader_v1.hpp) 用于显式注入成交和撤单确认，复用 PreallocatedRiskOmsV1。其 [C++17 示例](example.cpp) 和 [回归](trading_api_test.cpp) 使用手动分发。CTP 客户端只链接上述动态库，由它管理工作线程。
+[内部离线驱动](src/internal/offline_trader_v1.hpp) 用于显式注入成交和撤单确认，复用 PreallocatedRiskOmsV1。仅模拟宿主可用 `DispatchWithAdmission` 在本次分发中取得新报单的请求号、槽位和预占标识。拒绝、非报单或未分发时清空结果。回执只用于关联，不授予外发权限，客户端接口不变。其 [C++17 示例](example.cpp) 和 [回归](trading_api_test.cpp) 使用手动分发。CTP 客户端只链接上述动态库，由它管理工作线程。

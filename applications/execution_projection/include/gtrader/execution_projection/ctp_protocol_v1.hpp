@@ -31,11 +31,12 @@ struct CtpProtocol {
   struct BoundMarket {
     Scope scope;
     Id user,exchange,product,contract;
+    contracts::MarketReferenceV1 reference;
     bool matches(const Binding& b) const {
       return b.vendor==vendor && b.broker.view()=="9999" && b.scope==scope &&
           b.user==user && b.investor==user && b.cash_account==user &&
           b.reference.currency.code=="CNY" && b.exchange==exchange &&
-          b.product==product && b.contract==contract;
+          b.product==product && b.contract==contract && b.reference==reference;
     }
   };
   // Explicit offline SimNow profile. Own the requests and SDK rows separately.
@@ -57,7 +58,8 @@ struct CtpProtocol {
     Reply<NativeSettlement> settlement_{};
     Reply<NativeFunds> funds_{};
     bool failed_{};
-    std::optional<BoundMarket> market_;
+    BoundMarket requested_;
+    bool market_verified_{};
 
     template<class Row>
     bool accept(Reply<Row>& reply,U connection,int front,int session,int request,
@@ -76,7 +78,8 @@ struct CtpProtocol {
     SimNowQueries(const Binding& b,const CThostFtdcRspUserLoginField& trader,
                   U connection,int settlement_request,int funds_request,bool futures_only=false)
         :scope_(b.scope),currency_(b.reference.currency),user_(b.user),account_(b.cash_account),
-         connection_(connection),front_(trader.FrontID),session_(trader.SessionID) {
+         connection_(connection),front_(trader.FrontID),session_(trader.SessionID),
+         requested_{b.scope,b.user,b.exchange,b.product,b.contract,b.reference} {
       // An account/currency-filtered query cannot establish uniqueness.
       if (futures_only) funds_query_.BizType=THOST_FTDC_BZTP_Future;
       settlement_.request=settlement_request;
@@ -91,19 +94,18 @@ struct CtpProtocol {
     // unique instrument query and subscription acknowledgement.
     bool market(const Binding& b,U connection,Id broker,Id user,const NativeInstrument& instrument,
                 const CThostFtdcSpecificInstrumentField& ack) {
-      const BoundMarket candidate{scope_,user_,b.exchange,b.product,b.contract};
       const auto product=CtpProtocol{}.decode(b,instrument);
-      if (failed_ || market_ || connection!=connection_ || !candidate.matches(b) ||
+      if (failed_ || market_verified_ || connection!=connection_ || !requested_.matches(b) ||
           !settlement_.complete || !funds_.complete || !product || !product->tradable ||
           broker!=b.broker || user!=user_ || offline::read(ack.InstrumentID)!=b.contract.view() ||
           funds_query_.BizType!=THOST_FTDC_BZTP_Future) {
         failed_=true;
         return false;
       }
-      market_=candidate;
+      market_verified_=true;
       return true;
     }
-    const auto& bound_market() const { return market_; }
+    const BoundMarket* bound_market() const { return market_verified_ && !failed_ ? &requested_ : nullptr; }
     const auto& settlement_query() const { return settlement_query_; }
     const auto& funds_query() const { return funds_query_; }
     bool settlement(U connection,int front,int session,int request,const NativeSettlement* row,
@@ -118,7 +120,7 @@ struct CtpProtocol {
       return settlement_.row ? &*settlement_.row : nullptr;
     }
     bool matches(const Binding& b,const CThostFtdcRspUserLoginField& trader,U connection) const {
-      return !failed_ && (!market_ || market_->matches(b)) && connection==connection_ && trader.FrontID==front_ &&
+      return !failed_ && (!market_verified_ || requested_.matches(b)) && connection==connection_ && trader.FrontID==front_ &&
           trader.SessionID==session_ && b.scope==scope_ && b.user==user_ &&
           b.cash_account==account_ && b.reference.currency==currency_ &&
           offline::read(funds_query_.BrokerID)==b.broker.view() &&
@@ -280,7 +282,7 @@ public:
                      read(s.CurrencyID)!=b.reference.currency.code)) return false;
     front_=t.FrontID;
     session_=t.SessionID;
-    if (bound) bound_=l.simnow->bound_market();
+    if (bound) bound_=*l.simnow->bound_market();
     maximum_=*max;
     return true;
   }
