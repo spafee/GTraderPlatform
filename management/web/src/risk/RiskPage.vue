@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { RefreshCw, ShieldAlert } from '@lucide/vue'
@@ -35,11 +36,13 @@ const focus = computed(() => (typeof route.query.id === 'string' ? route.query.i
 function resetFocus() {
   if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
 }
+const sourceOptions =
+  session.user?.dataProfile === 'runtime' ? { ...sources, simulation: '管理账户账簿' } : sources
 const source = shallowRef<Scope['source']>('simulation')
 const scope = shallowRef<Scope['scope']>('account')
 const target = shallowRef('')
 const currency = shallowRef('CNY')
-const day = shallowRef('')
+const day = shallowRef(session.user?.businessDay ?? '')
 const mode = shallowRef<'metrics' | 'cases'>('metrics')
 const filter = shallowRef<keyof typeof categories>('all')
 const caseState = shallowRef('')
@@ -164,7 +167,7 @@ function changeDay(e: Event) {
     <section class="panel">
       <div class="phead strip">
         <select class="field" v-model="source" aria-label="风险数据来源">
-          <option v-for="(v, k) in sources" :key="k" :value="k">{{ v }}</option>
+          <option v-for="(v, k) in sourceOptions" :key="k" :value="k">{{ v }}</option>
         </select>
         <select v-model="scope" aria-label="风险范围" class="field" @change="switchScope">
           <option v-for="(v, k) in scopes" :key="k" :value="k">{{ v }}</option>
@@ -339,6 +342,8 @@ function changeDay(e: Event) {
         仅供管理观察，未连接正式风控执行端。金额按所选币种，手数、报撤单和集中度按所选范围全部投影统计。未决事项保持冻结。
       </p>
     </section>
+
+    <BusinessRows page="risk-control" :day="day" />
   </div>
   <RiskActionDialog v-if="dialog" v-bind="dialog" @close="close" />
 </template>

@@ -12,7 +12,7 @@ export const tabs = {
   reconciliation: '内外对账',
 }
 export type Kind = keyof typeof tabs
-export const sources = { simulation: '管理端合成样本', platform: 'C++ 离线平台' }
+export const sources = { simulation: '管理端合成样本', platform: 'C++ 离线平台', run: '交易系统账户' }
 export type Source = keyof typeof sources
 export const venues: Record<string, string> = {
   internal: '内部撮合',
@@ -57,6 +57,10 @@ export const hints: Record<Kind, string> = {
   reconciliation: '外部柜台成交逐笔核对。缺少任何一侧的事实均不可认定对平。',
 }
 export const titles = {
+  term: '交易段',
+  session: '会话',
+  event: '事件号',
+  sequence: '来源序号',
   account: '账户',
   day: '交易日',
   cutoff: '截止序号',
@@ -233,10 +237,67 @@ const columns: Record<Kind, Field[]> = {
     'product',
   ],
 }
-export function fields(kind: Kind) {
+export function choices(kind: Kind, run: boolean): Record<string, string> {
+  if (!run) return statuses[kind]
+  if (kind === 'orders') return { ...orderStates, withdrawn: '已撤回' }
+  if (kind === 'events')
+    return {
+      submitted: '提交',
+      accepted: '已受理',
+      fill: '成交',
+      cancel_request: '申请撤单',
+      canceled: '已撤',
+      rejected: '废单',
+      ...changes,
+    }
+  if (kind === 'reconciliation' || kind === 'positions')
+    return {
+      matched: '一致',
+      missing: '缺观测',
+      extra: '仅有观测',
+      mismatch: '差异',
+      duplicate: '重复',
+      unknown: '未确认',
+    }
+  return statuses[kind]
+}
+export function fields(kind: Kind, run = false): Field[] {
+  if (run) {
+    const keys: Field[] = [
+      'account',
+      'term',
+      ...columns[kind].filter(
+        (k) =>
+          ![
+            'account',
+            'strategy',
+            'product',
+            'at',
+            'venue',
+            'reason',
+            'counterQuantity',
+            'counterPrice',
+          ].includes(k),
+      ),
+    ]
+    if (kind === 'positions') keys.push('status')
+    else keys.push('session')
+    if (['events', 'cancels', 'reconciliation'].includes(kind)) keys.push('event', 'sequence')
+    if (['events', 'cancels', 'reconciliation'].includes(kind)) return keys.filter((k) => k !== 'side')
+    return keys
+  }
   return columns[kind]
 }
-export function heading(kind: Kind, key: Field) {
+export function heading(kind: Kind, key: Field, run = false): string {
+  if (run) {
+    if (key === 'market') return '市场'
+    if (key === 'account') return '交易账户'
+    if (key === 'quantity' && kind === 'positions') return '净持仓手数'
+    if (key === 'quantity' && kind === 'details') return '剩余手数'
+    if (kind === 'reconciliation' && (key === 'quantity' || key === 'price'))
+      return titles[key] + (key === 'price' ? '（跳）' : '')
+    if (['price', 'avgPrice', 'rawPrice'].includes(key)) return heading(kind, key, false) + '（跳）'
+  }
   if (key === 'at' && kind === 'positions') return '末笔时间（北京）'
   if (key === 'status' && kind === 'events') return '事件'
   if (key === 'quantity' && kind === 'cancels') return '撤单手数'
@@ -247,10 +308,10 @@ export function heading(kind: Kind, key: Field) {
     return '有效' + titles[key]
   return titles[key]
 }
-export function display(kind: Kind, row: Row, key: Field) {
+export function display(kind: Kind, row: Row, key: Field, run = false) {
   const value = row[key]
   if (!value) return numeric(key) ? '不可用' : '—'
-  if (key === 'status') return statuses[kind][value] ?? value
+  if (key === 'status') return choices(kind, run)[value] ?? value
   if (key === 'venue') return venues[value] ?? value
   if (key === 'at') {
     const formatted = timestamp(value)
@@ -276,6 +337,7 @@ export const exactFilters = {
 }
 export function blank() {
   return {
+    term: '',
     source: 'simulation',
     day: '2026-12-25',
     account: '',
@@ -310,7 +372,7 @@ export function parseRoute(query: LocationQuery): View {
   }
   const page =
     typeof query.page === 'string' && /^[1-9]\d{0,5}$/.test(query.page) ? Number(query.page) : 1
-  if (kind === 'positions' && ['多', '空'].includes(filters.side))
+  if (filters.source !== 'run' && kind === 'positions' && ['多', '空'].includes(filters.side))
     filters.side = filters.side === '多' ? '买开' : '卖开'
   const malformed =
     (query.kind !== undefined && query.kind !== kind) ||
@@ -339,14 +401,24 @@ export function issue(view: View) {
   if (view.malformed) return '查询链接含有重复或无效的条件，请重新选择后查询'
   if (!Object.hasOwn(sources, f.source)) return '请选择有效数据来源'
   if (!validDay(f.day)) return '请选择完整交易日'
-  if (f.account && !/^\d{6,18}$/.test(f.account)) return '请核对账户编号'
-  if (f.side && !['买开', '卖开'].includes(f.side)) return '请核对交易方向'
+  const run = f.source === 'run'
+  if (run && (f.group || f.from || f.to || f.strategy || f.product || f.venue))
+    return '该交易段未提供所选条件，请重置筛选'
+  if (f.term && (!run || !/^\d{1,20}$/.test(f.term))) return '请核对交易段'
+  if (f.account && !(run ? /^\d{1,20}$/ : /^\d{6,18}$/).test(f.account)) return '请核对账户编号'
+  if (
+    f.side &&
+    !(run ? (view.kind === 'positions' ? ['多', '空', '平'] : ['买', '卖']) : ['买开', '卖开']).includes(
+      f.side,
+    )
+  )
+    return '请核对交易方向'
   if (
     f.venue &&
     (!Object.hasOwn(venues, f.venue) || (f.source === 'platform') !== (f.venue === 'platform'))
   )
     return '请选择与数据来源匹配的渠道'
-  if (f.status && !Object.hasOwn(statuses[view.kind], f.status)) return '请核对当前分类的状态条件'
+  if (f.status && !Object.hasOwn(choices(view.kind, run), f.status)) return '请核对当前分类的状态条件'
   if ((f.from && !wireTime(f.from)) || (f.to && !wireTime(f.to))) return '请填写完整的北京时间'
   if (f.from && f.to && wireTime(f.from) > wireTime(f.to)) return '开始时间不能晚于结束时间'
   return ''
@@ -365,6 +437,25 @@ export function endpoint(view: View) {
 export function trace(view: View, row: Row): View | undefined {
   const f = view.filters
   if (!row.account || row.day !== f.day) return
+  if (f.source === 'run') {
+    if (!row.term || row.status === 'extra') return
+    const filters = {
+      ...blank(),
+      source: 'run',
+      day: f.day,
+      account: row.account,
+      term: row.term,
+      market: row.market,
+      contract: row.contract,
+    }
+    if (view.kind === 'positions')
+      return row.status === 'matched' && row.side !== '平'
+        ? { kind: 'details', page: 1, filters }
+        : undefined
+    if (!row.orderId) return
+    const target: View = { kind: 'events', page: 1, filters: { ...filters, order: row.orderId } }
+    return endpoint(view) === endpoint(target) ? undefined : target
+  }
   if (view.kind === 'positions') {
     if (!row.contract || !['多', '空'].includes(row.side)) return
     return {

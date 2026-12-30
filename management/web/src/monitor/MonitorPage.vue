@@ -6,6 +6,7 @@ import { useLiveRefresh } from '../live'
 import { useSession } from '../session'
 import { timestamp } from '../format'
 import { notifications, terminalText, statuses, type AccountConnection, type Monitor } from './model'
+import RunDiagnostics from './RunDiagnostics.vue'
 import TelemetryPanel from './TelemetryPanel.vue'
 
 defineProps<{ admin: boolean; page: string }>()
@@ -228,6 +229,7 @@ const { connected } = useLiveRefresh(update)
         </p>
       </template>
     </section>
+    <RunDiagnostics v-if="session.admin && session.user?.dataProfile === 'runtime'" />
     <TelemetryPanel
       v-if="session.user?.dataProfile !== 'runtime' || session.user?.role !== 'operator'"
     />

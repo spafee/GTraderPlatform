@@ -2,17 +2,18 @@
 import { computed } from 'vue'
 import { VxeTable, VxeColumn } from 'vxe-table'
 import { ArrowUpDown, ArrowUp, ArrowDown, ChevronRight } from '@lucide/vue'
-import { money, riskPercent, riskHigh } from '../format'
-import { statusLabel, type Account, type Sort, type PortfolioView } from '../types'
+import { money, percent, riskPercent, riskHigh } from '../format'
+import { statusLabel, type PortfolioRow, type Sort, type PortfolioView } from '../types'
 
 const props = defineProps<{
   view: PortfolioView
-  items: Account[]
+  runtime?: boolean
+  items: PortfolioRow[]
   selected?: string
   sort: Sort
   dir: string
 }>()
-const emit = defineEmits<{ select: [row: Account]; sort: [key: Sort] }>()
+const emit = defineEmits<{ select: [row: PortfolioRow]; sort: [key: Sort] }>()
 const fields: Record<Sort, string> = {
   name: '账户名称',
   id: '账户编号',
@@ -25,6 +26,19 @@ const fields: Record<Sort, string> = {
   risk: '风险度',
   fee: '手续费',
 }
+const labels = computed(() =>
+  props.runtime
+    ? {
+        ...fields,
+        group: '交易分区',
+        name: '运行账户',
+        equity: '余额',
+        pnl: '余额变动',
+        risk: '保证金占比',
+        status: '交易段',
+      }
+    : fields,
+)
 const columns = computed<Sort[]>(() => {
   if (props.view === 'accounts') return ['name', 'id', 'equity', 'pnl', 'risk', 'status']
   if (props.view === 'risk')
@@ -43,17 +57,19 @@ const columns = computed<Sort[]>(() => {
 })
 const textFields = new Set(['name', 'id', 'group', 'status'])
 function width(k: Sort) {
+  if (props.runtime && ['available', 'equity'].includes(k)) return 190
+  if (props.runtime && k === 'risk') return 148
   if (k === 'name') return 132
   if (k === 'id') return props.items.some((r) => r.id.length > 12) ? 174 : 110
-  if (k === 'status' && props.items.some((a) => a.status === '只平仓')) return 149
+  if (k === 'status' && props.items.some((a) => 'status' in a && a.status === '只平仓')) return 149
   if (k === 'status' || k === 'group') return 98
   if (k === 'risk') return 88
   return 120
 }
-function select({ row }: { row: Account }) {
+function select({ row }: { row: PortfolioRow }) {
   emit('select', row)
 }
-function rowClass({ row }: { row: Account }) {
+function rowClass({ row }: { row: PortfolioRow }) {
   return row.id === props.selected ? 'is-picked' : ''
 }
 </script>
@@ -83,10 +99,10 @@ function rowClass({ row }: { row: Account }) {
         <button
           class="sort"
           :class="{ chosen: key === sort }"
-          :aria-label="fields[key] + '排序'"
+          :aria-label="labels[key] + '排序'"
           @click="emit('sort', key)"
         >
-          {{ fields[key] }}
+          {{ labels[key] }}
           <component
             :is="key !== sort ? ArrowUpDown : dir === 'asc' ? ArrowUp : ArrowDown"
             :size="12"
@@ -98,6 +114,7 @@ function rowClass({ row }: { row: Account }) {
         <button v-if="key === 'name'" class="acct" @click.stop="emit('select', row)" :title="row.name">
           {{ row.name }}
         </button>
+        <span v-else-if="runtime && key === 'status'" class="num">{{ row.term }}</span>
         <span
           v-else-if="key === 'status'"
           class="state"
@@ -108,7 +125,7 @@ function rowClass({ row }: { row: Account }) {
           >{{ statusLabel(row.status) }}</span
         >
         <span v-else-if="key === 'risk'" class="num" :class="{ warn: riskHigh(row.risk) }">{{
-          riskPercent(row.risk)
+          runtime ? percent(row.risk) : riskPercent(row.risk)
         }}</span>
         <span v-else-if="textFields.has(key)" :class="key === 'id' ? 'muted num' : ''">{{
           row[key]

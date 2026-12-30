@@ -3,22 +3,30 @@ import { computed, shallowRef, useTemplateRef, watch } from 'vue'
 import type { TrendPoint } from '../types'
 import { pointText, useTrendChart } from './trendChart'
 
-const props = defineProps<{ trend: readonly TrendPoint[]; days: number; stats?: boolean }>()
+const props = defineProps<{
+  runtime?: boolean
+  trend: readonly TrendPoint[]
+  days: number
+  stats?: boolean
+}>()
 const emit = defineEmits<{ range: [days: 7 | 30 | 90] }>()
 const ranges = [7, 30, 90] as const
 const profit = defineModel<boolean>('profit', { default: false })
 const bars = computed(() => props.stats && profit.value)
-const heading = computed(() => (bars.value ? '每日盈亏' : '权益趋势'))
+const delta = computed(() => (props.runtime ? '余额变动' : '每日盈亏'))
+const balance = computed(() => (props.runtime ? '余额趋势' : '权益趋势'))
+const heading = computed(() => (bars.value ? delta.value : balance.value))
 const selected = shallowRef(0)
 const readout = computed(() => {
   const point = props.trend[selected.value]
-  return point ? pointText(point) : ''
+  return point ? pointText(point, props.runtime) : ''
 })
 const container = useTemplateRef('plot')
 const showPoint = useTrendChart(
   container,
   () => props.trend,
   () => !!bars.value,
+  () => !!props.runtime,
 )
 watch(
   () => props.trend,
@@ -58,13 +66,13 @@ function move(event: KeyboardEvent) {
   <section class="panel trend-panel" :aria-label="heading">
     <div class="phead trend-header">
       <div v-if="stats" class="choice" role="group" aria-label="统计指标">
-        <button type="button" :aria-pressed="!profit" @click="profit = false">权益趋势</button>
-        <button type="button" :aria-pressed="profit" @click="profit = true">每日盈亏</button>
+        <button type="button" :aria-pressed="!profit" @click="profit = false">{{ balance }}</button>
+        <button type="button" :aria-pressed="profit" @click="profit = true">{{ delta }}</button>
       </div>
-      <h2 v-else>权益趋势</h2>
+      <h2 v-else>{{ balance }}</h2>
       <div class="period">
-        <small>人民币</small>
-        <div class="choice" role="group" aria-label="交易日范围">
+        <small>{{ runtime ? '原始最小单位' : '人民币' }}</small>
+        <div class="choice" role="group" :aria-label="runtime ? '交易段范围' : '交易日范围'">
           <button
             v-for="n in ranges"
             :key="n"
@@ -72,7 +80,7 @@ function move(event: KeyboardEvent) {
             :aria-pressed="n === days"
             @click="emit('range', n)"
           >
-            {{ n }}日
+            {{ n }}{{ runtime ? '段' : '日' }}
           </button>
         </div>
       </div>
@@ -84,7 +92,7 @@ function move(event: KeyboardEvent) {
       class="trend-plot"
       role="slider"
       tabindex="0"
-      :aria-label="heading + '，用左右方向键查看各交易日数据'"
+      :aria-label="heading + '，用左右方向键查看各期数据'"
       :aria-valuenow="selected"
       :aria-valuemin="0"
       :aria-valuemax="Math.max(0, trend.length - 1)"

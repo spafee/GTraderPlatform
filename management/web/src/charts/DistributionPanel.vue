@@ -6,6 +6,7 @@ import { money } from '../format'
 
 const props = defineProps<{
   groups: readonly GroupSummary[]
+  runtime?: boolean
   stats?: boolean
   items?: readonly Pick<Account, 'id' | 'name' | 'equity' | 'group'>[]
 }>()
@@ -14,6 +15,7 @@ const colors = ['#356afa', '#22b5a2', '#8e77f6', '#f5af55']
 const accountCount = computed(() => props.groups.reduce((n, group) => n + group.count, 0))
 
 const heading = computed(() => {
+  if (props.runtime) return (props.items?.length ?? 0) < accountCount.value ? '本页账户余额' : '账户余额'
   if (!props.items) return props.stats ? '分组权益' : '权益分布'
   return props.items.length < accountCount.value ? '本页账户权益' : '账户权益'
 })
@@ -73,7 +75,7 @@ function select(key: string) {
   <section class="panel distribution" :aria-label="heading">
     <div class="phead">
       <h2>{{ heading }}</h2>
-      <small>{{ breakdown.donut ? '按账户组' : '人民币' }}</small>
+      <small>{{ runtime ? '原始最小单位' : breakdown.donut ? '按账户组' : '人民币' }}</small>
     </div>
     <div v-if="!breakdown.items.length" class="empty" role="status">暂无权益数据</div>
     <div v-else class="distribution-body" :class="{ donut: breakdown.donut }">
@@ -104,7 +106,7 @@ function select(key: string) {
           type="button"
           class="entry"
           :style="{ '--tone': item.color }"
-          :title="item.labelName + ' · ' + money(item.equity) + ' 元'"
+          :title="item.labelName + ' · ' + money(item.equity) + (runtime ? ' 原始最小单位' : ' 元')"
           @click="select(item.key)"
         >
           <span class="entry-title">

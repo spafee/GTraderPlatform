@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { RefreshCw, Plus, Search } from '@lucide/vue'
@@ -327,6 +328,12 @@ function accountSaved(account: Account) {
         }}
       </p>
     </template>
+
+    <BusinessRows
+      page="directory"
+      v-if="section === '账户档案' && !group && !level && !type && !status"
+      :search="applied"
+    />
   </section>
   <el-drawer v-if="id" :model-value="true" title="账户档案" size="min(480px, 95vw)" @close="show()">
     <p v-if="!/^\d{6,18}$/.test(id)" role="alert">账户编号无效</p>

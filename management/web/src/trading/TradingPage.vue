@@ -26,7 +26,7 @@ const inspecting = shallowRef(false)
 const session = useSession()
 const observe = computed(
   () =>
-    (session.user?.dataProfile !== 'runtime' || session.user?.role !== 'operator') &&
+    session.user?.dataProfile !== 'runtime' &&
     session.user?.allAccounts &&
     session.can('monitor.read') &&
     session.can('funds.read') &&
@@ -35,15 +35,31 @@ const observe = computed(
 const router = useRouter(),
   route = useRoute()
 const stack = shallowRef<View[]>([])
+const allowRun = computed(
+  () =>
+    session.user?.dataProfile === 'runtime' &&
+    !!session.user.businessDay &&
+    session.user.allAccounts &&
+    !session.user.runAccount &&
+    session.can('funds.read') &&
+    ['admin', 'viewer'].includes(session.user.role),
+)
 const view = computed(() =>
   parseRoute(
     session.user?.businessDay
-      ? { day: session.user.businessDay, ...route.query, source: 'platform' }
+      ? {
+          day: session.user.businessDay,
+          ...route.query,
+          source:
+            route.query.source ??
+            (allowRun.value && !route.query.account && !route.query.group ? 'run' : 'platform'),
+        }
       : route.query,
   ),
 )
 const kind = computed(() => view.value.kind)
 const source = computed(() => view.value.filters.source as Source)
+const run = computed(() => source.value === 'run')
 const url = computed(() => endpoint(view.value))
 const { data: response, error, refresh } = useRead<Page>(url, true)
 // Keep scroll position while the same query refreshes. A change of scope,
@@ -55,7 +71,12 @@ function matches(payload: Page) {
     payload.source === f.source &&
     payload.day === f.day &&
     payload.page === view.value.page &&
-    payload.items.every((row) => row.day === f.day && (!f.account || row.account === f.account))
+    payload.items.every(
+      (row) =>
+        row.day === f.day &&
+        (!f.account || row.account === f.account) &&
+        (!f.term || row.term === f.term),
+    )
   )
 }
 watch([response, error, url], ([payload, failure, path]) => {
@@ -83,6 +104,13 @@ function navigate(next: View) {
 function select(next: Kind) {
   if (next === kind.value) return
   const filters = { ...view.value.filters, status: '' }
+  if (run.value) {
+    filters.side = ''
+    if (next === 'positions') {
+      filters.order = ''
+      filters.fill = ''
+    }
+  }
   navigate({ kind: next, filters, page: 1 })
 }
 function trace(next: View) {
@@ -100,7 +128,7 @@ function back() {
   <section class="panel trading">
     <nav aria-label="交易分类">
       <button v-for="(label, id) in tabs" :key="id" :aria-pressed="kind === id" @click="select(id)">
-        {{ label }}
+        {{ run && id === 'reconciliation' ? '成交核对' : label }}
       </button>
       <button v-if="observe" @click="inspecting = true">持续交易观测</button>
     </nav>
@@ -113,6 +141,7 @@ function back() {
       ><ObservedEvents
     /></el-dialog>
     <TradeFilters
+      :allow-run="allowRun"
       :runtime="session.user?.dataProfile === 'runtime'"
       :view="view"
       @apply="navigate"
@@ -120,10 +149,21 @@ function back() {
     />
     <div class="toolbar snapshot">
       <button v-if="stack.length" class="link" @click="back">返回关联前</button>
-      <strong>{{ sources[source] || '来源无效' }} · {{ view.filters.day }}</strong>
+      <strong
+        >{{
+          source === 'platform' && session.user?.dataProfile === 'runtime'
+            ? '管理账户 · 离线平台'
+            : sources[source] || '来源无效'
+        }}
+        · {{ view.filters.day }}</strong
+      >
       <template v-if="data">
-        <span>{{ data.asOf ? '截止 ' + timestamp(data.asOf) + ' 北京时间' : '截止时间不可用' }}</span>
-        <span>统一截止序号 {{ data.cutoff || '不可用' }}</span>
+        <span>{{
+          data.asOf
+            ? (run ? '核账时间 ' : '截止 ') + timestamp(data.asOf) + ' 北京时间'
+            : '截止时间不可用'
+        }}</span>
+        <span v-if="!run || data.cutoff">统一截止序号 {{ data.cutoff || '不可用' }}</span>
         <span v-if="!data.complete" class="warn">局部数据</span>
       </template>
       <span class="grow" />
@@ -170,9 +210,11 @@ function back() {
     <p v-else-if="!data" role="status" class="loading">正在查询交易记录…</p>
     <p v-else-if="!data.total" role="status" class="loading">
       {{
-        source === 'platform'
-          ? '没有匹配的平台交易记录，请核对离线平台接入、日期和范围。'
-          : '当前范围未找到匹配的合成样本。'
+        run
+          ? '当前交易日和筛选范围没有匹配的核账记录。'
+          : source === 'platform'
+            ? '没有匹配的平台交易记录，请核对离线平台接入、日期和范围。'
+            : '当前范围未找到匹配的合成样本。'
       }}统计不可用。
     </p>
     <div v-if="data?.total" class="pager">
@@ -187,7 +229,17 @@ function back() {
         @current-change="(page: number) => navigate({ ...view, page })"
       />
     </div>
-    <p class="muted foot">{{ hints[kind] }} 仅离线模拟，不能作为完整持仓或正式结算依据。</p>
+    <p v-if="run" class="muted foot">
+      交易按段列示，跨段不合计手数。价格单位为跳。<template v-if="kind === 'events'"
+        >更正和冲销结果列于原始事件之后，不代表实际发生时间。</template
+      ><template v-if="kind === 'positions' || kind === 'details'"
+        >持仓明细按段内先进先出列示剩余手数。</template
+      ><template v-if="kind === 'reconciliation'"
+        >核对原始成交和观测记录，未接入外部柜台对账单。</template
+      ><template v-if="kind === 'events'">按核账记录顺序展示，来源序号仅在各自来源内有效。</template
+      ><template v-if="kind === 'changes'">仅展示成交的最终修订。</template>
+    </p>
+    <p v-else class="muted foot">{{ hints[kind] }} 仅离线模拟，不能作为完整持仓或正式结算依据。</p>
   </section>
 </template>
 <style scoped>

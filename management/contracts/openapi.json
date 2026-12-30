@@ -6927,7 +6927,7 @@
         "tags": [
           "运行记录"
         ],
-        "summary": "仅运行模式，管理员查询可绑定账户",
+        "summary": "运行模式管理员查询可绑定账户，已核验时内置只读用户可查询交易账户",
         "responses": {
           "200": {
             "description": "请求成功。业务状态及数据完整性以响应为准。",
@@ -6954,6 +6954,106 @@
           {
             "in": "query",
             "name": "q",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/run/business/export": {
+      "get": {
+        "operationId": "getRunBusinessExport",
+        "tags": [
+          "运行记录"
+        ],
+        "summary": "按当前已确认交易段重新查询并审计导出当前页",
+        "responses": {
+          "200": {
+            "description": "交易数据原始单位",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "参数无效、未登录、拒绝授权、版本冲突、未决或服务不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "day",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "page",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stats",
+                "reports",
+                "approvals",
+                "directory",
+                "mandates",
+                "rates",
+                "ledger",
+                "reconcile",
+                "risk",
+                "risk-control",
+                "platform",
+                "reference",
+                "calendar",
+                "settlement",
+                "trial",
+                "release",
+                "rollover",
+                "parameters",
+                "policy"
+              ]
+            },
+            "in": "query"
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cut",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "in": "query",
+            "name": "account",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "term",
             "schema": {
               "type": "string"
             }
@@ -7042,6 +7142,20 @@
           }
         },
         "parameters": [
+          {
+            "in": "query",
+            "name": "basis",
+            "schema": { "type": "string", "enum": ["business"] },
+            "description": "限定当前已确认业务截止"
+          },
+          {
+            "in": "query",
+            "name": "day",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
           {
             "name": "page",
             "required": true,
@@ -7132,6 +7246,12 @@
           }
         },
         "parameters": [
+          {
+            "in": "query",
+            "name": "basis",
+            "schema": { "type": "string", "enum": ["business"] },
+            "description": "限定当前已确认业务截止"
+          },
           {
             "in": "query",
             "name": "kind",

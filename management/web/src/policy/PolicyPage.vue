@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { RefreshCw, FilePlus2 } from '@lucide/vue'
@@ -274,6 +275,8 @@ async function download(item: Version) {
       </div>
     </section>
     <PolicyDialog v-if="task && data" :task="task" :data="data" @close="close" />
+
+    <BusinessRows page="policy" />
   </div>
 </template>
 <style scoped>
