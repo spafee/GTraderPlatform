@@ -152,10 +152,7 @@
     auto ok = info(Error::Ok);
     auto* receiver = spi;
     (receiver->*response)(&input, &ok, id, true);
-    if (spi == receiver && privateStream) {
-      (receiver->*event)(&row);
-      if (spi == receiver) notifySequence();
-    }
+    if (beginPrivateEvent(receiver)) (receiver->*event)(&row);
   }
   template<class T, class Row, class Response, class Event>
   void cancelSpecial(T& r, int id, std::deque<Row>& rows, Response response, Event event) {

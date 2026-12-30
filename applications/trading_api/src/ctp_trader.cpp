@@ -75,7 +75,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
   std::vector<CThostFtdcOrderField> orders;
   std::vector<CThostFtdcTradeField> trades;
   std::array<int, 2> positions{};
-  bool privateStream{true}, publicStream{}, unsupportedResume{};
+  bool privateStream{}, publicStream{}, unsupportedResume{};
   CThostFtdcSettlementInfoConfirmField confirmation{};
   std::array<std::int64_t, 2> costs{};
   std::array<int, 2> reserved{};
@@ -182,19 +182,22 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     if (order.status == Status::Working)
       reserved[row.Direction == THOST_FTDC_D_Sell] += row.VolumeTotalOriginal;
     auto copy = row;
-    if (spi && privateStream) spi->OnRtnOrder(&copy);
-    notifySequence();
-    if (order.status == Status::Cancelled) put(row.CancelTime, confirmationTime);
-    if (order.status == Status::Working) publishBalances(row.Direction == THOST_FTDC_D_Sell ? 1 : 0);
+    auto* receiver = spi;
+    if (beginPrivateEvent(receiver)) receiver->OnRtnOrder(&copy);
+    if (spi == receiver && order.status == Status::Working)
+      publishBalances(row.Direction == THOST_FTDC_D_Sell ? 1 : 0);
     if (fillPending) {
       fillPending = false;
-      publishBalances();
+      if (spi == receiver) publishBalances();
     }
   }
-  void notifySequence() {
+  // A sequence callback can detach or replace its SPI before the payload.
+  bool beginPrivateEvent(CThostFtdcTraderSpi* receiver) {
+    if (!privateStream || !receiver || spi != receiver) return false;
 #ifdef GTRADER_CTP_SEQUENCE
-    if (spi && privateStream) spi->OnRtnPrivateSeqNo(++privateSequence);
+    receiver->OnRtnPrivateSeqNo(++privateSequence);
 #endif
+    return spi == receiver;
   }
   void OnRtnTrade(const Trade& t) noexcept override {
     const auto& o = *find(t.order_ref);
@@ -228,8 +231,8 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     mark = t.price_ticks;
     fillPending = true;
     trades.push_back(row);
-    if (spi && privateStream) spi->OnRtnTrade(&row);
-    notifySequence();
+    auto* receiver = spi;
+    if (beginPrivateEvent(receiver)) receiver->OnRtnTrade(&row);
   }
 
   template<class T> Error scope(const T& r) const {

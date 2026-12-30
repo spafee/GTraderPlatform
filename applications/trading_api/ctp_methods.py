@@ -28,6 +28,8 @@ for request, callback in replies.items():
 unsupported = requests.keys() - implemented
 system_info = {k for k in api if k.endswith("UserSystemInfo")}
 with output.with_name("ctp_features.inc").open("w", encoding="ascii") as out:
+    if re.search(r"SubscribePrivateTopic\([^)]*nSeqNo", source):
+        print("#define GTRADER_CTP_SEQUENCE 1", file=out)
     for req, feature in [("ReqQryUserSession", "USER_SESSION"), ("ReqGenSMSCode", "SMS"), ("ReqSpdApply", "SPD")]:
         if req in requests:
             print(f"#define GTRADER_CTP_{feature} 1", file=out)
@@ -35,8 +37,6 @@ with output.open("w", encoding="ascii") as out:
     print('#include "ctp_features.inc"', file=out)
     if re.search(r"CreateFtdcTraderApi\([^)]*bool", source):
         print("#define GTRADER_CTP_PRODUCTION_FLAG 1", file=out)
-    if re.search(r"SubscribePrivateTopic\([^)]*nSeqNo", source):
-        print("#define GTRADER_CTP_SEQUENCE 1", file=out)
     for name in sorted(system_info):
         param = api[name].split("*")[0].strip()
         print(f"int {name}({param}*) override {{ return -4; }}", file=out)

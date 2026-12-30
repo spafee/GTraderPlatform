@@ -1,4 +1,5 @@
 #include <ThostFtdcTraderApi.h>
+#include "ctp_features.inc"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -35,6 +36,23 @@ struct Client final : CThostFtdcTraderSpi {
   CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi();
   Replacement replacement;
   int next = 1, part{}, canceled{}, tokens{};
+#ifdef GTRADER_CTP_SEQUENCE
+  int nextSequence{1};
+  bool announced{};
+  void OnRtnPrivateSeqNo(int seq) override {
+    assert(!announced && seq == nextSequence);
+    ++nextSequence;
+    announced = true;
+  }
+  void expectSequence() {
+    assert(announced);
+    announced = false;
+  }
+#else
+  void expectSequence() {}
+#endif
+  void OnRtnTradingNotice(CThostFtdcTradingNoticeInfoField*) override { expectSequence(); }
+  void OnRtnTrade(CThostFtdcTradeField*) override { expectSequence(); }
   std::string statement;
   void OnFrontConnected() override {
     auto login = broker<CThostFtdcReqUserLoginField>();
@@ -141,6 +159,7 @@ struct Client final : CThostFtdcTraderSpi {
     assert(r && same(r->InvestorID,"10"));
   }
   void OnRtnCFMMCTradingAccountToken(CThostFtdcCFMMCTradingAccountTokenField* r) override {
+    expectSequence();
     assert(r && r->KeyID == 1 && same(r->Token,"SIM-ONLY-TOKEN"));
     ++tokens;
   }
@@ -176,6 +195,7 @@ struct Client final : CThostFtdcTraderSpi {
     else assert(!r->BidVolume1 && canceled == 2);
   }
   void OnRtnOrder(CThostFtdcOrderField* r) override {
+    expectSequence();
     if (r->OrderStatus == THOST_FTDC_OST_Canceled) ++canceled;
   }
   void OnRspBatchOrderAction(CThostFtdcInputBatchOrderActionField*, CThostFtdcRspInfoField* e,
@@ -198,6 +218,7 @@ int main() {
   char address[] = "sim://partial";
   c.api->RegisterSpi(&c);
   c.api->RegisterFront(address);
+  c.api->SubscribePrivateTopic(THOST_TERT_QUICK);
   c.api->Init();
   assert(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   c.api->RegisterSpi(nullptr);

@@ -1,4 +1,5 @@
 #include <ThostFtdcTraderApiEx.h>
+#include "ctp_features.inc"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -17,27 +18,15 @@ template<class T> T investor() {
   return row;
 }
 
-struct Client final : CThostFtdcTraderSpiEx {
+struct PortfolioClient : CThostFtdcTraderSpiEx {
   CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi();
   std::promise<void> done;
-  int accounts{}, fills{}, positionPushes{}, queried{}, details{};
-  bool logged{}, accountQueried{};
-  std::array<std::string, 2> tradeIDs{};
-  std::array<CThostFtdcInvestorPositionField, 2> latest{};
-  CThostFtdcTradingAccountField funds{};
 
   void OnFrontConnected() override {
     CThostFtdcReqUserLoginField r{};
     std::strcpy(r.BrokerID, "9999");
     std::strcpy(r.UserID, "10");
     assert(api->ReqUserLogin(&r, 1) == 0);
-  }
-  void OnRspUserLogin(CThostFtdcRspUserLoginField* r, CThostFtdcRspInfoField* e,
-                      int id, bool last) override {
-    assert(r && e && !e->ErrorID && id == 1 && last);
-    logged = true;
-    auto query = investor<CThostFtdcQryInvestorPositionField>();
-    assert(api->ReqQryInvestorPosition(&query, 2) == 0);
   }
   void insert(bool sell) {
     auto o = investor<CThostFtdcInputOrderField>();
@@ -55,6 +44,22 @@ struct Client final : CThostFtdcTraderSpiEx {
     o.ContingentCondition = THOST_FTDC_CC_Immediately;
     o.ForceCloseReason = THOST_FTDC_FCC_NotForceClose;
     assert(api->ReqOrderInsert(&o, sell ? 4 : 3) == 0);
+  }
+};
+
+struct Client final : PortfolioClient {
+  int accounts{}, fills{}, positionPushes{}, queried{}, details{};
+  bool logged{}, accountQueried{};
+  std::array<std::string, 2> tradeIDs{};
+  std::array<CThostFtdcInvestorPositionField, 2> latest{};
+  CThostFtdcTradingAccountField funds{};
+
+  void OnRspUserLogin(CThostFtdcRspUserLoginField* r, CThostFtdcRspInfoField* e,
+                      int id, bool last) override {
+    assert(r && e && !e->ErrorID && id == 1 && last);
+    logged = true;
+    auto query = investor<CThostFtdcQryInvestorPositionField>();
+    assert(api->ReqQryInvestorPosition(&query, 2) == 0);
   }
   void OnRtnTrade(CThostFtdcTradeField* r) override {
     assert(r && fills < 2 && r->Volume == 1 && r->TradeID[0]);
@@ -146,45 +151,49 @@ struct Client final : CThostFtdcTraderSpiEx {
     if (last) done.set_value();
   }
 };
-} // namespace
 
-// Explicitly opting out must not disable login or read-only queries.
-struct QueryOnly final : CThostFtdcTraderSpiEx {
-  CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi();
-  std::promise<void> done;
-  void OnFrontConnected() override {
-    CThostFtdcReqUserLoginField r{};
-    std::strcpy(r.BrokerID, "9999");
-    std::strcpy(r.UserID, "10");
-    assert(api->ReqUserLogin(&r, 1) == 0);
-  }
+// Subscriptions govern delivery only. The partial fill and reservation remain queryable.
+struct Unsubscribed final : PortfolioClient {
   void OnRspUserLogin(CThostFtdcRspUserLoginField* row, CThostFtdcRspInfoField* e,
                       int, bool last) override {
     assert(row && e && !e->ErrorID && last);
+    insert(false);
     auto r = investor<CThostFtdcQryTradingAccountField>();
-    assert(api->ReqQryTradingAccount(&r, 2) == 0);
+    assert(api->ReqQryTradingAccount(&r, 4) == 0);
   }
+#ifdef GTRADER_CTP_SEQUENCE
+  void OnRtnPrivateSeqNo(int) override { assert(false); }
+#endif
+  void OnRtnTradingNotice(CThostFtdcTradingNoticeInfoField*) override { assert(false); }
+  void OnRtnOrder(CThostFtdcOrderField*) override { assert(false); }
+  void OnRtnTrade(CThostFtdcTradeField*) override { assert(false); }
   void OnRtnTradingAccount(CThostFtdcTradingAccountField*) override { assert(false); }
   void OnRtnInvestorPosition(CThostFtdcInvestorPositionField*) override { assert(false); }
   void OnRspQryTradingAccount(CThostFtdcTradingAccountField* r, CThostFtdcRspInfoField* e,
                               int id, bool last) override {
-    assert(r && id == 2 && !e->ErrorID && last && r->Balance == 1000000);
+    assert(r && id == 4 && e && !e->ErrorID && last && r->Balance == 999999);
+    assert(r->CurrMargin == 1000 && r->FrozenMargin == 2000 && r->Available == 996997);
     done.set_value();
   }
 };
 
-int main() {
-  QueryOnly read;
+void verifyUnsubscribed(bool explicitNone) {
+  Unsubscribed read;
   auto ready = read.done.get_future();
-  char address[] = "sim://offline";
+  char address[] = "sim://partial";
   read.api->RegisterSpi(&read);
   read.api->RegisterFront(address);
-  read.api->SubscribePrivateTopic(THOST_TERT_NONE);
+  if (explicitNone) read.api->SubscribePrivateTopic(THOST_TERT_NONE);
   read.api->Init();
   assert(ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   read.api->RegisterSpi(nullptr);
   read.api->Release();
+}
+} // namespace
 
+int main() {
+  verifyUnsubscribed(false);
+  verifyUnsubscribed(true);
   Client client;
   auto* api = client.api;
   auto done = client.done.get_future();

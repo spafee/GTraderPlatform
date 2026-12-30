@@ -1,4 +1,5 @@
 #include <ThostFtdcTraderApi.h>
+#include "ctp_features.inc"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -55,6 +56,15 @@ struct Client final : CThostFtdcTraderSpi {
       done.set_value();
     }
   }
+#ifdef GTRADER_CTP_SEQUENCE
+  void OnRtnPrivateSeqNo(int seq) override {
+    assert(logged && wantPrivate && seq == 1 && !message.SequenceNo);
+    if (detach) {
+      api->RegisterSpi(nullptr);
+      done.set_value();
+    }
+  }
+#endif
   void OnRtnTradingNotice(CThostFtdcTradingNoticeInfoField* r) override {
     assert(logged && wantPrivate && !detach && !message.SequenceNo && r && r->SequenceNo > 0);
     assert(!std::strcmp(r->BrokerID, "9999") && !std::strcmp(r->InvestorID, "10"));
@@ -123,4 +133,7 @@ int main() {
   run(false, true);
   run(false, false);
   run(true, true, true);
+#ifdef GTRADER_CTP_SEQUENCE
+  run(false, true, true); // Detach from the sequence callback before the notice.
+#endif
 }

@@ -27,10 +27,9 @@
       row.BulletinID = row.SequenceNo = 1;
       receiver->OnRtnBulletin(&row);
     }
-    if (privateStream && spi == receiver) {
+    if (beginPrivateEvent(receiver)) {
       auto row = tradingMessage<CThostFtdcTradingNoticeInfoField>();
       receiver->OnRtnTradingNotice(&row);
-      if (spi == receiver) notifySequence();
     }
   }
   void handle(CThostFtdcQryNoticeField& r, int id) {

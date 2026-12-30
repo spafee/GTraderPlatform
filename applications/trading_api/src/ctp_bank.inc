@@ -154,10 +154,9 @@
       auto* value = e == Error::Ok ? &response : nullptr;
       if (deposit) receiver->OnRspFromBankToFutureByFuture(value, &err, id, true);
       else receiver->OnRspFromFutureToBankByFuture(value, &err, id, true);
-      if (e != Error::Ok || !privateStream || spi != receiver) return;
+      if (e != Error::Ok || !beginPrivateEvent(receiver)) return;
       if (deposit) receiver->OnRtnFromBankToFutureByFuture(&notification);
       else receiver->OnRtnFromFutureToBankByFuture(&notification);
-      if (spi == receiver) notifySequence();
       if (spi == receiver) publishBalances();
     });
   }
@@ -182,12 +181,11 @@
       if (e == Error::Ok) bankReceipt(response, intent, "204002", 0);
       auto* receiver = spi;
       receiver->OnRspQueryBankAccountMoneyByFuture(e == Error::Ok ? &response : nullptr, &err, id, true);
-      if (e != Error::Ok || spi != receiver) return;
+      if (e != Error::Ok || !beginPrivateEvent(receiver)) return;
       CThostFtdcNotifyQueryAccountField row{};
       bankReceipt(row, intent, "204002", 0);
       row.BankUseAmount = row.BankFetchAmount = double(bankBalance()) / 100;
       receiver->OnRtnQueryBankBalanceByFuture(&row);
-      if (spi == receiver) notifySequence();
     });
   }
 

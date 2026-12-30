@@ -151,14 +151,14 @@
     if (e == Error::Ok && !privateStream) e = Error::Unavailable;
     auto* receiver = spi;
     respondOne(r, e, true, &CThostFtdcTraderSpi::OnRspQueryCFMMCTradingAccountToken, id);
-    if (e != Error::Ok || !privateStream || receiver != spi) return;
+    if (e != Error::Ok || !beginPrivateEvent(receiver)) return;
     CThostFtdcCFMMCTradingAccountTokenField row{};
     put(row.BrokerID, broker);
     put(row.ParticipantID, broker);
     put(row.AccountID, account);
     row.KeyID = 1;
     put(row.Token, "SIM-ONLY-TOKEN");
-    spi->OnRtnCFMMCTradingAccountToken(&row);
+    receiver->OnRtnCFMMCTradingAccountToken(&row);
   }
   void handle(CThostFtdcQryEWarrantOffsetField& r, int id) {
     // One simulated receipt on the secondary contract, outside the futures ledger.
