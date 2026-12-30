@@ -189,7 +189,7 @@ class Flight {
   struct State {
     std::atomic<U> committed{},busy{1},turn{},failed_at{};
     std::atomic<U> cuts[2]{},latest{};
-    std::atomic<U> device{},inode{},synced{};
+    std::atomic<U> device{},inode{},synced{},fixture_sync_entered{};
   };
   U bytes_;
   State* state_;
@@ -224,6 +224,17 @@ public:
       s.synced.store(U(st.st_size));
       return 0;
     }};
+  }
+  bool confirmed() const { return state_->synced.load()!=0; }
+  bool fixture_sync_entered() const { return state_->fixture_sync_entered.load()!=0; }
+  // Used only instead of the first sync in the before-sync fault fixture.
+  // Publish entry after write(), but never an identity or a successful sync.
+  int hold_fixture_sync() noexcept {
+    state_->fixture_sync_entered.store(1);
+    const auto deadline=Clock::now()+5s;
+    while (!interrupted_at() && Clock::now()<deadline)
+      std::this_thread::sleep_for(1ms);
+    return -1;
   }
   bool intact(const Path& path,bool mandatory=false) const {
     const auto bytes=state_->synced.load();
