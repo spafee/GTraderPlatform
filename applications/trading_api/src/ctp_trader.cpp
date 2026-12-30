@@ -88,6 +88,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
   static constexpr int initialBalance = 1000000;
 #ifdef GTRADER_CTP_SEQUENCE
   int privateSequence{};
+  std::uint64_t spiRegistration{};
 #endif
 
   template<class T> int submit(T* input, int id) {
@@ -195,7 +196,10 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
   bool beginPrivateEvent(CThostFtdcTraderSpi* receiver) {
     if (!privateStream || !receiver || spi != receiver) return false;
 #ifdef GTRADER_CTP_SEQUENCE
+    const auto registration = spiRegistration;
     receiver->OnRtnPrivateSeqNo(++privateSequence);
+    // Detaching and re-registering the same address still ends this delivery.
+    if (registration != spiRegistration) return false;
 #endif
     return spi == receiver;
   }
@@ -440,6 +444,9 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
 public:
   void RegisterSpi(CThostFtdcTraderSpi* receiver) override {
     std::lock_guard lock(callbacks);
+#ifdef GTRADER_CTP_SEQUENCE
+    if (spi != receiver) ++spiRegistration;
+#endif
     spi = receiver;
   }
   void RegisterFront(char* address) override {

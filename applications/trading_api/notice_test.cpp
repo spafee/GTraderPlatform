@@ -13,7 +13,7 @@ namespace {
 struct Client final : CThostFtdcTraderSpi {
   CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi();
   std::promise<void> done;
-  bool wantPublic{}, wantPrivate{}, detach{}, logged{};
+  bool wantPublic{}, wantPrivate{}, detach{}, reattach{}, logged{};
   int responses{};
   std::string bulletin;
   CThostFtdcTradingNoticeInfoField message{};
@@ -61,6 +61,7 @@ struct Client final : CThostFtdcTraderSpi {
     assert(logged && wantPrivate && seq == 1 && !message.SequenceNo);
     if (detach) {
       api->RegisterSpi(nullptr);
+      if (reattach) api->RegisterSpi(this);
       done.set_value();
     }
   }
@@ -107,11 +108,12 @@ struct Client final : CThostFtdcTraderSpi {
   }
 };
 
-void run(bool publicStream, bool privateStream, bool detach = false) {
+void run(bool publicStream, bool privateStream, bool detach = false, bool reattach = false) {
   Client client;
   client.wantPublic = publicStream;
   client.wantPrivate = privateStream;
   client.detach = detach;
+  client.reattach = reattach;
   auto done = client.done.get_future();
   auto* api = client.api;
   char front[] = "sim://offline";
@@ -134,6 +136,7 @@ int main() {
   run(false, false);
   run(true, true, true);
 #ifdef GTRADER_CTP_SEQUENCE
+  run(false, true, true, true); // A new registration can reuse the same address.
   run(false, true, true); // Detach from the sequence callback before the notice.
 #endif
 }
