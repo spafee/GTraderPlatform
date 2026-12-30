@@ -4,15 +4,30 @@ import { RefreshCw, Search, SlidersHorizontal } from '@lucide/vue'
 import AccountPicker from '../shared/AccountPicker.vue'
 import { useRead } from '../useRead'
 import type { Directory } from '../accounts/directory'
-import { blank, exactFilters, issue, sources, statuses, venues, type View } from './model'
+import { blank, exactFilters, issue, sources, choices, venues, type View } from './model'
 
-const props = defineProps<{ runtime?: boolean; view: View }>()
+const props = defineProps<{ runtime?: boolean; allowRun?: boolean; view: View }>()
 const emit = defineEmits<{ apply: [view: View]; refresh: [] }>()
-const activeSources = computed(() => (props.runtime ? { platform: sources.platform } : sources))
+const activeSources = computed(() =>
+  props.runtime
+    ? { ...(props.allowRun ? { run: sources.run } : {}), platform: '管理账户 · 离线平台' }
+    : { simulation: sources.simulation, platform: sources.platform },
+)
 const draft = ref({ ...props.view.filters })
+const run = computed(() => draft.value.source === 'run')
+const statusOptions = computed(() => choices(props.view.kind, run.value))
+const advanced = computed(() =>
+  run.value
+    ? {
+        market: '市场',
+        contract: '合约',
+        ...(props.view.kind === 'positions' ? {} : { order: '委托编号', fill: '成交编号' }),
+      }
+    : exactFilters,
+)
 const expanded = shallowRef(false)
 const warning = shallowRef('')
-const groups = useRead<Directory>(shallowRef('/api/account-directory'))
+const groups = useRead<Directory>(computed(() => (run.value ? '' : '/api/account-directory')))
 const more = computed(() =>
   Object.entries({ ...exactFilters, from: '起始时间', to: '结束时间', side: '方向' }).filter(
     ([id]) => !!props.view.filters[id as keyof typeof draft.value],
@@ -35,7 +50,7 @@ function apply() {
   if (!warning.value) emit('apply', next)
 }
 function changeSource() {
-  draft.value.venue = ''
+  draft.value = { ...blank(), day: draft.value.day, source: draft.value.source }
   apply()
 }
 function reset() {
@@ -60,8 +75,22 @@ function remove(id: string) {
       <label
         >交易日<input v-model="draft.day" type="date" aria-label="查询交易日" required @change="apply"
       /></label>
-      <AccountPicker v-model="draft.account" label="全部可见账户" />
+      <AccountPicker
+        :key="draft.source"
+        :runtime="run"
+        v-model="draft.account"
+        :label="run ? '全部交易账户' : '全部可见账户'"
+      />
+      <label v-if="run"
+        >交易段<input
+          v-model.trim="draft.term"
+          name="term"
+          inputmode="numeric"
+          maxlength="20"
+          placeholder="全部交易段"
+      /></label>
       <el-select
+        v-else
         v-model="draft.group"
         aria-label="账户组筛选"
         placeholder="全部账户组"
@@ -83,21 +112,21 @@ function remove(id: string) {
         :prefix-icon="Search"
         clearable
         aria-label="交易关键词"
-        placeholder="编号、策略、合约或原因"
+        :placeholder="run ? '账户、委托、成交或合约编号' : '编号、策略、合约或原因'"
         maxlength="80"
       />
-      <select v-model="draft.venue" aria-label="交易渠道" @change="apply">
+      <select v-if="!run" v-model="draft.venue" aria-label="交易渠道" @change="apply">
         <option value="">全部渠道</option>
         <option v-for="[id, label] in venueOptions" :key="id" :value="id">{{ label }}</option>
       </select>
       <select
-        v-if="Object.keys(statuses[view.kind]).length > 1"
+        v-if="Object.keys(statusOptions).length > 1"
         v-model="draft.status"
         aria-label="状态筛选"
         @change="apply"
       >
         <option value="">全部状态</option>
-        <option v-for="(label, id) in statuses[view.kind]" :key="id" :value="id">{{ label }}</option>
+        <option v-for="(label, id) in statusOptions" :key="id" :value="id">{{ label }}</option>
       </select>
       <el-button :icon="SlidersHorizontal" :aria-expanded="expanded" @click="expanded = !expanded">{{
         expanded ? '收起筛选' : '更多筛选'
@@ -106,7 +135,7 @@ function remove(id: string) {
       <button type="button" class="link" @click="reset">重置</button>
     </div>
     <div v-if="expanded" class="advanced">
-      <label v-for="(label, id) in exactFilters" :key="id"
+      <label v-for="(label, id) in advanced" :key="id"
         >{{ label
         }}<input
           v-model.trim="draft[id]"
@@ -115,19 +144,33 @@ function remove(id: string) {
           placeholder="精确匹配"
           autocomplete="off"
       /></label>
-      <label
+      <label v-if="run && ['orders', 'positions', 'fills', 'details'].includes(view.kind)"
         >方向<select v-model="draft.side" name="side">
           <option value="">全部方向</option>
-          <option value="买开">买开 · 多</option>
-          <option value="卖开">卖开 · 空</option>
+          <option
+            v-for="v in view.kind === 'positions' ? ['多', '空', '平'] : ['买', '卖']"
+            :key="v"
+            :value="v"
+          >
+            {{ v }}
+          </option>
         </select></label
       >
-      <label
-        >开始时间（北京）<input v-model="draft.from" name="from" type="datetime-local" step="1"
-      /></label>
-      <label
-        >结束时间（北京）<input v-model="draft.to" name="to" type="datetime-local" step="1"
-      /></label>
+      <template v-if="!run">
+        <label
+          >方向<select v-model="draft.side" name="side">
+            <option value="">全部方向</option>
+            <option value="买开">买开 · 多</option>
+            <option value="卖开">卖开 · 空</option>
+          </select></label
+        >
+        <label
+          >开始时间（北京）<input v-model="draft.from" name="from" type="datetime-local" step="1"
+        /></label>
+        <label
+          >结束时间（北京）<input v-model="draft.to" name="to" type="datetime-local" step="1"
+        /></label>
+      </template>
     </div>
     <div v-if="more.length && !expanded" class="toolbar applied">
       <button

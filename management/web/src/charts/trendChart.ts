@@ -18,15 +18,15 @@ type Option = ComposeOption<
 >
 const axisAmount = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumSignificantDigits: 6 })
 
-export function pointText(point: TrendPoint) {
+export function pointText(point: TrendPoint, runtime = false) {
   return [
-    point.date + ' · 人民币',
-    '权益　' + money(point.equity),
-    '盈亏　' + money(point.pnl, true),
+    point.date + (runtime ? ' · 原始最小单位' : ' · 人民币'),
+    (runtime ? '余额　' : '权益　') + money(point.equity),
+    (runtime ? '变动　' : '盈亏　') + money(point.pnl, true),
   ].join('\n')
 }
 
-function options(points: readonly TrendPoint[], bars: boolean): Option {
+function options(points: readonly TrendPoint[], bars: boolean, runtime: boolean): Option {
   // Only the chart coordinates are floating point. Tooltips use exact API strings.
   const series: LineSeriesOption | BarSeriesOption = bars
     ? {
@@ -76,7 +76,7 @@ function options(points: readonly TrendPoint[], bars: boolean): Option {
       formatter: (params) => {
         const param = Array.isArray(params) ? params[0] : params
         const point = param && points[param.dataIndex]
-        return point ? pointText(point) : ''
+        return point ? pointText(point, runtime) : ''
       },
     },
     xAxis: {
@@ -110,6 +110,7 @@ export function useTrendChart(
   target: Readonly<Ref<HTMLElement | null>>,
   points: () => readonly TrendPoint[],
   bars: () => boolean,
+  runtime: () => boolean = () => false,
 ) {
   let chart: ECharts | undefined
   let observer: ResizeObserver | undefined
@@ -117,7 +118,7 @@ export function useTrendChart(
   function draw() {
     if (!chart) return
     if (!points().length) chart.clear()
-    else chart.setOption(options(points(), bars()), { notMerge: true })
+    else chart.setOption(options(points(), bars(), runtime()), { notMerge: true })
   }
 
   function resize() {
@@ -135,7 +136,7 @@ export function useTrendChart(
     observer = new ResizeObserver(resize)
     observer.observe(target.value)
   })
-  watch([points, bars], draw, { flush: 'post' })
+  watch([points, bars, runtime], draw, { flush: 'post' })
   onBeforeUnmount(() => {
     observer?.disconnect()
     chart?.dispose()

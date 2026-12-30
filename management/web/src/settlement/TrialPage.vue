@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -212,6 +213,8 @@ function view(batch: Batch, compareId?: string) {
       @saved="saved"
       @revise="revise"
     />
+
+    <BusinessRows page="trial" :day="input?.day" />
   </div>
 </template>
 <style scoped>

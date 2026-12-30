@@ -26,42 +26,72 @@ test('runtime administrator visits every business view and original workflow wit
     const link = page.locator('nav a[href="#/' + id + '"]')
     await link.click()
     await expect(page.locator('h1')).toHaveText(titles[index].trim())
-    if (index < 23) {
-      const scope = page.locator('main')
-      await expect(scope.locator('tbody tr').first()).toBeVisible()
-      if (!['home', 'accounts', 'funds', 'trading'].includes(id)) {
-        const panel = page.getByRole('region', { name: '运行依据' })
-        await expect(panel).toContainText('批次 business')
-        await expect(panel.locator('tbody tr').first()).toBeVisible()
-        if (id === 'ledger') {
-          await panel.getByText('下一页', { exact: true }).click()
-          await expect(panel).toContainText('第 2 页')
-          await panel.getByText('上一页', { exact: true }).click()
-        }
-      }
-      await scope.getByText('业务办理', { exact: true }).click()
-      await expect(page.getByText(/管理业务日/)).toBeVisible()
-      await expect(scope.locator('.source-tabs ~ *').first()).toBeVisible()
-    }
-    if (id === 'accounts') {
-      const local = page.locator('input[name=filter]')
-      for (const q of ['914441', '']) {
-        await local.fill(q)
-        await local.press('Enter')
-        await expect(page).toHaveURL(q ? /accounts\?q=914441$/ : /accounts$/)
-        await expect(local).toBeVisible()
-      }
-    }
-    if (id === 'settlement') {
-      await page.locator('main a[href="#/rollover"]').click()
-      await expect(page).toHaveURL(/rollover$/)
-      await expect(page.getByText(/管理业务日/)).toBeVisible()
-    }
-    await expect(page.locator('main > :last-child')).toBeVisible()
-    await expect(page.locator('main')).not.toContainText('自营一号')
+
+    const main = page.locator('main')
+    await expect(main.getByRole('radiogroup', { name: '工作区' })).toHaveCount(0)
+    await expect(main).not.toContainText('业务办理')
+    await expect(main).not.toContainText('自营一号')
     await expect(page.locator('body')).not.toContainText('演示环境')
+    if (['home', 'accounts', 'stats', 'risk'].includes(id)) {
+      await expect(main.locator('.vxe-body--row').first()).toBeVisible()
+      await expect(main).toContainText('原始最小单位')
+      if (id === 'accounts') {
+        const detail = page.getByRole('region', { name: '账户详情' })
+        await detail.getByRole('button', { name: '费率' }).click()
+        await expect(detail).toContainText('每手手续费')
+        await detail.getByText('查看委托、成交与持仓').click()
+        const drawer = page.getByRole('dialog').last()
+        for (const label of ['委托', '成交', '持仓']) {
+          await drawer.getByRole('button', { name: label, exact: true }).click()
+          await expect(
+            drawer.getByRole('table', { name: label }).locator('tbody tr').first(),
+          ).toBeVisible()
+        }
+        await page.keyboard.press('Escape')
+        await expect(drawer).not.toBeVisible()
+        const local = page.locator('input[name=filter]')
+        await local.fill('10')
+        await local.press('Enter')
+        await expect(main).toContainText('1 户')
+        await local.fill('')
+        await local.press('Enter')
+        await expect(main).toContainText('2 户')
+      }
+    } else if (['funds', 'ledger', 'reconcile'].includes(id)) {
+      const rows = main.locator('.trading-funds')
+      await expect(rows.locator('tbody tr').first()).toBeVisible()
+      if (id === 'ledger') {
+        await rows.getByText('下一页', { exact: true }).click()
+        await expect(rows).toContainText('第 2 页')
+        await rows.getByText('上一页', { exact: true }).click()
+      }
+    } else if (id === 'reports') {
+      for (const name of ['实际成交', '实际委托', '实际费用', '实际持仓', '实际资金']) {
+        await main.getByRole('button', { name, exact: true }).click()
+        await expect(
+          main
+            .getByRole('table', { name: name + '汇总' })
+            .locator('tbody tr')
+            .first(),
+        ).toBeVisible()
+      }
+    } else if (id === 'trading') {
+      await expect(main.locator('table[aria-label="委托"] tbody tr').first()).toBeVisible()
+      await expect(main).not.toContainText('持续交易观测')
+    } else if (id === 'monitor') {
+      await expect(main.getByText('交易进程核账明细')).toBeVisible()
+      await main.getByLabel('核账分类').selectOption('ledger')
+      await expect(main.getByRole('region', { name: '运行依据' })).toContainText('批次 business')
+    } else if (index < 23) {
+      const panel = main.locator('[data-business="' + id + '"]')
+      await expect(panel.locator('tbody tr').first()).toBeVisible()
+      if (id === 'rollover') await expect(panel.locator('tbody tr').first()).toContainText('不可用')
+      else await expect(panel).not.toContainText('不可用')
+      if (id === 'settlement') {
+        await main.locator('a[href="#/rollover"]').click()
+        await expect(main.locator('[data-business="rollover"] tbody tr').first()).toBeVisible()
+      }
+    } else await expect(main.locator(':scope > :last-child')).toBeVisible()
   }
-  await page.goto('/#/rollover?schedule=1')
-  await expect(page.getByText(/管理业务日/)).toBeVisible()
   expect(errors).toEqual([])
 })

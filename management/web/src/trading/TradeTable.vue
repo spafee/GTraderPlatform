@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { shallowRef, watch } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
 import {
   display,
   heading,
@@ -15,6 +15,7 @@ import {
   type Source,
 } from './model'
 const props = defineProps<{ view: View; data?: Page }>()
+const run = computed(() => props.view.filters.source === 'run')
 const emit = defineEmits<{ trace: [next: View] }>()
 const selected = shallowRef<Row>()
 watch(
@@ -32,8 +33,8 @@ function related(row: Row) {
       <thead>
         <tr>
           <th>操作</th>
-          <th v-for="key in fields(view.kind)" :key="key" :class="{ numeric: numeric(key) }">
-            {{ heading(view.kind, key) }}
+          <th v-for="key in fields(view.kind, run)" :key="key" :class="{ numeric: numeric(key) }">
+            {{ heading(view.kind, key, run) }}
           </th>
           <th>截止序号</th>
         </tr>
@@ -55,15 +56,17 @@ function related(row: Row) {
             </button>
           </td>
           <td
-            v-for="key in fields(view.kind)"
+            v-for="key in fields(view.kind, run)"
             :key="key"
             :class="[
               { numeric: numeric(key), code: key === 'account', reason: key === 'reason' },
               key === 'status' ? tone(row.status) : '',
             ]"
           >
-            <span v-if="key === 'reason'" :title="row.reason">{{ display(view.kind, row, key) }}</span>
-            <template v-else>{{ display(view.kind, row, key) }}</template>
+            <span v-if="key === 'reason'" :title="row.reason">{{
+              display(view.kind, row, key, run)
+            }}</span>
+            <template v-else>{{ display(view.kind, row, key, run) }}</template>
           </td>
           <td class="muted">{{ row.cutoff || '不可用' }}</td>
         </tr>
@@ -86,14 +89,16 @@ function related(row: Row) {
       页面已刷新，此处仍显示打开时的快照。请关闭后重新查看。
     </p>
     <dl>
-      <template v-for="key in fields(view.kind)" :key="key">
-        <dt>{{ heading(view.kind, key) }}</dt>
+      <template v-for="key in fields(view.kind, run)" :key="key">
+        <dt>{{ heading(view.kind, key, run) }}</dt>
         <dd :class="key === 'status' ? tone(selected.status) : ''">
-          {{ display(view.kind, selected, key) }}
+          {{ display(view.kind, selected, key, run) }}
         </dd>
       </template>
     </dl>
-    <p class="warn" v-if="selected.status === 'extra'">仅有柜台记录，无法关联内部委托。</p>
+    <p class="warn" v-if="selected.status === 'extra'">
+      {{ run ? '仅有观测记录，未核实对应交易。' : '仅有柜台记录，无法关联内部委托。' }}
+    </p>
     <p class="warn" v-else-if="selected.status === 'pending' || selected.status === 'abnormal'">
       该笔状态未确认，请核对原始事件。交易查询不执行重发或撤单。
     </p>

@@ -233,6 +233,10 @@ func listTrading(c *gin.Context, db *pgxpool.Pool) {
 		return
 	}
 	q, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err == nil && q.Get("source") == "run" {
+		listNativeTrades(c, db, kind, q, size, offset)
+		return
+	}
 	f, valid := parseTradeFilter(actor(c), kind, q)
 	if err != nil || !valid {
 		fail(c, 400, "请核对数据来源、业务日期、筛选条件及时间范围")

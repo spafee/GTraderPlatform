@@ -13,9 +13,27 @@ import (
 // Runtime proofs have no dependency on management ledgers. Only the inspector
 // publishes account facts. A rotating observation is never a balance source.
 func registerRun(r *gin.RouterGroup, a accounts) {
-	r.GET("/run/accounts", requireAdmin, a.runAccounts)
+	r.GET("/run/accounts", func(c *gin.Context) {
+		if actor(c).Role != "admin" && !nativeReader(c) {
+			fail(c, 403, "没有交易账户查询权限")
+		}
+	}, a.runAccounts)
 	r.GET("/run/records", require("accounts.read"), require("funds.read"), require("trades.read"), a.runRecords)
 	r.GET("/run/business", requireAdmin, a.business)
+	r.GET("/run/business/export", requireAdmin, require("funds.export"), func(c *gin.Context) {
+		if c.Query("cut") == "" {
+			fail(c, 409, "请先读取当前交易数据")
+			return
+		}
+		release, err := guardCut(c.Request.Context())
+		if err != nil {
+			fail(c, 409, "交易数据已改变，请重新核对")
+			return
+		}
+		defer release()
+		c.Set("businessExport", true)
+		a.business(c)
+	})
 
 }
 
@@ -24,6 +42,14 @@ func (a accounts) runAccounts(c *gin.Context) {
 	if !ok {
 		fail(c, 503, "未配置交易运行")
 		return
+	}
+	if runtimeDay != "" {
+		release, err := guardCut(c.Request.Context())
+		if err != nil {
+			fail(c, 409, "交易数据已改变，请重新核对")
+			return
+		}
+		defer release()
 	}
 	rows, err := a.db.Query(c.Request.Context(), `SELECT account,count(*) OVER() FROM manager_v2_proofs
  WHERE run=$1 AND kind='funds' AND line>0 AND strpos(account,$2)>0 GROUP BY account ORDER BY account LIMIT 50`, id, c.Query("q"))
@@ -80,13 +106,17 @@ func (a accounts) runRecords(c *gin.Context) {
 	defer tx.Rollback(ctx)
 	var at time.Time
 	var frozen bool
-	e = tx.QueryRow(ctx, "SELECT captured_at,frozen FROM manager_v2_checks WHERE run=$1", id).Scan(&at, &frozen)
+	e = tx.QueryRow(ctx, "SELECT captured_at,(frozen OR confirmed<>segments) FROM manager_v2_checks WHERE run=$1", id).Scan(&at, &frozen)
 	if errors.Is(e, pgx.ErrNoRows) {
 		fail(c, 409, "等待交易进程结束与独立核账，当前没有已验证明细")
 		return
 	}
 	if e != nil {
 		internal(c, e)
+		return
+	}
+	if (c.Query("basis") == "business" || c.GetBool("businessExport")) && (runtimeDay == "" || frozen || !at.Equal(runtimeCut)) {
+		fail(c, 409, "交易数据已改变，请重新核对")
 		return
 	}
 	cut := id + "-" + strconv.FormatInt(at.UnixMicro(), 10)

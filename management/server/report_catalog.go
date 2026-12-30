@@ -41,7 +41,7 @@ type reportQuery struct {
 func reportDimensions(names string) []reportColumn {
 	cols := []reportColumn{}
 	labels := map[string]string{
-		"period": "周期起日", "group": "账户组", "groupType": "组织类型", "account": "账户", "currency": "币种", "market": "交易所", "region": "监管市场", "country": "国家",
+		"term": "交易段", "ticks": "成交价（跳）", "period": "周期起日", "group": "账户组", "groupType": "组织类型", "account": "账户", "currency": "币种", "market": "交易所", "region": "监管市场", "country": "国家",
 		"product": "品种", "contract": "合约", "side": "方向", "strategy": "策略", "venue": "通道", "state": "状态", "scope": "试算类型",
 		"day": "业务日", "orderId": "委托编号", "fillId": "成交编号", "rawLots": "原始手数", "rawPrice": "原始价格", "price": "有效价",
 		"fillStatus": "成交状态", "orderStatus": "委托状态", "batchId": "试算批次", "reason": "差异原因", "counterPrice": "柜台价",
@@ -174,7 +174,7 @@ func (k reportKind) dimension(name string) (reportColumn, bool) {
 }
 func (q reportQuery) validate(p principal) (reportKind, error) {
 	var k reportKind
-	for _, item := range reportKinds {
+	for _, item := range availableReports(p) {
 		if item.Key == q.Kind {
 			k = item
 			break
@@ -196,6 +196,9 @@ func (q reportQuery) validate(p principal) (reportKind, error) {
 	}
 	if len(q.Groups) < 1 || len(q.Groups) > 5 {
 		return k, reportError("请选择 1 至 5 个统计维度")
+	}
+	if (k.Key == "runCosts" || k.Key == "runBalances" || k.Key == "runPositions") && (!slices.Contains(q.Groups, "account") || !slices.Contains(q.Groups, "term")) {
+		return k, reportError("此报表需保留交易账户和交易段")
 	}
 	if _, ok := k.dimension("currency"); ok && !slices.Contains(q.Groups, "currency") {
 		return k, reportError("统计需保留币种分组")

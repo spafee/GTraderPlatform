@@ -1,3 +1,4 @@
+import { createPinia } from "pinia"
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import ElementPlus from 'element-plus'
@@ -40,7 +41,7 @@ async function setup() {
   })
   await router.push('/approvals?view=mine&kind=mandate')
   const wrapper = mount(ApprovalsPage, {
-    global: { plugins: [router, ElementPlus], stubs: { teleport: true } },
+    global: { plugins: [createPinia(), router, ElementPlus], stubs: { teleport: true } },
   })
   await flushPromises()
   return { router, wrapper }

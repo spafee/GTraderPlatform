@@ -103,3 +103,19 @@ it('retains the original palette and stable colors for new account groups', asyn
   await panel.setProps({ groups: groups.slice(4).reverse() })
   expect(strokes()).toEqual(additional.reverse())
 })
+
+it('keeps segment amounts, tiny margin ratios and native units separate from CNY', () => {
+  const summary = {
+    equity: '999999999999840',
+    margin: '8000',
+    available: '999999999991840',
+    pnl: '-160',
+    fee: '160',
+    risk: '0.0000000008',
+  }
+  const metrics = mount(MetricsStrip, { props: { summary, trend: [], runtime: true } })
+  expect(metrics.text()).toContain('0.0000000008%')
+  expect(metrics.text()).toContain('本段余额变动')
+  expect(metrics.attributes('aria-label')).toContain('原始最小单位')
+  expect(metrics.text()).not.toContain('盈亏')
+})

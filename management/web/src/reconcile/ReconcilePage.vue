@@ -2,6 +2,7 @@
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { RefreshCw, FilePlus2 } from '@lucide/vue'
+import TradingFunds from '../funds/TradingFunds.vue'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
 import { money, timestamp } from '../format'
@@ -81,6 +82,7 @@ function detailClosed() {
 <template>
   <div class="recon stack">
     <section class="panel">
+      <TradingFunds page="reconcile" />
       <div class="bar phead">
         <h2>账户与截止</h2>
         <AccountPicker v-model="account" label="选择对账账户" class="picker" />

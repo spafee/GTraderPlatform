@@ -3,6 +3,7 @@ import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Plus, RefreshCw } from '@lucide/vue'
+import TradingFunds from './TradingFunds.vue'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
 import { timestamp } from '../format'
@@ -26,7 +27,12 @@ const account = computed({
   set: (id: string) => {
     void router.replace({
       path: '/funds',
-      query: { account: id || undefined, currency: route.query.currency },
+      query: {
+        q: route.query.q,
+        term: route.query.term,
+        account: id || undefined,
+        currency: route.query.currency,
+      },
     })
   },
 })
@@ -45,6 +51,9 @@ const balancePage = shallowRef(1)
 const detail = shallowRef<FundRequest>()
 const applying = shallowRef(false)
 const original = shallowRef<FundRequest>()
+const balancesOnly = computed(
+  () => session.user?.dataProfile === 'runtime' && session.user.role === 'viewer',
+)
 const writable = computed(() => session.can('funds.write'))
 const valid = computed(
   () =>
@@ -64,7 +73,7 @@ watch(
 watch([account, currency, state, kind, focus], () => (page.value = 1), { flush: 'sync' })
 const balance = useRead<Balances>(
   computed(() =>
-    !valid.value || !account.value
+    balancesOnly.value || !valid.value || !account.value
       ? ''
       : '/api/funds/balances?' +
         new URLSearchParams({
@@ -77,7 +86,7 @@ const balance = useRead<Balances>(
 )
 const { data, error, refresh } = useRead<Page<FundRequest>>(
   computed(() =>
-    !valid.value
+    balancesOnly.value || !valid.value
       ? ''
       : '/api/funds/requests?' +
         new URLSearchParams({
@@ -119,60 +128,63 @@ function saved(row: FundRequest) {
 <template>
   <div class="stack funds">
     <section class="panel">
-      <div class="toolbar controls">
-        <AccountPicker v-model="account" label="选择资金账户" />
-        <el-input
-          :model-value="currency"
-          @update:model-value="(v: string) => (currency = v.trim().toUpperCase())"
-          id="fund-filter-currency"
-          aria-label="资金币种"
-          maxlength="3"
-          placeholder="全部币种"
-          clearable
-        />
-        <button type="button" class="icon" aria-label="刷新资金" @click="reload">
-          <RefreshCw :size="16" />
-        </button>
-        <span class="grow" />
-        <RouterLink
-          v-if="account && valid && session.can('mandates.read')"
-          class="link"
-          :to="{ path: '/mandates', query: { account } }"
-          >交易权限</RouterLink
-        >
-        <el-button
-          v-if="writable"
-          type="primary"
-          :icon="Plus"
-          :disabled="!info || blocked(info.status)"
-          @click="applying = true"
-          >发起资金申请</el-button
-        >
-      </div>
-      <p v-if="!valid" role="alert" class="note negative">请核对账户编号和三位币种代码。</p>
-      <p v-else-if="!account" class="note muted">
-        请选择账户查看各币种余额、入金与出金权限。下方显示可见范围内的资金申请。
-      </p>
-      <p v-else-if="balance.error.value" role="alert" class="note negative">
-        {{ balance.error.value }} <button class="link" @click="balance.refresh">重试</button>
-      </p>
-      <p v-else-if="!info" class="note muted">正在读取账户余额…</p>
-      <template v-else>
-        <div class="toolbar summary">
-          <strong>{{ account }} · {{ statusLabel(info.status) }}</strong>
-          <span class="muted">交易日 {{ info.day }}</span>
-          <span :class="info.deposit ? 'positive' : 'muted'">{{
-            info.deposit ? '可入金' : '不可入金'
-          }}</span>
-          <span :class="info.withdraw ? 'positive' : 'muted'">{{
-            info.withdraw ? '可出金' : '不可出金'
-          }}</span>
-          <span v-if="blocked(info.status)" class="warn">当前状态不允许发起申请</span>
+      <TradingFunds page="funds" />
+      <template v-if="!balancesOnly">
+        <div class="toolbar controls">
+          <AccountPicker v-model="account" label="选择资金账户" />
+          <el-input
+            :model-value="currency"
+            @update:model-value="(v: string) => (currency = v.trim().toUpperCase())"
+            id="fund-filter-currency"
+            aria-label="资金币种"
+            maxlength="3"
+            placeholder="全部币种"
+            clearable
+          />
+          <button type="button" class="icon" aria-label="刷新资金" @click="reload">
+            <RefreshCw :size="16" />
+          </button>
+          <span class="grow" />
+          <RouterLink
+            v-if="account && valid && session.can('mandates.read')"
+            class="link"
+            :to="{ path: '/mandates', query: { account } }"
+            >交易权限</RouterLink
+          >
+          <el-button
+            v-if="writable"
+            type="primary"
+            :icon="Plus"
+            :disabled="!info || blocked(info.status)"
+            @click="applying = true"
+            >发起资金申请</el-button
+          >
         </div>
-        <BalancePanel :data="info" v-model:page="balancePage" />
+        <p v-if="!valid" role="alert" class="note negative">请核对账户编号和三位币种代码。</p>
+        <p v-else-if="!account" class="note muted">
+          请选择账户查看各币种余额、入金与出金权限。下方显示可见范围内的资金申请。
+        </p>
+        <p v-else-if="balance.error.value" role="alert" class="note negative">
+          {{ balance.error.value }} <button class="link" @click="balance.refresh">重试</button>
+        </p>
+        <p v-else-if="!info" class="note muted">正在读取账户余额…</p>
+        <template v-else>
+          <div class="toolbar summary">
+            <strong>{{ account }} · {{ statusLabel(info.status) }}</strong>
+            <span class="muted">交易日 {{ info.day }}</span>
+            <span :class="info.deposit ? 'positive' : 'muted'">{{
+              info.deposit ? '可入金' : '不可入金'
+            }}</span>
+            <span :class="info.withdraw ? 'positive' : 'muted'">{{
+              info.withdraw ? '可出金' : '不可出金'
+            }}</span>
+            <span v-if="blocked(info.status)" class="warn">当前状态不允许发起申请</span>
+          </div>
+          <BalancePanel :data="info" v-model:page="balancePage" />
+        </template>
       </template>
     </section>
-    <section class="panel">
+    <section v-if="!balancesOnly" class="panel">
       <div class="phead">
         <h2>资金申请与复核</h2>
         <div class="toolbar">

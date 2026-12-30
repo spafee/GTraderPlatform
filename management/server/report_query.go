@@ -124,6 +124,9 @@ func (q reportQuery) source(prepared bool) (prefix, src string) {
 		src = reportTrials
 	case "positions", "fills", "differences":
 		facts := map[string]string{"positions": reportPositionRows, "fills": reportFills, "differences": reportDifferences}[q.Kind]
+		if runtimeDay != "" {
+			facts = strings.ReplaceAll(facts, "source='simulation'", "source='platform'")
+		}
 		src = `SELECT x.*,coalesce(e.region,'未分类') AS region,coalesce(r.country,'未分类') AS country
       FROM (` + facts + `) x LEFT JOIN manager_ops_exchange e ON x.market=e.code LEFT JOIN manager_ops_region r ON r.code=e.region`
 	}
@@ -140,7 +143,11 @@ func (q reportQuery) build(k reportKind, p principal, prepared bool) reportState
 	prefix, src := q.source(prepared)
 	args := append(p.scopeArgs(), q.From, q.To, q.Detail, q.Period)
 	orgField, orgJoin := "", ""
-	if q.Detail || slices.Contains(q.Groups, "groupType") || q.Filters["groupType"] != "" {
+	if source := runReportSource(q.Kind); source != "" {
+		run, _, _ := runtimeSource()
+		src = source
+		args = append(args, run)
+	} else if q.Detail || slices.Contains(q.Groups, "groupType") || q.Filters["groupType"] != "" {
 		orgField = ",coalesce(org.kind,'未分类') AS groupType"
 		orgJoin = " LEFT JOIN manager_account_groups org ON org.name=facts.team AND ($1 OR org.name=ANY($2::text[]))"
 	}
@@ -342,6 +349,6 @@ func (s reportService) options(c *gin.Context) {
 		reportFail(c, err)
 		return
 	}
-	kinds := slices.DeleteFunc(slices.Clone(reportKinds), func(k reportKind) bool { return !k.allowed(p) })
+	kinds := slices.DeleteFunc(slices.Clone(availableReports(p)), func(k reportKind) bool { return !k.allowed(p) })
 	c.JSON(200, gin.H{"groups": groups, "kinds": kinds, "canExport": p.Can("report.export")})
 }

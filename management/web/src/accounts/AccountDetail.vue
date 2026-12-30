@@ -1,18 +1,50 @@
 <script setup lang="ts">
 import { computed, shallowRef } from 'vue'
 import { useSession } from '../session'
+import AccountTrades from './AccountTrades.vue'
 import TradeDrawer from './TradeDrawer.vue'
 import { Pencil } from '@lucide/vue'
-import { statusLabel, type Account } from '../types'
+import { statusLabel, type Account, type PortfolioRow } from '../types'
 import { draftNote } from './directory'
 import { money, percent, riskHigh, riskPercent } from '../format'
-const props = defineProps<{ account: Account; admin: boolean }>()
-defineEmits<{ edit: [] }>()
+const props = defineProps<{ account: PortfolioRow; admin: boolean }>()
+defineEmits<{ edit: [row: Account] }>()
 const session = useSession()
 const trades = shallowRef(false)
 const tab = shallowRef('资金')
 const fields = computed(() => {
   const a = props.account
+  if ('term' in a) {
+    if (tab.value === '权限')
+      return [
+        ['交易账户', a.id],
+        ['账户状态', '不可用'],
+        ['交易权限', '未提供授权凭据'],
+      ]
+    if (tab.value === '费率')
+      return [
+        ['每手保证金', money(a.marginPerLot)],
+        ['每手手续费', money(a.feePerLot)],
+        ['单位', '原始最小单位'],
+      ]
+    return [
+      ['交易日', a.day],
+      ['交易段', a.term],
+      ['单位', '原始最小单位'],
+      ['期初余额', money(a.opening)],
+      ['余额', money(a.equity)],
+      ['余额变动', money(a.pnl, true)],
+      ['可用资金', money(a.available)],
+      ['已用保证金', money(a.margin)],
+      ['冻结保证金', money(a.frozenMargin)],
+      ['手续费', money(a.fee)],
+      ['冻结手续费', money(a.frozenFee)],
+      ['每手保证金', money(a.marginPerLot)],
+      ['每手手续费', money(a.feePerLot)],
+      ['在途手数', a.working],
+      ['成交手数', a.filled],
+    ]
+  }
   if (tab.value === '权限')
     return [
       ['账户状态', statusLabel(a.status)],
@@ -46,14 +78,19 @@ const fields = computed(() => {
   <section class="panel detail" aria-label="账户详情">
     <div class="phead">
       <h2>账户详情</h2>
-      <button v-if="admin && account.status !== '已销户'" class="link" @click="$emit('edit')">
+      <button
+        v-if="admin && 'version' in account && account.status !== '已销户'"
+        class="link"
+        @click="$emit('edit', account)"
+      >
         <Pencil :size="14" />编辑配置
       </button>
     </div>
     <div class="identity">
       <b>{{ account.name }}</b>
       <div class="muted num">
-        {{ account.id }} · {{ account.group }} · {{ statusLabel(account.status) }}
+        {{ account.id }} · {{ account.group }} ·
+        {{ 'term' in account ? '交易账户只读' : statusLabel(account.status) }}
       </div>
     </div>
     <div class="tabs">
@@ -69,8 +106,10 @@ const fields = computed(() => {
     </dl>
     <div v-if="tab === '资金'" class="risk">
       <div class="row">
-        <span>风险度</span
-        ><b :class="{ warn: riskHigh(account.risk) }">{{ riskPercent(account.risk) }}</b>
+        <span>{{ 'term' in account ? '保证金占比' : '风险度' }}</span><b
+          :class="{ warn: riskHigh(account.risk) }"
+          >{{ 'term' in account ? percent(account.risk) : riskPercent(account.risk) }}</b
+        >
       </div>
       <meter
         v-if="account.risk !== null"
@@ -80,41 +119,65 @@ const fields = computed(() => {
         :value="Number(account.risk)"
       ></meter>
       <small>{{
-        account.risk === null ? '权益为零，风险度不可用' : '占用保证金占权益比例 · 预警线 65%'
+        'term' in account
+          ? account.risk === null
+            ? '余额非正，占比不可用'
+            : '已用保证金占余额比例 · 管理预警线 65%'
+          : account.risk === null
+            ? '权益为零，风险度不可用'
+            : '占用保证金占权益比例 · 预警线 65%'
       }}</small>
     </div>
+    <p v-else-if="'term' in account">
+      {{ tab === '费率' ? '列示本段实际计费金额。' : '交易记录不能证明当前授权。' }}
+    </p>
     <p v-else>{{ tab === '费率' ? draftNote : '账户状态与具体交易权限分别管理，未下发交易系统。' }}</p>
-    <div class="toolbar trades">
-      <RouterLink
-        v-if="tab === '资金' && session.can('funds.read')"
-        class="link"
-        :to="{ path: '/funds', query: { account: account.id } }"
-        >分币种资金</RouterLink
-      >
-      <RouterLink class="link" :to="{ path: '/directory', query: { account: account.id } }"
-        >账户档案</RouterLink
-      >
-      <RouterLink
-        v-if="tab === '权限' && session.can('mandates.read')"
-        class="link"
-        :to="{ path: '/mandates', query: { account: account.id } }"
-        >交易权限</RouterLink
-      >
-      <RouterLink
-        v-if="tab === '费率' && session.can('rates.read')"
-        class="link"
-        :to="{ path: '/rates', query: { account: account.id } }"
-        >费率管理</RouterLink
-      >
-    </div>
-    <div v-if="session.user?.dataProfile !== 'runtime' && session.can('trades.read')" class="trades">
+    <div
+      v-if="session.user?.dataProfile === 'runtime' && session.can('trades.read')"
+      class="toolbar trades"
+    >
       <button class="link" @click="trades = true">查看委托、成交与持仓</button>
+      <AccountTrades v-if="trades" :key="account.id" :account="account" @close="trades = false" />
+      <RouterLink
+        v-if="'term' in account && session.can('funds.read')"
+        class="link"
+        :to="{ path: '/funds', query: { q: account.id, term: account.term } }"
+        >查看本段资金</RouterLink
+      >
     </div>
-    <TradeDrawer
-      v-if="trades && session.can('trades.read')"
-      :account="account"
-      @close="trades = false"
-    />
+    <template v-if="'version' in account">
+      <div class="toolbar trades">
+        <RouterLink
+          v-if="tab === '资金' && session.can('funds.read')"
+          class="link"
+          :to="{ path: '/funds', query: { account: account.id } }"
+          >分币种资金</RouterLink
+        >
+        <RouterLink class="link" :to="{ path: '/directory', query: { account: account.id } }"
+          >账户档案</RouterLink
+        >
+        <RouterLink
+          v-if="tab === '权限' && session.can('mandates.read')"
+          class="link"
+          :to="{ path: '/mandates', query: { account: account.id } }"
+          >交易权限</RouterLink
+        >
+        <RouterLink
+          v-if="tab === '费率' && session.can('rates.read')"
+          class="link"
+          :to="{ path: '/rates', query: { account: account.id } }"
+          >费率管理</RouterLink
+        >
+      </div>
+      <div v-if="session.user?.dataProfile !== 'runtime' && session.can('trades.read')" class="trades">
+        <button class="link" @click="trades = true">查看委托、成交与持仓</button>
+      </div>
+      <TradeDrawer
+        v-if="trades && session.user?.dataProfile !== 'runtime' && session.can('trades.read')"
+        :account="account"
+        @close="trades = false"
+      />
+    </template>
   </section>
 </template>
 <style scoped>

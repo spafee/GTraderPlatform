@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { downloadFile } from './shared/download'
+import { errorText } from './api'
+import { ElMessage } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 import { useRead } from './useRead'
 import { timestamp } from './format'
@@ -62,26 +65,24 @@ const labels: Record<string, string> = {
 function display(value: string | null) {
   return value === null ? '不可用' : (labels[value] ?? value)
 }
-function download() {
+async function download() {
   const result = data.value
-  if (!result) return
-  const csv = [result.columns, ...result.items]
-    .map((row) =>
-      row
-        .map((cell) => {
-          const value = display(cell)
-          const safe =
-            /^[=+@\t\r\n-]/.test(value) && !/^-[0-9]+(?:\.[0-9]+)?$/.test(value) ? "'" + value : value
-          return '"' + safe.replaceAll('"', '""') + '"'
-        })
-        .join(','),
+  if (!result || result.frozen) return
+  const params = new URLSearchParams({
+    page: props.page,
+    account: account.value,
+    term: term.value,
+    after: String(history.value.at(-1) ?? 0),
+    cut: result.cut,
+  })
+  try {
+    await downloadFile(
+      '/api/run/business/export?' + params,
+      props.page + '-' + (history.value.length + 1) + '.csv',
     )
-    .join('\r\n')
-  const link = document.createElement('a')
-  link.href = URL.createObjectURL(new Blob(['\ufeff', csv], { type: 'text/csv;charset=utf-8' }))
-  link.download = [result.run, props.page, history.value.length + 1].join('-') + '.csv'
-  link.click()
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  } catch (e) {
+    ElMessage.error(errorText(e))
+  }
 }
 </script>
 <template>
@@ -102,7 +103,9 @@ function download() {
         clearable
       />
       <el-button :icon="RefreshCw" @click="reload">刷新首屏</el-button>
-      <el-button :icon="Download" :disabled="!data?.items.length" @click="download">导出本页</el-button>
+      <el-button :icon="Download" :disabled="!data?.items.length || data.frozen" @click="download"
+        >导出本页</el-button
+      >
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-else-if="data">
@@ -124,7 +127,7 @@ function download() {
               <td v-for="(cell, j) in row" :key="j">
                 <RouterLink
                   v-if="cell && data.columns[j] === '交易账户'"
-                  :to="{ name: 'accounts', query: { q: cell } }"
+                  :to="{ name: 'accounts', query: { portfolio: 'run', id: cell } }"
                   >{{ cell }}</RouterLink
                 >
                 <template v-else>{{ display(cell) }}</template>

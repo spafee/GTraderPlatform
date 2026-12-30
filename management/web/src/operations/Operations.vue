@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, shallowRef } from 'vue'
 import { calendarKinds, catalogs, references, type Kind } from './schema'
 import CatalogTable from './CatalogTable.vue'
@@ -51,6 +52,8 @@ function select(entry: Kind) {
       />
     </section>
   </template>
+
+  <BusinessRows v-if="page !== 'settlement'" :page="page" :key="page" />
 </template>
 
 <style scoped>

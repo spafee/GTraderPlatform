@@ -1,3 +1,4 @@
+import { useSession } from '../session'
 import { afterEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, type LocationQuery } from 'vue-router'
@@ -395,4 +396,68 @@ it('filters extra corrections without assigning a receipt, account or effective 
   expect(page.get('tbody').text()).toContain('成交更正')
   expect(page.get('tbody tr').findAll('td')[2].text()).toBe('未解析')
   expect(page.text()).not.toContain('多余更正')
+})
+
+it('keeps checked transactions separate from management accounts and traces the same segment', () => {
+  const base = { source: 'run', day: '2026-12-24', account: '10', term: '1' }
+  const view = parseRoute({ ...base, kind: 'positions', side: '多' })
+  expect(endpoint(view)).toContain('account=10')
+  expect(endpoint(parseRoute({ ...base, source: 'platform' }))).toBe('')
+  expect(endpoint(parseRoute({ ...base, group: '测试' }))).toBe('')
+  const position = row({ ...base, market: '7', contract: '99', side: '多', status: 'matched' })
+  const detail = trace(view, position)!
+  expect(routeQuery(detail)).toEqual({ ...base, kind: 'details', market: '7', contract: '99' })
+  const order = trace(detail, { ...position, orderId: '902' })!
+  expect(routeQuery(order)).toEqual({
+    ...base,
+    kind: 'events',
+    market: '7',
+    contract: '99',
+    order: '902',
+  })
+})
+
+it('defaults to the checked trading source and resets the selected account when switching sources', async () => {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/trading', component: TradingPage }],
+  })
+  await router.push('/trading')
+  const calls: string[] = []
+  vi.stubGlobal('BroadcastChannel', undefined)
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      calls.push(path)
+      if (!path.startsWith('/api/trading/')) return Response.json({ items: [], groups: [] })
+      return Response.json({
+        ...result([row({ account: '10', term: '1', orderId: '902', status: 'filled' })]),
+        source: 'run',
+      })
+    }),
+  )
+  const pinia = createPinia()
+  useSession(pinia).user = {
+    dataProfile: 'runtime',
+    businessDay: '2026-12-25',
+    role: 'admin',
+    username: 'admin',
+    allAccounts: true,
+    accounts: [],
+    groups: [],
+    permissions: [],
+  }
+  const page = mount(TradingPage, { global: { plugins: [router, pinia, ElementPlus] } })
+  await flushPromises()
+  expect(page.text()).toContain('902')
+  expect(page.text()).not.toContain('持续交易观测')
+  expect(calls).toContain('/api/run/accounts?q=')
+  expect(calls).not.toContain('/api/account-directory')
+  await router.replace('/trading?source=run&account=10')
+  await flushPromises()
+  await page.get('[aria-label="交易来源"]').setValue('platform')
+  await flushPromises()
+  expect(router.currentRoute.value.query.source).toBe('platform')
+  expect(router.currentRoute.value.query.account).toBeUndefined()
+  expect(page.text()).not.toContain('902')
 })

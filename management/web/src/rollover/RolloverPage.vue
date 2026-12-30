@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { RefreshCw, LockKeyhole, CheckCircle2, CalendarDays } from '@lucide/vue'
@@ -35,7 +36,7 @@ const current = shallowRef(1)
 const dialog = shallowRef<Dialog>()
 const samples = shallowRef<string[]>([])
 const runtime = session.user?.dataProfile === 'runtime'
-const scheduled = computed(() => runtime || (!focus.value && route.query.schedule === '1'))
+const scheduled = computed(() => !focus.value && route.query.schedule === '1')
 const portfolio = computed(() => scheduled.value && route.query.portfolio === '1')
 const revisions = computed(() => scheduled.value && !portfolio.value && route.query.revisions === '1')
 const scheduleQuery = computed(() => ({
@@ -57,7 +58,7 @@ const portfolioQuery = computed(() => ({
 const canViewSchedule = computed(() => session.can('rates.read'))
 const schedulePage = shallowRef<InstanceType<typeof SchedulePage>>()
 const url = computed(() =>
-  scheduled.value
+  scheduled.value || runtime
     ? ''
     : '/api/rollover?' +
       new URLSearchParams({
@@ -117,7 +118,6 @@ function reviewable(item: Plan) {
 <template>
   <nav class="toolbar switcher" aria-label="交易日管理">
     <router-link
-      v-if="!runtime"
       to="/rollover"
       :aria-current="scheduled ? 'false' : 'page'"
       :class="['btn', { primary: !scheduled }]"
@@ -156,6 +156,11 @@ function reviewable(item: Plan) {
     :revisions="revisions"
     :initial-market="market.replace(/^sample:/, '')"
   />
+  <div v-else-if="runtime" class="stack">
+    <BusinessRows page="rollover" />
+    <BusinessRows page="settlement" title="交易账户期初与余额" />
+    <p class="panel empty">开账、排程和复核请使用分市场调度。未配置市场时不能发起日切。</p>
+  </div>
   <div v-else class="stack rolls">
     <section class="panel">
       <div class="phead">

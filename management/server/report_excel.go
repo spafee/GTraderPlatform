@@ -114,7 +114,14 @@ func exportWorkbook(ctx context.Context, tx pgx.Tx, job queuedReport, k reportKi
 	if err = book.SetColWidth("统计口径", "B", "B", 96); err != nil {
 		return nil, 0, err
 	}
-	notes := [][]any{{k.Label, k.Note}, {"数据源", "管理端离线样本，空值表示不可用或不适用。金额与编号保留精确文本。"}, {"日期", job.Query.From + " 至 " + job.Query.To}, {"报表版本", job.Revision}, {"任务编号", job.ID}}
+	source := "管理端离线样本"
+	if runtimeDay != "" {
+		source = "管理端业务记录"
+	}
+	if runReportSource(k.Key) != "" {
+		source = "交易系统已确认交易段"
+	}
+	notes := [][]any{{k.Label, k.Note}, {"数据源", source + "，空值表示不可用或不适用。金额与编号保留精确文本。"}, {"日期", job.Query.From + " 至 " + job.Query.To}, {"报表版本", job.Revision}, {"任务编号", job.ID}}
 	granularity := map[string]string{"day": "日", "week": "周", "month": "月", "quarter": "季", "year": "年"}[job.Query.Period]
 	labels := []string{}
 	for _, key := range job.Query.Groups {

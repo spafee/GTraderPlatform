@@ -6,6 +6,7 @@ import { ElMessage } from 'element-plus'
 import { timestamp } from '../format'
 import { errorText } from '../api'
 import { useSession } from '../session'
+import TradingFunds from '../funds/TradingFunds.vue'
 import { useRead } from '../useRead'
 import { downloadFile } from '../shared/download'
 import AccountPicker from '../shared/AccountPicker.vue'
@@ -103,8 +104,12 @@ async function download() {
 <template>
   <div class="stack book">
     <section class="panel">
+      <TradingFunds page="ledger" />
       <form class="toolbar filters" @submit.prevent="apply(draft)">
-        <AccountPicker v-model="draft.account" label="全部交易账户" />
+        <AccountPicker
+          v-model="draft.account"
+          :label="session.user?.dataProfile === 'runtime' ? '全部管理账户' : '全部交易账户'"
+        />
         <select v-model="draft.group" aria-label="流水账户组">
           <option value="">全部账户组</option>
           <option

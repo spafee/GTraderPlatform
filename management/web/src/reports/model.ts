@@ -80,6 +80,8 @@ export function options(kind: string, key: string): Record<string, string> | und
         : ['matched', 'extra', 'missing', 'difference']
     return Object.fromEntries(keys.map((k) => [k, values.state[k]]))
   }
+  if (key === 'side' && kind === 'runPositions') return { 多: '多', 空: '空', 平: '平' }
+  if (key === 'side' && kind === 'runFills') return { buy: '买', sell: '卖' }
   if (key === 'side')
     return kind === 'positions' ? { 多: '多', 空: '空' } : { 买开: '买开', 卖开: '卖开' }
   return values[key]
@@ -156,7 +158,16 @@ export function issue(q: Query, kind: Kind) {
   if ([...q.groups, ...Object.keys(q.filters)].some((key) => !keys.includes(key)))
     return '本报表不支持部分维度，请重设查询'
   if (keys.includes('currency') && !q.groups.includes('currency')) return '本报表必须按币种分组'
-  if (q.filters.account && !/^\d{6,18}$/.test(q.filters.account)) return '请核对账户编号'
+  if (
+    ['runCosts', 'runBalances', 'runPositions'].includes(q.kind) &&
+    (!q.groups.includes('account') || !q.groups.includes('term'))
+  )
+    return '此报表需保留交易账户和交易段'
+  if (
+    q.filters.account &&
+    !(kind.key.startsWith('run') ? /^\d{1,20}$/ : /^\d{6,18}$/).test(q.filters.account)
+  )
+    return '请核对账户编号'
   if (
     q.filters.currency &&
     !/^[A-Z]{3}$/.test(q.filters.currency) &&
