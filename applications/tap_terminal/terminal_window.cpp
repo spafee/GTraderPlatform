@@ -64,7 +64,6 @@ TerminalWindow::TerminalWindow(const QString& tenant,const QString& trader,const
     QRadioButton::indicator {width:14px; height:14px; border-radius:8px; border:1px solid #9ab0bb; background:white;}
     QRadioButton::indicator:checked {background:#137a6e; border-color:#137a6e;}
     QRadioButton:checked {color:#096d62;}
-    QComboBox::drop-down {border:none; width:26px;}
     QComboBox,QPushButton {min-height:30px; padding:2px 10px; border:1px solid #cad7df;
       border-radius:6px; background:white;}
     QPushButton:hover,QComboBox:focus {border-color:#128070;}
