@@ -71,6 +71,10 @@ go run .
 
 打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)。两组密码须不同，长度各 12–72 字节。admin 可读写本地管理数据、导出和查日志，viewer 仅能查询业务页面。可在用户与权限页新建业务角色及操作员，单个用户经由一个用户组继承一个角色与指定的数据范围。新操作员密码至少 12 个字符，最多 72 字节，需包含字母和数字且无空白。会话保存在进程内，持续 8 小时，重启需重新登录。服务仅监听本机，前后端同源。开发时还可在 web 目录运行 `npm run dev`，Vite 将 /api 代理到本机管理服务。
 
+## UAT 报撤核对
+
+管理 API 可单独启用[指定批次核对](server/cmd/uat-orders/README.md#管理工作台)。登录管理员账号，在「交易查询」页打开「UAT 报撤核对」。只读视图与账户筛选、交易进程核账和管理账簿独立。默认无入口。
+
 ## 数据流与接口
 
 Vue 3、TypeScript、Pinia、Element Plus、VXE Table 与 ECharts 构成浏览器客户端。Go 与 Gin 提供同源 HTTP 服务，使用 pgx 和局部 sqlc 生成代码访问 PostgreSQL。后台任务支持独立进程。管理接口与更新通知见[OpenAPI 索引](contracts/openapi.json)，独立模拟消费协议见 [gRPC 契约](server/bridge/offline.proto)。前端采用哈希路由，登录后按需载入页面。服务端校验角色、限定可排序字段并执行分页和汇总。写请求使用 JSON 和 `X-GTrader-Request: 1`，会话使用 HttpOnly、SameSite=Strict Cookie。

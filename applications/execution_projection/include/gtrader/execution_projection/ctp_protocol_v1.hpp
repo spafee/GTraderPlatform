@@ -24,11 +24,117 @@ struct CtpProtocol {
   using NativePosition=CThostFtdcInvestorPositionField;
   using NativeFunds=CThostFtdcTradingAccountField;
   using NativeInstrument=CThostFtdcInstrumentField;
+  using NativeSettlement=CThostFtdcSettlementInfoConfirmField;
+
+  // Only a single-instrument, same-account simulator profile can correlate
+  // missing market and order fields. Retain raw responses without rewriting.
+  struct BoundMarket {
+    Scope scope;
+    Id user,exchange,product,contract;
+    contracts::MarketReferenceV1 reference;
+    bool matches(const Binding& b) const {
+      return b.vendor==vendor && b.broker.view()=="9999" && b.scope==scope &&
+          b.user==user && b.investor==user && b.cash_account==user &&
+          b.reference.currency.code=="CNY" && b.exchange==exchange &&
+          b.product==product && b.contract==contract && b.reference==reference;
+    }
+  };
+  // Explicit offline SimNow profile. Own the requests and SDK rows separately.
+  // The SDK does not echo the front/session on either query. The callback owner
+  // must retain those values and the connection generation from dispatch.
+  class SimNowQueries {
+    template<class Row> struct Reply {
+      int request{};
+      std::optional<Row> row;
+      bool complete{};
+    };
+    Scope scope_;
+    contracts::CurrencyV1 currency_;
+    Id user_,account_;
+    U connection_;
+    int front_,session_;
+    CThostFtdcQrySettlementInfoConfirmField settlement_query_{};
+    CThostFtdcQryTradingAccountField funds_query_{};
+    Reply<NativeSettlement> settlement_{};
+    Reply<NativeFunds> funds_{};
+    bool failed_{};
+    BoundMarket requested_;
+    bool market_verified_{};
+
+    template<class Row>
+    bool accept(Reply<Row>& reply,U connection,int front,int session,int request,
+                const Row* row,const CThostFtdcRspInfoField* info,bool last) {
+      if (failed_ || connection!=connection_ || front!=front_ || session!=session_ ||
+          request!=reply.request || (info && info->ErrorID) || reply.complete ||
+          (row && reply.row) || (!row && (!last || !reply.row))) {
+        failed_=true;
+        return false;
+      }
+      if (row) reply.row=*row;
+      reply.complete=last;
+      return true;
+    }
+  public:
+    SimNowQueries(const Binding& b,const CThostFtdcRspUserLoginField& trader,
+                  U connection,int settlement_request,int funds_request,bool futures_only=false)
+        :scope_(b.scope),currency_(b.reference.currency),user_(b.user),account_(b.cash_account),
+         connection_(connection),front_(trader.FrontID),session_(trader.SessionID),
+         requested_{b.scope,b.user,b.exchange,b.product,b.contract,b.reference} {
+      // An account/currency-filtered query cannot establish uniqueness.
+      if (futures_only) funds_query_.BizType=THOST_FTDC_BZTP_Future;
+      settlement_.request=settlement_request;
+      funds_.request=funds_request;
+      failed_=!b.valid() || b.vendor!=vendor || b.reference.currency.code!="CNY" ||
+          !connection || !front_ || !session_ || settlement_request<=0 || funds_request<=0 ||
+          settlement_request==funds_request || !day(b,offline::read(trader.TradingDay)) ||
+          offline::read(trader.UserID)!=user_.view() || offline::read(trader.BrokerID)!=b.broker.view() ||
+          !owner(b,settlement_query_) || !owner(b,funds_query_);
+    }
+    // Called once by the session owner after a successful market login,
+    // unique instrument query and subscription acknowledgement.
+    bool market(const Binding& b,U connection,Id broker,Id user,const NativeInstrument& instrument,
+                const CThostFtdcSpecificInstrumentField& ack) {
+      const auto product=CtpProtocol{}.decode(b,instrument);
+      if (failed_ || market_verified_ || connection!=connection_ || !requested_.matches(b) ||
+          !settlement_.complete || !funds_.complete || !product || !product->tradable ||
+          broker!=b.broker || user!=user_ || offline::read(ack.InstrumentID)!=b.contract.view() ||
+          funds_query_.BizType!=THOST_FTDC_BZTP_Future) {
+        failed_=true;
+        return false;
+      }
+      market_verified_=true;
+      return true;
+    }
+    const BoundMarket* bound_market() const { return market_verified_ && !failed_ ? &requested_ : nullptr; }
+    const auto& settlement_query() const { return settlement_query_; }
+    const auto& funds_query() const { return funds_query_; }
+    bool settlement(U connection,int front,int session,int request,const NativeSettlement* row,
+                    const CThostFtdcRspInfoField* info,bool last) {
+      return accept(settlement_,connection,front,session,request,row,info,last);
+    }
+    bool funds(U connection,int front,int session,int request,const NativeFunds* row,
+               const CThostFtdcRspInfoField* info,bool last) {
+      return accept(funds_,connection,front,session,request,row,info,last);
+    }
+    const NativeSettlement* confirmation() const {
+      return settlement_.row ? &*settlement_.row : nullptr;
+    }
+    bool matches(const Binding& b,const CThostFtdcRspUserLoginField& trader,U connection) const {
+      return !failed_ && (!market_verified_ || requested_.matches(b)) && connection==connection_ && trader.FrontID==front_ &&
+          trader.SessionID==session_ && b.scope==scope_ && b.user==user_ &&
+          b.cash_account==account_ && b.reference.currency==currency_ &&
+          offline::read(funds_query_.BrokerID)==b.broker.view() &&
+          offline::read(funds_query_.InvestorID)==b.investor.view() &&
+          settlement_.complete && settlement_.row && funds_.complete && funds_.row;
+    }
+    const NativeFunds* account() const { return funds_.row ? &*funds_.row : nullptr; }
+  };
   struct Login {
     CThostFtdcRspAuthenticateField authentication{};
     CThostFtdcRspUserLoginField trader{},market{};
-    CThostFtdcSettlementInfoConfirmField settlement{};
+    NativeSettlement settlement{};
     CThostFtdcRspInfoField auth_error{},trade_error{},market_error{},settlement_error{};
+    std::optional<SimNowQueries> simnow;
   };
   CThostFtdcSpecificInstrumentField subscription_request{};
   bool subscribed{};
@@ -41,6 +147,10 @@ struct CtpProtocol {
 
 private:
   int front_{},session_{},action_sequence_{};
+  std::optional<BoundMarket> bound_;
+  static bool blank(const auto& field) {
+    return std::all_of(std::begin(field),std::end(field),[](char c){return c==0;});
+  }
   U maximum_{};
   static bool day(const Binding& b,Text d) {
     char buf[21]{};
@@ -133,9 +243,10 @@ public:
     const auto id=reference(ref.view());
     return id && *id>maximum_ ? *id : 0;
   }
-  bool login(const Binding& b,const Login& l) {
+  bool login(const Binding& b,const Login& l,U connection=0) {
     using offline::read;
     front_=session_=action_sequence_=0;
+    bound_.reset();
     input={};
     action={};
     amendment={};
@@ -144,21 +255,34 @@ public:
     subscribed=false;
     const auto& a=l.authentication;
     const auto& t=l.trader;
-    const auto& s=l.settlement;
     const auto identity=[&](const auto& r) {
       return read(r.BrokerID)==b.broker.view() && read(r.UserID)==b.user.view();
     };
     const auto max=reference(read(t.MaxOrderRef));
+    const bool bound=l.simnow && l.simnow->bound_market();
+    const bool missing_market=bound && blank(l.market.UserID) && blank(l.market.BrokerID);
     if (b.vendor!=vendor || !b.valid() || l.auth_error.ErrorID || l.trade_error.ErrorID ||
         l.market_error.ErrorID || l.settlement_error.ErrorID || !identity(a) ||
         read(a.AppID).empty() || a.AppType!=THOST_FTDC_APP_TYPE_Investor ||
-        !identity(t) || !identity(l.market) || !day(b,read(t.TradingDay)) ||
-        !day(b,read(l.market.TradingDay)) || !t.FrontID || !t.SessionID || !max ||
-        read(s.BrokerID)!=b.broker.view() || read(s.InvestorID)!=b.investor.view() ||
-        read(s.AccountID)!=b.cash_account.view() || read(s.CurrencyID)!=b.reference.currency.code ||
+        !identity(t) || (!missing_market && !identity(l.market)) || !day(b,read(t.TradingDay)) ||
+        !day(b,read(l.market.TradingDay)) || !t.FrontID || !t.SessionID || !max) return false;
+    const auto& direct=l.settlement;
+    if (l.simnow) {
+      // Never let query evidence override a second, conflicting record.
+      if (direct.SettlementID || !blank(direct.BrokerID) || !blank(direct.InvestorID) ||
+          !blank(direct.AccountID) || !blank(direct.CurrencyID) || !blank(direct.ConfirmDate) ||
+          !blank(direct.ConfirmTime) || !l.simnow->matches(b,t,connection) ||
+          !decode_funds(b,*l.simnow->account(),bound)) return false;
+    }
+    const auto& s=l.simnow ? *l.simnow->confirmation() : direct;
+    if (read(s.BrokerID)!=b.broker.view() || read(s.InvestorID)!=b.investor.view() ||
         !day(b,read(s.ConfirmDate)) || !time_valid(read(s.ConfirmTime))) return false;
+    const bool omitted=l.simnow && blank(s.AccountID) && blank(s.CurrencyID);
+    if (!omitted && (read(s.AccountID)!=b.cash_account.view() ||
+                     read(s.CurrencyID)!=b.reference.currency.code)) return false;
     front_=t.FrontID;
     session_=t.SessionID;
+    if (bound) bound_=*l.simnow->bound_market();
     maximum_=*max;
     return true;
   }
@@ -321,7 +445,9 @@ public:
     return req->failure(connection,info->ErrorID);
   }
   std::optional<Book> decode(const Binding& b,const Depth& r) const {
-    if (!contract(b,r) || !day(b,offline::read(r.TradingDay)) || r.BidVolume1<=0 ||
+    const bool missing_exchange=bound_ && bound_->matches(b) && subscribed &&
+        blank(r.ExchangeID) && offline::read(r.InstrumentID)==b.contract.view();
+    if ((!contract(b,r) && !missing_exchange) || !day(b,offline::read(r.TradingDay)) || r.BidVolume1<=0 ||
         r.AskVolume1<=0 || !ticks(b,r.BidPrice1) || !ticks(b,r.AskPrice1) ||
         r.BidPrice1>=r.AskPrice1 || !time_valid(offline::read(r.UpdateTime)) ||
         r.UpdateMillisec<0 || r.UpdateMillisec>=1000) return {};
@@ -337,10 +463,14 @@ public:
     return Instrument{i.price_tick,i.contract_multiplier,r.IsTrading==1,r.PositionDateType};
   }
   std::optional<Funds> decode(const Binding& b,const NativeFunds& r) const {
+    return decode_funds(b,r,false);
+  }
+private:
+  std::optional<Funds> decode_funds(const Binding& b,const NativeFunds& r,bool bound) const {
     using offline::read;
     if (!day(b,read(r.TradingDay)) || read(r.BrokerID)!=b.broker.view() ||
         read(r.AccountID)!=b.cash_account.view() || read(r.CurrencyID)!=b.reference.currency.code ||
-        r.BizType!=THOST_FTDC_BZTP_Future) return {};
+        (r.BizType!=THOST_FTDC_BZTP_Future && !(bound && !r.BizType))) return {};
     auto balance=money(b,r.Balance),available=money(b,r.Available);
     Funds f{};
     f.margin=money(b,r.CurrMargin);
@@ -356,6 +486,7 @@ public:
     f.available=*available;
     return f;
   }
+public:
   std::optional<Position> decode(const Binding& b,const NativePosition& r) const {
     if (!account(b,r) || r.HedgeFlag!=THOST_FTDC_HF_Speculation ||
         (r.PosiDirection!=THOST_FTDC_PD_Long && r.PosiDirection!=THOST_FTDC_PD_Short) ||
@@ -381,8 +512,18 @@ private:
     auto dir=side(r.Direction);
     auto effect=offset(r.CombOffsetFlag[0]);
     auto limit=ticks(b,r.LimitPrice);
-    if (!front_ || !account(b,r) || read(r.AccountID)!=b.cash_account.view() ||
-        read(r.CurrencyID)!=b.reference.currency.code || !r.FrontID || !r.SessionID ||
+    const bool cash_match=read(r.AccountID)==b.cash_account.view() &&
+        read(r.CurrencyID)==b.reference.currency.code;
+    // Even a query must name this session's encoded input. Historical orders
+    // and partial field omissions never inherit a new session's authority.
+    const bool omitted=bound_ && !modifying && bound_->matches(b) && blank(r.AccountID) &&
+        blank(r.CurrencyID) && r.FrontID==front_ && r.SessionID==session_ &&
+        read(r.UserID)==b.user.view() && input.OrderRef[0] && read(input.OrderRef)==read(r.OrderRef) &&
+        read(input.AccountID)==b.cash_account.view() && read(input.CurrencyID)==b.reference.currency.code &&
+        read(input.InstrumentID)==b.contract.view() && r.Direction==input.Direction &&
+        r.CombOffsetFlag[0]==input.CombOffsetFlag[0] && r.LimitPrice==input.LimitPrice &&
+        r.VolumeTotalOriginal==input.VolumeTotalOriginal;
+    if (!front_ || !account(b,r) || (!cash_match && !omitted) || !r.FrontID || !r.SessionID ||
         !reference(read(r.OrderRef)) || !dir || !limit || effect==Offset::Unknown ||
         r.CombOffsetFlag[1] || r.CombHedgeFlag[0]!=THOST_FTDC_HF_Speculation ||
         r.CombHedgeFlag[1] || r.OrderPriceType!=THOST_FTDC_OPT_LimitPrice ||

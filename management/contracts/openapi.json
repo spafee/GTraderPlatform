@@ -16,6 +16,20 @@
     }
   ],
   "paths": {
+    "/uat/orders": {
+      "get": {
+        "operationId": "getUatOrders",
+        "summary": "仅管理员按服务端指定批次核对三方未签名报撤文件，独立于管理账簿",
+        "responses": {
+          "200": { "description": "run、source（offline 双柜台或 simulator 指定单柜台）、checkedAt、signed=false、readOnly=true。orders 按 CTP/TAP 分组，逐来源返回 working 与 canceled，保留原始字符串及行号。" },
+          "400": { "description": "不接受查询参数或请求体" },
+          "401": { "description": "需要登录" },
+          "403": { "description": "需要管理员权限" },
+          "404": { "description": "未启用核对" },
+          "409": { "description": "记录不完整、无效或不一致，不返回部分结果" }
+        }
+      }
+    },
     "/monitor/evidence": {
       "get": {
         "operationId": "getOfflineEvidence",
@@ -7479,6 +7493,7 @@
               "type": "string"
             }
           },
+          "uatOrders": { "type": "boolean", "description": "仅在启用指定批次且管理员可查询时返回" },
           "runAccount": { "type": "boolean" },
           "businessDay": { "type": "string", "format": "date" },
           "dataProfile": {

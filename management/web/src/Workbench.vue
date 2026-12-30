@@ -7,6 +7,7 @@ import type { User } from './types'
 import { useSession } from './session'
 import { errorText } from './api'
 import { pages } from './navigation'
+import UatOrders from './trading/UatOrders.vue'
 import PasswordForm from './access/PasswordForm.vue'
 import RunRecords from './RunRecords.vue'
 import TelemetryPanel from './monitor/TelemetryPanel.vue'
@@ -193,7 +194,9 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         </p>
         <div v-if="allowed" class="page-heading">
           <h1>{{ current?.title }}</h1>
-          <div id="page-tools"></div>
+          <div id="page-tools">
+            <UatOrders v-if="current?.id === 'trading' && session.admin && user.uatOrders" />
+          </div>
         </div>
         <RunRecords
           v-if="

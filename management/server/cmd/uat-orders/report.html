@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>报撤核对 · {{.Run}} · GTrader 管理端</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f4f7;color:#162f44;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1000px;margin:auto;padding:30px 20px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:2px solid #19384f;padding-bottom:18px}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:26px;margin-top:5px}
+h2{font-size:19px;overflow-wrap:anywhere}
+small,dt,footer,p{color:#476076}
+strong{color:#006453;background:#d9f3eb;border-radius:5px;padding:7px 12px}
+code,dd{overflow-wrap:anywhere;font-size:15px}
+section{background:white;border:1px solid #d5dfe7;border-radius:9px;margin:20px 0;padding:18px;break-inside:avoid}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:14px;margin:14px 0}
+dt,small,footer{font-size:13px}
+dd{font-weight:600}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}
+th,td{padding:8px;border-top:1px solid #dfe7ee}
+thead{background:#edf3f8}
+tbody th{font-weight:500}
+td{color:#006453}
+@media(max-width:560px){main{padding:16px 10px}section{padding:10px}th,td{padding:7px 3px}table,table code{font-size:12px}table span{display:block}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><small>GTrader 管理端　/　UAT 1.0　/　仅本地模拟</small>
+<h1>报单与撤单核对</h1>
+<p>批次 <code>{{.Run}}</code> · {{if .Pinned}}已核对指定批次{{else}}批次取自文件，未指定预期批次{{end}}</p></div>
+<strong>三方记录一致 · 2 笔已撤</strong>
+</header>
+{{range $vendor,$sources := .Orders}}
+{{with (index $sources 0).Working}}
+<section>
+<h2>{{$vendor}}　{{.Symbol}}</h2>
+<dl>
+<div><dt>交易日</dt><dd>{{.Day}}</dd></div>
+<div><dt>报单引用</dt><dd>{{.Ref}}</dd></div>
+<div><dt>柜台系统号</dt><dd>{{.Sys}}</dd></div>
+<div><dt>方向 / 手数</dt><dd>{{.Side}} / {{.Lots}}</dd></div>
+<div><dt>价格（跳）</dt><dd>{{.Price}}</dd></div>
+<div><dt>成交（手）</dt><dd>{{.Filled}}</dd></div>
+</dl>
+<table aria-label="{{$vendor}} 三方原始记录行号">
+<thead><tr><th scope="col">来源</th><th scope="col">已报</th><th scope="col">已撤</th></tr></thead>
+<tbody>
+{{range $sources}}
+<tr>
+<th scope="row">{{if eq .Working.Source "client"}}客户端{{else if eq .Working.Source "platform"}}交易平台{{else}}模拟柜台{{end}} <span><code>{{.Working.Source}}.tsv</code></span></th>
+<td>{{.Working.State}} <span>第 {{.Working.Line}} 行</span></td>
+<td>{{.Canceled.State}} <span>第 {{.Canceled.Line}} 行</span></td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</section>
+{{end}}
+{{end}}
+<footer>行号从表头第 1 行起算。此页只核对三份离线文件，无真实性签名，无准入权。无法证明文件来源、批次新鲜度或真实柜台执行结果。</footer>
+</main>
+</body>
+</html>

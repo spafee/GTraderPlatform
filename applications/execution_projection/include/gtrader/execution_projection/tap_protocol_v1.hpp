@@ -76,11 +76,33 @@ public:
   }
 };
 
+// The offline owner pins an independent, contract-level authority at login.
+// A bare exchange/commodity notification cannot supply this evidence.
+struct TapQuoteAuthorityV1 {
+  Id source;
+  U max_age_ns{};
+};
+
+struct TapQuoteStateV1 {
+  Id authority;
+  Scope scope{};
+  contracts::TradingDayV1 day{};
+  Id exchange,product,contract,quote_timestamp;
+  Clock quote_clock{};
+  U observed_ns{},valid_until_ns{};
+  char state{};
+  U now_ns{};
+};
+
 // Offshore TAP uses separate trade and quote SDKs. Login identifies the
 // user and trade date, not the investment account or the right to send.
 struct TapProtocol {
   static constexpr Vendor vendor=Vendor::Tap;
-  using Depth=::TapAPIQuoteWhole;
+  struct Depth: ::TapAPIQuoteWhole {
+    std::optional<TapQuoteStateV1> state_evidence;
+    Depth(): ::TapAPIQuoteWhole{} {}
+    Depth(const ::TapAPIQuoteWhole& native): ::TapAPIQuoteWhole(native) {}
+  };
   using NativeOrder=ITapTrade::TapAPIOrderInfo;
   struct NativeAmend {
     U id{}; // Owner-resolved from this connection's unique AmendOrder sessionID.
@@ -104,6 +126,7 @@ struct TapProtocol {
     int trade_error{},market_error{},account_error{};
     std::optional<int> trade_ready; // OnAPIReady(errorCode)
     bool market_ready{};            // OnAPIReady()
+    TapQuoteAuthorityV1 quote_authority{};
   };
   ::TapAPIContract subscription_request{};
   bool subscribed{};
@@ -117,6 +140,33 @@ struct TapProtocol {
 
 private:
   bool ready_{};
+  struct QuoteSession {
+    TapQuoteAuthorityV1 authority;
+    U connection{};
+    Scope scope{};
+    contracts::TradingDayV1 day{};
+    Id exchange,product,contract;
+  } quote_session_;
+  bool continuous(const Binding& b,const Depth& r,Clock c) const {
+    // Only a NUL byte is missing. Never override a halt, an unknown code
+    // or conflicting status from another source, even on a healthy book.
+    if (r.TradingState && r.TradingState!='3') return false;
+    if (!r.state_evidence) return r.TradingState=='3';
+    const auto& e=*r.state_evidence;
+    const auto& s=quote_session_;
+    const auto& q=e.quote_clock;
+    return subscribed && b.vendor==vendor && s.authority.source && s.authority.max_age_ns &&
+        e.authority==s.authority.source && e.state=='3' &&
+        e.scope==s.scope && e.scope==b.scope && e.day==s.day && e.day==b.day() &&
+        e.exchange==s.exchange && e.product==s.product && e.contract==s.contract &&
+        e.exchange==b.exchange && e.product==b.product && e.contract==b.contract &&
+        e.quote_timestamp.view()==offline::read(r.DateTimeStamp) &&
+        c.connection && c.connection==s.connection && c.connection==q.connection &&
+        c.sequence && c.sequence==q.sequence && c.exchange_ns==q.exchange_ns &&
+        c.receive_ns==q.receive_ns && e.observed_ns && e.observed_ns<=c.exchange_ns &&
+        c.exchange_ns<=c.receive_ns && c.receive_ns<=e.now_ns && e.now_ns<e.valid_until_ns &&
+        e.now_ns-e.observed_ns<=s.authority.max_age_ns;
+  }
   std::array<bool,5> queried_{};
   static U calendar_date(Text date) {
     if (date.size()!=10 || date[4]!='-' || date[7]!='-') return 0;
@@ -224,9 +274,10 @@ public:
     return instrument.tradable && accepts(instrument.native_close_mode,offset);
   }
 
-  bool login(const Binding& b,const Login& l) {
+  bool login(const Binding& b,const Login& l,U connection=0) {
     using offline::read;
     subscribed=false;
+    quote_session_={l.quote_authority,connection,b.scope,b.day(),b.exchange,b.product,b.contract};
     queried_={};
     input={};
     amendment={};
@@ -370,10 +421,14 @@ public:
     }
     return req->failure(connection,error);
   }
-  std::optional<Book> decode(const Binding& b,const Depth& r) const {
+  // The receive-time proof alone cannot authorize a delayed evaluation.
+  static bool quote_time_valid(const Depth& r,U now) {
+    return !r.state_evidence || r.state_evidence->now_ns==now;
+  }
+  std::optional<Book> decode(const Binding& b,const Depth& r,Clock c={}) const {
     // DateTimeStamp is wall time, not a trading-day key for overnight sessions.
     if (!ready_ || !product(b,r.Contract.Commodity) || !single(b,r.Contract) ||
-        offline::read(r.CurrencyNo)!=b.reference.currency.code || r.TradingState!='3' ||
+        offline::read(r.CurrencyNo)!=b.reference.currency.code || !continuous(b,r,c) ||
         !timestamp(b,offline::read(r.DateTimeStamp)) || !r.QBidQty[0] || !r.QAskQty[0] ||
         !ticks(b,r.QBidPrice[0]) || !ticks(b,r.QAskPrice[0]) ||
         r.QBidPrice[0]>=r.QAskPrice[0]) return {};

@@ -1,5 +1,10 @@
 #pragma once
 #include <gtrader/execution_projection/tap_protocol_v1.hpp>
+#include <gtrader/execution_projection/offline_gateway_v1.hpp>
+#ifdef TEST_TAP
+#include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/continuous_counter_v1.hpp>
+#endif
 #include <cassert>
 #include <cstdlib>
 
@@ -260,7 +265,134 @@ struct TapFixture {
     ++wrong.scope.account_id;
     assert(!p.update(next,wrong,12,position()));
   }
+  static void quote_state() {
+    const auto b=binding();
+    const Clock c{11,1,105,110};
+    ::TapAPIQuoteWhole native=depth();
+    native.TradingState=0;
+    set(native.DateTimeStamp,"2024-11-27 23:59:59.999"); // Overnight.
+    Protocol::Depth d{native};
+    const TapQuoteStateV1 state{Id("sim-status"),b.scope,b.day(),b.exchange,b.product,b.contract,
+        Id(offline::read(native.DateTimeStamp)),c,100,121,'3',120};
+    Protocol p;
+    auto l=login();
+    assert(p.login(b,l,11) && p.subscription(b,true));
+    assert(!p.decode(b,d,c));
+    d.state_evidence=state;
+    assert(!p.decode(b,d,c)); // No authority configured.
+    l.quote_authority={state.authority,0};
+    assert(p.login(b,l,11) && p.subscription(b,true) && !p.decode(b,d,c));
+    l.quote_authority={state.authority,20};
+    assert(p.login(b,l,12) && p.subscription(b,true) && !p.decode(b,d,c));
+    assert(p.login(b,l) && p.subscription(b,true) && !p.decode(b,d,c));
+    assert(p.login(b,l,11) && !p.decode(b,d,c));
+    assert(p.subscription(b,true));
+    assert(!p.decode(b,native,c) && !p.decode(b,d));
+    assert(p.decode(b,d,c) && d.TradingState==0 && native.TradingState==0);
+    for (char bad:{'0','1','2','4','5','6','N','I','R','?',' '}) {
+      auto conflict=d;
+      conflict.TradingState=bad;
+      assert(!p.decode(b,conflict,c));
+      conflict=d;
+      conflict.state_evidence->state=bad;
+      assert(!p.decode(b,conflict,c));
+      conflict.TradingState='3';
+      assert(!p.decode(b,conflict,c));
+    }
+    auto reject=[&](auto change) {
+      auto invalid=d;
+      change(*invalid.state_evidence);
+      assert(!p.decode(b,invalid,c));
+    };
+    reject([](auto& e){ e.state=0; });
+    reject([](auto& e){ e.authority=Id("secondary"); });
+    reject([](auto& e){ e.exchange=Id("NYMEX"); });
+    reject([](auto& e){ e.product=Id("CL"); });
+    reject([](auto& e){ e.contract=Id("2503"); });
+    reject([](auto& e){ ++e.scope.instrument_id; });
+    reject([](auto& e){ ++e.scope.venue_session_id; });
+    reject([](auto& e){ ++e.scope.feed_id; });
+    reject([](auto& e){ ++e.scope.feed_partition; });
+    reject([](auto& e){ ++e.scope.feed_epoch; });
+    reject([](auto& e){ ++e.scope.trading_day; });
+    reject([](auto& e){ ++e.day.calendar_revision; });
+    reject([](auto& e){ --e.day.yyyymmdd; });
+    reject([](auto& e){ ++e.quote_clock.connection; });
+    reject([](auto& e){ ++e.quote_clock.sequence; });
+    reject([](auto& e){ ++e.quote_clock.exchange_ns; });
+    reject([](auto& e){ ++e.quote_clock.receive_ns; });
+    reject([](auto& e){ e.quote_timestamp=Id("2024-11-28 00:00:00.000"); });
+    reject([](auto& e){ e.observed_ns=0; });
+    reject([](auto& e){ e.observed_ns=106; });
+    reject([](auto& e){ --e.observed_ns; }); // Outside policy age.
+    reject([](auto& e){ --e.valid_until_ns; }); // Exclusive end.
+    reject([](auto& e){ e.now_ns=109; });
+    auto malformed=d;
+    malformed.QBidQty[0]=0;
+    assert(!p.decode(b,malformed,c));
+    malformed=d;
+    set(malformed.Contract.ContractNo1,"2503");
+    assert(!p.decode(b,malformed,c));
+    auto rebound=b;
+    ++rebound.scope.feed_epoch;
+    auto other=d;
+    other.state_evidence->scope=rebound.scope;
+    assert(!p.decode(rebound,other,c));
+    other=d;
+    other.state_evidence->quote_clock.sequence=0;
+    assert(!p.decode(b,other,other.state_evidence->quote_clock));
+    assert(p.login(b,login(),11) && p.subscription(b,true) && !p.decode(b,d,c));
+
+    struct Sink final:IReportSink { bool apply(const Report&) override { return false; } } sink;
+    OfflineGatewayV1<Protocol> gateway(b,sink,1,1,1);
+    assert(gateway.connect(11) && gateway.login(11,l) && gateway.subscribe());
+    assert(gateway.activate({b.scope,7,11,701,true}));
+    assert(gateway.depth(c,d) && gateway.latest());
+    // A previous quote's proof must not advance the live feed.
+    assert(!gateway.depth({11,2,105,110},d) && !gateway.latest());
+    assert(gateway.restriction()==Restriction::MarketData);
+  }
+#ifdef TEST_TAP
+  static void expired_quote() {
+    using Bridge=ContinuousCounterV1<Protocol>;
+    const auto b=binding();
+    BusinessGroupConfigV1 group{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+    BusinessPartitionV1 part{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                             902,1,802,602,8,91,43,1,{}};
+    part.order_capacity=part.strategy.max_sequence=2;
+    group.partitions.push_back(part);
+    group.active_slots=2;
+    MemoryBusinessGroupV1::Replay::Funding funds{group.group,10,b.reference.currency,90000,100,2};
+    char path[]="/tmp/tap-quote-XXXXXX";
+    assert(mkdtemp(path));
+    auto g=Bridge::start(b,group,{group.group,20241128,1,90},{4,1ULL<<30,18,100},
+                         funds,path,4,0,Offset::Open,{});
+    auto l=login();
+    l.quote_authority={Id("sim-status"),20};
+    assert(g && g->connect(11) && g->login(11,l));
+    const Request r{Query::Instrument,11,1};
+    const auto i=instrument();
+    assert(g->query(r) && g->page({r,true,0},&i));
+    assert(g->activate({b.scope,7,11,701,true}) && g->subscribe());
+    auto d=depth();
+    d.TradingState=0;
+    const Clock c{11,1,103,104};
+    d.state_evidence=TapQuoteStateV1{l.quote_authority.source,b.scope,b.day(),
+      b.exchange,b.product,b.contract,Id(offline::read(d.DateTimeStamp)),c,100,105,'3',104};
+    Ticket ticket{};
+    // Valid at reception, expired when the owner evaluates the same quote.
+    assert(g->depth(c,d,105,105,ticket)==BusinessStepV1::Refused);
+    assert(!g->latest() && g->restriction()==Restriction::MarketData);
+    assert(ticket==Ticket{} && !g->owner().exposure(10)->held);
+    g.reset();
+    std::filesystem::remove_all(path);
+  }
+#endif
   static void check_protocol() {
+    quote_state();
+#ifdef TEST_TAP
+    expired_quote();
+#endif
     action_errors();
     sessions();
     Protocol p;

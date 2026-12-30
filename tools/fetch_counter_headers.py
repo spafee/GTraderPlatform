@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the six data headers for an isolated, offline Release build.
+"""Fetch six data headers and one CTP client declaration for an isolated, offline Release build.
 
 Run as sdk=$(python3 tools/fetch_counter_headers.py "$RUNNER_TEMP").
 The only stdout line is the fresh directory containing ctp/ and tap/.
@@ -17,6 +17,7 @@ import tempfile
 HEADERS = {
     # vnpy_ctp tag 6.7.11.6. The published vendor data differs from 6.7.10.
     ("ctp", "bdb50ded4b124820207f89d8318cdbc516eedbed"): {
+        "ThostFtdcTraderApi.h": "82d59955ff6ae9e9d590e3a2b30ca44c5b66beeb93ee8cc3783835a5df6535a4",
         "ThostFtdcUserApiDataType.h": "0e83c85a4e1a6660f707f82666d565cb026c1c0971c31f0c78676b8b28bcb4e4",
         "ThostFtdcUserApiStruct.h": "9efebd2f0d52f38582fbcfdb17be811c4e1c79c49cf55668d6d5208bb7a4cc52",
     },
