@@ -24,11 +24,84 @@ struct CtpProtocol {
   using NativePosition=CThostFtdcInvestorPositionField;
   using NativeFunds=CThostFtdcTradingAccountField;
   using NativeInstrument=CThostFtdcInstrumentField;
+  using NativeSettlement=CThostFtdcSettlementInfoConfirmField;
+
+  // Explicit offline SimNow profile. Own the requests and SDK rows separately.
+  // The SDK does not echo the front/session on either query. The callback owner
+  // must retain those values and the connection generation from dispatch.
+  class SimNowQueries {
+    template<class Row> struct Reply {
+      int request{};
+      std::optional<Row> row;
+      bool complete{};
+    };
+    Scope scope_;
+    contracts::CurrencyV1 currency_;
+    Id user_,account_;
+    U connection_;
+    int front_,session_;
+    CThostFtdcQrySettlementInfoConfirmField settlement_query_{};
+    CThostFtdcQryTradingAccountField funds_query_{};
+    Reply<NativeSettlement> settlement_{};
+    Reply<NativeFunds> funds_{};
+    bool failed_{};
+
+    template<class Row>
+    bool accept(Reply<Row>& reply,U connection,int front,int session,int request,
+                const Row* row,const CThostFtdcRspInfoField* info,bool last) {
+      if (failed_ || connection!=connection_ || front!=front_ || session!=session_ ||
+          request!=reply.request || (info && info->ErrorID) || reply.complete ||
+          (row && reply.row) || (!row && (!last || !reply.row))) {
+        failed_=true;
+        return false;
+      }
+      if (row) reply.row=*row;
+      reply.complete=last;
+      return true;
+    }
+  public:
+    SimNowQueries(const Binding& b,const CThostFtdcRspUserLoginField& trader,
+                  U connection,int settlement_request,int funds_request)
+        :scope_(b.scope),currency_(b.reference.currency),user_(b.user),account_(b.cash_account),
+         connection_(connection),front_(trader.FrontID),session_(trader.SessionID) {
+      // An account/currency-filtered query cannot establish uniqueness.
+      settlement_.request=settlement_request;
+      funds_.request=funds_request;
+      failed_=!b.valid() || b.vendor!=vendor || b.reference.currency.code!="CNY" ||
+          !connection || !front_ || !session_ || settlement_request<=0 || funds_request<=0 ||
+          settlement_request==funds_request || !day(b,offline::read(trader.TradingDay)) ||
+          offline::read(trader.UserID)!=user_.view() || offline::read(trader.BrokerID)!=b.broker.view() ||
+          !owner(b,settlement_query_) || !owner(b,funds_query_);
+    }
+    const auto& settlement_query() const { return settlement_query_; }
+    const auto& funds_query() const { return funds_query_; }
+    bool settlement(U connection,int front,int session,int request,const NativeSettlement* row,
+                    const CThostFtdcRspInfoField* info,bool last) {
+      return accept(settlement_,connection,front,session,request,row,info,last);
+    }
+    bool funds(U connection,int front,int session,int request,const NativeFunds* row,
+               const CThostFtdcRspInfoField* info,bool last) {
+      return accept(funds_,connection,front,session,request,row,info,last);
+    }
+    const NativeSettlement* confirmation() const {
+      return settlement_.row ? &*settlement_.row : nullptr;
+    }
+    bool matches(const Binding& b,const CThostFtdcRspUserLoginField& trader,U connection) const {
+      return !failed_ && connection==connection_ && trader.FrontID==front_ &&
+          trader.SessionID==session_ && b.scope==scope_ && b.user==user_ &&
+          b.cash_account==account_ && b.reference.currency==currency_ &&
+          offline::read(funds_query_.BrokerID)==b.broker.view() &&
+          offline::read(funds_query_.InvestorID)==b.investor.view() &&
+          settlement_.complete && settlement_.row && funds_.complete && funds_.row;
+    }
+    const NativeFunds* account() const { return funds_.row ? &*funds_.row : nullptr; }
+  };
   struct Login {
     CThostFtdcRspAuthenticateField authentication{};
     CThostFtdcRspUserLoginField trader{},market{};
-    CThostFtdcSettlementInfoConfirmField settlement{};
+    NativeSettlement settlement{};
     CThostFtdcRspInfoField auth_error{},trade_error{},market_error{},settlement_error{};
+    std::optional<SimNowQueries> simnow;
   };
   CThostFtdcSpecificInstrumentField subscription_request{};
   bool subscribed{};
@@ -133,7 +206,7 @@ public:
     const auto id=reference(ref.view());
     return id && *id>maximum_ ? *id : 0;
   }
-  bool login(const Binding& b,const Login& l) {
+  bool login(const Binding& b,const Login& l,U connection=0) {
     using offline::read;
     front_=session_=action_sequence_=0;
     input={};
@@ -144,7 +217,6 @@ public:
     subscribed=false;
     const auto& a=l.authentication;
     const auto& t=l.trader;
-    const auto& s=l.settlement;
     const auto identity=[&](const auto& r) {
       return read(r.BrokerID)==b.broker.view() && read(r.UserID)==b.user.view();
     };
@@ -153,10 +225,24 @@ public:
         l.market_error.ErrorID || l.settlement_error.ErrorID || !identity(a) ||
         read(a.AppID).empty() || a.AppType!=THOST_FTDC_APP_TYPE_Investor ||
         !identity(t) || !identity(l.market) || !day(b,read(t.TradingDay)) ||
-        !day(b,read(l.market.TradingDay)) || !t.FrontID || !t.SessionID || !max ||
-        read(s.BrokerID)!=b.broker.view() || read(s.InvestorID)!=b.investor.view() ||
-        read(s.AccountID)!=b.cash_account.view() || read(s.CurrencyID)!=b.reference.currency.code ||
+        !day(b,read(l.market.TradingDay)) || !t.FrontID || !t.SessionID || !max) return false;
+    const auto& direct=l.settlement;
+    const auto blank=[](const auto& field) {
+      return std::all_of(std::begin(field),std::end(field),[](char c){return c==0;});
+    };
+    if (l.simnow) {
+      // Never let query evidence override a second, conflicting record.
+      if (direct.SettlementID || !blank(direct.BrokerID) || !blank(direct.InvestorID) ||
+          !blank(direct.AccountID) || !blank(direct.CurrencyID) || !blank(direct.ConfirmDate) ||
+          !blank(direct.ConfirmTime) || !l.simnow->matches(b,t,connection) ||
+          !decode(b,*l.simnow->account())) return false;
+    }
+    const auto& s=l.simnow ? *l.simnow->confirmation() : direct;
+    if (read(s.BrokerID)!=b.broker.view() || read(s.InvestorID)!=b.investor.view() ||
         !day(b,read(s.ConfirmDate)) || !time_valid(read(s.ConfirmTime))) return false;
+    const bool omitted=l.simnow && blank(s.AccountID) && blank(s.CurrencyID);
+    if (!omitted && (read(s.AccountID)!=b.cash_account.view() ||
+                     read(s.CurrencyID)!=b.reference.currency.code)) return false;
     front_=t.FrontID;
     session_=t.SessionID;
     maximum_=*max;
