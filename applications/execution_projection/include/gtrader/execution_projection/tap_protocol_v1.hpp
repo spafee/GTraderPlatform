@@ -142,6 +142,7 @@ private:
   }
   static char encode(Offset offset) {
     switch (offset) {
+      case Offset::Net: return ITapTrade::TAPI_PositionEffect_NONE;
       case Offset::Open: return ITapTrade::TAPI_PositionEffect_OPEN;
       case Offset::Close: return ITapTrade::TAPI_PositionEffect_COVER;
       case Offset::CloseToday: return ITapTrade::TAPI_PositionEffect_COVER_TODAY;
@@ -150,6 +151,7 @@ private:
   }
   static Offset offset(char code) {
     switch (code) {
+      case ITapTrade::TAPI_PositionEffect_NONE: return Offset::Net;
       case ITapTrade::TAPI_PositionEffect_OPEN: return Offset::Open;
       case ITapTrade::TAPI_PositionEffect_COVER: return Offset::Close;
       case ITapTrade::TAPI_PositionEffect_COVER_TODAY: return Offset::CloseToday;
@@ -205,14 +207,21 @@ private:
   }
 
 public:
-  // The protocol can encode COVER_TODAY, but only a contract explicitly
-  // separating today's position may use it. Never silently fall back to COVER.
+  // The trade commodity, not the account or the quote SDK, selects the
+  // native effect alphabet. A non-designated order remains Net on every row.
+  static bool accepts(char mode,Offset offset) {
+    switch (mode) {
+      case ITapTrade::TAPI_CLOSE_MODE_NONE: return offset==Offset::Net;
+      case ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY:
+        if (offset==Offset::CloseToday) return true;
+        [[fallthrough]];
+      case ITapTrade::TAPI_CLOSE_MODE_OPENCOVER:
+        return offset==Offset::Open || offset==Offset::Close;
+      default: return false;
+    }
+  }
   static bool supports(const Instrument& instrument,Offset offset) {
-    const auto mode=instrument.native_close_mode;
-    if (!instrument.tradable || (mode!=ITapTrade::TAPI_CLOSE_MODE_OPENCOVER &&
-        mode!=ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY)) return false;
-    return offset==Offset::Open || offset==Offset::Close ||
-        (offset==Offset::CloseToday && mode==ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY);
+    return instrument.tradable && accepts(instrument.native_close_mode,offset);
   }
 
   bool login(const Binding& b,const Login& l) {
@@ -380,7 +389,8 @@ public:
         offline::read(p.TradeCurrency)!=b.reference.currency.code ||
         p.CommodityTickSize!=decimal(i.price_tick) || p.ContractSize!=decimal(i.contract_multiplier) ||
         (c.ContractSize!=0 && c.ContractSize!=decimal(i.contract_multiplier)) ||
-        (p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_OPENCOVER &&
+        (p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_NONE &&
+         p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_OPENCOVER &&
          p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY)) return {};
     return Instrument{i.price_tick,i.contract_multiplier,*r.tradable,p.OpenCloseMode};
   }

@@ -4,6 +4,7 @@
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <gtrader/execution_projection/offline_gateway_v1.hpp>
 #include <gtrader/execution_projection/counter_evidence_v1.hpp>
+#include <gtrader/execution_projection/tap_trader_mode_v1.hpp>
 
 namespace gtrader::execution_projection::counter {
 
@@ -245,7 +246,7 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
     e.action=a;
     e.origin=origin;
     e.side=side_;
-    e.offset=offset_;
+    e.offset=native_offset(order);
     return e;
   }
   bool emit(CounterEventV1& e,U now,U amendment_tip=0) const {
@@ -320,8 +321,26 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   U now_{},segment_{},lots_{},unreserved_{};
   const Side side_;
   const Offset offset_;
+  using Trader=TapTraderModeV1;
+  std::shared_ptr<const Trader> trader_;
+  char* product_mode_{}; // Shared by all delivery months within this segment.
+  Offset native_offset(U order) const {
+    if constexpr (Protocol::vendor==Vendor::Tap) {
+      if (order && trader_) {
+        const auto* o=positions_->lookup(gateway_.binding().scope,segment_,order);
+        return o ? o->offset : Offset::Unknown;
+      }
+    }
+    return offset_;
+  }
+  bool revised(Ticket ticket) const {
+    if constexpr (Protocol::vendor==Vendor::Tap)
+      return positions_->ledger_->conversion==ticket && positions_->ledger_->revised;
+    return false;
+  }
   bool settled_route() const noexcept override {
-    return stage()==Stage::Ready && !gateway_.querying_ && gateway_.early_.empty() &&
+    return stage()==Stage::Ready && positions_->ledger_->conversion.segment!=segment_ &&
+        !gateway_.querying_ && gateway_.early_.empty() &&
         (!gateway_.amendments_ || !gateway_.amendments_->outstanding());
   }
   void warm_next() noexcept override {
@@ -332,17 +351,17 @@ class ContinuousCounterV1 final:private IReportSink,public IMarketDataGateway,pu
   ContinuousCounterV1(std::shared_ptr<Owner> owner,Binding binding,U segment,
                       std::size_t orders,std::size_t rows,std::size_t fills,U lots,
                       Side side,Offset offset,std::shared_ptr<Risk> risk,std::size_t corrections,
-                      CounterHistoryBudgetV1 history)
+                      CounterHistoryBudgetV1 history,std::shared_ptr<const Trader> trader)
       :owner_(std::move(owner)),gateway_(std::move(binding),*this,orders,rows,fills+corrections,16,corrections,history),
        positions_(std::move(risk)),segment_(segment),lots_(lots),unreserved_(fills),
-       side_(side),offset_(offset) {
+       side_(side),offset_(offset),trader_(std::move(trader)) {
     event_count_=orders*2+fills+corrections;
   }
   void prepare_amendments(std::size_t count) {
     gateway_.spare_amendments_=std::make_unique<CounterAmendBookV1>(count,gateway_.history_.amendments);
   }
   bool apply(const Report& r) override {
-    if (!owns(r.ticket) || r.offset!=offset_ || !positions_->apply_report(r,true) ||
+    if (!owns(r.ticket) || !positions_->apply_report(r,true) ||
         (shared_ids_ && !shared_ids_->report(r)) ||
         owner_->report({r.ticket.segment,r.ticket.order},r.scope,r.fact,now_)!=Step::Reported ||
         !positions_->apply(r)) return false;
@@ -366,7 +385,9 @@ public:
       const MemoryBusinessGroupV1::Replay::Funding& funding,const std::filesystem::path& archive,
       std::size_t query_rows,std::size_t fill_budget=0,
       Offset offset=Offset::Open,Risk::Initial initial={},
-      std::shared_ptr<ICounterEvidenceV1> evidence={},CounterHistoryBudgetV1 history={}) {
+      std::shared_ptr<ICounterEvidenceV1> evidence={},CounterHistoryBudgetV1 history={},
+      std::shared_ptr<const Trader> trader={}) {
+    if (trader && !trader->matches(binding)) return {};
     if (!binding.valid() || binding.vendor!=Protocol::vendor || config.partitions.size()!=1 ||
         !query_rows || query_rows>std::vector<Row>{}.max_size() ||
         permit.scope!=config.group || permit.day!=binding.scope.trading_day) return {};
@@ -380,7 +401,7 @@ public:
     const auto side=p.strategy.side;
     const auto fills=fill_budget ? fill_budget : capacity*p.strategy.lots;
     if (fills<p.strategy.lots || capacity>(SIZE_MAX-fills)/8) return {};
-    if (!capabilities(binding.vendor).supports(offset) ||
+    if (!capabilities(binding.vendor).supports(offset) || !Risk::compatible(initial.close_rule,offset) ||
         p.correction_capacity>(SIZE_MAX-fills)/capacity/2) return {};
     const auto corrections=capacity*p.correction_capacity;
     if (!history.resolve(binding.vendor,capacity,fills+corrections)) return {};
@@ -389,7 +410,7 @@ public:
     auto owner=Owner::start(config,permit,limits,{&funding,1},archive);
     if (!owner) return {};
     auto result=std::unique_ptr<ContinuousCounterV1>(new ContinuousCounterV1(
-        std::move(owner),std::move(binding),permit.scope.generation,capacity,query_rows,fills,lots,side,offset,std::move(risk),corrections,history));
+        std::move(owner),std::move(binding),permit.scope.generation,capacity,query_rows,fills,lots,side,offset,std::move(risk),corrections,history,std::move(trader)));
     if (evidence) {
       result->capture_=std::make_shared<CounterCaptureV1>(std::move(evidence),permit.day);
       result->capture_->bind(result->owner(),result->positions(),funding,initial,0,
@@ -445,10 +466,10 @@ private:
     }
     const bool repeated_terminal=strict && o->terminal && o->proof==proof;
     if (capture_ && !capture_->can_admit(repeated_terminal)) return false;
-    // Final carries the post-confirmation inventory. Only one bucket and
-    // this order's release and proof can change before the owner appends it.
-    auto& bucket=positions_->ledger_->book[std::size_t(o->inventory())];
-    const auto before=bucket;
+    // A net release can remove both a frozen close and a pending open.
+    // Restore the complete position view if Final cannot be retained.
+    auto& inventory=positions_->ledger_->book;
+    const auto before=inventory;
     const auto previous=o->proof;
     const auto released=o->released;
     const bool was_full=o->was_full;
@@ -469,13 +490,15 @@ private:
         e.ticks=strict->limit_ticks;
       }
       if (!emit(e,0)) {
-        bucket=before;
+        inventory=before;
+        if (!previous.late_window_closed) positions_->track();
         o->proof=previous;
         o->released=released;
         o->was_full=was_full;
         return false;
       }
     }
+    positions_->ledger_->release_conversion(t);
     // Publish retirement authority only once the Final row is accepted.
     if (strict && !o->terminal) {
       positions_->terminal_lots_+=o->lots-o->filled;
@@ -555,8 +578,13 @@ public:
   bool activate(const Permit& p) {
     if (p.segment!=segment_ || !gateway_.instrument_ready() || !gateway_.supports(offset_) ||
         event_count_>UINT64_MAX-p.first_event ||
-        (segment_gate_ && !segment_gate_->available(p.first_event,event_count_)) ||
-        !gateway_.activate(p)) return false;
+        (segment_gate_ && !segment_gate_->available(p.first_event,event_count_))) return false;
+    if (product_mode_ && *product_mode_ && *product_mode_!=gateway_.instrument_->native_close_mode) {
+      if (account_stop_) *account_stop_=1;
+      return false;
+    }
+    if (!gateway_.activate(p)) return false;
+    if (product_mode_) *product_mode_=gateway_.instrument_->native_close_mode;
     if (p.atomic_amend && shared_ids_ && !shared_ids_->enable_changes()) return gateway_.fail();
     if constexpr (requires { protocol().number_scope(p.scope.account_id); }) {
       if (numbers_) {
@@ -596,28 +624,56 @@ public:
     return ok;
   }
 
-  Step depth(Clock c,const typename Protocol::Depth& depth,U evaluated,U now,Ticket& t) {
+  Trader::Decision tap_preview(Offset intent=Offset::Unknown) const requires (Protocol::vendor==Vendor::Tap) {
+    if (!trader_ || !gateway_.instrument_ready() || !gateway_.instrument_ ||
+        stage()!=Stage::Ready || positions_->frozen()) return {};
+    auto decision=trader_->decide(gateway_.instrument_->native_close_mode,offset_,intent,side_,lots_,*positions_);
+    if (decision.reason!=Trader::Reason::Allowed) return decision;
+    if (!gateway_.supports(decision.native)) return {Trader::Reason::Unsupported};
+    if (!positions_->can_reserve(gateway_.binding().scope,side_,decision.native,lots_))
+      return {Trader::Reason::Insufficient};
+    return decision;
+  }
+  Step depth(Clock c,const typename Protocol::Depth& depth,U evaluated,U now,Ticket& t,
+             Offset intent=Offset::Unknown) {
     t={};
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready()) return Step::Refused;
     if (!gateway_.depth(c,depth)) { check_account(); return Step::Refused; }
     Owner::Handle h{};
     const auto& scope=gateway_.binding().scope;
-    const bool restrict=stopped() || lots_>unreserved_ || !gateway_.supports(offset_) ||
-        !positions_->can_reserve(scope,side_,offset_,lots_);
+    Trader::Decision decision{};
+    Offset native=offset_;
+    if constexpr (Protocol::vendor==Vendor::Tap) {
+      if (trader_) {
+        decision=tap_preview(intent);
+        native=decision.native;
+      }
+    }
+    const bool restrict=stopped() || lots_>unreserved_ ||
+        (trader_ ? decision.reason!=Trader::Reason::Allowed :
+         intent!=Offset::Unknown || !gateway_.supports(native) ||
+         !positions_->can_reserve(scope,side_,native,lots_));
     // Consume the quote sequence even when there is no room to admit.
     const auto step=owner_->quote(index_,*gateway_.latest(),evaluated,now,h,nullptr,restrict);
     if (step==Step::Reserved) {
       const auto ticket=gateway_.identify(h.order);
       if (h.segment!=segment_ || restrict ||
-          !positions_->reserve(scope,h.segment,h.order,side_,offset_,lots_,ticket.issuer)) {
+          !positions_->reserve(scope,h.segment,h.order,side_,native,lots_,ticket.issuer)) {
         gateway_.fail();
         check_account();
         return Step::Isolated;
       }
       unreserved_-=lots_;
+      if (trader_ && decision.converted()) positions_->ledger_->conversion=ticket;
       if (capture_) {
         auto e=event(Action::Reserve,ticket.order);
         e.lots=lots_;
+        if (trader_) {
+          e.reference=trader_->id();
+          e.state=U(decision.mode);
+          e.target=U(decision.intent);
+          e.native_state=gateway_.instrument_->native_close_mode;
+        }
         // The owner has a live hold. Keep it for reconciliation without
         // granting a submission ticket for an unrecorded reservation.
         if (!emit(e,now)) return Step::Isolated;
@@ -641,6 +697,8 @@ public:
         check_account();
         return Step::Isolated;
       }
+      positions_->ledger_->release_conversion(t);
+      positions_->untrack();
       unreserved_+=o.lots;
       positions_->booked_-=o.lots;
       if (capture_) {
@@ -652,13 +710,14 @@ public:
     return step;
   }
   Step submit(Ticket t,Id reference,U now) {
+    const auto native=native_offset(t.order);
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready() || !reference ||
-        !owns(t) || positions_->frozen() || !gateway_.supports(offset_) ||
+        !owns(t) || positions_->frozen() || !gateway_.supports(native) ||
         reference.view().size()>50) return Step::Refused;
     // A replay never binds another client reference or consumes a slot
     // reserved for a later acknowledgement or trade.
     const bool prior=gateway_.submitted(t);
-    if (stopped(prior)) return Step::Refused;
+    if (stopped(prior) || (!prior && revised(t))) return Step::Refused;
     // Only the fresh-submission path computes this key. Reuse it for
     // both the session claim and the local report index on this turn.
     CounterSessionIdsV1::ReferenceKey id;
@@ -687,7 +746,7 @@ public:
     }
     if (!prior && last_number_) *last_number_=number;
     if (!prior && (!shared_ids_ || shared_ids_->submit_key(id,t.order)) &&
-        gateway_.submit_reserved({t,command,reference,offset_},id)) return step;
+        gateway_.submit_reserved({t,command,reference,native},id)) return step;
     // The original reservation may already be outstanding. Never issue
     // a replacement or release it in response to an encoding failure.
     gateway_.fail();
@@ -724,7 +783,7 @@ public:
     auto n=gateway_.tickets_.find({t.order});
     if (!n || !book->room() || book->pending(*n) || a.revision!=book->revision(*n) ||
         !current(now) || stage()!=Stage::Ready || stopped() || positions_->frozen() ||
-        !gateway_.instrument_ready() || !gateway_.supports(offset_) ||
+        !gateway_.instrument_ready() || revised(t) || !gateway_.supports(gateway_.slots_[*n].request.offset) ||
         gateway_.cancels_.find({a.id}) || (shared_ids_ && (shared_ids_->used(a.id) || shared_ids_->cancelled(a.id))))
       return AmendResult::Refused;
     if constexpr (Protocol::vendor==Vendor::Fix) {

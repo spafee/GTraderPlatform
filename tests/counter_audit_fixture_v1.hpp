@@ -48,6 +48,12 @@ struct CounterAuditFixtureV1 {
     if (unresolved) assert(result.difference=="unresolved_notice");
     else assert(result.matched());
     assert(pool.available()==1ULL<<30);
+    if (routes.front().trader) {
+      auto wrong=std::vector<CounterRoutesV1::Route>(routes.begin(),routes.end());
+      wrong.front().trader=std::make_shared<TapTraderModeV1>(
+          wrong.front().binding.scope.tenant_id,Id("another-trader"));
+      assert(Audit::inspect(manifest,raw,segments,wrong,funding,pool,512).difference=="trader");
+    }
     ++raw.published;
     assert(check().difference=="counter_cut");
     --raw.published;

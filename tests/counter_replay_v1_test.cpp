@@ -350,6 +350,40 @@ void handoff() {
   live.available=4608-204;
   record(r,mark,live,21);
   assert(matched(r));
+  // A full order retained across a day boundary can still be corrected.
+  auto tap=r;
+  for (auto& row:tap) {
+    row.input.vendor=Vendor::Tap;
+    row.expected.shorts={};
+    row.input.initial.short_today=row.input.initial.short_yesterday=0;
+  }
+  const auto convert=[](Event& x) {
+    x.reference=Id("trader"); x.native_state='C'; x.state=1; x.target=U(Offset::Net);
+  };
+  assert(matched(tap));
+  auto converted=Rows(tap.begin(),tap.begin()+8);
+  convert(converted[1].input);
+  auto blocked=converted;
+  record(blocked,tap[8].input,tap[8].expected,21);
+  rejected(blocked,9);
+  auto final=order(tap.front().input,Action::Final,120,Side::Buy,Offset::Open);
+  final.day=next.day;
+  final.finality={701,4,3,true,true};
+  record(converted,final,tap[7].expected,21);
+  record(converted,final,tap[7].expected,21);
+  record(converted,tap[8].input,tap[8].expected,21);
+  assert(matched(converted));
+  convert(tap[8].input);
+  rejected(tap,9);
+  tap[8].input=tap[7].input;
+  tap[8].input.action=Action::QueryEvidence;
+  tap[8].input.origin=Origin::Query;
+  tap[8].expected=tap[7].expected;
+  tap[10].expected=expect(0,0,4,{0,7},{});
+  tap[10].expected.available=4608;
+  assert(matched(tap));
+  convert(tap[1].input);
+  rejected(tap,11);
   const auto newer=bind(9);
   record(r,newer,live,22);
   auto unheld=expect(0,0,4,{0,7},{0,5});
@@ -580,6 +614,241 @@ constexpr rt::ReplayManifestV1 native{group,CounterCodecV1::domain,CounterCodecV
 constexpr Checkpoint::Budget budget{64,1<<20};
 constexpr U through=20,base=12;
 
+// A Reserve carries the trader and the requested effect only when the
+// trader opted into a TAP profile. Its reference is not the order reference.
+void tap_intent(const Path& dir) {
+  using Rule=Risk::CloseRule;
+  const auto sample=[](Risk::Initial start,char product,U mode,Offset wanted,Offset actual,
+                       Risk::Buckets shorts) {
+    Rows rows;
+    auto grant=bind();
+    grant.vendor=Vendor::Tap;
+    grant.initial=start;
+    record(rows,grant,expect(0,0,0,{},{start.short_today,start.short_yesterday}),10);
+    auto e=order(grant,Action::Reserve,101,Side::Buy,actual);
+    e.lots=2; e.reference=Id("trader"); e.native_state=product;
+    e.state=mode; e.target=U(wanted);
+    record(rows,e,expect(2,0,0,{},shorts),11);
+    return rows;
+  };
+  auto close=sample({0,0,3,2,Rule::YesterdayFirst},'C',1,Offset::Net,Offset::Close,{3,2,0,2});
+  auto& e=close[1].input;
+  assert(matched(close));
+  CounterCodecV1 codec;
+  Event decoded{};
+  View view{};
+  assert(codec.decode(codec.encode(e,close[1].expected),decoded,view) && decoded==e);
+  auto bad=[&](auto change) {
+    auto copy=close;
+    change(copy[1].input);
+    rejected(copy,2);
+  };
+  bad([](Event& x){x.reference={};});
+  bad([](Event& x){x.native_state='N';});
+  bad([](Event& x){x.native_state='X';});
+  bad([](Event& x){x.state=3;});
+  bad([](Event& x){x.state=0;});
+  bad([](Event& x){x.state=2;});
+  bad([](Event& x){x.target=U(Offset::Close);});
+  bad([](Event& x){x.target=U(Offset::Net)+(U(1)<<32);});
+  auto ctp=close;
+  for (auto& row:ctp) row.input.vendor=Vendor::Ctp;
+  rejected(ctp,2);
+  e.native_state='T';
+  assert(matched(close));
+  auto mixed=close;
+  mixed[0].input.initial.long_today=mixed[0].expected.longs.today=1;
+  rejected(mixed,2);
+  auto held=close;
+  held[1].input.state=0; held[1].input.target=U(Offset::Close);
+  held[1].input.native_state='C';
+  auto pending=e;
+  pending.order++; pending.native_state='C';
+  record(held,pending,expect(4,0,0,{},{3,2,2,2}),12);
+  rejected(held,3);
+  e.target=U(Offset::Close);
+  for (U mode:{0,2}) {
+    e.state=mode;
+    assert(matched(close));
+  }
+  bad([](Event& x){x.target=U(Offset::Open);});
+  bad([](Event& x){x.lots=3;}); // T close cannot also consume today's position.
+  auto today=sample({0,0,3,0,Rule::YesterdayFirst},'T',1,Offset::Net,Offset::CloseToday,{3,0,2});
+  assert(matched(today));
+  today[1].input.native_state='C';
+  rejected(today,2);
+  auto net=sample({0,0,3,0,Rule::NetYesterdayFirst},'N',2,Offset::CloseToday,Offset::Net,{3,0,2});
+  assert(matched(net));
+  net[1].input.target=U(Offset::Open);
+  rejected(net,2);
+  net[1].input.target=U(Offset::Close);
+  assert(matched(net));
+  net[1].input.lots=4;
+  rejected(net,2);
+  auto open=sample({0,0,0,0,Rule::NetYesterdayFirst},'N',2,Offset::Open,Offset::Net,{});
+  open[1].expected.longs.pending_open=2;
+  assert(matched(open));
+  open[0].input.initial.close_rule=Rule::Explicit;
+  auto& buy=open[1].input;
+  buy.state=1; buy.target=U(Offset::Net); buy.native_state='T'; buy.offset=Offset::Open;
+  assert(matched(open));
+  auto ordinary=order(open[0].input,Action::Reserve,102,Side::Buy,Offset::Open);
+  ordinary.lots=2;
+  auto busy=open;
+  record(busy,ordinary,expect(4,0,0,{0,0,0,0,4},{}),12);
+  rejected(busy,3);
+  auto withdraw=order(open[0].input,Action::Withdraw,101,Side::Buy,Offset::Open);
+  withdraw.lots=2;
+  record(open,withdraw,open.front().expected,12);
+  record(open,ordinary,expect(2,0,0,{0,0,0,0,2},{}),13);
+  assert(matched(open));
+  for (const auto& rows:{busy,open}) {
+    const auto name=rows.size()==3 ? "exclusive" : "released";
+    const auto file=dir/name,image=dir/(std::string(name)+"-image");
+    CounterJournalV1 journal(native,64,file);
+    for (const auto& row:rows) assert(journal.append(row.input,row.expected,row.owner_ns));
+    const auto seal=journal.finish().seal.value();
+    const auto receipt=Checkpoint::create(file,native,seal,2,image,budget).value();
+    const auto restored=Checkpoint::recover(file,native,seal,budget,image,&receipt);
+    if (rows.size()==3) assert(!restored.complete && restored.transitions==0);
+    else assert(restored.complete && restored.transitions==2);
+  }
+}
+
+// A net fill can consume both date buckets and open the opposite side.
+// Preserve competing reservations across a reversal and a day boundary.
+void tap_net(const Path& dir) {
+  const auto account=[](U segment) {
+    auto e=bind(segment);
+    e.vendor=Vendor::Tap;
+    e.initial={0,0,1,2,Risk::CloseRule::NetYesterdayFirst};
+    return e;
+  };
+  Rows r;
+  const auto grant=account(7);
+  record(r,grant,expect(0,0,0,{},{1,2}),10);
+  auto a=order(grant,Action::Reserve,120,Side::Buy,Offset::Net);
+  a.lots=5;
+  record(r,a,expect(5,0,0,{0,0,0,0,2},{1,2,1,2}),11);
+  auto other=order(grant,Action::Reserve,121,Side::Sell,Offset::Net);
+  other.lots=2;
+  const auto waiting=expect(7,0,0,{0,0,0,0,2},{1,2,1,2,2});
+  record(r,other,waiting,12);
+  auto accept=[&](Event& x,U now,U first,const View& view) {
+    x.action=Action::Submit;
+    x.event=602; x.ticks=100; x.reference=Id("001");
+    record(r,x,view,now);
+    const auto accepted=report(x,Action::Accepted,2,first);
+    auto notice=accepted;
+    notice.action=Action::OrderNotice;
+    notice.order=0; notice.state=U(State::Working);
+    notice.lots=x.lots; notice.ticks=x.ticks;
+    record(r,notice,view,now);
+    record(r,accepted,view,now);
+  };
+  accept(a,13,700,waiting);
+  auto execution=[&](Event e,U now,const View& v) {
+    auto raw=e;
+    raw.action=Action::TradeNotice;
+    raw.reference={};
+    raw.order=0;
+    const auto previous=r.back().expected;
+    record(r,raw,previous,now);
+    record(r,e,v,now);
+  };
+  auto buy=report(a,Action::Fill,3,700,4);
+  buy.execution=Id("E1"); buy.ticks=99;
+  execution(buy,14,expect(7,4,4,{1,0,1,0,1},{0,0,0,0,1}));
+  const auto flip=r.size();
+  record(r,correction(buy,1,1,98),expect(7,1,1,{0,0,0,0,2},{1,1,1,1,2}),15);
+  record(r,correction(buy,2,5,98),expect(7,5,5,{2,0,2},{}),16);
+  other.action=Action::Withdraw;
+  record(r,other,expect(5,5,5,{2},{}),17);
+  const auto next=account(8);
+  record(r,next,expect(5,5,5,{0,2},{}),20);
+  auto b=order(next,Action::Reserve,122,Side::Sell,Offset::Net);
+  b.lots=4;
+  const auto sell=expect(9,5,5,{0,2,0,2},{0,0,0,0,2});
+  record(r,b,sell,21);
+  accept(b,22,800,sell);
+  auto sale=report(b,Action::Fill,3,800,1);
+  sale.execution=Id("E1"); sale.ticks=101;
+  const auto partial=expect(9,6,4,{0,1,0,1},{0,0,0,0,2});
+  execution(sale,23,partial);
+  buy.day=next.day;
+  record(r,correction(buy,3,1,98),expect(9,2,0,{0,0,0,0,1},{1,2,1,2,3}),24);
+  auto late=report(a,Action::Fill,4,700,4);
+  late.day=next.day; late.execution=Id("E2"); late.ticks=99;
+  execution(late,25,partial);
+  assert(matched(r));
+
+  auto bad=r;
+  bad[0].input.vendor=Vendor::Ctp;
+  rejected(bad,1);
+  bad=r;
+  bad[0].input.initial.long_today=1;
+  rejected(bad,1);
+  bad=r;
+  bad[0].input.initial.short_yesterday=UINT64_MAX;
+  rejected(bad,1);
+  bad=r;
+  bad[0].input.initial={UINT64_MAX,0,0,0,Risk::CloseRule::NetYesterdayFirst};
+  bad[0].expected=expect(0,0,0,{UINT64_MAX},{});
+  rejected(bad,2);
+  for (auto offset:{Offset::Unknown,Offset::Open,Offset::Close,Offset::CloseToday,Offset::CloseYesterday}) {
+    bad=r;
+    bad[1].input.offset=offset;
+    rejected(bad,2);
+  }
+  for (auto rule:{Risk::CloseRule::Explicit,Risk::CloseRule::YesterdayFirst,Risk::CloseRule::TodayFirst}) {
+    bad=r;
+    bad[0].input.initial.close_rule=rule;
+    rejected(bad,2);
+  }
+  bad=r;
+  bad[flip-1].input.offset=Offset::Unknown;
+  rejected(bad,flip);
+  bad=r;
+  bad[flip-1].input.side={};
+  rejected(bad,flip);
+  bad=r;
+  bad[flip-2].input.offset=Offset::Open;
+  assert(!matched(bad));
+  bad=r;
+  ++bad[flip].expected.shorts.yesterday;
+  rejected(bad,flip+1,"shorts.yesterday");
+
+  // After a buy, the position has room for one more sell but the day's
+  // sell volume plus the two pending sells has already reached UINT64_MAX.
+  auto high=Rows(r.begin(),r.begin()+flip);
+  constexpr U top=UINT64_MAX-2;
+  high[0].input.initial={0,0,top,0,Risk::CloseRule::NetYesterdayFirst};
+  high[0].expected=expect(0,0,0,{},{top});
+  high[1].expected=expect(5,0,0,{},{top,0,5});
+  for (U i=2;i+1<flip;++i) high[i].expected=expect(7,0,0,{},{top,0,5,0,2});
+  high.back().expected=expect(7,4,4,{},{top-4,0,1,0,2});
+  assert(matched(high));
+  auto extra=high[2].input;
+  extra.order=122; extra.lots=1;
+  record(high,extra,expect(8,4,4,{},{top-4,0,1,0,3}),15);
+  rejected(high,flip+1);
+
+  // At 'flip' yesterday's shorts are invisible but their origin must
+  // survive the checkpoint so the correction restores the right buckets.
+  auto& annotated=r[1].input;
+  annotated.reference=Id("trader");
+  annotated.native_state='N'; annotated.state=1; annotated.target=U(Offset::Net);
+  const auto file=dir/"net-log",image=dir/"net-image",tail=dir/"net-tail";
+  CounterJournalV1 journal(native,64,file);
+  for (const auto& row:r) assert(journal.append(row.input,row.expected,row.owner_ns));
+  const auto seal=journal.finish().seal.value();
+  const auto receipt=Checkpoint::create(file,native,seal,flip,image,budget,tail).value();
+  const auto restored=Checkpoint::recover(tail,native,seal,budget,image,&receipt);
+  const auto full=Checkpoint::recover(file,native,seal,budget);
+  assert(restored.complete && full.complete && restored.transitions==r.size()-flip &&
+         restored.state==full.state && full.state.notices_matched());
+}
+
 void wait_image(const CounterSnapshotV1& service,U ordinal) {
   using namespace std::chrono_literals;
   const auto deadline=std::chrono::steady_clock::now()+10s;
@@ -668,6 +937,8 @@ void checkpoint(const char* self) {
   const Path dir=mkdtemp(tmp);
   const auto file=dir/"log",image=dir/"image";
   auto rows=lifecycle(false);
+  tap_intent(dir);
+  tap_net(dir);
   pending_image(dir/"blocked",rows,false);
   pending_image(dir/"failed",rows,true);
   CounterJournalV1 journal(native,64,file);
