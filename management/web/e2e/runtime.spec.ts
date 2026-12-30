@@ -43,6 +43,20 @@ test('runtime administrator visits every business view and original workflow wit
       await expect(page.getByText(/管理业务日/)).toBeVisible()
       await expect(scope.locator('.source-tabs ~ *').first()).toBeVisible()
     }
+    if (id === 'accounts') {
+      const local = page.locator('input[name=filter]')
+      for (const q of ['914441', '']) {
+        await local.fill(q)
+        await local.press('Enter')
+        await expect(page).toHaveURL(q ? /accounts\?q=914441$/ : /accounts$/)
+        await expect(local).toBeVisible()
+      }
+    }
+    if (id === 'settlement') {
+      await page.locator('main a[href="#/rollover"]').click()
+      await expect(page).toHaveURL(/rollover$/)
+      await expect(page.getByText(/管理业务日/)).toBeVisible()
+    }
     await expect(page.locator('main > :last-child')).toBeVisible()
     await expect(page.locator('main')).not.toContainText('自营一号')
     await expect(page.locator('body')).not.toContainText('演示环境')

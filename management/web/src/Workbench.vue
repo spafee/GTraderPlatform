@@ -82,7 +82,7 @@ watch(
   [current, allowed, () => route.fullPath],
   ([p, visible]) => {
     nav.value = false
-    operating.value = !!canSwitch.value && Object.keys(route.query).some((key) => key !== 'q')
+    if (canSwitch.value && Object.keys(route.query).some((key) => key !== 'q')) operating.value = true
     void nextTick(revealActive)
     document.title = (p?.title ?? '管理工作台') + ' · GTrader Manager'
     if (p && !visible && entries.value.length) router.replace({ name: entries.value[0].id })
@@ -96,6 +96,10 @@ async function exit() {
   } catch (e) {
     ElMessage.error(errorText(e))
   }
+}
+function openMenu() {
+  nav.value = false
+  operating.value = false
 }
 function find() {
   operating.value = false
@@ -134,7 +138,7 @@ onUnmounted(() => window.removeEventListener('keydown', key))
             v-for="p in entries.filter((item) => item.section === section)"
             :key="p.id"
             :to="{ name: p.id }"
-            @click="nav = false"
+            @click="openMenu"
           >
             <component :is="p.icon" :size="18" aria-hidden="true" />{{ p.title }}
           </RouterLink>
