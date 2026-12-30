@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, ref } from 'vue'
 import { api, errorText } from '../api'
 import { timestamp } from '../format'
@@ -44,7 +45,7 @@ const { data, error, refresh } = useRead<{ configured: boolean; items: Entry[]; 
   true,
 )
 const { connected } = useLiveRefresh(refresh)
-const day = ref('2026-12-23'),
+const day = ref(session.user?.businessDay ?? '2026-12-23'),
   reason = ref(''),
   selected = ref(''),
   busy = ref(false)
@@ -117,7 +118,7 @@ async function run() {
         <button type="submit" class="btn primary" :disabled="!ready || !day">采集模拟日</button>
       </form>
       <p class="muted">
-        每日仅可采集一次。核验只查询原结果，未决时保持冻结。平台持仓与资金独立于管理端样本。
+        每日仅可采集一次。核验只查询原结果，未决时保持冻结。平台持仓与资金独立于管理账簿。
       </p>
       <p v-if="failure || error" role="alert" class="warn">{{ failure || error }}</p>
       <p v-if="notice || busy" role="status" class="positive">
@@ -248,6 +249,8 @@ async function run() {
         </button></template
       >
     </el-dialog>
+
+    <BusinessRows page="platform" />
   </div>
 </template>
 <style scoped>

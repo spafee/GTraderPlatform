@@ -52,6 +52,12 @@ func reportPrincipal(ctx context.Context, tx pgx.Tx, name string) (principal, st
 }
 
 func checkReportFilter(ctx context.Context, tx pgx.Tx, p principal, q reportQuery) error {
+	if runReportSource(q.Kind) != "" {
+		if !readsRun(p) || p.Role != "admin" {
+			return errScope
+		}
+		return nil
+	}
 	account, group := q.Filters["account"], q.Filters["group"]
 	if account == "" && group == "" {
 		return nil
@@ -78,6 +84,9 @@ func reportSnapshot(ctx context.Context, tx pgx.Tx, actor principal, k reportKin
 	}
 	if err := checkReportFilter(ctx, tx, p, q); err != nil {
 		return snap, err
+	}
+	if runReportSource(k.Key) != "" {
+		return runReportStamp(ctx, tx, k, grants)
 	}
 	var versions string
 	err = tx.QueryRow(ctx, `SELECT string_agg(name||'='||version,',' ORDER BY name),bool_or(name='history' AND prepared=version)

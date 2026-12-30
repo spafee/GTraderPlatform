@@ -2,14 +2,13 @@
 import { computed, shallowRef, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Search, KeyRound, LogOut, ChevronRight, Menu, X } from '@lucide/vue'
-import { ElRadioGroup, ElRadioButton, ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import type { User } from './types'
 import { useSession } from './session'
 import { errorText } from './api'
 import { pages } from './navigation'
 import UatOrders from './trading/UatOrders.vue'
 import PasswordForm from './access/PasswordForm.vue'
-import RunBusiness from './RunBusiness.vue'
 import RunRecords from './RunRecords.vue'
 import TelemetryPanel from './monitor/TelemetryPanel.vue'
 import Brand from './Brand.vue'
@@ -38,17 +37,8 @@ const search = shallowRef<HTMLInputElement>()
 const runtime = computed(() => session.user?.dataProfile === 'runtime')
 const runPages = ['home', 'accounts', 'funds', 'trading']
 const current = computed(() => pages.find((p) => p.id === route.name))
-const operating = shallowRef(false)
-const hasEvidence = computed(
-  () =>
-    runtime.value &&
-    current.value &&
-    !['monitor', 'audit', 'access'].includes(current.value.id) &&
-    (session.admin ||
-      (session.user?.role === 'viewer' && runPages.includes(current.value.id)) ||
-      session.user?.runAccount),
-)
-const canSwitch = computed(() => hasEvidence.value && session.admin && session.user?.businessDay)
+// A single-account login has no management ledger or directory privileges.
+const accountOnly = computed(() => runtime.value && session.user?.runAccount)
 function pageAllowed(p: (typeof pages)[number]) {
   if (runtime.value && session.admin) return true
   if (runtime.value && (session.user?.runAccount || session.user?.role === 'viewer')) {
@@ -80,10 +70,9 @@ const editable = computed(() => {
   return session.admin
 })
 watch(
-  [current, allowed, () => route.fullPath],
+  [current, allowed],
   ([p, visible]) => {
     nav.value = false
-    if (canSwitch.value && Object.keys(route.query).some((key) => key !== 'q')) operating.value = true
     void nextTick(revealActive)
     document.title = (p?.title ?? '管理工作台') + ' · GTrader Manager'
     if (p && !visible && entries.value.length) router.replace({ name: entries.value[0].id })
@@ -100,10 +89,8 @@ async function exit() {
 }
 function openMenu() {
   nav.value = false
-  operating.value = false
 }
 function find() {
-  operating.value = false
   router.push({ name: 'accounts', query: term.value.trim() ? { q: term.value.trim() } : {} })
   term.value = ''
   search.value?.blur()
@@ -211,27 +198,29 @@ onUnmounted(() => window.removeEventListener('keydown', key))
             <UatOrders v-if="current?.id === 'trading' && session.admin && user.uatOrders" />
           </div>
         </div>
-        <div v-if="allowed && canSwitch" class="source-tabs">
-          <el-radio-group v-model="operating" aria-label="工作区">
-            <el-radio-button :value="false">交易运行</el-radio-button>
-            <el-radio-button :value="true">业务办理</el-radio-button>
-          </el-radio-group>
-          <span class="muted">{{
-            operating
-              ? '管理业务日 ' + session.user?.businessDay + ' · 独立管理账簿，办理结果不会改写已封段交易'
-              : '独立核账 · 按实际交易段查询'
-          }}</span>
-        </div>
         <RunRecords
-          v-if="allowed && hasEvidence && !operating && current && runPages.includes(current.id)"
+          v-if="
+            allowed &&
+            current &&
+            runPages.includes(current.id) &&
+            (accountOnly || (runtime && !user.businessDay))
+          "
           :key="current.id"
           :page="current.id"
         />
-        <RunBusiness
-          v-else-if="allowed && current && hasEvidence && !operating"
-          :page="current.id"
-          :key="current.id"
-        />
+        <section
+          v-else-if="
+            allowed &&
+            current &&
+            runtime &&
+            !user.businessDay &&
+            !['access', 'audit', 'monitor'].includes(current.id)
+          "
+          class="panel loading"
+          role="status"
+        >
+          暂无已确认的交易日，已暂停办理。请在运行监控核对。
+        </section>
         <TelemetryPanel
           v-else-if="allowed && runtime && current?.id === 'monitor' && !session.user?.businessDay"
         />
@@ -263,13 +252,3 @@ onUnmounted(() => window.removeEventListener('keydown', key))
     <PasswordForm v-model:busy="changing" @cancel="passwordOpen = false" />
   </el-dialog>
 </template>
-
-<style scoped>
-.source-tabs {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-  margin-bottom: 16px;
-}
-</style>

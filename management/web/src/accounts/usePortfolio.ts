@@ -1,6 +1,7 @@
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import type { Portfolio, PortfolioView, Sort, Account } from '../types'
+import type { Portfolio, PortfolioView, Sort, PortfolioRow } from '../types'
+import { useSession } from '../session'
 import { useRead } from '../useRead'
 import { downloadFile } from '../shared/download'
 import { errorText } from '../api'
@@ -22,9 +23,37 @@ export function usePortfolio(view: PortfolioView) {
   function apply(changes: Record<string, string | undefined>) {
     return router.replace({ name: view, query: { ...route.query, ...changes } })
   }
+  const session = useSession()
+  const canReadRun = computed(() => {
+    const user = session.user
+    return (
+      user?.dataProfile === 'runtime' &&
+      !!user.businessDay &&
+      !user.runAccount &&
+      user.allAccounts &&
+      session.can('accounts.read') &&
+      session.can('trades.read') &&
+      session.can('funds.read') &&
+      user.role !== 'operator'
+    )
+  })
+  // Existing links from the directory carry only an id and always target
+  // a management account. Runtime drill-downs explicitly include the source.
+  const runtime = computed(
+    () =>
+      canReadRun.value &&
+      param('portfolio') !== 'management' &&
+      (!param('id') || param('portfolio') === 'run'),
+  )
+  const source = computed(() => (canReadRun.value ? (runtime.value ? 'run' : 'management') : undefined))
+  function changeSource(value: string) {
+    return router.replace({ name: view, query: { portfolio: value } })
+  }
   const accountID = computed(() => (view === 'accounts' ? param('id') : ''))
   const query = computed(() =>
-    (view === 'accounts' || view === 'risk') && !accountID.value ? param('q') : '',
+    (view === 'accounts' || view === 'risk' || (runtime.value && view === 'stats')) && !accountID.value
+      ? param('q')
+      : '',
   )
   const group = computed({
     get: () => (view === 'home' ? '' : param('group')),
@@ -39,18 +68,20 @@ export function usePortfolio(view: PortfolioView) {
     },
   })
   const alertOnly = computed({
-    get: () => view === 'risk' && param('alert') !== 'false',
+    get: () =>
+      view === 'risk' && (runtime.value ? param('alert') === 'true' : param('alert') !== 'false'),
     set: (value: boolean) => {
-      void apply({ alert: value ? undefined : 'false' })
+      void apply({ alert: String(value) })
     },
   })
   const keyword = computed(() => accountID.value || query.value)
   function find(value: string) {
-    return apply({ id: undefined, q: value.trim() || undefined })
+    return apply({ portfolio: source.value, id: undefined, q: value.trim() || undefined })
   }
   const exporting = shallowRef(false)
   const search = computed(() =>
     new URLSearchParams({
+      ...(runtime.value ? { portfolio: 'run' } : {}),
       sort: sort.value,
       dir: dir.value,
       page: String(current.value),
@@ -63,16 +94,25 @@ export function usePortfolio(view: PortfolioView) {
       alert: String(alertOnly.value),
     }).toString(),
   )
-  const { data, refresh, error } = useRead<Portfolio>(computed(() => '/api/accounts?' + search.value))
+  const { data, refresh, error } = useRead<Portfolio<PortfolioRow>>(
+    computed(() => '/api/accounts?' + search.value),
+  )
+  watch(
+    runtime,
+    () => {
+      selectedID.value = ''
+    },
+    { flush: 'sync' },
+  )
   const selected = computed(
     () => data.value?.items.find((r) => r.id === selectedID.value) ?? data.value?.items[0],
   )
   function reset() {
     current.value = 1
-    return router.replace({ name: view })
+    return router.replace({ name: view, query: { portfolio: source.value } })
   }
   watch(
-    [accountID, query, group, status, size, alertOnly],
+    [runtime, accountID, query, group, status, size, alertOnly],
     () => {
       current.value = 1
     },
@@ -90,9 +130,9 @@ export function usePortfolio(view: PortfolioView) {
     sort.value = k
     current.value = 1
   }
-  function open(r: Account) {
+  function open(r: PortfolioRow) {
     if (view === 'accounts') selectedID.value = r.id
-    else router.push({ name: 'accounts', query: { id: r.id } })
+    else router.push({ name: 'accounts', query: { id: r.id, portfolio: source.value } })
   }
   async function download() {
     if (exporting.value || !data.value) return
@@ -100,7 +140,7 @@ export function usePortfolio(view: PortfolioView) {
     try {
       await downloadFile(
         '/api/accounts/export?' + search.value + '&revision=' + encodeURIComponent(data.value.revision),
-        '模拟账户明细-CNY.csv',
+        runtime.value ? '运行账户明细-原始最小单位.csv' : '管理账户明细-CNY.csv',
       )
     } catch (err) {
       ElMessage.error(errorText(err))
@@ -109,6 +149,10 @@ export function usePortfolio(view: PortfolioView) {
     }
   }
   return {
+    runtime,
+    canReadRun,
+    changeSource,
+    source,
     data,
     error,
     refresh,

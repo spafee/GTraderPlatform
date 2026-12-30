@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, shallowRef } from 'vue'
 import { LockKeyhole, RefreshCw } from '@lucide/vue'
 import { useSession } from '../session'
@@ -83,6 +84,8 @@ const { data, error, refresh } = useRead<Readiness>(url)
     </div>
     <div v-else class="empty" role="status">{{ error || (day ? '正在查询…' : '请选择日期') }}</div>
     <p class="muted footnote">每个市场按查询日及之前最近的拟生效日读取草稿。平台实际生效参数不可用。</p>
+
+    <BusinessRows page="settlement" :day="day" />
   </section>
 </template>
 

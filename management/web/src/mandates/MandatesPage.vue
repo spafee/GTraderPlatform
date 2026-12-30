@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { FileCheck2, Plus, RefreshCw } from '@lucide/vue'
@@ -269,6 +270,8 @@ async function revoke() {
     />
     <Trial v-if="dialog === 'trial'" :account="account" :day="day" @close="close(false)" />
     <Decision v-if="selected" :entry="selected" @close="close" />
+
+    <BusinessRows page="mandates" :day="day" />
   </div>
 </template>
 <style scoped>

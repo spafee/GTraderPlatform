@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useRead } from '../useRead'
@@ -357,6 +358,8 @@ async function download(row: Item) {
         </button></template
       >
     </el-dialog>
+
+    <BusinessRows page="release" />
   </div>
 </template>
 <style scoped>

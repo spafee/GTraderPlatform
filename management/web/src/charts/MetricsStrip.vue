@@ -5,7 +5,7 @@ import Decimal from 'decimal.js'
 import { money, percent, riskPercent } from '../format'
 import type { Summary, TrendPoint } from '../types'
 
-const props = defineProps<{ summary: Summary; trend: readonly TrendPoint[] }>()
+const props = defineProps<{ runtime?: boolean; summary: Summary; trend: readonly TrendPoint[] }>()
 const id = useId()
 
 // These normalized coordinates are visual only. Readouts use the original amounts.
@@ -32,15 +32,15 @@ const cards = computed(() => {
   const items = [
     {
       key: 'equity',
-      title: '账户总权益',
+      title: props.runtime ? '账户余额合计' : '账户总权益',
       icon: Wallet,
       color: '#356afa',
-      note: '上日权益',
+      note: props.runtime ? '上段余额' : '上日权益',
       value: money(prior?.equity ?? null),
     },
     {
       key: 'pnl',
-      title: '当日盈亏',
+      title: props.runtime ? '本段余额变动' : '当日盈亏',
       icon: TrendingUp,
       color: '#13aa99',
       note: '手续费',
@@ -51,15 +51,15 @@ const cards = computed(() => {
       title: '占用保证金',
       icon: LockKeyhole,
       color: '#f49a35',
-      note: '风险度',
-      value: riskPercent(s.risk),
+      note: props.runtime ? '保证金占比' : '风险度',
+      value: props.runtime ? percent(s.risk) : riskPercent(s.risk),
     },
     {
       key: 'available',
       title: '可用资金',
       icon: ChartPie,
       color: '#886cf2',
-      note: '权益占比',
+      note: props.runtime ? '余额占比' : '权益占比',
       value: share,
     },
   ] as const
@@ -74,7 +74,7 @@ const cards = computed(() => {
 </script>
 
 <template>
-  <section class="metrics-strip" aria-label="资金摘要，人民币元">
+  <section class="metrics-strip" :aria-label="runtime ? '资金摘要，原始最小单位' : '资金摘要，人民币元'">
     <article
       v-for="card in cards"
       :key="card.key"
@@ -85,7 +85,10 @@ const cards = computed(() => {
         {{ card.title }}
         <span class="badge-icon"><component :is="card.icon" :size="15" aria-hidden="true" /></span>
       </h3>
-      <strong class="num amount" :class="{ up: card.direction > 0, down: card.direction < 0 }">
+      <strong
+        class="num amount"
+        :class="{ raw: runtime, up: card.direction > 0, down: card.direction < 0 }"
+      >
         {{ card.amount }}
       </strong>
       <div class="metric-footer">
@@ -161,6 +164,9 @@ const cards = computed(() => {
   font-weight: 650;
   letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
+}
+.amount.raw {
+  font-size: clamp(13px, 6.6cqi, 25px);
 }
 .up {
   color: var(--up, #00876c);

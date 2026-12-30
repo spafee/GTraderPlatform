@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { RefreshCw, Search } from '@lucide/vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -236,6 +237,8 @@ function follow(item: Approval) {
         >
       </template>
     </el-dialog>
+
+    <BusinessRows page="approvals" />
   </section>
 </template>
 <style scoped>

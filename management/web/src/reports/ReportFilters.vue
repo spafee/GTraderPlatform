@@ -78,6 +78,7 @@ function remove(key: string) {
       <AccountPicker
         v-if="has('account')"
         v-model="draft.filters.account"
+        :runtime="kind.key.startsWith('run')"
         label="全部可见账户"
         class="account"
       />

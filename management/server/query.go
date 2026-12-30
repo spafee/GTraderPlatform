@@ -68,7 +68,31 @@ func parseFilter(c *gin.Context) (filter, bool) {
 	sort := sortFields[c.DefaultQuery("sort", "equity")]
 	dir := c.DefaultQuery("dir", "desc")
 	alert := c.Query("alert")
-	if (f.ID != "" && !idPattern.MatchString(f.ID)) || utf8.RuneCountInString(f.Query) > 80 || strings.ContainsRune(f.Query, 0) ||
+	validID := idPattern.MatchString(f.ID)
+	if c.Query("portfolio") == "run" {
+		_, idErr := strconv.ParseUint(f.ID, 10, 64)
+		validID = idErr == nil
+		switch c.Query("sort") {
+		case "available":
+			sort = "manager_accounts.available"
+		case "status":
+			sort = "term::numeric"
+		case "risk":
+			sort = "CASE WHEN equity>0 THEN margin/equity END"
+		}
+		if !nativeReader(c) {
+			fail(c, 403, "无权查询已核账运行账户")
+			return f, false
+		}
+		if f.Status != "" || f.Level != "" || f.Type != "" {
+			fail(c, 400, "运行账户没有管理档案属性")
+			return f, false
+		}
+	} else if c.Query("portfolio") != "" {
+		fail(c, 400, "账户来源无效")
+		return f, false
+	}
+	if (f.ID != "" && !validID) || utf8.RuneCountInString(f.Query) > 80 || strings.ContainsRune(f.Query, 0) ||
 		(f.Level != "" && !validAccountLevel(f.Level)) || (f.Type != "" && !validAccountType(f.Type)) || (f.Group != "" && !validGroup(f.Group)) || (f.Status != "" && !validStatus(f.Status)) ||
 		err != nil || (f.days != 0 && f.days != 7 && f.days != 30 && f.days != 90) || sort == "" || (dir != "asc" && dir != "desc") ||
 		(alert != "" && alert != "true" && alert != "false") {
@@ -138,6 +162,10 @@ func (a accounts) list(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if c.Query("portfolio") == "run" {
+		a.nativePortfolio(c, f, false)
+		return
+	}
 	ctx := c.Request.Context()
 	var total, alerts int
 	var revision string
@@ -204,6 +232,10 @@ func csvName(s string) string {
 func (a accounts) export(c *gin.Context) {
 	f, ok := parseFilter(c)
 	if !ok {
+		return
+	}
+	if c.Query("portfolio") == "run" {
+		a.nativePortfolio(c, f, true)
 		return
 	}
 	ctx := c.Request.Context()

@@ -63,8 +63,24 @@ export interface Account extends AccountFields, Omit<Summary, keyof FundingHolds
   parentHidden?: boolean
   version: number
 }
-export interface Portfolio {
-  items: Account[]
+export interface RunBalance extends Summary {
+  id: string
+  name: string
+  group: string
+  day: string
+  term: string
+  cut: string
+  opening: string
+  working: string
+  filled: string
+  marginPerLot: string
+  feePerLot: string
+}
+export type PortfolioRow = Account | RunBalance
+export interface Portfolio<Row extends PortfolioRow = Account> {
+  items: Row[]
+  run?: string
+  mixedCuts?: boolean
   revision: string
   total: number
   alertCount: number

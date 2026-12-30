@@ -40,7 +40,11 @@ function select(k: Kind) {
     next.from = prior.from
     next.to = prior.to
     for (const key of ['groupType', 'group', 'account']) {
-      if (prior.filters[key] && k.dimensions.some((col) => col.key === key))
+      if (
+        prior.kind.startsWith('run') === k.key.startsWith('run') &&
+        prior.filters[key] &&
+        k.dimensions.some((col) => col.key === key)
+      )
         next.filters[key] = prior.filters[key]
     }
   }

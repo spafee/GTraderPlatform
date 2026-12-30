@@ -6,7 +6,7 @@ const session = useSession()
   <div class="source-note" role="note">
     {{
       session.user?.dataProfile === 'runtime'
-        ? '离线交易进程 · 按运行批次核账 · 未连接实盘'
+        ? '离线交易进程 · 已封段数据 · 未连接实盘'
         : '演示环境 · 含预置样例，独立运行记录另标来源 · 未连接实盘'
     }}
   </div>

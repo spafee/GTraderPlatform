@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BusinessRows from '../BusinessRows.vue'
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Plus, Calculator, RefreshCw } from '@lucide/vue'
@@ -208,6 +209,8 @@ function closeDetail() {
     <p class="note">
       已通过的规则按交易日参与试算。账户档案草稿不参与计算。实际执行版本以分市场调度的交易端回执为准。
     </p>
+
+    <BusinessRows page="rates" />
   </section>
   <el-dialog
     v-if="selected"

@@ -5,7 +5,7 @@ import { Download, Plus, CalendarDays, RefreshCw, Search, ShieldAlert, ChartColu
 import { ElMessage } from 'element-plus'
 import { useSession } from './session'
 import { managedGroups } from './permissions'
-import { statuses, statusLabel, type Account, type PortfolioView } from './types'
+import { statuses, statusLabel, type Account, type PortfolioRow, type PortfolioView } from './types'
 import { useRead } from './useRead'
 import { normalizeGroups, type Directory } from './accounts/directory'
 import { money, timestamp } from './format'
@@ -27,6 +27,10 @@ const visibleGroups = computed(() =>
   Array.from(new Set([...groups.value, ...(data.value?.groups.map((item) => item.group) ?? [])])),
 )
 const {
+  runtime,
+  canReadRun,
+  changeSource,
+  source,
   data,
   error,
   refresh,
@@ -73,7 +77,7 @@ function clear() {
   reset()
   lookup.value = ''
 }
-function choose(row: Account) {
+function choose(row: PortfolioRow) {
   open(row)
   if (accounts && small.value) drawer.value = true
 }
@@ -82,17 +86,31 @@ function saved(row: Account) {
   edit.value = undefined
   selectedID.value = row.id
   if (isNew) {
-    router.replace({ name: 'accounts', query: { id: row.id } }).then((failure) => {
-      if (failure) refresh()
-    })
+    directory.refresh()
+    router
+      .replace({
+        name: 'accounts',
+        query: { id: row.id, portfolio: canReadRun.value ? 'management' : undefined },
+      })
+      .then((failure) => {
+        if (failure) refresh()
+      })
   } else refresh()
   ElMessage.success('离线配置已保存，版本 V' + row.version)
 }
 function goGroup(g: string) {
-  router.push({ name: 'stats', query: { group: g } })
+  router.push({ name: 'stats', query: { group: g, portfolio: source.value } })
 }
 const title = computed(() =>
-  home ? '账户概览' : stats ? '账户资金明细' : accounts ? '账户列表' : '账户风险度',
+  home
+    ? '账户概览'
+    : stats
+      ? '账户资金明细'
+      : accounts
+        ? '账户列表'
+        : runtime.value
+          ? '保证金占比'
+          : '账户风险度',
 )
 </script>
 <template>
@@ -100,7 +118,7 @@ const title = computed(() =>
     <RouterLink class="btn optional" to="/calendar" v-if="home && data && session.can('reference.read')"
       ><CalendarDays :size="15" />{{ data.tradingDay }}</RouterLink
     >
-    <RouterLink v-if="home" class="btn primary" to="/stats"
+    <RouterLink v-if="home" class="btn primary" :to="{ name: 'stats', query: { portfolio: source } }"
       ><ChartColumn :size="16" />资金统计</RouterLink
     >
     <template v-else>
@@ -112,9 +130,13 @@ const title = computed(() =>
       >
       <RouterLink
         class="btn"
-        v-if="stats && session.can('funds.read')"
-        :to="{ name: 'ledger', query: { group: group || undefined, currency: 'CNY' } }"
-        >查看资金流水</RouterLink
+        v-if="stats && session.can('funds.read') && (!runtime || session.admin)"
+        :to="
+          runtime
+            ? '/ledger?source=run'
+            : { name: 'ledger', query: { group: group || undefined, currency: 'CNY' } }
+        "
+        >{{ runtime ? '查看逐单费用与占用' : '查看资金流水' }}</RouterLink
       >
       <el-button
         v-if="session.can('accounts.export')"
@@ -123,14 +145,30 @@ const title = computed(() =>
         @click="download"
         ><Download :size="15" />导出明细</el-button
       >
-      <el-button v-if="accounts && admin && writableGroups.length" type="primary" @click="edit = null"
-        ><Plus :size="16" />新增账户</el-button
+      <el-button
+        v-if="accounts && admin"
+        :disabled="!writableGroups.length"
+        :title="!writableGroups.length ? '请先在账户档案中创建账户组' : undefined"
+        type="primary"
+        @click="edit = null"
+        ><Plus :size="16" />{{ runtime ? '新增管理账户' : '新增账户' }}</el-button
       >
     </template>
   </Teleport>
   <div class="stack">
+    <div v-if="canReadRun" class="toolbar filters">
+      <RouterLink v-if="accounts && admin && !writableGroups.length" class="link" to="/directory"
+        >开户前请先配置币种和账户组</RouterLink
+      >
+      <el-select :model-value="source" aria-label="账户来源" style="width: 155px" @change="changeSource">
+        <el-option value="run" label="运行账户" />
+        <el-option value="management" label="管理档案" />
+      </el-select>
+      <span v-if="runtime" class="muted">各户最新交易段 · 金额为原始最小单位 · 只读</span>
+      <span v-else class="muted">独立管理账簿 · 人民币元</span>
+    </div>
     <div v-if="!home" class="toolbar filters">
-      <form v-if="!stats" @submit.prevent="search" role="search" class="searchbox">
+      <form v-if="!stats || runtime" @submit.prevent="search" role="search" class="searchbox">
         <el-input
           v-model="lookup"
           clearable
@@ -147,6 +185,7 @@ const title = computed(() =>
         </el-input>
       </form>
       <el-select
+        v-if="!runtime"
         v-model="group"
         placeholder="全部账户组"
         aria-label="账户组"
@@ -157,7 +196,7 @@ const title = computed(() =>
         <el-option v-for="g in visibleGroups" :key="g" :value="g" />
       </el-select>
       <el-select
-        v-if="accounts"
+        v-if="accounts && !runtime"
         v-model="status"
         placeholder="全部账户状态"
         aria-label="交易权限"
@@ -167,7 +206,9 @@ const title = computed(() =>
       >
         <el-option v-for="s in statuses" :key="s" :value="s" :label="statusLabel(s)" />
       </el-select>
-      <el-checkbox v-if="page === 'risk'" v-model="alertOnly">仅预警账户 · 风险度 ≥ 65%</el-checkbox>
+      <el-checkbox v-if="page === 'risk'" v-model="alertOnly"
+        >仅预警账户 · {{ runtime ? '保证金占比' : '风险度' }} ≥ 65%</el-checkbox
+      >
       <button class="link" @click="clear">重置</button>
       <span class="grow"></span>
       <button class="icon" title="刷新数据" aria-label="刷新数据" @click="refresh">
@@ -183,10 +224,12 @@ const title = computed(() =>
     <p v-else-if="!data" class="loading" role="status">正在读取账户数据…</p>
     <template v-else>
       <template v-if="chartPage && data.total">
-        <MetricsStrip :summary="data.summary" :trend="data.trend" />
+        <p v-if="data.mixedCuts" class="muted">账户最新段的截止不同，未合计余额。</p>
+        <MetricsStrip v-else :runtime="runtime" :summary="data.summary" :trend="data.trend" />
         <OperationsSummary v-if="home" />
         <div class="visuals">
           <TrendPanel
+            :runtime="runtime"
             v-model:profit="profit"
             :trend="data.trend"
             :days="days"
@@ -194,11 +237,13 @@ const title = computed(() =>
             @range="days = $event"
           />
           <DistributionPanel
+            v-if="!data.mixedCuts"
+            :runtime="runtime"
             :groups="data.groups"
             :stats="stats"
-            :items="stats && group ? data.items : undefined"
+            :items="runtime || (stats && group) ? data.items : undefined"
             @select="goGroup"
-            @account="(id) => router.push({ name: 'accounts', query: { id } })"
+            @account="(id) => router.push({ name: 'accounts', query: { id, portfolio: source } })"
           />
         </div>
       </template>
@@ -206,19 +251,28 @@ const title = computed(() =>
         <section class="panel">
           <div class="phead">
             <h2>
-              {{ title }} <small>{{ data.total }} 户 · CNY</small>
+              {{ title }} <small>{{ data.total }} 户 · {{ runtime ? '原始最小单位' : 'CNY' }}</small>
             </h2>
             <div class="toolbar">
-              <RouterLink class="link warn" v-if="data.alertCount && home" to="/risk"
+              <RouterLink
+                class="link warn"
+                v-if="data.alertCount && home"
+                :to="{ name: 'risk', query: { portfolio: source, alert: 'true' } }"
                 ><ShieldAlert :size="15" />{{ data.alertCount }} 户预警</RouterLink
               >
-              <RouterLink v-if="home" class="link optional" to="/accounts">全部账户</RouterLink>
-              <span v-else-if="data.total" class="muted num total"
-                >筛选权益　{{ money(data.summary.equity) }}</span
+              <RouterLink
+                v-if="home"
+                class="link optional"
+                :to="{ name: 'accounts', query: { portfolio: source } }"
+                >全部账户</RouterLink
+              >
+              <span v-else-if="data.total && !data.mixedCuts" class="muted num total"
+                >{{ runtime ? '筛选余额' : '筛选权益' }}　{{ money(data.summary.equity) }}</span
               >
             </div>
           </div>
           <AccountTable
+            :runtime="runtime"
             :view="page"
             :items="data.items"
             :sort="sort"
@@ -244,7 +298,7 @@ const title = computed(() =>
           v-if="selected && accounts && !small"
           :account="selected"
           :admin="admin"
-          @edit="edit = selected"
+          @edit="edit = $event"
         />
         <el-drawer
           v-if="selected && accounts && small"
@@ -255,11 +309,16 @@ const title = computed(() =>
           destroy-on-close
         >
           <el-button class="back" @click="drawer = false">返回列表</el-button>
-          <AccountDetail :account="selected" :admin="admin" @edit="edit = selected" />
+          <AccountDetail :account="selected" :admin="admin" @edit="edit = $event" />
         </el-drawer>
       </div>
-      <p class="source">
-        人民币元　·　模拟基线 {{ timestamp(data.asOf) }}　·　余额最新记录
+      <p v-if="data.run" class="source">
+        运行 {{ data.run }} · 独立核账 {{ timestamp(data.asOf) }}（北京） · 余额变动为本段余额减期初 ·
+        65% 为管理展示预警线
+      </p>
+      <p v-else class="source">
+        人民币元　·　{{ session.user?.dataProfile === 'runtime' ? '管理账簿' : '模拟基线' }}
+        {{ timestamp(data.asOf) }}　·　余额最新记录
         {{ data.updatedAt ? timestamp(data.updatedAt) : '不可用' }}（北京）
       </p>
     </template>
