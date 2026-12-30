@@ -401,7 +401,12 @@ struct Controller {
   [[noreturn]] void child(U end,const Path& output,Flight& flight) {
     timeout_ms=options.silence_ms;
     const auto writer=count ? dir/"new" : root/"primary";
-    const auto io=flight.writer(fault!="missing-identity");
+    auto io=flight.writer(fault!="missing-identity");
+    if (fault=="before-sync" && count<options.kill_after && options.kill_after<=end) {
+      io.sync=[](void* context,int) noexcept {
+        return static_cast<Flight*>(context)->hold_fixture_sync();
+      };
+    }
     auto owner=!count ? start(io) : recover(nullptr,true,io);
     Guard guard(*owner,output,options,pins,[&] {return flight.intact(writer);});
     guard.check(true);
@@ -437,10 +442,25 @@ struct Controller {
     require(receive_packet<char>(0)=='X',"cut not received");
     ::_exit(73);
   }
-  void resume_link(int commands,int replies) {
+  // Only the fault harness may select a side of the first confirmation.
+  // The archive worker can flush the initial headers without a single order.
+  // Prepare the fixture before granting channels, never on a trading turn.
+  void prepare_loss_fixture(const Flight& flight,U end) const {
+    const bool before=fault=="before-sync";
+    if (!before && fault!="after-sync" && fault!="replace-writer" &&
+        fault!="missing-identity" && fault!="lost-prior") return;
+    if (count>=options.kill_after || options.kill_after>end) return;
+    const auto until=Clock::now()+std::chrono::milliseconds(options.silence_ms/2);
+    while (!(before ? flight.fixture_sync_entered() : flight.confirmed())) {
+      require(Clock::now()<until,"loss fixture missing writer event");
+      std::this_thread::sleep_for(1ms);
+    }
+  }
+  void resume_link(int commands,int replies,const Flight& flight,U end) {
     require(receive_packet<char>(commands)=='V',"missing validation");
     t1=receive_packet<U>(commands);
     times=receive_packet<S::DailyTimings>(commands);
+    prepare_loss_fixture(flight,end);
     require(runtime::verified_file_cut_v1(dir/"copy")==local.file &&
             runtime::verified_file_cut_v1(dir/"origin")==origin.file && current(),"unverified owner");
     // The long recovery deadline ends before granting any channel. Initial
@@ -480,8 +500,10 @@ struct Controller {
     // trading heartbeat. The old authority is already revoked here.
     timeout_ms=count ? std::max<U>(options.silence_ms,60000) : options.silence_ms;
     const auto next_writer=!count?root/"primary":dir/"new";
-    if (!count) w.open();
-    else resume_link(peer.commands,peer.replies);
+    if (!count) {
+      prepare_loss_fixture(flight,end);
+      w.open();
+    } else resume_link(peer.commands,peer.replies,flight,end);
     writer_path=next_writer;
     writer_pin.reset();
     dir=output;
@@ -535,7 +557,8 @@ struct Controller {
         std::filesystem::rename(writer_path,dir/"original-writer");
         std::filesystem::copy_file(dir/"original-writer",writer_path);
       }
-      require(flight.intact(writer_path,true),"unconfirmed writer");
+      require(flight.confirmed(),"unconfirmed writer: no synchronized prefix");
+      require(flight.intact(writer_path,true),"unconfirmed writer: identity or length changed");
       // The owner is reaped. Seal the immutable image into separate files
       // concurrently, but never publish a copy without the original writer.
       copy=std::async(std::launch::async,[&,rows] {

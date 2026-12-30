@@ -39,11 +39,14 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
     if fault == "local-disk":
         options.update(owner_losses=0, checkpoint=0, carry=0)
     config.write_text("".join(f"{k}={v}\n" for k, v in options.items()))
-    inject = fault in ("gap", "partial", "stall", "resume-stall", "writer", "checkpoint",
-                       "replace-writer", "missing-identity", "lost-prior")
+    # Small positive loss cases require an already established writer. The
+    # capacity run still interrupts --run without any fixture coordination.
+    mode = fault or ("after-sync" if kill and not big else None)
+    inject = mode in ("gap", "partial", "stall", "resume-stall", "writer", "checkpoint",
+                      "replace-writer", "missing-identity", "lost-prior", "before-sync", "after-sync")
     args = [sys.argv[1], "--test-daily-loss" if inject else "--run", root, config]
     if inject:
-        args.append(fault)
+        args.append(mode)
     start = time.monotonic()
     if fault:
         result = subprocess.run(args, text=True, input="--resume-daily\n" * 3,
@@ -61,8 +64,19 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
             assert "timeout" in result.stderr and time.monotonic() - start < 8
         elif fault == "checkpoint":
             assert int(re.search(r"daily_stopped frozen=1 orders=(\d+)", result.stderr)[1]) < 88
+        elif fault == "writer":
+            assert "daily storage unavailable writer_failed" in result.stderr
+            assert "daily_ready " not in result.stdout and (root / "primary").is_dir()
+            assert not (root / "cut-1/manifest").exists()
+        elif fault == "before-sync":
+            assert result.stdout.count("daily_ready ") == 2
+            assert f"daily_stopped frozen=1 orders={kill} " in result.stderr
+            assert "unconfirmed writer: no synchronized prefix" in result.stderr
+            assert "daily_fenced frozen=1 working=15" in result.stderr
+            assert (root / "cut-2/new").stat().st_size > 0
+            assert not (root / "cut-3/manifest").exists() and not (root / "cut-3/new").exists()
         elif fault == "replace-writer":
-            assert "unconfirmed writer" in result.stderr
+            assert "unconfirmed writer: identity or length changed" in result.stderr
             original = root / ("original-writer" if primary else "cut-3/original-writer")
             replaced = root / ("primary" if primary else "cut-2/new")
             assert original.stat().st_size and not original.samefile(replaced)
@@ -82,7 +96,9 @@ def run(base, name, *, kill=0, fault=None, mutate=None, warm=True, big=False, ev
     with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE if mutate == "settlement" else None) as p:
         for i in range(3):
-            ready = fields(p.stdout.readline(), "daily_ready")
+            line = p.stdout.readline()
+            assert line, (name, "owner stopped before daily_ready", i + 1, p.poll())
+            ready = fields(line, "daily_ready")
             assert ready["term"] == i + 1 and ready["carried"] == i * 8
             assert ready["unexpected"] == int(bool(kill) and i == 2)
             if i:
@@ -207,6 +223,7 @@ with tempfile.TemporaryDirectory() as work:
         after = run(base, "after", kill=87)
         assert after["checkpoints"] == 2 and after["prefix_rows"] and after["delta_rows"]
         assert run(base, "planned")["checkpoints"] == 2
+        run(base, "unconfirmed", kill=87, every=12, fault="before-sync")
         rolling = run(base, "rolling", kill=87, every=12)
         assert rolling["checkpoints"] >= 2 and rolling["delta_rows"] and rolling["prefix_rows"]
         assert len(list((base / "rolling/cut-3").glob("prefix-*"))) == 1
