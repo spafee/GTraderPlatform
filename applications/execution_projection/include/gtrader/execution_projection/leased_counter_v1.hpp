@@ -100,8 +100,8 @@ private:
   std::vector<Word> references_;
   const std::thread::id controller_;
   const Word generation_;
-  // The acquired term and cutoff survive a failed publication together.
-  Word observed_term_{},observed_barrier_{};
+  Word observed_term_{};    // Last locally acquired term with all required confirmations.
+  Word observed_barrier_{}; // Feed cutoff of the last acquired lease, even if unconfirmed.
   // A trusted clock observation survives even a failed lease acquisition.
   Word observed_receiver_ns_{};
   // Stop all callers before destruction. The private receiver is destroyed

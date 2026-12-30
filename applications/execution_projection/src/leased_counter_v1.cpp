@@ -169,8 +169,10 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verifi
       !lease_.acquire(path_,anchor_,binding_,expected-retired_host_term_,owner,last_quote,
                       std::move(sync_hook)))
     return {};
-  // Serialize with the local lease. A lost reply consumes the local term,
-  // never publishes a channel and cannot fall back to a different witness.
+  // The local lease has consumed this term. Preserve its feed cutoff even
+  // if the witness reply is lost. Only a confirmed term can be continued
+  // by activate() without independent recovery evidence.
+  observed_barrier_=barrier;
   if (witness_id_) {
     bool confirmed=false;
     try {
@@ -186,7 +188,6 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verifi
   // admission turn. Failure consumes the term without publishing a channel.
   if (local()) {
     observed_term_=expected+1;
-    observed_barrier_=barrier;
     if (auto next=end_.activate(verified,observed_term_,last_quote,barrier,observed_receiver_ns_)) return next;
   }
   lease_.release();
