@@ -14,20 +14,19 @@ export function useRead<T>(url: Readonly<Ref<string>>, live = false, timeoutMs =
     async ([path], previous, onCleanup) => {
       const controller = new AbortController()
       const { signal } = controller
+      onCleanup(() => controller.abort())
       if (!live || previous?.[0] !== path) data.value = undefined
       error.value = ''
       if (!path) return
-      const timer = timeoutMs
-        ? window.setTimeout(() => {
-            controller.abort()
-            data.value = undefined
-            error.value = '读取超时，请重新核对'
-          }, timeoutMs)
-        : undefined
-      onCleanup(() => {
-        controller.abort()
-        window.clearTimeout(timer)
-      })
+      const timeout =
+        timeoutMs > 0
+          ? window.setTimeout(() => {
+              controller.abort()
+              data.value = undefined
+              error.value = '读取超时，请重新核对'
+            }, timeoutMs)
+          : undefined
+      if (timeout !== undefined) onCleanup(() => window.clearTimeout(timeout))
       try {
         const result = await api<T>(path, { signal })
         if (!signal.aborted) data.value = result
@@ -37,7 +36,7 @@ export function useRead<T>(url: Readonly<Ref<string>>, live = false, timeoutMs =
           error.value = errorText(err)
         }
       } finally {
-        window.clearTimeout(timer)
+        if (timeout !== undefined) window.clearTimeout(timeout)
       }
     },
     { immediate: true },
