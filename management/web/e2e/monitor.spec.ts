@@ -9,6 +9,18 @@ test('monitor keeps management observations, accounts and unsourced gateway stat
   const metrics = page.getByRole('table', { name: '管理与平台监控' })
   await expect(metrics).toContainText('Go 堆对象')
   await expect(metrics.getByRole('row').filter({ hasText: '交易网关' })).toContainText('不可用')
+  if (process.env.MANAGER_BROWSER_PROOF === '1') {
+    const alarms = page.getByRole('table', { name: '分类告警' })
+    const rows = alarms.locator('tbody tr')
+    await expect(rows).toHaveCount(10)
+    const backlog = rows.filter({ hasText: '异步积压' }).locator('td')
+    await expect(backlog.nth(2)).toHaveText(/^\d+$/)
+    await expect(backlog.nth(3)).toHaveText(/^\d+$/)
+    await expect(backlog.nth(5)).toHaveText(/^\d+ 行$/)
+    await expect(rows.filter({ hasText: '监控丢弃' }).locator('td').nth(3)).toHaveText('0')
+    if (process.env.MANAGER_CAPTURE === '1')
+      await alarms.screenshot({ path: '../evidence/runtime-alarms.png', animations: 'disabled' })
+  }
   await page.getByRole('button', { name: '账户连接', exact: true }).click()
   await page.getByLabel('账户编号前缀').fill('8001001')
   await page.getByRole('button', { name: '查询', exact: true }).click()
