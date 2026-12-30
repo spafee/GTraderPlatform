@@ -86,7 +86,7 @@ template<class F> class Session final : public Front {
       auto trader=std::make_shared<TapTraderModeV1>(b.scope.tenant_id,b.user);
       assert(trader->select(b.scope.tenant_id,b.user,TapTraderModeV1::Mode::OpenClose));
       route.trader=trader;
-      l.quote_authority={Id("sim-status"),5};
+      l=F::simulator_login(b,instrument);
     } else l=F::simnow_login(11);
     audit=std::make_unique<CounterAuditFixtureV1>(cfg.group,dir);
     g=Bridge::start(b,cfg,{cfg.group,b.scope.trading_day,1,90},{4,1ULL<<30,18,100},
@@ -196,6 +196,7 @@ template<class F> class Session final : public Front {
     auto q=F::depth();
     if constexpr (tap) {
       q.TradingState=0;
+      std::memset(q.CurrencyNo,0,sizeof q.CurrencyNo);
       q.state_evidence=TapQuoteStateV1{Id("sim-status"),b.scope,b.day(),b.exchange,b.product,
         b.contract,Id(read(q.DateTimeStamp)),clock,103,107,'3',105};
     }
