@@ -322,7 +322,7 @@ func releaseGrants(ctx context.Context, tx pgx.Tx, user, grant string) error {
 		return nil
 	}
 	var active bool
-	err := tx.QueryRow(ctx, `SELECT u.enabled AND g.all_accounts AND
+	err := tx.QueryRow(ctx, `SELECT u.enabled AND NOT u.locked AND NOT u.must_change AND g.all_accounts AND
  r.permissions @> ARRAY['accounts.read','trades.read','funds.read','settlement.read',$2::text]
  FROM manager_users u JOIN manager_user_groups g ON g.name=u.group_name
  JOIN manager_roles r ON r.name=g.role_name WHERE u.username=$1 FOR SHARE OF u,g,r`, user, grant).Scan(&active)

@@ -17,8 +17,7 @@ func dailyReviewer(t *testing.T, a *clientFixture) clientFixture {
 	a.call("POST", "access/groups", `{"name":"账簿复核组","allAccounts":true,"role":"独立账簿复核","reason":"结算演练"}`, 200)
 	a.call("POST", "access/users", `{"username":"releasecheck","enabled":true,"password":"Release-Test1234","group":"账簿复核组","reason":"独立复核"}`, 200)
 	checker := clientFixture{t: t, r: a.r}
-	w := checker.call("POST", "login", `{"username":"releasecheck","password":"Release-Test1234"}`, 200)
-	checker.cookie = w.Result().Cookies()[0]
+	checker.firstLogin("releasecheck", "Release-Test1234")
 	return checker
 }
 func approveDaily(t *testing.T, a, b *clientFixture, rules []rateRule) {

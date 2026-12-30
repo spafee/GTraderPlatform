@@ -211,7 +211,7 @@ func TestAccountDynamicGrantAndHiddenRelations(t *testing.T) {
 	admin.call("PUT", "access/groups", strings.Replace(grant, `"groups":[]`, `"groups":["未知分组"]`, 1), 400)
 	admin.call("PUT", "access/groups", grant, 200)
 	user.call("GET", "me", "", 401)
-	signInOperator(&user, accessPassword)
+	user.signInWith("operator01", accessPassword+"-changed")
 	user.call("POST", "account-groups", "{}", 403)
 	p := profileFor(&user, "916662")
 	page := user.list("id=916662")
@@ -226,7 +226,7 @@ func TestAccountDynamicGrantAndHiddenRelations(t *testing.T) {
 	user.call("PUT", "accounts/916662/bindings", `{"version":3,"traders":[],"funds":[],"counters":[],"reason":"不能覆盖"}`, 403)
 	user.call("POST", "accounts/916662/copy", `{"version":3,"source":"916663","sourceVersion":1,"reason":"越权复制"}`, 404)
 	admin.call("PUT", "access/groups", `{"name":"团队一","role":"核对岗","groups":["独立小组"],"accounts":[],"version":2,"reason":"授权整组"}`, 200)
-	signInOperator(&user, accessPassword)
+	user.signInWith("operator01", accessPassword+"-changed")
 	p = profileFor(&user, "916662")
 	if p.BindingsLocked || p.Account.Parent != "916661" || len(p.Bindings.Funds) != 1 || user.list("group=独立小组").Total != 3 {
 		t.Fatal("group grant not applied")

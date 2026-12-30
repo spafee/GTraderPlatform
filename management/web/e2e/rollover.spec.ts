@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
-import { login } from './login'
-import { createReleaseUser, releasePost, seedSettlement } from './settled'
+import { login, firstLoginApi } from './login'
+import { createReleaseUser, seedSettlement } from './settled'
 
 test('rollover validates the independent statement, keeps business day and carries the opening once', async ({
   page,
@@ -31,7 +31,7 @@ test('rollover validates the independent statement, keeps business day and carri
   await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   const reviewer = await browser.newPage({ baseURL })
   try {
-    await releasePost(reviewer.request, 'login', credentials)
+    await firstLoginApi(reviewer.request, credentials)
     await reviewer.goto('/#/rollover')
     const table = reviewer.getByRole('table', { name: '交易日切换记录' })
     await table.getByRole('button', { name: '复核', exact: true }).click()

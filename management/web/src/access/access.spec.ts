@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { DOMWrapper, enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
+import { useSession } from '../session'
 import ElementPlus from 'element-plus'
 import AccessDialog from './AccessDialog.vue'
 import AccessPage from './AccessPage.vue'
@@ -38,7 +40,7 @@ const snapshot: AccessSnapshot = {
     },
   ],
 }
-const global = { plugins: [ElementPlus], stubs: { teleport: true } }
+const global = { plugins: [ElementPlus, createPinia()], stubs: { teleport: true } }
 
 async function render(edit: Edit) {
   const component = mount(AccessDialog, {
@@ -111,7 +113,7 @@ it('switching to full scope clears both selectors on submit and preserves drafts
 it('reviews a password reset without displaying secrets and blocks retry after stale writes', async () => {
   const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ error: '版本过期' }, { status: 409 }))
   vi.stubGlobal('fetch', fetcher)
-  const { editor, button, component } = await render({ kind: 'users', user })
+  const { editor, button, component } = await render({ kind: 'users', user, action: 'reset-password' })
   const password = 'simulation-only1'
   await editor.get('#access-password').setValue(password)
   await button('核对变更').trigger('click')
@@ -120,30 +122,28 @@ it('reviews a password reset without displaying secrets and blocks retry after s
   await button('核对变更').trigger('click')
   expect(editor.html()).not.toContain(password)
   expect(fetcher).not.toHaveBeenCalled()
-  const save = button('确认保存')
+  const save = button('确认重置')
   await Promise.all([save.trigger('click'), save.trigger('click')])
   await flushPromises()
   expect(fetcher).toHaveBeenCalledOnce()
   const [path, init] = fetcher.mock.calls[0]
-  expect(path).toBe('/api/access/users')
-  expect(init.method).toBe('PUT')
+  expect(path).toBe('/api/access/reset-password')
+  expect(init.method).toBe('POST')
   expect(JSON.parse(init.body)).toEqual({
     username: 'tester',
-    group: group.name,
     version: 4,
-    enabled: true,
-    password,
+    newPassword: password,
     reason: '模拟操作',
   })
   expect(editor.text()).toContain('版本过期')
-  expect(editor.text()).not.toContain('确认保存')
+  expect(editor.text()).not.toContain('确认重置')
   expect(component.emitted('saved')).toBeUndefined()
 })
 
 it('sends an explicit versioned disable without the password or built-in flags', async () => {
   const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ok: true }))
   vi.stubGlobal('fetch', fetcher)
-  const { button, component } = await render({ kind: 'users', user, toggle: true })
+  const { button, component } = await render({ kind: 'users', user, action: 'toggle' })
   await button('核对变更').trigger('click')
   expect(fetcher).not.toHaveBeenCalled()
   await button('确认禁用').trigger('click')
@@ -156,4 +156,123 @@ it('sends an explicit versioned disable without the password or built-in flags',
     reason: '模拟操作',
   })
   expect(component.emitted('saved')).toEqual([['tester', false]])
+})
+
+it('lists account logins separately and only exposes lock and reset on scoped or built-in viewer rows', async () => {
+  const users = [
+    { ...user, username: 'viewer', builtin: true, group: '' },
+    {
+      ...user,
+      username: 'single',
+      accountId: '8091',
+      group: '',
+      mustChangePassword: true,
+      failedAttempts: 5,
+      lockedUntil: '2026-12-30T02:00:00Z',
+    },
+  ]
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ ...snapshot, users })))
+  const page = mount(AccessPage, { global })
+  await flushPromises()
+  const rows = page.findAll('tbody tr')
+  expect(rows[0].findAll('button').map((b) => b.text())).toEqual(['重置密码', '锁定'])
+  expect(rows[1].findAll('button').map((b) => b.text())).toEqual(['重置密码', '解锁'])
+  expect(rows[1].text()).toContain('待改密')
+  expect(rows[1].text()).toContain('临时锁定')
+  await page.get('input').setValue('8091')
+  expect(page.findAll('tbody tr')).toHaveLength(1)
+  expect(page.get('tbody').text()).toContain('single')
+})
+
+it.each(['lock', 'unlock'] as const)(
+  'sends only the versioned %s request after confirmation',
+  async (action) => {
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ok: true }))
+    vi.stubGlobal('fetch', fetcher)
+    const { button, editor } = await render({
+      kind: 'users',
+      user: { ...user, locked: action === 'unlock' },
+      action,
+    })
+    expect(editor.find('input[type=password]').exists()).toBe(false)
+    await button('核对变更').trigger('click')
+    expect(fetcher).not.toHaveBeenCalled()
+    await button(action === 'lock' ? '确认锁定' : '确认解锁').trigger('click')
+    await flushPromises()
+    const [path, init] = fetcher.mock.calls[0]
+    expect(path).toBe('/api/access/lock')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body)).toEqual({
+      username: 'tester',
+      version: 4,
+      reason: '模拟操作',
+      locked: action === 'lock',
+    })
+  },
+)
+
+it('requires a single account and keeps initial passwords out of preview and reason', () => {
+  const draft = useAccessDraft(
+    { kind: 'users', action: 'account-login' },
+    { ...snapshot, currentRun: 'batch-21', roles: [], groups: [] },
+  )
+  draft.name.value = 'account_user'
+  draft.password.value = draft.confirmPassword.value = 'Example-1234567'
+  draft.reason.value = draft.password.value
+  expect(draft.validate()).toContain('请选择交易账户')
+  draft.accountId.value = '8001001'
+  expect(draft.validate()).toContain('请勿')
+  draft.reason.value = '关联交易账户'
+  expect(draft.validate()).toBe('')
+  expect(JSON.stringify(draft.summary.value)).not.toContain(draft.password.value)
+  expect(draft.body()).toEqual({
+    accountId: '8001001',
+    accountRun: 'batch-21',
+    username: 'account_user',
+    password: draft.password.value,
+    reason: '关联交易账户',
+  })
+})
+
+it.each([0, 1])('uses only runtime IDs for an account picker with %i results', async (total) => {
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({ items: total ? [{ id: '8001001', name: '演练' }] : [], total }),
+    )
+  vi.stubGlobal('fetch', fetcher)
+  mount(AccessDialog, {
+    props: { edit: { kind: 'users', action: 'account-login' }, runtime: true, snapshot },
+    global: { plugins: [ElementPlus] },
+  })
+  await flushPromises()
+  expect(fetcher).toHaveBeenCalledOnce()
+  expect(fetcher.mock.calls[0][0]).toBe('/api/run/accounts?q=')
+})
+
+it('limits runtime access administration to platform logins and sessions and shows the bound run', async () => {
+  const pinia = createPinia()
+  useSession(pinia).user = {
+    username: 'admin',
+    role: 'admin',
+    allAccounts: true,
+    permissions: [],
+    groups: [],
+    accounts: [],
+    dataProfile: 'runtime',
+  }
+  const users = [{ ...user, group: '', accountId: '8001001', accountRun: 'batch-21' }]
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValueOnce(Response.json({ ...snapshot, users, currentRun: 'batch-22' })),
+  )
+  const page = mount(AccessPage, { global: { plugins: [ElementPlus, pinia] } })
+  await flushPromises()
+  expect(page.findAll('nav button').map((b) => b.text())).toEqual(['用户', '在线会话'])
+  expect(page.text()).toContain('新增交易账户登录名')
+  expect(page.text()).not.toContain('新增用户')
+  expect(page.text()).toContain('batch-21')
+  expect(page.text()).toContain('batch-22')
+  expect(page.text()).toContain('非当前批次，无法登录')
+  expect(page.findAll('tbody button').map((b) => b.text())).toEqual(['重置密码', '锁定'])
 })

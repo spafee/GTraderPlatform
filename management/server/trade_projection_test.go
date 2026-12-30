@@ -133,7 +133,7 @@ func TestTradingAccessScope(t *testing.T) {
 	loadTradePage(&user, "positions?account=8001009", 0)
 	loadTradePage(&user, "events?order=8001009-O2", 0)
 	admin.call("PUT", "access/roles", `{"name":"核对岗","permissions":["accounts.read"],"version":1,"reason":"取消交易权限"}`, 200)
-	signInOperator(&user, accessPassword)
+	user.signInWith("operator01", accessPassword+"-changed")
 	user.call("GET", "trading/orders", "", 403)
 }
 

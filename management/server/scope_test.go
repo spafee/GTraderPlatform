@@ -12,7 +12,7 @@ func TestScopeCoversAggregatesExportAndMoves(t *testing.T) {
 	const rights = `{"name":"核对岗","permissions":["accounts.read","accounts.write","accounts.export","trades.read"],"version":1,"reason":"授权本组管理"}`
 	user.call("GET", "accounts/export", "", 403)
 	admin.call("PUT", "access/roles", rights, 200)
-	signInOperator(&user, accessPassword)
+	user.signInWith("operator01", accessPassword+"-changed")
 	page := user.list("size=1&sort=id&dir=asc")
 	if page.Total != 4 || len(page.Items) != 1 || len(page.Groups) != 2 || page.Summary.Equity != "6552180.89" || page.AlertCount != 0 ||
 		len(page.Trend) != 30 || page.Trend[29].Equity != page.Summary.Equity {

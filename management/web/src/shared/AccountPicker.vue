@@ -3,11 +3,13 @@ import { computed, shallowRef } from 'vue'
 import { useRead } from '../useRead'
 import type { Portfolio } from '../types'
 const selected = defineModel<string>({ required: true })
-defineProps<{ label: string }>()
+const props = defineProps<{ label: string; runtime?: boolean }>()
 const query = shallowRef('')
 const { data, error } = useRead<Portfolio>(
   computed(
-    () => '/api/accounts?days=0&size=50&sort=id&dir=asc&q=' + encodeURIComponent(query.value.trim()),
+    () =>
+      (props.runtime ? '/api/run/accounts?q=' : '/api/accounts?days=0&size=50&sort=id&dir=asc&q=') +
+      encodeURIComponent(query.value.trim()),
   ),
 )
 </script>

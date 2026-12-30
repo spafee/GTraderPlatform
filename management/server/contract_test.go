@@ -17,10 +17,14 @@ func TestHTTPContract(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var names []string
 	variable := regexp.MustCompile(`:([A-Za-z0-9_]+)`)
-	for _, r := range router(nil, &sessions{}, "").Routes() {
-		names = append(names, r.Method+" "+variable.ReplaceAllString(r.Path, "{$1}"))
+	for _, profile := range []string{"demo", "runtime"} {
+		t.Setenv("MANAGER_DATA_PROFILE", profile)
+		for _, r := range router(nil, &sessions{}, "").Routes() {
+			names = append(names, r.Method+" "+variable.ReplaceAllString(r.Path, "{$1}"))
+		}
 	}
 	slices.Sort(names)
+	names = slices.Compact(names)
 	raw, err := os.ReadFile("../contracts/openapi.json")
 	if err != nil {
 		t.Fatal(err)

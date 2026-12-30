@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { login } from './login'
+import { login, firstLoginApi } from './login'
 
 test('independent review of exchange floor and account margin trial', async ({
   page,
@@ -44,11 +44,7 @@ test('independent review of exchange floor and account margin trial', async ({
   await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   const reviewer = await browser.newPage({ baseURL })
   try {
-    const auth = await reviewer.request.post('/api/login', {
-      headers,
-      data: { username, password },
-    })
-    expect(auth.status()).toBe(200)
+    await firstLoginApi(reviewer.request, { username, password })
     await reviewer.goto('/#/rates')
     await expect(reviewer.getByRole('button', { name: '新增申请' })).toHaveCount(0)
     await reviewer

@@ -12,6 +12,12 @@ export interface AccessGroup {
   version: number
 }
 export interface AccessUser {
+  accountId?: string
+  accountRun?: string
+  mustChangePassword?: boolean
+  locked?: boolean
+  lockedUntil?: string | null
+  failedAttempts?: number
   username: string
   group: string
   enabled: boolean
@@ -25,6 +31,7 @@ export interface AccessSession {
   current: boolean
 }
 export interface AccessSnapshot {
+  currentRun?: string
   permissions: string[]
   roles: AccessRole[]
   groups: AccessGroup[]
@@ -33,7 +40,9 @@ export interface AccessSnapshot {
 }
 
 export type Edit =
-  | { kind: 'users'; user?: AccessUser; toggle?: boolean }
+  | { kind: 'users'; user?: AccessUser; action?: 'toggle' }
+  | { kind: 'users'; action: 'account-login'; user?: never }
+  | { kind: 'users'; action: 'reset-password' | 'lock' | 'unlock'; user: AccessUser }
   | { kind: 'groups'; group?: AccessGroup }
   | { kind: 'roles'; role?: AccessRole }
   | { kind: 'sessions'; username: string }

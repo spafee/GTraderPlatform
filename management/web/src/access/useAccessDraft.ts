@@ -1,3 +1,4 @@
+import { passwordError } from './password'
 import { computed, shallowRef } from 'vue'
 import {
   affectedUsers,
@@ -15,24 +16,34 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
   const user = edit.kind === 'users' ? edit.user : undefined
   const group = edit.kind === 'groups' ? edit.group : undefined
   const role = edit.kind === 'roles' ? edit.role : undefined
-  const toggle = edit.kind === 'users' && edit.toggle
+  const action = edit.kind === 'users' ? edit.action : undefined
+  const toggle = action === 'toggle'
+  const reset = action === 'reset-password'
+  const lock = action === 'lock' || action === 'unlock'
+  const accountLogin = action === 'account-login'
+  const accountId = shallowRef(user?.accountId ?? '')
+  const endpoint = action === 'unlock' ? 'lock' : action && !toggle ? action : edit.kind
   const revoke = edit.kind === 'sessions'
   const create = !revoke && !user && !group && !role
   const version = user?.version ?? group?.version ?? role?.version ?? 0
-  const title = revoke
-    ? '强制下线'
-    : toggle
-      ? user?.enabled
-        ? '禁用用户'
-        : '启用用户'
-      : (create ? '新增' : '编辑') + categories[edit.kind]
-  const confirmLabel = revoke
-    ? '确认下线'
-    : toggle
-      ? user?.enabled
-        ? '确认禁用'
-        : '确认启用'
-      : '确认保存'
+  function labels() {
+    if (revoke) return ['强制下线', '确认下线']
+    switch (action) {
+      case 'account-login':
+        return ['新增交易账户登录名', '确认保存']
+      case 'reset-password':
+        return ['重置密码', '确认重置']
+      case 'lock':
+        return ['锁定登录', '确认锁定']
+      case 'unlock':
+        return ['解锁登录', '确认解锁']
+      case 'toggle':
+        return user?.enabled ? ['禁用用户', '确认禁用'] : ['启用用户', '确认启用']
+      default:
+        return [(create ? '新增' : '编辑') + categories[edit.kind], '确认保存']
+    }
+  }
+  const [title, confirmLabel] = labels()
   const name = shallowRef(revoke ? edit.username : (user?.username ?? role?.name ?? group?.name ?? ''))
   const enabled = toggle ? !user?.enabled : (user?.enabled ?? true)
   const password = shallowRef('')
@@ -66,23 +77,19 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
       return edit.kind === 'users' ? '请填写登录名' : '请填写' + categories[edit.kind] + '名称'
     if (create && ['admin', 'viewer', 'operator'].includes(name.value)) return '系统保留名称不可使用'
     if (edit.kind === 'users') {
-      if (user?.builtin) return '系统内置用户不可编辑'
-      if (!/^[a-z][a-z0-9_]{2,31}$/.test(name.value))
+      if (create && !/^[a-z][a-z0-9_]{2,31}$/.test(name.value))
         return '登录名以小写字母开头，仅支持小写字母、数字和下划线，共 3–32 位'
-      if (!selectedGroup.value || !selectedRole.value) return '请选择有效用户组'
-      if (create || password.value || confirmPassword.value) {
-        const bytes = new TextEncoder().encode(password.value).length
-        if (
-          Array.from(password.value).length < 12 ||
-          bytes > 72 ||
-          !/\p{L}/u.test(password.value) ||
-          !/\p{Nd}/u.test(password.value) ||
-          /[\s\p{Cc}]/u.test(password.value)
-        )
-          return '密码至少 12 个字符且不超过 72 字节，须含字母和数字，不含空白或控制字符'
-        if (password.value !== confirmPassword.value) return '两次输入的密码不一致'
+      if (accountLogin && !accountId.value) return '请选择交易账户'
+      if (!accountLogin && !reset && !lock) {
+        if (user?.builtin || user?.accountId) return '此用户不可编辑'
+        if (!selectedGroup.value || !selectedRole.value) return '请选择有效用户组'
+        if (!toggle && groupName.value === user?.group) return '没有需要保存的变更'
       }
-      if (!toggle && groupName.value === user?.group && !password.value) return '没有需要保存的变更'
+      if (create || reset) {
+        const error = passwordError(password.value, confirmPassword.value)
+        if (error) return error
+        if (reason.value.includes(password.value)) return '请勿在操作原因中填写密码'
+      }
     }
     if (edit.kind === 'roles') {
       const error = permissionError(
@@ -119,10 +126,19 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
     }
     add(edit.kind === 'users' || revoke ? '登录名' : categories[edit.kind] + '名称', name.value)
     if (version) add('当前版本', 'v' + version)
+    if (accountId.value) add('交易账户', accountId.value)
+    if (user?.accountRun) add('运行批次', user.accountRun)
+    if (accountLogin && snapshot.currentRun) add('运行批次', snapshot.currentRun)
+    if (accountLogin) add('功能权限', '仅查询该账户的账户、交易和资金资料')
+    if (edit.kind === 'users' && (create || reset)) add('平台密码', '下次登录必须修改')
+    if (lock) add('登录限制', action === 'lock' ? '禁止登录' : '解除锁定并清除失败次数')
+    if (reset || lock || accountLogin) {
+      add('操作原因', reason.value)
+      return rows
+    }
     if (edit.kind === 'users') {
       add('用户组', groupName.value, user?.group)
       add('用户状态', enabled ? '正常' : '已禁用', user ? (user.enabled ? '正常' : '已禁用') : undefined)
-      if (password.value) add('密码', create ? '设置初始密码' : '重置密码')
     }
     if (edit.kind === 'groups' || edit.kind === 'users') {
       const previous = group ?? snapshot.groups.find((g) => g.name === user?.group)
@@ -151,12 +167,22 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
       case 'sessions':
         return { username: edit.username, reason: reason.value }
       case 'users':
+        if (accountLogin)
+          return {
+            accountId: accountId.value,
+            ...(snapshot.currentRun ? { accountRun: snapshot.currentRun } : {}),
+            username: name.value,
+            password: password.value,
+            reason: reason.value,
+          }
+        if (reset) return { ...common, username: name.value, newPassword: password.value }
+        if (lock) return { ...common, username: name.value, locked: action === 'lock' }
         return {
           ...common,
           username: name.value,
           group: groupName.value,
           enabled,
-          ...(password.value ? { password: password.value } : {}),
+          ...(create ? { password: password.value } : {}),
         }
       case 'groups':
         return { ...common, ...scope.value }
@@ -165,6 +191,12 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
     }
   }
   return {
+    endpoint,
+    action,
+    reset,
+    accountLogin,
+    accountId,
+    lock,
     title,
     confirmLabel,
     toggle,

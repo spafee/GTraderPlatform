@@ -6,7 +6,7 @@ import type { User } from './types'
 
 export const useSession = defineStore('session', () => {
   const user = shallowRef<User | null>(null)
-  const admin = computed(() => user.value?.role === 'admin')
+  const admin = computed(() => user.value?.role === 'admin' && !user.value.mustChangePassword)
   const can = (permission: string) => permitted(user.value, permission)
   const channel =
     typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('manager-session') : undefined
@@ -32,7 +32,9 @@ export const useSession = defineStore('session', () => {
   }
   const checking = shallowRef(true)
   const message = shallowRef('')
+  const passwordUpdated = shallowRef(false)
   function clear(reason = '') {
+    passwordUpdated.value = false
     renewSession()
     user.value = null
     message.value = reason
@@ -61,6 +63,11 @@ export const useSession = defineStore('session', () => {
       message.value = errorText(err)
     }
   }
+  function passwordChanged() {
+    clear()
+    passwordUpdated.value = true
+    channel?.postMessage('changed')
+  }
   async function logout() {
     try {
       await api('/api/logout', { method: 'POST', body: '{}' })
@@ -71,5 +78,18 @@ export const useSession = defineStore('session', () => {
       throw error
     }
   }
-  return { user, admin, can, revalidate, checking, message, expired, restore, login, logout }
+  return {
+    user,
+    admin,
+    can,
+    revalidate,
+    checking,
+    message,
+    expired,
+    restore,
+    login,
+    logout,
+    passwordChanged,
+    passwordUpdated,
+  }
 })

@@ -144,7 +144,7 @@ func TestReportOwnerAndRoleVersion(t *testing.T) {
 	if _, err := db.Exec(ctx, "UPDATE manager_roles SET version=version+1 WHERE name='报表岗'"); err != nil {
 		t.Fatal(err)
 	}
-	signInOperator(&user, accessPassword)
+	user.signInWith("operator01", accessPassword+"-changed")
 	user.call("GET", "reports/jobs/"+next.ID+"/download", "", 404)
 	if len(jobsFor(&user)) != 0 {
 		t.Fatal("old grants retained")

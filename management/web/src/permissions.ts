@@ -3,7 +3,7 @@ import type { User } from './types'
 // Menu visibility is a convenience. The Go service also enforces each right
 // and applies the data scope before counting, grouping, or exporting records.
 export function permitted(user: User | null, permission: string): boolean {
-  if (!user) return false
+  if (!user || user.mustChangePassword) return false
   if (user.role === 'admin') return true
   if (permission === 'admin') return false
   if (['audit.read', 'monitor.read', 'platform.run'].includes(permission) && !user.allAccounts)

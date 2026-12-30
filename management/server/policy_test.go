@@ -18,7 +18,7 @@ func policyUsers(t *testing.T) (*pgxpool.Pool, clientFixture, clientFixture) {
 	admin.call("POST", "access/groups", `{"name":"参数审批组","role":"参数审批岗","allAccounts":true,"reason":"复核测试"}`, 200)
 	admin.call("POST", "access/users", `{"username":"policycheck","enabled":true,"password":"Policy-Test123","group":"参数审批组","reason":"复核测试"}`, 200)
 	checker := clientFixture{t: t, r: admin.r}
-	checker.cookie = checker.call("POST", "login", `{"username":"policycheck","password":"Policy-Test123"}`, 200).Result().Cookies()[0]
+	checker.firstLogin("policycheck", "Policy-Test123")
 	return db, admin, checker
 }
 
@@ -121,15 +121,14 @@ func TestPolicyScopeAndLostAuthorization(t *testing.T) {
 	c.call("POST", "access/groups", `{"name":"参数申请组","role":"参数申请岗","allAccounts":true,"reason":"配置岗位"}`, 200)
 	c.call("POST", "access/users", `{"username":"proposer","password":"Example-Policy579","group":"参数申请组","enabled":true,"reason":"配置岗位"}`, 200)
 	proposer := clientFixture{t: t, r: c.r}
-	const login = `{"username":"proposer","password":"Example-Policy579"}`
-	proposer.cookie = proposer.call("POST", "login", login, 200).Result().Cookies()[0]
+	proposer.firstLogin("proposer", "Example-Policy579")
 	cfg := policyDefault("management")
 	cfg["alerts"] = "仅紧急"
 	p := policyCreate(t, &proposer, "management", 0, cfg, 0, 200)
 	c.call("PUT", "access/groups", `{"name":"参数申请组","role":"参数申请岗","accounts":["8001001"],"allAccounts":false,"version":1,"reason":"收窄账户授权"}`, 200)
 	policyReview(t, &r, p, "approved", 403)
 	policyReview(t, &r, p, "rejected", 200)
-	proposer.cookie = proposer.call("POST", "login", login, 200).Result().Cookies()[0]
+	proposer.signInWith("proposer", "Example-Policy579-changed")
 	for _, path := range []string{"policy", "policy/versions/" + p.ID + "/export", "monitor", "monitor/accounts"} {
 		proposer.call("GET", path, "", 403)
 	}

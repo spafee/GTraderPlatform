@@ -115,7 +115,7 @@ func TestMandateRevocationReceipt(t *testing.T) {
 	a := &f.admin
 	b := &f.reviewer
 	a.call("PUT", "access/roles", `{"name":"资金复核","permissions":["accounts.read","funds.read","mandates.read","review"],"version":1,"reason":"独立核账复核"}`, 200)
-	signInOperator(b, accessPassword)
+	b.signInWith("operator01", accessPassword+"-changed")
 	grant := func(day string) string {
 		id := submitMandates(t, *a, `["8001001"]`, day, "", `"policy":`+mandateFixturePolicy, 200)[0]
 		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)

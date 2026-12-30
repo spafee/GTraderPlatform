@@ -7,6 +7,8 @@ export function statusLabel(value: string) {
   return value === '只平仓' ? '禁止开仓 / 只平仓' : value
 }
 export interface User {
+  dataProfile?: string
+  mustChangePassword?: boolean
   username: string
   role: 'admin' | 'viewer' | 'operator'
   permissions: string[]

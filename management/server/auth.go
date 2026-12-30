@@ -37,12 +37,14 @@ var viewerPermissions = []string{
 }
 
 type principal struct {
-	Username    string   `json:"username"`
-	Role        string   `json:"role"`
-	Permissions []string `json:"permissions"`
-	AllAccounts bool     `json:"allAccounts"`
-	Groups      []string `json:"groups"`
-	Accounts    []string `json:"accounts"`
+	DataProfile        string   `json:"dataProfile,omitempty"`
+	MustChangePassword bool     `json:"mustChangePassword"`
+	Username           string   `json:"username"`
+	Role               string   `json:"role"`
+	Permissions        []string `json:"permissions"`
+	AllAccounts        bool     `json:"allAccounts"`
+	Groups             []string `json:"groups"`
+	Accounts           []string `json:"accounts"`
 }
 
 func (p principal) Can(permission string) bool {
@@ -77,8 +79,8 @@ type grantVersion struct {
 	userVersion, groupVersion, roleVersion int64
 }
 type sessions struct {
-	db     *pgxpool.Pool
-	hashes map[string][]byte
+	db        *pgxpool.Pool
+	dummyHash []byte
 }
 
 type grantReader interface {
@@ -91,13 +93,21 @@ func sessionDigest(token string) []byte {
 }
 
 func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
-	a := &sessions{db: db, hashes: make(map[string][]byte)}
+	a := &sessions{db: db}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	for name, password := range map[string]string{"admin": admin, "viewer": viewer} {
 		h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {
 			return nil, err
 		}
-		a.hashes[name] = h
+		// Environment credentials bootstrap the two builtins only. A second
+		// replica or restart must never undo an operator's password change.
+		if _, err = db.Exec(ctx, `INSERT INTO manager_users(username,password_hash,enabled)
+          VALUES($1,$2,true) ON CONFLICT(username) DO NOTHING`, name, h); err != nil {
+			return nil, err
+		}
+		a.dummyHash = h
 	}
 	return a, nil
 }
@@ -105,27 +115,55 @@ func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
 func (a *sessions) resolve(ctx context.Context, db grantReader, name string, login bool) (principal, grantVersion, []byte, error) {
 	v := grantVersion{username: name}
 	p := principal{Username: name, Role: "operator", Groups: []string{}, Accounts: []string{}}
-	if hash, ok := a.hashes[name]; ok {
+	var hash []byte
+	mode, err := profile()
+	if err != nil {
+		return p, v, nil, err
+	}
+	p.DataProfile = mode
+	var account, accountRun string
+	var throttled bool
+	err = db.QueryRow(ctx, `
+ SELECT u.version,coalesce(g.name,''),coalesce(g.version,0),coalesce(r.name,''),coalesce(r.version,0),
+ r.permissions,coalesce(g.all_accounts,false),coalesce(g.account_groups,'{}'),coalesce(g.account_ids,'{}'),
+ coalesce(u.account_id,''),u.account_run,u.must_change,coalesce(u.locked_until>clock_timestamp(),false),
+ CASE WHEN $2::boolean THEN u.password_hash END
+ FROM manager_users u
+ LEFT JOIN manager_user_groups g ON g.name=u.group_name
+ LEFT JOIN manager_roles r ON r.name=g.role_name
+ WHERE u.username=$1 AND u.enabled AND NOT u.locked`, name, login).
+		Scan(&v.userVersion, &v.group, &v.groupVersion, &v.role, &v.roleVersion, &p.Permissions,
+			&p.AllAccounts, &p.Groups, &p.Accounts, &account, &accountRun, &p.MustChangePassword, &throttled, &hash)
+	if err != nil {
+		return p, v, nil, err
+	}
+	if login && throttled {
+		return p, v, nil, errThrottled
+	}
+	switch {
+	case name == "admin" || name == "viewer":
 		p.Role = name
 		p.AllAccounts = true
 		p.Permissions = viewerPermissions
 		if name == "admin" {
 			p.Permissions = accessPermissions
 		}
-		return p, v, hash, nil
+	case account != "":
+		// An account number can be reused by unrelated observation runs.
+		if mode == "runtime" {
+			run, _, ok := runtimeSource()
+			if !ok || accountRun != run {
+				return p, v, nil, pgx.ErrNoRows
+			}
+		} else if accountRun != "" {
+			return p, v, nil, pgx.ErrNoRows
+		}
+		p.Accounts = []string{account}
+		p.Permissions = []string{"accounts.read", "trades.read", "funds.read"}
+	case mode == "runtime" || v.role == "":
+		return p, v, nil, pgx.ErrNoRows
 	}
-	var hash []byte
-	err := db.QueryRow(ctx, `
-        SELECT u.version,g.name,g.version,r.name,r.version,r.permissions,
-               g.all_accounts,g.account_groups,g.account_ids,
-               CASE WHEN $2::boolean THEN u.password_hash END
-        FROM manager_users u
-        JOIN manager_user_groups g ON g.name=u.group_name
-        JOIN manager_roles r ON r.name=g.role_name
-        WHERE u.username=$1 AND u.enabled`, name, login).
-		Scan(&v.userVersion, &v.group, &v.groupVersion, &v.role, &v.roleVersion,
-			&p.Permissions, &p.AllAccounts, &p.Groups, &p.Accounts, &hash)
-	return p, v, hash, err
+	return p, v, hash, nil
 }
 
 func setSession(c *gin.Context, token string, age int) {
@@ -150,12 +188,18 @@ func (a *sessions) login(c *gin.Context) {
 	ctx := c.Request.Context()
 	p, v, hash, err := a.resolve(ctx, a.db, req.Username, true)
 	if errors.Is(err, pgx.ErrNoRows) {
-		hash = a.hashes["viewer"]
+		hash = a.dummyHash
+	} else if errors.Is(err, errThrottled) {
+		throttle(c)
+		return
 	} else if err != nil {
 		internal(c, err)
 		return
 	}
 	if bcrypt.CompareHashAndPassword(hash, []byte(req.Password)) != nil || err != nil {
+		if err == nil && !a.recordFailure(c, v) {
+			return
+		}
 		fail(c, 401, "用户名或密码错误")
 		return
 	}
@@ -179,6 +223,9 @@ func (a *sessions) login(c *gin.Context) {
 		if fresh != v {
 			return pgx.ErrNoRows
 		}
+		if e = clearFailures(ctx, tx, v); e != nil {
+			return e
+		}
 		if _, e = tx.Exec(ctx, "DELETE FROM manager_sessions WHERE digest=$1 OR expires_at<=now()", sessionDigest(old)); e != nil {
 			return e
 		}
@@ -189,6 +236,10 @@ func (a *sessions) login(c *gin.Context) {
 		}
 		return audit(ctx, tx, req.Username, "登录", "管理端", "", nil, nil)
 	})
+	if errors.Is(err, errThrottled) {
+		throttle(c)
+		return
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(c, 401, "授权已变更，请重新登录")
 		return
@@ -237,6 +288,13 @@ func (a *sessions) authenticate(c *gin.Context) {
 	c.Set("username", p.Username)
 	c.Set("role", p.Role)
 	c.Set("principal", p)
+	if p.MustChangePassword {
+		switch c.FullPath() {
+		case "/api/me", "/api/logout", "/api/password":
+		default:
+			fail(c, 403, "请先修改初始密码")
+		}
+	}
 }
 
 func (a *sessions) logout(c *gin.Context) {

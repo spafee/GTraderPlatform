@@ -102,8 +102,7 @@ func TestReconcileIndependentReviewAndSnapshots(t *testing.T) {
 	c.call("POST", "access/roles", `{"name":"资金核验岗","permissions":["accounts.read","funds.read","review"],"reason":"测试"}`, 200)
 	c.call("POST", "access/groups", `{"name":"资金核验组","role":"资金核验岗","accounts":["8001001"],"reason":"测试"}`, 200)
 	c.call("POST", "access/users", `{"username":"reconcilecheck","group":"资金核验组","password":"Reconcile-Test901","enabled":true,"reason":"测试"}`, 200)
-	w := reviewer.call("POST", "login", `{"username":"reconcilecheck","password":"Reconcile-Test901"}`, 200)
-	reviewer.cookie = w.Result().Cookies()[0]
+	reviewer.firstLogin("reconcilecheck", "Reconcile-Test901")
 	reviewer.call("GET", "reconcile/context?account=8001002", "", 404)
 	reviewer.call("POST", "reconcile/preview", "{}", 403)
 	_, err := db.Exec(t.Context(), `INSERT INTO manager_account_counters(account_id,counter,external) VALUES('8001001','LAB','EXT1'),('8001002','LAB','EXT2')`)

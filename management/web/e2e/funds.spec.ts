@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { login } from './login'
+import { login, firstLogin } from './login'
 
 async function fixture(page: Page, path: string, data: Record<string, unknown>) {
   const response = await page.request.post('/api/' + path, {
@@ -97,9 +97,7 @@ test('mandate gating, deposit, independent review, held reversal and linked ledg
   const peer = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {
     await peer.goto('/')
-    await peer.locator('[name=username]').fill(username)
-    await peer.locator('[name=password]').fill(password)
-    await peer.getByRole('button', { name: '登录', exact: true }).click()
+    await firstLogin(peer, username, password)
     await expect(peer.getByRole('heading', { name: '系统总览', level: 1 })).toBeVisible()
     await fixture(peer, 'mandates/' + grant.ids[0] + '/review', { approve: true })
     await page.getByRole('button', { name: '刷新资金' }).click()

@@ -144,7 +144,7 @@ func checkFundApplicant(ctx context.Context, tx pgx.Tx, name string, owners map[
 	var p principal
 	err := tx.QueryRow(ctx, `SELECT r.permissions,g.all_accounts,g.account_groups,g.account_ids FROM manager_users u
         JOIN manager_user_groups g ON g.name=u.group_name JOIN manager_roles r ON r.name=g.role_name
-        WHERE u.username=$1 AND u.enabled FOR SHARE OF u,g,r`, name).
+        WHERE u.username=$1 AND u.enabled AND NOT u.locked AND NOT u.must_change FOR SHARE OF u,g,r`, name).
 		Scan(&p.Permissions, &p.AllAccounts, &p.Groups, &p.Accounts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errFundChanged

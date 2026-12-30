@@ -2,9 +2,10 @@ package main
 
 import (
 	"encoding/json"
-	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 )
 
 func accessFixture(t *testing.T) (clientFixture, clientFixture) {
@@ -20,10 +21,22 @@ func accessFixture(t *testing.T) (clientFixture, clientFixture) {
 
 const accessPassword = "Operator-Example123"
 
+func (s *clientFixture) signInWith(name, password string) {
+	s.t.Helper()
+	w := s.call("POST", "login", bulkBody(s.t, gin.H{"username": name, "password": password}), 200)
+	s.cookie = w.Result().Cookies()[0]
+}
+
+func (s *clientFixture) firstLogin(name, password string) {
+	s.t.Helper()
+	s.signInWith(name, password)
+	s.call("POST", "password", bulkBody(s.t, gin.H{"currentPassword": password, "newPassword": password + "-changed"}), 200)
+	s.signInWith(name, password+"-changed")
+}
+
 func signInOperator(s *clientFixture, password string) {
 	s.t.Helper()
-	w := s.call(http.MethodPost, "login", `{"username":"operator01","password":"`+password+`"}`, http.StatusOK)
-	s.cookie = w.Result().Cookies()[0]
+	s.firstLogin("operator01", password)
 }
 
 func TestAccessScopeAndRevocation(t *testing.T) {
@@ -46,21 +59,21 @@ func TestAccessScopeAndRevocation(t *testing.T) {
 	viewer.call("GET", "me", "", 401)
 	admin.call("PUT", "access/roles", `{"name":"核对岗","permissions":["accounts.read"],"version":1,"reason":"收回交易查询"}`, 200)
 	user.call("GET", "me", "", 401)
-	signInOperator(&user, accessPassword)
+	user.signInWith("operator01", accessPassword+"-changed")
 	admin.call("PUT", "access/groups", `{"name":"团队一","role":"核对岗","allAccounts":false,"groups":[],"accounts":["8001002"],"version":1,"reason":"调整范围"}`, 200)
 	user.call("GET", "me", "", 401)
-	signInOperator(&user, accessPassword)
+	user.signInWith("operator01", accessPassword+"-changed")
 	other := clientFixture{t: t, r: admin.r}
-	signInOperator(&other, accessPassword)
+	other.signInWith("operator01", accessPassword+"-changed")
 	admin.call("POST", "access/revoke", `{"username":"operator01","reason":"强制下线"}`, 200)
 	other.call("GET", "me", "", 401)
 	user.call("GET", "me", "", 401)
-	signInOperator(&user, accessPassword)
-	admin.call("PUT", "access/users", `{"username":"operator01","group":"团队一","enabled":true,"password":"New-Example123","version":1,"reason":"密码重置"}`, 200)
+	user.signInWith("operator01", accessPassword+"-changed")
+	admin.call("PUT", "access/users", `{"username":"operator01","group":"团队一","enabled":true,"password":"New-Example123","version":3,"reason":"密码重置"}`, 200)
 	user.call("GET", "me", "", 401)
 	user.call("POST", "login", `{"username":"operator01","password":"`+accessPassword+`"}`, 401)
 	signInOperator(&user, "New-Example123")
-	admin.call("PUT", "access/users", `{"username":"operator01","group":"团队一","enabled":false,"version":2,"reason":"停用"}`, 200)
+	admin.call("PUT", "access/users", `{"username":"operator01","group":"团队一","enabled":false,"version":5,"reason":"停用"}`, 200)
 	user.call("GET", "me", "", 401)
 	user.call("POST", "login", `{"username":"operator01","password":"New-Example123"}`, 401)
 	for _, url := range []string{"access", "audit?size=100"} {

@@ -15,8 +15,7 @@ func rateFixture(t *testing.T) (clientFixture, clientFixture) {
 	admin.call("POST", "access/groups", `{"name":"费率复核组","role":"费率复核","allAccounts":true,"reason":"分配范围"}`, 200)
 	admin.call("POST", "access/users", `{"username":"ratechecker","password":"`+testPassword("ratechecker")+"1"+`","group":"费率复核组","enabled":true,"reason":"复核"}`, 200)
 	checker := clientFixture{t: t, r: admin.r}
-	session := checker.call("POST", "login", `{"username":"ratechecker","password":"`+testPassword("ratechecker")+"1"+`"}`, 200)
-	checker.cookie = session.Result().Cookies()[0]
+	checker.firstLogin("ratechecker", testPassword("ratechecker")+"1")
 	return admin, checker
 }
 func sampleRate(kind, scope, target, percent string) rateRule {
@@ -109,8 +108,7 @@ func TestRateBatchAtomicityAndScope(t *testing.T) {
 	}
 	id := submitRate(t, &admin, []rateRule{rule}, 200)
 	admin.call("PUT", "access/groups", `{"name":"费率复核组","role":"费率复核","allAccounts":false,"accounts":["8001002"],"groups":[],"version":1,"reason":"仅授权单户"}`, 200)
-	session := checker.call("POST", "login", `{"username":"ratechecker","password":"`+testPassword("ratechecker")+"1"+`"}`, 200)
-	checker.cookie = session.Result().Cookies()[0]
+	checker.signInWith("ratechecker", testPassword("ratechecker")+"1-changed")
 	if resp := checker.call("GET", "rates", "", 200); !strings.Contains(resp.Body.String(), `"total":0`) {
 		t.Fatal("restricted operator saw another account")
 	}

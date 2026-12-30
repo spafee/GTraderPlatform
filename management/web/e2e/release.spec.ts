@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { login } from './login'
+import { login, firstLoginApi } from './login'
 import { createReleaseUser, releasePost } from './settled'
 
 test('independent release, durable receipt, and USD statement across two browser sessions', async ({
@@ -30,7 +30,7 @@ test('independent release, durable receipt, and USD statement across two browser
   await expect(row(page).getByText('通过复核')).toHaveCount(0)
   const reviewer = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } })
   try {
-    await releasePost(reviewer.request, 'login', credentials)
+    await firstLoginApi(reviewer.request, credentials)
     await reviewer.goto('/#/release?day=' + day)
     await action(reviewer, '通过复核', '待提交')
     await expect(row(reviewer).getByText('提交结算')).toHaveCount(0)

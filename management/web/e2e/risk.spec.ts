@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { login } from './login'
+import { login, firstLoginApi } from './login'
 
 test('sample observations, management-only approval and a distinct shared scope', async ({
   page,
@@ -45,8 +45,7 @@ test('sample observations, management-only approval and a distinct shared scope'
   await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   const reviewer = await browser.newPage({ baseURL })
   try {
-    const signed = await reviewer.request.post('/api/login', { headers, data: { username, password } })
-    expect(signed.status()).toBe(200)
+    await firstLoginApi(reviewer.request, { username, password })
     await reviewer.goto('/#/risk-control?account=8001001')
     await reviewer.getByRole('button', { name: '申请与复核' }).click()
     await reviewer.getByRole('button', { name: '复核', exact: true }).first().click()

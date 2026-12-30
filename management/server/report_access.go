@@ -33,7 +33,7 @@ func reportPrincipal(ctx context.Context, tx pgx.Tx, name string) (principal, st
 	} else {
 		err := tx.QueryRow(ctx, `SELECT u.version,g.name,g.version,r.name,r.version,r.permissions,g.all_accounts,g.account_groups,g.account_ids
      FROM manager_users u JOIN manager_user_groups g ON g.name=u.group_name
-     JOIN manager_roles r ON r.name=g.role_name WHERE u.username=$1 AND u.enabled`, name).
+     JOIN manager_roles r ON r.name=g.role_name WHERE u.username=$1 AND u.enabled AND NOT u.locked AND NOT u.must_change`, name).
 			Scan(&userVersion, &group, &groupVersion, &role, &roleVersion, &p.Permissions, &p.AllAccounts, &p.Groups, &p.Accounts)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return p, "", errScope

@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { login } from './login'
+import { login, firstLogin } from './login'
 
 const account = '8001001'
 const path = '/#/trial?day=2026-12-25&account=' + account
@@ -30,9 +30,7 @@ async function createReviewer(admin: Page, peer: Page) {
   await create('groups', { name, role: name, allAccounts: false, groups: [], accounts: [account] })
   await create('users', { group: name, username, password, enabled: true })
   await peer.goto('/')
-  await peer.locator('[name=username]').fill(username)
-  await peer.locator('[name=password]').fill(password)
-  await peer.getByRole('button', { name: '登录', exact: true }).click()
+  await firstLogin(peer, username, password)
   await expect(peer.getByRole('heading', { level: 1, name: '系统总览' })).toBeVisible()
   await peer.goto(path)
   await expect(peer.getByLabel('试算范围', { exact: true }).locator('option')).toHaveCount(1)

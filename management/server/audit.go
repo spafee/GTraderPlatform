@@ -174,6 +174,14 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 		return prefix + "用户组", "用户组"
 	case "/api/access/users":
 		return prefix + "管理用户", "管理用户"
+	case "/api/password":
+		return "修改本人密码", "管理用户"
+	case "/api/access/reset-password":
+		return "重置平台密码", "管理用户"
+	case "/api/access/lock":
+		return "修改锁定状态", "管理用户"
+	case "/api/access/account-login":
+		return "绑定账户平台登录", "管理用户"
 	case "/api/access/revoke":
 		return "强制下线", "用户会话"
 	case "/api/audit":
