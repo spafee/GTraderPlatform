@@ -24,6 +24,7 @@ private:
   std::atomic<Mode> mode_{Mode::FollowProduct};
 public:
   TapTraderModeV1(U tenant,Id id):tenant_(tenant),id_(id) {}
+  U tenant() const { return tenant_; }
   const Id& id() const { return id_; }
   bool matches(const Binding& b) const {
     return b.vendor==Vendor::Tap && tenant_ && tenant_==b.scope.tenant_id && id_;
