@@ -1,5 +1,7 @@
 # Trading API v1 · CTP 客户端离线接入
 
+[UAT 1.0 双柜台报撤核对](../../docs/interfaces/UAT_ORDERS_V1.md) 包含独立离线会话、客户端私有回报、平台封存事件与管理端只读核对。外部测试站点和在线业务页仍需另验。
+
 已有 CTP 客户端使用自己的 `ThostFtdcTraderApi.h`、`ThostFtdcUserApiStruct.h` 和 `ThostFtdcUserApiDataType.h`。保持原来的 `CThostFtdcTraderApi`、`CThostFtdcTraderSpi`、字段名、枚举、虚函数顺序和调用形式。参考[完整 C++17 客户端](ctp_client_example.cpp)。此版本用于离线联调，不能连接交易前置。请单独部署，不要覆盖实盘目录或同时加载两套同名库。
 
 ## 构建与运行

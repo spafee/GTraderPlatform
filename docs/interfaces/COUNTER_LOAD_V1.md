@@ -9,7 +9,7 @@
 
 ## 托管构建
 
-柜台验收任务在 GitHub 托管 Ubuntu 24.04 Release 中运行。[构建脚本](../../tools/fetch_counter_headers.py)按固定提交和逐文件摘要，从 [vnpy_ctp 6.7.11.6](https://github.com/vnpy/vnpy_ctp/tree/bdb50ded4b124820207f89d8318cdbc516eedbed) 和 [vnpy_tap](https://github.com/vnpy/vnpy_tap/tree/c05ccfeedcc293befe85ffaafdf39d9e499650a7) 向运行器临时目录下载 6 个公开数据头。仅构建阶段获取依赖，不加入仓库或上传为制品。无法核实文件或五路样本数时不通过。常规离线默认构建仍无需厂商头。
+柜台验收任务在 GitHub 托管 Ubuntu 24.04 Release 中运行。[构建脚本](../../tools/fetch_counter_headers.py)按固定提交和逐文件摘要，从 [vnpy_ctp 6.7.11.6](https://github.com/vnpy/vnpy_ctp/tree/bdb50ded4b124820207f89d8318cdbc516eedbed) 和 [vnpy_tap](https://github.com/vnpy/vnpy_tap/tree/c05ccfeedcc293befe85ffaafdf39d9e499650a7) 向运行器临时目录下载 6 个公开数据头和同版本 CTP 客户端声明头。仅构建阶段获取依赖，不加入仓库或上传为制品。无法核实文件或五路样本数时不通过。常规离线默认构建仍无需厂商头。
 
 本机另用 CTP 6.7.10 数据头复验。两版登录响应结构长度不同，不能据此认定二进制兼容。联合负载启用原有业务归档，未开启可选柜台通知流，开启通知流的功能与故障回归见[回演说明](COUNTER_AUDIT_V1.md)。
 
