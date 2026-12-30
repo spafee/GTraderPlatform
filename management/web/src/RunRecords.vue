@@ -10,6 +10,8 @@ const route = useRoute()
 const session = useSession()
 const tabs = {
   funds: '分段资金',
+  capital: '资金比对',
+  fifo: '持仓比对',
   position: '持仓',
   order: '委托',
   fill: '原始成交',
@@ -17,6 +19,22 @@ const tabs = {
 }
 type Kind = keyof typeof tabs
 const columns: Record<Kind, Record<string, string>> = {
+  capital: {
+    balance: '余额',
+    oms_lots: '委托成交量',
+    effective_lots: '有效成交量',
+    fee_delta: '手续费差额',
+    margin_delta: '保证金差额',
+    available_delta: '可用差额',
+  },
+  fifo: {
+    venue: '市场',
+    instrument: '合约',
+    lots: '段内持仓',
+    net_lots: '回演净量',
+    closed: '平仓量',
+    signed_basis: '带符号成本',
+  },
   funds: {
     opening: '期初',
     balance: '余额',
@@ -96,6 +114,7 @@ type Result = {
 const { data, error, refresh } = useRead<Result>(url)
 const comparison: Record<string, string> = {
   independent: '独立回演',
+  unknown: '未确认',
   matched: '相符',
   missing: '缺少观测',
   mismatch: '不一致',
@@ -138,7 +157,7 @@ function reload() {
       <p>
         批次 {{ data.run }} · 核账时间 {{ timestamp(data.checkedAt) }} ·
         <strong :class="{ negative: data.frozen }">{{
-          data.frozen ? '存在未决，保留冻结' : '批次核账完成'
+          data.frozen ? '存在未决，保留冻结' : '批次回执已确认，资金和持仓请分别查看比对结果'
         }}</strong>
       </p>
       <div class="scroll">

@@ -78,7 +78,7 @@ func TestRunProjectionFromProcess(t *testing.T) {
 	s := clientFixture{t: t, r: testRouter(t, db)}
 	s.signIn("viewer")
 	s.call("GET", "run/accounts", "", 403)
-	for kind, want := range map[string]int{"funds": 8, "position": 16, "order": 320, "fill": 428} {
+	for kind, want := range map[string]int{"funds": 8, "position": 16, "order": 320, "fill": 428, "capital": 8, "fifo": 16} {
 		url := "run/records?kind=" + kind
 		count := 0
 		for {

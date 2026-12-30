@@ -214,7 +214,7 @@ it.each(['lock', 'unlock'] as const)(
 it('requires a single account and keeps initial passwords out of preview and reason', () => {
   const draft = useAccessDraft(
     { kind: 'users', action: 'account-login' },
-    { ...snapshot, roles: [], groups: [] },
+    { ...snapshot, currentRun: 'batch-21', roles: [], groups: [] },
   )
   draft.name.value = 'account_user'
   draft.password.value = draft.confirmPassword.value = 'Example-1234567'
@@ -227,6 +227,7 @@ it('requires a single account and keeps initial passwords out of preview and rea
   expect(JSON.stringify(draft.summary.value)).not.toContain(draft.password.value)
   expect(draft.body()).toEqual({
     accountId: '8001001',
+    accountRun: 'batch-21',
     username: 'account_user',
     password: draft.password.value,
     reason: '关联交易账户',

@@ -141,7 +141,7 @@ func TestIdentityRunBinding(t *testing.T) {
 	admin, user := clientFixture{t: t, r: testRouter(t, db)}, clientFixture{t: t, r: testRouter(t, db)}
 	admin.signIn("admin")
 	admin.call("POST", "access/roles", "{}", 403)
-	const create = `{"username":"client01","accountId":"77","password":"Sample-Client123","reason":"核对单户"}`
+	const create = `{"username":"client01","accountId":"77","accountRun":"sample","password":"Sample-Client123","reason":"核对单户"}`
 	admin.call("POST", "access/account-login", strings.Replace(create, "77", "99", 1), 400)
 	admin.call("POST", "access/account-login", create, 200)
 	user.firstLogin("client01", "Sample-Client123")
@@ -152,5 +152,7 @@ func TestIdentityRunBinding(t *testing.T) {
 	t.Setenv("MANAGER_OBSERVATION_RUN", "other")
 	user.call("GET", "me", "", 401)
 	user.call("POST", "login", `{"username":"client01","password":"Sample-Client123-changed"}`, 401)
-	admin.call("POST", "access/account-login", strings.Replace(create, "client01", "client02", 1), 200)
+	stale := strings.Replace(create, "client01", "client02", 1)
+	admin.call("POST", "access/account-login", stale, 409)
+	admin.call("POST", "access/account-login", strings.Replace(stale, "sample", "other", 1), 200)
 }

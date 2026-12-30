@@ -218,6 +218,7 @@ func (a *sessions) manageIdentity(c *gin.Context) {
 func (a *sessions) accountLogin(c *gin.Context) {
 	var in struct {
 		Account  string `json:"accountId"`
+		Run      string `json:"accountRun"`
 		Username string `json:"username"`
 		Password string `json:"password"`
 		Reason   string `json:"reason"`
@@ -260,13 +261,16 @@ func (a *sessions) accountLogin(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if run != in.Run {
+			return errVersion
+		}
 		if !exists {
 			return errAccessParent
 		}
 		if _, err = tx.Exec(ctx, `INSERT INTO manager_users(username,password_hash,enabled,account_id,must_change,account_run) VALUES($1,$2,true,$3,true,$4)`, in.Username, hash, in.Account, run); err != nil {
 			return err
 		}
-		return audit(ctx, tx, actor(c).Username, "绑定账户平台登录", in.Username, in.Reason, nil, gin.H{"accountId": in.Account})
+		return audit(ctx, tx, actor(c).Username, "绑定账户平台登录", in.Username, in.Reason, nil, gin.H{"accountId": in.Account, "accountRun": run})
 	})
 	identityResult(c, err)
 }

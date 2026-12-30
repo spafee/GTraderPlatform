@@ -170,6 +170,7 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
         if (accountLogin)
           return {
             accountId: accountId.value,
+            ...(snapshot.currentRun ? { accountRun: snapshot.currentRun } : {}),
             username: name.value,
             password: password.value,
             reason: reason.value,

@@ -60,7 +60,7 @@ func (a accounts) runRecords(c *gin.Context) {
 	}
 	kind := c.DefaultQuery("kind", "funds")
 	switch kind {
-	case "funds", "position", "order", "fill", "effective":
+	case "funds", "position", "order", "fill", "effective", "capital", "fifo":
 	default:
 		fail(c, 400, "无效的记录类型")
 		return
