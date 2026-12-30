@@ -87,6 +87,86 @@ func TestRuntimeSnapshot(t *testing.T) {
 		}
 		current[k] = previous
 	}
+	current["sequence"] = "21"
+	current["alarm_events"], current["alarm_details"] = alarmSample()
+	write()
+	if err := sampleRuntime(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	w := s.call("GET", "monitor/runtime", "", 200)
+	if !strings.Contains(w.Body.String(), `"last_recovery_ns":"18446744073709551615"`) {
+		t.Fatal("missing retained alarm", w.Body.String())
+	}
+}
+
+func alarmSample() (map[string]uint64, map[string]map[string]any) {
+	events := map[string]uint64{}
+	details := map[string]map[string]any{}
+	for _, k := range strings.Fields("backlog stalled writer_failed standby capacity disk protected isolated copy_lost telemetry_dropped") {
+		events[k] = 0
+		details[k] = map[string]any{"samples": 0, "duration_ns": 0, "peak": 0, "last_recovery_ns": 0, "active": false}
+	}
+	events["backlog"] = 1
+	details["backlog"] = map[string]any{"samples": 3, "duration_ns": ^uint64(0), "peak": 19, "last_recovery_ns": ^uint64(0), "active": false}
+	return events, details
+}
+
+func TestRuntimeAlarmDetails(t *testing.T) {
+	m := simulatedStatus("20261225", "19")
+	decode := func() (map[string]any, error) {
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodeObservation(b)
+	}
+	events, details := alarmSample()
+	m["alarm_events"] = events
+	legacy, err := decode()
+	if err != nil || legacy["alarm_details"] != nil || legacy["alarm_events"] == nil || legacy["alarm_events"].(map[string]any)["backlog"] != "1" {
+		t.Fatal("event-only snapshot", legacy, err)
+	}
+	m["alarm_details"] = details
+	result, err := decode()
+	if err != nil || result["alarm_details"] == nil {
+		t.Fatal("missing alarm measurements", err)
+	}
+	backlog := result["alarm_details"].(map[string]any)["backlog"].(map[string]any)
+	if backlog["duration_ns"] != "18446744073709551615" || backlog["samples"] != "3" || backlog["active"] != false {
+		t.Fatal("lossy alarm", backlog)
+	}
+	for k, bad := range map[string]any{"samples": 0, "duration_ns": -1, "peak": 2.5, "last_recovery_ns": "1", "active": 1} {
+		valid := details["backlog"][k]
+		details["backlog"][k] = bad
+		if _, err := decode(); err == nil {
+			t.Fatal("invalid measurement", k)
+		}
+		details["backlog"][k] = valid
+	}
+	events["backlog"] = 4
+	if _, err := decode(); err == nil {
+		t.Fatal("events exceed samples")
+	}
+	events["backlog"] = 1
+	delete(m, "alarm_events")
+	if _, err := decode(); err == nil {
+		t.Fatal("details without counts")
+	}
+	m["alarm_events"] = events
+	delete(details, "telemetry_dropped")
+	if _, err := decode(); err == nil {
+		t.Fatal("incomplete details")
+	}
+	delete(m, "alarm_details")
+	delete(events, "disk")
+	if _, err := decode(); err == nil {
+		t.Fatal("incomplete counts")
+	}
 }
 
 func TestRuntimeContradictoryKeys(t *testing.T) {
@@ -98,5 +178,19 @@ func TestRuntimeContradictoryKeys(t *testing.T) {
 		if _, err := decodeObservation([]byte(bad)); err == nil {
 			t.Fatal("ambiguous observation")
 		}
+	}
+}
+
+func TestRuntimeAlarmFixture(t *testing.T) {
+	dir := os.Getenv("MANAGER_TEST_OBSERVATIONS")
+	if dir == "" {
+		t.Skip("provide isolated continuous_sim directory")
+	}
+	snapshot, _, err := readRuntimeFile(dir)
+	if err != nil || snapshot["alarm_details"] == nil || snapshot["alarm_events"] == nil {
+		t.Fatal("missing controller measurements", err)
+	}
+	if snapshot["state"] != "closed" || snapshot["dropped"] != "0" {
+		t.Fatal("incomplete fixture", snapshot["state"], snapshot["dropped"])
 	}
 }

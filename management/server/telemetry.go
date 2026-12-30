@@ -29,6 +29,66 @@ var errObservation = errors.New("运行观测缺失、冲突或与离线协议�
 
 const maxStatusBytes = 64 << 10
 
+func runtimeCounts(from, to map[string]any, keys string) bool {
+	for _, key := range strings.Fields(keys) {
+		n, ok := from[key].(json.Number)
+		if !ok {
+			return false
+		}
+		if _, err := strconv.ParseUint(string(n), 10, 64); err != nil {
+			return false
+		}
+		to[key] = string(n)
+	}
+	return true
+}
+
+// Earlier producers have either no breakdown or only the event counters.
+// Never synthesize zero measurements or a recovery for a missing field.
+func runtimeAlarms(from, to map[string]any) bool {
+	const causes = "backlog stalled writer_failed standby capacity disk protected isolated copy_lost telemetry_dropped"
+	rawCounts, hasCounts := from["alarm_events"]
+	rawDetails, hasDetails := from["alarm_details"]
+	if !hasCounts {
+		return !hasDetails
+	}
+	counts := map[string]any{}
+	events, ok := rawCounts.(map[string]any)
+	if !ok || !runtimeCounts(events, counts, causes) || len(events) != len(counts) {
+		return false
+	}
+	to["alarm_events"] = counts
+	if !hasDetails {
+		return true
+	}
+	details, ok := rawDetails.(map[string]any)
+	if !ok || len(details) != len(counts) {
+		return false
+	}
+	result := map[string]any{}
+	for cause, count := range counts {
+		v, ok := details[cause].(map[string]any)
+		out := map[string]any{}
+		if !ok || !runtimeCounts(v, out, "samples duration_ns peak last_recovery_ns") {
+			return false
+		}
+		active, ok := v["active"].(bool)
+		// All five numbers were checked as uint64 above.
+		n, _ := strconv.ParseUint(count.(string), 10, 64)
+		samples, _ := strconv.ParseUint(out["samples"].(string), 10, 64)
+		duration, _ := strconv.ParseUint(out["duration_ns"].(string), 10, 64)
+		recovery, _ := strconv.ParseUint(out["last_recovery_ns"].(string), 10, 64)
+		if !ok || n > samples || recovery > duration || (n == 0) != (out["peak"] == "0") ||
+			n == 0 && (active || samples != 0 || duration != 0) || active && n == 1 && recovery != 0 {
+			return false
+		}
+		out["active"] = active
+		result[cause] = out
+	}
+	to["alarm_details"] = result
+	return true
+}
+
 // Read only the runtime subset of the candidate v2 contract. No account,
 // execution or funding information is imported or inferred. Preserve uint64
 // telemetry as decimal strings across JSON, PostgreSQL and JavaScript.
@@ -54,20 +114,7 @@ func decodeObservation(raw []byte) (map[string]any, error) {
 		}
 		res[k] = text
 	}
-	collect := func(from, to map[string]any, keys string) bool {
-		for _, key := range strings.Fields(keys) {
-			n, ok := from[key].(json.Number)
-			if !ok {
-				return false
-			}
-			if _, err := strconv.ParseUint(string(n), 10, 64); err != nil {
-				return false
-			}
-			to[key] = string(n)
-		}
-		return true
-	}
-	if !collect(m, res, "orders reports corrections fills cancel_requests venue_rejects invalid_times dropped queue_depth queue_capacity queue_peak peak_backlog peak_pending peak_active peak_planned_bytes switches failures warnings timed window") {
+	if !runtimeAlarms(m, res) || !runtimeCounts(m, res, "orders reports corrections fills cancel_requests venue_rejects invalid_times dropped queue_depth queue_capacity queue_peak peak_backlog peak_pending peak_active peak_planned_bytes switches failures warnings timed window") {
 		return nil, errObservation
 	}
 	for _, key := range strings.Fields("a_b_ns b_c_ns a_d_ns a_c_ns monitor refusals") {
@@ -89,7 +136,7 @@ func decodeObservation(raw []byte) (map[string]any, error) {
 			alarm, _ := v["alarm"].(string)
 			term, _ := v["term"].(string)
 			id, e := strconv.ParseUint(term, 10, 64)
-			if e != nil || id == 0 || strconv.FormatUint(id, 10) != term || !slices.Contains([]string{"healthy", "lagging", "failed", "isolated", "exhausted", "protecting"}, alarm) || !collect(v, out, "live_segments active_slots free_slots planned_bytes free_bytes next_bytes free_segments denials draining published_rows confirmed_rows backlog pending_business high_rows resume_rows failed_writers") {
+			if e != nil || id == 0 || strconv.FormatUint(id, 10) != term || !slices.Contains([]string{"healthy", "lagging", "failed", "isolated", "exhausted", "protecting"}, alarm) || !runtimeCounts(v, out, "live_segments active_slots free_slots planned_bytes free_bytes next_bytes free_segments denials draining published_rows confirmed_rows backlog pending_business high_rows resume_rows failed_writers") {
 				return nil, errObservation
 			}
 			out["term"], out["alarm"] = term, alarm
@@ -101,11 +148,11 @@ func decodeObservation(raw []byte) (map[string]any, error) {
 				out[k] = b
 			}
 		case "refusals":
-			if !collect(v, out, "quote submit dispatch report pressure cancel") {
+			if !runtimeCounts(v, out, "quote submit dispatch report pressure cancel") {
 				return nil, errObservation
 			}
 		default:
-			if !collect(v, out, "p50 p99 p999 max") {
+			if !runtimeCounts(v, out, "p50 p99 p999 max") {
 				return nil, errObservation
 			}
 		}
