@@ -26,7 +26,21 @@ ctest --test-dir build-reader -R '^manager_' --output-on-failure --no-tests=erro
 
 - `manager_inspect RUN SCENARIO` 保持已有管理端逐行比对的字段及取值，限两位小数的 USD。结束行增加汇总字段。原记录复查或缺失回执补查必须沿用同一明细格式。
 - `manager_inspect RUN SCENARIO --extended` 另列币种和精度、委托意图、发送及受理状态、柜台来源与修订标识，供新消费者核账。不得把已有记录原地改成扩展格式，或跳过字段差异核对。
+- 在上述任一命令末尾加 `--difference`，标准错误流至多输出一条 `kind=replay_difference` 的 JSON。标准输出和退出码保留原契约。只在本机受控目录中诊断，报告可能包含账户和资金数值，不得直接转发给无权查看明细的用户。
 - 两种格式共用同一次回演和相同的冻结判定。未知选项直接拒绝。
+
+### 如何核对第一处差异
+
+该报告复用内核 `Replay::reconcile` 的 `CounterComparison::first`。先按段顺序核验原件，再按独立凭据的账户、可用额度、持仓、订单和柜台事实顺序比较，最后查询原结算回执。“第一处”指最先发现的不一致。总额不符无法推断最先出错的成交。
+
+| 字段 | 依据与缺失规则 |
+| --- | --- |
+| term、tenant、partition、generation、revision、day、cut | 段号、独立凭据与原件共同确认的业务范围、交易日和原件截止。缺少原件、版本冲突、回演不完整时直接拒绝，不能为该段构造可信坐标 |
+| field、evidence、replay | 字段名及两侧十进制字符串，分别为独立凭据值和回演值。无法对应单一数值时省略两侧值 |
+| account、venue、instrument、order、ordinal | 只带可归属的标识。跨市场的账户只列账户，段级回执只列截止。ordinal 仅标记确有对应的原始事件，汇总差异不填 |
+| settlement.unknown、settlement.conflict | 查询原意图未决或冲突。保留冻结，不提交新意图。失败退出时丢弃已输出的全部业务明细 |
+
+可用 `ctest --test-dir build -R '^(memory_business_group_v1|manager_inspect)$' --output-on-failure` 重放[跨日更正与冲销](../../tests/memory_business_group_v1_test.cpp)及[四段对照](test_inspect.py)。后者从 [固定输入](evidence.scenario) 生成新目录，逐次修改末段凭据中的可用资金、可用手数、持仓及预占，再组合多项差异。另测回执缺失、冲突与原件缺尾。检查过程不修改样本。
 
 ## 结果边界
 
