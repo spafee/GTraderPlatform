@@ -26,6 +26,7 @@ const inspecting = shallowRef(false)
 const session = useSession()
 const observe = computed(
   () =>
+    (session.user?.dataProfile !== 'runtime' || session.user?.role !== 'operator') &&
     session.user?.allAccounts &&
     session.can('monitor.read') &&
     session.can('funds.read') &&

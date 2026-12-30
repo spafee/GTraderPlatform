@@ -94,9 +94,13 @@ func (a accounts) business(c *gin.Context) {
 	}
 	// Every value is returned as text. Even the largest execution IDs and monetary
 	// amounts must survive a browser round trip without IEEE-754 conversion.
+	termFilter, outer := " AND ($4='' OR body->>'term'=$4)", ""
+	if c.Query("page") == "rollover" {
+		termFilter, outer = "", " AND ($4='' OR \"交易段\"=$4)"
+	}
 	q := `SELECT * FROM (SELECT ` + key + ` AS cursor,` + v.fields + ` FROM manager_v2_proofs
  WHERE run=$1 AND kind=$2 AND line>0 AND ($3='' OR account=$3)
- AND ($4='' OR body->>'term'=$4)` + group + `) page WHERE cursor>$5 ORDER BY cursor LIMIT 51`
+` + termFilter + group + `) page WHERE cursor>$5` + outer + ` ORDER BY cursor LIMIT 51`
 	rows, err := tx.Query(ctx, q, run, v.kind, c.Query("account"), c.Query("term"), after)
 	if err != nil {
 		internal(c, err)
@@ -155,4 +159,27 @@ func bindRunDay(ctx context.Context, db *pgxpool.Pool) error {
 	runtimeDay = day.Format(time.DateOnly)
 	tradeDay = runtimeDay
 	return nil
+}
+
+// Dedicated pool prevents admission locks from starving the work they guard.
+// FOR SHARE conflicts with the inspector's UPDATE through the end of the job.
+var runGuards *pgxpool.Pool
+
+func guardCut(ctx context.Context) (func(), error) {
+	run, _, ok := runtimeSource()
+	if !ok || runGuards == nil {
+		return nil, errObservation
+	}
+	tx, err := runGuards.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	release := func() { _ = tx.Rollback(context.Background()) }
+	var ready bool
+	err = tx.QueryRow(ctx, "SELECT NOT frozen AND confirmed=segments AND captured_at=$2 FROM manager_v2_checks WHERE run=$1 FOR SHARE", run, runtimeCut).Scan(&ready)
+	if err != nil || !ready {
+		release()
+		return nil, errObservation
+	}
+	return release, nil
 }

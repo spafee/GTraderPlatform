@@ -47,5 +47,7 @@ test('runtime administrator visits every business view and original workflow wit
     await expect(page.locator('main')).not.toContainText('自营一号')
     await expect(page.locator('body')).not.toContainText('演示环境')
   }
+  await page.goto('/#/rollover?schedule=1')
+  await expect(page.getByText(/管理业务日/)).toBeVisible()
   expect(errors).toEqual([])
 })

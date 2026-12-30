@@ -79,10 +79,10 @@ const editable = computed(() => {
   return session.admin
 })
 watch(
-  [current, allowed],
+  [current, allowed, () => route.fullPath],
   ([p, visible]) => {
     nav.value = false
-    operating.value = false
+    operating.value = !!canSwitch.value && Object.keys(route.query).some((key) => key !== 'q')
     void nextTick(revealActive)
     document.title = (p?.title ?? '管理工作台') + ' · GTrader Manager'
     if (p && !visible && entries.value.length) router.replace({ name: entries.value[0].id })

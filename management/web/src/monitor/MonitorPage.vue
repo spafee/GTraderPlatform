@@ -228,7 +228,9 @@ const { connected } = useLiveRefresh(update)
         </p>
       </template>
     </section>
-    <TelemetryPanel />
+    <TelemetryPanel
+      v-if="session.user?.dataProfile !== 'runtime' || session.user?.role !== 'operator'"
+    />
   </div>
 </template>
 <style scoped>

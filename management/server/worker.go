@@ -34,7 +34,7 @@ func workers(parent context.Context, db *pgxpool.Pool, jobs ...scheduledJob) fun
 				if job.deadline > 0 {
 					single, cancel = context.WithTimeout(ctx, job.deadline)
 				}
-				err := job.run(single, db)
+				err := job.execute(single, db)
 				cancel()
 				if err != nil && ctx.Err() == nil {
 					log.Printf("offline %s: %T", job.name, err)
@@ -90,4 +90,19 @@ func calculationJobs() []scheduledJob {
 		{"market settlement", time.Second, 0, runSettlements},
 		{"revision calculation", 500 * time.Millisecond, 90 * time.Second, calculatePending},
 	}
+}
+
+func (job scheduledJob) execute(ctx context.Context, db *pgxpool.Pool) error {
+	if runtimeDay != "" {
+		switch job.name {
+		case "runtime projection", "event projection", "monitor":
+		default:
+			release, err := guardCut(ctx)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
+	}
+	return job.run(ctx, db)
 }

@@ -288,6 +288,19 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 	if err != nil {
 		return account{}, err
 	}
+	if !existing && runtimeDay != "" {
+		var configured bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_ops_currency WHERE code='CNY' AND digits IS NOT NULL FOR SHARE)").Scan(&configured); err != nil {
+			return account{}, err
+		}
+		if !configured {
+			return account{}, accountError("请先在基础资料配置人民币 CNY 的精度与舍入规则")
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO manager_fund_balances(account_id,currency,day,opening_balance,balance,equity,margin,frozen_margin,frozen_fee,held,fee,pnl)
+ VALUES($1,'CNY',$2::date,0,0,0,0,0,0,0,0,0)`, in.ID, runtimeDay); err != nil {
+			return account{}, err
+		}
+	}
 	if existing && (in.Status == "已冻结" || in.Status == "已停用" || in.Status == "已销户") {
 		if _, err := tx.Exec(ctx, `WITH stopped AS (
             UPDATE manager_account_terminals SET online=false WHERE account_id=$1 AND online RETURNING account_id,id)

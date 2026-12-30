@@ -175,9 +175,14 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	secured.POST("/logout", auth.logout)
 	registerAccess(secured, auth)
 	a := accounts{db}
-	secured.GET("/monitor/events", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.events)
-	secured.GET("/monitor/evidence", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.evidence)
-	secured.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
+	observations := secured.Group("", func(c *gin.Context) {
+		if mode, _ := profile(); mode == "runtime" && actor(c).Role == "operator" {
+			fail(c, 403, "管理组无权读取运行明细")
+		}
+	})
+	observations.GET("/monitor/events", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.events)
+	observations.GET("/monitor/evidence", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.evidence)
+	observations.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
 	secured.GET("/audit/trace", require("audit.read"), entireScope, a.trace)
 	secured.GET("/audit", require("audit.read"), entireScope, a.history)
 	if mode, _ := profile(); mode == "runtime" {
@@ -193,12 +198,13 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 				return
 			}
 			if c.Request.Method != http.MethodGet {
-				run, _, ok := runtimeSource()
-				var ready bool
-				if !ok || db.QueryRow(c.Request.Context(), "SELECT NOT frozen AND confirmed=segments AND captured_at=$2 FROM manager_v2_checks WHERE run=$1", run, runtimeCut).Scan(&ready) != nil || !ready {
+				release, err := guardCut(c.Request.Context())
+				if err != nil {
 					fail(c, 409, "运行截止已变化或未决，暂停办理")
 					return
 				}
+				defer release()
+				c.Next()
 			}
 		})
 	}
@@ -283,6 +289,11 @@ func run() error {
 		}
 	}
 	if dataProfile == "runtime" && (serve || mode == "worker" || mode == "settlement") {
+		runGuards, err = jobPool(ctx, db, 12)
+		if err != nil {
+			return err
+		}
+		defer runGuards.Close()
 		if err = bindRunDay(ctx, db); err != nil {
 			return err
 		}
