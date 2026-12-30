@@ -2,12 +2,27 @@
 #undef NDEBUG
 #endif
 #include "../applications/continuous_sim/placement_v1.hpp"
+#include "soak_schedule_v1.hpp"
 #include <cassert>
 #include <vector>
 #include <thread>
 using namespace gtrader::continuous_sim;
 
 int main() {
+  using namespace std::chrono_literals;
+  using gtrader::test::owner_lead;
+  assert(owner_lead(true,nullptr)==1ms);
+  assert(owner_lead(false,"45")==1ms);
+  assert(owner_lead(false,"invalid")==1ms);
+  assert(owner_lead(true,"1")==1ms);
+  assert(owner_lead(true,"45")==45ms);
+  assert(owner_lead(true,"50")==50ms);
+  for (const auto* bad:{"", "0", "51", "-1", "45ms", " 10", "4294967297"}) {
+    bool refused=false;
+    try { (void)owner_lead(true,bad); }
+    catch (const std::invalid_argument&) { refused=true; }
+    assert(refused);
+  }
   // Simulate the four logical processors of the hosted Linux build.
   // Reintroducing the owner's sibling into the writer pool must fail.
   auto p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}});

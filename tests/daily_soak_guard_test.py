@@ -97,7 +97,9 @@ class GuardTest(unittest.TestCase):
         # Synthetic boundary data for the parser only, never a duration sample.
         rows = [
             "accounts=4 strategies_per_account=2 contracts=4 routes=32 orders_per_route=6250",
-            "orders=200000 slots=500000 generations=4 rate=4000 peak_accepted=4000",
+            "orders=200000 slots=500000 generations=4 rate=4000 peak_accepted=4000 depth=32",
+            "drain_ns=1 seal_ms=100 replay_and_reseal_ms=250",
+            "p50_ns=1000 p99_ns=10000 max_ns=30000 over_1ms=0",
             "closed_day=20241128 next_day=20241129 history_rows=600001",
             "verified_external_facts=400000 verified_settlement_lines=200000",
             "verified_accounts=4 verified_positions=16 verified_orders=200000 verified_receipts=32",
@@ -107,15 +109,35 @@ class GuardTest(unittest.TestCase):
             "functional=passed performance=passed enforce_performance=1",
         ]
         for name in ("scheduled-A", "AB", "BC", "AC", "CD", "AD", "scheduled-D", "D-report"):
-            rows.append(f"stage={name} n=200000 p50_ns=1000 p99_ns=10000 p999_ns=20000 max_ns=30000")
+            rows.append(f"stage={name} n=200000 p50_ns=1000 p99_ns=10000 p999_ns=20000 max_ns=30000 over_1ms=0")
         for i in range(32):
             rows.append(f"route={i} account={10+i%4} strategy={i//16} contract={99+i//4%4} "
                         "n=6250 BC_ns=1 AC_ns=2 AD_ns=3")
         valid = "\n".join(rows)
-        report = self.supervise(3072, 8192, 86400, business=valid)
+        with patch.dict(os.environ, GTRADER_SOAK_OWNER_LEAD_MS="1"):
+            report = self.supervise(3072, 8192, 86401, business=valid)
         self.assertEqual(report["state"], "passed")
         self.assertEqual(len(report["business"]["bindings"]), 32)
-        for old, new in (("route=31", "route=30"), ("strategy=1", "strategy=0"),
+        with patch.dict(os.environ, GTRADER_SOAK_OWNER_LEAD_MS="45"):
+            placed = valid + ("\nowner_lead_ms=45 placement=1 dedicated_feed=1 "
+                              "owner_cpu=6 publisher_cpu=5 worker_cpus=2 allowed_cpus=4")
+            self.assertEqual(self.supervise(3072, 8192, 86401, business=placed)["state"], "passed")
+            for data in (valid, placed.replace("lead_ms=45", "lead_ms=1"),
+                         placed.replace("placement=1", "placement=0"),
+                         placed.replace("publisher_cpu=5", "publisher_cpu=6"),
+                         placed.replace("dedicated_feed=1", "dedicated_feed=0"),
+                         placed.replace("worker_cpus=2", "worker_cpus=0")):
+                with self.subTest(tail=data[-105:]):
+                    self.assertEqual(self.supervise(3072, 8192, 86401, business=data)["state"], "failed")
+        with patch.dict(os.environ, GTRADER_SOAK_OWNER_LEAD_MS="1"):
+            self.assertEqual(self.supervise(3072, 8192, 86400, business=valid)["state"], "failed")
+            self.assertEqual(self.supervise(3072, 8192, 86401, business=valid.replace(
+                "seal_ms=100 ", "seal_ms=900 "))["state"], "failed")
+        for old, new in (("depth=32", "depth=1"), ("drain_ns=1", "drain_ns=0"),
+                         ("p99_ns=10000 max_ns", "p99_ns=9999 max_ns"),
+                         ("stage=AD n=200000 p50_ns=1000", "stage=AD n=200000 p50_ns=900"),
+                         ("max_ns=30000 over_1ms=0\nclosed_day", "max_ns=31000 over_1ms=0\nclosed_day"),
+                         ("route=31", "route=30"), ("strategy=1", "strategy=0"),
                          ("enforce_performance=1", "enforce_performance=0"),
                          ("p99_ns=10000", "p99_ns=10001"), ("stage=AC", "stage=XX"),
                          ("arrival_ns=86400000000000", "arrival_ns=50000000000"),

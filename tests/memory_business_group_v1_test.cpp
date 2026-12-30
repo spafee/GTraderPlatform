@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "soak_schedule_v1.hpp"
 #include "in_memory_execution_fixture.hpp"
 #include "../applications/execution_projection/src/memory_business_internal.hpp"
 #include "../applications/continuous_sim/placement_v1.hpp"
@@ -2546,7 +2547,12 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
   // Workers inherit the background mask before any archive starts. Both
   // standard and controller measurements use the same placement as the
   // continuous application, leaving every arrival and its timestamps intact.
-  continuous_sim::Placement placement(!soak);
+  const auto lead=test::owner_lead(soak,soak ? std::getenv("GTRADER_SOAK_OWNER_LEAD_MS") : nullptr);
+  const bool pinned=soak && lead>1ms;
+  continuous_sim::Placement placement(!soak || pinned);
+  if (pinned && !placement.dedicated_feed())
+    throw std::invalid_argument("longer owner polling requires dedicated Linux placement");
+  if (soak) std::printf("owner_lead_ms=%lld\n",static_cast<long long>(lead.count()));
   // Preserve the independent arrival clock even during the 24-hour run.
   // Two seconds at peak, then spread the remainder through the next day.
   const auto offset=[&](U i) -> U {
@@ -2632,7 +2638,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       scheduled[i]=offset(i);
       const auto target=start+std::chrono::nanoseconds(scheduled[i]);
 #if defined(__linux__)
-      if (!placement.dedicated_feed() || rate<4000) std::this_thread::sleep_until(target-100us);
+      if (soak || !placement.dedicated_feed() || rate<4000) std::this_thread::sleep_until(target-100us);
 #else
       if (soak) std::this_thread::sleep_until(target-200us);
 #endif
@@ -3059,7 +3065,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       const U r=i%routes,ordinal=i/routes;
       const auto& p=c.partitions[r];
       if (soak && i>=rate*2) std::this_thread::sleep_until(
-          start+std::chrono::nanoseconds(offset(i))-1ms);
+          start+std::chrono::nanoseconds(offset(i))-lead);
       auto status=group->poll_quote(r,inbox,512);
       while (status==Status::Empty) status=group->poll_quote(r,inbox,512,false);
       assert(status==Status::Ok);
@@ -3552,8 +3558,15 @@ int main(int argc,char** argv) {
                   std::string_view(argv[1])=="--multi-capacity"))) {
     bool passed;
     if (recovery) passed=daily_capacity<true,true>(root,4000,false,true,true);
-    else if (lag || soak || rollover_run || std::string_view(argv[1])=="--multi-capacity")
-      passed=daily_capacity<true>(root,4000,soak,soak || rollover_run,lag);
+    else if (lag || soak || rollover_run || std::string_view(argv[1])=="--multi-capacity") {
+      try {
+        passed=daily_capacity<true>(root,4000,soak,soak || rollover_run,lag);
+      } catch (const std::invalid_argument& error) {
+        std::fprintf(stderr,"%s\n",error.what());
+        std::filesystem::remove_all(root);
+        return 2;
+      }
+    }
     else passed=daily_capacity<false>(root,4000);
     std::filesystem::remove_all(root);
     std::printf("functional=passed performance=%s enforce_performance=%d\n",
