@@ -8,6 +8,7 @@
 #include <cassert>
 #include <fcntl.h>
 #include <string>
+#include <vector>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -55,7 +56,7 @@ int main() {
   assert(verified_file_cut_v1(through_parent_link)==full);
   assert(::unlink(parent_link.c_str())==0);
   // Keep an independent bitwise oracle for the shared streaming CRC.
-  std::array<std::uint8_t,2*8192+17> binary{};
+  std::vector<std::uint8_t> binary(2*65536+17);
   for (std::size_t i=0;i<binary.size();++i)
     binary[i]=static_cast<std::uint8_t>(i*73U+i/251U);
   const int writer=::open(path.c_str(),O_WRONLY|O_TRUNC);
@@ -64,8 +65,9 @@ int main() {
   assert(::close(writer)==0);
   assert(!verified_file_cut_v1(path,{0,expected}));
   const std::array<std::uint64_t,3> current{full->device,full->inode,binary.size()};
-  for (const auto length:std::array<std::size_t,10>{
-           0,1,7,8,8191,8192,8193,16383,16384,binary.size()}) {
+  for (const auto length:std::array<std::size_t,16>{
+           0,1,7,8,8191,8192,8193,16383,16384,65535,65536,65537,
+           131071,131072,131073,binary.size()}) {
     std::uint32_t crc=0xffffffffU;
     for (std::size_t i=0;i<length;++i) {
       crc^=binary[i];
@@ -76,6 +78,19 @@ int main() {
     assert(cut && cut->crc32==~crc && cut->length==length &&
            cut->file_size==binary.size());
     if (length==binary.size()) assert(verified_file_cut_v1(path)==cut);
+  }
+  // A same-inode, same-size rewrite after a complete block changes only
+  // cuts that include the modified byte, even at the very end of the file.
+  for (const auto offset:{std::size_t{65536},binary.size()-1}) {
+    const auto before=verified_file_cut_v1(path,{{},current});
+    const auto prior=verified_file_cut_v1(path,{offset,current});
+    assert(before && prior);
+    const int edit=::open(path.c_str(),O_WRONLY);
+    binary[offset]^=0x80;
+    assert(edit>=0 && ::pwrite(edit,&binary[offset],1,offset)==1 && ::close(edit)==0);
+    const auto changed=verified_file_cut_v1(path,{{},current});
+    assert(changed && changed->crc32!=before->crc32);
+    assert(verified_file_cut_v1(path,{offset,current})==prior);
   }
   assert(::unlink(path.c_str())==0);
 }
