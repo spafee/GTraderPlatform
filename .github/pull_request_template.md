@@ -9,3 +9,5 @@
 ## 证据
 
 列出 base、HEAD、命令与结果。分开记录双平台功能、Ubuntu 性能、安装交付、恢复及独立评审。标明未运行、失败和不适用项，合并后单独记录主干验证。
+
+涉及连续运行时，列出本次回归和需纳入发布候选版本的场景。[24 小时长测按版本统一安排](https://github.com/spafee/GTraderPlatform/blob/main/docs/architecture/CURRENT.md#按版本安排-24-小时长测)，普通 PR 合入 main 无需等待长测。
