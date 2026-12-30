@@ -18,8 +18,9 @@ import {
 
 const session = useSession()
 const runtime = computed(() => session.user?.dataProfile === 'runtime')
+const proofOnly = computed(() => runtime.value && !session.user?.businessDay)
 const tabs = computed<Edit['kind'][]>(() =>
-  runtime.value ? ['users', 'sessions'] : ['users', 'groups', 'roles', 'sessions'],
+  proofOnly.value ? ['users', 'sessions'] : ['users', 'groups', 'roles', 'sessions'],
 )
 const { data, error, refresh } = useRead<AccessSnapshot>(shallowRef('/api/access'))
 const current = shallowRef<Edit['kind']>('users')
@@ -36,7 +37,7 @@ const pageSize = 20
 const groupsByName = computed(() => new Map(data.value?.groups.map((g) => [g.name, g])))
 const sessions = computed(() => sessionSummary(data.value?.sessions ?? []))
 const guide = computed(() => {
-  if (runtime.value || !data.value || current.value === 'sessions' || current.value === 'roles') return
+  if (proofOnly.value || !data.value || current.value === 'sessions' || current.value === 'roles') return
   if (!data.value.roles.length) return 'roles'
   if (current.value === 'users' && !data.value.groups.length) return 'groups'
 })
@@ -133,7 +134,7 @@ function close(blocked: boolean) {
         >先创建{{ categories[guide] }}</el-button
       >
       <el-button
-        v-else-if="!runtime && current !== 'sessions'"
+        v-else-if="!proofOnly && current !== 'sessions'"
         :disabled="!data"
         type="primary"
         :icon="Plus"
@@ -186,7 +187,7 @@ function close(blocked: boolean) {
                 >
                 <span
                   v-else-if="
-                    runtime && !u.builtin && (!u.accountRun || u.accountRun !== data.currentRun)
+                    runtime && u.accountId && (!u.accountRun || u.accountRun !== data.currentRun)
                   "
                   class="negative"
                   >非当前批次，无法登录</span
@@ -220,7 +221,7 @@ function close(blocked: boolean) {
                     锁定
                   </button>
                 </template>
-                <template v-if="!runtime && !u.builtin && !u.accountId">
+                <template v-if="!proofOnly && !u.builtin && !u.accountId">
                   <button class="link" @click="edit = { kind: 'users', user: u }">编辑</button>
                   <button
                     class="link"

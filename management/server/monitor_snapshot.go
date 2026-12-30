@@ -168,7 +168,7 @@ func (m *monitorSnapshot) platform(ctx context.Context, tx pgx.Tx) error {
 // Only display synthetic totals to sessions that also have the underlying
 // business reads. The monitor worker never stores these rows in alert history.
 func (m *monitorSnapshot) business(ctx context.Context, tx pgx.Tx, p principal) error {
-	if !p.Can("accounts.read") {
+	if p.DataProfile == "runtime" || !p.Can("accounts.read") {
 		return nil
 	}
 	if p.Can("trades.read") {

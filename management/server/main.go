@@ -175,9 +175,38 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	secured.POST("/logout", auth.logout)
 	registerAccess(secured, auth)
 	a := accounts{db}
+	observations := secured.Group("", func(c *gin.Context) {
+		if mode, _ := profile(); mode == "runtime" && actor(c).Role == "operator" {
+			fail(c, 403, "管理组无权读取运行明细")
+		}
+	})
+	observations.GET("/monitor/events", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.events)
+	observations.GET("/monitor/evidence", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.evidence)
+	observations.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
+	secured.GET("/audit/trace", require("audit.read"), entireScope, a.trace)
+	secured.GET("/audit", require("audit.read"), entireScope, a.history)
 	if mode, _ := profile(); mode == "runtime" {
 		registerRun(secured, a)
-		return r
+		// The business ledger and the trade evidence have independent identity spaces.
+		secured = secured.Group("", func(c *gin.Context) {
+			if actor(c).RunAccount {
+				fail(c, 403, "单户登录仅可查询本批次核账")
+				return
+			}
+			if runtimeDay == "" {
+				fail(c, 404, "尚未建立核账业务日")
+				return
+			}
+			if c.Request.Method != http.MethodGet {
+				release, err := guardCut(c.Request.Context())
+				if err != nil {
+					fail(c, 409, "运行截止已变化或未决，暂停办理")
+					return
+				}
+				defer release()
+				c.Next()
+			}
+		})
 	}
 	registerAccountAdmin(secured, a)
 	registerRates(secured, db)
@@ -196,16 +225,13 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerMonitor(secured, db)
 	registerReports(secured, db)
 	secured.GET("/approvals", a.approvals)
-	secured.GET("/monitor/events", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.events)
-	secured.GET("/monitor/evidence", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.evidence)
-	secured.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
 	secured.GET("/accounts", require("accounts.read"), a.list)
-	secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
+	if mode, _ := profile(); mode != "runtime" {
+		secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
+	}
 	secured.GET("/accounts/export", require("accounts.read"), require("accounts.export"), a.export)
 	secured.POST("/accounts", require("accounts.read"), require("accounts.write"), a.create)
 	secured.PUT("/accounts/:id", require("accounts.read"), require("accounts.write"), a.update)
-	secured.GET("/audit/trace", require("audit.read"), entireScope, a.trace)
-	secured.GET("/audit", require("audit.read"), entireScope, a.history)
 	registerOps(secured, db)
 	registerBulk(secured, db)
 	secured.GET("/market-clock", require("reference.read"), a.marketClock)
@@ -226,7 +252,7 @@ func run() error {
 	}
 	if dataProfile == "runtime" && mode != "migrate" {
 		_, _, configured := runtimeSource()
-		if !configured || (mode != "api" && mode != "worker" && mode != "inspect") {
+		if !configured || (mode != "api" && mode != "worker" && mode != "settlement" && mode != "inspect") {
 			return errors.New("runtime requires a named observation source and separate api, worker or inspect process")
 		}
 	}
@@ -262,7 +288,20 @@ func run() error {
 			return fmt.Errorf("check MANAGER_DATA_PROFILE and run migration: %w", err)
 		}
 	}
-	if dataProfile == "runtime" && mode == "worker" {
+	if dataProfile == "runtime" && (serve || mode == "worker" || mode == "settlement") {
+		runGuards, err = jobPool(ctx, db, 12)
+		if err != nil {
+			return err
+		}
+		defer runGuards.Close()
+		if err = bindRunDay(ctx, db); err != nil {
+			return err
+		}
+	}
+	if dataProfile == "runtime" && runtimeDay == "" && mode == "settlement" {
+		return errors.New("settlement requires confirmed run")
+	}
+	if dataProfile == "runtime" && runtimeDay == "" && mode == "worker" {
 		stop := workers(lifecycle, db, scheduledJob{"runtime", 5 * time.Second, 4 * time.Second, sampleRuntime}, scheduledJob{"events", 5 * time.Second, 4 * time.Second, projectEvents})
 		defer stop()
 		<-lifecycle.Done()

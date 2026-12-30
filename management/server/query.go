@@ -16,7 +16,8 @@ import (
 
 // A single synthetic business cut drives balances, charts and export. The
 // offline IF settings never recalculate pre-existing positions or historic P&L.
-const tradeDay = "2026-12-25"
+var tradeDay = "2026-12-25"
+
 const alertCondition = "(equity > 0 AND margin*100 >= equity*65)"
 const fromAccounts = ` FROM manager_accounts` + accountWhere
 const accountWhere = ` WHERE ` + accountScopeSQL + ` AND ($4::text='' OR strpos(lower(id || ' ' || name),lower($4))>0)
@@ -105,7 +106,8 @@ type snapshot struct {
 const revisionSQL = `SELECT encode(sha256(convert_to(coalesce(string_agg(id || '/' || version::text, ',' ORDER BY id),''),'UTF8')),'hex')
 FROM manager_accounts WHERE ` + accountScopeSQL
 
-const summarize = `SELECT (` + revisionSQL + `), count(*), count(*) FILTER(WHERE ` + alertCondition + `),
+func summarize() string {
+	return `SELECT (` + revisionSQL + `), count(*), count(*) FILTER(WHERE ` + alertCondition + `),
     coalesce(sum(equity),0.00)::text,coalesce(sum(margin),0.00)::text,
     coalesce(sum(equity-margin-held-frozen_margin-frozen_fee),0.00)::text,coalesce(sum(pnl),0.00)::text,
     coalesce(sum(fee),0.00)::text,round(sum(margin)*100/nullif(sum(equity),0),2)::text,
@@ -114,8 +116,9 @@ const summarize = `SELECT (` + revisionSQL + `), count(*), count(*) FILTER(WHERE
     FROM manager_accounts LEFT JOIN (
         SELECT account_id,updated_at FROM manager_fund_balances WHERE currency='CNY' AND day=DATE '` + tradeDay + `'
     ) book ON book.account_id=manager_accounts.id` + accountWhere
-
-const historySQL = `WITH selected AS (
+}
+func historySQL() string {
+	return `WITH selected AS (
     SELECT id,equity,margin,pnl,held+frozen_margin+frozen_fee AS frozen` + fromAccounts + `
 ), series AS (
     SELECT trade_day,h.equity,h.margin,h.pnl,0::numeric AS frozen
@@ -125,7 +128,7 @@ const historySQL = `WITH selected AS (
 )
 SELECT to_char(trade_day,'YYYY-MM-DD'),sum(equity)::text,sum(margin)::text,sum(equity-margin-frozen)::text,sum(pnl)::text
 FROM series GROUP BY trade_day ORDER BY trade_day DESC LIMIT $11`
-
+}
 func collectAccounts(rows pgx.Rows) ([]account, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (account, error) { return scanAccount(row) })
 }
@@ -148,7 +151,7 @@ func (a accounts) list(c *gin.Context) {
 	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 	err := pgx.BeginTxFunc(ctx, a.db, opts, func(tx pgx.Tx) error {
 		args := f.args()
-		err := tx.QueryRow(ctx, summarize, args...).Scan(&revision, &total, &alerts, &s.Equity, &s.Margin, &s.Available, &s.PnL, &s.Fee, &s.Risk, &s.Held, &s.FrozenMargin, &s.FrozenFee, &updatedAt)
+		err := tx.QueryRow(ctx, summarize(), args...).Scan(&revision, &total, &alerts, &s.Equity, &s.Margin, &s.Available, &s.PnL, &s.Fee, &s.Risk, &s.Held, &s.FrozenMargin, &s.FrozenFee, &updatedAt)
 		if err != nil {
 			return err
 		}
@@ -170,7 +173,7 @@ func (a accounts) list(c *gin.Context) {
 		if groups, err = pgx.CollectRows(rows, pgx.RowToStructByPos[grouped]); err != nil {
 			return err
 		}
-		rows, err = tx.Query(ctx, historySQL, append(args, f.days)...)
+		rows, err = tx.Query(ctx, historySQL(), append(args, f.days)...)
 		if err != nil {
 			return err
 		}

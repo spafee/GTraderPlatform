@@ -226,7 +226,7 @@ var errAccessScope = errors.New("audit scope")
 var errAccessParent = errors.New("missing parent or account")
 
 func (a *sessions) saveAccess(c *gin.Context, kind string) {
-	if actor(c).DataProfile == "runtime" {
+	if actor(c).DataProfile == "runtime" && runtimeDay == "" {
 		fail(c, 403, "运行核账仅支持单户登录管理")
 		return
 	}

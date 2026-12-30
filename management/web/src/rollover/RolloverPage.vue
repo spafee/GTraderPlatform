@@ -34,7 +34,8 @@ const independent = computed(() => market.value === 'SIMX')
 const current = shallowRef(1)
 const dialog = shallowRef<Dialog>()
 const samples = shallowRef<string[]>([])
-const scheduled = computed(() => !focus.value && route.query.schedule === '1')
+const runtime = session.user?.dataProfile === 'runtime'
+const scheduled = computed(() => runtime || (!focus.value && route.query.schedule === '1'))
 const portfolio = computed(() => scheduled.value && route.query.portfolio === '1')
 const revisions = computed(() => scheduled.value && !portfolio.value && route.query.revisions === '1')
 const scheduleQuery = computed(() => ({
@@ -116,6 +117,7 @@ function reviewable(item: Plan) {
 <template>
   <nav class="toolbar switcher" aria-label="交易日管理">
     <router-link
+      v-if="!runtime"
       to="/rollover"
       :aria-current="scheduled ? 'false' : 'page'"
       :class="['btn', { primary: !scheduled }]"

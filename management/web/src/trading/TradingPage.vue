@@ -26,6 +26,7 @@ const inspecting = shallowRef(false)
 const session = useSession()
 const observe = computed(
   () =>
+    (session.user?.dataProfile !== 'runtime' || session.user?.role !== 'operator') &&
     session.user?.allAccounts &&
     session.can('monitor.read') &&
     session.can('funds.read') &&
@@ -34,7 +35,13 @@ const observe = computed(
 const router = useRouter(),
   route = useRoute()
 const stack = shallowRef<View[]>([])
-const view = computed(() => parseRoute(route.query))
+const view = computed(() =>
+  parseRoute(
+    session.user?.businessDay
+      ? { day: session.user.businessDay, ...route.query, source: 'platform' }
+      : route.query,
+  ),
+)
 const kind = computed(() => view.value.kind)
 const source = computed(() => view.value.filters.source as Source)
 const url = computed(() => endpoint(view.value))
@@ -105,7 +112,12 @@ function back() {
       top="5vh"
       ><ObservedEvents
     /></el-dialog>
-    <TradeFilters :view="view" @apply="navigate" @refresh="refresh" />
+    <TradeFilters
+      :runtime="session.user?.dataProfile === 'runtime'"
+      :view="view"
+      @apply="navigate"
+      @refresh="refresh"
+    />
     <div class="toolbar snapshot">
       <button v-if="stack.length" class="link" @click="back">返回关联前</button>
       <strong>{{ sources[source] || '来源无效' }} · {{ view.filters.day }}</strong>

@@ -109,11 +109,11 @@ export function display(kind: Kind, key: string, value: string) {
 export function fixedPeriod(key: string): Period | undefined {
   return key === 'daily' ? 'day' : key === 'monthly' ? 'month' : undefined
 }
-export function fresh(kind: Kind): Query {
+export function fresh(kind: Kind, businessDay?: string): Query {
   return {
     kind: kind.key,
-    from: '2026-12-01',
-    to: '2026-12-25',
+    from: businessDay ? businessDay.slice(0, 8) + '01' : '2026-12-01',
+    to: businessDay ?? '2026-12-25',
     period: fixedPeriod(kind.key) ?? 'day',
     groups: [...kind.defaultGroups],
     filters: {},

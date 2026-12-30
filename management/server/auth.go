@@ -37,6 +37,8 @@ var viewerPermissions = []string{
 }
 
 type principal struct {
+	RunAccount         bool     `json:"runAccount,omitempty"`
+	BusinessDay        string   `json:"businessDay,omitempty"`
 	DataProfile        string   `json:"dataProfile,omitempty"`
 	MustChangePassword bool     `json:"mustChangePassword"`
 	Username           string   `json:"username"`
@@ -121,6 +123,9 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 		return p, v, nil, err
 	}
 	p.DataProfile = mode
+	if mode == "runtime" {
+		p.BusinessDay = runtimeDay
+	}
 	var account, accountRun string
 	var throttled bool
 	err = db.QueryRow(ctx, `
@@ -151,6 +156,7 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 	case account != "":
 		// An account number can be reused by unrelated observation runs.
 		if mode == "runtime" {
+			p.RunAccount = true
 			run, _, ok := runtimeSource()
 			if !ok || accountRun != run {
 				return p, v, nil, pgx.ErrNoRows
@@ -160,7 +166,7 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 		}
 		p.Accounts = []string{account}
 		p.Permissions = []string{"accounts.read", "trades.read", "funds.read"}
-	case mode == "runtime" || v.role == "":
+	case (mode == "runtime" && runtimeDay == "") || v.role == "":
 		return p, v, nil, pgx.ErrNoRows
 	}
 	return p, v, hash, nil

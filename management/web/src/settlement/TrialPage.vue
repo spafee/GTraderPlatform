@@ -47,7 +47,12 @@ function invalidate() {
 function reset() {
   invalidate()
   origin.value = undefined
-  input.value = options.data.value ? initial(route.query, options.data.value) : undefined
+  input.value = options.data.value
+    ? initial(
+        session.user?.businessDay ? { day: session.user.businessDay, ...route.query } : route.query,
+        options.data.value,
+      )
+    : undefined
 }
 watch(
   [options.data, () => route.query],
@@ -194,7 +199,7 @@ function view(batch: Batch, compareId?: string) {
       <div class="hold">
         <LockKeyhole :size="16" />
         <div>
-          管理端合成样本 · 正式结算保持冻结
+          管理端试算 · 正式结算保持冻结
           <p>缺少平台共享截止与权威核账凭据。批准试算只归档快照，不入账、不切换交易日。</p>
         </div>
       </div>

@@ -107,7 +107,7 @@ const fields = computed(() => {
         >费率管理</RouterLink
       >
     </div>
-    <div v-if="session.can('trades.read')" class="trades">
+    <div v-if="session.user?.dataProfile !== 'runtime' && session.can('trades.read')" class="trades">
       <button class="link" @click="trades = true">查看委托、成交与持仓</button>
     </div>
     <TradeDrawer

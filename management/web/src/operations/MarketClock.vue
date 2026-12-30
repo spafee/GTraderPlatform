@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
+import { useSession } from '../session'
 import { Timer, RefreshCw } from '@lucide/vue'
 import { useRead } from '../useRead'
 import type { Page } from './schema'
@@ -28,8 +29,9 @@ interface Clock {
 }
 const props = defineProps<{ revision: number }>()
 const query = shallowRef('')
-const market = shallowRef('SHFE')
-const at = shallowRef('2026-12-24T13:00')
+const runtime = useSession().user?.dataProfile === 'runtime'
+const market = shallowRef(runtime ? '' : 'SHFE')
+const at = shallowRef(runtime ? new Date().toISOString().slice(0, 16) : '2026-12-24T13:00')
 const markets = useRead<Page>(
   computed(() => '/api/ops/exchange?q=' + encodeURIComponent(query.value.trim())),
 )
