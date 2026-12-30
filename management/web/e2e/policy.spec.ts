@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { login } from './login'
+import { login, firstLoginApi } from './login'
 import { releasePost } from './settled'
 
 test('management parameters only activate after separate review, then support rollback', async ({
@@ -33,7 +33,7 @@ test('management parameters only activate after separate review, then support ro
   await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   const reviewer = await browser.newPage({ baseURL })
   try {
-    await releasePost(reviewer.request, 'login', { username, password })
+    await firstLoginApi(reviewer.request, { username, password })
     await reviewer.goto('/#/policy')
     await reviewer.getByRole('button', { name: '复核', exact: true }).click()
     await reviewer.getByLabel('复核意见').fill('保留策略仅影响样本与已结束告警')

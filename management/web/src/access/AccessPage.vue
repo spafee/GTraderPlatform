@@ -4,6 +4,8 @@ import { Plus, RefreshCw, Search } from '@lucide/vue'
 import { ElMessage } from 'element-plus'
 import { useRead } from '../useRead'
 import { timestamp } from '../format'
+import CounterPasswordPanel from '../CounterPasswordPanel.vue'
+import { useSession } from '../session'
 import AccessDialog from './AccessDialog.vue'
 import {
   categories,
@@ -14,13 +16,18 @@ import {
   type Edit,
 } from './model'
 
+const session = useSession()
+const runtime = computed(() => session.user?.dataProfile === 'runtime')
+const tabs = computed<Edit['kind'][]>(() =>
+  runtime.value ? ['users', 'sessions'] : ['users', 'groups', 'roles', 'sessions'],
+)
 const { data, error, refresh } = useRead<AccessSnapshot>(shallowRef('/api/access'))
 const current = shallowRef<Edit['kind']>('users')
 const search = shallowRef('')
 const page = shallowRef(1)
 const edit = shallowRef<Edit>()
 const hints = {
-  users: '管理员和只读用户由系统内置。新增操作员从所属用户组取得角色与数据范围。',
+  users: '平台密码与柜台交易密码分开管理。可按登录名或交易账户编号查找。管理员请在侧栏修改自己的密码。',
   groups: '同一用户组内共享角色。账户组与独立账户按并集授权。',
   roles: '按职责授予权限。调整角色将影响绑定该角色的所有用户组。',
   sessions: '按登录名汇总共享管理库的会话。强制下线会结束该用户在所有实例和设备上的会话。',
@@ -29,7 +36,7 @@ const pageSize = 20
 const groupsByName = computed(() => new Map(data.value?.groups.map((g) => [g.name, g])))
 const sessions = computed(() => sessionSummary(data.value?.sessions ?? []))
 const guide = computed(() => {
-  if (!data.value || current.value === 'sessions' || current.value === 'roles') return
+  if (runtime.value || !data.value || current.value === 'sessions' || current.value === 'roles') return
   if (!data.value.roles.length) return 'roles'
   if (current.value === 'users' && !data.value.groups.length) return 'groups'
 })
@@ -39,7 +46,13 @@ const results = computed(() => {
   const groups = groupsByName.value
   return {
     users: (data.value?.users ?? []).filter((u) =>
-      matches(u.username, u.group, groups.get(u.group)?.role ?? ''),
+      matches(
+        u.username,
+        u.accountId ?? '',
+        u.accountRun ?? '',
+        u.group ?? '',
+        groups.get(u.group)?.role ?? '',
+      ),
     ),
     groups: (data.value?.groups ?? []).filter((g) => matches(g.name, g.role, scopeSummary(g))),
     roles: (data.value?.roles ?? []).filter((r) => matches(r.name, roleSummary(r.permissions))),
@@ -90,13 +103,13 @@ function close(blocked: boolean) {
   <section class="panel access">
     <nav aria-label="权限分类" class="tabs">
       <button
-        v-for="(label, key) in categories"
+        v-for="key in tabs"
         :key="key"
         type="button"
         :aria-pressed="current === key"
         @click="current = key"
       >
-        {{ label }}
+        {{ categories[key] }}
       </button>
     </nav>
     <div class="toolbar filters">
@@ -110,11 +123,17 @@ function close(blocked: boolean) {
       />
       <el-button aria-label="刷新权限资料" :icon="RefreshCw" @click="refresh" />
       <span class="grow"></span>
+      <el-button
+        v-if="current === 'users'"
+        :disabled="!data"
+        @click="edit = { kind: 'users', action: 'account-login' }"
+        >新增交易账户登录名</el-button
+      >
       <el-button v-if="guide" @click="current = guide" type="primary"
         >先创建{{ categories[guide] }}</el-button
       >
       <el-button
-        v-else-if="current !== 'sessions'"
+        v-else-if="!runtime && current !== 'sessions'"
         :disabled="!data"
         type="primary"
         :icon="Plus"
@@ -143,29 +162,70 @@ function close(blocked: boolean) {
           <tbody>
             <tr v-for="u in slice(results.users)" :key="u.username">
               <td class="identifier">{{ u.username }}</td>
-              <td>{{ u.builtin ? '系统内置' : u.group }}</td>
+              <td>{{ u.builtin ? '系统内置' : u.accountId ? '单一账户' : u.group }}</td>
               <td>
                 {{
                   u.builtin
                     ? u.username === 'admin'
                       ? '管理员'
                       : '只读用户'
-                    : (groupsByName.get(u.group)?.role ?? '不可用')
+                    : u.accountId
+                      ? '账户只读'
+                      : (groupsByName.get(u.group)?.role ?? '不可用')
                 }}
               </td>
               <td class="scope">
-                {{ u.builtin ? '全部交易账户' : scopeSummary(groupsByName.get(u.group)) }}
+                {{ u.builtin ? '全部交易账户' : u.accountId || scopeSummary(groupsByName.get(u.group)) }}
+                <small v-if="u.accountRun" class="muted"> · 运行批次 {{ u.accountRun }}</small>
               </td>
-              <td :class="u.enabled ? 'positive' : 'negative'">{{ u.enabled ? '正常' : '已禁用' }}</td>
-              <td class="muted">{{ u.builtin ? '—' : 'v' + u.version }}</td>
               <td>
-                <span v-if="u.builtin" class="muted">受保护</span>
+                <span v-if="!u.enabled" class="negative">已禁用</span>
+                <span v-if="u.locked" class="negative"> 已锁定</span>
+                <span v-else-if="u.lockedUntil" class="negative">
+                  临时锁定至 {{ timestamp(u.lockedUntil) }}（北京）</span
+                >
+                <span
+                  v-else-if="
+                    runtime && !u.builtin && (!u.accountRun || u.accountRun !== data.currentRun)
+                  "
+                  class="negative"
+                  >非当前批次，无法登录</span
+                >
+                <span v-else-if="u.enabled" class="positive">正常</span>
+                <small v-if="u.mustChangePassword" class="muted"> · 待改密</small>
+                <small v-if="u.failedAttempts" class="muted"> · 失败 {{ u.failedAttempts }} 次</small>
+              </td>
+              <td class="muted">v{{ u.version }}</td>
+              <td>
+                <span v-if="u.username === 'admin'" class="muted">受保护</span>
                 <template v-else>
+                  <button
+                    class="link"
+                    @click="edit = { kind: 'users', user: u, action: 'reset-password' }"
+                  >
+                    重置密码
+                  </button>
+                  <button
+                    v-if="u.locked || u.lockedUntil"
+                    class="link"
+                    @click="edit = { kind: 'users', user: u, action: 'unlock' }"
+                  >
+                    解锁
+                  </button>
+                  <button
+                    v-else
+                    class="link negative"
+                    @click="edit = { kind: 'users', user: u, action: 'lock' }"
+                  >
+                    锁定
+                  </button>
+                </template>
+                <template v-if="!runtime && !u.builtin && !u.accountId">
                   <button class="link" @click="edit = { kind: 'users', user: u }">编辑</button>
                   <button
                     class="link"
                     :class="{ negative: u.enabled }"
-                    @click="edit = { kind: 'users', user: u, toggle: true }"
+                    @click="edit = { kind: 'users', user: u, action: 'toggle' }"
                   >
                     {{ u.enabled ? '禁用' : '启用' }}
                   </button>
@@ -268,10 +328,22 @@ function close(blocked: boolean) {
           :page-size="pageSize"
         />
       </div>
-      <p class="hint muted">{{ hints[current] }}</p>
+      <p class="hint muted">
+        <template v-if="runtime && current === 'users'"
+          >当前运行批次 · {{ data.currentRun || '不可用' }}。账户登录名仅在绑定的批次有效。</template
+        >{{ hints[current] }}
+      </p>
     </template>
   </section>
-  <AccessDialog v-if="edit && data" :edit="edit" :snapshot="data" @saved="saved" @close="close" />
+  <CounterPasswordPanel v-if="current === 'users'" />
+  <AccessDialog
+    :runtime="runtime"
+    v-if="edit && data"
+    :edit="edit"
+    :snapshot="data"
+    @saved="saved"
+    @close="close"
+  />
 </template>
 <style scoped>
 .tabs {

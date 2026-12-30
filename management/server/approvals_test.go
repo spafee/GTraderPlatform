@@ -39,8 +39,7 @@ func TestApprovalRestrictedScope(t *testing.T) {
 	admin, _ := rateFixture(t)
 	admin.call("PUT", "access/groups", `{"name":"费率复核组","role":"费率复核","accounts":["8001001"],"version":1,"reason":"单户授权"}`, 200)
 	other := clientFixture{t: t, r: admin.r}
-	session := other.call("POST", "login", `{"username":"ratechecker","password":"`+testPassword("ratechecker")+"1"+`"}`, 200)
-	other.cookie = session.Result().Cookies()[0]
+	other.signInWith("ratechecker", testPassword("ratechecker")+"1-changed")
 	global := submitRate(t, &admin, []rateRule{sampleRate("margin", "exchange", "CFFEX", "12")}, 200)
 	local := submitRate(t, &admin, []rateRule{sampleRate("margin", "account", "8001001", "15")}, 200)
 	w := other.call("GET", "approvals?view=todo", "", 200)

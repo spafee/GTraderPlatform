@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Search, LogOut, ChevronRight, Menu, X } from '@lucide/vue'
+import { Search, KeyRound, LogOut, ChevronRight, Menu, X } from '@lucide/vue'
 import { ElMessage } from 'element-plus'
 import type { User } from './types'
 import { useSession } from './session'
 import { errorText } from './api'
 import { pages } from './navigation'
+import PasswordForm from './access/PasswordForm.vue'
+import RunRecords from './RunRecords.vue'
+import TelemetryPanel from './monitor/TelemetryPanel.vue'
 import Brand from './Brand.vue'
 defineProps<{ user: User }>()
 const route = useRoute()
 const router = useRouter()
 const session = useSession()
+const passwordOpen = shallowRef(false)
+const changing = shallowRef(false)
 const nav = shallowRef(false)
 const navigation = shallowRef<HTMLElement>()
 function revealActive() {
@@ -28,8 +33,14 @@ watch(nav, (opened) => {
 })
 const term = shallowRef('')
 const search = shallowRef<HTMLInputElement>()
+const runtime = computed(() => session.user?.dataProfile === 'runtime')
+const runPages = ['home', 'accounts', 'funds', 'trading']
 const current = computed(() => pages.find((p) => p.id === route.name))
 function pageAllowed(p: (typeof pages)[number]) {
+  if (runtime.value) {
+    if (runPages.includes(p.id)) return ['accounts.read', 'funds.read', 'trades.read'].every(session.can)
+    return ['monitor', 'audit', 'access'].includes(p.id) && session.can(p.permission)
+  }
   if (p.id === 'approvals') return session.can('accounts.read') || session.can('monitor.read')
   if (p.id === 'reports' && !session.can('accounts.read')) return false
   if (!session.can(p.permission)) return false
@@ -138,6 +149,9 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         <div>
           {{ user.username }}<small>{{ operator }}</small>
         </div>
+        <button aria-label="修改密码" title="修改密码" class="icon" @click="passwordOpen = true">
+          <KeyRound :size="18" />
+        </button>
         <button aria-label="退出登录" title="退出登录" class="icon" @click="exit">
           <LogOut :size="18" />
         </button>
@@ -175,7 +189,13 @@ onUnmounted(() => window.removeEventListener('keydown', key))
           <h1>{{ current?.title }}</h1>
           <div id="page-tools"></div>
         </div>
-        <RouterView v-if="allowed && current" v-slot="{ Component }">
+        <RunRecords
+          v-if="allowed && runtime && current && runPages.includes(current.id)"
+          :key="current.id"
+          :page="current.id"
+        />
+        <TelemetryPanel v-else-if="allowed && runtime && current?.id === 'monitor'" />
+        <RouterView v-else-if="allowed && current" v-slot="{ Component }">
           <component
             :is="Component"
             :key="current.id"
@@ -191,4 +211,15 @@ onUnmounted(() => window.removeEventListener('keydown', key))
       </main>
     </div>
   </div>
+  <el-dialog
+    v-if="passwordOpen"
+    v-model="passwordOpen"
+    title="修改登录密码"
+    width="min(430px,94vw)"
+    :close-on-click-modal="false"
+    :show-close="!changing"
+    :close-on-press-escape="!changing"
+  >
+    <PasswordForm v-model:busy="changing" @cancel="passwordOpen = false" />
+  </el-dialog>
 </template>

@@ -1,3 +1,4 @@
+import { firstLoginApi } from './login'
 import { expect, request, type Page, type APIRequestContext } from '@playwright/test'
 
 export async function releasePost(ctx: APIRequestContext, path: string, body: object) {
@@ -35,7 +36,7 @@ export async function seedSettlement(page: Page, day = '2026-12-25') {
   const credentials = await createReleaseUser(page, 'rollcheck')
   const ctx = await request.newContext({ baseURL: new URL(page.url()).origin })
   try {
-    await releasePost(ctx, 'login', credentials)
+    await firstLoginApi(ctx, credentials)
     const reason = '核对日切资金结转前的权威凭证'
     const { evidence } = await releasePost(page.request, 'platform/capture', { day, reason })
     const terms = { day, reason, cutoff: evidence.cutoff, generation: evidence.generation }

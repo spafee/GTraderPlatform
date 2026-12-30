@@ -111,8 +111,7 @@ func TestRateSnapshotVersionsAndTiers(t *testing.T) {
 	admin.call("POST", "access/roles", `{"name":"定价复核","permissions":["accounts.read","rates.read","review"],"reason":"复核费率"}`, 200)
 	admin.call("POST", "access/groups", `{"name":"定价复核组","role":"定价复核","allAccounts":true,"reason":"复核费率"}`, 200)
 	admin.call("POST", "access/users", `{"username":"quotechecker","group":"定价复核组","enabled":true,"password":"`+testPassword("quotechecker")+`1","reason":"复核费率"}`, 200)
-	session := checker.call("POST", "login", `{"username":"quotechecker","password":"`+testPassword("quotechecker")+`1"}`, 200)
-	checker.cookie = session.Result().Cookies()[0]
+	checker.firstLogin("quotechecker", testPassword("quotechecker")+"1")
 	in := trialRateInput("8001002", "IF2701", "2026-12-25", "100", "买开", 1)
 	snap := func() rateSnapshot {
 		t.Helper()

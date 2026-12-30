@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
-import { login } from './login'
-import { createReleaseUser, releasePost } from './settled'
+import { login, firstLoginApi } from './login'
+import { createReleaseUser } from './settled'
 
 test('reviewers without rate visibility cannot access a schedule, including by direct link', async ({
   page,
@@ -11,7 +11,7 @@ test('reviewers without rate visibility cannot access a schedule, including by d
   const credentials = await createReleaseUser(page, 'datesonly')
   const reviewer = await browser.newPage({ baseURL })
   try {
-    await releasePost(reviewer.request, 'login', credentials)
+    await firstLoginApi(reviewer.request, credentials)
     const scheduleRequests: string[] = []
     reviewer.on('request', (request) => {
       if (request.url().includes('/api/market-schedule')) scheduleRequests.push(request.url())
@@ -77,7 +77,7 @@ test('market clocks use an independent reviewer and preserve the approved versio
   await expect(versions).not.toContainText('23:50')
   const reviewer = await browser.newPage({ baseURL })
   try {
-    await releasePost(reviewer.request, 'login', credentials)
+    await firstLoginApi(reviewer.request, credentials)
     await reviewer.goto('/#/approvals?kind=schedule&view=todo')
     await reviewer.getByRole('row').filter({ hasText: '跨夜计划' }).getByText('前往复核').click()
     await reviewer.getByRole('button', { name: '查看指定计划' }).click()

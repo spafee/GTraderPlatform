@@ -22,6 +22,27 @@ CREATE TABLE IF NOT EXISTS manager_users (
     version bigint NOT NULL DEFAULT 1
 );
 
+-- Upgrade existing operators without changing their password or group.
+-- Bootstrap accounts and single-account readers have no editable group.
+ALTER TABLE manager_users
+    DROP CONSTRAINT IF EXISTS manager_users_username_check,
+    ALTER COLUMN group_name DROP NOT NULL,
+    ADD COLUMN IF NOT EXISTS account_id text,
+    ADD COLUMN IF NOT EXISTS account_run text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS must_change boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS locked boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS failed_attempts integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS locked_until timestamptz;
+ALTER TABLE manager_users ADD CONSTRAINT manager_users_username_check CHECK (
+    username ~ '^[a-z][a-z0-9_]{2,31}$' AND username <> 'operator' AND
+    (account_id IS NOT NULL OR account_run='') AND
+    CASE WHEN username IN ('admin','viewer') THEN group_name IS NULL AND account_id IS NULL
+         ELSE (group_name IS NULL) <> (account_id IS NULL) END
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS manager_users_account ON manager_users(account_run,account_id)
+ WHERE account_id IS NOT NULL;
+
 -- Shared across offline API replicas. Never restore these rows from backups.
 CREATE TABLE IF NOT EXISTS manager_sessions(
  digest bytea PRIMARY KEY CHECK (octet_length(digest)=32),

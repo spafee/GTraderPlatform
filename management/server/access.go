@@ -16,7 +16,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"golang.org/x/crypto/bcrypt"
 )
 
 //go:embed access.sql
@@ -35,7 +34,11 @@ var accessRequires = map[string]string{
 
 func registerAccess(r *gin.RouterGroup, a *sessions) {
 	admin := r.Group("/access", requireAdmin)
+	r.POST("/password", a.changePassword)
 	admin.GET("", a.accessOverview)
+	admin.POST("/reset-password", a.manageIdentity)
+	admin.POST("/lock", a.manageIdentity)
+	admin.POST("/account-login", a.accountLogin)
 	admin.POST("/revoke", a.revoke)
 	for _, kind := range []string{"users", "roles", "groups"} {
 		save := func(c *gin.Context) { a.saveAccess(c, kind) }
@@ -49,7 +52,11 @@ func registerAccess(r *gin.RouterGroup, a *sessions) {
 const (
 	roleView  = `SELECT name,permissions,version FROM manager_roles`
 	groupView = `SELECT name,role_name AS role,all_accounts AS "allAccounts",account_groups AS groups,account_ids AS accounts,version FROM manager_user_groups`
-	userView  = `SELECT username,group_name AS "group",enabled,false AS builtin,version FROM manager_users`
+	userView  = `SELECT username,coalesce(group_name,'') AS "group",enabled,username IN ('admin','viewer') AS builtin,
+ version,must_change AS "mustChangePassword",coalesce(account_id,'') AS "accountId",account_run AS "accountRun",locked,
+ CASE WHEN locked_until>now() THEN locked_until END AS "lockedUntil",
+ CASE WHEN locked_until<=now() THEN 0 ELSE failed_attempts END AS "failedAttempts"
+ FROM manager_users`
 )
 
 type sessionInfo struct {
@@ -63,7 +70,7 @@ func (a *sessions) accessOverview(c *gin.Context) {
 	var roles, groups, users json.RawMessage
 	err := a.db.QueryRow(c.Request.Context(), `
         WITH role_list AS (`+roleView+`), group_list AS (`+groupView+`),
-        user_list AS (`+userView+` UNION ALL VALUES ('admin','',true,true,0),('viewer','',true,true,0))
+        user_list AS (`+userView+`)
         SELECT coalesce((SELECT jsonb_agg(r ORDER BY name) FROM role_list r),'[]'),
                coalesce((SELECT jsonb_agg(g ORDER BY name) FROM group_list g),'[]'),
                (SELECT jsonb_agg(u ORDER BY builtin DESC,username) FROM user_list u)`).Scan(&roles, &groups, &users)
@@ -83,7 +90,11 @@ func (a *sessions) accessOverview(c *gin.Context) {
 		internal(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"roles": roles, "groups": groups, "users": users, "permissions": accessPermissions, "sessions": list})
+	var currentRun string
+	if actor(c).DataProfile == "runtime" {
+		currentRun, _, _ = runtimeSource()
+	}
+	c.JSON(200, gin.H{"currentRun": currentRun, "roles": roles, "groups": groups, "users": users, "permissions": accessPermissions, "sessions": list})
 }
 
 func (a *sessions) revoke(c *gin.Context) {
@@ -111,20 +122,17 @@ func (a *sessions) revoke(c *gin.Context) {
 			return
 		}
 	}
-	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
-		if _, e := tx.Exec(ctx, sessionLock); e != nil {
-			return e
+	err := a.editIdentity(c, func(ctx context.Context, tx pgx.Tx) error {
+		// Bump the grant so an earlier password check cannot issue a session after revocation.
+		if _, err := tx.Exec(ctx, "UPDATE manager_users SET version=version+1 WHERE username=$1", req.Username); err != nil {
+			return err
 		}
 		if e := invalidate(ctx, tx, "users", req.Username); e != nil {
 			return e
 		}
 		return audit(ctx, tx, actor(c).Username, "强制下线", req.Username, req.Reason, nil, nil)
 	})
-	if err != nil {
-		internal(c, err)
-		return
-	}
-	c.JSON(200, gin.H{"ok": true})
+	identityResult(c, err)
 }
 
 func invalidate(ctx context.Context, tx pgx.Tx, kind, name string) error {
@@ -208,7 +216,7 @@ func (in *accessChange) validate(kind string) string {
 			return "请核对用户名、用户组和启用状态"
 		}
 		if (in.Version == 0 || in.Password != "") && !accessPasswordValid(in.Password) {
-			return "密码至少 12 个字符且不超过 72 字节，应包含字母和数字，不含空白或控制字符"
+			return passwordRule
 		}
 	}
 	return ""
@@ -218,6 +226,10 @@ var errAccessScope = errors.New("audit scope")
 var errAccessParent = errors.New("missing parent or account")
 
 func (a *sessions) saveAccess(c *gin.Context, kind string) {
+	if actor(c).DataProfile == "runtime" {
+		fail(c, 403, "运行核账仅支持单户登录管理")
+		return
+	}
 	var in accessChange
 	if !readBody(c, &in) {
 		return
@@ -233,9 +245,13 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 	var hash []byte
 	if in.Password != "" {
 		var err error
-		hash, err = bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+		if strings.Contains(in.Reason, in.Password) {
+			fail(c, 400, "请勿在原因中填写密码")
+			return
+		}
+		hash, err = a.replacement(c.Request.Context(), in.Username, in.Version, in.Password)
 		if err != nil {
-			internal(c, err)
+			identityResult(c, err)
 			return
 		}
 		in.Password = ""
@@ -244,15 +260,11 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 	if kind == "users" {
 		key = in.Username
 	}
-	ctx := c.Request.Context()
-	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+	err := a.editIdentity(c, func(ctx context.Context, tx pgx.Tx) error {
 		// Serialize infrequent authorization edits across all three tables so
 		// simultaneous role and scope changes cannot bypass their joint checks.
 		if _, err := tx.Exec(ctx, "LOCK TABLE manager_roles,manager_user_groups,manager_users IN SHARE ROW EXCLUSIVE MODE"); err != nil {
 			return err
-		}
-		if _, e := tx.Exec(ctx, sessionLock); e != nil {
-			return e
 		}
 		if e := in.save(ctx, tx, actor(c).Username, kind, key, hash); e != nil {
 			return e
@@ -261,6 +273,8 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 	})
 	var pg *pgconn.PgError
 	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		fail(c, 401, "请重新登录")
 	case errors.Is(err, errAccessScope):
 		fail(c, 400, "操作日志权限需要全部账户范围")
 	case errors.Is(err, errAccessParent) || errors.As(err, &pg) && pg.Code == "23503":
@@ -330,13 +344,16 @@ func (in *accessChange) save(ctx context.Context, tx pgx.Tx, admin, kind, key st
 		action, view, field = "管理用户", userView, "username"
 		args = []any{key, in.Group, *in.Enabled, hash}
 		if creating {
-			stmt = "INSERT INTO manager_users(username,group_name,enabled,password_hash) VALUES($1,$2,$3,$4)"
+			stmt = "INSERT INTO manager_users(username,group_name,enabled,password_hash,must_change) VALUES($1,$2,$3,$4,true)"
 		} else {
 			if hash != nil {
 				action += "并重置密码"
 			}
 			stmt = `UPDATE manager_users SET group_name=$2,enabled=$3,password_hash=coalesce($4,password_hash),
-                version=version+1 WHERE username=$1`
+                must_change=must_change OR $4::bytea IS NOT NULL,
+                failed_attempts=CASE WHEN $4::bytea IS NOT NULL THEN 0 ELSE failed_attempts END,
+                locked_until=CASE WHEN $4::bytea IS NULL THEN locked_until END,
+                version=version+1 WHERE username=$1 AND group_name IS NOT NULL`
 		}
 	}
 	snapshot := "SELECT to_jsonb(v),version FROM (" + view + ") v WHERE " + field + "=$1"
@@ -357,8 +374,10 @@ func (in *accessChange) save(ctx context.Context, tx pgx.Tx, admin, kind, key st
 			return errVersion
 		}
 	}
-	if _, err := tx.Exec(ctx, stmt, args...); err != nil {
+	if tag, err := tx.Exec(ctx, stmt, args...); err != nil {
 		return err
+	} else if tag.RowsAffected() != 1 {
+		return errVersion
 	}
 	if err := tx.QueryRow(ctx, snapshot, key).Scan(&after, &version); err != nil {
 		return err

@@ -109,8 +109,7 @@ func riskReviewer(t *testing.T, c *clientFixture, liquidate bool) clientFixture 
 	c.call("POST", "access/groups", `{"name":"风险复核组","role":"风险复核","accounts":["8001001"],"reason":"授权"}`, 200)
 	c.call("POST", "access/users", bulkBody(t, map[string]any{"username": user, "group": "风险复核组", "password": "RiskReview-Demo987", "enabled": true, "reason": "用户"}), 200)
 	checker := clientFixture{t: t, r: c.r}
-	resp := checker.call("POST", "login", bulkBody(t, map[string]any{"username": user, "password": "RiskReview-Demo987"}), 200)
-	checker.cookie = resp.Result().Cookies()[0]
+	checker.firstLogin("riskreview", "RiskReview-Demo987")
 	return checker
 }
 

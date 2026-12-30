@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { login } from './login'
+import { login, firstLoginApi } from './login'
 
 test('personal applications are excluded from own queue; a scoped reviewer opens the correct mandate and sees the outcome', async ({
   page,
@@ -66,8 +66,7 @@ test('personal applications are excluded from own queue; a scoped reviewer opens
   await expect(page.getByText('当前范围暂无可复核事项')).toBeVisible()
   const peer = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } })
   try {
-    const auth = await peer.request.post('/api/login', { headers, data: { username, password } })
-    expect(auth.ok()).toBe(true)
+    await firstLoginApi(peer.request, { username, password })
     await peer.goto('/#/approvals?view=todo')
     const todo = peer.getByRole('table', { name: '我的待办' })
     await expect(todo.locator('tbody tr')).toHaveCount(1)

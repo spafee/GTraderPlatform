@@ -18,8 +18,7 @@ func revisionSupervisor(t *testing.T, a *clientFixture) clientFixture {
 	a.call("POST", "access/groups", `{"name":"上场岗","role":"更正主管","allAccounts":true,"reason":"演练"}`, 200)
 	a.call("POST", "access/users", `{"username":"supervisor","group":"上场岗","password":"Supervisor-3456","enabled":true,"reason":"演练"}`, 200)
 	b := clientFixture{t: t, r: a.r}
-	w := b.call("POST", "login", `{"username":"supervisor","password":"Supervisor-3456"}`, 200)
-	b.cookie = w.Result().Cookies()[0]
+	b.firstLogin("supervisor", "Supervisor-3456")
 	return b
 }
 

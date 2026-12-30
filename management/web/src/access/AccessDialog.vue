@@ -3,10 +3,17 @@ import { shallowRef } from 'vue'
 import { api, ApiError, errorText } from '../api'
 import { categories, grants, roleSummary, scopeSummary, type Edit, type AccessSnapshot } from './model'
 import { useAccessDraft } from './useAccessDraft'
+import AccountPicker from '../shared/AccountPicker.vue'
 import AccountScope from './AccountScope.vue'
-const props = defineProps<{ edit: Edit; snapshot: AccessSnapshot }>()
+const props = defineProps<{ edit: Edit; snapshot: AccessSnapshot; runtime?: boolean }>()
 const emit = defineEmits<{ close: [blocked: boolean]; saved: [name: string, created: boolean] }>()
 const {
+  endpoint,
+  action,
+  reset,
+  lock,
+  accountLogin,
+  accountId,
   title,
   confirmLabel,
   toggle,
@@ -47,8 +54,8 @@ async function save() {
   busy.value = true
   error.value = ''
   try {
-    const result = await api<{ ok: boolean }>('/api/access/' + (revoke ? 'revoke' : props.edit.kind), {
-      method: revoke || create ? 'POST' : 'PUT',
+    const result = await api<{ ok: boolean }>('/api/access/' + (revoke ? 'revoke' : endpoint), {
+      method: revoke || create || reset || lock ? 'POST' : 'PUT',
       body: JSON.stringify(body()),
     })
     if (!result.ok) throw new Error('操作结果未知，请先核对记录')
@@ -89,8 +96,16 @@ async function save() {
         />
       </div>
       <p v-else class="summary">{{ name }}</p>
-      <template v-if="edit.kind === 'users' && !toggle">
-        <div class="field">
+      <template v-if="edit.kind === 'users'">
+        <div v-if="accountLogin" class="field">
+          <span>绑定交易账户</span>
+          <AccountPicker v-model="accountId" :runtime="runtime" label="选择交易账户" />
+          <p class="note">
+            <template v-if="runtime">绑定运行批次 {{ snapshot.currentRun || '不可用' }}。</template>
+            仅查询该账户的资料、交易和资金。此登录名只用于平台，不修改柜台密码。
+          </p>
+        </div>
+        <div v-else-if="!toggle && !reset && !lock" class="field">
           <label for="access-group">所属用户组</label>
           <el-select id="access-group" v-model="groupName" filterable placeholder="选择用户组">
             <el-option v-for="g in snapshot.groups" :key="g.name" :value="g.name" :label="g.name" />
@@ -101,26 +116,36 @@ async function save() {
             }}
           </div>
         </div>
-        <div class="field">
-          <label for="access-password">{{ create ? '初始密码' : '重置密码（留空不改）' }}</label>
-          <el-input
-            id="access-password"
-            type="password"
-            autocomplete="new-password"
-            v-model="password"
-            placeholder="含字母和数字，至少 12 个字符且不超过 72 字节"
-          />
-        </div>
-        <div class="field">
-          <label for="access-confirm">确认密码</label>
-          <el-input
-            id="access-confirm"
-            type="password"
-            autocomplete="new-password"
-            v-model="confirmPassword"
-            placeholder="再次输入新密码"
-          />
-        </div>
+        <template v-if="create || reset">
+          <div class="field">
+            <label for="access-password">{{ create ? '平台初始密码' : '平台临时密码' }}</label>
+            <el-input
+              id="access-password"
+              type="password"
+              autocomplete="new-password"
+              v-model="password"
+              placeholder="含字母和数字，至少 12 个字符且不超过 72 字节"
+            />
+          </div>
+          <div class="field">
+            <label for="access-confirm">确认密码</label>
+            <el-input
+              id="access-confirm"
+              type="password"
+              autocomplete="new-password"
+              v-model="confirmPassword"
+              placeholder="再次输入新密码"
+            />
+          </div>
+          <p class="note">下次登录必须修改密码。请勿填写柜台交易密码。</p>
+        </template>
+        <p v-if="lock" class="warn">
+          {{
+            action === 'lock'
+              ? '立即结束所有会话，解锁前无法登录。'
+              : '解除登录锁定并清除失败次数。已禁用用户仍需另行启用。'
+          }}
+        </p>
       </template>
       <template v-if="edit.kind === 'roles'">
         <div class="field">
@@ -189,7 +214,7 @@ async function save() {
       <el-button v-if="!review" type="primary" @click="preview">核对变更</el-button>
       <el-button
         v-else-if="!blocked"
-        :type="revoke || (toggle && !enabled) ? 'danger' : 'primary'"
+        :type="revoke || action === 'lock' || (toggle && !enabled) ? 'danger' : 'primary'"
         :loading="busy"
         @click="save"
         >{{ confirmLabel }}</el-button

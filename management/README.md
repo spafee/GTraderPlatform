@@ -110,3 +110,5 @@ go test -timeout 18m -v -race -count=1 ./...
 已有 Chrome 时可设置 MANAGER_CHROME 为该浏览器的可执行文件路径，跳过 Chromium 安装。设置 MANAGER_CAPTURE=1 可将两种视窗的截图输出至忽略目录 evidence。缺少 TEST_DATABASE_URL 时数据库测试会跳过。仅运行 Go 单元测试不能证明浏览器流程或数据库集成通过。
 
 测试覆盖 10,001 户的分页与合计、导出边界、并发版本冲突、审计失败回滚、市场日历隔离、只读权限、各导航页面在 1440×960 和 390×844 视窗的布局。百万行历史聚合、25,000 行 Excel 和独立进程用例需按[容量检查](docs/DEPLOYMENT.md#容量检查)另行执行。本地结果仅说明功能，托管验证见[独立工作流](../.github/workflows/manager.yml)。
+
+[交易运行专用环境与登录管理](docs/RUNTIME.md)

@@ -90,7 +90,7 @@ func rollFixture(t *testing.T) (*pgxpool.Pool, clientFixture, clientFixture, rol
 	c.signIn("admin")
 	seedRelease(t, &c, tradeDay)
 	reviewer := clientFixture{t: t, r: c.r}
-	reviewer.cookie = reviewer.call("POST", "login", `{"username":"releasecheck","password":"Release-Test1234"}`, 200).Result().Cookies()[0]
+	reviewer.signInWith("releasecheck", "Release-Test1234-changed")
 	s := rollGet(t, &c, "SIMX")
 	if s.Blocked != "" || !s.Basis.Verified || s.Basis.SettlementDay != tradeDay || s.Basis.Closing == nil {
 		t.Fatalf("unexpected release %+v", s)

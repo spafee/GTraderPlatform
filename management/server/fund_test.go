@@ -357,7 +357,7 @@ func TestFundPermissionOnBothLegs(t *testing.T) {
 		t.Fatal("peer filter missed")
 	}
 	s.call("PUT", "access/groups", `{"name":"独立复核","role":"资金复核","allAccounts":false,"accounts":["8001001"],"version":1,"reason":"收窄范围"}`, 200)
-	signInOperator(r, accessPassword)
+	r.signInWith("operator01", accessPassword+"-changed")
 	if !strings.Contains(r.call("GET", path, "", 200).Body.String(), `"total":0`) {
 		t.Fatal("transfer peer leaked")
 	}
@@ -365,14 +365,14 @@ func TestFundPermissionOnBothLegs(t *testing.T) {
 	fundReview(r, q.ID, "reject", 404)
 	r.call("GET", "funds/balances?account=8001002", "", 404)
 	s.call("PUT", "access/roles", `{"name":"资金复核","permissions":["accounts.read","funds.read","funds.write"],"version":1,"reason":"换岗"}`, 200)
-	signInOperator(r, accessPassword)
+	r.signInWith("operator01", accessPassword+"-changed")
 	in.ClientID = "scoped-test2"
 	r.call("POST", "funds/preview", fundJSON(r, in), 404)
 	in.Peer = ""
 	in.Kind = "adjust"
 	in.Amount = "-10"
 	q = fundSend(r, fundPreview(r, in, "10.00"))
-	s.call("PUT", "access/users", `{"username":"operator01","enabled":false,"group":"独立复核","version":1,"reason":"停用"}`, 200)
+	s.call("PUT", "access/users", `{"username":"operator01","enabled":false,"group":"独立复核","version":2,"reason":"停用"}`, 200)
 	fundReview(s, q.ID, "approve", 409)
 	fundReview(s, q.ID, "reject", 200)
 }

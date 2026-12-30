@@ -15,8 +15,7 @@ func releaseChecker(t *testing.T, s *clientFixture) clientFixture {
 	s.call("POST", "access/groups", `{"name":"结算复核组","allAccounts":true,"role":"独立结算复核","reason":"结算演练"}`, 200)
 	s.call("POST", "access/users", `{"username":"releasecheck","enabled":true,"password":"Release-Test1234","group":"结算复核组","reason":"独立复核"}`, 200)
 	checker := clientFixture{t: t, r: s.r}
-	w := checker.call("POST", "login", `{"username":"releasecheck","password":"Release-Test1234"}`, 200)
-	checker.cookie = w.Result().Cookies()[0]
+	checker.firstLogin("releasecheck", "Release-Test1234")
 	return checker
 }
 func prepareRelease(t *testing.T, s *clientFixture, day string) releaseCommand {

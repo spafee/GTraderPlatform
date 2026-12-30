@@ -39,6 +39,8 @@ func profile() (string, error) {
 	switch os.Getenv("MANAGER_DATA_PROFILE") {
 	case "", "empty":
 		return "empty", nil
+	case "runtime":
+		return "runtime", nil
 	case "demo":
 		return "demo", nil
 	default:
@@ -46,7 +48,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -72,7 +74,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 		}
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS manager_installation(
  singleton boolean PRIMARY KEY CHECK(singleton),
- profile text NOT NULL CHECK(profile IN ('empty','demo')),version integer NOT NULL)`); err != nil {
+ profile text NOT NULL CHECK(profile IN ('empty','demo','runtime')),version integer NOT NULL)`); err != nil {
 			return err
 		}
 		var existing string
@@ -173,6 +175,10 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	secured.POST("/logout", auth.logout)
 	registerAccess(secured, auth)
 	a := accounts{db}
+	if mode, _ := profile(); mode == "runtime" {
+		registerRun(secured, a)
+		return r
+	}
 	registerAccountAdmin(secured, a)
 	registerRates(secured, db)
 	registerMandates(secured, a)
@@ -218,6 +224,12 @@ func run() error {
 	if dataProfile == "empty" && mode != "migrate" {
 		return errors.New("empty profile supports schema migration only until independent account and market sources are configured")
 	}
+	if dataProfile == "runtime" && mode != "migrate" {
+		_, _, configured := runtimeSource()
+		if !configured || (mode != "api" && mode != "worker" && mode != "inspect") {
+			return errors.New("runtime requires a named observation source and separate api, worker or inspect process")
+		}
+	}
 	serve := mode == "" || mode == "api"
 	lifecycle, shutdown := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer shutdown()
@@ -249,6 +261,12 @@ func run() error {
 		if err = verifyProfile(ctx, db, dataProfile); err != nil {
 			return fmt.Errorf("check MANAGER_DATA_PROFILE and run migration: %w", err)
 		}
+	}
+	if dataProfile == "runtime" && mode == "worker" {
+		stop := workers(lifecycle, db, scheduledJob{"runtime", 5 * time.Second, 4 * time.Second, sampleRuntime}, scheduledJob{"events", 5 * time.Second, 4 * time.Second, projectEvents})
+		defer stop()
+		<-lifecycle.Done()
+		return nil
 	}
 	if mode == "snapshot" || mode == "rehearse" {
 		return archiveMode(lifecycle, db, mode)

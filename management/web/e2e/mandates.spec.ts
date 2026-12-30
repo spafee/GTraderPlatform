@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { login } from './login'
+import { login, firstLogin } from './login'
 
 test('权限模板申请、独立复核、按日试算和手机端受限提示', async ({ page, browser }) => {
   await login(page, 'admin')
@@ -45,9 +45,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   const peer = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {
     await peer.goto('/')
-    await peer.locator('[name="username"]').fill(username)
-    await peer.locator('[name="password"]').fill(password)
-    await peer.getByRole('button', { name: '登录', exact: true }).click()
+    await firstLogin(peer, username, password)
     await expect(peer.getByRole('heading', { name: '系统总览', level: 1 })).toBeVisible()
     await peer.goto('/#/mandates?account=8001001')
     await expect(peer.getByRole('button', { name: '申请交易权限' })).toHaveCount(0)

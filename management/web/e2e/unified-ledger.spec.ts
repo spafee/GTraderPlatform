@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { fresh } from '../src/rates/model'
-import { login } from './login'
+import { login, firstLoginApi } from './login'
 import { createReleaseUser, releasePost } from './settled'
 
 test('switching pricing modes clears incompatible tier and multiplier inputs', async ({ page }) => {
@@ -53,7 +53,7 @@ test('the plan uses exactly the reviewed two-day tariff preview, separate from a
   })
   const reviewer = await browser.newPage({ baseURL })
   try {
-    await releasePost(reviewer.request, 'login', credentials)
+    await firstLoginApi(reviewer.request, credentials)
     await releasePost(reviewer.request, 'rates/' + id + '/review', { decision: 'approved', reason })
     await page.goto('/#/rates?account=8001002')
     const dialog = page.getByRole('dialog')
