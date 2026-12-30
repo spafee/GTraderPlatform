@@ -91,7 +91,7 @@ def business_metrics(data):
         else:
             totals.update(row)
     expected = dict(accounts=4, strategies_per_account=2, contracts=4, routes=32,
-                    orders_per_route=6250, orders=200000, slots=500000, generations=4,
+                    orders_per_route=6250, orders=200000, slots=500000, generations=4, depth=32,
                     rate=4000, closed_day=20241128, next_day=20241129,
                     verified_external_facts=400000, verified_settlement_lines=200000,
                     verified_accounts=4, verified_positions=16, verified_orders=200000,
@@ -102,6 +102,7 @@ def business_metrics(data):
             raise ValueError("missing or incorrect " + key)
     day = 86400 * 10**9
     if not (day <= totals["arrival_ns"] <= totals["accepted_ns"] < day + 1000250000
+            and totals["drain_ns"] == totals["accepted_ns"] - totals["arrival_ns"]
             and totals["elapsed_ns"] >= totals["accepted_ns"] and totals["peak_accepted"] >= 4000
             and totals["replica_rows"] == totals["verified_rows"] == totals["history_rows"] + 27
             and totals["history_rows"] == 600001 and totals["replica_bytes"] > 0
@@ -122,6 +123,10 @@ def business_metrics(data):
         if (row["n"] != 200000 or not 0 <= row["p50_ns"] <= row["p99_ns"] <= row["p999_ns"] <= row["max_ns"]
                 or row["p99_ns"] > {"BC": 10000, "AC": 50000, "AD": 100000}.get(name, row["max_ns"])):
             raise ValueError("timing mismatch " + name)
+    # Both are computed from the same arrival-to-acceptance samples.
+    for key in ("p50_ns", "p99_ns", "max_ns", "over_1ms"):
+        if totals[key] != stages["AD"][key]:
+            raise ValueError("AD disagrees with total " + key)
     return dict(totals=totals, stages=stages, bindings=routes, threads=threads)
 
 
@@ -316,6 +321,23 @@ def run(binary, config, summary, mixed32=False):
                 report[workload] = business_metrics(data) if business else mixed_metrics(data)
                 if duration < 86400:
                     raise ValueError("supervisor observed less than 24 hours")
+                if business:
+                    totals = report[workload]["totals"]
+                    # Archiving and reopening follow the timed workload. Both
+                    # measurements are truncated to whole milliseconds.
+                    tail_ms = totals["seal_ms"] + totals["replay_and_reseal_ms"]
+                    if totals["elapsed_ns"] + tail_ms * 10**6 > duration * 10**9:
+                        raise ValueError("business phases exceed observed process lifetime")
+                    requested = int(os.environ.get("GTRADER_SOAK_OWNER_LEAD_MS", "1"))
+                    # Archived default runs predate the explicit lead metric.
+                    if not 1 <= requested <= 50 or totals.get("owner_lead_ms", 1) != requested:
+                        raise ValueError("business owner wake-up mismatch")
+                    if requested > 1 and not (
+                            totals["placement"] == totals["dedicated_feed"] == 1
+                            and totals["owner_cpu"] != totals["publisher_cpu"]
+                            and min(totals["owner_cpu"], totals["publisher_cpu"]) >= 0
+                            and 1 <= totals["worker_cpus"] <= totals["allowed_cpus"] - 2):
+                        raise ValueError("business owner placement mismatch")
                 if mixed32:
                     # Each measured phase completes before the next begins.
                     phases = ("setup_ns", "workload_ns", "cold_ns", "catchup_ns", "reopen_ns")

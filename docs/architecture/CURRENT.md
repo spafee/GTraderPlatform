@@ -88,6 +88,8 @@ flowchart LR
 
 ## 交易负载与交接
 
+[三台 Linux 主机业务长测](../verification/linux-soak-1230/README.md)按启动批次和程序版本分别核实。可选的低频轮询窗口只用于 24 小时离线业务组，保留原始唤醒、到达和验收指标。
+
 [混合交易日验证](MIXED-DAY-VALIDATION.md)覆盖单会话成交与撤单、70 万条事实盘后异步补写、子进程重开、失权复联及镜像资源限制。日量缩时回归、全天实测、Linux 限额与独立故障域证据分别记录。
 
 - macOS、Ubuntu 分别跑 Debug 和 Release 功能验证。性能验收只看 GitHub 托管 Ubuntu Release。对应提交的强制性能检查通过即达标，无需等待 macOS、.4 或 .5。详见 [ADR 0039](ADR-0039-MEMORY-CONVERGENCE.md#验收)。

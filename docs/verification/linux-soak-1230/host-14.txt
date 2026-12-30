@@ -1,0 +1,56 @@
+accounts=4 strategies_per_account=2 contracts=4 routes=32 orders_per_route=6250
+owner_minor=296607 owner_major=0 owner_preemptions=98 owner_voluntary=191999
+minor=359896 major=0 involuntary=5303 maxrss=2521280
+stage=scheduled-A n=200000 p50_ns=36884 p99_ns=63184 p999_ns=82190 max_ns=658131 over_1ms=0
+stage=AB n=200000 p50_ns=2591 p99_ns=15980 p999_ns=35445 max_ns=4708016 over_1ms=25
+stage=BC n=200000 p50_ns=10942 p99_ns=34932 p999_ns=56656 max_ns=79492 over_1ms=0
+stage=AC n=200000 p50_ns=13603 p99_ns=44421 p999_ns=62310 max_ns=4720920 over_1ms=25
+stage=CD n=200000 p50_ns=3939 p99_ns=45291 p999_ns=56951 max_ns=1047542 over_1ms=1
+stage=AD n=200000 p50_ns=17706 p99_ns=61019 p999_ns=90043 max_ns=4822704 over_1ms=26
+stage=scheduled-D n=200000 p50_ns=57048 p99_ns=101214 p999_ns=128334 max_ns=4823170 over_1ms=26
+stage=D-report n=200000 p50_ns=13949768887 p99_ns=13949838037 p999_ns=13949904600 max_ns=13961797503 over_1ms=199999
+business_core_over_10us_by_phase_50us=9623/9643,9064/9077,10387/10418,9800/11811,9630/9664,9557/9580,9510/9538,9491/9519,9743/11744,9657/9686,9503/9521,9547/9570,9467/9488,9728/11737,9609/9626,9577/9598,9379/9401,9443/9478,9546/11634,9164/9267
+bc_quote_only=54300 bc_submit_only=157 bc_both=91 bc_combined=136877 bc_worst_index=140975 bc_worst_quote_ns=23392 bc_worst_submit_ns=56100
+route=0 account=10 strategy=0 contract=99 n=6250 BC_ns=37747 AC_ns=44049 AD_ns=68113
+route=1 account=11 strategy=0 contract=99 n=6250 BC_ns=32711 AC_ns=41172 AD_ns=59448
+route=2 account=12 strategy=0 contract=99 n=6250 BC_ns=39149 AC_ns=43676 AD_ns=64620
+route=3 account=13 strategy=0 contract=99 n=6250 BC_ns=33153 AC_ns=39415 AD_ns=59732
+route=4 account=10 strategy=0 contract=100 n=6250 BC_ns=30797 AC_ns=37397 AD_ns=59453
+route=5 account=11 strategy=0 contract=100 n=6250 BC_ns=31992 AC_ns=45413 AD_ns=63955
+route=6 account=12 strategy=0 contract=100 n=6250 BC_ns=33733 AC_ns=39706 AD_ns=59423
+route=7 account=13 strategy=0 contract=100 n=6250 BC_ns=36488 AC_ns=44967 AD_ns=64359
+route=8 account=10 strategy=0 contract=101 n=6250 BC_ns=33485 AC_ns=39353 AD_ns=59399
+route=9 account=11 strategy=0 contract=101 n=6250 BC_ns=41379 AC_ns=47036 AD_ns=63386
+route=10 account=12 strategy=0 contract=101 n=6250 BC_ns=33692 AC_ns=37855 AD_ns=59119
+route=11 account=13 strategy=0 contract=101 n=6250 BC_ns=36887 AC_ns=45272 AD_ns=64288
+route=12 account=10 strategy=0 contract=102 n=6250 BC_ns=34230 AC_ns=40797 AD_ns=58519
+route=13 account=11 strategy=0 contract=102 n=6250 BC_ns=33983 AC_ns=43536 AD_ns=59267
+route=14 account=12 strategy=0 contract=102 n=6250 BC_ns=35624 AC_ns=46015 AD_ns=64392
+route=15 account=13 strategy=0 contract=102 n=6250 BC_ns=34998 AC_ns=39356 AD_ns=59597
+route=16 account=10 strategy=1 contract=99 n=6250 BC_ns=38552 AC_ns=46682 AD_ns=64494
+route=17 account=11 strategy=1 contract=99 n=6250 BC_ns=34061 AC_ns=38726 AD_ns=59606
+route=18 account=12 strategy=1 contract=99 n=6250 BC_ns=38308 AC_ns=45363 AD_ns=64827
+route=19 account=13 strategy=1 contract=99 n=6250 BC_ns=29946 AC_ns=35496 AD_ns=58959
+route=20 account=10 strategy=1 contract=100 n=6250 BC_ns=33158 AC_ns=42295 AD_ns=59287
+route=21 account=11 strategy=1 contract=100 n=6250 BC_ns=34240 AC_ns=42391 AD_ns=64084
+route=22 account=12 strategy=1 contract=100 n=6250 BC_ns=36446 AC_ns=44490 AD_ns=60376
+route=23 account=13 strategy=1 contract=100 n=6250 BC_ns=35736 AC_ns=41269 AD_ns=64907
+route=24 account=10 strategy=1 contract=101 n=6250 BC_ns=33420 AC_ns=41739 AD_ns=59450
+route=25 account=11 strategy=1 contract=101 n=6250 BC_ns=34350 AC_ns=40948 AD_ns=64061
+route=26 account=12 strategy=1 contract=101 n=6250 BC_ns=30198 AC_ns=43353 AD_ns=59386
+route=27 account=13 strategy=1 contract=101 n=6250 BC_ns=37816 AC_ns=43172 AD_ns=64218
+route=28 account=10 strategy=1 contract=102 n=6250 BC_ns=32605 AC_ns=38641 AD_ns=59504
+route=29 account=11 strategy=1 contract=102 n=6250 BC_ns=34886 AC_ns=42633 AD_ns=59915
+route=30 account=12 strategy=1 contract=102 n=6250 BC_ns=37730 AC_ns=52307 AD_ns=64990
+route=31 account=13 strategy=1 contract=102 n=6250 BC_ns=30454 AC_ns=43184 AD_ns=59459
+orders=200000 slots=500000 depth=32 generations=4 rate=4000 arrival_ns=86400000037276 accepted_ns=86400000055171 peak_arrivals=4001 peak_inputs=4017 peak_accepted=4017 peak_queue=17 p50_ns=17706 p99_ns=61019 max_ns=4822704 over_1ms=26 drain_ns=17895
+elapsed_ns=86400237409041 closed_day=20241128 next_day=20241129
+replica_rows=600028 replica_bytes=582027160
+reclaimed_payload_bytes=326578704
+history_rows=600001 row_budget=4500033 unused_reservation_bytes_released=2995176192 retained_history_bound=135085584 planned_bytes=6281364896 ceiling_bytes=67172208640
+verified_external_facts=400000
+verified_rows=600028 seal_ms=2814 replay_and_reseal_ms=11638
+replay_source_history_bound=135085584
+verified_settlement_lines=200000
+verified_accounts=4 verified_positions=16 verified_orders=200000 verified_receipts=32
+functional=passed performance=missed enforce_performance=1
