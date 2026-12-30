@@ -101,8 +101,11 @@ bool TapTraderPreferencesV1::access(std::optional<Mode> requested) {
   Record record{};
   if (!read_record(dir.fd,name,record) || (!record.revision && revision_.value_or(0)))
     return fail("偏好记录缺失、损坏、身份不符或权限异常");
+  if (revision_ && (record.revision<*revision_ ||
+                    (record.revision==*revision_ && record.mode!=choice_->mode())))
+    return fail("偏好版本倒退或同版本内容冲突，请核对偏好记录");
   if (requested) {
-    if (*revision_!=record.revision || choice_->mode()!=record.mode)
+    if (*revision_!=record.revision)
       return fail("其他终端已修改偏好，请重新加载");
     if (record.revision==UINT64_MAX) return fail("偏好版本号已用尽");
     record={record.revision+1,*requested};

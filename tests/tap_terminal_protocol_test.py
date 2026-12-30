@@ -119,6 +119,8 @@ def verify(program, root):
         a.submit(a.preview("T", "N", "T"), "T")
         stale = a.preview("N", "N", "N")
 
+    record, = (root / "modes").glob("*.mode")
+    old = record.read_bytes()
     with service(program, root, 1) as a, service(program, root, 1) as b:
         a.submit(stale)
         a.save(2)
@@ -136,8 +138,19 @@ def verify(program, root):
         b.preview("C", "C", None)
 
     # A corrupt record must not create new default-mode trading authority.
-    record, = (root / "modes").glob("*.mode")
     saved = record.read_bytes()
+    with service(program, root, 2) as a:
+        for conflict in (old, saved.replace(b"open-close", b"net")):
+            token = a.preview("T", "T", "T")
+            record.write_bytes(conflict)
+            a.request("reload", False)
+            a.submit(token)
+            a.preview("C", "N", None)
+            a.request("save", False, mode=0)
+            check(record.read_bytes() == conflict, "conflicting record overwritten")
+            record.write_bytes(saved)
+            check(a.request("reload")["mode"] == 2, "did not recover confirmed revision")
+
     record.write_bytes(b"broken\n")
     with service(program, root, None) as a:
         a.preview("C", "auto", None)
