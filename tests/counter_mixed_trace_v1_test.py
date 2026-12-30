@@ -4,7 +4,27 @@ import subprocess
 import sys
 
 
+def archive_io(output, joint):
+    def record(prefix):
+        line, = (s for s in output.splitlines() if s.startswith(prefix))
+        return dict(field.split("=", 1) for field in line.split())
+
+    stats = {k: int(v) for k, v in record("native_batches=").items()}
+    rows = record("native_verified=")
+    assert stats["synced_rows"] == int(rows["native_verified"])
+    assert stats["write_bytes"] == int(record("retained_native_bytes=")["retained_native_bytes"])
+    assert stats["write_calls"] >= stats["native_batches"] == stats["sync_calls"] > 0
+    assert 1 <= stats["batch_max_rows"] <= 512
+    assert stats["native_batches"] <= stats["synced_rows"] <= stats["native_batches"] * stats["batch_max_rows"]
+    assert (stats["injected_ns"] > 0) == joint
+    for stage in ("write", "sync"):
+        assert 0 <= stats[stage + "_max_ns"] <= stats[stage + "_total_ns"]
+        assert 1 <= stats[stage + "_max_end"] <= stats["synced_rows"]
+    assert 0 <= int(rows["native_peak_queued"]) <= int(rows["native_peak_gap"])
+
+
 def check(output, traced, full=False, burst=False):
+    archive_io(output, burst or "joint_recovery_orders=" in output)
     rows = [dict(field.split("=", 1) for field in line.split())
             for line in output.splitlines() if line.startswith("fix_mixed_")]
     summary, = [r for r in rows if "fix_mixed_samples" in r]
