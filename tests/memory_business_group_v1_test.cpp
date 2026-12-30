@@ -554,6 +554,22 @@ void scenario(const Path& dir) {
     assert(full_speed);
     full_speed->advance(UINT64_MAX);
     assert(full_speed->reconcile(closing).complete);
+    const auto currency=accounts[0].terms.currency;
+    ++accounts[0].cash.available;
+    for (auto& account:accounts) {
+      const auto saved=account.terms.currency;
+      for (const auto precision:{false,true}) {
+        if (precision) ++account.terms.currency.minor_units;
+        else account.terms.currency.code=currency.code=="EUR" ? "USD" : "EUR";
+        assert(account.terms.currency.valid());
+        const auto bad=replay->reconcile(closing);
+        assert(!bad.complete && bad.first.field=="funds.currency" &&
+               bad.first.account==account.terms.account &&
+               bad.first.evidence.empty() && bad.first.replay.empty());
+        account.terms.currency=saved;
+      }
+    }
+    --accounts[0].cash.available;
     positions[1].lots=-5;
     ++orders[1].balance.reserved;
     for (const auto* image:{replay.get(),full_speed.get()}) {

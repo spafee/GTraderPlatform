@@ -412,6 +412,19 @@ Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const tr
     if (!index || accounts[*index] || terms.group!=origin.cut.scope || !terms.currency.valid())
       return fail("funds.identity");
     accounts[*index]=&account;
+  }
+  // Reject an ambiguous account or a wrong currency anywhere in the cut
+  // before comparing amounts, even on an earlier account.
+  for (const auto& route:owner.history_->config.partitions) {
+    const auto id=route.scope.account_id;
+    const auto index=owner.accounts_.find({id});
+    if (!index || !accounts[*index]) return fail("funds.identity");
+    if (route.reference.currency!=accounts[*index]->terms.currency) return fail("funds.currency",id);
+  }
+  for (const auto& account:proof.accounts) {
+    const auto& terms=account.terms;
+    const auto index=owner.accounts_.find({terms.account});
+    if (!index) return fail("funds.identity");
     const auto cash=projected_cash(terms,origin.cut.attempted,d.filled[*index],owner.reserved_[*index]);
     if (!cash) return fail("funds.unavailable",terms.account);
     if (*cash!=account.cash) {
@@ -429,8 +442,7 @@ Group::CounterComparison Replay::reconcile(const Reconciliation& proof) const tr
   for (const auto& route:owner.history_->config.partitions) {
     const auto id=route.scope.account_id;
     const auto index=owner.accounts_.find({id});
-    if (!index || !accounts[*index] || route.reference.currency!=accounts[*index]->terms.currency ||
-        owner.reserved_[*index]>route.limit) return fail("risk.scope",id);
+    if (!index || !accounts[*index] || owner.reserved_[*index]>route.limit) return fail("risk.scope",id);
     const auto available=route.limit-owner.reserved_[*index];
     if (accounts[*index]->available_lots!=available)
       return unequal("risk.available_lots",accounts[*index]->available_lots,available,id);

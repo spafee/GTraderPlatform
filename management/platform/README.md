@@ -36,7 +36,7 @@ ctest --test-dir build-reader -R '^manager_' --output-on-failure --no-tests=erro
 | 字段 | 依据与缺失规则 |
 | --- | --- |
 | term、tenant、partition、generation、revision、day、cut | 段号、独立凭据与原件共同确认的业务范围、交易日和原件截止。缺少原件、版本冲突、回演不完整时直接拒绝，不能为该段构造可信坐标 |
-| field、evidence、replay | 字段名及两侧十进制字符串，分别为独立凭据值和回演值。无法对应单一数值时省略两侧值 |
+| field、evidence、replay | 字段名及两侧十进制字符串，分别为独立凭据值和回演值。先校验所有账户、币种和精度。币种冲突或无法对应单一数值时省略两侧值 |
 | account、venue、instrument、order、ordinal | 只带可归属的标识。跨市场的账户只列账户，段级回执只列截止。ordinal 仅标记确有对应的原始事件，汇总差异不填 |
 | settlement.unknown、settlement.conflict | 查询原意图未决或冲突。保留冻结，不提交新意图。失败退出时丢弃已输出的全部业务明细 |
 
