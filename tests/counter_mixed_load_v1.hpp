@@ -648,7 +648,8 @@ struct MixedLoad {
     } archive;
     auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",
                                                      archive.io(),inflight_rows);
-    U peak_native_gap=0,peak_queued=0,slow_cut=0,after_drain=0;
+    gtrader::test::CounterArchiveIoV1::QueuePeak queue_peak;
+    U peak_native_gap=0,slow_cut=0,after_drain=0;
     std::shared_ptr<api::ICounterEvidenceV1> sink=log;
     std::shared_ptr<JointEvidence> joint_log;
     if (joint) {
@@ -795,7 +796,7 @@ struct MixedLoad {
                  <<" native_admit="<<log->can_checkpoint(1)<<" native_limit="<<journal_capacity-inflight_rows;
         gtrader::test::describe_counter_failure_v1(std::cerr,*log);
         std::cerr<<" native_write_age_ns="<<writing<<" native_sync_age_ns="<<syncing
-                 <<" native_peak_queued="<<peak_queued<<" native_peak_gap="<<peak_native_gap;
+                 <<" native_peak_queued="<<queue_peak.queued<<" native_peak_gap="<<peak_native_gap;
         if (snapshot)
           std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
                    <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
@@ -831,8 +832,9 @@ struct MixedLoad {
           const auto observation=log->monitor();
           require(observation && !observation->fault,"owner archive exposure");
           peak_native_gap=std::max(peak_native_gap,observation->outstanding());
-          if (const auto& q=observation->exposure.queued)
-            peak_queued=std::max(peak_queued,q->last-q->first+1);
+          const auto& q=observation->exposure.queued;
+          queue_peak.observe(index,q ? q->last-q->first+1 : 0,
+                             observation->cut.attempted,observation->exposure.confirmed);
           if (joint) {
             // Stall during actual trading, never while writing the initial bindings.
             if (index==128) archive.armed=true;
@@ -1034,7 +1036,7 @@ struct MixedLoad {
     std::cout<<"native_verified="<<raw.seal->cut.attempted<<" checkpoint_at="<<checkpoint_at
              <<" checkpoint_bytes="<<image->checkpoint.length<<" checkpoint_ns="<<resume-started
              <<" resume_ns="<<resumed-resume<<" native_peak_gap="<<peak_native_gap
-             <<" native_peak_queued="<<peak_queued
+             <<" native_peak_queued="<<queue_peak.queued
              <<" native_replay=matched"<<std::endl;
     if (joint && !full) std::cout<<"joint_fixture_deferrals="<<fixture_deferrals<<'\n';
     std::cout<<"mixed_peak_switch_ns="<<peak_switch<<" mixed_peak_service_ns="<<peak_wait
@@ -1048,6 +1050,7 @@ struct MixedLoad {
     // Freeze the ordinary workload report before exercising a separate
     // post-recovery permit. No follow-on traffic enters latency statistics.
     const bool passed=!full || feed.validate(enforce,scene,true);
+    native_timeline(samples,archive,queue_peak);
     for (U k=0;k<route_count;++k)
       if (routes[k].binding.vendor==api::Vendor::Fix)
         mixed_tail(samples,k,scene.count(),warm,probes);

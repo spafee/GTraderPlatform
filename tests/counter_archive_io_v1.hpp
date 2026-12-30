@@ -22,6 +22,9 @@ struct CounterArchiveIoV1 {
   struct Timing {
     std::atomic<U> since{};
     U calls{},total{},batch{},peak{},end{};
+    U batch_start{},start_ns{},end_ns{};
+    void next() noexcept { batch=batch_start=0; }
+    bool overlaps(U b,U c) const noexcept { return std::max(b,start_ns)<std::min(c,end_ns); }
     bool active() const noexcept { return since.load(std::memory_order_relaxed)!=0; }
     U age() const noexcept {
       const auto start=since.load(std::memory_order_relaxed);
@@ -32,16 +35,27 @@ struct CounterArchiveIoV1 {
       since.store(start,std::memory_order_relaxed);
       const auto result=call();
       const auto saved=errno;
-      const auto elapsed=now()-start;
+      const auto finish=now(),elapsed=finish-start;
       since.store(0,std::memory_order_relaxed);
       ++calls;
       total+=elapsed;
+      if (!batch_start) batch_start=start;
       batch+=elapsed;
-      if (!end || batch>peak) { peak=batch;end=last; }
+      if (!end || batch>peak || end==last) {
+        peak=batch;end=last;start_ns=batch_start;end_ns=finish;
+      }
       errno=saved; // Preserve EINTR and the runtime's exact-write policy.
       return result;
     }
   } write,sync;
+  // Owner-only. Observe before B, using the existing periodic journal cut.
+  struct QueuePeak {
+    U index{},queued{},cut{},confirmed{},covered{},through{};
+    void observe(U i,U n,U attempted,U durable) noexcept {
+      if (n>queued) *this={i,n,attempted,durable};
+      else if (queued && !covered && durable>=cut) { covered=i;through=durable; }
+    }
+  };
   std::atomic<bool> armed{},blocking{};
   U stalls{},injected_ns{},batches{},batch_max_rows{},write_bytes{},synced_rows{};
   explicit CounterArchiveIoV1(Io sink={}):sink_(sink) {}
@@ -65,7 +79,7 @@ private:
       ++x.batches;
       x.pending_=n/stride;
       x.batch_max_rows=std::max(x.batch_max_rows,x.pending_);
-      x.write.batch=0;
+      x.write.next();
     }
     const auto rc=x.write.measure(x.synced_rows+x.pending_,[&] {
       return x.sink_.write ? x.sink_.write(x.sink_.context,fd,bytes,n) : ::write(fd,bytes,n);
@@ -83,7 +97,7 @@ private:
       x.injected_ns=now()-start;
       ++x.stalls;
     }
-    x.sync.batch=0;
+    x.sync.next();
     const auto rc=x.sync.measure(x.synced_rows+x.pending_,[&] {
       return x.sink_.sync ? x.sink_.sync(x.sink_.context,fd) : ::fsync(fd);
     });
