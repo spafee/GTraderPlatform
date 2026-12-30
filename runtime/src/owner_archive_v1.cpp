@@ -86,15 +86,27 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
 ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
     std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
     ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker,ArchiveBatchV1 limit) {
+  return write_archive_v1(path,m,width,next,io,diagnostic,worker,limit,0);
+}
+ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
+    std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker,ArchiveBatchV1 limit,U snapshot_rows) {
   if (HotPathIoScopeV1::active()) return {Status::Forbidden};
   if (limit!=ArchiveBatchV1::Standard && limit!=ArchiveBatchV1::Burst &&
       limit!=ArchiveBatchV1::Snapshot) return {};
   if (!width || width>max_words || !m.valid() || path.empty() ||
       path.native().find('\0')!=std::string::npos) return {};
+  std::vector<Byte> batch;
+  // Large fixed prefixes otherwise repeatedly relocate already encoded rows
+  // on every independent cold copy. Bound scratch to one batch, even if the
+  // prefix spans many batches. No reservation on an open-ended live writer.
+  if (limit==ArchiveBatchV1::Snapshot && snapshot_rows) {
+    const auto rows=std::min<U>(snapshot_rows,static_cast<unsigned>(limit));
+    batch.reserve(rows*(fixed+8*width));
+  }
   File file{::open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)};
   if (file.fd<0) return {Status::Unavailable};
   ArchiveRowV1 row;
-  std::vector<Byte> batch;
   JournalCrc32V1 crc;
   U count=0,bytes=0,last=0;
   ReplayCutV1 cut{};

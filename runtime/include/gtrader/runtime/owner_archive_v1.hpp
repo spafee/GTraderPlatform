@@ -100,6 +100,11 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*);
 ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*,ArchiveBatchV1);
+// A cold snapshot's known row count sizes scratch only. The actual producer
+// and final cut still determine every byte, commit boundary and confirmation.
+ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
+    std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*,
+    ArchiveBatchV1,std::uint64_t snapshot_rows);
 bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
 bool read_archive_range_v1(const std::filesystem::path&,const ReplaySealV1&,
@@ -280,7 +285,8 @@ template<class Input,class Observation,class Codec>
           }
           diagnostic.first={r.ordinal,"payload"};
           return Poll::Invalid;
-        },io,diagnostic,progress,batch);
+        },io,diagnostic,progress,batch,
+        batch==ArchiveBatchV1::Snapshot ? recorder.cut().attempted : 0);
     // After quiescence, validate the complete cold stream, including
     // duplicate identities and source slots, before releasing any seal.
     ArchiveDiagnosticV1 cold;

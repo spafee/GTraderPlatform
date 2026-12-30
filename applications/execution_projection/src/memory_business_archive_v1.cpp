@@ -196,7 +196,7 @@ std::optional<runtime::ReplaySealV1> ContinuousTradingV1::Source::archive_image(
         render_row(out,config.group,row,i,pin);
         ++i;
         return Poll::Row;
-      },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Snapshot).seal;
+      },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Snapshot,pins.size()+rows.size()).seal;
 } catch (...) { return {}; }
 
 void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem::path& path,
@@ -247,7 +247,7 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
             }
             render(out,cursor++);
             return Poll::Row;
-          },io,sink.diagnostic,&worker,limit);
+          },io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0);
       if (!result.seal) { sink.result=result; return false; }
       compact();
       Record expected;
