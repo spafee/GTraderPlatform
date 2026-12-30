@@ -49,7 +49,7 @@ func parseTradeFilter(p principal, kind string, q url.Values) (tradeFilter, bool
 			return f, false
 		}
 	}
-	if f.source != "simulation" && f.source != "platform" || !opsDate(f.day) ||
+	if p.DataProfile == "runtime" && f.source != "platform" || f.source != "simulation" && f.source != "platform" || !opsDate(f.day) ||
 		q.Has("account") && !idPattern.MatchString(q.Get("account")) ||
 		q.Has("group") && !validGroup(q.Get("group")) ||
 		q.Has("status") && !slices.Contains(strings.Fields(tradeStatusChoices[kind]), q.Get("status")) ||

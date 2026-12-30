@@ -8,6 +8,8 @@ export function statusLabel(value: string) {
 }
 export interface User {
   dataProfile?: string
+  runAccount?: boolean
+  businessDay?: string
   mustChangePassword?: boolean
   username: string
   role: 'admin' | 'viewer' | 'operator'

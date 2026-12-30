@@ -19,7 +19,7 @@ interface Readiness {
 }
 const session = useSession()
 const canSettle = computed(() => ['accounts.read', 'funds.read', 'trades.read'].every(session.can))
-const day = shallowRef('2026-12-25')
+const day = shallowRef(session.user?.businessDay ?? '2026-12-25')
 const url = computed(() => (day.value ? '/api/ops/settlement?day=' + encodeURIComponent(day.value) : ''))
 const { data, error, refresh } = useRead<Readiness>(url)
 </script>
@@ -49,7 +49,7 @@ const { data, error, refresh } = useRead<Readiness>(url)
       <div>
         <strong>正式结算与切日已冻结</strong>
         <p>
-          以下管理端样本缺少独立共享截止和回执，更改日期仅预览资料。SIMX 离线段请在平台结算中单独核账。
+          以下管理账簿缺少独立共享截止和回执，更改日期仅预览资料。SIMX 离线段请在平台结算中单独核账。
         </p>
       </div>
     </div>

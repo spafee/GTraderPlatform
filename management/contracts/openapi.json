@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "GTrader 离线管理接口",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "description": "仅用于独立离线环境。写请求必须带同源会话、JSON 类型及 X-GTrader-Request 头。登录无需会话。金额和编号保留十进制字符串。409 应先核对快照和原结果，未决命令不可重发。各模块的字段规则、权限及精度见 management/docs。"
   },
   "servers": [
@@ -6961,6 +6961,147 @@
         ]
       }
     },
+    "/run/business": {
+      "get": {
+        "operationId": "getRunBusiness",
+        "tags": [
+          "运行记录"
+        ],
+        "summary": "管理员按当前交易批次查询业务依据，翻页必须携带原截止",
+        "responses": {
+          "200": {
+            "description": "请求成功。业务状态及数据完整性以响应为准。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "run": {
+                      "type": "string"
+                    },
+                    "cut": {
+                      "type": "string"
+                    },
+                    "checkedAt": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "note": {
+                      "type": "string"
+                    },
+                    "frozen": {
+                      "type": "boolean"
+                    },
+                    "next": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "columns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "nullable": true
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "run",
+                    "cut",
+                    "checkedAt",
+                    "title",
+                    "note",
+                    "frozen",
+                    "next",
+                    "columns",
+                    "items"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "参数无效、未登录、拒绝授权、版本冲突、未决或服务不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "page",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stats",
+                "reports",
+                "approvals",
+                "directory",
+                "mandates",
+                "rates",
+                "ledger",
+                "reconcile",
+                "risk",
+                "risk-control",
+                "platform",
+                "reference",
+                "calendar",
+                "settlement",
+                "trial",
+                "release",
+                "rollover",
+                "parameters",
+                "policy"
+              ]
+            },
+            "in": "query"
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cut",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "account",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "term",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
     "/run/records": {
       "get": {
         "operationId": "getRunRecords",
@@ -7218,6 +7359,8 @@
               "type": "string"
             }
           },
+          "runAccount": { "type": "boolean" },
+          "businessDay": { "type": "string", "format": "date" },
           "dataProfile": {
             "type": "string"
           },

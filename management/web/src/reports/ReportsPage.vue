@@ -34,7 +34,7 @@ function apply(raw: Query) {
   applied.value = { query: q, revision: '', page: 1 }
 }
 function select(k: Kind) {
-  const next = fresh(k)
+  const next = fresh(k, session.user?.businessDay)
   const prior = applied.value?.query
   if (prior && !prior.detail) {
     next.from = prior.from
@@ -62,7 +62,7 @@ function page(index: number) {
   applied.value = { ...applied.value, page: index, revision: result.value.revision }
 }
 watch(options, (value) => {
-  if (value?.kinds.length) apply(fresh(value.kinds[0]))
+  if (value?.kinds.length) apply(fresh(value.kinds[0], session.user?.businessDay))
   else applied.value = undefined
 })
 </script>

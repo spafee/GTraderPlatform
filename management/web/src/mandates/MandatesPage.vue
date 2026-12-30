@@ -26,7 +26,7 @@ watch(
   },
   { immediate: true },
 )
-const day = ref('2026-12-25')
+const day = ref(session.user?.businessDay ?? '2026-12-25')
 const state = ref('')
 const page = ref(1)
 const dialog = ref<'template' | 'proposal' | 'trial'>()

@@ -2,12 +2,13 @@
 import { computed, shallowRef, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Search, KeyRound, LogOut, ChevronRight, Menu, X } from '@lucide/vue'
-import { ElMessage } from 'element-plus'
+import { ElRadioGroup, ElRadioButton, ElMessage } from 'element-plus'
 import type { User } from './types'
 import { useSession } from './session'
 import { errorText } from './api'
 import { pages } from './navigation'
 import PasswordForm from './access/PasswordForm.vue'
+import RunBusiness from './RunBusiness.vue'
 import RunRecords from './RunRecords.vue'
 import TelemetryPanel from './monitor/TelemetryPanel.vue'
 import Brand from './Brand.vue'
@@ -36,8 +37,20 @@ const search = shallowRef<HTMLInputElement>()
 const runtime = computed(() => session.user?.dataProfile === 'runtime')
 const runPages = ['home', 'accounts', 'funds', 'trading']
 const current = computed(() => pages.find((p) => p.id === route.name))
+const operating = shallowRef(false)
+const hasEvidence = computed(
+  () =>
+    runtime.value &&
+    current.value &&
+    !['monitor', 'audit', 'access'].includes(current.value.id) &&
+    (session.admin ||
+      (session.user?.role === 'viewer' && runPages.includes(current.value.id)) ||
+      session.user?.runAccount),
+)
+const canSwitch = computed(() => hasEvidence.value && session.admin && session.user?.businessDay)
 function pageAllowed(p: (typeof pages)[number]) {
-  if (runtime.value) {
+  if (runtime.value && session.admin) return true
+  if (runtime.value && (session.user?.runAccount || session.user?.role === 'viewer')) {
     if (runPages.includes(p.id)) return ['accounts.read', 'funds.read', 'trades.read'].every(session.can)
     return ['monitor', 'audit', 'access'].includes(p.id) && session.can(p.permission)
   }
@@ -69,6 +82,7 @@ watch(
   [current, allowed],
   ([p, visible]) => {
     nav.value = false
+    operating.value = false
     void nextTick(revealActive)
     document.title = (p?.title ?? '管理工作台') + ' · GTrader Manager'
     if (p && !visible && entries.value.length) router.replace({ name: entries.value[0].id })
@@ -84,6 +98,7 @@ async function exit() {
   }
 }
 function find() {
+  operating.value = false
   router.push({ name: 'accounts', query: term.value.trim() ? { q: term.value.trim() } : {} })
   term.value = ''
   search.value?.blur()
@@ -189,12 +204,30 @@ onUnmounted(() => window.removeEventListener('keydown', key))
           <h1>{{ current?.title }}</h1>
           <div id="page-tools"></div>
         </div>
+        <div v-if="allowed && canSwitch" class="source-tabs">
+          <el-radio-group v-model="operating" aria-label="工作区">
+            <el-radio-button :value="false">交易运行</el-radio-button>
+            <el-radio-button :value="true">业务办理</el-radio-button>
+          </el-radio-group>
+          <span class="muted">{{
+            operating
+              ? '管理业务日 ' + session.user?.businessDay + ' · 独立管理账簿，办理结果不会改写已封段交易'
+              : '独立核账 · 按实际交易段查询'
+          }}</span>
+        </div>
         <RunRecords
-          v-if="allowed && runtime && current && runPages.includes(current.id)"
+          v-if="allowed && hasEvidence && !operating && current && runPages.includes(current.id)"
           :key="current.id"
           :page="current.id"
         />
-        <TelemetryPanel v-else-if="allowed && runtime && current?.id === 'monitor'" />
+        <RunBusiness
+          v-else-if="allowed && current && hasEvidence && !operating"
+          :page="current.id"
+          :key="current.id"
+        />
+        <TelemetryPanel
+          v-else-if="allowed && runtime && current?.id === 'monitor' && !session.user?.businessDay"
+        />
         <RouterView v-else-if="allowed && current" v-slot="{ Component }">
           <component
             :is="Component"
@@ -223,3 +256,13 @@ onUnmounted(() => window.removeEventListener('keydown', key))
     <PasswordForm v-model:busy="changing" @cancel="passwordOpen = false" />
   </el-dialog>
 </template>
+
+<style scoped>
+.source-tabs {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+</style>

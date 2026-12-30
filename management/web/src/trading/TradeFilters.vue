@@ -6,8 +6,9 @@ import { useRead } from '../useRead'
 import type { Directory } from '../accounts/directory'
 import { blank, exactFilters, issue, sources, statuses, venues, type View } from './model'
 
-const props = defineProps<{ view: View }>()
+const props = defineProps<{ runtime?: boolean; view: View }>()
 const emit = defineEmits<{ apply: [view: View]; refresh: [] }>()
+const activeSources = computed(() => (props.runtime ? { platform: sources.platform } : sources))
 const draft = ref({ ...props.view.filters })
 const expanded = shallowRef(false)
 const warning = shallowRef('')
@@ -53,7 +54,7 @@ function remove(id: string) {
     <div class="toolbar">
       <label
         >数据来源<select v-model="draft.source" aria-label="交易来源" @change="changeSource">
-          <option v-for="(text, id) in sources" :key="id" :value="id">{{ text }}</option>
+          <option v-for="(text, id) in activeSources" :key="id" :value="id">{{ text }}</option>
         </select></label
       >
       <label

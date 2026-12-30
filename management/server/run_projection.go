@@ -10,16 +10,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Run mode has no demo ledgers or trading command routes. Only the inspector
+// Runtime proofs have no dependency on management ledgers. Only the inspector
 // publishes account facts. A rotating observation is never a balance source.
 func registerRun(r *gin.RouterGroup, a accounts) {
 	r.GET("/run/accounts", requireAdmin, a.runAccounts)
 	r.GET("/run/records", require("accounts.read"), require("funds.read"), require("trades.read"), a.runRecords)
-	r.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
-	r.GET("/monitor/events", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.events)
-	r.GET("/monitor/evidence", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.evidence)
-	r.GET("/audit", require("audit.read"), entireScope, a.history)
-	r.GET("/audit/trace", require("audit.read"), entireScope, a.trace)
+	r.GET("/run/business", requireAdmin, a.business)
+
 }
 
 func (a accounts) runAccounts(c *gin.Context) {
@@ -56,6 +53,10 @@ func (a accounts) runRecords(c *gin.Context) {
 	id, _, ok := runtimeSource()
 	if !ok {
 		fail(c, 503, "未配置交易运行")
+		return
+	}
+	if p := actor(c); p.Role == "operator" && !p.RunAccount {
+		fail(c, 403, "管理用户组不能授权交易批次")
 		return
 	}
 	kind := c.DefaultQuery("kind", "funds")

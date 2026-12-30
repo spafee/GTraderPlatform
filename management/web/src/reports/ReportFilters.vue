@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useSession } from '../session'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { Search, SlidersHorizontal } from '@lucide/vue'
 import AccountPicker from '../shared/AccountPicker.vue'
@@ -16,6 +17,7 @@ import {
   type Query,
 } from './model'
 
+const session = useSession()
 const props = defineProps<{ kind: Kind; applied: Query; groups: string[] }>()
 const emit = defineEmits<{ apply: [query: Query]; dirty: [changed: boolean] }>()
 function editing(query: Query) {
@@ -98,7 +100,9 @@ function remove(key: string) {
         expanded ? '收起条件' : '维度与筛选'
       }}</el-button>
       <el-button native-type="submit" type="primary" :icon="Search">查询</el-button>
-      <button type="button" class="link" @click="apply(fresh(kind))">重置</button>
+      <button type="button" class="link" @click="apply(fresh(kind, session.user?.businessDay))">
+        重置
+      </button>
     </div>
     <div v-if="expanded" class="advanced">
       <div class="bar">
