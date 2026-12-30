@@ -98,7 +98,7 @@ class OfflineTraderImpl final : public OfflineTrader {
     return Error::Ok;
   }
 
-  void respond(Request r) {
+  void respond(Request r, Admission* receipt) {
     const auto id = r.id;
     const auto auth = logged ? Error::Ok : Error::NotLoggedIn;
     switch (r.kind) {
@@ -116,6 +116,8 @@ class OfflineTraderImpl final : public OfflineTrader {
       break;
     case Kind::Insert: {
       const auto error = logged ? insert(r.input) : auth;
+      if (receipt && error == Error::Ok)
+        *receipt = {r.input, id, book.back().slot, book.back().token};
       spi.OnRspOrderInsert(r.input, error, id);
       if (error == Error::Ok) spi.OnRtnOrder(book.back().row);
       break;
@@ -188,13 +190,18 @@ public:
   Submit ReqQryInvestorPosition(Id id) override { return enqueue({Kind::Position, id}); }
   Submit ReqQryTradingAccount(Id id) override { return enqueue({Kind::Account, id}); }
 
-  bool DispatchOne() override {
+  bool DispatchOne() override { return dispatch(nullptr); }
+  bool DispatchWithAdmission(Admission& out) override {
+    out = {};
+    return dispatch(&out);
+  }
+  bool dispatch(Admission* receipt) {
     if (owner != std::this_thread::get_id() || busy || !pending) return false;
     Guard guard(busy);
     const auto r = queue[head];
     head = (head + 1) % queue.size();
     --pending;
-    respond(r);
+    respond(r, receipt);
     return true;
   }
 
