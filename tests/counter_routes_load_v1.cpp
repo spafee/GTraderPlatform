@@ -4,6 +4,7 @@
 #include "counter_amend_fix_load_v1.hpp"
 #include "counter_amend_native_load_v1.hpp"
 #include "counter_failure_diagnostic_v1.hpp"
+#include "counter_archive_io_v1.hpp"
 #include "../applications/continuous_sim/timing_v2.hpp"
 #include <gtrader/execution_projection/counter_routes_v1.hpp>
 #include <gtrader/execution_projection/counter_audit_v1.hpp>
