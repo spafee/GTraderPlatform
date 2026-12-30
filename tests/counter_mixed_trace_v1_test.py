@@ -21,6 +21,29 @@ def archive_io(output, joint):
         assert 0 <= stats[stage + "_max_ns"] <= stats[stage + "_total_ns"]
         assert 1 <= stats[stage + "_max_end"] <= stats["synced_rows"]
     assert 0 <= int(rows["native_peak_queued"]) <= int(rows["native_peak_gap"])
+    windows = [dict(field.split("=", 1) for field in line.split())
+               for line in output.splitlines() if line.startswith("native_window=")]
+    assert [r["native_window"] for r in windows] == ["write", "sync", "queue"]
+    for row in windows:
+        kind = row.pop("native_window")
+        w = {k: int(v) for k, v in row.items()}
+        if kind == "queue":
+            assert w["queued"] == int(rows["native_peak_queued"])
+            if w["queued"]:
+                assert w["queued"] <= w["cut"] - w["confirmed"] <= int(rows["native_peak_gap"])
+                if w["covered"]:
+                    assert w["covered"] > w["index"] and w["through"] >= w["cut"]
+                    delta = w["cover_b_ns"] - w["b_ns"]
+                    assert delta > 0 and w["rows_per_s"] == (w["through"] - w["confirmed"]) * 10**9 // delta
+        else:
+            assert w["through"] == stats[kind + "_max_end"]
+            assert w["end_ns"] - w["start_ns"] >= stats[kind + "_max_ns"]
+            if w["overlaps"]:
+                assert max(w["start_ns"], w["b_ns"]) < min(w["end_ns"], w["c_ns"])
+        assert ("index" in w) == bool(w.get("queued", w.get("overlaps")))
+        if "index" in w:
+            assert w["a_ns"] <= w["b_ns"] <= w["c_ns"] <= w["d_ns"] and w["order"] > 0
+            assert w["bc_ns"] == w["c_ns"] - w["b_ns"] and w["ad_ns"] == w["d_ns"] - w["a_ns"]
 
 
 def check(output, traced, full=False, burst=False):

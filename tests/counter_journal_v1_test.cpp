@@ -297,6 +297,24 @@ struct Fault {
   }
 };
 
+void timeline() {
+  using Io=gtrader::test::CounterArchiveIoV1;
+  Io::Timing timing;
+  timing.start_ns=100;timing.end_ns=110;
+  assert(!timing.overlaps(90,100) && !timing.overlaps(110,111) && !timing.overlaps(104,104));
+  assert(timing.overlaps(99,101) && timing.overlaps(109,123) && timing.overlaps(101,109));
+  Io::QueuePeak peak;
+  peak.observe(0,3,5,1);
+  peak.observe(128,3,9,5);
+  assert(peak.index==0 && peak.covered==128 && peak.through==5);
+  peak.observe(256,4,14,9);
+  peak.observe(384,0,15,13);
+  assert(peak.index==256 && !peak.covered && !peak.through);
+  peak.observe(512,1,17,16);
+  peak.observe(640,0,18,18);
+  assert(peak.covered==512 && peak.through==16 && peak.queued==4 && peak.confirmed==9);
+}
+
 void interrupted_write(const Path& path) {
   unsigned calls=0;
   const auto write=[](void* p,int fd,const std::uint8_t* bytes,std::size_t n) noexcept -> ssize_t {
@@ -311,6 +329,7 @@ void interrupted_write(const Path& path) {
   assert(result.seal && calls==3 && timing.batches==1 && timing.batch_max_rows==1);
   assert(timing.write.calls==3 && timing.write_bytes==result.seal->file.file_size);
   assert(timing.write.total==timing.write.peak && timing.write.end==1);
+  assert(timing.write.end_ns-timing.write.start_ns>=timing.write.peak);
   assert(timing.sync.calls==1 && timing.synced_rows==1 && timing.sync.end==1);
 }
 
@@ -495,6 +514,7 @@ int main() {
   write_failure(root/"short",true);
   write_failure(root/"full",false);
   interrupted_write(root/"interrupted");
+  timeline();
   invalid(root/"clock",true);
   invalid(root/"enum",false);
   wrong_thread(root/"wrong-owner");
