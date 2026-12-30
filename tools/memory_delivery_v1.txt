@@ -176,6 +176,7 @@ tests/sidecar_sync_parser_test.py
 tests/simulated_counter_v1_test.cpp
 tests/simulated_epoch_fence_v1_test.cpp
 tests/simulated_receiver_lease_v1_test.cpp
+tests/soak_schedule_v1.hpp
 tests/system_config_v1_test.cpp
 tests/unified_counter_v1_test.cpp
 tools/check_host_loss_evidence.py
