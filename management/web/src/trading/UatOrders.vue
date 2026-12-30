@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
 import { timestamp } from '../format'
 import { useRead } from '../useRead'
 
@@ -20,7 +20,8 @@ type OrderEvent = {
 type Report = {
   run: string
   checkedAt: string
-  source: 'offline' | 'simulator'
+  source: 'offline' | 'simulator' | 'qt'
+  stage?: 'BLOCKED' | 'WAITING' | 'INSERTING' | 'WORKING' | 'CANCELING' | 'CANCELED'
   signed: false
   readOnly: true
   orders: Record<string, { working: OrderEvent; canceled: OrderEvent }[]>
@@ -28,7 +29,32 @@ type Report = {
 
 const open = shallowRef(false)
 const url = computed(() => (open.value ? '/api/uat/orders' : ''))
-const { data, error, refresh } = useRead<Report>(url)
+const { data, error, refresh } = useRead<Report>(url, true, 3000)
+const qt = computed(() => data.value?.source === 'qt')
+const labels = { offline: '离线模拟', simulator: '外部模拟站点', qt: 'Qt 离线模拟 · 自动核对' }
+const status = computed(() => {
+  switch (data.value?.stage) {
+    case 'BLOCKED':
+      return '合约交易状态缺失 · 未预占，禁止报单'
+    case 'WAITING':
+      return '等待 Qt 报单'
+    case 'INSERTING':
+      return '已提交 · 等待回报'
+    case 'WORKING':
+      return '三方记录一致 · 已报 · 排队中'
+    case 'CANCELING':
+      return '撤单待确认'
+    default:
+      return '三方记录一致 · ' + orders.value.length + ' 笔已撤'
+  }
+})
+// Schedule only after a validated response. Closing, an error or an expired
+// session discards the old rows and stops the polling loop.
+watch([open, data], ([visible, report], _, cleanup) => {
+  if (!visible || report?.source !== 'qt') return
+  const timer = window.setTimeout(refresh, 500)
+  cleanup(() => window.clearTimeout(timer))
+})
 const orders = computed(() =>
   Object.entries(data.value?.orders ?? {}).map(([vendor, records]) => ({
     vendor,
@@ -43,18 +69,21 @@ const orders = computed(() =>
   <el-dialog v-if="open" v-model="open" title="UAT 报撤核对" width="min(920px,95vw)" top="5vh">
     <div class="notice toolbar">
       <span class="grow"
-        >只读 · 三份文件未签名，无法证明来源或时效。核对结果不作为正式入账、解冻或授权依据。</span
+        >只读 ·
+        {{
+          qt ? '本机三方回报' : '三份文件'
+        }}未签名，无法证明来源或时效。核对结果不作为正式入账、解冻或授权依据。</span
       >
       <el-button :disabled="!data && !error" @click="refresh">重新核对</el-button>
     </div>
     <p v-if="error" class="negative" role="alert">核对失败 · {{ error }}</p>
     <template v-else-if="data">
       <div class="toolbar overview">
-        <strong
-          >{{ data.source === 'offline' ? '离线模拟' : '外部模拟站点' }} · 批次 {{ data.run }}</strong
-        >
+        <strong>{{ labels[data.source] }} · 批次 {{ data.run }}</strong>
         <span class="muted">{{ timestamp(data.checkedAt) }} 北京时间核对</span>
-        <span class="positive" role="status">三方记录一致 · {{ orders.length }} 笔已撤</span>
+        <span :class="data.stage === 'BLOCKED' ? 'negative' : 'positive'" role="status">{{
+          status
+        }}</span>
       </div>
       <section v-for="{ vendor, order, records } in orders" :key="vendor" class="order">
         <h3>{{ vendor }}　{{ order.symbol }}</h3>
@@ -98,13 +127,16 @@ const orders = computed(() =>
             <tbody>
               <tr v-for="{ working, canceled } in records" :key="working.source">
                 <th scope="row">
-                  {{ sources[working.source] }} <span>{{ working.source }}.tsv</span>
+                  {{ sources[working.source] }} <span>{{ qt ? '实时' : working.source + '.tsv' }}</span>
                 </th>
                 <td>
                   {{ working.state }} <span>第 {{ working.line }} 行</span>
                 </td>
                 <td>
-                  {{ canceled.state }} <span>第 {{ canceled.line }} 行</span>
+                  <template v-if="canceled.line"
+                    >{{ canceled.state }} <span>第 {{ canceled.line }} 行</span></template
+                  >
+                  <template v-else>尚无撤单回报</template>
                 </td>
               </tr>
             </tbody>

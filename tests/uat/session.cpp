@@ -2,7 +2,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include "uat_session.hpp"
+#include "interactive.hpp"
 #include "../ctp_protocol_fixture_v1.hpp"
 #include "../tap_protocol_fixture_v1.hpp"
 #include "../counter_audit_fixture_v1.hpp"
@@ -42,13 +42,35 @@ struct ReportFiles {
     open(platform,"platform");
     open(counter,"counter");
   }
-  void append(std::ofstream& out,Text src,Text vendor,const Row& r) {
+  void append(std::ostream& out,Text src,Text vendor,const Row& r) {
     assert(r.state==State::Working || r.state==State::Cancelled);
     out<<src<<'\t'<<run<<'\t'<<vendor<<'\t'<<r.day<<'\t'<<r.symbol.view()<<'\t'
        <<r.ref.view()<<'\t'<<r.sys.view()<<"\tBUY\t"<<r.price<<'\t'<<r.lots<<'\t'
        <<(r.state==State::Working?"WORKING":"CANCELED")<<'\t'<<r.filled<<'\n';
   }
   void finish() { client.close(); platform.close(); counter.close(); }
+};
+
+// Mirror only notices accepted by the original asynchronous journal. No I/O
+// or allocation on the owner thread. The SPI promise hands off each row.
+struct Notices final : ICounterEvidenceV1 {
+  std::shared_ptr<CounterJournalV1> log;
+  CounterEventV1 rows[2]{};
+  unsigned count{};
+  explicit Notices(std::shared_ptr<CounterJournalV1> journal):log(std::move(journal)) {}
+  void warm_next() const noexcept override { log->warm_next(); }
+  bool failed() const noexcept override { return log->failed(); }
+  bool writable() const noexcept override { return log->writable(); }
+  bool can_admit() const noexcept override { return log->can_admit(); }
+  bool can_checkpoint(U n) const noexcept override { return log->can_checkpoint(n); }
+  bool append(const CounterEventV1& e,const CounterViewV1& v,U now) noexcept override {
+    if (!log->append(e,v,now)) return false;
+    if (e.action==CounterActionV1::OrderNotice) {
+      if (count>=2) return false;
+      rows[count++]=e;
+    }
+    return true;
+  }
 };
 
 // One fixed risk partition per independent simulated currency/account.
@@ -66,6 +88,8 @@ template<class F> class Session final : public Front {
   CounterRoutesV1::Route route{b,4,0};
   std::unique_ptr<CounterAuditFixtureV1> audit;
   std::unique_ptr<Bridge> g;
+  std::shared_ptr<Notices> notices;
+  bool desk{},missing{};
   Ticket ticket{};
   typename P::NativeOrder native{};
   Native current{};
@@ -89,8 +113,9 @@ template<class F> class Session final : public Front {
       l.quote_authority={Id("sim-status"),5};
     } else l=F::simnow_login(11);
     audit=std::make_unique<CounterAuditFixtureV1>(cfg.group,dir);
+    notices=std::make_shared<Notices>(audit->journal);
     g=Bridge::start(b,cfg,{cfg.group,b.scope.trading_day,1,90},{4,1ULL<<30,18,100},
-                    funds,dir/"owner",4,0,route.offset,route.initial,audit->journal,{},route.trader);
+                    funds,dir/"owner",4,0,route.offset,route.initial,notices,{},route.trader);
     assert(g && g->connect(11) && g->login(11,l));
     counter::Request q{Query::Instrument,11,1};
     assert(g->query(q) && g->page({q,true,0},&instrument));
@@ -104,6 +129,16 @@ template<class F> class Session final : public Front {
     F::set(out.TradingDay,std::to_string(b.scope.trading_day));
     out.FrontID=3;
     out.SessionID=4;
+    if constexpr (tap) {
+      if (missing) {
+        auto q=F::depth();
+        q.TradingState=0;
+        q.state_evidence.reset();
+        assert(g->depth({11,1,103,104},q,105,105,ticket,Offset::Open)==Step::Refused);
+        assert(g->restriction()==Restriction::MarketData && ticket==Ticket{} &&
+               !g->owner().exposure(10)->held && notices->count==0);
+      }
+    }
     phase=Ready;
     return true;
   }
@@ -233,14 +268,33 @@ template<class F> class Session final : public Front {
   }
   std::optional<gtrader::runtime::ReplaySealV1> verified;
   void quiesced() override {
+    if (desk && phase!=Finished) return; // EOF or unknown: never synthesize a cancel.
     assert(phase==Finished);
     verified=audit->verify(g->owner(),{&cfg,1},{&route,1},{&funds,1},0);
   }
 public:
   explicit Session(const Path& root):dir(root/vendor) { assert(std::filesystem::create_directory(dir)); }
-  void run(ReportFiles& files) {
+  Row observed(const CounterEventV1& e) const {
+    assert(e.vendor==P::vendor && e.scope==b.scope && e.side==Side::Buy && e.offset==route.offset);
+    return {Id(symbol),e.reference,e.system,e.ticks,e.lots,e.cumulative,e.scope.trading_day,State(e.state)};
+  }
+  void publish(ReportFiles& files,const Native& spi,unsigned index) const {
+    assert(notices->count==index+1);
+    const auto platform=observed(notices->rows[index]);
+    const auto received=from_ctp(spi);
+    assert(received==platform && platform==counter[index]);
+    files.append(std::cout,"client",vendor,received);
+    files.append(std::cout,"platform",vendor,platform);
+    files.append(std::cout,"counter",vendor,counter[index]);
+    std::cout<<(index?"CANCELED":"WORKING")<<std::endl;
+  }
+  bool run(ReportFiles& files,bool manual=false,bool blocked=false) {
+    missing=blocked;
     Native client[2]{};
-    exercise(*this,tap,client);
+    desk=manual;
+    if (manual) {
+      if (!interactive(*this,tap,client,[&](const Native& o){ publish(files,o,0); },missing)) return missing && phase==Ready;
+    } else exercise(*this,tap,client);
     assert(phase==Finished);
     assert(verified);
     using Source=gtrader::runtime::ReplaySourceV1<CounterEventV1,CounterViewV1>;
@@ -250,8 +304,8 @@ public:
     for (const auto& record:archive->records()) {
       const auto& e=record.input;
       if (e.action!=CounterActionV1::OrderNotice) continue;
-      assert(n<2 && e.vendor==P::vendor && e.scope==b.scope && e.side==Side::Buy && e.offset==route.offset);
-      Row platform{Id(symbol),e.reference,e.system,e.ticks,e.lots,e.cumulative,e.scope.trading_day,State(e.state)};
+      assert(n<2 && n<notices->count && e==notices->rows[n]);
+      const auto platform=observed(e);
       const auto received=from_ctp(client[n]);
       assert(received==platform && platform==counter[n]);
       files.append(files.client,"client",vendor,received);
@@ -259,12 +313,19 @@ public:
       files.append(files.counter,"counter",vendor,counter[n++]);
     }
     assert(n==2);
+    if (manual) publish(files,client[1],1);
+    return true;
   }
 };
 } // namespace uat
 
 int main(int argc,char** argv) {
-  if (argc!=3) return 2;
+  const bool missing=argc==5 && std::string_view(argv[3])=="--missing-state" &&
+                      std::string_view(argv[4])=="TAP";
+  const bool desk=missing || (argc==5 && std::string_view(argv[3])=="--qt");
+  if (argc!=3 && !desk) return 2;
+  const std::string_view vendor=desk?argv[4]:"";
+  if (desk && vendor!="CTP" && vendor!="TAP") return 2;
   const std::string batch=argv[2];
   if (batch.empty() || batch.size()>32 ||
       batch.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")!=std::string::npos)
@@ -272,8 +333,9 @@ int main(int argc,char** argv) {
   const std::filesystem::path dir(argv[1]);
   if (!std::filesystem::create_directory(dir)) return 2;
   uat::ReportFiles out(dir,batch);
-  uat::Session<gtrader::execution_projection::counter::CtpFixture>(dir).run(out);
-  uat::Session<gtrader::execution_projection::counter::TapFixture>(dir).run(out);
+  using namespace gtrader::execution_projection::counter;
+  if ((!desk || vendor=="CTP") && !uat::Session<CtpFixture>(dir).run(out,desk)) return 3;
+  if ((!desk || vendor=="TAP") && !uat::Session<TapFixture>(dir).run(out,desk,missing)) return 3;
   out.finish();
-  std::cout<<"offline CTP + TAP matched run="<<batch<<"\n";
+  if (!desk) std::cout<<"offline CTP + TAP matched run="<<batch<<"\n";
 }
