@@ -50,7 +50,12 @@ function apply() {
   if (!warning.value) emit('apply', next)
 }
 function changeSource() {
-  draft.value = { ...blank(), day: draft.value.day, source: draft.value.source }
+  // Only the runtime ledger has an independent account namespace.
+  if (props.runtime) {
+    draft.value = { ...blank(), day: draft.value.day, source: draft.value.source }
+  } else {
+    draft.value.venue = ''
+  }
   apply()
 }
 function reset() {
