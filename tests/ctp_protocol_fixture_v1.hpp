@@ -243,7 +243,72 @@ struct CtpFixture {
         !l.simnow->funds(connection,3,4,42,&f,nullptr,true)) std::abort();
     return l;
   }
+  static void simnow_bound_fields() {
+    auto b=binding();
+    b.cash_account=b.investor=b.user;
+    auto s=simnow_confirmation();
+    set(s.InvestorID,"user");
+    auto f=funds();
+    set(f.AccountID,"user");
+    f.BizType=0;
+    auto i=instrument();
+    auto d=depth();
+    std::fill_n(d.ExchangeID,sizeof d.ExchangeID,0);
+    auto o=order("000001"," 001",State::Working,0);
+    set(o.InvestorID,"user"); set(o.UserID,"user");
+    std::fill_n(o.AccountID,sizeof o.AccountID,0);
+    std::fill_n(o.CurrencyID,sizeof o.CurrencyID,0);
+    auto l=login(); l.settlement={};
+    std::fill_n(l.market.UserID,sizeof l.market.UserID,0);
+    std::fill_n(l.market.BrokerID,sizeof l.market.BrokerID,0);
+    CThostFtdcSpecificInstrumentField ack{};
+    set(ack.InstrumentID,b.contract.view());
+    auto bind=[&](auto& response,const auto& row,const auto& instrument,const auto& receipt) {
+      response.simnow.emplace(b,response.trader,11,41,42,true);
+      auto& evidence=response.simnow.value();
+      assert(evidence.funds_query().BizType==THOST_FTDC_BZTP_Future);
+      assert(evidence.funds(11,3,4,42,&row,nullptr,true));
+      assert(evidence.settlement(11,3,4,41,&s,nullptr,true));
+      return evidence.market(b,11,b.broker,b.user,instrument,receipt);
+    };
+    Protocol p;
+    assert(!p.login(b,l,11) && !p.decode(b,d) && !p.decode(b,f));
+    auto wrong=l;
+    auto other=ack;
+    set(other.InstrumentID,"rb0000");
+    assert(!bind(wrong,f,i,other) && !p.login(b,wrong,11));
+    auto stop=i;
+    stop.IsTrading=0;
+    assert(!bind(wrong,f,stop,ack));
+    auto cash=f;
+    cash.BizType=THOST_FTDC_BZTP_Stock;
+    assert(bind(wrong,cash,i,ack) && !p.login(b,wrong,11));
+    assert(bind(l,f,i,ack) && p.login(b,l,11));
+    assert(!p.decode(b,d) && p.subscription(b,true) && p.decode(b,d));
+    assert(!p.decode(b,o) && !p.decode(b,f)); // No unbound funding or order fallback.
+    assert(!l.market.UserID[0] && !d.ExchangeID[0] && !l.simnow.value().account()->BizType);
+    Submit sub{{7,902},{0,MemoryRouteKindV1::Submit,
+      {602,101,1,10,902,1,802,7,99,4,501,Side::Buy,100,31},1,0,602,0,0,4},
+      Id("000001"),Offset::Open};
+    assert(p.insert(b,sub) && p.decode(b,o) && p.decode_query(b,o));
+    auto bad=o;
+    ++bad.SessionID;
+    assert(!p.decode_query(b,bad));
+    bad=o;set(bad.OrderRef,"000002");assert(!p.decode(b,bad));
+    bad=o;set(bad.CurrencyID,"CNY");assert(!p.decode(b,bad));
+    bad=o;set(bad.UserID,"other");assert(!p.decode(b,bad));
+    auto bumped=b;++bumped.scope.epoch;
+    assert(!p.decode(bumped,o) && !p.decode(bumped,d));
+    auto foreign=d;set(foreign.ExchangeID,"DCE");assert(!p.decode(b,foreign));
+    wrong=l;set(wrong.market.UserID,"other");assert(!p.login(b,wrong,11));
+    assert(!p.decode(b,o) && !p.decode(b,d));
+    wrong=l;wrong.simnow.reset();assert(!p.login(b,wrong,11));
+    wrong=l;assert(!wrong.simnow.value().market(b,11,b.broker,b.user,i,ack));
+    assert(!p.login(b,wrong,11));
+    wrong=l;assert(!p.login(b,wrong,12));
+  }
   static void simnow_admission() {
+    simnow_bound_fields();
     struct Sink final:IReportSink {
       bool apply(const Report&) override { std::abort(); }
     } sink;
@@ -310,9 +375,9 @@ struct CtpFixture {
     for (bool account : {true,false}) {
       auto send=[&](Protocol::Login& response,U connection,int front,int session,int request,
                     bool row,bool last,const CThostFtdcRspInfoField* info=nullptr) {
-        if (account) return response.simnow->funds(connection,front,session,request,
+        if (account) return response.simnow.value().funds(connection,front,session,request,
                                                   row ? &f : nullptr,info,last);
-        return response.simnow->settlement(connection,front,session,request,
+        return response.simnow.value().settlement(connection,front,session,request,
                                            row ? &s : nullptr,info,last);
       };
       const auto id=account ? 42 : 41;
@@ -322,7 +387,9 @@ struct CtpFixture {
       check(start,false);
       auto reject=[&](U connection,int front,int session,int request,bool row,bool last,
                       const CThostFtdcRspInfoField* info=nullptr) {
-        auto invalid=start;
+        auto invalid=login();
+        invalid.settlement={};
+        invalid.simnow.emplace(start.simnow.value());
         assert(!send(invalid,connection,front,session,request,row,last,info));
         assert(!send(invalid,11,3,4,id,true,true)); // a good retry cannot repair it
         check(invalid,false);
@@ -342,8 +409,8 @@ struct CtpFixture {
 
     auto verify_rows=[&](const auto& confirmation,const auto& cash,bool expected=false) {
       auto response=simnow_start(11);
-      assert(response.simnow->settlement(11,3,4,41,&confirmation,nullptr,true));
-      assert(response.simnow->funds(11,3,4,42,&cash,nullptr,true));
+      assert(response.simnow.value().settlement(11,3,4,41,&confirmation,nullptr,true));
+      assert(response.simnow.value().funds(11,3,4,42,&cash,nullptr,true));
       check(response,expected);
     };
     verify_rows(login().settlement,f,true);
