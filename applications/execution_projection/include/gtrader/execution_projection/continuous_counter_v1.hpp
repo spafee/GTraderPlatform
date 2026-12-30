@@ -638,6 +638,13 @@ public:
              Offset intent=Offset::Unknown) {
     t={};
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready()) return Step::Refused;
+    if constexpr (requires { Protocol::quote_time_valid(depth,now); }) {
+      if (!Protocol::quote_time_valid(depth,now)) {
+        gateway_.restrict_new(Restriction::MarketData);
+        check_account();
+        return Step::Refused;
+      }
+    }
     if (!gateway_.depth(c,depth)) { check_account(); return Step::Refused; }
     Owner::Handle h{};
     const auto& scope=gateway_.binding().scope;
