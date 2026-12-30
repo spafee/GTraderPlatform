@@ -254,8 +254,12 @@ public:
     return true;
   }
   bool login(U connection,const typename Protocol::Login& response) {
-    if (stage_!=Stage::Connecting || connection_!=connection ||
-        !protocol_.login(binding_,response)) return fail();
+    if (stage_!=Stage::Connecting || connection_!=connection) return fail();
+    // Compare query evidence with the gateway's generation, never a value
+    // sourced solely from the login payload.
+    if constexpr (requires { protocol_.login(binding_,response,connection_); }) {
+      if (!protocol_.login(binding_,response,connection_)) return fail();
+    } else if (!protocol_.login(binding_,response)) return fail();
     stage_=read_only_ ? Stage::ReadOnly : Stage::Synchronizing;
     return true;
   }
@@ -319,7 +323,11 @@ public:
       if constexpr (requires { protocol_.decode_ticks(binding_,native); }) {
         return protocol_.decode_ticks(binding_,native);
       } else {
-        const auto book=protocol_.decode(binding_,native);
+        const auto book=[&] {
+          if constexpr (requires { protocol_.decode(binding_,native,c); })
+            return protocol_.decode(binding_,native,c);
+          else return protocol_.decode(binding_,native);
+        }();
         if (!book) return {};
         return TickBook{ticks(binding_,book->bid).value_or(0),ticks(binding_,book->ask).value_or(0),
                         book->bid_lots,book->ask_lots};
