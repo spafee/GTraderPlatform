@@ -7,6 +7,7 @@ import type { User } from './types'
 import { useSession } from './session'
 import { errorText } from './api'
 import { pages } from './navigation'
+import ArchiveEvents from './trading/ArchiveEvents.vue'
 import UatOrders from './trading/UatOrders.vue'
 import PasswordForm from './access/PasswordForm.vue'
 import RunRecords from './RunRecords.vue'
@@ -195,6 +196,10 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         <div v-if="allowed" class="page-heading">
           <h1>{{ current?.title }}</h1>
           <div id="page-tools">
+            <ArchiveEvents
+              v-if="current?.id === 'trading' && session.admin && user.archiveHosts?.length"
+              :hosts="user.archiveHosts"
+            />
             <UatOrders v-if="current?.id === 'trading' && session.admin && user.uatOrders" />
           </div>
         </div>

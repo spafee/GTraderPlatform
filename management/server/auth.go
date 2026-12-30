@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"gtrader/manager/internal/archivefeed"
 	"gtrader/manager/internal/uatorders"
 
 	"github.com/gin-gonic/gin"
@@ -39,6 +40,7 @@ var viewerPermissions = []string{
 }
 
 type principal struct {
+	ArchiveHosts       []string `json:"archiveHosts,omitempty"`
 	UATOrders          bool     `json:"uatOrders,omitempty"`
 	RunAccount         bool     `json:"runAccount,omitempty"`
 	BusinessDay        string   `json:"businessDay,omitempty"`
@@ -84,6 +86,7 @@ type grantVersion struct {
 	userVersion, groupVersion, roleVersion int64
 }
 type sessions struct {
+	feeds     map[string]*archivefeed.Source
 	uat       *uatorders.Batch
 	db        *pgxpool.Pool
 	dummyHash []byte
@@ -103,7 +106,11 @@ func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &sessions{db: db, uat: batch}
+	feeds, err := configuredFeeds()
+	if err != nil {
+		return nil, err
+	}
+	a := &sessions{db: db, uat: batch, feeds: feeds}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for name, password := range map[string]string{"admin": admin, "viewer": viewer} {
@@ -160,6 +167,9 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 		p.Permissions = viewerPermissions
 		if name == "admin" {
 			p.Permissions = accessPermissions
+			if !p.MustChangePassword && mode == "runtime" {
+				p.ArchiveHosts = a.feedNames()
+			}
 			p.UATOrders = a.uat != nil && !p.MustChangePassword
 		}
 	case account != "":
