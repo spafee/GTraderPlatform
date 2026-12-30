@@ -55,6 +55,26 @@ def diagnostics(lines, routes, orders):
     assert counts(phases, 20, orders) == total_slow
 
 
+def timeline(stderr, terms, count, interval, complete=True):
+    samples = [fields(line, "rolling_timing") for line in stderr.splitlines()
+               if line.startswith("rolling_timing ")]
+    assert len(samples) == terms
+    for term, sample in enumerate(samples, 1):
+        assert sample["term"] == term
+        assert sample["published"] == sample["confirmed"] + sample["gap"]
+        assert sample["published"] > 0 and sample["pending"] >= 0
+        assert sample["due_ns"] == (term - 1) * count * interval * 1000
+        assert sample["due_ns"] <= sample["first_a_ns"] <= sample["first_b_ns"] <= sample["last_d_ns"]
+        assert 0 <= sample["slow_bc"] <= count
+        if term > 1:
+            assert samples[term-2]["last_d_ns"] <= sample["entered_ns"] <= sample["first_b_ns"]
+        if complete and term < terms:
+            assert sample["prepared_ns"] > 0
+        if complete and term % 2 == 0:
+            assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
+                       "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
+
+
 def rolling(root, capacity):
     days = 50
     rounds, lots = (250, 1) if capacity else (4, 2)
@@ -62,10 +82,12 @@ def rolling(root, capacity):
                    order_slots=500000) if capacity else {}
     cmd = command(root, days, test=None if capacity else "fixture", **options)
     # Keep CPU placement and partial progress on a failed boundary as well.
-    result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, timeout=480)
+    result = subprocess.run(cmd, text=True, capture_output=True, timeout=480)
+    print(result.stderr, file=sys.stderr, end="", flush=True)
     if result.returncode:
         print(result.stdout, flush=True)
         result.check_returncode()
+    timeline(result.stderr, 101, rounds * 8, 250)
     output = result.stdout.splitlines()
     if output[0].startswith("allowed_cpus="):
         print(output.pop(0), flush=True)
@@ -151,6 +173,7 @@ def extended_history(root):
 
 
 def check_boundary(stderr, term, closing):
+    timeline(stderr, term, 32, 0, complete=False)
     boundary, = [line for line in stderr.splitlines() if line.startswith("rolling_boundary ")]
     row = dict(pair.split("=") for pair in boundary.split()[1:])
     assert int(row["term"]) == term and int(row["closing"]) == closing
@@ -188,6 +211,15 @@ def missed_barrier(root):
     assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (busy / "new").exists(), run
     assert not (busy / "manifest").exists() and not (busy / "segments" / "3").exists()
+    cleanup = root.with_name("cleanup")
+    run = subprocess.run(command(cleanup, 2, test="hold-cleanup", interval_us=0),
+                         capture_output=True, text=True, timeout=15)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    timeline(run.stderr, 3, 32, 0, complete=False)
+    assert "rolling_boundary term=3 closing=0 cleanup=1 prepared=0" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    assert "rolling_completed" not in run.stdout and not (cleanup / "new").exists()
+    assert not (cleanup / "manifest").exists() and not (cleanup / "segments" / "3").exists()
     large = root.with_name("large-fixture")
     run = subprocess.run(command(large, 50, rounds=250, budget_mib=8192),
                          capture_output=True, text=True, timeout=15)

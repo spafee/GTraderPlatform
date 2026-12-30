@@ -52,6 +52,13 @@ struct Feed {
     U b{},c{},d{};
     bool active{};
   };
+  // One fixed cell per segment. The close worker only writes the cut and
+  // receipt fields of the second segment. Read them only after its future joins.
+  struct Timing {
+    U entered{},published{},confirmed{},pending{},prepared{},cleanup{};
+    U first_cut{},second_cut{},receipt[2]{};
+  };
+  std::vector<Timing> timing;
   std::vector<Sample> rows;
   std::vector<U> pauses,preparation,boundaries;
   alignas(64) std::atomic<U> published{};
@@ -60,6 +67,7 @@ struct Feed {
   Feed(const Controller& d,const Calendar& calendar,U terms) {
     const auto& s=d.s;
     auto c=d.c;
+    timing.resize(terms);
     rows.reserve(s.count()*terms);
     pauses.reserve(terms-1);
     preparation.reserve(terms-1);
@@ -94,6 +102,7 @@ struct Feed {
     const auto active=elapsed_ns();
     const auto& s=d.s;
     const auto offset=(d.term-1)*s.count();
+    if (offset) timing[d.term-1].entered=active;
     auto& tickets=d.w.tickets;
     U now=0,reported=0;
     auto fill=[&] {
@@ -158,6 +167,26 @@ struct Feed {
     // Entry to trade follows the new segment's admission and supervisor
     // checks. Reuse its timestamp, without waiting for the next scheduled A.
     if (offset) boundaries.push_back(active);
+  }
+  // Called outside run(), including after fencing on a missed boundary.
+  // Never inspect a sample the consumer has not acquired from the producer.
+  void trace(U count) const {
+    for (U i=0;i<timing.size() && i<completed/count;++i) {
+      const auto& t=timing[i];
+      if (!t.published) break;
+      const auto& first_row=rows[i*count];
+      U slow=0;
+      for (U n=i*count;n<(i+1)*count;++n) slow+=CorePhase::over(rows[n].b,rows[n].c);
+      std::cerr<<"rolling_timing term="<<i+1<<" published="<<t.published
+               <<" confirmed="<<t.confirmed<<" gap="<<t.published-t.confirmed
+               <<" pending="<<t.pending<<" due_ns="<<i*count*step_ns
+               <<" entered_ns="<<(t.entered>start_ns ? t.entered-start_ns : 0)
+               <<" first_a_ns="<<first_row.a-start_ns<<" first_b_ns="<<first_row.b-start_ns
+               <<" last_d_ns="<<rows[(i+1)*count-1].d-start_ns<<" slow_bc="<<slow
+               <<" first_cut_ns="<<t.first_cut<<" second_cut_ns="<<t.second_cut
+               <<" first_receipt_ns="<<t.receipt[0]<<" second_receipt_ns="<<t.receipt[1]
+               <<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
+    }
   }
   // All routes are complete round robins, including the active tail.
   // Reuse one route's scratch across stages, after the producer has stopped.
@@ -502,12 +531,13 @@ public:
 
   // The controller has advanced the economic date and captured both cuts.
   // An ambiguous delivery gets a single lookup and no resubmission.
-  Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement) {
+  Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement,
+                            Feed::Timing& timing) {
     auto ticket=owner.capture_retirement(last.config.group.generation);
     require(ticket && first.valid(),"rolling retirement cut");
     auto source=owner.source(last.config.group.generation).value();
     close_stage="queued";
-    return std::async(std::launch::async,[this,&placement,day,first=std::move(first),
+    return std::async(std::launch::async,[this,&placement,&timing,day,first=std::move(first),
         last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
       placement.leave();
       const auto start=elapsed_ns();
@@ -522,6 +552,8 @@ public:
       std::array batch{first.get(),std::move(second)};
       close_stage="audit";
       first_wait_max=std::max(first_wait_max,elapsed_ns()-wait_start);
+      timing.first_cut=batch[0].elapsed;
+      timing.second_cut=batch[1].elapsed;
       first_max=std::max(first_max,batch[0].elapsed);
       second_max=std::max(second_max,batch[1].elapsed);
       const auto submit=elapsed_ns();
@@ -534,8 +566,10 @@ public:
         close_stage=j ? "second_receipt" : "first_receipt";
         auto& prepared=batch[j];
         const auto dir=root/std::to_string(prepared.term);
+        const auto receipt_start=elapsed_ns();
         auto result=confirm_segment(std::move(prepared.item),scenario,dir,single_lookup);
         require(Storage::verify_receipt(dir,result.stamp),"rolling settlement receipt");
+        timing.receipt[j]=elapsed_ns()-receipt_start;
         prepared.pin.stamp=result.stamp;
         pins.push_back(prepared.pin);
         const auto& id=result.receipt->key();
@@ -627,7 +661,7 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,LostPrimary };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldCleanup,LostPrimary };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -679,6 +713,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     const bool tail=term==2*days+1,retiring=closing.valid();
     // Let the first two fixture segments finish, then withhold publication
     // of the closed pair until the three-slot boundary is reached.
+    const bool hold_cleanup=mode==Mode::HoldCleanup && retiring && !tail;
     const bool hold=mode==Mode::HoldClose && retiring && !tail;
     guard->check(true);
     const auto m=owner->monitor(0,1).value();
@@ -695,7 +730,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         guard->check(true); // Last live sample before both primaries leave supervision.
         require(owner->publish_retirement(*retired),"rolling publication");
         cleanup_started=elapsed_ns();
-        cleanup=std::async(std::launch::async,[&placement,&retired] {
+        cleanup=std::async(hold_cleanup ? std::launch::deferred : std::launch::async,[&placement,&retired] {
           placement.leave();
           require(retired->finish_daily_primaries(),"rolling primary seal");
           retired.reset();
@@ -708,7 +743,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         const auto state=owner->monitor(0,1).value();
         require(state.free_segments==2 && state.state.live_segments==1 && !state.draining,
                 "rolling slot leak");
-        cleanup_max=std::max(cleanup_max,elapsed_ns()-cleanup_started);
+        auto& elapsed=feed.timing[term-2].cleanup;
+        elapsed=elapsed_ns()-cleanup_started;
+        cleanup_max=std::max(cleanup_max,elapsed);
         ++cleaned;
       }
       if (!tail && !next.valid()) {
@@ -716,17 +753,28 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         next=prepare_next(d,calendar,placement,mode);
       }
     };
+    // Test-only setup: withhold the cleanup job, not the first receipt.
+    // No wait is introduced in continuous mode or at the tested barrier.
+    if (hold_cleanup) {
+      closing.wait();
+      service();
+      require(cleanup.valid() && !next.valid(),"cleanup fixture setup");
+    }
     feed.trade(d,*owner,*guard,service);
     const auto before=elapsed_ns();
     const auto after=owner->monitor(0,1).value();
     require(!after.failed_writers && !after.state.denials && !after.state.active,
             "rolling order reconciliation");
+    auto& measurement=feed.timing[term-1];
+    measurement.published=after.published;
+    measurement.confirmed=after.confirmed;
+    measurement.pending=after.pending_business;
     archive_backlog=std::max(archive_backlog,after.backlog);
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
     const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
-                       (mode==Mode::HoldClose && !retiring);
+                       ((mode==Mode::HoldClose || mode==Mode::HoldCleanup) && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
       // Consume its result once without waiting or changing any timestamp.
@@ -788,11 +836,12 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     }
     if (tail) break;
     auto successor=next.get();
+    measurement.prepared=successor.elapsed;
     feed.preparation.push_back(successor.elapsed);
     require(owner->arm(*successor.prepared,successor.rates) &&
             owner->advance(successor.barrier),"rolling transition");
     if (term%2) first=history.stage(*owner,std::move(d.w),placement);
-    else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement);
+    else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement);
     d.w=std::move(successor.window);
     d.c=d.w.config;
     d.rates=std::move(successor.rates);
@@ -867,7 +916,7 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   // vectors per cut, including growth of the serialized row buffers.
   const auto buffers=6*U(runtime::ArchiveBatchV1::Snapshot)*2048;
   const auto bytes=history+buffers+days*sizeof(rolling::Expected::Day)+orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+
-                   terms*(2048+sizeof(U)+7*root.native().size());
+                   terms*(2048+sizeof(U)+sizeof(rolling::Feed::Timing)+7*root.native().size());
   require(bytes<s.memory() && orders*std::max<U>(s.interval_us,1)<INT64_MAX/1000 &&
           orders*(s.mixed+1)<=capital/400,"rolling workload budget");
   rolling::Calendar calendar(s,days);
@@ -887,10 +936,12 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   rolling::Feed feed(d,calendar,terms);
   try { rolling::run(d,calendar,feed,days,mode); }
   catch (...) {
+    feed.trace(s.count());
     std::cerr<<"rolling_stopped completed="<<feed.completed
              <<" refused="<<feed.refused<<"\n";
     throw;
   }
+  feed.trace(s.count());
   return 0;
 } catch (...) {
   std::cerr<<"rolling admission closed frozen=1\n";

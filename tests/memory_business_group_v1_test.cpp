@@ -2726,7 +2726,34 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         std::sort(samples.begin(),samples.end());
         return size_t(samples[per_route*99/100]);
       };
+      // Join slow BC samples to their own queue, scheduled ingress and clock
+      // phase after the measured run. Whole-route percentiles are independent.
+      U classified=0;
       for (U r=0;r<routes;++r) {
+        const auto release=route_p99(r,scheduled,arrivals);
+        const auto queue=route_p99(r,arrivals,input);
+        const auto quote=route_p99(r,input,before_submit);
+        const auto submit=route_p99(r,before_submit,submitted);
+        std::array<U,4> split{};
+        std::array<U,20> phase{};
+        U slow=0,late=0,queued=0;
+        for (U i=r;i<count;i+=routes) {
+          if (submitted[i]-input[i]<=10000) continue;
+          ++slow;
+          late+=arrivals[i]-scheduled[i]>10000;
+          queued+=input[i]-arrivals[i]>10000;
+          ++phase[((epoch+input[i])%1000000)/50000];
+          const auto part=unsigned(before_submit[i]-input[i]>10000)
+                          +2*unsigned(submitted[i]-before_submit[i]>10000);
+          ++split[part];
+        }
+        classified+=slow;
+        std::printf("controller_split=%zu due_A_p99_ns=%zu AB_p99_ns=%zu quote_p99_ns=%zu submit_p99_ns=%zu "
+                    "slow_bc=%zu late_input=%zu queued=%zu combined=%zu quote_only=%zu submit_only=%zu both=%zu phase_50us=",
+            size_t(r),release,queue,quote,submit,size_t(slow),size_t(late),size_t(queued),
+            size_t(split[0]),size_t(split[1]),size_t(split[2]),size_t(split[3]));
+        for (U i=0;i<phase.size();++i) std::printf("%s%zu",i?",":"",size_t(phase[i]));
+        std::puts("");
         const auto ac=route_p99(r,arrivals,submitted);
         const auto ad=route_p99(r,arrivals,accepted);
         // Keep the sorted BC values for the extra ranks. In a 6250-order
@@ -2743,6 +2770,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
             size_t(samples.back()),size_t(index),size_t(before_submit[index]-input[index]),
             size_t(submitted[index]-before_submit[index]));
       }
+      assert(classified==slow_quote+slow_submit+slow_both+slow_combined);
     }
     passed=core<=10000 && order<=50000 && counter<=100000;
     std::sort(elapsed.begin(),elapsed.end());
