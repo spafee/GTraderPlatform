@@ -6,6 +6,9 @@
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
+#include <memory>
+#include <new>
+#include <span>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -64,7 +67,14 @@ std::optional<VerifiedFileCutV1> verified_file_cut_v1(
     ::close(fd);
     return std::nullopt;
   }
-  std::array<std::uint8_t,8192> block{};
+  // Recovery scans the same large files on both sides of several authority
+  // callbacks. Batch reads without retaining bytes or adding a large stack
+  // frame. Small cuts and allocation failures keep the original read size.
+  constexpr std::size_t batch=64*1024;
+  std::array<std::uint8_t,8192> small;
+  std::unique_ptr<std::uint8_t[]> buffer;
+  if (length>=batch) buffer.reset(new(std::nothrow) std::uint8_t[batch]);
+  const auto block=buffer ? std::span{buffer.get(),batch} : std::span<std::uint8_t>{small};
   JournalCrc32V1 crc;
   for (std::uint64_t at=0;at<length;) {
     const auto count=static_cast<std::size_t>(

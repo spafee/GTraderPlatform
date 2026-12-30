@@ -65,8 +65,9 @@ public:
   // Borrow each projection only during the callback. Stage the whole readout
   // until inspect returns successfully and preserve the report's frozen state.
   using Observer=std::function<void(U,const R::Projection&,D::Status)>;
+  using DifferenceObserver=std::function<void(U,const MemoryBusinessGroupV1::CutDifference&)>;
   static Report inspect(const Path& dir,const Path& root,const Scenario& s,
-                        const Observer& observe={}) {
+                        const Observer& observe={},const DifferenceObserver& difference={}) {
     using namespace control_v2;
     require(!runtime::HotPathIoScopeV1::active(),"cold inspection only");
     const auto expected=header(dir,root,s);
@@ -99,7 +100,7 @@ public:
       const auto path=term<=out.cold ? dir/"cold"/name :
                       term<=out.cold+out.warm ? dir/"warm"/name : dir/name;
       require(directory(path),"recovery segment");
-      batch.push_back(load(path,root,c,s,term,closed,pool,out));
+      batch.push_back(load(path,root,c,s,term,closed,pool,out,difference));
       ++out.segments;
       if (!s.overlap || batch.size()==2 || term==terms) {
         apply(book,batch,marks,next,out,s,term);
@@ -174,7 +175,8 @@ private:
   }
 
   static Batch load(const Path& dir,const Path& root,const Config& c,const Scenario& s,U term,
-                    bool closed,const R::BudgetPool& pool,Report& out) {
+                    bool closed,const R::BudgetPool& pool,Report& out,
+                    const DifferenceObserver& difference) {
     using namespace control_v2;
     const auto key=std::to_string(term);
     const auto owner=root/(key+".owner");
@@ -202,6 +204,12 @@ private:
                              e.accounts,e.positions,e.orders,e.history};
     const auto limit=s.budget()/8;
     auto item=D::prepare_lookup(*replay,18,local,proof,e.endpoints,pool,limit);
+    // Leave the normal projection and activation path unchanged. On a
+    // rejection, narrow it to a verified economic discrepancy if possible.
+    if (!item && difference) {
+      const auto comparison=replay->reconcile(proof);
+      if (comparison.first) difference(term,comparison.first);
+    }
     require(sequence && item && item->status()==D::Status::Unknown && item->projection() &&
             item->projection()->cut->lines.size()==sequence->size(),"restart reconciliation");
     Lookup lookup(out,dir,limit+6*sizeof(U));
@@ -213,6 +221,8 @@ private:
     } else {
       same(local,origin);
       require(status==D::Status::Conflict || status==D::Status::Unknown,"unexpected lookup result");
+      if (difference) difference(term,{cut.origin.cut,cut.trading_day,0,0,0,0,0,
+          status==D::Status::Conflict ? "settlement.conflict" : "settlement.unknown"});
       ++(status==D::Status::Conflict ? out.conflicts : out.unknown);
       out.frozen=true;
       for (const auto& a:cut.accounts) out.unsettled_lots+=a.cash.filled_lots;

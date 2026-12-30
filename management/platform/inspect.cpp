@@ -5,6 +5,27 @@
 #include <string_view>
 
 namespace {
+// Only field literals and integer coordinates produced by the comparator
+// are printed. Never copy input strings or provisional rows to diagnostics.
+void print_difference(U term,const MemoryBusinessGroupV1::CutDifference& diff) {
+  const auto& scope=diff.source.scope;
+  std::cerr<<"{\"kind\":\"replay_difference\"";
+  const auto put=[](const char* key,auto value) {
+    std::cerr<<",\""<<key<<"\":\""<<value<<"\"";
+  };
+  put("field",diff.field); put("term",term); put("tenant",scope.tenant);
+  put("partition",scope.partition); put("generation",scope.generation);
+  put("revision",scope.revision); put("day",diff.day); put("cut",diff.source.attempted);
+  if (diff.ordinal) put("ordinal",diff.ordinal);
+  if (diff.account) put("account",diff.account);
+  if (diff.venue) put("venue",diff.venue);
+  if (diff.instrument) put("instrument",diff.instrument);
+  if (diff.order) put("order",diff.order);
+  if (!diff.evidence.empty()) put("evidence",diff.evidence);
+  if (!diff.replay.empty()) put("replay",diff.replay);
+  std::cerr<<"}\n";
+}
+
 void observe(U term,const R::Projection& projection,D::Status status,bool extended) {
   const auto& h=*projection.cut;
   const auto& s=h.origin.cut.scope;
@@ -111,11 +132,18 @@ void observe(U term,const R::Projection& projection,D::Status status,bool extend
 }
 
 int main(int argc,char** argv) try {
-  const bool extended=argc==4 && std::string_view(argv[3])=="--extended";
-  require(argc==3 || extended,"expected run and scenario [--extended]");
+  const bool diagnose=argc>=4 && std::string_view(argv[argc-1])=="--difference";
+  const int args=argc-int(diagnose);
+  const bool extended=args==4 && std::string_view(argv[3])=="--extended";
+  require(args==3 || extended,"expected run and scenario [--extended] [--difference]");
+  RecoveryV2::DifferenceObserver difference;
+  if (diagnose) difference=[printed=false](U term,const auto& diff) mutable {
+    if (!printed) print_difference(term,diff);
+    printed=true;
+  };
   const auto s=Scenario::parse(argv[2]);
   const auto report=RecoveryV2::inspect(argv[1],RecoveryV2::control(argv[1]),s,
-      [extended](U term,const R::Projection& p,D::Status status){observe(term,p,status,extended);});
+      [extended](U term,const R::Projection& p,D::Status status){observe(term,p,status,extended);},difference);
   require(!report.submits && report.lookups==report.segments &&
           report.confirmed+report.unknown+report.conflicts==report.segments &&
           (report.frozen || report.confirmed==report.segments),"lookup only");

@@ -4,6 +4,7 @@
 #include <gtrader/execution_projection/counter_journal_v1.hpp>
 #include <gtrader/runtime/replay_source_v1.hpp>
 #include "counter_failure_diagnostic_v1.hpp"
+#include "counter_archive_io_v1.hpp"
 #include <sstream>
 #include <cassert>
 #include <cerrno>
@@ -47,12 +48,25 @@ void codec() {
     auto changing=e;
     changing.reference=Id(std::string(n,'R'));
     changing.system=Id(std::string(80-n,'S'));
-    changing.execution=Id(std::string(n%9,'E'));
+    changing.execution=Id(std::string(n,char(0x80)));
     c.encode_into(reused,changing,view);
     CounterEventV1 event{};
     CounterViewV1 state{};
     assert(reused==c.encode(changing,view));
     assert(c.decode(reused,event,state) && event==changing && state==view);
+    // Exercise every byte of all three packed IDs at every boundary.
+    // A NUL in the payload or a nonzero pad byte must reject the entire row.
+    for (std::size_t offset:{28u,39u,50u}) {
+      auto packed=reused;
+      for (std::size_t i=0;i<80;++i) {
+        auto& word=packed[offset+1+i/8];
+        const auto saved=word;
+        const auto mask=U{255}<<(56-8*(i%8));
+        word=i<packed[offset] ? word&~mask : word|mask;
+        assert(!c.decode(packed,event,state) && event==changing && state==view);
+        word=saved;
+      }
+    }
   }
   CounterEventV1 out{};
   CounterViewV1 v{};
@@ -112,15 +126,27 @@ struct Gate {
 void burst(const Path& path,bool fail) {
   Gate gate;
   gate.fail_second=fail;
-  CounterJournalV1 journal(manifest,1025,path,{&gate,nullptr,Gate::sync});
+  gtrader::test::CounterArchiveIoV1 timing({&gate,nullptr,Gate::sync});
+  CounterJournalV1 journal(manifest,1025,path,timing.io(),2);
   const auto e=notice('A');
   assert(journal.append(e,view,1));
   assert(gate.entered.try_acquire_for(20s));
-  for (U i=2;i<=1026;++i) assert(journal.append(e,view,i));
+  assert(timing.sync.active() && !timing.write.active());
+  for (U i=2;i<=1024;++i) assert(journal.append(e,view,i));
+  // The first row is syncing, not queued. Deny new risk at the exact
+  // ordinary limit while two further in-flight rows can still be recorded.
+  assert(!journal.can_admit());
+  const auto denied=journal.last_admission_pressure().value();
+  assert(denied.attempted==1024 && denied.queued==1023 && denied.limit==1023);
+  assert(journal.append(e,view,1025) && journal.append(e,view,1026));
+  assert(!journal.can_checkpoint(1) && journal.last_admission_pressure()->queued==1023);
   assert(!journal.progress().confirmed && !journal.cut().first_loss);
   gate.resume.release();
   const auto result=journal.finish();
   const auto& d=journal.diagnostic();
+  assert(!timing.sync.active() && !timing.write.active());
+  assert(timing.batches==gate.syncs && timing.sync.calls==gate.syncs && timing.batch_max_rows==512);
+  assert(timing.synced_rows==journal.progress().confirmed && timing.write_bytes==std::filesystem::file_size(path));
   if (fail) {
     assert(result.status==Status::Unknown && !result.seal && journal.failed());
     assert(gate.syncs==2 && d.confirmed_through==1 && d.uncertain);
@@ -271,9 +297,46 @@ struct Fault {
   }
 };
 
+void timeline() {
+  using Io=gtrader::test::CounterArchiveIoV1;
+  Io::Timing timing;
+  timing.start_ns=100;timing.end_ns=110;
+  assert(!timing.overlaps(90,100) && !timing.overlaps(110,111) && !timing.overlaps(104,104));
+  assert(timing.overlaps(99,101) && timing.overlaps(109,123) && timing.overlaps(101,109));
+  Io::QueuePeak peak;
+  peak.observe(0,3,5,1);
+  peak.observe(128,3,9,5);
+  assert(peak.index==0 && peak.covered==128 && peak.through==5);
+  peak.observe(256,4,14,9);
+  peak.observe(384,0,15,13);
+  assert(peak.index==256 && !peak.covered && !peak.through);
+  peak.observe(512,1,17,16);
+  peak.observe(640,0,18,18);
+  assert(peak.covered==512 && peak.through==16 && peak.queued==4 && peak.confirmed==9);
+}
+
+void interrupted_write(const Path& path) {
+  unsigned calls=0;
+  const auto write=[](void* p,int fd,const std::uint8_t* bytes,std::size_t n) noexcept -> ssize_t {
+    const auto turn=++*static_cast<unsigned*>(p);
+    if (turn==1) { errno=EINTR;return -1; }
+    return ::write(fd,bytes,turn==2 ? 9 : n);
+  };
+  gtrader::test::CounterArchiveIoV1 timing({&calls,write,nullptr});
+  CounterJournalV1 journal(manifest,1,path,timing.io());
+  assert(journal.append(notice('A'),view,10));
+  const auto result=journal.finish();
+  assert(result.seal && calls==3 && timing.batches==1 && timing.batch_max_rows==1);
+  assert(timing.write.calls==3 && timing.write_bytes==result.seal->file.file_size);
+  assert(timing.write.total==timing.write.peak && timing.write.end==1);
+  assert(timing.write.end_ns-timing.write.start_ns>=timing.write.peak);
+  assert(timing.sync.calls==1 && timing.synced_rows==1 && timing.sync.end==1);
+}
+
 void write_failure(const Path& path,bool partial) {
   Fault f{partial};
-  CounterJournalV1 journal(manifest,1,path,{&f,Fault::write,nullptr});
+  gtrader::test::CounterArchiveIoV1 timing({&f,Fault::write,nullptr});
+  CounterJournalV1 journal(manifest,1,path,timing.io());
   assert(journal.append(notice('A'),view,10));
   const auto deadline=std::chrono::steady_clock::now()+10s;
   while (!journal.failed() && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
@@ -284,6 +347,8 @@ void write_failure(const Path& path,bool partial) {
   assert(result.status==Status::Unknown && !result.seal && !d.confirmed_through && !journal.first_miss());
   assert(d.uncertain && d.uncertain->first==1 && d.uncertain->last==1 && !d.missing);
   assert(f.calls==(partial ? 2U : 1U) && std::filesystem::file_size(path)==(partial ? 9U : 0U));
+  assert(timing.batches==1 && timing.write.calls==f.calls && timing.write_bytes==(partial?9U:0U));
+  assert(!timing.sync.calls && !timing.synced_rows);
 }
 
 void invalid(const Path& path,bool regression) {
@@ -448,6 +513,8 @@ int main() {
   slow(root/"overflow",true);
   write_failure(root/"short",true);
   write_failure(root/"full",false);
+  interrupted_write(root/"interrupted");
+  timeline();
   invalid(root/"clock",true);
   invalid(root/"enum",false);
   wrong_thread(root/"wrong-owner");

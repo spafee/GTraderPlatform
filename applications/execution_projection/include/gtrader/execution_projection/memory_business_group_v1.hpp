@@ -14,6 +14,8 @@
 #include <atomic>
 #include <functional>
 #include <thread>
+#include <string>
+#include <string_view>
 
 namespace gtrader::execution_projection {
 
@@ -315,9 +317,20 @@ public:
   // Cold comparison of all external commands and reports, in order per
   // receiver. A match grants no authority and cannot certify internal-only
   // events or corrections. Callers must still check each cut at activation.
+  // Comparison order, not an inferred event timestamp. A cut-wide
+  // disagreement has no source ordinal. Omit identities that cannot be
+  // attributed to one verified account, venue, instrument or order.
+  struct CutDifference {
+    runtime::ReplayCutV1 source{};
+    Word day{},ordinal{},account{},venue{},instrument{},order{};
+    std::string_view field{};
+    std::string evidence{},replay{};
+    explicit operator bool() const noexcept { return !field.empty(); }
+  };
   struct CounterComparison {
     Word compared{},first_conflict{};
     bool complete{};
+    CutDifference first{};
   };
   [[nodiscard]] CounterComparison compare_counter_facts(
       std::span<const FencedCounterV1::History> histories) const;

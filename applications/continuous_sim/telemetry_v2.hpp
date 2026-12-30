@@ -50,9 +50,14 @@ private:
     U switches{},failures{},warnings{},peak_backlog{},peak_pending{},peak_active{},peak_bytes{};
     U pending{},peak_queue{},elapsed_ns{};
     Totals totals{};
-    Supervisor::Counts alarm_events{};
+    Supervisor::Measurements alarms{};
+    U sampled_drops{};
   };
-  using Payload=std::variant<Binding,Route,Revision,Funds,Position,Reject,Observation>;
+  // A snapshot is much larger than an order. Keep the 100 ms observations
+  // in a bounded FIFO and order them with the events via reserved markers.
+  static constexpr U observation_capacity=1024;
+  struct Snapshot {};
+  using Payload=std::variant<Binding,Route,Revision,Funds,Position,Reject,Snapshot>;
   struct Record {
     U sequence,generation,day;
     Payload data;
@@ -60,6 +65,7 @@ private:
   static_assert(std::atomic<bool>::is_always_lock_free &&
                 std::is_trivially_copyable_v<Record>);
   static_assert(queue_capacity*sizeof(std::optional<Record>)+
+                observation_capacity*sizeof(std::optional<Observation>)+
                 5*window_size*sizeof(U)<(12ULL<<20));
   const Path dir_;
   const PolicyV2 policy_;
@@ -67,6 +73,7 @@ private:
   const Clock::time_point start_=Clock::now();
   Clock::time_point next_status_=start_;
   runtime::BoundedSpscQueueV1<Record> queue_{queue_capacity};
+  runtime::BoundedSpscQueueV1<Observation> observations_{observation_capacity};
   U sequence_{},generation_{},day_{};
   Observation latest_{};
   bool finished_{}; // Read by the worker only after stop and the final drain.
@@ -249,9 +256,21 @@ private:
        <<",\"failures\":"<<o.failures<<",\"warnings\":"<<o.warnings<<",\"refusals\":{";
     for (std::size_t i=0;i<reasons.size();++i)
       out<<(i ? "," : "")<<'"'<<reasons[i]<<"\":"<<t.rejects[i];
-    out<<"},\"alarm_events\":{";
-    for (std::size_t i=0;i<Supervisor::names.size();++i)
-      out<<(i ? "," : "")<<'"'<<Supervisor::names[i]<<"\":"<<o.alarm_events[i];
+    // A control tick may precede the first supervisor poll. The final
+    // telemetry enqueue can also drop a record after the last poll.
+    if (std::any_of(o.alarms.begin(),o.alarms.end(),[](const auto& a){return a.last!=0;})) {
+      out<<"},\"alarm_dropped_through\":"<<o.sampled_drops<<",\"alarm_events\":{";
+      for (std::size_t i=0;i<Supervisor::names.size();++i)
+        out<<(i ? "," : "")<<'"'<<Supervisor::names[i]<<"\":"<<o.alarms[i].events;
+      out<<"},\"alarm_details\":{";
+      for (std::size_t i=0;i<Supervisor::names.size();++i) {
+        const auto& a=o.alarms[i];
+        out<<(i ? "," : "")<<'"'<<Supervisor::names[i]<<"\":{\"samples\":"<<a.samples
+           <<",\"duration_ns\":"<<a.duration_ns<<",\"peak\":"<<a.peak
+           <<",\"last_recovery_ns\":"<<a.last_recovery_ns
+           <<",\"active\":"<<(a.active ? "true" : "false")<<'}';
+      }
+    }
     out<<"},\"monitor\":";
     if (o.monitor) write_monitor(out,*o.monitor);
     else out<<"null";
@@ -262,7 +281,8 @@ private:
   }
 
   void consume(const std::atomic<bool>& stop) noexcept try {
-    if (queue_.bind_consumer()!=QueueStatus::Ok || !std::filesystem::create_directory(dir_)) {
+    if (queue_.bind_consumer()!=QueueStatus::Ok || observations_.bind_consumer()!=QueueStatus::Ok ||
+        !std::filesystem::create_directory(dir_)) {
       failed_=true;
       return;
     }
@@ -284,17 +304,19 @@ private:
       }
       if (!item.value) { failed_=true; return; }
       const auto& r=*item.value;
-      if (const auto* o=std::get_if<Observation>(&r.data)) {
+      if (std::holds_alternative<Snapshot>(r.data)) {
+        auto o=observations_.try_take();
+        if (!o.value) { failed_=true; return; }
         events.flush();
         bindings.flush();
-        status(*o,r.sequence,timings,"running");
+        status(*o.value,r.sequence,timings,"running");
       } else {
         const bool binding=std::holds_alternative<Binding>(r.data);
         line.size=0;
         header(line,r.sequence,r.generation,r.day);
         std::visit([&](const auto& v){
           using T=std::decay_t<decltype(v)>;
-          if constexpr (!std::is_same_v<T,Observation>) emit(line,v);
+          if constexpr (!std::is_same_v<T,Snapshot>) emit(line,v);
           if constexpr (std::is_same_v<T,Route>) timings.add(v);
         },r.data);
         line<<"}\n";
@@ -329,7 +351,8 @@ public:
   explicit TelemetryV2(const Path& dir,const Config& c,PolicyV2 policy={})
       :dir_(dir/"telemetry"),policy_(policy),partition_(c.group.partition) {
     if (!policy_.permits(c)) throw std::runtime_error("policy denies trading configuration");
-    if (queue_.bind_producer()!=QueueStatus::Ok) throw std::runtime_error("monitor producer");
+    if (queue_.bind_producer()!=QueueStatus::Ok || observations_.bind_producer()!=QueueStatus::Ok)
+      throw std::runtime_error("monitor producer");
     generation_=c.group.generation;
     day_=c.partitions.front().scope.trading_day;
     writer_.start([this](const auto& stop){ consume(stop); });
@@ -376,10 +399,11 @@ public:
     send(Position{account,venue,instrument,value},generation_,day_);
   }
   void sample(const Session::Monitor& m,U switches,U failures,U warnings,
-              Supervisor::Counts events={}) noexcept {
+              const Supervisor::Measurements& alarms,U sampled_drops=0) noexcept {
     auto& o=latest_;
     o.monitor=m;
-    o.alarm_events=events;
+    o.alarms=alarms;
+    o.sampled_drops=sampled_drops;
     o.switches=switches;
     o.failures=failures;
     o.warnings=warnings;
@@ -392,7 +416,18 @@ public:
     if (now<next_status_) return;
     o.elapsed_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start_).count();
     next_status_=now+std::chrono::milliseconds(100);
-    send(o,m.state.segment,m.state.day);
+    if (queue_.try_reserve(Record{++sequence_,m.state.segment,m.state.day,Snapshot{}})!=QueueStatus::Ok) {
+      ++o.totals.drops;
+      return;
+    }
+    if (observations_.try_emplace(o)!=QueueStatus::Ok) {
+      (void)queue_.abort_reserved();
+      ++o.totals.drops;
+      return;
+    }
+    // The same producer holds a populated reservation until publication.
+    if (queue_.publish_reserved()!=QueueStatus::Ok) ++o.totals.drops;
+    o.peak_queue=std::max<U>(o.peak_queue,queue_.pending());
   }
   U dropped() const noexcept { return latest_.totals.drops; }
   U written() const noexcept { return writer_.joinable() ? 0 : written_; }

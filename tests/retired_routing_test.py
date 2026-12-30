@@ -131,6 +131,8 @@ def check_rejections():
                           "  gtrader_legacy_archive)",
         ".github/workflows/deploy.yaml": "run: build gro2_frame",
         "tools/old.sh": "build gro1_worker",
+        "applications/trading_api/src/compat.inc": "using Sender=Gro1Sender;",
+        "applications/trading_api/ctp_methods.py": "emit('DurableRouteOutboxV1')",
         "applications/oms/old.inl": "using T=CrossingRouteOwnerV1;",
         "applications/oms/include/gtrader/oms/reservation_ledger.hpp": "enum Kind { Gro1 };",
         "applications/oms/include/old.hpp": "enum class ExternalRouteKindV1 {};",

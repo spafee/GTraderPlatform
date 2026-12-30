@@ -104,6 +104,7 @@ tests/continuous_trading_v1_test.cpp
 tests/counter_account_cut_v1_test.cpp
 tests/counter_allocation_takeover_v1_test.py
 tests/counter_amend_v1_test.cpp
+tests/counter_archive_io_v1.hpp
 tests/counter_audit_fixture_v1.hpp
 tests/counter_cold_takeover_v1.cpp
 tests/counter_cold_takeover_v1_test.py

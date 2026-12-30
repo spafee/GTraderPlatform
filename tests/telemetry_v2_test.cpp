@@ -111,6 +111,11 @@ void check_output(const Path& dir,Policy policy) {
   m.state.planned_bytes=1900;
   m.backlog=16;
   m.pending_business=4;
+  std::array<SupervisorV1::Measurement,SupervisorV1::names.size()> alarms{};
+  auto& backlog=alarms[std::size_t(SupervisorV1::Cause::Backlog)];
+  backlog.sample(10,100);
+  backlog.sample(16,103);
+  alarms[std::size_t(SupervisorV1::Cause::Telemetry)].sample(2,101);
   m.protecting=true;
   m.alarm=Session::Alarm::Protecting;
   MemoryRouteFactV1 order{0,Kind::Submit,{1,2,1,10,UINT64_MAX,1,4,7,99,2,5,
@@ -127,7 +132,8 @@ void check_output(const Path& dir,Policy policy) {
     for (auto cause:{Metrics::Reject::Quote,Metrics::Reject::Submit,Metrics::Reject::Dispatch,
                      Metrics::Reject::Report,Metrics::Reject::Pressure,Metrics::Reject::Cancel})
       metrics.reject(cause);
-    metrics.sample(m,2,3,4);
+    metrics.sample(m,2,3,4,alarms);
+    backlog.sample(0,107);
     require(!metrics.close(),"close blocked the owner");
   }
   test::count_owner_allocations=false;
@@ -170,12 +176,17 @@ void check_output(const Path& dir,Policy policy) {
     require(std::chrono::steady_clock::now()<deadline,"no asynchronous status");
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
-  contains(read(root/"status.json"),"\"state\":\"running\"");
+  const auto running=read(root/"status.json");
+  contains(running,"\"state\":\"running\"");
+  contains(running,"\"alarm_dropped_through\":0");
+  contains(running,"\"alarm_events\":{\"backlog\":1,\"stalled\":0");
+  contains(running,"\"alarm_details\":{\"backlog\":{\"samples\":2,\"duration_ns\":3,"
+                   "\"peak\":16,\"last_recovery_ns\":0,\"active\":true}");
   m.state.day=20241129;
   m.state.segment=8;
   m.state.active=0;
   m.backlog=0;
-  metrics.sample(m,2,3,4);
+  metrics.sample(m,2,3,4,alarms);
   require(metrics.close() && metrics.close() && metrics.written()>1000 && !metrics.dropped(),
           "incomplete projection");
   auto bindings=read(root/"bindings.jsonl");
@@ -194,6 +205,10 @@ void check_output(const Path& dir,Policy policy) {
   const auto start=rows.rfind('\n',fill)+1;
   contains(rows.substr(start,fill-start),"\"generation\":\"7\",\"day\":\"20241128\"");
   const auto status=read(root/"status.json");
+  contains(status,"\"alarm_details\":{\"backlog\":{\"samples\":2,\"duration_ns\":7,"
+                  "\"peak\":16,\"last_recovery_ns\":7,\"active\":false}");
+  contains(status,"\"telemetry_dropped\":{\"samples\":1,\"duration_ns\":0,"
+                  "\"peak\":2,\"last_recovery_ns\":0,\"active\":true}");
   for (auto key:{"\"state\":\"closed\"","\"timed\":1000,","\"orders\":1001,","\"invalid_times\":1,",
                  "\"b_c_ns\":{\"p50\":500,\"p99\":990,\"p999\":999,\"max\":1000}",
                  "\"generation\":\"8\"","\"peak_backlog\":16,","\"backlog\":0,","\"dropped\":0,",
@@ -206,6 +221,15 @@ void check_failure(const Path& dir) {
   // Existing output is never replaced. The producer can saturate the
   // bounded queue even when the writer cannot start.
   const auto c=fixture();
+  const auto startup=dir/"startup";
+  std::filesystem::create_directory(startup);
+  {
+    Metrics initial(startup,c);
+    initial.sample(Session::Monitor{},0,0,0,{});
+    require(initial.close(),"startup observation");
+  }
+  const auto early=read(startup/"telemetry/status.json");
+  require(early.find("\"alarm_")==early.npos,"fabricated alarm before first supervisor poll");
   const auto failed=dir/"failed";
   std::filesystem::create_directories(failed/"telemetry");
   std::ofstream(failed/"telemetry/status.json")<<"original";
@@ -213,8 +237,9 @@ void check_failure(const Path& dir) {
   {
     runtime::HotPathIoScopeV1 hot;
     for (U i=0;i<2*Metrics::queue_capacity;++i) metrics.reject(Metrics::Reject::Pressure);
+    metrics.sample(Session::Monitor{},0,0,0,{});
   }
-  require(!metrics.close() && !metrics.written() && metrics.dropped()==Metrics::queue_capacity+1 &&
+  require(!metrics.close() && !metrics.written() && metrics.dropped()==Metrics::queue_capacity+2 &&
           read(failed/"telemetry/status.json")=="original","output failure or silent drop");
   const auto aborted=dir/"aborted";
   std::filesystem::create_directory(aborted);
@@ -222,6 +247,7 @@ void check_failure(const Path& dir) {
   const auto status=read(aborted/"telemetry/status.json");
   contains(status,"\"state\":\"aborted\"");
   contains(status,"\"monitor\":null");
+  require(status.find("\"alarm_")==status.npos,"unsampled alarm counters");
   contains(status,"\"a_d_ns\":null");
 }
 } // namespace

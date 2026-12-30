@@ -101,6 +101,19 @@ def rolling(root, capacity):
     assert result["boundary_max_ns"] >= result["rotation_max_ns"]
     assert 0 <= result["wakeup_p99_ns"] <= result["wakeup_p999_ns"] <= result["wakeup_p9999_ns"]
     assert result["wakeup_p9999_ns"] <= result["wakeup_max_ns"]
+    assert result["wakeup_p50_ns"] <= result["wakeup_p99_ns"]
+    assert 0 <= result["wakeup_over_1ms"] <= result["plan_d_over_1ms"] <= result["orders"]
+    assert result["wakeup_p50_ns"] <= result["plan_d_p50_ns"] <= result["plan_d_p99_ns"]
+    assert result["wakeup_p99_ns"] <= result["plan_d_p99_ns"] <= result["plan_d_p999_ns"]
+    assert result["wakeup_p999_ns"] <= result["plan_d_p999_ns"] <= result["plan_d_max_ns"]
+    assert result["wakeup_max_ns"] <= result["plan_d_max_ns"]
+    assert bool(result["plan_d_over_1ms"]) == (result["plan_d_max_ns"] > 1_000_000)
+    assert bool(result["wakeup_over_1ms"]) == (result["wakeup_max_ns"] > 1_000_000)
+    index = result["plan_d_index"]
+    assert 0 <= index < result["orders"] and result["plan_d_term"] == index // (8 * rounds) + 1
+    assert result["plan_d_binding"] == index % 8
+    times = [result[f"plan_d_{key}_ns"] for key in ("due", "a", "b", "c", "d")]
+    assert times == sorted(times) and times[-1] - times[0] == result["plan_d_max_ns"]
     assert result["refused"] == result["frozen"] == 0
     assert 0 < result["BC_p99_ns"] <= result["AC_p99_ns"] <= result["AD_p99_ns"]
     assert result["max_queue_ns"] > 0 and 0 <= result["backlog_peak"] < result["orders"]

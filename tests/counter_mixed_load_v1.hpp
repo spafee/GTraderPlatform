@@ -5,20 +5,6 @@ struct MixedLoad {
   using Ticket=std::unique_ptr<Routes::Retirement>;
   const U segments;
   const bool joint;
-  struct SlowArchive {
-    std::atomic<bool> armed{},blocking{};
-    std::atomic<U> stalls{};
-    static int sync(void* p,int fd) noexcept {
-      auto& self=*static_cast<SlowArchive*>(p);
-      if (self.armed.load() && !self.stalls.load()) {
-        self.blocking=true;
-        std::this_thread::sleep_for(20ms);
-        self.blocking=false;
-        ++self.stalls;
-      }
-      return ::fsync(fd);
-    }
-  };
   // Untimed fixture only. Deny the initial check and the next service
   // probe for each retirement, including the last one during cold drain.
   // Bind groups never exceed the route count.
@@ -655,10 +641,14 @@ struct MixedLoad {
     require(bool(lease),"shared process admission");
     std::cout<<"reserved_bytes="<<lease.memory_bytes<<" archive_budget="<<lease.disk_bytes
              <<" native_inflight_rows="<<inflight_rows<<" reader_credit="<<resources.readers().available()<<std::endl;
-    SlowArchive slow;
-    runtime::JournalCommitIoV1 io{};
-    if (joint) io={&slow,nullptr,SlowArchive::sync};
-    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",io,inflight_rows);
+    // Outlive the journal and all its aliases. A failed admission also
+    // reports writer totals, including final drain after trading stops.
+    struct Archive:gtrader::test::CounterArchiveIoV1 {
+      ~Archive() { report(std::uncaught_exceptions() ? std::cerr : std::cout); }
+    } archive;
+    auto log=std::make_shared<api::CounterJournalV1>(manifest(),journal_capacity,path/"native",
+                                                     archive.io(),inflight_rows);
+    gtrader::test::CounterArchiveIoV1::QueuePeak queue_peak;
     U peak_native_gap=0,slow_cut=0,after_drain=0;
     std::shared_ptr<api::ICounterEvidenceV1> sink=log;
     std::shared_ptr<JointEvidence> joint_log;
@@ -798,12 +788,15 @@ struct MixedLoad {
       };
       auto diagnose=[&](bool reporting,U failed) {
         // Only inspect the cold snapshot after unwinding the hot path.
+        const auto writing=archive.write.age(),syncing=archive.sync.age();
         const auto snapshot=group->owner().monitor(0,scene.count());
         std::cerr<<"mixed_failure segment="<<term<<" reporting="<<reporting
                  <<" index="<<(term-1)*scene.count()+failed<<" route="<<failed%route_count
                  <<" native_lost="<<group->evidence_lost()<<" native_failed="<<log->failed()
                  <<" native_admit="<<log->can_checkpoint(1)<<" native_limit="<<journal_capacity-inflight_rows;
         gtrader::test::describe_counter_failure_v1(std::cerr,*log);
+        std::cerr<<" native_write_age_ns="<<writing<<" native_sync_age_ns="<<syncing
+                 <<" native_peak_queued="<<queue_peak.queued<<" native_peak_gap="<<peak_native_gap;
         if (snapshot)
           std::cerr<<" pending="<<snapshot->pending_business<<" high="<<snapshot->high_rows
                    <<" backlog="<<snapshot->backlog<<" protecting="<<snapshot->protecting
@@ -820,10 +813,10 @@ struct MixedLoad {
         }
         // Capture the owner's outstanding prefix *during* the single slow
         // sync. No extra clock, waiting or sample selection on the producer.
-        if (joint && index>128 && !slow_cut && !(index%8) && slow.blocking.load()) {
+        if (joint && index>128 && !slow_cut && !(index%8) && archive.blocking.load()) {
           const auto m=log->monitor();
           require(m && !m->fault,"archive stalled prefix");
-          if (m->outstanding() && slow.blocking.load()) slow_cut=m->cut.attempted;
+          if (m->outstanding() && archive.blocking.load()) slow_cut=m->cut.attempted;
         }
         if (!(i%128)) {
           if ((publishing || done(settlement) || done(cleanup)) && can_resume()) {
@@ -839,9 +832,12 @@ struct MixedLoad {
           const auto observation=log->monitor();
           require(observation && !observation->fault,"owner archive exposure");
           peak_native_gap=std::max(peak_native_gap,observation->outstanding());
+          const auto& q=observation->exposure.queued;
+          queue_peak.observe(index,q ? q->last-q->first+1 : 0,
+                             observation->cut.attempted,observation->exposure.confirmed);
           if (joint) {
             // Stall during actual trading, never while writing the initial bindings.
-            if (index==128) slow.armed=true;
+            if (index==128) archive.armed=true;
             if (slow_cut && !after_drain && observation->exposure.confirmed>=slow_cut)
               after_drain=index;
           }
@@ -993,7 +989,7 @@ struct MixedLoad {
             monitor->exposure.verified==monitor->cut.attempted,"native monitor cutoff");
     require(!group->evidence_lost() && raw.seal &&
             raw.seal->cut.attempted==log->progress().verified,"native capture seal");
-    if (joint) require(slow.stalls==1 && peak_active>=1024 && peak_native_gap,
+    if (joint) require(archive.stalls==1 && peak_active>=1024 && peak_native_gap,
                        "combined pressure coverage");
     const auto file=path/"checkpoint",tail=path/"sealed-tail";
     const auto started=elapsed_ns();
@@ -1040,6 +1036,7 @@ struct MixedLoad {
     std::cout<<"native_verified="<<raw.seal->cut.attempted<<" checkpoint_at="<<checkpoint_at
              <<" checkpoint_bytes="<<image->checkpoint.length<<" checkpoint_ns="<<resume-started
              <<" resume_ns="<<resumed-resume<<" native_peak_gap="<<peak_native_gap
+             <<" native_peak_queued="<<queue_peak.queued
              <<" native_replay=matched"<<std::endl;
     if (joint && !full) std::cout<<"joint_fixture_deferrals="<<fixture_deferrals<<'\n';
     std::cout<<"mixed_peak_switch_ns="<<peak_switch<<" mixed_peak_service_ns="<<peak_wait
@@ -1053,6 +1050,7 @@ struct MixedLoad {
     // Freeze the ordinary workload report before exercising a separate
     // post-recovery permit. No follow-on traffic enters latency statistics.
     const bool passed=!full || feed.validate(enforce,scene,true);
+    native_timeline(samples,archive,queue_peak);
     for (U k=0;k<route_count;++k)
       if (routes[k].binding.vendor==api::Vendor::Fix)
         mixed_tail(samples,k,scene.count(),warm,probes);

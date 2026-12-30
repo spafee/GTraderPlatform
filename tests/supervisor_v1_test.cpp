@@ -203,8 +203,11 @@ int main() {
     assert(watch.poll(true) && watch.blocked() && watch.warnings());
     assert(watch.reason(Cause::Disk).events==1 && !watch.reason(Cause::Writer).samples);
     watch.telemetry_drops(3);
-    assert(watch.poll(true) && watch.poll(true) && watch.reason(Cause::Telemetry).peak==3 &&
+    assert(!watch.sampled_drops());
+    assert(watch.poll(true) && watch.sampled_drops()==3 && watch.poll(true) && watch.reason(Cause::Telemetry).peak==3 &&
            watch.reason(Cause::Telemetry).samples==1 && watch.reason(Cause::Disk).events==1);
+    watch.telemetry_drops(4);
+    assert(watch.sampled_drops()==3 && !watch.reason(Cause::Telemetry).active);
     assert(s->quote(0,f.quote(1),105,105,h)!=B::Reserved);
   }
   {
