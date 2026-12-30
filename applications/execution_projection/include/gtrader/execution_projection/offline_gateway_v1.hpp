@@ -393,6 +393,17 @@ public:
     if (!decoded || rows_.size()==max_rows_) return query_failed();
     Row row=*decoded;
     if (row.index()!=static_cast<std::size_t>(query_.kind)) return fail();
+    if constexpr (requires { Protocol::accepts(char{},Offset{}); }) {
+      if (instrument_) {
+        const auto mode=instrument_->native_close_mode;
+        if (auto* i=std::get_if<Instrument>(&row); i && i->native_close_mode!=mode)
+          return query_failed();
+        if (auto* o=std::get_if<Order>(&row); o && !Protocol::accepts(mode,o->offset))
+          return query_failed();
+        if (auto* t=std::get_if<Trade>(&row); t && !Protocol::accepts(mode,t->offset))
+          return query_failed();
+      }
+    }
     if (const auto* i=std::get_if<Instrument>(&row)) {
       if (!rows_.empty() || i->tick!=binding_.reference.instrument.price_tick ||
           i->multiplier!=binding_.reference.instrument.contract_multiplier) return fail();
@@ -562,6 +573,8 @@ public:
     if (!r || !r->system || !r->execution || r->system.view().size()>80 ||
         r->execution.view().size()>80) return isolate();
     sink_.notice(*r);
+    if constexpr (requires { Protocol::accepts(char{},Offset{}); })
+      if (instrument_ && !Protocol::accepts(instrument_->native_close_mode,r->offset)) return isolate();
     const auto index=systems_.find(key<11>(r->system.view(),r->server));
     if (!index || !slots_[*index].acknowledged()) {
       if (!used_ || (r->reference && (r->reference.view().size()>50 ||

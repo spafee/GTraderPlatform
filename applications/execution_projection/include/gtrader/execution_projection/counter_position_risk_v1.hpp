@@ -9,7 +9,7 @@
 
 namespace gtrader::execution_projection::counter {
 
-// Single-owner, gross long/short position projection. The owner supplies an
+// Single-owner position projection for gross and netted books. The owner supplies an
 // independently reconciled opening inventory and serializes strategy turns.
 // Cash, OMS acceptance and permissions remain with the trading owner. This
 // class cannot generate a submission, a cancellation or a fresh permit.
@@ -17,7 +17,10 @@ class CounterPositionRiskV1 final {
 public:
   friend class CounterRoutesV1;
   template<class> friend class ContinuousCounterV1;
-  enum class CloseRule { Explicit, YesterdayFirst, TodayFirst };
+  enum class CloseRule { Explicit, YesterdayFirst, TodayFirst, NetYesterdayFirst };
+  static bool compatible(CloseRule rule,Offset offset) {
+    return (rule==CloseRule::NetYesterdayFirst)==(offset==Offset::Net);
+  }
   struct Initial {
     U long_today{},long_yesterday{},short_today{},short_yesterday{};
     CloseRule close_rule{CloseRule::Explicit};
@@ -71,8 +74,26 @@ private:
   // one retained segment, including its late reports and corrections.
   struct Ledger {
     std::array<Buckets,2> book{};
-    U day{};
-    bool frozen{};
+    // Effective current-day turnover survives segment retirement. The
+    // counters include the reconciled intraday lots at cold startup.
+    std::array<U,2> turnover{};
+    // Exclusive across all strategies and retained segments while a
+    // converted intent depends on the current inventory.
+    Ticket conversion{};
+    U day{},unsettled{};
+    bool frozen{},revised{};
+    void release_conversion(Ticket t) {
+      if (conversion==t) { conversion={}; revised=false; }
+    }
+    void advance(U next) {
+      for (auto& b:book) {
+        b.yesterday+=b.today;
+        b.frozen_yesterday+=b.frozen_today;
+        b.today=b.frozen_today=0;
+      }
+      turnover={};
+      day=next;
+    }
   };
   std::shared_ptr<Ledger> ledger_=std::make_shared<Ledger>();
   std::vector<Scope> strategies_;
@@ -87,8 +108,16 @@ private:
   // Private to this segment. Accumulate only explicitly reconciled suffixes.
   // Cash remains reserved until the independent business settlement is
   // confirmed and the owner atomically replaces this entire segment.
-  U terminal_lots_{};
+  U terminal_lots_{},unsettled_{};
 
+  // A full fill can still be corrected before an independent cutoff.
+  // Keep per-segment counts so retirement never scans historical orders.
+  void track() {
+    if (binding_.vendor==Vendor::Tap) { ++unsettled_; ++ledger_->unsettled; }
+  }
+  void untrack() {
+    if (binding_.vendor==Vendor::Tap) { --unsettled_; --ledger_->unsettled; }
+  }
 
   // Reserved storage has no live object at size(). Construct a blank
   // element in spare capacity, then restore the exact published extent.
@@ -155,10 +184,61 @@ private:
     }
     return true;
   }
+  // Native N carries no opening/closing designation. Derive the two
+  // directional holds from outstanding buys and sells, not from a guess
+  // made at admission. A single fill may cross zero. Yesterday-first
+  // leaves min(current inventory, today's effective buys/sells) today.
+  // A correction can therefore restore prior lots without a history scan.
+  static bool project_net(Ledger& next,Side side,__int128_t fill_delta,
+                          __int128_t hold_delta,__int128_t turnover_delta) {
+    using Wide=__int128_t;
+    auto& book=next.book;
+    const unsigned own=side==Side::Buy ? 0 : 1;
+    const auto outstanding=[&](unsigned i) {
+      const auto& opposite=book[1-i];
+      return Wide(book[i].pending_open)+opposite.frozen_today+opposite.frozen_yesterday;
+    };
+    Wide held[]{outstanding(0),outstanding(1)};
+    held[own]+=hold_delta;
+    const Wide turnover=Wide(next.turnover[own])+turnover_delta;
+    const Wide net=Wide(book[0].today)+book[0].yesterday-book[1].today-book[1].yesterday+
+                   (own ? -fill_delta : fill_delta);
+    if (turnover<0 || turnover>UINT64_MAX || held[own]<0 || held[own]>UINT64_MAX ||
+        net>UINT64_MAX || net< -Wide(UINT64_MAX)) return false;
+    if (held[own]+turnover>UINT64_MAX) return false;
+    next.turnover[own]=U(turnover);
+    book={};
+    const unsigned live=net<0 ? 1 : 0;
+    const U quantity=U(net<0 ? -net : net);
+    auto& b=book[live];
+    b.today=std::min(quantity,next.turnover[live]);
+    b.yesterday=quantity-b.today;
+    auto& closing=held[1-live];
+    b.frozen_yesterday=std::min(b.yesterday,U(closing));
+    closing-=b.frozen_yesterday;
+    b.frozen_today=std::min(b.today,U(closing));
+    closing-=b.frozen_today;
+    for (unsigned i=0;i<2;++i) book[i].pending_open=U(held[i]);
+    return valid(book[0]) && valid(book[1]);
+  }
   // Stage the entire change before publishing either bucket. A reversal
   // restores a hold rather than making the returned quantity available.
   bool change(Reservation& o,U filled,U released,bool preview=false) {
     if (filled>o.live_lots || released>o.lots-filled) return false;
+    if (o.offset==Offset::Net) {
+      Ledger candidate=*ledger_;
+      const auto delta=__int128_t(filled)-o.filled;
+      if (!project_net(candidate,o.side,delta,__int128_t(o.released)-released-delta,
+                       o.scope.trading_day==candidate.day ? delta : 0)) return false;
+      if (!preview) *ledger_=candidate;
+    } else if (!change_gross(o,filled,released,preview)) return false;
+    if (preview) return true;
+    o.filled=filled;
+    o.was_full|=filled==o.live_lots;
+    o.released=released;
+    return true;
+  }
+  bool change_gross(const Reservation& o,U filled,U released,bool preview) {
     auto& inventory=ledger_->book[std::size_t(o.inventory())];
     auto b=inventory;
     const U old=today(o,o.filled),next=today(o,filled);
@@ -180,9 +260,6 @@ private:
     if (!valid(b)) return false;
     if (preview) return true;
     inventory=b;
-    o.filled=filled;
-    o.was_full|=filled==o.live_lots;
-    o.released=released;
     return true;
   }
   bool fill(Reservation& o,std::size_t slot,const Fact& f,bool preview) {
@@ -217,9 +294,17 @@ public:
     orders_.reserve(orders);
     events_.reserve(events);
     strategies_.reserve(1+approved.size());
+    if (rule_==CloseRule::NetYesterdayFirst) {
+      if (b.vendor!=Vendor::Tap || ((initial.long_today || initial.long_yesterday) &&
+          (initial.short_today || initial.short_yesterday))) {
+        ledger_->frozen=true;
+        return;
+      }
+      ledger_->turnover={initial.long_today,initial.short_today};
+    }
     if (!b.valid() || !orders || !events || !valid(ledger_->book[0]) || !valid(ledger_->book[1]) ||
         (rule_!=CloseRule::Explicit && rule_!=CloseRule::YesterdayFirst &&
-         rule_!=CloseRule::TodayFirst)) {
+         rule_!=CloseRule::TodayFirst && rule_!=CloseRule::NetYesterdayFirst)) {
       ledger_->frozen=true;
       return;
     }
@@ -255,13 +340,20 @@ public:
     return i && orders_[*i].scope==s && orders_[*i].issuer==t.issuer;
   }
   bool frozen() const { return ledger_->frozen; }
+  CloseRule close_rule() const { return rule_; }
+  bool conversion_pending() const { return ledger_->conversion.order!=0; }
+  bool unsettled() const { return ledger_->unsettled!=0; }
   const Buckets& position(Direction d) const { return ledger_->book.at(std::size_t(d)); }
 
   bool can_reserve(const Scope& s,Side side,Offset offset,U lots) const {
-    if (ledger_->frozen || !lots || lots>INT32_MAX || (side!=Side::Buy && side!=Side::Sell) ||
-        !authorized(s) || !capabilities(binding_.vendor).supports(offset) ||
+    if (ledger_->frozen || conversion_pending() || !lots || lots>INT32_MAX || (side!=Side::Buy && side!=Side::Sell) ||
+        !authorized(s) || !capabilities(binding_.vendor).supports(offset) || !compatible(rule_,offset) ||
         orders_.size()==order_index_.capacity() || lots>event_index_.capacity()-booked_)
       return false;
+    if (offset==Offset::Net) {
+      Ledger candidate=*ledger_;
+      return project_net(candidate,side,0,lots,0);
+    }
     if (offset==Offset::Open) {
       const auto& b=position(side==Side::Buy ? Direction::Long : Direction::Short);
       return lots<=UINT64_MAX-b.today-b.yesterday-b.pending_open;
@@ -290,6 +382,7 @@ public:
     if (!change(o,0,0) || !order_index_.insert({segment,order},orders_.size())) return fail();
     booked_+=lots;
     orders_.push_back(o);
+    track();
     return true;
   }
   // Input must have passed the protocol's external ID and order ownership
@@ -382,6 +475,8 @@ private:
     if (!event_index_.insert(key,events_.size())) return fail();
     // Different producers may reuse the same numeric event ID. A price-only
     // correction must also require a newer cutoff, even when lots are equal.
+    if (o.proof.late_window_closed) track();
+    if (conversion_pending() && original.effective!=n) ledger_->revised=true;
     o.proof.late_window_closed=false;
     if (o.terminal) {
       terminal_lots_-=old_remainder;
@@ -403,6 +498,7 @@ public:
         proof.filled!=o->filled || proof.cut<o->last_seq) return false;
     if (o->proof==proof) return true;
     if (proof.cut<=o->proof.cut || !change(*o,o->filled,o->lots-o->filled)) return false;
+    if (!o->proof.late_window_closed) untrack();
     o->proof=proof;
     return true;
   }
@@ -417,16 +513,11 @@ public:
     expected.trading_day=next.scope.trading_day;
     expected.venue_session_id=next.scope.venue_session_id;
     if (expected!=next.scope) return false;
-    for (auto& b:ledger_->book) {
-      b.yesterday+=b.today;
-      b.frozen_yesterday+=b.frozen_today;
-      b.today=b.frozen_today=0;
-    }
+    ledger_->advance(next.scope.trading_day);
     for (auto& s:strategies_) {
       s.trading_day=expected.trading_day;
       s.venue_session_id=expected.venue_session_id;
     }
-    ledger_->day=expected.trading_day;
     binding_.scope=expected;
     return true;
   }

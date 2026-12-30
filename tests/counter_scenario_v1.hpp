@@ -37,7 +37,9 @@ using Bridge=ContinuousCounterV1<P>;
 using Step=BusinessStepV1;
 using Risk=CounterPositionRiskV1;
 
-auto start(const std::filesystem::path& path,Offset offset=Offset::Open,Risk::Initial initial={}) {
+auto start(const std::filesystem::path& path,Offset offset=Offset::Open,Risk::Initial initial={},
+           std::shared_ptr<ICounterEvidenceV1> evidence={},
+           std::shared_ptr<const TapTraderModeV1> trader={}) {
   const auto b=F::binding();
   BusinessGroupConfigV1 a{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
   BusinessPartitionV1 p{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
@@ -48,7 +50,7 @@ auto start(const std::filesystem::path& path,Offset offset=Offset::Open,Risk::In
   MemoryBusinessGroupV1::Replay::Funding terms{a.group,10,p.reference.currency,90000,100,2};
   auto make=[&](const Binding& binding) {
     return Bridge::start(binding,a,{a.group,20241128,1,90},{4,1ULL<<30,18,100},
-                         terms,path,4,0,offset,initial);
+                         terms,path,4,0,offset,initial,evidence,{},trader);
   };
   auto wrong=b;
   ++wrong.reference.instrument.price_tick.coefficient;
@@ -270,6 +272,7 @@ void effects() {
     const bool supported=effect==Offset::Open ||
       ((P::vendor==Vendor::Ctp || P::vendor==Vendor::Tap) &&
        (effect==Offset::Close || effect==Offset::CloseToday)) ||
+      (P::vendor==Vendor::Tap && effect==Offset::Net) ||
       (P::vendor==Vendor::Ctp && effect==Offset::CloseYesterday);
     assert(protocol.insert(b,input)==supported);
     if (supported) F::check_insert(protocol,effect);
