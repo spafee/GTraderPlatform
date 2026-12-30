@@ -546,6 +546,47 @@ void scenario(const Path& dir) {
     return Delivery::prepare(*replay,18,1,dir/"continued",closing,endpoints);
   };
   assert(replay->reconcile(closing).complete);
+  // The online evidence above includes an internal match, late reports and
+  // two revisions across a day boundary. Reproduce the same first mismatch
+  // after stepping the owner clock and after independent full-speed replay.
+  {
+    auto full_speed=Replay::open(c,dir/"continued",*complete);
+    assert(full_speed);
+    full_speed->advance(UINT64_MAX);
+    assert(full_speed->reconcile(closing).complete);
+    const auto currency=accounts[0].terms.currency;
+    ++accounts[0].cash.available;
+    for (auto& account:accounts) {
+      const auto saved=account.terms.currency;
+      for (const auto precision:{false,true}) {
+        if (precision) ++account.terms.currency.minor_units;
+        else account.terms.currency.code=currency.code=="EUR" ? "USD" : "EUR";
+        assert(account.terms.currency.valid());
+        const auto bad=replay->reconcile(closing);
+        assert(!bad.complete && bad.first.field=="funds.currency" &&
+               bad.first.account==account.terms.account &&
+               bad.first.evidence.empty() && bad.first.replay.empty());
+        account.terms.currency=saved;
+      }
+    }
+    --accounts[0].cash.available;
+    positions[1].lots=-5;
+    ++orders[1].balance.reserved;
+    for (const auto* image:{replay.get(),full_speed.get()}) {
+      const auto mismatch=image->reconcile(closing);
+      const auto& diff=mismatch.first;
+      assert(!mismatch.complete && diff && diff.source.scope==c.group &&
+          diff.source.attempted==ordinal && !diff.ordinal && diff.day==20241129 &&
+          diff.field=="position.lots" && diff.account==20 && diff.venue==7 && diff.instrument==99 &&
+          !diff.order && diff.evidence=="-5" && diff.replay=="-4");
+    }
+    positions[1].lots=-4;
+    const auto order=replay->reconcile(closing).first;
+    assert(order.field=="order.reserved" && order.order==903 && order.account==20 &&
+           order.evidence=="1" && order.replay=="0");
+    --orders[1].balance.reserved;
+    assert(!replay->reconcile(closing).first);
+  }
   verify_mixed_receipt(dir,*replay,closing,endpoints);
   positions[0].lots=3;
   assert(!prepare_mixed());
@@ -1055,7 +1096,11 @@ void counter_discrepancy(const Path& dir) {
     assert(proof);
     const auto check=group->compare_counter_facts(std::span{&*proof,1});
     assert(check.complete==(mode==0) && check.compared==(mode==1 || mode==2 ? 1u : 2u));
-    if (mode) assert(check.first_conflict==seal->cut.attempted+(mode==3));
+    if (mode) {
+      assert(check.first_conflict==seal->cut.attempted+(mode==3));
+      assert(check.first && check.first.ordinal==(mode==3 ? 0 : check.first_conflict));
+      assert(check.first.account==10 && check.first.venue==7 && check.first.instrument==99);
+    } else assert(!check.first);
     assert(group->account_reserved(10)==6);
   }
 }
@@ -1775,7 +1820,7 @@ void same_quote(const Path& dir) {
   assert(replay->complete() && replay->reconcile(closing).complete);
   auto bad=closing;
   ++bad.generation;
-  assert(!replay->reconcile(bad).complete);
+  assert(!replay->reconcile(bad).complete && !replay->reconcile(bad).first);
   bad=closing;
   bad.orders=bad.orders.first(1);
   assert(!replay->reconcile(bad).complete);

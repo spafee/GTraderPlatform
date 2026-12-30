@@ -1,8 +1,29 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useLiveRefresh } from '../live'
 import { useRead } from '../useRead'
 import { timestamp } from '../format'
+
+const causes = {
+  backlog: ['异步积压', '行'],
+  stalled: ['主写停滞', '段'],
+  writer_failed: ['主写失败', '个写入器'],
+  standby: ['备用写入', '段'],
+  capacity: ['容量不足', ''],
+  disk: ['磁盘压力', ''],
+  protected: ['保护状态', ''],
+  isolated: ['隔离状态', ''],
+  copy_lost: ['副本缺失', '项'],
+  telemetry_dropped: ['监控丢弃', '条'],
+}
+type Cause = keyof typeof causes
+interface AlarmDetail {
+  samples: string
+  duration_ns: string
+  peak: string
+  last_recovery_ns: string
+  active: boolean
+}
 
 interface Runtime {
   run?: string
@@ -22,8 +43,12 @@ interface Runtime {
     dropped: string
     queue_depth: string
     queue_capacity: string
+    switches: string
     failures: string
     warnings: string
+    alarm_events?: Record<Cause, string>
+    alarm_details?: Record<Cause, AlarmDetail>
+    alarm_dropped_through?: string
     orders_per_second?: string
     monitor: Record<string, string | boolean> | null
     a_b_ns: Record<string, string> | null
@@ -54,6 +79,36 @@ const alarm: Record<string, string> = {
   protecting: '保护中',
 }
 const { data, error, refresh } = useRead<Runtime>(ref('/api/monitor/runtime'), true)
+const alarms = computed(() => {
+  const snapshot = data.value?.data
+  const counts = snapshot?.alarm_events
+  if (!counts) return []
+  return (Object.keys(causes) as Cause[]).map((key) => {
+    const [name, unit] = causes[key]
+    const events = counts[key]
+    const detail = snapshot?.alarm_details?.[key]
+    let status = '不可用'
+    if (data.value?.stale) status = '历史快照'
+    else if (
+      key === 'telemetry_dropped' &&
+      snapshot?.dropped &&
+      snapshot.dropped !== '0' &&
+      snapshot.dropped !== snapshot.alarm_dropped_through
+    )
+      status = '新丢弃待采样'
+    else if (detail) status = detail.active ? '持续中' : events === '0' ? '未触发' : '已恢复'
+    const recovered = events !== '0' && !(events === '1' && detail?.active)
+    return {
+      name,
+      status,
+      events,
+      samples: detail?.samples ?? '不可用',
+      duration: detail?.duration_ns ?? '不可用',
+      peak: detail ? [detail.peak, unit].join(' ').trim() : '不可用',
+      recovery: !detail ? '不可用' : recovered ? detail.last_recovery_ns : '暂无',
+    }
+  })
+})
 useLiveRefresh(refresh)
 </script>
 <template>
@@ -78,8 +133,9 @@ useLiveRefresh(refresh)
       </p>
       <p>
         接收委托 {{ data.data.orders }}　回报 {{ data.data.reports }}　成交 {{ data.data.fills }}　队列
-        {{ data.data.queue_depth }} / {{ data.data.queue_capacity }}　丢弃 {{ data.data.dropped }}　异常
-        {{ data.data.failures }}　警告 {{ data.data.warnings }}
+        {{ data.data.queue_depth }} / {{ data.data.queue_capacity }}　丢弃
+        {{ data.data.dropped }} 备用启动 {{ data.data.switches }}　启动失败
+        {{ data.data.failures }}　警告采样 {{ data.data.warnings }}
       </p>
       <template v-if="data.data.monitor">
         <p>
@@ -95,6 +151,39 @@ useLiveRefresh(refresh)
         </dl>
       </template>
       <p class="warn" v-else>缺少控制采样，无法判断订单池状态。</p>
+      <p v-if="!alarms.length" class="muted">缺少分类告警，无法判断独立事件数和恢复情况。</p>
+      <template v-else>
+        <p class="muted">
+          同一次采样可能命中多个原因。连续命中只计一个事件，峰值无单位时用 1 表示触发。
+          <span v-if="!data.data.alarm_details">此快照仅提供事件数。</span>
+        </p>
+        <div class="scroll">
+          <table aria-label="分类告警">
+            <thead>
+              <tr>
+                <th>告警原因</th>
+                <th>采样状态</th>
+                <th>命中采样</th>
+                <th>独立事件</th>
+                <th>累计持续 · ns</th>
+                <th>峰值</th>
+                <th>最近恢复耗时 · ns</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in alarms" :key="row.name">
+                <td>{{ row.name }}</td>
+                <td :class="{ warn: row.status === '持续中' }">{{ row.status }}</td>
+                <td>{{ row.samples }}</td>
+                <td>{{ row.events }}</td>
+                <td>{{ row.duration }}</td>
+                <td>{{ row.peak }}</td>
+                <td>{{ row.recovery }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
       <div class="scroll">
         <table aria-label="交易处理延迟">
           <thead>

@@ -111,6 +111,20 @@
         "state": {"enum": ["running", "closed", "aborted"]},
         "elapsed_ns": {"$ref": "#/$defs/unsigned"},
         "orders_per_second": {"type": ["number", "null"], "minimum": 0},
+        "alarm_dropped_through": {"$ref": "#/$defs/count"},
+        "alarm_events": {
+          "$ref": "#/$defs/alarmCauses",
+          "additionalProperties": {"$ref": "#/$defs/count"}
+        },
+        "alarm_details": {
+          "$ref": "#/$defs/alarmCauses",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["samples", "duration_ns", "peak", "last_recovery_ns", "active"],
+            "properties": {"active": {"type": "boolean"}},
+            "additionalProperties": {"$ref": "#/$defs/count"}
+          }
+        },
         "monitor": {
           "type": ["object", "null"],
           "properties": {
@@ -140,6 +154,7 @@
       "patternProperties": {
         "^(orders|reports|corrections|fills|cancel_requests|venue_rejects|invalid_times|dropped|queue_depth|queue_capacity|queue_peak|peak_backlog|peak_pending|peak_active|peak_planned_bytes|switches|failures|warnings|timed|window)$": {"$ref": "#/$defs/count"}
       },
+      "dependentRequired": {"alarm_details": ["alarm_events"], "alarm_dropped_through": ["alarm_details"]},
       "required": ["state", "orders", "elapsed_ns", "orders_per_second", "corrections", "reports", "fills",
         "cancel_requests", "venue_rejects", "invalid_times", "dropped", "queue_depth", "queue_capacity", "queue_peak",
         "peak_backlog", "peak_pending", "peak_active", "peak_planned_bytes", "switches", "failures", "warnings",
@@ -150,6 +165,12 @@
     "id": {"type": "string", "pattern": "^[1-9][0-9]*$"},
     "unsigned": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
     "count": {"type": "integer", "minimum": 0},
+    "alarmCauses": {
+      "type": "object",
+      "maxProperties": 10,
+      "required": ["backlog", "stalled", "writer_failed", "standby", "capacity", "disk",
+        "protected", "isolated", "copy_lost", "telemetry_dropped"]
+    },
     "day": {"type": "string", "pattern": "^[0-9]{8}$"},
     "decimal": {
       "type": "object",
