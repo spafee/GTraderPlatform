@@ -873,6 +873,17 @@ std::optional<std::uint64_t> PreallocatedRiskOmsV1::reserved_lots(
   return limits_[*slot].reserved;
 }
 
+std::optional<PreallocatedRiskOmsV1::OrderQuantities> PreallocatedRiskOmsV1::order_quantities(
+    std::uint64_t tenant,std::uint64_t reservation,std::uint64_t order) const noexcept {
+  if (!on_owner()) return std::nullopt;
+  const auto hold_slot=hold_index_.find({tenant,reservation});
+  const auto order_slot=order_index_.find({tenant,order});
+  if (!hold_slot || !order_slot) return std::nullopt;
+  const auto& hold=holds_[*hold_slot].view;
+  if (hold.order!=order) return std::nullopt;
+  return OrderQuantities{hold.lots+hold.cancelled_lots,orders_[*order_slot].view.executed};
+}
+
 std::optional<oms::View> PreallocatedRiskOmsV1::order_view(
     std::uint64_t tenant,std::uint64_t order) const noexcept {
   if (!on_owner()) return std::nullopt;

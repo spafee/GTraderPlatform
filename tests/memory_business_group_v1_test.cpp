@@ -525,6 +525,11 @@ void scenario(const Path& dir) {
   assert(group->balance(0)->reserved==2);
   assert(group->close_day(20241129,112)==Step::DayClosed);
   assert(group->report(0,scope,late,113)==Step::Reported);
+  // A late fill consumes one cancelled lot. Read the current reservation
+  // and execution together before a correction can change either again.
+  const auto after_late=group->balance(0);
+  assert(after_late && after_late->position==7 && after_late->reserved==1 &&
+         after_late->internal==4 && after_late->external==3 && after_late->cancelled);
   assert(group->correct(0,replace,114)==Step::Corrected);
   auto before=group->balance(0);
   assert(before && before->position==6 && before->reserved==2 && before->notional_ticks==591);
@@ -532,6 +537,8 @@ void scenario(const Path& dir) {
   assert(group->correct(0,replace,115)==Step::Replay);
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
+  assert(!std::async(std::launch::async,[&] { return group->balance(0); }).get());
+  assert(after_late->position==7 && after_late->reserved==1);
   const auto end=group->balance(0);
   assert(end && end->position==5 && end->reserved==3 && end->external==1 &&
       end->internal==4 && end->notional_ticks==494 && end->cancelled && end->revoked);

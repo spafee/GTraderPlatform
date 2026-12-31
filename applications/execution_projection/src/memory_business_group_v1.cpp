@@ -400,12 +400,11 @@ std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
   auto result=l.view;
   result.revoked=lanes_[l.root]->view.revoked;
   if (l.plan.intent_id) {
-    const auto hold=l.oms.hold_view(s.tenant_id,l.reservation);
-    const auto order=l.oms.order_view(s.tenant_id,l.order);
-    if (!hold || !order || hold->order!=l.order) return {};
-    result.reserved=hold->lots+hold->cancelled_lots;
+    const auto amounts=l.oms.order_quantities(s.tenant_id,l.reservation,l.order);
+    if (!amounts) return {};
+    result.reserved=amounts->reserved;
     result.position=l.cfg.strategy.side==Side::Buy ?
-        std::int64_t(order->executed) : -std::int64_t(order->executed);
+        std::int64_t(amounts->executed) : -std::int64_t(amounts->executed);
   }
   return result;
 }
