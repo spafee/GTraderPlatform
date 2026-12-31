@@ -168,6 +168,24 @@ void bad_fields() {
   }
 }
 
+void tag_boundaries() {
+  // Exercise each digit and the separator on both sides of the
+  // three-digit boundary. BodyLength and CheckSum stay valid.
+  for (std::string digits:{"1","12","123","1234","4294967295"}) {
+    const auto bytes=packet("35=D|"+digits+"=x|");
+    const View v(bytes);
+    assert(v.valid() && std::to_string(v.at(3).tag)==digits && v.at(3).value=="x");
+    for (std::size_t i=0;i<digits.size();++i) {
+      auto broken=digits;
+      broken[i]=':';
+      reject(packet("35=D|"+broken+"=x|"));
+    }
+    reject(packet("35=D|"+digits+"x|"));
+    reject(packet("35=D|"+digits));
+  }
+  reject(packet("35=D|"+std::string(4000,'9')+"=x|"));
+}
+
 void checksums() {
   std::string bytes(max_bytes+1,'x');
   unsigned sum{};
@@ -249,6 +267,7 @@ int main() {
   groups();
   duplicate_tags();
   bad_fields();
+  tag_boundaries();
   checksums();
   tag_widths();
   limits();
