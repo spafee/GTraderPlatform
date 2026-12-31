@@ -44,6 +44,7 @@ class WindowTest final : public QObject {
     if (path.isEmpty()) return;
     QDir dir(path);
     QVERIFY(dir.mkpath("."));
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
     QVERIFY(window->grab().save(dir.filePath(name + ".png")));
     if (name == "01-login")
       QVERIFY(window->windowIcon().pixmap(256,256).save(dir.filePath("icon.png")));

@@ -287,6 +287,9 @@ struct OrderWindow::Ui {
     line->addStretch();
     line->addWidget(day);
     line->addSpacing(10);
+    // Keep the trading day still across transient insert/cancel states.
+    connection->setMinimumWidth(74);
+    connection->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     line->addWidget(connection);
     return bar;
   }
