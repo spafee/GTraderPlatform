@@ -58,10 +58,18 @@ struct Feed {
     U entered{},published{},confirmed{},pending{},prepared{},cleanup{};
     struct Cut {
       U elapsed{},copies{},replay{},project{},retain{};
+      U owner_check{},proof_encode{},proof_publish{},file_bind{},proof_check{},owner_recheck{},file_register{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
                  <<' '<<side<<"_replay_ns="<<replay<<' '<<side<<"_project_ns="<<project
-                 <<' '<<side<<"_retain_ns="<<retain;
+                 <<' '<<side<<"_retain_ns="<<retain
+                 <<' '<<side<<"_owner_check_ns="<<owner_check
+                 <<' '<<side<<"_proof_encode_ns="<<proof_encode
+                 <<' '<<side<<"_proof_publish_ns="<<proof_publish
+                 <<' '<<side<<"_file_bind_ns="<<file_bind
+                 <<' '<<side<<"_proof_check_ns="<<proof_check
+                 <<' '<<side<<"_owner_recheck_ns="<<owner_recheck
+                 <<' '<<side<<"_file_register_ns="<<file_register;
       }
     } cut[2];
     struct Receipt {
@@ -561,13 +569,19 @@ public:
     // supervisor observes the same paths as soon as the cut is prepared.
     auto files=std::make_unique<Retained>(1);
     files->append({dir/"origin",dir/"local",proof,owner});
-    Pin pin{cut.local,cut.origin,runtime::verified_file_cut_v1(proof).value(),
-            runtime::verified_file_cut_v1(owner).value(),0};
+    const auto bound=elapsed_ns();
+    const auto proof_file=runtime::verified_file_cut_v1(proof).value();
+    const auto checked=elapsed_ns();
+    Pin pin{cut.local,cut.origin,proof_file,runtime::verified_file_cut_v1(owner).value(),0};
+    const auto pinned=elapsed_ns();
     retained.append({dir/"origin",dir/"local",proof,owner});
     const auto end=elapsed_ns();
     return {w.term,std::move(item),pin,std::move(files),
             {end-start,times.copies-start,times.replay-times.copies,
-             times.project-times.replay,end-times.project}};
+             times.project-times.replay,end-times.project,
+             times.retain.checked-times.project,times.retain.encoded-times.retain.checked,
+             times.retain.published-times.retain.encoded,bound-times.retain.published,
+             checked-bound,pinned-checked,end-pinned}};
   }
 
   // The first counter window is already revoked. Seal it and reconcile

@@ -14,7 +14,10 @@ struct Confirmed {
 using Venues=std::vector<std::unique_ptr<End>>;
 // Keep the owner cutoff pinned until the one permitted submit. Preparation
 // alone creates no intent and transfers no receipt to the consumer.
-struct CutTimes { U copies{},replay{},project{}; };
+struct CutTimes {
+  U copies{},replay{},project{};
+  RecoveryV2::RetainTimes retain;
+};
 struct ReconciledSegment {
   std::shared_ptr<S::Source> source;
   std::unique_ptr<D> receipt;
@@ -70,7 +73,7 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
       },pool,s.budget()/8);
   require(bool(receipt),"counter reconciliation");
   if (times) times->project=elapsed_ns();
-  RecoveryV2::retain(dir,s,c,proof,src,controller);
+  RecoveryV2::retain(dir,s,c,proof,src,controller,times ? &times->retain : nullptr);
   return {std::move(pin),std::move(receipt)};
 }
 

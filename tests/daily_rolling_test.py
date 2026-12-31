@@ -73,9 +73,16 @@ def timeline(stderr, terms, count, interval, complete=True):
         if complete and term % 2 == 0:
             assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
                        "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
-            for side in ("first", "second"):
-                cut = [sample[f"{side}_{name}_ns"] for name in ("copies", "replay", "project", "retain")]
-                assert min(cut) >= 0 and sum(cut) == sample[f"{side}_cut_ns"], sample
+        # A failed boundary may still publish a cut after the worker joins.
+        # Its measured parts must reconcile even when the receipt never finished.
+        for side in ("first", "second"):
+            cut = [sample[f"{side}_{name}_ns"] for name in ("copies", "replay", "project", "retain")]
+            assert min(cut) >= 0 and sum(cut) == sample[f"{side}_cut_ns"], sample
+            retained = [sample[f"{side}_{name}_ns"] for name in (
+                "owner_check", "proof_encode", "proof_publish", "file_bind",
+                "proof_check", "owner_recheck", "file_register")]
+            assert min(retained) >= 0 and sum(retained) == sample[f"{side}_retain_ns"], sample
+            if complete and term % 2 == 0:
                 phases = [sample[f"{side}_{name}_ns"] for name in ("intent", "write", "lookup", "verify")]
                 assert min(phases) >= 0 and sum(phases) == sample[f"{side}_receipt_ns"], sample
                 assert sample[f"{side}_blocks"] > 0, sample
