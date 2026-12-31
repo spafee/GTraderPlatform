@@ -8,7 +8,34 @@
 #include <thread>
 using namespace gtrader::continuous_sim;
 
+// One simulated pause advances time by 100 ns. Poll less often on
+// the SMT sibling, but keep the very same deadline, including catch-up.
+void check_release() {
+  using namespace std::chrono_literals;
+  using Clock=std::chrono::steady_clock;
+  auto at=Clock::time_point{};
+  const auto due=at+250us;
+  int reads=0;
+  auto now=[&]{ ++reads;return at; };
+  auto pause=[&]{ at+=100ns; };
+  poll_release(due,false,now,pause);
+  assert(at==due);
+  const auto ordinary=reads;
+  at={};
+  reads=0;
+  poll_release(due,true,now,pause);
+  assert(at==due && reads<ordinary);
+  // A non-batch-aligned last microsecond must use single pauses.
+  at=due-900ns;
+  poll_release(due,true,now,pause);
+  assert(at==due);
+  at=due+1us;
+  poll_release(due,true,now,pause);
+  assert(at==due+1us);
+}
+
 int main() {
+  check_release();
   using namespace std::chrono_literals;
   using gtrader::test::owner_lead;
   assert(owner_lead(true,nullptr)==1ms);

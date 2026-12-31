@@ -76,15 +76,14 @@ struct Feed {
       t+=10;
     }
   }
-  void start(U interval,bool dedicated) {
-    thread.start([this,interval,dedicated](const auto& stop) {
+  void start(U interval,bool dedicated,bool sibling) {
+    thread.start([this,interval,dedicated,sibling](const auto& stop) {
       const auto start=Clock::now();
       start_ns=U(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count());
       step_ns=interval*1000;
       for (U i=0;i<rows.size() && !stop.load() && !interrupted.load();++i) {
         const auto due=start+std::chrono::microseconds(i*interval);
-        if (interval>=150 && (!dedicated || interval>250)) std::this_thread::sleep_until(due-100us);
-        while (Clock::now()<due) relax_cpu();
+        wait_for_tick(due,interval,dedicated,sibling);
         rows[i].a=elapsed_ns();
         published.store(i+1,std::memory_order_release);
       }
@@ -206,6 +205,7 @@ struct Feed {
     std::cout<<"application_core_over_10us_by_phase_50us=";
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<total[i];
     std::cout<<'\n';
+    CoreCadence::report_bc(rows,values,std::cerr);
   }
   void report(const Scenario& s) {
     const auto p99=[](auto& values) {
@@ -625,7 +625,7 @@ struct Successor {
   Window window;
   std::vector<S::Tariff> rates;
   std::unique_ptr<S::Prepared> prepared;
-  U barrier,elapsed;
+  U barrier,elapsed,prepared_at;
 };
 enum class Mode { Continuous,Fixture,HoldNext,HoldClose,LostPrimary };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
@@ -640,8 +640,11 @@ std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar
     auto prepared=S::prepare(c,{c.group,day,term,barrier},
                              root/("generation-"+std::to_string(c.group.generation)));
     require(bool(prepared),"rolling successor");
-    return Successor{Window(std::move(c),term,s),calendar.rates(s,(term-1)/2),
-                     std::move(prepared),barrier,elapsed_ns()-before};
+    Successor result{Window(std::move(c),term,s),calendar.rates(s,(term-1)/2),
+                     std::move(prepared),barrier,0,0};
+    result.prepared_at=elapsed_ns();
+    result.elapsed=result.prepared_at-before;
+    return result;
   });
 }
 
@@ -666,6 +669,11 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   // Keep the ticket outside the launch closure. If thread creation fails,
   // FenceOnError below must revoke the live window before destruction joins.
   std::unique_ptr<S::Retirement> retired;
+  // Compare the three serial stages from the SAME pair. The final
+  // retirement has no next window and is excluded only from this diagnostic.
+  struct Turn { U term{},total{},close{},cleanup{},prepare{}; } longest;
+  U turn_start{},turnovers{};
+  std::atomic<const char*> cleanup_stage{"idle"};
   std::future<void> cleanup;
   U cleanup_started{},cleanup_max{},cleaned{},preparing_since{};
   std::future<Successor> next;
@@ -673,7 +681,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   guard->check(true);
   d.w.open();
   placement.producer();
-  feed.start(s.interval_us,placement.dedicated_feed());
+  feed.start(s.interval_us,placement.dedicated_feed(),placement.sibling_feed());
   placement.enter();
   for (U term=1;term<=2*days+1;++term) {
     const bool tail=term==2*days+1,retiring=closing.valid();
@@ -695,10 +703,14 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         guard->check(true); // Last live sample before both primaries leave supervision.
         require(owner->publish_retirement(*retired),"rolling publication");
         cleanup_started=elapsed_ns();
-        cleanup=std::async(std::launch::async,[&placement,&retired] {
+        cleanup_stage="queued";
+        cleanup=std::async(std::launch::async,[&placement,&retired,&cleanup_stage] {
           placement.leave();
+          cleanup_stage="primary_seal";
           require(retired->finish_daily_primaries(),"rolling primary seal");
+          cleanup_stage="release";
           retired.reset();
+          cleanup_stage="done";
         });
       }
       if (cleanup.valid()) {
@@ -738,6 +750,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         std::cerr<<"rolling_boundary term="<<term<<" closing="<<closing.valid()
                  <<" cleanup="<<cleanup.valid()<<" prepared="<<next.valid()
                  <<" cleanup_age_ns="<<(cleanup.valid() ? elapsed_ns()-cleanup_started : 0)
+                 <<" cleanup_stage="<<(cleanup.valid() ? cleanup_stage.load() : "idle")
+                 <<" turn_age_ns="<<(retiring ? elapsed_ns()-turn_start : 0)
                  <<" cleanup_max_ns="<<cleanup_max
                  <<" preparation_age_ns="<<(next.valid() ? elapsed_ns()-preparing_since : 0)
                  <<" pending_rows="<<after.pending_business<<" archive_backlog="<<after.backlog
@@ -788,6 +802,13 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     }
     if (tail) break;
     auto successor=next.get();
+    if (retiring) {
+      ++turnovers;
+      const auto total=successor.prepared_at-turn_start;
+      if (total>longest.total)
+        longest={term,total,cleanup_started-turn_start,preparing_since-cleanup_started,
+                 successor.prepared_at-preparing_since};
+    }
     feed.preparation.push_back(successor.elapsed);
     require(owner->arm(*successor.prepared,successor.rates) &&
             owner->advance(successor.barrier),"rolling transition");
@@ -801,6 +822,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     d.count=0;
     d.sources.assign(s.routes(),1);
     d.w.open();
+    if (term%2==0) turn_start=before;
     feed.pauses.push_back(elapsed_ns()-before);
   }
   placement.leave();
@@ -846,6 +868,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
            <<" first_wait_max_ns="<<history.first_wait_max<<" second_cut_max_ns="<<history.second_max
            <<" delivery_max_ns="<<history.delivery_max<<" ledger_max_ns="<<history.ledger_max
            <<" close_max_ns="<<history.close_max
+           <<" turnovers="<<turnovers<<" turn_term="<<longest.term<<" turn_max_ns="<<longest.total
+           <<" turn_close_ns="<<longest.close<<" turn_cleanup_ns="<<longest.cleanup
+           <<" turn_prepare_ns="<<longest.prepare
            <<" cleanups="<<cleaned<<" cleanup_max_ns="<<cleanup_max
            <<" recovery_ns="<<recovery<<" peak_rss_bytes="<<rss<<" files_bytes="<<bytes
            <<" standby_switches="<<switches<<" archive_backlog_peak="<<archive_backlog<<" recovered=1 frozen=0";

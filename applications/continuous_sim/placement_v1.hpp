@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdio>
 #include <vector>
 #include <fstream>
@@ -9,6 +10,16 @@
 #endif
 
 namespace gtrader::continuous_sim {
+// Polling the clock on an SMT sibling competes with the owner. Keep
+// polling lightly until the final 10 us, then use single pauses. Never
+// rebase a deadline on a previous wake-up, including after a late tick.
+inline void poll_release(auto due,bool sibling,auto now,auto pause) {
+  if (sibling)
+    while (now()<due-std::chrono::microseconds(10))
+      for (int spin=0;spin<8;++spin) pause();
+  while (now()<due) pause();
+}
+
 struct LogicalCpu {
   int id,package,core;
   bool sibling(const LogicalCpu& other) const {

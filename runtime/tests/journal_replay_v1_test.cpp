@@ -4,7 +4,11 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <string_view>
 #include <cassert>
 #include <cstdlib>
 #include <unistd.h>
@@ -54,12 +58,41 @@ void verify_crc32_updates() {
     assert(striped.value()==reference_crc32(joined));
     JournalCrc32V1 stream;
     std::size_t previous{};
-    for (const std::size_t end:{396U,404U,4095U,4096U,8193U}) {
+    for (const std::size_t end:{396U,404U,962U,970U,4095U,4096U,8193U}) {
       stream.update(input.subspan(previous,end-previous));
       previous=end;
       const auto expected=reference_crc32(input.first(end));
       assert(stream.value()==expected && journal_crc32_v1(input.first(end))==expected);
     }
+  }
+}
+
+// A daily archive has 6007 rows of 970 bytes. Exercise unaligned
+// payload, frame, file-reader and single-update sizes with the same bytes.
+// Timing is diagnostic only. Always check against the independent oracle.
+void archive_crc() {
+  using Clock=std::chrono::steady_clock;
+  constexpr std::size_t length=6007*970;
+  std::vector<std::uint8_t> storage(length+3);
+  for (std::size_t i=0;i<storage.size();++i)
+    storage[i]=static_cast<std::uint8_t>((i*137U)^(i>>3U));
+  const auto bytes=std::span<const std::uint8_t>(storage).subspan(3);
+  const auto expected=reference_crc32(bytes);
+  assert(expected==0x927fbe17U);
+  for (std::size_t chunk:std::array<std::size_t,4>{962,970,65536,length}) {
+    std::array<long long,7> elapsed{};
+    for (auto& ns:elapsed) {
+      JournalCrc32V1 crc;
+      const auto start=Clock::now();
+      for (std::size_t at=0;at<length;at+=chunk)
+        crc.update(bytes.subspan(at,std::min(chunk,length-at)));
+      ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+      crc.update({});
+      assert(crc.value()==expected);
+    }
+    std::sort(elapsed.begin(),elapsed.end());
+    std::printf("archive_crc32 bytes=%zu chunk=%zu crc=%08x median_ns=%lld\n",
+                length,chunk,static_cast<unsigned>(expected),elapsed[elapsed.size()/2]);
   }
 }
 
@@ -69,8 +102,10 @@ JournalFrameStatusV1 dialect(std::uint16_t version,std::uint32_t size) noexcept 
 }
 }
 
-int main() {
+int main(int argc,char** argv) {
   verify_crc32_updates();
+  if (argc==2 && std::string_view(argv[1])=="--archive-crc") archive_crc();
+  else assert(argc==1);
   constexpr JournalReplayLayoutV1 ingress_like{{'T','E','S','T'},8,12,20,dialect};
   constexpr JournalReplayLayoutV1 oms_like{{'T','E','S','T'},12,12,20,dialect};
   std::array<std::uint8_t,20> record{

@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/counter_model_v1.hpp>
 #include <charconv>
+#include <span>
 
 namespace gtrader::execution_projection::counter {
 
@@ -161,6 +162,20 @@ private:
     return negative ? -value : value;
   }
 public:
+  // The idle gateway may revisit a binding only once every 16 ticks.
+  // Fetch existing session data and the fixed placeOrder buffer, without
+  // decoding a quote, reserving an id or changing the last native request.
+  void warm_output() const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    const auto warm=[]<bool write>(const auto& object) {
+      const auto bytes=std::as_bytes(std::span{&object,1});
+      for (std::size_t i=0;i<bytes.size();i+=64) __builtin_prefetch(bytes.data()+i,write);
+      __builtin_prefetch(&bytes.back(),write);
+    };
+    warm.template operator()<false>(session_);
+    warm.template operator()<true>(input);
+#endif
+  }
   std::array<U,4> number_scope(U account) const {
     return {U(vendor),account,U(session_.client_id),0};
   }

@@ -60,6 +60,7 @@ using Path=std::filesystem::path;
 void unpublished_rows() {
   business::HistoryRows rows;
   constexpr auto block=business::HistoryRows::block_size;
+  rows.prefetch_next(2); // No storage yet.
   rows.reserve(block+2);
   const business::Row blank{};
   const auto append=[&](std::size_t n) {
@@ -71,13 +72,16 @@ void unpublished_rows() {
     }));
     assert(rows.size()==n+1 && rows.back().result.back()==n+2);
   };
+  rows.prefetch_next(2); // No initialized rows yet.
   append(0); // Cold path without any idle time.
   for (std::size_t i=1;i<block;++i) {
     rows.warm_next(3);
     rows.warm_next(3);
+    rows.prefetch_next(2); // Last pair spans two separately allocated blocks.
     append(i);
   }
   rows.retire(block);
+  rows.prefetch_next(2);
   assert(rows.reclaimed() && rows[0].input[0]==1);
   assert(rows.retained_bound(true)+2*sizeof(business::Row)==rows.retained_bound());
   assert(!rows.append([&](business::Row& row) {
@@ -85,11 +89,14 @@ void unpublished_rows() {
     row.result.front()=456;
     return false;
   }));
+  rows.prefetch_next(2); // A rejected encoder invalidated the warmed suffix.
   assert(rows.size()==block && rows.back().input.front()==block);
   append(block);
   assert(rows.retained_bound(true)==rows.retained_bound() && rows[0].input[0]==1);
   rows.warm_next(3); // Capacity ends inside this block.
+  rows.prefetch_next(2);
   append(block+1);
+  rows.prefetch_next(2);
   assert(!rows.append([](business::Row&) { return true; }));
   assert(rows.size()==block+2 && rows[block].input.back()==0);
   business::HistoryRows closed;
@@ -97,6 +104,7 @@ void unpublished_rows() {
   closed.warm_next(2);
   closed.freeze();
   closed.warm_next(1);
+  closed.prefetch_next(2);
   assert(closed.empty() && !closed.append([](business::Row&) { return true; }));
 }
 

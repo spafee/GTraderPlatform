@@ -4,6 +4,7 @@
 #include <bit>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <mutex>
+#include <span>
 
 namespace gtrader::execution_projection {
 namespace business {
@@ -58,6 +59,22 @@ public:
       blocks_[warmed_/block_size].raw[warmed_%block_size]={};
       ++warmed_;
     }
+  }
+  // A prefaulted suffix may already be cold. Hint only initialized private
+  // rows, looking up each block separately. freeze() releases unused blocks.
+  void prefetch_next(std::size_t count) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    if (frozen_) return;
+    const auto end=used_+std::min(count,warmed_-used_);
+    for (auto i=used_;i<end;++i) {
+      const auto& row=blocks_[i/block_size].raw[i%block_size];
+      const auto bytes=std::as_bytes(std::span{&row,1});
+      for (std::size_t j=0;j<bytes.size();j+=64) __builtin_prefetch(bytes.data()+j,1);
+      __builtin_prefetch(&bytes.back(),1); // The row need not be cache-line aligned.
+    }
+#else
+    (void)count;
+#endif
   }
   template<class Fill> bool append(Fill fill) {
     if (frozen_ || used_==capacity_) return false;

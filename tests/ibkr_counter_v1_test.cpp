@@ -4,6 +4,24 @@
 #include <limits>
 
 namespace {
+// Repeated idle hints must neither consume a native number nor clear
+// the last outgoing order. An attempted duplicate must still be refused.
+void idle_output() {
+  const auto b=F::binding();
+  P p;
+  assert(p.login(b,F::login()) && p.subscription(b,true));
+  const Submit order{{7,902},{0,MemoryRouteKindV1::Submit,
+      {602,101,1,10,902,1,802,7,99,4,501,Side::Buy,100,31},1,0,602,0,0,4},
+      Id("000001"),Offset::Open};
+  p.warm_output();
+  assert(p.last_number()==0 && p.insert(b,order));
+  p.warm_output();
+  p.warm_output();
+  assert(p.last_number()==1 && !p.insert(b,order));
+  F::check_insert(p,Offset::Open);
+  assert(p.decode_ticks(b,F::depth()));
+}
+
 void tick_quotes() {
   const auto b=F::binding();
   P p;
@@ -45,6 +63,7 @@ void tick_quotes() {
 }
 
 int main() {
+  idle_output();
   tick_quotes();
   return exercise_counter();
 }
