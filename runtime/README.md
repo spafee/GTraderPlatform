@@ -6,6 +6,13 @@ directory. It depends on the C++ standard library and the system thread
 library. Authenticated TCP additionally uses CommonCrypto and Security.framework
 on macOS or OpenSSL Crypto and `getrandom` on Linux.
 
+On Linux x86-64, CMake uses the system libdeflate shared library for IEEE
+CRC32 when its CMake package is available (Ubuntu `libdeflate-dev`). A
+consumer of that installed SDK also needs the package. Set
+`-DCMAKE_DISABLE_FIND_PACKAGE_libdeflate=ON` when building the SDK to use
+the portable implementation. Both backends use the same journal bytes,
+streaming state and per-frame and full-file checks.
+
 The installed package includes `GTraderRuntimeBuildIdentity.txt`, exposed as
 `GTraderRuntime_BUILD_IDENTITY`. It records the source revision and tracked
 dirty state when Git metadata is available, compiler and target identity, build

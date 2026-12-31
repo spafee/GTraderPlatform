@@ -194,7 +194,13 @@ bool timed(const Path& root,bool full) {
     const U j=i%bindings;
     if (!feed.arrived(i)) {
       group->warm_next(j);
-      while (!feed.arrived(i)) relax_cpu();
+      // The previous response can finish almost a full period before A.
+      // Refresh only owner-private storage while waiting for publication.
+      U spins=0;
+      while (!feed.arrived(i)) {
+        if (++spins%1024==0) group->warm_next(j);
+        relax_cpu();
+      }
     }
     gtrader::runtime::HotPathIoScopeV1 hot;
     auto& lane=lanes[j];

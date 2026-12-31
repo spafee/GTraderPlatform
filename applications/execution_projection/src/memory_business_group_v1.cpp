@@ -463,6 +463,7 @@ void Group::warm_next(Word strategy) noexcept {
   // Never access unconstructed storage or modify the immutable prefix.
   // The writer only sees the released count and stable addresses.
   history_->rows.warm_next(3);
+  history_->rows.prefetch_next(2); // Upcoming quote and submission.
 }
 
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {

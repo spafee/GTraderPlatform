@@ -75,6 +75,14 @@ def timeline(stderr, terms, count, interval, complete=True):
                        "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
 
 
+def check_turnover(result):
+    # Only the last pair drains without preparing another successor.
+    assert result["turnovers"] == result["days"] - 1
+    assert 3 <= result["turn_term"] < result["segments"] and result["turn_term"] % 2 == 1
+    parts = [result[f"turn_{part}_ns"] for part in ("close", "cleanup", "prepare")]
+    assert min(parts) > 0 and sum(parts) == result["turn_max_ns"]
+
+
 def rolling(root, capacity):
     days = 50
     rounds, lots = (250, 1) if capacity else (4, 2)
@@ -115,6 +123,7 @@ def rolling(root, capacity):
     assert result["settled"] == 8 * rounds * 100 and result["orders"] == 8 * rounds * 101
     assert result["recovery_ns"] > 0 and result["peak_rss_bytes"] and result["files_bytes"]
     assert result["samples"] == result["orders"] and result["active_samples"] <= result["orders"]
+    check_turnover(result)
     assert result["cleanups"] == days and result["cleanup_max_ns"] > 0
     assert result["prepare_max_ns"] >= result["prepare_p99_ns"] > 0
     assert result["rotations"] == 100 and result["rotation_max_ns"] >= result["rotation_p99_ns"] > 0

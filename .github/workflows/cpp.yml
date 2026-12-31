@@ -16,11 +16,11 @@ jobs:
         build_type: [Debug, Release]
     steps:
       - uses: actions/checkout@v4
-      - name: Install libcurl development files
+      - name: Install libcurl and libdeflate development files
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev
+          sudo apt-get install -y libcurl4-openssl-dev libdeflate-dev
       - name: Configure
         run: cmake -S . -B build -DGTRADER_TEST_OWNER_REPLAY=ON -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
       - name: Check retired routing dependencies
@@ -312,7 +312,7 @@ jobs:
         id: daily_build
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev
+          sudo apt-get install -y libcurl4-openssl-dev libdeflate-dev
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGTRADER_TEST_OWNER_REPLAY=ON
           cmake --build build --parallel 2 --target gtrader_continuous_sim
       - name: Measure 100 settled segments under continuous input
@@ -320,6 +320,20 @@ jobs:
       - name: Verify unsealed owner loss with mixed orders and incremental recovery
         if: ${{ !cancelled() && steps.daily_build.outcome == 'success' }}
         run: python3 -B tests/daily_failover_test.py build/gtrader_continuous_sim capacity
+
+      - name: Compare journal CRC32 on identical daily archive bytes
+        if: ${{ !cancelled() && steps.daily_build.outcome == 'success' }}
+        run: |
+          cmake --build build --parallel 2 --target gtrader_journal_replay_v1_test
+          # Exercise the dependency-free fallback on this same runner.
+          c++ -O3 -std=c++20 -Iruntime/include runtime/tests/journal_replay_v1_test.cpp \
+            runtime/src/{journal_replay_v1,journal_file_io_v1,hot_path_io_guard_v1}.cpp \
+            -o "$RUNNER_TEMP/portable-crc"
+          echo 'portable'
+          "$RUNNER_TEMP/portable-crc" --archive-crc
+          echo 'libdeflate'
+          readelf -d build/runtime/gtrader_journal_replay_v1_test | grep -F 'libdeflate.so'
+          build/runtime/gtrader_journal_replay_v1_test --archive-crc
 
   counter-acceptance:
     runs-on: ubuntu-24.04
@@ -330,7 +344,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev qt6-base-dev
+          sudo apt-get install -y libcurl4-openssl-dev libdeflate-dev qt6-base-dev
       - name: Prepare versioned offline counter data types
         run: |
           sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")

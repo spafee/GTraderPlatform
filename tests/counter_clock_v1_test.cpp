@@ -1,6 +1,7 @@
 // No order producer, connection, writer or business state. The control runs
 // after the counter loads, on the same runner with the same owner placement.
 #include "../applications/continuous_sim/timing_v2.hpp"
+#include <sstream>
 #if defined(__linux__)
 #include <time.h>
 #endif
@@ -35,6 +36,20 @@ void check_cadence() {
   const CoreCadence tick(t);
   require(tick.lag5==95 && tick.lag10==90 && tick.lag15==85 &&
           tick.fixed==10,"one millisecond also matches ten");
+  const U near_edge[]{989999,1990000,2991000,3999999,8000000};
+  std::ostringstream out;
+  CoreCadence(near_edge).print("idle",out);
+  require(out.str().find("lag1=3 lag2=2 lag4=1")!=std::string::npos,"short cadence");
+  require(out.str().find("slow_990_999us=1,1,0,0,0,0,0,0,0,1")!=std::string::npos,
+          "last ten microseconds by start, excluding 989999 and the next millisecond");
+  require(out.str().find("total_990_999us=")==std::string::npos,"idle denominator unavailable");
+  struct Sample { U b,c; };
+  const std::array<Sample,3> rows{{{990000,1000000},{1990000,2000001},{2999999,3000000}}};
+  std::vector<U> scratch;
+  std::ostringstream bc;
+  CoreCadence::report_bc(rows,scratch,bc);
+  require(bc.str().find("slow_990_999us=1,0,0,0,0,0,0,0,0,0 total_990_999us=2,0,0,0,0,0,0,0,0,1")
+          !=std::string::npos,"BC denominator includes on-time starts across millisecond boundaries");
 }
 
 #if defined(__linux__)
