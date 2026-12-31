@@ -255,10 +255,13 @@ jobs:
           python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Verify historical route isolation
         run: ctest --test-dir build -R '^(crossing_route_owner_v1|oms_durable_commands_v1|crossing_external_residual_v1)$' --no-tests=error --output-on-failure
-      - name: Verify full pool and four 200000-order workloads (performance on GitHub-hosted Ubuntu only)
+      - name: Verify the full order pool before capacity measurements
+        id: full_pool
+        if: matrix.build_type == 'Release'
+        run: build/gtrader_memory_business_group_v1_test --fill-pool
+      - name: Verify four 200000-order workloads (performance on GitHub-hosted Ubuntu only)
         if: matrix.build_type == 'Release'
         run: |
-          build/gtrader_memory_business_group_v1_test --fill-pool
           result=0
           case "$GTRADER_ENFORCE_PERFORMANCE" in
             1) args=() ;;
@@ -271,7 +274,9 @@ jobs:
           exit "$result"
       - name: Verify controller workloads with identical latency limits
         id: controllers
-        if: matrix.build_type == 'Release'
+        # Each mode starts a fresh process. Keep the first failure and collect
+        # the controller and idle-clock controls on this same runner.
+        if: ${{ !cancelled() && matrix.build_type == 'Release' && steps.full_pool.outcome == 'success' }}
         run: |
           result=0
           case "$GTRADER_ENFORCE_PERFORMANCE" in
