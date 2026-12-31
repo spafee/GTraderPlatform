@@ -26,25 +26,14 @@ inline void sync_directory(const Path& path) {
   require(!::close(fd) && !status,"control directory sync");
 }
 
-// Cold proof publication only. Keep the journal's native write loop and
-// error handling. Its sync callback runs once after the last byte is written.
-struct WriteTimes {
-  U opened{},written{},synced{},closed{};
-  static int sync(void* context,int fd) noexcept {
-    static_cast<WriteTimes*>(context)->written=elapsed_ns();
-    return ::fsync(fd);
-  }
-};
+using WriteTimes=ColdWriteTimes;
 
 inline void write(const Path& file,Words data,WriteTimes* times=nullptr) {
   data.push_back(Storage::stamp(data));
   const int fd=::open(file.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
   require(fd>=0,"exclusive control evidence");
   runtime::JournalCommitIoV1 io{};
-  if (times) {
-    times->opened=elapsed_ns();
-    io={times,nullptr,WriteTimes::sync};
-  }
+  if (times) io=times->begin();
   const auto status=runtime::journal_commit_bytes_v1(fd,
       {reinterpret_cast<const std::uint8_t*>(data.data()),data.size()*sizeof(U)},io);
   if (times) times->synced=elapsed_ns();

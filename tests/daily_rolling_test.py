@@ -88,6 +88,11 @@ def timeline(stderr, terms, count, interval, complete=True):
                 "open", "write", "sync", "close", "directory")]
             assert min(publication) >= 0 and sum(publication) == sample[f"{side}_proof_publish_ns"], sample
             calls = (sample[f"{side}_submit_calls"], sample[f"{side}_lookup_calls"])
+            # In a fresh directory even a held lookup follows a successful link.
+            pending = [sample[f"{side}_pending_{name}_ns"] for name in (
+                "encode", "open", "write", "sync", "close", "link")]
+            assert min(pending) >= 0 and sum(pending) == sample[f"{side}_pending_ns"], sample
+            assert (sum(pending) > 0) == (calls == (1, 1)), sample
             if term % 2:
                 assert calls == (0, 0), sample
             if sample[f"{side}_receipt_ns"]:
@@ -95,6 +100,7 @@ def timeline(stderr, terms, count, interval, complete=True):
                 assert calls == (1, 1), sample
                 phases = [sample[f"{side}_{name}_ns"] for name in ("intent", "write", "lookup", "verify")]
                 assert min(phases) >= 0 and sum(phases) == sample[f"{side}_receipt_ns"], sample
+                assert sum(pending) == sample[f"{side}_write_ns"], sample
                 assert sample[f"{side}_blocks"] > 0, sample
     return samples
 

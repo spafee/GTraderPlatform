@@ -13,10 +13,6 @@
 
 namespace {
 using gtrader::continuous_sim::Placement;
-U elapsed_ns() {
-  return U(std::chrono::duration_cast<std::chrono::nanoseconds>(
-      Clock::now().time_since_epoch()).count());
-}
 // Cold samples around the complete owner loop. These do not alter the
 // per-order timing boundaries or the acceptance samples.
 struct OwnerScheduling {

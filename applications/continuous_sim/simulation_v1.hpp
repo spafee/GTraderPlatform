@@ -43,6 +43,25 @@ inline D::Status submit_and_resolve(D& receipt,D::Consumer& sink,const Path& dir
   return status;
 }
 
+U elapsed_ns() {
+  return U(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// Cold proof and receipt publication only. Keep the journal's native write loop and
+// error handling. Its sync callback runs once after the last byte is written.
+struct ColdWriteTimes {
+  U opened{},written{},synced{},closed{};
+  runtime::JournalCommitIoV1 begin() {
+    opened=elapsed_ns();
+    return {this,nullptr,sync};
+  }
+  static int sync(void* context,int fd) noexcept {
+    static_cast<ColdWriteTimes*>(context)->written=elapsed_ns();
+    return ::fsync(fd);
+  }
+};
+
 // One immutable snapshot per segment in a private offline directory.
 // Publish with a no-replace link only after the entire file is synced.
 class Sink final:public D::Consumer {
@@ -61,17 +80,27 @@ class Sink final:public D::Consumer {
     return data;
   }
 public:
+  struct Pending:ColdWriteTimes { U encoded{}; };
   U stamp{};
   explicit Sink(Path dir,U max_bytes=66000):dir_(std::move(dir)),max_bytes_(max_bytes) {}
   D::Attempt submit(const D::Receipt& r,const D::Receipt* prior) override {
+    return publish(r,prior,nullptr);
+  }
+  D::Attempt publish(const D::Receipt& r,const D::Receipt* prior,Pending* timing) {
     if (prior) return D::Attempt::Rejected;
     const auto bytes=encode(r);
+    if (timing) timing->encoded=elapsed_ns();
     const auto temp=dir_/"pending";
     const int fd=open(temp.c_str(),O_CREAT|O_EXCL|O_WRONLY,0600);
     if (fd<0) return D::Attempt::Unknown;
+    runtime::JournalCommitIoV1 io{};
+    if (timing) io=timing->begin();
     const auto status=runtime::journal_commit_bytes_v1(fd,
-        {reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()*sizeof(U)});
-    if (close(fd) || status!=runtime::JournalCommitStatusV1::Durable ||
+        {reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()*sizeof(U)},io);
+    if (timing) timing->synced=elapsed_ns();
+    const int closed=close(fd);
+    if (timing) timing->closed=elapsed_ns();
+    if (closed || status!=runtime::JournalCommitStatusV1::Durable ||
         link(temp.c_str(),(dir_/"committed").c_str())) return D::Attempt::Unknown;
     return D::Attempt::Submitted;
   }
