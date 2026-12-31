@@ -41,7 +41,7 @@ func (a *sessions) uatOrders(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{
-		"run": report.Run, "source": report.Source, "checkedAt": time.Now().UTC(),
+		"stage": report.Stage, "run": report.Run, "source": report.Source, "checkedAt": time.Now().UTC(),
 		"signed": false, "readOnly": true, "orders": report.Orders,
 	})
 }

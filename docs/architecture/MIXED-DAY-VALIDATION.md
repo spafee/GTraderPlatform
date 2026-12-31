@@ -21,7 +21,7 @@ build/gtrader_memory_generation_v1_test --daily-mixed32-preview-functional confi
 
 这次预演保持峰值间距，只把疏流间距缩至 500 微秒。20 万笔计划用时 75 秒，行情时效用计划时钟，输出 functional_only=1 和 full_day=0。实时时钟缩时诊断用 --daily-mixed32-preview，macOS 还可用 --daily-mixed32-preview-interactive。缩时结果不能用于长稳或性能验收。项目性能仍由[现行规则](CURRENT.md#全项目性能验收)判定。
 
-仅在独立 Linux 验收环境确认无同名任务、内存和控制组余量足够后，使用新的摘要文件启动全天模式。
+全天模式按[发布候选版本统一安排](CURRENT.md#按版本安排-24-小时长测)，普通 PR 无需启动或等待全天模式。仅在独立 Linux 验收环境确认无同名任务、内存和控制组余量足够后，使用新的摘要文件启动。
 
 ```sh
 python3 -B tools/run_daily_soak.py --mixed32 build/gtrader_memory_generation_v1_test config/system.conf mixed-day.json

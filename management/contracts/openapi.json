@@ -16,6 +16,24 @@
     }
   ],
   "paths": {
+    "/monitor/archive-events": {
+      "get": {
+        "operationId": "getArchiveEvents",
+        "summary": "管理员只读查询服务端绑定的主副归档共同逐笔前缀，不作为结算凭据",
+        "parameters": [
+          { "in": "query", "name": "host", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "before", "schema": { "type": "integer", "minimum": 0 }, "description": "含此序号向前读取，0 为最新，下一页使用 page.next" }
+        ],
+        "responses": {
+          "200": { "description": "host 与 page，含批次、观测更新时间、累计委托和成交、倒序逐笔及 next。序号含非交易帧。" },
+          "400": { "description": "未知来源或参数" },
+          "401": { "description": "需要登录" },
+          "403": { "description": "需要管理员" },
+          "404": { "description": "未配置" },
+          "409": { "description": "观测中断、序号越界或校验失败" }
+        }
+      }
+    },
     "/uat/orders": {
       "get": {
         "operationId": "getUatOrders",
