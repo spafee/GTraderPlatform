@@ -60,8 +60,13 @@ public:
     if (!room()) return;
     requests_.warm_next();
     aliases_.warm_next();
+    // The next append-only row is already constructed. Touch both ends
+    // during idle polls, even when the entry straddles a page boundary.
+    const auto& next=history_[requests_.size()];
+    (void)*static_cast<const volatile U*>(&next.command.id);
+    (void)*static_cast<const volatile bool*>(&next.uncertain);
 #if defined(__GNUC__) || defined(__clang__)
-    const auto* start=reinterpret_cast<const unsigned char*>(&history_[requests_.size()]);
+    const auto* start=reinterpret_cast<const unsigned char*>(&next);
     for (std::size_t i=0;i<sizeof(Entry);i+=64) __builtin_prefetch(start+i,1);
 #endif
   }
