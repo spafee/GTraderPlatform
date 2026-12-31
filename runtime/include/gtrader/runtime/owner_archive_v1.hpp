@@ -246,7 +246,7 @@ template<class Input,class Observation,class Codec>
     ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
     const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
     ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress,ArchiveBatchV1 batch,
-    ArchiveIdleV1 idle=ArchiveIdleV1::Immediate) noexcept {
+    ArchiveIdleV1 idle) noexcept {
   using Layout=std::remove_cvref_t<Codec>;
   using Poll=detail::ArchivePollV1;
   diagnostic={};
@@ -336,6 +336,16 @@ template<class Input,class Observation,class Codec>
     }
     return result;
   } catch (...) { return {ArchiveStatusV1::Unknown}; }
+}
+
+// Preserve the original batch callback type for SDK consumers.
+template<class Input,class Observation,class Codec>
+[[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
+    ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
+    const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress,ArchiveBatchV1 batch) noexcept {
+  return archive_owner_v1(path,manifest,recorder,stopped,std::forward<Codec>(codec),
+                          io,diagnostic,progress,batch,ArchiveIdleV1::Immediate);
 }
 
 template<class Input,class Observation,class Codec>
