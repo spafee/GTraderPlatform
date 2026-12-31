@@ -84,10 +84,18 @@ struct Feed {
     struct Receipt {
       U elapsed{},intent{},write{},lookup{},verify{},blocks{};
       U submit_calls{},lookup_calls{};
+      U pending{},encode{},open{},payload{},sync{},close{},link{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_receipt_ns="<<elapsed
                  <<' '<<side<<"_intent_ns="<<intent<<' '<<side<<"_write_ns="<<write
                  <<' '<<side<<"_lookup_ns="<<lookup<<' '<<side<<"_verify_ns="<<verify
+                 <<' '<<side<<"_pending_ns="<<pending
+                 <<' '<<side<<"_pending_encode_ns="<<encode
+                 <<' '<<side<<"_pending_open_ns="<<open
+                 <<' '<<side<<"_pending_write_ns="<<payload
+                 <<' '<<side<<"_pending_sync_ns="<<sync
+                 <<' '<<side<<"_pending_close_ns="<<close
+                 <<' '<<side<<"_pending_link_ns="<<link
                  <<' '<<side<<"_blocks="<<blocks
                  <<' '<<side<<"_submit_calls="<<submit_calls
                  <<' '<<side<<"_lookup_calls="<<lookup_calls;
@@ -550,18 +558,32 @@ public:
     Sink sink;
     bool hold;
     U write_start{},lookup_start{},stamp{};
+    Sink::Pending times{};
+    bool linked{};
     Receiver(History& h,Feed::Timing::Receipt& timing,const Path& dir,bool inject)
         :history(h),detail(timing),sink(dir,h.scenario.budget()/8+6*sizeof(U)),hold(inject) {}
     D::Attempt submit(const D::Receipt& r,const D::Receipt* prior) override {
       ++detail.submit_calls;
       write_start=elapsed_ns();
       history.receipt_phase="write";
-      return sink.submit(r,prior);
+      const auto result=sink.publish(r,prior,&times);
+      linked=result==D::Attempt::Submitted;
+      return result;
     }
     std::optional<D::Receipt> lookup(const D::Key& key) override {
       // Count entry even when an unresolved lookup prevents confirmation.
       ++detail.lookup_calls;
       lookup_start=elapsed_ns();
+      // Keep a completed publication visible even if lookup never resolves.
+      if (linked && detail.lookup_calls==1) {
+        detail.pending=lookup_start-write_start;
+        detail.encode=times.encoded-write_start;
+        detail.open=times.opened-times.encoded;
+        detail.payload=times.written-times.opened;
+        detail.sync=times.synced-times.written;
+        detail.close=times.closed-times.synced;
+        detail.link=lookup_start-times.closed;
+      }
       if (hold) {
         // Test only. Leave the published receipt ambiguous until the
         // live window is fenced. Never grant a retry on teardown.
