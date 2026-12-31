@@ -8,17 +8,25 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"flag"
-	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"gtrader/manager/internal/archivefeed"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "capture" {
+		if err := captureWorker(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	spool := flag.String("spool", "", "private persistent queue for this watcher")
 	root := flag.String("root", "", "private publication directory for one host")
 	ownerPath := flag.String("owner", "", "absolute path of allowed business owner")
 	digest := flag.String("sha256", "", "approved owner binary digest")
@@ -72,51 +80,48 @@ func main() {
 	if !filepath.IsAbs(*ownerPath) {
 		log.Fatal("owner path required")
 	}
-	err := watch(*ownerPath, *digest, func(o *owner) error {
+
+	dir, e := filepath.EvalSymlinks(*spool)
+	if e != nil || dir != *spool || !filepath.IsAbs(dir) || dir == *root {
+		log.Fatal("private spool required")
+	}
+	st, e := os.Stat(dir)
+	if e != nil || !st.IsDir() || st.Mode().Perm()&0077 != 0 {
+		log.Fatal("private spool required")
+	}
+	lock, e := os.Open(dir)
+	if e != nil {
+		log.Fatal(e)
+	}
+	defer lock.Close()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		log.Fatal("watcher already active")
+	}
+	boot, e := bootKey(filepath.Dir(dir))
+	if e != nil {
+		log.Fatal(e)
+	}
+	go deliver(dir, boot, func(path string) error {
 		if *push == "" {
-			r, w := io.Pipe()
-			defer r.Close()
-			sent := make(chan error, 1)
-			go func() { e := o.send(w); w.CloseWithError(e); sent <- e }()
-			err := archivefeed.Receive(*root, r, *budget)
-			r.CloseWithError(err)
-			if e := <-sent; e != nil {
-				return e
+			a, b := net.Pipe()
+			defer a.Close()
+			done := make(chan error, 1)
+			go func() { defer b.Close(); done <- archivefeed.Accept(*root, archivefeed.Link{Conn: b}, *budget) }()
+			e := archivefeed.Forward(path, archivefeed.Link{Conn: a}, *budget)
+			a.Close()
+			if err := <-done; err != nil {
+				return err
 			}
-			return err
+			return e
 		}
-		// Retry the handshake only. Never replay a partially transmitted cut.
-		var conn *tls.Conn
-		var err error
-		for {
-			conn, err = tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", *push, cfg)
-			if err == nil || !o.alive() {
-				break
-			}
-			time.Sleep(2 * time.Second)
-		}
-		if err != nil {
-			return err
+		conn, e := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", *push, cfg)
+		if e != nil {
+			return e
 		}
 		defer conn.Close()
-		if err = conn.SetDeadline(time.Now().Add(48 * time.Hour)); err != nil {
-			return err
-		}
-		if err = o.send(conn); err != nil {
-			return err
-		}
-		if err = conn.CloseWrite(); err != nil {
-			return err
-		}
-		var ack [1]byte
-		if _, err = io.ReadFull(conn, ack[:]); err != nil || ack[0] != 1 {
-			return archivefeed.ErrInvalid
-		}
-		return nil
+		return archivefeed.Forward(path, archivefeed.Link{Conn: conn}, *budget)
 	})
-	if err != nil {
-		log.Fatal(err)
-	}
+	log.Fatal(watch(*ownerPath, *digest, boot, func(o *owner) error { return o.launch(dir, *budget) }))
 }
 
 func serve(address string, cfg *tls.Config, root string, budget int64) error {
@@ -145,11 +150,15 @@ func serve(address string, cfg *tls.Config, root string, budget int64) error {
 			if conn.SetDeadline(time.Now().Add(48*time.Hour)) != nil {
 				return
 			}
-			if err := archivefeed.Receive(root, conn, budget); err != nil {
+			if err := room(root, budget); err != nil {
+				log.Print(err)
+				return
+			}
+			if err := archivefeed.Accept(root, archivefeed.Link{Conn: conn}, budget); err != nil {
 				log.Printf("unverified batch: %v", err)
 				return
 			}
-			_, _ = conn.Write([]byte{1})
+
 		}()
 	}
 }

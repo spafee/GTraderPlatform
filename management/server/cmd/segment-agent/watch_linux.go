@@ -5,7 +5,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -202,50 +202,7 @@ func confirmation(file *os.File, size int64) (uint64, uint64, error) {
 
 func (o *owner) alive() bool { key, e := startKey(o.pid, o.boot); return e == nil && key == o.key }
 
-func (o *owner) send(out io.Writer) error {
-	done := make(chan struct{})
-	found := make(chan *os.File, 1)
-	go o.capture(done, found)
-	_, err := io.WriteString(out, o.key)
-	if err == nil {
-		err = archivefeed.FollowPair(o.primary, o.replica, out, o.alive)
-	}
-	close(done)
-	receipt := <-found
-	if receipt != nil {
-		defer receipt.Close()
-	}
-	if err != nil {
-		return err
-	}
-	if receipt == nil {
-		return archivefeed.ErrInvalid
-	}
-	st, err := receipt.Stat()
-	if err != nil {
-		return err
-	}
-	// Cleanup precedes the final buffered stdout write.
-	for i := 0; i < 100 && o.alive(); i++ {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if o.alive() {
-		return archivefeed.ErrInvalid
-	}
-	count, rows, err := confirmation(o.output, st.Size())
-	if err != nil {
-		return err
-	}
-	for _, n := range []uint64{uint64(st.Size()), count, rows} {
-		if err = binary.Write(out, binary.BigEndian, n); err != nil {
-			return err
-		}
-	}
-	_, err = io.CopyN(out, receipt, st.Size())
-	return err
-}
-
-func watch(path, digest string, send func(*owner) error) error {
+func watch(path, digest string, boot uint64, send func(*owner) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -257,19 +214,6 @@ func watch(path, digest string, send func(*owner) error) error {
 	}
 	h := sha256.New()
 	if _, err = io.Copy(h, f); err != nil || fmt.Sprintf("%x", h.Sum(nil)) != digest {
-		return archivefeed.ErrInvalid
-	}
-	data, err := os.ReadFile("/proc/stat")
-	if err != nil {
-		return err
-	}
-	var boot uint64
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "btime ") {
-			fmt.Sscanf(line, "btime %d", &boot)
-		}
-	}
-	if boot == 0 {
 		return archivefeed.ErrInvalid
 	}
 	seen := map[string]string{}
@@ -309,10 +253,13 @@ func watch(path, digest string, send func(*owner) error) error {
 				defer o.close()
 				log.Printf("bound %s", o.key)
 				if err := send(o); err != nil {
+					if !errors.Is(err, archivefeed.ErrInvalid) {
+						log.Fatalf("capture failed %s: %v", o.key, err)
+					}
 					log.Printf("unverified %s: %v", o.key, err)
 					return
 				}
-				log.Printf("verified %s", o.key)
+				log.Printf("captured %s", o.key)
 			}()
 		}
 		seen = active

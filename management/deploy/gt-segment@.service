@@ -1,0 +1,18 @@
+[Unit]
+Description=GTrader offline segment agent %i
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/gtsegment599/service
+ExecStart=%h/gtsegment599/service/segment-agent-wrapper %i
+Restart=always
+RestartSec=2
+# Leave the independent collector with its pinned descriptors on supervisor failure.
+KillMode=process
+Nice=14
+IOSchedulingClass=idle
+UMask=0077
+
+[Install]
+WantedBy=default.target

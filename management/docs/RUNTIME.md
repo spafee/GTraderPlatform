@@ -87,15 +87,30 @@ Linux 离线测试部署使用独立的 segment-agent。源端每秒检查同用
 ```sh
 go build -trimpath -o segment-agent ./cmd/segment-agent
 # 本机采集
-./segment-agent -owner "$OWNER" -sha256 "$DIGEST" -root "$ROOT/10.66.36.4"
+./segment-agent -spool "$SPOOL" -owner "$OWNER" -sha256 "$DIGEST" -root "$ROOT/10.66.36.4"
 # 管理机接收远端
 ./segment-agent -listen "$LISTEN" -root "$ROOT/10.66.36.5" -cert receiver.crt -key receiver.key -trust five.crt
 # 远端采集
-./segment-agent -owner "$OWNER" -sha256 "$DIGEST" -push "$LISTEN" -server-name receiver.internal -cert five.crt -key five.key -trust receiver.crt
+./segment-agent -spool "$SPOOL" -owner "$OWNER" -sha256 "$DIGEST" -push "$LISTEN" -server-name receiver.internal -cert five.crt -key five.key -trust receiver.crt
 ```
 
 管理 API 使用 runtime、MANAGER_ARCHIVE_FEEDS 的主机白名单及 MANAGER_BATCH_ROOT 指定的绝对根目录。仅管理员可用 GET /api/monitor/settled-batch?host=主机。按来源展示本段业务日、账户资金、合约净手数、结算汇总，金额保持最小单位十进制字符串。与原有独立账簿分开展示，禁止合计跨主机或写回交易进程。
 
 - 运行配套的 gtrader_memory_business_group_v1_test，stdout 每次重定向到单独的新普通日志文件，最多 1 MiB。支持 --multi-capacity 和带终态日切的 --peak-rollover、--soak-24h。日切后沿用既有下游提交和独立确认路径，仅在计时窗口外执行。使用回执中的业务日，保留原成交交易日。短周期日切验证不能替代 24 小时验收。
 - 仅对 Linux 小端 TestConsumer v2、消费者 18、当前多账户逐笔一手全成及其 USD 资金规则开放。主副共同完整前缀落盘后核对配置、CRC、顺序、逐路报价与委托成交、订单归属、收款记录、资金和持仓。接收时钟在归档中没有副本，仅核验范围及时效。下游成功日志、功能通过、原始 committed 和逐笔核账缺一不可。旧程序无回执、重复回报恢复、滞后测试、未知格式或中断均不得推导资金。
-- 每连接一批，TLS 1.3 双向认证，默认每批输入预算 1 GiB，可通过 -budget 指定字节，单张回执上限 256 MiB。传输前可重试握手，开始发送后不盲重传。失败冻结或保持未决，来源不可用时不回退静态数据。接收端持久保留分批证据，按每 20 万笔约 701 MiB 规划磁盘并监控余量。只归档已核验且不再活动的目录，禁止在交易端清理源文件。
+- 每连接一批，TLS 1.3 双向认证，默认每批输入预算 1 GiB，可通过 -budget 指定字节，单张回执上限 256 MiB。断线后按已验证的逐笔和回执前缀续传。失败冻结或保持未决，来源不可用时不回退静态数据。接收端持久保留分批证据，按每 20 万笔约 701 MiB 规划磁盘并监控余量。只归档已核验且不再活动的目录，禁止在交易端清理源文件。
+
+## 采集守护与断线恢复
+
+SG02 两端一起升级。在没有活跃采集的窗口切换监听端和发送端，保留原始 cuts、管理服务目录和配置。无需重启交易进程或数据库。每个可执行文件分别配置独占的 0700 持久目录 SPOOL，不能与接收目录重合。同机队列使用同一私有父目录并保留 boot.state，按内核 boot_id 固定开机代次，校时不重复建批。新批次检查所在卷的 5% 余量和单批预算，仍需为并发批次和其他服务预留空间。私钥与队列仅允许服务用户读取。每 20 万笔在断网源机额外预留约 701 MiB，按离线时间和批次数规划容量，监控可用空间与最旧未确认批次。
+
+1. 源端常驻进程按原有身份条件发现新进程，独立采集子进程继承已固定的主副文件及日志描述符。批次目录排他锁阻止并发采集。守护进程重启时子进程可继续持有已删除的临时文件。仍存在的源文件重新绑定时逐字节比较本地前缀。
+2. 双归档一致的完整帧在独立冷路径写入源端队列，原始回执与封段信息持久化后才允许完成发送。断网期间不等待网络。接收端每批独占一把锁，按帧检查序号和完整性。每次重连校对双方的归档、回执字节偏移和 SHA-256，前缀不符不覆盖。中断后重新检查现有完整帧，仅舍弃末尾未写完的一帧。空闲时有心跳，读写超时 60 秒，失败后保留队列再试。
+3. 接收端同步保存结果及当前指针后确认。确认丢失可重复核对，已发布批次不再写入。迟到批次只补本批证据，不撤回新批。源端只移除收到核验成功确认的传输副本。冻结批次隔离到 .frozen 目录，保留不完整的回执供人工核对。此机制保证已持久化证据的幂等处理。源进程在采集前退出并清除文件、源机掉电丢失尚在内存的内容、磁盘损坏或空间耗尽无法凭空恢复。保留未决，禁止用汇总反推。
+4. Linux 用户服务使用 management/deploy/gt-segment@.service 和 segment-agent-wrapper。将程序 segment-agent、包装脚本与每实例独立的 NAME.conf 放在 ~/gtsegment599/service，配置逐行一个参数，不执行 shell。把模板装入 ~/.config/systemd/user，确认用户已启用 linger，执行 systemctl --user daemon-reload 和 systemctl --user enable --now gt-segment@NAME.service。每次异常退出两秒后重启。切换版本前先核对独立采集子进程已结束，不能清空队列。
+5. 无用户 systemd 的旧系统使用同目录 segment-supervisor.sh。用户 crontab 对每个实例配置下面两行。启用的 crond 在开机时启动，并每分钟检查监督器。flock 保证仅一个监督器，子进程异常退出两秒后重新启动，日志写到系统 logger。停用时只撤掉本任务对应的行，确认队列和进程后再停本实例。
+
+```text
+@reboot /bin/bash "$HOME/gtsegment599/service/segment-supervisor.sh" NAME
+* * * * * /bin/bash "$HOME/gtsegment599/service/segment-supervisor.sh" NAME
+```

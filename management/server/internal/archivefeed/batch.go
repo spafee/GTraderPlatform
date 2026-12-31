@@ -89,7 +89,8 @@ func CheckEvidence(root string, b Batch) error {
 	return nil
 }
 
-func publishBatch(root string, b Batch) error {
+func publishBatch(root string, b Batch) error { return publishRun(root, b, false) }
+func publishRun(root string, b Batch, resume bool) error {
 	lock, err := os.OpenFile(filepath.Join(root, "publish.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -104,20 +105,35 @@ func publishBatch(root string, b Batch) error {
 	b.Updated = time.Now().UTC()
 	if _, err = os.Lstat(filepath.Join(root, currentName)); err == nil {
 		old, err := Current(root)
+		if resume && err == nil && b.State == "pending" && b.Run <= old.Run && (b.Run < old.Run || old.State == "pending") {
+			return nil
+		}
 		if err != nil || b.Run == old.Run && (old.State != "pending" || b.State == "pending") || b.Run > old.Run && b.State != "pending" || b.Run < old.Run && b.State == "pending" {
 			return ErrInvalid
 		}
 		if b.State != "pending" {
 			dir := filepath.Join(root, b.Run)
-			if _, e := os.Lstat(filepath.Join(dir, "result.json")); !os.IsNotExist(e) {
+			if _, e := os.Lstat(filepath.Join(dir, "result.json")); resume && e == nil {
+				// A crash between syncing the terminal evidence and changing active.json.
+				var saved evidence
+				data, e := os.ReadFile(filepath.Join(dir, "result.json"))
+				if e != nil || json.Unmarshal(data, &saved) != nil || saved.Result.Run != b.Run || saved.Result.State != b.State || CheckEvidence(root, saved.Result) != nil {
+					return ErrInvalid
+				}
+				b.Updated = saved.Result.Updated
+				if CheckEvidence(root, b) != nil {
+					return ErrInvalid
+				}
+			} else if !os.IsNotExist(e) {
 				return ErrInvalid
-			}
-			data, e := proof(root, b)
-			if e != nil {
-				return e
-			}
-			if e = writeAtomic(dir, "result.json", data); e != nil {
-				return e
+			} else {
+				data, e := proof(root, b)
+				if e != nil {
+					return e
+				}
+				if e = writeAtomic(dir, "result.json", data); e != nil {
+					return e
+				}
 			}
 			if b.Run < old.Run {
 				return nil
