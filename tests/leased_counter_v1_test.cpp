@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
+#include <string>
 #include <string_view>
 #include <sys/wait.h>
 #include <thread>
@@ -84,6 +85,51 @@ void witness_loss(Config config) {
   assert(!final.recover_empty(final.cut().value(),empty(id,1),52));
   const auto live=final.recover_empty(final.cut().value(),empty(id,2),53);
   assert(live && attempts==3 && final.revoke(*live));
+}
+
+// A missing witness reply consumes the local term, but does not publish
+// a channel. Independent empty-account recovery still needs the feed cut.
+void witness_retry_barrier(Config config,bool throws,bool stale) {
+  config.witness_id=777;
+  unsigned attempts=0;
+  config.confirm=[&](const Config::Request& request) {
+    ++attempts;
+    assert(request[4]==attempts);
+    if (attempts==1) {
+      if (throws) throw 1;
+      return false;
+    }
+    return true;
+  };
+  const auto id=End::provision(config).value();
+  End end(config,id,2,16);
+  const auto blank=end.cut().value();
+  assert(!end.activate(blank,0,51,0,104) && attempts==1 && end.cut()==blank);
+  assert(!end.activate(blank,1,52,0,104)); // Unconfirmed term cannot authorize a handoff.
+  auto proof=empty(id,1);
+  assert(!end.recover_empty(blank,proof,52));
+  assert(attempts==1 && end.cut()==blank);
+  // A wrong local term with a newer timestamp must not raise the cutoff.
+  auto wrong=empty(id,2);
+  wrong.quote_barrier=105;
+  assert(!end.recover_empty(blank,wrong,52) && attempts==1);
+  proof.quote_barrier=104;
+  const auto live=end.recover_empty(blank,proof,52);
+  assert(live && attempts==2);
+  const auto original=config.directory->range().first_ref+1;
+  std::uint64_t ref=original;
+  const auto timing=stale ? first_quote : MemoryDispatchTimeV1{104,105,105,10};
+  const auto result=end.try_command(*live,2,scope,order,original,ref,timing,105);
+  assert(end.revoke(*live));
+  const auto cut=end.cut().value();
+  assert(cut.term==2);
+  if (stale) {
+    assert(result==Result::Isolated && !ref && cut.isolated);
+    assert(!cut.orders && !cut.facts && !cut.reserved);
+  } else {
+    assert(result==Result::Applied && ref==original && !cut.isolated);
+    assert(cut.orders==1 && cut.facts==1 && cut.reserved==4);
+  }
 }
 
 void binding(Config config) {
@@ -733,6 +779,12 @@ int main(int argc,char** argv) {
   }
   config.path=root/"witness";
   witness_loss(config);
+  for (bool throws:{false,true}) {
+    for (bool stale:{false,true}) {
+      config.path=root/(std::string(throws ? "throw" : "refuse")+(stale ? "-stale" : "-fresh"));
+      witness_retry_barrier(config,throws,stale);
+    }
+  }
   config.path=root/"binding";
   binding(config);
   config.path=root/"changes";
