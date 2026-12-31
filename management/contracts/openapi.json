@@ -6697,6 +6697,18 @@
         }
       }
     },
+    "/market-schedule/portfolio/families": {
+      "get": {
+        "operationId":"getFamilyClosing","summary":"按日核验组合账簿并汇总主子账户及柜台",
+        "parameters":[{"name":"day","in":"query","required":true,"schema":{"type":"string","format":"date"}}],
+        "responses":{"200":{"description":"逐账簿版本、按户按币种汇总、柜台差异与复核状态"},"400":{"description":"日期错误"},"403":{"description":"无权访问"},"413":{"description":"范围过大"}}
+      },
+      "post": {
+        "operationId":"checkFamilyClosing","summary":"提交柜台结算单或独立复核",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["day","counter","snapshot","action","reason"],"properties":{"day":{"type":"string","format":"date"},"counter":{"type":"string"},"snapshot":{"type":"string"},"action":{"type":"string","enum":["submit","confirm"]},"csv":{"type":"string"},"previous":{"type":"string"},"reason":{"type":"string"}}}}}},
+        "responses":{"200":{"description":"更新后的按日核对结果"},"400":{"description":"输入错误"},"403":{"description":"权限不足或自审"},"409":{"description":"版本变化或差异未解决"},"413":{"description":"范围过大"}}
+      }
+    },
     "/market-schedule/portfolio/versions": {
       "get": {
         "operationId": "getLedgerVersions",

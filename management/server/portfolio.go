@@ -100,15 +100,15 @@ func claimBookMode(ctx context.Context, tx pgx.Tx, account string, split bool) e
 	return nil
 }
 func registerStream(ctx context.Context, tx pgx.Tx, b portfolioBinding, user, reason string) (string, error) {
-	var product, ccy, available string
+	var product, ccy, available, level string
 	var digits int
-	err := tx.QueryRow(ctx, `SELECT p.code,p.currency,f.available::text,u.digits
+	err := tx.QueryRow(ctx, `SELECT p.code,p.currency,f.available::text,u.digits,a.level
  FROM manager_ops_contract c JOIN manager_ops_product p ON p.code=c.product
  JOIN manager_ops_currency u ON u.code=p.currency AND u.digits IS NOT NULL
  JOIN manager_accounts a ON a.id=$2 AND a.status='正常'
  JOIN manager_fund_balances f ON f.account_id=a.id AND f.currency=p.currency
  WHERE c.code=$3 AND p.market=$1 AND NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)
- FOR SHARE OF c,p,u,a FOR UPDATE OF f`, b.Market, b.Account, b.Contract).Scan(&product, &ccy, &available, &digits)
+ FOR SHARE OF c,p,u,a FOR UPDATE OF f`, b.Market, b.Account, b.Contract).Scan(&product, &ccy, &available, &digits, &level)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", dailyError("请核对正常账户、同币种资金、市场和期货合约")
 	}
@@ -118,6 +118,9 @@ func registerStream(ctx context.Context, tx pgx.Tx, b portfolioBinding, user, re
 	route, err := resolveMarket(ctx, tx, b.Account, b.Market)
 	if err != nil {
 		return "", err
+	}
+	if !route.Managed && (level == "主账户" || level == "子账户") {
+		return "", dailyError("开立主子结算账簿前请配置市场路由")
 	}
 	if route.Managed && route.CloseOnly {
 		return "", dailyError("本户或上级主账户只允许平仓")
@@ -152,6 +155,17 @@ func registerStream(ctx context.Context, tx pgx.Tx, b portfolioBinding, user, re
  VALUES($1,$2,$3,$4,$5,$6::text::numeric,$7,$8) RETURNING stream`, b.Market, b.Account, b.Contract, product, ccy, minorDisplay(units, digits), user, reason).Scan(&stream)
 	if err != nil {
 		return "", err
+	}
+	// Never resolve a historical close through the current routing table.
+	if route.Managed {
+		tag, e := tx.Exec(ctx, `INSERT INTO manager_close_routes(stream,master,counter,vendor,broker,external)
+ SELECT $1,$2,code,vendor,broker,external FROM manager_counter_accounts WHERE code=$3 AND enabled`, stream, route.Master, route.Counter)
+		if e != nil {
+			return "", e
+		}
+		if tag.RowsAffected() != 1 {
+			return "", dailyError("柜台归属已变化")
+		}
 	}
 	var clash bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_ops_exchange WHERE code=$1)
