@@ -2480,6 +2480,14 @@ void rolling(const Path& dir) {
     assert(group->active_count()==0 && !group->order_lane(0,n-1));
     auto now=104+n;
     assert(group->quote(0,f.quote(n),now,now)==Step::Reserved);
+    // Warming the next hold and receipt must leave this live reservation
+    // intact, including when the last admissible slot was just issued.
+    group->warm_next(0);
+    group->warm_next(0);
+    const auto warmed=group->capacity(0);
+    assert(warmed && warmed->issued==n && warmed->observed==n &&
+           warmed->active_slots==1 && warmed->published_rows==3*(n-1)+1 &&
+           group->account_reserved(10)==8);
     auto slot=group->order_lane(0,n-1);
     assert(slot && group->submit(*slot,now,out)==Step::Submitted);
     assert(group->find_order(out.plan.order_id)==slot && group->account_reserved(10)==8);
