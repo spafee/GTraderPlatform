@@ -1,6 +1,6 @@
 # GTrader 下单测试台
 
-使用 [Trading API](../trading_api/README.md)、[CTP Md 行情接口](../market_data_api/README.md) 和内存交易核心做单机联调。Qt 6 桌面程序只提供两个内置模拟前置，启动不登录、不发单。只使用模拟账号，不要输入真实口令。
+使用 [Trading API](../trading_api/README.md)、[CTP Md 行情接口](../market_data_api/README.md) 和内存交易核心做本地模拟或[双网关跨机联调](../client_gateway/README.md)。默认在进程内模拟。设置 GTRADER_TRADE_PORT 和 GTRADER_MD_PORT 后通过独立网关接入。启动不登录、不发单。只使用模拟账号，不要输入真实口令。
 
 ## 看行情与切换合约
 
@@ -31,21 +31,21 @@
 | 每单成交一手 | `sim://partial` | 每笔受理后按委托价成交一手，其余挂单。可验证全成交、部分成交、撤余量和双向持仓 |
 | 仅挂单 | `sim://offline` | 受理后只挂单。可验证撤单、资金冻结、超限拒单和空成交查询 |
 
-退出登录后可换模式。两种模式各自持有一个 API 实例，委托编号、余额、持仓独立。同一进程中重登原模式会查询原账簿。关闭程序会销毁两套模拟账簿，重新启动后可从初始状态重测。
+退出登录后可换模式。两种模式各自持有一个 API 实例，委托编号、余额、持仓独立。同一进程中重登原模式会查询原账簿。本地模式关闭程序会销毁两套模拟账簿，重新启动后可从初始状态重测。
 
-普通报单仅支持投机、当日有效的限价买开和卖开，价格为 1 到 10 亿的整数，单笔 1 到 100 手。账户有 100 手预占上限，剩余可用额度以核心回报为准。仅挂单模式下先报 100 手，同向再报 1 手可观察拒单码 `9006`。本程序没有平仓、外部柜台、跨进程共享账户或实盘功能。
+普通报单仅支持投机、当日有效的限价买开和卖开，价格为 1 到 10 亿的整数，单笔 1 到 100 手。账户有 100 手预占上限，剩余可用额度以核心回报为准。仅挂单模式下先报 100 手，同向再报 1 手可观察拒单码 `9006`。本程序没有平仓、外部柜台、多用户并发写同一账户或实盘功能。
 
 ## 构建
 
 从仓库根目录执行。需要项目的 C++20 工具链、CMake、Python 3 和 Qt 6.2 以上的 Widgets、Test。客户端自身用 C++17。设置 `SDK` 为包含原始 `ThostFtdcTraderApi.h`、`ThostFtdcMdApi.h`、`ThostFtdcUserApiStruct.h`、`ThostFtdcUserApiDataType.h` 的目录，`QT_PREFIX` 指向 Qt 安装前缀。不同版 SDK 使用独立构建目录。只读取头文件，链接项目自建的 `GTrader::TradingApi` 与 `GTrader::MdApi`，不要混用同名的厂商库。
 
 ```sh
-build="$HOME/Library/Caches/GTraderPlatform/order-client-md/Release-build"
+build="$HOME/Library/Caches/GTraderPlatform/desk-front/Release-build"
 cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
   -DCMAKE_PREFIX_PATH="$QT_PREFIX" -DGTRADER_TRADER_API_INCLUDE="$SDK" \
   -DGTRADER_ORDER_CLIENT=ON
-cmake --build "$build" --target gtrader_order_client order_client_test market_session_test trading_api_tests market_data_api_tests --parallel 3
-ctest --test-dir "$build" -R '^(order_client(_market_session)?$|ctp_|gtrader_trading_api$)' --output-on-failure --no-tests=error
+cmake --build "$build" --target gtrader_order_client order_client_test market_session_test order_gateway_test gateway_md_batch_test trading_api_tests market_data_api_tests --parallel 3
+ctest --test-dir "$build" -R '^(order_client(_market_session|_gateways)?$|gateway_md_batch$|ctp_|gtrader_trading_api$)' --output-on-failure --no-tests=error
 ```
 
 也可在单独目录使用 `-DGTRADER_CTP_CLIENT_ONLY=ON -DGTRADER_CTP_INCLUDE="$SDK" -DGTRADER_ORDER_CLIENT=ON` 只构建客户端与所需的交易核心。此时执行文件在构建目录的 `bin` 下。两套 API 使用同一 SDK 目录。
@@ -54,7 +54,7 @@ ctest --test-dir "$build" -R '^(order_client(_market_session)?$|ctp_|gtrader_tra
 
 ## 联调机制
 
-- `MarketSession` 独立登录行情。SPI 复制快照并排队到 Qt 主线程。订退请求逐项应答，按当前会话、交易日、交易所和目标合约过滤迟到帧。模拟模式使用 `sim://offline`，核心模式将 `ReqQryDepthMarketData` 返回的快照送入 `sim://replay`。面板只读取 `OnRtnDepthMarketData` 的回调值。
+- `MarketSession` 独立登录行情。SPI 复制快照并排队到 Qt 主线程。订退请求逐项应答，按当前会话、交易日、交易所和目标合约过滤迟到帧。远程时两种报价均由行情网关推送。进程内模拟模式使用 `sim://offline`，核心模式将 `ReqQryDepthMarketData` 返回的快照送入 `sim://replay`。面板只读取 `OnRtnDepthMarketData` 的回调值。
 - `TradingSession` 在 `Init` 前订阅私有流 QUICK。登录成功后从 `MaxOrderRef` 继续编号。查询按请求号和末包汇总，四组结果全部成功后才开放报撤单。空末包清空相应列表，查询失败保留上次数据并暂停交易。
 - SPI 继承 `CThostFtdcTraderSpiEx`。在回调中复制数据，再排队交给 Qt 主线程。委托按委托号、成交按成交号、持仓按合约和方向覆盖更新。资金来自 `OnRtnTradingAccount`，持仓来自 `OnRtnInvestorPosition`。冻结资金由冻结保证金、冻结手续费和冻结现金相加，缺值显示为破折号。
 - 同一时刻只发起一次报单或撤单。撤单使用原委托的交易所、系统单号及委托号，新增委托不会改变已选择的撤单目标。超时不重发，待查询核对。核心若报告账户冻结，只允许查询和退出。

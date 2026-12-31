@@ -1,3 +1,4 @@
+#include "fronts.hpp"
 #include "session.hpp"
 #include <ThostFtdcTraderApiEx.h>
 #include <QTimer>
@@ -103,6 +104,7 @@ public:
     if (api) {
       api->RegisterSpi(nullptr);
       api->Release();
+      api = nullptr;
     }
   }
   TradingSession& s;
@@ -133,7 +135,7 @@ public:
     if (api) { sendLogin(); return; }
     api = CThostFtdcTraderApi::CreateFtdcTraderApi();
     if (!api) { credentials = {}; transition(State::Offline, "模拟前置初始化失败", true); return; }
-    auto url = partial_ ? QByteArray("sim://partial") : QByteArray("sim://offline");
+    auto url = fronts::address(partial_ ? "partial" : "offline");
     api->RegisterSpi(this);
     api->RegisterFront(url.data());
     api->SubscribePrivateTopic(THOST_TERT_QUICK);
@@ -156,7 +158,8 @@ public:
   void OnFrontDisconnected(int reason) override {
     post([this, reason] {
       credentials = {};
-      transition(State::Offline, QString("前置断开（%1）").arg(reason), true);
+      shutdown();
+      transition(State::Offline, QString("交易前置断开（%1），请重新登录核对委托，勿重复报单").arg(reason), true);
     });
   }
   void OnRspUserLogin(CThostFtdcRspUserLoginField* row, CThostFtdcRspInfoField* info,
@@ -289,12 +292,13 @@ public:
 
 TradingSession::TradingSession(bool partial, QObject* parent)
     : QObject(parent), link_(std::make_unique<Link>(*this, partial)) {}
+bool TradingSession::partial() const { return link_->partial_; }
 TradingSession::~TradingSession() { link_->shutdown(); }
 
 void TradingSession::login(QString broker, QString user, const QString& password) {
   if (state_ != State::Offline) return;
   if (broker != "9999" || user != "10" || !password.isEmpty()) {
-    emit message("登录失败 · 本机模拟使用经纪商 9999、账号 10，密码留空", true);
+    emit message("登录失败 · 离线模拟使用经纪商 9999、账号 10，密码留空", true);
     return;
   }
   set(link_->credentials.BrokerID, broker);

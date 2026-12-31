@@ -1,3 +1,4 @@
+#include "fronts.hpp"
 #include "market_session.hpp"
 #include <ThostFtdcMdReplay.h>
 
@@ -35,7 +36,7 @@ public:
 
   MarketSession& s;
   CThostFtdcMdApi* api{};
-  bool replay{};
+  bool replay{}, partial{};
   CThostFtdcMdReplay* input{};
   QTimer timeout;
   QString day, wire;
@@ -82,13 +83,14 @@ public:
     s.error_.clear();
     api = CThostFtdcMdApi::CreateFtdcMdApi();
     if (!api) { fail("行情初始化失败"); return; }
-    if (replay) {
+    if (replay && !fronts::remote()) {
       input = dynamic_cast<CThostFtdcMdReplay*>(api);
       if (!input) { fail("行情接口不支持回放"); return; }
     }
-    char automatic[] = "sim://offline", playback[] = "sim://replay";
+    auto address = !replay ? fronts::address("md") : fronts::remote()
+        ? fronts::address(partial ? "md-partial" : "md-offline") : QByteArray("sim://replay");
     api->RegisterSpi(this);
-    api->RegisterFront(replay ? playback : automatic);
+    api->RegisterFront(address.data());
     api->Init();
     transition(State::Connecting, requestMs);
   }
@@ -213,7 +215,8 @@ public:
 MarketSession::MarketSession(QObject* parent) : QObject(parent), link_(std::make_unique<Link>(*this)) {}
 MarketSession::~MarketSession() { link_->close(); }
 
-void MarketSession::start(const QString& tradingDay, bool replay) {
+void MarketSession::start(const QString& tradingDay, bool replay, bool partial) {
+  link_->partial = partial;
   link_->close();
   link_->day = tradingDay;
   link_->replay = replay;

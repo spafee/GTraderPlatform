@@ -2,7 +2,7 @@
 
 [UAT 1.0 双柜台报撤核对](../../docs/interfaces/UAT_ORDERS_V1.md) 包含独立离线会话、客户端私有回报、平台封存事件与管理端只读核对。管理员可在「交易查询」按固定批次比对三份记录。外部模拟站点、桌面操作和正式业务入账分别验收。
 
-已有 CTP 客户端使用自己的 `ThostFtdcTraderApi.h`、`ThostFtdcUserApiStruct.h` 和 `ThostFtdcUserApiDataType.h`。保持原来的 `CThostFtdcTraderApi`、`CThostFtdcTraderSpi`、字段名、枚举、虚函数顺序和调用形式。参考[完整 C++17 客户端](ctp_client_example.cpp)。此版本用于离线联调，不能连接交易前置。请单独部署，不要覆盖实盘目录或同时加载两套同名库。
+已有 CTP 客户端使用自己的 `ThostFtdcTraderApi.h`、`ThostFtdcUserApiStruct.h` 和 `ThostFtdcUserApiDataType.h`。保持原来的 `CThostFtdcTraderApi`、`CThostFtdcTraderSpi`、字段名、枚举、虚函数顺序和调用形式。参考[完整 C++17 客户端](ctp_client_example.cpp)。支持[远程离线网关](../client_gateway/README.md)和本地模拟，不连接真实柜台。请单独部署，不要覆盖实盘目录或同时加载两套同名库。
 
 ## 构建与运行
 
@@ -175,7 +175,7 @@ int result = replay ? replay->ReplayRtnTrade(&fill) : -4;
 
 ## 最小联调流程
 
-1. 通过 `CreateFtdcTraderApi()` 创建实例，使用 `RegisterSpi` 注册对象。交易模式用 `RegisterFront` 选择 `sim://offline`（挂单）或 `sim://partial`（每笔受理后按限价成交一手）。除专用回放地址外，其他地址触发 `OnFrontDisconnected`，不会发起网络请求。版本串为 `GTrader Offline Trader v1`。
+1. 通过 `CreateFtdcTraderApi()` 创建实例，使用 `RegisterSpi` 注册对象。交易模式用 `RegisterFront` 选择 `sim://offline`（挂单）或 `sim://partial`（每笔受理后按限价成交一手）。除专用回放和指定的 gt:// 回环网关地址外，其他地址触发 `OnFrontDisconnected`，不会发起网络请求。版本串为 `GTrader Offline Trader v1`。
 2. 在 `Init()` 前调用 `SubscribePrivateTopic(THOST_TERT_QUICK)` 才会收到下述交易推送。也可选择 RESTART，新实例从空会话开始。RESUME 和指定序号恢复不可用。流目录、生产模式参数、公共流订阅、FENS 不授予交易权限。
 3. 在 `OnFrontConnected` 中可先 `ReqAuthenticate`，再 `ReqUserLogin`。使用合成身份 `BrokerID=9999`、`UserID=InvestorID=10`，新实例口令留空，改密后使用相应模拟值。不要传入真实凭据。交易日固定为 20261229。可调用 `ReqSettlementInfoConfirm` 验证消息流程，无真实结算效力。
 4. 普通报单合约为 TEST99，交易所 SIM，最小变动价位和合约乘数均为 1。报单使用 1 至 12 位正十进制 OrderRef，保留前导零，按数值去重。普通期货只接受投机、立即、当日有效、任意数量成交的限价开仓，买卖均支持。限价为 1 至 10 亿的整数，账户预占上限 100 手。

@@ -44,6 +44,7 @@ public:
   explicit TradingSession(bool partial, QObject* parent);
   ~TradingSession() override;
   State state() const { return state_; }
+  bool partial() const;
   bool frozen() const { return frozen_; }
   bool canTrade() const { return state_ == State::Ready && !frozen_; }
   const Snapshot& book() const { return book_; }

@@ -21,6 +21,8 @@
 #include <thread>
 #include <vector>
 
+#include "../../client_gateway/client.hpp"
+
 namespace {
 using namespace gtrader::client::v1;
 using Text = std::string_view;
@@ -65,10 +67,24 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
   std::condition_variable changed;
   std::deque<std::function<void()>> jobs;
   std::thread worker;
+  desk_wire::Client remote;
+  void networkLoop() {
+    const auto stoppingNow = [this] { return stop.load(); };
+    remote.stream.run(remote.endpoint, stoppingNow, [this](desk_wire::Message& m) {
+      std::lock_guard<std::recursive_mutex> lock(callbacks);
+      return spi && remote.deliver(m, spi, logged);
+    });
+    remote.online = false;
+    logged = false;
+    std::lock_guard<std::recursive_mutex> lock(callbacks);
+    if (spi && !stop) spi->OnFrontDisconnected(0x1001);
+  }
   uat::Front* const front;
   char uatDay[9]{};
   bool replayOnly{};
-  bool started{}, stop{}, finished{}, connected{}, partial{}, releaseOnExit{};
+  std::atomic<bool> stop{};
+  std::string addressText;
+  bool started{}, finished{}, connected{}, partial{}, releaseOnExit{};
   int joining{};
   std::recursive_mutex callbacks;
   CThostFtdcTraderSpi* spi{};
@@ -98,6 +114,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
   template<class T> int submit(T* input, int id) {
     if (!input) return -1;
 
+    if (remote.endpoint.port) return remote.request(input, id);
     // No application callback or caller-owned buffer crosses the queue.
     if (front) {
       if constexpr (std::is_constructible_v<uat::Request,T>) {
@@ -148,7 +165,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
       respond(*spi, &error, id);
     });
   }
-  void run() {
+  void localLoop() {
     if (!front && !replayOnly) engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, maxOrderLots);
     orders.reserve(256);
     trades.reserve(4096);
@@ -170,6 +187,10 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
       if (spi) job();
     }
     if (front && connected) front->quiesced();
+  }
+  void run() {
+    if (remote.endpoint.port) networkLoop();
+    else localLoop();
     std::unique_lock lock(mutex);
     finished = true;
     changed.notify_all();
@@ -485,6 +506,7 @@ public:
       connected = url == "sim://uat";
       return;
     }
+    if (remote.endpoint.parse(url, false)) addressText = url;
     partial = url == "sim://partial";
     replayOnly = url == "sim://replay";
     connected = partial || replayOnly || url == "sim://offline";
@@ -493,7 +515,8 @@ public:
     if (!out) return;
     std::lock_guard lock(mutex);
     *out = {};
-    if (connected) put(out->FrontAddr, front ? "sim://uat" : replayOnly ? "sim://replay" : partial ? "sim://partial" : "sim://offline");
+    if (remote.endpoint.port) put(out->FrontAddr, addressText);
+    else if (connected) put(out->FrontAddr, front ? "sim://uat" : replayOnly ? "sim://replay" : partial ? "sim://partial" : "sim://offline");
   }
   void RegisterNameServer(char*) override { RegisterFront(nullptr); }
   void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}

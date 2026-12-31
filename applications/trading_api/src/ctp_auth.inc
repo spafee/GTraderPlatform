@@ -139,6 +139,7 @@
   }
   // CUSTOM_REQUEST(UserLogin)
   int ReqUserLogin(CThostFtdcReqUserLoginField* r, int id) override {
+    if (remote.endpoint.port) return remote.request(r, id);
     if (!front) return submitLogin(r, id);
     if (!r) return -1;
     CThostFtdcReqUserLoginField identity{};
