@@ -80,15 +80,24 @@ public:
 
   // A duplicate keeps its original slot. A full index never evicts evidence.
   [[nodiscard]] bool insert(const Key& key,std::size_t value) noexcept {
+    return insert_if(key,value,[]() noexcept { return true; });
+  }
+
+  // Single-owner commit hook. Called exactly once for a vacant slot, never
+  // for a duplicate or a full index. It must not reenter this index.
+  template<class Commit>
+  [[nodiscard]] bool insert_if(const Key& key,std::size_t value,Commit commit) noexcept {
+    static_assert(noexcept(commit()));
     if (size()==capacity() || direct(key)) return false;
     const auto before=size();
     if (before<2 || (before==dense_ && key.back()>nodes_[before-1].key.back() &&
         ((Strided && before==2) || key.back()-nodes_[before-1].key.back()==step()) &&
         (Strided || std::equal(key.begin(),key.end()-1,nodes_[before-1].key.begin())))) {
+      if (!commit()) return false;
       nodes_[used_++]={key,value};
       ++dense_;
     } else {
-      root_=add(root_,key,value);
+      root_=add(root_,key,value,commit);
     }
     return size()!=before;
   }
@@ -151,16 +160,18 @@ private:
     return pivot;
   }
 
-  std::size_t add(std::size_t at,const Key& key,std::size_t value) noexcept {
+  template<class Commit>
+  std::size_t add(std::size_t at,const Key& key,std::size_t value,Commit& commit) noexcept {
     if (at==none) {
+      if (!commit()) return none;
       const auto slot=size();
       nodes_[used_++]={key,value};
       return slot;
     }
     auto& n=nodes_[at];
     if (key==n.key) return at;
-    if (key<n.key) n.left=add(n.left,key,value);
-    else n.right=add(n.right,key,value);
+    if (key<n.key) n.left=add(n.left,key,value,commit);
+    else n.right=add(n.right,key,value,commit);
     update(at);
     const int balance=height(n.left)-height(n.right);
     if (balance>1) {
