@@ -89,6 +89,10 @@ test('runtime administrator visits every business view and original workflow wit
     } else if (index < 25) {
       const panel = main.locator('[data-business="' + id + '"]')
       await expect(panel.locator('tbody tr').first()).toBeVisible()
+      if (id === 'directory') {
+        await expect(panel.getByRole('columnheader', { name: '交易编号' })).toBeVisible()
+        await expect(panel.locator('a[href*="portfolio=run"]').first()).toBeVisible()
+      }
       if (id === 'rollover') await expect(panel.locator('tbody tr').first()).toContainText('不可用')
       else await expect(panel).not.toContainText('不可用')
       if (id === 'settlement') {

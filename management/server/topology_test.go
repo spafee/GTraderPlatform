@@ -118,3 +118,70 @@ func TestVerifiedAccountLink(t *testing.T) {
 		t.Fatal("identity must not create funds")
 	}
 }
+func TestSplitBookSettlementEvidence(t *testing.T) {
+	db := testDB(t)
+	c := clientFixture{t: t, r: testRouter(t, db)}
+	c.signIn("admin")
+	ctx := t.Context()
+	openProfile(&c, "917111", "自营交易", "主账户", "", 200)
+	c.call("POST", "counter-accounts", gatewayDraft, 200)
+	c.call("POST", "counter-accounts", strings.NewReplacer("CN01", "HK01", "CTP", "TAP", "000123", "000456").Replace(gatewayDraft), 200)
+	c.call("PUT", "account-links/routes", `{"account":"917111","version":1,"direct":true,"routes":[{"market":"CFFEX","counter":"CN01","version":1},{"market":"SHFE","counter":"HK01","version":1}],"reason":"双柜台核对"}`, 200)
+	_, err := db.Exec(ctx, "UPDATE manager_fund_balances SET balance=123.45,equity=123.45,version=version+1 WHERE account_id='917111'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(code, amt string) {
+		var v counterTemplate
+		err := json.Unmarshal(c.call("GET", "counter-accounts/statement?code="+code, "", 200).Body.Bytes(), &v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		csv := strings.ReplaceAll(v.Template, ",,,,,,,,\n", ","+amt+","+amt+",0,0,0,0,"+amt+",0\n")
+		c.call("POST", "counter-accounts/statement", bulkBody(t, map[string]any{"csv": csv, "basis": v.Basis, "previous": v.Previous, "code": code, "reason": "两个柜台精确相加"}), 200)
+	}
+	load("CN01", "34.23")
+	if reconcileContext(t, &c, "917111").Unavailable == "" {
+		t.Fatal("missing statement")
+	}
+	load("HK01", "89.22")
+	b := reconcileContext(t, &c, "917111")
+	if b.Split["CNY"]["equity"] != "123.45" {
+		t.Fatal(b.Split)
+	}
+	in := reconcileInput{Account: b.Account, Source: "split", Reason: "柜台核对"}
+	if sn := statementPreview(t, &c, &in); sn.Issues != 0 {
+		t.Fatal(sn)
+	}
+	var rec struct{ ID string }
+	if err := json.Unmarshal(c.call("POST", "reconcile", bulkBody(t, in), 200).Body.Bytes(), &rec); err != nil {
+		t.Fatal(err)
+	}
+	c.call("POST", "access/roles", `{"name":"资金核验岗","permissions":["accounts.read","funds.read","review"],"reason":"测试"}`, 200)
+	c.call("POST", "access/groups", `{"name":"资金核验组","role":"资金核验岗","accounts":["917111"],"reason":"测试"}`, 200)
+	c.call("POST", "access/users", `{"username":"reconcilecheck","group":"资金核验组","password":"Reconcile-Test901","enabled":true,"reason":"测试"}`, 200)
+	reviewer := clientFixture{t: t, r: c.r}
+	reviewer.firstLogin("reconcilecheck", "Reconcile-Test901")
+	const confirm = `{"decision":"confirm","reason":"复核确认","version":1}`
+	c.call("POST", "reconcile/"+rec.ID+"/review", confirm, 403)
+	reviewer.call("POST", "reconcile/"+rec.ID+"/review", confirm, 200)
+	trial := func(ok bool) {
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		r := trialRun{members: []string{b.Account}}
+		r.Day = b.Day
+		if err := r.books(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Books) != 1 || (r.Books[0].Reconcile == "已核对") != ok {
+			t.Fatal(r.Books)
+		}
+		t.Log(r.Books[0].Reconcile)
+	}
+	trial(true)
+	load("CN01", "34.23")
+	trial(false)
+}

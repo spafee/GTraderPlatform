@@ -14,7 +14,7 @@ const enabled = computed(
 const views: Record<string, [string, string, string?]> = {
   directory: [
     '核账记录',
-    '交易编号 首次交易日 最近交易日 交易段数',
+    '交易账户 首次交易日 最近交易日 交易段数',
     '在账户关联中核对交易编号与内部账户。',
   ],
   mandates: [
@@ -135,7 +135,15 @@ function display(value: string | null) {
         <table :aria-label="view[0]">
           <thead>
             <tr>
-              <th v-for="name in columns" :key="name">{{ name === '原始回执' ? '接收状态' : name }}</th>
+              <th v-for="name in columns" :key="name">
+                {{
+                  name === '原始回执'
+                    ? '接收状态'
+                    : name === '交易账户' && page === 'directory'
+                      ? '交易编号'
+                      : name
+                }}
+              </th>
             </tr>
           </thead>
           <tbody>
