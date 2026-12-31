@@ -172,7 +172,7 @@ void restart_witness(std::string_view mode) {
   proof.quote_barrier=mode=="rollback" ? 103 : 104;
   const auto live=end.recover_empty(blank,proof,52);
   assert(attempts==1);
-  if (mode=="rollback" || mode=="wrong-owner") {
+  if (mode=="rollback" || mode=="wrong-owner" || mode=="split") {
     assert(!live && end.cut()==blank);
     return;
   }

@@ -133,15 +133,19 @@ def lost_reply(root, origin, replacement):
     print("lost_term=2 isolated=1 final_term=4 verified=8")
 
 
+def local_peer(other):
+    return (sys.executable, "-B", "-c",
+            "import os,sys; os.chdir(sys.argv[1]); os.execv(sys.executable,"
+            "[sys.executable, '-B'] + sys.argv[2:])", str(other), str(witness))
+
+
 def check_split():
     with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as other:
         row = b"grant 777 1 2 55 1 51 0 100 0\n"
         # One site has already consumed the grant. The second site's
         # successful write cannot authorize the ambiguous first attempt.
         assert confirm(Witnesses(other), row, "--create")
-        peer = (sys.executable, "-B", "-c",
-                "import os,sys; os.chdir(sys.argv[1]); os.execv(sys.executable,"
-                "[sys.executable, '-B'] + sys.argv[2:])", other, str(witness))
+        peer = local_peer(other)
         try:
             confirm(Witnesses(first, peer), row, "--create")
         except RuntimeError as exc:
