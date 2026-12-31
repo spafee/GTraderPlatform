@@ -25,6 +25,7 @@ struct CounterHistoryBudgetV1 {
 // Index zero denotes the immutable original submission.
 class CounterAmendBookV1 final {
   friend struct CounterHistoryBudgetV1;
+  template<class> friend class ContinuousCounterV1;
   template<class> friend class OfflineGatewayV1;
   struct Entry {
     Amend command{};
@@ -93,15 +94,23 @@ public:
       return {};
     return history_[*i].slot;
   }
-  bool record(std::size_t n,const Amend& a,const Id& previous) {
+private:
+  // The adapter may reuse its admission key only within the same owner turn.
+  // Insertion still enforces uniqueness before publishing the pending cursor.
+  bool record_checked(std::size_t n,const Amend& a,const Id& previous,
+                      const runtime::FixedIndexV1<7>::Key* alias) {
     const auto index=requests_.size();
     if (!room() || pending(n) || !requests_.insert({a.id},index) ||
-        (a.reference!=previous && !aliases_.insert(key(a.reference),index))) return false;
+        (a.reference!=previous && !aliases_.insert(alias ? *alias : key(a.reference),index))) return false;
     history_[index]={a,previous,n,{},{},false};
     cursors_[n].pending=index+1;
     ++outstanding_;
     pending_statuses_+=2;
     return true;
+  }
+public:
+  bool record(std::size_t n,const Amend& a,const Id& previous) {
+    return record_checked(n,a,previous,nullptr);
   }
   // No mutation on a mismatch. The caller isolates the account on Frozen.
   AmendResult notice(std::size_t n,const AmendReport& r,Order& live,U filled,bool completed,

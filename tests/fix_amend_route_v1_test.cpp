@@ -240,6 +240,24 @@ void reconcile(const CounterAuditFixtureV1& archive,const gtrader::runtime::Repl
   assert(read().first.field=="order.reference");
 }
 
+void decimal_alias_ownership(const Path& root) {
+  Lane lane(root,true,{}, {8,40});
+  auto& gateway=*lane.g;
+  const Amend first{lane.a,701,1,3,99,Id("000003")};
+  assert(gateway.amend(first,++lane.now)==Result::Requested);
+  const auto sent=std::string(gateway.protocol().outbound());
+  const auto room=gateway.remaining_history().amendments;
+  assert(gateway.amend(first,++lane.now)==Result::Replay);
+  assert(gateway.amend({lane.b,702,1,3,99,Id("000003")},++lane.now)==Result::Refused);
+  assert(gateway.remaining_history().amendments==room && gateway.protocol().outbound()==sent);
+  // The same numeric suffix with a different width is a distinct native ID.
+  assert(gateway.amend({lane.b,702,1,3,99,Id("3")},++lane.now)==Result::Requested);
+  const fix::View next(gateway.protocol().outbound());
+  assert(next.valid() && next.get(11)=="3" && next.get(41)=="000002" &&
+         gateway.remaining_history().amendments+1==room);
+  lane.exposure(1);
+}
+
 void alias_ownership(const Path& root) {
   Lane lane(root,true,{}, {8,40});
   auto& g=*lane.g;
@@ -533,6 +551,7 @@ int main() {
   submission_ids(Path(root)/"single",false,Id("000001"),Id("1"));
   const std::string prefix(49,'x');
   submission_ids(Path(root)/"siblings",true,Id(prefix+"A"),Id(prefix+"B"));
+  decimal_alias_ownership(Path(root)/"decimal-aliases");
   alias_ownership(Path(root)/"aliases");
   lost_change(Path(root)/"lost-change",0);
   lost_change(Path(root)/"lost-change-normalized",3);

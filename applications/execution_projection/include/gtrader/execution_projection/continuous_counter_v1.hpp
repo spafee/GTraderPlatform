@@ -91,6 +91,9 @@ class CounterSessionIdsV1 final {
     const auto text=ref.view();
     if (text.empty() || text.size()>50) return false;
     id=offline::native_id_key<7>(text);
+    return available_key(ref,id);
+  }
+  bool available_key(const Id& ref,const ReferenceKey& id) const {
     return !references_.find(id) && (!changes_ || !changes_->find(key_for(ref,1)));
   }
   bool submit_key(const ReferenceKey& id,U order) { return references_.insert(id,order); }
@@ -802,9 +805,11 @@ public:
     }
     auto& slot=gateway_.slots_[*n];
     constexpr bool rename=Protocol::vendor==Vendor::Fix || Protocol::vendor==Vendor::Cqg;
+    CounterSessionIdsV1::ReferenceKey alias;
     if (!slot.acknowledged() || slot.frozen() || slot.completed || slot.deferred ||
         slot.cancel_id() || slot.request.ticket!=t || a.reference.view().size()>50 ||
-        (rename ? !gateway_.unused(a.reference) || (shared_ids_ && !shared_ids_->available(a.reference))
+        (rename ? !gateway_.unused(a.reference,alias) ||
+                  (shared_ids_ && !shared_ids_->available_key(a.reference,alias))
                 : a.reference!=slot.reference())) return AmendResult::Refused;
     AmendCommand command{t,slot.accepted,a.id,a.revision,a.lots,a.limit_ticks,a.reference};
     auto& live=command.current;
@@ -838,7 +843,8 @@ public:
             {a.id,a.revision,a.lots,a.limit_ticks},live.filled,now,std::cref(capture))!=Step::AmendRequested)
           return false;
       } else if (!capture(0)) return false;
-      if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename))) {
+      if (!book->record_checked(*n,a,live.reference,rename ? &alias : nullptr) ||
+          (shared_ids_ && !shared_ids_->changed(a,rename))) {
         refused=freeze_amend();
         return false;
       }
