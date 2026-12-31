@@ -24,6 +24,9 @@ class HistoryRows final {
 public:
   static constexpr std::size_t block_size=512;
 private:
+  // Cold compaction uses one temporary mask pair per confirmed row.
+  struct Masks { U input,result; };
+  using BlockMasks=std::array<Masks,block_size>;
   struct Packed {
     // A packed row needs at most 96 nonzero words and two masks.
     static_assert(block_size*(sizeof(Row)/sizeof(U)+2)<=UINT16_MAX);
@@ -43,6 +46,7 @@ private:
   std::size_t unused_rows_{};
   bool frozen_{};
 public:
+  static constexpr U mask_bytes=sizeof(BlockMasks);
   static constexpr U metadata=sizeof(Block)+2*sizeof(void*);
   void reserve(std::size_t capacity);
   std::size_t size() const noexcept { return used_; }

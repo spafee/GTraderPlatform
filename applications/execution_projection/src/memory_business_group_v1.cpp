@@ -156,6 +156,7 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
       !add(bytes,c.active_slots,192) || !add(bytes,events,sizeof(Row)) ||
       !add(bytes,(events-1)/HistoryRows::block_size+1,HistoryRows::metadata) ||
       !add(bytes,std::min<U>(events,HistoryRows::block_size),sizeof(Row)) ||
+      !add(bytes,1,HistoryRows::mask_bytes) ||
       !add(bytes,slots,2048) || !add(bytes,quotes,144) ||
       !add(bytes,fills,1280) || !add(bytes,reports+corrections,128) ||
       !add(bytes,corrections,64) || !add(bytes,c.partitions.size(),16384) ||
