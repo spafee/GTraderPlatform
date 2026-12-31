@@ -746,7 +746,8 @@ std::optional<Session::Window> Session::window(U id) const {
   const bool failed=p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed;
   return Window{id,p.published,p.local.confirmed,verified,ack,
       p.published-(failed ? 0 : p.local.confirmed),p.published-verified,
-      p.published-ack,p.attempt,failed,lost,bad,backup ? backup->attempt : 0,spare};
+      p.published-ack,p.attempt,failed,lost,bad,backup ? backup->attempt : 0,spare,
+      p.in_flight,p.queued};
 }
 
 bool Session::Evidence::check() const noexcept try {
@@ -873,6 +874,8 @@ std::optional<Session::Monitor> Session::monitor(U binding,U warn_rows) const {
     const auto p=s.group->archive_progress();
     if (!p.attempt || p.local.confirmed>p.published ||
         !add(m.published,p.published) || !add(m.confirmed,p.local.confirmed)) return {};
+    m.in_flight+=p.in_flight;
+    m.queued+=p.queued;
     if (p.local.state==runtime::AsyncArchiveWorkerV1::State::Failed) ++m.failed_writers;
   }
   m.backlog=m.published-m.confirmed;

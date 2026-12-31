@@ -2459,7 +2459,11 @@ void rolling(const Path& dir) {
     assert(group->report(*slot,p.scope,fill,now)==Step::Reported);
   }
   assert(group->position(10,7,99)==2048 && group->account_reserved(10)==0);
-  assert(!group->archive_progress().reclaimed_payload_bytes);
+  // Both writers reached their first sync before any of the 256 triples.
+  const auto primary=group->archive_progress();
+  assert(!primary.reclaimed_payload_bytes && !primary.local.confirmed &&
+         primary.in_flight && primary.queued==3*256 &&
+         primary.in_flight+primary.queued==primary.published);
   stall.go.release();
   const auto deadline=std::chrono::steady_clock::now()+10s;
   while (!group->archive_progress().reclaimed_payload_bytes) {
@@ -2489,6 +2493,9 @@ void rolling(const Path& dir) {
   assert(group->finish() && group->capacity(0)->unused_bytes_released==frozen->unused_bytes_released);
   const auto lag=group->replica_progress();
   assert(lag && lag->published==seal->cut.attempted && !lag->local.confirmed && !lag->local.verified);
+  assert(lag->in_flight==primary.in_flight && lag->queued==primary.queued);
+  const auto drained=group->archive_progress();
+  assert(drained.local.confirmed==drained.published && !drained.in_flight && !drained.queued);
   replica.go.release();
   auto mirror=group->finish_replica();
   assert(mirror && mirror->cut.attempted==seal->cut.attempted &&

@@ -56,6 +56,7 @@ struct Feed {
   // receipt fields of the second segment. Read them only after its future joins.
   struct Timing {
     U entered{},published{},confirmed{},pending{},prepared{},cleanup{};
+    U in_flight{},queued{};
     struct Cut {
       U elapsed{},copies{},replay{},project{},retain{};
       U owner_check{},proof_encode{},proof_publish{},file_bind{},proof_check{},owner_recheck{},file_register{};
@@ -208,6 +209,7 @@ struct Feed {
       for (U n=i*count;n<(i+1)*count;++n) slow+=CorePhase::over(rows[n].b,rows[n].c);
       std::cerr<<"rolling_timing term="<<i+1<<" published="<<t.published
                <<" confirmed="<<t.confirmed<<" gap="<<t.published-t.confirmed
+               <<" in_flight="<<t.in_flight<<" queued="<<t.queued
                <<" pending="<<t.pending<<" due_ns="<<i*count*step_ns
                <<" entered_ns="<<(t.entered>start_ns ? t.entered-start_ns : 0)
                <<" first_a_ns="<<first_row.a-start_ns<<" first_b_ns="<<first_row.b-start_ns
@@ -883,6 +885,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     measurement.published=after.published;
     measurement.confirmed=after.confirmed;
     measurement.pending=after.pending_business;
+    measurement.in_flight=after.in_flight;
+    measurement.queued=after.queued;
     archive_backlog=std::max(archive_backlog,after.backlog);
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
@@ -914,6 +918,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         for (const auto& w:windows)
           std::cerr<<"rolling_writer segment="<<w.segment<<" published="<<w.published
                    <<" confirmed="<<w.primary_confirmed<<" gap="<<w.primary_gap
+                   <<" in_flight="<<w.in_flight<<" queued="<<w.queued
                    <<" failed="<<w.failed<<" verified="<<w.verified_copy
                    <<" standby_attempt="<<w.backup_attempt
                    <<" standby_confirmed="<<w.backup_confirmed<<" standby_failed="<<w.backup_failed<<'\n';

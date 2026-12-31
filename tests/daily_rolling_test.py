@@ -62,6 +62,8 @@ def timeline(stderr, terms, count, interval, complete=True):
     for term, sample in enumerate(samples, 1):
         assert sample["term"] == term
         assert sample["published"] == sample["confirmed"] + sample["gap"]
+        assert sample["in_flight"] >= 0 and sample["queued"] >= 0
+        assert sample["gap"] == sample["in_flight"] + sample["queued"]
         assert sample["published"] > 0 and sample["pending"] >= 0
         assert sample["due_ns"] == (term - 1) * count * interval * 1000
         assert sample["due_ns"] <= sample["first_a_ns"] <= sample["first_b_ns"] <= sample["last_d_ns"]
@@ -210,7 +212,9 @@ def check_boundary(stderr, term, closing):
                if line.startswith("rolling_writer ")]
     assert len(windows) == len({w["segment"] for w in windows}) == term
     for w in windows:
-        assert w["published"] == w["confirmed"] + w["gap"]
+        assert 0 <= w["in_flight"] <= 64 and w["queued"] >= 0
+        assert w["published"] == w["confirmed"] + w["in_flight"] + w["queued"]
+        assert not w["failed"] and w["published"] == w["confirmed"] + w["gap"]
         assert 0 <= w["standby_confirmed"] <= w["published"]
         assert 0 <= w["verified"] <= w["published"]
 

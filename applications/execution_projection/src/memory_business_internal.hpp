@@ -156,7 +156,10 @@ struct MemoryBusinessGroupV1::Writer {
   }
   struct Attempt {
     explicit Attempt(Word n):number(n) {}
+    ArchiveProgress progress(const Writer&,const History&) const noexcept;
     const Word number;
+    // Only this attempt's cold consumer writes the offered prefix.
+    std::atomic<Word> offered{};
     runtime::ArchiveDiagnosticV1 diagnostic;
     runtime::ArchiveResultV1 result;
     runtime::AsyncArchiveWorkerV1 worker;

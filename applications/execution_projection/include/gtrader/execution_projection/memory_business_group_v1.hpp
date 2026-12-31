@@ -246,6 +246,9 @@ public:
     Word published;
     runtime::AsyncArchiveWorkerV1::Progress local;
     Word reclaimed_payload_bytes,attempt;
+    // Diagnostic only. Rows offered to the encoder but not yet confirmed,
+    // then the remaining published rows. Neither grants durable credit.
+    Word in_flight{},queued{};
   };
   // Cold monitoring only. Attempt zero means no observation was available.
   [[nodiscard]] ArchiveProgress archive_progress() const noexcept;

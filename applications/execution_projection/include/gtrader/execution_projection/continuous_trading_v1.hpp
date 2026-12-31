@@ -153,6 +153,7 @@ public:
     bool failed;
     bool copy_lost{},backup_failed{};
     U backup_attempt{},backup_confirmed{};
+    U in_flight{},queued{}; // Primary observations only, including configuration rows.
   };
   [[nodiscard]] std::optional<Window> window(U segment) const;
   struct Monitor {
@@ -163,6 +164,7 @@ public:
     U next_bytes{},pending_business{},high_rows{},resume_rows{};
     bool fits_next{},protecting{};
     std::optional<U> estimated_ns_to_high{};
+    U in_flight{},queued{}; // Split of backlog, independent of pending_business.
   };
   // Cold, owner-side control tick. Refresh conservative credits, estimate
   // backlog growth and release protection only below the resume threshold.

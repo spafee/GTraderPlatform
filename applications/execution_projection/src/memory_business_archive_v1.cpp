@@ -223,6 +223,12 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       };
       using Clock=std::chrono::steady_clock;
       std::optional<Clock::time_point> idle_since;
+      const auto offer=[&](Record& out) {
+        render(out,cursor++);
+        // Keep readback and immutable snapshot copies out of the live cursor.
+        if (!through) sink.offered.store(cursor,std::memory_order_release);
+        return Poll::Row;
+      };
       U count=w.pins.size();
       // A local immutable cut is already published in full. Amortize its
       // syncs without changing the live confirmation window or relay frames.
@@ -232,7 +238,7 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();
             // Drain the acquired immutable prefix before reading the owner cursor again.
-            if (cursor<count) { render(out,cursor++); return Poll::Row; }
+            if (cursor<count) return offer(out);
             // Empty flushes staged rows before this callback runs again.
             // Observe publication again after any wait and after the stop
             // check below. This first load only decides whether to sleep.
@@ -253,8 +259,7 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
               cut={scope,count,0};
               return Poll::Finished;
             }
-            render(out,cursor++);
-            return Poll::Row;
+            return offer(out);
           },io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0);
       if (!result.seal) { sink.result=result; return false; }
       compact();
@@ -372,12 +377,22 @@ std::optional<Group::Cut> Group::checkpoint() {
   return cut;
 }
 
+Group::ArchiveProgress Group::Writer::Attempt::progress(const Writer& writer,
+                                                      const History& history) const noexcept {
+  // No retry or wait. A confirmation can overtake the first load. In that
+  // case count only confirmed rows as offered and conservatively assign
+  // any new work to queued. Read publication last to cover both cursors.
+  const auto seen=offered.load(std::memory_order_acquire);
+  const auto local=worker.progress();
+  const auto sent=std::max(seen,local.confirmed);
+  const auto published=writer.pins.size()+writer.published.load(std::memory_order_acquire);
+  return {published,local,history.rows.reclaimed(),number,sent-local.confirmed,published-sent};
+}
+
 Group::ArchiveProgress Group::archive_progress() const noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
   const auto attempt=writer_->snapshot();
-  const auto local=attempt->worker.progress();
-  return {writer_->pins.size()+writer_->published.load(std::memory_order_acquire),local,
-          history_->rows.reclaimed(),attempt->number};
+  return attempt->progress(*writer_,*history_);
 }
 
 std::optional<runtime::ArchiveDiagnosticV1> Group::archive_diagnostic() const noexcept {
@@ -403,9 +418,7 @@ std::optional<Group::ArchiveProgress> Group::replica_progress() const noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
   const auto mirror=writer_->snapshot(true);
   if (!mirror) return {};
-  const auto local=mirror->worker.progress();
-  return ArchiveProgress{writer_->pins.size()+writer_->published.load(std::memory_order_acquire),
-                         local,history_->rows.reclaimed(),mirror->number};
+  return mirror->progress(*writer_,*history_);
 }
 
 bool Group::request_archive_stop() noexcept {
