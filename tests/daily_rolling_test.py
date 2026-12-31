@@ -220,7 +220,7 @@ def extended_history(root):
 
 
 def check_boundary(stderr, term, closing):
-    timeline(stderr, term, 32, 0, complete=False)
+    samples = timeline(stderr, term, 32, 0, complete=False)
     boundary, = [line for line in stderr.splitlines() if line.startswith("rolling_boundary ")]
     row = dict(pair.split("=") for pair in boundary.split()[1:])
     assert int(row["term"]) == term and int(row["closing"]) == closing
@@ -238,6 +238,33 @@ def check_boundary(stderr, term, closing):
         assert not w["failed"] and w["published"] == w["confirmed"] + w["gap"]
         assert 0 <= w["standby_confirmed"] <= w["published"]
         assert 0 <= w["verified"] <= w["published"]
+    return samples
+
+
+def held_cut(root, side):
+    # Do not depend on the host filesystem taking longer than a live window.
+    run = subprocess.run(command(root, 2, test=f"hold-{side}-cut", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    samples = check_boundary(run.stderr, 3, 1)
+    stage = "first_wait" if side == "first" else "second_cut"
+    assert f"close_stage={stage} receipt_phase=idle" in run.stderr
+    assert "rolling_boundary term=3 closing=1 cleanup=0 prepared=0" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    # After fencing, joining can still finish the two valid cold receipts.
+    # It must not return either credit to the owner or start segment four.
+    pair = samples[1]
+    assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
+    for index, part in enumerate(("first", "second"), 1):
+        segment = root / "segments" / str(index)
+        assert (segment / "pending").samefile(segment / "committed")
+        assert not (segment / ".stage").exists()
+        assert pair[f"{part}_submit_calls"] == pair[f"{part}_lookup_calls"] == 1
+        assert pair[f"{part}_blocks"] > 0 and pair[f"{part}_receipt_ns"] > 0
+    for name in ("settlement-v1-*", "pending", "committed"):
+        assert sorted(p.parent.name for p in root.glob(f"segments/*/{name}")) == ["1", "2"]
+    assert "rolling_completed" not in run.stdout and not (root / "new").exists()
+    assert not (root / "manifest").exists() and not (root / "segments/4").exists()
 
 
 def held_receipt(root, rounds=4, *, side="first"):
@@ -391,6 +418,8 @@ with tempfile.TemporaryDirectory() as folder:
     capacity = bool(sys.argv[2:])
     rolling(base / "long", capacity)
     if not capacity:
+        for side in ("first", "second"):
+            held_cut(base / f"{side}-cut", side)
         held_receipt(base / "first-lookup")
         held_receipt(base / "second-lookup", side="second")
         replaced_stage(base / "replaced")

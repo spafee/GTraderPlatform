@@ -531,9 +531,11 @@ public:
   Retained retained;
   U lookups{};
   const U second_stage_limit;
-  History(const Controller& d,const Calendar& plan,U limit)
+  const U held_cut;
+  History(const Controller& d,const Calendar& plan,U limit,U held_term)
       :root(d.root/"segments"),control(RecoveryV2::control(root)),scenario(d.s),
-       calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)),second_stage_limit(limit) {
+       calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)),
+       second_stage_limit(limit),held_cut(held_term) {
     require(std::filesystem::create_directory(root),"rolling history directory");
     RecoveryV2::begin(root,scenario);
     retained.append({control/"start"});
@@ -629,6 +631,12 @@ public:
     const auto pinned=elapsed_ns();
     retained.append({dir/"origin",dir/"local",proof,owner});
     const auto end=elapsed_ns();
+    // Small fixtures only. Keep the verified cut private until the live
+    // owner is fenced. Neither the owner nor the other cut waits here.
+    if (w.term==held_cut) {
+      held=true;
+      release.wait(false);
+    }
     const auto& pub=times.retain.publication;
     return {w.term,std::move(item),pin,std::move(files),
             {end-start,times.copies-start,times.replay-times.copies,
@@ -814,7 +822,8 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,ReplaceStage,DenySecondStage };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,ReplaceStage,DenySecondStage,
+                  HoldFirstCut,HoldSecondCut };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -841,7 +850,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   // pair. With two SMT cores this shares the owner core with the feed,
   // never with archive, verification or destructor work.
   Placement placement(s.interval_us && feed.rows.size()>=200000,2);
-  History history(d,calendar,mode==Mode::DenySecondStage ? 0 : s.budget()/8);
+  const U held_term=mode==Mode::HoldFirstCut ? 1 : mode==Mode::HoldSecondCut ? 2 : 0;
+  History history(d,calendar,mode==Mode::DenySecondStage ? 0 : s.budget()/8,held_term);
   Expected expected(s.accounts);
   std::vector<Expected::Day> reports(days);
   d.limits.max_open_layers=2*s.accounts*s.contracts;
@@ -935,10 +945,14 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       require(cleanup.valid() && !next.valid(),"cleanup fixture setup");
     }
     const bool held_lookup=held_index && term==2*days-1;
-    if (held_lookup) {
+    const bool held_pair=held_term && term==3;
+    if (held_lookup || held_pair) {
       const auto deadline=Clock::now()+5s;
-      while (!history.held.load()) {
-        require(closing.valid() && !ready(closing) && Clock::now()<deadline,"receipt fixture setup");
+      // For the first-cut fixture the second worker may still be sealing.
+      // Wait for the requested state before starting the third segment.
+      while (!history.held.load() ||
+             (held_term==1 && std::string_view(history.close_stage.load())!="first_wait")) {
+        require(closing.valid() && !ready(closing) && Clock::now()<deadline,"rolling fixture setup");
         std::this_thread::sleep_for(1ms);
       }
     }
@@ -959,7 +973,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // preparation. Joining a cold worker during teardown grants no rights.
     const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
                        mode==Mode::ReplaceStage || mode==Mode::DenySecondStage ||
-                       (held_index && !held_lookup) ||
+                       (held_index && !held_lookup) || (held_term && !held_pair) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup) && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
