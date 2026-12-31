@@ -84,10 +84,16 @@ def timeline(stderr, terms, count, interval, complete=True):
                 "owner_check", "proof_encode", "proof_publish", "file_bind",
                 "proof_check", "owner_recheck", "file_register")]
             assert min(retained) >= 0 and sum(retained) == sample[f"{side}_retain_ns"], sample
-            if complete and term % 2 == 0:
+            calls = (sample[f"{side}_submit_calls"], sample[f"{side}_lookup_calls"])
+            if term % 2:
+                assert calls == (0, 0), sample
+            if sample[f"{side}_receipt_ns"]:
+                # These runs start in a fresh directory, without a prior intent.
+                assert calls == (1, 1), sample
                 phases = [sample[f"{side}_{name}_ns"] for name in ("intent", "write", "lookup", "verify")]
                 assert min(phases) >= 0 and sum(phases) == sample[f"{side}_receipt_ns"], sample
                 assert sample[f"{side}_blocks"] > 0, sample
+    return samples
 
 
 def check_turnover(result):
@@ -219,22 +225,34 @@ def check_boundary(stderr, term, closing):
         assert 0 <= w["verified"] <= w["published"]
 
 
-def held_receipt(root, rounds=4):
-    # Hold only the lookup of the first receipt for segments 13/14. With
-    # the third slot occupied by 15, segment 16 must never be admitted.
-    run = subprocess.run(command(root, 8, test="hold-first-receipt", interval_us=0,
+def held_receipt(root, rounds=4, *, side="first"):
+    # Hold one lookup after linking the receipt. With segment 15 occupying
+    # the third slot, even two committed files cannot admit segment 16.
+    run = subprocess.run(command(root, 8, test=f"hold-{side}-receipt", interval_us=0,
                                  rounds=rounds, depth=min(rounds, 32), budget_mib=8192, mixed=0),
                          capture_output=True, text=True, timeout=60)
     assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
-    timeline(run.stderr, 15, 8 * rounds, 0, complete=False)
+    samples = timeline(run.stderr, 15, 8 * rounds, 0, complete=False)
     assert "rolling_boundary term=15 closing=1 cleanup=0 prepared=0" in run.stderr, run
-    assert "close_stage=first_receipt receipt_phase=lookup_held" in run.stderr, run
+    assert f"close_stage={side}_receipt receipt_phase=lookup_held" in run.stderr, run
     assert f"rolling_stopped completed={120 * rounds} refused=0" in run.stderr and "frozen=1" in run.stderr
+    pair = samples[13]
+    assert pair["cleanup_ns"] == samples[14]["prepared_ns"] == 0
+    assert pair["first_submit_calls"] == pair["first_lookup_calls"] == 1
+    second = side == "second"
+    assert pair["second_submit_calls"] == pair["second_lookup_calls"] == int(second)
+    assert (pair["first_receipt_ns"] > 0) == second
+    assert (pair["first_blocks"] > 0) == second
+    assert pair["second_receipt_ns"] == pair["second_blocks"] == 0
     assert "rolling_completed" not in run.stdout and not (root / "new").exists()
     assert not (root / "manifest").exists() and not (root / "segments" / "15").exists()
-    assert {int(p.parent.name) for p in root.glob("segments/*/committed")} == set(range(1, 14))
-    assert len(list(root.glob("segments/*/settlement-v1-*"))) == 13
-    assert not (root / "segments" / "14" / "pending").exists()
+    expected = list(range(1, 15 if second else 14))
+    for name in ("committed", "pending", "settlement-v1-*"):
+        assert sorted(int(p.parent.name) for p in root.glob(f"segments/*/{name}")) == expected
+    # Each segment advances one generation, starting at 7. Only the held
+    # receipt may be reported as unresolved when the worker exits.
+    pending = [line for line in run.stderr.splitlines() if line.startswith("settlement pending ")]
+    assert pending == [f"settlement pending generation={expected[-1] + 6}"], pending
 
 
 def missed_barrier(root):
@@ -315,6 +333,7 @@ with tempfile.TemporaryDirectory() as folder:
     rolling(base / "long", capacity)
     if not capacity:
         held_receipt(base / "first-lookup")
+        held_receipt(base / "second-lookup", side="second")
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")

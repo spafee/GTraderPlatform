@@ -75,11 +75,14 @@ struct Feed {
     } cut[2];
     struct Receipt {
       U elapsed{},intent{},write{},lookup{},verify{},blocks{};
+      U submit_calls{},lookup_calls{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_receipt_ns="<<elapsed
                  <<' '<<side<<"_intent_ns="<<intent<<' '<<side<<"_write_ns="<<write
                  <<' '<<side<<"_lookup_ns="<<lookup<<' '<<side<<"_verify_ns="<<verify
-                 <<' '<<side<<"_blocks="<<blocks;
+                 <<' '<<side<<"_blocks="<<blocks
+                 <<' '<<side<<"_submit_calls="<<submit_calls
+                 <<' '<<side<<"_lookup_calls="<<lookup_calls;
       }
     } receipt[2];
   };
@@ -535,17 +538,21 @@ public:
   // the cutoff checks and durable marker. Lookup includes resolution.
   struct Receiver final:D::Consumer {
     History& history;
+    Feed::Timing::Receipt& detail;
     Sink sink;
     bool hold;
     U write_start{},lookup_start{},stamp{};
-    Receiver(History& h,const Path& dir,bool inject)
-        :history(h),sink(dir,h.scenario.budget()/8+6*sizeof(U)),hold(inject) {}
+    Receiver(History& h,Feed::Timing::Receipt& timing,const Path& dir,bool inject)
+        :history(h),detail(timing),sink(dir,h.scenario.budget()/8+6*sizeof(U)),hold(inject) {}
     D::Attempt submit(const D::Receipt& r,const D::Receipt* prior) override {
+      ++detail.submit_calls;
       write_start=elapsed_ns();
       history.receipt_phase="write";
       return sink.submit(r,prior);
     }
     std::optional<D::Receipt> lookup(const D::Key& key) override {
+      // Count entry even when an unresolved lookup prevents confirmation.
+      ++detail.lookup_calls;
       lookup_start=elapsed_ns();
       if (hold) {
         // Test only. Leave the published receipt ambiguous until the
@@ -608,12 +615,12 @@ public:
   // The controller has advanced the economic date and captured both cuts.
   // An ambiguous delivery gets a single lookup and no resubmission.
   Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement,
-                            Feed::Timing& timing,bool hold_first) {
+                            Feed::Timing& timing,std::optional<U> held_index) {
     auto ticket=owner.capture_retirement(last.config.group.generation);
     require(ticket && first.valid(),"rolling retirement cut");
     auto source=owner.source(last.config.group.generation).value();
     close_stage="queued";
-    return std::async(std::launch::async,[this,&placement,&timing,day,hold_first,first=std::move(first),
+    return std::async(std::launch::async,[this,&placement,&timing,day,held_index,first=std::move(first),
         last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
       placement.leave();
       const auto start=elapsed_ns();
@@ -644,11 +651,11 @@ public:
         const auto dir=root/std::to_string(prepared.term);
         receipt_phase="intent";
         const auto receipt_start=elapsed_ns();
-        Receiver receiver(*this,dir,hold_first && !j);
+        auto& detail=timing.receipt[j];
+        Receiver receiver(*this,detail,dir,held_index==j);
         auto result=confirm_segment(std::move(prepared.item),receiver,dir,single_lookup);
         const auto verify=elapsed_ns();
         receipt_phase="verify";
-        auto& detail=timing.receipt[j];
         require(Storage::verify_receipt(dir,result.stamp,&detail.blocks),"rolling settlement receipt");
         const auto end=elapsed_ns();
         // An ambiguous intent can go straight to lookup without submit.
@@ -751,7 +758,7 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldCleanup,LostPrimary };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -808,6 +815,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     ~ReleaseFixture() { flag=true; flag.notify_all(); }
   } release_fixture{history.release};
   Controller::FenceOnError revoke_before_join{d};
+  std::optional<U> held_index;
+  if (mode==Mode::HoldFirstReceipt) held_index=0;
+  if (mode==Mode::HoldSecondReceipt) held_index=1;
   guard->check(true);
   d.w.open();
   placement.producer();
@@ -868,7 +878,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       service();
       require(cleanup.valid() && !next.valid(),"cleanup fixture setup");
     }
-    const bool held_lookup=mode==Mode::HoldFirstReceipt && term==2*days-1;
+    const bool held_lookup=held_index && term==2*days-1;
     if (held_lookup) {
       const auto deadline=Clock::now()+5s;
       while (!history.held.load()) {
@@ -892,7 +902,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
     const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
-                       (mode==Mode::HoldFirstReceipt && !held_lookup) ||
+                       (held_index && !held_lookup) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup) && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
@@ -972,7 +982,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
             owner->advance(successor.barrier),"rolling transition");
     if (term%2) first=history.stage(*owner,std::move(d.w),placement);
     else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement,
-                               mode==Mode::HoldFirstReceipt && term==2*days-2);
+                               term==2*days-2 ? held_index : std::nullopt);
     d.w=std::move(successor.window);
     d.c=d.w.config;
     d.rates=std::move(successor.rates);
