@@ -165,8 +165,14 @@ struct Feed {
       try {
         runtime::HotPathIoScopeV1 hot;
         row.b=elapsed_ns();
-        require(owner.quote(k,row.quote,t+3,t+3,ticket.handle)==B::Reserved,"rolling quote");
-        require(owner.submit(ticket.handle,t+4,ticket.command)==B::Submitted,"rolling submit");
+        // Sample the supervisor only after a refusal. A concurrent block
+        // describes the observed state, not necessarily the cause.
+        if (owner.quote(k,row.quote,t+3,t+3,ticket.handle)!=B::Reserved)
+          throw std::runtime_error(guard.supervisor.blocked() ?
+              "daily supervisor blocked at rolling quote" : "rolling quote");
+        if (owner.submit(ticket.handle,t+4,ticket.command)!=B::Submitted)
+          throw std::runtime_error(guard.supervisor.blocked() ?
+              "daily supervisor blocked at rolling submit" : "rolling submit");
         row.c=elapsed_ns();
         d.dispatch(k,ticket.command,t);
         row.d=elapsed_ns();
