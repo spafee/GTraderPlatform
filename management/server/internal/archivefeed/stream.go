@@ -42,6 +42,11 @@ func Follow(dir string, out io.Writer) error {
 		return err
 	}
 	defer b.Close()
+	return FollowPair(a, b, out, nil)
+}
+
+// FollowPair uses descriptors already bound to one owner, including after cleanup.
+func FollowPair(a, b *os.File, out io.Writer, alive func() bool) error {
 	var offset int64
 	x, y := make([]byte, block*Size), make([]byte, block*Size)
 	for {
@@ -109,6 +114,16 @@ func Follow(dir string, out io.Writer) error {
 			}
 			continue
 		}
+		if alive != nil && !alive() {
+			// The owner may have unlinked both files between Lstat and exit.
+			if _, e := os.Lstat(a.Name()); !os.IsNotExist(e) {
+				return ErrInvalid
+			}
+			if _, e := os.Lstat(b.Name()); !os.IsNotExist(e) {
+				return ErrInvalid
+			}
+			continue
+		}
 		time.Sleep(time.Second)
 	}
 }
@@ -141,7 +156,9 @@ func publish(dir string, s Status) error {
 
 // Record is a cold consumer. The cursor advances only after an entire block
 // passes validation and is synced. A disconnected stream is never a seal.
-func Record(dir string, in io.Reader) (err error) {
+func Record(dir string, in io.Reader) error { return record(dir, in, true) }
+
+func record(dir string, in io.Reader, requireEOF bool) (err error) {
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
@@ -172,6 +189,9 @@ func Record(dir string, in io.Reader) (err error) {
 		if complete == 0 {
 			if s.Rows == 0 || uint64(s.Rows) < (header+93)/94 {
 				return ErrInvalid
+			}
+			if !requireEOF {
+				return nil
 			}
 			if n, e := io.ReadFull(in, size[:1]); n != 0 || e != io.EOF {
 				return ErrInvalid

@@ -16,12 +16,28 @@
     }
   ],
   "paths": {
+    "/monitor/settled-batch": {
+      "get": {
+        "operationId": "getSettledBatch",
+        "summary": "管理员只读查看当前来源批次，只有核验通过才返回资金、持仓和结算",
+        "parameters": [{ "in": "query", "name": "host", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "host、run、updated、state（pending、frozen 或 verified），仅 verified 含 settlement。金额为最小货币单位十进制字符串。" },
+          "400": { "description": "未知来源或参数" },
+          "401": { "description": "需要登录" },
+          "403": { "description": "需要管理员" },
+          "404": { "description": "未配置" },
+          "409": { "description": "批次不可用" }
+        }
+      }
+    },
     "/monitor/archive-events": {
       "get": {
         "operationId": "getArchiveEvents",
         "summary": "管理员只读查询服务端绑定的主副归档共同逐笔前缀，不作为结算凭据",
         "parameters": [
           { "in": "query", "name": "host", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "run", "schema": { "type": "string" }, "description": "自动绑定时翻页必须传当前 page.run" },
           { "in": "query", "name": "before", "schema": { "type": "integer", "minimum": 0 }, "description": "含此序号向前读取，0 为最新，下一页使用 page.next" }
         ],
         "responses": {
