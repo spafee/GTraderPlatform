@@ -563,7 +563,17 @@ public:
   // Sample only after missing a boundary. Never read the closing worker's
   // unfinished timing counters or use this observation to grant a slot.
   std::atomic<const char*> close_stage{"idle"},receipt_phase{"idle"};
-  std::atomic<bool> held{},release{};
+  std::atomic<bool> held{},release{},hold_business{};
+
+  // Small offline fixture only. The real sync still runs after fencing.
+  static int sync_second(void* context,int fd) noexcept {
+    auto& h=*static_cast<History*>(context);
+    if (h.hold_business.exchange(false)) {
+      h.held=true;
+      h.release.wait(false);
+    }
+    return ::fsync(fd);
+  }
 
   // Time the actual consumer calls on the close worker. Intent includes
   // the cutoff checks and durable marker. Lookup includes resolution.
@@ -831,18 +841,21 @@ struct Successor {
   U barrier,elapsed,prepared_at;
 };
 enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,ReplaceStage,DenySecondStage,
-                  HoldFirstCut,HoldSecondCut };
+                  HoldFirstCut,HoldSecondCut,HoldSecondBusiness };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
-                                    const Placement& placement,Mode mode) {
+                                    const Placement& placement,Mode mode,History& history) {
   // An unstarted job gives the fault test a deterministic missed barrier.
   const auto policy=mode==Mode::HoldNext ? std::launch::deferred : std::launch::async;
-  return std::async(policy,[&calendar,&placement,root=d.root,s=d.s,prior=d.c,
+  return std::async(policy,[&calendar,&placement,&history,mode,root=d.root,s=d.s,prior=d.c,
       term=d.term+1,barrier=d.clock_at(d.s.count())] {
     placement.leave();
     const auto before=elapsed_ns(),day=calendar.venue(term);
     auto c=S::successor(prior,day).value();
+    runtime::JournalCommitIoV1 io;
+    if (mode==Mode::HoldSecondBusiness && term==2)
+      io={&history,nullptr,History::sync_second};
     auto prepared=S::prepare(c,{c.group,day,term,barrier},
-                             root/("generation-"+std::to_string(c.group.generation)));
+                             root/("generation-"+std::to_string(c.group.generation)),io);
     require(bool(prepared),"rolling successor");
     Successor result{Window(std::move(c),term,s),calendar.rates(s,(term-1)/2),
                      std::move(prepared),barrier,0,0};
@@ -889,6 +902,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     ~ReleaseFixture() { flag=true; flag.notify_all(); }
   } release_fixture{history.release};
   Controller::FenceOnError revoke_before_join{d};
+  U configured_rows{};
   std::optional<U> held_index;
   if (mode==Mode::HoldFirstReceipt) held_index=0;
   if (mode==Mode::HoldSecondReceipt) held_index=1;
@@ -943,7 +957,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       }
       if (!tail && !next.valid()) {
         preparing_since=elapsed_ns();
-        next=prepare_next(d,calendar,placement,mode);
+        next=prepare_next(d,calendar,placement,mode,history);
       }
     };
     // Test-only setup: withhold the cleanup job, not the first receipt.
@@ -952,6 +966,30 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       closing.wait();
       service();
       require(cleanup.valid() && !next.valid(),"cleanup fixture setup");
+    }
+    if (mode==Mode::HoldSecondBusiness && term==2) {
+      // A prebuilt writer can sync its pins long before the first quote.
+      // Arm only after every configuration row has been confirmed.
+      const auto deadline=Clock::now()+5s;
+      for (;;) {
+        const auto w=owner->window(d.c.group.generation).value();
+        require(!w.failed && Clock::now()<deadline,"second primary setup");
+        if (w.published && w.primary_confirmed==w.published) {
+          configured_rows=w.published;
+          break;
+        }
+        std::this_thread::sleep_for(1ms);
+      }
+      history.hold_business=true;
+    }
+    if (mode==Mode::HoldSecondBusiness && term==3) {
+      const auto deadline=Clock::now()+5s;
+      while (!history.held.load() || std::string_view(cleanup_stage.load())!="primary_seal") {
+        require(Clock::now()<deadline,"second primary hold");
+        service();
+        std::this_thread::sleep_for(1ms);
+      }
+      require(cleanup.valid() && !next.valid(),"second primary cleanup");
     }
     const bool held_lookup=held_index && term==2*days-1;
     const bool held_pair=held_term && term==3;
@@ -970,6 +1008,13 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     const auto after=owner->monitor(0,1).value();
     require(!after.failed_writers && !after.state.denials && !after.state.active,
             "rolling order reconciliation");
+    if (mode==Mode::HoldSecondBusiness && term==2) {
+      // The join snapshot may be taken after fencing has resumed the writer.
+      // Check the unconfirmed business prefix while the owner still has it.
+      const auto w=owner->window(d.c.group.generation).value();
+      require(configured_rows && w.primary_confirmed==configured_rows && w.primary_gap>0,
+              "second primary advanced while held");
+    }
     auto& measurement=feed.timing[term-1];
     measurement.published=after.published;
     measurement.confirmed=after.confirmed;
@@ -983,7 +1028,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
                        mode==Mode::ReplaceStage || mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) || (held_term && !held_pair) ||
-                       ((mode==Mode::HoldClose || mode==Mode::HoldCleanup) && !retiring);
+                       ((mode==Mode::HoldClose || mode==Mode::HoldCleanup ||
+                         mode==Mode::HoldSecondBusiness) && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
       // Consume its result once without waiting or changing any timestamp.

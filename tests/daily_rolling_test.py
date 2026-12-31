@@ -257,6 +257,29 @@ def check_boundary(stderr, term, closing):
     return samples
 
 
+def held_business(root):
+    # The actual second primary synchronizes its configuration first.
+    # The next batch stays unconfirmed through the third-slot fence.
+    run = subprocess.run(command(root, 2, test="hold-second-business", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    samples = timeline(run.stderr, 3, 32, 0, complete=False)
+    assert "rolling_boundary term=3 closing=0 cleanup=1 prepared=0" in run.stderr
+    assert "cleanup_stage=primary_seal" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    live, = [fields(line, "rolling_writer") for line in run.stderr.splitlines()
+             if line.startswith("rolling_writer ")]
+    assert live["segment"] == 9 and not live["failed"]
+    pair = samples[1]
+    assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
+    assert pair["gap"] >= 96  # All 32 quote, submit, fill triples still outstanding.
+    for side in ("first", "second"):
+        assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
+        assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
+    assert "rolling_completed" not in run.stdout and not (root / "manifest").exists()
+    assert not (root / "new").exists() and not (root / "segments/3").exists()
+
+
 def held_cut(root, side):
     # Do not depend on the host filesystem taking longer than a live window.
     run = subprocess.run(command(root, 2, test=f"hold-{side}-cut", interval_us=0),
@@ -451,6 +474,7 @@ with tempfile.TemporaryDirectory() as folder:
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
         lost_primary(base / "primary-seal")
+        held_business(base / "blocked-business")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
                                     ("disk", 5, {"min_disk": 2**63})]:
             run = subprocess.run(command(base / name, days, **options), capture_output=True,
