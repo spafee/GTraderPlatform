@@ -72,6 +72,10 @@ public:
     const auto end=used_+std::min(count,warmed_-used_);
     for (auto i=used_;i<end;++i) {
       const auto& row=blocks_[i/block_size].raw[i%block_size];
+      // The owner is idle and these rows are already initialized. Read
+      // both ends as the row can straddle a page ignored by cache hints.
+      (void)*static_cast<const volatile U*>(&row.input.front());
+      (void)*static_cast<const volatile U*>(&row.result.back());
       const auto bytes=std::as_bytes(std::span{&row,1});
       for (std::size_t j=0;j<bytes.size();j+=64) __builtin_prefetch(bytes.data()+j,1);
       __builtin_prefetch(&bytes.back(),1); // The row need not be cache-line aligned.
