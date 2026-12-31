@@ -2,12 +2,23 @@
 #include <gtrader/execution_projection/memory_business_group_v1.hpp>
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <mutex>
 
 namespace gtrader::execution_projection {
 namespace business {
 using U=std::uint64_t;
+// Budget from the empty poll, including the commit it triggers. The next
+// poll can drain a complete live batch immediately, even before expiry.
+inline std::chrono::steady_clock::duration archive_wait(
+    std::chrono::steady_clock::duration elapsed,U pending,bool closing) noexcept {
+  constexpr auto window=std::chrono::milliseconds{2};
+  if (closing || pending>=static_cast<unsigned>(runtime::ArchiveBatchV1::Standard) ||
+      elapsed>=window) return {};
+  return window-elapsed;
+}
+
 enum class Op : U { Quote=1,Pair,Submit,Cancel,Report,Correction,Revoke,Close,Withdraw,
                     Amend,AmendAccepted,AmendRejected };
 using Input=std::array<U,48>;

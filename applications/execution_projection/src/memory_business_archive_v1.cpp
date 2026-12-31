@@ -221,7 +221,8 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
         const auto synced=worker.progress().confirmed;
         if (!mirror && synced>w.pins.size()) rows.retire(synced-w.pins.size());
       };
-      bool caught_up=false;
+      using Clock=std::chrono::steady_clock;
+      std::optional<Clock::time_point> idle_since;
       U count=w.pins.size();
       // A local immutable cut is already published in full. Amortize its
       // syncs without changing the live confirmation window or relay frames.
@@ -232,16 +233,22 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
             if (cursor%64==0 || cursor==count) compact();
             // Drain the acquired immutable prefix before reading the owner cursor again.
             if (cursor<count) { render(out,cursor++); return Poll::Row; }
-            // Returning Empty flushes all staged records. Only on the next
-            // poll can the worker wait to coalesce a new burst. Never delay a
-            // nonempty batch or a backlog, and bypass the wait on shutdown.
-            if (coalesce && caught_up && !worker.closing())
-              std::this_thread::sleep_for(std::chrono::milliseconds{2});
-            caught_up=false;
+            // Empty flushes staged rows before this callback runs again.
+            // Observe publication again after any wait and after the stop
+            // check below. This first load only decides whether to sleep.
+            if (idle_since) {
+              const auto pending=w.published.load(std::memory_order_acquire)-(cursor-w.pins.size());
+              const auto delay=archive_wait(Clock::now()-*idle_since,pending,worker.closing());
+              if (delay>Clock::duration::zero()) std::this_thread::sleep_for(delay);
+              idle_since.reset();
+            }
             const bool done=through.has_value() || worker.closing();
             count=w.pins.size()+(through ? *through : w.published.load(std::memory_order_acquire));
             if (cursor==count) {
-              if (!done) { caught_up=true; return Poll::Empty; }
+              if (!done) {
+                if (coalesce) idle_since=Clock::now();
+                return Poll::Empty;
+              }
               cut={scope,count,0};
               return Poll::Finished;
             }

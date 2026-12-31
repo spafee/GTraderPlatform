@@ -57,6 +57,20 @@ using Fact=MemoryRouteFactV1;
 using Side=contracts::Side;
 using Path=std::filesystem::path;
 
+void archive_wait_budget() {
+  using business::archive_wait;
+  constexpr auto batch=static_cast<unsigned>(runtime::ArchiveBatchV1::Standard);
+  // Empty triggers a commit. Its sync can consume part or all of the wait
+  // budget, and the owner can publish the next batch before that sync ends.
+  assert(archive_wait(0us,0,false)==2ms);
+  assert(archive_wait(500us,batch-1,false)==1500us);
+  assert(archive_wait(2ms,1,false)==0us);
+  assert(archive_wait(300ms,0,false)==0us);
+  assert(archive_wait(50us,batch,false)==0us);
+  assert(archive_wait(50us,batch+1,false)==0us);
+  assert(archive_wait(0us,0,true)==0us);
+}
+
 void unpublished_rows() {
   business::HistoryRows rows;
   constexpr auto block=business::HistoryRows::block_size;
@@ -3602,6 +3616,7 @@ int main(int argc,char** argv) {
     return (passed || functional) ? 0 : 1;
   }
   assert(argc==1);
+  archive_wait_budget();
   unpublished_rows();
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);
