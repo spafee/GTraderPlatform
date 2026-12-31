@@ -88,6 +88,7 @@ applications/strategy_sim/src/quote_message_v1.cpp
 applications/trading_sim/include/gtrader/trading_sim/preallocated_risk_oms_v1.hpp
 applications/trading_sim/src/preallocated_risk_oms_v1.cpp
 config/system.conf
+docs/verification/linux-soak-1230/host-5.txt
 runtime/internal/include/gtrader/runtime/simulated_durable_receiver_authority_v1.hpp
 runtime/internal/include/gtrader/runtime/simulated_epoch_fence_v1.hpp
 runtime/internal/include/gtrader/runtime/simulated_receiver_authority_v1.hpp
