@@ -1,5 +1,6 @@
 #include "window.hpp"
 #include "session.hpp"
+#include "depth_panel.hpp"
 
 #include <QComboBox>
 #include <QDate>
@@ -185,7 +186,7 @@ public:
         setItem(index,col,field);
       }
       // Wide prices must remain readable, including on narrow windows.
-      if (fields[col].size() > 9) {
+      if (fields[col].size() > 9 || (col == 0 && fields[col].size() == 8)) {
         auto* header = horizontalHeader();
         const int width = fontMetrics().horizontalAdvance(fields[col]) + 20;
         if (width > columnWidth(col)) {
@@ -219,7 +220,8 @@ private:
 struct OrderWindow::Ui {
   OrderWindow& w;
   TradingSession* sessions[2];
-  QComboBox* mode = new ModeSelector;
+  QComboBox *mode = new ModeSelector, *instrument = new ModeSelector;
+  DepthPanel* depth = new DepthPanel;
   QLineEdit *broker = new QLineEdit("9999"), *user = new QLineEdit("10"), *password = new QLineEdit;
   QPushButton *login = button("loginButton", "登录"), *buy = button("buyButton", "买开"),
       *sell = button("sellButton", "卖开"), *cancel = button("cancelButton", "撤单"),
@@ -255,12 +257,13 @@ struct OrderWindow::Ui {
     body->addWidget(fundsBar());
     auto* workspace = new QHBoxLayout;
     workspace->setSpacing(14);
-    workspace->addWidget(ticket());
+    workspace->addWidget(ticket(), 24);
+    workspace->addWidget(depth, 23);
     auto* reports = new QVBoxLayout;
     reports->setSpacing(14);
     reports->addWidget(recordsPanel(),3);
     reports->addWidget(positionPanel(),2);
-    workspace->addLayout(reports,1);
+    workspace->addLayout(reports, 58);
     body->addLayout(workspace,1);
     layout->addLayout(body,1);
     layout->addWidget(footer());
@@ -374,7 +377,8 @@ struct OrderWindow::Ui {
   }
   QWidget* ticket() {
     auto* box = panel("ticket");
-    box->setFixedWidth(285);
+    box->setMinimumWidth(240);
+    box->setMaximumWidth(285);
     auto* col = new QVBoxLayout(box);
     col->setContentsMargins(18,17,18,16);
     col->setSpacing(9);
@@ -385,9 +389,12 @@ struct OrderWindow::Ui {
     col->addLayout(heading);
     col->addWidget(rule());
     auto* symbol = new QHBoxLayout;
-    symbol->addWidget(label("TEST99",21,ink,700));
-    symbol->addStretch();
-    symbol->addWidget(label("SIM  /  模拟期货",12,secondary));
+    instrument->setObjectName("instrument");
+    instrument->setAccessibleName("合约代码");
+    instrument->addItems({"TEST99", "TEST98", "TEST99-C-100", "TEST-SPD"});
+    instrument->setStyleSheet("QComboBox {font-size:15px;font-weight:600;}");
+    symbol->addWidget(label("SIM",13,secondary,500));
+    symbol->addWidget(instrument,1);
     col->addLayout(symbol);
     col->addSpacing(3);
     price->setObjectName("price");
@@ -414,6 +421,8 @@ struct OrderWindow::Ui {
     col->addSpacing(5);
     col->addLayout(sides);
     col->addSpacing(3);
+    modeHint->setObjectName("modeHint");
+    modeHint->setWordWrap(true);
     col->addWidget(modeHint);
     col->addStretch();
     col->addWidget(rule());
@@ -498,6 +507,10 @@ struct OrderWindow::Ui {
       render();
       notify("已切换至“" + mode->currentText() + "”，登录后查看该模式的账户。",false);
     });
+    QObject::connect(instrument,&QComboBox::currentTextChanged,&w,[this](const QString& symbol){
+      depth->select(symbol);
+      render();
+    });
     QObject::connect(login,&QPushButton::clicked,&w,[this]{
       if (session().state() == State::Offline) {
         session().login(broker->text().trimmed(),user->text().trimmed(),password->text());
@@ -510,7 +523,7 @@ struct OrderWindow::Ui {
     });
     for (auto* side : {buy,sell}) {
       QObject::connect(side,&QPushButton::clicked,&w,[this,side]{
-        session().place(side == buy,price->value(),volume->value());
+        session().place(instrument->currentText(),side == buy,price->value(),volume->value());
       });
     }
     QObject::connect(refresh,&QPushButton::clicked,&w,[this]{ session().refresh(); });
@@ -589,11 +602,14 @@ struct OrderWindow::Ui {
     const bool loggedIn = !session().day().isEmpty();
     mode->setEnabled(offline);
     for (auto* edit : {broker,user,password}) edit->setEnabled(offline);
-    modeHint->setText(mode->currentIndex() == 0 ? "每单成交 1 手，剩余数量挂单。" : "仅挂单，不自动成交。");
+    const bool tradable = TradingSession::tradable(instrument->currentText());
+    depth->bind(loggedIn && state != State::Logout ? &session() : nullptr);
+    modeHint->setText(!tradable ? "仅看行情。当前核心只支持 TEST99 开仓。" :
+                      mode->currentIndex() == 0 ? "每单成交 1 手，剩余数量挂单。" : "仅挂单，不自动成交。");
     login->setText(loggedIn ? "退出登录" : "登录");
     login->setEnabled(offline || ready || state == State::Stale);
-    buy->setEnabled(session().canTrade());
-    sell->setEnabled(session().canTrade());
+    buy->setEnabled(tradable && session().canTrade());
+    sell->setEnabled(tradable && session().canTrade());
     refresh->setEnabled(ready || state == State::Stale);
     const auto date = QDate::fromString(session().day(),"yyyyMMdd");
     day->setText(date.isValid() ? "交易日   " + date.toString("yyyy-MM-dd") : "");
@@ -618,6 +634,6 @@ struct OrderWindow::Ui {
 OrderWindow::OrderWindow(QWidget* parent) : QWidget(parent), ui(std::make_unique<Ui>(*this)) {
   setAttribute(Qt::WA_StyledBackground);
   setMinimumSize(1020,680);
-  resize(1220,758);
+  resize(1300,778);
 }
 OrderWindow::~OrderWindow() = default;

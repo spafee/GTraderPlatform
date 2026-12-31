@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 
+struct CThostFtdcDepthMarketDataField;
+
 struct Order {
   QString time, symbol, exchange, sysId, ref, status;
   bool buy{};
@@ -49,10 +51,13 @@ public:
   void login(QString broker, QString user, const QString& password);
   void logout();
   void refresh();
-  void place(bool buy, int price, int lots);
+  static bool tradable(const QString& symbol) { return symbol == "TEST99"; }
+  void place(const QString& symbol, bool buy, int price, int lots);
+  int requestDepth(const QString& symbol);
   void cancel(qulonglong key);
 signals:
   void changed();
+  void depthReceived(int request, const CThostFtdcDepthMarketDataField& row);
   void message(QString text, bool error);
 private:
   class Link;

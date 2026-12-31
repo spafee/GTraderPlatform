@@ -35,7 +35,12 @@ class WindowTest final : public QObject {
   QPushButton *loginButton{}, *buyButton{}, *sellButton{}, *cancelButton{}, *refreshButton{};
   QTableWidget *orders{}, *trades{}, *positions{};
   QSpinBox *price{}, *volume{};
-  QComboBox* mode{};
+  QComboBox *mode{}, *instrument{};
+  QPushButton *subscriptionButton{}, *coreFeed{}, *simFeed{};
+  QString quote(const QString& name) const {
+    auto* widget = window->findChild<QLabel*>(name);
+    return widget ? widget->text() : QStringLiteral("missing ")+name;
+  }
   QTabWidget* records{};
   QLabel *balance{}, *available{}, *frozen{}, *margin{}, *profit{}, *status{};
 
@@ -93,6 +98,10 @@ private slots:
     BIND(trades);
     BIND(positions);
     BIND(mode);
+    BIND(instrument);
+    BIND(subscriptionButton);
+    BIND(coreFeed);
+    BIND(simFeed);
     BIND(records);
     BIND(price);
     BIND(volume);
@@ -108,6 +117,183 @@ private slots:
   void cleanup() {
     delete window;
     window = nullptr;
+  }
+
+  void subscribeSwitchAndStop() {
+    QCOMPARE(instrument->currentText(), "TEST99");
+    QVERIFY(!subscriptionButton->isEnabled());
+    QCOMPARE(quote("LastPrice"), "—");
+    click(loginButton);
+    QTRY_VERIFY(buyButton->isEnabled());
+    QTRY_COMPARE(quote("marketStatus"), "已订阅");
+    const auto account = snapshot();
+    const int initial = quote("Volume").toInt();
+    const auto firstTime = quote("UpdateTime");
+    QTRY_VERIFY(quote("Volume").toInt() > initial);
+    QVERIFY(firstTime != quote("UpdateTime"));
+    const int tick = quote("Volume").toInt()-1;
+    const auto last = quote("LastPrice").toDouble();
+    QVERIFY(last >= 99 && last <= 102);
+    for (int i=1; i<=5; ++i) {
+      const QString n = QString::number(i);
+      QCOMPARE(quote("AskPrice"+n).toDouble(), last+i);
+      QCOMPARE(quote("BidPrice"+n).toDouble(), last-i);
+      QCOMPARE(quote("AskVolume"+n).toInt(), i+1+tick%5);
+      QCOMPARE(quote("BidVolume"+n).toInt(), i+tick%7);
+    }
+    shot("07-depth");
+    price->setValue(123);
+    volume->setValue(8);
+    instrument->setCurrentText("TEST98");
+    QCOMPARE(quote("LastPrice"), "—");
+    QVERIFY(!buyButton->isEnabled() && !sellButton->isEnabled());
+    QTRY_COMPARE(quote("LastPrice"), "90.00");
+    QCOMPARE(quote("depthInstrument"), "TEST98");
+    QCOMPARE(quote("AskPrice5"), "95.00");
+    QCOMPARE(quote("BidPrice5"), "85.00");
+    shot("08-quote-only");
+    click(subscriptionButton);
+    QTRY_COMPARE(quote("marketStatus"), "未订阅");
+    QCOMPARE(subscriptionButton->text(), "订阅");
+    instrument->setCurrentText("TEST99-C-100");
+    QTest::qWait(600);
+    for (const auto& prefix : {"BidPrice","BidVolume","AskPrice","AskVolume"})
+      for (int i=1; i<=5; ++i) QCOMPARE(quote(prefix+QString::number(i)), "—");
+    for (const auto& name : {"UpdateTime","LastPrice","Volume"}) QCOMPARE(quote(name), "—");
+    shot("09-unsubscribed");
+
+    click(subscriptionButton);
+    QTRY_COMPARE(quote("marketStatus"), "已订阅");
+    QVERIFY(quote("LastPrice").toDouble() >= 7 && quote("LastPrice").toDouble() <= 10);
+    instrument->setCurrentText("TEST-SPD");
+    instrument->setCurrentText("TEST99");
+    instrument->setCurrentText("TEST-SPD");
+    QTRY_COMPARE(quote("marketStatus"), "已订阅");
+    QCOMPARE(quote("depthInstrument"), "TEST-SPD");
+    QVERIFY(quote("LastPrice").toDouble() >= 9 && quote("LastPrice").toDouble() <= 12);
+    QVERIFY(!sellButton->isEnabled() && !buyButton->isEnabled());
+    QCOMPARE(snapshot(), account);
+    instrument->setCurrentText("TEST99");
+    QTRY_VERIFY(quote("LastPrice").toDouble() >= 99);
+    QVERIFY(buyButton->isEnabled() && sellButton->isEnabled());
+    QCOMPARE(price->value(), 123);
+    QCOMPARE(volume->value(), 8);
+    QCOMPARE(snapshot(), account);
+    click(loginButton);
+    QTRY_COMPARE(quote("marketStatus"), "未登录");
+    QCOMPARE(quote("BidPrice1"), "—");
+    QVERIFY(!subscriptionButton->isEnabled());
+  }
+
+  void coreBookUsesSelectedSession() {
+    click(coreFeed);
+    click(loginButton);
+    QTRY_VERIFY(buyButton->isEnabled());
+    QTRY_COMPARE(quote("marketStatus"), "已订阅");
+    QCOMPARE(quote("LastPrice"), "—");
+    QCOMPARE(quote("Volume"), "0");
+    QCOMPARE(quote("AskVolume1"), "—");
+    price->setValue(117);
+    volume->setValue(3);
+    click(buyButton);
+    QTRY_COMPARE(quote("LastPrice"), "117.00");
+    QCOMPARE(quote("Volume"), "1");
+    QCOMPARE(quote("BidPrice1"), "117.00");
+    QCOMPARE(quote("BidVolume1"), "2");
+    QCOMPARE(quote("BidPrice2"), "—");
+    QCOMPARE(quote("AskPrice1"), "—");
+    price->setValue(121);
+    volume->setValue(4);
+    click(sellButton);
+    QTRY_COMPARE(quote("AskPrice1"), "121.00");
+    QCOMPARE(quote("AskVolume1"), "3");
+    QCOMPARE(quote("BidVolume1"), "2");
+    QCOMPARE(quote("Volume"), "2");
+    selectOrder(1);
+    shot("10-core");
+    const auto before = snapshot();
+    click(simFeed);
+    QTRY_VERIFY(quote("BidPrice5").toDouble() > 0);
+    click(coreFeed);
+    QTRY_COMPARE(quote("BidVolume1"), "2");
+    QCOMPARE(snapshot(), before);
+    const QString selected = cell(orders, orders->currentRow(), 8);
+    refreshButton->click();
+    instrument->setCurrentText("TEST98");
+    instrument->setCurrentText("TEST99");
+    QTRY_VERIFY(cancelButton->isEnabled());
+    QTRY_COMPARE(quote("BidVolume1"), "2");
+    QCOMPARE(quote("AskVolume1"), "3");
+    QCOMPARE(cell(orders, orders->currentRow(), 8), selected);
+    QCOMPARE(snapshot(), before);
+    instrument->setCurrentText("TEST98");
+    QTRY_COMPARE(quote("marketStatus"), "已订阅");
+    QCOMPARE(quote("BidVolume1"), "—");
+    QVERIFY(!buyButton->isEnabled() && cancelButton->isEnabled());
+    click(cancelButton);
+    QTRY_COMPARE(cell(orders,1,7), "已撤单");
+    instrument->setCurrentText("TEST99");
+    QTRY_COMPARE(quote("AskVolume1"), "3");
+    QCOMPARE(quote("BidPrice1"), "—");
+    QCOMPARE(quote("BidVolume1"), "—");
+    selectOrder(0);
+    click(cancelButton);
+    QTRY_COMPARE(quote("AskVolume1"), "—");
+    QCOMPARE(quote("Volume"), "2");
+    QCOMPARE(quote("LastPrice"), "121.00");
+    click(loginButton);
+    QTRY_VERIFY(mode->isEnabled());
+    mode->setCurrentIndex(1);
+    click(loginButton);
+    QTRY_COMPARE(quote("marketStatus"), "已订阅");
+    QCOMPARE(quote("Volume"), "0");
+    QCOMPARE(quote("LastPrice"), "—");
+    QVERIFY(buyButton->isEnabled());
+    click(buyButton);
+    QTRY_COMPARE(quote("BidVolume1"), "4");
+    QCOMPARE(quote("LastPrice"), "—");
+    QCOMPARE(quote("Volume"), "0");
+    click(subscriptionButton);
+    QTRY_COMPARE(quote("marketStatus"), "未订阅");
+    QTest::qWait(650);
+    QCOMPARE(quote("BidPrice1"), "—");
+  }
+
+  void fiveCoreLevelsAndPriceAggregation() {
+    mode->setCurrentIndex(1);
+    click(coreFeed);
+    click(loginButton);
+    QTRY_VERIFY(buyButton->isEnabled());
+    // Five distinct levels per side, plus a second order at the best bid.
+    for (int level=5; level>=1; --level) {
+      price->setValue(100-level);
+      volume->setValue(level);
+      click(buyButton);
+      QTRY_VERIFY(sellButton->isEnabled());
+      price->setValue(100+level);
+      volume->setValue(2*level);
+      click(sellButton);
+      QTRY_VERIFY(buyButton->isEnabled());
+    }
+    price->setValue(99);
+    volume->setValue(4);
+    click(buyButton);
+    QTRY_COMPARE(quote("BidVolume1"), "5");
+    QCOMPARE(orders->rowCount(), 11);
+    QCOMPARE(trades->rowCount(), 0);
+    for (int i=1; i<=5; ++i) {
+      const QString n = QString::number(i);
+      QCOMPARE(quote("AskPrice"+n).toDouble(), 100+i);
+      QCOMPARE(quote("BidPrice"+n).toDouble(), 100-i);
+      QCOMPARE(quote("AskVolume"+n).toInt(), 2*i);
+      QCOMPARE(quote("BidVolume"+n).toInt(), i == 1 ? 5 : i);
+    }
+    selectOrder(0);
+    shot("11-core-five-levels");
+    click(cancelButton);
+    QTRY_COMPARE(quote("BidVolume1"), "1");
+    QCOMPARE(quote("BidPrice1"), "99.00");
+    QCOMPARE(quote("AskVolume5"), "10");
   }
 
   void loginErrorsAndModeIsolation() {

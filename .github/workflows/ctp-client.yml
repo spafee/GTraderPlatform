@@ -1,0 +1,57 @@
+name: Offline CTP client libraries
+on:
+  pull_request:
+    paths:
+      - 'applications/trading_api/**'
+      - 'applications/market_data_api/**'
+      - 'applications/order_client/**'
+      - 'cmake/ctp_*.cmake'
+      - 'tools/fetch_counter_headers.py'
+      - '.github/workflows/ctp-client.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and test both offline libraries with matching headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=$(python -B tools/fetch_counter_headers.py "$RUNNER_TEMP" --ctp-client | tr -d '\r')
+          cmake -S . -B build-api -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DGTRADER_CTP_CLIENT_ONLY=ON -DGTRADER_CTP_INCLUDE="$sdk/ctp"
+          cmake --build build-api --config Release --parallel 2
+          ctest --test-dir build-api -C Release --output-on-failure --no-tests=error
+          cmake --install build-api --config Release --prefix package
+          cmake -S package/examples -B consumers -DCMAKE_BUILD_TYPE=Release -DGTRADER_CTP_INCLUDE="$sdk/ctp"
+          cmake --build consumers --config Release --parallel 2
+          ctest --test-dir consumers -C Release --output-on-failure --no-tests=error
+      - name: Package client binaries and examples without vendor headers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctp-client-${{ matrix.os }}-x64-6.7.11
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Exercise the Qt desk with both offline APIs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev
+          cmake -S . -B build-api -DGTRADER_ORDER_CLIENT=ON
+          cmake --build build-api --parallel 2 --target gtrader_order_client order_client_test market_session_test
+          ctest --test-dir build-api -R '^order_client(_market_session)?$' --output-on-failure --no-tests=error
