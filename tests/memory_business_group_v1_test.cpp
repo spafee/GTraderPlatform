@@ -3315,7 +3315,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     }
     for (U r=0;r<routes;++r) assert(cursor[r]==receipts[r].facts().size());
     std::printf("verified_settlement_lines=%zu\n",lines.size());
-    if (Recovery || (!lag && !close)) {
+    if (Recovery || !lag) { // Include sealed rollover and soak runs after the measured window.
       // Outside the timed workload. Exercise the complete snapshot with a
       // receiver restart between submission and independent confirmation.
       const auto latest=[&] { return seal; };

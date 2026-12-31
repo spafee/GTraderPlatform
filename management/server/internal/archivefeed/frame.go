@@ -1,4 +1,4 @@
-// Package archivefeed exposes only observations, never a settlement cut.
+// Package archivefeed separates observed frames from reconciled receipts.
 // Wire layout: runtime/src/owner_archive_v1.cpp and memory_business_archive_v1.cpp.
 package archivefeed
 

@@ -39,26 +39,53 @@ type Snapshot = {
   }
 }
 const open = shallowRef(false)
-const host = shallowRef(props.hosts[0])
-const before = shallowRef(0)
-const url = computed(() =>
-  open.value && host.value && props.hosts.includes(host.value)
-    ? '/api/monitor/archive-events?host=' + encodeURIComponent(host.value) + '&before=' + before.value
-    : '',
+const selected = defineModel<string>('host')
+const host = computed({
+  get: () => selected.value ?? props.hosts[0],
+  set: (value: string) => {
+    selected.value = value
+  },
+})
+const cursor = shallowRef<{ before: number; run: string }>()
+watch(
+  host,
+  () => {
+    cursor.value = undefined
+  },
+  { flush: 'sync' },
 )
-const { data, error, refresh } = useRead<Snapshot>(url, true, 8000)
-const view = computed(() => (data.value?.host === host.value ? data.value?.page : undefined))
-watch([view, url, error], ([current, path, failed], _, cleanup) => {
-  if (!path || before.value || (!current && !failed) || current?.state === 'ended') return
+const url = computed(() => {
+  if (!open.value || !host.value || !props.hosts.includes(host.value)) return ''
+  const query = new URLSearchParams({ host: host.value, before: String(cursor.value?.before ?? 0) })
+  if (cursor.value) query.set('run', cursor.value.run)
+  return '/api/monitor/archive-events?' + query
+})
+const { data, error, errorStatus, refresh } = useRead<Snapshot>(url, true, 8000)
+const view = computed(() => {
+  const page = data.value?.page
+  if (data.value?.host !== host.value || !page?.run || (cursor.value && page.run !== cursor.value.run))
+    return
+  return page
+})
+watch([data, url, error], ([current, path, failed], _, cleanup) => {
+  if (!path || (!current && !failed)) return
+  if (cursor.value) {
+    if (errorStatus.value === 409 || (current && !view.value)) cursor.value = undefined
+    return
+  }
   const timer = window.setTimeout(refresh, 3000)
   cleanup(() => window.clearTimeout(timer))
 })
 function show() {
-  before.value = 0
+  cursor.value = undefined
   open.value = true
 }
+function earlier() {
+  const page = view.value
+  if (page && page.next > 0) cursor.value = { before: page.next, run: page.run }
+}
 function latest() {
-  if (before.value) before.value = 0
+  if (cursor.value) cursor.value = undefined
   else refresh()
 }
 </script>
@@ -68,26 +95,28 @@ function latest() {
     <div class="toolbar">
       <label
         >测试服务器
-        <select v-model="host" aria-label="测试服务器" @change="before = 0">
+        <select v-model="host" aria-label="测试服务器">
           <option v-for="name in hosts" :key="name" :value="name">{{ name }}</option>
         </select></label
       >
       <button @click="latest">回到最新</button>
-      <button :disabled="!view?.next" @click="before = view?.next ?? 0">更早记录</button>
+      <button :disabled="!view?.next" @click="earlier">更早记录</button>
     </div>
     <p>
       只读观测 ·
       主副归档一致的逐笔记录，未经封段核账，不计入资金与持仓。序号含行情等其他记录。仅统计已提交委托和已应用的成交回报，不含内部撮合和更正。
     </p>
-    <p v-if="error" class="negative" role="alert">{{ error }}</p>
+    <p v-if="error || (data && !view)" class="negative" role="alert">
+      {{ error || '归档来源或批次不符，记录不可用' }}
+    </p>
     <template v-else-if="view">
       <p role="status">
-        批次 {{ view.run }} · {{ before ? '历史快照' : states[view.state] }} ·
+        批次 {{ view.run }} · {{ cursor ? '历史快照' : states[view.state] }} ·
         {{ timestamp(view.updated) }} 北京时间
       </p>
       <p>
         截至归档序号 {{ view.rows }} · 累计委托 {{ view.orders }} 笔 · 成交 {{ view.fills }} 笔 ·
-        {{ before ? '历史分页' : view.state === 'ended' ? '最后记录' : '每 3 秒刷新' }}
+        {{ cursor ? '历史分页' : '每 3 秒刷新' }}
       </p>
       <div class="stream">
         <table aria-label="持续交易记录">
