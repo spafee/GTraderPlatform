@@ -480,7 +480,15 @@ void exercise(const Path& root,Scenario scenario) {
             prior->publish_retirement(*ticket) && prior->settled().statement()->available==9701,
             "settled opening carry");
     require(!ticket->finish_daily_primaries(),"owner must not join retired writers");
-    const auto sealed=std::async(std::launch::async,[&] {return ticket->finish_daily_primaries();}).get();
+    S::Retirement::PrimaryJoin sample{};
+    const auto sealed=std::async(std::launch::async,[&] {
+      S::Retirement::PrimaryJoin wrong[2]{};
+      require(!ticket->finish_daily_primaries_with_stats(wrong),"wrong retirement count");
+      return ticket->finish_daily_primaries_with_stats({&sample,1});
+    }).get();
+    require(sample.published && sample.published==sample.confirmed+sample.in_flight+sample.queued &&
+            (failed_primary ? !sample.verified : sample.verified==sample.published),
+            "retired primary prefix and verification");
     require(sealed==!failed_primary,"daily retirement must preserve primary outcome");
     if (failed_primary) return;
     tomorrow_segment=std::make_unique<Segment>(S::successor(tail.config,day+1).value(),3,tomorrow,root);

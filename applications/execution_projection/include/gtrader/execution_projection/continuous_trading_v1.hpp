@@ -483,6 +483,13 @@ public:
   // Joins only stopped primaries after publication. Verified-copy retirement
   // elsewhere does not require a successful primary seal.
   [[nodiscard]] bool finish_daily_primaries();
+  // Cold-worker observations in retirement order. Each prefix is sampled
+  // just before that join. Supply one cell per retired primary or an
+  // empty span to skip sampling. Unvisited cells stay zero on failure.
+  struct PrimaryJoin {
+    U published{},confirmed{},in_flight{},queued{},verified{},join_ns{};
+  };
+  [[nodiscard]] bool finish_daily_primaries_with_stats(std::span<PrimaryJoin> observations);
   // A copied value, valid only after preparation and before publication.
   [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
     return replacement_ && !published_ ? replacement_->statement() : std::nullopt;

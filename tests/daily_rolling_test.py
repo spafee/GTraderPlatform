@@ -72,7 +72,23 @@ def timeline(stderr, terms, count, interval, complete=True):
             assert samples[term-2]["last_d_ns"] <= sample["entered_ns"] <= sample["first_b_ns"]
         if complete and term < terms:
             assert sample["prepared_ns"] > 0
+        # Only the even member owns the pair's cold join observations.
+        waits = 0
+        for side in ("first", "second"):
+            prefix = side + "_primary_"
+            published, confirmed, writing, queued, verified, wait = (
+                sample[prefix + key] for key in
+                ("published", "confirmed", "in_flight", "queued", "verified", "join_ns"))
+            assert min(confirmed, writing, queued, verified, wait) >= 0
+            assert published == confirmed + writing + queued
+            assert verified <= published
+            if term % 2:
+                assert published == verified == wait == 0
+            elif complete:
+                assert verified == published > 0
+            waits += wait
         if complete and term % 2 == 0:
+            assert waits <= sample["cleanup_ns"]
             assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
                        "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
             for side in ("first", "second"):
@@ -403,6 +419,13 @@ def lost_primary(root):
     assert run.returncode == 1 and "rolling primary seal" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (root / "new").exists(), run
     assert (root / "detached").is_file() and not (root / "generation-9").exists()
+    # The first primary in the second pair loses its file. Do not report
+    # the unvisited second primary as sealed or reuse the previous pair.
+    failed, = [fields(line, "rolling_timing") for line in run.stderr.splitlines()
+               if line.startswith("rolling_timing term=4 ")]
+    assert failed["first_primary_published"] > 0 and failed["first_primary_verified"] == 0
+    assert failed["cleanup_ns"] == 0
+    assert all(value == 0 for key, value in failed.items() if key.startswith("second_primary_"))
     stopped = next(line for line in run.stderr.splitlines() if line.startswith("rolling_stopped "))
     assert 4 * 32 <= fields(stopped, "rolling_stopped")["completed"] <= 5 * 32, run
     assert all((root / "segments" / str(n) / "committed").is_file() for n in range(1, 5))

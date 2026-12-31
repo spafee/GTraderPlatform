@@ -1778,14 +1778,33 @@ bool Session::publish_retirement(Retirement& ticket) {
 }
 
 bool Session::Retirement::finish_daily_primaries() {
+  return finish_daily_primaries_with_stats({});
+}
+
+bool Session::Retirement::finish_daily_primaries_with_stats(std::span<PrimaryJoin> observations) {
   if (runtime::HotPathIoScopeV1::active() || !published_ || retired_.empty()) return false;
+  if (!observations.empty() && observations.size()!=retired_.size()) return false;
+  std::fill(observations.begin(),observations.end(),PrimaryJoin{});
   for (const auto& segment:retired_) {
     const auto& group=*segment.group;
     if (!segment.daily || !group.in_process() || group.on_owner() || !group.stopped_) return false;
     // request_archive_stop ran on the owner. No live source remains, so
     // this worker exclusively owns the same join as the ticket destructor.
+    using Clock=std::chrono::steady_clock;
+    Clock::time_point start;
+    if (!observations.empty()) {
+      const auto before=group.archive_progress();
+      observations.front()={before.published,before.local.confirmed,before.in_flight,before.queued};
+      start=Clock::now();
+    }
     group.writer_->snapshot()->worker.join();
+    const auto end=observations.empty() ? Clock::time_point{} : Clock::now();
     const auto p=group.archive_progress();
+    if (!observations.empty()) {
+      observations.front().join_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
+      observations.front().verified=p.local.verified;
+      observations=observations.subspan(1);
+    }
     if (p.local.state!=runtime::AsyncArchiveWorkerV1::State::Drained ||
         p.local.verified!=p.published) return false;
   }
