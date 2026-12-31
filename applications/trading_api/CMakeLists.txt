@@ -1,7 +1,7 @@
 add_library(gtrader_offline_trader_core STATIC src/offline_trader_v1.cpp)
 target_compile_features(gtrader_offline_trader_core PRIVATE cxx_std_20)
 target_link_libraries(gtrader_offline_trader_core PRIVATE gtrader_memory_execution_sim)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_offline_trader_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(BUILD_TESTING)
@@ -38,6 +38,19 @@ if(EXISTS "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h")
   add_library(thosttraderapi_se SHARED src/ctp_trader.cpp "${methods}")
   add_library(GTrader::TradingApi ALIAS thosttraderapi_se)
   set_target_properties(thosttraderapi_se PROPERTIES PREFIX "")
+  target_compile_features(thosttraderapi_se PRIVATE cxx_std_20)
+  if(WIN32)
+    # The upstream header uses ISLIB + WIN32 on both sides of the DLL.
+    # Only this target exports the factory and version functions.
+    target_compile_definitions(thosttraderapi_se PUBLIC WIN32 ISLIB
+      PRIVATE LIB_TRADER_API_EXPORT NOMINMAX)
+    # Each generated replay callback instantiates a distinct queue closure.
+    if(MSVC)
+      target_compile_options(thosttraderapi_se PRIVATE /bigobj)
+    elseif(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(thosttraderapi_se PRIVATE -Wa,-mbig-obj)
+    endif()
+  endif()
   target_include_directories(thosttraderapi_se PUBLIC include)
   target_include_directories(thosttraderapi_se PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
   target_include_directories(thosttraderapi_se SYSTEM PUBLIC "${GTRADER_TRADER_API_INCLUDE}")

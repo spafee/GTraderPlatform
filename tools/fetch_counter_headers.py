@@ -9,6 +9,7 @@ https://github.com/vnpy/vnpy_tap/blob/c05ccfeedcc293befe85ffaafdf39d9e499650a7/L
 """
 from hashlib import sha256
 from pathlib import Path
+import argparse
 import subprocess
 import sys
 import tempfile
@@ -30,9 +31,14 @@ HEADERS = {
 }
 
 
-def fetch(parent: Path) -> Path:
+def fetch(parent: Path, *, client: bool = False) -> Path:
     directory = Path(tempfile.mkdtemp(prefix="counter-headers-", dir=parent.resolve(strict=True)))
     for (name, commit), files in HEADERS.items():
+        if client:
+            if name != "ctp":
+                continue
+            files = {**files, "ThostFtdcMdApi.h":
+                     "d86f42f19f79bf6566e03c005a0467907932eecb9d790e7b6dc56ce5c85be6f6"}
         repo = "vnpy_" + name
         dest = directory / name
         dest.mkdir()
@@ -51,6 +57,8 @@ def fetch(parent: Path) -> Path:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: fetch_counter_headers.py RUNNER_TEMP")
-    print(fetch(Path(sys.argv[1])))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("parent", type=Path)
+    parser.add_argument("--ctp-client", action="store_true", help="only the CTP Trader and MD headers")
+    args = parser.parse_args()
+    print(fetch(args.parent, client=args.ctp_client))

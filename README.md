@@ -18,6 +18,8 @@
 
 **交易客户端**　[Trading API v1 接入说明与离线示例](applications/trading_api/README.md) · [Qt 下单测试台](applications/order_client/README.md)
 
+**行情客户端**　[CTP 行情与交易接口 · Linux / Windows 独立构建](applications/market_data_api/README.md)
+
 Global Trading Platform · 全球统一交易平台
 
 > 项目阶段：架构与原型集成阶段。此仓库尚不代表已具备真实交易或生产部署能力。
