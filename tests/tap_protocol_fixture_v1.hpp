@@ -426,7 +426,7 @@ struct TapFixture {
     assert(gateway.restriction()==Restriction::MarketData);
   }
 #ifdef TEST_TAP
-  static void blocked_quote(bool missing_state) {
+  static void checked_quote(bool simulator,U expiry=0,U age=20,U submit_at=0,bool allowed=false) {
     using Bridge=ContinuousCounterV1<Protocol>;
     const auto b=binding();
     BusinessGroupConfigV1 group{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
@@ -440,8 +440,8 @@ struct TapFixture {
     assert(mkdtemp(path));
     auto g=Bridge::start(b,group,{group.group,20241128,1,90},{4,1ULL<<30,18,100},
                          funds,path,4,0,Offset::Open,{});
-    auto l=missing_state ? simulator_login(b,instrument()) : login();
-    l.quote_authority={Id("sim-status"),20};
+    auto l=simulator ? simulator_login(b,instrument()) : login();
+    l.quote_authority={Id("sim-status"),age};
     assert(g && g->connect(11) && g->login(11,l));
     const Request r{Query::Instrument,11,1};
     const auto i=instrument();
@@ -453,14 +453,44 @@ struct TapFixture {
     d.state_evidence=TapQuoteStateV1{l.quote_authority.source,b.scope,b.day(),
       b.exchange,b.product,b.contract,Id(offline::read(d.DateTimeStamp)),c,100,105,'3',104};
     Ticket ticket{};
-    // Exercise missing data at the owner boundary as well as stale evidence.
-    if (missing_state) {
-      d.state_evidence.reset();
-      std::memset(d.CurrencyNo,0,sizeof d.CurrencyNo);
+    if (simulator) std::memset(d.CurrencyNo,0,sizeof d.CurrencyNo);
+    if (expiry) {
+      d.state_evidence->valid_until_ns=expiry;
+      d.state_evidence->now_ns=105;
+      assert(g->depth(c,d,105,105,ticket)==BusinessStepV1::Reserved);
+      // A fresh quote for another order cannot extend this ticket.
+      Ticket second{};
+      if (submit_at>=expiry) {
+        const Clock next{11,2,105,106};
+        d.state_evidence->quote_clock=next;
+        d.state_evidence->valid_until_ns=120;
+        d.state_evidence->now_ns=107;
+        assert(g->depth(next,d,107,107,second)==BusinessStepV1::Reserved);
+      }
+      const auto result=g->submit(ticket,Id("1"),submit_at);
+      if (allowed) {
+        assert(result==BusinessStepV1::Submitted);
+        // An already recorded command remains idempotent after expiry.
+        assert(g->submit(ticket,Id("1"),150)==BusinessStepV1::Replay);
+      } else {
+        assert(result==BusinessStepV1::Refused && g->owner().exposure(10)->held);
+        assert(g->submit(ticket,Id("1"),106)==BusinessStepV1::Refused);
+        if (second.order) {
+          // Refusal did not claim the reference or taint the second ticket.
+          assert(g->submit(second,Id("1"),109)==BusinessStepV1::Submitted);
+          assert(g->withdraw_unsent(ticket,110)==BusinessStepV1::Withdrawn);
+          assert(g->submit(second,Id("1"),130)==BusinessStepV1::Replay);
+        } else {
+          assert(g->withdraw_unsent(ticket,150)==BusinessStepV1::Withdrawn);
+          assert(!g->owner().exposure(10)->held);
+        }
+      }
+    } else {
+      if (simulator) d.state_evidence.reset();
+      assert(g->depth(c,d,105,105,ticket)==BusinessStepV1::Refused);
+      assert(!g->latest() && g->restriction()==Restriction::MarketData);
+      assert(ticket==Ticket{} && !g->owner().exposure(10)->held);
     }
-    assert(g->depth(c,d,105,105,ticket)==BusinessStepV1::Refused);
-    assert(!g->latest() && g->restriction()==Restriction::MarketData);
-    assert(ticket==Ticket{} && !g->owner().exposure(10)->held);
     g.reset();
     std::filesystem::remove_all(path);
   }
@@ -469,8 +499,15 @@ struct TapFixture {
     simulator_fields();
     quote_state();
 #ifdef TEST_TAP
-    blocked_quote(false);
-    blocked_quote(true);
+    for (bool simulator:{false,true}) {
+      checked_quote(simulator);
+      checked_quote(simulator,107,20,107,false);
+      checked_quote(simulator,107,20,106,true);
+      checked_quote(simulator,120,7,108,false);
+      checked_quote(simulator,120,7,107,true);
+      checked_quote(simulator,120,UINT64_MAX,106,true);
+      checked_quote(simulator,120,20,104,false);
+    }
 #endif
     action_errors();
     sessions();
