@@ -11,6 +11,9 @@ import (
 )
 
 type reconcileView struct {
+	Statements  []string           `json:"statements,omitempty"`
+	Authors     []string           `json:"authors,omitempty"`
+	Split       counterTotals      `json:"split,omitempty"`
 	Account     string             `json:"account"`
 	Name        string             `json:"name"`
 	Group       string             `json:"group"`
@@ -144,6 +147,9 @@ func reconcileBook(ctx context.Context, tx pgx.Tx, user principal, account strin
 	if bindings > 1 || ambiguous {
 		v.Counter, v.External = "", ""
 		v.Unavailable = "柜台映射非一对一，缺少独立分账依据"
+	}
+	if err := v.splitBook(ctx, tx); err != nil {
+		return v, err
 	}
 	sql = `SELECT b.currency,b.version,b.updated_at,b.opening_balance::text,b.day=$2::text::date,
   jsonb_build_object('balance',b.balance::text,'equity',b.equity::text,'margin',b.margin::text,

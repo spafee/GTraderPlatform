@@ -31,7 +31,8 @@ const labels = computed(() =>
     ? {
         ...fields,
         group: '交易分区',
-        name: '运行账户',
+        name: '交易明细',
+        id: '交易编号',
         equity: '余额',
         pnl: '余额变动',
         risk: '保证金占比',

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { shallowRef } from 'vue'
 import { api, ApiError, errorText } from '../api'
-import { accountTypes, accountPurposes, levels, openingStatuses, statusLabel } from '../types'
+import { accountTypes, openingStatuses, statusLabel } from '../types'
 import ChangeSummary from '../shared/ChangeSummary.vue'
 import AccountPicker from './AccountPicker.vue'
 import DraftFields from './DraftFields.vue'
@@ -121,15 +121,12 @@ async function save() {
           </select></label
         >
         <label
-          >主子关系<select name="level" v-model="template.level">
-            <option v-for="level in levels" :key="level">{{ level }}</option>
+          >主子关系<select name="level" required v-model="template.level">
+            <option v-if="template.level === '独立账户'" disabled value="独立账户">待归类</option>
+            <option v-for="level in ['主账户', '子账户']" :key="level">{{ level }}</option>
           </select></label
         >
-        <label
-          >账户用途<select name="purpose" v-model="template.purpose">
-            <option v-for="purpose in accountPurposes" :key="purpose">{{ purpose }}</option>
-          </select></label
-        >
+
         <label class="full"
           >账户类型<select name="accountType" v-model="template.type">
             <option v-for="type in accountTypes" :key="type">{{ type }}</option>
@@ -141,7 +138,11 @@ async function save() {
         <label
           >开户模板<select name="template" v-model="batch.template" @change="batch.parent = ''" required>
             <option value="">请选择</option>
-            <option v-for="t in directory.templates" :key="t.name" :value="t.name">
+            <option
+              v-for="t in directory.templates.filter((t) => t.level !== '独立账户')"
+              :key="t.name"
+              :value="t.name"
+            >
               {{ t.name }} · v{{ t.version }}
             </option>
           </select></label
@@ -153,7 +154,7 @@ async function save() {
           </select></label
         >
         <p v-if="selectedTemplate" class="full muted">
-          {{ selectedTemplate.level }} · {{ selectedTemplate.purpose }} · {{ selectedTemplate.type }} ·
+          {{ selectedTemplate.level }} · {{ selectedTemplate.type }} ·
           {{ statusLabel(selectedTemplate.status) }}
         </p>
         <div class="full field" v-if="selectedTemplate?.level === '子账户' && batch.group">
@@ -186,8 +187,8 @@ async function save() {
             name="traders"
           />
         </label>
-        <div class="full field">
-          <label for="funds-accounts">资金账户</label>
+        <div v-if="action.profile.bindings.funds.length" class="full field">
+          <label for="funds-accounts">旧资金关联</label>
           <AccountPicker
             v-model="funds"
             multiple
@@ -197,8 +198,8 @@ async function save() {
             :exclude="action.profile.account.id"
           />
         </div>
-        <label class="full"
-          >柜台代码和外部账户号<textarea
+        <label v-if="action.profile.bindings.counters.length" class="full"
+          >旧柜台映射<textarea
             v-model="counters"
             rows="3"
             placeholder="每行一个映射，如 SIM 100086，保留大小写"

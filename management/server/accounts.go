@@ -247,6 +247,24 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 		if old.Parent != "" && !user.includesAccount(old.Parent, old.Group) && (parent != old.Parent || in.Status == "已销户") {
 			return account{}, errScope
 		}
+		if old.Level != in.Level || old.Group != in.Group || parent != old.Parent || in.Status == "已销户" {
+			run, _, _ := runtimeSource()
+			var used bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_account_routes WHERE master=$1)
+  OR EXISTS(SELECT FROM manager_trade_links WHERE account_id=$1 AND run=$2)
+  OR EXISTS(SELECT FROM manager_fund_requests WHERE (account_id=$1 OR peer_id=$1) AND state='pending')
+  OR EXISTS(SELECT FROM manager_book_modes WHERE account_id=$1)`, old.ID, run).Scan(&used); err != nil {
+				return account{}, err
+			}
+			if used {
+				return account{}, accountError("存在路由、交易编号、结算账簿或待审资金，无法变更归属或销户")
+			}
+			if old.Level != in.Level || in.Status == "已销户" {
+				if _, err := tx.Exec(ctx, "DELETE FROM manager_family_policy WHERE master=$1", old.ID); err != nil {
+					return account{}, err
+				}
+			}
+		}
 		if err := checkTransition(ctx, tx, old, in); err != nil {
 			return account{}, err
 		}
@@ -291,6 +309,15 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 		if !ok {
 			return account{}, accountError("请选择同组有效的主账户")
 		}
+		if before != nil {
+			var conflict bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_account_counters WHERE account_id=$1) AND EXISTS(SELECT FROM manager_account_routes WHERE master=$2)`, in.ID, parent).Scan(&conflict); err != nil {
+				return account{}, err
+			}
+			if conflict {
+				return account{}, accountError("请先解除本户旧柜台映射")
+			}
+		}
 	}
 	args := []any{in.ID, in.Name, in.Group, in.Status, in.MarginRate, in.OpenRate, in.CloseRate, in.TodayRate, in.Level, in.Type, parent, in.Purpose}
 	query := `UPDATE manager_accounts SET name=$2,group_name=$3,status=$4,margin_rate=$5::text::numeric,
@@ -311,6 +338,13 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 	saved, err := scanAccount(tx.QueryRow(ctx, query+" RETURNING "+accountFields, args...))
 	if err != nil {
 		return account{}, err
+	}
+	// Explicit master accounts start closed to direct trading, including
+	// when promoted from an existing child. Never rewrite migrated bindings.
+	if saved.Level == "主账户" && (before == nil || before.Level != saved.Level) {
+		if _, err := tx.Exec(ctx, "INSERT INTO manager_family_policy(master,direct) VALUES($1,false) ON CONFLICT DO NOTHING", saved.ID); err != nil {
+			return account{}, err
+		}
 	}
 	if !existing && runtimeDay != "" {
 		var configured bool

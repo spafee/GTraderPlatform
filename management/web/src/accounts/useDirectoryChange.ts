@@ -42,7 +42,7 @@ export function useDirectoryChange(action: DirectoryAction, directory: Directory
       : {
           name: '',
           type: '模拟',
-          level: '独立账户',
+          level: '主账户',
           purpose: '交易账户',
           status: '已冻结',
           version: 0,
@@ -119,7 +119,7 @@ export function useDirectoryChange(action: DirectoryAction, directory: Directory
         if (/^0(\.0+)?$/.test(template.marginRate)) throw new Error('保证金率必须大于零')
         add('模板', template.name)
         add('主子关系', template.level, priorTemplate?.level)
-        add('账户用途', template.purpose, priorTemplate?.purpose)
+        if (template.purpose !== '交易账户') add('旧用途', template.purpose, priorTemplate?.purpose)
         add('类型', template.type, priorTemplate?.type)
         add('状态', statusLabel(template.status), priorTemplate && statusLabel(priorTemplate.status))
         draftRates(template, priorTemplate)
@@ -141,7 +141,7 @@ export function useDirectoryChange(action: DirectoryAction, directory: Directory
         add('账户组', batch.group)
         if (parent) add('上级主账户', parent)
         add('主子关系', t.level)
-        add('账户用途', t.purpose)
+        if (t.purpose !== '交易账户') add('旧用途', t.purpose)
         add('开户设置', [t.type, statusLabel(t.status)].join(' · '))
         draftRates(t)
         return {

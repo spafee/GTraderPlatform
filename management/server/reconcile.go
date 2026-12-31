@@ -268,7 +268,11 @@ func (s *reconciliation) advance(c *gin.Context) {
 			if row.State != "pending" {
 				return reconcileIssue{409, "只有待复核记录可复核"}
 			}
-			if p.Username == row.Creator || p.Username == row.Actor {
+			var prepared bool
+			if err := tx.QueryRow(ctx, "SELECT coalesce((snapshot#>'{book,authors}') ? $1,false) FROM manager_reconcile WHERE id=$2::text::bigint", p.Username, row.ID).Scan(&prepared); err != nil {
+				return err
+			}
+			if prepared || p.Username == row.Creator || p.Username == row.Actor {
 				return reconcileIssue{403, "须由录入和处理之外的其他操作员复核"}
 			}
 			action = "复核资金对账"

@@ -25,7 +25,7 @@ func availableReports(p principal) []reportKind {
 	for n, k := range local {
 		switch k.Key {
 		case "fills", "positions", "differences":
-			local[n].Note = "管理档案关联的平台交易记录。缺少合约乘数或币种时不做金额换算。"
+			local[n].Note = "内部账户关联的平台交易记录。缺少合约乘数或币种时不做金额换算。"
 		}
 	}
 	if !readsRun(p) || p.Role != "admin" {

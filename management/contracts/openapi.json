@@ -16,6 +16,404 @@
     }
   ],
   "paths": {
+    "/counter-accounts": {
+      "post": {
+        "operationId": "saveExternalCounter",
+        "summary": "维护柜台账户",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code",
+                  "vendor",
+                  "broker",
+                  "login",
+                  "external",
+                  "name",
+                  "trade",
+                  "quote",
+                  "credential",
+                  "enabled",
+                  "version",
+                  "reason"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "vendor": {
+                    "type": "string",
+                    "enum": [
+                      "CTP",
+                      "TAP"
+                    ]
+                  },
+                  "broker": {
+                    "type": "string"
+                  },
+                  "login": {
+                    "type": "string"
+                  },
+                  "external": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "trade": {
+                    "type": "string"
+                  },
+                  "quote": {
+                    "type": "string"
+                  },
+                  "credential": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "version": {
+                    "type": "integer"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/counter-accounts/statement": {
+      "get": {
+        "operationId": "readCounterStatement",
+        "summary": "读取柜台分账及模板",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "loadCounterStatement",
+        "summary": "登记柜台分账",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code",
+                  "basis",
+                  "previous",
+                  "csv",
+                  "reason"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "basis": {
+                    "type": "object"
+                  },
+                  "previous": {
+                    "type": "string"
+                  },
+                  "csv": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "details": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/account-links": {
+      "get": {
+        "operationId": "accountTopology",
+        "summary": "账户关联与核账编号",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。"
+      }
+    },
+    "/account-links/routes": {
+      "put": {
+        "operationId": "accountRoutePolicy",
+        "summary": "主账户交易路由",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "account",
+                  "version",
+                  "direct",
+                  "routes",
+                  "reason"
+                ],
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "integer"
+                  },
+                  "direct": {
+                    "type": "boolean"
+                  },
+                  "routes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "market",
+                        "counter",
+                        "version"
+                      ],
+                      "properties": {
+                        "market": {
+                          "type": "string"
+                        },
+                        "counter": {
+                          "type": "string"
+                        },
+                        "version": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/account-links/source": {
+      "put": {
+        "operationId": "linkAccountSource",
+        "summary": "关联核账编号",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "account",
+                  "run",
+                  "original",
+                  "previous",
+                  "version",
+                  "reason"
+                ],
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "original": {
+                    "type": "string"
+                  },
+                  "previous": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "integer"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/account-links/resolve": {
+      "get": {
+        "operationId": "resolveAccountMarket",
+        "summary": "核对交易路由",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "market",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/account-links/family": {
+      "get": {
+        "operationId": "accountFamily",
+        "summary": "按币种汇总主子账户",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "字段或关联条件无效"
+          },
+          "403": {
+            "description": "没有权限"
+          },
+          "409": {
+            "description": "版本或核账截止变化"
+          }
+        },
+        "description": "仅全范围管理员，使用离线管理库。保存操作校验版本或账单依据并记录审计。",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
     "/monitor/archive-events": {
       "get": {
         "operationId": "getArchiveEvents",

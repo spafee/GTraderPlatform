@@ -71,6 +71,7 @@ export interface RunBalance extends Summary {
   name: string
   group: string
   day: string
+  internal?: string
   term: string
   cut: string
   opening: string

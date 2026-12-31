@@ -7,14 +7,7 @@ import { defaultDraft, displayAccountField, rates, statusChoices } from './direc
 import { ElMessageBox } from 'element-plus'
 import { onBeforeRouteLeave } from 'vue-router'
 import { api, ApiError, errorText } from '../api'
-import {
-  accountTypes,
-  accountPurposes,
-  levels,
-  statusLabel,
-  type Account,
-  type AccountFields,
-} from '../types'
+import { accountTypes, statusLabel, type Account, type AccountFields } from '../types'
 
 const props = defineProps<{ account: Account | null; allowedGroups: string[] }>()
 const emit = defineEmits<{ saved: [result: Account]; close: [] }>()
@@ -29,7 +22,7 @@ const labels = {
   parent: '上级主账户',
   ...rates,
 }
-const keys = Object.keys(labels) as (keyof AccountFields)[]
+const keys = Object.keys(labels).filter((k) => k !== 'purpose') as (keyof AccountFields)[]
 const restricted =
   props.account && (props.account.parentHidden || !props.allowedGroups.includes(props.account.group))
 const choices = restricted && props.account ? [props.account.group] : props.allowedGroups
@@ -38,7 +31,7 @@ const defaults: AccountFields = {
   id: '',
   name: '',
   group: choices[0] ?? '',
-  level: '独立账户',
+  level: '主账户',
   purpose: '交易账户',
   type: '模拟',
   parent: '',
@@ -209,18 +202,11 @@ onBeforeRouteLeave(discard)
           :disabled="paused || account?.parentHidden"
           @change="draft.parent = ''"
         >
-          <option v-for="level in levels" :value="level" :key="level">{{ level }}</option>
+          <option v-if="initial.level === '独立账户'" value="独立账户" disabled>待归类</option>
+          <option v-for="level in ['主账户', '子账户']" :value="level" :key="level">{{ level }}</option>
         </select></label
       >
-      <label
-        >账户用途<select
-          v-model="draft.purpose"
-          name="purpose"
-          :disabled="paused || account?.parentHidden"
-        >
-          <option v-for="purpose in accountPurposes" :key="purpose">{{ purpose }}</option>
-        </select></label
-      >
+
       <label :class="{ wide: draft.level !== '子账户' }"
         >账户类型<select
           v-model="draft.type"

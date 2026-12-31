@@ -87,11 +87,11 @@ func parseFilter(c *gin.Context) (filter, bool) {
 			sort = "CASE WHEN equity>0 THEN margin/equity END"
 		}
 		if !nativeReader(c) {
-			fail(c, 403, "无权查询已核账运行账户")
+			fail(c, 403, "无权查询已核账交易明细")
 			return f, false
 		}
 		if f.Status != "" || f.Level != "" || f.Purpose != "" || f.Type != "" {
-			fail(c, 400, "运行账户没有管理档案属性")
+			fail(c, 400, "交易明细不支持按内部账户属性筛选")
 			return f, false
 		}
 	} else if c.Query("portfolio") != "" {

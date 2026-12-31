@@ -1,0 +1,104 @@
+.topology {
+  min-width: 0;
+}
+.topology .panel {
+  min-width: 0;
+  overflow: hidden;
+}
+.topology h2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 16px var(--pad);
+  gap: 12px;
+  font-size: 16px;
+}
+.topology h2 small,
+.topology .note {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text);
+}
+.topology .note {
+  padding: 12px var(--pad);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.topology .overflow {
+  overflow: auto;
+  max-height: 56vh;
+  min-width: 0;
+}
+.topology table {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.topology :is(td, th) {
+  height: 37px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.topology :is(td, th):first-child {
+  padding-left: var(--pad);
+}
+.topology th {
+  background: var(--soft);
+  font-size: 12px;
+  color: var(--text);
+  font-weight: 500;
+}
+.topology thead th {
+  position: sticky;
+  top: 0;
+}
+.topology tr.selected {
+  background: #eaf1ff;
+}
+.topology tbody tr:hover {
+  background: var(--soft);
+}
+.topology .pair + .pair,
+.topology td .link + .link {
+  margin-left: 14px;
+}
+.topology.edit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.topology .wide {
+  grid-column: 1/-1;
+}
+.topology.edit-grid :is(input:not([type='checkbox']), select, textarea) {
+  display: block;
+  border: 1px solid #cbd5e5;
+  padding: 8px;
+  border-radius: 6px;
+  min-width: 0;
+  width: 100%;
+  margin-top: 6px;
+  background: white;
+}
+.topology.edit-grid :is(input, select):disabled {
+  background: var(--soft);
+}
+.topology .route-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+  gap: 8px;
+}
+@media (max-width: 540px) {
+  .topology.edit-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .topology .overflow {
+    max-height: 64vh;
+  }
+  .topology .toolbar {
+    flex-wrap: wrap;
+  }
+}

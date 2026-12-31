@@ -5,7 +5,7 @@ test('B layout and C density, drill down by account, server-side filters and CSV
   await expect(page.locator('.trend-panel svg').last()).toBeVisible()
   const row = page.locator('.vxe-body--row').first()
   expect((await row.boundingBox())!.height).toBe(37)
-  await page.getByRole('link', { name: '账户管理' }).click()
+  await page.getByRole('link', { name: '账户概览' }).click()
   await page.getByText('量化趋势 A', { exact: true }).first().click()
   const detail = page.getByRole('region', { name: '账户详情' })
   await expect(detail).toContainText('8001002')
@@ -66,7 +66,7 @@ test('viewer mobile navigation and permissions', async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   await page.getByRole('button', { name: '打开菜单' }).click()
   await expect(page.getByRole('link', { name: '操作日志' })).toHaveCount(0)
-  await page.getByRole('link', { name: '账户管理' }).click()
+  await page.getByRole('link', { name: '账户概览' }).click()
   await expect(page.getByRole('button', { name: '新增账户' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '导出明细' })).toHaveCount(0)
   await page.getByText('自营一号', { exact: true }).first().click()
@@ -77,7 +77,7 @@ test('orders, fills, and position use one selected account, empty samples stay e
   page,
 }) => {
   await login(page, 'viewer')
-  await page.getByRole('link', { name: '账户管理' }).click()
+  await page.getByRole('link', { name: '账户概览' }).click()
   await page.getByRole('button', { name: '查看委托、成交与持仓' }).click()
   const drawer = page.getByRole('dialog')
   await expect(drawer).toContainText('8001001-O1')
