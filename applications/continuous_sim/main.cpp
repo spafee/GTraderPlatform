@@ -133,6 +133,7 @@ int main(int argc,char** argv) try {
       else if (test=="hold-next") mode=Mode::HoldNext;
       else if (test=="hold-cleanup" && days>=2) mode=Mode::HoldCleanup;
       else if (test=="hold-first-receipt" && days>=2) mode=Mode::HoldFirstReceipt;
+      else if (test=="hold-second-receipt" && days>=2) mode=Mode::HoldSecondReceipt;
       else if (test=="hold-close" && days>=2) mode=Mode::HoldClose;
       else if (test=="lost-primary" && days>=2) mode=Mode::LostPrimary;
       else throw std::invalid_argument("rolling fixture selection");
