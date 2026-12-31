@@ -1,6 +1,7 @@
 #pragma once
 #include "daily_controller_v1.hpp"
 #include <mutex>
+#include <time.h>
 
 namespace {
 namespace daily_app {
@@ -56,6 +57,7 @@ struct Feed {
   // receipt fields of the second segment. Read them only after its future joins.
   struct Timing {
     U entered{},published{},confirmed{},pending{},prepared{},cleanup{};
+    U dispatch{},seal{},release{},notice{},collect{},release_cpu{},cpu_valid{};
     U in_flight{},queued{};
     struct Cut {
       U elapsed{},copies{},replay{},project{},retain{};
@@ -249,7 +251,10 @@ struct Feed {
                  <<prefix<<"verified="<<p.verified<<prefix<<"join_ns="<<p.join_ns
                  <<prefix<<"early_seal="<<p.early_seal<<prefix<<"recheck_ns="<<p.recheck_ns;
       }
-      std::cerr<<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
+      std::cerr<<" cleanup_dispatch_ns="<<t.dispatch<<" cleanup_seal_ns="<<t.seal
+               <<" cleanup_release_ns="<<t.release<<" cleanup_notice_ns="<<t.notice
+               <<" cleanup_collect_ns="<<t.collect<<" cleanup_release_cpu_ns="<<t.release_cpu
+               <<" cleanup_cpu_valid="<<t.cpu_valid<<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
     }
   }
   // All routes are complete round robins, including the active tail.
@@ -841,7 +846,17 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,LostAfterPublish,ReplaceStage,DenySecondStage,
+// Cold release only. CPU is a separate observation, never a credit or timeout.
+std::optional<U> release_cpu_ns() {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+  timespec t{};
+  if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)==0)
+    return U(t.tv_sec)*1000000000ULL+U(t.tv_nsec);
+#endif
+  return {};
+}
+
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,HoldRelease,LostPrimary,LostAfterPublish,ReplaceStage,DenySecondStage,
                   HoldFirstCut,HoldSecondCut,HoldSecondBusiness };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode,History& history) {
@@ -942,27 +957,46 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         cleanup_started=elapsed_ns();
         cleanup_stage="queued";
         cleanup=std::async(hold_cleanup ? std::launch::deferred : std::launch::async,[&placement,&retired,&cleanup_stage,&d,mode,term,
-            &timing=feed.timing[term-2]] {
+            &timing=feed.timing[term-2],cleanup_started,&history] {
           placement.leave();
           if (mode==Mode::LostAfterPublish && term==5)
             std::filesystem::rename(d.root/"generation-9",d.root/"detached");
+          const auto sealing=elapsed_ns();
+          timing.dispatch=sealing-cleanup_started;
           cleanup_stage="primary_seal";
-          require(retired->finish_daily_primaries_with_stats(timing.primary),"rolling primary seal");
+          const bool sealed=retired->finish_daily_primaries_with_stats(timing.primary);
+          const auto releasing=elapsed_ns();
+          timing.seal=releasing-sealing;
+          require(sealed,"rolling primary seal");
+          const auto cpu=release_cpu_ns();
           cleanup_stage="release";
+          if (mode==Mode::HoldRelease && term==3) history.release.wait(false);
           retired.reset();
+          const auto end_cpu=release_cpu_ns();
+          if (cpu && end_cpu && *end_cpu>=*cpu) {
+            timing.cpu_valid=1;
+            timing.release_cpu=*end_cpu-*cpu;
+          }
+          timing.release=elapsed_ns()-releasing;
           cleanup_stage="done";
         });
       }
       if (cleanup.valid()) {
         if (!ready(cleanup)) return;
+        const auto noticed=elapsed_ns();
         cleanup.get();
         owner->poll_drains();
         const auto state=owner->monitor(0,1).value();
         require(state.free_segments==2 && state.state.live_segments==1 && !state.draining,
                 "rolling slot leak");
-        auto& elapsed=feed.timing[term-2].cleanup;
-        elapsed=elapsed_ns()-cleanup_started;
-        cleanup_max=std::max(cleanup_max,elapsed);
+        // Read worker fields only after get(). Notice includes future
+        // publication and polling, collect includes checking the credits.
+        auto& timing=feed.timing[term-2];
+        const auto collected=elapsed_ns();
+        timing.notice=noticed-cleanup_started-timing.dispatch-timing.seal-timing.release;
+        timing.collect=collected-noticed;
+        timing.cleanup=collected-cleanup_started;
+        cleanup_max=std::max(cleanup_max,timing.cleanup);
         ++cleaned;
       }
       if (!tail && !next.valid()) {
@@ -991,6 +1025,16 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         std::this_thread::sleep_for(1ms);
       }
       history.hold_business=true;
+    }
+    if (mode==Mode::HoldRelease && term==3) {
+      // Fixture setup only. The actual third window runs without waiting.
+      const auto deadline=Clock::now()+5s;
+      while (std::string_view(cleanup_stage.load())!="release") {
+        require(Clock::now()<deadline,"retired release hold");
+        service();
+        std::this_thread::sleep_for(1ms);
+      }
+      require(cleanup.valid() && !next.valid(),"retired release setup");
     }
     if (mode==Mode::HoldSecondBusiness && term==3) {
       const auto deadline=Clock::now()+5s;
@@ -1039,7 +1083,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
                        mode==Mode::ReplaceStage || mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) || (held_term && !held_pair) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup ||
-                         mode==Mode::HoldSecondBusiness) && !retiring);
+                         mode==Mode::HoldSecondBusiness || mode==Mode::HoldRelease) && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
       // Consume its result once without waiting or changing any timestamp.

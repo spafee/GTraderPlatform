@@ -134,6 +134,7 @@ int main(int argc,char** argv) try {
       else if (test=="replace-stage" && days>=2) mode=Mode::ReplaceStage;
       else if (test=="hold-next") mode=Mode::HoldNext;
       else if (test=="hold-cleanup" && days>=2) mode=Mode::HoldCleanup;
+      else if (test=="hold-release" && days==2) mode=Mode::HoldRelease;
       else if (test=="hold-first-cut" && days==2) mode=Mode::HoldFirstCut;
       else if (test=="hold-second-cut" && days==2) mode=Mode::HoldSecondCut;
       else if (test=="hold-second-business" && days==2) mode=Mode::HoldSecondBusiness;

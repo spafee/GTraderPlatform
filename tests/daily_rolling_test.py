@@ -94,7 +94,13 @@ def timeline(stderr, terms, count, interval, complete=True):
                 assert recheck == 0
             waits += wait + recheck
         if complete and term % 2 == 0:
-            assert waits <= sample["cleanup_ns"]
+            phases = [sample["cleanup_" + name + "_ns"] for name in
+                      ("dispatch", "seal", "release", "notice", "collect")]
+            assert min(phases) >= 0 and sum(phases) == sample["cleanup_ns"]
+            assert waits <= phases[1]
+            assert sample["cleanup_cpu_valid"] in (0, 1)
+            if not sample["cleanup_cpu_valid"]:
+                assert sample["cleanup_release_cpu_ns"] == 0
             assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
                        "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
             for side in ("first", "second"):
@@ -285,6 +291,26 @@ def held_business(root):
     for side in ("first", "second"):
         assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
         assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
+    assert "rolling_completed" not in run.stdout and not (root / "manifest").exists()
+    assert not (root / "new").exists() and not (root / "segments/3").exists()
+
+
+def held_release(root):
+    # All four seals are complete, but the retired pair still owns its slots.
+    run = subprocess.run(command(root, 2, test="hold-release", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    assert "rolling_boundary term=3 closing=0 cleanup=1 prepared=0" in run.stderr
+    assert "cleanup_stage=release" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    samples = timeline(run.stderr, 3, 32, 0, complete=False)
+    pair = samples[1]
+    for side in ("first", "second"):
+        assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
+        assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
+    assert pair["cleanup_release_ns"] > 0 and pair["cleanup_seal_ns"] > 0
+    assert pair["cleanup_notice_ns"] == pair["cleanup_collect_ns"] == 0
+    assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
     assert "rolling_completed" not in run.stdout and not (root / "manifest").exists()
     assert not (root / "new").exists() and not (root / "segments/3").exists()
 
@@ -487,6 +513,7 @@ with tempfile.TemporaryDirectory() as folder:
         lost_primary(base / "primary-seal", "lost-primary")
         lost_primary(base / "late-loss", "lost-after-publish")
         held_business(base / "blocked-business")
+        held_release(base / "blocked-release")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
                                     ("disk", 5, {"min_disk": 2**63})]:
             run = subprocess.run(command(base / name, days, **options), capture_output=True,
