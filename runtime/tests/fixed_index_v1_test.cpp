@@ -21,6 +21,24 @@ void check_empty(Index& index) {
   assert(!index.find_recent({0,0}));
 }
 
+void conditional_insert() {
+  Index index(5);
+  unsigned calls=0;
+  bool accept=false;
+  auto commit=[&]() noexcept { ++calls; return accept; };
+  for (auto key:{1u,2u,10u,8u,7u}) {
+    const auto size=index.size();
+    accept=false;
+    assert(!index.insert_if({1,key},key,commit));
+    assert(!index.find({1,key}) && index.size()==size);
+    accept=true;
+    assert(index.insert_if({1,key},key,commit));
+    assert(!index.insert_if({1,key},999,commit));
+    assert(index.find({1,key})==key && calls==2*(size+1));
+  }
+  assert(!index.insert_if({1,6},6,commit) && calls==10);
+}
+
 void transfer_slots() {
   Index source(3);
   assert(source.insert({0,0},SIZE_MAX));
@@ -172,6 +190,7 @@ void published_batch() {
 } // namespace
 
 int main() {
+  conditional_insert();
   transfer_slots();
   dense_then_sparse();
   strided_native_ids();

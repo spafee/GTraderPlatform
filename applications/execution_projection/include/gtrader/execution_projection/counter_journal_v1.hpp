@@ -203,8 +203,13 @@ public:
     }
     writer_.start([this,manifest,path=std::move(path),io](auto& worker) {
       if (!worker.confirm(0,0)) return false;
+      // Keep small queues responsive. For large rings leave at least
+      // eight normal bursts of admission headroom before opting in.
+      constexpr auto burst=runtime::ArchiveBatchV1::Burst;
+      const auto idle=admission_limit_>=8*static_cast<unsigned>(burst) ?
+          runtime::ArchiveIdleV1::Coalesce : runtime::ArchiveIdleV1::Immediate;
       result_=runtime::archive_owner_v1(path,manifest,recorder_,stopped_,CounterCodecV1{},io,
-                                        pending_,&worker,runtime::ArchiveBatchV1::Burst);
+                                        pending_,&worker,burst,idle);
       return result_.status==runtime::ArchiveStatusV1::Sealed;
     });
   }

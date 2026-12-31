@@ -364,8 +364,7 @@ public:
     return offset==Offset::Close && rule_!=CloseRule::Explicit && lots<=b.available();
   }
   bool reserve(const Scope& s,U segment,U order,Side side,Offset offset,U lots,U issuer=0) {
-    if (!segment || !order || !can_reserve(s,side,offset,lots) ||
-        order_index_.find({segment,order})) return false;
+    if (!segment || !order || !can_reserve(s,side,offset,lots)) return false;
     Reservation o{};
     o.scope=s;
     o.issuer=issuer;
@@ -379,7 +378,11 @@ public:
                                           : lots-std::min(lots,b.available_yesterday());
     }
     o.released=lots;
-    if (!change(o,0,0) || !order_index_.insert({segment,order},orders_.size())) return fail();
+    // Shared strategies can interleave sparse order IDs. Descend the index
+    // once and charge inventory only after the complete key is known unique.
+    if (!order_index_.insert_if({segment,order},orders_.size(),[&]() noexcept {
+          return change(o,0,0) || fail();
+        })) return false;
     booked_+=lots;
     orders_.push_back(o);
     track();
