@@ -452,9 +452,19 @@ void Group::warm_next(Word strategy) noexcept {
   if (const auto pos=oms.position_index_.find(key)) touch(oms.positions_[*pos]);
   if (const auto slot=oms.order_index_.find({next.cfg.scope.tenant_id,next.order}))
     touch(oms.orders_[*slot]);
-  if (oms.hold_index_.size()<oms.holds_.size()) touch(oms.holds_[oms.hold_index_.size()]);
-  if (oms.risk_command_index_.size()<oms.receipts_.size())
-    touch(oms.receipts_[oms.risk_command_index_.size()]);
+  // A cache hint may skip the second page of a split slot. Read the
+  // initialized trailing flags too, without inspecting an absent payload.
+  if (oms.hold_index_.size()<oms.holds_.size()) {
+    const auto& hold=oms.holds_[oms.hold_index_.size()];
+    touch(hold);
+    (void)*static_cast<const volatile bool*>(&hold.used);
+  }
+  if (oms.risk_command_index_.size()<oms.receipts_.size()) {
+    const auto& receipt=oms.receipts_[oms.risk_command_index_.size()];
+    touch(receipt);
+    const volatile bool has_hold=receipt.result.hold.has_value();
+    (void)has_hold;
+  }
   oms.risk_command_index_.warm_next();
   oms.oms_command_index_.warm_next();
   oms.intent_index_.warm_next();
