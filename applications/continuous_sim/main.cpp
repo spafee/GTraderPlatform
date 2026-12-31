@@ -130,6 +130,7 @@ int main(int argc,char** argv) try {
     if (rolling_test) {
       const std::string_view test=argv[5];
       if (test=="fixture") mode=Mode::Fixture;
+      else if (test=="replace-stage" && days>=2) mode=Mode::ReplaceStage;
       else if (test=="hold-next") mode=Mode::HoldNext;
       else if (test=="hold-cleanup" && days>=2) mode=Mode::HoldCleanup;
       else if (test=="hold-first-receipt" && days>=2) mode=Mode::HoldFirstReceipt;

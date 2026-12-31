@@ -63,8 +63,9 @@ struct Feed {
       // Open includes stamping and path setup. Directory includes return
       // from write(). These are wall intervals, including scheduling delay.
       U proof_open{},proof_write{},proof_sync{},proof_close{},proof_directory{};
+      U stage{};
       void print(const char* side) const {
-        std::cerr<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
+        std::cerr<<' '<<side<<"_stage_ns="<<stage<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
                  <<' '<<side<<"_replay_ns="<<replay<<' '<<side<<"_project_ns="<<project
                  <<' '<<side<<"_retain_ns="<<retain
                  <<' '<<side<<"_owner_check_ns="<<owner_check
@@ -542,6 +543,7 @@ public:
     Pin pin;
     std::unique_ptr<Retained> files;
     Feed::Timing::Cut timing;
+    std::unique_ptr<OfflineReceiptImageV1> image{};
   };
   using First=std::future<Prepared>;
   std::atomic<bool> failed{};
@@ -556,6 +558,7 @@ public:
     History& history;
     Feed::Timing::Receipt& detail;
     Sink sink;
+    OfflineReceiptImageV1* image{};
     bool hold;
     U write_start{},lookup_start{},stamp{};
     Sink::Pending times{};
@@ -566,7 +569,7 @@ public:
       ++detail.submit_calls;
       write_start=elapsed_ns();
       history.receipt_phase="write";
-      const auto result=sink.publish(r,prior,&times);
+      const auto result=sink.publish(r,prior,&times,image);
       linked=result==D::Attempt::Submitted;
       return result;
     }
@@ -634,13 +637,25 @@ public:
 
   // The first counter window is already revoked. Seal it and reconcile
   // its evidence while the second segment trades. No submission here.
-  First stage(S& owner,Window w,const Placement& placement) {
+  First stage(S& owner,Window w,const Placement& placement,bool replace_stage) {
     auto source=owner.source(w.config.group.generation).value();
-    return std::async(std::launch::async,[this,&placement,w=std::move(w),
+    return std::async(std::launch::async,[this,&placement,replace_stage,w=std::move(w),
                                          source=std::move(source)]() mutable {
       try {
         placement.leave();
-        return prepare(std::move(source),std::move(w));
+        auto prepared=prepare(std::move(source),std::move(w));
+        const auto start=elapsed_ns();
+        prepared.image=std::make_unique<OfflineReceiptImageV1>();
+        require(prepared.image->stage(*prepared.item.receipt,root/std::to_string(prepared.term),
+                                      scenario.budget()/8),"rolling receipt stage");
+        prepared.timing.stage=elapsed_ns()-start;
+        if (replace_stage) {
+          // Test only. Preserve every byte but replace the original inode.
+          const auto dir=root/std::to_string(prepared.term);
+          std::filesystem::copy_file(dir/".stage",dir/".copy");
+          std::filesystem::rename(dir/".copy",dir/".stage");
+        }
+        return prepared;
       } catch (...) { failed=true;throw; }
     });
   }
@@ -686,6 +701,8 @@ public:
         const auto receipt_start=elapsed_ns();
         auto& detail=timing.receipt[j];
         Receiver receiver(*this,detail,dir,held_index==j);
+        require(bool(prepared.image)==(j==0),"rolling stage ownership");
+        receiver.image=prepared.image.get();
         auto result=confirm_segment(std::move(prepared.item),receiver,dir,single_lookup);
         const auto verify=elapsed_ns();
         receipt_phase="verify";
@@ -791,7 +808,7 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,ReplaceStage };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -934,7 +951,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
-    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
+    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary || mode==Mode::ReplaceStage ||
                        (held_index && !held_lookup) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup) && !retiring);
     if (!tail && !fixture) {
@@ -1013,7 +1030,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     feed.preparation.push_back(successor.elapsed);
     require(owner->arm(*successor.prepared,successor.rates) &&
             owner->advance(successor.barrier),"rolling transition");
-    if (term%2) first=history.stage(*owner,std::move(d.w),placement);
+    if (term%2) first=history.stage(*owner,std::move(d.w),placement,mode==Mode::ReplaceStage && term==1);
     else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement,
                                term==2*days-2 ? held_index : std::nullopt);
     d.w=std::move(successor.window);
@@ -1104,7 +1121,9 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   Controller d(root,s,policy,s.memory());
   auto feed_budget=d.resources.readers().reserve(U(bytes));
   const auto storage=__uint128_t(terms)*((1ULL<<20)+(s.count()<<15));
-  require(feed_budget && storage+policy.min_disk<d.sample.disk_available,
+  // A closing day and the next first cut may coexist. Links share data.
+  const auto stage_bytes=2*(__uint128_t(s.budget())/8+6*sizeof(U));
+  require(feed_budget && storage+stage_bytes+policy.min_disk<d.sample.disk_available,
           "rolling history budget");
   // Reserve the other two reusable slots once. Historical cuts retain no
   // lease and never require one open file descriptor per past segment.
