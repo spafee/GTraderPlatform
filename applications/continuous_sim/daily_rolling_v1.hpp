@@ -104,6 +104,7 @@ struct Feed {
                  <<' '<<side<<"_lookup_calls="<<lookup_calls;
       }
     } receipt[2];
+    S::Retirement::PrimaryJoin primary[2];
   };
   std::vector<Timing> timing;
   std::vector<Sample> rows;
@@ -240,6 +241,13 @@ struct Feed {
       t.cut[1].print("second");
       t.receipt[0].print("first");
       t.receipt[1].print("second");
+      for (U side=0;side<2;++side) {
+        const auto& p=t.primary[side];
+        const char* prefix=side ? " second_primary_" : " first_primary_";
+        std::cerr<<prefix<<"published="<<p.published<<prefix<<"confirmed="<<p.confirmed
+                 <<prefix<<"in_flight="<<p.in_flight<<prefix<<"queued="<<p.queued
+                 <<prefix<<"verified="<<p.verified<<prefix<<"join_ns="<<p.join_ns;
+      }
       std::cerr<<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
     }
   }
@@ -911,10 +919,11 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         require(owner->publish_retirement(*retired),"rolling publication");
         cleanup_started=elapsed_ns();
         cleanup_stage="queued";
-        cleanup=std::async(hold_cleanup ? std::launch::deferred : std::launch::async,[&placement,&retired,&cleanup_stage] {
+        cleanup=std::async(hold_cleanup ? std::launch::deferred : std::launch::async,[&placement,&retired,&cleanup_stage,
+            &timing=feed.timing[term-2]] {
           placement.leave();
           cleanup_stage="primary_seal";
-          require(retired->finish_daily_primaries(),"rolling primary seal");
+          require(retired->finish_daily_primaries_with_stats(timing.primary),"rolling primary seal");
           cleanup_stage="release";
           retired.reset();
           cleanup_stage="done";
