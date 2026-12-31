@@ -75,8 +75,11 @@ def timeline(stderr, terms, count, interval, complete=True):
         if complete and term % 2 == 0:
             assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
                        "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
-            assert sample["first_stage_ns"] > 0 and sample["first_pending_sync_ns"] == 0
-        assert sample["second_stage_ns"] == 0
+            for side in ("first", "second"):
+                assert sample[f"{side}_stage_ns"] > 0 and sample[f"{side}_pending_sync_ns"] == 0
+            assert sample["second_stage_launch_ns"] > 0
+            assert sample["second_stage_ns"] <= sample["second_retain_ns"]
+        assert sample["first_stage_launch_ns"] == sample["first_stage_join_ns"] == 0
         # A failed boundary may still publish a cut after the worker joins.
         # Its measured parts must reconcile even when the receipt never finished.
         for side in ("first", "second"):
@@ -84,7 +87,7 @@ def timeline(stderr, terms, count, interval, complete=True):
             assert min(cut) >= 0 and sum(cut) == sample[f"{side}_cut_ns"], sample
             retained = [sample[f"{side}_{name}_ns"] for name in (
                 "owner_check", "proof_encode", "proof_publish", "file_bind",
-                "proof_check", "owner_recheck", "file_register")]
+                "proof_check", "owner_recheck", "file_register", "stage_launch", "stage_join")]
             assert min(retained) >= 0 and sum(retained) == sample[f"{side}_retain_ns"], sample
             publication = [sample[f"{side}_proof_{name}_ns"] for name in (
                 "open", "write", "sync", "close", "directory")]
@@ -258,6 +261,9 @@ def held_receipt(root, rounds=4, *, side="first"):
     assert pair["second_receipt_ns"] == pair["second_blocks"] == 0
     assert "rolling_completed" not in run.stdout and not (root / "new").exists()
     assert not (root / "manifest").exists() and not (root / "segments" / "15").exists()
+    # The second stage may exist while the first lookup is held. It must
+    # never be mistaken for a delivery or allow retirement.
+    assert (root / "segments/14/.stage").exists() == (not second)
     expected = list(range(1, 15 if second else 14))
     for name in ("committed", "pending", "settlement-v1-*"):
         assert sorted(int(p.parent.name) for p in root.glob(f"segments/*/{name}")) == expected
@@ -265,6 +271,25 @@ def held_receipt(root, rounds=4, *, side="first"):
     # receipt may be reported as unresolved when the worker exits.
     pending = [line for line in run.stderr.splitlines() if line.startswith("settlement pending ")]
     assert pending == [f"settlement pending generation={expected[-1] + 6}"], pending
+
+
+def denied_second_stage(root):
+    # The projection and proof are available but the second worker has no
+    # image budget. Neither segment may acquire an intent in this case.
+    run = subprocess.run(command(root, 2, test="deny-second-stage", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling admission closed frozen=1" in run.stderr, run
+    assert "rolling second receipt stage" in run.stderr, run
+    assert (root / "segments.control/2.proof").is_file()
+    assert (root / "segments/1/.stage").is_file()
+    assert not (root / "segments/2/.stage").exists()
+    for name in ("pending", "committed", "settlement-v1-*"):
+        assert not list(root.glob(f"segments/*/{name}"))
+    samples = timeline(run.stderr, 3, 32, 0, complete=False)
+    for row in samples:
+        for side in ("first", "second"):
+            assert row[f"{side}_submit_calls"] == row[f"{side}_lookup_calls"] == 0
+    assert not (root / "manifest").exists() and not (root / "new").exists()
 
 
 def replaced_stage(root):
@@ -283,6 +308,7 @@ def replaced_stage(root):
     assert pair["second_submit_calls"] == pair["second_lookup_calls"] == 0
     assert len(list(root.glob("segments/*/settlement-v1-*"))) == 1
     assert (root / "segments/1/.stage").is_file()
+    assert (root / "segments/2/.stage").is_file()
     for name in ("pending", "committed"):
         assert not list(root.glob(f"segments/*/{name}"))
     assert not (root / "manifest").exists() and not (root / "new").exists()
@@ -368,6 +394,7 @@ with tempfile.TemporaryDirectory() as folder:
         held_receipt(base / "first-lookup")
         held_receipt(base / "second-lookup", side="second")
         replaced_stage(base / "replaced")
+        denied_second_stage(base / "denied")
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
