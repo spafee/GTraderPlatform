@@ -168,6 +168,8 @@ struct MemoryBusinessGroupV1::Writer {
     const Word number;
     // Only this attempt's cold consumer writes the offered prefix.
     std::atomic<Word> offered{};
+    std::filesystem::path primary_path;
+    bool early_seal{};
     runtime::ArchiveDiagnosticV1 diagnostic;
     runtime::ArchiveResultV1 result;
     runtime::AsyncArchiveWorkerV1 worker;

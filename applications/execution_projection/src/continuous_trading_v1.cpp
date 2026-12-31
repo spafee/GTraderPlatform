@@ -661,6 +661,34 @@ Step Session::revoke(U binding,U now) {
   return record(live_.back().group->revoke(binding,now));
 }
 
+bool Session::seal_revoked_daily(U id) {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe()) return false;
+  for (U i=0;i+1<live_.size();++i) {
+    const auto& segment=live_[i];
+    if (segment.permit.scope.generation!=id) continue;
+    auto& g=*segment.group;
+    if (!segment.daily || g.reservation_ || g.active_count() ||
+        g.amendment_requests_.size()!=g.amendment_answers_.size()) return false;
+    // Do not close the standby path while the primary is behind. In that
+    // case retirement retains its normal stop and verification obligations.
+    // Only the owner installs attempts. No mutex, join or filesystem work
+    // on this control turn. The ordinary retirement still stops both.
+    const auto& writer=g.writer_->active;
+    if (!writer) return false;
+    const auto progress=writer->worker.progress();
+    if (progress.state==runtime::AsyncArchiveWorkerV1::State::Failed ||
+        progress.confirmed!=published(id)) return false;
+    if (writer->early_seal) return true;
+    g.stopped_=true;
+    writer->early_seal=true;
+    writer->worker.request_stop();
+    if (const auto& replica=g.writer_->replica) replica->worker.request_stop();
+    return true;
+  }
+  return false;
+}
+
 std::optional<Session::Source> Session::source(U segment) const {
   if (runtime::HotPathIoScopeV1::active() || !active().on_owner()) return {};
   for (const auto& s:live_) if (s.permit.scope.generation==segment) return Source{s.group};
@@ -676,6 +704,11 @@ std::optional<runtime::ReplaySealV1> Session::Source::copy_through(
 }
 Group::ArchiveProgress Session::Source::progress() const { return group_->archive_progress(); }
 namespace {
+bool matches_original_cut(const std::filesystem::path& path,const runtime::VerifiedFileCutV1& file) {
+  const std::array identity{file.device,file.inode,file.file_size};
+  return runtime::verified_file_cut_v1(path,{{},identity})==file;
+}
+
 std::unique_ptr<Group::Replay> open_budgeted(const Config& config,
     const std::filesystem::path& path,const runtime::ReplaySealV1& seal,
     const Group::Replay::BudgetPool& pool,U cap) {
@@ -1350,20 +1383,16 @@ std::unique_ptr<Session> Session::resume_daily(
   if (!trusted(archives,plan)) return {};
   // Do not call latest again after approval: it can revoke the grant.
   // Check both paths directly, rejecting a substituted file before reading.
-  const auto matches=[](const auto& path,const runtime::VerifiedFileCutV1& file) {
-    const std::array identity{file.device,file.inode,file.file_size};
-    return runtime::verified_file_cut_v1(path,{{},identity})==file;
-  };
   for (std::size_t i=0;i<archives.size();++i) {
     const auto& a=archives[i];
     // Only independent, immutable file reads may overlap. All control and
     // receiver callbacks stay on the owner, before this final pair of checks.
     if (a.seal.file.length>=(4ULL<<20)) {
       auto original=std::async(std::launch::async,[&] {
-        return matches(a.origin_path,a.proof.origin.file);
+        return matches_original_cut(a.origin_path,a.proof.origin.file);
       });
-      if (!matches(a.local,a.seal.file) || !original.get()) return {};
-    } else if (!matches(a.local,a.seal.file) || !matches(a.origin_path,a.proof.origin.file)) return {};
+      if (!matches_original_cut(a.local,a.seal.file) || !original.get()) return {};
+    } else if (!matches_original_cut(a.local,a.seal.file) || !matches_original_cut(a.origin_path,a.proof.origin.file)) return {};
     for (std::size_t k=0;k<ends[i].size();++k)
       if (archives[i].receivers[k]->cut()!=ends[i][k].cut) return {};
   }
@@ -1797,11 +1826,28 @@ bool Session::Retirement::finish_daily_primaries_with_stats(std::span<PrimaryJoi
       observations.front()={before.published,before.local.confirmed,before.in_flight,before.queued};
       start=Clock::now();
     }
-    group.writer_->snapshot()->worker.join();
+    const auto writer=group.writer_->snapshot();
+    writer->worker.join();
     const auto end=observations.empty() ? Clock::time_point{} : Clock::now();
     const auto p=group.archive_progress();
     if (!observations.empty()) {
       observations.front().join_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
+    }
+    // A successful early readback is not proof that the same file still
+    // exists at reclamation. Reject even byte-identical replacements.
+    if (writer->early_seal) {
+      if (!observations.empty()) {
+        observations.front().early_seal=1;
+        start=Clock::now();
+      }
+      const bool valid=writer->result.seal &&
+          matches_original_cut(writer->primary_path,writer->result.seal->file);
+      if (!observations.empty())
+        observations.front().recheck_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now()-start).count();
+      if (!valid) return false;
+    }
+    if (!observations.empty()) {
       observations.front().verified=p.local.verified;
       observations=observations.subspan(1);
     }

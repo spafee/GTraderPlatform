@@ -86,7 +86,13 @@ def timeline(stderr, terms, count, interval, complete=True):
                 assert published == verified == wait == 0
             elif complete:
                 assert verified == published > 0
-            waits += wait
+            early, recheck = sample[prefix + "early_seal"], sample[prefix + "recheck_ns"]
+            assert early in (0, 1) and recheck >= 0
+            if early:
+                assert verified == confirmed == published > 0 and term % 2 == 0
+            else:
+                assert recheck == 0
+            waits += wait + recheck
         if complete and term % 2 == 0:
             assert waits <= sample["cleanup_ns"]
             assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
@@ -146,7 +152,7 @@ def rolling(root, capacity):
     if result.returncode:
         print(result.stdout, flush=True)
         result.check_returncode()
-    timeline(result.stderr, 101, rounds * 8, 250)
+    samples = timeline(result.stderr, 101, rounds * 8, 250)
     output = result.stdout.splitlines()
     if output[0].startswith("allowed_cpus="):
         print(output.pop(0), flush=True)
@@ -175,6 +181,9 @@ def rolling(root, capacity):
     assert result["recovery_ns"] > 0 and result["peak_rss_bytes"] and result["files_bytes"]
     assert result["samples"] == result["orders"] and result["active_samples"] <= result["orders"]
     check_turnover(result)
+    assert result["early_seals"] == sum(
+        s[side + "_primary_early_seal"] for s in samples for side in ("first", "second"))
+    assert 0 <= result["early_seals"] <= result["segments"]
     assert result["cleanups"] == days and result["cleanup_max_ns"] > 0
     assert result["prepare_max_ns"] >= result["prepare_p99_ns"] > 0
     assert result["rotations"] == 100 and result["rotation_max_ns"] >= result["rotation_p99_ns"] > 0
@@ -434,10 +443,10 @@ def missing(root, target):
     assert len(list((root / "segments" / "1").glob("settlement-v1-*"))) == 1
 
 
-def lost_primary(root):
+def lost_primary(root, fault):
     # The third segment's primary can still write to the open descriptor.
     # Both receipts succeed, but sealing reopens the missing path.
-    run = subprocess.run(command(root, 5, test="lost-primary", interval_us=0),
+    run = subprocess.run(command(root, 5, test=fault, interval_us=0),
                          capture_output=True, text=True, timeout=15)
     assert run.returncode == 1 and "rolling primary seal" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (root / "new").exists(), run
@@ -447,6 +456,8 @@ def lost_primary(root):
     failed, = [fields(line, "rolling_timing") for line in run.stderr.splitlines()
                if line.startswith("rolling_timing term=4 ")]
     assert failed["first_primary_published"] > 0 and failed["first_primary_verified"] == 0
+    if fault == "lost-primary":
+        assert failed["first_primary_early_seal"] == failed["first_primary_recheck_ns"] == 0
     assert failed["cleanup_ns"] == 0
     assert all(value == 0 for key, value in failed.items() if key.startswith("second_primary_"))
     stopped = next(line for line in run.stderr.splitlines() if line.startswith("rolling_stopped "))
@@ -473,7 +484,8 @@ with tempfile.TemporaryDirectory() as folder:
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
-        lost_primary(base / "primary-seal")
+        lost_primary(base / "primary-seal", "lost-primary")
+        lost_primary(base / "late-loss", "lost-after-publish")
         held_business(base / "blocked-business")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
                                     ("disk", 5, {"min_disk": 2**63})]:

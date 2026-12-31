@@ -246,7 +246,8 @@ struct Feed {
         const char* prefix=side ? " second_primary_" : " first_primary_";
         std::cerr<<prefix<<"published="<<p.published<<prefix<<"confirmed="<<p.confirmed
                  <<prefix<<"in_flight="<<p.in_flight<<prefix<<"queued="<<p.queued
-                 <<prefix<<"verified="<<p.verified<<prefix<<"join_ns="<<p.join_ns;
+                 <<prefix<<"verified="<<p.verified<<prefix<<"join_ns="<<p.join_ns
+                 <<prefix<<"early_seal="<<p.early_seal<<prefix<<"recheck_ns="<<p.recheck_ns;
       }
       std::cerr<<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
     }
@@ -840,7 +841,7 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,ReplaceStage,DenySecondStage,
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,LostAfterPublish,ReplaceStage,DenySecondStage,
                   HoldFirstCut,HoldSecondCut,HoldSecondBusiness };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode,History& history) {
@@ -881,7 +882,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   auto owner=d.start();
   auto guard=std::make_unique<Guard>(*owner,d.root,d.options,Guard::Files{},
                                       [&history] {return history.retained.audit();},&placement);
-  U archive_backlog=0,peak_live=0;
+  U archive_backlog=0,peak_live=0,seal_candidate=0,early_seals=0;
   History::First first;
   Controller::Closing closing;
   // Keep the ticket outside the launch closure. If thread creation fails,
@@ -926,16 +927,25 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // writers before either slot can be used to prepare another successor.
     auto service=[&] {
       require(!history.failed.load(),"rolling first cut failed");
+      // The previous receiver is revoked, its final reports applied and
+      // its permit transferred. Overlap primary readback with the cold cut.
+      if (seal_candidate && owner->seal_revoked_daily(seal_candidate)) {
+        ++early_seals;
+        seal_candidate=0;
+      }
       if (closing.valid()) {
         if (hold || !ready(closing)) return;
+        seal_candidate=0;
         retired=closing.get();
         guard->check(true); // Last live sample before both primaries leave supervision.
         require(owner->publish_retirement(*retired),"rolling publication");
         cleanup_started=elapsed_ns();
         cleanup_stage="queued";
-        cleanup=std::async(hold_cleanup ? std::launch::deferred : std::launch::async,[&placement,&retired,&cleanup_stage,
+        cleanup=std::async(hold_cleanup ? std::launch::deferred : std::launch::async,[&placement,&retired,&cleanup_stage,&d,mode,term,
             &timing=feed.timing[term-2]] {
           placement.leave();
+          if (mode==Mode::LostAfterPublish && term==5)
+            std::filesystem::rename(d.root/"generation-9",d.root/"detached");
           cleanup_stage="primary_seal";
           require(retired->finish_daily_primaries_with_stats(timing.primary),"rolling primary seal");
           cleanup_stage="release";
@@ -1025,7 +1035,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
-    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
+    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
                        mode==Mode::ReplaceStage || mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) || (held_term && !held_pair) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup ||
@@ -1079,7 +1089,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       const U day=(term-3)/2;
       reports[day]=expected.check(d,*owner,calendar,day);
       // Small test only. The third window has been revoked and its writer
-      // cannot seal until the next window closes. Avoid a race with Python.
+      // remains active until the next rotation. Avoid a race with Python.
       if (mode==Mode::LostPrimary && term==3) {
         const auto primary=d.root/("generation-"+std::to_string(d.c.group.generation));
         const auto deadline=Clock::now()+2s;
@@ -1106,6 +1116,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     feed.preparation.push_back(successor.elapsed);
     require(owner->arm(*successor.prepared,successor.rates) &&
             owner->advance(successor.barrier),"rolling transition");
+    // Original lost-primary fixture exercises the deferred seal path.
+    // LostAfterPublish removes the file at reclamation with overlap enabled.
+    seal_candidate=mode==Mode::LostPrimary && term==3 ? 0 : d.c.group.generation;
     if (term%2) first=history.stage(*owner,std::move(d.w),placement,mode==Mode::ReplaceStage && term==1);
     else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement,
                                term==2*days-2 ? held_index : std::nullopt);
@@ -1168,7 +1181,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
            <<" turn_prepare_ns="<<longest.prepare
            <<" cleanups="<<cleaned<<" cleanup_max_ns="<<cleanup_max
            <<" recovery_ns="<<recovery<<" peak_rss_bytes="<<rss<<" files_bytes="<<bytes
-           <<" standby_switches="<<switches<<" archive_backlog_peak="<<archive_backlog<<" recovered=1 frozen=0";
+           <<" early_seals="<<early_seals<<" standby_switches="<<switches<<" archive_backlog_peak="<<archive_backlog<<" recovered=1 frozen=0";
   feed.report(s);
   std::cout<<std::endl;
 }

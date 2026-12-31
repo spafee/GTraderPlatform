@@ -146,6 +146,9 @@ public:
   // polling or durability claim on this path.
   [[nodiscard]] U published(U segment) const noexcept;
   [[nodiscard]] std::optional<Source> source(U segment) const;
+  // Offline finality only. Caller has revoked the counter and drained all
+  // reports. Request background readback without releasing a segment.
+  [[nodiscard]] bool seal_revoked_daily(U segment);
   enum class Alarm { Healthy, Lagging, Failed, Isolated, Exhausted, Protecting };
   struct Window {
     U segment,published,primary_confirmed,verified_copy,receiver_ack;
@@ -488,6 +491,9 @@ public:
   // empty span to skip sampling. Unvisited cells stay zero on failure.
   struct PrimaryJoin {
     U published{},confirmed{},in_flight{},queued{},verified{},join_ns{};
+    // The original-file check follows join. A rejected seal contributes
+    // no verified rows, even when the background readback succeeded.
+    U early_seal{},recheck_ns{};
   };
   [[nodiscard]] bool finish_daily_primaries_with_stats(std::span<PrimaryJoin> observations);
   // A copied value, valid only after preparation and before publication.
