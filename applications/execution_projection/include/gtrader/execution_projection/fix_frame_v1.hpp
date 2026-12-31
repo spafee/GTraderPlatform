@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
-#include <limits>
 #include <string_view>
 
 namespace gtrader::execution_projection::counter::fix {
@@ -187,13 +186,20 @@ class View {
       if (rest.size()<4 || rest.front()<'1' || rest.front()>'9') return false;
       unsigned tag=unsigned(rest.front()-'0');
       std::size_t width=1;
-      while (width<rest.size() && rest[width]!='=') {
+      // The minimum field size guarantees four readable bytes. Common
+      // tags fit in three digits. Only extensions need overflow checks.
+      while (width<3 && rest[width]!='=') {
         const auto digit=unsigned(rest[width]-'0');
-        if (digit>9 || tag>(std::numeric_limits<unsigned>::max()-digit)/10) return false;
+        if (digit>9) return false;
         tag=tag*10+digit;
         ++width;
       }
-      if (width==rest.size()) return false;
+      if (rest[width]!='=') {
+        const auto end=rest.data()+rest.size();
+        const auto parsed_tag=std::from_chars(rest.data(),end,tag);
+        if (parsed_tag.ec!=std::errc{} || parsed_tag.ptr==end || *parsed_tag.ptr!='=') return false;
+        width=std::size_t(parsed_tag.ptr-rest.data());
+      }
       rest.remove_prefix(width+1);
       std::size_t n{};
       while (n<rest.size() && detail::printable(rest[n])) ++n;
