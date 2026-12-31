@@ -65,6 +65,18 @@ export MANAGER_UAT_DIR="$(mktemp -d /tmp/gtrader.XXXXXXXX)/desk"
 
 带 `uatqt` 的测试通过离屏 Qt 窗口分别点击 CTP 和易盛的模拟报单、撤单。在允许下一次点击前，管理端处理函数通过同一本机套接字读取快照，核对三方原始字段、已撤前缀与零成交。另验易盛缺状态时两个按钮均禁用且管理端为 BLOCKED，窗口退出后读取返回 409，不能显示旧订单。该测试不启动 HTTP 监听、不依赖数据库，不覆盖登录权限、浏览器渲染或外部柜台。执行前需准备好管理服务的 Go 依赖。
 
+另可在本机用浏览器贯通核验。在项目根目录使用上述绝对路径 `work`，先按[管理端测试说明](../../management/README.md)构建管理前端、准备 Playwright 浏览器和独立的 PostgreSQL 测试库，设置 `TEST_DATABASE_URL`。已有 Chrome 时可指定 `MANAGER_CHROME`。以下命令限定本机单个浏览器测试文件，不适用于 CI。无需手动启动 Qt 窗口或管理端。
+
+```sh
+(
+  cd management/server
+  GTRADER_UAT_BUILD="$work/build" MANAGER_BROWSER_TESTS=1 \
+    go test -tags uatqt -count=1 -v -run '^TestQtOrderBrowser$' .
+)
+```
+
+每个场景独立启动离屏 Qt、本机回环 HTTP 服务和临时数据库 schema。普通查看者不能访问核对入口。管理员打开一次弹窗，测试通过本地同步文件逐步放行 Qt 点击，等待页面自动刷新，逐行核对三方的已报、已撤、系统号、报单引用及零成交。易盛缺状态场景预先指定为禁止报单，须显示空订单和拦截原因。窗口退出后三个场景皆须返回 409 且页面清除旧记录。浏览器不通过管理接口发交易指令，测试不连接外部柜台。
+
 在同一 shell 继承上述四个环境变量，按[管理端说明](../../management/server/cmd/uat-orders/README.md#管理工作台)启动已配置的隔离管理服务。Qt 创建新目录并限定当前用户访问，使用短路径以适配 Unix 套接字长度。切换柜台、批次或重测时使用新目录，重启测试管理服务。CTP 将 vendor 改为 CTP。易盛缺少状态的反例在 TAP 命令最后追加 `--missing-state`，平台拒绝预占，Qt 两个按钮均禁用。
 
 1. 管理员进入「交易查询 → UAT 报撤核对」。本地 Qt 登录期间显示“等待平台登录”，只有收到就绪信号后才显示“等待 Qt 报单”。若易盛合约状态缺失，直接显示未预占并禁止报单。查看角色没有入口，直接读接口返回 403。

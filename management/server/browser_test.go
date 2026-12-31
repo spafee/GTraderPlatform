@@ -17,6 +17,11 @@ func TestBrowser(t *testing.T) {
 	if os.Getenv("MANAGER_BROWSER_TESTS") != "1" {
 		t.Skip("enable via MANAGER_BROWSER_TESTS=1")
 	}
+	runBrowser(t)
+}
+
+func runBrowser(t *testing.T) {
+	t.Helper()
 	if os.Getenv("TEST_DATABASE_URL") == "" {
 		t.Fatal("browser testing requires TEST_DATABASE_URL")
 	}

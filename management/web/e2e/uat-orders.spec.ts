@@ -92,24 +92,78 @@ test('admin sees no entry by default and can inspect a pinned batch when enabled
     const resume = (step: string) => writeFile(join(sync, step + '.go'), '', { flag: 'wx' })
     const vendor = process.env.MANAGER_UAT_VENDOR!
     const table = dialog.getByRole('table', { name: vendor + ' 三方记录' })
+    const disconnect = async (step: string) => {
+      const unavailable = page.waitForResponse(
+        (r) => r.url().endsWith('/api/uat/orders') && r.status() === 409,
+      )
+      await resume(step)
+      expect(await (await unavailable).json()).not.toHaveProperty('orders')
+      await expect(dialog.getByRole('alert')).toContainText('不可用')
+      await expect(dialog.getByRole('table')).toHaveCount(0)
+      await expect(dialog.locator('code')).toHaveCount(0)
+      await expect(dialog).not.toContainText('000042')
+    }
+    // Select this case from the fixture, never from the response under test.
+    if (process.env.MANAGER_QT_EXPECT === 'blocked') {
+      expect(vendor).toBe('TAP')
+      expect(body).toMatchObject({ stage: 'BLOCKED' })
+      expect(body.orders).toEqual({})
+      await expect(dialog.getByRole('status')).toContainText('合约交易状态缺失 · 未预占，禁止报单')
+      await expect(dialog.getByRole('table')).toHaveCount(0)
+      await dialog.screenshot({ path: test.info().outputPath('blocked.png') })
+      await disconnect('blocked')
+      return
+    }
+    expect(body.stage).toBe('WAITING')
+    expect(body.orders).toEqual({})
     await expect(dialog).toContainText('等待 Qt 报单')
-    await resume('ready')
-    await expect(dialog).toContainText('已报 · 排队中')
-    await expect(table.locator('tbody tr')).toHaveCount(3)
-    await expect(table.getByText('尚无撤单回报')).toHaveCount(3)
     const sys = vendor === 'TAP' ? 'T042' : 'C042'
-    await expect(dialog.locator('code')).toHaveText(sys)
-    await expect(dialog).toContainText('000042')
-    await dialog.screenshot({ path: test.info().outputPath('working.png') })
-    await resume('working')
-    await expect(dialog).toContainText('1 笔已撤')
-    await expect(table.locator('tbody tr').filter({ hasText: 'CANCELED' })).toHaveCount(3)
-    await expect(dialog.locator('code')).toHaveText(sys)
-    await expect(dialog).toContainText('000042')
-    await dialog.screenshot({ path: test.info().outputPath('canceled.png') })
-    await resume('canceled')
-    await expect(dialog.getByRole('alert')).toContainText('不可用')
-    await expect(table).toHaveCount(0)
+    const symbol = vendor === 'TAP' ? 'ES2412' : 'rb2501'
+    for (const stage of ['WORKING', 'CANCELED']) {
+      const working = stage === 'WORKING'
+      const update = page.waitForResponse(
+        async (r) => r.url().endsWith('/api/uat/orders') && r.ok() && (await r.json()).stage === stage,
+      )
+      await resume(working ? 'ready' : 'working')
+      const report = await (await update).json()
+      expect(report).toMatchObject({ source, run, readOnly: true, signed: false })
+      expect(Object.keys(report.orders)).toEqual([vendor])
+      const rows = table.locator('tbody tr')
+      await expect(dialog).toContainText(working ? '已报 · 排队中' : '1 笔已撤')
+      await expect(dialog.locator('code')).toHaveText(sys)
+      await expect(dialog).toContainText('000042')
+      await expect(dialog).toContainText(symbol)
+      await expect(rows).toHaveCount(3)
+      expect(report.orders[vendor]).toHaveLength(3)
+      for (const [i, src] of ['client', 'platform', 'counter'].entries()) {
+        const identity = {
+          source: src,
+          run,
+          vendor,
+          day: '20241128',
+          symbol,
+          ref: '000042',
+          sys,
+          side: 'BUY',
+          priceTicks: '100',
+          lots: '1',
+          filled: '0',
+        }
+        const record = report.orders[vendor][i]
+        expect(record.working).toMatchObject({ ...identity, state: 'WORKING', line: i + 2 })
+        await expect(rows.nth(i)).toContainText(['客户端', '交易平台', '模拟柜台'][i])
+        await expect(rows.nth(i)).toContainText('WORKING 第 ' + (i + 2) + ' 行')
+        if (working) {
+          expect(record.canceled).toMatchObject({ state: '', line: 0 })
+          await expect(rows.nth(i)).toContainText('尚无撤单回报')
+        } else {
+          expect(record.canceled).toMatchObject({ ...identity, state: 'CANCELED', line: i + 5 })
+          await expect(rows.nth(i)).toContainText('CANCELED 第 ' + (i + 5) + ' 行')
+        }
+      }
+      await dialog.screenshot({ path: test.info().outputPath(stage.toLowerCase() + '.png') })
+    }
+    await disconnect('canceled')
     return
   }
   await expect(dialog).toContainText(source === 'offline' ? '离线模拟' : '外部模拟站点')

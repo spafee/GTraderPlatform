@@ -21,6 +21,27 @@ import (
 // admin handler against the same live socket before allowing the next click.
 // This test does not start a network listener or provision a database.
 func TestQtOrderMirror(t *testing.T) {
+	exerciseQtOrders(t, false)
+}
+
+// Reuse the actual manager router, disposable test schema and built Vue app.
+// The browser advances the Qt fixture through local files, never the order API.
+func TestQtOrderBrowser(t *testing.T) {
+	if os.Getenv("MANAGER_BROWSER_TESTS") != "1" {
+		t.Skip("enable via MANAGER_BROWSER_TESTS=1")
+	}
+	if os.Getenv("CI") != "" {
+		t.Fatal("the dedicated browser spec is for local use only")
+	}
+	t.Setenv("MANAGER_E2E_FILE", "uat-orders.spec.ts")
+	t.Setenv("MANAGER_TEST_SOURCE", "")
+	t.Setenv("MANAGER_TEST_BRIDGE", "")
+	t.Setenv("MANAGER_TEST_OBSERVATIONS", "")
+	exerciseQtOrders(t, true)
+}
+
+func exerciseQtOrders(t *testing.T, browser bool) {
+	t.Helper()
 	build := os.Getenv("GTRADER_UAT_BUILD")
 	if !filepath.IsAbs(build) {
 		t.Fatal("GTRADER_UAT_BUILD must be the absolute build directory")
@@ -61,6 +82,36 @@ func TestQtOrderMirror(t *testing.T) {
 			go func() { exit = cmd.Wait(); close(done) }()
 			defer func() { cancel(); <-done }()
 			setUAT(t, dir, "qt-check", "qt", tc.vendor)
+			waitForQt := func(step string) {
+				t.Helper()
+				for {
+					if _, err := os.Stat(filepath.Join(root, step+".png")); err == nil {
+						break
+					}
+					select {
+					case <-done:
+						t.Fatalf("Qt exited before %s: %v %s", step, exit, stderr.String())
+					case <-ctx.Done():
+						t.Fatal("Qt barrier timeout", step)
+					case <-time.After(20 * time.Millisecond):
+					}
+				}
+			}
+			if browser {
+				step := "ready"
+				if tc.blocked {
+					step = "blocked"
+				}
+				waitForQt(step)
+				t.Setenv("MANAGER_QT_TEST_DIR", root)
+				t.Setenv("MANAGER_QT_EXPECT", step)
+				runBrowser(t)
+				<-done
+				if exit != nil {
+					t.Fatal(exit, stderr.String())
+				}
+				return
+			}
 			batch, err := configuredUAT()
 			if err != nil {
 				t.Fatal(err)
@@ -80,18 +131,7 @@ func TestQtOrderMirror(t *testing.T) {
 			var prior []uatorders.History
 			for _, stage := range stages {
 				step := map[string]string{"WAITING": "ready", "WORKING": "working", "CANCELED": "canceled", "BLOCKED": "blocked"}[stage]
-				for {
-					if _, err := os.Stat(filepath.Join(root, step+".png")); err == nil {
-						break
-					}
-					select {
-					case <-done:
-						t.Fatalf("Qt exited before %s: %v %s", stage, exit, stderr.String())
-					case <-ctx.Done():
-						t.Fatal("Qt barrier timeout", stage)
-					case <-time.After(20 * time.Millisecond):
-					}
-				}
+				waitForQt(step)
 				var report struct {
 					Stage, Run, Source string
 					ReadOnly           bool
