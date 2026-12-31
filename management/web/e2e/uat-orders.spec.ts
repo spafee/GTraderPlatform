@@ -1,3 +1,5 @@
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import { login } from './login'
 
@@ -29,6 +31,33 @@ test('admin sees no entry by default and can inspect a pinned batch when enabled
   const dialog = page.getByRole('dialog', { name: 'UAT 报撤核对' })
   await expect(dialog).toContainText('未签名')
   await expect(dialog).toContainText(run)
+  if (source === 'qt') {
+    // Only the explicit offline Qt test harness accepts these local barriers.
+    const sync = process.env.MANAGER_QT_TEST_DIR
+    if (!sync || run !== 'qt-check') throw new Error('Qt fixture required')
+    const resume = (step: string) => writeFile(join(sync, step + '.go'), '', { flag: 'wx' })
+    const vendor = process.env.MANAGER_UAT_VENDOR!
+    const table = dialog.getByRole('table', { name: vendor + ' 三方记录' })
+    await expect(dialog).toContainText('等待 Qt 报单')
+    await resume('ready')
+    await expect(dialog).toContainText('已报 · 排队中')
+    await expect(table.locator('tbody tr')).toHaveCount(3)
+    await expect(table.getByText('尚无撤单回报')).toHaveCount(3)
+    const sys = vendor === 'TAP' ? 'T042' : 'C042'
+    await expect(dialog.locator('code')).toHaveText(sys)
+    await expect(dialog).toContainText('000042')
+    await dialog.screenshot({ path: test.info().outputPath('working.png') })
+    await resume('working')
+    await expect(dialog).toContainText('1 笔已撤')
+    await expect(table.locator('tbody tr').filter({ hasText: 'CANCELED' })).toHaveCount(3)
+    await expect(dialog.locator('code')).toHaveText(sys)
+    await expect(dialog).toContainText('000042')
+    await dialog.screenshot({ path: test.info().outputPath('canceled.png') })
+    await resume('canceled')
+    await expect(dialog.getByRole('alert')).toContainText('不可用')
+    await expect(table).toHaveCount(0)
+    return
+  }
   await expect(dialog).toContainText(source === 'offline' ? '离线模拟' : '外部模拟站点')
   const vendors = source === 'offline' ? ['CTP', 'TAP'] : [process.env.MANAGER_UAT_VENDOR!]
   expect(Object.keys(body.orders)).toEqual(vendors)
