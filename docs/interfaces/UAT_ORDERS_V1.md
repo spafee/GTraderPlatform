@@ -67,3 +67,25 @@ export MANAGER_UAT_DIR="$(mktemp -d /tmp/gtrader.XXXXXXXX)/desk"
 4. 工作台打开时每个成功响应后 500 毫秒再读一次。每次都读取当前会话全量前缀，快速撤单或中途打开也能看到已报和已撤。仅接收约定的三行或六行，缺行、跨批、标识变化、阶段回退、断线与超时清除结果。重连需明确点击重新核对。关闭窗口不补发任何指令。
 
 本机数据为未签名的离线观察值，不能确认外部柜台身份、结算、入账或释放预占。固定 TSV 核对仍独立工作。已报的即时观察不代表已完成归档。测试进程可用 Qt Test 在离屏平台驱动真实按钮，和 Chrome 测试通过单独的本地测试屏障协调，普通窗口不读取任何屏障文件。
+
+### Qt 历史回放和模拟站点只读观察
+
+历史回放使用显式入口。示例使用已脱敏的离线测试记录。将 `EVIDENCE` 指向只含同一批次、同一柜台的三份完整 TSV 的目录。
+
+```sh
+export MANAGER_UAT_RUN=replay-check MANAGER_UAT_VENDOR=CTP MANAGER_UAT_SOURCE=qt-replay
+export MANAGER_UAT_DIR="$(mktemp -d /tmp/uat.XXXXXXXX)/session"
+build/gtrader_uat_qt "$MANAGER_UAT_DIR" "$MANAGER_UAT_RUN" "$MANAGER_UAT_VENDOR" --replay "$EVIDENCE"
+```
+
+按上节说明将四个环境变量传给隔离管理服务。Qt 先完整读取 client.tsv、platform.tsv、counter.tsv。每份必须依序包含一条 WORKING 和一条 CANCELED，限价买一手、零成交。三方身份字段和两次回报必须逐字节对应。点击两次回放按钮依次展示已报和已撤，管理端标明历史来源。该入口没有柜台连接、报单或撤单功能。回放展示时刻不能用于衡量原始链路延迟。
+
+| 固定来源 | 本机只读帧首列 | 允许阶段 |
+| --- | --- | --- |
+| `qt` | `UAT1` | 原离线模拟流程 |
+| `qt-replay` | `UAT1REPLAY` | WAITING、WORKING、CANCELED |
+| `qt-simulator` | `UAT1SIM` | WAITING、BLOCKED、INSERTING、WORKING、CANCELING、CANCELED |
+
+后两种来源沿用单柜台 simulator 的编号约束。ref 为 1 至 12 位数字，sys 总长 1 至 20，允许前导 ASCII 空格和其后的 ASCII 字母数字。不能删去前导空格。帧首行其余三列为批次、柜台、阶段。前三种无订单阶段 WAITING、BLOCKED、INSERTING 只有首行。WORKING、CANCELING 依次附上 client、platform、counter 的三条 WORKING，CANCELED 再追加三条 CANCELED。每行以 LF 结束。BLOCKED 只允许在尚未报单时出现，此后不可回退或转入报单。
+
+`qt-simulator` 只读取另行部署的隔离观察程序，不在仓库内启动外部连接。必须固定来源，禁止用回放数据代替当前会话。行情可用、登录成功、存在合约或查询完成均不足以确认合约连续交易。缺少可核实状态时观察程序须拦截并报告 BLOCKED。管理端只读，不能通过套接字放行、重发、解冻或改变柜台状态。所有本机帧均未签名，不能单独证明柜台身份或真实发单。

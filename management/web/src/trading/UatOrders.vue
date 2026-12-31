@@ -20,7 +20,7 @@ type OrderEvent = {
 type Report = {
   run: string
   checkedAt: string
-  source: 'offline' | 'simulator' | 'qt'
+  source: 'offline' | 'simulator' | 'qt' | 'qt-simulator' | 'qt-replay'
   stage?: 'BLOCKED' | 'WAITING' | 'INSERTING' | 'WORKING' | 'CANCELING' | 'CANCELED'
   signed: false
   readOnly: true
@@ -30,18 +30,30 @@ type Report = {
 const open = shallowRef(false)
 const url = computed(() => (open.value ? '/api/uat/orders' : ''))
 const { data, error, refresh } = useRead<Report>(url, true, 3000)
-const qt = computed(() => data.value?.source === 'qt')
-const labels = { offline: '离线模拟', simulator: '外部模拟站点', qt: 'Qt 离线模拟 · 自动核对' }
+const isMirror = (source?: Report['source']) =>
+  source === 'qt' || source === 'qt-simulator' || source === 'qt-replay'
+const qt = computed(() => isMirror(data.value?.source))
+const replay = computed(() => data.value?.source === 'qt-replay')
+const labels = {
+  offline: '离线模拟',
+  simulator: '外部模拟站点',
+  qt: 'Qt 离线模拟 · 自动核对',
+  'qt-simulator': 'Qt 外部模拟站点 · 自动核对',
+  'qt-replay': 'Qt 历史回放 · 仅核对历史记录',
+}
 const status = computed(() => {
   switch (data.value?.stage) {
     case 'BLOCKED':
-      return '合约交易状态缺失 · 未预占，禁止报单'
+      return data.value?.source === 'qt-simulator'
+        ? '合约交易状态未确认 · 禁止报单'
+        : '合约交易状态缺失 · 未预占，禁止报单'
     case 'WAITING':
-      return '等待 Qt 报单'
+      if (replay.value) return '等待回放'
+      return data.value?.source === 'qt-simulator' ? '等待模拟站点状态' : '等待 Qt 报单'
     case 'INSERTING':
       return '已提交 · 等待回报'
     case 'WORKING':
-      return '三方记录一致 · 已报 · 排队中'
+      return replay.value ? '历史三方记录一致 · 当时已报' : '三方记录一致 · 已报 · 排队中'
     case 'CANCELING':
       return '撤单待确认'
     default:
@@ -51,7 +63,7 @@ const status = computed(() => {
 // Schedule only after a validated response. Closing, an error or an expired
 // session discards the old rows and stops the polling loop.
 watch([open, data], ([visible, report], _, cleanup) => {
-  if (!visible || report?.source !== 'qt') return
+  if (!visible || !isMirror(report?.source)) return
   const timer = window.setTimeout(refresh, 500)
   cleanup(() => window.clearTimeout(timer))
 })
@@ -127,7 +139,8 @@ const orders = computed(() =>
             <tbody>
               <tr v-for="{ working, canceled } in records" :key="working.source">
                 <th scope="row">
-                  {{ sources[working.source] }} <span>{{ qt ? '实时' : working.source + '.tsv' }}</span>
+                  {{ sources[working.source] }}
+                  <span>{{ replay ? '回放' : qt ? '实时' : working.source + '.tsv' }}</span>
                 </th>
                 <td>
                   {{ working.state }} <span>第 {{ working.line }} 行</span>

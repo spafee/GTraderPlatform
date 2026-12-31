@@ -142,3 +142,28 @@ it('polls the open Qt order, distinguishes a pending cancel and clears a lost fe
     vi.useRealTimers()
   }
 })
+
+it.each([
+  ['qt-simulator', 'Qt 外部模拟站点', '实时'],
+  ['qt-replay', 'Qt 历史回放', '回放'],
+])('keeps the declared origin visible throughout %s', async (source, label, marker) => {
+  vi.useFakeTimers()
+  try {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ ...report, source, stage: 'WAITING', orders: {} }))
+      .mockResolvedValueOnce(Response.json({ ...report, source, stage: 'CANCELED' }))
+    vi.stubGlobal('fetch', fetch)
+    const wrapper = page()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(label)
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(wrapper.text()).toContain(working.ref)
+    expect(wrapper.get('tbody').text()).toContain(marker)
+    if (source === 'qt-replay') expect(wrapper.text()).not.toContain('实时')
+  } finally {
+    vi.useRealTimers()
+  }
+})

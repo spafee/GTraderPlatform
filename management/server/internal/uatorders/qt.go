@@ -19,8 +19,8 @@ type qtMirror struct {
 	blocked bool
 }
 
-var invalidQt = errors.New("Qt 离线会话记录缺失、冲突或回退，请核对原单")
-var unavailableQt = errors.New("Qt 离线会话不可用，请核对批次和客户端连接")
+var invalidQt = errors.New("Qt 核对会话记录缺失、冲突或回退，请核对原单")
+var unavailableQt = errors.New("Qt 核对会话不可用，请核对批次和客户端连接")
 
 func (b *Batch) readQt() (*Report, error) {
 	m := b.mirror
@@ -45,7 +45,23 @@ func (b *Batch) parseQt(frame string) (*Report, error) {
 	lines := strings.Split(frame, "\n")
 	h := strings.Split(lines[0], "\t")
 	vendor := b.vendors[0]
-	if len(h) != 4 || h[0] != "UAT1" || h[1] != b.run || h[2] != vendor || lines[len(lines)-1] != "" {
+	// Origin is fixed by deployment, never inferred from an incoming frame.
+	// A replay must not be displayed as a current simulator session.
+	var version string
+	switch b.source {
+	case "qt":
+		version = "UAT1"
+	case "qt-simulator":
+		version = "UAT1SIM"
+	case "qt-replay":
+		version = "UAT1REPLAY"
+	default:
+		return nil, invalidQt
+	}
+	if len(h) != 4 || h[0] != version || h[1] != b.run || h[2] != vendor || lines[len(lines)-1] != "" {
+		return nil, invalidQt
+	}
+	if b.source == "qt-replay" && h[3] != "WAITING" && h[3] != "WORKING" && h[3] != "CANCELED" {
 		return nil, invalidQt
 	}
 	if (b.mirror.blocked && h[3] != "BLOCKED") || (h[3] == "BLOCKED" && b.mirror.rank > 1) {
@@ -56,7 +72,7 @@ func (b *Batch) parseQt(frame string) (*Report, error) {
 	if rank == 0 || rank < b.mirror.rank || len(lines) != 2+3*groups {
 		return nil, invalidQt
 	}
-	r := &Report{Run: b.run, Source: "qt", Stage: h[3], Pinned: true, Orders: make(map[string][]History)}
+	r := &Report{Run: b.run, Source: b.source, Stage: h[3], Pinned: true, Orders: make(map[string][]History)}
 	var rows [3]History
 	for i, line := range lines[1 : len(lines)-1] {
 		e, err := b.decode(line, i+2, []string{"client", "platform", "counter"}[i%3])
