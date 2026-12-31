@@ -40,6 +40,7 @@ type settings struct {
 	TodayRate  string `json:"todayRate"`
 }
 type accountDetail struct {
+	Purpose         string `json:"purpose"`
 	Level           string `json:"level"`
 	Type            string `json:"type"`
 	Parent          string `json:"parent"`
@@ -65,23 +66,24 @@ func (a *account) restrict(p principal) {
 
 type accountInput struct {
 	settings
-	Reason string  `json:"reason"`
-	Level  string  `json:"level,omitempty"`
-	Type   string  `json:"type,omitempty"`
-	Parent *string `json:"parent,omitempty"`
+	Reason  string  `json:"reason"`
+	Purpose string  `json:"purpose,omitempty"`
+	Level   string  `json:"level,omitempty"`
+	Type    string  `json:"type,omitempty"`
+	Parent  *string `json:"parent,omitempty"`
 }
 
 const accountFields = `id,name,group_name,status,version,
     margin_rate::text,open_rate::text,close_rate::text,today_rate::text,
     equity::text,margin::text,(equity-margin-held-frozen_margin-frozen_fee)::text,pnl::text,fee::text,
     round(margin*100/nullif(equity,0),2)::text,
-    level,account_type,coalesce(parent_id,''),coalesce(template_name,''),coalesce(template_version,0),
+    level,purpose,account_type,coalesce(parent_id,''),coalesce(template_name,''),coalesce(template_version,0),
     held::text,frozen_margin::text,frozen_fee::text`
 
 func scanAccount(row pgx.Row) (account, error) {
 	var a account
 	err := row.Scan(&a.ID, &a.Name, &a.Group, &a.Status, &a.Version, &a.MarginRate, &a.OpenRate, &a.CloseRate, &a.TodayRate,
-		&a.Equity, &a.Margin, &a.Available, &a.PnL, &a.Fee, &a.Risk, &a.Level, &a.Type, &a.Parent, &a.Template, &a.TemplateVersion, &a.Held, &a.FrozenMargin, &a.FrozenFee)
+		&a.Equity, &a.Margin, &a.Available, &a.PnL, &a.Fee, &a.Risk, &a.Level, &a.Purpose, &a.Type, &a.Parent, &a.Template, &a.TemplateVersion, &a.Held, &a.FrozenMargin, &a.FrozenFee)
 	return a, err
 }
 
@@ -99,7 +101,28 @@ func openStatus(s string) bool {
 }
 func validStatus(s string) bool { return openStatus(s) || s == "已停用" || s == "已销户" }
 func validAccountLevel(s string) bool {
-	return s == "主账户" || s == "子账户" || s == "资金账户" || s == "交易账户"
+	return s == "独立账户" || s == "主账户" || s == "子账户"
+}
+func validAccountPurpose(s string) bool {
+	return s == "未设置" || s == "资金账户" || s == "交易账户"
+}
+
+// Older create requests expressed either relationship or purpose in level.
+// Never infer a missing purpose from a family relationship.
+func openingClassification(level, purpose string) (string, string) {
+	if level == "" {
+		level = "独立账户"
+		if purpose == "" {
+			purpose = "交易账户"
+		}
+	}
+	if purpose == "" {
+		if level == "交易账户" || level == "资金账户" {
+			return "独立账户", level
+		}
+		purpose = "未设置"
+	}
+	return level, purpose
 }
 func validAccountType(s string) bool {
 	return s == "自营" || s == "资管" || s == "模拟" || s == "测试"
@@ -211,6 +234,9 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 		if in.Level == "" {
 			in.Level = old.Level
 		}
+		if in.Purpose == "" {
+			in.Purpose = old.Purpose
+		}
 		if in.Type == "" {
 			in.Type = old.Type
 		}
@@ -236,9 +262,7 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 		if !openStatus(in.Status) {
 			return account{}, accountError("新账户不能直接停用或销户")
 		}
-		if in.Level == "" {
-			in.Level = "交易账户"
-		}
+		in.Level, in.Purpose = openingClassification(in.Level, in.Purpose)
 		if in.Type == "" {
 			in.Type = "模拟"
 		}
@@ -246,8 +270,8 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 			parent = *in.Parent
 		}
 	}
-	if !validAccountType(in.Type) || !validAccountLevel(in.Level) || (in.Level == "子账户" && in.Status != "已销户") != (parent != "") {
-		return account{}, accountError("请核对层级、账户类型及主账户")
+	if !validAccountType(in.Type) || !validAccountLevel(in.Level) || !validAccountPurpose(in.Purpose) || (in.Level == "子账户" && in.Status != "已销户") != (parent != "") {
+		return account{}, accountError("请核对主子关系、账户用途、类型及上级主账户")
 	}
 	if parent != "" && (before == nil || parent != before.Parent) {
 		if !idPattern.MatchString(parent) || parent == in.ID {
@@ -268,15 +292,15 @@ func saveAccount(ctx context.Context, tx pgx.Tx, in accountInput, user principal
 			return account{}, accountError("请选择同组有效的主账户")
 		}
 	}
-	args := []any{in.ID, in.Name, in.Group, in.Status, in.MarginRate, in.OpenRate, in.CloseRate, in.TodayRate, in.Level, in.Type, parent}
+	args := []any{in.ID, in.Name, in.Group, in.Status, in.MarginRate, in.OpenRate, in.CloseRate, in.TodayRate, in.Level, in.Type, parent, in.Purpose}
 	query := `UPDATE manager_accounts SET name=$2,group_name=$3,status=$4,margin_rate=$5::text::numeric,
         open_rate=$6::text::numeric,close_rate=$7::text::numeric,today_rate=$8::text::numeric,
-        level=$9,account_type=$10,parent_id=nullif($11,''),version=version+1 WHERE id=$1`
+        level=$9,account_type=$10,parent_id=nullif($11,''),purpose=$12,version=version+1 WHERE id=$1`
 	if !existing {
 		query = `INSERT INTO manager_accounts(id,name,group_name,status,margin_rate,open_rate,close_rate,today_rate,
-            level,account_type,parent_id,template_name,template_version)
+            level,account_type,parent_id,purpose,template_name,template_version)
             VALUES ($1,$2,$3,$4,$5::text::numeric,$6::text::numeric,$7::text::numeric,$8::text::numeric,
-                $9,$10,nullif($11,''),$12,$13)`
+                $9,$10,nullif($11,''),$12,$13,$14)`
 		if template != nil {
 			args = append(args, template.Name, template.Version)
 			action = "模板开户"
@@ -333,7 +357,7 @@ func checkTransition(ctx context.Context, tx pgx.Tx, old account, in accountInpu
 			return accountError("所有币种余额、占用及未决资金事项清理后才能销户")
 		}
 	}
-	if !closing && old.Group == in.Group && old.Level == in.Level {
+	if !closing && old.Group == in.Group && old.Level == in.Level && old.Purpose == in.Purpose {
 		return nil
 	}
 	var children, funds, online bool
@@ -344,8 +368,12 @@ func checkTransition(ctx context.Context, tx pgx.Tx, old account, in accountInpu
 	if err != nil {
 		return err
 	}
-	if children || funds || old.Group != in.Group && old.Parent != "" {
-		return accountError("请先解除主子账户或资金账户关系")
+	moving := old.Group != in.Group
+	if children && (closing || moving || old.Level != in.Level) || moving && old.Parent != "" {
+		return accountError("请先解除主子账户关系")
+	}
+	if funds && (closing || moving || old.Purpose != in.Purpose) {
+		return accountError("请先解除资金账户绑定")
 	}
 	if closing && online {
 		return accountError("销户前请先下线全部模拟终端")

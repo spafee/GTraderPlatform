@@ -180,7 +180,7 @@ func (a accounts) saveBindings(c *gin.Context) {
 		// replacement relationship set and its audit entry commit together.
 		var count int
 		err = tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT id FROM manager_accounts
-            WHERE id=ANY($1::text[]) AND group_name=$2 AND level='资金账户' AND status<>'已销户'
+            WHERE id=ANY($1::text[]) AND group_name=$2 AND purpose='资金账户' AND status<>'已销户'
             ORDER BY id FOR SHARE) AS selected`, req.Funds, current.Group).Scan(&count)
 		if err != nil {
 			return nil, nil, err

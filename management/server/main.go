@@ -48,7 +48,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 6
+const schemaVersion = 7
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string

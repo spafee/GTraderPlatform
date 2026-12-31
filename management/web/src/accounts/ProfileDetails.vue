@@ -34,8 +34,10 @@ const mutable = computed(() => props.writable && account.status !== '已销户')
     </nav>
     <template v-if="tab === '基础资料'">
       <dl>
-        <dt>账户层级</dt>
+        <dt>主子关系</dt>
         <dd>{{ account.level }}</dd>
+        <dt>账户用途</dt>
+        <dd>{{ account.purpose }}</dd>
         <dt>账户类型</dt>
         <dd>{{ account.type }}</dd>
         <dt>账户状态</dt>

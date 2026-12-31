@@ -48,7 +48,8 @@ const fields = computed(() => {
   if (tab.value === '权限')
     return [
       ['账户状态', statusLabel(a.status)],
-      ['账户层级', a.level],
+      ['主子关系', a.level],
+      ['账户用途', a.purpose],
       ['账户类型', a.type],
       ['管理配置版本', 'V' + a.version],
     ]

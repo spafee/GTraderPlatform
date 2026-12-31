@@ -7,7 +7,15 @@ import { ElMessage } from 'element-plus'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
 import { managedGroups } from '../permissions'
-import { accountTypes, levels, statuses, statusLabel, type Account, type Portfolio } from '../types'
+import {
+  accountTypes,
+  accountPurposes,
+  levels,
+  statuses,
+  statusLabel,
+  type Account,
+  type Portfolio,
+} from '../types'
 import { normalizeGroups, type Directory, type DirectoryAction, type Profile } from './directory'
 import ProfileDetails from './ProfileDetails.vue'
 import EditorDialog from './EditorDialog.vue'
@@ -25,6 +33,7 @@ const edit = shallowRef<Account | null>()
 const page = shallowRef(1)
 const group = shallowRef('')
 const level = shallowRef('')
+const purpose = shallowRef('')
 const type = shallowRef('')
 const status = shallowRef('')
 const query = shallowRef('')
@@ -39,6 +48,7 @@ const list = useRead<Portfolio>(
           q: applied.value,
           group: group.value,
           level: level.value,
+          purpose: purpose.value,
           type: type.value,
           status: status.value,
           page: String(page.value),
@@ -68,7 +78,7 @@ const groups = computed(
 const templates = computed(
   () =>
     metadata.value?.templates.filter((t) =>
-      [t.name, t.type, t.level].some((s) => s.includes(applied.value)),
+      [t.name, t.type, t.level, t.purpose].some((s) => s.includes(applied.value)),
     ) ?? [],
 )
 const total = computed(() =>
@@ -82,10 +92,17 @@ const loading = computed(() => !metadata.value || (section.value === '账户档�
 function slice<T>(rows: T[]) {
   return rows.slice((page.value - 1) * size, page.value * size)
 }
-watch([group, status, type, level, applied], () => (page.value = 1), { flush: 'sync' })
+watch([group, status, type, level, purpose, applied], () => (page.value = 1), { flush: 'sync' })
 watch(section, reset, { flush: 'sync' })
 function reset() {
-  query.value = applied.value = group.value = level.value = type.value = status.value = ''
+  query.value =
+    applied.value =
+    group.value =
+    level.value =
+    purpose.value =
+    type.value =
+    status.value =
+      ''
   page.value = 1
 }
 function find() {
@@ -188,8 +205,21 @@ function accountSaved(account: Account) {
         value-on-clear=""
         ><el-option v-for="name in groupNames" :key="name" :value="name"
       /></el-select>
-      <el-select v-model="level" aria-label="档案层级" placeholder="全部层级" clearable value-on-clear=""
+      <el-select
+        v-model="level"
+        aria-label="主子关系"
+        placeholder="全部主子关系"
+        clearable
+        value-on-clear=""
         ><el-option v-for="v in levels" :key="v" :value="v"
+      /></el-select>
+      <el-select
+        v-model="purpose"
+        aria-label="账户用途"
+        placeholder="全部用途"
+        clearable
+        value-on-clear=""
+        ><el-option v-for="v in accountPurposes" :key="v" :value="v"
       /></el-select>
       <el-select v-model="type" aria-label="档案类型" placeholder="全部类型" clearable value-on-clear=""
         ><el-option v-for="v in accountTypes" :key="v" :value="v"
@@ -214,7 +244,8 @@ function accountSaved(account: Account) {
               <th>账户名称</th>
               <th>账户编号</th>
               <th>账户组</th>
-              <th>层级</th>
+              <th>主子关系</th>
+              <th>账户用途</th>
               <th>类型</th>
               <th>上级主账户</th>
               <th>状态</th>
@@ -230,6 +261,7 @@ function accountSaved(account: Account) {
               <td class="num">{{ a.id }}</td>
               <td>{{ a.group }}</td>
               <td>{{ a.level }}</td>
+              <td>{{ a.purpose }}</td>
               <td>{{ a.type }}</td>
               <td>{{ a.parentHidden ? '无权查看' : a.parent || '—' }}</td>
               <td
@@ -271,7 +303,8 @@ function accountSaved(account: Account) {
           <thead>
             <tr>
               <th>模板</th>
-              <th>账户层级</th>
+              <th>主子关系</th>
+              <th>账户用途</th>
               <th>账户类型</th>
               <th>初始状态</th>
               <th>IF 保证金草稿</th>
@@ -283,6 +316,7 @@ function accountSaved(account: Account) {
             <tr v-for="t in slice(templates)" :key="t.name">
               <td>{{ t.name }}</td>
               <td>{{ t.level }}</td>
+              <td>{{ t.purpose }}</td>
               <td>{{ t.type }}</td>
               <td>{{ statusLabel(t.status) }}</td>
               <td>{{ t.marginRate }}%</td>
@@ -331,7 +365,7 @@ function accountSaved(account: Account) {
 
     <BusinessRows
       page="directory"
-      v-if="section === '账户档案' && !group && !level && !type && !status"
+      v-if="section === '账户档案' && !group && !level && !purpose && !type && !status"
       :search="applied"
     />
   </section>

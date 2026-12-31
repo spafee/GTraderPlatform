@@ -75,6 +75,29 @@ BEGIN
             ADD CHECK ((template_name IS NULL)=(template_version IS NULL));
     END IF;
 END $$;
+-- v7. Preserve the only fact known from each legacy classification.
+-- Neither a family link nor a purpose creates a binding or an entitlement.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='manager_accounts'::regclass AND attname='purpose' AND NOT attisdropped) THEN
+        ALTER TABLE manager_accounts
+            DROP CONSTRAINT manager_accounts_level_check,
+            ALTER COLUMN level SET DEFAULT '独立账户',
+            ADD COLUMN purpose text NOT NULL DEFAULT '交易账户' CHECK (purpose IN ('交易账户','资金账户','未设置'));
+        UPDATE manager_accounts SET
+            purpose=CASE WHEN level IN ('资金账户','交易账户') THEN level ELSE '未设置' END,
+            level=CASE WHEN level IN ('资金账户','交易账户') THEN '独立账户' ELSE level END;
+        ALTER TABLE manager_accounts ADD CHECK (level IN ('独立账户','主账户','子账户'));
+
+        ALTER TABLE manager_account_templates
+            DROP CONSTRAINT manager_account_templates_level_check,
+            ADD COLUMN purpose text NOT NULL DEFAULT '未设置' CHECK (purpose IN ('交易账户','资金账户','未设置'));
+        UPDATE manager_account_templates SET
+            purpose=CASE WHEN level IN ('资金账户','交易账户') THEN level ELSE '未设置' END,
+            level=CASE WHEN level IN ('资金账户','交易账户') THEN '独立账户' ELSE level END;
+        ALTER TABLE manager_account_templates ADD CHECK (level IN ('独立账户','主账户','子账户'));
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS manager_accounts_parent ON manager_accounts(parent_id) WHERE parent_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS manager_account_funds (

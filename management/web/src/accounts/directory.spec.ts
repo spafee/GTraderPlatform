@@ -22,7 +22,8 @@ afterEach(() => vi.unstubAllGlobals())
 const template: Template = {
   name: '资金模板',
   type: '模拟',
-  level: '资金账户',
+  level: '独立账户',
+  purpose: '资金账户',
   status: '已冻结',
   version: 5,
   ...defaultDraft,
@@ -88,6 +89,9 @@ it('keeps the template revision and the selected parent during batch review', ()
   editor.batch.text = '000001 子户'
   expect(() => editor.preview()).toThrow('主账户')
   editor.batch.parent = '111111'
+  expect(editor.preview().rows).toContainEqual(
+    expect.objectContaining({ label: '账户用途', after: '资金账户' }),
+  )
   expect(editor.preview().payload).toEqual({
     template: '资金模板',
     templateVersion: 5,

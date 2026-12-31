@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { shallowRef } from 'vue'
 import { api, ApiError, errorText } from '../api'
-import { accountTypes, levels, openingStatuses, statusLabel } from '../types'
+import { accountTypes, accountPurposes, levels, openingStatuses, statusLabel } from '../types'
 import ChangeSummary from '../shared/ChangeSummary.vue'
 import AccountPicker from './AccountPicker.vue'
 import DraftFields from './DraftFields.vue'
@@ -116,18 +116,23 @@ async function save() {
             :disabled="!!action.template"
         /></label>
         <label
-          >账户层级<select name="level" v-model="template.level">
+          >初始状态<select name="status" v-model="template.status">
+            <option v-for="s in openingStatuses" :key="s" :value="s">{{ statusLabel(s) }}</option>
+          </select></label
+        >
+        <label
+          >主子关系<select name="level" v-model="template.level">
             <option v-for="level in levels" :key="level">{{ level }}</option>
           </select></label
         >
         <label
-          >账户类型<select name="accountType" v-model="template.type">
-            <option v-for="type in accountTypes" :key="type">{{ type }}</option>
+          >账户用途<select name="purpose" v-model="template.purpose">
+            <option v-for="purpose in accountPurposes" :key="purpose">{{ purpose }}</option>
           </select></label
         >
-        <label
-          >初始状态<select name="status" v-model="template.status">
-            <option v-for="s in openingStatuses" :key="s" :value="s">{{ statusLabel(s) }}</option>
+        <label class="full"
+          >账户类型<select name="accountType" v-model="template.type">
+            <option v-for="type in accountTypes" :key="type">{{ type }}</option>
           </select></label
         >
         <DraftFields :draft="template" @change="(key, value) => (template[key] = value)" />
@@ -148,7 +153,7 @@ async function save() {
           </select></label
         >
         <p v-if="selectedTemplate" class="full muted">
-          {{ selectedTemplate.level }} · {{ selectedTemplate.type }} ·
+          {{ selectedTemplate.level }} · {{ selectedTemplate.purpose }} · {{ selectedTemplate.type }} ·
           {{ statusLabel(selectedTemplate.status) }}
         </p>
         <div class="full field" v-if="selectedTemplate?.level === '子账户' && batch.group">
@@ -186,7 +191,7 @@ async function save() {
           <AccountPicker
             v-model="funds"
             multiple
-            level="资金账户"
+            purpose="资金账户"
             id="funds-accounts"
             :group="action.profile.account.group"
             :exclude="action.profile.account.id"

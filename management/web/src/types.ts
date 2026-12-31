@@ -1,7 +1,8 @@
 export const groups = ['自营交易', '量化策略', '资产管理', '套利对冲'] as const
 export const openingStatuses = ['正常', '只读', '只平仓', '禁止交易', '已冻结'] as const
 export const statuses = [...openingStatuses, '已停用', '已销户'] as const
-export const levels = ['主账户', '子账户', '资金账户', '交易账户'] as const
+export const levels = ['独立账户', '主账户', '子账户'] as const
+export const accountPurposes = ['交易账户', '资金账户', '未设置'] as const
 export const accountTypes = ['自营', '资管', '模拟', '测试'] as const
 export function statusLabel(value: string) {
   return value === '只平仓' ? '禁止开仓 / 只平仓' : value
@@ -50,6 +51,7 @@ export interface AccountFields {
   name: string
   group: string
   level: (typeof levels)[number]
+  purpose: (typeof accountPurposes)[number]
   type: (typeof accountTypes)[number]
   parent: string
   status: (typeof statuses)[number]

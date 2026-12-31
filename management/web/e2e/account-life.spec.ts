@@ -42,7 +42,7 @@ test('a custom organization and versioned template open two accounts and retirem
   await page.getByRole('button', { name: '新增开户模板' }).click()
   const form = dialog(page)
   await form.locator('[name=templateName]').fill(template)
-  await form.locator('[name=level]').selectOption('交易账户')
+  await form.locator('[name=purpose]').selectOption('交易账户')
   await form.locator('[name=marginRate]').fill('13.000001')
   await save(page, '建立测试模板')
   await page
@@ -94,11 +94,20 @@ test('copying only the legacy draft preserves multiple trader, fund and counter 
     await form.locator('[name=name]').fill(id === source ? '资金来源' : '模拟目标')
     await form.locator('[name=group]').selectOption(group)
     if (id === source) {
-      await form.locator('[name=level]').selectOption('资金账户')
+      await form.locator('[name=level]').selectOption('主账户')
+      await form.locator('[name=purpose]').selectOption('资金账户')
       await form.locator('[name=marginRate]').fill('12.345678')
+    } else {
+      await form.locator('[name=level]').selectOption('子账户')
+      await form.locator('#parent-account').fill(source)
+      await page.getByRole('option', { name: new RegExp(source) }).click()
+      await form.locator('[name=purpose]').selectOption('资金账户')
+      await form.locator('[name=purpose]').selectOption('交易账户')
     }
     await save(page, '模拟单户建档', '确认保存', true)
     await expect(details).toContainText(id)
+    await expect(details).toContainText(id === source ? '主账户' : '子账户')
+    await expect(details).toContainText(id === source ? '资金账户' : '交易账户')
     if (id === source) await page.goto('/#/directory')
   }
   await details.getByRole('button', { name: '账户绑定' }).click()
