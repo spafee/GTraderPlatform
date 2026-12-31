@@ -57,7 +57,7 @@ struct Feed {
   // receipt fields of the second segment. Read them only after its future joins.
   struct Timing {
     U entered{},published{},confirmed{},pending{},prepared{},cleanup{};
-    U dispatch{},seal{},release{},notice{},collect{},release_cpu{},cpu_valid{};
+    U directory{},dispatch{},seal{},release{},notice{},collect{},release_cpu{},cpu_valid{};
     U in_flight{},queued{};
     struct Cut {
       U elapsed{},copies{},replay{},project{},retain{};
@@ -254,7 +254,7 @@ struct Feed {
       std::cerr<<" cleanup_dispatch_ns="<<t.dispatch<<" cleanup_seal_ns="<<t.seal
                <<" cleanup_release_ns="<<t.release<<" cleanup_notice_ns="<<t.notice
                <<" cleanup_collect_ns="<<t.collect<<" cleanup_release_cpu_ns="<<t.release_cpu
-               <<" cleanup_cpu_valid="<<t.cpu_valid<<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
+               <<" cleanup_cpu_valid="<<t.cpu_valid<<" cleanup_ns="<<t.cleanup<<" directory_ns="<<t.directory<<" prepared_ns="<<t.prepared<<'\n';
     }
   }
   // All routes are complete round robins, including the active tail.
@@ -633,7 +633,8 @@ public:
   U first_max{},second_max{},first_wait_max{},delivery_max{},ledger_max{},close_max{};
   U overlapped{};
 
-  Prepared prepare(S::Source source,Window w) {
+  Prepared prepare(S::Source source,Window w,const ReservedSegmentDirectory* reserved=nullptr) {
+    require(bool(reserved)==(w.term%2==0),"segment directory ownership");
     const auto start=elapsed_ns();
     const auto key=std::to_string(w.term);
     const auto dir=root/key;
@@ -641,7 +642,7 @@ public:
     std::unique_ptr<OfflineReceiptImageV1> image;
     if (w.term%2==0) image=std::make_unique<OfflineReceiptImageV1>();
     auto item=reconcile_segment(std::move(source),std::move(w.config),std::move(w.venues),
-                                at(w.term),dir,true,&times,{image.get(),second_stage_limit});
+                                at(w.term),dir,true,&times,{image.get(),second_stage_limit,reserved});
     const auto& cut=*item.receipt->projection()->cut;
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
@@ -701,21 +702,24 @@ public:
   // The controller has advanced the economic date and captured both cuts.
   // An ambiguous delivery gets a single lookup and no resubmission.
   Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement,
-                            Feed::Timing& timing,std::optional<U> held_index) {
+                            Feed::Timing& timing,std::optional<U> held_index,
+                            std::unique_ptr<ReservedSegmentDirectory> reserved) {
     auto ticket=owner.capture_retirement(last.config.group.generation);
-    require(ticket && first.valid(),"rolling retirement cut");
+    require(ticket && first.valid() && reserved,"rolling retirement cut");
     auto source=owner.source(last.config.group.generation).value();
     close_stage="queued";
-    return std::async(std::launch::async,[this,&placement,&timing,day,held_index,first=std::move(first),
+    return std::async(std::launch::async,[this,&placement,&timing,day,held_index,first=std::move(first),reserved=std::move(reserved),
         last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
       placement.leave();
       const auto start=elapsed_ns();
+      // Drop the pin on this worker, even if the future keeps its closure.
+      auto directory=std::move(reserved);
       if (ready(first)) ++overlapped;
       // The second cut does not depend on completion of the first. Only
       // the ordered delivery below requires both fully reconciled snapshots.
       close_stage="second_cut";
       const auto ending=calendar.closing(last.config,scenario,day);
-      auto second=prepare(std::move(source),std::move(last));
+      auto second=prepare(std::move(source),std::move(last),directory.get());
       close_stage="first_wait";
       const auto wait_start=elapsed_ns();
       std::array batch{first.get(),std::move(second)};
@@ -726,6 +730,8 @@ public:
       first_max=std::max(first_max,timing.cut[0].elapsed);
       second_max=std::max(second_max,timing.cut[1].elapsed);
       const auto submit=elapsed_ns();
+      require(directory->matches(root/std::to_string(batch[1].term)),
+              "changed second directory");
       require(batch[0].term==pins.size()+1 && batch[1].term==batch[0].term+1 &&
               batch[0].files->audit(true) && batch[1].files->audit(true),
               "rolling settlement cutoff changed");
@@ -845,6 +851,8 @@ struct Successor {
   std::vector<S::Tariff> rates;
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
+  std::unique_ptr<ReservedSegmentDirectory> reserved{};
+  U directory_ns{};
 };
 // Cold release only. CPU is a separate observation, never a credit or timeout.
 std::optional<U> release_cpu_ns() {
@@ -856,7 +864,7 @@ std::optional<U> release_cpu_ns() {
   return {};
 }
 
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,HoldRelease,LostPrimary,LostAfterPublish,ReplaceStage,DenySecondStage,
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,HoldRelease,ReplaceDirectory,LostPrimary,LostAfterPublish,ReplaceStage,DenySecondStage,
                   HoldFirstCut,HoldSecondCut,HoldSecondBusiness };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode,History& history) {
@@ -875,6 +883,18 @@ std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar
     require(bool(prepared),"rolling successor");
     Successor result{Window(std::move(c),term,s),calendar.rates(s,(term-1)/2),
                      std::move(prepared),barrier,0,0};
+    // term is the successor. Only reserve for the current even window,
+    // never for the unadmitted successor. Never create a receipt here.
+    if (term%2) {
+      const auto start=elapsed_ns();
+      const auto dir=root/"segments"/std::to_string(term-1);
+      result.reserved=std::make_unique<ReservedSegmentDirectory>(dir);
+      result.directory_ns=elapsed_ns()-start;
+      if (mode==Mode::ReplaceDirectory && term==3) {
+        std::filesystem::rename(dir,root/"detached-directory");
+        require(std::filesystem::create_directory(dir),"replace directory fixture");
+      }
+    }
     result.prepared_at=elapsed_ns();
     result.elapsed=result.prepared_at-before;
     return result;
@@ -1079,7 +1099,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
-    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
+    const bool fixture=mode==Mode::Fixture || mode==Mode::ReplaceDirectory || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
                        mode==Mode::ReplaceStage || mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) || (held_term && !held_pair) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup ||
@@ -1150,6 +1170,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     if (tail) break;
     auto successor=next.get();
     measurement.prepared=successor.elapsed;
+    measurement.directory=successor.directory_ns;
     if (retiring) {
       ++turnovers;
       const auto total=successor.prepared_at-turn_start;
@@ -1165,7 +1186,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     seal_candidate=mode==Mode::LostPrimary && term==3 ? 0 : d.c.group.generation;
     if (term%2) first=history.stage(*owner,std::move(d.w),placement,mode==Mode::ReplaceStage && term==1);
     else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement,
-                               term==2*days-2 ? held_index : std::nullopt);
+                               term==2*days-2 ? held_index : std::nullopt,
+                               std::move(successor.reserved));
     d.w=std::move(successor.window);
     d.c=d.w.config;
     d.rates=std::move(successor.rates);

@@ -93,6 +93,10 @@ def timeline(stderr, terms, count, interval, complete=True):
             else:
                 assert recheck == 0
             waits += wait + recheck
+        if term % 2:
+            assert sample["directory_ns"] == 0
+        elif complete:
+            assert 0 < sample["directory_ns"] <= sample["prepared_ns"]
         if complete and term % 2 == 0:
             phases = [sample["cleanup_" + name + "_ns"] for name in
                       ("dispatch", "seal", "release", "notice", "collect")]
@@ -293,6 +297,18 @@ def held_business(root):
         assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
     assert "rolling_completed" not in run.stdout and not (root / "manifest").exists()
     assert not (root / "new").exists() and not (root / "segments/3").exists()
+
+
+def replaced_directory(root):
+    run = subprocess.run(command(root, 2, test="replace-directory", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "reserved segment directory" in run.stderr, run
+    assert "frozen=1" in run.stderr and "rolling_completed" not in run.stdout
+    assert not list((root / "segments/2").iterdir())
+    assert not list((root / "detached-directory").iterdir())
+    assert not (root / "manifest").exists() and not (root / "new").exists()
+    for name in ("pending", "committed", "settlement-v1-*"):
+        assert not list(root.glob(f"segments/*/{name}"))
 
 
 def held_release(root):
@@ -514,6 +530,7 @@ with tempfile.TemporaryDirectory() as folder:
         lost_primary(base / "late-loss", "lost-after-publish")
         held_business(base / "blocked-business")
         held_release(base / "blocked-release")
+        replaced_directory(base / "replaced-directory")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
                                     ("disk", 5, {"min_disk": 2**63})]:
             run = subprocess.run(command(base / name, days, **options), capture_output=True,

@@ -18,9 +18,30 @@ struct CutTimes {
   U copies{},replay{},project{},stage{},launch{},join{};
   RecoveryV2::RetainTimes retain;
 };
+// An empty directory for the already active second segment. Holding the
+// descriptor prevents reuse of the original inode before the cold cut.
+class ReservedSegmentDirectory {
+  int fd=-1;
+public:
+  explicit ReservedSegmentDirectory(const Path& path) {
+    require(!runtime::HotPathIoScopeV1::active() && std::filesystem::create_directory(path),
+            "reserve segment directory");
+    fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    require(fd>=0,"open segment directory");
+  }
+  ReservedSegmentDirectory(const ReservedSegmentDirectory&)=delete;
+  ~ReservedSegmentDirectory() { if (fd>=0) ::close(fd); }
+  bool matches(const Path& path) const {
+    struct stat original{},current{};
+    return !::fstat(fd,&original) && !::lstat(path.c_str(),&current) &&
+           S_ISDIR(current.st_mode) && original.st_dev==current.st_dev &&
+           original.st_ino==current.st_ino;
+  }
+};
 struct ParallelStage {
   OfflineReceiptImageV1* image{};
   U limit{};
+  const ReservedSegmentDirectory* reserved{};
 };
 struct ReconciledSegment {
   std::shared_ptr<S::Source> source;
@@ -29,7 +50,10 @@ struct ReconciledSegment {
 ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenario s,const Path& dir,
                                     bool parallel_copies=false,CutTimes* times=nullptr,
                                     ParallelStage stage={}) {
-  require(std::filesystem::create_directory(dir),"segment directory");
+  if (stage.reserved) {
+    require(stage.reserved->matches(dir) && std::filesystem::is_empty(dir),
+            "reserved segment directory");
+  } else require(std::filesystem::create_directory(dir),"segment directory");
   const auto tip=src.progress().published;
   std::optional<runtime::ReplaySealV1> local,origin,controller;
   if (parallel_copies) {
@@ -96,6 +120,7 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
     times->stage=writing.get();
     times->join=elapsed_ns()-times->retain.published;
   }
+  if (stage.reserved) require(stage.reserved->matches(dir),"changed segment directory");
   return {std::move(pin),std::move(receipt)};
 }
 
