@@ -16,7 +16,7 @@
 
 **任务入口**　[当前架构、优先级与交付条件](docs/architecture/CURRENT.md) · [GitHub 架构交接 #337](https://github.com/spafee/GTraderPlatform/issues/337) · [协作约定](AGENTS.md)
 
-**交易客户端**　[Trading API v1 接入说明与离线示例](applications/trading_api/README.md) · [Qt 下单测试台](applications/order_client/README.md)
+**交易客户端**　[Trading API v1 接入说明与离线示例](applications/trading_api/README.md) · [Qt 下单测试台与五档行情](applications/order_client/README.md)
 
 **行情客户端**　[CTP 行情与交易接口 · Linux / Windows 独立构建](applications/market_data_api/README.md)
 

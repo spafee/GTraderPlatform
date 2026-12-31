@@ -4,6 +4,7 @@ on:
     paths:
       - 'applications/trading_api/**'
       - 'applications/market_data_api/**'
+      - 'applications/order_client/**'
       - 'cmake/ctp_*.cmake'
       - 'tools/fetch_counter_headers.py'
       - '.github/workflows/ctp-client.yml'
@@ -45,3 +46,12 @@ jobs:
           path: package/
           if-no-files-found: error
           retention-days: 7
+
+      - name: Exercise the Qt desk with both offline APIs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev
+          cmake -S . -B build-api -DGTRADER_ORDER_CLIENT=ON
+          cmake --build build-api --parallel 2 --target gtrader_order_client order_client_test market_session_test
+          ctest --test-dir build-api -R '^order_client(_market_session)?$' --output-on-failure --no-tests=error

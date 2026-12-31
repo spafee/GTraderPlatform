@@ -110,7 +110,7 @@ public:
   const bool partial_;
   QTimer timer;
   CThostFtdcReqUserLoginField credentials{};
-  int sequence{}, pending{};
+  int sequence{}, pending{}, depthRequest{};
   qulonglong nextRef{}, pendingRef{};
   Snapshot staging;
   std::array<int, 4> pages{};
@@ -222,6 +222,17 @@ public:
                                 int id, bool last) override { page(2, r, e, id, last); }
   void OnRspQryTradingAccount(CThostFtdcTradingAccountField* r, CThostFtdcRspInfoField* e,
                               int id, bool last) override { page(3, r, e, id, last); }
+  // A read-only snapshot has its own request ID and never participates in
+  // the four-page account refresh or changes the order command state.
+  void OnRspQryDepthMarketData(CThostFtdcDepthMarketDataField* row, CThostFtdcRspInfoField* info,
+                               int id, bool last) override {
+    if (!last || !row || error(info)) return;
+    post([this, id, tick=*row] {
+      if (id != depthRequest || s.day_.isEmpty() || text(tick.TradingDay) != s.day_ ||
+          text(tick.ExchangeID) != "SIM") return;
+      emit s.depthReceived(id, tick);
+    });
+  }
   void reject(State operation, int id, int code) {
     if (s.state_ != operation || pending != id || !code) return;
     if (code == 9010) s.frozen_ = true;
@@ -234,8 +245,9 @@ public:
   void OnRspOrderAction(CThostFtdcInputOrderActionField*, CThostFtdcRspInfoField* e, int id, bool) override {
     post([this, id, code=error(e)] { reject(State::Cancel, id, code); });
   }
-  void OnRspError(CThostFtdcRspInfoField* info, int, bool) override {
-    post([this, code=error(info)] {
+  void OnRspError(CThostFtdcRspInfoField* info, int id, bool) override {
+    post([this, id, code=error(info)] {
+      if (id && id == depthRequest && code != 9010) return;
       // The engine can report a retained freeze before the login response.
       if (code == 9010) s.frozen_ = true;
       if (s.day_.isEmpty() || s.state_ == State::Logout) return;
@@ -303,11 +315,21 @@ void TradingSession::logout() {
 void TradingSession::refresh() {
   if (state_ == State::Ready || state_ == State::Stale) link_->query();
 }
-void TradingSession::place(bool buy, int price, int lots) {
-  if (!canTrade() || price < 1 || price > 1000000000 || lots < 1 || lots > 100) return;
+int TradingSession::requestDepth(const QString& symbol) {
+  if (day_.isEmpty() || state_ == State::Logout || symbol.isEmpty() ||
+      symbol.size() >= int(sizeof(TThostFtdcInstrumentIDType))) return 0;
+  CThostFtdcQryDepthMarketDataField query{};
+  set(query.ExchangeID, "SIM");
+  set(query.InstrumentID, symbol);
+  auto& l = *link_;
+  l.depthRequest = l.requestId();
+  return l.api->ReqQryDepthMarketData(&query, l.depthRequest) == 0 ? l.depthRequest : 0;
+}
+void TradingSession::place(const QString& symbol, bool buy, int price, int lots) {
+  if (!tradable(symbol) || !canTrade() || price < 1 || price > 1000000000 || lots < 1 || lots > 100) return;
   auto& l = *link_;
   auto r = owner<CThostFtdcInputOrderField>();
-  set(r.InstrumentID, "TEST99");
+  set(r.InstrumentID, symbol);
   set(r.ExchangeID, "SIM");
   set(r.UserID, "10");
   l.pending = l.requestId();
