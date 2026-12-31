@@ -85,8 +85,14 @@ enum class ArchiveBatchV1 : unsigned { Standard=64, Burst=512, Snapshot=8192 };
 enum class ArchiveIdleV1 { Immediate, Coalesce };
 
 namespace detail {
-constexpr bool coalesce_poll_v1(bool stopped,std::size_t queued) noexcept {
-  return !stopped && queued<static_cast<unsigned>(ArchiveBatchV1::Standard);
+// Budget from the empty poll, including the commit it triggers. The next
+// poll can drain a complete live batch immediately, even before expiry.
+constexpr std::chrono::steady_clock::duration archive_wait_v1(
+    std::chrono::steady_clock::duration elapsed,std::uint64_t pending,bool closing) noexcept {
+  constexpr auto window=std::chrono::milliseconds{2};
+  if (closing || pending>=static_cast<unsigned>(ArchiveBatchV1::Standard) ||
+      elapsed>=window) return {};
+  return window-elapsed;
 }
 
 struct ArchiveRowV1 {
@@ -253,21 +259,26 @@ template<class Input,class Observation,class Codec>
   if (manifest.domain!=Layout::domain || manifest.schema!=Layout::schema ||
       !manifest.valid() || manifest.scope!=recorder.scope() || !recorder.bind_archive()) return {};
   try {
-    bool caught_up=false;
+    using Clock=std::chrono::steady_clock;
+    std::optional<Clock::time_point> idle_since;
     auto result=detail::write_archive_v1(path,manifest,Layout::width,
         [&](detail::ArchiveRowV1& out,ReplayCutV1& cut) {
           // An Empty poll flushes any partial batch first. Only the next
           // poll may coalesce sparse arrivals, never a full batch or backlog.
-          if (caught_up && detail::coalesce_poll_v1(
-                  stopped.load(std::memory_order_acquire),recorder.pending()))
-            std::this_thread::sleep_for(std::chrono::milliseconds{2});
-          caught_up=false;
+          if (idle_since) {
+            const auto queued=recorder.pending();
+            const auto delay=detail::archive_wait_v1(Clock::now()-*idle_since,queued,
+                                                      stopped.load(std::memory_order_acquire));
+            if (delay>Clock::duration::zero()) std::this_thread::sleep_for(delay);
+            idle_since.reset();
+          }
           // Observe stop BEFORE checking for empty to include the last publish.
           const bool done=stopped.load(std::memory_order_acquire);
           const auto taken=recorder.take();
           if (taken.status==QueueStatusV1::Empty) {
             if (!done) {
-              caught_up=idle==ArchiveIdleV1::Coalesce && batch==ArchiveBatchV1::Burst;
+              if (idle==ArchiveIdleV1::Coalesce && batch==ArchiveBatchV1::Burst)
+                idle_since=Clock::now();
               return Poll::Empty;
             }
             cut=recorder.cut();

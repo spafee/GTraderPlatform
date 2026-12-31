@@ -238,7 +238,8 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
             // check below. This first load only decides whether to sleep.
             if (idle_since) {
               const auto pending=w.published.load(std::memory_order_acquire)-(cursor-w.pins.size());
-              const auto delay=archive_wait(Clock::now()-*idle_since,pending,worker.closing());
+              const auto delay=runtime::detail::archive_wait_v1(
+                  Clock::now()-*idle_since,pending,worker.closing());
               if (delay>Clock::duration::zero()) std::this_thread::sleep_for(delay);
               idle_since.reset();
             }

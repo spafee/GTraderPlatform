@@ -58,17 +58,17 @@ using Side=contracts::Side;
 using Path=std::filesystem::path;
 
 void archive_wait_budget() {
-  using business::archive_wait;
+  using runtime::detail::archive_wait_v1;
   constexpr auto batch=static_cast<unsigned>(runtime::ArchiveBatchV1::Standard);
   // Empty triggers a commit. Its sync can consume part or all of the wait
   // budget, and the owner can publish the next batch before that sync ends.
-  assert(archive_wait(0us,0,false)==2ms);
-  assert(archive_wait(500us,batch-1,false)==1500us);
-  assert(archive_wait(2ms,1,false)==0us);
-  assert(archive_wait(300ms,0,false)==0us);
-  assert(archive_wait(50us,batch,false)==0us);
-  assert(archive_wait(50us,batch+1,false)==0us);
-  assert(archive_wait(0us,0,true)==0us);
+  assert(archive_wait_v1(0us,0,false)==2ms);
+  assert(archive_wait_v1(500us,batch-1,false)==1500us);
+  assert(archive_wait_v1(2ms,1,false)==0us);
+  assert(archive_wait_v1(300ms,0,false)==0us);
+  assert(archive_wait_v1(50us,batch,false)==0us);
+  assert(archive_wait_v1(50us,batch+1,false)==0us);
+  assert(archive_wait_v1(0us,0,true)==0us);
 }
 
 void unpublished_rows() {

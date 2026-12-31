@@ -528,9 +528,13 @@ int main() {
   assert(!ArchiveExposureV1::observe({manifest.scope,3,0},{Worker::State::Drained,2,2},0));
   // Empty always ends the current batch. Coalescing is only eligible
   // on the subsequent poll, after confirmation, with no significant backlog.
-  static_assert(!gtrader::runtime::detail::coalesce_poll_v1(true,0));
-  static_assert(!gtrader::runtime::detail::coalesce_poll_v1(false,64));
-  static_assert(gtrader::runtime::detail::coalesce_poll_v1(false,63));
+  using gtrader::runtime::detail::archive_wait_v1;
+  static_assert(archive_wait_v1(0us,0,true)==0us);
+  static_assert(archive_wait_v1(0us,64,false)==0us);
+  static_assert(archive_wait_v1(0us,63,false)==2ms);
+  static_assert(archive_wait_v1(550us,63,false)==1450us);
+  static_assert(archive_wait_v1(2ms,0,false)==0us);
+  static_assert(archive_wait_v1(200ms,1,false)==0us);
   sparse_tail(root/"sparse");
   burst(root/"burst",false);
   burst(root/"uncertain",true);
