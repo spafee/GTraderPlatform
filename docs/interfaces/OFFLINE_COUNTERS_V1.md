@@ -2,6 +2,8 @@
 
 关联 #337、#397、#398、#396。适用范围为 CTP、境外易盛 TAP、IBKR、CQG 和 FIX 4.4 的单腿期货离线模拟。CTP 和 TAP 使用外部数据头。输入为合成的登录响应、行情、查询页和订单回报，输出为内存中的请求结构、协议报文和平台事实。无厂商 API 实例、网络连接、凭据或真实发送权。默认持续应用仍使用原模拟柜台。
 
+独立的 [ReadOnlyMarketV1](../../applications/execution_projection/include/gtrader/execution_projection/readonly_market_v1.hpp) 也实现 `IMarketDataGateway`。它由[模拟行情驱动](../../tools/counter_readonly/README.md#统一行情接口)交付 CTP 与 TAP 行情回调，复用一档模型。它只提供订阅、最新一档和退订，不进入下方交易链路。
+
 ## 组件与调用顺序
 
 - [业务模型](../../applications/execution_projection/include/gtrader/execution_projection/counter_model_v1.hpp)统一账户、合约、交易日、订单、成交、持仓与资金。沿用平台的 MarketReferenceV1、MemoryScopeV1、NormalizedTopOfBookV1 和 MemoryRouteFactV1。所有标识原样保留空格与前导零，超过字段上限时拒绝。

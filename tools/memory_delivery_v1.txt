@@ -49,6 +49,7 @@ applications/execution_projection/include/gtrader/execution_projection/offline_g
 applications/execution_projection/include/gtrader/execution_projection/offline_order_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/order_carry_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/protected_backlog_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/readonly_market_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/rolling_accounts_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/simulated_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/system_config_v1.hpp
@@ -172,6 +173,7 @@ tests/offline_order_v1_test.cpp
 tests/offline_sidecar_limits_test.py
 tests/protected_backlog_v1_test.cpp
 tests/quote_capacity_v1_test.cpp
+tests/readonly_market_v1_test.cpp
 tests/rolling_accounts_v1_test.cpp
 tests/sidecar_sync_parser_test.py
 tests/simulated_counter_v1_test.cpp

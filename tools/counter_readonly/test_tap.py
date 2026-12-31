@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 INPUT = "test.invalid\n12345\n" + "x" * 512 + "\nuser_fixture\nprivate_fixture\n"
 
 
-def mock(headers, trade):
+def mock(headers, trade, overrides=None):
     # Derive unused pure virtual methods from the supplied interface. Never
     # link a vendor library. An unexpected call (including any write) aborts.
     api = "ITapTradeAPI" if trade else "ITapQuoteAPI"
@@ -89,6 +89,7 @@ def mock(headers, trade):
             spi->OnRspQryCommodity(mode=="mixed" ? 90 : 12,0,'Y',&row);
             *sessionID=mode=="session" ? 91 : 12;
         """
+    bodies.update(overrides or {})
     parts = ["#include <cassert>\n#include <cstdlib>\n#include <cstring>\n#include <string>",
              f"#include <{header}>",
              "using namespace ITapTrade; using LoginInfo=TapAPITradeLoginRspInfo;"
