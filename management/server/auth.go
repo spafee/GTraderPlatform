@@ -40,6 +40,7 @@ var viewerPermissions = []string{
 }
 
 type principal struct {
+	AutoSettlement     bool     `json:"autoSettlement,omitempty"`
 	ArchiveHosts       []string `json:"archiveHosts,omitempty"`
 	UATOrders          bool     `json:"uatOrders,omitempty"`
 	RunAccount         bool     `json:"runAccount,omitempty"`
@@ -86,6 +87,7 @@ type grantVersion struct {
 	userVersion, groupVersion, roleVersion int64
 }
 type sessions struct {
+	batchRoot string
 	feeds     map[string]*archivefeed.Source
 	uat       *uatorders.Batch
 	db        *pgxpool.Pool
@@ -110,7 +112,11 @@ func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &sessions{db: db, uat: batch, feeds: feeds}
+	root, err := configuredBatchRoot(feeds)
+	if err != nil {
+		return nil, err
+	}
+	a := &sessions{db: db, uat: batch, feeds: feeds, batchRoot: root}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for name, password := range map[string]string{"admin": admin, "viewer": viewer} {
@@ -169,6 +175,7 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 			p.Permissions = accessPermissions
 			if !p.MustChangePassword && mode == "runtime" {
 				p.ArchiveHosts = a.feedNames()
+				p.AutoSettlement = a.batchRoot != ""
 			}
 			p.UATOrders = a.uat != nil && !p.MustChangePassword
 		}

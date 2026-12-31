@@ -40,3 +40,22 @@ func TestArchivePermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestSettledBatchAccess(t *testing.T) {
+	t.Setenv("MANAGER_DATA_PROFILE", "runtime")
+	t.Setenv("MANAGER_BATCH_ROOT", t.TempDir())
+	t.Setenv("MANAGER_ARCHIVE_FEEDS", "source="+t.TempDir())
+	client := clientFixture{t: t, r: testRouter(t, profileDB(t))}
+	const url = "monitor/settled-batch?host=source"
+	client.call("GET", url, "", 401)
+	client.signIn("viewer")
+	client.call("GET", url, "", 403)
+	client.signIn("admin")
+	for _, bad := range []string{"&host=other", "&run=x", "&dir=other", "-unknown"} {
+		client.call("GET", url+bad, "", 400)
+	}
+	client.call("GET", url, "", 409)
+	if !strings.Contains(client.call("GET", "me", "", 200).Body.String(), "autoSettlement") {
+		t.Fatal("missing feature")
+	}
+}
