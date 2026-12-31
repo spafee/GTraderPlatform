@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/counter_native_events_v1.hpp>
 #include <gtrader/execution_projection/offline_order_v1.hpp>
+#include <algorithm>
 #include <cstring>
 #include <iTapTradeAPIDataType.h>
 #include <TapQuoteAPIDataType.h>
@@ -467,6 +468,12 @@ public:
       }
     }
     return req->failure(connection,error);
+  }
+  // Called only after continuous() validated the quote. Bound the
+  // remaining lifetime before adding it, even for an unlimited max age.
+  U submit_through(const TapQuoteStateV1& e) const {
+    const auto remaining=quote_session_.authority.max_age_ns-(e.now_ns-e.observed_ns);
+    return e.now_ns+std::min(remaining,e.valid_until_ns-e.now_ns-1);
   }
   // The receive-time proof alone cannot authorize a delayed evaluation.
   static bool quote_time_valid(const Depth& r,U now) {

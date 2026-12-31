@@ -673,6 +673,14 @@ public:
         check_account();
         return Step::Isolated;
       }
+      if constexpr (Protocol::vendor==Vendor::Tap) {
+        if (depth.state_evidence) {
+          // reserve() appended exactly this order on the owner thread.
+          auto& order=positions_->orders_.back();
+          order.submit_from=now;
+          order.submit_through=gateway_.protocol_.submit_through(*depth.state_evidence);
+        }
+      }
       unreserved_-=lots_;
       if (trader_ && decision.converted()) positions_->ledger_->conversion=ticket;
       if (capture_) {
@@ -722,11 +730,21 @@ public:
   Step submit(Ticket t,Id reference,U now) {
     const auto native=native_offset(t.order);
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready() || !reference ||
-        !owns(t) || positions_->frozen() || !gateway_.supports(native) ||
+        !gateway_.owns(t) || positions_->frozen() || !gateway_.supports(native) ||
         reference.view().size()>50) return Step::Refused;
+    const auto slot=positions_->owned_index(gateway_.binding().scope,t);
+    if (!slot) return Step::Refused;
     // A replay never binds another client reference or consumes a slot
     // reserved for a later acknowledgement or trade.
     const bool prior=gateway_.submitted(t);
+    if constexpr (Protocol::vendor==Vendor::Tap) {
+      auto& reservation=positions_->orders_[*slot];
+      if (!prior && (now<reservation.submit_from || now>reservation.submit_through)) {
+        // A later call with a rewound clock cannot revive this reservation.
+        reservation.submit_through=0;
+        return Step::Refused;
+      }
+    }
     if (stopped(prior) || (!prior && revised(t))) return Step::Refused;
     // Only the fresh-submission path computes this key. Reuse it for
     // both the session claim and the local report index on this turn.

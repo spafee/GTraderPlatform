@@ -4,6 +4,7 @@
 #include <gtrader/execution_projection/counter_model_v1.hpp>
 #include <gtrader/runtime/fixed_index_v1.hpp>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -46,6 +47,8 @@ private:
   struct Reservation {
     Scope scope{};
     U issuer{},lots{},today{},filled{};
+    // Optional quote evidence belongs to this reservation, not the latest book.
+    U submit_from{},submit_through{UINT64_MAX};
     U live_lots{}; // Amending changes the fill ceiling, never the held prefix.
     Side side{};
     Offset offset{};
@@ -157,6 +160,10 @@ private:
   bool authorized(const Scope& s) const {
     auto i=strategy_index_.find(strategy_key(s));
     return i && strategies_[*i]==s;
+  }
+  std::optional<std::size_t> owned_index(const Scope& s,Ticket t) const {
+    const auto i=order_index_.find_recent({t.segment,t.order});
+    return i && orders_[*i].scope==s && orders_[*i].issuer==t.issuer ? i : std::nullopt;
   }
   Reservation* lookup(const Scope& s,U segment,U order) {
     auto i=order_index_.find({segment,order});
@@ -336,8 +343,7 @@ public:
 
   bool matches(const Binding& b) const { return same_source(b) && authorized(b.scope); }
   bool owns(const Scope& s,Ticket t) const {
-    const auto i=order_index_.find_recent({t.segment,t.order});
-    return i && orders_[*i].scope==s && orders_[*i].issuer==t.issuer;
+    return owned_index(s,t).has_value();
   }
   bool frozen() const { return ledger_->frozen; }
   CloseRule close_rule() const { return rule_; }
