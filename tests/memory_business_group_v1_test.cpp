@@ -71,6 +71,34 @@ void archive_wait_budget() {
   assert(archive_wait_v1(0us,0,true)==0us);
 }
 
+void compacted_history_masks() {
+  using Rows=business::HistoryRows;
+  constexpr auto n=Rows::block_size;
+  Rows rows;
+  rows.reserve(3*n+1);
+  // Two masks per row are transient and shared across consecutive blocks.
+  const auto bound=(4*n+1)*sizeof(business::Row)+4*Rows::metadata+2*n*sizeof(business::U);
+  assert(rows.retained_bound()==bound);
+  const auto sample=[](std::size_t i) {
+    business::Row r{};
+    if (i<n) {
+      r.input.fill(UINT64_MAX);
+      r.result.fill(UINT64_MAX);
+    } else if (i<2*n) {
+      r.input[i%48]=UINT64_MAX-i;
+      r.result[47-i%48]=i+1;
+    }
+    return r;
+  };
+  for (std::size_t i=0;i<3*n+1;++i)
+    assert(rows.append([&](business::Row& r) { r=sample(i); return true; }));
+  rows.retire(2*n-1);
+  assert(!rows.reclaimed()); // Dense first block, incomplete confirmation of the second.
+  rows.retire(3*n+1);
+  assert(rows.reclaimed() && rows.retained_bound()+rows.reclaimed()==bound);
+  for (std::size_t i=0;i<3*n+1;++i) assert(rows[i]==sample(i));
+}
+
 void unpublished_rows() {
   business::HistoryRows rows;
   constexpr auto block=business::HistoryRows::block_size;
@@ -3647,6 +3675,7 @@ int main(int argc,char** argv) {
   }
   assert(argc==1);
   archive_wait_budget();
+  compacted_history_masks();
   unpublished_rows();
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);
