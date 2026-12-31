@@ -12,7 +12,13 @@
 
 每个快照的 `retain_ns` 再按冷工作线程上的相邻时间点分成七项。`owner_check_ns` 包含检查独立归档及截止，`proof_encode_ns` 生成凭据，`proof_publish_ns` 覆盖校验字、文件创建、提交、关闭和目录同步，`file_bind_ns` 建立本次交付的四份文件身份记录，`proof_check_ns` 与 `owner_recheck_ns` 分别复核凭据和独立归档，`file_register_ns` 向监督器登记文件。七项之和必须等于同段的 `retain_ns`。计时含调度等待，不能把发布耗时全部归为磁盘同步。失败后等后台任务退出才收集的完整计时可能超过边界时的已用时间，应将当时的 `close_stage` 和 `turn_age_ns` 分开核对。
 
-在偶数段的 `rolling_timing` 中，`first` 和 `second` 各自记录一份回执。两份均按同一次操作的边界把 `receipt_ns` 分解为 `intent_ns`（截止复查和持久意图）、`write_ns`（写入并链接）、`lookup_ns`（目录同步、查询及核对）和 `verify_ns`（独立复读及双档对照）。若意图未决直接进入查询，写入时间为零。`blocks` 是实际对照的块对数。大档案以每侧 64 KiB 做完整位置读取，临时申请 128 KiB 失败时每侧用 8 KiB，尾块也逐字节核对。回执正文一次读入最终缓冲，六字头和正文共同计算原校验值。
+三槽离线控制器在首段核验结束后由冷线程把首份完整回执同步到私有 `.stage`。此时未授权提交，没有投递意图、`pending` 或 `committed`。只保留打开的目录和文件描述符及原候选的弱引用，按两份暂存上限额外预留磁盘。单独记录 `first_stage_ns`，不计入 `first_cut_ns`，次段仍直接投递，`second_stage_ns` 为零。
+
+两段审计、原有截止复核和持久意图均通过后，首次提交才对照原回执对象、目录和文件身份、链接数、长度及逐字节内容。分别从暂存名独占链接到 `pending` 和 `committed`，核验三者同源后移除暂存名，再核验两个发布名。异常保留现场，不复用、不重发。恢复仍需完整的两名同源回执、意图和原始证据，额外暂存名使目录核验失败。此约定限单写者私有离线目录。
+
+在偶数段的 `rolling_timing` 中，`first` 和 `second` 各自记录一份回执。两份均按同一次操作的边界把 `receipt_ns` 分解为 `intent_ns`（截止复查和持久意图）、`write_ns`（复读或写入并链接）、`lookup_ns`（目录同步、查询及核对）和 `verify_ns`（独立复读及双档对照）。若意图未决直接进入查询，写入时间为零。`blocks` 是实际对照的块对数。大档案以每侧 64 KiB 做完整位置读取，临时申请 128 KiB 失败时每侧用 8 KiB，尾块也逐字节核对。回执正文一次读入最终缓冲，六字头和正文共同计算原校验值。
+
+首份回执的 `pending_open_ns` 包含原文件身份核验，`pending_write_ns` 是复读比对，`pending_sync_ns` 和 `pending_close_ns` 为零。同步已在暂存阶段完成，最终关闭计入 `pending_link_ns`。次份沿用直接写入的计时口径。
 
 后台消费者首次查询前，若本次已成功创建 `committed` 硬链接，记录 `first_pending_ns` 或 `second_pending_ns`。从提交入口到查询入口按相邻时刻分为 `pending_encode_ns`、`pending_open_ns`、`pending_write_ns`、`pending_sync_ns`、`pending_close_ns` 和 `pending_link_ns`，分别覆盖编码、创建临时文件、完整写入、文件同步、关闭和链接返回。各项含调度和调用开销，六项之和等于 `pending_ns`。正常首查确认后该值与同一份回执的 `write_ns` 重合，不重复累加。若链接成功而查询未决，保留写入分项，`receipt_ns` 仍为零。没有观测到成功链接时分项为零，无法据此判断是否已尝试写入。链接和计时均不构成确认，仍须按顺序独立查询、复读和核对。
 

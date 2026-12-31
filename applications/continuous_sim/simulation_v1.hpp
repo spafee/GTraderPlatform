@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include "storage_v1.hpp"
+#include "offline_receipt_image_v1.hpp"
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -68,17 +69,6 @@ class Sink final:public D::Consumer {
   using Header=std::array<U,6>;
   Path dir_;
   U max_bytes_;
-  static Header header(const D::Key& k) {
-    return {k.consumer,k.scope.tenant,k.scope.partition,k.scope.generation,k.scope.revision,k.ordinal};
-  }
-  static std::vector<U> encode(const D::Receipt& r) {
-    const auto key=header(r.key);
-    std::vector<U> data;
-    data.reserve(key.size()+r.committed.size());
-    for (const auto word:key) data.push_back(word);
-    data.insert(data.end(),r.committed.begin(),r.committed.end());
-    return data;
-  }
 public:
   struct Pending:ColdWriteTimes { U encoded{}; };
   U stamp{};
@@ -86,10 +76,16 @@ public:
   D::Attempt submit(const D::Receipt& r,const D::Receipt* prior) override {
     return publish(r,prior,nullptr);
   }
-  D::Attempt publish(const D::Receipt& r,const D::Receipt* prior,Pending* timing) {
+  D::Attempt publish(const D::Receipt& r,const D::Receipt* prior,Pending* timing,
+                     OfflineReceiptImageV1* image=nullptr) {
     if (prior) return D::Attempt::Rejected;
-    const auto bytes=encode(r);
+    const auto bytes=OfflineReceiptImageV1::encode(r);
     if (timing) timing->encoded=elapsed_ns();
+    if (image) {
+      const auto raw=std::span{reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()*sizeof(U)};
+      return timing && image->publish(dir_,r,raw,*timing,elapsed_ns) ?
+          D::Attempt::Submitted : D::Attempt::Unknown;
+    }
     const auto temp=dir_/"pending";
     const int fd=open(temp.c_str(),O_CREAT|O_EXCL|O_WRONLY,0600);
     if (fd<0) return D::Attempt::Unknown;
@@ -112,7 +108,7 @@ public:
     if (close(fd) || rc) return {};
     std::ifstream file(dir_/"committed",std::ios::binary|std::ios::ate);
     const auto n=file.tellg();
-    const auto expected=header(key);
+    const auto expected=OfflineReceiptImageV1::header(key);
     Header actual;
     constexpr auto prefix=Header{}.size()*sizeof(U);
     if (n<0 || U(n)>max_bytes_ || n%sizeof(U) || U(n)<=prefix) return {};

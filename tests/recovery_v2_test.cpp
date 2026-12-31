@@ -82,6 +82,9 @@ void detached(const Scenario& s,const Path& controller,const Path& segment) {
   auto legacy=D::prepare_legacy_lookup(*replay,18,1,local,proof,endpoints,limit);
   const auto unused=controller.parent_path()/(controller.filename().string()+"-unused");
   require(fs::create_directory(unused),"unused directory");
+  OfflineReceiptImageV1 image;
+  require(receipt && legacy && !image.stage(*receipt,unused,limit) &&
+          !image.stage(*legacy,unused,limit) && fs::is_empty(unused),"staged inspection snapshot");
   Sink sink(unused);
   require(receipt && legacy && receipt->submit_once(sink,unused)==D::Status::Unknown &&
           legacy->submit_once(sink,unused)==D::Status::Unknown && fs::is_empty(unused),

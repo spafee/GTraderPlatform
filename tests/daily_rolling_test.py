@@ -75,6 +75,8 @@ def timeline(stderr, terms, count, interval, complete=True):
         if complete and term % 2 == 0:
             assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
                        "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
+            assert sample["first_stage_ns"] > 0 and sample["first_pending_sync_ns"] == 0
+        assert sample["second_stage_ns"] == 0
         # A failed boundary may still publish a cut after the worker joins.
         # Its measured parts must reconcile even when the receipt never finished.
         for side in ("first", "second"):
@@ -178,6 +180,7 @@ def rolling(root, capacity):
     assert result["refused"] == result["frozen"] == 0
     assert 0 < result["BC_p99_ns"] <= result["AC_p99_ns"] <= result["AD_p99_ns"]
     assert result["max_queue_ns"] > 0 and 0 <= result["backlog_peak"] < result["orders"]
+    assert not list(root.glob("segments/*/.stage"))
     assert sum(1 for _ in (root / "segments").glob("*/committed")) == 100
     assert (root / "new").stat().st_size > 0
     if capacity:
@@ -264,6 +267,27 @@ def held_receipt(root, rounds=4, *, side="first"):
     assert pending == [f"settlement pending generation={expected[-1] + 6}"], pending
 
 
+def replaced_stage(root):
+    run = subprocess.run(command(root, 2, test="replace-stage", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling admission closed frozen=1" in run.stderr, run
+    assert run.stderr.count("settlement pending generation=7") == 1
+    # Unlike the held-lookup cases, publication failed before any pending link.
+    samples = [fields(line, "rolling_timing") for line in run.stderr.splitlines()
+               if line.startswith("rolling_timing ")]
+    assert [row["term"] for row in samples] == [1, 2, 3]
+    pair = samples[1]
+    assert pair["first_pending_ns"] == 0 and pair["second_receipt_ns"] == 0
+    assert pair["first_stage_ns"] > 0 and pair["first_receipt_ns"] == 0
+    assert pair["first_submit_calls"] == pair["first_lookup_calls"] == 1
+    assert pair["second_submit_calls"] == pair["second_lookup_calls"] == 0
+    assert len(list(root.glob("segments/*/settlement-v1-*"))) == 1
+    assert (root / "segments/1/.stage").is_file()
+    for name in ("pending", "committed"):
+        assert not list(root.glob(f"segments/*/{name}"))
+    assert not (root / "manifest").exists() and not (root / "new").exists()
+
+
 def missed_barrier(root):
     # The next segment is never prepared. Revoke the first window and
     # stop before the second quote batch, even with enforcement disabled.
@@ -343,6 +367,7 @@ with tempfile.TemporaryDirectory() as folder:
     if not capacity:
         held_receipt(base / "first-lookup")
         held_receipt(base / "second-lookup", side="second")
+        replaced_stage(base / "replaced")
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
