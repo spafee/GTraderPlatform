@@ -47,6 +47,14 @@ func Follow(dir string, out io.Writer) error {
 
 // FollowPair uses descriptors already bound to one owner, including after cleanup.
 func FollowPair(a, b *os.File, out io.Writer, alive func() bool) error {
+	return follow(a, b, out, alive, true)
+}
+
+// Mirror writes only common complete frames, independent of network progress.
+func Mirror(a, b *os.File, out io.Writer, alive func() bool) error {
+	return follow(a, b, out, alive, false)
+}
+func follow(a, b *os.File, out io.Writer, alive func() bool, framed bool) error {
 	var offset int64
 	x, y := make([]byte, block*Size), make([]byte, block*Size)
 	for {
@@ -72,10 +80,12 @@ func FollowPair(a, b *os.File, out io.Writer, alive func() bool) error {
 			if !bytes.Equal(x[:size], y[:size]) {
 				return ErrInvalid
 			}
-			var length [4]byte
-			be.PutUint32(length[:], uint32(size))
-			if _, err = out.Write(length[:]); err != nil {
-				return err
+			if framed {
+				var length [4]byte
+				be.PutUint32(length[:], uint32(size))
+				if _, err = out.Write(length[:]); err != nil {
+					return err
+				}
 			}
 			if _, err = out.Write(x[:size]); err != nil {
 				return err
@@ -109,6 +119,9 @@ func FollowPair(a, b *os.File, out io.Writer, alive func() bool) error {
 				return ErrInvalid
 			}
 			if offset == l.Size() {
+				if !framed {
+					return nil
+				}
 				_, err = out.Write([]byte{0, 0, 0, 0})
 				return err
 			}
@@ -205,33 +218,9 @@ func record(dir string, in io.Reader, requireEOF bool) (err error) {
 		if _, err = io.ReadFull(in, pending); err != nil {
 			return err
 		}
-		next := s
-		for i := 0; i < complete; i += Size {
-			row := pending[i : i+Size]
-			next.Rows++
-			event, decodeErr := Decode(row, next.Rows, &next.Identity)
-			if decodeErr != nil {
-				return decodeErr
-			}
-			if next.Rows == 1 {
-				header = be.Uint64(row[194:])
-				if header == 0 || header > 1<<32 {
-					return ErrInvalid
-				}
-			}
-			if (uint64(next.Rows) <= ((header+93)/94)) != (be.Uint64(row[154:]) == 0) || be.Uint64(row[186:]) < previous {
-				return ErrInvalid
-			}
-			if be.Uint64(row[154:]) == 0 && be.Uint64(row[194:]) != header {
-				return ErrInvalid
-			}
-			previous = be.Uint64(row[186:])
-			switch event.Kind {
-			case "submit":
-				next.Orders++
-			case "fill":
-				next.Fills++
-			}
+		next, e := advance(s, pending, &header, &previous)
+		if e != nil {
+			return e
 		}
 		if _, err = f.Write(pending[:complete]); err != nil {
 			return err
@@ -245,4 +234,39 @@ func record(dir string, in io.Reader, requireEOF bool) (err error) {
 		}
 		s = next
 	}
+}
+
+func advance(s Status, pending []byte, h, p *uint64) (Status, error) {
+	header, previous := *h, *p
+	next := s
+	for i := 0; i < len(pending); i += Size {
+		row := pending[i : i+Size]
+		next.Rows++
+		event, decodeErr := Decode(row, next.Rows, &next.Identity)
+		if decodeErr != nil {
+			return Status{}, decodeErr
+		}
+		if next.Rows == 1 {
+			header = be.Uint64(row[194:])
+			if header == 0 || header > 1<<32 {
+				return Status{}, ErrInvalid
+			}
+		}
+		if (uint64(next.Rows) <= ((header+93)/94)) != (be.Uint64(row[154:]) == 0) || be.Uint64(row[186:]) < previous {
+			return Status{}, ErrInvalid
+		}
+		if be.Uint64(row[154:]) == 0 && be.Uint64(row[194:]) != header {
+			return Status{}, ErrInvalid
+		}
+		previous = be.Uint64(row[186:])
+		switch event.Kind {
+		case "submit":
+			next.Orders++
+		case "fill":
+			next.Fills++
+		}
+	}
+
+	*h, *p = header, previous
+	return next, nil
 }
