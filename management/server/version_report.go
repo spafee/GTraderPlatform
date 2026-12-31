@@ -111,7 +111,7 @@ func (s scheduleService) versionReport(c *gin.Context) {
 			return
 		}
 		if line.Posted {
-			if !receipt.Recorded() || receipt.Market != r.Stream ||
+			if !receipt.Confirms(receipt.Key) || receipt.Market != r.Stream ||
 				(v == 1 && (receipt.Action != "publish" || receipt.Day != r.Day || receipt.Evidence != evidence)) ||
 				(v > 1 && receipt.Action != "revise") {
 				fail(c, 409, "缺少对应上场回执")

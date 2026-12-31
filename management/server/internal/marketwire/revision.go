@@ -42,7 +42,7 @@ func ChainID(days []RevisionDay) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(EncodeChain(days))))
 }
 func (q Request) Valid() bool {
-	if !q.Key.Valid() {
+	if !q.Key.Valid() || q.RequireCarry != (q.Action == "publish" || q.Action == "revise") {
 		return false
 	}
 	if q.Action == "publish" {
