@@ -64,6 +64,14 @@ func (b *Batch) parseQt(frame string) (*Report, error) {
 	if b.source == "qt-replay" && h[3] != "WAITING" && h[3] != "WORKING" && h[3] != "CANCELED" {
 		return nil, invalidQt
 	}
+	// The offline Qt listener opens before the login and market-state checks.
+	// Repeated startup observations are valid only before the first decision.
+	if h[3] == "STARTING" {
+		if b.source != "qt" || b.mirror.rank != 0 || len(lines) != 2 {
+			return nil, invalidQt
+		}
+		return &Report{Run: b.run, Source: b.source, Stage: h[3], Pinned: true, Orders: make(map[string][]History)}, nil
+	}
 	if (b.mirror.blocked && h[3] != "BLOCKED") || (h[3] == "BLOCKED" && b.mirror.rank > 1) {
 		return nil, invalidQt
 	}

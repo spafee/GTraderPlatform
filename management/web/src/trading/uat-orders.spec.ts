@@ -167,3 +167,26 @@ it.each([
     vi.useRealTimers()
   }
 })
+
+it('distinguishes Qt startup from a ready order desk before a TAP block', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const frame = (stage: string) => Response.json({ ...report, source: 'qt', stage, orders: {} })
+    const fetch = vi.fn().mockResolvedValueOnce(frame('STARTING')).mockResolvedValueOnce(frame('BLOCKED'))
+    vi.stubGlobal('fetch', fetch)
+    const wrapper = page()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('等待平台登录')
+    expect(wrapper.text()).not.toContain('等待 Qt 报单')
+    expect(wrapper.text()).not.toContain('已撤')
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(wrapper.text()).toContain('未预占，禁止报单')
+    expect(wrapper.text()).not.toContain('等待平台登录')
+    expect(wrapper.find('table').exists()).toBe(false)
+    wrapper.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})

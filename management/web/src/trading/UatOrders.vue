@@ -21,7 +21,7 @@ type Report = {
   run: string
   checkedAt: string
   source: 'offline' | 'simulator' | 'qt' | 'qt-simulator' | 'qt-replay'
-  stage?: 'BLOCKED' | 'WAITING' | 'INSERTING' | 'WORKING' | 'CANCELING' | 'CANCELED'
+  stage?: 'STARTING' | 'BLOCKED' | 'WAITING' | 'INSERTING' | 'WORKING' | 'CANCELING' | 'CANCELED'
   signed: false
   readOnly: true
   orders: Record<string, { working: OrderEvent; canceled: OrderEvent }[]>
@@ -43,6 +43,8 @@ const labels = {
 }
 const status = computed(() => {
   switch (data.value?.stage) {
+    case 'STARTING':
+      return '等待平台登录 · 暂不可报单'
     case 'BLOCKED':
       return data.value?.source === 'qt-simulator'
         ? '合约交易状态未确认 · 禁止报单'

@@ -72,6 +72,31 @@ func TestQtMirror(t *testing.T) {
 	}
 }
 
+func TestQtStarting(t *testing.T) {
+	for _, stage := range []string{"WAITING", "BLOCKED"} {
+		b, err := NewBatch(t.TempDir(), "boot", "qt", "TAP")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const prefix = "UAT1\tboot\tTAP\t"
+		const start = prefix + "STARTING\n"
+		for _, bad := range []string{start + "client\n", prefix + "STARTING", "UAT1SIM\tboot\tTAP\tSTARTING\n"} {
+			if _, err := b.parseQt(bad); err == nil {
+				t.Fatal("invalid startup frame")
+			}
+		}
+		for _, want := range []string{"STARTING", "STARTING", stage} {
+			r, err := b.parseQt(prefix + want + "\n")
+			if err != nil || r.Stage != want || len(r.Orders) != 0 || r.Source != "qt" {
+				t.Fatal(want, r, err)
+			}
+		}
+		if _, err := b.parseQt(start); err == nil {
+			t.Fatal("startup after", stage)
+		}
+	}
+}
+
 func TestMissingQuoteState(t *testing.T) {
 	b, err := NewBatch(t.TempDir(), "blocked", "qt", "TAP")
 	if err != nil {
@@ -114,6 +139,7 @@ func TestSimulatorMirrors(t *testing.T) {
 						t.Fatal("accepted invalid mirror")
 					}
 				}
+				reject(header + "STARTING\n")
 				if tc.source == "qt-replay" {
 					reject(header + "BLOCKED\n")
 					reject(header + "INSERTING\n")
