@@ -59,6 +59,7 @@ def verify_windows(text, bins, expected):
     if (totals(bins) != expected or totals(bins[:2]) != totals(windows[:19])
             or totals(bins[2:]) != windows[19]):
         raise ValueError("phase counts disagree with the full sample")
+    return windows
 
 
 def verify_cadence(lines, kind, over):
@@ -87,7 +88,43 @@ def baseline(lines):
     return owner(lines), bins
 
 
-def compare(lines, bindings, control):
+def verify_pressure(lines, routes, windows, required):
+    rows = list(read_rows(lines, "binding_pressure"))
+    if not rows and not required:  # Historical reports predate the pressure breakdown.
+        return
+    if sorted(int(row["binding_pressure"]) for row in rows) != sorted(routes):
+        raise ValueError("expected one pressure report per binding")
+    tails = {}
+    for stage in ("AB", "AC"):
+        data = list(read_rows(lines, "binding_tail", stage=stage))
+        if sorted(int(t["binding_tail"]) for t in data) != sorted(routes):
+            raise ValueError(f"expected one {stage} tail per binding")
+        tails[stage] = {int(t["binding_tail"]): t for t in data}
+    phases = []
+    for row in rows:
+        k = int(row["binding_pressure"])
+        slow, n = totals(routes[k])
+        groups = histogram(row["bc_by_late_ab"], 4)
+        if totals(groups) != (slow, n):
+            raise ValueError(f"binding {k} pressure differs from BC tail")
+        # Overlap is a subset, not a fifth category. Both slow and non-slow
+        # orders in this subset must fit their respective full populations.
+        (hits, overlap), = histogram(row["overlap"], 1)
+        if hits > slow or overlap - hits > n - slow:
+            raise ValueError(f"binding {k} invalid overlap subset")
+        before, during = int(row["ac_before"]), int(row["ac_during"])
+        if not 0 <= before <= totals(groups[2:])[1] or not 0 <= during <= n - before:
+            raise ValueError(f"binding {k} invalid AC breakdown")
+        for stage, over in (("AB", before), ("AC", before + during)):
+            tail = tails[stage][k]
+            if (int(tail["n"]), int(tail["budget_ns"]), int(tail["over_budget"])) != (n, 50000, over):
+                raise ValueError(f"binding {k} pressure differs from {stage} tail")
+        phases.append(verify_windows(row["phase_50us"], routes[k], (slow, n)))
+    if [totals(group) for group in zip(*phases)] != windows:
+        raise ValueError("binding phases differ from full BC windows")
+
+
+def compare(lines, bindings, control, *, require_pressure=False):
     cpu, idle = control
     if owner(lines) != cpu:
         raise ValueError("owner CPU placement differs from idle control")
@@ -112,8 +149,9 @@ def compare(lines, bindings, control):
     if int(stage["budget_ns"]) != 10000 or int(stage["n"]) != 200000:
         raise ValueError("unexpected BC workload")
     key = "application_core_over_10us_by_phase_50us"
-    verify_windows(single(lines, key)[key], [totals(group) for group in zip(*routes.values())],
-                   (int(stage["over_budget"]), int(stage["n"])))
+    windows = verify_windows(single(lines, key)[key], [totals(group) for group in zip(*routes.values())],
+                             (int(stage["over_budget"]), int(stage["n"])))
+    verify_pressure(lines, routes, windows, require_pressure)
     verify_cadence(lines, "bc", int(stage["over_budget"]))
     for k, bins in sorted(routes.items()):
         # Four pairs of raw fractions. An empty bin (0/0) is not a zero rate.
@@ -121,7 +159,7 @@ def compare(lines, bindings, control):
         yield f"binding={k} bc_vs_idle={pairs}"
 
 
-def main(folder):
+def main(folder, *, require_pressure=False):
     try:
         control = baseline((folder / "idle-clock").read_text().splitlines())
     except (OSError, KeyError, ValueError) as error:
@@ -131,7 +169,7 @@ def main(folder):
     for name, bindings in workloads():
         try:
             lines = (folder / name).read_text().splitlines()
-            for row in compare(lines, bindings, control):
+            for row in compare(lines, bindings, control, require_pressure=require_pressure):
                 print(f"clock_control={name} {row}")
         except (OSError, KeyError, ValueError) as error:
             print(f"{name}: comparison unavailable ({error})", file=sys.stderr)
@@ -145,4 +183,4 @@ def main(folder):
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1])))
+    sys.exit(main(Path(sys.argv[1]), require_pressure=True))

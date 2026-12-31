@@ -76,6 +76,36 @@ class ClockComparisonTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(compare(lines, 5, baseline(IDLE)))
 
+    def test_binding_pressure(self):
+        for bindings in (5, 16):
+            n = 200000 // bindings
+            rows = report(bindings)
+            for k in range(bindings):
+                rows += [f"binding_tail={k} stage=AB n={n} budget_ns=50000 over_budget=1",
+                         f"binding_tail={k} stage=AC n={n} budget_ns=50000 over_budget=2",
+                         f"binding_pressure={k} bc_by_late_ab=1/{n-3},0/1,0/2,0/0 "
+                         f"overlap=0/2 ac_before=1 ac_during=1 phase_50us=" + windows(f"0/{n-1}", "1/1")]
+
+            def audit(lines):
+                return list(compare(lines, bindings, baseline(IDLE)))
+
+            with self.assertRaises(ValueError):
+                list(compare(report(bindings), bindings, baseline(IDLE), require_pressure=True))
+            self.assertEqual(audit(rows), audit(report(bindings)))
+            last = rows[-1]
+            for bad in (rows[:-1], rows + [last], rows[:-3] + [last], rows + [rows[-2]],
+                        rows[:-1] + [last.replace("overlap=0/2", "overlap=2/2")],
+                        rows[:-1] + [last.replace("overlap=0/2", f"overlap=0/{n}")],
+                        rows[:-1] + [last.replace("ac_before=1", "ac_before=0")],
+                        rows[:-1] + [last.replace("ac_during=1", "ac_during=0")],
+                        rows[:-1] + [last.replace("ac_during=1", "ac_during=-1")],
+                        rows[:-1] + [last.replace("ab=1/", "ab=0/")],
+                        rows[:-1] + [last.replace("0/1,0/2", "0/3,0/0")],
+                        rows[:-1] + [last.replace(f"0/{n-1},0/0", f"0/{n-2},0/1")],
+                        rows[:-1] + [last.replace(",1/1", ",0/1")]):
+                with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
+                    audit(bad)
+
     def test_incomplete_control(self):
         for before, after in [("5000000001", "4999999999"), ("n=100", "n=101"),
                               ("1/51", "1/52"), ("2/2", "2/1")]:
