@@ -122,6 +122,13 @@ endif()
 if(NOT GTRADER_MEMORY_SIM_ONLY)
   add_subdirectory(applications/trading_api)
 endif()
+option(GTRADER_ORDER_CLIENT "Build the Qt 6 offline Trading API order client" OFF)
+if(GTRADER_ORDER_CLIENT)
+  if(NOT TARGET GTrader::TradingApi)
+    message(FATAL_ERROR "GTRADER_ORDER_CLIENT requires GTRADER_TRADER_API_INCLUDE and the full simulation build")
+  endif()
+  add_subdirectory(applications/order_client)
+endif()
 # Cold receiver admission is separate from the memory-only execution target.
 add_library(gtrader_leased_counter_sim STATIC
   applications/execution_projection/src/leased_counter_v1.cpp)
