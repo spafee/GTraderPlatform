@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -241,6 +242,30 @@ func TestMarketReceiptIdentityAndOrder(t *testing.T) {
 	key.Following = key.Current
 	key.Following.Version, key.Following.Day, key.Following.Numerator, key.Following.MarkTicks = "13", key.Next, 0, 0
 	res := marketwire.Receipt{Key: key, ActiveVersion: "13", Generation: "9", Fills: "100", ActiveDay: key.Next, At: time.Now(), Code: "applied", Evidence: "first=8|cutoff=9|segments=2|lots=12|fee_cents=24|margin_cents=1200|mark_ticks=99|opening=100000000|prior_lots=0|prior_ticks=0|opened=12|close_today=0|close_yesterday=0|closed_pnl=0|mtm_pnl=0|balance=99999976|settled_available=99998776|position=12"}
+	key.Expected = res.Evidence
+	res.Key = key
+	res.Available = 99998776 - 8900
+	res.Carry = "base=99998776|settled_lots=12|tail_lots=88|tail_held=1|tail_fee=0|tail_margin=8800|tail_frozen=100|tail_frozen_fee=0|carried=12|live_position=100|book_revision=0|tail_position=88"
+	for _, part := range []string{"base=99998776", "tail_lots=88", "tail_margin=8800", "live_position=100", "carried=12", "tail_frozen=100", "tail_position=88"} {
+		bad := res
+		bad.Carry = strings.Replace(res.Carry, part, part+"1", 1)
+		if bad.Confirms(key) {
+			t.Fatal("accepted inconsistent owner state", part)
+		}
+	}
+	bad := res
+	bad.Carry = ""
+	if bad.Confirms(key) {
+		t.Fatal("missing owner state")
+	}
+	q := marketwire.Request{Key: key}
+	if !q.Valid() {
+		t.Fatal("valid approved settlement")
+	}
+	q.Expected += " extra"
+	if q.Valid() {
+		t.Fatal("accepted malformed approval")
+	}
 	if !key.Valid() || !res.Confirms(key) {
 		t.Fatal("invalid test receipt")
 	}

@@ -45,6 +45,18 @@ func (q Request) Valid() bool {
 	if !q.Key.Valid() {
 		return false
 	}
+	if q.Action == "publish" {
+		if len(q.Rows) != 0 || len(q.Expected) > 1024 {
+			return false
+		}
+		parts := strings.SplitN(q.Expected, "|", 3)
+		if len(parts) != 3 {
+			return false
+		}
+		r := Receipt{Key: q.Key, Generation: strings.TrimPrefix(parts[1], "cutoff="), Evidence: q.Expected}
+		bill, ok := r.Settlement()
+		return ok && bill.Adjustment == 0 && bill.Evidence() == q.Expected
+	}
 	if q.Action != "revise" {
 		return len(q.Rows) == 0
 	}
@@ -78,14 +90,13 @@ func (r *Receipt) DecodeRevision(raw string) bool {
 		return false
 	}
 	values, ok := numbers(data[1]+"|"+data[2], "active_version available")
-	if !ok || values[0] <= 0 || values[1] < 0 || data[3] != r.Expected {
+	if !ok || values[0] <= 0 || values[1] < 0 {
 		return false
 	}
 	r.ActiveVersion = strconv.FormatInt(values[0], 10)
 	r.Available = values[1]
-	r.Evidence = data[3]
 	r.Applied = r.Previous + 1
-	return true
+	return r.decodeCarry(data[3])
 }
 
 // PositionConflict is emitted only before mutation by the trading owner when

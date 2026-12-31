@@ -32,15 +32,21 @@ def exercise(binary, root, seconds):
     with subprocess.Popen([str(binary), str(root/"owner"), "CFFEX", str(day)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"LANG": "C", "TZ": "UTC"}, text=True) as proc:
+        approved = {}
         def send(op, i):
             nonlocal fills, last
-            print(f"{op} CFFEX {day+i} {day+i+1} {i+3} {terms(i,True)} {terms(i+1)}",
+            suffix = " "+approved[i] if op == "publish" else ""
+            print(f"{op} CFFEX {day+i} {day+i+1} {i+3} {terms(i,True)} {terms(i+1)}{suffix}",
                   file=proc.stdin, flush=True)
             require(select.select([proc.stdout], [], [], 20)[0], "missing receipt")
             parts = proc.stdout.readline().split()
             require(len(parts) == 10 and parts[:5] == ["ok", op, "CFFEX", str(day+i), str(i+3)]
                     and parts[8] == ("ready" if op == "status" else "applied"), parts)
             row = dict((k, int(v)) for k, v in (x.split("=") for x in parts[9].split("|")))
+            if op == "settle":
+                approved[i] = parts[9].split("|", 4)[4]
+            if op == "publish":
+                require(row["settled_lots"] == settled and row["tail_lots"] == int(parts[6])-settled, row)
             now = time.monotonic()
             current = int(parts[6])
             require(current >= fills and row["available"] >= 0, parts)

@@ -143,9 +143,12 @@ def daily(binary, path, *, opening=100000000, closes=True):
 
     with subprocess.Popen([binary, path, market, str(day)], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as proc:
+        approved = {}
         def send(op, i=0, expect="applied", terms=None):
             if terms is None:
                 terms = snapshot(i, True) + " " + snapshot(i+1)
+            if op == "publish":
+                terms += " " + (approved[i]+"0" if expect == "mismatch" else approved[i])
             print(f"{op} {market} {day+i} {day+i+1} {i+3} {terms}", file=proc.stdin, flush=True)
             assert select.select([proc.stdout], [], [], 12)[0], "owner blocked"
             parts = proc.stdout.readline().split()
@@ -156,6 +159,8 @@ def daily(binary, path, *, opening=100000000, closes=True):
             assert parts[0] == "ok" and len(parts) == 10, parts
             fields = dict(pair.split("=") for pair in parts[9].split("|"))
             data = {k: int(v) for k, v in fields.items()}
+            if op == "settle":
+                approved[i] = parts[9].split("|", 4)[4]
             assert data["version"] == 121+i and data["next_version"] == 122+i, data
             assert data["available"] >= 0
             if op in ("cutoff", "roll"):
@@ -224,7 +229,10 @@ def daily(binary, path, *, opening=100000000, closes=True):
                 assert row["margin_cents"] == margin and row["balance"] == previous
                 assert row["settled_available"] == previous-margin
                 prior_ticks = prices[i+1]
+                send("publish", i, "mismatch")
                 count, published = send("publish", i)
+                assert published["base"] == previous-margin and published["carried"] == inventory
+                assert published["settled_lots"] == total and published["tail_lots"] == count-total
                 assert count >= total
                 if opening >= risk[0]:
                     assert count > total
@@ -288,6 +296,7 @@ def revised(binary, path):
 
     with subprocess.Popen([binary, path, market, str(start), "--multiplex"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+        approved = {}
         def response(op, expect="applied"):
             assert select.select([proc.stdout], [], [], 12)[0], f"owner blocked on {op}"
             out = proc.stdout.readline().decode().split()
@@ -297,10 +306,19 @@ def revised(binary, path):
                 return
             assert len(out) == 10 and out[0] == "ok"
             data = dict((k, int(v)) for k, v in (field.split("=") for field in out[9].split("|")))
+            if op == "settle":
+                approved[int(out[3])-start] = out[9].split("|", 4)[4]
+            if op in ("publish", "revise"):
+                assert data["settled_lots"]+data["tail_lots"] == int(out[6])
+                assert data["live_position"] == data["carried"]+data["tail_position"]
+                assert data["base"] == data["settled_available"] and data["carried"] == data["position"]
             return out, data
 
         def send(op, i, expect="applied"):
-            proc.stdin.write(command(op, i).encode())
+            line = command(op, i)
+            if op == "publish":
+                line = line.strip()+" "+approved[i]+chr(10)
+            proc.stdin.write(line.encode())
             return response(op, expect)
 
         def correction(i, previous, chain, expect="applied", mode="published"):

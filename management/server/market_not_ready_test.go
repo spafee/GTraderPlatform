@@ -108,6 +108,7 @@ func testMarketNotReady(t *testing.T, step string) {
 		// ticket. The settlement case keeps its original owner throughout.
 		startScheduleBridge(t)
 		cut := first.request
+		cut.Expected = ""
 		cut.Action, cut.Nonce = "cutoff", "806714e2-c65a-42a3-8529-4ea730f66352"
 		if r, err := marketwire.Send(ctx, os.Getenv("MANAGER_MARKET_SOCKET"), cut); err != nil || !r.Confirms(cut.Key) || r.Generation != before.Generation {
 			t.Fatal("failed to prepare cutoff-only owner", r, err)

@@ -136,6 +136,9 @@ func (r *Receipt) DecodeControl(s string) bool {
 	}
 	r.ActiveVersion = strconv.FormatInt(live[0], 10)
 	r.Available = live[1]
+	if r.Action == "publish" {
+		return len(fields) == 5 && r.decodeCarry(fields[4])
+	}
 	if len(fields) == 5 {
 		r.Evidence = fields[4]
 	}
