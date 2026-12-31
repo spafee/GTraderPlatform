@@ -112,12 +112,30 @@ class GuardTest(unittest.TestCase):
 
         main = old.rstrip() + "\n" + crossing
         self.assertEqual(soak.business_metrics(main)["crossings"]["quote"], "2/2")
-        full = main + "".join(split(i) for i in range(32))
+        def with_tail(line):
+            if not line.startswith("route="):
+                return line
+            i = int(line.split()[0].split("=")[1])
+            peak = 44890 if i == 12 else (12000 if i < 12 else 9000)
+            index = 98924 if i == 12 else i
+            return (line + f" BC_p999_ns=8000 BC_p9999_ns={peak} BC_max_ns={peak}"
+                    f" BC_index={index} BC_quote_ns={peak-300} BC_submit_ns=300")
+
+        full = "".join(with_tail(line) + "\n" for line in main.splitlines())
+        full += "".join(split(i) for i in range(32))
         self.assertEqual(len(soak.business_metrics(full)["controller_splits"]), 32)
         with patch.dict(os.environ, GTRADER_SOAK_OWNER_LEAD_MS="1"):
             self.assertEqual(self.supervise(3072, 8192, 86430, business=full)["state"], "passed")
             self.assertEqual(self.supervise(3072, 8192, 86399, business=full)["state"], "failed")
-        for invalid in (full + crossing, full + split(0), full.replace(split(4), ""),
+        # Plausible totals can still hide a route or stage with an impossible rank.
+        for invalid in (full.replace("BC_ns=2520", "BC_ns=10001", 1),
+                        full.replace("p999_ns=5950", "p999_ns=10001", 1),
+                        full.replace("bc_worst_quote_ns=44590", "bc_worst_quote_ns=44591"),
+                        full.replace("BC_p999_ns=8000", "BC_p999_ns=11000", 1),
+                        full.replace("BC_index=0 ", "BC_index=1 ", 1),
+                        full.replace("BC_max_ns=12000 ", "", 1),
+                        full.replace("BC_submit_ns=300", "BC_submit_ns=301", 1),
+                        full + crossing, full + split(0), full.replace(split(4), ""),
                         full.replace("quote=2/2", "quote=3/2"), full.replace("both=0/0", "both=0/1"),
                         full.replace("phase_50us=1,", "phase_50us=0,", 1),
                         full.replace("slow_bc=1", "slow_bc=2", 1),
@@ -126,6 +144,17 @@ class GuardTest(unittest.TestCase):
                         full.replace("quote_only=1 submit_only=0", "quote_only=0 submit_only=1", 1)):
             with self.assertRaises(ValueError):
                 soak.business_metrics(invalid)
+
+    def test_slow_rank_boundaries(self):
+        for n, rank, first_slow in ((6250, 9900, 63), (6250, 9990, 7), (6250, 9999, 1),
+                                    (200000, 9900, 2000), (200000, 9999, 20)):
+            with self.subTest(n=n, rank=rank):
+                soak.check_bc_rank(n, first_slow - 1, rank, 10000)
+                soak.check_bc_rank(n, first_slow, rank, 10001)
+                with self.assertRaises(ValueError):
+                    soak.check_bc_rank(n, first_slow, rank, 10000)
+                with self.assertRaises(ValueError):
+                    soak.check_bc_rank(n, first_slow - 1, rank, 10001)
 
     def test_business_day(self):
         # Synthetic boundary data for the parser only, never a duration sample.
