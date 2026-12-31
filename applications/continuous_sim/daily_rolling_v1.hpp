@@ -63,9 +63,11 @@ struct Feed {
       // Open includes stamping and path setup. Directory includes return
       // from write(). These are wall intervals, including scheduling delay.
       U proof_open{},proof_write{},proof_sync{},proof_close{},proof_directory{};
-      U stage{};
+      U stage{},stage_launch{},stage_join{};
       void print(const char* side) const {
-        std::cerr<<' '<<side<<"_stage_ns="<<stage<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
+        std::cerr<<' '<<side<<"_stage_launch_ns="<<stage_launch
+                 <<' '<<side<<"_stage_join_ns="<<stage_join
+                 <<' '<<side<<"_stage_ns="<<stage<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
                  <<' '<<side<<"_replay_ns="<<replay<<' '<<side<<"_project_ns="<<project
                  <<' '<<side<<"_retain_ns="<<retain
                  <<' '<<side<<"_owner_check_ns="<<owner_check
@@ -528,9 +530,10 @@ class History {
 public:
   Retained retained;
   U lookups{};
-  History(const Controller& d,const Calendar& plan)
+  const U second_stage_limit;
+  History(const Controller& d,const Calendar& plan,U limit)
       :root(d.root/"segments"),control(RecoveryV2::control(root)),scenario(d.s),
-       calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)) {
+       calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)),second_stage_limit(limit) {
     require(std::filesystem::create_directory(root),"rolling history directory");
     RecoveryV2::begin(root,scenario);
     retained.append({control/"start"});
@@ -609,8 +612,10 @@ public:
     const auto key=std::to_string(w.term);
     const auto dir=root/key;
     CutTimes times;
+    std::unique_ptr<OfflineReceiptImageV1> image;
+    if (w.term%2==0) image=std::make_unique<OfflineReceiptImageV1>();
     auto item=reconcile_segment(std::move(source),std::move(w.config),std::move(w.venues),
-                                at(w.term),dir,true,&times);
+                                at(w.term),dir,true,&times,{image.get(),second_stage_limit});
     const auto& cut=*item.receipt->projection()->cut;
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
@@ -628,11 +633,12 @@ public:
     return {w.term,std::move(item),pin,std::move(files),
             {end-start,times.copies-start,times.replay-times.copies,
              times.project-times.replay,end-times.project,
-             times.retain.checked-times.project,times.retain.encoded-times.retain.checked,
-             times.retain.published-times.retain.encoded,bound-times.retain.published,
+             times.retain.checked-times.project-times.launch,times.retain.encoded-times.retain.checked,
+             times.retain.published-times.retain.encoded,bound-times.retain.published-times.join,
              checked-bound,pinned-checked,end-pinned,
              pub.opened-times.retain.encoded,pub.written-pub.opened,pub.synced-pub.written,
-             pub.closed-pub.synced,times.retain.published-pub.closed}};
+             pub.closed-pub.synced,times.retain.published-pub.closed,
+             times.stage,times.launch,times.join},std::move(image)};
   }
 
   // The first counter window is already revoked. Seal it and reconcile
@@ -701,7 +707,7 @@ public:
         const auto receipt_start=elapsed_ns();
         auto& detail=timing.receipt[j];
         Receiver receiver(*this,detail,dir,held_index==j);
-        require(bool(prepared.image)==(j==0),"rolling stage ownership");
+        require(bool(prepared.image),"rolling stage ownership");
         receiver.image=prepared.image.get();
         auto result=confirm_segment(std::move(prepared.item),receiver,dir,single_lookup);
         const auto verify=elapsed_ns();
@@ -808,7 +814,7 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,ReplaceStage };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,LostPrimary,ReplaceStage,DenySecondStage };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -835,7 +841,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   // pair. With two SMT cores this shares the owner core with the feed,
   // never with archive, verification or destructor work.
   Placement placement(s.interval_us && feed.rows.size()>=200000,2);
-  History history(d,calendar);
+  History history(d,calendar,mode==Mode::DenySecondStage ? 0 : s.budget()/8);
   Expected expected(s.accounts);
   std::vector<Expected::Day> reports(days);
   d.limits.max_open_layers=2*s.accounts*s.contracts;
@@ -951,7 +957,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
-    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary || mode==Mode::ReplaceStage ||
+    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
+                       mode==Mode::ReplaceStage || mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup) && !retiring);
     if (!tail && !fixture) {
@@ -1121,7 +1128,7 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   Controller d(root,s,policy,s.memory());
   auto feed_budget=d.resources.readers().reserve(U(bytes));
   const auto storage=__uint128_t(terms)*((1ULL<<20)+(s.count()<<15));
-  // A closing day and the next first cut may coexist. Links share data.
+  // Two images per pair. No next first cut before retirement. Links share data.
   const auto stage_bytes=2*(__uint128_t(s.budget())/8+6*sizeof(U));
   require(feed_budget && storage+stage_bytes+policy.min_disk<d.sample.disk_available,
           "rolling history budget");

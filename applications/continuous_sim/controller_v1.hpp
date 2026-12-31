@@ -15,15 +15,20 @@ using Venues=std::vector<std::unique_ptr<End>>;
 // Keep the owner cutoff pinned until the one permitted submit. Preparation
 // alone creates no intent and transfers no receipt to the consumer.
 struct CutTimes {
-  U copies{},replay{},project{};
+  U copies{},replay{},project{},stage{},launch{},join{};
   RecoveryV2::RetainTimes retain;
+};
+struct ParallelStage {
+  OfflineReceiptImageV1* image{};
+  U limit{};
 };
 struct ReconciledSegment {
   std::shared_ptr<S::Source> source;
   std::unique_ptr<D> receipt;
 };
 ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenario s,const Path& dir,
-                                    bool parallel_copies=false,CutTimes* times=nullptr) {
+                                    bool parallel_copies=false,CutTimes* times=nullptr,
+                                    ParallelStage stage={}) {
   require(std::filesystem::create_directory(dir),"segment directory");
   const auto tip=src.progress().published;
   std::optional<runtime::ReplaySealV1> local,origin,controller;
@@ -73,7 +78,24 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
       },pool,s.budget()/8);
   require(bool(receipt),"counter reconciliation");
   if (times) times->project=elapsed_ns();
+  // The verified projection is immutable. Its private image does not use
+  // the control evidence writer. Join before either delivery is eligible.
+  // The future is destroyed before receipt even if retaining proof throws.
+  std::future<U> writing;
+  if (stage.image) {
+    require(times && controller,"rolling stage requires independent cutoff");
+    writing=std::async(std::launch::async,[stage,&dir,&receipt,limit=std::min(stage.limit,s.budget()/8)] {
+      const auto start=elapsed_ns();
+      require(stage.image->stage(*receipt,dir,limit),"rolling second receipt stage");
+      return elapsed_ns()-start;
+    });
+    times->launch=elapsed_ns()-times->project;
+  }
   RecoveryV2::retain(dir,s,c,proof,src,controller,times ? &times->retain : nullptr);
+  if (stage.image) {
+    times->stage=writing.get();
+    times->join=elapsed_ns()-times->retain.published;
+  }
   return {std::move(pin),std::move(receipt)};
 }
 
