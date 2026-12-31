@@ -1,0 +1,240 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"math/big"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+)
+
+type familyOrder struct {
+	mandateProbe
+	Trader string `json:"trader"`
+	Price  string `json:"price"`
+	Lots   int    `json:"lots"`
+	Filled int    `json:"filled"`
+	Cancel bool   `json:"cancel"`
+}
+
+type familyDecision struct {
+	Executed        int        `json:"executed"`
+	Cancelled       int        `json:"cancelled"`
+	Working         int        `json:"working"`
+	Position        int64      `json:"position"`
+	Account         string     `json:"account"`
+	Reason          string     `json:"reason"`
+	Master          string     `json:"master"`
+	Counter         string     `json:"counter"`
+	Vendor          string     `json:"vendor"`
+	CounterVersion  int64      `json:"counterVersion"`
+	Grant           string     `json:"grant"`
+	Receipt         string     `json:"receipt"`
+	Revision        int64      `json:"revision"`
+	FundVersion     int64      `json:"fundVersion"`
+	Quote           rateResult `json:"quote"`
+	Token           string     `json:"token"`
+	Remaining       string     `json:"remaining"`
+	FamilyRemaining string     `json:"familyRemaining"`
+	FilledMargin    string     `json:"filledMargin"`
+	FilledFee       string     `json:"filledFee"`
+
+	ticks, available, total, margin, fee, filledMargin, filledFee int64
+}
+
+func (a accounts) familyAdmission(c *gin.Context) {
+	var req struct {
+		Orders []familyOrder `json:"orders"`
+	}
+	if !readBody(c, &req) {
+		return
+	}
+	if len(req.Orders) < 1 || len(req.Orders) > 64 {
+		fail(c, 400, "每批限 1 至 64 笔")
+		return
+	}
+	for _, q := range req.Orders {
+		if !q.validate() || q.Action != "order" || !bindingCode.MatchString(q.Trader) ||
+			!opsDecimal.MatchString(q.Price) || rateNumber(q.Price).Sign() <= 0 || q.Lots < 1 || q.Lots > 999999999 ||
+			q.Filled < 0 || q.Filled > q.Lots || q.Cancel && q.Filled == q.Lots ||
+			!q.Cancel && q.Filled > 0 && q.Filled < q.Lots || q.At != req.Orders[0].At || q.Day != req.Orders[0].Day {
+			fail(c, 400, "请核对同一交易日、时刻、交易员、价格及手数，部分成交须模拟撤余")
+			return
+		}
+	}
+	ctx := c.Request.Context()
+	rows := make([]familyDecision, len(req.Orders))
+	err := pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var master, currency string
+		for i, q := range req.Orders {
+			r := &rows[i]
+			r.Account = q.Account
+			reason, err := q.compile(ctx, tx, actor(c), r)
+			if err != nil {
+				var problem rateIssue
+				if errors.As(err, &problem) || errors.Is(err, errCurrencyRule) {
+					reason = err.Error()
+				} else {
+					return err
+				}
+			}
+			r.Reason = reason
+			if reason != "" {
+				continue
+			}
+			if master != "" && (master != r.Master || currency != r.Quote.Currency) {
+				return mandateError("同一批次只可使用同一主账户和币种")
+			}
+			master, currency = r.Master, r.Quote.Currency
+		}
+		return nil
+	})
+	if err != nil {
+		mandateFailure(c, err)
+		return
+	}
+	// Release the database snapshot before starting the isolated memory owner.
+	if err = runFamily(ctx, req.Orders, rows); err != nil {
+		fail(c, 503, "离线核心不可用或回执不完整，本批无有效结果")
+		return
+	}
+	c.JSON(200, gin.H{"orders": rows, "offline": true})
+}
+
+func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *familyDecision) (string, error) {
+	status, rev, err := mandateAccount(ctx, tx, p, q.Account, false)
+	if err != nil {
+		return "", err
+	}
+	var bound bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.account_id=$1 AND t.trader=$2 AND a.purpose='交易账户')`, q.Account, q.Trader).Scan(&bound)
+	if err != nil {
+		return "", err
+	}
+	if !bound {
+		return "交易员未绑定该交易账户", nil
+	}
+	g, err := currentMandate(ctx, tx, q.Account, q.Day)
+	if err != nil {
+		return "", err
+	}
+	if msg, e := q.evaluate(ctx, tx, status, g); msg != "" || e != nil {
+		return msg, e
+	}
+	if g == nil || g.Receipt == "" || g.Revision != rev {
+		return "缺少授权回执或账户版本已变更，请重新核对授权", nil
+	}
+	r.Revision, r.Grant, r.Receipt = rev, g.ID, g.Receipt
+	if q.OrderType != "limit" || q.Offset != "open" || q.Purpose == "arbitrage" || q.Overnight {
+		return "联验仅支持日内单腿投机或套保限价开仓", nil
+	}
+	s, err := loadRateSnapshot(ctx, tx, q.Account, q.Contract, q.Day)
+	if err != nil {
+		return "", err
+	}
+	route, err := resolveMarket(ctx, tx, q.Account, s.Market)
+	if err != nil {
+		return "", err
+	}
+	if route.Denial != "" {
+		return route.Denial, nil
+	}
+	r.Master, r.Counter = route.Master, route.Counter
+	var tick string
+	var valid bool
+	err = tx.QueryRow(ctx, `SELECT a.vendor,a.version,c.tick::text,
+   NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)
+   AND l.contract IS NOT NULL AND $5 BETWEEN l.minlots AND l.maxlots AND $3::text::numeric>=l.lowerlimit
+   AND $3::text::numeric<=l.upperlimit
+   FROM manager_counter_accounts a CROSS JOIN manager_ops_contract c
+   LEFT JOIN manager_ops_rule l ON l.contract=c.code AND l.day=$4::date
+   WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots).Scan(&r.Vendor, &r.CounterVersion, &tick, &valid)
+	if err != nil {
+		return "", err
+	}
+	step := rateNumber(tick)
+	if !valid || step.Sign() <= 0 {
+		return "请核对期货合约、当日交易规则、价格和手数范围", nil
+	}
+	ticks := new(big.Rat).Quo(rateNumber(q.Price), step)
+	if !ticks.IsInt() || !ticks.Num().IsInt64() {
+		return "委托价格不符合最小变动价位或超出范围", nil
+	}
+	r.ticks = ticks.Num().Int64()
+	in := trialRateInput(q.Account, q.Contract, q.Day, q.Price, "多", q.Lots)
+	if q.Direction == "sell" {
+		in.Side = "short"
+	}
+	if q.Purpose == "hedge" {
+		in.Hedge = "hedge"
+	}
+	r.Quote, err = s.quote(in)
+	if err != nil {
+		return "", err
+	}
+	if reason := r.amounts(r.Quote, false); reason != "" {
+		return reason, nil
+	}
+	if q.Filled > 0 {
+		in.Lots = q.Filled
+		filled, e := s.quote(in)
+		if e != nil {
+			return "", e
+		}
+		if reason := r.amounts(filled, true); reason != "" {
+			return reason, nil
+		}
+		r.FilledMargin, r.FilledFee = filled.Margin.Amount, filled.Fee.Amount
+	}
+	return r.budget(ctx, tx, q.Day)
+}
+
+func (r *familyDecision) amounts(v rateResult, fill bool) string {
+	if v.Margin.Missing != "" {
+		return v.Margin.Missing
+	}
+	if v.Fee.Missing != "" {
+		return v.Fee.Missing
+	}
+	m, e := minorValue(v.Margin.Amount, v.Digits)
+	f, h := minorValue(v.Fee.Amount, v.Digits)
+	if e != nil || h != nil || m <= 0 || f < 0 || m > 1<<63-1-f {
+		return "无法确定正保证金及有效手续费"
+	}
+	if fill {
+		if m > r.margin || f > r.fee {
+			return "成交费用或保证金超过预占"
+		}
+		r.filledMargin, r.filledFee = m, f
+	} else {
+		r.margin, r.fee = m, f
+	}
+	return ""
+}
+
+// Allocation is an actual debit/credit. Sum net books exactly once, including
+// negative balances. Principal tied to daily ledgers is not free capacity.
+func (r *familyDecision) budget(ctx context.Context, tx pgx.Tx, day string) (string, error) {
+	var account, total string
+	var complete bool
+	err := tx.QueryRow(ctx, `SELECT coalesce(max(b.version) FILTER(WHERE a.id=$1),0),
+ coalesce(max(b.available-b.allocated) FILTER(WHERE a.id=$1),0)::text,
+ coalesce(sum(b.available-b.allocated),0)::text,
+ bool_or(a.id=$2) AND bool_and(b.account_id IS NOT NULL AND b.day=$4::date)
+ FROM manager_accounts a LEFT JOIN manager_fund_balances b ON b.account_id=a.id AND b.currency=$3
+ WHERE (a.id=$2 OR a.parent_id=$2) AND a.purpose='交易账户' AND a.status<>'已销户'`, r.Account, r.Master, r.Quote.Currency, day).Scan(&r.FundVersion, &account, &total, &complete)
+	if err != nil {
+		return "", err
+	}
+	if !complete || r.FundVersion == 0 {
+		return "主子账户同币种资金缺失或交易日不一致", nil
+	}
+	a, e := minorValue(account, r.Quote.Digits)
+	t, h := minorValue(total, r.Quote.Digits)
+	if e != nil || h != nil {
+		return "可用资金精度或范围无效", nil
+	}
+	r.available, r.total = max(a, 0), max(t, 0)
+	return "", nil
+}

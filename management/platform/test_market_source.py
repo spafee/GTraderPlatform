@@ -401,7 +401,32 @@ def revised(binary, path):
             assert proc.wait(timeout=12) == 0
 
 
+def family(binary):
+    # Two instruments use the same account balance, even across traders.
+    first = "1 2 3 4 5 6 1 7 2 3 0 5 2 1 100 1000 500 10 200 4"
+    second = "2 2 8 4 9 6 1 7 2 3 1 5 0 0 101 1000 500 10 0 0"
+
+    def run(row):
+        return subprocess.run([binary, "--family-admission-v1"], text=True,
+                              input=f"1 1500 2\n{first}\n{row}\n",
+                              capture_output=True, timeout=5)
+
+    result = run(second)
+    assert result.returncode == 0 and result.stdout.splitlines() == [
+        "1 7 2 1 3 0 1 796 1296 2 3 0 2",
+        "2 7 2 1 3 1 0 796 1296 0 0 0 0",
+    ], result
+    for index, value in [(0, 1), (1, 10), (5, 11), (6, 2), (7, 8), (8, 4),
+                         (9, 4), (10, 2), (12, 6), (15, 999), (16, 2**63-1)]:
+        fields = second.split()
+        fields[index] = str(value)
+        failed = run(" ".join(fields))
+        assert failed.returncode != 0 and not failed.stdout, failed
+    assert run(second + " extra").returncode != 0
+
+
 if __name__ == "__main__":
+    family(sys.argv[1])
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         revised(sys.argv[1], root / "revised")

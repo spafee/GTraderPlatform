@@ -1,0 +1,291 @@
+<script setup lang="ts">
+import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { api, errorText } from '../api'
+import { useRead } from '../useRead'
+import TraderAccounts from './TraderAccounts.vue'
+import AccountPicker from '../shared/AccountPicker.vue'
+import type { Profile } from '../accounts/directory'
+
+const props = defineProps<{ account: string; day: string }>()
+defineEmits<{ close: [] }>()
+type Cost = { amount?: string; company?: { batch: string }; floor?: { batch: string } }
+type Decision = {
+  account: string
+  reason: string
+  master: string
+  vendor: string
+  counter: string
+  counterVersion: number
+  grant: string
+  revision: number
+  fundVersion: number
+  quote: { currency: string; margin: Cost; fee: Cost }
+  executed: number
+  cancelled: number
+  working: number
+  position: number
+  token: string
+  remaining: string
+  familyRemaining: string
+  filledMargin: string
+  filledFee: string
+}
+const account = ref(props.account)
+const trader = ref('')
+const at = ref(props.day + 'T02:00')
+const { data: profile, error: profileError } = useRead<Profile>(
+  computed(() => (account.value ? '/api/accounts/' + account.value + '/profile' : '')),
+)
+const draft = ref({
+  contract: '',
+  direction: 'buy',
+  purpose: 'speculation',
+  mode: 'manual',
+  price: '',
+  lots: 1,
+  filled: 0,
+  cancel: false,
+})
+function order() {
+  return {
+    ...draft.value,
+    account: account.value,
+    trader: trader.value,
+    contract: draft.value.contract.trim().toUpperCase(),
+    day: props.day,
+    at: at.value + ':00Z',
+    action: 'order',
+    offset: 'open',
+    orderType: 'limit',
+    overnight: false,
+  }
+}
+type Order = ReturnType<typeof order>
+let serial = 0
+const queue = ref<{ id: number; order: Order }[]>([])
+const rows = shallowRef<Decision[]>([])
+const error = ref('')
+const busy = ref(false)
+let active: AbortController | undefined
+function invalidate() {
+  active?.abort()
+  active = undefined
+  busy.value = false
+  rows.value = []
+  error.value = ''
+}
+onUnmounted(invalidate)
+
+watch([queue, at], invalidate, { deep: true, flush: 'sync' })
+function add() {
+  const q = order()
+  if (!q.account || !q.trader || !q.contract || !q.price || !at.value || queue.value.length >= 64) return
+  if (q.cancel ? q.filled >= q.lots : q.filled !== 0 && q.filled !== q.lots) {
+    error.value = '部分成交请勾选撤余，全部成交请取消撤余。'
+    return
+  }
+  queue.value.push({ id: ++serial, order: q })
+}
+async function run() {
+  invalidate()
+  const controller = new AbortController()
+  active = controller
+  busy.value = true
+  try {
+    const result = await api<{ orders: Decision[]; offline: boolean }>('/api/mandates/family', {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({ orders: queue.value.map((x) => x.order) }),
+    })
+    if (active !== controller) return
+    if (
+      !result.offline ||
+      result.orders.length !== queue.value.length ||
+      result.orders.some((r, i) => r.account !== queue.value[i].order.account || (!r.token && !r.reason))
+    )
+      throw Error('批次回执不匹配，请重新联验')
+    rows.value = result.orders
+  } catch (e) {
+    if (active === controller) error.value = errorText(e)
+  } finally {
+    if (active === controller) busy.value = false
+  }
+}
+</script>
+<template>
+  <el-dialog
+    :model-value="true"
+    title="主子账户核心联验"
+    width="min(880px,96vw)"
+    @close="$emit('close')"
+  >
+    <p class="muted">
+      交易日 {{ day }} ·
+      仅离线模拟日内限价开仓。每次从同一主户、同币种的资金快照开始，不发送委托，不修改账户资金。
+    </p>
+    <form @submit.prevent="add">
+      <fieldset :disabled="busy">
+        <label
+          >交易时刻（UTC）<input v-model="at" type="datetime-local" required :disabled="!!queue.length"
+        /></label>
+        <label>内部交易账户<AccountPicker v-model="account" label="联验账户" /></label>
+        <label
+          >交易员编号<input
+            v-model.trim="trader"
+            required
+            maxlength="32"
+            list="linked-traders"
+            placeholder="选择或输入编号" /><datalist id="linked-traders">
+            <option v-for="v in profile?.bindings.traders" :key="v" :value="v" /></datalist
+        ></label>
+        <label
+          >合约<input v-model.trim="draft.contract" required maxlength="24" placeholder="如 IF2701"
+        /></label>
+        <label
+          >方向<select v-model="draft.direction">
+            <option value="buy">买开</option>
+            <option value="sell">卖开</option>
+          </select></label
+        >
+        <label
+          >用途<select v-model="draft.purpose">
+            <option value="speculation">投机</option>
+            <option value="hedge">套保</option>
+          </select></label
+        >
+        <label
+          >方式<select v-model="draft.mode">
+            <option value="manual">手动</option>
+            <option value="strategy">策略</option>
+            <option value="algorithm">程序化</option>
+          </select></label
+        >
+        <label
+          >委托限价<input v-model.trim="draft.price" inputmode="decimal" required placeholder="输入价格"
+        /></label>
+        <label
+          >委托手数<input v-model.number="draft.lots" required type="number" min="1" max="999999999"
+        /></label>
+        <label
+          >模拟成交手数<input
+            v-model.number="draft.filled"
+            required
+            type="number"
+            min="0"
+            :max="draft.lots"
+        /></label>
+        <label class="check"><input v-model="draft.cancel" type="checkbox" />撤余</label>
+        <el-button native-type="submit" :disabled="!account || queue.length >= 64 || busy"
+          >加入批次</el-button
+        >
+      </fieldset>
+    </form>
+    <p v-if="profileError" class="negative">{{ profileError }}</p>
+    <p v-else-if="profile" class="muted">
+      本户绑定交易员 · {{ profile.bindings.traders.join('、') || '未绑定' }}
+    </p>
+    <TraderAccounts :account="account" :trader="trader" :day="day" @select="account = $event" />
+    <p>待验 {{ queue.length }} / 64 笔 · 按列表顺序预占，全部准入检查后再处理成交和撤余。</p>
+    <div class="list" role="status">
+      <article v-for="({ id, order: q }, i) in queue" :key="id">
+        <el-button link :disabled="busy" @click="queue.splice(i, 1)">移除</el-button>
+        <strong
+          >{{ i + 1 }}　{{ q.account }} · {{ q.trader }}　{{ q.contract }}
+          {{ q.direction === 'buy' ? '买开' : '卖开' }} {{ q.lots }} 手 × {{ q.price }}</strong
+        >
+        <div>
+          {{ q.purpose === 'hedge' ? '套保' : '投机' }} ·
+          {{ q.mode === 'manual' ? '手动' : q.mode === 'strategy' ? '策略' : '程序化' }} · 成交
+          {{ q.filled }} 手 {{ q.cancel ? '并撤余' : '' }}
+        </div>
+        <template v-if="rows[i]">
+          <strong :class="rows[i].reason ? 'negative' : 'positive'">{{
+            rows[i].reason || '模拟准入 #' + rows[i].token
+          }}</strong>
+          <div v-if="rows[i].counter">
+            主户 {{ rows[i].master }} → {{ rows[i].vendor }} {{ rows[i].counter }} v{{
+              rows[i].counterVersion
+            }}
+            · 授权 #{{ rows[i].grant }} · 账户 v{{ rows[i].revision }}
+          </div>
+          <div v-if="rows[i].remaining">
+            预占测算（{{ rows[i].quote.currency }}）　保证金 {{ rows[i].quote.margin.amount }}　手续费
+            {{ rows[i].quote.fee.amount }}
+            <div v-if="rows[i].token">
+              核心回报 · 成交 {{ rows[i].executed }} 手　已撤 {{ rows[i].cancelled }} 手　挂单
+              {{ rows[i].working }} 手　批内本户该合约净持仓变化 {{ rows[i].position }} 手
+            </div>
+            <div v-if="rows[i].token && q.filled">
+              成交保证金 {{ rows[i].filledMargin }}　成交手续费 {{ rows[i].filledFee }}
+            </div>
+            <div>批末本户可用 {{ rows[i].remaining }}　主子合计可用 {{ rows[i].familyRemaining }}</div>
+            <small
+              >资金 v{{ rows[i].fundVersion }} · 保证金批次
+              {{ rows[i].quote.margin.company?.batch || rows[i].quote.margin.floor?.batch }} · 手续费批次
+              {{ rows[i].quote.fee.company?.batch || rows[i].quote.fee.floor?.batch }}</small
+            >
+          </div>
+        </template>
+      </article>
+    </div>
+    <p role="alert" v-if="error" class="negative">{{ error }}</p>
+    <template #footer
+      ><el-button @click="$emit('close')">关闭</el-button
+      ><el-button type="primary" :loading="busy" :disabled="!queue.length" @click="run"
+        >执行离线联验</el-button
+      ></template
+    >
+  </el-dialog>
+</template>
+<style scoped>
+fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+  gap: 12px;
+  align-items: end;
+  border: 0;
+  margin: 16px 0;
+  padding: 0;
+  min-width: 0;
+}
+label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  min-width: 0;
+}
+input:not([type='checkbox']),
+select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  height: 32px;
+  font: inherit;
+  color: var(--ink);
+  background: white;
+}
+.check {
+  display: flex;
+  align-items: center;
+  height: 32px;
+}
+.list {
+  max-height: 34vh;
+  overflow: auto;
+}
+article {
+  border-top: 1px solid var(--line);
+  padding: 10px 4px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+article button {
+  float: right;
+}
+p {
+  margin: 8px 0;
+}
+</style>

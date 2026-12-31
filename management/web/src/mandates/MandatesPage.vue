@@ -8,6 +8,7 @@ import { useRead } from '../useRead'
 import { useSession } from '../session'
 import AccountPicker from '../shared/AccountPicker.vue'
 import Proposal from './Proposal.vue'
+import FamilyAdmission from './FamilyAdmission.vue'
 import Trial from './Trial.vue'
 import Decision from './Decision.vue'
 import { origin, states, validity, policySummary, when, type Entry, type Overview } from './model'
@@ -30,7 +31,7 @@ watch(
 const day = ref(session.user?.businessDay ?? '2026-12-25')
 const state = ref('')
 const page = ref(1)
-const dialog = ref<'template' | 'proposal' | 'trial'>()
+const dialog = ref<'template' | 'proposal' | 'trial' | 'family'>()
 const selected = shallowRef<Entry>()
 watch([account, day, state, focus], () => (page.value = 1), { flush: 'sync' })
 watch(focus, () => close(false))
@@ -135,6 +136,17 @@ async function revoke() {
         <label>生效查询日<input v-model="day" type="date" aria-label="生效查询日" /></label>
         <el-button :disabled="!account || !data" :icon="FileCheck2" @click="dialog = 'trial'"
           >权限试算</el-button
+        >
+        <el-button
+          v-if="
+            session.admin &&
+            session.user?.allAccounts &&
+            session.can('rates.read') &&
+            session.can('funds.read')
+          "
+          :disabled="!account || !data"
+          @click="dialog = 'family'"
+          >核心联验</el-button
         >
         <span class="grow" />
         <el-button
@@ -267,6 +279,13 @@ async function revoke() {
       :account="account"
       :source="data?.current || null"
       @close="close"
+    />
+    <FamilyAdmission
+      v-if="dialog === 'family'"
+      :key="account + day"
+      :account="account"
+      :day="day"
+      @close="close(false)"
     />
     <Trial v-if="dialog === 'trial'" :account="account" :day="day" @close="close(false)" />
     <Decision v-if="selected" :entry="selected" @close="close" />
