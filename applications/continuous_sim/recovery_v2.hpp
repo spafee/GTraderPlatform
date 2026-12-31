@@ -37,7 +37,10 @@ public:
   // Called after independent receiver reconciliation and before any attempt
   // at settlement. Read the published owner directly, not the local archive.
   // Optional monotonic boundaries on the cold worker, never on the order path.
-  struct RetainTimes { U checked{},encoded{},published{}; };
+  struct RetainTimes {
+    U checked{},encoded{},published{};
+    control_v2::WriteTimes publication{};
+  };
   static void retain(const Path& segment,const Scenario& s,const Config& c,
                      const R::Reconciliation& proof,const S::Source& src,
                      std::optional<runtime::ReplaySealV1> seal={},RetainTimes* times=nullptr) {
@@ -58,7 +61,7 @@ public:
     if (times) times->checked=elapsed_ns();
     auto data=encode(c,proof,*seal,s.budget()/8/sizeof(U));
     if (times) times->encoded=elapsed_ns();
-    control_v2::write(root/(key+".proof"),std::move(data));
+    control_v2::write(root/(key+".proof"),std::move(data),times ? &times->publication : nullptr);
     if (times) times->published=elapsed_ns();
   }
 

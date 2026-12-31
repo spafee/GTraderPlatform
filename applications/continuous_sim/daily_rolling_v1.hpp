@@ -60,6 +60,9 @@ struct Feed {
     struct Cut {
       U elapsed{},copies{},replay{},project{},retain{};
       U owner_check{},proof_encode{},proof_publish{},file_bind{},proof_check{},owner_recheck{},file_register{};
+      // Open includes stamping and path setup. Directory includes return
+      // from write(). These are wall intervals, including scheduling delay.
+      U proof_open{},proof_write{},proof_sync{},proof_close{},proof_directory{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
                  <<' '<<side<<"_replay_ns="<<replay<<' '<<side<<"_project_ns="<<project
@@ -67,6 +70,11 @@ struct Feed {
                  <<' '<<side<<"_owner_check_ns="<<owner_check
                  <<' '<<side<<"_proof_encode_ns="<<proof_encode
                  <<' '<<side<<"_proof_publish_ns="<<proof_publish
+                 <<' '<<side<<"_proof_open_ns="<<proof_open
+                 <<' '<<side<<"_proof_write_ns="<<proof_write
+                 <<' '<<side<<"_proof_sync_ns="<<proof_sync
+                 <<' '<<side<<"_proof_close_ns="<<proof_close
+                 <<' '<<side<<"_proof_directory_ns="<<proof_directory
                  <<' '<<side<<"_file_bind_ns="<<file_bind
                  <<' '<<side<<"_proof_check_ns="<<proof_check
                  <<' '<<side<<"_owner_recheck_ns="<<owner_recheck
@@ -591,12 +599,15 @@ public:
     const auto pinned=elapsed_ns();
     retained.append({dir/"origin",dir/"local",proof,owner});
     const auto end=elapsed_ns();
+    const auto& pub=times.retain.publication;
     return {w.term,std::move(item),pin,std::move(files),
             {end-start,times.copies-start,times.replay-times.copies,
              times.project-times.replay,end-times.project,
              times.retain.checked-times.project,times.retain.encoded-times.retain.checked,
              times.retain.published-times.retain.encoded,bound-times.retain.published,
-             checked-bound,pinned-checked,end-pinned}};
+             checked-bound,pinned-checked,end-pinned,
+             pub.opened-times.retain.encoded,pub.written-pub.opened,pub.synced-pub.written,
+             pub.closed-pub.synced,times.retain.published-pub.closed}};
   }
 
   // The first counter window is already revoked. Seal it and reconcile

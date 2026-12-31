@@ -84,6 +84,9 @@ def timeline(stderr, terms, count, interval, complete=True):
                 "owner_check", "proof_encode", "proof_publish", "file_bind",
                 "proof_check", "owner_recheck", "file_register")]
             assert min(retained) >= 0 and sum(retained) == sample[f"{side}_retain_ns"], sample
+            publication = [sample[f"{side}_proof_{name}_ns"] for name in (
+                "open", "write", "sync", "close", "directory")]
+            assert min(publication) >= 0 and sum(publication) == sample[f"{side}_proof_publish_ns"], sample
             calls = (sample[f"{side}_submit_calls"], sample[f"{side}_lookup_calls"])
             if term % 2:
                 assert calls == (0, 0), sample
