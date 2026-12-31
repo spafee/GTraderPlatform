@@ -127,6 +127,8 @@ def rolling(root, capacity):
             assert result["AC_p99_ns"] <= 50000
             assert result["AD_p99_ns"] <= 100000
         assert 0 < result["active_BC_p99_ns"] <= result["active_AC_p99_ns"] <= result["active_AD_p99_ns"]
+        from daily_rolling_receipts import check_receipts
+        check_receipts(root)
 
 
 def extended_history(root):
