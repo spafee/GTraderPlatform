@@ -146,6 +146,9 @@ public:
   // polling or durability claim on this path.
   [[nodiscard]] U published(U segment) const noexcept;
   [[nodiscard]] std::optional<Source> source(U segment) const;
+  // Offline finality only. Caller has revoked the counter and drained all
+  // reports. Request background readback without releasing a segment.
+  [[nodiscard]] bool seal_revoked_daily(U segment);
   enum class Alarm { Healthy, Lagging, Failed, Isolated, Exhausted, Protecting };
   struct Window {
     U segment,published,primary_confirmed,verified_copy,receiver_ack;

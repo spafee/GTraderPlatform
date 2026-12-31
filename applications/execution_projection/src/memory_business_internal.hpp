@@ -140,6 +140,8 @@ struct MemoryBusinessGroupV1::Writer {
   struct Attempt {
     explicit Attempt(Word n):number(n) {}
     const Word number;
+    std::filesystem::path primary_path;
+    bool early_seal{};
     runtime::ArchiveDiagnosticV1 diagnostic;
     runtime::ArchiveResultV1 result;
     runtime::AsyncArchiveWorkerV1 worker;

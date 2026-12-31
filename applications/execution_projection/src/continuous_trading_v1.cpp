@@ -661,6 +661,34 @@ Step Session::revoke(U binding,U now) {
   return record(live_.back().group->revoke(binding,now));
 }
 
+bool Session::seal_revoked_daily(U id) {
+  if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
+      !active().on_owner() || !safe()) return false;
+  for (U i=0;i+1<live_.size();++i) {
+    const auto& segment=live_[i];
+    if (segment.permit.scope.generation!=id) continue;
+    auto& g=*segment.group;
+    if (!segment.daily || g.reservation_ || g.active_count() ||
+        g.amendment_requests_.size()!=g.amendment_answers_.size()) return false;
+    // Do not close the standby path while the primary is behind. In that
+    // case retirement retains its normal stop and verification obligations.
+    // Only the owner installs attempts. No mutex, join or filesystem work
+    // on this control turn. The ordinary retirement still stops both.
+    const auto& writer=g.writer_->active;
+    if (!writer) return false;
+    const auto progress=writer->worker.progress();
+    if (progress.state==runtime::AsyncArchiveWorkerV1::State::Failed ||
+        progress.confirmed!=published(id)) return false;
+    if (writer->early_seal) return true;
+    g.stopped_=true;
+    writer->early_seal=true;
+    writer->worker.request_stop();
+    if (const auto& replica=g.writer_->replica) replica->worker.request_stop();
+    return true;
+  }
+  return false;
+}
+
 std::optional<Session::Source> Session::source(U segment) const {
   if (runtime::HotPathIoScopeV1::active() || !active().on_owner()) return {};
   for (const auto& s:live_) if (s.permit.scope.generation==segment) return Source{s.group};
@@ -1781,7 +1809,12 @@ bool Session::Retirement::finish_daily_primaries() {
     if (!segment.daily || !group.in_process() || group.on_owner() || !group.stopped_) return false;
     // request_archive_stop ran on the owner. No live source remains, so
     // this worker exclusively owns the same join as the ticket destructor.
-    group.writer_->snapshot()->worker.join();
+    const auto writer=group.writer_->snapshot();
+    writer->worker.join();
+    // A successful early readback is not proof that the same file still
+    // exists at reclamation. Reject even byte-identical replacements.
+    if (writer->early_seal && (!writer->result.seal ||
+        runtime::verified_file_cut_v1(writer->primary_path)!=writer->result.seal->file)) return false;
     const auto p=group.archive_progress();
     if (p.local.state!=runtime::AsyncArchiveWorkerV1::State::Drained ||
         p.local.verified!=p.published) return false;
