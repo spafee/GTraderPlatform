@@ -38,6 +38,34 @@ U segment(const Path& root,U term) {
   return Storage::stamp(words);
 }
 
+void archive_boundaries() {
+  Temp tmp;
+  const Path root=tmp.name;
+  const auto stamp=segment(root,1);
+  const auto dir=root/"1",origin=dir/"origin";
+  constexpr U block=64*1024;
+  const std::string archive(2*block+17,'a');
+  for (const auto& path:{dir/"local",origin})
+    std::ofstream(path,std::ios::binary)<<archive;
+  U pairs=99;
+  check(Storage::verify_receipt(dir,stamp,&pairs) && pairs==3,"three archive block pairs");
+  const auto replace=[&](U offset,char byte) {
+    std::fstream(origin,std::ios::binary|std::ios::in|std::ios::out).seekp(offset).put(byte);
+  };
+  for (auto offset:{block-1,block,block+1,2*block,2*block+16}) {
+    replace(offset,'b');
+    check(!Storage::verify_receipt(dir,stamp,&pairs) && pairs==1+offset/block,
+          "mismatch at or beyond archive boundary");
+    replace(offset,'a');
+  }
+  check(Storage::verify_receipt(dir,stamp),"repaired archive");
+  fs::resize_file(origin,archive.size()-1);
+  check(!Storage::verify_receipt(dir,stamp,&pairs) && !pairs,"archive size mismatch");
+  fs::remove(origin);
+  fs::create_hard_link(dir/"local",origin);
+  check(!Storage::verify_receipt(dir,stamp,&pairs) && !pairs,"aliased archive copies");
+}
+
 void budgets() {
   Temp tmp;
   Storage s(tmp.name,{100,15,1,2});
@@ -117,6 +145,7 @@ void faults() {
 }
 
 int main() try {
+  archive_boundaries();
   budgets();
   rotation();
   faults();

@@ -382,6 +382,21 @@ void live_prefix(const Path& dir) {
   primary.go.release();
   auto complete=owner->finish();
   assert(complete && complete->cut.attempted==published+2);
+  // Check the archived request words independently of the business replay.
+  // Neither the quote nor the incoming fill may carry an outbound request.
+  const auto rows=runtime::load_owner_archive_v1<business::Input,business::Result>(
+      dir/"prefix-primary",complete->manifest,*complete,business::Codec{});
+  assert(rows && rows->size()>=4 && submit.kind==Kind::Submit && cancel.kind==Kind::CancelRequest);
+  const auto check_request=[&](std::size_t i,Step step,const MemoryRouteWordsV1& words) {
+    const auto& result=(*rows)[rows->size()-4+i].expected;
+    assert(result.front()==std::uint64_t(step));
+    // One step and eleven balance words precede the single-lane request.
+    assert(std::equal(words.begin(),words.end(),result.begin()+12));
+  };
+  check_request(0,Step::Reserved,{});
+  check_request(1,Step::Submitted,memory_route_words_v1(submit));
+  check_request(2,Step::Reported,{});
+  check_request(3,Step::CancelRequested,memory_route_words_v1(cancel));
   auto reader=Group::Replay::resume_reports(std::move(snapshot),dir/"prefix-primary",
                                            *complete,dir/"from-live");
   Fact retry{};

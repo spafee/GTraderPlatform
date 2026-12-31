@@ -192,16 +192,7 @@ bool timed(const Path& root,bool full) {
   const auto scheduling_start=owner_scheduling();
   for (U i=0;i<scene.count();++i) {
     const U j=i%bindings;
-    if (!feed.arrived(i)) {
-      group->warm_next(j);
-      // The previous response can finish almost a full period before A.
-      // Refresh only owner-private storage while waiting for publication.
-      U spins=0;
-      while (!feed.arrived(i)) {
-        if (++spins%1024==0) group->warm_next(j);
-        relax_cpu();
-      }
-    }
+    feed.wait(i,[&] {group->warm_next(j);});
     gtrader::runtime::HotPathIoScopeV1 hot;
     auto& lane=lanes[j];
     auto& gateway=*lane.bridge;

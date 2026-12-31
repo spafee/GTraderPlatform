@@ -176,6 +176,21 @@ void confirmed_ranges(const Path& source,const ReplaySealV1& seal) {
   assert(scan(64,129) && seen==65 && !report.first && !report.missing);
   assert(prefix.length==seal.file.length && prefix.file_size==prefix.length+1 &&
          prefix.crc32==seal.file.crc32 && crc.value()==seal.file.crc32);
+  // The join row is read again but belongs to the previous checksum.
+  // Exercise full batches and short tails on either side of the join.
+  const auto complete=prefix;
+  for (U split:{1,63,64,65,66,127,128}) {
+    crc={};
+    prefix={};
+    assert(scan(0,split) && seen==split);
+    assert(prefix==verified_file_cut_v1(path,{split*size,{}}).value());
+    // Failure after any completed batches must not publish partial progress.
+    stage=[](U n) { return n!=129; };
+    assert(!scan(split,129) && report.first.ordinal==129 && report.first.field=="transition");
+    stage={};
+    assert(scan(split,129) && seen==129-split && !report.first);
+    assert(prefix==complete && crc.value()==seal.file.crc32);
+  }
 }
 
 void exercise(const Path& path,bool overflow,ArchiveBatchV1 mode=ArchiveBatchV1::Standard) {

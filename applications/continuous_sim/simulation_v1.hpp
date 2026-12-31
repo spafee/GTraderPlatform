@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include "storage_v1.hpp"
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -45,12 +46,17 @@ inline D::Status submit_and_resolve(D& receipt,D::Consumer& sink,const Path& dir
 // One immutable snapshot per segment in a private offline directory.
 // Publish with a no-replace link only after the entire file is synced.
 class Sink final:public D::Consumer {
+  using Header=std::array<U,6>;
   Path dir_;
   U max_bytes_;
+  static Header header(const D::Key& k) {
+    return {k.consumer,k.scope.tenant,k.scope.partition,k.scope.generation,k.scope.revision,k.ordinal};
+  }
   static std::vector<U> encode(const D::Receipt& r) {
-    const auto& k=r.key;
-    std::vector<U> data{k.consumer,k.scope.tenant,k.scope.partition,k.scope.generation,
-                        k.scope.revision,k.ordinal};
+    const auto key=header(r.key);
+    std::vector<U> data;
+    data.reserve(key.size()+r.committed.size());
+    for (const auto word:key) data.push_back(word);
     data.insert(data.end(),r.committed.begin(),r.committed.end());
     return data;
   }
@@ -70,20 +76,25 @@ public:
     return D::Attempt::Submitted;
   }
   std::optional<D::Receipt> lookup(const D::Key& key) override {
+    stamp=0;
     const int fd=open(dir_.c_str(),O_RDONLY|O_DIRECTORY);
     if (fd<0) return {};
     const int rc=fsync(fd);
     if (close(fd) || rc) return {};
     std::ifstream file(dir_/"committed",std::ios::binary|std::ios::ate);
     const auto n=file.tellg();
-    if (n<0 || U(n)>max_bytes_ || n%sizeof(U)) return {};
-    std::vector<U> bytes(std::size_t(n)/sizeof(U));
+    const auto expected=header(key);
+    Header actual;
+    constexpr auto prefix=Header{}.size()*sizeof(U);
+    if (n<0 || U(n)>max_bytes_ || n%sizeof(U) || U(n)<=prefix) return {};
     file.seekg(0);
-    if (!file.read(reinterpret_cast<char*>(bytes.data()),n)) return {};
-    auto header=encode({key,{}});
-    if (bytes.size()<=header.size() || !std::equal(header.begin(),header.end(),bytes.begin())) return {};
-    stamp=Storage::stamp(bytes);
-    return D::Receipt{key,{bytes.begin()+header.size(),bytes.end()}};
+    if (!file.read(reinterpret_cast<char*>(actual.data()),prefix) || actual!=expected) return {};
+    // Read the body into its final allocation. Keep the exact on-disk
+    // stamp and let resolve() compare all words with the candidate.
+    std::vector<U> body((std::size_t(n)-prefix)/sizeof(U));
+    if (!file.read(reinterpret_cast<char*>(body.data()),body.size()*sizeof(U))) return {};
+    stamp=Storage::stamp(actual,body);
+    return D::Receipt{key,std::move(body)};
   }
 };
 Config initial() {

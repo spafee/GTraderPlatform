@@ -149,6 +149,38 @@ struct CoreCadence {
   }
 };
 
+// Post-run join of the same order's release, queue and BC samples.
+// Neither a late publication nor an unfinished prior D proves causation.
+struct BindingPressure {
+  std::array<U,4> total{},slow{};
+  std::array<U,20> starts{},misses{};
+  U overlap{},overlap_slow{},ac_before{},ac_during{};
+  void record(U due,U a,U b,U c,U previous_d) {
+    require(a>=due,"early quote publication");
+    const U category=2*CorePhase::over(a,b)+CorePhase::over(due,a);
+    const auto bin=CorePhase::window(b);
+    const bool late=CorePhase::over(b,c);
+    ++total[category];
+    slow[category]+=late;
+    ++starts[bin];
+    misses[bin]+=late;
+    if (previous_d>a) {
+      ++overlap;
+      overlap_slow+=late;
+    }
+    if (b-a>50000) ++ac_before;
+    else if (c-a>50000) ++ac_during;
+  }
+  void print(U k,std::ostream& out) const {
+    out<<"binding_pressure="<<k<<" bc_by_late_ab=";
+    for (U i=0;i<total.size();++i) out<<(i?",":"")<<slow[i]<<"/"<<total[i];
+    out<<" overlap="<<overlap_slow<<"/"<<overlap
+       <<" ac_before="<<ac_before<<" ac_during="<<ac_during<<" phase_50us=";
+    for (U i=0;i<starts.size();++i) out<<(i?",":"")<<misses[i]<<"/"<<starts[i];
+    out<<'\n';
+  }
+};
+
 class QuoteFeed {
   struct Sample { U a{},b{},c{},d{}; };
   std::vector<Quote> ticks_;
@@ -187,6 +219,17 @@ public:
     });
   }
   bool arrived(U index) const { return index<published_.load(std::memory_order_acquire); }
+  // Reuse the IBKR idle cadence across lanes. Only hint owner-private
+  // buffers. Never consume the next input or delay a published backlog.
+  void wait(U index,auto warm) const {
+    if (arrived(index)) return;
+    warm();
+    U spins=0;
+    while (!arrived(index)) {
+      if (++spins%1024==0) warm();
+      relax_cpu();
+    }
+  }
   const Quote& tick(U index) const { return ticks_[index]; }
   U record(U index,U b,U c,U d) {
     auto& m=samples_[index];
@@ -257,15 +300,19 @@ public:
       // Rows partition all BC samples by start phase and crossing of a
       // millisecond boundary. A crossing alone does not establish cause.
       std::array<U,4> starts{},over{};
+      BindingPressure pressure;
       U worst=k;
       for (U i=k;i<count;i+=s.routes()) {
         const auto& m=samples_[i];
+        if (per_binding)
+          pressure.record(start_+i*s.interval_us*1000,m.a,m.b,m.c,i ? samples_[i-1].d : 0);
         if (m.c-m.b>samples_[worst].c-samples_[worst].b) worst=i;
         const auto bin=CorePhase::bucket(m.b,m.c);
         ++starts[bin];
         over[bin]+=CorePhase::over(m.b,m.c);
       }
       if (per_binding) {
+        pressure.print(k,std::cout);
         const auto& m=samples_[worst];
         std::cout<<"binding_bc_peak="<<k<<" index="<<worst<<" ab_ns="<<m.b-m.a
                  <<" bc_ns="<<m.c-m.b<<" cd_ns="<<m.d-m.c<<" ad_ns="<<m.d-m.a

@@ -622,8 +622,13 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
     *at++=U(result);
     if (!record(e.lane,at) || (e.op==Op::Pair && !record(e.peer,at))) return false;
     if (result==Step::Withdrawn) *at++=lanes_[e.lane]->view.withdrawn;
-    const auto words=memory_route_words_v1(request);
-    std::copy(words.begin(),words.end(),at);
+    // turn() starts with an empty request. Only a generated outbound
+    // command needs to replace the canonical zeros supplied by append().
+    static_assert(memory_route_words_v1(Fact{})==MemoryRouteWordsV1{});
+    if (request.kind!=Kind{}) {
+      const auto words=memory_route_words_v1(request);
+      std::copy(words.begin(),words.end(),at);
+    }
     if (result==Step::Reserved && (history_->config.generation_orders ||
         history_->config.active_slots!=default_daily_order_slots_v1)) {
       r[46]=generation_;

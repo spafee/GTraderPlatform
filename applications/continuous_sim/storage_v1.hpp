@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/journal_file_io_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -8,7 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -66,9 +69,15 @@ public:
 
   // Accidental corruption check over the exact encoded words read by the
   // confirmed consumer. Neither authentication nor an independent receipt.
-  static bool verify_receipt(const Path& dir,U expected) { return valid(dir,expected); }
+  static bool verify_receipt(const Path& dir,U expected,U* compared_blocks=nullptr) {
+    if (compared_blocks) *compared_blocks=0;
+    return valid(dir,expected,compared_blocks);
+  }
   static U stamp(std::span<const U> words) {
     return extend(seed,words);
+  }
+  static U stamp(std::span<const U> header,std::span<const U> body) {
+    return extend(stamp(header),body);
   }
 
   // Only for a confirmed, controller-retired segment, in contiguous order.
@@ -159,22 +168,38 @@ private:
 #endif
     return sync(to.parent_path()) && sync(from.parent_path());
   }
-  static bool same(const Path& a,const Path& b) {
+  static bool same(const Path& a,const Path& b,U* compared_blocks=nullptr) {
     namespace fs=std::filesystem;
     if (!regular(a) || !regular(b) || fs::equivalent(a,b)) return false;
     auto left=fs::file_size(a);
     if (!left || left!=fs::file_size(b)) return false;
-    std::ifstream x(a,std::ios::binary),y(b,std::ios::binary);
-    std::array<char,8192> first,second;
+    // Use exact positional reads so stream buffering cannot split a batch.
+    struct File { int fd; ~File() { if (fd>=0) ::close(fd); } };
+    constexpr int flags=O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK|O_NOCTTY;
+    File x{::open(a.c_str(),flags)},y{::open(b.c_str(),flags)};
+    if (x.fd<0 || y.fd<0) return false;
+    // Keep the original stack budget for short copies and allocation
+    // failures. Compare every byte, including the final partial block.
+    constexpr std::size_t batch=64*1024;
+    using Byte=std::uint8_t;
+    std::array<Byte,2*8192> small;
+    std::unique_ptr<Byte[]> large;
+    if (left>=batch) large.reset(new(std::nothrow) Byte[2*batch]);
+    const auto scratch=large ? std::span{large.get(),2*batch} : std::span<Byte>{small};
+    const auto first=scratch.first(scratch.size()/2),second=scratch.last(scratch.size()/2);
+    U at=0;
     while (left) {
       const auto n=std::min<std::uintmax_t>(left,first.size());
-      if (!x.read(first.data(),n) || !y.read(second.data(),n) ||
-          !std::equal(first.begin(),first.begin()+n,second.begin())) return false;
+      if (!runtime::journal_read_exact_v1(x.fd,at,first.data(),n) ||
+          !runtime::journal_read_exact_v1(y.fd,at,second.data(),n)) return false;
+      if (compared_blocks) ++*compared_blocks;
+      if (!std::equal(first.begin(),first.begin()+n,second.begin())) return false;
+      at+=n;
       left-=n;
     }
     return true;
   }
-  static bool valid(const Path& dir,U expected) {
+  static bool valid(const Path& dir,U expected,U* compared_blocks=nullptr) {
     namespace fs=std::filesystem;
     const auto receipt=dir/"committed";
     if (!directory(dir) || !regular(receipt) || !regular(dir/"pending") ||
@@ -211,7 +236,7 @@ private:
     std::ifstream intent(marker,std::ios::binary);
     std::string content(name.size(),'\0');
     return intent.read(content.data(),content.size()) && content==name &&
-           same(dir/"local",dir/"origin");
+           same(dir/"local",dir/"origin",compared_blocks);
   }
   bool fail() {
     std::lock_guard lock(state_);

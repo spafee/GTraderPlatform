@@ -73,6 +73,12 @@ def timeline(stderr, terms, count, interval, complete=True):
         if complete and term % 2 == 0:
             assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
                        "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
+            for side in ("first", "second"):
+                cut = [sample[f"{side}_{name}_ns"] for name in ("copies", "replay", "project", "retain")]
+                assert min(cut) >= 0 and sum(cut) == sample[f"{side}_cut_ns"], sample
+                phases = [sample[f"{side}_{name}_ns"] for name in ("intent", "write", "lookup", "verify")]
+                assert min(phases) >= 0 and sum(phases) == sample[f"{side}_receipt_ns"], sample
+                assert sample[f"{side}_blocks"] > 0, sample
 
 
 def check_turnover(result):
@@ -200,6 +206,24 @@ def check_boundary(stderr, term, closing):
         assert 0 <= w["verified"] <= w["published"]
 
 
+def held_receipt(root, rounds=4):
+    # Hold only the lookup of the first receipt for segments 13/14. With
+    # the third slot occupied by 15, segment 16 must never be admitted.
+    run = subprocess.run(command(root, 8, test="hold-first-receipt", interval_us=0,
+                                 rounds=rounds, depth=min(rounds, 32), budget_mib=8192, mixed=0),
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    timeline(run.stderr, 15, 8 * rounds, 0, complete=False)
+    assert "rolling_boundary term=15 closing=1 cleanup=0 prepared=0" in run.stderr, run
+    assert "close_stage=first_receipt receipt_phase=lookup_held" in run.stderr, run
+    assert f"rolling_stopped completed={120 * rounds} refused=0" in run.stderr and "frozen=1" in run.stderr
+    assert "rolling_completed" not in run.stdout and not (root / "new").exists()
+    assert not (root / "manifest").exists() and not (root / "segments" / "15").exists()
+    assert {int(p.parent.name) for p in root.glob("segments/*/committed")} == set(range(1, 14))
+    assert len(list(root.glob("segments/*/settlement-v1-*"))) == 13
+    assert not (root / "segments" / "14" / "pending").exists()
+
+
 def missed_barrier(root):
     # The next segment is never prepared. Revoke the first window and
     # stop before the second quote batch, even with enforcement disabled.
@@ -277,6 +301,7 @@ with tempfile.TemporaryDirectory() as folder:
     capacity = bool(sys.argv[2:])
     rolling(base / "long", capacity)
     if not capacity:
+        held_receipt(base / "first-lookup")
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")

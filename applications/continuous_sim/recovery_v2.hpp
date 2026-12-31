@@ -52,8 +52,7 @@ public:
               runtime::verified_file_cut_v1(owner)==seal->file,"changed independent owner cutoff");
     } else seal=src.copy(owner);
     require(seal && seal->cut.attempted==src.progress().published,"independent owner cutoff");
-    auto data=encode(c,proof,*seal);
-    require(data.size()<s.budget()/8/sizeof(U),"control evidence budget");
+    auto data=encode(c,proof,*seal,s.budget()/8/sizeof(U));
     control_v2::write(root/(key+".proof"),std::move(data));
   }
 

@@ -13,6 +13,19 @@ static_assert(CorePhase::bucket(950000,999999)==2 && CorePhase::bucket(950000,20
 static_assert(!CorePhase::over(990000,1000000) && CorePhase::over(989999,1000000));
 
 void check_cadence() {
+  // On-time, late publication, late consumption and both, respectively.
+  // A prior D equal to A is not an overlap. Never sum separate percentiles.
+  BindingPressure pressure;
+  pressure.record(0,10000,20000,30000,10000);
+  pressure.record(0,10001,10002,60002,0);
+  pressure.record(0,0,50001,50002,1);
+  pressure.record(0,10001,60001,70002,11000);
+  require(pressure.total==std::array<U,4>{1,1,1,1} &&
+          pressure.slow==std::array<U,4>{0,1,0,1},"BC conditioned on publication and AB");
+  require(pressure.overlap==2 && pressure.overlap_slow==1 &&
+          pressure.ac_before==1 && pressure.ac_during==2,"same-sample AC crossings");
+  require(pressure.starts[0]==2 && pressure.starts[1]==2 &&
+          pressure.misses[0]==1 && pressure.misses[1]==1,"per-binding fine phase");
   const CoreCadence empty(std::span<const U>{});
   require(!empty.lag10 && !empty.fixed && !empty.drifted,"empty cadence");
   const U one[]{1234};

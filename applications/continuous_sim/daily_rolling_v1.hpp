@@ -56,7 +56,23 @@ struct Feed {
   // receipt fields of the second segment. Read them only after its future joins.
   struct Timing {
     U entered{},published{},confirmed{},pending{},prepared{},cleanup{};
-    U first_cut{},second_cut{},receipt[2]{};
+    struct Cut {
+      U elapsed{},copies{},replay{},project{},retain{};
+      void print(const char* side) const {
+        std::cerr<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
+                 <<' '<<side<<"_replay_ns="<<replay<<' '<<side<<"_project_ns="<<project
+                 <<' '<<side<<"_retain_ns="<<retain;
+      }
+    } cut[2];
+    struct Receipt {
+      U elapsed{},intent{},write{},lookup{},verify{},blocks{};
+      void print(const char* side) const {
+        std::cerr<<' '<<side<<"_receipt_ns="<<elapsed
+                 <<' '<<side<<"_intent_ns="<<intent<<' '<<side<<"_write_ns="<<write
+                 <<' '<<side<<"_lookup_ns="<<lookup<<' '<<side<<"_verify_ns="<<verify
+                 <<' '<<side<<"_blocks="<<blocks;
+      }
+    } receipt[2];
   };
   std::vector<Timing> timing;
   std::vector<Sample> rows;
@@ -181,10 +197,12 @@ struct Feed {
                <<" pending="<<t.pending<<" due_ns="<<i*count*step_ns
                <<" entered_ns="<<(t.entered>start_ns ? t.entered-start_ns : 0)
                <<" first_a_ns="<<first_row.a-start_ns<<" first_b_ns="<<first_row.b-start_ns
-               <<" last_d_ns="<<rows[(i+1)*count-1].d-start_ns<<" slow_bc="<<slow
-               <<" first_cut_ns="<<t.first_cut<<" second_cut_ns="<<t.second_cut
-               <<" first_receipt_ns="<<t.receipt[0]<<" second_receipt_ns="<<t.receipt[1]
-               <<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
+               <<" last_d_ns="<<rows[(i+1)*count-1].d-start_ns<<" slow_bc="<<slow;
+      t.cut[0].print("first");
+      t.cut[1].print("second");
+      t.receipt[0].print("first");
+      t.receipt[1].print("second");
+      std::cerr<<" cleanup_ns="<<t.cleanup<<" prepared_ns="<<t.prepared<<'\n';
     }
   }
   // All routes are complete round robins, including the active tail.
@@ -488,13 +506,45 @@ public:
     ReconciledSegment item;
     Pin pin;
     std::unique_ptr<Retained> files;
-    U elapsed;
+    Feed::Timing::Cut timing;
   };
   using First=std::future<Prepared>;
   std::atomic<bool> failed{};
   // Sample only after missing a boundary. Never read the closing worker's
   // unfinished timing counters or use this observation to grant a slot.
-  std::atomic<const char*> close_stage{"idle"};
+  std::atomic<const char*> close_stage{"idle"},receipt_phase{"idle"};
+  std::atomic<bool> held{},release{};
+
+  // Time the actual consumer calls on the close worker. Intent includes
+  // the cutoff checks and durable marker. Lookup includes resolution.
+  struct Receiver final:D::Consumer {
+    History& history;
+    Sink sink;
+    bool hold;
+    U write_start{},lookup_start{},stamp{};
+    Receiver(History& h,const Path& dir,bool inject)
+        :history(h),sink(dir,h.scenario.budget()/8+6*sizeof(U)),hold(inject) {}
+    D::Attempt submit(const D::Receipt& r,const D::Receipt* prior) override {
+      write_start=elapsed_ns();
+      history.receipt_phase="write";
+      return sink.submit(r,prior);
+    }
+    std::optional<D::Receipt> lookup(const D::Key& key) override {
+      lookup_start=elapsed_ns();
+      if (hold) {
+        // Test only. Leave the published receipt ambiguous until the
+        // live window is fenced. Never grant a retry on teardown.
+        history.receipt_phase="lookup_held";
+        history.held=true;
+        history.release.wait(false);
+        return {};
+      }
+      history.receipt_phase="lookup";
+      auto receipt=sink.lookup(key);
+      stamp=sink.stamp;
+      return receipt;
+    }
+  };
   U first_max{},second_max{},first_wait_max{},delivery_max{},ledger_max{},close_max{};
   U overlapped{};
 
@@ -502,8 +552,9 @@ public:
     const auto start=elapsed_ns();
     const auto key=std::to_string(w.term);
     const auto dir=root/key;
+    CutTimes times;
     auto item=reconcile_segment(std::move(source),std::move(w.config),std::move(w.venues),
-                                at(w.term),dir,true);
+                                at(w.term),dir,true,&times);
     const auto& cut=*item.receipt->projection()->cut;
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
@@ -513,7 +564,10 @@ public:
     Pin pin{cut.local,cut.origin,runtime::verified_file_cut_v1(proof).value(),
             runtime::verified_file_cut_v1(owner).value(),0};
     retained.append({dir/"origin",dir/"local",proof,owner});
-    return {w.term,std::move(item),pin,std::move(files),elapsed_ns()-start};
+    const auto end=elapsed_ns();
+    return {w.term,std::move(item),pin,std::move(files),
+            {end-start,times.copies-start,times.replay-times.copies,
+             times.project-times.replay,end-times.project}};
   }
 
   // The first counter window is already revoked. Seal it and reconcile
@@ -532,12 +586,12 @@ public:
   // The controller has advanced the economic date and captured both cuts.
   // An ambiguous delivery gets a single lookup and no resubmission.
   Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement,
-                            Feed::Timing& timing) {
+                            Feed::Timing& timing,bool hold_first) {
     auto ticket=owner.capture_retirement(last.config.group.generation);
     require(ticket && first.valid(),"rolling retirement cut");
     auto source=owner.source(last.config.group.generation).value();
     close_stage="queued";
-    return std::async(std::launch::async,[this,&placement,&timing,day,first=std::move(first),
+    return std::async(std::launch::async,[this,&placement,&timing,day,hold_first,first=std::move(first),
         last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
       placement.leave();
       const auto start=elapsed_ns();
@@ -552,10 +606,10 @@ public:
       std::array batch{first.get(),std::move(second)};
       close_stage="audit";
       first_wait_max=std::max(first_wait_max,elapsed_ns()-wait_start);
-      timing.first_cut=batch[0].elapsed;
-      timing.second_cut=batch[1].elapsed;
-      first_max=std::max(first_max,batch[0].elapsed);
-      second_max=std::max(second_max,batch[1].elapsed);
+      timing.cut[0]=batch[0].timing;
+      timing.cut[1]=batch[1].timing;
+      first_max=std::max(first_max,timing.cut[0].elapsed);
+      second_max=std::max(second_max,timing.cut[1].elapsed);
       const auto submit=elapsed_ns();
       require(batch[0].term==pins.size()+1 && batch[1].term==batch[0].term+1 &&
               batch[0].files->audit(true) && batch[1].files->audit(true),
@@ -566,10 +620,23 @@ public:
         close_stage=j ? "second_receipt" : "first_receipt";
         auto& prepared=batch[j];
         const auto dir=root/std::to_string(prepared.term);
+        receipt_phase="intent";
         const auto receipt_start=elapsed_ns();
-        auto result=confirm_segment(std::move(prepared.item),scenario,dir,single_lookup);
-        require(Storage::verify_receipt(dir,result.stamp),"rolling settlement receipt");
-        timing.receipt[j]=elapsed_ns()-receipt_start;
+        Receiver receiver(*this,dir,hold_first && !j);
+        auto result=confirm_segment(std::move(prepared.item),receiver,dir,single_lookup);
+        const auto verify=elapsed_ns();
+        receipt_phase="verify";
+        auto& detail=timing.receipt[j];
+        require(Storage::verify_receipt(dir,result.stamp,&detail.blocks),"rolling settlement receipt");
+        const auto end=elapsed_ns();
+        // An ambiguous intent can go straight to lookup without submit.
+        const auto write=receiver.write_start ? receiver.write_start : receiver.lookup_start;
+        detail.elapsed=end-receipt_start;
+        detail.intent=write-receipt_start;
+        detail.write=receiver.lookup_start-write;
+        detail.lookup=verify-receiver.lookup_start;
+        detail.verify=end-verify;
+        receipt_phase="retain";
         prepared.pin.stamp=result.stamp;
         pins.push_back(prepared.pin);
         const auto& id=result.receipt->key();
@@ -581,6 +648,7 @@ public:
         }
         retained.append({dir/"committed",dir/"pending",dir/marker});
         receipts[j]=std::move(result.receipt);
+        receipt_phase="idle";
       }
       close_stage="ledger";
       const auto ledger=elapsed_ns();
@@ -661,7 +729,7 @@ struct Successor {
   std::unique_ptr<S::Prepared> prepared;
   U barrier,elapsed,prepared_at;
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldCleanup,LostPrimary };
+enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldCleanup,LostPrimary };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -711,6 +779,12 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   std::future<void> cleanup;
   U cleanup_started{},cleanup_max{},cleaned{},preparing_since{};
   std::future<Successor> next;
+  // Unwind in this order: revoke admission, unblock a held fixture,
+  // then join closing. A setup exception must not strand the worker.
+  struct ReleaseFixture {
+    std::atomic<bool>& flag;
+    ~ReleaseFixture() { flag=true; flag.notify_all(); }
+  } release_fixture{history.release};
   Controller::FenceOnError revoke_before_join{d};
   guard->check(true);
   d.w.open();
@@ -772,6 +846,14 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       service();
       require(cleanup.valid() && !next.valid(),"cleanup fixture setup");
     }
+    const bool held_lookup=mode==Mode::HoldFirstReceipt && term==2*days-1;
+    if (held_lookup) {
+      const auto deadline=Clock::now()+5s;
+      while (!history.held.load()) {
+        require(closing.valid() && !ready(closing) && Clock::now()<deadline,"receipt fixture setup");
+        std::this_thread::sleep_for(1ms);
+      }
+    }
     feed.trade(d,*owner,*guard,service);
     const auto before=elapsed_ns();
     const auto after=owner->monitor(0,1).value();
@@ -786,6 +868,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
     const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary ||
+                       (mode==Mode::HoldFirstReceipt && !held_lookup) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup) && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
@@ -805,7 +888,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
                  <<" pending_rows="<<after.pending_business<<" archive_backlog="<<after.backlog
                  <<" queue_peak="<<feed.backlog<<" prior_close_max_ns="<<(closing.valid() ? 0 : history.close_max)
                  <<" standby="<<guard->supervisor.switches()
-                 <<" close_stage="<<stage<<" stalled_samples="<<stall.samples
+                 <<" close_stage="<<stage<<" receipt_phase="<<history.receipt_phase.load()
+                 <<" stalled_samples="<<stall.samples
                  <<" stalled_events="<<stall.events<<" stalled_ns="<<stall.duration_ns<<std::endl;
         for (const auto& w:windows)
           std::cerr<<"rolling_writer segment="<<w.segment<<" published="<<w.published
@@ -862,7 +946,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     require(owner->arm(*successor.prepared,successor.rates) &&
             owner->advance(successor.barrier),"rolling transition");
     if (term%2) first=history.stage(*owner,std::move(d.w),placement);
-    else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement);
+    else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement,
+                               mode==Mode::HoldFirstReceipt && term==2*days-2);
     d.w=std::move(successor.window);
     d.c=d.w.config;
     d.rates=std::move(successor.rates);

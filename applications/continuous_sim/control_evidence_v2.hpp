@@ -70,7 +70,7 @@ inline Words closing(U term,const Book& book,const Scenario& s) {
   return data;
 }
 
-inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& owner) {
+inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& owner,U limit_words) {
   const auto& m=owner.manifest;
   const auto& g=c.group;
   const auto& f=owner.file;
@@ -80,10 +80,20 @@ inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& o
           origin.cut.attempted==owner.cut.attempted && f.length==f.file_size &&
           f.length==origin.file.length && f.crc32==origin.file.crc32 &&
           proof.receivers.size()==c.partitions.size(),"controller cutoff");
-  Words w{format,g.tenant,g.partition,proof.generation,g.revision,proof.trading_day,
+  // The immutable spans already tell us the exact wire length. Reserve
+  // once, including the stamp appended by write(), within the same limit.
+  const U header[]{format,g.tenant,g.partition,proof.generation,g.revision,proof.trading_day,
           m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
           owner.cut.attempted,f.device,f.inode,f.length,f.crc32,origin.file.device,origin.file.inode,
           proof.accounts.size(),proof.positions.size(),proof.orders.size(),proof.receivers.size()};
+  using Size=__uint128_t;
+  Size count=std::size(header)+Size(14)*proof.accounts.size()+Size(4)*proof.positions.size()
+             +Size(18)*proof.orders.size()+Size(8)*proof.receivers.size();
+  for (const auto& h:proof.receivers) count+=Size(MemoryRouteWordsV1{}.size())*h.facts().size();
+  Words w;
+  require(count<limit_words && count<w.max_size(),"control evidence budget");
+  w.reserve(static_cast<std::size_t>(count)+1);
+  w.insert(w.end(),std::begin(header),std::end(header));
   for (const auto& a:proof.accounts) {
     const auto& t=a.terms;
     const auto& b=a.cash;
@@ -110,6 +120,7 @@ inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& o
       w.insert(w.end(),row.begin(),row.end());
     }
   }
+  require(w.size()==count,"control evidence length");
   return w;
 }
 

@@ -57,7 +57,7 @@ struct MemoryRouteFactV1 {
 // Canonical logical fields shared by the sidecar and offline replay.
 // Wire framing and validation of the business context remain separate.
 using MemoryRouteWordsV1=std::array<std::uint64_t,23>;
-inline MemoryRouteWordsV1 memory_route_words_v1(const MemoryRouteFactV1& f) {
+constexpr MemoryRouteWordsV1 memory_route_words_v1(const MemoryRouteFactV1& f) {
   using Word=std::uint64_t;
   const auto& p=f.plan;
   return {f.delivery_sequence,static_cast<Word>(f.kind),

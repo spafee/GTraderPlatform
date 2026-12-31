@@ -216,7 +216,14 @@ bool read_frames(const File& input,const ReplayManifestV1& manifest,std::size_t 
       first={ordinal,"payload"};
       break;
     }
-    if (!range.boundary || i) consumed->update(frame);
+    // Fold the verified bytes once per read. An incremental scan also
+    // validates the previous final row, already in its cumulative CRC.
+    const auto rows=i%batch_rows+1;
+    if (rows==batch_rows || i+1==complete) {
+      auto batch=std::span<const Byte>{buffer}.first(rows*size);
+      if (range.boundary && i<batch_rows) batch=batch.subspan(size);
+      consumed->update(batch);
+    }
   }
   return true;
 }

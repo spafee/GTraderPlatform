@@ -1,5 +1,6 @@
 #include "../applications/continuous_sim/simulation_v1.hpp"
 #include "../applications/continuous_sim/supervisor_v1.hpp"
+#include "../applications/continuous_sim/control_evidence_v2.hpp"
 #include <cstdlib>
 #include <semaphore>
 
@@ -8,6 +9,48 @@ using Fact=MemoryRouteFactV1;
 static_assert(!std::is_copy_constructible_v<S> && !std::is_move_constructible_v<S>);
 constexpr U opening=10000;
 constexpr auto timeout=std::chrono::seconds(15);
+
+void large_receipt(const Path& dir) {
+  namespace fs=std::filesystem;
+  require(fs::create_directory(dir),"receipt directory");
+  const D::Key key{18,{1,99,1,2},10};
+  D::Receipt receipt{key,std::vector<U>(190270)};
+  std::vector<U> wire{18,1,99,1,2,10};
+  for (U i=0;i<receipt.committed.size();++i) {
+    receipt.committed[i]=(i*137U)^(i>>3U);
+    wire.push_back(receipt.committed[i]);
+  }
+  const auto bytes=wire.size()*sizeof(U);
+  const auto path=dir/"committed";
+  Sink sink(dir,bytes);
+  require(sink.submit(receipt,nullptr)==D::Attempt::Submitted &&
+          fs::equivalent(dir/"pending",path) && fs::file_size(path)==bytes,"receipt published");
+  const auto marker="settlement-v1-18-1-99-1-2-10";
+  std::ofstream(dir/marker)<<marker;
+  for (const auto& file:{dir/"local",dir/"origin"}) std::ofstream(file)<<"archive";
+  const auto stamp=Storage::stamp(wire);
+  const auto found=sink.lookup(key);
+  require(found && found->key==key && found->committed==receipt.committed &&
+          sink.stamp==stamp && Storage::verify_receipt(dir,stamp),"exact budget and original receipt stamp");
+  require(!Sink(dir,bytes-1).lookup(key),"receipt exceeds budget by one byte");
+  auto other=key;
+  ++other.ordinal;
+  require(!sink.lookup(other) && !sink.stamp,"wrong receipt header retains no prior stamp");
+  // A whole-word mismatch must be returned to resolve() for conflict
+  // detection. A torn word or an empty payload supplies no evidence.
+  const U tail=receipt.committed.back()^1;
+  std::fstream(path,std::ios::binary|std::ios::in|std::ios::out)
+      .seekp(bytes-sizeof(U)).write(reinterpret_cast<const char*>(&tail),sizeof(U));
+  const auto changed=sink.lookup(key);
+  require(changed && changed->committed!=receipt.committed &&
+          sink.stamp!=stamp && !Storage::verify_receipt(dir,stamp),"changed receipt tail visible");
+  fs::resize_file(path,bytes-1);
+  require(!sink.lookup(key) && !sink.stamp,"partial receipt word");
+  fs::resize_file(path,6*sizeof(U));
+  require(!sink.lookup(key),"receipt header without body");
+  fs::resize_file(path,5*sizeof(U));
+  require(!sink.lookup(key),"short receipt header");
+}
 
 // Stall the independent receipt lookup, after the consumer has committed.
 // The deadline is only a deadlock guard. No test depends on elapsed time.
@@ -76,6 +119,14 @@ std::unique_ptr<D> settle(S::Source source,const Path& dir,const Config& config,
   const auto evidence=venue.history().value();
   const R::Reconciliation proof{*origin,config.group.generation,p.scope.trading_day,
       {&account,1},{&position,1},{&closed,1},{&evidence,1}};
+  // Exactly enough storage for this evidence and its trailing stamp.
+  const U size=25+14+4+18+8+23*evidence.facts().size();
+  const auto encoded=control_v2::encode(config,proof,*copy,size+1);
+  require(encoded.size()==size && encoded.capacity()>=size+1,"evidence with stamp");
+  bool rejected=false;
+  try { (void)control_v2::encode(config,proof,*copy,size); }
+  catch (const std::runtime_error&) { rejected=true; }
+  require(rejected,"evidence including stamp exceeds budget");
   std::array receivers{&venue};
   const auto pin=std::make_shared<S::Source>(source);
   auto delivery=D::prepare_current(*replay,18,dir/"local",proof,receivers,
@@ -856,6 +907,7 @@ int main() try {
   char root[]="/tmp/settlement-continuity-XXXXXX";
   require(mkdtemp(root)!=nullptr,"test directory");
   try {
+    large_receipt(Path(root)/"receipt");
     change_rates(Path(root)/"rates");
     daily_overlap(Path(root)/"old-first",false);
     daily_overlap(Path(root)/"new-first",true);
