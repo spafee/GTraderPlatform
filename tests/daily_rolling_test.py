@@ -409,6 +409,22 @@ def denied_second_stage(root):
     assert not (root / "manifest").exists() and not (root / "new").exists()
 
 
+def replaced_bound_proof(root, phase="bound"):
+    run = subprocess.run(command(root, 2, test=f"replace-{phase}-proof", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    original = root / "segments.control/2.original"
+    proof = root / "segments.control/2.proof"
+    assert original.read_bytes() == proof.read_bytes() and not original.samefile(proof)
+    assert run.returncode == 1 and "rolling admission closed frozen=1" in run.stderr, run
+    if phase == "bound":
+        assert "rolling proof changed before registration" in run.stderr, run.stderr
+    # Once registered, either the supervisor or the delivery worker can notice first.
+    assert not (root / "manifest").exists() and not run.stdout.count("rolling_day ")
+    assert not list(root.glob("segments/*/settlement-v1-*"))
+    assert not list(root.glob("segments/*/pending"))
+    assert not list(root.glob("segments/*/committed"))
+
+
 def replaced_stage(root):
     run = subprocess.run(command(root, 2, test="replace-stage", interval_us=0),
                          capture_output=True, text=True, timeout=30)
@@ -521,6 +537,8 @@ with tempfile.TemporaryDirectory() as folder:
             held_cut(base / f"{side}-cut", side)
         held_receipt(base / "first-lookup")
         held_receipt(base / "second-lookup", side="second")
+        for phase in ("bound", "registered"):
+            replaced_bound_proof(base / phase, phase)
         replaced_stage(base / "replaced")
         denied_second_stage(base / "denied")
         missed_barrier(base / "blocked")

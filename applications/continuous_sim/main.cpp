@@ -131,6 +131,8 @@ int main(int argc,char** argv) try {
       const std::string_view test=argv[5];
       if (test=="fixture") mode=Mode::Fixture;
       else if (test=="deny-second-stage" && days>=2) mode=Mode::DenySecondStage;
+      else if (test=="replace-registered-proof" && days==2) mode=Mode::ReplaceRegisteredProof;
+      else if (test=="replace-bound-proof" && days==2) mode=Mode::ReplaceBoundProof;
       else if (test=="replace-stage" && days>=2) mode=Mode::ReplaceStage;
       else if (test=="hold-next") mode=Mode::HoldNext;
       else if (test=="hold-cleanup" && days>=2) mode=Mode::HoldCleanup;

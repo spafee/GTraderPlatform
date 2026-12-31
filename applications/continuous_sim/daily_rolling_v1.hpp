@@ -423,7 +423,11 @@ struct Expected {
 // entry is visible to the supervisor after the release store, even while
 // the next segment is being recorded. The owner never scans this list.
 class Retained {
-  struct Entry { Path path; Metadata expected; };
+  struct Entry {
+    Path path;
+    Metadata expected;
+    bool intact() const { return sealed_metadata(path)==expected; }
+  };
   std::vector<Entry> entries;
   std::atomic<U> published{};
   std::mutex append_mutex; // cold publishers only, never the owner or supervisor
@@ -437,6 +441,36 @@ public:
     for (const auto& path:files) entries.at(n++)={path,sealed_metadata(path).value()};
     published.store(n,std::memory_order_release);
   }
+  // Capture before pinning. The two cold workers can finish out of order,
+  // so assign the stable range only when the entire cut is ready to publish.
+  using Cut=std::array<Entry,4>;
+  static Cut bind(std::array<Path,4> files) {
+    Cut cut;
+    for (U i=0;i<cut.size();++i) {
+      cut[i].path=std::move(files[i]);
+      cut[i].expected=sealed_metadata(cut[i].path).value();
+    }
+    return cut;
+  }
+  U register_cut(Cut&& cut) {
+    std::lock_guard lock(append_mutex);
+    const U start=published.load();
+    for (U i=0;i<cut.size();++i) {
+      require(cut[i].intact(),"rolling proof changed before registration");
+      entries.at(start+i)=std::move(cut[i]);
+    }
+    published.store(start+cut.size(),std::memory_order_release);
+    return start;
+  }
+  // The delivery worker checks the same immutable identities, without
+  // borrowing the supervisor's cursor or locking out its periodic audit.
+  bool audit_cut(U start) const {
+    const U n=published.load(std::memory_order_acquire);
+    constexpr U count=std::tuple_size_v<Cut>;
+    if (start>n || count>n-start) return false;
+    for (U i=0;i<count;++i) if (!entries[start+i].intact()) return false;
+    return !lost.load();
+  }
   // At most 64 lstat calls per tick. No payload read on a live session.
   // Loss is sticky, including across the handoff to the restart guard.
   bool audit(bool full=false) {
@@ -446,10 +480,16 @@ public:
     for (U left=full?n:std::min<U>(n,64);left;--left) {
       const auto& e=entries[cursor];
       cursor=(cursor+1)%n;
-      if (sealed_metadata(e.path)!=e.expected) { lost=true;return false; }
+      if (!e.intact()) { lost=true;return false; }
     }
     return true;
   }
+};
+
+enum class Mode {
+  Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,
+  HoldRelease,ReplaceDirectory,LostPrimary,LostAfterPublish,ReplaceStage,ReplaceBoundProof,
+  ReplaceRegisteredProof,DenySecondStage,HoldFirstCut,HoldSecondCut,HoldSecondBusiness
 };
 
 // Retain file identities and receipts, never a retired source or its lease.
@@ -546,10 +586,17 @@ public:
   U lookups{};
   const U second_stage_limit;
   const U held_cut;
-  History(const Controller& d,const Calendar& plan,U limit,U held_term)
+  const Mode mode;
+  // Test only. Keep every byte but change the identity at one cut boundary.
+  void replace_proof(const Path& proof) const {
+    const auto original=control/"2.original";
+    std::filesystem::rename(proof,original);
+    std::filesystem::copy_file(original,proof);
+  }
+  History(const Controller& d,const Calendar& plan,U limit,U held_term,Mode test_mode)
       :root(d.root/"segments"),control(RecoveryV2::control(root)),scenario(d.s),
        calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)),
-       second_stage_limit(limit),held_cut(held_term) {
+       second_stage_limit(limit),held_cut(held_term),mode(test_mode) {
     require(std::filesystem::create_directory(root),"rolling history directory");
     RecoveryV2::begin(root,scenario);
     retained.append({control/"start"});
@@ -560,7 +607,7 @@ public:
     U term;
     ReconciledSegment item;
     Pin pin;
-    std::unique_ptr<Retained> files;
+    U file_offset;
     Feed::Timing::Cut timing;
     std::unique_ptr<OfflineReceiptImageV1> image{};
   };
@@ -647,14 +694,14 @@ public:
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
     // supervisor observes the same paths as soon as the cut is prepared.
-    auto files=std::make_unique<Retained>(1);
-    files->append({dir/"origin",dir/"local",proof,owner});
+    auto files=Retained::bind({dir/"origin",dir/"local",proof,owner});
     const auto bound=elapsed_ns();
     const auto proof_file=runtime::verified_file_cut_v1(proof).value();
     const auto checked=elapsed_ns();
     Pin pin{cut.local,cut.origin,proof_file,runtime::verified_file_cut_v1(owner).value(),0};
     const auto pinned=elapsed_ns();
-    retained.append({dir/"origin",dir/"local",proof,owner});
+    if (mode==Mode::ReplaceBoundProof && w.term==2) replace_proof(proof);
+    const auto file_offset=retained.register_cut(std::move(files));
     const auto end=elapsed_ns();
     // Small fixtures only. Keep the verified cut private until the live
     // owner is fenced. Neither the owner nor the other cut waits here.
@@ -663,7 +710,7 @@ public:
       release.wait(false);
     }
     const auto& pub=times.retain.publication;
-    return {w.term,std::move(item),pin,std::move(files),
+    return {w.term,std::move(item),pin,file_offset,
             {end-start,times.copies-start,times.replay-times.copies,
              times.project-times.replay,end-times.project,
              times.retain.checked-times.project-times.launch,times.retain.encoded-times.retain.checked,
@@ -732,8 +779,9 @@ public:
       const auto submit=elapsed_ns();
       require(directory->matches(root/std::to_string(batch[1].term)),
               "changed second directory");
+      if (mode==Mode::ReplaceRegisteredProof && batch[1].term==2) replace_proof(control/"2.proof");
       require(batch[0].term==pins.size()+1 && batch[1].term==batch[0].term+1 &&
-              batch[0].files->audit(true) && batch[1].files->audit(true),
+              retained.audit_cut(batch[0].file_offset) && retained.audit_cut(batch[1].file_offset),
               "rolling settlement cutoff changed");
       std::array<std::unique_ptr<D>,2> receipts;
       const std::atomic<bool> single_lookup{true};
@@ -864,8 +912,6 @@ std::optional<U> release_cpu_ns() {
   return {};
 }
 
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,HoldRelease,ReplaceDirectory,LostPrimary,LostAfterPublish,ReplaceStage,DenySecondStage,
-                  HoldFirstCut,HoldSecondCut,HoldSecondBusiness };
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
                                     const Placement& placement,Mode mode,History& history) {
   // An unstarted job gives the fault test a deterministic missed barrier.
@@ -908,7 +954,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   // never with archive, verification or destructor work.
   Placement placement(s.interval_us && feed.rows.size()>=200000,2);
   const U held_term=mode==Mode::HoldFirstCut ? 1 : mode==Mode::HoldSecondCut ? 2 : 0;
-  History history(d,calendar,mode==Mode::DenySecondStage ? 0 : s.budget()/8,held_term);
+  History history(d,calendar,mode==Mode::DenySecondStage ? 0 : s.budget()/8,held_term,mode);
   Expected expected(s.accounts);
   std::vector<Expected::Day> reports(days);
   d.limits.max_open_layers=2*s.accounts*s.contracts;
@@ -1100,7 +1146,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
     const bool fixture=mode==Mode::Fixture || mode==Mode::ReplaceDirectory || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
-                       mode==Mode::ReplaceStage || mode==Mode::DenySecondStage ||
+                       mode==Mode::ReplaceStage || mode==Mode::ReplaceBoundProof ||
+                       mode==Mode::ReplaceRegisteredProof || mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) || (held_term && !held_pair) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup ||
                          mode==Mode::HoldSecondBusiness || mode==Mode::HoldRelease) && !retiring);
