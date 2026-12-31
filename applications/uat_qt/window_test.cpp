@@ -6,6 +6,13 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+QByteArray snapshot(const QString& dir) {
+  QLocalSocket socket;
+  socket.connectToServer(dir+"/orders.sock");
+  if (!QTest::qWaitFor([&]{return socket.canReadLine();},3000)) return {};
+  return socket.readAll();
+}
+
 // Optional cross-process fixture. Only this test process consumes barrier
 // files. The browser cannot request a command through the read-only socket.
 bool check(const QString& dir,const QString& vendor,const QString& barrier) {
@@ -19,27 +26,21 @@ bool check(const QString& dir,const QString& vendor,const QString& barrier) {
     if (!window.grab().save(barrier+"/"+step+".png")) return false;
     return QTest::qWaitFor([&]{return QFile::exists(barrier+"/"+step+".go");},90000);
   };
-  const auto snapshot=[&]{
-    QLocalSocket socket;
-    socket.connectToServer(dir+"/orders.sock");
-    if (!QTest::qWaitFor([&]{return socket.canReadLine();},3000)) return QByteArray{};
-    return socket.readAll();
-  };
   if (!QTest::qWaitFor([&]{return send->isEnabled();},16000) || cancel->isEnabled() ||
-      !snapshot().endsWith("\tWAITING\n") || !ready("ready")) return false;
+      !snapshot(dir).endsWith("\tWAITING\n") || !ready("ready")) return false;
   QTest::mouseClick(send,Qt::LeftButton);
   if (send->isEnabled() || !QTest::qWaitFor([&]{return cancel->isEnabled();},16000)) return false;
-  const auto working=snapshot();
+  const auto working=snapshot(dir);
   const QByteArray sys=vendor=="TAP"?"T042":"C042";
   if (working.count("\tWORKING\t0\n")!=3 || working.count(sys)!=3 || !ready("working")) return false;
   QTest::mouseClick(cancel,Qt::LeftButton);
   if (cancel->isEnabled() || !QTest::qWaitFor([&]{return state->text().startsWith("已撤");},16000)) return false;
-  const auto done=snapshot();
+  const auto done=snapshot(dir);
   if (done.count("\tCANCELED\t0\n")!=3 || done.count(sys)!=6 ||
       !done.mid(done.indexOf('\n')).startsWith(working.mid(working.indexOf('\n'))) ||
       send->isEnabled() || !ready("canceled")) return false;
   UatWindow duplicate(dir,"qt-check",vendor);
-  return !duplicate.findChild<QPushButton*>("insert")->isEnabled() && snapshot()==done;
+  return !duplicate.findChild<QPushButton*>("insert")->isEnabled() && snapshot(dir)==done;
 }
 int main(int argc,char** argv) {
   QApplication app(argc,argv);
@@ -51,6 +52,7 @@ int main(int argc,char** argv) {
   denied.show();
   if (!QTest::qWaitFor([&]{return denied.findChild<QLabel*>("state")->text().contains("未预占");},16000)
       || denied.findChild<QPushButton*>("insert")->isEnabled()
-      || denied.findChild<QPushButton*>("cancel")->isEnabled()) return 1;
+      || denied.findChild<QPushButton*>("cancel")->isEnabled()
+      || snapshot(tmp.path()+"/denied")!="UAT1\tqt-check\tTAP\tBLOCKED\n") return 1;
   return check(tmp.path()+"/ctp","CTP",{}) && check(tmp.path()+"/tap","TAP",{})?0:1;
 }

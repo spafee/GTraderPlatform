@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import { login } from './login'
@@ -31,6 +31,60 @@ test('admin sees no entry by default and can inspect a pinned batch when enabled
   const dialog = page.getByRole('dialog', { name: 'UAT 报撤核对' })
   await expect(dialog).toContainText('未签名')
   await expect(dialog).toContainText(run)
+  if (source === 'qt-replay') {
+    const sync = process.env.MANAGER_QT_TEST_DIR
+    const evidence = process.env.MANAGER_QT_TEST_EVIDENCE
+    const vendor = process.env.MANAGER_UAT_VENDOR!
+    if (!sync || !evidence) throw new Error('Qt replay fixture required')
+    const table = dialog.getByRole('table', { name: vendor + ' 三方记录' })
+    await expect(dialog).toContainText('Qt 历史回放')
+    await expect(dialog).toContainText('等待回放')
+    const sources = ['client', 'platform', 'counter']
+    const files = await Promise.all(
+      sources.map(async (src) => (await readFile(join(evidence, src + '.tsv'), 'utf8')).split('\n')),
+    )
+    const resume = (step: string) => writeFile(join(sync, step + '.go'), '', { flag: 'wx' })
+    for (const stage of ['WORKING', 'CANCELED']) {
+      const update = page.waitForResponse(
+        async (r) => r.url().endsWith('/api/uat/orders') && r.ok() && (await r.json()).stage === stage,
+      )
+      await resume(stage === 'WORKING' ? 'ready' : 'working')
+      const report = await (await update).json()
+      expect(report).toMatchObject({ source, run, readOnly: true, signed: false })
+      expect(Object.keys(report.orders)).toEqual([vendor])
+      const records = report.orders[vendor]
+      expect(records).toHaveLength(3)
+      for (const [i, record] of records.entries()) {
+        const line = (e: typeof record.working) =>
+          [
+            e.source,
+            e.run,
+            e.vendor,
+            e.day,
+            e.symbol,
+            e.ref,
+            e.sys,
+            e.side,
+            e.priceTicks,
+            e.lots,
+            e.state,
+            e.filled,
+          ].join('\t')
+        expect(line(record.working)).toBe(files[i][1])
+        if (stage === 'CANCELED') expect(line(record.canceled)).toBe(files[i][2])
+        else expect(record.canceled.state).toBe('')
+      }
+      await expect(dialog).toContainText(stage === 'WORKING' ? '当时已报' : '1 笔已撤')
+      await expect(dialog).not.toContainText('实时')
+      await expect(table.locator('tbody tr')).toHaveCount(3)
+      expect(await dialog.locator('code').textContent()).toBe(records[0].working.sys)
+      await dialog.screenshot({ path: join(sync, 'admin-' + stage + '.png') })
+    }
+    await resume('canceled')
+    await expect(dialog.getByRole('alert')).toContainText('不可用')
+    await expect(table).toHaveCount(0)
+    return
+  }
   if (source === 'qt') {
     // Only the explicit offline Qt test harness accepts these local barriers.
     const sync = process.env.MANAGER_QT_TEST_DIR

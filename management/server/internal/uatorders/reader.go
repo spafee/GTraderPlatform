@@ -68,7 +68,7 @@ func NewBatch(dir, run, source, vendor string) (*Batch, error) {
 	switch {
 	case (source == "" || source == "offline") && vendor == "":
 		return offlineBatch(dir, run), nil
-	case source == "qt" && (vendor == "CTP" || vendor == "TAP"):
+	case (source == "qt" || source == "qt-simulator" || source == "qt-replay") && (vendor == "CTP" || vendor == "TAP"):
 		return &Batch{dir, run, source, []string{vendor}, &qtMirror{}}, nil
 	case source == "simulator" && (vendor == "CTP" || vendor == "TAP"):
 		return &Batch{dir, run, source, []string{vendor}, nil}, nil
@@ -186,7 +186,7 @@ func (b *Batch) decode(line string, n int, source string) (Event, error) {
 		State: fields[10], Filled: fields[11], Line: n,
 	}
 	refOK, sysOK := reference.MatchString(e.Ref), systemID.MatchString(e.Sys)
-	if b.source == "simulator" {
+	if b.source == "simulator" || b.source == "qt-simulator" || b.source == "qt-replay" {
 		refOK = simulatorRef.MatchString(e.Ref)
 		sysOK = len(e.Sys) <= 20 && simulatorSystem.MatchString(e.Sys)
 	}

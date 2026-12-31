@@ -48,6 +48,7 @@ MANAGER_UAT_DIR="$dir" MANAGER_UAT_RUN="$run" MANAGER_UAT_SOURCE=offline \
 | 四项全部为空 | 默认禁用，管理员无入口 |
 | 指定独立目录、批次、`MANAGER_UAT_SOURCE=qt` 和 `MANAGER_UAT_VENDOR=CTP` 或 `TAP` | [Qt 离线模拟](../../../../docs/interfaces/UAT_ORDERS_V1.md#qt-离线报撤和管理端自动核对)。从本机 orders.sock 自动核对已报、撤单待确认和已撤，断线清除。仅管理服务启用，命令行仍按固定批次工作 |
 | 指定 `MANAGER_UAT_DIR`、`MANAGER_UAT_RUN`，`MANAGER_UAT_SOURCE` 留空或为 `offline`，`MANAGER_UAT_VENDOR` 留空 | 上述双柜台四行协议 |
+| 固定独立目录、批次和单一柜台，指定 `MANAGER_UAT_SOURCE=qt-replay` 或 `qt-simulator` | [Qt 历史回放和模拟站点只读观察](../../../../docs/interfaces/UAT_ORDERS_V1.md#qt-历史回放和模拟站点只读观察)。仅服务端使用。不同来源的帧不可混用，回放不会连接柜台，缺少状态时禁止报单 |
 | 另经授权核对外部模拟站点记录，指定目录、批次、`MANAGER_UAT_SOURCE=simulator` 和 `MANAGER_UAT_VENDOR=CTP` 或 `TAP` | 每个文件只含指定柜台一笔两行，先 WORKING 后 CANCELED。ref 为 1–12 位数字。sys 总长 1–20，可有前导 ASCII 空格，其余为一个或多个 ASCII 字母或数字。逐字节比对并保留前导空格。其他规则不变 |
 
 其他组合拒绝启动。禁止跨来源、跨柜台拼接文件。来源由服务端配置声明，三份未签名记录即使一致也不能排除伪造、错标或重放。外部模拟文件读取权限不提供外部报撤权限。
