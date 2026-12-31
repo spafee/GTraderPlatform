@@ -17,6 +17,29 @@
 - `ThostFtdcMdApi.h`、`ThostFtdcTraderApi.h`
 - `ThostFtdcUserApiDataType.h`、`ThostFtdcUserApiStruct.h`
 
+## CTP Md 名称对照
+
+标准客户端只需包含 `ThostFtdcMdApi.h`。工厂返回 `CThostFtdcMdApi*`，回调类继承 `CThostFtdcMdSpi`。直接使用 SDK 提供的结构体、字段类型、枚举和常量。模拟回放扩展 `CThostFtdcMdReplay` 单独声明，不增删标准 API 或 SPI 的虚函数。
+
+| 用途 | CThostFtdcMdApi | CThostFtdcMdSpi |
+| --- | --- | --- |
+| 创建与释放 | `CreateFtdcMdApi`、`GetApiVersion`、`Release`、`Join` | |
+| 前置与会话 | `RegisterSpi`、`RegisterFront`、`RegisterNameServer`、`RegisterFensUserInfo`、`Init` | `OnFrontConnected`、`OnFrontDisconnected`、`OnHeartBeatWarning` |
+| 登录与登出 | `ReqUserLogin`、`ReqUserLogout`、`GetTradingDay` | `OnRspUserLogin`、`OnRspUserLogout`、`OnRspError` |
+| 行情 | `SubscribeMarketData`、`UnSubscribeMarketData` | `OnRspSubMarketData`、`OnRspUnSubMarketData`、`OnRtnDepthMarketData` |
+| 询价 | `SubscribeForQuoteRsp`、`UnSubscribeForQuoteRsp` | `OnRspSubForQuoteRsp`、`OnRspUnSubForQuoteRsp`、`OnRtnForQuoteRsp` |
+| 组播合约 | `ReqQryMulticastInstrument` | `OnRspQryMulticastInstrument` |
+
+例如，`OnRtnDepthMarketData(CThostFtdcDepthMarketDataField* pDepthMarketData)` 的五档行情直接读取 `InstrumentID`、`ExchangeID`、`LastPrice`、`BidPrice1`、`BidVolume1`、`AskPrice1`、`AskVolume1` 等原字段。订阅应答使用 `CThostFtdcSpecificInstrumentField`，询价推送使用 `CThostFtdcForQuoteRspField`，错误信息使用 `CThostFtdcRspInfoField` 的 `ErrorID` 和 `ErrorMsg`。
+
+| 已核对的 SDK | 行情工厂参数个数 | 10 个结构体的字段总数 | 相比上一行的变化 |
+| --- | ---: | ---: | --- |
+| 6.7.10 | 3 | 104 | 含保留字段 |
+| 6.7.11 | 4 | 106 | 工厂增加 `bIsProductionMode`，`CThostFtdcRspUserLoginField` 增加 `LastLoginTime` 和 `ReserveInfo` |
+| 6.7.13 | 4 | 107 | `CThostFtdcReqUserLoginField` 增加 `SMSCode` |
+
+三个版本的 `CThostFtdcDepthMarketDataField` 均有 48 个字段。即使工厂签名相同，登录结构体也可能不同。请用同一版本的 SDK 分别编译库和客户端。仓库的 `md_contract_test.cpp` 在构建 `ctp_md_test` 时直接核对上述方法签名和字段名、类型。字段存在不代表模拟器有对应的真实数据，取值规则见下文。
+
 ## 用安装包验证接入
 
 从解压目录运行。将 `SDK` 替换为对应头文件目录。需要支持 C++17 的匹配工具链。Windows 选择与安装包相同的编译器，LLVM-MinGW 请在其工具链环境中使用 Ninja，MSVC 可用 Visual Studio 的 x64 命令行。
@@ -65,7 +88,7 @@ cmake --install build-win --config Release --prefix package
 | `sim://offline` | 首次订阅应答后立即发首帧。存在订阅时每约 500 毫秒推进模拟时钟，生成五档报价或模拟询价 |
 | `sim://replay` | 没有自动行情。由测试程序显式输入原始 CTP 快照、询价、心跳告警、错误或断线事件 |
 
-只读取本机合成数据。保留原始工厂参数签名，流文件目录、UDP、组播和生产标志都不会启用文件落盘或真实连接。SDK 6.7.10 的行情工厂有三个形参，6.7.11 和 6.7.13 头文件含第四个生产标志，按实际头文件分别编译。
+只读取本机合成数据。保留原始工厂参数签名，流文件目录、UDP、组播和生产标志都不会启用文件落盘或真实连接。
 
 ## 字段与联调
 

@@ -184,25 +184,27 @@ class Api final : public CThostFtdcMdApi, public CThostFtdcMdReplay {
   }
 
 public:
-  void RegisterFront(char* address) override {
+  void RegisterFront(char* pszFrontAddress) override {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!started) front = endpoint(address);
+    if (!started) front = endpoint(pszFrontAddress);
   }
-  void RegisterNameServer(char* address) override {
+  void RegisterNameServer(char* pszNsAddress) override {
     std::lock_guard<std::mutex> lock(mutex);
     if (started) return;
-    nameRegistered = address != nullptr;
-    nameServer = endpoint(address);
+    nameRegistered = pszNsAddress != nullptr;
+    nameServer = endpoint(pszNsAddress);
   }
-  void RegisterFensUserInfo(CThostFtdcFensUserInfoField* r) override {
+  void RegisterFensUserInfo(CThostFtdcFensUserInfoField* pFensUserInfo) override {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!started) fensValid = !r || (identity(*r) && (!r->LoginMode || r->LoginMode == THOST_FTDC_LM_Trade));
+    if (started) return;
+    fensValid = !pFensUserInfo || (identity(*pFensUserInfo) &&
+        (!pFensUserInfo->LoginMode || pFensUserInfo->LoginMode == THOST_FTDC_LM_Trade));
   }
-  void RegisterSpi(CThostFtdcMdSpi* receiver) override {
+  void RegisterSpi(CThostFtdcMdSpi* pSpi) override {
     std::lock_guard<std::recursive_mutex> lock(callbacks);
-    if (receiver == spi) return;
+    if (pSpi == spi) return;
     ++generation;
-    spi = receiver;
+    spi = pSpi;
     subscriptions.reset();
     inquiries.reset();
   }
@@ -237,12 +239,13 @@ public:
     delete this;
   }
   const char* GetTradingDay() override { return logged ? day : ""; }
-  int ReqUserLogin(CThostFtdcReqUserLoginField* r, int id) override {
-    if (!r) return -1;
+  int ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField, int nRequestID) override {
+    if (!pReqUserLoginField) return -1;
     // Never retain a client password or other user-supplied secrets.
-    const bool valid = identity(*r) && !r->Password[0] &&
-                       (read(r->TradingDay).empty() || read(r->TradingDay) == day);
-    return enqueue([this,valid,id](Generation) {
+    const auto tradingDay = read(pReqUserLoginField->TradingDay);
+    const bool valid = identity(*pReqUserLoginField) && !pReqUserLoginField->Password[0] &&
+                       (tradingDay.empty() || tradingDay == day);
+    return enqueue([this,valid,nRequestID](Generation) {
       auto info = response(!valid ? 9003 : logged ? 9002 : 0);
       CThostFtdcRspUserLoginField row{};
       if (!info.ErrorID) {
@@ -254,12 +257,12 @@ public:
         put(row.SystemName,"GTrader Offline MD");
         row.FrontID = row.SessionID = 1;
       }
-      spi->OnRspUserLogin(info.ErrorID ? nullptr : &row,&info,id,true);
+      spi->OnRspUserLogin(info.ErrorID ? nullptr : &row,&info,nRequestID,true);
     });
   }
-  int ReqUserLogout(CThostFtdcUserLogoutField* r, int id) override {
-    if (!r) return -1;
-    return enqueue([this,valid=identity(*r),id](Generation) {
+  int ReqUserLogout(CThostFtdcUserLogoutField* pUserLogout, int nRequestID) override {
+    if (!pUserLogout) return -1;
+    return enqueue([this,valid=identity(*pUserLogout),nRequestID](Generation) {
       auto info = response(!logged ? 9001 : !valid ? 9003 : 0);
       CThostFtdcUserLogoutField row{};
       if (!info.ErrorID) {
@@ -269,23 +272,32 @@ public:
         put(row.BrokerID,"9999");
         put(row.UserID,"10");
       }
-      spi->OnRspUserLogout(info.ErrorID ? nullptr : &row,&info,id,true);
+      spi->OnRspUserLogout(info.ErrorID ? nullptr : &row,&info,nRequestID,true);
     });
   }
-  int SubscribeMarketData(char** ids, int count) override { return subscribe(ids,count,false,true); }
-  int UnSubscribeMarketData(char** ids, int count) override { return subscribe(ids,count,false,false); }
-  int SubscribeForQuoteRsp(char** ids, int count) override { return subscribe(ids,count,true,true); }
-  int UnSubscribeForQuoteRsp(char** ids, int count) override { return subscribe(ids,count,true,false); }
+  int SubscribeMarketData(char* ppInstrumentID[], int nCount) override {
+    return subscribe(ppInstrumentID, nCount, false, true);
+  }
+  int UnSubscribeMarketData(char* ppInstrumentID[], int nCount) override {
+    return subscribe(ppInstrumentID, nCount, false, false);
+  }
+  int SubscribeForQuoteRsp(char* ppInstrumentID[], int nCount) override {
+    return subscribe(ppInstrumentID, nCount, true, true);
+  }
+  int UnSubscribeForQuoteRsp(char* ppInstrumentID[], int nCount) override {
+    return subscribe(ppInstrumentID, nCount, true, false);
+  }
 
-  int ReqQryMulticastInstrument(CThostFtdcQryMulticastInstrumentField* r, int id) override {
-    if (!r) return -1;
-    return enqueue([this,request=*r,id](Generation g) {
+  int ReqQryMulticastInstrument(CThostFtdcQryMulticastInstrumentField* pQryMulticastInstrument,
+                                int nRequestID) override {
+    if (!pQryMulticastInstrument) return -1;
+    return enqueue([this,request=*pQryMulticastInstrument,nRequestID](Generation g) {
       const Text symbol = read(request.InstrumentID);
       auto info = response(logged ? 0 : 9001);
       const auto single = indexOf(symbol);
       if (info.ErrorID || (request.TopicID && request.TopicID != topic) ||
           (!symbol.empty() && single == contracts.size())) {
-        spi->OnRspQryMulticastInstrument(nullptr,&info,id,true);
+        spi->OnRspQryMulticastInstrument(nullptr,&info,nRequestID,true);
         return;
       }
       const auto first = symbol.empty() ? 0 : single;
@@ -298,45 +310,47 @@ public:
         row.PriceTick = row.VolumeMultiple = 1;
         put(row.InstrumentID,contracts[i].name);
         auto ok = response(0);
-        spi->OnRspQryMulticastInstrument(&row,&ok,id,i+1 == end);
+        spi->OnRspQryMulticastInstrument(&row,&ok,nRequestID,i+1 == end);
       }
     });
   }
-  int ReplayHeartBeatWarning(int seconds) override {
-    if (seconds < 0) return -1;
-    return enqueue([this,seconds](Generation) { spi->OnHeartBeatWarning(seconds); },true);
+  int ReplayHeartBeatWarning(int nTimeLapse) override {
+    if (nTimeLapse < 0) return -1;
+    return enqueue([this,nTimeLapse](Generation) { spi->OnHeartBeatWarning(nTimeLapse); },true);
   }
-  int ReplayRspError(const CThostFtdcRspInfoField* info, int id, bool last) override {
-    if (!info) return -1;
-    return enqueue([this,copy=*info,id,last](Generation) mutable {
-      spi->OnRspError(&copy,id,last);
+  int ReplayRspError(const CThostFtdcRspInfoField* pRspInfo, int nRequestID, bool bIsLast) override {
+    if (!pRspInfo) return -1;
+    return enqueue([this,copy=*pRspInfo,nRequestID,bIsLast](Generation) mutable {
+      spi->OnRspError(&copy,nRequestID,bIsLast);
     },true);
   }
-  int ReplayFrontDisconnected(int reason) override {
-    return enqueue([this,reason](Generation) {
+  int ReplayFrontDisconnected(int nReason) override {
+    return enqueue([this,nReason](Generation) {
       // Drop work queued against the old connection. Do not automatically
       // replay identity or subscriptions on behalf of the consumer.
       const auto reconnect = ++generation;
       logged = false;
       subscriptions.reset();
       inquiries.reset();
-      spi->OnFrontDisconnected(reason);
+      spi->OnFrontDisconnected(nReason);
       if (current(reconnect)) spi->OnFrontConnected();
     },true);
   }
-  int ReplayRtnDepthMarketData(const CThostFtdcDepthMarketDataField* r) override {
-    return replay(r,&Api::subscriptions,&CThostFtdcMdSpi::OnRtnDepthMarketData);
+  int ReplayRtnDepthMarketData(const CThostFtdcDepthMarketDataField* pDepthMarketData) override {
+    return replay(pDepthMarketData,&Api::subscriptions,&CThostFtdcMdSpi::OnRtnDepthMarketData);
   }
-  int ReplayRtnForQuoteRsp(const CThostFtdcForQuoteRspField* r) override {
-    return replay(r,&Api::inquiries,&CThostFtdcMdSpi::OnRtnForQuoteRsp);
+  int ReplayRtnForQuoteRsp(const CThostFtdcForQuoteRspField* pForQuoteRsp) override {
+    return replay(pForQuoteRsp,&Api::inquiries,&CThostFtdcMdSpi::OnRtnForQuoteRsp);
   }
 };
 } // namespace
 
 #ifdef GTRADER_MD_PRODUCTION_FLAG
-CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool, bool) {
+CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(
+    const char* /*pszFlowPath*/, bool /*bIsUsingUdp*/, bool /*bIsMulticast*/, bool /*bIsProductionMode*/) {
 #else
-CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool) {
+CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(
+    const char* /*pszFlowPath*/, bool /*bIsUsingUdp*/, bool /*bIsMulticast*/) {
 #endif
   return new Api;
 }
