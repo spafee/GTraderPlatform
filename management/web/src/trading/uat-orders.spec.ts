@@ -110,3 +110,35 @@ it('aborts a pending read and discards the old batch when closed and reopened', 
   expect(wrapper.text()).toContain('new-run')
   expect(wrapper.text()).not.toContain('single-route')
 })
+
+it('polls the open Qt order, distinguishes a pending cancel and clears a lost feed', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const active = records.map(({ working }) => ({ working, canceled: {} }))
+    const qt = (stage: string, rows: unknown) =>
+      Response.json({ ...report, source: 'qt', stage, orders: { TAP: rows } })
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(qt('WORKING', active))
+      .mockResolvedValueOnce(qt('CANCELING', active))
+      .mockResolvedValueOnce(qt('CANCELED', records))
+      .mockResolvedValueOnce(Response.json({ error: '连接中断' }, { status: 409 }))
+    vi.stubGlobal('fetch', fetch)
+    const wrapper = page()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    for (const status of ['已报 · 排队中', '撤单待确认', '1 笔已撤']) {
+      expect(wrapper.text()).toContain(status)
+      expect(wrapper.text()).toContain(working.ref)
+      if (status !== '1 笔已撤') expect(wrapper.text()).not.toContain('CANCELED')
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+    }
+    expect(wrapper.text()).toContain('连接中断')
+    expect(wrapper.find('table').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetch).toHaveBeenCalledTimes(4)
+  } finally {
+    vi.useRealTimers()
+  }
+})

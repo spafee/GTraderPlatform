@@ -1,4 +1,4 @@
-// Package uatorders reconciles completed snapshots. It grants no trading or ledger authority.
+// Package uatorders reconciles completed snapshots and explicitly configured Qt mirrors. It grants no trading or ledger authority.
 package uatorders
 
 import (
@@ -47,16 +47,18 @@ type History struct {
 }
 
 type Report struct {
+	Stage  string               `json:"stage,omitempty"`
 	Run    string               `json:"run"`
 	Pinned bool                 `json:"-"`
 	Source string               `json:"source"`
 	Orders map[string][]History `json:"orders"`
 }
 
-// Batch is immutable after server startup. Only the offline CLI may omit an expected run.
+// Batch configuration is fixed at startup. Only the offline CLI may omit an expected run.
 type Batch struct {
 	dir, run, source string
 	vendors          []string
+	mirror           *qtMirror
 }
 
 func NewBatch(dir, run, source, vendor string) (*Batch, error) {
@@ -66,15 +68,17 @@ func NewBatch(dir, run, source, vendor string) (*Batch, error) {
 	switch {
 	case (source == "" || source == "offline") && vendor == "":
 		return offlineBatch(dir, run), nil
+	case source == "qt" && (vendor == "CTP" || vendor == "TAP"):
+		return &Batch{dir, run, source, []string{vendor}, &qtMirror{}}, nil
 	case source == "simulator" && (vendor == "CTP" || vendor == "TAP"):
-		return &Batch{dir, run, source, []string{vendor}}, nil
+		return &Batch{dir, run, source, []string{vendor}, nil}, nil
 	default:
 		return nil, fmt.Errorf("MANAGER_UAT_SOURCE 与 MANAGER_UAT_VENDOR 不匹配")
 	}
 }
 
 func offlineBatch(dir, run string) *Batch {
-	return &Batch{dir, run, "offline", []string{"CTP", "TAP"}}
+	return &Batch{dir, run, "offline", []string{"CTP", "TAP"}, nil}
 }
 
 func Offline(dir, run string) (*Report, error) {
@@ -85,6 +89,9 @@ func Offline(dir, run string) (*Report, error) {
 }
 
 func (b *Batch) Read() (*Report, error) {
+	if b.mirror != nil {
+		return b.readQt()
+	}
 	result := &Report{Run: b.run, Source: b.source, Pinned: b.run != "", Orders: make(map[string][]History)}
 	for _, src := range []string{"client", "platform", "counter"} {
 		orders, err := b.readSnapshot(filepath.Join(b.dir, src+".tsv"), src)
