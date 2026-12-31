@@ -69,19 +69,82 @@ def memory():
     return fields
 
 
+def check_business_diagnostics(totals, crossings, splits):
+    """Reconcile optional BC diagnostics emitted after the measured window."""
+    if crossings is None:
+        if splits:
+            raise ValueError("missing crossing summary")
+        return
+
+    def counts(values):
+        slow, samples = [], 0
+        for value in values:
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]+/[0-9]+", value):
+                raise ValueError("invalid BC counters")
+            missed, population = map(int, value.split("/"))
+            if missed > population:
+                raise ValueError("BC misses exceed population")
+            samples += population
+            slow.append(missed)
+        if samples != totals["orders"]:
+            raise ValueError("wrong BC population")
+        return slow
+
+    if set(crossings) != {"neither", "quote", "submit", "both"}:
+        raise ValueError("wrong crossing categories")
+    parts = ("quote_only", "submit_only", "both", "combined")
+    expected = [totals["bc_" + name] for name in parts]
+    phase = totals["business_core_over_10us_by_phase_50us"]
+    if not isinstance(phase, str):
+        raise ValueError("invalid phase summary")
+    bins = counts(phase.split(","))
+    if len(bins) != 20 or sum(counts(crossings.values())) != sum(bins) or sum(bins) != sum(expected):
+        raise ValueError("BC slow totals disagree")
+    if not splits:
+        return  # The original crossing format has no per-route breakdown.
+    if set(splits) != set(range(totals["routes"])):
+        raise ValueError("missing controller split")
+    names = set(parts) | {"due_A_p99_ns", "AB_p99_ns", "quote_p99_ns", "submit_p99_ns",
+                          "slow_bc", "late_input", "queued", "phase_50us"}
+    observed = [0] * 20
+    for row in splits.values():
+        if set(row) != names or any(not isinstance(row[k], int) for k in names - {"phase_50us"}):
+            raise ValueError("invalid controller split")
+        raw = row["phase_50us"]
+        if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(,[0-9]+){19}", raw):
+            raise ValueError("invalid controller phase counts")
+        phases = list(map(int, raw.split(",")))
+        slow = row["slow_bc"]
+        if (not max(row["late_input"], row["queued"]) <= slow <= totals["orders_per_route"]
+                or sum(phases) != slow or sum(row[k] for k in parts) != slow):
+            raise ValueError("controller slow counts disagree")
+        observed = [a + b for a, b in zip(observed, phases)]
+    if observed != bins or [sum(r[k] for r in splits.values()) for k in parts] != expected:
+        raise ValueError("controller splits disagree with aggregate")
+
+
 def business_metrics(data):
     """Validate a complete business-group run independently of its exit code."""
     totals, stages, routes, threads = {}, {}, {}, {}
+    crossings, splits = None, {}
     for line in data.splitlines():
+        fields = line.split()
+        crossing = fields[:1] == ["business_core_over_10us_by_ms_crossing"]
         row = {}
-        for field in line.split():
+        for field in fields[1:] if crossing else fields:
             name, raw = field.split("=")
             if name in row:
                 raise ValueError("duplicate metric " + name)
             row[name] = int(raw) if raw.isdecimal() else raw
-        category = next((key for key in ("stage", "route", "thread") if key in row), None)
+        if crossing:
+            if crossings is not None:
+                raise ValueError("duplicate crossing summary")
+            crossings = row
+            continue
+        category = next((key for key in ("stage", "route", "thread", "controller_split") if key in row), None)
         if category:
-            table = {"stage": stages, "route": routes, "thread": threads}[category]
+            table = {"stage": stages, "route": routes, "thread": threads,
+                     "controller_split": splits}[category]
             index = row.pop(category)
             if index in table:
                 raise ValueError("duplicate " + category)
@@ -100,6 +163,7 @@ def business_metrics(data):
     for key, value in expected.items():
         if totals.get(key) != value:
             raise ValueError("missing or incorrect " + key)
+    check_business_diagnostics(totals, crossings, splits)
     day = 86400 * 10**9
     if not (day <= totals["arrival_ns"] <= totals["accepted_ns"] < day + 1000250000
             and totals["drain_ns"] == totals["accepted_ns"] - totals["arrival_ns"]
@@ -127,7 +191,12 @@ def business_metrics(data):
     for key in ("p50_ns", "p99_ns", "max_ns", "over_1ms"):
         if totals[key] != stages["AD"][key]:
             raise ValueError("AD disagrees with total " + key)
-    return dict(totals=totals, stages=stages, bindings=routes, threads=threads)
+    result = dict(totals=totals, stages=stages, bindings=routes, threads=threads)
+    if crossings is not None:
+        result["crossings"] = crossings
+    if splits:
+        result["controller_splits"] = splits
+    return result
 
 
 def capture_progress(metrics, report):

@@ -93,6 +93,40 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(r["guard_reasons"], ["timeout"])
         self.assertEqual(self.supervise(3072, 8192, 87119, finish=87120)["state"], "passed")
 
+    def test_business_diagnostics(self):
+        # Archived runs predate the optional crossing and per-route records.
+        old = (Path(__file__).resolve().parents[1] / "docs/verification/linux-soak-1230/host-5.txt").read_text()
+        self.assertEqual(soak.business_metrics(old)["totals"]["orders"], 200000)
+        crossing = ("business_core_over_10us_by_ms_crossing "
+                    "neither=10/199997 quote=2/2 submit=1/1 both=0/0\n")
+        # Distribute the historical 13 slow samples over the 32 route records.
+        def split(i):
+            counts = [1 if i < 9 else 0, 1 if 9 <= i < 12 else 0, 0, int(i == 12)]
+            slow = sum(counts)
+            phases = [0] * 20
+            if slow:
+                phases[[0, 1, 1, 4, 14][i] if i < 5 else 19] = 1
+            return (f"controller_split={i} due_A_p99_ns=1 AB_p99_ns=2 quote_p99_ns=3 submit_p99_ns=4 "
+                    f"slow_bc={slow} late_input=0 queued=0 combined={counts[3]} quote_only={counts[0]} "
+                    f"submit_only={counts[1]} both=0 phase_50us=" + ",".join(map(str, phases)) + "\n")
+
+        main = old.rstrip() + "\n" + crossing
+        self.assertEqual(soak.business_metrics(main)["crossings"]["quote"], "2/2")
+        full = main + "".join(split(i) for i in range(32))
+        self.assertEqual(len(soak.business_metrics(full)["controller_splits"]), 32)
+        with patch.dict(os.environ, GTRADER_SOAK_OWNER_LEAD_MS="1"):
+            self.assertEqual(self.supervise(3072, 8192, 86430, business=full)["state"], "passed")
+            self.assertEqual(self.supervise(3072, 8192, 86399, business=full)["state"], "failed")
+        for invalid in (full + crossing, full + split(0), full.replace(split(4), ""),
+                        full.replace("quote=2/2", "quote=3/2"), full.replace("both=0/0", "both=0/1"),
+                        full.replace("phase_50us=1,", "phase_50us=0,", 1),
+                        full.replace("slow_bc=1", "slow_bc=2", 1),
+                        full.replace("queued=0", "queued=2", 1), full + "unknown_tag a=1\n",
+                        full.replace("submit=1/1", "orders=1/1"),
+                        full.replace("quote_only=1 submit_only=0", "quote_only=0 submit_only=1", 1)):
+            with self.assertRaises(ValueError):
+                soak.business_metrics(invalid)
+
     def test_business_day(self):
         # Synthetic boundary data for the parser only, never a duration sample.
         rows = [
