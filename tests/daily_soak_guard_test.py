@@ -101,7 +101,7 @@ class GuardTest(unittest.TestCase):
                     "neither=10/199997 quote=2/2 submit=1/1 both=0/0\n")
         # Distribute the historical 13 slow samples over the 32 route records.
         def split(i):
-            counts = [1 if i < 9 else 0, 1 if 9 <= i < 12 else 0, 0, int(i == 12)]
+            counts = [int(i < 8 or i == 12), int(9 <= i < 12), 0, int(i == 8)]
             slow = sum(counts)
             phases = [0] * 20
             if slow:
@@ -118,8 +118,9 @@ class GuardTest(unittest.TestCase):
             i = int(line.split()[0].split("=")[1])
             peak = 44890 if i == 12 else (12000 if i < 12 else 9000)
             index = 98924 if i == 12 else i
+            submit = 2000 if i == 8 else (11700 if 9 <= i < 12 else 300)
             return (line + f" BC_p999_ns=8000 BC_p9999_ns={peak} BC_max_ns={peak}"
-                    f" BC_index={index} BC_quote_ns={peak-300} BC_submit_ns=300")
+                    f" BC_index={index} BC_quote_ns={peak-submit} BC_submit_ns={submit}")
 
         full = "".join(with_tail(line) + "\n" for line in main.splitlines())
         full += "".join(split(i) for i in range(32))
@@ -127,8 +128,23 @@ class GuardTest(unittest.TestCase):
         with patch.dict(os.environ, GTRADER_SOAK_OWNER_LEAD_MS="1"):
             self.assertEqual(self.supervise(3072, 8192, 86430, business=full)["state"], "passed")
             self.assertEqual(self.supervise(3072, 8192, 86399, business=full)["state"], "failed")
+        # Equal maxima use the earliest sample, not the lowest numbered route.
+        tied = full.replace("BC_p9999_ns=12000 BC_max_ns=12000 BC_index=0 BC_quote_ns=11700",
+                            "BC_p9999_ns=44890 BC_max_ns=44890 BC_index=99200 BC_quote_ns=44590")
+        self.assertNotEqual(tied, full)
+        self.assertEqual(soak.business_metrics(tied)["totals"]["bc_worst_index"], 98924)
         # Plausible totals can still hide a route or stage with an impossible rank.
-        for invalid in (full.replace("BC_ns=2520", "BC_ns=10001", 1),
+        for invalid in (tied.replace("bc_worst_index=98924", "bc_worst_index=99200"),
+                        full.replace("bc_worst_index=98924", "bc_worst_index=98956"),
+                        full.replace("bc_worst_index=98924", "bc_worst_index=98925"),
+                        full.replace("bc_worst_quote_ns=44590 bc_worst_submit_ns=300",
+                                     "bc_worst_quote_ns=44589 bc_worst_submit_ns=301"),
+                        full.replace("quote_p99_ns=3", "quote_p99_ns=10001", 1),
+                        full.replace("quote_p99_ns=3", "quote_p99_ns=2521", 1),
+                        full.replace("submit_p99_ns=4", "submit_p99_ns=10001", 1),
+                        full.replace("BC_quote_ns=11700 BC_submit_ns=300",
+                                     "BC_quote_ns=300 BC_submit_ns=11700", 1),
+                        full.replace("BC_ns=2520", "BC_ns=10001", 1),
                         full.replace("p999_ns=5950", "p999_ns=10001", 1),
                         full.replace("bc_worst_quote_ns=44590", "bc_worst_quote_ns=44591"),
                         full.replace("BC_p999_ns=8000", "BC_p999_ns=11000", 1),

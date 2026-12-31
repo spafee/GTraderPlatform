@@ -114,7 +114,7 @@ def check_business_diagnostics(totals, crossings, splits, routes, bc):
         raise ValueError("BC worst sample mismatch")
     if not splits:
         return  # The original crossing format has no per-route breakdown.
-    if set(splits) != set(range(totals["routes"])):
+    if set(splits) != set(routes) or set(splits) != set(range(totals["routes"])):
         raise ValueError("missing controller split")
     names = set(parts) | {"due_A_p99_ns", "AB_p99_ns", "quote_p99_ns", "submit_p99_ns",
                           "slow_bc", "late_input", "queued", "phase_50us"}
@@ -133,6 +133,13 @@ def check_business_diagnostics(totals, crossings, splits, routes, bc):
             raise ValueError("controller slow counts disagree")
         route = routes[index]
         check_bc_rank(route["n"], slow, 9900, route["BC_ns"])
+        # Each half exceeding the budget necessarily belongs to the slow BC suffix.
+        # Do not sum the two percentiles, which can come from different samples.
+        for part in ("quote", "submit"):
+            rank = row[part + "_p99_ns"]
+            check_bc_rank(route["n"], row[part + "_only"] + row["both"], 9900, rank)
+            if rank > route["BC_ns"]:
+                raise ValueError("component P99 exceeds BC P99")
         if not tail_keys.issubset(route):
             raise ValueError("missing BC route tail")
         check_bc_rank(route["n"], slow, 9990, route["BC_p999_ns"])
@@ -143,9 +150,17 @@ def check_business_diagnostics(totals, crossings, splits, routes, bc):
                 or not 0 <= route["BC_index"] < totals["orders"]
                 or route["BC_index"] % totals["routes"] != index):
             raise ValueError("BC route peak mismatch")
+        if route["BC_max_ns"] > 10000:
+            category = int(route["BC_quote_ns"] > 10000) + 2 * int(route["BC_submit_ns"] > 10000)
+            if not row[("combined", "quote_only", "submit_only", "both")[category]]:
+                raise ValueError("BC peak absent from component counts")
         observed = [a + b for a, b in zip(observed, phases)]
-    if max(route["BC_max_ns"] for route in routes.values()) != bc["max_ns"]:
-        raise ValueError("BC route maximum disagrees with stage")
+    # The producer scans in order and replaces a peak only on strict increase.
+    peak = max(routes.values(), key=lambda r: (r["BC_max_ns"], -r["BC_index"]))
+    if (peak["BC_max_ns"] != bc["max_ns"] or peak["BC_index"] != totals["bc_worst_index"]
+            or peak["BC_quote_ns"] != totals["bc_worst_quote_ns"]
+            or peak["BC_submit_ns"] != totals["bc_worst_submit_ns"]):
+        raise ValueError("BC route peak disagrees with stage sample")
     if observed != bins or [sum(r[k] for r in splits.values()) for k in parts] != expected:
         raise ValueError("controller splits disagree with aggregate")
 
