@@ -49,6 +49,12 @@ void check_cadence() {
   const CoreCadence tick(t);
   require(tick.lag5==95 && tick.lag10==90 && tick.lag15==85 &&
           tick.fixed==10,"one millisecond also matches ten");
+  CorePhase edges;
+  for (U start:{0,999,1000,49999,50000,949999,950000,989999,990000,999999,1000000})
+    edges.record(start);
+  require(edges.first[0]==3 && edges.first[1]==1 && edges.first[49]==1 &&
+          edges.before[0]==1 && edges.before[39]==1 && edges.edge[0]==1 && edges.edge[9]==1,
+          "one microsecond bins on both sides of the boundary");
   const U near_edge[]{989999,1990000,2991000,3999999,8000000};
   std::ostringstream out;
   CoreCadence(near_edge).print("idle",out);
@@ -56,11 +62,15 @@ void check_cadence() {
   require(out.str().find("slow_990_999us=1,1,0,0,0,0,0,0,0,1")!=std::string::npos,
           "last ten microseconds by start, excluding 989999 and the next millisecond");
   require(out.str().find("total_990_999us=")==std::string::npos,"idle denominator unavailable");
+  require(out.str().find("slow_0_49us=1,0,")!=std::string::npos &&
+          out.str().find(" total_")==std::string::npos,"idle starts have no denominator");
   struct Sample { U b,c; };
-  const std::array<Sample,3> rows{{{990000,1000000},{1990000,2000001},{2999999,3000000}}};
+  const std::array<Sample,5> rows{{{0,10000},{999,11000},{990000,1000000},{1990000,2000001},{2999999,3000000}}};
   std::vector<U> scratch;
   std::ostringstream bc;
   CoreCadence::report_bc(rows,scratch,bc);
+  require(bc.str().find("slow_0_49us=1,0,")!=std::string::npos &&
+          bc.str().find("total_0_49us=2,0,")!=std::string::npos,"start at and above budget");
   require(bc.str().find("slow_990_999us=1,0,0,0,0,0,0,0,0,0 total_990_999us=2,0,0,0,0,0,0,0,0,1")
           !=std::string::npos,"BC denominator includes on-time starts across millisecond boundaries");
 }

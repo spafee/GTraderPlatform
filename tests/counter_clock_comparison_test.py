@@ -106,6 +106,41 @@ class ClockComparisonTest(unittest.TestCase):
                 with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
                     audit(bad)
 
+    def test_microsecond_counts_on_both_sides(self):
+        def bins(size, first=0):
+            return ",".join(map(str, [first] + [0] * (size - 1)))
+
+        def row(kind, n):
+            leading = int(kind == "idle")
+            last = n - leading
+            text = (f"core_short_cadence={kind} n={n} lag1=0 lag2=0 lag4=0 "
+                    f"slow_990_999us={bins(10, last)} slow_0_49us={bins(50, leading)} "
+                    f"slow_950_989us={bins(40)}")
+            if kind == "bc":
+                text += (f" total_990_999us={bins(10, last)} total_0_49us={bins(50, 200000-n)} "
+                         f"total_950_989us={bins(40)}")
+            return text
+
+        idle, bc = row("idle", 3), row("bc", 5)
+        control = baseline(IDLE + [idle], require_edges=True)
+        self.assertEqual(len(list(compare(report(5) + [bc], 5, control, require_edges=True))), 5)
+        # Keep every 50 us count but remove one required crossing.
+        noncrossing = [s.replace("0/47,2/2", "1/48,1/1") for s in IDLE]
+        with self.assertRaisesRegex(ValueError, "missing millisecond crossings"):
+            baseline(noncrossing + [idle], require_edges=True)
+        for tail in ([], [idle, idle], [idle + " total_0_49us=" + bins(50)],
+                     [idle.replace("slow_0_49us=1", "slow_0_49us=0")]):
+            with self.assertRaises(ValueError):
+                baseline(IDLE + tail, require_edges=True)
+        for tail in ([], [bc, bc], [bc + " n=5"], [bc.replace("lag4=0", "lag4=5")],
+                     [bc.replace("n=5", "n=6")], [bc.replace("=bc", "=idle")],
+                     [bc.replace("0_49us=199995", "0_49us=199994")],
+                     [bc.replace("slow_990_999us=5,0", "slow_990_999us=4,1")],
+                     [bc.replace("slow_950_989us=0,", "slow_950_989us=")],
+                     [bc.replace("slow_0_49us=0", "slow_0_49us=-1")]):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                list(compare(report(5) + tail, 5, control, require_edges=True))
+
     def test_incomplete_control(self):
         for before, after in [("5000000001", "4999999999"), ("n=100", "n=101"),
                               ("1/51", "1/52"), ("2/2", "2/1")]:

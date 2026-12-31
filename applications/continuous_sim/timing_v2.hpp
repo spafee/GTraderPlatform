@@ -74,13 +74,17 @@ struct CorePhase {
   static constexpr bool over(U b,U c) { return c-b>threshold; }
 
   // Classify by B alone, without conditioning on C crossing the boundary.
+  std::array<U,50> first{};
+  std::array<U,40> before{};
   std::array<U,10> edge{};
   void record(U b) {
     const auto us=b%1000000/1000;
-    if (us>=990) ++edge[us-990];
+    if (us<50) ++first[us];
+    else if (us>=990) ++edge[us-990];
+    else if (us>=950) ++before[us-950];
   }
-  void print(std::ostream& out) const {
-    for (U i=0;i<edge.size();++i) out<<(i?",":"")<<edge[i];
+  static void print(std::ostream& out,const auto& bins) {
+    for (U i=0;i<bins.size();++i) out<<(i?",":"")<<bins[i];
   }
 };
 
@@ -128,9 +132,15 @@ struct CoreCadence {
        <<" lag15="<<lag15<<" fold_10000000="<<fixed<<" fold_10000225="<<drifted<<'\n';
     out<<"core_short_cadence="<<kind<<" n="<<n<<" lag1="<<lag1<<" lag2="<<lag2
        <<" lag4="<<lag4<<" slow_990_999us=";
-    slow.print(out);
+    CorePhase::print(out,slow.edge);
     // The idle control only retains slow start times.
-    if (all) { out<<" total_990_999us="; all->print(out); }
+    if (all) { out<<" total_990_999us="; CorePhase::print(out,all->edge); }
+    out<<" slow_0_49us="; CorePhase::print(out,slow.first);
+    out<<" slow_950_989us="; CorePhase::print(out,slow.before);
+    if (all) {
+      out<<" total_0_49us="; CorePhase::print(out,all->first);
+      out<<" total_950_989us="; CorePhase::print(out,all->before);
+    }
     out<<'\n';
   }
   static void report_bc(const auto& rows,std::vector<U>& scratch,std::ostream& out) {
