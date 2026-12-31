@@ -11,6 +11,9 @@ export interface User {
   runAccount?: boolean
   businessDay?: string
   mustChangePassword?: boolean
+  uatOrders?: boolean
+  autoSettlement?: boolean
+  archiveHosts?: string[]
   username: string
   role: 'admin' | 'viewer' | 'operator'
   permissions: string[]

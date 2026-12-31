@@ -1,5 +1,10 @@
 #pragma once
 #include <gtrader/execution_projection/tap_protocol_v1.hpp>
+#include <gtrader/execution_projection/offline_gateway_v1.hpp>
+#ifdef TEST_TAP
+#include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/continuous_counter_v1.hpp>
+#endif
 #include <cassert>
 #include <cstdlib>
 
@@ -155,6 +160,7 @@ struct TapFixture {
            x.OrderSide==ITapTrade::TAPI_SIDE_BUY && x.HedgeFlag==ITapTrade::TAPI_HEDGEFLAG_T &&
            x.AddOneIsValid==ITapTrade::APIYNFLAG_NO && offline::read(x.RefString)=="000001");
     switch (offset) {
+      case Offset::Net: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_NONE); break;
       case Offset::Open: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_OPEN); break;
       case Offset::Close: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_COVER); break;
       case Offset::CloseToday: assert(x.PositionEffect==ITapTrade::TAPI_PositionEffect_COVER_TODAY); break;
@@ -259,7 +265,213 @@ struct TapFixture {
     ++wrong.scope.account_id;
     assert(!p.update(next,wrong,12,position()));
   }
+  static Protocol::Login simulator_login(const Binding& b,const Protocol::NativeInstrument& inst) {
+    auto l=login();
+    set(l.trader.LastSettleTime,"2024-11-27 17:00:00");
+    set(l.market.UserNo,"quote-only");
+    std::memset(l.market.TradeDate,0,sizeof l.market.TradeDate);
+    l.quote_authority={Id("sim-status"),5};
+    auto& s=l.simulator.emplace();
+    s.binding=b;
+    s.connection=11;
+    s.market_user=Id("quote-only");
+    s.calendar_request=61;
+    s.calendar_reply=61;
+    s.calendar_error=0;
+    set(s.calendar.CurrTradeDate,"2024-11-28");
+    set(s.calendar.LastSettlementDate,"2024-11-27");
+    s.instrument=inst;
+    return l;
+  }
+  static void simulator_fields() {
+    const auto b=binding();
+    auto l=simulator_login(b,instrument());
+    auto d=depth();
+    std::memset(d.CurrencyNo,0,sizeof d.CurrencyNo);
+    d.TradingState=0;
+    const Clock c{11,1,103,104};
+    Protocol p;
+    assert(p.login(b,l,11) && p.subscription(b,true));
+    assert(!p.decode(b,d,c));
+    // Even a native continuous status alone carries no trade day or currency.
+    d.TradingState='3';
+    assert(!p.decode(b,d,c));
+    d.TradingState=0;
+    d.state_evidence=TapQuoteStateV1{Id("sim-status"),b.scope,b.day(),b.exchange,b.product,
+        b.contract,Id(offline::read(d.DateTimeStamp)),c,103,107,'3',105};
+    assert(p.decode(b,d,c));
+    assert(!d.TradingState && !d.CurrencyNo[0] && !l.market.TradeDate[0]);
+    auto bad=d;
+    bad.TradingState='N';
+    assert(!p.decode(b,bad,c));
+    bad=d;bad.CurrencyNo[1]='X';
+    assert(!p.decode(b,bad,c));
+    bad=d;set(bad.CurrencyNo,"EUR");
+    assert(!p.decode(b,bad,c));
+    bad=d;++bad.state_evidence.value().quote_clock.sequence;
+    assert(!p.decode(b,bad,c));
+    auto changed=b;++changed.reference.instrument.revision;
+    assert(!p.decode(changed,d,c) && !p.login(changed,l,11));
+    auto reject=[&](auto change){
+      auto wrong=simulator_login(b,instrument());
+      change(wrong,wrong.simulator.value());
+      assert(!p.login(b,wrong,11) && !p.subscription(b,true) && !p.decode(b,d,c));
+    };
+    reject([](auto&,auto& s){ ++s.connection; });
+    reject([](auto&,auto& s){ ++s.calendar_reply; });
+    reject([](auto&,auto& s){ s.calendar_error=1; });
+    reject([](auto&,auto& s){ s.calendar_error.reset(); });
+    reject([](auto&,auto& s){ s.market_user=Id("foreign"); });
+    reject([](auto&,auto& s){ set(s.calendar.CurrTradeDate,"2024-11-29"); });
+    reject([](auto&,auto& s){ set(s.calendar.LastSettlementDate,"2024-11-26"); });
+    reject([](auto&,auto& s){ set(s.instrument.commodity.TradeCurrency,"EUR"); });
+    reject([](auto&,auto& s){ set(s.instrument.contract.ContractNo1,"2501"); });
+    reject([](auto&,auto& s){ s.instrument.tradable=false; });
+    reject([](auto& a,auto&){ set(a.trader.LastSettleTime,"2024-11-27 25:00:00"); });
+    reject([](auto& a,auto&){ set(a.market.TradeDate,"2024-11-27"); });
+    reject([](auto& a,auto&){ a.market.TradeDate[1]='X'; });
+    reject([](auto& a,auto&){ a.quote_authority={}; });
+    reject([](auto& a,auto&){ set(a.trader.LastSettleTime,"2024-11-28 17:00:00"); });
+    assert(!p.login(b,l,12));
+    l.simulator.reset();
+    assert(!p.login(b,l,11));
+    assert(p.login(b,login(),11) && p.subscription(b,true));
+    assert(!p.decode(b,d,c) && p.decode(b,depth(),c));
+  }
+  static void quote_state() {
+    const auto b=binding();
+    const Clock c{11,1,105,110};
+    ::TapAPIQuoteWhole native=depth();
+    native.TradingState=0;
+    set(native.DateTimeStamp,"2024-11-27 23:59:59.999"); // Overnight.
+    Protocol::Depth d{native};
+    const TapQuoteStateV1 state{Id("sim-status"),b.scope,b.day(),b.exchange,b.product,b.contract,
+        Id(offline::read(native.DateTimeStamp)),c,100,121,'3',120};
+    Protocol p;
+    auto l=login();
+    assert(p.login(b,l,11) && p.subscription(b,true));
+    assert(!p.decode(b,d,c));
+    d.state_evidence=state;
+    assert(!p.decode(b,d,c)); // No authority configured.
+    l.quote_authority={state.authority,0};
+    assert(p.login(b,l,11) && p.subscription(b,true) && !p.decode(b,d,c));
+    l.quote_authority={state.authority,20};
+    assert(p.login(b,l,12) && p.subscription(b,true) && !p.decode(b,d,c));
+    assert(p.login(b,l) && p.subscription(b,true) && !p.decode(b,d,c));
+    assert(p.login(b,l,11) && !p.decode(b,d,c));
+    assert(p.subscription(b,true));
+    assert(!p.decode(b,native,c) && !p.decode(b,d));
+    assert(p.decode(b,d,c) && d.TradingState==0 && native.TradingState==0);
+    for (char bad:{'0','1','2','4','5','6','N','I','R','?',' '}) {
+      auto conflict=d;
+      conflict.TradingState=bad;
+      assert(!p.decode(b,conflict,c));
+      conflict=d;
+      conflict.state_evidence->state=bad;
+      assert(!p.decode(b,conflict,c));
+      conflict.TradingState='3';
+      assert(!p.decode(b,conflict,c));
+    }
+    auto reject=[&](auto change) {
+      auto invalid=d;
+      change(*invalid.state_evidence);
+      assert(!p.decode(b,invalid,c));
+    };
+    reject([](auto& e){ e.state=0; });
+    reject([](auto& e){ e.authority=Id("secondary"); });
+    reject([](auto& e){ e.exchange=Id("NYMEX"); });
+    reject([](auto& e){ e.product=Id("CL"); });
+    reject([](auto& e){ e.contract=Id("2503"); });
+    reject([](auto& e){ ++e.scope.instrument_id; });
+    reject([](auto& e){ ++e.scope.venue_session_id; });
+    reject([](auto& e){ ++e.scope.feed_id; });
+    reject([](auto& e){ ++e.scope.feed_partition; });
+    reject([](auto& e){ ++e.scope.feed_epoch; });
+    reject([](auto& e){ ++e.scope.trading_day; });
+    reject([](auto& e){ ++e.day.calendar_revision; });
+    reject([](auto& e){ --e.day.yyyymmdd; });
+    reject([](auto& e){ ++e.quote_clock.connection; });
+    reject([](auto& e){ ++e.quote_clock.sequence; });
+    reject([](auto& e){ ++e.quote_clock.exchange_ns; });
+    reject([](auto& e){ ++e.quote_clock.receive_ns; });
+    reject([](auto& e){ e.quote_timestamp=Id("2024-11-28 00:00:00.000"); });
+    reject([](auto& e){ e.observed_ns=0; });
+    reject([](auto& e){ e.observed_ns=106; });
+    reject([](auto& e){ --e.observed_ns; }); // Outside policy age.
+    reject([](auto& e){ --e.valid_until_ns; }); // Exclusive end.
+    reject([](auto& e){ e.now_ns=109; });
+    auto malformed=d;
+    malformed.QBidQty[0]=0;
+    assert(!p.decode(b,malformed,c));
+    malformed=d;
+    set(malformed.Contract.ContractNo1,"2503");
+    assert(!p.decode(b,malformed,c));
+    auto rebound=b;
+    ++rebound.scope.feed_epoch;
+    auto other=d;
+    other.state_evidence->scope=rebound.scope;
+    assert(!p.decode(rebound,other,c));
+    other=d;
+    other.state_evidence->quote_clock.sequence=0;
+    assert(!p.decode(b,other,other.state_evidence->quote_clock));
+    assert(p.login(b,login(),11) && p.subscription(b,true) && !p.decode(b,d,c));
+
+    struct Sink final:IReportSink { bool apply(const Report&) override { return false; } } sink;
+    OfflineGatewayV1<Protocol> gateway(b,sink,1,1,1);
+    assert(gateway.connect(11) && gateway.login(11,l) && gateway.subscribe());
+    assert(gateway.activate({b.scope,7,11,701,true}));
+    assert(gateway.depth(c,d) && gateway.latest());
+    // A previous quote's proof must not advance the live feed.
+    assert(!gateway.depth({11,2,105,110},d) && !gateway.latest());
+    assert(gateway.restriction()==Restriction::MarketData);
+  }
+#ifdef TEST_TAP
+  static void blocked_quote(bool missing_state) {
+    using Bridge=ContinuousCounterV1<Protocol>;
+    const auto b=binding();
+    BusinessGroupConfigV1 group{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
+    BusinessPartitionV1 part{b.scope,gtrader::test::MemoryFixture{}.strategy,b.reference,
+                             902,1,802,602,8,91,43,1,{}};
+    part.order_capacity=part.strategy.max_sequence=2;
+    group.partitions.push_back(part);
+    group.active_slots=2;
+    MemoryBusinessGroupV1::Replay::Funding funds{group.group,10,b.reference.currency,90000,100,2};
+    char path[]="/tmp/tap-quote-XXXXXX";
+    assert(mkdtemp(path));
+    auto g=Bridge::start(b,group,{group.group,20241128,1,90},{4,1ULL<<30,18,100},
+                         funds,path,4,0,Offset::Open,{});
+    auto l=missing_state ? simulator_login(b,instrument()) : login();
+    l.quote_authority={Id("sim-status"),20};
+    assert(g && g->connect(11) && g->login(11,l));
+    const Request r{Query::Instrument,11,1};
+    const auto i=instrument();
+    assert(g->query(r) && g->page({r,true,0},&i));
+    assert(g->activate({b.scope,7,11,701,true}) && g->subscribe());
+    auto d=depth();
+    d.TradingState=0;
+    const Clock c{11,1,103,104};
+    d.state_evidence=TapQuoteStateV1{l.quote_authority.source,b.scope,b.day(),
+      b.exchange,b.product,b.contract,Id(offline::read(d.DateTimeStamp)),c,100,105,'3',104};
+    Ticket ticket{};
+    // Exercise missing data at the owner boundary as well as stale evidence.
+    if (missing_state) {
+      d.state_evidence.reset();
+      std::memset(d.CurrencyNo,0,sizeof d.CurrencyNo);
+    }
+    assert(g->depth(c,d,105,105,ticket)==BusinessStepV1::Refused);
+    assert(!g->latest() && g->restriction()==Restriction::MarketData);
+    assert(ticket==Ticket{} && !g->owner().exposure(10)->held);
+    g.reset();
+    std::filesystem::remove_all(path);
+  }
+#endif
   static void check_protocol() {
+    simulator_fields();
+    quote_state();
+#ifdef TEST_TAP
+    blocked_quote(false);
+    blocked_quote(true);
+#endif
     action_errors();
     sessions();
     Protocol p;
@@ -320,7 +532,24 @@ struct TapFixture {
     assert(!p.decode(b,i));
     i=instrument();
     i.commodity.OpenCloseMode=ITapTrade::TAPI_CLOSE_MODE_NONE;
-    assert(!p.decode(b,i));
+    const auto net=p.decode(b,i);
+    assert(net && net->native_close_mode=='N' && Protocol::supports(*net,Offset::Net));
+    for (auto explicit_side:{Offset::Open,Offset::Close,Offset::CloseToday,
+                            Offset::CloseYesterday,Offset::Unknown})
+      assert(!Protocol::supports(*net,explicit_side));
+    assert(!Protocol::supports(*ordinary,Offset::Net));
+    for (char bad:{'U','?',char(0)}) {
+      i.commodity.OpenCloseMode=bad;
+      assert(!p.decode(b,i));
+    }
+    auto n=order("ref"," 001",State::Working,0);
+    auto fnet=trade("ref"," 001","0001",1);
+    n.PositionEffect=fnet.PositionEffect=ITapTrade::TAPI_PositionEffect_NONE;
+    auto decoded=p.decode(b,n);
+    auto match=p.decode(b,fnet);
+    assert(decoded && decoded->offset==Offset::Net && match && match->offset==Offset::Net);
+    n.PositionEffect=fnet.PositionEffect='?';
+    assert(!p.decode(b,n) && !p.decode(b,fnet));
     assert(p.request(b,Query::Order));
     const auto q=std::get<ITapTrade::TapAPIOrderQryReq>(p.query_request);
     assert(q.OrderQryType==ITapTrade::TAPI_ORDER_QRY_TYPE_ALL &&

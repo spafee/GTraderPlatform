@@ -8,6 +8,10 @@ enum class Delivery { Applied, Replay, Busy, WrongThread, Frozen };
 
 // Only the simulator host supplies venue evidence. Give clients TraderApi&.
 struct OfflineTrader : TraderApi {
+  // Same-turn correlation for the simulator host only. A rejected or
+  // non-insert request produces an empty result. Never a routing grant.
+  struct Admission { InputOrder order{}; Id request{},slot{},token{}; };
+  virtual bool DispatchWithAdmission(Admission& out) = 0;
   virtual Id RemainingOpenLots() const = 0;
   virtual Delivery Fill(Trade trade) = 0;
   virtual Delivery ConfirmCancel(Id order_ref, Id cancelled_lots) = 0;

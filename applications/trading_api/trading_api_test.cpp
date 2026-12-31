@@ -97,9 +97,13 @@ int main() {
   c.check(api.ReqOrderInsert({20, 98, Side::Buy, 100, 1}, 6), 6, Error::InvalidOrder);
   assert(api.ReqOrderInsert(buy, 7) == Submit::Queued);
   assert(api.ReqOrderInsert(buy, 8) == Submit::Queued);
-  assert(!c.notifications && api.DispatchOne() && c.request == 7);
+  OfflineTrader::Admission accepted{};
+  assert(!c.notifications && venue->DispatchWithAdmission(accepted) && c.request == 7);
+  assert(accepted.order.order_ref==buy.order_ref && accepted.order.limit_ticks==buy.limit_ticks &&
+         accepted.order.lots==4 && accepted.slot && accepted.token && accepted.request==7);
   assert(c.notifications == 1 && c.order.status == Status::Working);
-  assert(api.DispatchOne() && c.error == Error::DuplicateRef && c.notifications == 1);
+  assert(venue->DispatchWithAdmission(accepted) && c.error == Error::DuplicateRef && c.notifications == 1);
+  assert(!accepted.slot && !accepted.token && !accepted.request);
   c.check(api.ReqOrderInsert(sell, 9), 9, Error::RiskLimit);
   c.check(api.ReqQryInvestorPosition(10), 10);
   assert(c.position.reserved_lots == 4 && !c.position.net_lots);

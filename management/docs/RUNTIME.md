@@ -50,3 +50,51 @@
 系统 → 用户与权限 → 新增交易账户登录名。选择已核账账户，设置初始密码。重置、锁定与解锁需要管理员填写原因。本人从侧栏钥匙图标改密。新登录名和被重置的用户首次登录只可改密或退出。新密码至少 12 个字符且不超过 72 字节，含字母和数字，无空白或控制字符。改密或重置会撤销原有会话。连续失败五次冷却 15 分钟，管理员可解锁其他用户。禁止把密码写入原因或日志。
 
 内置 admin 与 viewer 仅首次从环境引导，后续重启不会覆盖数据库中的密码摘要。管理员本人使用原密码改密。柜台交易和资金凭据独立，五家离线协议无可核验的改密回执，工作台不接收柜台密码。
+
+## 持续交易逐笔观测
+
+[#599](https://github.com/spafee/GTraderPlatform/issues/599) 的新增入口位于「交易查询 → 持续交易逐笔」。只对 runtime 管理员开放。静态接入时每个来源固定到一个独立批次，最新页每三秒刷新，历史页按归档序号向前翻。采集端超过三十秒没有新记录标记为滞后。读取结束只表示源文件已移除且已读到两个文件的共同结尾。新一批必须绑定新目录，禁止猜测最新进程或沿用旧批次。
+
+交易线程和异步归档写入器无需变更。独立低优先级进程打开同一业务组的 daily 与 daily-replica，逐块比较共同的完整帧。运行结束删除临时目录时，已打开的描述符仍可读完。通过受信任的管道传输，接收端校验 GOA1 帧长、CRC、提交标志、MBG1 版本与作用域、连续序号、时间和路由字段，保留完整原始帧。每次同步镜像成功后才原子发布读取位置。按每帧 970 字节预留空间，600027 帧约 555 MiB。失败、断流、文件替换或读取越界均不得用下一批补齐。进程异常退出可能留下旧前缀，核对更新时间后重新绑定。镜像不含独立封段证明，不能作为资产余额、交易授权、正式结算、日切或重发依据。
+
+### 部署
+
+在 management/server 用 Go 构建独立命令。以下变量由运维按已核对的进程与批次提供，源主机运行 Linux。无需数据库凭据，禁止传入账户口令。
+
+```bash
+go build -o archive-feed ./cmd/archive-feed
+# 源主机及接收机分别安装 archive-feed，源主机另安装 deploy/follow-owner.sh。
+# 已经运行的业务组必须在退出清理前打开两个文件。仅传递已核对的数字 PID。
+set -eo pipefail
+umask 077
+[[ "$OWNER_PID" =~ ^[1-9][0-9]*$ ]]
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes "$SOURCE" \
+  "~/bin/follow-owner.sh $OWNER_PID ~/bin/archive-feed" |
+  nice -n 19 ionice -c 3 ~/bin/archive-feed record "$NEW_BATCH_DIRECTORY"
+```
+
+同机可直接执行源命令并用管道连接接收命令。跨机使用受管 SSH 连接或两端已认证的标准流转发，严禁把二进制流与日志混写。原始归档已经清理且没有采集镜像的历史批次只能显示已有的独立核账结果，不得由 status.json、统计、压力参数或其他主机记录推演明细。
+
+API 进程环境变量 MANAGER_ARCHIVE_FEEDS 按「主机标签=绝对批次目录」配置，多项英文逗号分隔。只提供镜像目录的读权限。读取接口 GET /api/monitor/archive-events 接受 host、可选 before 和用于防止跨批翻页的 run。每页最多扫描 512 帧，返回最多 50 条委托、撤单请求及已应用的回报。序号包含配置和行情帧。累计委托只计算成功提交，成交仅含已应用的逐笔成交回报，不把内部撮合、更正或请求当作新成交。来源为服务端配置的受信任绑定，CRC 不证明主机身份。明细无权改写工作台原有封段核账或独立管理记录。
+
+## 自动封段核账
+
+Linux 离线测试部署使用独立的 segment-agent。源端每秒检查同用户、指定可执行文件与启动时 SHA-256、允许的命令行和同进程打开的 daily / daily-replica。主机标签由管理端固定。启动时间、内核启动计数和 PID 共同标识批次。新的进程自动进入 pending。迟到的上一段只保存自己的 result.json，不能覆盖新段。管理端每三秒刷新，自动模式翻页须附带 run，切批后返回 409。未配置 MANAGER_BATCH_ROOT 时保留原有手工逐笔绑定。
+
+在 management/server 下构建，以下各命令分别在对应主机运行。每个接收目录预建为独立 0700 目录，证书和私钥按主机分离，仅信任对端专用证书。每个来源专用监听地址与目录，禁止复用跨主机目录。采集端无需交易进程的控制权限。
+
+```sh
+go build -trimpath -o segment-agent ./cmd/segment-agent
+# 本机采集
+./segment-agent -owner "$OWNER" -sha256 "$DIGEST" -root "$ROOT/10.66.36.4"
+# 管理机接收远端
+./segment-agent -listen "$LISTEN" -root "$ROOT/10.66.36.5" -cert receiver.crt -key receiver.key -trust five.crt
+# 远端采集
+./segment-agent -owner "$OWNER" -sha256 "$DIGEST" -push "$LISTEN" -server-name receiver.internal -cert five.crt -key five.key -trust receiver.crt
+```
+
+管理 API 使用 runtime、MANAGER_ARCHIVE_FEEDS 的主机白名单及 MANAGER_BATCH_ROOT 指定的绝对根目录。仅管理员可用 GET /api/monitor/settled-batch?host=主机。按来源展示本段业务日、账户资金、合约净手数、结算汇总，金额保持最小单位十进制字符串。与原有独立账簿分开展示，禁止合计跨主机或写回交易进程。
+
+- 运行配套的 gtrader_memory_business_group_v1_test，stdout 每次重定向到单独的新普通日志文件，最多 1 MiB。支持 --multi-capacity 和带终态日切的 --peak-rollover、--soak-24h。日切后沿用既有下游提交和独立确认路径，仅在计时窗口外执行。使用回执中的业务日，保留原成交交易日。短周期日切验证不能替代 24 小时验收。
+- 仅对 Linux 小端 TestConsumer v2、消费者 18、当前多账户逐笔一手全成及其 USD 资金规则开放。主副共同完整前缀落盘后核对配置、CRC、顺序、逐路报价与委托成交、订单归属、收款记录、资金和持仓。接收时钟在归档中没有副本，仅核验范围及时效。下游成功日志、功能通过、原始 committed 和逐笔核账缺一不可。旧程序无回执、重复回报恢复、滞后测试、未知格式或中断均不得推导资金。
+- 每连接一批，TLS 1.3 双向认证，默认每批输入预算 1 GiB，可通过 -budget 指定字节，单张回执上限 256 MiB。传输前可重试握手，开始发送后不盲重传。失败冻结或保持未决，来源不可用时不回退静态数据。接收端持久保留分批证据，按每 20 万笔约 701 MiB 规划磁盘并监控余量。只归档已核验且不再活动的目录，禁止在交易端清理源文件。

@@ -1,5 +1,6 @@
 #pragma once
 #include <gtrader/execution_projection/ctp_protocol_v1.hpp>
+#include <gtrader/execution_projection/offline_gateway_v1.hpp>
 #include <cassert>
 #include <cstdlib>
 #include <utility>
@@ -222,7 +223,227 @@ struct CtpFixture {
     ++err.SessionID;
     assert(!Protocol::action_error(ids,11,&err,&info));
   }
+  static CThostFtdcSettlementInfoConfirmField simnow_confirmation() {
+    auto s=login().settlement;
+    std::fill_n(s.AccountID,sizeof s.AccountID,0);
+    std::fill_n(s.CurrencyID,sizeof s.CurrencyID,0);
+    return s;
+  }
+  static Protocol::Login simnow_start(U connection,int confirmation=41,int account=42) {
+    auto l=login();
+    l.settlement={};
+    l.simnow.emplace(binding(),l.trader,connection,confirmation,account);
+    return l;
+  }
+  static Protocol::Login simnow_login(U connection) {
+    auto l=simnow_start(connection);
+    auto s=simnow_confirmation();
+    auto f=funds();
+    if (!l.simnow->settlement(connection,3,4,41,&s,nullptr,true) ||
+        !l.simnow->funds(connection,3,4,42,&f,nullptr,true)) std::abort();
+    return l;
+  }
+  static void simnow_bound_fields() {
+    auto b=binding();
+    b.cash_account=b.investor=b.user;
+    auto s=simnow_confirmation();
+    set(s.InvestorID,"user");
+    auto f=funds();
+    set(f.AccountID,"user");
+    f.BizType=0;
+    auto i=instrument();
+    auto d=depth();
+    std::fill_n(d.ExchangeID,sizeof d.ExchangeID,0);
+    auto o=order("000001"," 001",State::Working,0);
+    set(o.InvestorID,"user"); set(o.UserID,"user");
+    std::fill_n(o.AccountID,sizeof o.AccountID,0);
+    std::fill_n(o.CurrencyID,sizeof o.CurrencyID,0);
+    auto l=login(); l.settlement={};
+    std::fill_n(l.market.UserID,sizeof l.market.UserID,0);
+    std::fill_n(l.market.BrokerID,sizeof l.market.BrokerID,0);
+    CThostFtdcSpecificInstrumentField ack{};
+    set(ack.InstrumentID,b.contract.view());
+    auto bind=[&](auto& response,const auto& row,const auto& instrument,const auto& receipt) {
+      response.simnow.emplace(b,response.trader,11,41,42,true);
+      auto& evidence=response.simnow.value();
+      assert(evidence.funds_query().BizType==THOST_FTDC_BZTP_Future);
+      assert(evidence.funds(11,3,4,42,&row,nullptr,true));
+      assert(evidence.settlement(11,3,4,41,&s,nullptr,true));
+      return evidence.market(b,11,b.broker,b.user,instrument,receipt);
+    };
+    Protocol p;
+    assert(!p.login(b,l,11) && !p.decode(b,d) && !p.decode(b,f));
+    auto wrong=l;
+    auto other=ack;
+    set(other.InstrumentID,"rb0000");
+    assert(!bind(wrong,f,i,other) && !p.login(b,wrong,11));
+    auto stop=i;
+    stop.IsTrading=0;
+    assert(!bind(wrong,f,stop,ack));
+    auto cash=f;
+    cash.BizType=THOST_FTDC_BZTP_Stock;
+    assert(bind(wrong,cash,i,ack) && !p.login(b,wrong,11));
+    auto changed=b;
+    ++changed.reference.calendar.revision;
+    wrong.simnow.emplace(b,wrong.trader,11,41,42,true);
+    auto& pending=wrong.simnow.value();
+    assert(pending.funds(11,3,4,42,&f,nullptr,true));
+    assert(pending.settlement(11,3,4,41,&s,nullptr,true));
+    assert(!pending.market(changed,11,b.broker,b.user,i,ack));
+    assert(!p.login(b,wrong,11));
+    assert(bind(l,f,i,ack) && p.login(b,l,11));
+    assert(!p.decode(b,d) && p.subscription(b,true) && p.decode(b,d));
+    assert(!p.decode(b,o) && !p.decode(b,f)); // No unbound funding or order fallback.
+    assert(!l.market.UserID[0] && !d.ExchangeID[0] && !l.simnow.value().account()->BizType);
+    Submit sub{{7,902},{0,MemoryRouteKindV1::Submit,
+      {602,101,1,10,902,1,802,7,99,4,501,Side::Buy,100,31},1,0,602,0,0,4},
+      Id("000001"),Offset::Open};
+    assert(p.insert(b,sub) && p.decode(b,o) && p.decode_query(b,o));
+    auto bad=o;
+    ++bad.SessionID;
+    assert(!p.decode_query(b,bad));
+    bad=o;set(bad.OrderRef,"000002");assert(!p.decode(b,bad));
+    bad=o;set(bad.CurrencyID,"CNY");assert(!p.decode(b,bad));
+    bad=o;set(bad.UserID,"other");assert(!p.decode(b,bad));
+    auto bumped=b;++bumped.scope.epoch;
+    assert(!p.decode(bumped,o) && !p.decode(bumped,d));
+    assert(!p.decode(changed,o) && !p.decode(changed,d));
+    auto foreign=d;set(foreign.ExchangeID,"DCE");assert(!p.decode(b,foreign));
+    assert(!p.login(changed,l,11));
+    wrong=l;set(wrong.market.UserID,"other");assert(!p.login(b,wrong,11));
+    assert(!p.decode(b,o) && !p.decode(b,d));
+    wrong=l;wrong.simnow.reset();assert(!p.login(b,wrong,11));
+    wrong=l;assert(!wrong.simnow.value().market(b,11,b.broker,b.user,i,ack));
+    assert(!p.login(b,wrong,11));
+    wrong=l;assert(!p.login(b,wrong,12));
+  }
+  static void simnow_admission() {
+    simnow_bound_fields();
+    struct Sink final:IReportSink {
+      bool apply(const Report&) override { std::abort(); }
+    } sink;
+    const auto b=binding();
+    auto check=[&](const Protocol::Login& l,bool expected,U connection=11) {
+      OfflineGatewayV1<Protocol> gateway(b,sink,2,2,2);
+      assert(gateway.connect(connection));
+      assert(gateway.login(connection,l)==expected);
+      assert(gateway.stage()==(expected ? Stage::Synchronizing : Stage::Frozen));
+    };
+    auto l=login();
+    l.settlement=simnow_confirmation();
+    check(l,false);
+    l=simnow_login(11);
+    check(l,true);
+    check(l,false,12);
+    Protocol p;
+    assert(!p.login(b,l)); // no gateway connection to compare
+    assert(!l.simnow->confirmation()->AccountID[0] && !l.simnow->confirmation()->CurrencyID[0]);
+    const auto& q=l.simnow->funds_query();
+    const auto& sq=l.simnow->settlement_query();
+    assert(offline::read(q.BrokerID)=="9999" && offline::read(q.InvestorID)=="invest" &&
+           !q.AccountID[0] && !q.CurrencyID[0] && !q.BizType &&
+           offline::read(sq.BrokerID)=="9999" && offline::read(sq.InvestorID)=="invest" &&
+           !sq.AccountID[0] && !sq.CurrencyID[0]);
+    assert(p.login(b,l,11));
+    auto other=b;
+    ++other.scope.epoch;
+    assert(!p.login(other,l,11) && !p.subscription(b,true));
+    other=b;
+    ++other.reference.currency.revision;
+    assert(!p.login(other,l,11));
+    auto bad=l;
+    ++bad.trader.SessionID;
+    check(bad,false);
+    bad=l;
+    ++bad.trader.FrontID;
+    check(bad,false);
+    bad=l;
+    bad.settlement=login().settlement;
+    check(bad,false);
+    bad=l;
+    bad.settlement_error.ErrorID=1;
+    check(bad,false);
+
+    auto s=simnow_confirmation();
+    auto f=funds();
+    // A separate empty final callback is allowed only after exactly one row.
+    l=simnow_start(11);
+    assert(l.simnow->funds(11,3,4,42,&f,nullptr,false));
+    assert(l.simnow->settlement(11,3,4,41,&s,nullptr,false));
+    check(l,false);
+    assert(l.simnow->settlement(11,3,4,41,nullptr,nullptr,true));
+    check(l,false);
+    assert(l.simnow->funds(11,3,4,42,nullptr,nullptr,true));
+    check(l,true);
+    assert(!l.simnow->funds(11,3,4,42,nullptr,nullptr,true));
+    check(l,false);
+
+    CThostFtdcRspInfoField error{};
+    error.ErrorID=9;
+    for (auto invalid : {simnow_start(11,41,41),simnow_start(11,0,42),simnow_start(11,41,-1)})
+      assert(!invalid.simnow->settlement(11,3,4,41,&s,nullptr,true));
+    for (bool account : {true,false}) {
+      auto send=[&](Protocol::Login& response,U connection,int front,int session,int request,
+                    bool row,bool last,const CThostFtdcRspInfoField* info=nullptr) {
+        if (account) return response.simnow.value().funds(connection,front,session,request,
+                                                  row ? &f : nullptr,info,last);
+        return response.simnow.value().settlement(connection,front,session,request,
+                                           row ? &s : nullptr,info,last);
+      };
+      const auto id=account ? 42 : 41;
+      auto start=simnow_start(11);
+      if (account) assert(start.simnow->settlement(11,3,4,41,&s,nullptr,true));
+      else assert(start.simnow->funds(11,3,4,42,&f,nullptr,true));
+      check(start,false);
+      auto reject=[&](U connection,int front,int session,int request,bool row,bool last,
+                      const CThostFtdcRspInfoField* info=nullptr) {
+        auto invalid=login();
+        invalid.settlement={};
+        invalid.simnow.emplace(start.simnow.value());
+        assert(!send(invalid,connection,front,session,request,row,last,info));
+        assert(!send(invalid,11,3,4,id,true,true)); // a good retry cannot repair it
+        check(invalid,false);
+      };
+      reject(12,3,4,id,true,true);
+      reject(11,2,4,id,true,true);
+      reject(11,3,7,id,true,true);
+      reject(11,3,4,account ? 41 : 42,true,true);
+      reject(11,3,4,id,false,true);
+      reject(11,3,4,id,false,false);
+      reject(11,3,4,id,true,true,&error);
+      assert(send(start,11,3,4,id,true,false));
+      check(start,false);
+      reject(11,3,4,id,true,true);
+      reject(11,3,4,id,false,true,&error);
+    }
+
+    auto verify_rows=[&](const auto& confirmation,const auto& cash,bool expected=false) {
+      auto response=simnow_start(11);
+      assert(response.simnow.value().settlement(11,3,4,41,&confirmation,nullptr,true));
+      assert(response.simnow.value().funds(11,3,4,42,&cash,nullptr,true));
+      check(response,expected);
+    };
+    verify_rows(login().settlement,f,true);
+    auto r=s;
+    set(r.AccountID,"cash"); verify_rows(r,f);
+    r=s; set(r.CurrencyID,"CNY"); verify_rows(r,f);
+    r=login().settlement; set(r.AccountID,"other"); verify_rows(r,f);
+    r=login().settlement; set(r.CurrencyID,"USD"); verify_rows(r,f);
+    r=s; set(r.BrokerID,"1234"); verify_rows(r,f);
+    r=s; set(r.InvestorID,"other"); verify_rows(r,f);
+    r=s; ++r.ConfirmDate[7]; verify_rows(r,f);
+    r=s; set(r.ConfirmTime,"24:00:00"); verify_rows(r,f);
+    r=s; std::fill_n(r.CurrencyID,sizeof r.CurrencyID,'X'); verify_rows(r,f);
+    auto cash=f;
+    set(cash.AccountID,"other"); verify_rows(s,cash);
+    cash=f; set(cash.BrokerID,"1234"); verify_rows(s,cash);
+    cash=f; set(cash.CurrencyID,"USD"); verify_rows(s,cash);
+    cash=f; ++cash.TradingDay[7]; verify_rows(s,cash);
+    cash=f; cash.BizType=0; verify_rows(s,cash);
+    cash=f; cash.FrozenCash=-1; verify_rows(s,cash);
+  }
   static void check_protocol() {
+    simnow_admission();
     action_errors();
     Protocol p;
     auto b=binding();

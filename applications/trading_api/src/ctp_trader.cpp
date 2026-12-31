@@ -1,6 +1,8 @@
 #include <ThostFtdcTraderApiEx.h>
 #include <ThostFtdcTraderReplay.h>
 #include <optional>
+#include <uat_session.hpp>
+#include <type_traits>
 #include "internal/offline_trader_v1.hpp"
 
 #include <algorithm>
@@ -63,6 +65,8 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
   std::condition_variable changed;
   std::deque<std::function<void()>> jobs;
   std::thread worker;
+  uat::Front* const front;
+  char uatDay[9]{};
   bool replayOnly{};
   bool started{}, stop{}, finished{}, connected{}, partial{}, releaseOnExit{};
   int joining{};
@@ -95,6 +99,28 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     if (!input) return -1;
 
     // No application callback or caller-owned buffer crosses the queue.
+    if (front) {
+      if constexpr (std::is_constructible_v<uat::Request,T>) {
+        return enqueue([this, value=*input, id]() mutable {
+          CThostFtdcOrderField row{};
+          auto error = info(Error::NotLoggedIn);
+          if (logged) {
+            error = {};
+            error.ErrorID = front->dispatch(value,row);
+          }
+          if constexpr (std::is_same_v<T,CThostFtdcQryOrderField>) {
+            spi->OnRspQryOrder(error.ErrorID ? nullptr : &row,&error,id,true);
+          } else if (!error.ErrorID) {
+            if (beginPrivateEvent(spi)) spi->OnRtnOrder(&row);
+          } else if constexpr (std::is_same_v<T,CThostFtdcInputOrderField>) {
+            spi->OnRspOrderInsert(&value,&error,id,true);
+          } else {
+            spi->OnRspOrderAction(&value,&error,id,true);
+          }
+        }, false, true);
+      }
+      return -4;
+    }
     T value = *input;
     if constexpr (requires { value.Password; }) std::memset(value.Password, 0, sizeof value.Password);
     if constexpr (requires { value.AuthCode; }) std::memset(value.AuthCode, 0, sizeof value.AuthCode);
@@ -104,10 +130,10 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     return value ? std::optional<T>(*value) : std::nullopt;
   }
 #include "ctp_replay.inc"
-  int enqueue(std::function<void()> job, bool replayEvent = false) {
+  int enqueue(std::function<void()> job, bool replayEvent = false, bool uatEvent = false) {
     std::lock_guard lock(mutex);
     if (!started || stop || !connected || finished) return -1;
-    if (replayOnly != replayEvent) return -4;
+    if (replayOnly != replayEvent || bool(front) != uatEvent) return -4;
     if (jobs.size() >= 128) return -2;
     jobs.emplace_back(std::move(job));
     changed.notify_all();
@@ -123,7 +149,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
     });
   }
   void run() {
-    if (!replayOnly) engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, maxOrderLots);
+    if (!front && !replayOnly) engine = CreateOfflineTrader(static_cast<TraderSpi&>(*this), {10, 7, 99, 20261229}, maxOrderLots);
     orders.reserve(256);
     trades.reserve(4096);
     {
@@ -143,6 +169,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
       std::lock_guard guard(callbacks);
       if (spi) job();
     }
+    if (front && connected) front->quiesced();
     std::unique_lock lock(mutex);
     finished = true;
     changed.notify_all();
@@ -442,6 +469,7 @@ class Api final : public CThostFtdcTraderApi, public CThostFtdcTraderReplay, pri
 #include "ctp_reference.inc"
 
 public:
+  explicit Api(uat::Front* route = nullptr) : front(route) {}
   void RegisterSpi(CThostFtdcTraderSpi* receiver) override {
     std::lock_guard lock(callbacks);
 #ifdef GTRADER_CTP_SEQUENCE
@@ -453,6 +481,10 @@ public:
     std::lock_guard lock(mutex);
     if (started) return;
     const Text url = address ? address : "";
+    if (front) {
+      connected = url == "sim://uat";
+      return;
+    }
     partial = url == "sim://partial";
     replayOnly = url == "sim://replay";
     connected = partial || replayOnly || url == "sim://offline";
@@ -461,7 +493,7 @@ public:
     if (!out) return;
     std::lock_guard lock(mutex);
     *out = {};
-    if (connected) put(out->FrontAddr, replayOnly ? "sim://replay" : partial ? "sim://partial" : "sim://offline");
+    if (connected) put(out->FrontAddr, front ? "sim://uat" : replayOnly ? "sim://replay" : partial ? "sim://partial" : "sim://offline");
   }
   void RegisterNameServer(char*) override { RegisterFront(nullptr); }
   void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
@@ -480,10 +512,11 @@ public:
       unsupportedResume = !privateStream && mode != THOST_TERT_NONE;
     }
   }
-  const char* GetTradingDay() override { return logged ? day : ""; }
+  const char* GetTradingDay() override { return logged ? (front ? uatDay : day) : ""; }
   void Init() override {
     std::lock_guard lock(mutex);
     if (started) return;
+    if (front && !privateStream) connected = false;
     started = true;
     worker = std::thread([this] { run(); });
   }
@@ -556,3 +589,5 @@ CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*) {
   return new Api;
 }
 const char* CThostFtdcTraderApi::GetApiVersion() { return "GTrader Offline Trader v1"; }
+
+CThostFtdcTraderApi* uat::createTrader(Front& front) { return new Api(&front); }

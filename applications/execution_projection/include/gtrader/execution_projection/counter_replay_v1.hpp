@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/execution_projection/counter_evidence_v1.hpp>
+#include <gtrader/execution_projection/tap_trader_mode_v1.hpp>
 #include <gtrader/runtime/replay_snapshot_v1.hpp>
 #include <map>
 #include <numeric>
@@ -36,6 +37,17 @@ class CounterReplayV1 final {
     Risk::Initial initial{};
     Risk::Buckets longs{},shorts{};
     U buys{},sells{};
+    // Net positions use effective volume since the day boundary, including
+    // today's opening inventory. Outstanding buys and sells are independent.
+    U day_buys{},day_sells{},pending_buys{},pending_sells{};
+    U unfinalized{};
+    Key conversion{};
+    bool release(Key key) {
+      if (!unfinalized) return false;
+      --unfinalized;
+      if (conversion==key) conversion={};
+      return true;
+    }
     bool operator==(const Contract&) const=default;
   };
   struct Stream {
@@ -165,6 +177,9 @@ private:
   bool bind(const Event& e) {
     const auto& s=e.scope;
     const auto& n=e.initial;
+    const bool net=n.close_rule==Rule::NetYesterdayFirst;
+    if (net && (e.vendor!=Vendor::Tap || ((n.long_today || n.long_yesterday) &&
+        (n.short_today || n.short_yesterday)))) return false;
     if (e.origin!=Origin::Owner || e.segment<state_.segment || e.day<state_.day ||
         (e.segment==state_.segment && e.day!=state_.day) || e.day!=s.trading_day ||
         e.day>99991231 || !contracts::TradingDayV1{1,1,std::uint32_t(e.day)}.valid() ||
@@ -174,18 +189,20 @@ private:
         !state_.sources.insert({e.segment,s.producer_id,s.partition_key,s.epoch}).second ||
         !state_.sources.insert({e.segment,e.producer,s.partition_key,e.epoch}).second ||
         (n.close_rule!=Rule::Explicit && n.close_rule!=Rule::TodayFirst &&
-         n.close_rule!=Rule::YesterdayFirst)) return false;
+         n.close_rule!=Rule::YesterdayFirst && !net)) return false;
     if (e.day!=state_.day) {
       for (auto& [key,c]:state_.contracts) {
         rollover(c.longs);
         rollover(c.shorts);
+        c.day_buys=c.day_sells=0;
       }
       state_.day=e.day;
     }
     state_.segment=e.segment;
     auto& w=state_.accounts.try_emplace(s.account_id,Wallet{e.opening,e.margin,e.fee,0,0,e.opening}).first->second;
     auto& c=state_.contracts.try_emplace(instrument(s),Contract{
-        n,{n.long_today,n.long_yesterday},{n.short_today,n.short_yesterday}}).first->second;
+        n,{n.long_today,n.long_yesterday},{n.short_today,n.short_yesterday},
+        0,0,net ? n.long_today : 0,net ? n.short_today : 0}).first->second;
     return w.opening==e.opening && w.margin==e.margin && w.fee==e.fee &&
         c.initial==n && valid(c.longs) && valid(c.shorts) &&
         state_.routes.emplace(Key{e.segment,e.route},Stream{s,e.vendor,e.producer,e.epoch}).second;
@@ -212,10 +229,31 @@ private:
   static Risk::Buckets& buckets(Contract& c,const Order& o) {
     return (o.side==Side::Buy)==(o.offset==Offset::Open) ? c.longs : c.shorts;
   }
-  bool update(const Event& e,Order& o,U filled,U end) {
-    if (filled>end || end>o.lots) return false;
-    auto& c=state_.contracts.at(instrument(e.scope));
-    auto& w=state_.accounts.at(e.scope.account_id);
+  // Reconstruct from the opening balance and all effective executions.
+  // Do not infer a fixed per-order close prefix from a TAP N notification.
+  bool net_update(Contract& c,const Order& o,U filled,U end) const {
+    const bool buy=o.side==Side::Buy;
+    if (!adjust(buy ? c.pending_buys : c.pending_sells,o.protected_end-o.filled,end-filled) ||
+        (o.day==state_.day && !adjust(buy ? c.day_buys : c.day_sells,o.filled,filled)))
+      return false;
+    if (c.day_buys>UINT64_MAX-c.pending_buys || c.day_sells>UINT64_MAX-c.pending_sells)
+      return false;
+    const auto& n=c.initial;
+    const __int128_t net=__int128_t(n.long_today)+n.long_yesterday-n.short_today-
+        n.short_yesterday+c.buys-c.sells;
+    if (net>UINT64_MAX || net< -__int128_t(UINT64_MAX)) return false;
+    const auto project=[](Risk::Buckets& b,U lots,U today,U opposing) {
+      b.today=std::min(lots,today);
+      b.yesterday=lots-b.today;
+      b.frozen_yesterday=std::min(b.yesterday,opposing);
+      b.frozen_today=std::min(b.today,opposing-b.frozen_yesterday);
+      return opposing-b.frozen_yesterday-b.frozen_today;
+    };
+    c.shorts.pending_open=project(c.longs,net>0 ? U(net) : 0,c.day_buys,c.pending_sells);
+    c.longs.pending_open=project(c.shorts,net<0 ? U(-net) : 0,c.day_sells,c.pending_buys);
+    return valid(c.longs) && valid(c.shorts);
+  }
+  bool gross_update(Contract& c,const Order& o,U filled,U end) const {
     auto& b=buckets(c,o);
     auto old=split(o,o.filled),next=split(o,filled);
     if (o.offset==Offset::Open) {
@@ -227,18 +265,78 @@ private:
           !adjust(b.frozen_today,from.today-old.today,to.today-next.today) ||
           !adjust(b.frozen_yesterday,from.prior-old.prior,to.prior-next.prior)) return false;
     }
-    if (!valid(b) || !adjust(w.filled,o.filled,filled) || w.filled>w.admitted ||
+    return valid(b);
+  }
+  bool update(const Event& e,Order& o,U filled,U end) {
+    if (filled>end || end>o.lots) return false;
+    auto& c=state_.contracts.at(instrument(e.scope));
+    auto& w=state_.accounts.at(e.scope.account_id);
+    if (!adjust(w.filled,o.filled,filled) || w.filled>w.admitted ||
         !adjust(o.side==Side::Buy ? c.buys : c.sells,o.filled,filled)) return false;
+    if (o.offset==Offset::Net) {
+      if (!net_update(c,o,filled,end)) return false;
+    } else if (!gross_update(c,o,filled,end)) return false;
     o.highest=std::max(o.highest,filled);
     o.filled=filled;
     o.protected_end=end;
     o.was_full|=o.live_lots && filled==o.live_lots;
     return true;
   }
+  // CJV1 Reserve reuses reference for the trader, state for its mode,
+  // target for its requested effect and native_state for the product mode.
+  // Recheck the conversion against the book before applying this hold.
+  static bool trader_intent(const Event& e,const Contract& c) {
+    if (!e.reference) return !e.state && !e.target && !e.native_state; // legacy
+    if (e.vendor!=Vendor::Tap || e.target>U(Offset::Net)) return false;
+    const bool net=e.native_state=='N';
+    if (net) {
+      if (e.offset!=Offset::Net) return false;
+    } else if ((e.native_state!='C' && e.native_state!='T') ||
+               (e.offset!=Offset::Open && e.offset!=Offset::Close &&
+                !(e.native_state=='T' && e.offset==Offset::CloseToday))) return false;
+
+    const auto& against=e.side==Side::Buy ? c.shorts : c.longs;
+    if (e.native_state=='T' && e.offset==Offset::Close &&
+        (c.initial.close_rule!=Rule::YesterdayFirst || against.available_yesterday()<e.lots))
+      return false;
+    using Mode=TapTraderModeV1::Mode;
+    const Offset intent=Offset(e.target);
+    switch (Mode(e.state)) {
+      case Mode::FollowProduct: return intent==e.offset;
+      case Mode::Net:
+        if (intent!=Offset::Net) return false;
+        break;
+      case Mode::OpenClose:
+        if (intent!=Offset::Open && intent!=Offset::Close && intent!=Offset::CloseToday) return false;
+        break;
+      default: return false;
+    }
+    if (net==(intent==Offset::Net)) return intent==e.offset;
+
+    // Cross-mode conversion must fit one native order on an unambiguous book.
+    const auto held=[](const Risk::Buckets& b) {
+      return b.pending_open || b.frozen_today || b.frozen_yesterday;
+    };
+    if (held(c.longs) || held(c.shorts) || (c.longs.available() && c.shorts.available())) return false;
+    const Offset effect=net ? intent : e.offset;
+    if (!against.available()) return effect==Offset::Open;
+    if (against.available()<e.lots) return false;
+    if (net) return intent==Offset::Close || (intent==Offset::CloseToday && !against.yesterday);
+    if (e.native_state=='T' && !against.yesterday) return e.offset==Offset::CloseToday;
+    return e.offset==Offset::Close && c.initial.close_rule!=Rule::Explicit;
+  }
   bool reserve(const Event& e) {
     if (e.segment!=state_.segment || e.origin!=Origin::Owner || !e.lots || e.lots>INT32_MAX ||
         (e.side!=Side::Buy && e.side!=Side::Sell) || !capabilities(e.vendor).supports(e.offset))
       return false;
+    auto& c=state_.contracts.at(instrument(e.scope));
+    if ((c.initial.close_rule==Rule::NetYesterdayFirst)!=(e.offset==Offset::Net) ||
+        c.conversion[1] || !trader_intent(e,c)) return false;
+    if (e.reference && e.target!=U(e.offset)) {
+      if (c.unfinalized) return false;
+      c.conversion={e.segment,e.order};
+    }
+    if (!adjust(c.unfinalized,0,1)) return false;
     auto& w=state_.accounts.at(e.scope.account_id);
     if (!adjust(w.admitted,0,e.lots) || w.admitted>w.base/w.margin ||
         (w.fee && w.admitted>(w.base-w.admitted*w.margin)/w.fee)) return false;
@@ -252,7 +350,6 @@ private:
     o.lots=e.lots;
     o.today=e.offset==Offset::CloseYesterday ? 0 : e.lots;
     if (e.offset==Offset::Close) {
-      auto& c=state_.contracts.at(instrument(e.scope));
       const auto& b=buckets(c,o);
       if (c.initial.close_rule==Rule::Explicit) return false;
       o.prior_first=c.initial.close_rule==Rule::YesterdayFirst;
@@ -287,6 +384,8 @@ private:
         !state_.corrections.insert({e.segment,e.scope.venue_id,e.scope.venue_session_id,e.correction}).second ||
         !state_.change_events.insert({e.segment,e.route,e.event}).second) return false;
     ++stream.changes;
+    if (o.proof.late_window_closed &&
+        !adjust(state_.contracts.at(instrument(e.scope)).unfinalized,0,1)) return false;
     o.proof.late_window_closed=false;
     o.terminal=false;
     return stream.producer==e.producer && stream.epoch==e.epoch && trade(e,o,it->second);
@@ -477,13 +576,15 @@ private:
     auto it=state_.orders.find({e.segment,e.order});
     if (it==state_.orders.end() || it->second.route!=e.route) return false;
     auto& o=it->second;
-    if (o.withdrawn) return false;
+    if (o.withdrawn || (o.offset==Offset::Net && (e.side!=o.side || e.offset!=Offset::Net)))
+      return false;
     if ((e.side!=Side{} && e.side!=o.side) || (e.offset!=Offset::Unknown && e.offset!=o.offset))
       return false;
     switch (e.action) {
       case Action::Withdraw: {
         if (e.origin!=Origin::Owner || o.reference || o.filled || e.lots!=o.lots ||
             !update(e,o,0,0)) return false;
+        if (!state_.contracts.at(instrument(e.scope)).release({e.segment,e.order})) return false;
         o.withdrawn=true;
         return adjust(state_.accounts.at(e.scope.account_id).admitted,o.lots,0);
       }
@@ -517,6 +618,8 @@ private:
             e.lots!=o.live_lots || e.ticks!=o.live_limit))) return false;
         if (p!=o.proof) {
           if (p.cut<=o.proof.cut || !update(e,o,o.filled,o.filled)) return false;
+          if (!o.proof.late_window_closed &&
+              !state_.contracts.at(instrument(e.scope)).release({e.segment,e.order})) return false;
           o.proof=p;
         }
         if (e.state) o.terminal=true;
@@ -566,6 +669,8 @@ private:
       if (!o.reference || (o.filled!=o.lots &&
           (!o.terminal || !o.proof.cut || o.proof.filled!=o.filled || o.proof.last_event!=o.last_event))) return false;
       const auto& s=state_.routes.at({key[0],o.route}).scope;
+      auto& c=state_.contracts.at(instrument(s));
+      if (c.conversion==key || (!o.proof.late_window_closed && !c.release(key))) return false;
       auto& t=totals[instrument(s)];
       const __int128_t sign=o.side==Side::Buy ? 1 : -1;
       if (!adjust(t.filled,0,o.filled) ||

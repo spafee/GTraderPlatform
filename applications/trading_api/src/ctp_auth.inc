@@ -138,7 +138,26 @@
     });
   }
   // CUSTOM_REQUEST(UserLogin)
-  int ReqUserLogin(CThostFtdcReqUserLoginField* r, int id) override { return submitLogin(r, id); }
+  int ReqUserLogin(CThostFtdcReqUserLoginField* r, int id) override {
+    if (!front) return submitLogin(r, id);
+    if (!r) return -1;
+    CThostFtdcReqUserLoginField identity{};
+    if (readField(r->BrokerID).size() == sizeof r->BrokerID ||
+        readField(r->UserID).size() == sizeof r->UserID) return -1;
+    put(identity.BrokerID, readField(r->BrokerID));
+    put(identity.UserID, readField(r->UserID));
+    return enqueue([this, identity, id] {
+      CThostFtdcRspUserLoginField out{};
+      const bool ok = !logged && front->login(identity.BrokerID,identity.UserID,out)
+                      && readField(out.TradingDay).size() == 8;
+      if (ok) {
+        put(uatDay,readField(out.TradingDay));
+        logged = true;
+      }
+      auto e = info(ok ? Error::Ok : Error::WrongAccount);
+      spi->OnRspUserLogin(ok ? &out : nullptr,&e,id,true);
+    }, false, true);
+  }
   // CUSTOM_REQUEST(UserLoginWithCaptcha)
   int ReqUserLoginWithCaptcha(CThostFtdcReqUserLoginWithCaptchaField* r, int id) override {
     return submitLogin(r, id);

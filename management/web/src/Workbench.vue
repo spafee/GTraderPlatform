@@ -7,11 +7,15 @@ import type { User } from './types'
 import { useSession } from './session'
 import { errorText } from './api'
 import { pages } from './navigation'
+import SettledBatch from './trading/SettledBatch.vue'
+import ArchiveEvents from './trading/ArchiveEvents.vue'
+import UatOrders from './trading/UatOrders.vue'
 import PasswordForm from './access/PasswordForm.vue'
 import RunRecords from './RunRecords.vue'
 import TelemetryPanel from './monitor/TelemetryPanel.vue'
 import Brand from './Brand.vue'
-defineProps<{ user: User }>()
+const props = defineProps<{ user: User }>()
+const archiveHost = shallowRef(props.user.archiveHosts?.[0] ?? '')
 const route = useRoute()
 const router = useRouter()
 const session = useSession()
@@ -34,6 +38,9 @@ watch(nav, (opened) => {
 const term = shallowRef('')
 const search = shallowRef<HTMLInputElement>()
 const runtime = computed(() => session.user?.dataProfile === 'runtime')
+const archiveHosts = computed(() =>
+  runtime.value && session.admin && !props.user.runAccount ? props.user.archiveHosts : undefined,
+)
 const runPages = ['home', 'accounts', 'funds', 'trading']
 const current = computed(() => pages.find((p) => p.id === route.name))
 // A single-account login has no management ledger or directory privileges.
@@ -193,8 +200,27 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         </p>
         <div v-if="allowed" class="page-heading">
           <h1>{{ current?.title }}</h1>
-          <div id="page-tools"></div>
+          <div id="page-tools">
+            <ArchiveEvents
+              v-if="current?.id === 'trading' && archiveHosts?.length"
+              v-model:host="archiveHost"
+              :hosts="archiveHosts"
+            />
+            <UatOrders v-if="current?.id === 'trading' && session.admin && user.uatOrders" />
+          </div>
         </div>
+        <SettledBatch
+          v-if="
+            allowed &&
+            current &&
+            user.autoSettlement &&
+            archiveHosts?.length &&
+            ['accounts', 'funds', 'trading', 'settlement'].includes(current.id)
+          "
+          v-model:host="archiveHost"
+          :hosts="archiveHosts"
+          :page="current.id"
+        />
         <RunRecords
           v-if="
             allowed &&

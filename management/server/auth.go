@@ -10,6 +10,9 @@ import (
 	"slices"
 	"time"
 
+	"gtrader/manager/internal/archivefeed"
+	"gtrader/manager/internal/uatorders"
+
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -37,6 +40,9 @@ var viewerPermissions = []string{
 }
 
 type principal struct {
+	AutoSettlement     bool     `json:"autoSettlement,omitempty"`
+	ArchiveHosts       []string `json:"archiveHosts,omitempty"`
+	UATOrders          bool     `json:"uatOrders,omitempty"`
 	RunAccount         bool     `json:"runAccount,omitempty"`
 	BusinessDay        string   `json:"businessDay,omitempty"`
 	DataProfile        string   `json:"dataProfile,omitempty"`
@@ -81,6 +87,9 @@ type grantVersion struct {
 	userVersion, groupVersion, roleVersion int64
 }
 type sessions struct {
+	batchRoot string
+	feeds     map[string]*archivefeed.Source
+	uat       *uatorders.Batch
 	db        *pgxpool.Pool
 	dummyHash []byte
 }
@@ -95,7 +104,19 @@ func sessionDigest(token string) []byte {
 }
 
 func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
-	a := &sessions{db: db}
+	batch, err := configuredUAT()
+	if err != nil {
+		return nil, err
+	}
+	feeds, err := configuredFeeds()
+	if err != nil {
+		return nil, err
+	}
+	root, err := configuredBatchRoot(feeds)
+	if err != nil {
+		return nil, err
+	}
+	a := &sessions{db: db, uat: batch, feeds: feeds, batchRoot: root}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for name, password := range map[string]string{"admin": admin, "viewer": viewer} {
@@ -152,6 +173,11 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 		p.Permissions = viewerPermissions
 		if name == "admin" {
 			p.Permissions = accessPermissions
+			if !p.MustChangePassword && mode == "runtime" {
+				p.ArchiveHosts = a.feedNames()
+				p.AutoSettlement = a.batchRoot != ""
+			}
+			p.UATOrders = a.uat != nil && !p.MustChangePassword
 		}
 	case account != "":
 		// An account number can be reused by unrelated observation runs.

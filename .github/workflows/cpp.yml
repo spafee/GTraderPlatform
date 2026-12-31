@@ -330,23 +330,43 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev
+          sudo apt-get install -y libcurl4-openssl-dev qt6-base-dev
       - name: Prepare versioned offline counter data types
         run: |
           sdk=$(python3 -B tools/fetch_counter_headers.py "$RUNNER_TEMP")
           echo "COUNTER_SDK=$sdk" >> "$GITHUB_ENV"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+            -DGTRADER_TAP_TERMINAL=ON -DGTRADER_CTP_INCLUDE="$sdk/ctp" -DGTRADER_TAP_INCLUDE="$sdk/tap"
+      - name: Verify the offline trader terminal and persisted preferences
+        run: |
+          cmake --build build --parallel 2 --target gtrader_tap_terminal gtrader_tap_terminal_test gtrader_tap_trader_preferences_test gtrader_tap_offline_desk_test
+          ctest --test-dir build -V --no-tests=error -R '^tap_(terminal|terminal_protocol|trader_preferences|offline_desk)$'
       - name: Build the five protocols and offline counter audits
         run: |
           cmake --build build --parallel 2 --target \
             gtrader_counter_clock_v1_test gtrader_counter_routes_load_v1 gtrader_counter_position_risk_v1_test gtrader_counter_contention_v1_test gtrader_five_counters_v1_test \
             gtrader_counter_shared_close_v1_test gtrader_counter_rotation_v1_test \
-            gtrader_CTP_offline_test gtrader_TAP_offline_test \
+            gtrader_CTP_offline_test gtrader_TAP_offline_test uat_orders gtrader_uat_qt gtrader_uat_qt_test \
             gtrader_counter_account_cut_v1_test gtrader_counter_amend_v1_test \
             gtrader_fix_amend_v1_test gtrader_fix_amend_route_v1_test gtrader_native_amend_v1_test \
             gtrader_counter_cut_v1_test gtrader_counter_replay_v1_test \
             gtrader_counter_guard_v1_test gtrader_counter_journal_v1_test
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: management/server/go.mod
+          cache: false
+      - name: Match two offline client orders with sealed platform and counter records
+        env:
+          GOPROXY: "off"
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^(uat_orders|uat_qt)$' --output-on-failure --no-tests=error
+          batch="job-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          build/uat_orders "$RUNNER_TEMP/$batch" "$batch"
+          cd management/server
+          go test -count=1 ./cmd/uat-orders
+          go run ./cmd/uat-orders "$RUNNER_TEMP/$batch" "$batch" > "$RUNNER_TEMP/uat.html"
       - name: Verify counter protocols, ownership, close risk and replay
         id: counters
         run: |

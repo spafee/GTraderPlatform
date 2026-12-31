@@ -76,11 +76,33 @@ public:
   }
 };
 
+// The offline owner pins an independent, contract-level authority at login.
+// A bare exchange/commodity notification cannot supply this evidence.
+struct TapQuoteAuthorityV1 {
+  Id source;
+  U max_age_ns{};
+};
+
+struct TapQuoteStateV1 {
+  Id authority;
+  Scope scope{};
+  contracts::TradingDayV1 day{};
+  Id exchange,product,contract,quote_timestamp;
+  Clock quote_clock{};
+  U observed_ns{},valid_until_ns{};
+  char state{};
+  U now_ns{};
+};
+
 // Offshore TAP uses separate trade and quote SDKs. Login identifies the
 // user and trade date, not the investment account or the right to send.
 struct TapProtocol {
   static constexpr Vendor vendor=Vendor::Tap;
-  using Depth=::TapAPIQuoteWhole;
+  struct Depth: ::TapAPIQuoteWhole {
+    std::optional<TapQuoteStateV1> state_evidence;
+    Depth(): ::TapAPIQuoteWhole{} {}
+    Depth(const ::TapAPIQuoteWhole& native): ::TapAPIQuoteWhole(native) {}
+  };
   using NativeOrder=ITapTrade::TapAPIOrderInfo;
   struct NativeAmend {
     U id{}; // Owner-resolved from this connection's unique AmendOrder sessionID.
@@ -97,6 +119,18 @@ struct TapProtocol {
     // A contract type alone does not establish trading availability.
     std::optional<bool> tradable;
   };
+  // Optional cold-path transcript for a preconfigured offshore simulator.
+  // The driver supplies the expected market identity before dispatch, correlates
+  // one calendar response and selects one unambiguous trade-side instrument.
+  struct Simulator {
+    Binding binding;
+    U connection{};
+    Id market_user;
+    ITapTrade::TAPIUINT32 calendar_request{},calendar_reply{};
+    std::optional<int> calendar_error;
+    ITapTrade::TapAPITradingCalendarQryRsp calendar{};
+    NativeInstrument instrument{};
+  };
   struct Login {
     ITapTrade::TapAPITradeLoginRspInfo trader{};
     ::TapAPIQuotLoginRspInfo market{};
@@ -104,6 +138,8 @@ struct TapProtocol {
     int trade_error{},market_error{},account_error{};
     std::optional<int> trade_ready; // OnAPIReady(errorCode)
     bool market_ready{};            // OnAPIReady()
+    TapQuoteAuthorityV1 quote_authority{};
+    std::optional<Simulator> simulator;
   };
   ::TapAPIContract subscription_request{};
   bool subscribed{};
@@ -117,6 +153,45 @@ struct TapProtocol {
 
 private:
   bool ready_{};
+  struct QuoteSession {
+    TapQuoteAuthorityV1 authority;
+    U connection{};
+    Scope scope{};
+    contracts::TradingDayV1 day{};
+    Id exchange,product,contract;
+  } quote_session_;
+  std::optional<Binding> simulator_;
+  static bool same_binding(const Binding& a,const Binding& b) {
+    return a.vendor==b.vendor && a.scope==b.scope && a.reference==b.reference &&
+        a.user==b.user && a.broker==b.broker && a.investor==b.investor &&
+        a.cash_account==b.cash_account && a.currency_group==b.currency_group &&
+        a.exchange==b.exchange && a.product==b.product && a.contract==b.contract;
+  }
+  static bool blank(const auto& field) {
+    return std::all_of(std::begin(field),std::end(field),[](char v){return v==0;});
+  }
+  bool continuous(const Binding& b,const Depth& r,Clock c) const {
+    // Only a NUL byte is missing. Never override a halt, an unknown code
+    // or conflicting status from another source, even on a healthy book.
+    if (r.TradingState && r.TradingState!='3') return false;
+    // A stand-alone native state cannot supply the missing market day.
+    if (!r.state_evidence) return !simulator_ && r.TradingState=='3';
+    if (simulator_ && !same_binding(*simulator_,b)) return false;
+    const auto& e=*r.state_evidence;
+    const auto& s=quote_session_;
+    const auto& q=e.quote_clock;
+    return subscribed && b.vendor==vendor && s.authority.source && s.authority.max_age_ns &&
+        e.authority==s.authority.source && e.state=='3' &&
+        e.scope==s.scope && e.scope==b.scope && e.day==s.day && e.day==b.day() &&
+        e.exchange==s.exchange && e.product==s.product && e.contract==s.contract &&
+        e.exchange==b.exchange && e.product==b.product && e.contract==b.contract &&
+        e.quote_timestamp.view()==offline::read(r.DateTimeStamp) &&
+        c.connection && c.connection==s.connection && c.connection==q.connection &&
+        c.sequence && c.sequence==q.sequence && c.exchange_ns==q.exchange_ns &&
+        c.receive_ns==q.receive_ns && e.observed_ns && e.observed_ns<=c.exchange_ns &&
+        c.exchange_ns<=c.receive_ns && c.receive_ns<=e.now_ns && e.now_ns<e.valid_until_ns &&
+        e.now_ns-e.observed_ns<=s.authority.max_age_ns;
+  }
   std::array<bool,5> queried_{};
   static U calendar_date(Text date) {
     if (date.size()!=10 || date[4]!='-' || date[7]!='-') return 0;
@@ -128,9 +203,26 @@ private:
     }
     return n;
   }
-  static bool timestamp(const Binding& b,Text value) {
-    if (value.size()!=23 || value[10]!=' ' || value[13]!=':' ||
-        value[16]!=':' || value[19]!='.') return false;
+  static bool market_login(const Binding& b,const Login& l,U connection) {
+    using offline::read;
+    const auto day=b.scope.trading_day;
+    if (!l.simulator)
+      return read(l.market.UserNo)==b.user.view() && calendar_date(read(l.market.TradeDate))==day;
+    const auto& s=*l.simulator;
+    const auto previous=read(s.calendar.LastSettlementDate);
+    const auto settled=read(l.trader.LastSettleTime);
+    return connection && s.connection==connection && same_binding(s.binding,b) &&
+        l.quote_authority.source && l.quote_authority.max_age_ns &&
+        s.market_user && read(l.market.UserNo)==s.market_user.view() &&
+        (blank(l.market.TradeDate) || calendar_date(read(l.market.TradeDate))==day) &&
+        s.calendar_request && s.calendar_request==s.calendar_reply && s.calendar_error==0 &&
+        calendar_date(read(s.calendar.CurrTradeDate))==day &&
+        calendar_date(previous)<day && settled.substr(0,10)==previous &&
+        timestamp(b,settled,false);
+  }
+  static bool timestamp(const Binding& b,Text value,bool millis=true) {
+    if (value.size()!=(millis ? 23U : 19U) || value[10]!=' ' || value[13]!=':' ||
+        value[16]!=':' || (millis && value[19]!='.')) return false;
     auto date=b.day();
     date.yyyymmdd=static_cast<std::uint32_t>(calendar_date(value.substr(0,10)));
     if (!date.valid()) return false;
@@ -142,6 +234,7 @@ private:
   }
   static char encode(Offset offset) {
     switch (offset) {
+      case Offset::Net: return ITapTrade::TAPI_PositionEffect_NONE;
       case Offset::Open: return ITapTrade::TAPI_PositionEffect_OPEN;
       case Offset::Close: return ITapTrade::TAPI_PositionEffect_COVER;
       case Offset::CloseToday: return ITapTrade::TAPI_PositionEffect_COVER_TODAY;
@@ -150,6 +243,7 @@ private:
   }
   static Offset offset(char code) {
     switch (code) {
+      case ITapTrade::TAPI_PositionEffect_NONE: return Offset::Net;
       case ITapTrade::TAPI_PositionEffect_OPEN: return Offset::Open;
       case ITapTrade::TAPI_PositionEffect_COVER: return Offset::Close;
       case ITapTrade::TAPI_PositionEffect_COVER_TODAY: return Offset::CloseToday;
@@ -205,19 +299,28 @@ private:
   }
 
 public:
-  // The protocol can encode COVER_TODAY, but only a contract explicitly
-  // separating today's position may use it. Never silently fall back to COVER.
+  // The trade commodity, not the account or the quote SDK, selects the
+  // native effect alphabet. A non-designated order remains Net on every row.
+  static bool accepts(char mode,Offset offset) {
+    switch (mode) {
+      case ITapTrade::TAPI_CLOSE_MODE_NONE: return offset==Offset::Net;
+      case ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY:
+        if (offset==Offset::CloseToday) return true;
+        [[fallthrough]];
+      case ITapTrade::TAPI_CLOSE_MODE_OPENCOVER:
+        return offset==Offset::Open || offset==Offset::Close;
+      default: return false;
+    }
+  }
   static bool supports(const Instrument& instrument,Offset offset) {
-    const auto mode=instrument.native_close_mode;
-    if (!instrument.tradable || (mode!=ITapTrade::TAPI_CLOSE_MODE_OPENCOVER &&
-        mode!=ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY)) return false;
-    return offset==Offset::Open || offset==Offset::Close ||
-        (offset==Offset::CloseToday && mode==ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY);
+    return instrument.tradable && accepts(instrument.native_close_mode,offset);
   }
 
-  bool login(const Binding& b,const Login& l) {
+  bool login(const Binding& b,const Login& l,U connection=0) {
     using offline::read;
     subscribed=false;
+    simulator_.reset();
+    quote_session_={l.quote_authority,connection,b.scope,b.day(),b.exchange,b.product,b.contract};
     queried_={};
     input={};
     amendment={};
@@ -226,17 +329,21 @@ public:
     outgoing_action={};
     ready_=b.vendor==vendor && b.valid() && !l.trade_error && !l.market_error &&
         !l.account_error && l.trade_ready==0 && l.market_ready &&
-        read(l.trader.UserNo)==b.user.view() && read(l.market.UserNo)==b.user.view() &&
+        read(l.trader.UserNo)==b.user.view() && market_login(b,l,connection) &&
         calendar_date(read(l.trader.TradeDate))==b.scope.trading_day &&
-        calendar_date(read(l.market.TradeDate))==b.scope.trading_day &&
         read(l.account.AccountNo)==b.investor.view() && b.cash_account==b.investor &&
         l.account.AccountState==ITapTrade::TAPI_ACCOUNT_STATE_NORMAL &&
         l.account.AccountTradeRight==ITapTrade::TAPI_ACCOUNT_TRADING_RIGHT_NORMAL;
+    if (ready_ && l.simulator) {
+      const auto validated=decode(b,l.simulator->instrument);
+      ready_=validated && validated->tradable;
+      if (ready_) simulator_=b;
+    }
     return ready_;
   }
   bool subscription(const Binding& b,bool enable) {
     auto& r=subscription_request;
-    if (!ready_ || !address(b,r.Commodity) || !offline::put(r.ContractNo1,b.contract.view()))
+    if (!ready_ || (simulator_ && !same_binding(*simulator_,b)) || !address(b,r.Commodity) || !offline::put(r.ContractNo1,b.contract.view()))
       return false;
     r.CallOrPutFlag1=r.CallOrPutFlag2=::TAPI_CALLPUT_FLAG_NONE;
     subscribed=enable;
@@ -361,10 +468,15 @@ public:
     }
     return req->failure(connection,error);
   }
-  std::optional<Book> decode(const Binding& b,const Depth& r) const {
+  // The receive-time proof alone cannot authorize a delayed evaluation.
+  static bool quote_time_valid(const Depth& r,U now) {
+    return !r.state_evidence || r.state_evidence->now_ns==now;
+  }
+  std::optional<Book> decode(const Binding& b,const Depth& r,Clock c={}) const {
     // DateTimeStamp is wall time, not a trading-day key for overnight sessions.
     if (!ready_ || !product(b,r.Contract.Commodity) || !single(b,r.Contract) ||
-        offline::read(r.CurrencyNo)!=b.reference.currency.code || r.TradingState!='3' ||
+        (offline::read(r.CurrencyNo)!=b.reference.currency.code &&
+         !(simulator_ && blank(r.CurrencyNo))) || !continuous(b,r,c) ||
         !timestamp(b,offline::read(r.DateTimeStamp)) || !r.QBidQty[0] || !r.QAskQty[0] ||
         !ticks(b,r.QBidPrice[0]) || !ticks(b,r.QAskPrice[0]) ||
         r.QBidPrice[0]>=r.QAskPrice[0]) return {};
@@ -380,7 +492,8 @@ public:
         offline::read(p.TradeCurrency)!=b.reference.currency.code ||
         p.CommodityTickSize!=decimal(i.price_tick) || p.ContractSize!=decimal(i.contract_multiplier) ||
         (c.ContractSize!=0 && c.ContractSize!=decimal(i.contract_multiplier)) ||
-        (p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_OPENCOVER &&
+        (p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_NONE &&
+         p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_OPENCOVER &&
          p.OpenCloseMode!=ITapTrade::TAPI_CLOSE_MODE_CLOSETODAY)) return {};
     return Instrument{i.price_tick,i.contract_multiplier,*r.tradable,p.OpenCloseMode};
   }

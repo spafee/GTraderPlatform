@@ -16,6 +16,54 @@
     }
   ],
   "paths": {
+    "/monitor/settled-batch": {
+      "get": {
+        "operationId": "getSettledBatch",
+        "summary": "管理员只读查看当前来源批次，只有核验通过才返回资金、持仓和结算",
+        "parameters": [{ "in": "query", "name": "host", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "host、run、updated、state（pending、frozen 或 verified），仅 verified 含 settlement。金额为最小货币单位十进制字符串。" },
+          "400": { "description": "未知来源或参数" },
+          "401": { "description": "需要登录" },
+          "403": { "description": "需要管理员" },
+          "404": { "description": "未配置" },
+          "409": { "description": "批次不可用" }
+        }
+      }
+    },
+    "/monitor/archive-events": {
+      "get": {
+        "operationId": "getArchiveEvents",
+        "summary": "管理员只读查询服务端绑定的主副归档共同逐笔前缀，不作为结算凭据",
+        "parameters": [
+          { "in": "query", "name": "host", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "run", "schema": { "type": "string" }, "description": "自动绑定时翻页必须传当前 page.run" },
+          { "in": "query", "name": "before", "schema": { "type": "integer", "minimum": 0 }, "description": "含此序号向前读取，0 为最新，下一页使用 page.next" }
+        ],
+        "responses": {
+          "200": { "description": "host 与 page，含批次、观测更新时间、累计委托和成交、倒序逐笔及 next。序号含非交易帧。" },
+          "400": { "description": "未知来源或参数" },
+          "401": { "description": "需要登录" },
+          "403": { "description": "需要管理员" },
+          "404": { "description": "未配置" },
+          "409": { "description": "观测中断、序号越界或校验失败" }
+        }
+      }
+    },
+    "/uat/orders": {
+      "get": {
+        "operationId": "getUatOrders",
+        "summary": "仅管理员按服务端指定批次核对三方未签名报撤文件，独立于管理账簿",
+        "responses": {
+          "200": { "description": "run、source（offline 双柜台或 simulator 指定单柜台）、checkedAt、signed=false、readOnly=true。orders 按 CTP/TAP 分组，逐来源返回 working 与 canceled，保留原始字符串及行号。" },
+          "400": { "description": "不接受查询参数或请求体" },
+          "401": { "description": "需要登录" },
+          "403": { "description": "需要管理员权限" },
+          "404": { "description": "未启用核对" },
+          "409": { "description": "记录不完整、无效或不一致，不返回部分结果" }
+        }
+      }
+    },
     "/monitor/evidence": {
       "get": {
         "operationId": "getOfflineEvidence",
@@ -7479,6 +7527,7 @@
               "type": "string"
             }
           },
+          "uatOrders": { "type": "boolean", "description": "仅在启用指定批次且管理员可查询时返回" },
           "runAccount": { "type": "boolean" },
           "businessDay": { "type": "string", "format": "date" },
           "dataProfile": {
