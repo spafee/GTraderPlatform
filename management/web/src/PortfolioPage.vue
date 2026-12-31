@@ -148,10 +148,10 @@ const title = computed(() =>
       <el-button
         v-if="accounts && admin"
         :disabled="!writableGroups.length"
-        :title="!writableGroups.length ? '请先在账户档案中创建账户组' : undefined"
+        :title="!writableGroups.length ? '请先在内部交易账户中创建账户组' : undefined"
         type="primary"
         @click="edit = null"
-        ><Plus :size="16" />{{ runtime ? '新增管理账户' : '新增账户' }}</el-button
+        ><Plus :size="16" />{{ runtime ? '新增内部账户' : '新增账户' }}</el-button
       >
     </template>
   </Teleport>
@@ -160,12 +160,12 @@ const title = computed(() =>
       <RouterLink v-if="accounts && admin && !writableGroups.length" class="link" to="/directory"
         >开户前请先配置币种和账户组</RouterLink
       >
-      <el-select :model-value="source" aria-label="账户来源" style="width: 155px" @change="changeSource">
-        <el-option value="run" label="运行账户" />
-        <el-option value="management" label="管理档案" />
+      <el-select :model-value="source" aria-label="查看数据" style="width: 155px" @change="changeSource">
+        <el-option value="run" label="已核账交易明细" />
+        <el-option value="management" label="内部账户资金" />
       </el-select>
       <span v-if="runtime" class="muted">各户最新交易段 · 金额为原始最小单位 · 只读</span>
-      <span v-else class="muted">独立管理账簿 · 人民币元</span>
+      <span v-else class="muted">内部账户资金 · 人民币元</span>
     </div>
     <div v-if="!home" class="toolbar filters">
       <form v-if="!stats || runtime" @submit.prevent="search" role="search" class="searchbox">

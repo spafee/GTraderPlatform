@@ -108,7 +108,7 @@ async function download() {
       <form class="toolbar filters" @submit.prevent="apply(draft)">
         <AccountPicker
           v-model="draft.account"
-          :label="session.user?.dataProfile === 'runtime' ? '全部管理账户' : '全部交易账户'"
+          :label="session.user?.dataProfile === 'runtime' ? '全部内部账户' : '全部交易账户'"
         />
         <select v-model="draft.group" aria-label="流水账户组">
           <option value="">全部账户组</option>

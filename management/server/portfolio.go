@@ -115,6 +115,16 @@ func registerStream(ctx context.Context, tx pgx.Tx, b portfolioBinding, user, re
 	if err != nil {
 		return "", err
 	}
+	route, err := resolveMarket(ctx, tx, b.Account, b.Market)
+	if err != nil {
+		return "", err
+	}
+	if route.Managed && route.CloseOnly {
+		return "", dailyError("本户或上级主账户只允许平仓")
+	}
+	if route.Managed && route.Denial != "" {
+		return "", dailyError(route.Denial)
+	}
 	units, err := minorValue(b.Allocation, digits)
 	if err != nil || units <= 0 || rateNumber(b.Allocation).Cmp(rateNumber(available)) > 0 {
 		return "", dailyError("可用资金不足或分配金额不符合币种精度")
@@ -181,6 +191,21 @@ func pinStream(ctx context.Context, tx pgx.Tx, key string, b dailyBinding) error
 	venue, err := physicalMarket(ctx, tx, key)
 	if err != nil {
 		return err
+	}
+	// Recheck route restrictions only at first admission. An existing
+	// continuous owner keeps its original recovery and settlement path.
+	var existing bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_daily_owners WHERE market=$1)", key).Scan(&existing); err != nil {
+		return err
+	}
+	if !existing {
+		route, err := resolveMarket(ctx, tx, b.Account, venue)
+		if err != nil {
+			return err
+		}
+		if route.Managed && (route.CloseOnly || route.Denial != "") {
+			return dailyError("新开账簿必须具备可开仓的主账户路由")
+		}
 	}
 	// Portfolio admission was serialized at registration, before this cut.
 	// An existing binding is immutable and can be used concurrently by its

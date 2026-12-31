@@ -39,7 +39,15 @@ export function useDirectoryChange(action: DirectoryAction, directory: Directory
   const template = reactive<Template>(
     priorTemplate
       ? { ...priorTemplate }
-      : { name: '', type: '模拟', level: '交易账户', status: '已冻结', version: 0, ...defaultDraft },
+      : {
+          name: '',
+          type: '模拟',
+          level: '主账户',
+          purpose: '交易账户',
+          status: '已冻结',
+          version: 0,
+          ...defaultDraft,
+        },
   )
   const batch = reactive({
     template: action.kind === 'batch' ? (action.template?.name ?? '') : '',
@@ -88,7 +96,7 @@ export function useDirectoryChange(action: DirectoryAction, directory: Directory
     }
     if (account) {
       if (account.status === '已销户') throw new Error('已销户账户不可修改')
-      add('交易账户', account.name + ' · ' + account.id + ' · v' + account.version)
+      add('账户', account.name + ' · ' + account.id + ' · v' + account.version)
     }
     switch (action.kind) {
       case 'group': {
@@ -110,7 +118,8 @@ export function useDirectoryChange(action: DirectoryAction, directory: Directory
         if (!template.name) throw new Error('请填写模板名称')
         if (/^0(\.0+)?$/.test(template.marginRate)) throw new Error('保证金率必须大于零')
         add('模板', template.name)
-        add('层级', template.level, priorTemplate?.level)
+        add('主子关系', template.level, priorTemplate?.level)
+        if (template.purpose !== '交易账户') add('旧用途', template.purpose, priorTemplate?.purpose)
         add('类型', template.type, priorTemplate?.type)
         add('状态', statusLabel(template.status), priorTemplate && statusLabel(priorTemplate.status))
         draftRates(template, priorTemplate)
@@ -131,7 +140,9 @@ export function useDirectoryChange(action: DirectoryAction, directory: Directory
         add('模板', t.name + ' · v' + t.version)
         add('账户组', batch.group)
         if (parent) add('上级主账户', parent)
-        add('开户设置', [t.level, t.type, statusLabel(t.status)].join(' · '))
+        add('主子关系', t.level)
+        if (t.purpose !== '交易账户') add('旧用途', t.purpose)
+        add('开户设置', [t.type, statusLabel(t.status)].join(' · '))
         draftRates(t)
         return {
           path: '/api/accounts/batch',

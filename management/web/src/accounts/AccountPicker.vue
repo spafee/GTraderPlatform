@@ -4,7 +4,8 @@ import { useRead } from '../useRead'
 import type { Account, Portfolio } from '../types'
 const props = defineProps<{
   id: string
-  level?: '资金账户' | '主账户'
+  level?: '主账户'
+  purpose?: '资金账户'
   group?: string
   exclude?: string
   multiple?: boolean
@@ -17,6 +18,7 @@ const path = computed(() => {
   const term = query.value.trim()
   const params = new URLSearchParams({ days: '0', size: '20' })
   if (props.level) params.set('level', props.level)
+  if (props.purpose) params.set('purpose', props.purpose)
   if (props.group) params.set('group', props.group)
   if (term) params.set(/^\d{6,18}$/.test(term) ? 'id' : 'q', term)
   return '/api/accounts?' + params

@@ -72,7 +72,7 @@ func TestAccountDirectoryAndTemplateSnapshot(t *testing.T) {
 	s.call("PUT", "account-templates", strings.NewReplacer(`"version":0`, `"version":1`, `"18"`, `"22"`).Replace(template), 200)
 	s.call("POST", "accounts/batch", batch, 409)
 	rows := s.list("group=试验小组&level=交易账户&type=测试&status=只读")
-	if rows.Total != 2 || rows.Items[0].Template != "模拟模板" || rows.Items[0].TemplateVersion != 1 || rows.Items[0].MarginRate != "18.000000" {
+	if rows.Total != 2 || rows.Items[0].Purpose != "交易账户" || rows.Items[0].Level != "独立账户" || rows.Items[0].Template != "模拟模板" || rows.Items[0].TemplateVersion != 1 || rows.Items[0].MarginRate != "18.000000" {
 		t.Fatal("template snapshot or filters incorrect")
 	}
 	if s.list("group=试验小组&level=资金账户").Total != 0 {
@@ -270,5 +270,69 @@ func TestAccountConcurrentBindingAndClosure(t *testing.T) {
 	fund, client := profileFor(&s, "917771"), profileFor(&s, "917772")
 	if (fund.Account.Status == "已销户") != (len(client.Bindings.Funds) == 0) {
 		t.Fatal("invalid combination of binding and closure")
+	}
+}
+
+func TestAccountRelationshipAndPurpose(t *testing.T) {
+	s := adminAccounts(t)
+	const body = `{"id":"918101","name":"组合账户","group":"自营交易","status":"正常","level":"主账户","purpose":"资金账户","type":"测试","marginRate":"16","openRate":"0","closeRate":"0","todayRate":"0","reason":"组合建档"}`
+	s.call("POST", "accounts", strings.Replace(body, "资金账户", "主账户", 1), 400)
+	s.call("POST", "accounts", body, 200)
+	child := strings.NewReplacer("918101", "918102", `"主账户"`, `"子账户","parent":"918101"`, "资金账户", "交易账户").Replace(body)
+	s.call("POST", "accounts", child, 200)
+	const tpl = `{"name":"子户模板","level":"子账户","purpose":"资金账户","type":"测试","status":"只读","version":0,"marginRate":"15","openRate":"0","closeRate":"0","todayRate":"0","reason":"组合模板"}`
+	s.call("POST", "account-templates", tpl, 200)
+	s.call("PUT", "account-templates", strings.NewReplacer(`"version":0`, `"version":1`, `"purpose":"资金账户",`, "").Replace(tpl), 200)
+	s.call("POST", "accounts/batch", `{"template":"子户模板","templateVersion":2,"items":[{"id":"918103","name":"组合子户","group":"自营交易","parent":"918101"}],"reason":"按模板开立子户"}`, 200)
+	if a := profileFor(&s, "918103").Account; a.Level != "子账户" || a.Purpose != "资金账户" || a.Parent != "918101" {
+		t.Fatal("template lost classification")
+	}
+	s.call("GET", "accounts?purpose=主账户", "", 400)
+	if s.list("id=918102&level=子账户&purpose=交易账户").Total != 1 || s.list("id=918102&purpose=资金账户").Total != 0 {
+		t.Fatal("relationship and purpose filters must intersect")
+	}
+	s.call("PUT", "accounts/918102/bindings", `{"version":1,"traders":[],"counters":[],"funds":["918101"],"reason":"绑定主户"}`, 200)
+	edit := strings.Replace(body, `"reason"`, `"version":1,"reason"`, 1)
+	s.call("PUT", "accounts/918101", strings.Replace(edit, "资金账户", "交易账户", 1), 400)
+	s.call("PUT", "accounts/918102/bindings", `{"version":2,"traders":[],"counters":[],"funds":[],"reason":"解除绑定"}`, 200)
+	s.call("PUT", "accounts/918101", strings.Replace(edit, "资金账户", "交易账户", 1), 200)
+	if profileFor(&s, "918102").Account.Parent != "918101" || s.list("id=918101&level=主账户&purpose=交易账户").Total != 1 {
+		t.Fatal("changing purpose lost family relationship")
+	}
+}
+
+func TestAccountClassificationUpgrade(t *testing.T) {
+	db := testDB(t)
+	ctx := t.Context()
+	// Recreate the v6 classification columns inside this test's disposable schema.
+	_, err := db.Exec(ctx, `
+ ALTER TABLE manager_accounts DROP COLUMN purpose, DROP CONSTRAINT manager_accounts_level_check;
+ UPDATE manager_accounts SET level='交易账户';
+ UPDATE manager_accounts SET level='主账户' WHERE id='8001001';
+ UPDATE manager_accounts SET level='子账户',parent_id='8001001' WHERE id='8001005';
+ UPDATE manager_accounts SET level='资金账户' WHERE id='8001010';
+ ALTER TABLE manager_accounts ADD CHECK(level IN ('主账户','子账户','交易账户','资金账户')), ALTER COLUMN level SET DEFAULT '交易账户';
+ ALTER TABLE manager_account_templates DROP COLUMN purpose, DROP CONSTRAINT manager_account_templates_level_check,
+ ADD CHECK(level IN ('主账户','子账户','交易账户','资金账户'));
+ INSERT INTO manager_account_templates(name,level,account_type,status,margin_rate,open_rate,close_rate,today_rate)
+ VALUES('旧模板','资金账户','测试','正常',1,0,0,0);
+ UPDATE manager_installation SET version=6;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = initialize(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		var ok bool
+		err = db.QueryRow(ctx, `SELECT
+     EXISTS(SELECT FROM manager_accounts WHERE id='8001001' AND level='主账户' AND purpose='未设置') AND
+     EXISTS(SELECT FROM manager_accounts WHERE id='8001005' AND level='子账户' AND purpose='未设置' AND parent_id='8001001') AND
+     EXISTS(SELECT FROM manager_accounts WHERE id='8001010' AND level='独立账户' AND purpose='资金账户') AND
+     EXISTS(SELECT FROM manager_accounts WHERE id='8001002' AND level='独立账户' AND purpose='交易账户') AND
+     EXISTS(SELECT FROM manager_account_templates WHERE name='旧模板' AND level='独立账户' AND purpose='资金账户' AND version=1)`).Scan(&ok)
+		if err != nil || !ok {
+			t.Fatalf("upgrade lost classification: %v", err)
+		}
 	}
 }

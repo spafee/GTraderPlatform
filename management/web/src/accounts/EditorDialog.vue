@@ -7,7 +7,7 @@ import { defaultDraft, displayAccountField, rates, statusChoices } from './direc
 import { ElMessageBox } from 'element-plus'
 import { onBeforeRouteLeave } from 'vue-router'
 import { api, ApiError, errorText } from '../api'
-import { accountTypes, levels, statusLabel, type Account, type AccountFields } from '../types'
+import { accountTypes, statusLabel, type Account, type AccountFields } from '../types'
 
 const props = defineProps<{ account: Account | null; allowedGroups: string[] }>()
 const emit = defineEmits<{ saved: [result: Account]; close: [] }>()
@@ -16,12 +16,13 @@ const labels = {
   name: '账户名称',
   group: '账户分组',
   status: '账户状态',
-  level: '账户层级',
+  level: '主子关系',
+  purpose: '账户用途',
   type: '账户类型',
   parent: '上级主账户',
   ...rates,
 }
-const keys = Object.keys(labels) as (keyof AccountFields)[]
+const keys = Object.keys(labels).filter((k) => k !== 'purpose') as (keyof AccountFields)[]
 const restricted =
   props.account && (props.account.parentHidden || !props.allowedGroups.includes(props.account.group))
 const choices = restricted && props.account ? [props.account.group] : props.allowedGroups
@@ -30,16 +31,42 @@ const defaults: AccountFields = {
   id: '',
   name: '',
   group: choices[0] ?? '',
-  level: '交易账户',
+  level: '主账户',
+  purpose: '交易账户',
   type: '模拟',
   parent: '',
   status: '已冻结',
   ...defaultDraft,
 }
 function editableFields(account: Account): AccountFields {
-  const { id, name, group, status, level, type, parent, marginRate, openRate, closeRate, todayRate } =
-    account
-  return { id, name, group, status, level, type, parent, marginRate, openRate, closeRate, todayRate }
+  const {
+    id,
+    name,
+    group,
+    status,
+    level,
+    purpose,
+    type,
+    parent,
+    marginRate,
+    openRate,
+    closeRate,
+    todayRate,
+  } = account
+  return {
+    id,
+    name,
+    group,
+    status,
+    level,
+    purpose,
+    type,
+    parent,
+    marginRate,
+    openRate,
+    closeRate,
+    todayRate,
+  }
 }
 const initial = props.account ? editableFields(props.account) : defaults
 const draft = reactive({ ...initial })
@@ -83,7 +110,7 @@ async function save() {
         body: JSON.stringify({
           ...draft,
           ...(props.account?.parentHidden
-            ? { level: undefined, type: undefined, parent: undefined }
+            ? { level: undefined, purpose: undefined, type: undefined, parent: undefined }
             : {}),
           version: props.account?.version,
           reason: reason.value.trim(),
@@ -169,16 +196,18 @@ onBeforeRouteLeave(discard)
         </select></label
       >
       <label
-        >账户层级<select
+        >主子关系<select
           v-model="draft.level"
           name="level"
           :disabled="paused || account?.parentHidden"
           @change="draft.parent = ''"
         >
-          <option v-for="level in levels" :value="level" :key="level">{{ level }}</option>
+          <option v-if="initial.level === '独立账户'" value="独立账户" disabled>待归类</option>
+          <option v-for="level in ['主账户', '子账户']" :value="level" :key="level">{{ level }}</option>
         </select></label
       >
-      <label
+
+      <label :class="{ wide: draft.level !== '子账户' }"
         >账户类型<select
           v-model="draft.type"
           name="accountType"
@@ -187,7 +216,7 @@ onBeforeRouteLeave(discard)
           <option v-for="type in accountTypes" :value="type" :key="type">{{ type }}</option>
         </select></label
       >
-      <div v-if="draft.level === '子账户'" class="wide parent-picker">
+      <div v-if="draft.level === '子账户'" class="parent-picker">
         <label for="parent-account">上级主账户</label>
         <span v-if="account?.parentHidden" class="muted">无权查看上级，保留原有关系</span>
         <span v-else-if="paused">{{ draft.parent }}</span>

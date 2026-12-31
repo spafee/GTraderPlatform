@@ -10,7 +10,11 @@ const internal = computed(() => Object.fromEntries(book.value.items.map((r) => [
   <div class="block">
     <strong>{{ book.account }} · {{ book.name }} · {{ book.group }}</strong
     >　{{ book.counter }} / {{ book.external }}　{{
-      snapshot.source === 'csv' ? 'CSV 对账单' : '手工录入'
+      snapshot.source === 'split'
+        ? '柜台分账单 ' + book.statements?.join('、')
+        : snapshot.source === 'csv'
+          ? 'CSV 对账单'
+          : '手工录入'
     }}
     <p>交易日 {{ book.day }}　截止 {{ book.cutoff }}　账户 v{{ book.version }}</p>
     <p :class="snapshot.issues ? 'warn' : 'positive'">

@@ -40,6 +40,8 @@ export interface Book {
   day: string
   previous: string
   cutoff: string
+  statements?: string[]
+  split?: Record<string, Values>
   counter: string
   external: string
   unavailable: string
@@ -49,7 +51,7 @@ export interface Book {
 }
 export interface Snapshot {
   book: Book
-  source: 'csv' | 'manual'
+  source: 'csv' | 'manual' | 'split'
   issues: number
   items: {
     currency: string

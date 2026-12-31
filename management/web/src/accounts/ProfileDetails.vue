@@ -19,11 +19,37 @@ const mutable = computed(() => props.writable && account.status !== '已销户')
         <h2>{{ account.name }}</h2>
         <p class="muted">{{ account.id }} · {{ account.group }} · v{{ account.version }}</p>
       </div>
-      <el-button v-if="mutable" type="primary" @click="emit('edit')">编辑档案</el-button>
+      <el-button v-if="mutable" type="primary" @click="emit('edit')">编辑账户</el-button>
     </div>
-    <nav aria-label="账户档案分类">
+    <div class="toolbar">
+      <RouterLink
+        v-if="session.admin"
+        class="link"
+        :to="{ path: '/account-links', query: { account: account.id } }"
+        >账户关联与路由</RouterLink
+      >
+      <RouterLink
+        v-if="session.can('trades.read')"
+        class="link"
+        :to="{
+          path: '/trading',
+          query: {
+            account: account.id,
+            source: session.user?.dataProfile === 'runtime' ? 'platform' : 'simulation',
+          },
+        }"
+        >委托、成交与持仓</RouterLink
+      >
+      <RouterLink
+        v-if="session.can('funds.read')"
+        class="link"
+        :to="{ path: '/reconcile', query: { account: account.id } }"
+        >资金对账</RouterLink
+      >
+    </div>
+    <nav aria-label="账户资料分类">
       <button
-        v-for="label in ['基础资料', '账户绑定', '登录与终端']"
+        v-for="label in ['基础资料', '交易员与旧关联', '登录与终端']"
         :key="label"
         type="button"
         :aria-pressed="label === tab"
@@ -34,8 +60,9 @@ const mutable = computed(() => props.writable && account.status !== '已销户')
     </nav>
     <template v-if="tab === '基础资料'">
       <dl>
-        <dt>账户层级</dt>
-        <dd>{{ account.level }}</dd>
+        <dt>主子关系</dt>
+        <dd>{{ account.level === '独立账户' ? '待归类' : account.level }}</dd>
+
         <dt>账户类型</dt>
         <dd>{{ account.type }}</dd>
         <dt>账户状态</dt>
@@ -89,7 +116,7 @@ const mutable = computed(() => props.writable && account.status !== '已销户')
         >
       </div>
     </template>
-    <template v-else-if="tab === '账户绑定'">
+    <template v-else-if="tab === '交易员与旧关联'">
       <p v-if="profile.bindingsLocked" role="status" class="warn">
         部分资金账户超出可见范围，无法修改绑定。
       </p>
@@ -99,29 +126,35 @@ const mutable = computed(() => props.writable && account.status !== '已销户')
       <dl>
         <dt>交易员编号</dt>
         <dd>{{ bindings.traders.join('、') || '未绑定' }}</dd>
-        <dt>资金账户</dt>
-        <dd>{{ bindings.funds.join('、') || (profile.bindingsLocked ? '无可见账户' : '未绑定') }}</dd>
+        <template v-if="bindings.funds.length || profile.bindingsLocked"
+          ><dt>旧资金关联</dt>
+          <dd>
+            {{ bindings.funds.join('、') || (profile.bindingsLocked ? '无可见账户' : '未绑定') }}
+          </dd></template
+        >
       </dl>
-      <h3>柜台映射</h3>
-      <div class="scroll">
-        <table aria-label="外部柜台映射">
-          <thead>
-            <tr>
-              <th>柜台</th>
-              <th>外部账户号</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="c in bindings.counters" :key="c.counter + '|' + c.external">
-              <td>{{ c.counter }}</td>
-              <td>{{ c.external }}</td>
-            </tr>
-            <tr v-if="!bindings.counters.length">
-              <td colspan="2" class="muted">未绑定柜台</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <template v-if="bindings.counters.length"
+        ><h3>旧柜台映射</h3>
+        <div class="scroll">
+          <table aria-label="外部柜台映射">
+            <thead>
+              <tr>
+                <th>柜台</th>
+                <th>外部账户号</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="c in bindings.counters" :key="c.counter + '|' + c.external">
+                <td>{{ c.counter }}</td>
+                <td>{{ c.external }}</td>
+              </tr>
+              <tr v-if="!bindings.counters.length">
+                <td colspan="2" class="muted">未绑定柜台</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
       <p class="muted">交易员编号用于业务关系，与管理用户的登录权限独立。</p>
     </template>
     <template v-else>

@@ -14,6 +14,7 @@ import (
 // Preserve the table's field names, but never expose a writable account
 // configuration or fabricate a currency, permissions or percentage rates.
 type portfolioProof struct {
+	Internal     string  `json:"internal,omitempty"`
 	ID           string  `json:"id"`
 	Name         string  `json:"name"`
 	Group        string  `json:"group"`
@@ -51,7 +52,7 @@ const portfolioCTE = `WITH proofs AS (
  SELECT * FROM latest WHERE ($4='' OR group_name=$4) AND (NOT $5::boolean OR ` + alertCondition + `)
 ) `
 
-const nativePortfolioRows = `SELECT id,name,group_name,day::text,term,cut,body->>'opening',
+const nativePortfolioRows = `SELECT coalesce((SELECT a.name||' · '||a.id FROM manager_trade_links t JOIN manager_accounts a ON a.id=t.account_id WHERE t.run=$1 AND t.original=manager_accounts.id AND $8::boolean),''),id,name,group_name,day::text,term,cut,body->>'opening',
  equity::text,available::text,margin::text,body->>'frozen_margin',body->>'frozen_fees',
  fee::text,pnl::text,CASE WHEN equity>0 THEN trim_scale(round(margin*100/equity,20))::text END,
  body->>'working',body->>'filled',body->>'margin_rate',body->>'fee_rate' FROM selected AS manager_accounts`
@@ -87,7 +88,7 @@ func (a accounts) nativePortfolio(c *gin.Context, f filter, export bool) {
 		if !ready {
 			return errVersion
 		}
-		rows, err := tx.Query(ctx, portfolioCTE+nativePortfolioRows+f.order+" LIMIT $6 OFFSET $7", append(args, size, offset)...)
+		rows, err := tx.Query(ctx, portfolioCTE+nativePortfolioRows+f.order+" LIMIT $6 OFFSET $7", append(args, size, offset, actor(c).Role == "admin" && !export)...)
 		if err != nil {
 			return err
 		}
@@ -154,7 +155,7 @@ func (a accounts) exportPortfolio(c *gin.Context, items []portfolioProof, f filt
 	out.WriteString("\uFEFF")
 	w := csv.NewWriter(&out)
 	w.UseCRLF = true
-	w.Write([]string{"交易日", "交易段", "截止", "运行账户", "分区", "金额单位", "期初余额", "余额", "余额变动", "可用", "已用保证金", "冻结保证金", "手续费", "冻结手续费", "保证金占比(%)", "在途手数", "成交手数"})
+	w.Write([]string{"交易日", "交易段", "截止", "交易编号", "分区", "金额单位", "期初余额", "余额", "余额变动", "可用", "已用保证金", "冻结保证金", "手续费", "冻结手续费", "保证金占比(%)", "在途手数", "成交手数"})
 	for _, r := range items {
 		risk := ""
 		if r.Risk != nil {
@@ -167,7 +168,7 @@ func (a accounts) exportPortfolio(c *gin.Context, items []portfolioProof, f filt
 		internal(c, err)
 		return
 	}
-	if err := record(c.Request.Context(), a.db, c.GetString("username"), "导出明细", "运行账户资金", "", gin.H{"revision": revision, "filter": f, "count": len(items)}); err != nil {
+	if err := record(c.Request.Context(), a.db, c.GetString("username"), "导出明细", "交易编号资金", "", gin.H{"revision": revision, "filter": f, "count": len(items)}); err != nil {
 		internal(c, err)
 		return
 	}

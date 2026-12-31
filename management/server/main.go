@@ -48,7 +48,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 6
+const schemaVersion = 7
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -98,7 +98,7 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 			return errors.New("manager data profile or schema version mismatch")
 		}
 		for _, part := range []struct{ ddl, fixture string }{
-			{coreSchema, "core"}, {opsSchema, "ops"}, {auditExtraSchema, ""}, {accessSchema, ""}, {rateSchema, ""}, {mandateSchema, ""}, {fundSchema, "fund"}, {reconcileSchema, ""}, {tradeSchema, "trade_schema"}, {riskSchema, "risk"}, {platformSchema, ""}, {releaseSchema, ""}, {settlementSchema, ""}, {rollSchema, "roll"}, {policySchema, ""}, {monitorSchema, ""}, {reportSchema, ""}, {telemetrySchema, ""}, {marketScheduleSchema, ""}, {revisionSchema, ""}, {portfolioSchema, ""}, {traceSchema, ""}, {v2SQL, ""}, {allocationSchema, ""},
+			{coreSchema, "core"}, {opsSchema, "ops"}, {auditExtraSchema, ""}, {accessSchema, ""}, {rateSchema, ""}, {mandateSchema, ""}, {fundSchema, "fund"}, {reconcileSchema, ""}, {tradeSchema, "trade_schema"}, {riskSchema, "risk"}, {platformSchema, ""}, {releaseSchema, ""}, {settlementSchema, ""}, {rollSchema, "roll"}, {policySchema, ""}, {monitorSchema, ""}, {reportSchema, ""}, {telemetrySchema, ""}, {marketScheduleSchema, ""}, {revisionSchema, ""}, {portfolioSchema, ""}, {traceSchema, ""}, {v2SQL, ""}, {allocationSchema, ""}, {topologySchema, ""},
 		} {
 			ddl := part.ddl
 			if mode == "demo" && part.fixture != "" {
@@ -156,7 +156,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 			limit := int64(16 << 10)
 			path := c.FullPath()
 			switch {
-			case strings.HasPrefix(path, "/api/market-schedule/portfolio"):
+			case path == "/api/counter-accounts/statement", strings.HasPrefix(path, "/api/market-schedule/portfolio"):
 				limit = 1 << 20
 			case strings.HasPrefix(path, "/api/funds/"), strings.HasPrefix(path, "/api/reconcile/"):
 				limit = 256 << 10
@@ -212,6 +212,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 		})
 	}
 	registerAccountAdmin(secured, a)
+	registerTopology(secured, a)
 	registerRates(secured, db)
 	registerMandates(secured, a)
 	registerFunds(secured, db)

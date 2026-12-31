@@ -48,7 +48,8 @@ const fields = computed(() => {
   if (tab.value === '权限')
     return [
       ['账户状态', statusLabel(a.status)],
-      ['账户层级', a.level],
+      ['主子关系', a.level === '独立账户' ? '待归类' : a.level],
+
       ['账户类型', a.type],
       ['管理配置版本', 'V' + a.version],
     ]
@@ -93,6 +94,21 @@ const fields = computed(() => {
         {{ 'term' in account ? '交易账户只读' : statusLabel(account.status) }}
       </div>
     </div>
+    <RouterLink
+      v-if="session.admin"
+      class="link"
+      :to="{
+        path: '/account-links',
+        query: 'term' in account ? { original: account.id } : { account: account.id },
+      }"
+      >{{
+        'term' in account
+          ? account.internal
+            ? '已关联 ' + account.internal
+            : '关联内部账户'
+          : '查看账户关联'
+      }}</RouterLink
+    >
     <div class="tabs">
       <button v-for="t in ['资金', '权限', '费率']" :key="t" :aria-pressed="tab === t" @click="tab = t">
         {{ t }}
@@ -154,7 +170,7 @@ const fields = computed(() => {
           >分币种资金</RouterLink
         >
         <RouterLink class="link" :to="{ path: '/directory', query: { account: account.id } }"
-          >账户档案</RouterLink
+          >内部交易账户</RouterLink
         >
         <RouterLink
           v-if="tab === '权限' && session.can('mandates.read')"

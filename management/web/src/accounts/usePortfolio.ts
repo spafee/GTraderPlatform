@@ -140,7 +140,7 @@ export function usePortfolio(view: PortfolioView) {
     try {
       await downloadFile(
         '/api/accounts/export?' + search.value + '&revision=' + encodeURIComponent(data.value.revision),
-        runtime.value ? '运行账户明细-原始最小单位.csv' : '管理账户明细-CNY.csv',
+        runtime.value ? '交易编号明细-原始最小单位.csv' : '内部账户明细-CNY.csv',
       )
     } catch (err) {
       ElMessage.error(errorText(err))

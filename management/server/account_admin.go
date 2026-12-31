@@ -54,7 +54,7 @@ func (a accounts) openBatch(c *gin.Context) {
 			in := accountInput{
 				settings: settings{ID: item.ID, Name: item.Name, Group: item.Group, Status: t.Status, MarginRate: t.MarginRate,
 					OpenRate: t.OpenRate, CloseRate: t.CloseRate, TodayRate: t.TodayRate},
-				Reason: req.Reason, Level: t.Level, Type: t.Type, Parent: &item.Parent,
+				Reason: req.Reason, Level: t.Level, Purpose: t.Purpose, Type: t.Type, Parent: &item.Parent,
 			}
 			if !in.valid() {
 				return accountError("请核对开户项中的编号、名称和账户组")
