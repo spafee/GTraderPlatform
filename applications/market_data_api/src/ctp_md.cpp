@@ -14,12 +14,15 @@
 #include <utility>
 #include <vector>
 
+#define GT_MD_CLIENT
+#include "../../client_gateway/client.hpp"
+
 namespace {
 using namespace sim_md;
 using Clock = std::chrono::steady_clock;
 using Mask = std::bitset<contracts.size()>;
 using Generation = std::uint64_t;
-enum class Feed { None, Offline, Replay };
+enum class Feed { None, Offline, Replay, Remote };
 
 Feed endpoint(const char* address) {
   const Text name = address ? address : "";
@@ -54,6 +57,18 @@ class Api final : public CThostFtdcMdApi, public CThostFtdcMdReplay {
   std::condition_variable changed;
   std::deque<Job> queue;
   std::thread worker;
+  desk_wire::Client remote;
+  void networkLoop() {
+    const auto stoppingNow = [this] { return stopping.load(); };
+    remote.stream.run(remote.endpoint, stoppingNow, [this](desk_wire::Message& m) {
+      std::lock_guard<std::recursive_mutex> lock(callbacks);
+      return spi && remote.deliver(m, spi, logged);
+    });
+    remote.online = false;
+    logged = false;
+    std::lock_guard<std::recursive_mutex> lock(callbacks);
+    if (spi && !stopping) spi->OnFrontDisconnected(0x1001);
+  }
   bool started{}, finished{}, selfRelease{}, nameRegistered{}, fensValid{true};
   int joining{};
   Feed front{}, nameServer{}, feed{};
@@ -71,6 +86,7 @@ class Api final : public CThostFtdcMdApi, public CThostFtdcMdReplay {
   template<class F> int enqueue(F fn, bool replay = false) {
     std::lock_guard<std::mutex> lock(mutex);
     if (!started || stopping || finished || feed == Feed::None) return -1;
+    if (feed == Feed::Remote) return -4;
     if (replay && feed != Feed::Replay) return -4;
     if (queue.size() == 128) return -2;
     queue.push_back({generation.load(),std::move(fn)});
@@ -90,7 +106,7 @@ class Api final : public CThostFtdcMdApi, public CThostFtdcMdReplay {
       }
     }
   }
-  void run() {
+  void localLoop() {
     const bool simulated = feed == Feed::Offline;
     if (simulated) market.advance();
     {
@@ -126,6 +142,10 @@ class Api final : public CThostFtdcMdApi, public CThostFtdcMdReplay {
         next = Clock::now() + period;
       }
     }
+  }
+  void run() {
+    if (feed == Feed::Remote) networkLoop();
+    else localLoop();
     std::unique_lock<std::mutex> lock(mutex);
     finished = true;
     changed.notify_all();
@@ -147,6 +167,20 @@ class Api final : public CThostFtdcMdApi, public CThostFtdcMdReplay {
       while (size < sizeof(TThostFtdcInstrumentIDType) && ids[i][size]) ++size;
       if (!size || size == sizeof(TThostFtdcInstrumentIDType)) return -1;
       names.emplace_back(ids[i],size);
+    }
+    if (feed == Feed::Remote) {
+      if (!remote.online) return -1;
+      if (quotes) return -4;
+      using namespace desk_wire;
+      Message request(add ? Op::subscribe : Op::unsubscribe, count);
+      request.present = 1;
+      request.header();
+      for (const auto& name : names) {
+        CThostFtdcSpecificInstrumentField row{};
+        put(row.InstrumentID,name);
+        request.data.row(row);
+      }
+      return remote.stream.queue(request.finish());
     }
     return enqueue([this,names=std::move(names),quotes,add](Generation g) {
       auto& active = quotes ? inquiries : subscriptions;
@@ -186,7 +220,8 @@ class Api final : public CThostFtdcMdApi, public CThostFtdcMdReplay {
 public:
   void RegisterFront(char* pszFrontAddress) override {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!started) front = endpoint(pszFrontAddress);
+    if (!started) front = remote.endpoint.parse(pszFrontAddress ? pszFrontAddress : "", true)
+        ? Feed::Remote : endpoint(pszFrontAddress);
   }
   void RegisterNameServer(char* pszNsAddress) override {
     std::lock_guard<std::mutex> lock(mutex);
@@ -241,6 +276,7 @@ public:
   const char* GetTradingDay() override { return logged ? day : ""; }
   int ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField, int nRequestID) override {
     if (!pReqUserLoginField) return -1;
+    if (feed == Feed::Remote) return remote.request(pReqUserLoginField, nRequestID);
     // Never retain a client password or other user-supplied secrets.
     const auto tradingDay = read(pReqUserLoginField->TradingDay);
     const bool valid = identity(*pReqUserLoginField) && !pReqUserLoginField->Password[0] &&
@@ -261,6 +297,7 @@ public:
     });
   }
   int ReqUserLogout(CThostFtdcUserLogoutField* pUserLogout, int nRequestID) override {
+    if (feed == Feed::Remote) return remote.request(pUserLogout, nRequestID);
     if (!pUserLogout) return -1;
     return enqueue([this,valid=identity(*pUserLogout),nRequestID](Generation) {
       auto info = response(!logged ? 9001 : !valid ? 9003 : 0);

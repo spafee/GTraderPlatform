@@ -37,3 +37,14 @@ if(MSVC)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(order_client_widgets PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
+if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_executable(order_gateway_test gateway_test.cpp)
+  target_link_libraries(order_gateway_test PRIVATE order_client_widgets Qt6::Test)
+  add_dependencies(order_gateway_test gtrader_trade_gateway gtrader_md_gateway order_client_test)
+  add_test(NAME order_client_gateways COMMAND Python3::Interpreter
+    "${CMAKE_CURRENT_SOURCE_DIR}/gateway_test.py"
+    $<TARGET_FILE:gtrader_trade_gateway> $<TARGET_FILE:gtrader_md_gateway>
+    $<TARGET_FILE:order_client_test> $<TARGET_FILE:order_gateway_test>)
+  set_tests_properties(order_client_gateways PROPERTIES TIMEOUT 120)
+endif()

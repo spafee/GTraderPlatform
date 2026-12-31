@@ -1,3 +1,4 @@
+#include "fronts.hpp"
 #include "window.hpp"
 #include "session.hpp"
 #include "depth_panel.hpp"
@@ -269,7 +270,13 @@ struct OrderWindow::Ui {
     layout->addWidget(footer());
     wire();
     render();
-    notify("使用默认模拟账户登录，密码留空。仅连接本机交易核心。",false);
+    if (fronts::remote()) {
+      if (fronts::address("md") == "invalid")
+        notify("请为交易、行情网关分别设置有效且不同的端口",true);
+      else
+        notify(QString("离线联调 · 交易端口 %1 · 行情端口 %2 · 模拟密码留空")
+            .arg(qEnvironmentVariable("GTRADER_TRADE_PORT"), qEnvironmentVariable("GTRADER_MD_PORT")), false);
+    } else notify("使用默认模拟账户登录，密码留空。仅连接本机交易核心。",false);
   }
   QWidget* header() {
     auto* bar = new QFrame;
@@ -283,7 +290,7 @@ struct OrderWindow::Ui {
     line->addWidget(icon);
     line->addWidget(label("GTrader",21,"white",700));
     line->addWidget(label("下单测试台",15,"#cdd9e9",500));
-    auto* badge = label("离线模拟");
+    auto* badge = label(fronts::remote() ? "双网关联调 · 离线" : "离线模拟");
     badge->setStyleSheet("color:#82e3cf;background:#153e4c;font-weight:600;font-size:12px;border-radius:5px;padding:4px 9px;");
     badge->setFixedHeight(26);
     line->addWidget(badge,0,Qt::AlignVCenter);

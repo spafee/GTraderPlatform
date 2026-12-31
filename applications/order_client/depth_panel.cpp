@@ -1,4 +1,5 @@
 #include "depth_panel.hpp"
+#include "fronts.hpp"
 #include "session.hpp"
 #include <ThostFtdcMdApi.h>
 #include <QButtonGroup>
@@ -216,7 +217,7 @@ void DepthPanel::bind(TradingSession* session) {
 void DepthPanel::open(bool subscribe) {
   market_.stop();
   if (!trader_) return;
-  market_.start(trader_->day(),core_->isChecked());
+  market_.start(trader_->day(),core_->isChecked(),trader_->partial());
   if (subscribe) market_.subscribe(symbol_);
 }
 
@@ -229,7 +230,7 @@ void DepthPanel::pollBook() {
 void DepthPanel::updateFeed() {
   const auto state = market_.state();
   const bool active = state == State::Waiting || state == State::Live || state == State::Stale;
-  if (active && trader_ && core_->isChecked()) {
+  if (active && trader_ && core_->isChecked() && !fronts::remote()) {
     if (!polling_.isActive()) {
       polling_.start();
       pollBook();

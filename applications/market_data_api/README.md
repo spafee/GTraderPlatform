@@ -1,6 +1,6 @@
 # 离线 CTP 行情与交易客户端库
 
-两套库在同一进程里也各自持有会话。沿用原版 CTP 头文件的类、虚函数、结构体、字段和枚举。客户端可分别创建 `CThostFtdcMdApi` 和 `CThostFtdcTraderApi`。模拟模式没有网络传输，不需要连接实盘或模拟站点，不要输入真实凭据或覆盖已有柜台库。
+两套库在同一进程里也各自持有会话。沿用原版 CTP 头文件的类、虚函数、结构体、字段和枚举。客户端可分别创建 `CThostFtdcMdApi` 和 `CThostFtdcTraderApi`。本地模拟没有网络传输，另支持[双网关跨机联调](../client_gateway/README.md)，不需要连接实盘或模拟站点，不要输入真实凭据或覆盖已有柜台库。
 
 ## 平台与接口
 
@@ -10,7 +10,7 @@
 | Windows x64，MSVC | `thostmduserapi_se.dll` | `thosttraderapi_se.dll` | 使用配套 `thostmduserapi_se.lib`、`thosttraderapi_se.lib` |
 | Windows x64，LLVM-MinGW | 同上 | 同上 | 使用配套 `libthostmduserapi_se.dll.a`、`libthosttraderapi_se.dll.a` |
 
-必须使用匹配目标架构、SDK 和 C++ ABI 的库。MinGW 和 MSVC 需要分别构建。Windows 客户端定义 `WIN32`、`ISLIB`，导出宏仅在编译对应 DLL 时定义。两个 DLL 放在示例 EXE 所在目录。Linux 从隔离的库目录加载同名库。协议只在本机模拟，库名相同不能保证任意旧客户端可直接替换。
+必须使用匹配目标架构、SDK 和 C++ ABI 的库。MinGW 和 MSVC 需要分别构建。Windows 客户端定义 `WIN32`、`ISLIB`，导出宏仅在编译对应 DLL 时定义。两个 DLL 放在示例 EXE 所在目录。Linux 从隔离的库目录加载同名库。库名相同不能保证任意旧客户端可直接替换。
 
 提供同一 SDK 的四份原版头文件即可，不需要厂商动态库。开发包不包含这些原始文件。
 
@@ -88,7 +88,7 @@ cmake --install build-win --config Release --prefix package
 | `sim://offline` | 首次订阅应答后立即发首帧。存在订阅时每约 500 毫秒推进模拟时钟，生成五档报价或模拟询价 |
 | `sim://replay` | 没有自动行情。由测试程序显式输入原始 CTP 快照、询价、心跳告警、错误或断线事件 |
 
-只读取本机合成数据。保留原始工厂参数签名，流文件目录、UDP、组播和生产标志都不会启用文件落盘或真实连接。
+远程模式可用 gt:// 回环地址订退五档，详见双网关说明。以上 sim:// 模式只读取本机合成数据。保留原始工厂参数签名，流文件目录、UDP、组播和生产标志都不会启用文件落盘或真实连接。
 
 ## 字段与联调
 

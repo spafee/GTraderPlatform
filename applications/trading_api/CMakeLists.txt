@@ -40,6 +40,7 @@ if(EXISTS "${GTRADER_TRADER_API_INCLUDE}/ThostFtdcTraderApi.h")
   set_target_properties(thosttraderapi_se PROPERTIES PREFIX "")
   target_compile_features(thosttraderapi_se PRIVATE cxx_std_20)
   if(WIN32)
+    target_link_libraries(thosttraderapi_se PRIVATE ws2_32)
     # The upstream header uses ISLIB + WIN32 on both sides of the DLL.
     # Only this target exports the factory and version functions.
     target_compile_definitions(thosttraderapi_se PUBLIC WIN32 ISLIB

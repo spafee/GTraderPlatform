@@ -14,7 +14,7 @@ public:
   enum class State { Offline, Connecting, Ready, Subscribing, Waiting, Live, Unsubscribing, Stale, Error };
   explicit MarketSession(QObject* parent);
   ~MarketSession() override;
-  void start(const QString& tradingDay, bool replay = false);
+  void start(const QString& tradingDay, bool replay = false, bool partial = false);
   // In replay mode pass a confirmed core snapshot through the MdApi.
   void replayDepth(const CThostFtdcDepthMarketDataField& row);
   void stop();
