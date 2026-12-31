@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test'
 
 const pages =
-  'home accounts stats reports approvals directory mandates rates funds ledger reconcile trading risk risk-control platform reference calendar settlement trial release rollover parameters policy monitor access audit'.split(
+  'home accounts stats reports approvals counter-accounts directory account-links mandates rates funds ledger reconcile trading risk risk-control platform reference calendar settlement trial release rollover parameters policy monitor access audit'.split(
     ' ',
   )
 test.skip(process.env.MANAGER_RUNTIME_BROWSER !== '1', 'independent trading process only')
@@ -20,7 +20,7 @@ test('runtime administrator visits every business view and original workflow wit
   await page.locator('[name=password]').fill('test-only-fixture-admin')
   await page.getByRole('button', { name: '登录', exact: true }).click()
   const links = page.locator('aside nav a')
-  await expect(links).toHaveCount(26)
+  await expect(links).toHaveCount(pages.length)
   const titles = await links.allTextContents()
   for (const [index, id] of pages.entries()) {
     const link = page.locator('nav a[href="#/' + id + '"]')
@@ -82,9 +82,17 @@ test('runtime administrator visits every business view and original workflow wit
       await expect(main.getByText('交易进程核账明细')).toBeVisible()
       await main.getByLabel('核账分类').selectOption('ledger')
       await expect(main.getByRole('region', { name: '运行依据' })).toContainText('批次 business')
-    } else if (index < 23) {
+    } else if (id === 'counter-accounts') {
+      await expect(main.getByText('新增柜台账户')).toBeVisible()
+    } else if (id === 'account-links') {
+      await expect(main.getByText('核账交易编号')).toBeVisible()
+    } else if (index < 25) {
       const panel = main.locator('[data-business="' + id + '"]')
       await expect(panel.locator('tbody tr').first()).toBeVisible()
+      if (id === 'directory') {
+        await expect(panel.getByRole('columnheader', { name: '交易编号' })).toBeVisible()
+        await expect(panel.locator('a[href*="portfolio=run"]').first()).toBeVisible()
+      }
       if (id === 'rollover') await expect(panel.locator('tbody tr').first()).toContainText('不可用')
       else await expect(panel).not.toContainText('不可用')
       if (id === 'settlement') {

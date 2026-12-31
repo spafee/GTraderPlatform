@@ -149,6 +149,16 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 	if err != nil {
 		return "", err
 	}
+	route, err := resolveMarket(ctx, tx, q.Account, market)
+	if err != nil {
+		return "", err
+	}
+	if route.Managed && route.CloseOnly && q.Offset == "open" {
+		return "本户或上级主账户只允许平仓", nil
+	}
+	if route.Managed && route.Denial != "" {
+		return route.Denial, nil
+	}
 	if !slices.Contains(p.Markets, market) || !mandateHas(p.Products, product) || !mandateHas(p.Contracts, q.Contract) {
 		return "市场、品种或合约未授权", nil
 	}

@@ -46,7 +46,23 @@ func compareStatement(ctx context.Context, tx pgx.Tx, v reconcileView, source, r
 	if v.Unavailable != "" {
 		return snap, reconcileIssue{409, v.Unavailable}
 	}
-	if source != "csv" && source != "manual" {
+	if v.Split != nil {
+		if source != "split" || raw != "" {
+			return snap, reconcileBad("关联账户必须使用柜台分账，不能手工覆盖")
+		}
+		var buf strings.Builder
+		w := csv.NewWriter(&buf)
+		w.Write(append([]string{"day", "cutoff", "counter", "external", "currency"}, reconcileFields...))
+		for _, item := range v.Items {
+			row := []string{v.Day, v.Cutoff, v.Counter, v.External, item.Currency}
+			for _, key := range reconcileFields {
+				row = append(row, v.Split[item.Currency][key])
+			}
+			w.Write(row)
+		}
+		w.Flush()
+		raw = buf.String()
+	} else if source != "csv" && source != "manual" {
 		return snap, reconcileBad("请选择文件或手工录入")
 	}
 	reader := csv.NewReader(strings.NewReader(strings.TrimPrefix(raw, "\uFEFF")))

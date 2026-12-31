@@ -37,7 +37,7 @@ function resetFocus() {
   if (focus.value) void router.replace({ query: { ...route.query, id: undefined } })
 }
 const sourceOptions =
-  session.user?.dataProfile === 'runtime' ? { ...sources, simulation: '管理账户账簿' } : sources
+  session.user?.dataProfile === 'runtime' ? { ...sources, simulation: '内部账户账簿' } : sources
 const source = shallowRef<Scope['source']>('simulation')
 const scope = shallowRef<Scope['scope']>('account')
 const target = shallowRef('')

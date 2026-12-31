@@ -19,8 +19,8 @@ const preview = shallowRef<{ snapshot: Snapshot; token: string }>()
 const payload = computed(() => ({
   account: props.book.account,
   reason: reason.value.trim(),
-  source: source.value,
-  csv: source.value === 'csv' ? csv.value : statement(props.book, rows.value),
+  source: props.book.split ? 'split' : source.value,
+  csv: props.book.split ? '' : source.value === 'csv' ? csv.value : statement(props.book, rows.value),
 }))
 const ready = computed(
   () =>
@@ -109,83 +109,87 @@ function reset() {
           >　柜台 {{ book.counter }} / {{ book.external }}
           <p>交易日 {{ book.day }}　截止 {{ book.cutoff }}</p>
         </div>
-        <div class="bar sub">
-          <el-button
-            :type="source === 'manual' ? 'primary' : 'default'"
-            :disabled="busy"
-            @click="source = 'manual'"
-            >手工录入</el-button
-          >
-          <el-button
-            :type="source === 'csv' ? 'primary' : 'default'"
-            :disabled="busy"
-            @click="source = 'csv'"
-            >导入 CSV</el-button
-          >
-          <span class="grow" /><button class="link" @click="template">下载空白模板</button>
-        </div>
-        <template v-if="source === 'manual'">
-          <p class="muted sub">
-            只填写外部资料给出的金额。缺科目请留空，缺整行请移除该币种。每行横向滚动可查看所有科目。
-          </p>
-          <div class="scroll">
-            <table aria-label="柜台金额录入">
-              <thead>
-                <tr>
-                  <th>币种</th>
-                  <th v-for="label in fields" :key="label">{{ label }}</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="(row, i) in rows" :key="i">
-                  <td>
-                    <input
-                      v-model="row.currency"
-                      :aria-label="'第' + (i + 1) + '行币种'"
-                      class="money-input currency"
-                      maxlength="3"
-                      :disabled="busy"
-                      @change="row.currency = row.currency.toUpperCase()"
-                    />
-                  </td>
-                  <td v-for="(label, k) in fields" :key="k">
-                    <input
-                      v-model="row.values[k]"
-                      :disabled="busy"
-                      :aria-label="row.currency + label"
-                      inputmode="decimal"
-                      maxlength="26"
-                      placeholder="未提供"
-                      class="money-input"
-                    />
-                  </td>
-                  <td><button :disabled="busy" class="link" @click="rows.splice(i, 1)">移除</button></td>
-                </tr>
-              </tbody>
-            </table>
+        <p v-if="book.split">已汇总柜台分账单 {{ book.statements?.join('、') }}，请核对各币种差异。</p>
+        <template v-else
+          ><div class="bar sub">
+            <el-button
+              :type="source === 'manual' ? 'primary' : 'default'"
+              :disabled="busy"
+              @click="source = 'manual'"
+              >手工录入</el-button
+            >
+            <el-button
+              :type="source === 'csv' ? 'primary' : 'default'"
+              :disabled="busy"
+              @click="source = 'csv'"
+              >导入 CSV</el-button
+            >
+            <span class="grow" /><button class="link" @click="template">下载空白模板</button>
           </div>
-          <button
-            class="link"
-            :disabled="rows.length >= 100 || busy"
-            @click="rows.push({ currency: '', values: {} })"
-          >
-            添加币种
-          </button>
-        </template>
-        <template v-else>
-          <input
-            type="file"
-            aria-label="导入对账单文件"
-            accept=".csv"
-            :disabled="busy"
-            @change="readFile"
-          />
-          <p class="muted sub">
-            按模板列名填写 UTF-8 CSV，最多 100 个币种。交易日、截止时间、柜台及外部账号须完全一致。
-          </p>
-        </template>
-        <el-input
+          <template v-if="source === 'manual'">
+            <p class="muted sub">
+              只填写外部资料给出的金额。缺科目请留空，缺整行请移除该币种。每行横向滚动可查看所有科目。
+            </p>
+            <div class="scroll">
+              <table aria-label="柜台金额录入">
+                <thead>
+                  <tr>
+                    <th>币种</th>
+                    <th v-for="label in fields" :key="label">{{ label }}</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(row, i) in rows" :key="i">
+                    <td>
+                      <input
+                        v-model="row.currency"
+                        :aria-label="'第' + (i + 1) + '行币种'"
+                        class="money-input currency"
+                        maxlength="3"
+                        :disabled="busy"
+                        @change="row.currency = row.currency.toUpperCase()"
+                      />
+                    </td>
+                    <td v-for="(label, k) in fields" :key="k">
+                      <input
+                        v-model="row.values[k]"
+                        :disabled="busy"
+                        :aria-label="row.currency + label"
+                        inputmode="decimal"
+                        maxlength="26"
+                        placeholder="未提供"
+                        class="money-input"
+                      />
+                    </td>
+                    <td>
+                      <button :disabled="busy" class="link" @click="rows.splice(i, 1)">移除</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <button
+              class="link"
+              :disabled="rows.length >= 100 || busy"
+              @click="rows.push({ currency: '', values: {} })"
+            >
+              添加币种
+            </button>
+          </template>
+          <template v-else>
+            <input
+              type="file"
+              aria-label="导入对账单文件"
+              accept=".csv"
+              :disabled="busy"
+              @change="readFile"
+            />
+            <p class="muted sub">
+              按模板列名填写 UTF-8 CSV，最多 100 个币种。交易日、截止时间、柜台及外部账号须完全一致。
+            </p>
+          </template> </template
+        ><el-input
           v-model="reason"
           class="sub"
           aria-label="对账说明"

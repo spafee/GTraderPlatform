@@ -12,7 +12,11 @@ const enabled = computed(
 // Explicit business columns. Raw capture, replay and consumption identifiers
 // are reserved for the diagnostic tools under Monitor.
 const views: Record<string, [string, string, string?]> = {
-  directory: ['交易账户', '交易账户 首次交易日 最近交易日 交易段数', '交易账户不自动建立管理档案。'],
+  directory: [
+    '核账记录',
+    '交易账户 首次交易日 最近交易日 交易段数',
+    '在账户关联中核对交易编号与内部账户。',
+  ],
   mandates: [
     '已发生的委托',
     '交易日 交易账户 市场 合约 账簿 提交次数 提交手数',
@@ -85,7 +89,10 @@ const rows = computed(
       Object.fromEntries(data.value!.columns.map((name, i) => [name, row[i]])),
     ) ?? [],
 )
-function reload(){reset();refresh()}
+function reload() {
+  reset()
+  refresh()
+}
 function next() {
   if (data.value?.next) {
     cut.value = data.value.cut
@@ -117,11 +124,7 @@ function display(value: string | null) {
         :aria-label="view[0] + '账户号'"
         maxlength="20"
       />
-      <el-button
-        :icon="RefreshCw"
-        :aria-label="'刷新' + view[0]"
-        @click="reload"
-      />
+      <el-button :icon="RefreshCw" :aria-label="'刷新' + view[0]" @click="reload" />
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-else-if="!data" role="status">正在查询…</p>
@@ -132,7 +135,15 @@ function display(value: string | null) {
         <table :aria-label="view[0]">
           <thead>
             <tr>
-              <th v-for="name in columns" :key="name">{{ name === '原始回执' ? '接收状态' : name }}</th>
+              <th v-for="name in columns" :key="name">
+                {{
+                  name === '原始回执'
+                    ? '接收状态'
+                    : name === '交易账户' && page === 'directory'
+                      ? '交易编号'
+                      : name
+                }}
+              </th>
             </tr>
           </thead>
           <tbody>

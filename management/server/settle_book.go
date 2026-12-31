@@ -24,9 +24,14 @@ SELECT b.account_id,b.currency,b.balance::text,b.equity::text,b.available::text,
   THEN '不同币种资金簿业务日不一致'
   WHEN rec.id IS NULL THEN '缺少资金对账'
   WHEN rec.cutoff<>b.cut OR rec.snapshot#>>'{book,version}' IS DISTINCT FROM a.version::text
+    OR CASE WHEN rec.snapshot#>'{book,statements}' IS NOT NULL THEN
+     (rec.snapshot#>'{book,statements}') IS DISTINCT FROM
+       (SELECT jsonb_agg(sc.id::text ORDER BY sc.id) FROM manager_counter_current sc WHERE sc.account_id=a.id AND sc.day=b.day)
+     OR jsonb_array_length(rec.snapshot#>'{book,statements}')<>(SELECT count(*) FROM manager_counter_members WHERE id=a.id)
+    ELSE EXISTS(SELECT FROM manager_counter_members WHERE id=a.id)
     OR (SELECT count(*) FROM manager_account_counters c WHERE c.account_id=a.id)<>1
     OR NOT EXISTS(SELECT FROM manager_account_counters c WHERE c.account_id=a.id AND c.counter=rec.counter AND c.external=rec.external)
-    OR EXISTS(SELECT FROM manager_account_counters c WHERE c.account_id<>a.id AND c.counter=rec.counter AND c.external=rec.external)
+    OR EXISTS(SELECT FROM manager_account_counters c WHERE c.account_id<>a.id AND c.counter=rec.counter AND c.external=rec.external) END
     OR NOT EXISTS(SELECT FROM jsonb_array_elements(rec.snapshot#>'{book,items}') q
        WHERE q->>'currency'=b.currency AND q->>'version'=b.version::text AND q->>'rateVersion' IS NOT DISTINCT FROM fx.version::text)
   THEN '资金对账截止、版本或绑定已变化'

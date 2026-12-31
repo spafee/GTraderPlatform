@@ -152,7 +152,7 @@ function back() {
       <strong
         >{{
           source === 'platform' && session.user?.dataProfile === 'runtime'
-            ? '管理账户 · 离线平台'
+            ? '内部账户 · 离线平台'
             : sources[source] || '来源无效'
         }}
         · {{ view.filters.day }}</strong

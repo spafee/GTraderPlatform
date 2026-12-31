@@ -11,6 +11,7 @@ import (
 
 type accountTemplate struct {
 	Name       string `json:"name"`
+	Purpose    string `json:"purpose"`
 	Level      string `json:"level"`
 	Type       string `json:"type"`
 	Status     string `json:"status"`
@@ -28,7 +29,7 @@ type accountGroup struct {
 	Version int64  `json:"version"`
 }
 
-const accountTemplateFields = `name,level,account_type,status,margin_rate::text,open_rate::text,close_rate::text,today_rate::text,version`
+const accountTemplateFields = `name,level,purpose,account_type,status,margin_rate::text,open_rate::text,close_rate::text,today_rate::text,version`
 const accountGroupFields = `name,kind,coalesce(parent,''),version`
 
 func (a accounts) directory(c *gin.Context) {
@@ -126,7 +127,7 @@ func (a accounts) saveGroup(c *gin.Context) {
 
 func scanTemplate(row pgx.Row) (accountTemplate, error) {
 	var t accountTemplate
-	err := row.Scan(&t.Name, &t.Level, &t.Type, &t.Status, &t.MarginRate, &t.OpenRate, &t.CloseRate, &t.TodayRate, &t.Version)
+	err := row.Scan(&t.Name, &t.Level, &t.Purpose, &t.Type, &t.Status, &t.MarginRate, &t.OpenRate, &t.CloseRate, &t.TodayRate, &t.Version)
 	return t, err
 }
 
@@ -146,7 +147,11 @@ func (a accounts) saveTemplate(c *gin.Context) {
 	if !readBody(c, &req) {
 		return
 	}
-	if !directoryInput(c, req.Name, req.Version, req.Reason) || !validAccountLevel(req.Level) || !validAccountType(req.Type) ||
+	keepPurpose := req.Version > 0 && req.Purpose == "" && validAccountLevel(req.Level)
+	if req.Level != "" {
+		req.Level, req.Purpose = openingClassification(req.Level, req.Purpose)
+	}
+	if !directoryInput(c, req.Name, req.Version, req.Reason) || !validAccountPurpose(req.Purpose) || !validAccountLevel(req.Level) || !validAccountType(req.Type) ||
 		!openStatus(req.Status) || !validDraftRates(req.MarginRate, req.OpenRate, req.CloseRate, req.TodayRate) {
 		fail(c, 400, "请核对账户模板、费率草稿、版本和原因")
 		return
@@ -155,20 +160,23 @@ func (a accounts) saveTemplate(c *gin.Context) {
 	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
 		var before *accountTemplate
 		action := "新增账户模板"
-		stmt := `INSERT INTO manager_account_templates(name,level,account_type,status,margin_rate,open_rate,close_rate,today_rate)
-            VALUES($1,$2,$3,$4,$5::text::numeric,$6::text::numeric,$7::text::numeric,$8::text::numeric)`
+		stmt := `INSERT INTO manager_account_templates(name,level,account_type,status,margin_rate,open_rate,close_rate,today_rate,purpose)
+            VALUES($1,$2,$3,$4,$5::text::numeric,$6::text::numeric,$7::text::numeric,$8::text::numeric,$9)`
 		if req.Version > 0 {
 			current, err := loadTemplate(ctx, tx, req.Name, req.Version, "FOR UPDATE")
 			if err != nil {
 				return err
 			}
 			before = &current
+			if keepPurpose {
+				req.Purpose = current.Purpose
+			}
 			action = "修改账户模板"
 			stmt = `UPDATE manager_account_templates SET level=$2,account_type=$3,status=$4,margin_rate=$5::text::numeric,
-                open_rate=$6::text::numeric,close_rate=$7::text::numeric,today_rate=$8::text::numeric,version=version+1 WHERE name=$1`
+                open_rate=$6::text::numeric,close_rate=$7::text::numeric,today_rate=$8::text::numeric,purpose=$9,version=version+1 WHERE name=$1`
 		}
 		saved, err := scanTemplate(tx.QueryRow(ctx, stmt+" RETURNING "+accountTemplateFields,
-			req.Name, req.Level, req.Type, req.Status, req.MarginRate, req.OpenRate, req.CloseRate, req.TodayRate))
+			req.Name, req.Level, req.Type, req.Status, req.MarginRate, req.OpenRate, req.CloseRate, req.TodayRate, req.Purpose))
 		if err != nil {
 			return err
 		}

@@ -42,7 +42,7 @@ export const pages = [
     id: 'accounts',
     permission: 'accounts.read',
     load: portfolio,
-    title: '账户管理',
+    title: '账户概览',
     icon: UsersRound,
   },
   {
@@ -71,11 +71,27 @@ export const pages = [
   },
   {
     section: '账户配置',
+    id: 'counter-accounts',
+    title: '柜台账户',
+    permission: 'admin',
+    icon: Landmark,
+    load: () => import('./accounts/TopologyPage.vue'),
+  },
+  {
+    section: '账户配置',
     id: 'directory',
-    title: '账户档案',
+    title: '内部交易账户',
     permission: 'accounts.read',
     icon: ContactRound,
     load: () => import('./accounts/DirectoryPage.vue'),
+  },
+  {
+    section: '账户配置',
+    id: 'account-links',
+    title: '账户关联',
+    permission: 'admin',
+    icon: GitPullRequest,
+    load: () => import('./accounts/TopologyPage.vue'),
   },
   {
     section: '账户配置',

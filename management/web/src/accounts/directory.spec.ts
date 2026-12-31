@@ -22,7 +22,8 @@ afterEach(() => vi.unstubAllGlobals())
 const template: Template = {
   name: '资金模板',
   type: '模拟',
-  level: '资金账户',
+  level: '独立账户',
+  purpose: '资金账户',
   status: '已冻结',
   version: 5,
   ...defaultDraft,
@@ -88,6 +89,9 @@ it('keeps the template revision and the selected parent during batch review', ()
   editor.batch.text = '000001 子户'
   expect(() => editor.preview()).toThrow('主账户')
   editor.batch.parent = '111111'
+  expect(editor.preview().rows).toContainEqual(
+    expect.objectContaining({ label: '旧用途', after: '资金账户' }),
+  )
   expect(editor.preview().payload).toEqual({
     template: '资金模板',
     templateVersion: 5,
@@ -170,12 +174,12 @@ it('revoke requires review, sends exactly once and blocks retries after a versio
 it('shows editing after directory permissions load but keeps partially hidden bindings locked', async () => {
   vi.stubGlobal('BroadcastChannel', undefined)
   const sheet = mount(ProfileDetails, {
-    props: { profile: { ...profile, bindingsLocked: true }, tab: '账户绑定', writable: false },
+    props: { profile: { ...profile, bindingsLocked: true }, tab: '交易员与旧关联', writable: false },
     global: { plugins: [ElementPlus, createPinia()], stubs: { RouterLink: true } },
   })
-  expect(sheet.text()).not.toContain('编辑档案')
+  expect(sheet.text()).not.toContain('编辑账户')
   await sheet.setProps({ writable: true })
-  expect(sheet.text()).toContain('编辑档案')
+  expect(sheet.text()).toContain('编辑账户')
   expect(sheet.text()).toContain('部分资金账户超出可见范围')
   expect(sheet.text()).not.toContain('编辑绑定')
 })

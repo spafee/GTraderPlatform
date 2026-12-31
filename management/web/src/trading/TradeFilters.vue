@@ -10,7 +10,7 @@ const props = defineProps<{ runtime?: boolean; allowRun?: boolean; view: View }>
 const emit = defineEmits<{ apply: [view: View]; refresh: [] }>()
 const activeSources = computed(() =>
   props.runtime
-    ? { ...(props.allowRun ? { run: sources.run } : {}), platform: '管理账户 · 离线平台' }
+    ? { ...(props.allowRun ? { run: sources.run } : {}), platform: '内部账户 · 离线平台' }
     : { simulation: sources.simulation, platform: sources.platform },
 )
 const draft = ref({ ...props.view.filters })

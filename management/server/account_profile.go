@@ -168,6 +168,23 @@ func (a accounts) saveBindings(c *gin.Context) {
 		if locked {
 			return nil, nil, errScope
 		}
+		if len(req.Counters) > 0 {
+			var routed bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_account_routes WHERE master=$1)`, current.ID).Scan(&routed); err != nil {
+				return nil, nil, err
+			}
+			if current.Parent != "" {
+				if _, err := tx.Exec(ctx, "SELECT id FROM manager_accounts WHERE id=$1 FOR SHARE", current.Parent); err != nil {
+					return nil, nil, err
+				}
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_account_routes WHERE master=$1)`, current.Parent).Scan(&routed); err != nil {
+					return nil, nil, err
+				}
+			}
+			if routed {
+				return nil, nil, accountError("请在账户关联中统一管理柜台路由")
+			}
+		}
 		for _, id := range req.Funds {
 			if id == current.ID {
 				return nil, nil, accountError("不能绑定账户自身")
@@ -180,7 +197,7 @@ func (a accounts) saveBindings(c *gin.Context) {
 		// replacement relationship set and its audit entry commit together.
 		var count int
 		err = tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT id FROM manager_accounts
-            WHERE id=ANY($1::text[]) AND group_name=$2 AND level='资金账户' AND status<>'已销户'
+            WHERE id=ANY($1::text[]) AND group_name=$2 AND purpose='资金账户' AND status<>'已销户'
             ORDER BY id FOR SHARE) AS selected`, req.Funds, current.Group).Scan(&count)
 		if err != nil {
 			return nil, nil, err
