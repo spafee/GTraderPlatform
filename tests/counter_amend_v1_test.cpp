@@ -464,13 +464,24 @@ void budget(const Path& path,std::size_t requested=0) {
   auto& g=*s.g;
   const U count=requested?requested:4;
   assert(g.remaining_history().amendments==count);
+  const auto idle=[&] {
+    const auto terms=g.working(s.t);
+    const auto room=g.remaining_history();
+    g.warm_amend_writer();
+    g.warm_amend_writer();
+    assert(g.working(s.t)==terms && g.remaining_history().amendments==room.amendments &&
+           g.remaining_history().fix_statuses==room.fix_statuses);
+  };
+  idle();
   for (U i=1;i<=count;++i) {
     s.a.revision=i;
     s.a.id=900+i;
     s.a.limit_ticks=i%2 ? 98 : 99;
     assert(s.request()==R::Requested);
+    idle(); // Pending, including a full history after the last request.
     assert(g.amend_report(11,s.ack(0),++s.now)==R::Accepted);
   }
+  idle();
   assert(s.request()==R::Replay);
   s.a={s.t,901+count,count+1,2,97,s.a.reference};
   assert(!g.remaining_history().amendments);
