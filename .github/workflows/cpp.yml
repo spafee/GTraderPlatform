@@ -178,6 +178,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           for dir in build "$RUNNER_TEMP/memory-delivery/build"; do
+            python3 -B tools/check_witness_restart.py "$dir/gtrader_leased_counter_v1_test"
             python3 -B tools/check_receiver_restart_v1.py \
               "$dir/gtrader_counter_dense_recovery_v1_test" \
               "$dir/gtrader_counter_parent_resume_v1_test" \
