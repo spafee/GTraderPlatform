@@ -392,7 +392,12 @@ void snapshot_batches(const Path& dir) {
     }};
     worker.start([&](Worker& progress) {
       progress.request_stop();
-      result=archive_owner_v1(path,scenario,recorder,stopped,Strict{},io,report,&progress,batch);
+      // A defaulted extra argument would still break typed SDK callbacks.
+      using BatchWriter=ArchiveResultV1 (*)(const Path&,ReplayManifestV1,Recorder&,
+          const std::atomic<bool>&,Strict&&,JournalCommitIoV1,ArchiveDiagnosticV1&,
+          Worker*,Batch) noexcept;
+      constexpr BatchWriter write_batch=&archive_owner_v1<U,U,Strict>;
+      result=write_batch(path,scenario,recorder,stopped,Strict{},io,report,&progress,batch);
       return result.status==Status::Sealed;
     });
     worker.join();

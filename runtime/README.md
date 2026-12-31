@@ -348,6 +348,11 @@ ordering after the last delivery. Join before freeing the recorder or the
 I/O context. A full ring latches loss. A write or sync failure is Unknown.
 Leave incomplete files unclaimed. Use a new path for a new session.
 
+The nine-argument overload ending in `ArchiveBatchV1` retains its original
+function pointer type and uses `ArchiveIdleV1::Immediate`. To opt in to idle
+coalescing for a burst writer, pass `ArchiveIdleV1::Coalesce` as the tenth
+argument. Rebuild consumers against the matching SDK headers and library.
+
 For failure diagnostics, pass an `ArchiveDiagnosticV1` by reference as
 the final argument to `archive_owner_v1` (after the I/O hooks),
 `load_owner_archive_v1` or `ReplaySourceV1::load`. Inspect the writer's
