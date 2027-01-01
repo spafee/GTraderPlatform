@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, reactive, shallowRef } from 'vue'
+import { computed, reactive, shallowRef, watch } from 'vue'
+import { useRead } from '../useRead'
 import { api, ApiError, errorText } from '../api'
 import {
   catalogs,
   lookupFor,
   showField,
   type Kind,
+  type Page,
   type RecordRow,
   type Field,
   type Fields,
@@ -20,6 +22,30 @@ const catalog = catalogs[props.kind]
 const editing = props.record.version > 0
 const visible = shallowRef(true)
 const fields: Fields = reactive({ ...props.record.fields })
+const templatePath = computed(() =>
+  props.kind === 'contract' && !editing && fields.product
+    ? '/api/ops/productspec?product=' + encodeURIComponent(fields.product)
+    : '',
+)
+const { data: specPage, error: specError } = useRead<Page>(templatePath)
+const spec = computed(() => specPage.value?.items.find((row) => row.fields.product === fields.product))
+const applied = shallowRef('')
+function applySpec() {
+  const row = spec.value
+  if (!row) return
+  fields.multiplier = row.fields.multiplier
+  fields.tick = row.fields.tick
+  applied.value = fields.product
+}
+watch(
+  () => fields.product,
+  () => {
+    if (applied.value && applied.value !== fields.product) {
+      fields.multiplier = fields.tick = ''
+      applied.value = ''
+    }
+  },
+)
 const reason = shallowRef('')
 const review = shallowRef(false)
 const submitting = shallowRef(false)
@@ -144,6 +170,16 @@ async function submit() {
         />
       </div>
       <div class="editor-field full">
+        <div v-if="templatePath" class="muted" aria-live="polite">
+          <template v-if="spec">
+            {{ fields.product }} 规格 #{{ spec.version }} · 乘数 {{ spec.fields.multiplier }} ·
+            最小变动价位 {{ spec.fields.tick }} · {{ spec.fields.tradeunit }}
+            <button type="button" class="link" @click="applySpec">套用品种规格</button>
+          </template>
+          <template v-else>{{
+            specError || (specPage ? '该品种尚无规格，请核实后手动填写。' : '正在查询品种规格…')
+          }}</template>
+        </div>
         <label for="ops-reason">变更原因</label>
         <el-input
           id="ops-reason"

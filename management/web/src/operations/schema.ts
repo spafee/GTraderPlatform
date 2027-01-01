@@ -10,6 +10,7 @@ export type Kind =
   | 'calendar'
   | 'session'
   | 'productsession'
+  | 'productspec'
   | 'parameter'
 export type Fields = Record<string, string>
 export interface RecordRow {
@@ -123,6 +124,17 @@ export const catalogs: Record<Kind, Catalog> = {
       name,
       { id: 'currency', label: '计价币种', lookup: 'currency', immutable: true },
       { id: 'category', label: '品种类别', lookup: 'category', defaultValue: 'UNKNOWN' },
+    ],
+  ),
+  productspec: catalog(
+    '品种规格',
+    '合约录入和开盘前检查可参考以下规格。调整品种规格不会修改已有合约。交易单位请写明每手对应的计量单位。',
+    ['product'],
+    [
+      { id: 'product', label: '品种', lookup: 'product' },
+      { id: 'multiplier', label: '乘数', input: 'integer' },
+      { id: 'tick', label: '最小变动价位', input: 'decimal' },
+      { id: 'tradeunit', label: '交易单位', hint: '例如 千克/手，最多 40 个字' },
     ],
   ),
   contract: catalog(
@@ -277,6 +289,7 @@ export const catalogs: Record<Kind, Catalog> = {
 export const references: Kind[] = [
   'exchange',
   'product',
+  'productspec',
   'contract',
   'fx',
   'currency',

@@ -67,6 +67,13 @@ func TestPreopenScenario(t *testing.T) {
 	if got["柜台连接"].State != "review" || got["上日结算"].State != "review" {
 		t.Fatal(got)
 	}
+	if got["品种规格"].State != "ok" {
+		t.Fatal(got)
+	}
+	refSave(a, "productspec", 1, `{"product":"IF","multiplier":"301","tick":"0.20000001","tradeunit":"元/点/手"}`, 200)
+	if x := probe(s); x["品种规格"].State != "review" || x["保证金与手续费"] != got["保证金与手续费"] {
+		t.Fatal(x)
+	}
 	bad := s
 	bad.Account = "931003"
 	if x := probe(bad); x["一手买开试算"].State != "blocked" {

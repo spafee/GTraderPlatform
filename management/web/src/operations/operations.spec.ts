@@ -151,6 +151,7 @@ const examples: Record<Kind, Fields> = {
     endday: '2026-12-25',
     endtime: '02:30',
   },
+  productspec: { product: 'AG', multiplier: '15', tick: '1', tradeunit: '千克/手' },
   productsession: {
     market: 'SHFE',
     product: 'AG',
@@ -293,4 +294,12 @@ it('checks local dates and the selected product schedule mode', () => {
   for (const closeat of ['', f.openat, '2026-12-25T24:00', '2026-02-29T22:00'])
     expect(validateRecord('productsession', { ...f, closeat })).toBeTruthy()
   expect(validateRecord('productsession', { ...f, arrangement: 'closed' })).toContain('留空')
+})
+
+it('limits trade unit text without rounding the minimum tick', () => {
+  expect(
+    validateRecord('productspec', { ...examples.productspec, tradeunit: '吨'.repeat(41) }),
+  ).toContain('40')
+  expect(validateRecord('productspec', { ...examples.productspec, tick: '0.00000001' })).toBe('')
+  expect(validateRecord('productspec', { ...examples.productspec, tick: '0.000000001' })).toBeTruthy()
 })
