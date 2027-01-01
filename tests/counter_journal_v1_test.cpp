@@ -160,6 +160,61 @@ void burst(const Path& path,bool fail) {
 }
 
 // A sparse live tail must be confirmed without a second publish or stop.
+// Reproduce the live-sized native ring at the pressure boundary. Hold one
+// partial commit, then the full burst behind it, without racing the consumer.
+void native_pressure(const Path& path) {
+  struct Barrier {
+    std::binary_semaphore entered{0},resume{0};
+    unsigned calls{};
+    static int sync(void* context,int fd) noexcept {
+      auto& barrier=*static_cast<Barrier*>(context);
+      assert(!HotPathIoScopeV1::active());
+      if (++barrier.calls<=2) {
+        barrier.entered.release();
+        assert(barrier.resume.try_acquire_for(20s));
+      }
+      return ::fsync(fd);
+    }
+  } gate;
+  constexpr U capacity=65536,reserve=100,limit=capacity-reserve;
+  constexpr U burst_rows=static_cast<U>(ArchiveBatchV1::Burst);
+  static_assert(burst_rows==512);
+  CounterJournalV1 journal(manifest,capacity,path,{&gate,nullptr,Barrier::sync},reserve);
+  const auto e=notice('A');
+  U ordinal=0;
+  const auto publish=[&] { assert(journal.append(e,view,++ordinal)); };
+  publish();
+  assert(gate.entered.try_acquire_for(20s));
+  for (U i=0;i<burst_rows;++i) publish();
+  gate.resume.release();
+  assert(gate.entered.try_acquire_for(20s));
+  {
+    HotPathIoScopeV1 hot;
+    for (U i=0;i<limit-1;++i) publish();
+    assert(journal.can_admit() && journal.can_checkpoint(1) && !journal.can_checkpoint(2));
+    publish();
+    for (U extra=0;extra<=reserve;++extra) {
+      if (extra) publish();
+      assert(!journal.can_admit() && !journal.can_checkpoint(1));
+      const auto denied=journal.last_admission_pressure().value();
+      assert(denied.attempted==ordinal && denied.queued==limit+extra && denied.limit==limit);
+      const auto sample=journal.monitor().value();
+      const auto& x=sample.exposure;
+      assert(!sample.fault && !x.rejected && !journal.cut().first_loss);
+      assert(x.confirmed==1 && x.uncertain && x.uncertain->first==2 && x.uncertain->last==1+burst_rows);
+      assert(x.queued && x.queued->first==2+burst_rows && x.queued->last==ordinal);
+      assert(x.confirmed+burst_rows+denied.queued==ordinal);
+    }
+  }
+  gate.resume.release();
+  const auto deadline=std::chrono::steady_clock::now()+20s;
+  while (journal.progress().confirmed<ordinal && std::chrono::steady_clock::now()<deadline)
+    std::this_thread::sleep_for(1ms);
+  assert(journal.progress().confirmed==ordinal && journal.can_admit());
+  publish();
+  assert(journal.finish().seal && journal.progress().verified==ordinal && !journal.cut().first_loss);
+}
+
 // While sync is blocked the remaining burst must stay available to drain.
 void sparse_tail(const Path& path) {
   Gate gate;
@@ -535,6 +590,7 @@ int main() {
   static_assert(archive_wait_v1(550us,63,false)==1450us);
   static_assert(archive_wait_v1(2ms,0,false)==0us);
   static_assert(archive_wait_v1(200ms,1,false)==0us);
+  native_pressure(root/"pressure");
   sparse_tail(root/"sparse");
   burst(root/"burst",false);
   burst(root/"uncertain",true);
