@@ -92,7 +92,7 @@ func TestRiskDeskApproval(t *testing.T) {
 	found := false
 	for _, m := range monitor.Members {
 		if m["account"] == order.Account {
-			found = m["confirmedNet"] == "-480.00" && m["lossLimit"] == "480.00" && m["lossCase"] == loss && m["lossWarning"] != nil
+			found = m["confirmedNet"] == "-480.00" && m["lossLimit"] == "480.00" && m["lossCase"] == loss && m["lossWarning"] != nil && m["lossReached"] == true
 		} else if m["lossCase"] != nil {
 			t.Fatal("limit leaked", m)
 		}

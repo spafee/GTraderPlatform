@@ -147,12 +147,14 @@ func (p fundPicture) valueAccounts(ctx context.Context, tx pgx.Tx, members []gin
 		}
 		r["dynamicEquity"] = minorDisplay(value, p.digits)
 		if value <= 0 {
+			r["equityNonPositive"] = true
 			r["valuationWarning"] = "动态权益非正，风险度不可用"
 			continue
 		}
 		ratio := big.NewRat(occupied, value)
 		r["riskPercent"] = new(big.Rat).Mul(ratio, big.NewRat(100, 1)).FloatString(4)
 		if occupied >= value {
+			r["marginReached"] = true
 			r["valuationWarning"] = "持仓保证金达到或超过动态权益"
 		}
 	}

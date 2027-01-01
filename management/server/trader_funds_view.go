@@ -121,6 +121,7 @@ func (p fundPicture) row(id string) gin.H {
 	r["realized"] = money(u.realized)
 	r["marked"] = money(u.marked)
 	if left < 0 || p.family < 0 {
+		r["cashShort"] = true
 		r["warning"] = "平仓后可用资金不足，请核查"
 	}
 	r["remaining"], r["held"], r["margin"], r["fee"], r["pending"] = money(left), money(u.held), money(u.margin), money(u.fee), u.pending

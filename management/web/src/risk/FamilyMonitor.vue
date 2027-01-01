@@ -5,48 +5,7 @@ import { timestamp } from '../format'
 import TradingBook from '../mandates/TradingBook.vue'
 const props = defineProps<{ master: string; currency: string; day: string }>()
 defineEmits<{ close: [] }>()
-type Bucket = {
-  account: string
-  trader: string
-  contract: string
-  currency: string
-  orders: number
-  working: number
-  executed: number
-  pending: number
-  rejected: number
-}
-type Member = {
-  account: string
-  base: string
-  remaining?: string
-  margin?: string
-  held?: string
-  fee?: string
-  floating?: string
-  dynamicEquity?: string
-  riskPercent?: string
-  valuationWarning?: string
-  valuationAt?: string
-  confirmedNet?: string
-  lossLimit?: string
-  lossCase?: string
-  lossWarning?: string
-  pending?: number
-  warning?: string
-  positionWarning?: string
-  quantityWarning?: string
-}
-type Monitor = {
-  master: string
-  currency: string
-  at: string
-  pin: string
-  basis: string
-  remaining: string
-  members: Member[]
-  buckets: Bucket[]
-}
+import { classify, filters, type Monitor, type Filter, type Bucket } from './familyAlerts'
 const path = computed(
   () =>
     '/api/mandates/trading-book?' +
@@ -65,6 +24,13 @@ const valuationAt = computed(() => data.value?.members?.find((m) => m.valuationA
 const accounts = computed(() => data.value?.buckets.filter((b) => b.account === account.value) ?? [])
 const traders = computed(() => [...new Set(accounts.value.map((b) => b.trader))].sort())
 const contracts = computed(() => accounts.value.filter((b) => trader.value === b.trader))
+const filter = shallowRef<Filter>('全部')
+const classified = computed(() => classify(data.value))
+const visible = computed(() => classified.value.filter((m) => m.tags.includes(filter.value)))
+function changeFilter(key: Filter) {
+  filter.value = key
+  select('')
+}
 function select(id: string) {
   account.value = id
   trader.value = traders.value[0] ?? ''
@@ -101,11 +67,26 @@ function reload() {
           <span class="muted">快照 {{ timestamp(data.at) }}（北京）</span>
         </p>
         <p v-if="data.basis" role="alert" class="warn">{{ data.basis }}</p>
-        <div class="scroll">
+        <div class="strip" role="group" aria-label="按预警筛选账户">
+          <el-button
+            v-for="key in filters"
+            :key="key"
+            :aria-pressed="filter === key"
+            :type="filter === key ? 'primary' : 'default'"
+            size="small"
+            @click="changeFilter(key)"
+          >
+            {{ key }} {{ classified.filter((m) => m.tags.includes(key)).length }}
+          </el-button>
+          <span class="muted">按户统计，同一账户可有多项提示</span>
+        </div>
+        <p v-if="!visible.length" role="status">当前筛选无匹配账户</p>
+        <div v-else class="scroll">
           <table aria-label="主子账户风险快照">
             <thead>
               <tr>
                 <th>交易账户</th>
+                <th>预警</th>
                 <th>账簿基准</th>
                 <th>剩余</th>
                 <th>模拟浮盈亏</th>
@@ -121,11 +102,20 @@ function reload() {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="m in data.members" :key="m.account" :class="{ chosen: m.account === account }">
+              <tr v-for="m in visible" :key="m.account" :class="{ chosen: m.account === account }">
                 <td>
                   <button class="link" :aria-pressed="m.account === account" @click="select(m.account)">
                     {{ m.account }} · {{ m.account === master ? '主' : '子' }}
                   </button>
+                </td>
+                <td>
+                  <span
+                    :class="{
+                      negative: m.tags.includes('风险预警'),
+                      warn: m.tags.length > 1 && !m.tags.includes('风险预警'),
+                    }"
+                    >{{ m.summary }}</span
+                  >
                 </td>
                 <td>{{ m.base }}</td>
                 <td>{{ m.remaining ?? '—' }}</td>
