@@ -8,6 +8,7 @@ import { useRead } from '../useRead'
 import { useSession } from '../session'
 import AccountPicker from '../shared/AccountPicker.vue'
 import Proposal from './Proposal.vue'
+import TraderDevices from './TraderDevices.vue'
 import FamilyAdmission from './FamilyAdmission.vue'
 import Trial from './Trial.vue'
 import Decision from './Decision.vue'
@@ -31,7 +32,7 @@ watch(
 const day = ref(session.user?.businessDay ?? '2026-12-25')
 const state = ref('')
 const page = ref(1)
-const dialog = ref<'template' | 'proposal' | 'trial' | 'family'>()
+const dialog = ref<'template' | 'proposal' | 'trial' | 'family' | 'devices'>()
 const selected = shallowRef<Entry>()
 watch([account, day, state, focus], () => (page.value = 1), { flush: 'sync' })
 watch(focus, () => close(false))
@@ -147,6 +148,11 @@ async function revoke() {
           :disabled="!account || !data"
           @click="dialog = 'family'"
           >核心联验</el-button
+        >
+        <el-button
+          v-if="session.user?.allAccounts && (session.admin || session.can('review'))"
+          @click="dialog = 'devices'"
+          >交易员登录限制</el-button
         >
         <span class="grow" />
         <el-button
@@ -280,6 +286,7 @@ async function revoke() {
       :source="data?.current || null"
       @close="close"
     />
+    <TraderDevices v-if="dialog === 'devices'" :account="account" @close="close(false)" />
     <FamilyAdmission
       v-if="dialog === 'family'"
       :key="account + day"

@@ -1,0 +1,93 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"gtrader/manager/internal/traderlogin"
+)
+
+var errTraderLogin = errors.New("trader login refused")
+
+func (a accounts) traderLogin(c *gin.Context) {
+	var q traderlogin.Proof
+	if !readBody(c, &q) {
+		return
+	}
+	const denied = "交易员身份、授权或登录设备不符合要求"
+	if !bindingCode.MatchString(q.Trader) || len(q.MAC) > 32 || !q.Valid(deviceKey(q.PublicKey), time.Now()) {
+		fail(c, 401, denied)
+		return
+	}
+	ctx := c.Request.Context()
+	token := rand.Text()
+	var ids []string
+	var revisions []byte
+	var expires time.Time
+	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197716,hashtext($1))", q.Trader); err != nil {
+			return err
+		}
+		v, err := readDevicePolicy(ctx, tx, q.Trader)
+		if err != nil {
+			return err
+		}
+		p := v.Current
+		mac := canonicalMAC(q.MAC)
+		if p.Version == 0 || !slices.Contains(p.Keys, q.PublicKey) || p.Restricted && (mac == "" || !slices.Contains(p.Addresses, mac)) {
+			return errTraderLogin
+		}
+		err = tx.QueryRow(ctx, `SELECT coalesce(array_agg(t.account_id ORDER BY t.account_id),ARRAY[]::text[]), coalesce(jsonb_object_agg(t.account_id,a.version),'{}'::jsonb) FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=$1 AND a.purpose='交易账户' AND a.status='正常' AND a.parent_id IS NOT NULL`, q.Trader).Scan(&ids, &revisions)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return errTraderLogin
+		}
+		// Keep nonce tombstones for longer than the signature lifetime even if
+		// a device is revoked. A new approval never restores an older session.
+		if _, err = tx.Exec(ctx, "DELETE FROM manager_trader_sessions WHERE expires_at < now()-interval '5 minutes'"); err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO manager_trader_sessions(digest,policy,nonce,accounts,expires_at)
+ SELECT $1,$2,$3,$4,clock_timestamp()+interval '8 hours' WHERE abs(extract(epoch FROM clock_timestamp())-$5::bigint)<=60
+ ON CONFLICT DO NOTHING RETURNING expires_at`, sessionDigest(token), p.Version, q.Nonce, revisions, q.Issued).Scan(&expires)
+		if err != nil {
+			return err
+		}
+		return audit(ctx, tx, "交易员/"+q.Trader, "交易员登录", q.Trader, "离线客户端", nil, gin.H{"version": p.Version, "restricted": p.Restricted, "accounts": len(ids)})
+	})
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errTraderLogin) {
+		fail(c, 401, denied)
+		return
+	}
+	if err != nil {
+		internal(c, err)
+		return
+	}
+	c.JSON(200, gin.H{"token": token, "expires": expires, "accounts": ids, "day": tradeDay})
+}
+
+// Revalidate membership and the approved device policy in the same read
+// snapshot used by the isolated order compiler. No SQL enters the C++ owner.
+func traderScope(ctx context.Context, tx pgx.Tx, auth string) (principal, error) {
+	token, ok := strings.CutPrefix(auth, "Bearer ")
+	if !ok || len(token) < 22 || len(token) > 128 {
+		return principal{}, errTraderLogin
+	}
+	var p principal
+	err := tx.QueryRow(ctx, `SELECT d.trader, ARRAY(SELECT t.account_id FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=d.trader AND s.accounts->>t.account_id=a.version::text AND a.purpose='交易账户' AND a.status='正常' AND a.parent_id IS NOT NULL)
+ FROM manager_trader_sessions s JOIN manager_trader_login_policy d ON d.id=s.policy
+ WHERE s.digest=$1 AND s.expires_at>clock_timestamp() AND d.state='approved'
+ AND NOT EXISTS(SELECT FROM manager_trader_login_policy n WHERE n.trader=d.trader AND n.state='approved' AND n.id>d.id)`, sessionDigest(token)).Scan(&p.Username, &p.Accounts)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && len(p.Accounts) == 0 {
+		return principal{}, errTraderLogin
+	}
+	return p, err
+}

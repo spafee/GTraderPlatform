@@ -44,3 +44,31 @@ END $$;
 CREATE OR REPLACE TRIGGER manager_offline_permission_history BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_offline_permissions
 FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_grant();
 CREATE INDEX IF NOT EXISTS manager_mandate_dispatch ON manager_mandates(id) WHERE command IS NOT NULL;
+
+-- Trading identities never inherit management sessions. A missing policy
+-- grants no login. The newest approved row replaces every earlier version.
+CREATE TABLE IF NOT EXISTS manager_trader_login_policy (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ trader text NOT NULL,
+ restrict_mac boolean NOT NULL DEFAULT true,
+ addresses text[] NOT NULL DEFAULT '{}',
+ public_keys text[] NOT NULL DEFAULT '{}',
+ applicant text NOT NULL,
+ reason text NOT NULL,
+ submitted_at timestamptz NOT NULL DEFAULT now(),
+ state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','rejected')),
+ reviewer text,
+ note text,
+ reviewed_at timestamptz,
+ CHECK(reviewer IS NULL OR reviewer<>applicant)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS trader_one_pending ON manager_trader_login_policy(trader) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS trader_effective ON manager_trader_login_policy(trader,id DESC) WHERE state='approved';
+CREATE TABLE IF NOT EXISTS manager_trader_sessions (
+ digest bytea PRIMARY KEY,
+ policy bigint NOT NULL REFERENCES manager_trader_login_policy(id),
+ nonce text UNIQUE NOT NULL,
+ accounts jsonb NOT NULL,
+ expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS trader_session_expiry ON manager_trader_sessions(expires_at);
