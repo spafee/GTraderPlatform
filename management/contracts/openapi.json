@@ -4234,7 +4234,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "parameterMarkets": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {"type":"string","pattern":"^[A-Z][A-Z0-9._-]{0,23}$"},
+                    "description": "参数草稿、手数上限与风险度预警线的市场范围。空数组表示全部，修改时省略保留原值。"
+                  }
+                }
               }
             }
           }
@@ -4286,7 +4294,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "parameterMarkets": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {"type":"string","pattern":"^[A-Z][A-Z0-9._-]{0,23}$"},
+                    "description": "参数草稿、手数上限与风险度预警线的市场范围。空数组表示全部，修改时省略保留原值。"
+                  }
+                }
               }
             }
           }

@@ -8,6 +8,7 @@ export function statusLabel(value: string) {
   return value === '只平仓' ? '禁止开仓 / 只平仓' : value
 }
 export interface User {
+  parameterMarkets?: string[]
   dataProfile?: string
   runAccount?: boolean
   businessDay?: string

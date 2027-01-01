@@ -4,6 +4,7 @@ export interface AccessRole {
   version: number
 }
 export interface AccessGroup {
+  parameterMarkets?: string[]
   name: string
   role: string
   allAccounts: boolean
@@ -33,6 +34,7 @@ export interface AccessSession {
   current: boolean
 }
 export interface AccessSnapshot {
+  parameterMarkets?: string[]
   currentRun?: string
   permissions: string[]
   roles: AccessRole[]
@@ -88,6 +90,9 @@ export function roleSummary(permissions: string[]) {
   return permissions.map((p) => grants[p] ?? p).join('、') || '无权限'
 }
 
+export function parameterSummary(group?: AccessGroup) {
+  return group ? group.parameterMarkets?.join('、') || '全部市场' : '范围不可用'
+}
 export function scopeSummary(group?: AccessGroup) {
   if (!group) return '范围不可用'
   if (group.allAccounts) return '全部交易账户'
@@ -161,7 +166,7 @@ export function permissionError(permissions: string[], restricted: boolean) {
   if (permissions.includes('risk.read') && !permissions.includes('funds.read'))
     return '查询风险处置需要查询资金权限'
   if (restricted && permissions.includes('audit.read'))
-    return '操作日志包含全局数据。仅限绑定全部交易账户的用户组。'
+    return '操作日志包含全局数据，用户组须拥有全部交易账户及市场参数范围。'
   for (const permission of permissions) {
     const need = requiredRead[permission]
     if (need && !permissions.includes(need))

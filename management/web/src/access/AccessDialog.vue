@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { shallowRef } from 'vue'
 import { api, ApiError, errorText } from '../api'
-import { categories, grants, roleSummary, scopeSummary, type Edit, type AccessSnapshot } from './model'
+import {
+  categories,
+  grants,
+  roleSummary,
+  scopeSummary,
+  parameterSummary,
+  type Edit,
+  type AccessSnapshot,
+} from './model'
 import { useAccessDraft } from './useAccessDraft'
 import AccountPicker from '../shared/AccountPicker.vue'
 import AccountScope from './AccountScope.vue'
@@ -31,6 +39,8 @@ const {
   permissions,
   all,
   accountGroups,
+  limitMarkets,
+  selectedMarkets,
   accounts,
   reason,
   affected,
@@ -129,9 +139,8 @@ async function save() {
             <el-option v-for="g in snapshot.groups" :key="g.name" :value="g.name" :label="g.name" />
           </el-select>
           <div v-if="selectedGroup" class="note">
-            {{ selectedGroup.role }} · {{ scopeSummary(selectedGroup) }}<br />{{
-              roleSummary(selectedRole?.permissions ?? [])
-            }}
+            {{ selectedGroup.role }} · {{ scopeSummary(selectedGroup) }} · 市场参数
+            {{ parameterSummary(selectedGroup) }}<br />{{ roleSummary(selectedRole?.permissions ?? []) }}
           </div>
         </div>
         <template v-if="create || reset">
@@ -183,6 +192,29 @@ async function save() {
             <el-option v-for="r in snapshot.roles" :key="r.name" :value="r.name" :label="r.name" />
           </el-select>
           <p v-if="selectedRole" class="note">{{ roleSummary(selectedRole.permissions) }}</p>
+        </div>
+        <div class="field">
+          <label><input type="checkbox" v-model="limitMarkets" /> 限定市场参数范围</label>
+          <el-select
+            v-if="limitMarkets"
+            v-model="selectedMarkets"
+            multiple
+            filterable
+            id="access-parameter-markets"
+            aria-label="参数市场"
+            placeholder="选择允许的交易所"
+          >
+            <el-option
+              v-for="code in snapshot.parameterMarkets"
+              :key="code"
+              :label="code"
+              :value="code"
+            />
+          </el-select>
+          <p class="note">
+            {{ limitMarkets ? '仅限所选市场' : '全部市场' }} ·
+            适用于参数草稿、单笔手数上限和风险度预警线的查询与审批。交易账户范围另行设置。
+          </p>
         </div>
         <AccountScope v-model:all="all" v-model:groups="accountGroups" v-model:accounts="accounts" />
       </template>

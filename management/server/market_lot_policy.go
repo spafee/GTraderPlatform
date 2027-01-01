@@ -35,7 +35,7 @@ func (s marketRuleService) listRules(c *gin.Context) {
 	}
 	var data []byte
 	err = s.db.QueryRow(c.Request.Context(), `WITH filtered AS (
- SELECT * FROM manager_market_rules WHERE setting=$5 AND ($1::bigint=0 OR id=$1) AND ($2='' OR market=$2)
+ SELECT * FROM manager_market_rules WHERE setting=$5 AND (coalesce(cardinality($6::text[]),0)=0 OR market=ANY($6)) AND ($1::bigint=0 OR id=$1) AND ($2='' OR market=$2)
  ), page AS (SELECT * FROM filtered ORDER BY (state='pending') DESC,id DESC LIMIT $3 OFFSET $4)
  SELECT jsonb_build_object('total',(SELECT count(*) FROM filtered),'items',coalesce(jsonb_agg(
  jsonb_build_object('id',r.id::text,'market',r.market,'day',to_char(r.day,'YYYY-MM-DD'),
@@ -43,7 +43,7 @@ func (s marketRuleService) listRules(c *gin.Context) {
  'lots',CASE WHEN r.setting='maxLots' THEN r.amount END,'threshold',CASE WHEN r.setting='riskAlert' THEN r.amount::text END,'state',r.state,'applicant',r.applicant,'reason',r.reason,
  'reviewer',r.reviewer,'note',r.note,'submittedAt',r.submitted_at,'reviewedAt',r.reviewed_at,
  'latest',r.state='approved' AND NOT EXISTS (SELECT FROM manager_market_rules n WHERE n.market=r.market AND n.setting=r.setting AND n.day=r.day AND n.id>r.id AND n.state='approved'))
- ORDER BY (r.state='pending') DESC,r.id DESC),'[]'::jsonb)) FROM page r`, id, market, size, offset, s.setting).Scan(&data)
+ ORDER BY (r.state='pending') DESC,r.id DESC),'[]'::jsonb)) FROM page r`, id, market, size, offset, s.setting, actor(c).ParameterMarkets).Scan(&data)
 	if err != nil {
 		internal(c, err)
 		return
@@ -69,6 +69,27 @@ func (s marketRuleService) ruleDraft(ctx context.Context, tx pgx.Tx, market, day
 	return amount, err
 }
 
+// Lock persisted scope and permission rows for the entire write. Approval
+// re-checks the maker as well, since a grant can change while pending.
+func parameterGrant(ctx context.Context, tx pgx.Tx, user, market, permission string) error {
+	if user == "admin" {
+		return nil
+	}
+	var allowed bool
+	err := tx.QueryRow(ctx, `SELECT u.enabled AND NOT u.locked AND NOT u.must_change
+ AND r.permissions @> ARRAY['reference.read',$3::text]
+ AND (cardinality(g.parameter_markets)=0 OR $2::text=ANY(g.parameter_markets))
+ FROM manager_users u JOIN manager_user_groups g ON u.group_name=g.name JOIN manager_roles r ON r.name=g.role_name
+ WHERE u.username=$1 FOR SHARE OF u,g,r`, user, market, permission).Scan(&allowed)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if !allowed {
+		return policyIssue{403, "操作员未获该市场参数授权"}
+	}
+	return nil
+}
+
 // Per-market, per-setting serialization protects the previous value shown to the
 // reviewer. Future entries do not override the cap on earlier trading days.
 func (s marketRuleService) submitRule(c *gin.Context) {
@@ -85,6 +106,12 @@ func (s marketRuleService) submitRule(c *gin.Context) {
 	ctx := c.Request.Context()
 	var id string
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := parameterGrant(ctx, tx, user, in.Market, "system.write"); err != nil {
+			return err
+		}
+		if err := policyGrant(ctx, tx, user, "system.write"); err != nil {
+			return err
+		}
 		if err := lockPolicy(ctx, tx, s.setting+"/"+in.Market); err != nil {
 			return err
 		}
@@ -146,6 +173,9 @@ func (s marketRuleService) reviewRule(c *gin.Context) {
 		if err := tx.QueryRow(ctx, "SELECT market FROM manager_market_rules WHERE id=$1 AND setting=$2", id, s.setting).Scan(&m); err != nil {
 			return err
 		}
+		if err := parameterGrant(ctx, tx, user, m, "review"); err != nil {
+			return err
+		}
 		if err := lockPolicy(ctx, tx, s.setting+"/"+m); err != nil {
 			return err
 		}
@@ -164,7 +194,7 @@ func (s marketRuleService) reviewRule(c *gin.Context) {
 			}
 		}
 		if in.Decision == "approved" {
-			if err := policyGrant(ctx, tx, applicant, "reference.read"); err != nil {
+			if err := parameterGrant(ctx, tx, applicant, m, "system.write"); err != nil {
 				return err
 			}
 			if err := policyGrant(ctx, tx, applicant, "system.write"); err != nil {

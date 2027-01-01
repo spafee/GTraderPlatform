@@ -20,9 +20,11 @@ import PriceReviewPanel from './PriceReviewPanel.vue'
 import RecordEditor from './RecordEditor.vue'
 import CatalogTransfer from './CatalogTransfer.vue'
 import CatalogRestore from './CatalogRestore.vue'
+import { useSession } from '../session'
 import { useRead } from '../useRead'
 import { isDate } from './validation'
 
+const session = useSession()
 const props = defineProps<{ kind: Kind; admin: boolean; exportable?: boolean; priceFocus?: string }>()
 const emit = defineEmits<{ changed: [] }>()
 const revision = shallowRef(0)
@@ -106,6 +108,9 @@ function saved(row: RecordRow) {
 </script>
 
 <template>
+  <p v-if="kind === 'parameter' && session.user?.parameterMarkets?.length" class="muted">
+    市场参数范围 · {{ session.user.parameterMarkets.join('、') }}
+  </p>
   <MarketRulePanel v-if="kind === 'parameter'" ref="lotPanel" setting="maxLots" />
   <MarketRulePanel v-if="kind === 'parameter'" ref="riskPanel" setting="riskAlert" />
   <PriceReviewPanel
@@ -247,6 +252,7 @@ function saved(row: RecordRow) {
   </div>
   <p class="muted hint">{{ catalog.hint }}</p>
   <RecordEditor
+    :parameter-markets="session.user?.parameterMarkets"
     v-if="selection && admin"
     :kind="kind"
     :record="selection"
