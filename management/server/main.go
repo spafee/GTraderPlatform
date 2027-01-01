@@ -416,7 +416,7 @@ func run() error {
 	if traderOnly {
 		var marks *pgxpool.Pool
 		if os.Getenv("MANAGER_TRADER_MARKS") == "1" {
-			marks, err = jobPool(lifecycle, db, 1)
+			marks, err = jobPool(lifecycle, db, markReaders)
 			if err != nil {
 				return err
 			}
