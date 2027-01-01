@@ -70,7 +70,14 @@ func TestFamilyAdmission(t *testing.T) {
 	if w := a.call("GET", path, "", 200); strings.Count(w.Body.String(), "已接收，须逐单核验") != 2 {
 		t.Fatal(w.Body.String())
 	}
+	desk := newTraderDesk(accounts{f.db})
+	if err = desk.resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a.r = routerWithDesk(f.db, &sessions{db: f.db}, "", desk)
+	b.r = a.r
 	exerciseTraderLogin(t, &f, q)
+	verifyFamilyRestart(t, &f, desk)
 	z, x, y, h := q, q, q, q
 	z.Account = "931003"
 	x.Trader = "T02"

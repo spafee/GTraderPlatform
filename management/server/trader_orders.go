@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -134,7 +135,17 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 				return
 			}
 		}
-		items = append(items, o.view())
+		view := o.view()
+		if d.journal != nil && q.Action != "query" && !replay {
+			body, e := json.Marshal(view)
+			if e != nil {
+				o.book.freeze()
+				internal(c, e)
+				return
+			}
+			d.journal.Events = append(d.journal.Events, deskEvent{Request: o.request, Trader: o.order.Trader, Row: o.row, Action: q.Action, Filled: filled, Expected: body})
+		}
+		items = append(items, view)
 	}
 	if q.Request != "" && len(items) == 0 {
 		fail(c, 404, "未找到可操作的委托")

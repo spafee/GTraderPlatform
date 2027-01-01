@@ -117,12 +117,13 @@ func TestTraderSplitProcess(t *testing.T) {
 	if json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Token == "" || session.Book == "" {
 		t.Fatal("missing session")
 	}
-	client.r = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	authorized := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("Authorization", "Bearer "+session.Token)
 		r.Header.Set("X-Trading-Book", session.Book)
 		r.Header.Set("X-Order-Request", r.URL.Query().Get("ref"))
 		trade.ServeHTTP(w, r)
 	})
+	client.r = authorized
 	send := func(ref string, q familyOrder, want string) {
 		t.Helper()
 		got := client.call("POST", "trader/simulate?ref="+ref, fundJSON(a, map[string]any{"orders": []familyOrder{q}}), 200)
@@ -166,6 +167,7 @@ func TestTraderSplitProcess(t *testing.T) {
 		t.Fatal(got.Body.String())
 	}
 	step("query", 0, `"position":2`)
+	client.call("POST", "trader/orders", `{"action":"cancel","request":"next","row":1}`, 200)
 	// A parallel process cannot acquire the book, even with a valid proof.
 	other, stopOther := splitProcess(t, dsn, "trader")
 	defer stopOther()
@@ -175,5 +177,67 @@ func TestTraderSplitProcess(t *testing.T) {
 	stopTrader()
 	client.call("POST", "trader/login", sign(), 409)
 	client.call("GET", query, "", 409)
-	t.Log("same-day owner loss did not grant a new opening balance")
+	t.Log("parallel owner did not grant a new opening balance")
+	verifyInvalidHandoff(t, &f)
+
+	restored, stopRestored := splitProcess(t, dsn, "trader")
+	defer stopRestored()
+	trade = restored
+	client.r = authorized
+	client.call("POST", "trader/orders", `{"action":"query"}`, 401)
+	previous := session
+	w = client.call("POST", "trader/login", sign(), 200)
+	if json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Book != previous.Book || session.Token == previous.Token {
+		t.Fatal("wrong resumed identity")
+	}
+	step("query", 0, `"remaining":"158320.00"`)
+	step("query", 0, `"position":2`)
+	send("first", order, `"remaining":"398800.00"`)
+	send("overdraw", order, "本户可用额度不足")
+	for _, op := range []string{"cancel", "confirm"} {
+		got := client.call("POST", "trader/orders", fundJSON(a, map[string]any{"action": op, "request": "next", "row": 1, "filled": 0}), 200)
+		if op == "cancel" && (!strings.Contains(got.Body.String(), `"replay":true`) || !strings.Contains(got.Body.String(), `"state":"pending"`)) {
+			t.Fatal("pending cancellation lost")
+		}
+		if op == "confirm" && !strings.Contains(got.Body.String(), `"remaining":"759520.00"`) {
+			t.Fatal(got.Body.String())
+		}
+	}
+	t.Log("planned restart recovered original hold, fees, cancellation and position")
+	stopRestored()
+	// Consume the same handoff concurrently. At most one candidate receives its original epoch.
+	results := make(chan *traderDesk, 2)
+	for range 2 {
+		go func() {
+			d := newTraderDesk(accounts{f.db})
+			if err := d.resume(t.Context()); err != nil {
+				t.Error(err)
+			}
+			results <- d
+		}()
+	}
+	owners := 0
+	for range 2 {
+		d := <-results
+		if d.epoch == session.Book {
+			owners++
+			if len(d.orders) != 2 || d.orders[1].decision.Cancelled != 5 {
+				t.Error("lost post-restart confirmation")
+			}
+			for _, book := range d.books {
+				book.freeze()
+			}
+			if d.seal(t.Context()) == nil {
+				t.Error("published frozen owner")
+			}
+		}
+	}
+	if owners != 1 {
+		t.Fatalf("resumed %d owners", owners)
+	}
+	var count int
+	if err := f.db.QueryRow(t.Context(), "SELECT count(*) FROM manager_trader_handoff").Scan(&count); err != nil || count != 0 {
+		t.Fatal("image reused")
+	}
+
 }

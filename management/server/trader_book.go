@@ -32,6 +32,7 @@ type traderDesk struct {
 	orders    []*bookOrder
 	recorded  int
 	published atomic.Pointer[[]fundPicture]
+	journal   *deskJournal
 }
 
 type bookReceipt struct {
@@ -56,6 +57,7 @@ type traderBook struct {
 	used, partials int
 	check          *familyCheck
 	process        *os.Process
+	exitErr        error
 	writer         io.WriteCloser
 	reader         *bufio.Reader
 	output         *os.File
@@ -91,6 +93,14 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 	if err != nil {
 		return err
 	}
+	if err = d.plan(t, master, currency, digits, members, orders, rows); err != nil {
+		return err
+	}
+	t.updates, err = t.book.allocations(ctx, tx, currency, members)
+	return err
+}
+
+func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, members bookBases, orders []familyOrder, rows []familyDecision) error {
 	for id := range members {
 		if prior := d.assigned[[2]string{id, currency}]; prior != "" && prior != master {
 			return bookConflict("交易账户归属已变化，须核对原账簿")
@@ -110,10 +120,6 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 	}
 	if digits != b.digits {
 		return bookConflict("币种精度变化")
-	}
-	t.updates, err = b.allocations(ctx, tx, currency, members)
-	if err != nil {
-		return err
 	}
 	scopes := map[[2]string]bool{}
 	n := 0
@@ -178,7 +184,7 @@ func (b *traderBook) start() error {
 	b.reader = bufio.NewReader(out)
 	b.output = out
 	b.done = make(chan struct{})
-	go func() { _ = cmd.Wait(); close(b.done) }()
+	go func() { b.exitErr = cmd.Wait(); close(b.done) }()
 	return nil
 }
 func (b *traderBook) freeze() {
@@ -242,23 +248,40 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		fail(c, 409, "模拟回执容量不足，原回执继续保留")
 		return
 	}
+	if t.book != nil {
+		defer d.publishFunds()
+	}
+	var event deskEvent
+	if d.journal != nil {
+		event = captureAdmission(t, orders, rows)
+	}
+	body, err := d.execute(t, orders, rows)
+	if err != nil {
+		fail(c, 503, "模拟账簿已冻结，结果未决，请勿重发")
+		return
+	}
+	if d.journal != nil {
+		event.Expected = body
+		d.journal.Events = append(d.journal.Events, event)
+	}
+	c.Data(200, "application/json; charset=utf-8", body)
+}
+
+func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDecision) ([]byte, error) {
 	// Record the request before writing to the owner. An incomplete outcome
 	// remains unresolved even if a later permission check would reject it.
 	record := &bookReceipt{digest: t.digest}
 	d.receipts[t.key] = record
 	d.recorded += len(rows)
 	if t.book != nil {
-		defer d.publishFunds()
 		if err := t.book.reallocate(t.updates); err != nil {
 			t.book.freeze()
-			fail(c, 503, "划拨回执未决，账簿已冻结，禁止重发")
-			return
+			return nil, err
 		}
 		t.bind()
 		if err := t.book.apply(orders, rows); err != nil {
 			t.book.freeze()
-			fail(c, 503, "模拟账簿已冻结，结果未决，请勿重发")
-			return
+			return nil, err
 		}
 	}
 	body, err := json.Marshal(gin.H{"offline": true, "orders": rows, "book": d.epoch, "request": t.key[1]})
@@ -266,8 +289,7 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		if t.book != nil {
 			t.book.freeze()
 		}
-		internal(c, err)
-		return
+		return nil, err
 	}
 	for i, r := range rows {
 		if r.Token != "" {
@@ -275,5 +297,5 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		}
 	}
 	record.body = body
-	c.Data(200, "application/json; charset=utf-8", body)
+	return body, nil
 }

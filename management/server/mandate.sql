@@ -89,3 +89,15 @@ CREATE TABLE IF NOT EXISTS manager_trader_desks (
 );
 -- Old sessions have no book identity. Preserve their nonce tombstones.
 ALTER TABLE manager_trader_sessions ADD COLUMN IF NOT EXISTS epoch text REFERENCES manager_trader_desks(epoch);
+
+-- Created only after the dedicated HTTP server drains cleanly. Recovery
+-- consumes the complete image in the same transaction as session expiry.
+CREATE TABLE IF NOT EXISTS manager_trader_handoff (
+ epoch text PRIMARY KEY REFERENCES manager_trader_desks(epoch),
+ payload bytea NOT NULL CHECK(octet_length(payload) BETWEEN 1 AND 67108864),
+ digest bytea NOT NULL CHECK(octet_length(digest)=32),
+ event_count integer NOT NULL CHECK(event_count BETWEEN 0 AND 12288),
+ row_count integer NOT NULL CHECK(row_count BETWEEN 0 AND 4096),
+ order_count integer NOT NULL CHECK(order_count BETWEEN 0 AND row_count),
+ sealed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
