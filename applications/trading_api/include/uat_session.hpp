@@ -16,5 +16,5 @@ struct Front {
   virtual int dispatch(const Request&,CThostFtdcOrderField& result)=0;
   virtual void quiesced() {} // Worker thread, once the request loop has ended.
 };
-CThostFtdcTraderApi* createTrader(Front&);
+TRADER_API_EXPORT CThostFtdcTraderApi* createTrader(Front&);
 }

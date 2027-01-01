@@ -6,7 +6,21 @@
 
 ## 构建与运行
 
-在项目根目录执行，SDK 指向三份头文件所在目录。构建机需要支持 C++20 的编译器、CMake 和 Python 3，客户端示例使用 C++17。
+### Linux 和 Windows 独立构建
+
+只部署交易和行情客户端库时，在仓库根目录开启 `-DGTRADER_CTP_CLIENT_ONLY=ON`，用 `-DGTRADER_CTP_INCLUDE` 指向同一平台、同一版本的四份原始头文件所在目录。除交易接口使用的三份文件外，还需要 `ThostFtdcMdApi.h`。两套接口使用独立会话。详见[行情接口和两库构建步骤](../market_data_api/README.md)。
+
+| 平台 | 交易库 | 客户端接入 |
+| --- | --- | --- |
+| Linux | `thosttraderapi_se.so` | 链接 `-L目录 -l:thosttraderapi_se.so`，运行时搜索路径指向隔离目录 |
+| Windows MSVC | `thosttraderapi_se.dll` | 链接同一次构建的 `thosttraderapi_se.lib`，将 DLL 与测试程序放在同一目录 |
+| Windows LLVM-MinGW | `thosttraderapi_se.dll` | 链接同一次构建的 `libthosttraderapi_se.dll.a`，将 DLL 与测试程序放在同一目录 |
+
+同一 CMake 工程中直接链接 `GTrader::TradingApi`。手工集成 Windows 客户端时，定义 `WIN32` 和 `ISLIB`，仅在编译交易 DLL 时定义 `LIB_TRADER_API_EXPORT`。客户端、动态库和导入库的架构及 C++ ABI 必须匹配。MSVC 和 MinGW 的 C++ 导入库不能混用。
+
+### 完整平台中的交易接口
+
+在项目根目录执行以下命令，SDK 指向三份交易头文件所在目录。构建机需要支持 C++20 的编译器、CMake 和 Python 3，客户端示例使用 C++17。
 
 ```sh
 build="$HOME/Library/Caches/GTraderPlatform/trading-api/client"
@@ -17,7 +31,7 @@ ctest --test-dir "$build" -R '^(ctp_|gtrader_trading_api$)' --output-on-failure 
 "$build/applications/trading_api/ctp_client_example"
 ```
 
-Linux 生成 `thosttraderapi_se.so`，macOS 生成 `thosttraderapi_se.dylib`。CMake 客户端链接 `GTrader::TradingApi`，它是 `thosttraderapi_se` 的别名。Linux 可用 `-L目录 -l:thosttraderapi_se.so`，确保运行时搜索路径也指向隔离目录。构建只读 SDK 头文件，不链接厂商库。未提供 SDK 时仍可构建内存模拟器和内核回归。
+macOS 生成 `thosttraderapi_se.dylib`。构建只读 SDK 头文件，不链接厂商库。完整平台未提供 SDK 时仍可构建内存模拟器和内核回归。
 
 按目标 SDK 单独构建和链接。已对照 Linux 6.7.10 和 macOS 6.7.13，两者的工厂参数与私有流订阅签名有差别。变更头文件或编译器后需重建。仅有同名库和符号无法保证任意已编译客户端可以直接替换。
 
