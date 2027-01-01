@@ -256,6 +256,11 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	if rows := monitor("&filter=first&state=active"); len(rows) != 1 || rows[0].Working != 5 {
 		t.Fatal(rows)
 	}
+	initial := monitor("&filter=first")
+	original := initial[0].Evidence
+	if original == nil || original.Grant == "" || original.Receipt == "" || original.Master != "931001" || original.Vendor != "CTP" || original.Fee != "1200.00" || len(original.Sources) != 4 || initial[1].Evidence != nil {
+		t.Fatalf("original admission %+v", original)
+	}
 	lookup(token, "first", "cancel", 0, 200, `"replay":true`)
 	lookup(peer, "first", "fill", 1, 404)
 	lookup(token, "first", "fill", 0, 400)
@@ -346,6 +351,14 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		t.Fatal(got)
 	}
 	token = exerciseRouteSwitch(t, f, order, book, token, func() string { return login(traderlogin.Sign("T01", allowed, key), 200) }, sendRef, lookup)
+	after := monitor("&filter=first&state=cancelled")
+	if len(after) != 1 || fundJSON(a, after[0].Evidence) != fundJSON(a, original) {
+		t.Fatal("admission terms changed", after)
+	}
+	switched := monitor("&filter=HK01&state=cancelled")
+	if len(switched) != 1 || switched[0].Evidence == nil || switched[0].Evidence.Vendor != "TAP" || switched[0].Evidence.Grant == original.Grant {
+		t.Fatal("missing historical route", switched)
+	}
 	request = "partial"
 	partial := order
 	partial.Lots, partial.Filled = 3, 1

@@ -168,6 +168,16 @@ func TestTraderSplitProcess(t *testing.T) {
 	}
 	step("query", 0, `"position":2`)
 	client.call("POST", "trader/orders", `{"action":"cancel","request":"next","row":1}`, 200)
+	pendingEvidence := func() string {
+		t.Helper()
+		got := client.call("GET", query+"&filter=next&state=pending", "", 200)
+		var result struct{ Orders []orderPicture }
+		if json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Orders) != 1 || result.Orders[0].Evidence == nil || result.Orders[0].Evidence.Receipt == "" || len(result.Orders[0].Evidence.Sources) == 0 {
+			t.Fatalf("missing admission evidence: %.450s", got.Body.String())
+		}
+		return fundJSON(a, result.Orders[0].Evidence)
+	}
+	originalEvidence := pendingEvidence()
 	// A parallel process cannot acquire the book, even with a valid proof.
 	other, stopOther := splitProcess(t, dsn, "trader")
 	defer stopOther()
@@ -187,6 +197,9 @@ func TestTraderSplitProcess(t *testing.T) {
 	client.call("POST", "trader/orders", `{"action":"query"}`, 401)
 	if got := client.call("GET", query+"&filter=next&state=pending", "", 200); !strings.Contains(got.Body.String(), `"total":1`) || !strings.Contains(got.Body.String(), `"state":"pending"`) {
 		t.Fatal("missing restored admin order")
+	}
+	if pendingEvidence() != originalEvidence {
+		t.Fatal("planned handoff changed admission evidence")
 	}
 	previous := session
 	w = client.call("POST", "trader/login", sign(), 200)

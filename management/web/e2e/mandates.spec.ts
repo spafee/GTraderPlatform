@@ -44,6 +44,28 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
             executed: 2,
             cancelled: 0,
             working: 3,
+            evidence: {
+              at: '2026-12-25T02:00:00Z',
+              master: '8001000',
+              vendor: 'CTP',
+              counterVersion: '4',
+              revision: '17',
+              fundVersion: '12',
+              grant: '9007199254740993',
+              receipt: 'ACK-00019',
+              margin: '600000.00',
+              fee: '1200.00',
+              sources: [
+                {
+                  kind: 'fee',
+                  scope: 'account',
+                  target: '8001001',
+                  batch: '00034',
+                  version: '2',
+                  start: '2026-12-24',
+                },
+              ],
+            },
             state: 'pending',
             held: '12345.6789',
             margin: '240000.00',
@@ -69,11 +91,20 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await expect(orders).toContainText('00091 / 1')
   await expect(orders).toContainText('待撤')
   await expect(orders).toContainText('12,345.6789')
+  const trace = orders.getByRole('button', { name: /准入依据/ })
+  await trace.focus()
+  await trace.press('Enter')
+  await expect(trace).toHaveAttribute('aria-expanded', 'true')
+  await expect(orders).toContainText('9007199254740993')
+  await expect(orders).toContainText('ACK-00019')
+  await expect(orders).toContainText('1,200.00 USD')
+  await expect(orders).toContainText('费率批次 00034')
   const second = page.waitForRequest(
     (r) => r.url().includes('/mandates/trading-book?') && r.url().includes('page=2'),
   )
   await btn('下一页').click()
   expect(new URL((await second).url()).searchParams.get('snapshot')).toBe('A-31')
+  await expect(trace).toHaveAttribute('aria-expanded', 'false')
   await dialog.getByLabel('精确查询委托').fill('T01')
   const filtered = page.waitForRequest(
     (r) => r.url().includes('/mandates/trading-book?') && r.url().includes('filter=T01'),

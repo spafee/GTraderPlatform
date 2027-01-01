@@ -11,24 +11,25 @@ import (
 // The desk appends one immutable row per verified change. Readers collapse
 // the bounded history off the owner path, never reading a live bookOrder.
 type orderPicture struct {
-	Request   string `json:"request"`
-	Row       int    `json:"row"`
-	Trader    string `json:"trader"`
-	Strategy  string `json:"strategy,omitempty"`
-	Contract  string `json:"contract"`
-	Counter   string `json:"counter,omitempty"`
-	Currency  string `json:"currency,omitempty"`
-	Direction string `json:"direction"`
-	Price     string `json:"price"`
-	Lots      int    `json:"lots"`
-	Executed  int    `json:"executed"`
-	Cancelled int    `json:"cancelled"`
-	Working   int    `json:"working"`
-	State     string `json:"state"`
-	Reason    string `json:"reason,omitempty"`
-	Margin    string `json:"margin,omitempty"`
-	Fee       string `json:"fee,omitempty"`
-	Held      string `json:"held,omitempty"`
+	Evidence  *admissionEvidence `json:"evidence,omitempty"`
+	Request   string             `json:"request"`
+	Row       int                `json:"row"`
+	Trader    string             `json:"trader"`
+	Strategy  string             `json:"strategy,omitempty"`
+	Contract  string             `json:"contract"`
+	Counter   string             `json:"counter,omitempty"`
+	Currency  string             `json:"currency,omitempty"`
+	Direction string             `json:"direction"`
+	Price     string             `json:"price"`
+	Lots      int                `json:"lots"`
+	Executed  int                `json:"executed"`
+	Cancelled int                `json:"cancelled"`
+	Working   int                `json:"working"`
+	State     string             `json:"state"`
+	Reason    string             `json:"reason,omitempty"`
+	Margin    string             `json:"margin,omitempty"`
+	Fee       string             `json:"fee,omitempty"`
+	Held      string             `json:"held,omitempty"`
 }
 type orderChange struct {
 	account  string
@@ -46,6 +47,7 @@ func (d *traderDesk) captureOrder(o *bookOrder) {
 	q, r := o.order, o.decision
 	row := orderPicture{Request: o.request, Row: o.row, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract, Counter: r.Counter, Currency: r.Quote.Currency, Direction: q.Direction, Price: q.Price, Lots: q.Lots, Executed: r.Executed, Cancelled: r.Cancelled, Working: r.Working, State: o.state(), Reason: r.Reason}
 	if r.Token != "" {
+		row.Evidence = originalEvidence(q, r)
 		row.Margin = minorDisplay(r.filledMargin, r.Quote.Digits)
 		row.Fee = minorDisplay(r.filledFee, r.Quote.Digits)
 		held := int64(0)
@@ -114,4 +116,41 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 		result["at"] = s.at
 	}
 	return result, true
+}
+
+// Capture only the selected versions from the original accepted instruction.
+// Report processing and planned replay must never look up today's policies.
+type admissionEvidence struct {
+	At             string            `json:"at"`
+	Master         string            `json:"master"`
+	Vendor         string            `json:"vendor"`
+	CounterVersion string            `json:"counterVersion"`
+	Revision       string            `json:"revision"`
+	FundVersion    string            `json:"fundVersion"`
+	Grant          string            `json:"grant"`
+	Receipt        string            `json:"receipt"`
+	Margin         string            `json:"margin"`
+	Fee            string            `json:"fee"`
+	Sources        []admissionSource `json:"sources"`
+}
+type admissionSource struct {
+	Kind    string `json:"kind"`
+	Scope   string `json:"scope"`
+	Target  string `json:"target"`
+	Batch   string `json:"batch"`
+	Version string `json:"version"`
+	Start   string `json:"start"`
+}
+
+func originalEvidence(q familyOrder, r familyDecision) *admissionEvidence {
+	e := &admissionEvidence{At: q.At, Master: r.Master, Vendor: r.Vendor, CounterVersion: strconv.FormatInt(r.CounterVersion, 10),
+		Revision: strconv.FormatInt(r.Revision, 10), FundVersion: strconv.FormatInt(r.FundVersion, 10), Grant: r.Grant, Receipt: r.Receipt,
+		Margin: r.Quote.Margin.Amount, Fee: r.Quote.Fee.Amount, Sources: make([]admissionSource, 0, 4)}
+	for _, src := range []*rateSource{r.Quote.Margin.Floor, r.Quote.Margin.Company, r.Quote.Fee.Floor, r.Quote.Fee.Company} {
+		if src != nil {
+			rule := src.Rule
+			e.Sources = append(e.Sources, admissionSource{Kind: rule.Kind, Scope: rule.Scope, Target: rule.Target, Batch: src.Batch, Version: strconv.Itoa(rule.Version), Start: rule.Start})
+		}
+	}
+	return e
 }

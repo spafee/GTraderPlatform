@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { useRead } from '../useRead'
 import { when } from './model'
 const props = defineProps<{ account: string; day: string }>()
@@ -28,7 +28,38 @@ const states = {
   cancelled: '已撤余',
   rejected: '已拒绝',
 }
+const scopes: Record<string, string> = {
+  system: '系统',
+  exchange: '交易所',
+  product: '品种',
+  contract: '合约',
+  counter: '柜台',
+  group: '账户组',
+  master: '主账户',
+  account: '账户',
+}
+type Evidence = {
+  at: string
+  master: string
+  vendor: string
+  counterVersion: string
+  revision: string
+  fundVersion: string
+  grant: string
+  receipt: string
+  margin: string
+  fee: string
+  sources: {
+    kind: string
+    scope: string
+    target: string
+    batch: string
+    version: string
+    start: string
+  }[]
+}
 type Order = {
+  evidence?: Evidence
   trader: string
   strategy?: string
   request: string
@@ -84,6 +115,10 @@ const { data, error, refresh } = useRead<{
   snapshot: string
   at?: string
 }>(path, false, 10000)
+const expanded = shallowRef<Order>()
+watch(data, () => {
+  expanded.value = undefined
+})
 function amount(value?: string) {
   if (value == null) return '—'
   const [whole, frac] = value.split('.')
@@ -152,7 +187,18 @@ function amount(value?: string) {
             <tbody>
               <template v-for="o in data.orders" :key="o.trader + ':' + o.request + ':' + o.row">
                 <tr>
-                  <td>{{ o.request }} / {{ o.row }}</td>
+                  <td>
+                    <button
+                      v-if="o.evidence"
+                      type="button"
+                      class="trace"
+                      :aria-label="'准入依据 ' + o.trader + ' ' + o.request + ' 第' + o.row + '行'"
+                      :aria-expanded="expanded === o"
+                      @click="expanded = expanded === o ? undefined : o"
+                    >
+                      {{ expanded === o ? '▾' : '▸' }} {{ o.request }} / {{ o.row }}</button
+                    ><template v-else>{{ o.request }} / {{ o.row }}</template>
+                  </td>
                   <td>{{ o.trader }} / {{ o.strategy || '—' }}</td>
                   <td>{{ o.contract }} / {{ o.counter || '—' }}</td>
                   <td>{{ o.direction === 'buy' ? '买' : '卖' }} / {{ o.price }}</td>
@@ -165,6 +211,53 @@ function amount(value?: string) {
                   <td>{{ amount(o.margin) }}</td>
                   <td>{{ amount(o.fee) }}</td>
                   <td>{{ o.currency || '—' }}</td>
+                </tr>
+                <tr v-if="expanded === o && o.evidence">
+                  <td colspan="13" class="evidence">
+                    <strong>委托准入依据 · {{ when(o.evidence.at) }}（北京时间）</strong>
+                    <dl>
+                      <div>
+                        <dt>主账户</dt>
+                        <dd>{{ o.evidence.master }}</dd>
+                      </div>
+                      <div>
+                        <dt>原柜台</dt>
+                        <dd>
+                          {{ o.evidence.vendor }} · {{ o.counter }} · 版本
+                          {{ o.evidence.counterVersion }}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>账户版本 / 资金版本</dt>
+                        <dd>{{ o.evidence.revision }} / {{ o.evidence.fundVersion }}</dd>
+                      </div>
+                      <div>
+                        <dt>授权编号</dt>
+                        <dd>{{ o.evidence.grant }}</dd>
+                      </div>
+                      <div>
+                        <dt>原预占保证金</dt>
+                        <dd>{{ amount(o.evidence.margin) }} {{ o.currency }}</dd>
+                      </div>
+                      <div>
+                        <dt>原预占手续费</dt>
+                        <dd>{{ amount(o.evidence.fee) }} {{ o.currency }}</dd>
+                      </div>
+                      <div class="receipt">
+                        <dt>授权回执</dt>
+                        <dd>{{ o.evidence.receipt }}</dd>
+                      </div>
+                    </dl>
+                    <div
+                      v-for="src in o.evidence.sources"
+                      :key="src.kind + ':' + src.scope + ':' + src.batch"
+                      class="source"
+                    >
+                      <strong>{{ src.kind === 'margin' ? '保证金' : '手续费' }}</strong> ·
+                      {{ scopes[src.scope] || src.scope }} {{ src.target }} · 费率批次 {{ src.batch }} ·
+                      版本 {{ src.version }} · {{ src.start }} 生效
+                    </div>
+                  </td>
                 </tr>
                 <tr v-if="o.reason">
                   <td class="warn" colspan="13">{{ o.reason }}</td>
@@ -191,6 +284,30 @@ function amount(value?: string) {
   </el-dialog>
 </template>
 <style scoped>
+.trace {
+  font: inherit;
+  color: var(--el-color-primary);
+  cursor: pointer;
+  background: none;
+  border: 0;
+  padding: 3px 0;
+}
+.trace:hover {
+  text-decoration: underline;
+}
+td.evidence {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: var(--el-bg-color);
+  text-align: left;
+}
+.receipt {
+  grid-column: 1/-1;
+}
+.source {
+  line-height: 1.8;
+}
+
 .filters {
   display: flex;
   gap: 8px;
