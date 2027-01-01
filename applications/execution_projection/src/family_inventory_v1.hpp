@@ -22,6 +22,7 @@ class DayInventory {
   struct Parcel {
     U account,instrument,route,version,hedge,sell,multiplier,lots,claim;
     I value,margin;
+    U overnight;
     I take(U n) {
       const auto count=static_cast<I>(lots),part=static_cast<I>(n);
       // At most 999999999 lots. Keep indivisible minor units on the remainder.
@@ -40,6 +41,13 @@ class DayInventory {
   }
 public:
   DayInventory() { entries.reserve(4*256); }
+
+  U carry_lots(U account,U instrument) const {
+    U total{};
+    for (const auto& p:entries)
+      if (p.overnight && p.account==account && p.instrument==instrument) total+=p.lots;
+    return total;
+  }
 
   template<class Order>
   bool reserve(const Order& x,U claim) {
@@ -72,7 +80,7 @@ public:
       if (!delta) return true;
       if (entries.size()==entries.capacity()) return false;
       entries.push_back({x.account,x.instrument,x.route,x.counter_version,x.hedge,x.sell,
-                         x.multiplier,delta,0,x.value,x.filled_margin-prior_margin});
+                         x.multiplier,delta,0,x.value,x.filled_margin-prior_margin,x.overnight});
       return true;
     }
     for (auto& p:entries) {

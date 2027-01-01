@@ -213,6 +213,9 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 		checks = append(checks, [2]string{q.Mode, "策略或程序化交易"})
 	}
 	if q.Overnight {
+		if q.Offset != "open" {
+			return "隔夜预留仅适用于开仓", nil
+		}
 		checks = append(checks, [2]string{"overnight", "隔夜持仓"})
 	}
 	for _, pair := range checks {

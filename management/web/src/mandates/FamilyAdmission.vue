@@ -59,6 +59,10 @@ const draft = ref({
 const market = ref(false)
 const depth = ref({ sequence: 1, bid: '', ask: '', bidLots: 1, askLots: 1 })
 const nextBatch = ref(false)
+const carry = ref(false)
+watch([account, () => draft.value.offset], () => {
+  carry.value = false
+})
 function order() {
   const time = at.value + ':00Z'
   const m = market.value
@@ -77,7 +81,7 @@ function order() {
     filled: m ? 0 : draft.value.filled,
     cancel: m ? false : draft.value.cancel,
     marketTop: m ? { ...depth.value, exchange: time, received: time } : undefined,
-    overnight: false,
+    overnight: draft.value.offset === 'open' && carry.value,
   }
 }
 type Order = ReturnType<typeof order>
@@ -223,6 +227,9 @@ async function run() {
             <option value="close">平仓（仅今仓）</option>
           </select></label
         >
+        <label v-if="draft.offset === 'open'" class="check"
+          ><input v-model="carry" type="checkbox" />按隔夜费率预留</label
+        >
         <label
           >用途<select v-model="draft.purpose">
             <option value="speculation">投机</option>
@@ -302,6 +309,7 @@ async function run() {
         >
       </fieldset>
     </form>
+    <p v-if="carry" class="muted">须有隔夜持仓权限。仅按隔夜规则预留，未执行跨日结转。</p>
     <p v-if="profileError" class="negative">{{ profileError }}</p>
     <p v-else-if="profile" class="muted">
       本户绑定交易员 · {{ profile.bindings.traders.join('、') || '未绑定' }}
@@ -318,7 +326,7 @@ async function run() {
           {{ q.lots }} 手 {{ q.marketTop ? '· 市价余撤' : '× ' + q.price }}</strong
         >
         <div>
-          {{ rights[q.purpose] }} ·
+          {{ rights[q.purpose] }} · <template v-if="q.overnight">隔夜预留 · </template>
           {{ q.mode === 'manual' ? '手动' : q.mode === 'strategy' ? '策略' : '程序化' }}
           {{ q.strategy }}
           <template v-if="q.marketTop">

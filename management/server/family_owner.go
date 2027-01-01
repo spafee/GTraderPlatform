@@ -59,7 +59,7 @@ func familyInput(ids map[string]int, orders []familyOrder, rows []familyDecision
 				caps[0] = -1
 			}
 		}
-		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee, closing, q.purposeCode(), r.Quote.Multiplier, q.unitValue(r), caps[0], caps[1], caps[2])
+		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee, closing, q.purposeCode(), r.Quote.Multiplier, q.unitValue(r), caps[0], caps[1], caps[2], q.overnightCode())
 	}
 	return input.String(), n
 }
@@ -80,7 +80,7 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--family-admission-v5")
+	cmd := exec.CommandContext(ctx, bin, "--family-admission-v6")
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Stdin = strings.NewReader(input)
 	b, err := cmd.Output()
@@ -268,4 +268,12 @@ func (q familyOrder) purposeCode() int {
 	default:
 		return 3
 	}
+}
+
+// A reservation flag, never a grant to transfer funds across a day boundary.
+func (q familyOrder) overnightCode() int {
+	if q.Overnight {
+		return 1
+	}
+	return 0
 }

@@ -105,6 +105,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
                 side: 'long',
                 multiplier: '300',
                 lots: 2,
+                overnightLots: 1,
                 locked: 1,
                 free: 1,
                 average: '4000.12345678',
@@ -137,6 +138,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
     '套利',
     '多',
     '2',
+    '1',
     '1',
     '1',
     '300',
@@ -368,6 +370,14 @@ test('市价联验用模拟一档推导成交，切换类型不传限价或预�
   await d.getByLabel('交易员编号').fill('unbound-demo')
   await d.getByLabel('合约', { exact: true }).fill('IF2701')
   await d.getByLabel('委托手数').fill('5')
+  const carry = d.getByLabel('按隔夜费率预留')
+  await expect(carry).not.toBeChecked()
+  await carry.check()
+  await d.getByRole('combobox', { name: '开平', exact: true }).selectOption('closeToday')
+  await expect(carry).toHaveCount(0)
+  await d.getByRole('combobox', { name: '开平', exact: true }).selectOption('open')
+  await expect(carry).not.toBeChecked()
+  await carry.check()
   await d.getByLabel('委托限价').fill('4100')
   await d.getByLabel('模拟成交手数').fill('3')
   await d.getByLabel('委托类型').selectOption({ label: '市价（最优一档，余撤）' })
@@ -383,6 +393,7 @@ test('市价联验用模拟一档推导成交，切换类型不传限价或预�
   )
   await d.getByRole('button', { name: '执行离线联验' }).click()
   expect((await sent).postDataJSON().orders[0]).toMatchObject({
+    overnight: true,
     orderType: 'market',
     price: '',
     filled: 0,

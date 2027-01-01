@@ -17,22 +17,23 @@ type positionFact struct {
 	closing           bool
 }
 type positionPicture struct {
-	Contract   string `json:"contract"`
-	Counter    string `json:"counter"`
-	Version    string `json:"counterVersion"`
-	Multiplier string `json:"multiplier"`
-	Purpose    string `json:"purpose"`
-	Side       string `json:"side"`
-	Lots       int    `json:"lots"`
-	Locked     int    `json:"locked"`
-	Free       int    `json:"free"`
-	Notional   string `json:"notional"`
-	Average    string `json:"average"`
-	Margin     string `json:"margin"`
+	Contract      string `json:"contract"`
+	Counter       string `json:"counter"`
+	Version       string `json:"counterVersion"`
+	Multiplier    string `json:"multiplier"`
+	Purpose       string `json:"purpose"`
+	Side          string `json:"side"`
+	Lots          int    `json:"lots"`
+	OvernightLots int    `json:"overnightLots"`
+	Locked        int    `json:"locked"`
+	Free          int    `json:"free"`
+	Notional      string `json:"notional"`
+	Average       string `json:"average"`
+	Margin        string `json:"margin"`
 }
 type positionSum struct {
-	lots, locked, expected int
-	margin, notional       big.Int
+	lots, locked, expected, overnight int
+	margin, notional                  big.Int
 }
 
 func (p fundPicture) positions(id string, margin int64) ([]positionPicture, bool) {
@@ -74,6 +75,9 @@ func (p fundPicture) positions(id string, margin int64) ([]positionPicture, bool
 		}
 		g := entry(k)
 		g.lots += lot.lots
+		if lot.overnight {
+			g.overnight += lot.lots
+		}
 		if lot.token != "" {
 			f, ok := claims[lot.token]
 			if !ok || f.key != k || f.working < lot.lots {
@@ -112,7 +116,7 @@ func (p fundPicture) positions(id string, margin int64) ([]positionPicture, bool
 		price := new(big.Rat).Quo(nominal, new(big.Rat).SetInt(units))
 		avg := strings.TrimRight(strings.TrimRight(price.FloatString(8), "0"), ".")
 		out = append(out, positionPicture{Contract: k.contract, Counter: k.counter, Version: strconv.FormatInt(k.version, 10),
-			Multiplier: strconv.FormatInt(k.multiplier, 10), Purpose: k.purpose, Side: side, Lots: g.lots, Locked: g.locked, Free: g.lots - g.locked, Notional: nominal.FloatString(p.digits), Average: avg, Margin: minorDisplay(g.margin.Int64(), p.digits)})
+			Multiplier: strconv.FormatInt(k.multiplier, 10), Purpose: k.purpose, Side: side, Lots: g.lots, OvernightLots: g.overnight, Locked: g.locked, Free: g.lots - g.locked, Notional: nominal.FloatString(p.digits), Average: avg, Margin: minorDisplay(g.margin.Int64(), p.digits)})
 	}
 	slices.SortFunc(out, func(a, b positionPicture) int {
 		return cmp.Or(cmp.Compare(a.Contract, b.Contract), cmp.Compare(a.Counter, b.Counter), cmp.Compare(a.Version, b.Version), cmp.Compare(a.Purpose, b.Purpose), cmp.Compare(a.Side, b.Side), cmp.Compare(a.Multiplier, b.Multiplier))

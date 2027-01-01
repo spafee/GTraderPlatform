@@ -22,6 +22,7 @@ public:
     U row{},account{},trader{},venue{},instrument{},route{},counter_version{},mandate{},revision{},fund_version{};
     U sell{},lots{},filled{},cancel{};
     I ticks{},available{},margin{},fee{},filled_margin{},filled_fee{};
+    U overnight{}; // Opening intent only. No automatic transfer to a new day.
   };
 
   struct Result {
@@ -44,10 +45,12 @@ public:
   struct Scope {
     U account,instrument,working,confirmed,gross,day;
     I position;
+    U overnight{};
   };
   struct Outstanding {
     U serial,account,trader,instrument,route,version,filled,working,pending;
     I margin,fee;
+    U overnight{};
   };
   // Cold registration before the first observation for each strategy. Existing funds stay pinned.
   struct Strategy {

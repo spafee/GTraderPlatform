@@ -17,6 +17,7 @@ type fillParcel struct {
 	token         string
 	lots          int
 	value, margin int64
+	overnight     bool
 }
 type dayInventory []fillParcel
 
@@ -72,7 +73,7 @@ func (lots *dayInventory) settle(q familyOrder, r *familyDecision, previous int,
 	n := r.Executed - previous
 	if !q.closing() {
 		if n > 0 {
-			*lots = append(*lots, fillParcel{key: q.inventoryKey(*r), lots: n, value: q.unitValue(*r), margin: r.filledMargin - oldMargin})
+			*lots = append(*lots, fillParcel{overnight: q.Overnight, key: q.inventoryKey(*r), lots: n, value: q.unitValue(*r), margin: r.filledMargin - oldMargin})
 		}
 		return 0, 0, nil
 	}

@@ -36,7 +36,7 @@ func (q familyOrder) validTop() bool {
 }
 
 type signalRecord struct {
-	conditional, consumed                                           bool
+	overnight, conditional, consumed                                bool
 	trader, strategy, account, contract, direction, purpose, market string
 	lots, id                                                        int
 	ticks, step                                                     int64
@@ -66,6 +66,7 @@ func (b *traderBook) nextSignal(q familyOrder, r familyDecision) (signalRecord, 
 	next.step = step.Num().Int64()
 	next.trader, next.strategy, next.account, next.contract, next.direction, next.purpose, next.market = q.Trader, q.Strategy, q.Account, q.Contract, q.Direction, q.Purpose, r.Quote.Market
 	next.lots, next.ticks, next.multiplier = q.Lots, r.ticks, r.Quote.Multiplier
+	next.overnight = q.Overnight
 	next.conditional = q.OrderType == "condition"
 	next.top = *q.Top
 	var highest, last int
@@ -85,7 +86,7 @@ func (b *traderBook) nextSignal(q familyOrder, r familyDecision) (signalRecord, 
 		if p.conditional != next.conditional || p.consumed {
 			return next, bookConflict("策略类型已绑定或条件已触发，重新设置请使用新编号")
 		}
-		if p.account != q.Account || p.contract != q.Contract || p.direction != q.Direction || p.purpose != q.Purpose || p.lots != q.Lots || p.ticks != r.ticks {
+		if p.account != q.Account || p.contract != q.Contract || p.direction != q.Direction || p.purpose != q.Purpose || p.overnight != q.Overnight || p.lots != q.Lots || p.ticks != r.ticks {
 			return next, bookConflict("策略的账户、合约或委托参数已变更")
 		}
 		next.id, last = p.id, p.top.Sequence
@@ -173,7 +174,7 @@ func (b *traderBook) applySignal(q familyOrder, r *familyDecision, input string)
 	}
 	ids := b.ids
 	s.consumed = s.conditional && triggered
-	s.proof = fmt.Sprintf("%s %d %d %s ", label, b.ownerVersion, s.id, strings.TrimSpace(meta)) + fmt.Sprintln(ids[q.Account], ids[q.Trader], ids[r.Quote.Market], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, r.ticks, r.available, r.margin, r.fee, q.purposeCode(), r.Quote.Multiplier, q.unitValue(*r), caps[0], caps[1], caps[2], status, token)
+	s.proof = fmt.Sprintf("%s %d %d %s ", label, b.ownerVersion, s.id, strings.TrimSpace(meta)) + fmt.Sprintln(ids[q.Account], ids[q.Trader], ids[r.Quote.Market], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, r.ticks, r.available, r.margin, r.fee, q.purposeCode(), r.Quote.Multiplier, q.unitValue(*r), caps[0], caps[1], caps[2], q.overnightCode(), status, token)
 	b.signals = append(b.signals, s)
 	return nil
 }

@@ -12,7 +12,7 @@ import (
 // One owner, two sibling accounts and two contracts. Every amount below is
 // computed from the original prices, independent of the live order monitor.
 func TestTraderJointOwner(t *testing.T) {
-	f, order := familyFixture(t)
+	f, order := familyFixtureWithPolicy(t, strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","overnight"`, 1))
 	addSecondContract(t, &f)
 	a, b := &f.admin, &f.reviewer
 	dsn := fixtureDSN(t, f.db)
@@ -63,7 +63,9 @@ func TestTraderJointOwner(t *testing.T) {
 		}
 		return result.Orders[0]
 	}
-	submit("old", order, `"remaining":"398800.00"`)
+	first := order
+	first.Overnight = true
+	submit("old", first, `"remaining":"398800.00"`)
 	child := order
 	child.Account = "931003"
 	submit("zero", child, "本户可用额度不足")
@@ -81,7 +83,7 @@ func TestTraderJointOwner(t *testing.T) {
 	a.call("POST", "counter-accounts", strings.NewReplacer("CN01", "HK01", "CTP", "TAP", "000123", "000456", "USER01", "USER02").Replace(gatewayDraft), 200)
 	version := profileFor(a, "931001").Account.Version
 	a.call("PUT", "account-links/routes", fmt.Sprintf(`{"account":"931001","version":%d,"direct":false,"routes":[{"market":"CFFEX","counter":"HK01","version":1}],"reason":"联合切换"}`, version), 200)
-	policy := strings.NewReplacer(`"deposit"`, `"deposit","strategy","arbitrage"`, `"IF2701"`, `"IF2701","IF2702"`).Replace(mandateFixturePolicy)
+	policy := strings.NewReplacer(`"deposit"`, `"deposit","strategy","arbitrage","overnight"`, `"IF2701"`, `"IF2701","IF2702"`).Replace(mandateFixturePolicy)
 	for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+policy, 200) {
 		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
 	}
@@ -107,6 +109,7 @@ func TestTraderJointOwner(t *testing.T) {
 		q := order
 		q.Mode, q.Strategy, q.Lots = "strategy", fmt.Sprintf("joint-%d", i), 3
 		if i%2 == 1 {
+			q.Overnight = true
 			q.Account, q.Contract, q.Lots, q.Purpose = child.Account, "IF2702", 4, "arbitrage"
 		}
 		q.Top = &simTop{Sequence: 1, Exchange: q.At, Received: q.At, Bid: 19999, Ask: 20000, BidLots: 10, AskLots: 10}
@@ -159,12 +162,16 @@ func TestTraderJointOwner(t *testing.T) {
 			Rows []struct {
 				Master, Remaining, Held, Fee, Margin, Family, Warning, PositionWarning, QuantityWarning string
 				Pending                                                                                 int
+				Positions                                                                               []positionPicture
 			}
 		}
 		if json.Unmarshal(w.Body.Bytes(), &out) != nil || len(out.Rows) != 1 {
 			t.Fatal("missing snapshot")
 		}
 		row := out.Rows[0]
+		if id == order.Account && (len(row.Positions) != 1 || row.Positions[0].OvernightLots != row.Positions[0].Lots || row.Positions[0].OvernightLots == 0) {
+			t.Fatal("lost carry lots", row.Positions)
+		}
 		if row.Master != "931001" || row.Remaining != remaining || row.Held != held || row.Fee != fee || row.Margin != margin || row.Family != family || row.Pending != pending || row.Warning+row.PositionWarning != "" || row.QuantityWarning != quantityWarning {
 			t.Fatal(id, row)
 		}
