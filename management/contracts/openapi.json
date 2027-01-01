@@ -4852,7 +4852,7 @@
         "tags": [
           "交易权限"
         ],
-        "summary": "核对本实例交易日模拟资金、主子额度版本与委托回执",
+        "summary": "核对本实例交易日模拟资金、主子额度版本、合约用量与委托回执",
         "parameters": [
           {
             "in": "query",
@@ -4877,7 +4877,7 @@
         ],
         "responses": {
           "200": {
-            "description": "请求成功。业务状态及数据完整性以响应为准。",
+            "description": "rows[].quantities 按合约核对当日开仓成交 opened、开仓挂单 working、双向持仓 position、持仓占用 gross、当日开仓占用 day（整数手）。当前授权及版本可确认时返回 currentGrant、currentCaps。仅设置相应上限时提供 grossLeft、dayLeft（非负整数字符串）。核对异常见 quantityWarning。缺失值不可视为零。",
             "content": {
               "application/json": {
                 "schema": {

@@ -82,6 +82,20 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
             basis: '主子资金或成员已变化，待核对',
             held: '12345.6789',
             pending: 1,
+            currentGrant: '18',
+            currentCaps: { grossLots: '7', dayLots: '8' },
+            quantities: [
+              {
+                contract: 'IF2701',
+                opened: 5,
+                working: 3,
+                position: 2,
+                gross: 5,
+                day: 8,
+                grossLeft: '2',
+                dayLeft: '0',
+              },
+            ],
             positions: [
               {
                 contract: 'IF2701',
@@ -105,6 +119,17 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   )
   await btn('刷新快照').click()
   await expect(dialog.locator('dd').filter({ hasText: '12,345.6789' })).toBeVisible()
+  await expect(dialog.getByRole('table', { name: '合约用量 USD' }).getByRole('cell')).toHaveText([
+    'IF2701',
+    '5',
+    '3',
+    '2',
+    '5',
+    '2',
+    '8',
+    '0',
+  ])
+  await expect(dialog.getByText('当前授权 18 · 单笔 未设 · 持仓 7 · 当日开仓 8')).toBeVisible()
   const positions = dialog.getByRole('table', { name: '当日持仓 USD' })
   await expect(positions.getByRole('cell')).toHaveText([
     'IF2701',

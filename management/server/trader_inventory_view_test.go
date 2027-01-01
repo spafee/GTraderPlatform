@@ -49,3 +49,35 @@ func TestTraderInventoryView(t *testing.T) {
 		t.Fatal(row)
 	}
 }
+
+func TestTraderQuantityView(t *testing.T) {
+	key := [2]string{"A", "IF"}
+	b := &traderBook{check: newFamilyCheck()}
+	b.check.usage[key] = quantityUsage{6, 9}
+	b.check.usage[[2]string{"B", "IF"}] = quantityUsage{30, 40}
+	d := &traderDesk{books: map[[2]string]*traderBook{{"X", "CNY"}: b}}
+	for _, v := range [][2]int{{4, 1}, {3, 1}} {
+		d.orders = append(d.orders, &bookOrder{book: b, order: familyOrder{mandateProbe: mandateProbe{Account: "A", Contract: "IF", Offset: "open"}}, decision: familyDecision{Executed: v[0], Working: v[1]}})
+	}
+	d.publishFunds()
+	delete(b.check.usage, key)
+	p := d.published.Load().funds[0]
+	pos := []positionPicture{{Contract: "IF", Lots: 1}, {Contract: "IF", Lots: 3}}
+	rows, ok := p.quantities("A", pos)
+	if !ok || len(rows) != 1 || rows[0].Opened != 7 || rows[0].Working != 2 || rows[0].Position != 4 {
+		t.Fatal(rows)
+	}
+	g := &mandateEntry{Revision: 1, Receipt: "ok"}
+	g.Policy.quantityLimits = quantityLimits{GrossLots: "5", DayLots: "11"}
+	if compareLimits(rows, g, 2) || !compareLimits(rows, g, 1) || rows[0].GrossLeft != "0" || rows[0].DayLeft != "2" {
+		t.Fatal(rows)
+	}
+	p.quantitiesByKey[key] = quantityUsage{6, 8}
+	if _, ok = p.quantities("A", pos); ok {
+		t.Fatal("day mismatch")
+	}
+	delete(p.quantitiesByKey, key)
+	if _, ok = p.quantities("A", pos); ok {
+		t.Fatal("missing usage")
+	}
+}
