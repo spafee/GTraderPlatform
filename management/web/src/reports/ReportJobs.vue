@@ -8,7 +8,10 @@ import { useRead } from '../useRead'
 import { downloadFile } from '../shared/download'
 import { jobStates, summary, type Query, type Result, type Kind, type Job } from './model'
 
-const props = defineProps<{ kinds: Kind[]; source?: { query: Query; result: Result } }>()
+const props = defineProps<{
+  kinds: Kind[]
+  source?: { query: Query; result: Pick<Result, 'total' | 'revision' | 'note'> }
+}>()
 defineEmits<{ close: [] }>()
 const creating = shallowRef(!!props.source)
 const pending = shallowRef(false),

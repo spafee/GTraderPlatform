@@ -91,6 +91,7 @@ test('跨日结算保留初版差额、缺失和柜台差异，跳转查看指�
     return route.fulfill({
       json: {
         ...params,
+        revision: 'a'.repeat(64),
         days: 2,
         groups: [
           {
@@ -142,10 +143,19 @@ test('跨日结算保留初版差额、缺失和柜台差异，跳转查看指�
   const table = dialog.getByRole('table', { name: '跨日盈亏汇总' })
   await expect(table).toContainText('9,007,199,254,740,993.01')
   await expect(table).toContainText('不可用')
+  await dialog.getByRole('button', { name: '导出 Excel' }).click()
+  const confirm = page.getByRole('dialog', { name: '导出 Excel' })
+  await expect(confirm).toContainText('全部 6 行')
+  await expect(confirm).toContainText('按主账户及币种')
+  await confirm.getByRole('button', { name: '确认生成' }).click()
+  const jobs = page.getByRole('dialog', { name: '报表任务中心' })
+  await expect(jobs).toContainText('跨日结算分析')
+  await jobs.getByRole('button', { name: '关闭', exact: true }).click()
   await table.getByRole('button', { name: '001' }).click()
   await expect(dialog.getByRole('table', { name: '跨日账簿明细' })).toContainText('-12.30')
   await dialog.getByLabel('汇总方式').selectOption('account')
   await expect(dialog.getByRole('table')).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '导出 Excel' })).toBeDisabled()
   await query.click()
   await page.setViewportSize({ width: 390, height: 844 })
   await dialog.getByRole('button', { name: '柜台差异' }).click()

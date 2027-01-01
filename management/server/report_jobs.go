@@ -40,7 +40,7 @@ func (s reportService) enqueue(c *gin.Context) {
 		return
 	}
 	p, ctx := actor(c), c.Request.Context()
-	k, err := in.Query.validate(p)
+	k, err := in.Query.exportKind(p)
 	if err != nil {
 		reportFail(c, err)
 		return
@@ -61,7 +61,7 @@ func (s reportService) enqueue(c *gin.Context) {
 		if mine >= 3 || active >= 16 || retained >= 64 {
 			return errReportLimit
 		}
-		snap, err := reportSnapshot(ctx, tx, p, k, in.Query)
+		snap, err := exportStamp(ctx, tx, p, k, in.Query, in.Revision)
 		if err != nil {
 			return err
 		}
@@ -104,7 +104,7 @@ func (s reportService) jobs(c *gin.Context) {
 			if err := rows.Scan(&item); err != nil {
 				return err
 			}
-			if _, err := item.Query.validate(current); err == nil {
+			if _, err := item.Query.exportKind(current); err == nil {
 				items = append(items, item)
 			}
 		}
@@ -141,7 +141,7 @@ func (s reportService) download(c *gin.Context) {
 		if job.State != "ready" {
 			return errReportChanged
 		}
-		if _, err = job.Query.validate(current); err != nil {
+		if _, err = job.Query.exportKind(current); err != nil {
 			return err
 		}
 		if err = checkReportFilter(ctx, tx, current, job.Query); err != nil {

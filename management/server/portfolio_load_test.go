@@ -321,6 +321,8 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		if original.Days != 2 || len(original.Groups) != 1 || len(original.Groups[0].Lines) != 8 || original.Groups[0].Corrected != 0 || original.Groups[0].Amounts["net"] == "" || len(original.Checks) != 2 || original.Checks[0].Differences != nil || original.Checks[1].Status != "已复核" {
 			t.Fatal(original)
 		}
+		verifyPeriodExport(t, db, &a, original)
+		periodJob(&a, original.Revision, 200)
 		originalNet = original.Groups[0].Amounts["net"]
 		a.call("GET", portfolioAPI+"/period?from=2026-12-25&to=2026-12-24&group=master", "", 400)
 		a.call("GET", portfolioAPI+"/period?from=2026-12-24&to=2026-12-25&group=wrong", "", 400)
@@ -404,6 +406,12 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		revised := decodePortfolio[periodReport](t, a.call("GET", periodURL, "", 200))
 		if len(revised.Groups) != 1 || len(revised.Checks) != 2 || revised.Checks[1].Differences != nil || revised.Checks[1].Status != "结算已变化，需重核" {
 			t.Fatal(revised)
+		}
+		if err := runReportJob(t.Context(), db); err != nil {
+			t.Fatal(err)
+		}
+		if jobs := jobsFor(&a); len(jobs) != 2 || jobs[0].State != "failed" || jobs[0].Rows != 0 {
+			t.Fatal(jobs)
 		}
 		g := revised.Groups[0]
 		if g.Corrected != 8 || g.Corrections != 16 || g.Missing != 0 || len(g.Lines) != 8 || closeAdd(originalNet, g.Amounts["change"]) != g.Amounts["net"] {

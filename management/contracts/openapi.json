@@ -3556,6 +3556,7 @@
           "综合报表"
         ],
         "summary": "提交综合报表 · 后台任务",
+        "description": "跨日结算使用 query.kind=familyPeriod、from、to、period=day、groups=[查询分组]、空 filters 和 detail=false，并传入查询返回的 revision。工作进程重算后比对版本，变化时任务失败。",
         "requestBody": {
           "required": true,
           "content": {
@@ -7787,7 +7788,7 @@
           {"name":"to","in":"query","required":true,"schema":{"type":"string","format":"date"}},
           {"name":"group","in":"query","required":true,"schema":{"type":"string","enum":["master","account","counter","market","contract"]}}
         ],
-        "responses":{"200":{"description":"分币种逐组汇总及每日明细，缺少核验版本的分组合计为空。每个柜台日只记一次对账结果。"},"400":{"description":"日期或分组错误"},"403":{"description":"缺少全账户、结算或报表相关权限"},"413":{"description":"超过 1000 条账簿日"},"429":{"description":"已有跨日核验进行中"},"504":{"description":"超时，未返回部分合计"}}
+        "responses":{"200":{"description":"分币种逐组汇总及每日明细，缺少核验版本的分组合计为空。每个柜台日只记一次对账结果。revision 为异步导出的核验版本。"},"400":{"description":"日期或分组错误"},"403":{"description":"缺少全账户、结算或报表相关权限"},"413":{"description":"超过 1000 条账簿日"},"429":{"description":"已有跨日核验进行中"},"504":{"description":"超时，未返回部分合计"}}
       }
     },
     "/market-schedule/portfolio/versions": {
