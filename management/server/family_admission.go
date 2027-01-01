@@ -211,8 +211,8 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		}
 		r.Caps = &g.Policy.quantityLimits
 	}
-	if q.OrderType != "limit" && (q.OrderType != "condition" || !q.validTop()) || q.Purpose == "arbitrage" || q.Overnight {
-		return "联验仅支持日内单腿投机或套保限价委托，条件限价单须提供策略盘口", nil
+	if q.OrderType != "limit" && (q.OrderType != "condition" || !q.validTop()) || q.Overnight {
+		return "联验仅支持日内单腿限价委托，条件限价单须提供策略盘口", nil
 	}
 	if q.Offset == "close" && !g.Policy.grants("closeToday") {
 		return "仅有今仓，须同时授予平今权限", nil
@@ -336,8 +336,8 @@ func (q familyOrder) rateTrial(lots int) rateTrial {
 	if (q.Direction == "sell") != q.closing() {
 		in.Side = "short"
 	}
-	if q.Purpose == "hedge" {
-		in.Hedge = "hedge"
+	if q.Purpose != "speculation" {
+		in.Hedge = q.Purpose
 	}
 	return in
 }

@@ -89,8 +89,8 @@ func (r rateRule) validate() error {
 	if !opsDate(r.Start) || r.End != "" && (!opsDate(r.End) || r.End < r.Start) || r.Version < 0 || r.Version > 2147483646 {
 		return rateBad("请核对版本和起止日期")
 	}
-	if !slices.Contains([]string{"any", "long", "short"}, r.Side) || !slices.Contains([]string{"any", "spec", "hedge"}, r.Hedge) || !slices.Contains([]string{"any", "day", "night"}, r.Holding) || !slices.Contains([]string{"any", "normal", "delivery", "holiday"}, r.Event) {
-		return rateBad("请核对方向、投保、持仓及调整情景")
+	if !slices.Contains([]string{"any", "long", "short"}, r.Side) || !slices.Contains([]string{"any", "spec", "hedge", "arbitrage"}, r.Hedge) || !slices.Contains([]string{"any", "day", "night"}, r.Holding) || !slices.Contains([]string{"any", "normal", "delivery", "holiday"}, r.Event) {
+		return rateBad("请核对方向、交易用途、持仓及调整情景")
 	}
 	if !ratePct(r.Percent) || !opsDecimal.MatchString(r.Fixed) || !opsDecimal.MatchString(r.Minimum) || !ratePct(r.Discount) || !ratePct(r.Rebate) {
 		return rateBad("请按十进制填写金额与比例，最多 8 位小数，比例为 0 至 100")

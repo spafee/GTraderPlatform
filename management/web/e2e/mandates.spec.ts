@@ -101,7 +101,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
                 contract: 'IF2701',
                 counter: 'CN01',
                 counterVersion: '9007199254740993',
-                purpose: 'speculation',
+                purpose: 'arbitrage',
                 side: 'long',
                 multiplier: '300',
                 lots: 2,
@@ -134,7 +134,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await expect(positions.getByRole('cell')).toHaveText([
     'IF2701',
     'CN01 / 9007199254740993',
-    '投机',
+    '套利',
     '多',
     '2',
     '1',
@@ -335,6 +335,7 @@ test('离线核心联验拒绝未绑定交易员，修改批次后清除回执',
   await dialog.getByRole('button', { name: '加入批次' }).click()
   await dialog.getByRole('combobox', { name: '方式', exact: true }).selectOption('strategy')
   await dialog.getByLabel('策略编号').fill('S-01')
+  await dialog.getByRole('combobox', { name: '用途', exact: true }).selectOption('arbitrage')
   await dialog.getByRole('combobox', { name: '开平', exact: true }).selectOption('closeToday')
   await dialog.getByRole('combobox', { name: '方向', exact: true }).selectOption('sell')
   await dialog.getByLabel('委托手数').fill('5')
@@ -346,6 +347,7 @@ test('离线核心联验拒绝未绑定交易员，修改批次后清除回执',
   await expect(dialog).toContainText('第 2 批 · 第 2 笔')
   await expect(dialog).toContainText('剩余挂单 3 手')
   await expect(dialog).toContainText('卖平今')
+  await expect(dialog.getByText(/套利.*S-01/)).toBeVisible()
   await expect(dialog).toContainText('S-01')
   await dialog.getByRole('button', { name: '执行离线联验' }).click()
   await expect(dialog).toContainText('交易员未绑定该交易账户')

@@ -76,7 +76,7 @@ func (d *traderDesk) seal(ctx context.Context) error {
 			return errHandoff
 		}
 	}
-	if d.sealed || d.journal.Version != 4 {
+	if d.sealed || d.journal.Version != 5 {
 		return errHandoff
 	}
 	d.sealed = true
@@ -129,7 +129,7 @@ func (d *traderDesk) seal(ctx context.Context) error {
 // A single cold transaction owns the image until the isolated C++ replay,
 // receipt comparison and session retirement all succeed. Failure rolls back.
 func (d *traderDesk) resume(ctx context.Context) error {
-	d.journal = &deskJournal{Version: 4, Day: tradeDay, Epoch: d.epoch}
+	d.journal = &deskJournal{Version: 5, Day: tradeDay, Epoch: d.epoch}
 	err := pgx.BeginFunc(ctx, d.db, func(tx pgx.Tx) error {
 		var epoch string
 		var raw, expected []byte
@@ -147,7 +147,7 @@ func (d *traderDesk) resume(ctx context.Context) error {
 			return errHandoff
 		}
 		var snap deskJournal
-		if json.Unmarshal(raw, &snap) != nil || snap.Day != tradeDay || snap.Epoch != epoch || snap.Version != 4 || snap.Cuts == nil || len(snap.Cuts) > 8 || len(snap.Events) != events || events > 12288 {
+		if json.Unmarshal(raw, &snap) != nil || snap.Day != tradeDay || snap.Epoch != epoch || snap.Version != 5 || snap.Cuts == nil || len(snap.Cuts) > 8 || len(snap.Events) != events || events > 12288 {
 			return errHandoff
 		}
 		d.epoch = epoch
