@@ -31,13 +31,13 @@ func verifyDeskMarks(t *testing.T, d *traderDesk, o *bookOrder) {
 		t.Fatal("cut", err)
 	}
 	original := b.closings[q.Market].parcels
-	if len(original) != 1 || original[0].lots != 2 || original[0].margin%2 != 0 {
+	if len(original) != 2 || original[0].lots != 1 || original[0] != original[1] || original[0].margin != 12000000 {
 		t.Fatal("unexpected inventory", original)
 	}
 	lot := original[0]
-	m := deskMark{lot.value + 10, lot.margin/2 + 2, lot.gain(lot.value + 10)}
+	m := deskMark{lot.value + 10, lot.margin + 2, lot.gain(lot.value + 10)}
 	first := q
-	first.Source, first.CutDigest, first.Revision, first.Marks = "approved-1", digest, 1, []deskMark{m}
+	first.Source, first.CutDigest, first.Revision, first.Marks = "approved-1", digest, 1, []deskMark{m, m}
 	wrong = first
 	wrong.Marks = slices.Clone(first.Marks)
 	wrong.Marks[0].PnL++
@@ -53,11 +53,11 @@ func verifyDeskMarks(t *testing.T, d *traderDesk, o *bookOrder) {
 	if len(b.quotes) != 1 || b.quotes[quoteKey{contract: "foreign"}].market != "other" {
 		t.Fatal("wrong settlement quote invalidation")
 	}
-	if err != nil || receipt == "" || b.check.family != prior+m.PnL-4 || !o.pending || o.decision.Working != 5 {
+	if err != nil || receipt == "" || b.check.family != prior+2*m.PnL-4 || !o.pending || o.decision.Working != 5 {
 		t.Fatal("initial publication", err, b.check.family, prior)
 	}
 	picture := d.published.Load().funds[0].row(o.order.Account)
-	if picture["warning"] != nil || picture["positionWarning"] != nil || picture["marked"] != minorDisplay(m.PnL, b.digits) {
+	if picture["warning"] != nil || picture["positionWarning"] != nil || picture["marked"] != minorDisplay(2*m.PnL, b.digits) {
 		t.Fatal(picture)
 	}
 	if again, err := d.postSettlement(first); err != nil || again != receipt {
@@ -71,7 +71,7 @@ func verifyDeskMarks(t *testing.T, d *traderDesk, o *bookOrder) {
 	reject(wrong)
 	correction := first
 	correction.Revision, correction.Source = 2, "approved-2"
-	correction.Marks = []deskMark{{lot.value, lot.margin / 2, 0}}
+	correction.Marks = []deskMark{{lot.value, lot.margin, 0}, {lot.value, lot.margin, 0}}
 	if _, err := d.postSettlement(correction); err != nil || b.check.family != prior || b.ownerVersion != q.OwnerCut+2 || len(d.journal.Events) != count+3 {
 		t.Fatal("correction", err)
 	}

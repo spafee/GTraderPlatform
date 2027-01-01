@@ -151,6 +151,19 @@ type Order = {
   held?: string
   fee?: string
 }
+const phases = {
+  initial: '首次受理',
+  fill: '后续成交',
+  pending: '待撤中成交',
+  confirm: '撤余确认时成交',
+}
+type Execution = Order & {
+  sequence: number
+  phase: keyof typeof phases
+  delta: number
+  deltaFee: string
+  deltaMargin: string
+}
 const draft = ref(''),
   filter = ref(''),
   state = ref(''),
@@ -183,6 +196,7 @@ const path = computed(
 const { data, error, refresh } = useRead<{
   rows: Row[]
   orders: Order[]
+  executions?: Execution[]
   observations?: Observation[]
   total: number
   size: number
@@ -332,10 +346,13 @@ function amount(value?: string) {
     <p>管理端资金按查询时读取。刷新只查看最近回执，不会同步划拨。缺少核对依据时显示“—”。</p>
     <section>
       <form class="filters" @submit.prevent="search">
-        <strong>{{ state === 'signals' ? '策略观察' : '模拟委托' }}</strong>
+        <strong>{{
+          state === 'signals' ? '策略观察' : state === 'executions' ? '模拟成交' : '模拟委托'
+        }}</strong>
         <select v-model="state" aria-label="委托状态" @change="search">
           <option value="">全部委托</option>
           <option v-if="!drill" value="signals">策略观察</option>
+          <option value="executions">分次成交明细</option>
           <option value="active">活动委托</option>
           <option v-for="(label, key) in states" :key="key" :value="key">{{ label }}</option>
         </select>
@@ -406,6 +423,54 @@ function amount(value?: string) {
                     <td colspan="12" class="warn">{{ row.reason }}</td>
                   </tr>
                 </template>
+              </tbody>
+            </table>
+          </div>
+        </template>
+        <template v-else-if="state === 'executions'">
+          <p class="muted">
+            按回执增量列示。回执序号仅在本模拟账簿有效，未接入真实柜台成交号和成交时间。
+          </p>
+          <p v-if="!data.executions" role="alert">模拟成交明细不可用</p>
+          <p v-else-if="!data.executions.length">没有符合条件的模拟成交</p>
+          <div v-else class="grid-scroll">
+            <table aria-label="模拟分次成交明细">
+              <thead>
+                <tr>
+                  <th>回执序号</th>
+                  <th>成交阶段</th>
+                  <th>请求号 / 行</th>
+                  <th>交易员 / 策略</th>
+                  <th>合约</th>
+                  <th>柜台 / 版本</th>
+                  <th>方向</th>
+                  <th>成交价</th>
+                  <th>本次手数</th>
+                  <th>累计手数</th>
+                  <th>本次手续费</th>
+                  <th>本次开仓保证金</th>
+                  <th>币种</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="x in data.executions" :key="x.sequence">
+                  <td>{{ x.sequence }}</td>
+                  <td>{{ phases[x.phase] }}</td>
+                  <td>{{ x.request }} / {{ x.row }}</td>
+                  <td>{{ x.trader }} / {{ x.strategy || '—' }}</td>
+                  <td>{{ x.contract }}</td>
+                  <td>{{ x.counter || '—' }} / {{ x.evidence?.counterVersion || '—' }}</td>
+                  <td>
+                    {{ x.direction === 'buy' ? '买' : '卖'
+                    }}{{ x.offset === 'open' ? '开' : x.offset === 'closeToday' ? '平今' : '平' }}
+                  </td>
+                  <td>{{ x.price || '—' }}</td>
+                  <td>{{ x.delta }}</td>
+                  <td>{{ x.executed }}</td>
+                  <td>{{ amount(x.deltaFee) }}</td>
+                  <td>{{ amount(x.deltaMargin) }}</td>
+                  <td>{{ x.currency || '—' }}</td>
+                </tr>
               </tbody>
             </table>
           </div>
