@@ -143,7 +143,7 @@ func TestFamilyAdmission(t *testing.T) {
 	if r := check(q)[0]; !strings.Contains(r.Reason, "合计") {
 		t.Fatal(r)
 	}
-	a.call("PUT", "accounts/931002/bindings", `{"version":2,"traders":[],"funds":[],"counters":[],"reason":"撤权"}`, 200)
+	a.call("PUT", "accounts/931002/bindings", `{"version":4,"traders":[],"funds":[],"counters":[],"reason":"撤权"}`, 200)
 	if r := check(q)[0]; !strings.Contains(r.Reason, "未绑定") {
 		t.Fatal(r)
 	}

@@ -129,9 +129,13 @@
                     "type": "integer",
                     "description": "fill 与 confirm 必填，原委托累计成交手数，包含此前已成交量"
                   },
+                  "strategy": {
+                    "type": "string",
+                    "description": "仅供 query 按本人的策略编号精确筛选"
+                  },
                   "offset": {
                     "type": "integer",
-                    "description": "仅限无筛选查询，每页 64 笔"
+                    "description": "仅限未指定请求号的查询，按筛选后结果每页 64 笔"
                   }
                 }
               }

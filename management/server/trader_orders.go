@@ -20,11 +20,12 @@ type bookOrder struct {
 	pending, confirmed bool
 }
 type orderControl struct {
-	Action  string `json:"action"`
-	Request string `json:"request"`
-	Row     int    `json:"row"`
-	Filled  *int   `json:"filled"`
-	Offset  int    `json:"offset"`
+	Strategy string `json:"strategy"`
+	Action   string `json:"action"`
+	Request  string `json:"request"`
+	Row      int    `json:"row"`
+	Filled   *int   `json:"filled"`
+	Offset   int    `json:"offset"`
 }
 type orderView struct {
 	familyDecision
@@ -75,7 +76,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	cancel := q.Action == "cancel" && filled == 0
 	confirm := q.Action == "confirm" && q.Filled != nil && filled >= 0 && filled < 1000000000
 	fill := q.Action == "fill" && filled > 0 && filled < 1000000000
-	if !query && !(validRef && validRow && q.Offset == 0 && (cancel || confirm || fill)) {
+	if q.Strategy != "" && (!query || !bindingCode.MatchString(q.Strategy)) || !query && !(validRef && validRow && q.Offset == 0 && (cancel || confirm || fill)) {
 		fail(c, 400, "请核对操作、原请求编号、行号和模拟成交手数")
 		return
 	}
@@ -108,7 +109,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	skip := q.Offset
 	for _, o := range d.orders {
 		if o.order.Trader != p.Username || !slices.Contains(p.Accounts, o.order.Account) || o.order.Day != tradeDay ||
-			q.Request != "" && q.Request != o.request || q.Row != 0 && q.Row != o.row {
+			q.Strategy != "" && o.order.Strategy != q.Strategy || q.Request != "" && q.Request != o.request || q.Row != 0 && q.Row != o.row {
 			continue
 		}
 		if skip > 0 {

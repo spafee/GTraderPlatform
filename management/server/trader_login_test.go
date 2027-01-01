@@ -54,7 +54,7 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		return r.Token
 	}
 	request := "first"
-	send := func(token string, o familyOrder) *httptest.ResponseRecorder {
+	sendRef := func(request, token string, o familyOrder) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/trader/simulate", strings.NewReader(fundJSON(a, map[string]any{"orders": []familyOrder{o}})))
 		req.Header.Set("X-GTrader-Request", "1")
 		req.Header.Set("Content-Type", "application/json")
@@ -65,6 +65,7 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		a.r.ServeHTTP(w, req)
 		return w
 	}
+	send := func(token string, o familyOrder) *httptest.ResponseRecorder { return sendRef(request, token, o) }
 	trade := func(token string, o familyOrder, code int) string {
 		w := send(token, o)
 		if w.Code != code {
@@ -317,6 +318,7 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	if got := trade(token, child, 200); !strings.Contains(got, "本户可用额度不足") {
 		t.Fatal(got)
 	}
+	token = exerciseRouteSwitch(t, f, order, book, token, func() string { return login(traderlogin.Sign("T01", allowed, key), 200) }, sendRef, lookup)
 	request = "partial"
 	partial := order
 	partial.Lots, partial.Filled = 3, 1
