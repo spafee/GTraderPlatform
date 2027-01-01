@@ -90,6 +90,13 @@ func TestPreopenScenario(t *testing.T) {
 	bad = s
 	bad.Price = "0"
 	a.call("POST", path, bulkBody(t, bad), 400)
+	refSave(a, "productsession", 0, `{"market":"CFFEX","product":"IF","day":"2026-12-25","slot":"AM","arrangement":"closed","openat":"","closeat":""}`, 200)
+	if x := probe(s); x["交易日与时段"].State != "blocked" {
+		t.Fatal(x)
+	}
+	if w := a.call("POST", "mandates/check", bulkBody(t, q.mandateProbe), 200); !strings.Contains(w.Body.String(), "品种在指定时刻") {
+		t.Fatal(w.Body)
+	}
 	var count int
 	if err := f.db.QueryRow(t.Context(), "SELECT count(*) FROM manager_trader_sessions").Scan(&count); err != nil || count != 0 {
 		t.Fatal(count, err)

@@ -49,6 +49,7 @@ function hint(f: Field) {
   return ''
 }
 function changedSelection(id: string) {
+  if (id === 'arrangement' && fields.arrangement !== 'window') fields.openat = fields.closeat = ''
   if (id === 'entity') fields.internal = ''
   if (id === 'state' && fields.daytype !== 'special')
     fields.daytype = fields.state === 'open' ? 'workday' : 'holiday'
@@ -95,7 +96,7 @@ async function submit() {
     @closed="emit('close', blocked)"
   >
     <form v-if="!review" id="ops-editor" class="ops-editor" :class="{ wide }" @submit.prevent="preview">
-      <p v-if="kind === 'session'" class="muted full">{{ catalog.hint }}</p>
+      <p v-if="kind === 'session' || kind === 'productsession'" class="muted full">{{ catalog.hint }}</p>
       <div v-for="f in catalog.fields" :key="f.id" class="editor-field">
         <label :for="editing && f.immutable ? undefined : 'ops-' + f.id"
           >{{ f.label }}{{ unit(f) && '（' + unit(f) + '）' }}</label
@@ -136,7 +137,10 @@ async function submit() {
                 ? 'decimal'
                 : 'text'
           "
-          :type="f.input === 'date' || f.input === 'time' ? f.input : 'text'"
+          :disabled="f.input === 'datetime-local' && fields.arrangement !== 'window'"
+          :type="
+            f.input === 'datetime-local' || f.input === 'date' || f.input === 'time' ? f.input : 'text'
+          "
         />
       </div>
       <div class="editor-field full">

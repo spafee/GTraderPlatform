@@ -151,6 +151,15 @@ const examples: Record<Kind, Fields> = {
     endday: '2026-12-25',
     endtime: '02:30',
   },
+  productsession: {
+    market: 'SHFE',
+    product: 'AG',
+    day: '2026-12-25',
+    slot: 'NIGHT',
+    arrangement: 'inherit',
+    openat: '',
+    closeat: '',
+  },
   parameter: { market: 'SHFE', setting: 'maxLots', day: '2026-12-25', value: '300' },
 }
 
@@ -271,4 +280,17 @@ it('ignores stale lookup results when the mapping switches parent catalog', asyn
   expect(fetcher.mock.calls[1][0]).toBe('/api/ops/contract?q=')
   expect(document.body.textContent).toContain('AG2703')
   expect(document.body.textContent).not.toContain('白银')
+})
+
+it('checks local dates and the selected product schedule mode', () => {
+  const f = {
+    ...examples.productsession,
+    arrangement: 'window',
+    openat: '2026-12-24T22:00',
+    closeat: '2026-12-25T01:00',
+  }
+  expect(validateRecord('productsession', f)).toBe('')
+  for (const closeat of ['', f.openat, '2026-12-25T24:00', '2026-02-29T22:00'])
+    expect(validateRecord('productsession', { ...f, closeat })).toBeTruthy()
+  expect(validateRecord('productsession', { ...f, arrangement: 'closed' })).toContain('留空')
 })

@@ -1880,7 +1880,12 @@
         "tags": [
           "市场时钟"
         ],
-        "summary": "查询市场时钟",
+        "summary": "按市场及可选品种查询交易时段",
+        "parameters": [
+          { "name": "market", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "product", "in": "query", "required": false, "schema": { "type": "string" }, "description": "省略时仅查询市场日历。指定品种时增加 productClosed 和 productOutside 两种不可交易状态。" },
+          { "name": "at", "in": "query", "required": true, "schema": { "type": "string", "format": "date-time" } }
+        ],
         "responses": {
           "200": {
             "description": "请求成功。业务状态及数据完整性以响应为准。",

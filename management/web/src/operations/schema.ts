@@ -9,6 +9,7 @@ export type Kind =
   | 'mapping'
   | 'calendar'
   | 'session'
+  | 'productsession'
   | 'parameter'
 export type Fields = Record<string, string>
 export interface RecordRow {
@@ -24,7 +25,7 @@ export interface Field {
   id: string
   label: string
   immutable?: boolean
-  input?: 'code' | 'date' | 'time' | 'decimal' | 'integer'
+  input?: 'code' | 'date' | 'time' | 'datetime-local' | 'decimal' | 'integer'
   hint?: string
   choices?: Record<string, string>
   lookup?: Lookup
@@ -242,6 +243,24 @@ export const catalogs: Record<Kind, Catalog> = {
       { id: 'endtime', label: '结束时间', input: 'time' },
     ],
   ),
+  productsession: catalog(
+    '品种时段',
+    '未单独设置时跟随市场。可将已有市场时段设为品种休市，或在该时段内缩短交易时间。起止使用交易所当地日期和时间，含开始、不含结束。',
+    ['market', 'product', 'day', 'slot'],
+    [
+      market,
+      { id: 'product', label: '品种', lookup: 'product' },
+      { ...day, label: '所属交易日' },
+      { id: 'slot', label: '市场时段代码', input: 'code', hint: '如 AM 或 NIGHT' },
+      {
+        id: 'arrangement',
+        label: '品种安排',
+        choices: { inherit: '跟随市场', closed: '休市', window: '指定时段' },
+      },
+      { id: 'openat', label: '当地开始时刻', input: 'datetime-local', optional: true },
+      { id: 'closeat', label: '当地结束时刻', input: 'datetime-local', optional: true },
+    ],
+  ),
   parameter: catalog(
     '参数草稿',
     '结算中心按市场和拟生效日预览草稿。参数尚未发布，实际生效值不可用。',
@@ -269,7 +288,7 @@ export const references: Kind[] = [
   'price',
   'mapping',
 ]
-export const calendarKinds: Kind[] = ['calendar', 'session']
+export const calendarKinds: Kind[] = ['calendar', 'session', 'productsession']
 
 export function showField(field: Field, values: Fields) {
   const raw = values[field.id]
