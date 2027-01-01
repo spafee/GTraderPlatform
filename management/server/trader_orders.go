@@ -193,8 +193,8 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	release := int64(0)
 	delta := int64(filled - r.Executed)
 	if delta > 0 {
-		quote, err := r.snapshot.quote(o.order.rateTrial(filled))
-		if err != nil || r.amounts(quote, true) != "" || r.filledMargin < o.decision.filledMargin || r.filledFee < o.decision.filledFee ||
+		quote, err := o.order.orderQuote(r.snapshot, o.order.rateTrial(filled))
+		if err != nil || r.amounts(quote, true, o.order.closing()) != "" || r.filledMargin < o.decision.filledMargin || r.filledFee < o.decision.filledFee ||
 			filled == o.order.Lots && (r.margin != r.filledMargin || r.fee != r.filledFee) {
 			return false, bookConflict("按原单费率无法核对累计成交金额")
 		}
@@ -223,10 +223,17 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	if o.order.Direction == "sell" {
 		delta = -delta
 	}
-	remaining := b.check.remaining[r.Account] + release
-	family := b.check.family + release
+	margin, pnl, err := b.check.inventory.settle(o.order, &r, o.decision.Executed, o.decision.filledMargin, phase == 2)
+	if err != nil {
+		return false, err
+	}
+	remaining, ok := checkedCash(b.check.remaining[r.Account], margin, pnl, release)
+	family, valid := checkedCash(b.check.family, margin, pnl, release)
+	if !ok || !valid {
+		return false, errFamilyReceipt
+	}
 	position := b.check.positions[key] + delta
-	expected := fmt.Sprintln("cancel", r.Token, phase, acct, trader, contract, b.ids[r.Counter], r.CounterVersion, r.Executed, r.Cancelled, r.Working, position, remaining, family)
+	expected := fmt.Sprintln("cancel", r.Token, phase, acct, trader, contract, b.ids[r.Counter], r.CounterVersion, r.Executed, r.Cancelled, r.Working, position, remaining, family, margin, pnl)
 	if out.String() != expected {
 		return false, errFamilyReceipt
 	}

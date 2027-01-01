@@ -161,7 +161,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v1")
+	cmd := exec.Command(bin, "--family-book-v2")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {

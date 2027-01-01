@@ -220,6 +220,47 @@ func TestTraderSplitProcess(t *testing.T) {
 		}
 	}
 	t.Log("planned restart recovered original hold, fees, cancellation and position")
+	// A status change invalidates the old revision. The login may still
+	// reduce today's exposure once the new permission has a core receipt.
+	profile := profileFor(a, order.Account).Account
+	profile.Status = "只平仓"
+	updateProfile(a, profile, 200)
+	b.r = a.r
+	policy := strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","sell","closeToday"`, 1)
+	for _, id := range submitMandates(t, *a, `["931002"]`, tradeDay, "", `"policy":`+policy, 200) {
+		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
+	}
+	if err := receivePermissions(t.Context(), f.db); err != nil {
+		t.Fatal(err)
+	}
+	w = client.call("POST", "trader/login", sign(), 200)
+	if json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Token == "" {
+		t.Fatal("close only login")
+	}
+	send("no-open", order, "只平仓")
+	reduction := order
+	reduction.Direction, reduction.Offset, reduction.Lots, reduction.Price = "sell", "closeToday", 2, "4010"
+	send("reduce", reduction, `"working":2`)
+	send("blocked", reduction, "可平今仓不足")
+	report := func(op string, n int, want string) {
+		t.Helper()
+		got := client.call("POST", "trader/orders", fundJSON(a, orderControl{Action: op, Request: "reduce", Row: 1, Filled: &n}), 200)
+		if !strings.Contains(got.Body.String(), want) {
+			t.Fatal(got.Body.String())
+		}
+	}
+	report("cancel", 0, `"state":"pending"`)
+	report("fill", 1, `"released":"120000.00"`)
+	report("fill", 1, `"replay":true`)
+	report("confirm", 1, `"remaining":"882279.40"`)
+	reduction.Lots, reduction.Filled, reduction.Price = 1, 1, "3990"
+	send("last", reduction, `"realized":"-3000.00"`)
+	got := client.call("GET", query, "", 200).Body.String()
+	for _, match := range []string{`"realized":"0.00"`, `"margin":"0.00"`, `"fee":"960.00"`, `"remaining":"999040.00"`, `"family":"1499040.00"`} {
+		if !strings.Contains(got, match) {
+			t.Fatal(match, got)
+		}
+	}
 	stopRestored()
 	// Consume the same handoff concurrently. At most one candidate receives its original epoch.
 	results := make(chan *traderDesk, 2)
@@ -237,7 +278,7 @@ func TestTraderSplitProcess(t *testing.T) {
 		d := <-results
 		if d.epoch == session.Book {
 			owners++
-			if len(d.orders) != 2 || d.orders[1].decision.Cancelled != 5 {
+			if len(d.orders) != 4 || d.orders[1].decision.Cancelled != 5 || d.orders[2].decision.realized != 300000 || d.orders[3].decision.Position != 0 {
 				t.Error("lost post-restart confirmation")
 			}
 			for _, book := range d.books {

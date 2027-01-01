@@ -2,6 +2,7 @@
 
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include "family_inventory.hpp"
 #include <iostream>
 #include <map>
 #include <utility>
@@ -13,11 +14,11 @@
 namespace family_admission {
 using namespace gtrader::trading_sim;
 using namespace gtrader::contracts;
-using U = std::uint64_t;
-using I = std::int64_t;
 
 struct Instruction {
   U batch{1};
+  U closing{},hedge{},multiplier{},claim{};
+  I value{};
   U row, account, trader, venue, instrument, route, counter_version, mandate, revision, fund_version;
   U sell, lots, filled, cancel;
   I ticks, available, margin, fee, filled_margin, filled_fee;
@@ -73,7 +74,7 @@ inline bool apply_reports(PreallocatedRiskOmsV1& core, const Instruction& x,
 
 struct Result {
   U status{},token{},executed{},cancelled{},working{};
-  I account{},family{},position{};
+  I account{},family{},position{},released{},pnl{};
 };
 
 // Each accepted working order retains its original routing and reservation.
@@ -86,7 +87,7 @@ struct WorkingOrder {
 };
 
 inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& partials,
-                           std::map<U,I>& cash,I& family) {
+                           std::map<U,I>& cash,I& family,DayInventory& inventory,bool extended) {
   U serial{},account{},trader{},instrument{},phase{},filled{};
   I margin{},fee{};
   if (!(std::cin>>serial>>account>>trader>>instrument>>phase>>filled>>margin>>fee) ||
@@ -100,7 +101,7 @@ inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& pa
       margin<x.filled_margin || fee<x.filled_fee || margin>x.margin || fee>x.fee ||
       (filled==x.filled && (margin!=x.filled_margin || fee!=x.filled_fee)) ||
       (filled==x.lots && (margin!=x.margin || fee!=x.fee)) ||
-      (filled && !margin)) return false;
+      (filled && !margin && !x.closing)) return false;
   if (phase==3 && filled<x.lots && ++partials>working.size()) return false;
   Result result{};
   {
@@ -117,6 +118,10 @@ inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& pa
       x.filled_fee=fee;
       if (!apply_reports(core,x,entry.id,entry.token,x.sell ? Side::Sell : Side::Buy,
                          entry.pending,entry.order.filled)) return false;
+      if (extended && (!inventory.settle(x,x.claim,entry.order.filled,entry.order.filled_margin,
+                                         result.released,result.pnl) ||
+                       !credit(cash.at(account),result.released) || !credit(family,result.released) ||
+                       !credit(cash.at(account),result.pnl) || !credit(family,result.pnl))) return false;
       entry.order=x;
       if (phase==2) entry.pending=false;
     }
@@ -130,8 +135,7 @@ inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& pa
     if (filled==x.lots) entry.core=nullptr;
     if (phase==2) {
       const I release=(x.margin-margin)+(x.fee-fee);
-      cash.at(account)+=release;
-      family+=release;
+      if (!credit(cash.at(account),release) || !credit(family,release)) return false;
       entry.core=nullptr;
     }
     result.executed=view->executed;
@@ -143,7 +147,9 @@ inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& pa
   }
   std::cout<<"cancel "<<serial<<' '<<phase<<' '<<account<<' '<<trader<<' '<<instrument
            <<' '<<x.route<<' '<<x.counter_version<<' '<<result.executed<<' '<<result.cancelled
-           <<' '<<result.working<<' '<<result.position<<' '<<result.account<<' '<<result.family<<'\n';
+           <<' '<<result.working<<' '<<result.position<<' '<<result.account<<' '<<result.family;
+  if (extended) std::cout<<' '<<result.released<<' '<<result.pnl;
+  std::cout<<'\n';
   return true;
 }
 
@@ -166,9 +172,8 @@ inline bool allocate(std::map<U,I>& cash,std::map<U,std::pair<I,U>>& opening,I f
     after_sum+=u.base;
     const auto old=opening.find(u.account);
     if (old!=opening.end() && old->second!=std::pair{before,prior}) return false;
-    const auto spent=old==opening.end() ? 0 : before-cash.at(u.account);
-    if (spent<0 || u.base<spent) return false;
-    u.remaining=u.base-spent;
+    u.remaining=old==opening.end() ? before : cash.at(u.account);
+    if (!credit(u.remaining,u.base-before) || u.remaining<0) return false;
   }
   if (before_sum!=after_sum) return false;
   for (const auto& u:updates) {
@@ -192,19 +197,20 @@ inline bool allocate(std::map<U,I>& cash,std::map<U,std::pair<I,U>>& opening,I f
 // existing OMS to this owner or obtain its protected state.
 class OfflineSeries final {
   OfflineSeries() = delete;
-  static bool execute(PreallocatedRiskOmsV1&, const Instruction&, U, I&, I&, Result&);
+  static bool execute(PreallocatedRiskOmsV1&, const Instruction&, U, I&, I&, Result&, DayInventory&);
 public:
-  static int run(bool series, bool stream=false);
+  static int run(bool series, bool stream=false,bool extended=false);
 };
 
 // Single owner serializes all strategies and instruments against both caps.
 // All allocations and wire operations happen outside this function.
 inline bool OfflineSeries::execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
-                    I& account, I& family, Result& result) {
+                    I& account, I& family, Result& result, DayInventory& inventory) {
   const I amount=x.margin+x.fee;
   const auto side=x.sell ? Side::Sell : Side::Buy;
-  if (account<=0 || amount>account) result.status=1;
-  else if (family<=0 || amount>family) result.status=2;
+  if (amount && amount>account) result.status=1;
+  else if (amount && amount>family) result.status=2;
+  else if (x.closing && !inventory.reserve(x,x.claim)) result.status=3;
   else {
     const ExecutionIntentV1 intent{id,1,x.account,x.trader,x.venue,x.instrument,
                                     side,x.ticks,x.lots,0};
@@ -222,7 +228,8 @@ inline bool OfflineSeries::execute(PreallocatedRiskOmsV1& core, const Instructio
   return true;
 }
 
-inline int OfflineSeries::run(bool series, bool stream) {
+inline int OfflineSeries::run(bool series, bool stream,bool extended) {
+  DayInventory inventory;
   constexpr U capacity=256;
   struct Lane {
     PreallocatedRiskOmsV1 core;
@@ -244,7 +251,7 @@ inline int OfflineSeries::run(bool series, bool stream) {
     if (!(std::cin>>key>>total) || !key) return 2;
     if (stream && (total==-1 || total==-2)) {
       if (!seen || key!=master) return 3;
-      if (total==-1 ? !update_working(working,sequence,partials,cash,family) :
+      if (total==-1 ? !update_working(working,sequence,partials,cash,family,inventory,extended) :
                        !allocate(cash,opening,family)) return 3;
       std::cout<<"end "<<master<<' '<<seen<<'\n';
       if (!std::cout.flush()) return 3;
@@ -270,14 +277,18 @@ inline int OfflineSeries::run(bool series, bool stream) {
       if (!(std::cin>>x.row>>x.account>>x.trader>>x.venue>>x.instrument>>x.route
             >>x.counter_version>>x.mandate>>x.revision>>x.fund_version>>x.sell>>x.lots>>x.filled
             >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee)
+          || (extended && (!(std::cin>>x.closing>>x.hedge>>x.multiplier>>x.value) ||
+                           x.closing>1 || x.hedge>1 || !x.multiplier || x.value<=0))
           || x.row<=last_row || x.row>64 || !x.fund_version || !x.account || !x.trader || !x.venue || !x.instrument || !x.route ||
           !x.counter_version || !x.mandate || !x.revision || x.sell>1 || !x.lots ||
-          x.lots>999999999 || x.filled>x.lots || x.cancel>1 || x.ticks<=0 ||
-          (x.cancel && x.filled==x.lots) || (x.filled && !x.filled_margin) ||
+          x.lots>999999999 || (extended && x.value>INT64_MAX/static_cast<I>(x.lots)) ||
+          x.filled>x.lots || x.cancel>1 || x.ticks<=0 ||
+          (x.cancel && x.filled==x.lots) || (x.filled && !x.filled_margin && !x.closing) ||
           (x.filled==x.lots && (x.margin!=x.filled_margin || x.fee!=x.filled_fee)) ||
-          x.available<0 || x.margin<=0 || x.fee<0 || x.margin>INT64_MAX-x.fee ||
+          x.available<0 || (x.closing ? x.margin!=0 : x.margin<=0) || x.fee<0 || x.margin>INT64_MAX-x.fee ||
           x.filled_margin<0 || x.filled_fee<0 || x.filled_margin>x.margin ||
           x.filled_fee>x.fee || (!x.filled && (x.filled_margin || x.filled_fee))) return 2;
+      x.claim=seen-count+bindings.size()+1;
       const auto route=std::pair{x.route,x.counter_version};
       last_row=x.row;
       const auto grant=std::tuple{x.mandate,x.revision,x.fund_version};
@@ -314,7 +325,7 @@ inline int OfflineSeries::run(bool series, bool stream) {
       for (U i=first;i<end;++i) {
         const auto& x=orders[i];
         const auto [lane,id]=bindings[i];
-        if (!execute(lane->core,x,id,cash.at(x.account),family,results[i])) return 3;
+        if (!execute(lane->core,x,id,cash.at(x.account),family,results[i],inventory)) return 3;
       }
       // After each admission cut, release only confirmed residuals.
       for (U i=first;i<end;++i) {
@@ -323,10 +334,12 @@ inline int OfflineSeries::run(bool series, bool stream) {
         if (r.token) {
           const auto [lane,id]=bindings[i];
           if (r.token!=++lane->admitted || !apply_reports(lane->core,x,id,r.token,x.sell ? Side::Sell : Side::Buy)) return 3;
+          if (extended && (!inventory.settle(x,x.claim,0,0,r.released,r.pnl) ||
+                           !credit(cash.at(x.account),r.released) || !credit(family,r.released) ||
+                           !credit(cash.at(x.account),r.pnl) || !credit(family,r.pnl))) return 3;
           if (x.cancel) {
             const I release=(x.margin+x.fee)-(x.filled_margin+x.filled_fee);
-            cash.at(x.account)+=release;
-            family+=release;
+            if (!credit(cash.at(x.account),release) || !credit(family,release)) return 3;
           }
         }
       }
@@ -355,7 +368,9 @@ inline int OfflineSeries::run(bool series, bool stream) {
       if (series) std::cout<<x.batch<<' ';
       std::cout<<x.row<<' '<<x.mandate<<' '<<x.revision<<' '<<x.counter_version<<' '
                <<x.fund_version<<' '<<r.status<<' '<<r.token<<' '<<r.account<<' '<<r.family
-               <<' '<<r.executed<<' '<<r.cancelled<<' '<<r.working<<' '<<r.position<<'\n';
+               <<' '<<r.executed<<' '<<r.cancelled<<' '<<r.working<<' '<<r.position;
+      if (extended) std::cout<<' '<<r.released<<' '<<r.pnl;
+      std::cout<<'\n';
     }
     if (stream) std::cout<<"end "<<master<<' '<<seen<<'\n';
     if (!std::cout.flush()) return 3;

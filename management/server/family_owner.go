@@ -47,7 +47,14 @@ func familyInput(ids map[string]int, orders []familyOrder, rows []familyDecision
 		if q.Cancel {
 			cancel = 1
 		}
-		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee)
+		closing, hedge := 0, 0
+		if q.closing() {
+			closing = 1
+		}
+		if q.Purpose == "hedge" {
+			hedge = 1
+		}
+		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee, closing, hedge, r.Quote.Multiplier, q.unitValue(r))
 	}
 	return input.String(), n
 }
@@ -68,7 +75,7 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--family-admission-v2")
+	cmd := exec.CommandContext(ctx, bin, "--family-admission-v3")
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Stdin = strings.NewReader(input)
 	b, err := cmd.Output()
@@ -85,6 +92,7 @@ func verifyFamily(orders []familyOrder, rows []familyDecision, out io.Reader) er
 
 // Independent verifier only. The private C++ owner alone admits orders.
 type familyCheck struct {
+	inventory        dayInventory
 	remaining        map[string]int64
 	positions        map[[2]string]int64
 	family, sequence int64
@@ -100,7 +108,7 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 		for end < len(rows) && orders[end].Batch == orders[start].Batch {
 			end++
 		}
-		releases := map[string]int64{}
+		reports := map[int][2]int64{}
 		balances := map[int][2]int64{}
 		for i := start; i < end; i++ {
 			r := &rows[i]
@@ -113,34 +121,37 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 			if _, ok := remaining[r.Account]; !ok {
 				remaining[r.Account] = r.available
 			}
-			var status, token, a, f int64
+			var status, token, a, f, released, gain int64
 			var batch, row int
 			var grant string
 			var rev, counter, version int64
-			if _, err := fmt.Fscan(out, &batch, &row, &grant, &rev, &counter, &version, &status, &token, &a, &f, &r.Executed, &r.Cancelled, &r.Working, &r.Position); err != nil || batch != orders[i].Batch || row != i+1 || grant != r.Grant || rev != r.Revision || counter != r.CounterVersion || version != r.FundVersion {
+			if _, err := fmt.Fscan(out, &batch, &row, &grant, &rev, &counter, &version, &status, &token, &a, &f, &r.Executed, &r.Cancelled, &r.Working, &r.Position, &released, &gain); err != nil || batch != orders[i].Batch || row != i+1 || grant != r.Grant || rev != r.Revision || counter != r.CounterVersion || version != r.FundVersion {
 				return errFamilyReceipt
 			}
+			reports[i] = [2]int64{released, gain}
 			amount := r.margin + r.fee
 			switch {
-			case remaining[r.Account] < amount:
+			case amount > 0 && remaining[r.Account] < amount:
 				if status != 1 || token != 0 {
 					return errFamilyReceipt
 				}
 				r.Reason = "本户可用额度不足"
-			case family < amount:
+			case amount > 0 && family < amount:
 				if status != 2 || token != 0 {
 					return errFamilyReceipt
 				}
 				r.Reason = "主子账户合计可用额度不足"
+			case !v.claim(orders[i], r, sequence+1):
+				if status != 3 || token != 0 {
+					return errFamilyReceipt
+				}
+				r.Reason = "同柜台、用途及方向的可平今仓不足"
 			default:
 				sequence++
 				if status != 0 || token != sequence {
 					return errFamilyReceipt
 				}
 				r.Token = strconv.FormatInt(token, 10)
-				if orders[i].Cancel {
-					releases[r.Account] += amount - (r.filledMargin + r.filledFee)
-				}
 				remaining[r.Account] -= amount
 				family -= amount
 			}
@@ -164,9 +175,29 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 			}
 			balances[i] = [2]int64{a, f}
 		}
-		for key, v := range releases {
-			remaining[key] += v
-			family += v
+		for i := start; i < end; i++ {
+			r, q := &rows[i], orders[i]
+			if r.Token == "" {
+				if reports[i] != [2]int64{} {
+					return errFamilyReceipt
+				}
+				continue
+			}
+			release, pnl, err := v.inventory.settle(q, r, 0, 0, q.Cancel)
+			if err != nil || reports[i] != [2]int64{release, pnl} {
+				return errFamilyReceipt
+			}
+			refund := int64(0)
+			if q.Cancel {
+				refund = r.margin + r.fee - r.filledMargin - r.filledFee
+			}
+			var ok bool
+			if remaining[r.Account], ok = checkedCash(remaining[r.Account], release, pnl, refund); !ok {
+				return errFamilyReceipt
+			}
+			if family, ok = checkedCash(family, release, pnl, refund); !ok {
+				return errFamilyReceipt
+			}
 		}
 		for i := range balances {
 			r := &rows[i]

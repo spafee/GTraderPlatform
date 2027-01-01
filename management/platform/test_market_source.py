@@ -464,6 +464,35 @@ def family(binary):
         assert failed.returncode != 0 and not failed.stdout, failed
 
 
+    # Opening a long and a short does not net their available close claims.
+    # First close releases floor(301/3) and the last two release the residual.
+    def intraday(data):
+        return subprocess.run([binary, "--family-book-v2"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    def leg(sell, lots, filled, margin, unit, close, hedge=0, route=6, version=1):
+        return (f"1 1500 1\n1 1 2 3 4 5 {route} {version} 7 2 3 {sell} {lots} {filled} 0 "
+                f"{unit} 1000 {margin} 0 {margin} 0 {close} {hedge} 1 {unit}\n")
+
+    base = leg(0, 3, 3, 301, 100, 0) + leg(1, 3, 3, 300, 100, 0)
+    part = leg(1, 1, 1, 0, 101, 1)
+    rest = leg(1, 2, 2, 0, 99, 1)
+    series_result = intraday(base + part + rest + leg(0, 3, 3, 0, 99, 1))
+    assert series_result.returncode == 0, series_result
+    assert series_result.stdout.splitlines()[4::2] == [
+        "1 1 7 2 1 3 0 3 500 1000 1 0 0 -1 100 1",
+        "1 1 7 2 1 3 0 4 699 1199 2 0 0 -3 201 -2",
+        "1 1 7 2 1 3 0 5 1002 1502 3 0 0 0 300 3",
+    ], series_result
+    for mismatch in [{"route": 8}, {"version": 2}, {"hedge": 1}]:
+        rejected = intraday(base + leg(1, 1, 1, 0, 100, 1, **mismatch))
+        assert rejected.returncode == 0 and rejected.stdout.splitlines()[-2].split()[6:10] == [
+            "3", "0", "399", "899"], rejected
+    for bad in (leg(1, 1, 1, 10, 100, 1), leg(1, 1, 1, 0, 100, 2),
+                leg(1, 3, 3, 0, 2**62, 1), leg(1, 1, 1, 0, 100, 1, hedge=2)):
+        invalid = intraday(bad)
+        assert invalid.returncode != 0 and not invalid.stdout, invalid
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)

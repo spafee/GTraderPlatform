@@ -31,6 +31,8 @@ type Decision = {
   familyRemaining: string
   filledMargin: string
   filledFee: string
+  released?: string
+  realized?: string
 }
 const account = ref(props.account)
 const trader = ref('')
@@ -41,6 +43,7 @@ const { data: profile, error: profileError } = useRead<Profile>(
 const draft = ref({
   contract: '',
   direction: 'buy',
+  offset: 'open',
   purpose: 'speculation',
   mode: 'manual',
   strategy: '',
@@ -61,7 +64,6 @@ function order() {
     day: props.day,
     at: at.value + ':00Z',
     action: 'order',
-    offset: 'open',
     orderType: 'limit',
     overnight: false,
   }
@@ -145,7 +147,7 @@ async function run() {
   >
     <p class="muted">
       交易日 {{ day }} ·
-      仅离线模拟日内限价开仓。每次从同一主户、同币种的资金快照开始，不发送委托，不修改账户资金。
+      仅离线模拟日内限价开平仓。平仓只匹配此前批次已成交且未占用的今仓，须有平今权限。普通平仓还需核准优先平今。每次从同一主户、同币种的资金快照开始，不发送委托，不修改账户资金。
     </p>
     <form @submit.prevent="add">
       <fieldset :disabled="busy">
@@ -167,8 +169,15 @@ async function run() {
         /></label>
         <label
           >方向<select v-model="draft.direction">
-            <option value="buy">买开</option>
-            <option value="sell">卖开</option>
+            <option value="buy">买</option>
+            <option value="sell">卖</option>
+          </select></label
+        >
+        <label
+          >开平<select v-model="draft.offset">
+            <option value="open">开仓</option>
+            <option value="closeToday">平今</option>
+            <option value="close">平仓（仅今仓）</option>
           </select></label
         >
         <label
@@ -225,7 +234,9 @@ async function run() {
         <el-button link :disabled="busy" @click="remove(i)">移除</el-button>
         <strong
           >第 {{ q.batch }} 批 · 第 {{ i + 1 }} 笔　{{ q.account }} · {{ q.trader }}　{{ q.contract }}
-          {{ q.direction === 'buy' ? '买开' : '卖开' }} {{ q.lots }} 手 × {{ q.price }}</strong
+          {{ q.direction === 'buy' ? '买' : '卖'
+          }}{{ q.offset === 'open' ? '开仓' : q.offset === 'closeToday' ? '平今' : '平仓' }}
+          {{ q.lots }} 手 × {{ q.price }}</strong
         >
         <div>
           {{ q.purpose === 'hedge' ? '套保' : '投机' }} ·
@@ -253,13 +264,17 @@ async function run() {
               {{ rows[i].working }} 手　截至该批本户该合约累计净持仓变化 {{ rows[i].position }} 手
             </div>
             <div v-if="rows[i].token && q.filled">
-              成交保证金 {{ rows[i].filledMargin }}　成交手续费 {{ rows[i].filledFee }}
+              <template v-if="q.offset === 'open'">成交保证金 {{ rows[i].filledMargin }}</template>
+              <template v-else
+                >释放保证金 {{ rows[i].released ?? '—' }}　平仓盈亏
+                {{ rows[i].realized ?? '—' }}</template
+              >　成交手续费 {{ rows[i].filledFee }}
             </div>
             <div>批末本户可用 {{ rows[i].remaining }}　主子合计可用 {{ rows[i].familyRemaining }}</div>
             <small
               >资金 v{{ rows[i].fundVersion }} · 保证金批次
-              {{ rows[i].quote.margin.company?.batch || rows[i].quote.margin.floor?.batch }} · 手续费批次
-              {{ rows[i].quote.fee.company?.batch || rows[i].quote.fee.floor?.batch }}</small
+              {{ rows[i].quote.margin.company?.batch || rows[i].quote.margin.floor?.batch || '—' }} ·
+              手续费批次 {{ rows[i].quote.fee.company?.batch || rows[i].quote.fee.floor?.batch }}</small
             >
           </div>
         </template>

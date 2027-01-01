@@ -4904,6 +4904,7 @@
           "交易权限"
         ],
         "summary": "主子账户离线核心联验",
+        "description": "日内限价开仓 open、平今 closeToday。普通平仓 close 还需核准平仓、平今和 todayFirst。仅匹配同柜台版本今仓。平仓回执 released 和 realized 为累计释放保证金和平仓盈亏，使用币种金额字符串。",
         "requestBody": {
           "required": true,
           "content": {

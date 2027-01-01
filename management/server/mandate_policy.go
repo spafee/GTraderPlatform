@@ -22,7 +22,7 @@ type mandatePolicy struct {
 	Rights           []string `json:"rights"`
 }
 
-const mandateRights = "buy sell open close closeToday market limit condition speculation hedge arbitrage day night auction strategy algorithm deposit withdraw overnight"
+const mandateRights = "buy sell open close closeToday todayFirst market limit condition speculation hedge arbitrage day night auction strategy algorithm deposit withdraw overnight"
 
 type mandateError string
 
@@ -50,6 +50,9 @@ func (p mandatePolicy) validate(ctx context.Context, tx pgx.Tx) error {
 		if count != len(p.Counters) {
 			return mandateError("柜台账户不存在或未启用")
 		}
+	}
+	if p.grants("todayFirst") && (!p.grants("close") || !p.grants("closeToday")) {
+		return mandateError("普通平仓优先平今须同时授予平仓和平今权限")
 	}
 	allowed := strings.Fields(mandateRights)
 	if p.Markets == nil || p.Products == nil || p.Contracts == nil || p.Rights == nil || !uniqueValid(p.Rights, func(r string) bool { return slices.Contains(allowed, r) }) {

@@ -8,7 +8,8 @@ const fields = {
   managed: '管理端可用扣除分配',
   base: '模拟账簿基准',
   held: '挂单冻结',
-  margin: '成交保证金',
+  margin: '持仓保证金',
+  realized: '累计平仓盈亏',
   fee: '成交手续费',
   remaining: '本户剩余',
   family: '主子合计剩余',
@@ -60,6 +61,9 @@ type Evidence = {
 }
 type Order = {
   evidence?: Evidence
+  offset?: string
+  realized?: string
+  released?: string
   trader: string
   strategy?: string
   request: string
@@ -201,7 +205,19 @@ function amount(value?: string) {
                   </td>
                   <td>{{ o.trader }} / {{ o.strategy || '—' }}</td>
                   <td>{{ o.contract }} / {{ o.counter || '—' }}</td>
-                  <td>{{ o.direction === 'buy' ? '买' : '卖' }} / {{ o.price }}</td>
+                  <td>
+                    {{ o.direction === 'buy' ? '买' : '卖'
+                    }}{{
+                      o.offset === 'open'
+                        ? '开'
+                        : o.offset === 'closeToday'
+                          ? '平今'
+                          : o.offset === 'close'
+                            ? '平'
+                            : ''
+                    }}
+                    / {{ o.price }}
+                  </td>
                   <td>{{ states[o.state] }}</td>
                   <td>{{ o.lots }}</td>
                   <td>{{ o.executed }}</td>
@@ -243,6 +259,16 @@ function amount(value?: string) {
                         <dt>原预占手续费</dt>
                         <dd>{{ amount(o.evidence.fee) }} {{ o.currency }}</dd>
                       </div>
+                      <template v-if="o.offset === 'close' || o.offset === 'closeToday'">
+                        <div>
+                          <dt>累计释放保证金</dt>
+                          <dd>{{ amount(o.released) }} {{ o.currency }}</dd>
+                        </div>
+                        <div>
+                          <dt>累计平仓盈亏</dt>
+                          <dd>{{ amount(o.realized) }} {{ o.currency }}</dd>
+                        </div>
+                      </template>
                       <div class="receipt">
                         <dt>授权回执</dt>
                         <dd>{{ o.evidence.receipt }}</dd>
