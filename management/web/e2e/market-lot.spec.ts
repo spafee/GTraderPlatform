@@ -70,6 +70,26 @@ test('模拟市场上限须逐版双人复核，回退保留原始版本', async
     await risk.getByRole('button', { name: '刷新版本' }).click()
     await expect(risk).toContainText('已通过')
     await expect(panel).toContainText('待复核')
+    await page.getByRole('link', { name: '操作日志' }).click()
+    const logs = page.getByRole('table', { name: '操作日志' })
+    await logs
+      .getByRole('row')
+      .filter({ hasText: '复核市场风险度预警线' })
+      .getByRole('button', { name: '查看详情' })
+      .click()
+    const trace = page.getByRole('region', { name: '市场参数追踪' })
+    await expect(trace).toContainText('核对市场范围与百分比')
+    await expect(trace).toContainText('65%')
+    await trace.getByRole('button', { name: '查看申请记录' }).click()
+    await expect(logs.getByRole('row')).toHaveCount(2)
+    await logs
+      .getByRole('row')
+      .filter({ hasText: '申请市场风险度预警线' })
+      .getByRole('button', { name: '查看详情' })
+      .click()
+    await expect(trace).toContainText('已通过')
+    await trace.getByRole('button', { name: '查看复核记录' }).click()
+    await expect(logs).toContainText('复核市场风险度预警线')
   } finally {
     await peer.close()
   }

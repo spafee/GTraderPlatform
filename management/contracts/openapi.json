@@ -683,6 +683,21 @@
         "responses": {"200":{"description":"按运行批次和序号倒序返回最多五十行，含截止、过期及缺口提示"},"409":{"description":"采样已变化"}}
       }
     },
+    "/audit/market-rule": {
+      "get": {
+        "operationId": "getMarketRuleTrace",
+        "summary": "按申请或复核请求号核对市场参数版本及模拟交易日取值",
+        "parameters": [
+          { "name": "requestId", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[A-Z2-7]{26,80}$" } }
+        ],
+        "responses": {
+          "200": { "description": "申请与复核信息、参数值、版本、模拟交易日及该日适用的已批准版本。空版本表示无适用规则。" },
+          "400": { "description": "无效请求号" },
+          "403": { "description": "须具有全范围审计、监控及基础数据读取权限" },
+          "404": { "description": "无关联的申请或复核记录" }
+        }
+      }
+    },
     "/audit/trace": {
       "get": {
         "operationId": "getAuditTrace",

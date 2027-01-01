@@ -4,6 +4,7 @@ import { Search, SlidersHorizontal } from '@lucide/vue'
 import { roleSummary } from './access/model'
 import { timestamp } from './format'
 import type { AuditEvent } from './types'
+import { useSession } from './session'
 import { useRead } from './useRead'
 
 defineProps<{ admin: boolean; page: string }>()
@@ -44,6 +45,47 @@ const steps: Record<string, string> = {
   settle: '结算',
   publish: '上场',
   revise: '更正上场',
+}
+type RuleTrace = {
+  id: string
+  setting: 'riskAlert' | 'maxLots'
+  market: string
+  day: string
+  state: 'pending' | 'approved' | 'rejected'
+  draft: number
+  base: string
+  prior: string
+  amount: string
+  applicant: string
+  reason: string
+  submittedAt: string
+  applyRequest: string
+  reviewer: string
+  note: string
+  reviewedAt: string | null
+  reviewRequest: string
+  tradeDay: string
+  activeID: string
+  activeValue: string | null
+}
+const session = useSession()
+const ruleUrl = computed(() => {
+  const entry = detail.value
+  if (
+    !entry?.requestId ||
+    entry.result !== 'success' ||
+    !/^POST \/api\/policy\/market-(lots|risk)(\/:id\/review)?$/.test(entry.route) ||
+    !session.can('monitor.read') ||
+    !session.can('reference.read')
+  )
+    return ''
+  return '/api/audit/market-rule?requestId=' + encodeURIComponent(entry.requestId)
+})
+const { data: rule, error: ruleError, refresh: reloadRule } = useRead<RuleTrace>(ruleUrl)
+function formatRule(amount: string | null, setting: RuleTrace['setting']) {
+  if (amount === null) return '无适用版本'
+  if (amount === '0') return setting === 'maxLots' ? '无额外上限' : '未设置预警线'
+  return amount + (setting === 'maxLots' ? ' 手' : '%')
 }
 type Trace = {
   market: string
@@ -313,6 +355,55 @@ const changes = computed(() => {
       <dt>请求编号</dt>
       <dd>{{ detail.requestId || '—' }}</dd>
     </dl>
+    <section v-if="ruleUrl" aria-label="市场参数追踪">
+      <h3>市场参数追踪 <el-button link @click="reloadRule">刷新</el-button></h3>
+      <p v-if="ruleError" class="warn">{{ ruleError }}</p>
+      <p v-else-if="!rule">正在核对市场参数…</p>
+      <template v-else>
+        <dl>
+          <dt>{{ rule.market }} · #{{ rule.id }}</dt>
+          <dd>
+            {{ rule.setting === 'maxLots' ? '单笔手数上限' : '风险度预警线' }} · {{ rule.day }} ·
+            {{ rule.draft ? '草稿 v' + rule.draft : '回退 #' + rule.base }}
+          </dd>
+          <dt>申请变更</dt>
+          <dd>
+            {{ formatRule(rule.prior, rule.setting) }} → {{ formatRule(rule.amount, rule.setting) }}
+          </dd>
+          <dt>申请人</dt>
+          <dd>
+            {{ rule.applicant }} · {{ timestamp(rule.submittedAt) }} · {{ rule.reason }}
+            <el-button
+              v-if="rule.applyRequest && rule.applyRequest !== detail.requestId"
+              link
+              type="primary"
+              @click="filterBy({ requestId: rule.applyRequest })"
+              >查看申请记录</el-button
+            >
+          </dd>
+          <dt>复核结果</dt>
+          <dd>
+            {{ { pending: '待复核', approved: '已通过', rejected: '已驳回' }[rule.state] }}
+            <template v-if="rule.reviewedAt">
+              · {{ rule.reviewer }} · {{ timestamp(rule.reviewedAt) }} · {{ rule.note }}</template
+            >
+            <el-button
+              v-if="rule.reviewRequest && rule.reviewRequest !== detail.requestId"
+              link
+              type="primary"
+              @click="filterBy({ requestId: rule.reviewRequest })"
+              >查看复核记录</el-button
+            >
+          </dd>
+          <dt>模拟交易日取值</dt>
+          <dd>
+            {{ rule.tradeDay }} · {{ rule.activeID ? '#' + rule.activeID + ' · ' : ''
+            }}{{ formatRule(rule.activeValue, rule.setting) }}
+          </dd>
+        </dl>
+        <p class="muted">按当前模拟交易日核对已批准版本。实际采用值以委托依据或风险估值记录为准。</p>
+      </template>
+    </section>
     <section v-if="traceUrl" aria-label="结算执行追踪">
       <h3>结算执行追踪 <el-button link @click="reloadTrace">刷新</el-button></h3>
       <p v-if="traceError" class="warn">{{ traceError }}</p>

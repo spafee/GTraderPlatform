@@ -176,6 +176,21 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 		return prefix + "角色", "角色"
 	case "/api/access/groups":
 		return prefix + "用户组", "用户组"
+	case "/api/access/department":
+		return "调整管理用户部门", "管理用户"
+	case "/api/policy/market-lots", "/api/policy/market-risk":
+		action := "查询"
+		if c.Request.Method == http.MethodPost {
+			action = "申请"
+		}
+		if c.FullPath() == "/api/policy/market-lots" {
+			return action + "市场单笔手数上限", "市场参数"
+		}
+		return action + "市场风险度预警线", "市场参数"
+	case "/api/policy/market-lots/:id/review":
+		return "复核市场单笔手数上限", "市场参数"
+	case "/api/policy/market-risk/:id/review":
+		return "复核市场风险度预警线", "市场参数"
 	case "/api/access/users":
 		return prefix + "管理用户", "管理用户"
 	case "/api/password":

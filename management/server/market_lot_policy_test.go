@@ -71,6 +71,12 @@ func TestMarketLotPolicy(t *testing.T) {
 	save(q.Day, 1, "3")
 	review(id, ok, 409)
 	review(id, reject, 200)
+	req := readAudit(t, a, "action=复核市场单笔手数上限", 1)[0].RequestID
+	w := a.call("GET", "audit/market-rule?requestId="+req, "", 200)
+	var record struct{ ID, Setting, State, ReviewRequest, ActiveID string }
+	if json.Unmarshal(w.Body.Bytes(), &record) != nil || record.ID != id || record.Setting != "maxLots" || record.State != "rejected" || record.ReviewRequest != req || record.ActiveID != "" {
+		t.Fatal(w.Body)
+	}
 	id = submit(q.Day, 2, "", 200)
 	if w := b.call("GET", "approvals?kind=lotPolicy", "", 200); !strings.Contains(w.Body.String(), "lotReview") {
 		t.Fatal(w.Body)

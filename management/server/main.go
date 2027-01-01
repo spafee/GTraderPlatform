@@ -49,7 +49,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 25
+const schemaVersion = 26
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -206,6 +206,7 @@ func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDe
 	observations.GET("/monitor/events", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.events)
 	observations.GET("/monitor/evidence", entireScope, require("monitor.read"), require("trades.read"), require("accounts.read"), require("funds.read"), a.evidence)
 	observations.GET("/monitor/runtime", entireScope, require("monitor.read"), a.runtimeStatus)
+	secured.GET("/audit/market-rule", require("audit.read"), entireScope, require("monitor.read"), require("reference.read"), a.ruleTrace)
 	secured.GET("/audit/trace", require("audit.read"), entireScope, a.trace)
 	secured.GET("/audit", require("audit.read"), entireScope, a.history)
 	if mode, _ := profile(); mode == "runtime" {

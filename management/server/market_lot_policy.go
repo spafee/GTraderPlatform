@@ -110,7 +110,7 @@ func (s marketRuleService) submitRule(c *gin.Context) {
 		if amount == prior {
 			return policyIssue{409, "该交易日已采用相同参数值"}
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO manager_market_rules(market,day,draft,base,prior,amount,applicant,reason,setting) VALUES($1,$2,$3,$4,$5::text::numeric,$6::text::numeric,$7,$8,$9) RETURNING id::text`, in.Market, in.Day, in.Draft, base, prior, amount, user, in.Reason, s.setting).Scan(&id)
+		err = tx.QueryRow(ctx, `INSERT INTO manager_market_rules(market,day,draft,base,prior,amount,applicant,reason,setting,apply_request) VALUES($1,$2,$3,$4,$5::text::numeric,$6::text::numeric,$7,$8,$9,NULLIF($10,'')) RETURNING id::text`, in.Market, in.Day, in.Draft, base, prior, amount, user, in.Reason, s.setting, requestID(ctx)).Scan(&id)
 		if err != nil {
 			return err
 		}
@@ -180,7 +180,7 @@ func (s marketRuleService) reviewRule(c *gin.Context) {
 				}
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE manager_market_rules SET state=$2,reviewer=$3,note=$4,reviewed_at=now() WHERE id=$1`, id, in.Decision, user, in.Reason); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE manager_market_rules SET state=$2,reviewer=$3,note=$4,reviewed_at=now(),review_request=NULLIF($5,'') WHERE id=$1`, id, in.Decision, user, in.Reason, requestID(ctx)); err != nil {
 			return err
 		}
 		return audit(ctx, tx, user, "复核"+s.label, m+"/"+day+"/"+c.Param("id"), in.Reason, nil, gin.H{"decision": in.Decision, "applicant": applicant, "value": amount, "draft": draft})
