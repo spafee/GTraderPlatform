@@ -314,13 +314,8 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		request = clientID + "-pending"
 		trade(token, different, 409)
 		fundReview(b, item.ID, "approve", 200)
-		for _, id := range submitMandates(t, *a, `["931003"]`, tradeDay, "", `"policy":`+mandateFixturePolicy, 200) {
-			b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
-		}
-		if err := receivePermissions(t.Context(), f.db); err != nil {
-			t.Fatal(err)
-		}
-		token = login(traderlogin.Sign("T01", allowed, key), 200)
+		// Keep the existing login and reviewed grant through both
+		// allocations, including a rejected hold and the return to the master.
 	}
 	declined := fundInput{ClientID: "declined-grant", Kind: "allocation", Account: "931001", Peer: "931003", Currency: "CNY", Amount: "500000", Reason: "拒绝划拨"}
 	held := fundSend(a, fundPreview(a, declined, "500000.00"))

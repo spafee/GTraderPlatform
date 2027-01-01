@@ -12,13 +12,36 @@ import (
 // One owner, two sibling accounts and two contracts. Every amount below is
 // computed from the original prices, independent of the live order monitor.
 func TestTraderJointOwner(t *testing.T) {
-	f, order := familyFixtureWithPolicy(t, strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","overnight"`, 1))
+	f, order := emptyFamily(t, strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","overnight"`, 1))
 	addSecondContract(t, &f)
 	a, b := &f.admin, &f.reviewer
 	dsn := fixtureDSN(t, f.db)
 	api, stopAPI := splitProcess(t, dsn, "api")
 	defer stopAPI()
 	a.r, b.r = api, api
+	for _, id := range submitMandates(t, *a, `["931001"]`, tradeDay, "", `"policy":`+mandateFixturePolicy, 200) {
+		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
+	}
+	balances := func(master, first, second string) {
+		t.Helper()
+		for id, want := range map[string]string{"931001": master, "931002": first, "931003": second} {
+			r := fundBooks(a, id, "CNY", 1)[0]
+			if r.Available != want || r.Balance != want || r.Equity != want {
+				t.Fatal("unexpected funding", id, r.Available, r.Balance, r.Equity, want)
+			}
+		}
+	}
+	balances("0.00", "0.00", "0.00")
+	deposit := fundInput{ClientID: "joint-capital", Kind: "deposit", Account: "931001", Currency: "CNY", Amount: "1500000", Reason: "联验主账户入金"}
+	dep := fundSend(a, fundPreview(a, deposit, "0"))
+	balances("0.00", "0.00", "0.00")
+	fundReview(b, dep.ID, "approve", 200)
+	balances("1500000.00", "0.00", "0.00")
+	initial := fundInput{ClientID: "joint-first", Kind: "allocation", Account: "931001", Peer: order.Account, Currency: "CNY", Amount: "1000000", Reason: "首次分配"}
+	allocation := fundSend(a, fundPreview(a, initial, "1000000.00"))
+	fundReview(b, allocation.ID, "approve", 200)
+	balances("500000.00", "1000000.00", "0.00")
+	t.Log("reviewed master deposit 1500000 and first allocation 1000000")
 	sign := approveSplitTrader(t, a, b, order.Account)
 	receive := func() {
 		t.Helper()
@@ -63,6 +86,9 @@ func TestTraderJointOwner(t *testing.T) {
 		}
 		return result.Orders[0]
 	}
+	unauthorized := order
+	unauthorized.Contract = "IF2702"
+	submit("blocked-contract", unauthorized, "合约未授权")
 	first := order
 	first.Overnight = true
 	submit("old", first, `"remaining":"398800.00"`)
@@ -77,7 +103,21 @@ func TestTraderJointOwner(t *testing.T) {
 	}
 	change := fundInput{ClientID: "grant-joint", Kind: "allocation", Account: "931001", Peer: child.Account, Currency: "CNY", Amount: "500000", Reason: "联合接续"}
 	move := fundSend(a, fundPreview(a, change, "500000.00"))
+	client.call("POST", "trader/simulate?ref=pending-allocation", body(child), 409)
 	fundReview(b, move.ID, "approve", 200)
+	balances("0.00", "1000000.00", "500000.00")
+	extra := change
+	extra.ClientID, extra.Amount = "joint-over-limit", "0.01"
+	if w := a.call("POST", "funds/preview", fundJSON(a, extra), 400); !strings.Contains(w.Body.String(), "可用资金不足") {
+		t.Fatal("unexpected over-allocation response")
+	}
+	if w := a.call("GET", "mandates/trader-accounts?trader=T01&day="+tradeDay, "", 200); strings.Count(w.Body.String(), "已接收，须逐单核验") != 2 {
+		t.Fatal("lost permission after allocation", w.Body.String())
+	}
+	within := child
+	within.Lots, within.Cancel = 1, true
+	submit("newly-funded", within, `"cancelled":1`)
+	t.Log("A and B retained their original grants, rejected excess 0.01, B admitted one lot after funding")
 	feeID := submitRate(t, a, []rateRule{sampleRate("fee", "account", order.Account, "0.03")}, 200)
 	b.call("POST", "rates/"+feeID+"/review", `{"decision":"approved","reason":"旧单费率不变"}`, 200)
 	a.call("POST", "counter-accounts", strings.NewReplacer("CN01", "HK01", "CTP", "TAP", "000123", "000456", "USER01", "USER02").Replace(gatewayDraft), 200)
@@ -226,5 +266,25 @@ func TestTraderJointOwner(t *testing.T) {
 		check(order.Account, "398080.00", "361440.00", "480.00", "240000.00", "417120.00", 0, "")
 		check(child.Account, "19040.00", "480960.00", "0.00", "0.00", "417120.00", 0, "")
 	}
+	// Removing and restoring a binding is not a financial edit. A later
+	// allocation hold and release must not restore the earlier authorization.
+	bind := func(traders string) {
+		t.Helper()
+		v := profileFor(a, child.Account).Account.Version
+		a.call("PUT", "accounts/"+child.Account+"/bindings", fmt.Sprintf(`{"version":%d,"traders":%s,"funds":[],"counters":[],"reason":"核验撤权边界"}`, v, traders), 200)
+	}
+	bind(`["T03"]`)
+	client.call("POST", "trader/simulate?ref=unbound", body(within), 403)
+	bind(`["T01","T03"]`)
+	refund := fundInput{ClientID: "joint-release", Kind: "allocation", Account: child.Account, Peer: "931001", Currency: "CNY", Amount: "1", Reason: "验证撤权后划拨不恢复授权"}
+	hold := fundSend(a, fundPreview(a, refund, "1.00"))
+	fundReview(b, hold.ID, "reject", 200)
+	client.call("POST", "trader/simulate?ref=stale-binding", body(within), 403)
+	login()
+	submit("stale-grant", within, "缺少授权回执或账户版本已变更")
+	if w := a.call("GET", "mandates/trader-accounts?trader=T01&day="+tradeDay, "", 200); strings.Count(w.Body.String(), "账户已变更") != 1 {
+		t.Fatal("stale mandate restored", w.Body.String())
+	}
+	t.Log("rebinding and a subsequent hold/release did not restore the old session or grant")
 	t.Log("8 observations, 2 accepted, 6 denied; 56400 before confirmation, 417120 after one release")
 }

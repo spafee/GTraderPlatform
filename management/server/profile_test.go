@@ -64,3 +64,23 @@ func TestProfileGuards(t *testing.T) {
 		t.Fatal("unmarked legacy database accepted")
 	}
 }
+
+// A migration must never infer a prior allocation chain from balances.
+func TestAllocationVersionUpgrade(t *testing.T) {
+	db := testDB(t)
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, `ALTER TABLE manager_accounts DROP COLUMN allocation_versions;
+ UPDATE manager_installation SET version=14;
+ UPDATE manager_accounts SET version=version+4`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := initialize(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM manager_accounts WHERE isempty(allocation_versions) AND version>=5").Scan(&n); err != nil || n != 12 {
+			t.Fatal(n, err)
+		}
+	}
+}

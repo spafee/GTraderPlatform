@@ -105,7 +105,8 @@ func (a *traderDesk) traderScope(ctx context.Context, tx pgx.Tx, auth string) (p
 		return principal{}, errTraderLogin
 	}
 	var p principal
-	err := tx.QueryRow(ctx, `SELECT d.trader, ARRAY(SELECT t.account_id FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=d.trader AND s.accounts->>t.account_id=a.version::text AND a.purpose='交易账户' AND a.status IN ('正常','只平仓') AND a.parent_id IS NOT NULL)
+	err := tx.QueryRow(ctx, `SELECT d.trader, ARRAY(SELECT t.account_id FROM manager_account_traders t JOIN `+tradingAccountsSQL+` a ON a.id=t.account_id
+ WHERE t.trader=d.trader AND (s.accounts->>t.account_id)::bigint BETWEEN a.grant_floor AND a.version AND a.purpose='交易账户' AND a.status IN ('正常','只平仓') AND a.parent_id IS NOT NULL)
  FROM manager_trader_sessions s JOIN manager_trader_login_policy d ON d.id=s.policy
  JOIN manager_trader_desks k ON k.epoch=s.epoch AND k.day=$3::date
  WHERE s.digest=$1 AND s.epoch=$2 AND s.expires_at>clock_timestamp() AND d.state='approved'
