@@ -39,6 +39,12 @@ const { data, error, refresh } = useRead<Readiness>(url)
       <RouterLink class="btn" :to="{ path: '/trial', query: { day } }">按范围试算</RouterLink>
       <template v-if="session.user?.allAccounts">
         <RouterLink class="btn primary" :to="{ path: '/release', query: { day } }">平台结算</RouterLink>
+        <RouterLink
+          v-if="session.can('rates.read')"
+          class="btn"
+          :to="{ path: '/rollover', query: { schedule: '1', families: '1', day } }"
+          >主子账户结算</RouterLink
+        >
         <RouterLink class="btn" to="/rollover">交易日切换</RouterLink>
         <RouterLink v-if="session.can('rates.read')" class="btn" to="/rollover?schedule=1&revisions=1"
           >结算更正</RouterLink
