@@ -16,11 +16,18 @@ inline std::optional<U> number(Text value) {
 }
 inline bool timestamp(Text t) {
   if ((t.size()!=17 && t.size()!=21) || t[8]!='-' || t[11]!=':' || t[14]!=':') return false;
-  auto date=number(t.substr(0,8));
-  return date && contracts::TradingDayV1{1,1,std::uint32_t(*date)}.valid() &&
-      number(t.substr(9,2)).value_or(24)<24 && number(t.substr(12,2)).value_or(60)<60 &&
-      number(t.substr(15,2)).value_or(60)<60 &&
-      (t.size()==17 || (t[17]=='.' && number(t.substr(18)).has_value()));
+  // Fixed-width decimal pairs. Check both digits before combining them:
+  // an out-of-range byte must never carry into a neighbouring field.
+  const auto pair=[&](unsigned i) {
+    const auto a=unsigned(t[i]-'0'), b=unsigned(t[i+1]-'0');
+    return a<10 && b<10 ? 10*a+b : 100u;
+  };
+  const auto century=pair(0), year=pair(2), month=pair(4), day=pair(6);
+  if (century==100 || year==100 || month==100 || day==100 ||
+      pair(9)>=24 || pair(12)>=60 || pair(15)>=60) return false;
+  if (t.size()==21 && (t[17]!='.' || pair(18)==100 || unsigned(t[20]-'0')>=10)) return false;
+  const auto date=((century*100+year)*100+month)*100+day;
+  return contracts::TradingDayV1{1,1,date}.valid();
 }
 
 // FIX Qty/Price here are plain decimal strings. No exponent, locale,
