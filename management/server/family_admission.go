@@ -43,6 +43,7 @@ type familyDecision struct {
 	FilledMargin    string     `json:"filledMargin"`
 	FilledFee       string     `json:"filledFee"`
 
+	snapshot                                                      rateSnapshot
 	ticks, available, total, margin, fee, filledMargin, filledFee int64
 }
 
@@ -225,13 +226,8 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return "委托价格不符合最小变动价位或超出范围", nil
 	}
 	r.ticks = ticks.Num().Int64()
-	in := trialRateInput(q.Account, q.Contract, q.Day, q.Price, "多", q.Lots)
-	if q.Direction == "sell" {
-		in.Side = "short"
-	}
-	if q.Purpose == "hedge" {
-		in.Hedge = "hedge"
-	}
+	r.snapshot = s
+	in := q.rateTrial(q.Lots)
 	r.Quote, err = s.quote(in)
 	if err != nil {
 		return "", err
@@ -300,4 +296,15 @@ func (r *familyDecision) budget(ctx context.Context, tx pgx.Tx, day string) (str
 	}
 	r.available, r.total = max(a, 0), max(t, 0)
 	return "", nil
+}
+
+func (q familyOrder) rateTrial(lots int) rateTrial {
+	in := trialRateInput(q.Account, q.Contract, q.Day, q.Price, "多", lots)
+	if q.Direction == "sell" {
+		in.Side = "short"
+	}
+	if q.Purpose == "hedge" {
+		in.Hedge = "hedge"
+	}
+	return in
 }

@@ -28,6 +28,7 @@ type traderDesk struct {
 	books    map[[2]string]*traderBook
 	assigned map[[2]string]string
 	receipts map[[2]string]*bookReceipt
+	orders   []*bookOrder
 	recorded int
 }
 
@@ -56,6 +57,7 @@ type traderBook struct {
 	reader  *bufio.Reader
 	output  *os.File
 	latest  time.Time
+	done    chan struct{}
 	frozen  bool
 }
 
@@ -169,7 +171,8 @@ func (b *traderBook) start() error {
 	b.writer = in
 	b.reader = bufio.NewReader(out)
 	b.output = out
-	go func() { _ = cmd.Wait() }()
+	b.done = make(chan struct{})
+	go func() { _ = cmd.Wait(); close(b.done) }()
 	return nil
 }
 func (b *traderBook) freeze() {
@@ -193,24 +196,31 @@ func (b *traderBook) apply(orders []familyOrder, rows []familyDecision) error {
 		}
 	}
 	input, n := familyInput(b.ids, orders, rows)
+	out, err := b.exchange(input, n)
+	if err != nil {
+		return err
+	}
+	return b.check.verify(orders, rows, out)
+}
+func (b *traderBook) exchange(input string, n int) (*bytes.Buffer, error) {
 	timer := time.AfterFunc(3*time.Second, func() { _ = b.process.Kill() })
 	defer timer.Stop()
 	if _, err := io.WriteString(b.writer, input); err != nil {
-		return err
+		return nil, err
 	}
 	var out bytes.Buffer
 	for i := 0; i < n; i++ {
 		line, err := b.reader.ReadSlice('\n')
 		if err != nil {
-			return err
+			return nil, err
 		}
 		out.Write(line)
 	}
 	end, err := b.reader.ReadSlice('\n')
 	if err != nil || string(end) != fmt.Sprintf("end %d %d\n", b.ids[b.master], b.used) || !timer.Stop() {
-		return errFamilyReceipt
+		return nil, errFamilyReceipt
 	}
-	return b.check.verify(orders, rows, &out)
+	return &out, nil
 }
 
 func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, rows []familyDecision) {
@@ -246,6 +256,11 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		}
 		internal(c, err)
 		return
+	}
+	for i, r := range rows {
+		if r.Token != "" {
+			d.orders = append(d.orders, &bookOrder{book: t.book, request: t.key[1], row: i + 1, order: orders[i], decision: r})
+		}
 	}
 	record.body = body
 	c.Data(200, "application/json; charset=utf-8", body)

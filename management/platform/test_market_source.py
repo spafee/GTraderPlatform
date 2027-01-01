@@ -477,6 +477,22 @@ def family(binary):
         "1 2 7 2 1 3 0 2 286 786 5 0 0 -3", "end 1 2",
         "1 3 7 2 1 3 1 0 286 786 0 0 0 0", "end 1 3",
     ], result
+    working = "1 1500 1\n1 " + second + "\n"
+    pending = "1 -1 1 2 8 9 1 0 0 0\n"
+    report = "1 -1 1 2 8 9 2 2 200 4\n"
+    cancelled = book(working + pending + one + report + one)
+    assert cancelled.returncode == 0 and cancelled.stdout.splitlines() == [
+        "1 2 7 2 1 3 0 1 490 990 0 0 5 0", "end 1 1",
+        "cancel 1 1 2 8 9 6 1 0 0 5 0 490 990", "end 1 1",
+        "1 1 7 2 1 3 1 0 490 990 0 0 0 0", "end 1 2",
+        "cancel 1 2 2 8 9 6 1 2 3 0 -2 796 1296", "end 1 2",
+        "1 1 7 2 1 3 0 2 592 1092 2 3 0 2", "end 1 3",
+    ], cancelled
+    for invalid in [report, pending.replace("2 8", "2 3"), pending+report+report,
+                    pending+report.replace("200 4","600 4"), pending+report.replace("2 2 200","2 5 200")]:
+        failure = book(working + invalid)
+        assert failure.returncode != 0, failure
+        assert failure.stdout.count("cancel 1 2") == int(invalid == pending+report+report)
     for bad in [two.replace("1500", "2000"), two.replace("1000", "999"),
                 "2" + two[1:], two[:-10], "1 1500 0\n"]:
         failed = book(one + bad)
