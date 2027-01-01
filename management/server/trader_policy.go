@@ -13,12 +13,13 @@ import (
 )
 
 type devicePolicy struct {
-	Version    int64    `json:"version"`
-	Restricted bool     `json:"restricted"`
-	Addresses  []string `json:"addresses"`
-	Keys       []string `json:"keys"`
-	Applicant  string   `json:"applicant"`
-	Reason     string   `json:"reason"`
+	Window     traderWindow `json:"window"`
+	Version    int64        `json:"version"`
+	Restricted bool         `json:"restricted"`
+	Addresses  []string     `json:"addresses"`
+	Keys       []string     `json:"keys"`
+	Applicant  string       `json:"applicant"`
+	Reason     string       `json:"reason"`
 }
 type deviceView struct {
 	Trader  string        `json:"trader"`
@@ -67,7 +68,7 @@ func readDevicePolicy(ctx context.Context, tx pgx.Tx, trader string) (deviceView
 	if !linked {
 		return view, pgx.ErrNoRows
 	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON(state) state,id,restrict_mac,addresses,public_keys,applicant,reason
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON(state) state,id,restrict_mac,addresses,public_keys,applicant,reason,preferred_account,valid_from,valid_until
  FROM manager_trader_login_policy WHERE trader=$1 AND state IN ('pending','approved') ORDER BY state,id DESC`, trader)
 	if err != nil {
 		return view, err
@@ -76,7 +77,7 @@ func readDevicePolicy(ctx context.Context, tx pgx.Tx, trader string) (deviceView
 	for rows.Next() {
 		var state string
 		var p devicePolicy
-		if err := rows.Scan(&state, &p.Version, &p.Restricted, &p.Addresses, &p.Keys, &p.Applicant, &p.Reason); err != nil {
+		if err := rows.Scan(&state, &p.Version, &p.Restricted, &p.Addresses, &p.Keys, &p.Applicant, &p.Reason, &p.Window.Preferred, &p.Window.From, &p.Window.Until); err != nil {
 			return view, err
 		}
 		if state == "approved" {
@@ -114,13 +115,14 @@ func (a accounts) devices(c *gin.Context) {
 
 func (a accounts) changeDevices(c *gin.Context) {
 	var q struct {
-		Trader     string   `json:"trader"`
-		Version    int64    `json:"version"`
-		Reason     string   `json:"reason"`
-		Restricted *bool    `json:"restricted"`
-		Addresses  []string `json:"addresses"`
-		Keys       []string `json:"keys"`
-		Decision   string   `json:"decision"`
+		Window     *traderWindow `json:"window"`
+		Trader     string        `json:"trader"`
+		Version    int64         `json:"version"`
+		Reason     string        `json:"reason"`
+		Restricted *bool         `json:"restricted"`
+		Addresses  []string      `json:"addresses"`
+		Keys       []string      `json:"keys"`
+		Decision   string        `json:"decision"`
 	}
 	if !readBody(c, &q) {
 		return
@@ -137,8 +139,8 @@ func (a accounts) changeDevices(c *gin.Context) {
 		return
 	}
 	if !bindingCode.MatchString(q.Trader) || !validText(q.Reason, 200) || q.Version < 0 ||
-		review && (q.Decision != "approved" && q.Decision != "rejected" || q.Restricted != nil || q.Addresses != nil || q.Keys != nil) ||
-		!review && (q.Restricted == nil || q.Addresses == nil || q.Keys == nil || !normalizeDevices(q.Addresses, q.Keys)) {
+		review && (q.Decision != "approved" && q.Decision != "rejected" || q.Window != nil || q.Restricted != nil || q.Addresses != nil || q.Keys != nil) ||
+		!review && (q.Window == nil || q.Restricted == nil || q.Addresses == nil || q.Keys == nil || !normalizeDevices(q.Addresses, q.Keys)) {
 		fail(c, 400, "请核对限制开关、MAC 地址、客户端公钥及原因，每类最多 32 个且不可重复")
 		return
 	}
@@ -163,6 +165,9 @@ func (a accounts) changeDevices(c *gin.Context) {
 			}
 			action = "驳回交易员登录限制"
 			if q.Decision == "approved" {
+				if err := p.Window.validate(ctx, tx, q.Trader); err != nil {
+					return err
+				}
 				action = "批准交易员登录限制"
 			}
 			_, err = tx.Exec(ctx, "UPDATE manager_trader_login_policy SET state=$1,reviewer=$2,note=$3,reviewed_at=now() WHERE id=$4 AND state='pending'", q.Decision, who, q.Reason, q.Version)
@@ -170,7 +175,10 @@ func (a accounts) changeDevices(c *gin.Context) {
 			if before.Pending != nil || q.Version != before.Current.Version {
 				return errMandateChanged
 			}
-			_, err = tx.Exec(ctx, "INSERT INTO manager_trader_login_policy(trader,restrict_mac,addresses,public_keys,applicant,reason) VALUES($1,$2,$3,$4,$5,$6)", q.Trader, *q.Restricted, q.Addresses, q.Keys, who, q.Reason)
+			if err := q.Window.validate(ctx, tx, q.Trader); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, "INSERT INTO manager_trader_login_policy(trader,restrict_mac,addresses,public_keys,applicant,reason,preferred_account,valid_from,valid_until) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", q.Trader, *q.Restricted, q.Addresses, q.Keys, who, q.Reason, q.Window.Preferred, q.Window.From, q.Window.Until)
 		}
 		if err != nil {
 			return err

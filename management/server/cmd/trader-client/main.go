@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -186,15 +187,25 @@ func run() error {
 		return err
 	}
 	var s struct {
-		Token    string
-		Accounts []string
-		Day      string
+		Preferred string
+		Expires   time.Time
+		Token     string
+		Accounts  []string
+		Day       string
 	}
 	if json.Unmarshal(b, &s) != nil || s.Token == "" || len(s.Accounts) == 0 {
 		return errors.New("登录回执不完整")
 	}
 	fmt.Fprintf(os.Stderr, "离线登录成功 · %s · 交易日 %s · 账户 %s\n", *trader, s.Day, strings.Join(s.Accounts, ", "))
+	if s.Preferred != "" {
+		fmt.Fprintln(os.Stderr, "默认子账户", s.Preferred)
+	}
+	fmt.Fprintln(os.Stderr, "本次会话截止", s.Expires.UTC().Format(time.RFC3339))
 	if *simulate {
+		batch, err = resolvePreferred(batch, s.Preferred, s.Accounts)
+		if err != nil {
+			return err
+		}
 		b, err = post("simulate", batch, s.Token)
 		if err != nil {
 			return err
@@ -208,4 +219,29 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// Only the explicit marker follows the signed-in trader's preference. Blank
+// or stale identifiers must never silently route to a different account.
+func resolvePreferred(body json.RawMessage, preferred string, accounts []string) (json.RawMessage, error) {
+	if !bytes.Contains(body, []byte("@default")) {
+		return body, nil
+	}
+	var envelope map[string]json.RawMessage
+	var orders []map[string]json.RawMessage
+	if json.Unmarshal(body, &envelope) != nil || json.Unmarshal(envelope["orders"], &orders) != nil {
+		return nil, errors.New("请核对委托列表")
+	}
+	for _, order := range orders {
+		var id string
+		if json.Unmarshal(order["account"], &id) != nil || id != "@default" {
+			continue
+		}
+		if preferred == "" || !slices.Contains(accounts, preferred) {
+			return nil, errors.New("没有有效默认子账户，请指定已授权账户")
+		}
+		order["account"], _ = json.Marshal(preferred)
+	}
+	envelope["orders"], _ = json.Marshal(orders)
+	return json.Marshal(envelope)
 }

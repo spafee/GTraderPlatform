@@ -29,3 +29,17 @@ func TestTraderEnrollment(t *testing.T) {
 		}
 	}
 }
+
+func TestTraderDefault(t *testing.T) {
+	b := []byte(`{"orders":[{"account":"@default","lots":2},{"account":"0009"},{"account":""}]}`)
+	ids := []string{"0001", "0009"}
+	for _, id := range []string{"", "0002"} {
+		if _, err := resolvePreferred(b, id, ids); err == nil {
+			t.Fatal("no usable default")
+		}
+	}
+	out, err := resolvePreferred(b, "0001", ids)
+	if err != nil || string(out) != `{"orders":[{"account":"0001","lots":2},{"account":"0009"},{"account":""}]}` {
+		t.Fatal(string(out), err)
+	}
+}

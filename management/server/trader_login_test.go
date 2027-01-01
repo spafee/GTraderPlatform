@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDeviceAddresses(t *testing.T) {
@@ -36,10 +37,12 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 			return ""
 		}
 		var r struct {
-			Token    string
-			Accounts []string
+			Preferred string
+			Expires   time.Time
+			Token     string
+			Accounts  []string
 		}
-		if json.Unmarshal(w.Body.Bytes(), &r) != nil || r.Token == "" || strings.Join(r.Accounts, ",") != "931002,931003" {
+		if json.Unmarshal(w.Body.Bytes(), &r) != nil || r.Token == "" || r.Preferred != "931002" || r.Expires.After(time.Now().Add(2*time.Hour)) || strings.Join(r.Accounts, ",") != "931002,931003" {
 			t.Fatal("unexpected trading scope")
 		}
 		return r.Token
@@ -68,9 +71,15 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		t.Fatal("must default to restricted")
 	}
 	login(traderlogin.Sign("T01", allowed, key), 401)
+	from := time.Now().UTC().Truncate(time.Minute).Add(-time.Hour)
+	until := from.Add(2 * time.Hour)
+	window := traderWindow{Preferred: "931002", From: &from, Until: &until}
+	for _, bad := range []traderWindow{{Preferred: "931001"}, {Preferred: "932999"}, {From: &until, Until: &from}, {From: &from, Until: &from}} {
+		a.call("POST", path, fundJSON(a, map[string]any{"trader": "T01", "window": bad, "version": 0, "restricted": true, "addresses": []string{}, "keys": []string{}, "reason": "错误默认账户或时段"}), 400)
+	}
 	var version int64
 	approve := func(on bool, macs []string) {
-		body := fundJSON(a, map[string]any{"trader": "T01", "restricted": on, "version": version, "addresses": macs, "keys": []string{base64.StdEncoding.EncodeToString(pub)}, "reason": "登记测试终端"})
+		body := fundJSON(a, map[string]any{"trader": "T01", "window": window, "restricted": on, "version": version, "addresses": macs, "keys": []string{base64.StdEncoding.EncodeToString(pub)}, "reason": "登记测试终端"})
 		b.call("POST", path, body, 403)
 		a.call("POST", path, body, 200)
 		a.call("POST", path, body, 409)
@@ -87,6 +96,13 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 			t.Fatal("approval not visible")
 		}
 	}
+	window.From, window.Until = &until, nil
+	approve(true, []string{allowed})
+	login(traderlogin.Sign("T01", allowed, key), 401)
+	window.From, window.Until = nil, &from
+	approve(true, []string{allowed})
+	login(traderlogin.Sign("T01", allowed, key), 401)
+	window.From, window.Until = &from, &until
 	approve(true, []string{})
 	login(traderlogin.Sign("T01", allowed, key), 401)
 	approve(true, []string{"02-12-34-56-78-ab", "02:00:00:00:00:01"})
@@ -101,6 +117,11 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	token := login(proof, 200)
 	login(proof, 401)
 	trade(token, order, 200)
+	if _, err := f.db.Exec(t.Context(), "UPDATE manager_trader_sessions SET expires_at=now()-interval '1 second' WHERE digest=$1", sessionDigest(token)); err != nil {
+		t.Fatal(err)
+	}
+	trade(token, order, 401)
+	token = login(traderlogin.Sign("T01", allowed, key), 200)
 	wrong := order
 	wrong.Trader = "T02"
 	trade(token, wrong, 403)

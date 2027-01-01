@@ -72,3 +72,10 @@ CREATE TABLE IF NOT EXISTS manager_trader_sessions (
  expires_at timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS trader_session_expiry ON manager_trader_sessions(expires_at);
+
+-- Explicit wall-clock bounds on trader credentials, independent of the
+-- trading-day windows on each underlying account mandate.
+ALTER TABLE manager_trader_login_policy
+ ADD COLUMN IF NOT EXISTS preferred_account text NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS valid_from timestamptz,
+ ADD COLUMN IF NOT EXISTS valid_until timestamptz;

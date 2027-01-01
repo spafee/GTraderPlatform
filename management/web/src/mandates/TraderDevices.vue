@@ -7,7 +7,11 @@ import type { Profile } from '../accounts/directory'
 
 const props = defineProps<{ account: string }>()
 defineEmits<{ close: [] }>()
+function utc(value?: string | null) {
+  return value ? new Date(value).toISOString().slice(0, 16) : ''
+}
 type Policy = {
+  window: { preferred: string; from: string | null; until: string | null }
   version: number
   restricted: boolean
   addresses: string[]
@@ -25,6 +29,9 @@ const { data: profile } = useRead<Profile>(
 const entry = ref('')
 const trader = ref('')
 const reason = ref('')
+const preferred = ref('')
+const from = ref('')
+const until = ref('')
 const restricted = ref(true)
 const addresses = ref('')
 const keys = ref('')
@@ -48,6 +55,9 @@ watch(entry, () => {
 })
 watch(data, (v) => {
   const policy = v?.pending ?? v?.current
+  preferred.value = policy?.window.preferred ?? ''
+  from.value = utc(policy?.window.from)
+  until.value = utc(policy?.window.until)
   restricted.value = policy?.restricted ?? true
   addresses.value = policy?.addresses.join('\n') ?? ''
   keys.value = policy?.keys.join('\n') ?? ''
@@ -89,6 +99,11 @@ async function submit(decision?: 'approved' | 'rejected') {
         ...(decision
           ? { decision }
           : {
+              window: {
+                preferred: preferred.value,
+                from: from.value ? from.value + ':00Z' : null,
+                until: until.value ? until.value + ':00Z' : null,
+              },
               restricted: restricted.value,
               addresses: lines(addresses.value),
               keys: lines(keys.value),
@@ -144,6 +159,11 @@ async function submit(decision?: 'approved' | 'rejected') {
         }}
         · {{ active.current.version ? '版本 ' + active.current.version : '系统默认' }}</strong
       >
+      <p>当前默认子账户　{{ active.current.window.preferred || '未指定' }}</p>
+      <p>
+        授权时间（UTC）　{{ utc(active.current.window.from).replace('T', ' ') || '不设起点' }} 至
+        {{ utc(active.current.window.until).replace('T', ' ') || '不设截止' }}
+      </p>
       <p>允许地址　{{ active.current.addresses.join('、') || '未登记' }}</p>
       <details v-if="active.current.keys.length">
         <summary>当前客户端公钥（{{ active.current.keys.length }}）</summary>
@@ -152,6 +172,14 @@ async function submit(decision?: 'approved' | 'rejected') {
       <p v-if="active.pending">待复核 · {{ active.pending.applicant }} · {{ active.pending.reason }}</p>
       <fieldset :disabled="busy || uncertain || !!active.pending || !session.admin">
         <legend>{{ active.pending ? '待生效配置' : '申请变更' }}</legend>
+        <label
+          >默认子账户<input v-model.trim="preferred" placeholder="可留空，须已绑定且状态正常"
+        /></label>
+        <div class="times">
+          <label>生效时间（UTC）<input type="datetime-local" v-model="from" /></label>
+          <label>截止时间（UTC）<input type="datetime-local" v-model="until" /></label>
+        </div>
+        <small>留空表示不设该边界。到达截止时间后，已登录的会话也会失效。</small>
         <label class="toggle"><input type="checkbox" v-model="restricted" />限制 MAC 地址</label>
         <label
           >允许的 MAC 地址（每行一个）<textarea
@@ -198,6 +226,12 @@ async function submit(decision?: 'approved' | 'rejected') {
   </el-dialog>
 </template>
 <style scoped>
+.times {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 10px;
+}
+
 .lookup,
 .toggle,
 .actions {
