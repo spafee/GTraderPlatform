@@ -55,3 +55,39 @@ test('个人列顺序、排序与分页跨会话保存，筛选按需载入，�
   await configure.click()
   await expect(dialog.getByRole('button', { name: '载入已存视图' })).toHaveCount(0)
 })
+
+test('两个窗口保存冲突后重新读取布局，保留各自账户查询', async ({ page, context }) => {
+  await login(page, 'admin')
+  const other = await context.newPage()
+  await Promise.all([page.goto('/#/accounts?id=8001001'), other.goto('/#/accounts?id=8001002')])
+  const open = async (p: typeof page) => {
+    await p.getByRole('button', { name: '表格设置' }).click()
+    return p.getByRole('dialog', { name: '表格设置' })
+  }
+  const save = async (d: ReturnType<typeof page.getByRole>) =>
+    d.getByRole('button', { name: '保存并应用' }).click()
+  let stale = await open(page)
+  await stale.getByLabel('每页').selectOption('10')
+  await save(stale)
+  await expect(stale).not.toBeVisible()
+  await other.reload()
+  for (const reset of [false, true]) {
+    stale = await open(page)
+    const fresh = await open(other)
+    if (reset) await fresh.getByRole('button', { name: '清除已存设置' }).click()
+    else {
+      await fresh.getByLabel('每页').selectOption('50')
+      await fresh.getByLabel('手续费', { exact: true }).check()
+      await save(fresh)
+    }
+    await expect(fresh).not.toBeVisible()
+    await save(stale)
+    await stale.getByRole('button', { name: '重新读取' }).click()
+    await expect(stale).not.toBeVisible()
+    stale = await open(page)
+    await expect(stale.getByLabel('每页')).toHaveValue(reset ? '20' : '50')
+    await expect(stale.getByLabel('手续费', { exact: true })).toBeChecked({ checked: !reset })
+    await stale.getByRole('button', { name: '取消' }).click()
+    await expect(page.getByRole('region', { name: '账户详情' })).toContainText('8001001')
+  }
+})

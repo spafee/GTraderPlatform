@@ -32,6 +32,7 @@ const {
   columns,
   settings,
   preferences,
+  reloadAfterConflict,
   viewPath,
   useSaved,
   savedView,
@@ -250,7 +251,7 @@ const title = computed(() =>
       :saved="preferences.data.value"
       @applied="savedView"
       @restore="restoreView"
-      @retry="preferences.refresh"
+      @retry="reloadAfterConflict"
       @close="configuring = false"
     />
     <p v-if="directory.error.value" role="alert" class="negative">

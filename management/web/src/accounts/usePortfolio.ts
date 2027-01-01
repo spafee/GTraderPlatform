@@ -106,11 +106,17 @@ export function usePortfolio(view: PortfolioView) {
   // Switching data sources discards the previous layout synchronously.
   // An in-flight read must not undo a later sort or pagination choice.
   let interacted = false
+  let reloadLayout = false
+  function reloadAfterConflict() {
+    reloadLayout = true
+    preferences.refresh()
+  }
   watch(
     viewPath,
     () => {
       setLayout(standard(view))
       interacted = false
+      reloadLayout = false
     },
     { flush: 'sync' },
   )
@@ -122,7 +128,11 @@ export function usePortfolio(view: PortfolioView) {
     { flush: 'sync' },
   )
   watch(preferences.data, (value) => {
-    if (value?.settings && !interacted) setLayout(value.settings)
+    if (!value) return
+    if (reloadLayout) {
+      reloadLayout = false
+      setLayout(value.settings ?? standard(view))
+    } else if (value.settings && !interacted) setLayout(value.settings)
   })
   function useSaved() {
     const saved = preferences.data.value?.settings
@@ -219,6 +229,7 @@ export function usePortfolio(view: PortfolioView) {
     columns,
     settings,
     preferences,
+    reloadAfterConflict,
     viewPath,
     useSaved,
     savedView,
