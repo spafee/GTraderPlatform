@@ -272,7 +272,8 @@ func settlementReadiness(c *gin.Context, db *pgxpool.Pool) {
  SELECT e.code,e.name,e.timezone,coalesce(d.state,''),
   (SELECT value::text FROM manager_ops_parameter p WHERE p.market=e.code AND setting='riskAlert' AND p.day<=$1::date ORDER BY day DESC LIMIT 1),
   (SELECT value::text FROM manager_ops_parameter p WHERE p.market=e.code AND setting='maxLots' AND p.day<=$1::date ORDER BY day DESC LIMIT 1),
-  (SELECT lots FROM manager_market_lot_policy WHERE market=e.code AND state='approved' AND day<=$1::date ORDER BY day DESC,id DESC LIMIT 1)
+  (SELECT amount::int FROM manager_market_rules WHERE setting='maxLots' AND market=e.code AND state='approved' AND day<=$1::date ORDER BY day DESC,id DESC LIMIT 1),
+ (SELECT amount::text FROM manager_market_rules WHERE setting='riskAlert' AND market=e.code AND state='approved' AND day<=$1::date ORDER BY day DESC,id DESC LIMIT 1)
  FROM manager_ops_exchange e LEFT JOIN manager_ops_calendar d ON d.market=e.code AND d.day=$1::date
  ORDER BY e.code`, day)
 	if err != nil {
@@ -287,6 +288,7 @@ func settlementReadiness(c *gin.Context, db *pgxpool.Pool) {
 		RiskAlert  *string `json:"riskAlert"`
 		MaxLots    *string `json:"maxLots"`
 		ActiveLots *int    `json:"activeLots"`
+		ActiveRisk *string `json:"activeRisk"`
 	}
 	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[readiness])
 	if err != nil {

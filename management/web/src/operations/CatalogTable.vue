@@ -13,8 +13,9 @@ import {
   type RecordRow,
   type Fields,
 } from './schema'
-import MarketLotPanel from './MarketLotPanel.vue'
-const lotPanel = shallowRef<InstanceType<typeof MarketLotPanel>>()
+import MarketRulePanel from './MarketRulePanel.vue'
+const riskPanel = shallowRef<InstanceType<typeof MarketRulePanel>>()
+const lotPanel = shallowRef<InstanceType<typeof MarketRulePanel>>()
 import PriceReviewPanel from './PriceReviewPanel.vue'
 import RecordEditor from './RecordEditor.vue'
 import CatalogTransfer from './CatalogTransfer.vue'
@@ -105,7 +106,8 @@ function saved(row: RecordRow) {
 </script>
 
 <template>
-  <MarketLotPanel v-if="kind === 'parameter'" ref="lotPanel" />
+  <MarketRulePanel v-if="kind === 'parameter'" ref="lotPanel" setting="maxLots" />
+  <MarketRulePanel v-if="kind === 'parameter'" ref="riskPanel" setting="riskAlert" />
   <PriceReviewPanel
     v-if="kind === 'price'"
     :revision="revision"
@@ -200,6 +202,13 @@ function saved(row: RecordRow) {
               type="primary"
               v-if="kind === 'parameter' && row.fields.setting === 'maxLots' && lotPanel?.canApply"
               @click="lotPanel?.submit(row)"
+              >申请发布</el-button
+            >
+            <el-button
+              v-if="kind === 'parameter' && row.fields.setting === 'riskAlert' && riskPanel?.canApply"
+              link
+              type="primary"
+              @click="riskPanel?.submit(row)"
               >申请发布</el-button
             >
             <CatalogRestore

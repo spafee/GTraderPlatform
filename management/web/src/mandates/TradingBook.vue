@@ -44,6 +44,8 @@ type Position = {
 type Row = {
   valuationAt?: string
   valuationWarning?: string
+  riskLineWarning?: string
+  riskLines?: import('../risk/familyAlerts').Member['riskLines']
   currentGrant?: string
   currentCaps?: Caps
   quantityWarning?: string
@@ -228,6 +230,11 @@ function amount(value?: string) {
       <strong>{{ r.currency }} · 主账户 {{ r.master }}</strong>
       <p>核心快照 {{ when(r.at) }}（北京时间） · {{ r.basis }}</p>
       <p v-if="r.warning" role="alert" class="warn">{{ r.warning }}</p>
+      <p v-for="line in r.riskLines" :key="line.market" :class="line.reached ? 'warn' : 'muted'">
+        {{ line.market }} · {{ line.day }} 起 · #{{ line.version }} · 风险度预警线 {{ line.threshold }}%
+        · {{ line.reached ? '已达线' : '未达线' }}
+      </p>
+      <p v-if="r.riskLineWarning" class="warn">{{ r.riskLineWarning }}</p>
       <p v-if="r.valuationWarning" class="warn" role="alert">{{ r.valuationWarning }}</p>
       <p v-if="r.valuationAt" class="muted">
         模拟估值时点 {{ r.valuationAt }} ·

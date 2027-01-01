@@ -155,7 +155,16 @@ function reload() {
                 <td>{{ m.remaining ?? '—' }}</td>
                 <td :class="{ negative: m.floating?.startsWith('-') }">{{ m.floating ?? '—' }}</td>
                 <td>{{ m.dynamicEquity ?? '—' }}</td>
-                <td>{{ m.riskPercent ? m.riskPercent + '%' : '—' }}</td>
+                <td>
+                  {{ m.riskPercent ? m.riskPercent + '%' : '—' }}
+                  <div
+                    v-for="line in m.riskLines"
+                    :key="line.market"
+                    :class="{ negative: line.reached }"
+                  >
+                    <small>{{ line.market }} · #{{ line.version }} · {{ line.threshold }}%</small>
+                  </div>
+                </td>
                 <td :class="{ negative: m.confirmedNet?.startsWith('-') }">
                   {{ m.confirmedNet ?? '—' }}
                 </td>
@@ -168,7 +177,14 @@ function reload() {
                 <td :class="{ warn: m.pending }">{{ m.pending ?? '—' }}</td>
                 <td class="warn">
                   {{
-                    [m.lossWarning, m.valuationWarning, m.warning, m.positionWarning, m.quantityWarning]
+                    [
+                      m.lossWarning,
+                      m.riskLineWarning,
+                      m.valuationWarning,
+                      m.warning,
+                      m.positionWarning,
+                      m.quantityWarning,
+                    ]
                       .filter(Boolean)
                       .join(' · ') || '—'
                   }}

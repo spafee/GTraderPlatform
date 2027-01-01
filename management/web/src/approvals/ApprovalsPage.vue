@@ -18,6 +18,7 @@ const categories = {
   schedule: ['市场计划', '/rollover'],
   posting: ['结算上场', '/rollover'],
   revision: ['结算更正', '/rollover'],
+  riskLine: ['市场风险度预警线', '/parameters'],
   lotPolicy: ['市场单笔上限', '/parameters'],
   price: ['结算价', '/reference'],
   policy: ['参数版本', '/policy'],

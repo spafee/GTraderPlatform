@@ -24,10 +24,13 @@ func registerPolicy(g *gin.RouterGroup, db *pgxpool.Pool) {
 	s := policyService{db}
 	api := g.Group("/policy", entireScope, require("monitor.read"))
 	api.GET("", s.list)
-	lots := api.Group("/market-lots", require("reference.read"))
-	lots.GET("", s.listLotPolicy)
-	lots.POST("", require("system.write"), s.submitLotPolicy)
-	lots.POST("/:id/review", require("review"), s.reviewLotPolicy)
+	for _, kind := range []struct{ path, setting, label string }{{"/market-lots", "maxLots", "市场单笔手数上限"}, {"/market-risk", "riskAlert", "市场风险度预警线"}} {
+		rules := marketRuleService{s, kind.setting, kind.label}
+		group := api.Group(kind.path, require("reference.read"))
+		group.GET("", rules.listRules)
+		group.POST("", require("system.write"), rules.submitRule)
+		group.POST("/:id/review", require("review"), rules.reviewRule)
+	}
 	api.POST("/versions", require("system.write"), s.submit)
 	api.POST("/versions/:id/review", require("review"), s.review)
 	api.GET("/versions/:id/export", require("system.write"), s.export)
