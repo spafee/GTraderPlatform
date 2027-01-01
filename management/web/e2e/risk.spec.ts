@@ -59,6 +59,34 @@ test('sample observations, management-only approval and a distinct shared scope'
     await reviewer.getByRole('button', { name: '风险指标' }).click()
     await expect(reviewer.getByRole('row').filter({ hasText: '单笔最大数量' })).toContainText('越限')
     await expect(reviewer.getByRole('button', { name: '处置申请' })).toHaveCount(0)
+    for (const kind of ['deskPause', 'deskResume']) {
+      // The last independent approval changes the observation revision.
+      await page.reload()
+      await page.getByRole('button', { name: '申请与复核' }).click()
+      await expect(cases.locator('tbody tr').first()).toContainText('管理复核通过')
+      await page.getByRole('button', { name: '处置申请' }).click()
+      await dialog.getByLabel('处置动作').selectOption(kind)
+      if (kind === 'deskResume') {
+        const id = await cases.locator('tbody tr').first().locator('td').first().innerText()
+        await dialog.getByLabel('原限制编号').fill(id.replace('#', '').trim())
+      }
+      await dialog.getByLabel('申请原因').fill('模拟交易核验')
+      await dialog.getByRole('button', { name: '核对申请' }).click()
+      await expect(dialog.getByRole('button', { name: '确认提交' })).toBeDisabled()
+      await dialog.getByLabel(/输入范围标识/).fill('8001001')
+      await dialog.getByRole('button', { name: '确认提交' }).click()
+      await expect(dialog).toBeHidden()
+      await expect(cases.locator('tbody tr').first()).toContainText('待复核')
+      await reviewer.getByRole('button', { name: '刷新风险观察' }).click()
+      await reviewer.getByRole('button', { name: '申请与复核' }).click()
+      await requests.getByRole('button', { name: '复核', exact: true }).first().click()
+      await reviewer.getByLabel('复核意见').fill('核对模拟交易范围')
+      await reviewer.getByRole('button', { name: '通过管理复核' }).click()
+      await reviewer.getByLabel(/输入范围标识/).fill('8001001')
+      await reviewer.getByRole('button', { name: '确认提交' }).click()
+      await expect(requests.locator('tbody tr').first()).toContainText('模拟核验 0/1')
+      if (kind === 'deskResume') await expect(requests).toContainText('已解除')
+    }
   } finally {
     await reviewer.close()
   }
