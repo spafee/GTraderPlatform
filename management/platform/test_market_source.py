@@ -464,6 +464,25 @@ def family(binary):
         assert failed.returncode != 0 and not failed.stdout, failed
 
 
+    def book(data):
+        return subprocess.run([binary, "--family-book-v1"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    one = "1 1500 1\n1 " + first + "\n"
+    two = "1 1500 1\n1 " + fill + "\n"
+    three = "1 1500 1\n1 " + last + "\n"
+    result = book(one + two + three)
+    assert result.returncode == 0 and result.stdout.splitlines() == [
+        "1 1 7 2 1 3 0 1 796 1296 2 3 0 2", "end 1 1",
+        "1 2 7 2 1 3 0 2 286 786 5 0 0 -3", "end 1 2",
+        "1 3 7 2 1 3 1 0 286 786 0 0 0 0", "end 1 3",
+    ], result
+    for bad in [two.replace("1500", "2000"), two.replace("1000", "999"),
+                "2" + two[1:], two[:-10], "1 1500 0\n"]:
+        failed = book(one + bad)
+        assert failed.returncode != 0 and len(failed.stdout.splitlines()) == 2, failed
+
+
 if __name__ == "__main__":
     family(sys.argv[1])
     with tempfile.TemporaryDirectory() as tmp:

@@ -24,7 +24,7 @@ func TestFamilyAdmission(t *testing.T) {
 	a.call("PUT", "account-links/routes", `{"account":"931001","version":1,"direct":false,"routes":[{"market":"CFFEX","counter":"CN01","version":1}],"reason":"路由"}`, 200)
 	for _, id := range []string{"931002", "931003"} {
 		open(id, "子账户", "931001")
-		a.call("PUT", "accounts/"+id+"/bindings", `{"version":1,"traders":["T01"],"funds":[],"counters":[],"reason":"授权"}`, 200)
+		a.call("PUT", "accounts/"+id+"/bindings", `{"version":1,"traders":["T01","T03"],"funds":[],"counters":[],"reason":"授权"}`, 200)
 	}
 	for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+mandateFixturePolicy, 200) {
 		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)

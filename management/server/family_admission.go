@@ -46,9 +46,9 @@ type familyDecision struct {
 	ticks, available, total, margin, fee, filledMargin, filledFee int64
 }
 
-func (a accounts) familyAdmission(c *gin.Context) { a.admitBatch(c, false) }
-func (a accounts) traderAdmission(c *gin.Context) { a.admitBatch(c, true) }
-func (a accounts) admitBatch(c *gin.Context, trading bool) {
+func (a accounts) familyAdmission(c *gin.Context)    { a.admitBatch(c, nil) }
+func (d *traderDesk) traderAdmission(c *gin.Context) { d.accounts.admitBatch(c, d) }
+func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 	var req struct {
 		Orders []familyOrder `json:"orders"`
 	}
@@ -79,10 +79,23 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 		}
 	}
 	ctx := c.Request.Context()
+	var ticket bookTicket
+	if desk != nil {
+		if c.GetHeader("X-Trading-Book") != desk.epoch || !bindingCode.MatchString(c.GetHeader("X-Order-Request")) {
+			fail(c, 409, "请核对交易员登录返回的账簿编号及委托请求编号")
+			return
+		}
+		if !desk.mu.TryLock() {
+			fail(c, 429, "离线模拟忙，本次未接收")
+			return
+		}
+		defer desk.mu.Unlock()
+		ticket = desk.ticket(req.Orders, c.GetHeader("X-Order-Request"))
+	}
 	rows := make([]familyDecision, len(req.Orders))
 	err := pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		p := actor(c)
-		if trading {
+		if desk != nil {
 			var e error
 			p, e = traderScope(ctx, tx, c.GetHeader("Authorization"))
 			if e != nil {
@@ -92,6 +105,12 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 				if order.Trader != p.Username || !slices.Contains(p.Accounts, order.Account) || order.Day != tradeDay {
 					return errScope
 				}
+			}
+			if ticket.prior != nil {
+				if ticket.prior.digest != ticket.digest {
+					return bookConflict("同一请求编号的委托内容不一致")
+				}
+				return nil
 			}
 		}
 		var master, currency string
@@ -116,14 +135,26 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 			}
 			master, currency = r.Master, r.Quote.Currency
 		}
+		if desk != nil && master != "" {
+			return desk.prepare(ctx, tx, &ticket, master, currency, req.Orders, rows)
+		}
 		return nil
 	})
+	var conflict bookConflict
+	if errors.As(err, &conflict) {
+		fail(c, 409, conflict.Error())
+		return
+	}
 	if errors.Is(err, errTraderLogin) {
 		fail(c, 401, "交易登录已失效，请重新登录")
 		return
 	}
 	if err != nil {
 		mandateFailure(c, err)
+		return
+	}
+	if desk != nil {
+		desk.submit(c, ticket, req.Orders, rows)
 		return
 	}
 	// Release the database snapshot before starting the isolated memory owner.
