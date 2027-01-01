@@ -3,6 +3,7 @@
 #include "supervisor_v1.hpp"
 
 #include "placement_v1.hpp"
+#include "core_phase.hpp"
 #include <algorithm>
 #include <span>
 #include <vector>
@@ -63,30 +64,7 @@ constexpr bool latency_pass(U bc,U ac,U ad) {
 static_assert(latency_pass(10000,50000,100000) && !latency_pass(10001,10001,10001) &&
               !latency_pass(1,50001,50001) && !latency_pass(1,1,100001));
 
-// Compare complete BC samples and empty clock gaps with identical boundaries.
-// The four categories distinguish a late start from a millisecond crossing.
-struct CorePhase {
-  static constexpr U threshold=10000;
-  static constexpr U window(U b) { return b%1000000/50000; }
-  static constexpr U bucket(U b,U c) {
-    return 2*(window(b)==19)+(b/1000000!=c/1000000);
-  }
-  static constexpr bool over(U b,U c) { return c-b>threshold; }
-
-  // Classify by B alone, without conditioning on C crossing the boundary.
-  std::array<U,50> first{};
-  std::array<U,40> before{};
-  std::array<U,10> edge{};
-  void record(U b) {
-    const auto us=b%1000000/1000;
-    if (us<50) ++first[us];
-    else if (us>=990) ++edge[us-990];
-    else if (us>=950) ++before[us-950];
-  }
-  static void print(std::ostream& out,const auto& bins) {
-    for (U i=0;i<bins.size();++i) out<<(i?",":"")<<bins[i];
-  }
-};
+using gtrader::continuous_sim::CorePhase;
 
 // Analyze all slow start times after the run. Each event gets at most one
 // hit per lag, even if several earlier events fall within +/-20 us.

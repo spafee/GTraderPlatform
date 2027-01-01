@@ -112,6 +112,18 @@ class GuardTest(unittest.TestCase):
 
         main = old.rstrip() + "\n" + crossing
         self.assertEqual(soak.business_metrics(main)["crossings"]["quote"], "2/2")
+        first = "business_core_first_1us=1/1," + "0/0," * 48 + "0/11596\n"
+        last = "business_core_last_1us=0/9580," + "0/0," * 48 + "8/8\n"
+        self.assertEqual(soak.business_metrics(main + first + last)["totals"]["orders"], 200000)
+        for invalid in (old + first + last, main + first, main + last,
+                        main + first + last.replace("8/8", "7/8"),
+                        main + first.replace("0/11596", "0/11595") + last,
+                        main + first.replace("1/1,", "1/0,").replace("0/11596", "0/11597") + last,
+                        main + first + last.replace("0/0,", "", 1),
+                        main + first + last.replace("0/0,", "0/0,0/0,", 1)):
+            with self.assertRaises(ValueError):
+                soak.business_metrics(invalid)
+
         def with_tail(line):
             if not line.startswith("route="):
                 return line

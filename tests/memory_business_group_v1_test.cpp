@@ -5,6 +5,8 @@
 #include "in_memory_execution_fixture.hpp"
 #include "../applications/execution_projection/src/memory_business_internal.hpp"
 #include "../applications/continuous_sim/placement_v1.hpp"
+#include "../applications/continuous_sim/core_phase.hpp"
+#include <iostream>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <future>
 #include <gtrader/execution_projection/memory_settlement_delivery_v1.hpp>
@@ -2767,6 +2769,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
     // Attribute each slow sample by its own split, never by subtracting
     // aggregate percentiles. Both halves remain in the full BC gate.
     std::array<U,20> population{},over{};
+    continuous_sim::CorePhase all_starts,slow_starts;
     std::array<U,4> crossings{},slow_crossings{};
     const auto epoch=ns(start.time_since_epoch());
     U slow_quote=0,slow_submit=0,slow_both=0,slow_combined=0,worst=0;
@@ -2779,11 +2782,13 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         if (i<routes || submitted[i]-input[i]>submitted[peak]-input[peak]) peak=i;
       }
       const auto b=epoch+input[i],split=epoch+before_submit[i],c=epoch+submitted[i];
-      const auto phase=(b%1000000)/50000;
+      const auto phase=continuous_sim::CorePhase::window(b);
+      all_starts.record(b);
       const auto crossing=unsigned(b/1000000!=split/1000000)+2*unsigned(split/1000000!=c/1000000);
       ++crossings[crossing];
       ++population[phase];
-      if (submitted[i]-input[i]<=10000) continue;
+      if (!continuous_sim::CorePhase::over(b,c)) continue;
+      slow_starts.record(b);
       ++slow_crossings[crossing];
       ++over[phase];
       const bool quote=before_submit[i]-input[i]>10000;
@@ -2793,6 +2798,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
       else if (submit) ++slow_submit;
       else ++slow_combined;
     }
+    slow_starts.report_edges(std::cout,all_starts);
     std::printf("business_core_over_10us_by_phase_50us=");
     for (U i=0;i<population.size();++i)
       std::printf("%s%zu/%zu",i ? "," : "",size_t(over[i]),size_t(population[i]));
