@@ -157,6 +157,10 @@ def timeline(stderr, terms, count, interval, complete=True):
                 phases = [sample[f"{side}_{name}_ns"] for name in ("intent", "write", "lookup", "verify")]
                 assert min(phases) >= 0 and sum(phases) == sample[f"{side}_receipt_ns"], sample
                 assert sum(pending) == sample[f"{side}_write_ns"], sample
+                lookup = [sample[f"{side}_lookup_{name}_ns"] for name in
+                          ("open", "sync", "close", "read", "stamp", "resolve")]
+                assert min(lookup) >= 0 and sum(lookup) == sample[f"{side}_lookup_ns"], sample
+                assert lookup[1] > 0 and lookup[3] > 0, sample
                 assert sample[f"{side}_blocks"] > 0, sample
     return samples
 
@@ -398,6 +402,8 @@ def held_receipt(root, rounds=4, *, side="first"):
     assert (pair["first_receipt_ns"] > 0) == second
     assert (pair["first_blocks"] > 0) == second
     assert pair["second_receipt_ns"] == pair["second_blocks"] == 0
+    for name in ("open", "sync", "close", "read", "stamp", "resolve"):
+        assert pair[f"{side}_lookup_{name}_ns"] == 0
     assert "rolling_completed" not in run.stdout and not (root / "new").exists()
     assert not (root / "manifest").exists() and not (root / "segments" / "15").exists()
     # The second stage may exist while the first lookup is held. It must

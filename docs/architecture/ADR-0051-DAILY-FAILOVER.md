@@ -30,6 +30,8 @@
 
 后台消费者首次查询前，若本次已成功创建 `committed` 硬链接，记录 `first_pending_ns` 或 `second_pending_ns`。从提交入口到查询入口按相邻时刻分为 `pending_encode_ns`、`pending_open_ns`、`pending_write_ns`、`pending_sync_ns`、`pending_close_ns` 和 `pending_link_ns`，分别覆盖编码、创建临时文件、完整写入、文件同步、关闭和链接返回。各项含调度和调用开销，六项之和等于 `pending_ns`。正常首查确认后该值与同一份回执的 `write_ns` 重合，不重复累加。若链接成功而查询未决，保留写入分项，`receipt_ns` 仍为零。没有观测到成功链接时分项为零，无法据此判断是否已尝试写入。链接和计时均不构成确认，仍须按顺序独立查询、复读和核对。
 
+通过核验的每份回执将原 `lookup_ns` 按同一时钟分成六项。依次是 `lookup_open_ns`（查询入口和打开目录）、`lookup_sync_ns`（目录 fsync）、`lookup_close_ns`（关闭目录）、`lookup_read_ns`（打开并读取已提交文件及核对头部）、`lookup_stamp_ns`（计算内容标记）、`lookup_resolve_ns`（返回、释放文件对象及确认结果）。这些时间包括调度等待。未完成核验时分项保留零，不能据此断言未执行同步，需结合调用次数与冻结时的阶段采样。未决查询不触发重发。
+
 错过边界时 `receipt_phase` 只供采样诊断，后台可在两个状态读数间推进。后台结算消费者每次进入提交或查询时，分别累加本份回执的 `submit_calls` 和 `lookup_calls`。后台退出后再输出计数，包含未确认的查询，不含恢复阶段的历史复读。调用次数和文件是否存在均不能授予退休资格。
 
 小样故障入口 `deny-second-stage` 将次份暂存预算设为零。即使控制凭据完整，两段仍需冻结，提交和查询次数均须为零，不创建意图或恢复清单。
