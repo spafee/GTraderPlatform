@@ -55,6 +55,15 @@ int main() {
   auto p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}});
   assert(!p.sibling_feed);
   assert(p.owner==3 && p.publisher==1 && p.workers==std::vector<int>{0});
+  // Continuous overlap keeps both the closing and current writers runnable.
+  const std::vector<LogicalCpu> smt{{0,0,0},{1,0,0},{2,0,1},{3,0,1}};
+  auto single=plan_placement(smt,continuous_writer_cpus(false));
+  assert(single.workers==p.workers && single.publisher==p.publisher && !single.sibling_feed);
+  auto overlap=plan_placement(smt,continuous_writer_cpus(true));
+  assert(overlap.owner==3 && overlap.publisher==2 && overlap.sibling_feed);
+  assert(overlap.workers==std::vector<int>({0,1}));
+  auto small=plan_placement({{0,0,0},{1,0,1}},continuous_writer_cpus(true));
+  assert(small.owner==1 && small.publisher==-1 && small.workers==std::vector<int>{0});
   // Business and native audit writers must both be schedulable during rollover.
   p=plan_placement({{0,0,0},{1,0,0},{2,0,1},{3,0,1}},2);
   assert(p.sibling_feed);
