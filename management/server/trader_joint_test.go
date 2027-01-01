@@ -227,7 +227,44 @@ func TestTraderJointOwner(t *testing.T) {
 			t.Fatal(id, row)
 		}
 	}
+	familyPath := "mandates/trading-book?day=" + tradeDay + "&account=931001&view=family&currency=CNY"
+	var prev string
 	frozen := func() {
+		w := client.call("GET", familyPath, "", 200)
+		var m monitorFamily
+		if json.Unmarshal(w.Body.Bytes(), &m) != nil || m.Pin == "" || m.Basis != "" || m.Remaining != "56400.00" || len(m.Members) != 3 {
+			t.Fatalf("missing family %.550s", w.Body)
+		}
+		pending, denied, working := 0, 0, 0
+		for _, g := range m.Buckets {
+			if g.Currency != "CNY" {
+				continue
+			}
+			pending += g.Pending
+			denied += g.Rejected
+			working += g.Working
+			path := "mandates/trading-book?day=" + tradeDay + "&account=" + g.Account + "&trader=" + g.Trader + "&contract=" + g.Contract + "&currency=CNY&pin="
+			if prev != "" {
+				client.call("GET", path+prev, "", 409)
+			}
+			detail := client.call("GET", path+m.Pin, "", 200)
+			var v struct {
+				Orders []orderPicture
+				Total  int
+			}
+			if json.Unmarshal(detail.Body.Bytes(), &v) != nil || v.Total != g.Orders || len(v.Orders) != g.Orders {
+				t.Fatal("wrong detail count", g)
+			}
+			for _, r := range v.Orders {
+				if r.Trader != g.Trader || r.Contract != g.Contract || r.Currency != "CNY" {
+					t.Fatal("wrong detail", g)
+				}
+			}
+		}
+		if pending != 1 || denied != 7 || working != 4+3+4 {
+			t.Fatal("wrong family buckets", m.Buckets)
+		}
+		prev = m.Pin
 		t.Helper()
 		check(order.Account, "37360.00", "842400.00", "240.00", "120000.00", "56400.00", 1, "")
 		check(child.Account, "19040.00", "480960.00", "0.00", "0.00", "56400.00", 0, "")

@@ -1,0 +1,204 @@
+<script setup lang="ts">
+import { computed, shallowRef } from 'vue'
+import { useRead } from '../useRead'
+import { timestamp } from '../format'
+import TradingBook from '../mandates/TradingBook.vue'
+const props = defineProps<{ master: string; currency: string; day: string }>()
+defineEmits<{ close: [] }>()
+type Bucket = {
+  account: string
+  trader: string
+  contract: string
+  currency: string
+  orders: number
+  working: number
+  executed: number
+  pending: number
+  rejected: number
+}
+type Member = {
+  account: string
+  base: string
+  remaining?: string
+  margin?: string
+  held?: string
+  fee?: string
+  pending?: number
+  warning?: string
+  positionWarning?: string
+  quantityWarning?: string
+}
+type Monitor = {
+  master: string
+  currency: string
+  at: string
+  pin: string
+  basis: string
+  remaining: string
+  members: Member[]
+  buckets: Bucket[]
+}
+const path = computed(
+  () =>
+    '/api/mandates/trading-book?' +
+    new URLSearchParams({
+      account: props.master,
+      day: props.day,
+      currency: props.currency,
+      view: 'family',
+    }),
+)
+const { data, error, refresh } = useRead<Monitor>(path, false, 10000)
+const account = shallowRef(''),
+  trader = shallowRef('')
+const detail = shallowRef<Bucket>()
+const accounts = computed(() => data.value?.buckets.filter((b) => b.account === account.value) ?? [])
+const traders = computed(() => [...new Set(accounts.value.map((b) => b.trader))].sort())
+const contracts = computed(() => accounts.value.filter((b) => trader.value === b.trader))
+function select(id: string) {
+  account.value = id
+  trader.value = traders.value[0] ?? ''
+}
+function reload() {
+  select('')
+  refresh()
+}
+</script>
+<template>
+  <el-dialog
+    :model-value="true"
+    title="主子账户风险监控"
+    width="min(1040px,96vw)"
+    @close="$emit('close')"
+  >
+    <div class="risk-panel">
+      <div class="strip">
+        <strong>主账户 {{ master }}</strong
+        ><span>{{ day }} · {{ currency }} · 离线模拟</span><span class="grow" /><el-button
+          @click="reload"
+          >刷新快照</el-button
+        >
+      </div>
+      <p v-if="error" role="alert" class="negative">{{ error }}</p>
+      <p v-else-if="!data" role="status">读取中…</p>
+      <p v-else-if="data.master !== master || data.currency !== currency || !data.members" role="alert">
+        服务未返回对应的主子账户快照
+      </p>
+      <p v-else-if="!data.members.length">当前实例暂无该主账户的同币种模拟账簿</p>
+      <template v-else>
+        <p class="strip">
+          主子合计剩余 <strong>{{ data.remaining || '—' }}</strong>
+          <span class="muted">快照 {{ timestamp(data.at) }}（北京）</span>
+        </p>
+        <p v-if="data.basis" role="alert" class="warn">{{ data.basis }}</p>
+        <div class="scroll">
+          <table aria-label="主子账户风险快照">
+            <thead>
+              <tr>
+                <th>交易账户</th>
+                <th>账簿基准</th>
+                <th>剩余</th>
+                <th>挂单冻结</th>
+                <th>持仓保证金</th>
+                <th>成交手续费</th>
+                <th>待撤笔数</th>
+                <th>核验提示</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="m in data.members" :key="m.account" :class="{ chosen: m.account === account }">
+                <td>
+                  <button class="link" :aria-pressed="m.account === account" @click="select(m.account)">
+                    {{ m.account }} · {{ m.account === master ? '主' : '子' }}
+                  </button>
+                </td>
+                <td>{{ m.base }}</td>
+                <td>{{ m.remaining ?? '—' }}</td>
+                <td>{{ m.held ?? '—' }}</td>
+                <td>{{ m.margin ?? '—' }}</td>
+                <td>{{ m.fee ?? '—' }}</td>
+                <td :class="{ warn: m.pending }">{{ m.pending ?? '—' }}</td>
+                <td class="warn">
+                  {{
+                    [m.warning, m.positionWarning, m.quantityWarning].filter(Boolean).join(' · ') || '—'
+                  }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="!account" class="muted">选择账户编号，按交易员、合约查看委托。</p>
+        <p v-else-if="!traders.length">{{ account }} 暂无该币种的委托或未定币种的拒单</p>
+        <template v-else>
+          <p class="strip">
+            <strong>{{ account }}</strong><label
+              >交易员
+              <select v-model="trader" class="field" aria-label="核对交易员">
+                <option v-for="t in traders" :key="t">{{ t }}</option>
+              </select></label
+            ><span class="muted">按最新委托状态统计，待撤手数仍计入挂单。</span>
+          </p>
+          <div class="scroll">
+            <table aria-label="交易员合约风险">
+              <thead>
+                <tr>
+                  <th>合约</th>
+                  <th>币种</th>
+                  <th>委托笔数</th>
+                  <th>挂单手数</th>
+                  <th>成交手数</th>
+                  <th>待撤笔数</th>
+                  <th>拒单笔数</th>
+                  <th>核对</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="b in contracts" :key="b.contract + '/' + b.currency">
+                  <td>{{ b.contract }}</td>
+                  <td>{{ b.currency || '未定币种' }}</td>
+                  <td>{{ b.orders }}</td>
+                  <td>{{ b.working }}</td>
+                  <td>{{ b.executed }}</td>
+                  <td :class="{ warn: b.pending }">{{ b.pending }}</td>
+                  <td :class="{ negative: b.rejected }">{{ b.rejected }}</td>
+                  <td><button class="link" @click="detail = b">查看委托</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="footnote">未定币种的前置拒单单列，不计入所选币种。未触发的策略观察不计为委托。</p>
+        </template>
+      </template>
+    </div>
+  </el-dialog>
+  <TradingBook
+    v-if="detail && data"
+    :day="day"
+    :account="detail.account"
+    :drill="{
+      pin: data.pin,
+      trader: detail.trader,
+      contract: detail.contract,
+      currency: detail.currency,
+    }"
+    @close="detail = undefined"
+  />
+</template>
+<style scoped>
+.chosen td {
+  background: var(--soft);
+}
+td,
+th {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+td:first-child,
+th:first-child {
+  text-align: left;
+}
+.scroll {
+  max-height: 32vh;
+  overflow: auto;
+}
+</style>

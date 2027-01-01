@@ -4870,6 +4870,11 @@
               "type": "string"
             }
           },
+          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。","schema":{"type":"string","enum":["family"]}},
+          {"in":"query","name":"currency","description":"主子视图币种，明细须与分组一致，未定价拒单传空值","schema":{"type":"string"}},
+          {"in":"query","name":"pin","description":"从主子视图进入委托明细时须传原快照标识、交易员、合约和币种。快照变化返回 409。","schema":{"type":"string"}},
+          {"in":"query","name":"trader","schema":{"type":"string"}},
+          {"in":"query","name":"contract","schema":{"type":"string"}},
           {"in":"query","name":"state","schema":{"type":"string","enum":["","active","working","pending","filled","cancelled","rejected"]}},
           {"in":"query","name":"filter","description":"精确匹配交易员、策略、请求号、合约或柜台编号","schema":{"type":"string","maxLength":32}},
           {"in":"query","name":"page","schema":{"type":"integer","minimum":1,"maximum":137}},
