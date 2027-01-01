@@ -19,10 +19,10 @@ func claimReport(ctx context.Context, db *pgxpool.Pool) (queuedReport, error) {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `WITH lost AS (
-       UPDATE manager_report_jobs SET state='failed',error='任务超时，请重新查询',finished_at=clock_timestamp()
+       UPDATE manager_report_jobs SET state='failed',query=query-'_desk',error='任务超时，请重新查询',finished_at=clock_timestamp()
        WHERE state='running' AND started_at<now()-interval '2 minutes' RETURNING owner_name,id)
      INSERT INTO manager_audit(username,action,target,reason,result) SELECT owner_name,'报表任务超时',id::text,'超时终止，未重发','failed' FROM lost;
-     UPDATE manager_report_jobs SET file=NULL,state='expired',finished_at=coalesce(finished_at,clock_timestamp())
+     UPDATE manager_report_jobs SET file=NULL,query=query-'_desk',state='expired',finished_at=coalesce(finished_at,clock_timestamp())
      WHERE expires_at<=now() AND state<>'expired';
      DELETE FROM manager_report_jobs WHERE expires_at<now()-interval '7 days'`); err != nil {
 			return err
@@ -31,7 +31,7 @@ func claimReport(ctx context.Context, db *pgxpool.Pool) (queuedReport, error) {
     WHERE id=(SELECT id FROM manager_report_jobs WHERE state='queued' AND expires_at>now()
       AND (SELECT count(*) FROM manager_report_jobs WHERE state='running')<2
       ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
-    RETURNING id::text,owner_name,grants,revision,query`).Scan(&job.ID, &job.Owner, &job.Grants, &job.Revision, &job.Query)
+    RETURNING id::text,owner_name,grants,revision,query-'_desk',query->'_desk'`).Scan(&job.ID, &job.Owner, &job.Grants, &job.Revision, &job.Query, &job.Source)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -54,6 +54,9 @@ func (job queuedReport) build(ctx context.Context, tx pgx.Tx) ([]byte, int, erro
 	k, err := job.Query.exportKind(p)
 	if err != nil {
 		return nil, 0, err
+	}
+	if k.Key == performanceKind {
+		return job.performanceWorkbook(ctx)
 	}
 	if k.Key == periodKind {
 		return job.periodWorkbook(ctx, tx)
@@ -112,7 +115,7 @@ func runReportJob(ctx context.Context, db *pgxpool.Pool) error {
 				message = "报表生成失败，请核对数据或缩小查询范围"
 			}
 		}
-		result, err := tx.Exec(finish, `UPDATE manager_report_jobs SET state=$2,finished_at=clock_timestamp(),row_count=$3,file=$4,error=$5
+		result, err := tx.Exec(finish, `UPDATE manager_report_jobs SET query=query-'_desk',state=$2,finished_at=clock_timestamp(),row_count=$3,file=$4,error=$5
      WHERE id=$1::text::bigint AND state='running' AND expires_at>clock_timestamp() AND started_at>now()-interval '2 minutes'`,
 			job.ID, state, count, file, message)
 		if err != nil || result.RowsAffected() == 0 {

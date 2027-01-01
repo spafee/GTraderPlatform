@@ -5524,6 +5524,15 @@
         }
       }
     },
+    "/mandates/trading-book/export": {
+      "post": {
+        "operationId": "exportDeskPerformance",
+        "summary": "管理员按当前主户风险快照提交成交业绩后台任务",
+        "parameters": [{"in":"header","name":"X-GTrader-Request","required":true,"schema":{"type":"string","enum":["1"]}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["master","currency","day","pin","axis"],"properties":{"master":{"type":"string"},"currency":{"type":"string"},"day":{"type":"string","format":"date"},"pin":{"type":"string"},"axis":{"type":"string","enum":["trader","counter","account","product","contract"]}}}}}},
+        "responses":{"200":{"description":"任务已登记，查询 reports/jobs"},"400":{"description":"请求格式或范围无效"},"403":{"description":"无业绩导出权限"},"409":{"description":"快照已变化或不可用"},"429":{"description":"超出并发或任务限额"}}
+      }
+    },
     "/mandates/trading-book": {
       "get": {
         "operationId": "getMandatesTradingBook",

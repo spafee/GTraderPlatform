@@ -20,11 +20,12 @@ type reportJob struct {
 type queuedReport struct {
 	ID, Owner, Grants, Revision string
 	Query                       reportQuery
+	Source                      *performanceSource
 }
 
 const reportJobFields = `jsonb_build_object(
  'id',id::text,'state',CASE WHEN expires_at<=now() THEN 'expired' ELSE state END,
- 'query',query,'createdAt',created_at,'finishedAt',coalesce(to_jsonb(finished_at),'""'::jsonb),
+ 'query',query-'_desk','createdAt',created_at,'finishedAt',coalesce(to_jsonb(finished_at),'""'::jsonb),
  'expiresAt',expires_at,'rows',row_count,'error',error)`
 
 func (s reportService) enqueue(c *gin.Context) {
@@ -35,12 +36,20 @@ func (s reportService) enqueue(c *gin.Context) {
 	if !readBody(c, &in) {
 		return
 	}
-	if in.Revision == "" {
+	s.queue(c, in.Query, in.Revision, nil)
+}
+
+func (s reportService) queue(c *gin.Context, q reportQuery, revision string, source *performanceSource) {
+	if (q.Kind == performanceKind) != (source != nil) {
+		fail(c, 400, "请从主子风险监控提交业绩导出")
+		return
+	}
+	if revision == "" {
 		fail(c, 400, "请先查询并核对报表版本")
 		return
 	}
 	p, ctx := actor(c), c.Request.Context()
-	k, err := in.Query.exportKind(p)
+	k, err := q.exportKind(p)
 	if err != nil {
 		reportFail(c, err)
 		return
@@ -61,15 +70,18 @@ func (s reportService) enqueue(c *gin.Context) {
 		if mine >= 3 || active >= 16 || retained >= 64 {
 			return errReportLimit
 		}
-		snap, err := exportStamp(ctx, tx, p, k, in.Query, in.Revision)
+		snap, err := exportStamp(ctx, tx, p, k, q, revision)
 		if err != nil {
 			return err
 		}
-		if in.Revision != snap.revision {
+		if revision != snap.revision {
 			return errReportChanged
 		}
 		err = tx.QueryRow(ctx, `INSERT INTO manager_report_jobs(owner_name,query,grants,revision)
-     VALUES($1,$2,$3,$4) RETURNING `+reportJobFields, p.Username, in.Query, snap.grants, snap.revision).Scan(&out)
+     VALUES($1,$2,$3,$4) RETURNING `+reportJobFields, p.Username, struct {
+			reportQuery
+			Source *performanceSource `json:"_desk,omitempty"`
+		}{q, source}, snap.grants, snap.revision).Scan(&out)
 		if err != nil {
 			return err
 		}

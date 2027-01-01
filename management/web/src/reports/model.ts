@@ -1,3 +1,4 @@
+import { by as performanceAxes, type Axis } from '../risk/performance'
 import { actions, sources, scopes } from '../risk/model'
 import { format } from '../ledger/model'
 import { timestamp } from '../format'
@@ -202,6 +203,14 @@ export const periodAxes = {
   counter: '柜台账户',
 }
 export function summary(q: Query, kinds: Kind[]) {
+  if (q.kind === 'deskPerformance')
+    return [
+      '成交业绩',
+      q.from,
+      '主账户 ' + q.filters.master,
+      q.filters.currency,
+      '按' + performanceAxes[q.groups[0] as Axis],
+    ].join('　')
   if (q.kind === 'familyPeriod')
     return [
       '跨日结算分析',

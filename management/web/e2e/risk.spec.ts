@@ -238,6 +238,17 @@ test('family monitor keeps account, trader, contract and revision together', asy
   const performance = overview.getByRole('table', { name: '成交业绩汇总' })
   await expect(performance).toContainText('-304.50')
   await overview.getByLabel('业绩分组', { exact: true }).selectOption('counter')
+  await page.route('**/api/mandates/trading-book/export', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ master, day, currency, pin: 'v1', axis: 'counter' })
+    await route.fulfill({ status: 409, json: { error: '风险快照已变化，请返回主账户刷新' } })
+  })
+  await overview.getByRole('button', { name: '导出业绩' }).click()
+  const confirm = page.getByRole('dialog', { name: '导出 Excel' })
+  await expect(confirm).toContainText('按柜台账户')
+  await confirm.getByRole('button', { name: '确认生成' }).click()
+  await expect(confirm.getByRole('alert')).toContainText('风险快照已变化')
+  await expect(confirm.getByRole('button', { name: '确认生成' })).toHaveCount(0)
+  await confirm.getByRole('button', { name: '关闭', exact: true }).click()
   await performance.getByRole('button', { name: 'CN01 · v9' }).click()
   const drill = page.waitForRequest(
     (r) =>
