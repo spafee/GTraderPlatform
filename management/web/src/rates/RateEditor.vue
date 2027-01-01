@@ -44,7 +44,9 @@ const placeholders = {
   exchange: '交易所代码',
   product: '品种代码',
   contract: '合约代码',
+  counter: '柜台账户编号',
   group: '账户组全名',
+  master: '主账户编号',
   account: '完整账户编号',
 }
 function resetPricing() {

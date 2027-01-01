@@ -4,7 +4,9 @@ export const levels = {
   exchange: '交易所底线',
   product: '品种',
   contract: '合约',
+  counter: '柜台账户',
   group: '账户组模板',
+  master: '主账户及其子账户',
   account: '账户',
 }
 export const statusText = { pending: '待复核', approved: '已通过', rejected: '已驳回' }

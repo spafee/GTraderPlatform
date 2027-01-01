@@ -264,6 +264,12 @@ func trialRateSource(q rateQuote) string {
 	}
 	if q.Company != nil {
 		text += "，公司批次 " + q.Company.Batch
+		switch q.Company.Rule.Scope {
+		case "master":
+			text += "（主账户）"
+		case "counter":
+			text += "（柜台账户）"
+		}
 	}
 	return text
 }

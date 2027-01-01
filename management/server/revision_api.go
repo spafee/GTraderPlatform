@@ -198,7 +198,7 @@ func revisionBase(ctx context.Context, tx pgx.Tx, j revisionJob, p revisionPlan)
 	}
 	if j.Rates {
 		original := p.First.Snapshot
-		now, err := loadRateSnapshot(ctx, tx, original.Account, original.Contract, j.Day)
+		now, err := repriceSnapshot(ctx, tx, original, j.Day)
 		if err != nil {
 			return pricingError(err)
 		}

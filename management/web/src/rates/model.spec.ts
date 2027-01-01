@@ -31,6 +31,10 @@ it('limits global review actions and describes both legs of spread margins', () 
   expect(allowed(rule, user)).toBe(false)
   expect(conditions(rule)).toContain('IF2701 · IC2701')
   expect(conditions(rule)).toContain('组合')
+  rule.scope = 'counter'
+  expect(allowed(rule, user)).toBe(false)
+  rule.scope = 'master'
+  expect(allowed(rule, user)).toBe(false)
   rule.scope = 'group'
   rule.target = '量化策略'
   expect(allowed(rule, user)).toBe(false)

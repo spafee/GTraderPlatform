@@ -43,7 +43,7 @@ type rateBatch struct {
 const rateVisible = ` FROM manager_rate_batches b
  WHERE ($1::boolean OR NOT EXISTS (
     SELECT 1 FROM manager_rate_rules r LEFT JOIN manager_accounts a ON r.scope='account' AND a.id=r.target
-    WHERE r.batch_id=b.id AND ((r.scope='group' AND NOT (r.target=ANY(coalesce($2::text[],'{}')))) OR
+    WHERE r.batch_id=b.id AND (r.scope IN ('counter','master') OR (r.scope='group' AND NOT (r.target=ANY(coalesce($2::text[],'{}')))) OR
       (r.scope='account' AND (a.id IS NULL OR NOT (a.group_name=ANY(coalesce($2::text[],'{}')) OR a.id=ANY(coalesce($3::text[],'{}'))))))))`
 
 const rateColumns = `SELECT b.id::text,b.proposed_at,b.proposer,b.reason,b.state,b.reviewer,b.decision_reason,b.reviewed_at,
