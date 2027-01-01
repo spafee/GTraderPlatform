@@ -134,4 +134,72 @@ func TestTraderSettlementTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("645", "10", "380")
+	// A full legacy journal may return its matching latest receipts, but
+	// must refuse a new revision before changing either side of the book.
+	latest := b.closings[q.Market].applied
+	d.journal.Events = make([]deskEvent, 12288)
+	if got, err := d.postSettlement(q); err != nil || got != latest {
+		t.Fatal("full journal lost latest mark", err)
+	}
+	cutoff := b.closings[q.Market].boundary
+	if got, err := d.postSettlement(cutoff); err != nil || got != digest {
+		t.Fatal("full journal lost cutoff", err)
+	}
+	q.Source, q.Revision = "approved-C", 3
+	if _, err = d.postSettlement(q); err == nil || b.frozen || len(d.journal.Events) != 12288 {
+		t.Fatal("full journal accepted new mark")
+	}
+	expect("645", "10", "380")
+}
+
+// A correction must not occupy the last slots for orders or confirmations.
+// Fill the accounting boundary without issuing thousands of synthetic orders.
+func TestDeskJournalReserve(t *testing.T) {
+	d := newTraderDesk(accounts{})
+	b := &traderBook{used: 2, partials: 1}
+	d.books[[2]string{"M", "CNY"}] = b
+	d.orders = []*bookOrder{{book: b, pending: true, decision: familyDecision{Working: 1}}, {book: b, decision: familyDecision{Working: 2}}}
+	d.recorded = 3
+	// Three admission rows, two core orders, one partial and one pending cancel.
+	// Capacity left for 4093 admissions, 2046 more orders, 2047 more partials,
+	// and three reports on existing orders.
+	const boundary = 12288 - (4093 + 2*2046 + 2047 + 3)
+	d.journal = &deskJournal{Version: 9, Events: make([]deskEvent, boundary)}
+	if d.settlementRoom() {
+		t.Fatal("spent the trading reserve")
+	}
+	d.journal.Events = d.journal.Events[:boundary-1]
+	if !d.settlementRoom() {
+		t.Fatal("last available event refused")
+	}
+	d.journal.Events = d.journal.Events[:boundary]
+	d.orders[1].decision.Working = 0
+	if !d.settlementRoom() {
+		t.Fatal("completed orders still consume future reports")
+	}
+}
+
+func TestLegacyDeskReportReserve(t *testing.T) {
+	o := &bookOrder{order: familyOrder{Lots: 5}, decision: familyDecision{Working: 4, Executed: 1}}
+	d := newTraderDesk(accounts{})
+	d.orders = []*bookOrder{o}
+	events := make([]deskEvent, 12288)
+	d.journal = &deskJournal{Version: 9, Events: events[:12288-5]}
+	if !d.hasReportRoom(1) || d.hasReportRoom(2) {
+		t.Fatal("batch did not reserve two reports per new order")
+	}
+	d.journal.Events = events[:12288-2]
+	if d.hasReportRoom(1) || d.reportRoom(o, "fill", 2) || !d.reportRoom(o, "fill", 1) || !d.reportRoom(o, "cancel", 0) || !d.reportRoom(o, "fill", 5) {
+		t.Fatal("remaining slots must cover cancellation and final report")
+	}
+	o.pending = true
+	d.journal.Events = events[:12288-1]
+	if d.reportRoom(o, "fill", 3) || !d.reportRoom(o, "confirm", 1) {
+		t.Fatal("pending cancel lost final report")
+	}
+	o.pending, o.confirmed, o.decision.Working = false, true, 0
+	d.journal.Events = events
+	if !d.reportRoom(o, "cancel", 0) || !d.reportRoom(o, "confirm", 1) || d.reportRoom(o, "confirm", 2) || d.hasReportRoom(0) {
+		t.Fatal("full journal must only return existing receipts")
+	}
 }

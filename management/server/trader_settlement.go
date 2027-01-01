@@ -34,11 +34,11 @@ func (d *traderDesk) postSettlement(q deskSettlement) (string, error) {
 		return "", bookConflict("模拟账簿正忙")
 	}
 	defer d.mu.Unlock()
-	if d.sealed || d.journal == nil || d.journal.Version != 9 || len(q.Marks) > 1024 || len(d.journal.Events) >= 12288 {
+	if d.sealed || d.journal == nil || d.journal.Version != 9 || len(q.Marks) > 1024 {
 		return "", errHandoff
 	}
 	q.Marks = slices.Clone(q.Marks)
-	digest, repeat, err := d.applySettlement(q)
+	digest, repeat, err := d.applySettlement(q, false)
 	if err != nil {
 		return "", err
 	}
@@ -49,7 +49,7 @@ func (d *traderDesk) postSettlement(q deskSettlement) (string, error) {
 	return digest, nil
 }
 
-func (d *traderDesk) applySettlement(q deskSettlement) (string, bool, error) {
+func (d *traderDesk) applySettlement(q deskSettlement, restoring bool) (string, bool, error) {
 	b := d.books[[2]string{q.Master, q.Currency}]
 	if b == nil || b.frozen || !b.retainProof || b.stopped() || q.Epoch == "" || q.Epoch != d.epoch ||
 		q.Day != tradeDay || !opsDate(q.Day) || q.Calendar == 0 || q.CalendarVersion == 0 ||
@@ -187,6 +187,11 @@ func (d *traderDesk) applySettlement(q deskSettlement) (string, bool, error) {
 		cut.revision, cut.applied, cut.source = q.Revision, digest, q.Source
 		cut.receipt = fmt.Sprintln("published", stamp, q.Revision, version)
 		want.WriteString(cut.receipt)
+	}
+	// Both idempotent returns above need no event. A replay consumes the
+	// already checked snapshot, not another slot in the live journal.
+	if !restoring && !d.settlementRoom() {
+		return "", false, bookConflict("保留交易交接容量，本次结算未写入")
 	}
 	lines := 1
 	if q.Revision == 0 {
