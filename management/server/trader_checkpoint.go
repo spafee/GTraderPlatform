@@ -105,23 +105,23 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 		if lot.lots < 0 || account <= 0 || contract <= 0 || counter <= 0 || !b.scopes[[2]string{k.account, k.contract}] {
 			return deskCut{}, errHandoff
 		}
-		var claim int64
-		if lot.token != "" {
-			serial, err := strconv.ParseInt(lot.token, 10, 64)
-			if err != nil || serial <= 0 || strconv.FormatInt(serial, 10) != lot.token {
-				return deskCut{}, errHandoff
-			}
-			claim = serial
+		line, err := b.parcelLine(lot)
+		if err != nil {
+			return deskCut{}, err
 		}
-		side := 0
-		if k.short {
-			side = 1
-		}
-		var q familyOrder
-		q.Purpose, q.Overnight = k.purpose, lot.overnight
-		fmt.Fprintf(&names, "parcel %d %q %d %q %d %q\n", account, k.account, contract, k.contract, counter, k.counter)
-		fmt.Fprintln(&want, "parcel", account, contract, counter, k.version, q.purposeCode(), side, k.multiplier, lot.lots, claim, lot.value, lot.margin, q.overnightCode())
+		fmt.Fprintf(&names, "parcel %d %q %d %q %d %q %q %d\n", account, k.account, contract, k.contract, counter, k.counter, lot.market, lot.cutRow)
+		fmt.Fprintln(&want, "parcel", line)
 		n++
+	}
+	markets := slices.Sorted(maps.Keys(b.closings))
+	slices.SortFunc(markets, func(a, c string) int { return cmp.Compare(ids[a], ids[c]) })
+	for _, market := range markets {
+		cut := b.closings[market]
+		fmt.Fprintf(&names, "cutoff %q %s %s %s\n", market, cut.stamp, cut.digest, cut.applied)
+		if cut.receipt != "" {
+			want.WriteString(cut.receipt)
+			n++
+		}
 	}
 	for _, contract := range slices.Sorted(maps.Keys(b.market)) {
 		p := b.market[contract]
@@ -158,4 +158,24 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 		}
 	}
 	return deskCut{b.master, currency, names.String(), b.lastImage}, nil
+}
+
+func (b *traderBook) parcelLine(lot fillParcel) (string, error) {
+	k := lot.key
+	account, contract, counter := b.ids[k.account], b.ids[k.contract], b.ids[k.counter]
+	var claim int64
+	if lot.token != "" {
+		serial, err := strconv.ParseInt(lot.token, 10, 64)
+		if err != nil || serial <= 0 || strconv.FormatInt(serial, 10) != lot.token {
+			return "", errHandoff
+		}
+		claim = serial
+	}
+	side := 0
+	if k.short {
+		side = 1
+	}
+	var q familyOrder
+	q.Purpose, q.Overnight = k.purpose, lot.overnight
+	return strings.TrimSpace(fmt.Sprintln(account, contract, counter, k.version, q.purposeCode(), side, k.multiplier, lot.lots, claim, lot.value, lot.margin, q.overnightCode())), nil
 }

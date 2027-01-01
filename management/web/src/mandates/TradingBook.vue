@@ -10,6 +10,7 @@ const fields = {
   held: '挂单冻结',
   margin: '持仓保证金',
   realized: '累计平仓盈亏',
+  marked: '累计盯市盈亏',
   fee: '成交手续费',
   remaining: '本户剩余',
   family: '主子合计剩余',

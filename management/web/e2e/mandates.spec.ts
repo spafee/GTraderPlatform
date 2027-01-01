@@ -81,6 +81,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
             at: '2026-12-25T10:00:00Z',
             basis: '主子资金或成员已变化，待核对',
             held: '12345.6789',
+            marked: '-4321.98',
             pending: 1,
             currentGrant: '18',
             currentCaps: { grossLots: '7', dayLots: '8' },
@@ -120,6 +121,8 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   )
   await btn('刷新快照').click()
   await expect(dialog.locator('dd').filter({ hasText: '12,345.6789' })).toBeVisible()
+  await expect(dialog.getByText('累计盯市盈亏')).toBeVisible()
+  await expect(dialog.getByText('-4,321.98', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('table', { name: '合约用量 USD' }).getByRole('cell')).toHaveText([
     'IF2701',
     '5',

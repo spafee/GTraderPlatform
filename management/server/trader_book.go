@@ -53,6 +53,8 @@ type bookTicket struct {
 }
 
 type traderBook struct {
+	closings       map[string]deskClosing
+	marks          map[string]deskAdjustment
 	market         marketHistory
 	signals        []signalRecord
 	opening        bookBases
@@ -214,7 +216,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v10")
+	cmd := exec.Command(bin, "--family-book-v11")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -344,7 +346,7 @@ func (b *traderBook) readOwner(input string, n int, retain bool) (*ownerResponse
 		// Same bounded capacities as FamilyBook. No unbounded read on a bad reply.
 		for i := 0; ; i++ {
 			// FIFO storage admits at most four parcels per command.
-			if i > 512+32+256+256+4*256 {
+			if i > 512+32+256+256+4*256+32 {
 				return nil, errFamilyReceipt
 			}
 			line, err := b.reader.ReadSlice('\n')
