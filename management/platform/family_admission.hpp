@@ -9,7 +9,7 @@
 #include <vector>
 
 // Private batch owner. No channel, journal, or access to an active partition.
-// All identifiers are local to the immutable batch.
+// All identifiers are local to the immutable series.
 namespace family_admission {
 using namespace gtrader::trading_sim;
 using namespace gtrader::contracts;
@@ -17,6 +17,7 @@ using U = std::uint64_t;
 using I = std::int64_t;
 
 struct Instruction {
+  U batch{1};
   U row, account, trader, venue, instrument, route, counter_version, mandate, revision, fund_version;
   U sell, lots, filled, cancel;
   I ticks, available, margin, fee, filled_margin, filled_fee;
@@ -73,9 +74,18 @@ struct Result {
   I account{},family{},position{};
 };
 
+// Only the numeric stream entry point is public. No caller can pass an
+// existing OMS to this owner or obtain its protected state.
+class OfflineSeries final {
+  OfflineSeries() = delete;
+  static bool execute(PreallocatedRiskOmsV1&, const Instruction&, U, I&, I&, Result&);
+public:
+  static int run(bool series);
+};
+
 // Single owner serializes all strategies and instruments against both caps.
 // All allocations and wire operations happen outside this function.
-inline bool execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
+inline bool OfflineSeries::execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
                     I& account, I& family, Result& result) {
   const I amount=x.margin+x.fee;
   const auto side=x.sell ? Side::Sell : Side::Buy;
@@ -85,20 +95,20 @@ inline bool execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
     const ExecutionIntentV1 intent{id,1,x.account,x.trader,x.venue,x.instrument,
                                     side,x.ticks,x.lots,0};
     const RiskOmsCommandV1 cmd{id,id,intent,id,1,id};
-    const auto admitted=core.apply(core.prepare(cmd));
+    const auto admitted=core.apply(core.prepare_causal(cmd));
     if (admitted.status!=RiskOmsStatusV1::Applied || !admitted.hold ||
         admitted.hold->lots!=x.lots || !admitted.admission) return false;
     result.token=admitted.admission->token;
     account-=amount;
     family-=amount;
-    const auto replay=core.apply(core.prepare(cmd));
+    const auto replay=core.apply(core.prepare_causal(cmd));
     if (replay.status!=RiskOmsStatusV1::Replay || !replay.admission ||
         replay.admission->token!=result.token) return false;
   }
   return true;
 }
 
-inline int run() {
+inline int OfflineSeries::run(bool series) {
   U master{},count{};
   I family{};
   if (!(std::cin>>master>>family>>count) || !master || family<0 || !count || count>64) return 2;
@@ -108,11 +118,14 @@ inline int run() {
   std::map<U,std::pair<U,U>> routes;
   std::map<U,std::tuple<U,U,U>> grants;
   std::map<U,U> venues,owners;
-  U last_row=0;
+  U last_row=0,last_batch=0;
   std::set<std::pair<U,U>> scopes;
   PreallocatedRiskOmsV1 core(count,count,count,count,count,1,count,count);
   U id=0;
   for (auto& x:orders) {
+    // Filtered rows can leave an entire batch absent from this stream.
+    if (series && (!(std::cin>>x.batch) || !x.batch || x.batch>64 || x.batch<last_batch)) return 2;
+    last_batch=x.batch;
     if (!(std::cin>>x.row>>x.account>>x.trader>>x.venue>>x.instrument>>x.route
           >>x.counter_version>>x.mandate>>x.revision>>x.fund_version>>x.sell>>x.lots>>x.filled
           >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee)
@@ -137,15 +150,19 @@ inline int run() {
                              x.sell ? Side::Sell : Side::Buy})) return 2;
   }
   if (!(std::cin>>std::ws).eof() || !core.seal()) return 2;
-  {
+  // As in OfflineTraderImpl, permanently disable legacy route claims
+  // on this new private instance before the first command or report.
+  core.route_claim_state_.store(PreallocatedRiskOmsV1::kRouteFrozen);
+  core.causal_transition_frozen_=true;
+  for (U first=0,end=0;first<count;first=end) {
+    while (end<count && orders[end].batch==orders[first].batch) ++end;
     gtrader::runtime::HotPathIoScopeV1 guard;
-    for (U i=0;i<count;++i) {
+    for (U i=first;i<end;++i) {
       const auto& x=orders[i];
       if (!execute(core,x,i+1,cash.at(x.account),family,results[i])) return 3;
     }
-    // A fill freezes new non-causal admission. Complete the admission cut
-    // before any reports, then release only confirmed residuals.
-    for (U i=0;i<count;++i) {
+    // After each admission cut, release only confirmed residuals.
+    for (U i=first;i<end;++i) {
       const auto& x=orders[i];
       auto& r=results[i];
       if (r.token) {
@@ -157,7 +174,7 @@ inline int run() {
         }
       }
     }
-    for (U i=0;i<count;++i) {
+    for (U i=first;i<end;++i) {
       const auto& x=orders[i];
       auto& r=results[i];
       r.account=cash.at(x.account);
@@ -174,6 +191,7 @@ inline int run() {
   for (U i=0;i<count;++i) {
     const auto& x=orders[i];
     const auto& r=results[i];
+    if (series) std::cout<<x.batch<<' ';
     std::cout<<x.row<<' '<<x.mandate<<' '<<x.revision<<' '<<x.counter_version<<' '
              <<x.fund_version<<' '<<r.status<<' '<<r.token<<' '<<r.account<<' '<<r.family
              <<' '<<r.executed<<' '<<r.cancelled<<' '<<r.working<<' '<<r.position<<'\n';

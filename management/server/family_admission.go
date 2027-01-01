@@ -12,6 +12,7 @@ import (
 
 type familyOrder struct {
 	mandateProbe
+	Batch  int    `json:"batch,omitempty"`
 	Trader string `json:"trader"`
 	Price  string `json:"price"`
 	Lots   int    `json:"lots"`
@@ -20,6 +21,7 @@ type familyOrder struct {
 }
 
 type familyDecision struct {
+	Batch           int        `json:"batch"`
 	Executed        int        `json:"executed"`
 	Cancelled       int        `json:"cancelled"`
 	Working         int        `json:"working"`
@@ -54,10 +56,20 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 		return
 	}
 	if len(req.Orders) < 1 || len(req.Orders) > 64 {
-		fail(c, 400, "每批限 1 至 64 笔")
+		fail(c, 400, "一次联验合计限 1 至 64 笔")
 		return
 	}
-	for _, q := range req.Orders {
+	last := 0
+	for i := range req.Orders {
+		q := &req.Orders[i]
+		if q.Batch == 0 {
+			q.Batch = 1 // Original single-batch requests.
+		}
+		if q.Batch < last || q.Batch > last+1 {
+			fail(c, 400, "批次须从 1 开始，按顺序连续排列")
+			return
+		}
+		last = q.Batch
 		if !q.validate() || q.Action != "order" || !bindingCode.MatchString(q.Trader) ||
 			!opsDecimal.MatchString(q.Price) || rateNumber(q.Price).Sign() <= 0 || q.Lots < 1 || q.Lots > 999999999 ||
 			q.Filled < 0 || q.Filled > q.Lots || q.Cancel && q.Filled == q.Lots ||
@@ -85,7 +97,7 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 		var master, currency string
 		for i, q := range req.Orders {
 			r := &rows[i]
-			r.Account = q.Account
+			r.Account, r.Batch = q.Account, q.Batch
 			reason, err := q.compile(ctx, tx, p, r)
 			if err != nil {
 				var problem rateIssue

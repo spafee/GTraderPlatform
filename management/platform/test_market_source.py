@@ -442,6 +442,27 @@ def family(binary):
         assert failed.returncode != 0 and not failed.stdout, failed
     assert run(second + " extra").returncode != 0
 
+    def series(rows):
+        return subprocess.run([binary, "--family-admission-v2"], text=True,
+                              input=f"1 1500 {len(rows)}\n" + "\n".join(rows) + "\n",
+                              capture_output=True, timeout=5)
+
+    # One cancellation releases only after the first cut, then a second
+    # trader fills on the same instrument. A third cut sees both holds.
+    fill = "2 2 8 4 5 6 1 7 2 3 1 5 5 0 101 1000 500 10 500 10"
+    last = second.replace("2 ", "3 ", 1)
+    rows = ["1 " + first, "2 " + fill, "3 " + last]
+    result = series(rows)
+    assert result.returncode == 0 and result.stdout.splitlines() == [
+        "1 1 7 2 1 3 0 1 796 1296 2 3 0 2",
+        "2 2 7 2 1 3 0 2 286 786 5 0 0 -3",
+        "3 3 7 2 1 3 1 0 286 786 0 0 0 0",
+    ], result
+    for bad in (["0 " + first], ["2 " + first, "1 " + fill],
+                ["1 " + first, "65 " + fill], ["1 " + first, "2 " + fill.replace("1000", "2000")]):
+        failed = series(bad)
+        assert failed.returncode != 0 and not failed.stdout, failed
+
 
 if __name__ == "__main__":
     family(sys.argv[1])

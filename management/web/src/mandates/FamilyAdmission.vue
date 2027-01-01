@@ -10,6 +10,7 @@ const props = defineProps<{ account: string; day: string }>()
 defineEmits<{ close: [] }>()
 type Cost = { amount?: string; company?: { batch: string }; floor?: { batch: string } }
 type Decision = {
+  batch: number
   account: string
   reason: string
   master: string
@@ -46,9 +47,11 @@ const draft = ref({
   filled: 0,
   cancel: false,
 })
+const nextBatch = ref(false)
 function order() {
   return {
     ...draft.value,
+    batch: 1,
     account: account.value,
     trader: trader.value,
     contract: draft.value.contract.trim().toUpperCase(),
@@ -84,7 +87,19 @@ function add() {
     error.value = '部分成交请勾选撤余，全部成交请取消撤余。'
     return
   }
+  const previous = queue.value.at(-1)
+  if (previous) q.batch = previous.order.batch + Number(nextBatch.value)
   queue.value.push({ id: ++serial, order: q })
+  nextBatch.value = false
+}
+function remove(index: number) {
+  const [removed] = queue.value.splice(index, 1)
+  if (!queue.value.some((item) => item.order.batch === removed.order.batch)) {
+    for (const { order } of queue.value) {
+      if (order.batch > removed.order.batch) order.batch--
+    }
+  }
+  if (!queue.value.length) nextBatch.value = false
 }
 async function run() {
   invalidate()
@@ -101,7 +116,12 @@ async function run() {
     if (
       !result.offline ||
       result.orders.length !== queue.value.length ||
-      result.orders.some((r, i) => r.account !== queue.value[i].order.account || (!r.token && !r.reason))
+      result.orders.some(
+        (r, i) =>
+          r.batch !== queue.value[i].order.batch ||
+          r.account !== queue.value[i].order.account ||
+          (!r.token && !r.reason),
+      )
     )
       throw Error('批次回执不匹配，请重新联验')
     rows.value = result.orders
@@ -175,6 +195,9 @@ async function run() {
             :max="draft.lots"
         /></label>
         <label class="check"><input v-model="draft.cancel" type="checkbox" />撤余</label>
+        <label class="check"
+          ><input v-model="nextBatch" type="checkbox" :disabled="!queue.length" />另起下一批</label
+        >
         <el-button native-type="submit" :disabled="!account || queue.length >= 64 || busy"
           >加入批次</el-button
         >
@@ -185,12 +208,12 @@ async function run() {
       本户绑定交易员 · {{ profile.bindings.traders.join('、') || '未绑定' }}
     </p>
     <TraderAccounts :account="account" :trader="trader" :day="day" @select="account = $event" />
-    <p>待验 {{ queue.length }} / 64 笔 · 按列表顺序预占，全部准入检查后再处理成交和撤余。</p>
+    <p>待验 {{ queue.length }} / 64 笔 · 每批先预占，再处理成交和撤余。下一批沿用余款、挂单和持仓。</p>
     <div class="list" role="status">
       <article v-for="({ id, order: q }, i) in queue" :key="id">
-        <el-button link :disabled="busy" @click="queue.splice(i, 1)">移除</el-button>
+        <el-button link :disabled="busy" @click="remove(i)">移除</el-button>
         <strong
-          >{{ i + 1 }}　{{ q.account }} · {{ q.trader }}　{{ q.contract }}
+          >第 {{ q.batch }} 批 · 第 {{ i + 1 }} 笔　{{ q.account }} · {{ q.trader }}　{{ q.contract }}
           {{ q.direction === 'buy' ? '买开' : '卖开' }} {{ q.lots }} 手 × {{ q.price }}</strong
         >
         <div>
@@ -213,7 +236,7 @@ async function run() {
             {{ rows[i].quote.fee.amount }}
             <div v-if="rows[i].token">
               核心回报 · 成交 {{ rows[i].executed }} 手　已撤 {{ rows[i].cancelled }} 手　挂单
-              {{ rows[i].working }} 手　批内本户该合约净持仓变化 {{ rows[i].position }} 手
+              {{ rows[i].working }} 手　截至该批本户该合约累计净持仓变化 {{ rows[i].position }} 手
             </div>
             <div v-if="rows[i].token && q.filled">
               成交保证金 {{ rows[i].filledMargin }}　成交手续费 {{ rows[i].filledFee }}
