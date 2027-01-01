@@ -168,3 +168,30 @@ func TestMandateRevocationReceipt(t *testing.T) {
 		t.Fatal("new approval missing")
 	}
 }
+
+func TestMandateManualAndCloseToday(t *testing.T) {
+	admin, operator := mandateFixture(t)
+	p := strings.NewReplacer(`"rights":[`, `"manual":false,"rights":["strategy","closeToday",`).Replace(mandateFixturePolicy)
+	ids := submitMandates(t, admin, `["8001001"]`, tradeDay, "", `"policy":`+p, 200)
+	operator.call("POST", "mandates/"+ids[0]+"/review", mandateApprove, 200)
+	check := func(mode, offset string, allowed bool) {
+		t.Helper()
+		body := strings.NewReplacer("manual", mode, "open", offset).Replace(mandateTestAt)
+		w := admin.call("POST", "mandates/check", body, 200)
+		var got struct {
+			Allowed bool
+			Reason  string
+		}
+		if json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Allowed != allowed || !allowed && got.Reason == "" {
+			t.Fatalf("%s %s: %s", mode, offset, w.Body.String())
+		}
+	}
+	check("manual", "open", false)
+	check("strategy", "open", true)
+	check("strategy", "closeToday", true)
+	check("strategy", "close", false)
+	check("algorithm", "closeToday", false)
+	if mandateStatus("只平仓", "order", "closeToday") != "" || mandateStatus("只平仓", "order", "open") == "" {
+		t.Fatal("close-only status")
+	}
+}

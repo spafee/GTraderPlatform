@@ -38,7 +38,7 @@ const templates = useRead<{ items: Template[] }>(computed(() => '/api/mandates/t
 const template = computed(() => templates.data.value?.items.find((t) => t.name === selected.value))
 watch(template, (t) => {
   name.value = t?.name || ''
-  policy.value = t ? structuredClone(t.policy) : blank()
+  policy.value = t ? { ...structuredClone(t.policy), manual: t.policy.manual ?? true } : blank()
 })
 const rows = computed(() => [
   ...(props.editTemplate
@@ -75,6 +75,7 @@ function inherit() {
   const p = props.source?.policy
   if (p)
     policy.value = {
+      manual: p.manual ?? true,
       markets: [...p.markets],
       products: [...p.products],
       contracts: [...p.contracts],

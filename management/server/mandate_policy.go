@@ -12,13 +12,15 @@ import (
 )
 
 type mandatePolicy struct {
+	// Absent only on legacy payloads, whose manual permission was implicit.
+	Manual    *bool    `json:"manual,omitempty"`
 	Markets   []string `json:"markets"`
 	Products  []string `json:"products"`
 	Contracts []string `json:"contracts"`
 	Rights    []string `json:"rights"`
 }
 
-const mandateRights = "buy sell open close market limit condition speculation hedge arbitrage day night auction strategy algorithm deposit withdraw overnight"
+const mandateRights = "buy sell open close closeToday market limit condition speculation hedge arbitrage day night auction strategy algorithm deposit withdraw overnight"
 
 type mandateError string
 
@@ -98,7 +100,7 @@ func (q mandateProbe) validate() bool {
 	if err != nil {
 		return false
 	}
-	for _, pair := range [][2]string{{q.Direction, "buy sell"}, {q.Offset, "open close"}, {q.OrderType, "market limit condition"}, {q.Purpose, "speculation hedge arbitrage"}, {q.Mode, "manual strategy algorithm"}} {
+	for _, pair := range [][2]string{{q.Direction, "buy sell"}, {q.Offset, "open close closeToday"}, {q.OrderType, "market limit condition"}, {q.Purpose, "speculation hedge arbitrage"}, {q.Mode, "manual strategy algorithm"}} {
 		if !slices.Contains(strings.Fields(pair[1]), pair[0]) {
 			return false
 		}
@@ -115,7 +117,7 @@ func mandateStatus(status, action, offset string) string {
 			return ""
 		}
 	case "只平仓":
-		if action != "order" || offset == "close" {
+		if action != "order" || (offset == "close" || offset == "closeToday") {
 			return ""
 		}
 	}
@@ -177,6 +179,9 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 		return "未匹配指定交易日的有效交易时段", nil
 	}
 	checks := [][2]string{{clock.Phase, "交易时段"}, {q.Direction, "买卖方向"}, {q.Offset, "开平方向"}, {q.OrderType, "委托类型"}, {q.Purpose, "交易用途"}}
+	if q.Mode == "manual" && p.Manual != nil && !*p.Manual {
+		return "手工交易未授权", nil
+	}
 	if q.Mode != "manual" {
 		checks = append(checks, [2]string{q.Mode, "策略或程序化交易"})
 	}

@@ -3,6 +3,7 @@ export const rights = {
   sell: '卖出',
   open: '开仓',
   close: '平仓',
+  closeToday: '平今',
   market: '市价单',
   limit: '限价单',
   condition: '条件单',
@@ -20,7 +21,7 @@ export const rights = {
 }
 export type Right = keyof typeof rights
 export const sets: { name: string; keys: Right[] }[] = [
-  { name: '方向与开平', keys: ['buy', 'sell', 'open', 'close'] },
+  { name: '方向与开平', keys: ['buy', 'sell', 'open', 'close', 'closeToday'] },
   { name: '委托类型', keys: ['market', 'limit', 'condition'] },
   { name: '交易用途', keys: ['speculation', 'hedge', 'arbitrage'] },
   { name: '交易时段', keys: ['day', 'night', 'auction'] },
@@ -28,7 +29,13 @@ export const sets: { name: string; keys: Right[] }[] = [
   { name: '资金操作', keys: ['deposit', 'withdraw'] },
 ]
 export const states = { pending: '待复核', approved: '已批准', rejected: '已驳回' }
-export type Policy = { markets: string[]; products: string[]; contracts: string[]; rights: Right[] }
+export type Policy = {
+  manual?: boolean
+  markets: string[]
+  products: string[]
+  contracts: string[]
+  rights: Right[]
+}
 export type Template = { name: string; version: number; policy: Policy }
 export type Entry = {
   revokes?: string
@@ -57,7 +64,7 @@ export interface Overview {
   status: string
 }
 export function blank(): Policy {
-  return { markets: [], products: [], contracts: [], rights: [] }
+  return { manual: false, markets: [], products: [], contracts: [], rights: [] }
 }
 export function splitCodes(value: string) {
   return [
@@ -94,6 +101,16 @@ export const policySummary = (p: Policy) => [
   {
     label: '合约',
     after: p.contracts[0] === '*' ? '所选品种下全部合约' : p.contracts.join('、') || '无',
+  },
+  {
+    label: '手工交易',
+    after: !p.markets.length
+      ? '禁止交易'
+      : p.manual === undefined
+        ? '允许（旧版规则）'
+        : p.manual
+          ? '允许'
+          : '禁止',
   },
   ...sets.map((s) => ({
     label: s.name,

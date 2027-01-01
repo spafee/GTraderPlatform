@@ -102,7 +102,7 @@ func (a accounts) proposeMandates(c *gin.Context) {
 			fail(c, 400, "撤销须指定单户、原授权和非历史交易日")
 			return
 		}
-		req.Policy = &mandatePolicy{[]string{}, []string{}, []string{}, []string{}}
+		req.Policy = &mandatePolicy{Markets: []string{}, Products: []string{}, Contracts: []string{}, Rights: []string{}}
 	}
 	if !validText(req.Reason, 200) || !opsDate(req.From) || req.Until != "" && (!opsDate(req.Until) || req.Until < req.From) ||
 		len(req.Accounts) < 1 || len(req.Accounts) > 100 || !uniqueValid(req.Accounts, idPattern.MatchString) ||
