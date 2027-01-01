@@ -18,8 +18,7 @@ var errFamilyReceipt = errors.New("invalid isolated admission receipt")
 
 // Intern strings including account IDs (leading zeroes are significant).
 // The child only accepts numeric records on stdin and has no trading channel.
-func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision) error {
-	ids := map[string]int{}
+func familyInput(ids map[string]int, orders []familyOrder, rows []familyDecision) (string, int) {
 	id := func(s string) int {
 		if ids[s] == 0 {
 			ids[s] = len(ids) + 1
@@ -32,9 +31,6 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 		if r.Reason == "" {
 			n++
 		}
-	}
-	if n == 0 {
-		return nil
 	}
 	for i, r := range rows {
 		if r.Reason != "" {
@@ -53,6 +49,13 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 		}
 		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee)
 	}
+	return input.String(), n
+}
+func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision) error {
+	input, n := familyInput(map[string]int{}, orders, rows)
+	if n == 0 {
+		return nil
+	}
 	bin := os.Getenv("MANAGER_MARKET_SOURCE")
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
@@ -67,7 +70,7 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--family-admission-v2")
 	cmd.Env = []string{"LC_ALL=C"}
-	cmd.Stdin = strings.NewReader(input.String())
+	cmd.Stdin = strings.NewReader(input)
 	b, err := cmd.Output()
 	if err != nil {
 		return err
@@ -77,9 +80,22 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 
 // Reconcile the whole cut before returning any token. No balance is posted.
 func verifyFamily(orders []familyOrder, rows []familyDecision, out io.Reader) error {
-	remaining := map[string]int64{}
-	var family, sequence int64
-	positions := map[[2]string]int64{}
+	return newFamilyCheck().verify(orders, rows, out)
+}
+
+// Independent verifier only. The private C++ owner alone admits orders.
+type familyCheck struct {
+	remaining        map[string]int64
+	positions        map[[2]string]int64
+	family, sequence int64
+}
+
+func newFamilyCheck() *familyCheck {
+	return &familyCheck{remaining: map[string]int64{}, positions: map[[2]string]int64{}}
+}
+func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io.Reader) error {
+	remaining, positions := v.remaining, v.positions
+	family, sequence := v.family, v.sequence
 	for start, end := 0, 0; start < len(rows); start = end {
 		for end < len(rows) && orders[end].Batch == orders[start].Batch {
 			end++
@@ -166,5 +182,6 @@ func verifyFamily(orders []familyOrder, rows []familyDecision, out io.Reader) er
 	if _, err := fmt.Fscan(out, &extra); err != io.EOF {
 		return errFamilyReceipt
 	}
+	v.family, v.sequence = family, sequence
 	return nil
 }

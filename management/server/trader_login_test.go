@@ -31,12 +31,14 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	const other = "02:12:34:56:78:AC"
 	pub, key, _ := ed25519.GenerateKey(rand.Reader)
 	_, foreign, _ := ed25519.GenerateKey(rand.Reader)
+	var book string
 	login := func(p traderlogin.Proof, code int) string {
 		w := a.call("POST", "trader/login", fundJSON(a, p), code)
 		if code != 200 {
 			return ""
 		}
 		var r struct {
+			Book      string
 			Preferred string
 			Expires   time.Time
 			Token     string
@@ -45,18 +47,30 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		if json.Unmarshal(w.Body.Bytes(), &r) != nil || r.Token == "" || r.Preferred != "931002" || r.Expires.After(time.Now().Add(2*time.Hour)) || strings.Join(r.Accounts, ",") != "931002,931003" {
 			t.Fatal("unexpected trading scope")
 		}
+		if r.Book == "" || book != "" && r.Book != book {
+			t.Fatal("missing or unstable book")
+		}
+		book = r.Book
 		return r.Token
 	}
-	trade := func(token string, o familyOrder, code int) {
+	request := "first"
+	send := func(token string, o familyOrder) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/trader/simulate", strings.NewReader(fundJSON(a, map[string]any{"orders": []familyOrder{o}})))
 		req.Header.Set("X-GTrader-Request", "1")
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Trading-Book", book)
+		req.Header.Set("X-Order-Request", request)
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		a.r.ServeHTTP(w, req)
-		if w.Code != code || code == 200 && !strings.Contains(w.Body.String(), `"remaining":"398800.00"`) {
+		return w
+	}
+	trade := func(token string, o familyOrder, code int) string {
+		w := send(token, o)
+		if w.Code != code {
 			t.Fatalf("simulate %d %.150s", w.Code, w.Body.String())
 		}
+		return w.Body.String()
 	}
 	var view deviceView
 	read := func() {
@@ -116,12 +130,85 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	proof := traderlogin.Sign("T01", allowed, key)
 	token := login(proof, 200)
 	login(proof, 401)
-	trade(token, order, 200)
+	// Concurrent copies can observe the same receipt or a busy owner.
+	// The subsequent request must see exactly one hold.
+	start := make(chan struct{})
+	results := make(chan *httptest.ResponseRecorder, 8)
+	for range cap(results) {
+		go func() { <-start; results <- send(token, order) }()
+	}
+	close(start)
+	var first string
+	for range cap(results) {
+		w := <-results
+		if w.Code == 429 {
+			continue
+		}
+		if w.Code != 200 || first != "" && first != w.Body.String() {
+			t.Errorf("concurrent receipt %d", w.Code)
+		}
+		first = w.Body.String()
+	}
+	if !strings.Contains(first, `"remaining":"398800.00"`) || !strings.Contains(first, `"working":5`) {
+		t.Fatal(first)
+	}
+	old := book
+	book = "previous"
+	trade(token, order, 409)
+	book = old
+	different := order
+	different.Lots = 1
+	trade(token, different, 409)
 	if _, err := f.db.Exec(t.Context(), "UPDATE manager_trader_sessions SET expires_at=now()-interval '1 second' WHERE digest=$1", sessionDigest(token)); err != nil {
 		t.Fatal(err)
 	}
 	trade(token, order, 401)
 	token = login(traderlogin.Sign("T01", allowed, key), 200)
+	if replay := trade(token, order, 200); replay != first {
+		t.Fatal("receipt changed across login", replay)
+	}
+	request = "second"
+	if got := trade(token, order, 200); !strings.Contains(got, "本户可用额度不足") {
+		t.Fatal("working hold lost", got)
+	}
+	request = "third"
+	if got := trade(token, different, 200); !strings.Contains(got, `"remaining":"278560.00"`) {
+		t.Fatal("remaining", got)
+	}
+	// A second trader may reuse a request number, but cannot reuse cash.
+	body := fundJSON(a, map[string]any{"trader": "T03", "window": window, "restricted": true, "addresses": []string{other}, "keys": []string{base64.StdEncoding.EncodeToString(foreign.Public().(ed25519.PublicKey))}, "version": 0, "reason": "第二交易员"})
+	w := a.call("POST", path, body, 200)
+	var second deviceView
+	if json.Unmarshal(w.Body.Bytes(), &second) != nil || second.Pending == nil {
+		t.Fatal("no second policy")
+	}
+	b.call("POST", path, fundJSON(a, map[string]any{"trader": "T03", "version": second.Pending.Version, "decision": "approved", "reason": "复核第二交易员"}), 200)
+	peer := login(traderlogin.Sign("T03", other, foreign), 200)
+	large := order
+	large.Trader = "T03"
+	request = "first"
+	if got := trade(peer, large, 200); !strings.Contains(got, "本户可用额度不足") || !strings.Contains(got, `"remaining":"278560.00"`) {
+		t.Fatal("cross-trader cash", got)
+	}
+	large.Lots, large.Filled = 1, 1
+	request = "fill"
+	if got := trade(peer, large, 200); !strings.Contains(got, `"position":1`) {
+		t.Fatal(got)
+	}
+	different.Filled = 1
+	if got := trade(token, different, 200); !strings.Contains(got, `"position":2`) || !strings.Contains(got, `"remaining":"38080.00"`) {
+		t.Fatal("cross-trader position", got)
+	}
+	// A version change on an idle sibling matters even with unchanged totals.
+	if _, err := f.db.Exec(t.Context(), "UPDATE manager_fund_balances SET version=version+1 WHERE account_id='931003'"); err != nil {
+		t.Fatal(err)
+	}
+	request = "stale"
+	trade(token, different, 409)
+	request = "first"
+	if trade(token, order, 200) != first {
+		t.Fatal("lost original receipt after funding change")
+	}
 	wrong := order
 	wrong.Trader = "T02"
 	trade(token, wrong, 403)

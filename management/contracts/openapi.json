@@ -88,6 +88,22 @@
       "post": {
         "operationId": "traderSimulate",
         "summary": "在登录授权范围内执行离线核心联验",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Trading-Book",
+            "description": "本次离线 API 实例登录返回的 book，实例变化须先核账",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "X-Order-Request",
+            "description": "同一交易员在此账簿内的唯一请求号，重查原回执须使用原内容及原编号",
+            "required": true,
+            "schema": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$" }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功"
@@ -102,7 +118,13 @@
             "description": "权限或账户范围不足"
           },
           "409": {
-            "description": "版本变化或已有待审申请"
+            "description": "账簿、请求编号、资金基准、时序或容量冲突"
+          },
+          "429": {
+            "description": "离线模拟忙，本次未受理"
+          },
+          "503": {
+            "description": "核心回执未决，保留原编号并停止重发"
           }
         },
         "security": [
