@@ -12,9 +12,9 @@ import (
 )
 
 type bookUsage struct {
-	margin, fee, held, realized int64
-	invalid                     bool
-	pending                     int
+	margin, fee, held, realized, marked int64
+	invalid                             bool
+	pending                             int
 }
 type fundPicture struct {
 	quantitiesByKey  map[[2]string]quantityUsage
@@ -39,6 +39,9 @@ func (d *traderDesk) publishFunds() {
 	now := time.Now().UTC()
 	for k, b := range d.books {
 		usage := map[string]bookUsage{}
+		for account, delta := range b.marks {
+			usage[account] = bookUsage{margin: delta.margin, marked: delta.pnl}
+		}
 		indices[b] = len(pictures)
 		pictures = append(pictures, fundPicture{quantitiesByKey: maps.Clone(b.check.usage), inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
 	}
@@ -90,7 +93,7 @@ func (p fundPicture) row(id string) gin.H {
 		return r
 	}
 	u := p.usage[id]
-	expected, valid := checkedCash(max(0, base.cash), u.realized, -u.held, -u.margin, -u.fee)
+	expected, valid := checkedCash(max(0, base.cash), u.realized, u.marked, -u.held, -u.margin, -u.fee)
 	if u.invalid || u.margin < 0 || !valid || expected != left {
 		r["warning"] = "回执金额不一致，需核查"
 		return r
@@ -106,6 +109,7 @@ func (p fundPicture) row(id string) gin.H {
 		r["positionWarning"] = "今仓数量、占用或保证金与委托回执不一致"
 	}
 	r["realized"] = money(u.realized)
+	r["marked"] = money(u.marked)
 	if left < 0 || p.family < 0 {
 		r["warning"] = "平仓后可用资金不足，请核查"
 	}

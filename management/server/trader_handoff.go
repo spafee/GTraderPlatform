@@ -22,6 +22,7 @@ type deskJournal struct {
 	Cuts       []deskCut
 }
 type deskEvent struct {
+	Settlement              *deskSettlement `json:",omitempty"`
 	Trader, Request, Action string
 	Row, Filled             int
 	Orders                  []familyOrder
@@ -76,7 +77,7 @@ func (d *traderDesk) seal(ctx context.Context) error {
 			return errHandoff
 		}
 	}
-	if d.sealed || d.journal.Version != 8 {
+	if d.sealed || d.journal.Version != 9 {
 		return errHandoff
 	}
 	d.sealed = true
@@ -129,7 +130,7 @@ func (d *traderDesk) seal(ctx context.Context) error {
 // A single cold transaction owns the image until the isolated C++ replay,
 // receipt comparison and session retirement all succeed. Failure rolls back.
 func (d *traderDesk) resume(ctx context.Context) error {
-	d.journal = &deskJournal{Version: 8, Day: tradeDay, Epoch: d.epoch}
+	d.journal = &deskJournal{Version: 9, Day: tradeDay, Epoch: d.epoch}
 	err := pgx.BeginFunc(ctx, d.db, func(tx pgx.Tx) error {
 		var epoch string
 		var raw, expected []byte
@@ -147,7 +148,7 @@ func (d *traderDesk) resume(ctx context.Context) error {
 			return errHandoff
 		}
 		var snap deskJournal
-		if json.Unmarshal(raw, &snap) != nil || snap.Day != tradeDay || snap.Epoch != epoch || snap.Version != 8 || snap.Cuts == nil || len(snap.Cuts) > 8 || len(snap.Events) != events || events > 12288 {
+		if json.Unmarshal(raw, &snap) != nil || snap.Day != tradeDay || snap.Epoch != epoch || snap.Version != 9 || snap.Cuts == nil || len(snap.Cuts) > 8 || len(snap.Events) != events || events > 12288 {
 			return errHandoff
 		}
 		d.epoch = epoch
@@ -193,6 +194,16 @@ func (d *traderDesk) resume(ctx context.Context) error {
 }
 
 func (d *traderDesk) restoreEvent(e deskEvent) error {
+	if e.Settlement != nil {
+		if e.Action != "" || e.Trader != "" || e.Request != "" || e.Row != 0 || e.Filled != 0 || len(e.Orders)+len(e.Inputs)+len(e.Opening)+len(e.Changes) != 0 || len(e.Expected) == 0 {
+			return errHandoff
+		}
+		digest, repeat, err := d.applySettlement(*e.Settlement)
+		if err != nil || repeat || !bytes.Equal(e.Expected, []byte(digest)) {
+			return errHandoff
+		}
+		return nil
+	}
 	if !bindingCode.MatchString(e.Trader) || !bindingCode.MatchString(e.Request) || len(e.Expected) == 0 {
 		return errHandoff
 	}

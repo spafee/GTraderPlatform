@@ -10,8 +10,8 @@ func TestTraderInventoryView(t *testing.T) {
 	hedge.purpose = "hedge"
 	b := &traderBook{digits: 2, master: "M", check: newFamilyCheck(), opening: bookBases{"0001": {cash: 1200000}}}
 	b.check.inventory = dayInventory{
-		{key, "9", 1, 120000000, 50, true}, {key, "", 2, 120030000, 101, false}, {short, "", 3, 120000000, 99, true},
-		{hedge, "", 1, 121000000, 51, false}, {other, "", 1337, 1, 1234, false}}
+		{"CFFEX", 0, key, "9", 1, 120000000, 50, true}, {"CFFEX", 0, key, "", 2, 120030000, 101, false}, {"CFFEX", 0, short, "", 3, 120000000, 99, true},
+		{"CFFEX", 0, hedge, "", 1, 121000000, 51, false}, {"CFFEX", 0, other, "", 1337, 1, 1234, false}}
 	b.check.remaining["0001"] = 1199699
 	d := &traderDesk{books: map[[2]string]*traderBook{{"M", "CNY"}: b}}
 	add := func(k inventoryKey, offset, direction, token string, n, w int, m int64) {
