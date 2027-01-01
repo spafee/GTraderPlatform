@@ -48,7 +48,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 7
+const schemaVersion = 8
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -156,7 +156,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 			limit := int64(16 << 10)
 			path := c.FullPath()
 			switch {
-			case path == "/api/counter-accounts/statement", strings.HasPrefix(path, "/api/market-schedule/portfolio"):
+			case path == "/api/market-schedule/portfolio/families", path == "/api/counter-accounts/statement", strings.HasPrefix(path, "/api/market-schedule/portfolio"):
 				limit = 1 << 20
 			case strings.HasPrefix(path, "/api/funds/"), strings.HasPrefix(path, "/api/reconcile/"):
 				limit = 256 << 10

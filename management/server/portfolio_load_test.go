@@ -92,6 +92,18 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	reviewer := dailyReviewer(t, &a)
 	supervisor := revisionSupervisor(t, &a)
 	bindings := portfolioSeed(t, db, &a, &reviewer, accounts, markets, products, contracts)
+	{
+		openProfile(&a, "7111111", "自营交易", "主账户", "", 200)
+		if _, err := db.Exec(ctx, "UPDATE manager_accounts SET level='子账户',parent_id='7111111' WHERE id BETWEEN '7100001' AND '7100012'"); err != nil {
+			t.Fatal(err)
+		}
+		a.call("POST", "counter-accounts", gatewayDraft, 200)
+		var routes []map[string]any
+		for i := range markets {
+			routes = append(routes, map[string]any{"market": fmt.Sprintf("EX%d", i), "counter": "CN01", "version": 1})
+		}
+		a.call("PUT", "account-links/routes", bulkBody(t, map[string]any{"account": "7111111", "version": 1, "direct": false, "routes": routes, "reason": "分市场结算"}), 200)
+	}
 	start := time.Now()
 	n := len(bindings)
 	intake := func(path string, items any) []string {
@@ -287,6 +299,11 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	}
 	settle(0)
 	settle(1)
+	const closeURL = portfolioAPI + "/families?day=2026-12-25"
+	var before string
+	if !stress {
+		before = verifyFamilyClose(t, &a, &reviewer, closeURL, 1, "")
+	}
 	correct := func(delta string, serial int) {
 		t.Helper()
 		since := time.Now()
@@ -356,12 +373,20 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	}
 	correct(strconv.FormatInt(delta, 10), 1)
 	correct("-2", 2)
+	if !stress {
+		verifyFamilyClose(t, &a, &reviewer, closeURL, 3, before)
+	}
 	// Normal settlement must inherit the corrected quantities, even if closes
 	// from the current trading day were already accepted on the previous book.
 	settle(2)
 	if stress {
 		settle(3)
 		checkStressIntervals(t, filepath.Dir(control), keys)
+		family := decodePortfolio[familyReport](t, a.call("GET", closeURL, "", 200))
+		if len(family.Accounts) != accounts || len(family.Masters) != 1 || family.Masters[0].Count != n || family.Masters[0].Bill == nil || len(family.Counters) != 1 || family.Counters[0].Snapshot == "" {
+			t.Fatal("incomplete family summary under load")
+		}
+		t.Logf("family close confirmed accounts=%d books=%d", accounts, n)
 	}
 	if numbers(`SELECT count(*) FROM manager_effective_days d JOIN manager_daily_closings c USING(run)
  WHERE d.day IN ('2026-12-24','2026-12-25') AND d.version=3 AND d.published
@@ -439,6 +464,10 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		if _, err := db.Exec(ctx, `INSERT INTO manager_revision_jobs(market,state,data)
   VALUES($1,'frozen','{"day":"2026-12-24","through":"2026-12-25","nonce":"unknown"}')`, keys[0]); err != nil {
 			t.Fatal(err)
+		}
+		frozen := decodePortfolio[familyReport](t, a.call("GET", closeURL, "", 200))
+		if frozen.Masters[0].Bill != nil || frozen.Counters[0].Snapshot != "" || frozen.Accounts[1].Bill == nil {
+			t.Fatal("incomplete family was counted or unrelated sub-account lost")
 		}
 		a.call("GET", portfolioAPI+"/versions?stream="+keys[0]+"&day="+dates[1], "", 409)
 		r := decodePortfolio[portfolioResponse](t, a.call("GET", portfolioAPI+"?day="+dates[1], "", 200))

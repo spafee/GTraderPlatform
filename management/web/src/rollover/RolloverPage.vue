@@ -9,6 +9,7 @@ import { useLiveRefresh } from '../live'
 import BookLine from './BookLine.vue'
 import RollDialog from './RollDialog.vue'
 import SchedulePage from './SchedulePage.vue'
+import FamilyClosing from './FamilyClosing.vue'
 import PortfolioPage from './PortfolioPage.vue'
 import {
   states,
@@ -37,12 +38,14 @@ const dialog = shallowRef<Dialog>()
 const samples = shallowRef<string[]>([])
 const runtime = session.user?.dataProfile === 'runtime'
 const scheduled = computed(() => !focus.value && route.query.schedule === '1')
+const families = computed(() => scheduled.value && route.query.families === '1')
 const portfolio = computed(() => scheduled.value && route.query.portfolio === '1')
 const revisions = computed(() => scheduled.value && !portfolio.value && route.query.revisions === '1')
 const scheduleQuery = computed(() => ({
   ...route.query,
   schedule: '1',
   portfolio: undefined,
+  families: undefined,
   revisions: undefined,
   task: undefined,
   targetId: undefined,
@@ -125,6 +128,16 @@ function reviewable(item: Plan) {
     >
     <router-link
       v-if="canViewSchedule"
+      :to="{
+        path: '/rollover',
+        query: { schedule: '1', families: '1', day: route.query.pfDay || route.query.day },
+      }"
+      :aria-current="families ? 'page' : 'false'"
+      :class="['btn', { primary: families }]"
+      >主子账户结算</router-link
+    >
+    <router-link
+      v-if="canViewSchedule"
       :to="{ path: '/rollover', query: portfolioQuery }"
       :aria-current="portfolio ? 'page' : 'false'"
       :class="['btn', { primary: portfolio }]"
@@ -133,8 +146,8 @@ function reviewable(item: Plan) {
     <router-link
       v-if="canViewSchedule"
       :to="{ path: '/rollover', query: scheduleQuery }"
-      :aria-current="scheduled && !portfolio && !revisions ? 'page' : 'false'"
-      :class="['btn', { primary: scheduled && !portfolio && !revisions }]"
+      :aria-current="scheduled && !families && !portfolio && !revisions ? 'page' : 'false'"
+      :class="['btn', { primary: scheduled && !families && !portfolio && !revisions }]"
       >分市场调度</router-link
     >
     <router-link
@@ -148,6 +161,7 @@ function reviewable(item: Plan) {
   <p v-if="scheduled && !canViewSchedule" class="panel empty" role="alert">
     查看分市场调度需要费率读取权限。可返回「日期与开账」核对交易日。
   </p>
+  <FamilyClosing v-else-if="families" :key="String(route.query.day)" />
   <PortfolioPage v-else-if="portfolio" />
   <SchedulePage
     v-else-if="scheduled"

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
+	"github.com/jackc/pgx/v5"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -70,77 +72,8 @@ func (s scheduleService) versionReport(c *gin.Context) {
 		fail(c, 400, "请指定组合账簿和结算日")
 		return
 	}
-	rows, err := s.db.Query(ctx, versionReportSQL, r.Stream, r.Day)
-	if err != nil {
-		internal(c, err)
-		return
-	}
-	defer rows.Close()
-	var latest int64
-	for rows.Next() {
-		var orig, receipt marketwire.Receipt
-		var v int64
-		var published, unresolved bool
-		var line historyLine
-		var card dailyCard
-		var evidence string
-		if err = rows.Scan(&r.Market, &r.Account, &r.Contract, &r.Currency, &r.Run, &latest, &published, &unresolved, &orig, &v, &card, &line.Bill, &evidence, &line.Job, &line.Posted, &receipt); err != nil {
-			internal(c, err)
-			return
-		}
-		if unresolved || !published {
-			fail(c, 409, "上场尚未核实，暂不生成报表")
-			return
-		}
-		if latest > 2000 {
-			fail(c, 413, "版本数超过单次核验上限")
-			return
-		}
-		rec := marketwire.Receipt{Key: marketwire.Key{Current: card.Terms}, Generation: orig.Generation, Evidence: evidence}
-		bill, ok := rec.Settlement()
-		if v != int64(len(r.Items)+1) || !ok || !intactRevisionCard(card) || card.View.Day != r.Day || card.View.Account != r.Account ||
-			card.View.Currency != r.Currency || card.View.Contract != r.Contract || card.Snapshot.Market != r.Market ||
-			orig.Action != "settle" || orig.Day != r.Day || orig.Market != r.Stream || !orig.Confirms(orig.Key) || verifyRevisionFills(orig, bill) != nil ||
-			(v == 1 && card.Terms != orig.Current) {
-			fail(c, 409, "原始成交或结算版本不匹配")
-			return
-		}
-		checked, e := reconcileDaily(card, bill)
-		if e != nil || checked != line.Bill {
-			fail(c, 409, "逐版复算未通过")
-			return
-		}
-		if line.Posted {
-			if !receipt.Confirms(receipt.Key) || receipt.Market != r.Stream ||
-				(v == 1 && (receipt.Action != "publish" || receipt.Day != r.Day || receipt.Evidence != evidence)) ||
-				(v > 1 && receipt.Action != "revise") {
-				fail(c, 409, "缺少对应上场回执")
-				return
-			}
-			line.At = receipt.At.UTC().Format("2006-01-02T15:04:05.000Z")
-		}
-		line.Version, line.Mark, line.Rate = strconv.FormatInt(v, 10), card.View.Mark, card.View.Version
-		if v > 1 {
-			d := revisionDelta(r.Items[len(r.Items)-1].Bill, line.Bill, int(card.Terms.Digits))
-			line.Delta = &d
-		}
-		r.Items = append(r.Items, line)
-	}
-	if err = rows.Err(); err != nil {
-		internal(c, err)
-		return
-	}
-	if len(r.Items) == 0 {
-		fail(c, 404, "尚无可核验结算记录")
-		return
-	}
-	if latest != int64(len(r.Items)) || !r.Items[len(r.Items)-1].Posted {
-		fail(c, 409, "结算历史不完整")
-		return
-	}
-	r.Snapshot, err = fundDigest(r)
-	if err != nil {
-		internal(c, err)
+	if err := verifiedHistory(ctx, s.db, &r); err != nil {
+		rollFail(c, err)
 		return
 	}
 	if !export {
@@ -164,10 +97,79 @@ func (s scheduleService) versionReport(c *gin.Context) {
 		_ = w.Write([]string{r.Stream, r.Day, csvName(r.Market), csvName(r.Account), csvName(r.Contract), r.Currency, r.Run, l.Version, l.Job, l.At, l.Mark, l.Rate, x.ClosingLots, x.HoldingPnL, x.ClosePnL, x.Fee, x.Margin, x.Balance, x.Available, d.ClosingLots, d.Fee, d.Margin, d.Balance, d.Available})
 	}
 	w.Flush()
-	if err = record(ctx, s.db, p.Username, "导出结算版本", r.Stream, r.Day, map[string]string{"snapshot": r.Snapshot, "run": r.Run}); err != nil {
+	if err := record(ctx, s.db, p.Username, "导出结算版本", r.Stream, r.Day, map[string]string{"snapshot": r.Snapshot, "run": r.Run}); err != nil {
 		internal(c, err)
 		return
 	}
 	c.Header("Content-Disposition", "attachment; filename=ledger-versions.csv")
 	c.Data(200, "text/csv; charset=utf-8", b.Bytes())
+}
+
+// The per-stream report and family totals must enforce the same receipt checks.
+func verifiedHistory(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, r *ledgerHistory) error {
+	rows, err := q.Query(ctx, versionReportSQL, r.Stream, r.Day)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var latest int64
+	for rows.Next() {
+		var orig, receipt marketwire.Receipt
+		var v int64
+		var published, unresolved bool
+		var line historyLine
+		var card dailyCard
+		var evidence string
+		if err = rows.Scan(&r.Market, &r.Account, &r.Contract, &r.Currency, &r.Run, &latest, &published, &unresolved, &orig, &v, &card, &line.Bill, &evidence, &line.Job, &line.Posted, &receipt); err != nil {
+			return err
+		}
+		if unresolved || !published {
+			return rollIssue{409, "上场尚未核实，暂不生成报表"}
+		}
+		if latest > 2000 {
+			return rollIssue{413, "版本数超过单次核验上限"}
+		}
+		rec := marketwire.Receipt{Key: marketwire.Key{Current: card.Terms}, Generation: orig.Generation, Evidence: evidence}
+		bill, ok := rec.Settlement()
+		if v != int64(len(r.Items)+1) || !ok || !intactRevisionCard(card) || card.View.Day != r.Day || card.View.Account != r.Account ||
+			card.View.Currency != r.Currency || card.View.Contract != r.Contract || card.Snapshot.Market != r.Market ||
+			orig.Action != "settle" || orig.Day != r.Day || orig.Market != r.Stream || !orig.Confirms(orig.Key) || verifyRevisionFills(orig, bill) != nil ||
+			(v == 1 && card.Terms != orig.Current) {
+			return rollIssue{409, "原始成交或结算版本不匹配"}
+		}
+		checked, e := reconcileDaily(card, bill)
+		if e != nil || checked != line.Bill {
+			return rollIssue{409, "逐版复算未通过"}
+		}
+		if line.Posted {
+			if !receipt.Confirms(receipt.Key) || receipt.Market != r.Stream ||
+				(v == 1 && (receipt.Action != "publish" || receipt.Day != r.Day || receipt.Evidence != evidence)) ||
+				(v > 1 && receipt.Action != "revise") {
+				return rollIssue{409, "缺少对应上场回执"}
+			}
+			line.At = receipt.At.UTC().Format("2006-01-02T15:04:05.000Z")
+		}
+		line.Version, line.Mark, line.Rate = strconv.FormatInt(v, 10), card.View.Mark, card.View.Version
+		if v > 1 {
+			d := revisionDelta(r.Items[len(r.Items)-1].Bill, line.Bill, int(card.Terms.Digits))
+			line.Delta = &d
+		}
+		r.Items = append(r.Items, line)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if len(r.Items) == 0 {
+		return rollIssue{404, "尚无可核验结算记录"}
+	}
+	if latest != int64(len(r.Items)) || !r.Items[len(r.Items)-1].Posted {
+		return rollIssue{409, "结算历史不完整"}
+	}
+	r.Snapshot, err = fundDigest(*r)
+	if err != nil {
+		return err
+	}
+	return nil
 }

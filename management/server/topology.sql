@@ -52,3 +52,22 @@ CREATE OR REPLACE VIEW manager_counter_current AS
  FROM manager_counter_members m JOIN manager_counter_basis c ON c.code=m.counter
  JOIN LATERAL (SELECT * FROM manager_counter_statements f WHERE f.counter=c.code
  ORDER BY f.id DESC LIMIT 1) s ON s.basis=c.basis;
+
+-- Historical ownership is fixed at admission. No backfill from today's routes.
+CREATE TABLE IF NOT EXISTS manager_close_routes(
+ stream text PRIMARY KEY REFERENCES manager_portfolio(stream),
+ master text NOT NULL REFERENCES manager_accounts(id), counter text NOT NULL REFERENCES manager_counter_accounts(code),
+ vendor text NOT NULL, broker text NOT NULL, external text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS manager_close_checks(
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ day date NOT NULL,counter text NOT NULL REFERENCES manager_counter_accounts(code),
+ previous text NOT NULL, snapshot text NOT NULL, evidence jsonb NOT NULL,
+ author text NOT NULL, reviewer text NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(day,counter,previous), CHECK(author<>reviewer)
+);
+CREATE INDEX IF NOT EXISTS manager_close_latest ON manager_close_checks(day,counter,id DESC);
+CREATE OR REPLACE TRIGGER manager_close_route_guard BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_close_routes
+FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_ledger();
+CREATE OR REPLACE TRIGGER manager_close_check_guard BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_close_checks
+FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_ledger();

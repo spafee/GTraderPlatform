@@ -108,6 +108,8 @@ func registerMarketSchedule(g *gin.RouterGroup, db *pgxpool.Pool) {
 	s := scheduleService{db}
 	group.GET("", s.view)
 	group.GET("/portfolio", s.portfolio)
+	group.GET("/portfolio/families", s.familyClose)
+	group.POST("/portfolio/families", s.familyClose)
 	group.GET("/portfolio/versions", require("report.read"), s.versionReport)
 	group.POST("/portfolio", require("settlement.write"), require("platform.run"), s.registerPortfolio)
 	group.POST("/portfolio/revisions", require("settlement.correct"), s.portfolioRevisions)
