@@ -28,8 +28,8 @@ func registerFunds(r *gin.RouterGroup, db *pgxpool.Pool) {
 	read.GET("/balances", s.balances)
 	read.GET("/currencies", s.currencies)
 	read.GET("/requests", s.requests)
-	read.POST("/preview", require("funds.write"), s.submit(true))
-	read.POST("/requests", require("funds.write"), s.submit(false))
+	read.POST("/preview", s.submit(true))
+	read.POST("/requests", s.submit(false))
 	read.POST("/requests/:id/review", require("review"), s.review)
 }
 
@@ -80,27 +80,31 @@ const fundBalanceFields = `account_id,currency,opening_balance::text,prev_equity
     to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
 
 type fundRequest struct {
-	ID           string `json:"id"`
-	ClientID     string `json:"clientId"`
-	Day          string `json:"day"`
-	Kind         string `json:"kind"`
-	Account      string `json:"account"`
-	Currency     string `json:"currency"`
-	Amount       string `json:"amount"`
-	Peer         string `json:"peer"`
-	PeerCurrency string `json:"peerCurrency"`
-	PeerAmount   string `json:"peerAmount"`
-	OriginalID   string `json:"originalId"`
-	State        string `json:"state"`
-	Reason       string `json:"reason"`
-	Applicant    string `json:"applicant"`
-	SubmittedAt  string `json:"submittedAt"`
-	Reviewer     string `json:"reviewer"`
-	ReviewNote   string `json:"reviewNote"`
-	ReviewedAt   string `json:"reviewedAt"`
-	FXRate       string `json:"fxRate"`
-	FXVersion    int64  `json:"fxVersion"`
-	CanReverse   bool   `json:"canReverse"`
+	ID            string `json:"id"`
+	ClientID      string `json:"clientId"`
+	Day           string `json:"day"`
+	Kind          string `json:"kind"`
+	Account       string `json:"account"`
+	Currency      string `json:"currency"`
+	Amount        string `json:"amount"`
+	Peer          string `json:"peer"`
+	PeerCurrency  string `json:"peerCurrency"`
+	PeerAmount    string `json:"peerAmount"`
+	OriginalID    string `json:"originalId"`
+	State         string `json:"state"`
+	Reason        string `json:"reason"`
+	Applicant     string `json:"applicant"`
+	SubmittedAt   string `json:"submittedAt"`
+	Reviewer      string `json:"reviewer"`
+	ReviewNote    string `json:"reviewNote"`
+	ReviewedAt    string `json:"reviewedAt"`
+	FXRate        string `json:"fxRate"`
+	FXVersion     int64  `json:"fxVersion"`
+	TwoStage      bool   `json:"twoStage"`
+	FirstReviewer string `json:"firstReviewer"`
+	FirstNote     string `json:"firstNote"`
+	FirstAt       string `json:"firstAt"`
+	CanReverse    bool   `json:"canReverse"`
 }
 
 const fundRequestFields = `f.id::text,f.client_id,to_char(f.day,'YYYY-MM-DD'),f.kind,f.account_id,f.currency,f.amount::text,
@@ -108,6 +112,8 @@ const fundRequestFields = `f.id::text,f.client_id,to_char(f.day,'YYYY-MM-DD'),f.
     to_char(f.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),f.reviewer,f.review_note,
     coalesce(to_char(f.reviewed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),''),
     coalesce(f.fx_rate::text,''),coalesce(f.fx_version,0),
+    coalesce((f.plan->>'twoStage')::boolean,false),coalesce(f.plan->>'firstReviewer',''),
+    coalesce(f.plan->>'firstNote',''),coalesce(f.plan->>'firstAt',''),
     (f.state='approved' AND f.original_id IS NULL AND NOT EXISTS(
        SELECT FROM manager_fund_requests rev WHERE rev.original_id=f.id AND rev.state<>'rejected'))`
 

@@ -65,6 +65,8 @@ export const grants: Record<string, string> = {
   'rates.write': '申请费率调整',
   'funds.read': '查询资金',
   'funds.write': '办理资金业务',
+  'funds.submit': '分级资金经办（须初审和终审）',
+  'funds.final': '资金终审',
   'funds.export': '导出资金流水',
   'reference.read': '查询基础资料',
   'reference.export': '导出基础资料',
@@ -145,11 +147,17 @@ const requiredRead: Record<string, string> = {
   'settlement.export': 'settlement.read',
   'funds.read': 'accounts.read',
   'funds.write': 'funds.read',
+  'funds.submit': 'funds.read',
+  'funds.final': 'funds.read',
   'funds.export': 'funds.read',
   'report.export': 'report.read',
 }
 export function permissionError(permissions: string[], restricted: boolean) {
   if (!permissions.length) return '请至少勾选一项权限'
+  if (permissions.includes('funds.submit') && permissions.includes('funds.write'))
+    return '普通资金办理与分级经办只能选择一项'
+  if (permissions.includes('funds.final') && !permissions.includes('review'))
+    return '资金终审需同时勾选审批复核'
   if (permissions.includes('risk.read') && !permissions.includes('funds.read'))
     return '查询风险处置需要查询资金权限'
   if (restricted && permissions.includes('audit.read'))

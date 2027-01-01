@@ -1,13 +1,23 @@
 <script setup lang="ts">
 import { timestamp } from '../format'
-import { amount, kinds, states, type FundRequest } from './model'
+import { amount, kinds, fundState, type FundRequest } from './model'
 defineProps<{ item: FundRequest; hold?: string; preview?: boolean }>()
 </script>
 <template>
   <dl class="facts">
     <template v-if="!preview">
       <dt>申请编号</dt>
-      <dd>#{{ item.id }} · {{ states[item.state] }}</dd>
+      <dd>#{{ item.id }} · {{ fundState(item) }}</dd>
+    </template>
+    <template v-if="item.twoStage">
+      <dt>审批流程</dt>
+      <dd>经办、初审、终审由三人分别办理。初审通过后保留冻结，终审通过后过账。</dd>
+      <template v-if="item.firstReviewer">
+        <dt>初审人</dt>
+        <dd>{{ item.firstReviewer }} · {{ item.firstAt ? timestamp(item.firstAt) : '时间未知' }}</dd>
+        <dt>初审意见</dt>
+        <dd>{{ item.firstNote }}</dd>
+      </template>
     </template>
     <dt>交易日</dt>
     <dd>{{ item.day }}</dd>
@@ -41,7 +51,7 @@ defineProps<{ item: FundRequest; hold?: string; preview?: boolean }>()
       <dt>申请人</dt>
       <dd>{{ item.applicant }} · {{ timestamp(item.submittedAt) }}</dd>
       <template v-if="item.reviewer">
-        <dt>复核人</dt>
+        <dt>{{ item.twoStage ? (item.firstReviewer ? '终审人' : '初审人') : '复核人' }}</dt>
         <dd>{{ item.reviewer }} · {{ timestamp(item.reviewedAt) }}</dd>
         <dt>复核意见</dt>
         <dd>{{ item.reviewNote }}</dd>

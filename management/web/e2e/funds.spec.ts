@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { login, firstLogin } from './login'
+import { login, firstLogin, firstLoginApi } from './login'
 
 async function fixture(page: Page, path: string, data: Record<string, unknown>) {
   const response = await page.request.post('/api/' + path, {
@@ -148,4 +148,73 @@ test('missing foreign balances stay unavailable and viewer can inspect the simul
   await expect(page.getByText(/尚无余额记录/)).toBeVisible()
   await expect(table).not.toContainText('USD')
   await expect(page.getByRole('button', { name: '发起资金申请' })).toHaveCount(0)
+})
+
+test('分级经办、初审与终审分别办理，初审保留冻结', async ({ page, browser, baseURL }) => {
+  await login(page, 'admin')
+  const suffix = String(Date.now()),
+    id = '0089' + suffix
+  await fixture(page, 'accounts', {
+    id,
+    name: '分级审批模拟户',
+    group: '自营交易',
+    status: '正常',
+    marginRate: '14',
+    openRate: '0.003',
+    closeRate: '0.003',
+    todayRate: '0.03',
+  })
+  const path = '/#/funds?account=' + id
+  const maker = await browser.newPage({ baseURL })
+  const first = await browser.newPage({ baseURL, viewport: { width: 390, height: 844 } })
+  try {
+    for (const [client, permission, prefix] of [
+      [maker, 'funds.submit', 'mk'],
+      [first, 'review', 'ck'],
+    ] as const) {
+      const username = prefix + suffix,
+        password = 'Demo-Review-' + suffix
+      await fixture(page, 'access/roles', {
+        name: username,
+        permissions: ['accounts.read', 'funds.read', permission],
+      })
+      await fixture(page, 'access/groups', {
+        name: username,
+        role: username,
+        allAccounts: false,
+        groups: [],
+        accounts: [id],
+      })
+      await fixture(page, 'access/users', { username, password, group: username, enabled: true })
+      await firstLoginApi(client.request, { username, password })
+    }
+    await maker.goto(path)
+    await maker.getByRole('button', { name: '发起资金申请' }).click()
+    const edit = maker.getByRole('dialog')
+    await edit.locator('[name=kind]').selectOption('adjust')
+    await edit.locator('[name=amount]').fill('56.72')
+    await submit(maker, '补入模拟资金')
+    await expect(row(maker, '人工调整')).toContainText('待初审')
+    await first.goto(path)
+    await row(first, '人工调整').getByRole('button', { name: '复核' }).click()
+    const check = first.getByRole('dialog')
+    await check.getByLabel('复核意见').fill('初审核对凭证')
+    await check.getByRole('button', { name: '初审通过' }).click()
+    await expect(check).toContainText('当前冻结保持不变')
+    await check.getByRole('button', { name: '确认初审通过' }).click()
+    await expect(row(first, '人工调整')).toContainText('待终审')
+    await expect(row(first, '人工调整').getByRole('button', { name: '复核' })).toHaveCount(0)
+    await page.goto(path)
+    await row(page, '人工调整').getByRole('button', { name: '复核' }).click()
+    const final = page.getByRole('dialog')
+    await expect(final).toContainText('初审核对凭证')
+    await final.getByLabel('复核意见').fill('终审核对通过')
+    await final.getByRole('button', { name: '终审通过' }).click()
+    await final.getByRole('button', { name: '确认终审过账' }).click()
+    await expect(row(page, '人工调整')).toContainText('已批准')
+    await expect(await cnyColumn(page, '可办理扣款')).toHaveText('56.72')
+  } finally {
+    await first.close()
+    await maker.close()
+  }
 })

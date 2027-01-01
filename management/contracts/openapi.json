@@ -5050,7 +5050,13 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "required": ["decision","reason"],
+                "properties": {
+                  "decision":{"type":"string","enum":["approve","reject"]},
+                  "reason":{"type":"string","maxLength":200},
+                  "stage":{"type":"string","enum":["first","final"],"description":"分级资金申请必填，初审通过后仍待终审，普通申请省略"}
+                }
               }
             }
           }
