@@ -14,7 +14,23 @@ const fields = {
   remaining: '本户剩余',
   family: '主子合计剩余',
 }
+type Position = {
+  contract: string
+  counter: string
+  counterVersion: string
+  multiplier: string
+  purpose: 'speculation' | 'hedge'
+  side: 'long' | 'short'
+  lots: number
+  locked: number
+  free: number
+  notional: string
+  average: string
+  margin: string
+}
 type Row = {
+  positions?: Position[]
+  positionWarning?: string
   currency: string
   master: string
   at: string
@@ -146,6 +162,55 @@ function amount(value?: string) {
           <dd>{{ amount(r[key]) }}</dd>
         </div>
       </dl>
+      <strong>当日持仓 · {{ r.currency }}</strong>
+      <p v-if="r.positionWarning" role="alert" class="warn">{{ r.positionWarning }}</p>
+      <p v-else-if="!r.positions">当前持仓不可用</p>
+      <p v-else-if="!r.positions.length">当前无未平今仓</p>
+      <template v-else>
+        <div class="grid-scroll positions">
+          <table :aria-label="'当日持仓 ' + r.currency">
+            <thead>
+              <tr>
+                <th>合约</th>
+                <th>原柜台 / 版本</th>
+                <th>用途</th>
+                <th>方向</th>
+                <th>持仓</th>
+                <th>平仓锁定</th>
+                <th>未锁定</th>
+                <th>乘数</th>
+                <th>开仓均价</th>
+                <th>开仓名义金额</th>
+                <th>持仓保证金</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="p in r.positions"
+                :key="
+                  [p.contract, p.counter, p.counterVersion, p.purpose, p.side, p.multiplier].join(':')
+                "
+              >
+                <td>{{ p.contract }}</td>
+                <td>{{ p.counter }} / {{ p.counterVersion }}</td>
+                <td>{{ p.purpose === 'hedge' ? '套保' : '投机' }}</td>
+                <td>{{ p.side === 'long' ? '多' : '空' }}</td>
+                <td>{{ p.lots }}</td>
+                <td>{{ p.locked }}</td>
+                <td>{{ p.free }}</td>
+                <td>{{ p.multiplier }}</td>
+                <td>{{ amount(p.average) }}</td>
+                <td>{{ amount(p.notional) }}</td>
+                <td>{{ amount(p.margin) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted">
+          数量单位为手。待撤仍锁定，未锁定量还须核验当前路由和权限。均价按剩余成交手数加权，最多显示 8
+          位小数。
+        </p>
+      </template>
     </section>
     <p>管理端资金按查询时读取。刷新只查看最近回执，不会同步划拨。缺少核对依据时显示“—”。</p>
     <section>
@@ -373,6 +438,14 @@ th {
 td:nth-child(-n + 5),
 th:nth-child(-n + 5) {
   text-align: left;
+}
+.positions {
+  max-height: 24vh;
+  margin: 8px 0;
+}
+.positions td:nth-child(5),
+.positions th:nth-child(5) {
+  text-align: right;
 }
 .warn {
   color: var(--el-color-warning-dark-2);

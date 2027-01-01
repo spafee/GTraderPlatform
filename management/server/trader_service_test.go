@@ -240,7 +240,29 @@ func TestTraderSplitProcess(t *testing.T) {
 	send("no-open", order, "只平仓")
 	reduction := order
 	reduction.Direction, reduction.Offset, reduction.Lots, reduction.Price = "sell", "closeToday", 2, "4010"
+	inventory := func(n, locked int, margin string) {
+		t.Helper()
+		got := client.call("GET", query, "", 200)
+		var result struct {
+			Rows []struct{ Positions []positionPicture }
+		}
+		if json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Rows) != 1 || result.Rows[0].Positions == nil {
+			t.Fatalf("missing inventory: %.450s", got.Body.String())
+		}
+		rows := result.Rows[0].Positions
+		if n == 0 {
+			if len(rows) != 0 {
+				t.Fatal(rows)
+			}
+			return
+		}
+		if len(rows) != 1 || rows[0].Contract != order.Contract || rows[0].Side != "long" || rows[0].Lots != n || rows[0].Locked != locked || rows[0].Free != n-locked || rows[0].Margin != margin || rows[0].Average != "4000" {
+			t.Fatal(rows)
+		}
+	}
+	inventory(2, 0, "240000.00")
 	send("reduce", reduction, `"working":2`)
+	inventory(2, 2, "240000.00")
 	send("blocked", reduction, "可平今仓不足")
 	report := func(op string, n int, want string) {
 		t.Helper()
@@ -250,11 +272,15 @@ func TestTraderSplitProcess(t *testing.T) {
 		}
 	}
 	report("cancel", 0, `"state":"pending"`)
+	inventory(2, 2, "240000.00")
 	report("fill", 1, `"released":"120000.00"`)
 	report("fill", 1, `"replay":true`)
+	inventory(1, 1, "120000.00")
 	report("confirm", 1, `"remaining":"882279.40"`)
+	inventory(1, 0, "120000.00")
 	reduction.Lots, reduction.Filled, reduction.Price = 1, 1, "3990"
 	send("last", reduction, `"realized":"-3000.00"`)
+	inventory(0, 0, "")
 	got := client.call("GET", query, "", 200).Body.String()
 	for _, match := range []string{`"realized":"0.00"`, `"margin":"0.00"`, `"fee":"960.00"`, `"remaining":"999040.00"`, `"family":"1499040.00"`} {
 		if !strings.Contains(got, match) {

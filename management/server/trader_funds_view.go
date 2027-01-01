@@ -17,6 +17,8 @@ type bookUsage struct {
 	pending                     int
 }
 type fundPicture struct {
+	inventory        dayInventory
+	facts            []positionFact
 	currency, master string
 	digits           int
 	bases            bookBases
@@ -32,16 +34,18 @@ type fundPicture struct {
 // hold up cancellation while fetching the independent management snapshot.
 func (d *traderDesk) publishFunds() {
 	pictures := make([]fundPicture, 0, len(d.books))
-	byBook := map[*traderBook]map[string]bookUsage{}
+	indices := map[*traderBook]int{}
 	now := time.Now().UTC()
 	for k, b := range d.books {
 		usage := map[string]bookUsage{}
-		byBook[b] = usage
-		pictures = append(pictures, fundPicture{currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
+		indices[b] = len(pictures)
+		pictures = append(pictures, fundPicture{inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
 	}
 	for _, o := range d.orders {
 		r := &o.decision
-		u := byBook[o.book][r.Account]
+		pic := &pictures[indices[o.book]]
+		pic.facts = append(pic.facts, positionFact{key: o.order.inventoryKey(*r), token: r.Token, executed: r.Executed, working: r.Working, closing: o.order.closing()})
+		u := pic.usage[r.Account]
 		add := func(dst *int64, delta int64) {
 			var ok bool
 			*dst, ok = checkedCash(*dst, delta)
@@ -56,7 +60,7 @@ func (d *traderDesk) publishFunds() {
 		if o.pending {
 			u.pending++
 		}
-		byBook[o.book][r.Account] = u
+		pic.usage[r.Account] = u
 	}
 	slices.SortFunc(pictures, func(a, b fundPicture) int { return strings.Compare(a.currency, b.currency) })
 	d.published.Store(&deskPicture{pictures, d.latest, now})
@@ -86,6 +90,11 @@ func (p fundPicture) row(id string) gin.H {
 	if u.invalid || u.margin < 0 || !valid || expected != left {
 		r["warning"] = "回执金额不一致，需核查"
 		return r
+	}
+	if positions, verified := p.positions(id, u.margin); verified {
+		r["positions"] = positions
+	} else {
+		r["positionWarning"] = "今仓数量、占用或保证金与委托回执不一致"
 	}
 	r["realized"] = money(u.realized)
 	if left < 0 || p.family < 0 {
