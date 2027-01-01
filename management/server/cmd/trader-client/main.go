@@ -112,8 +112,12 @@ func run() error {
 	control := flag.String("orders", "", "查询 query、发起撤单 cancel、累计成交 fill、模拟撤余确认 confirm")
 	row := flag.Int("row", 0, "原请求行号，从 1 开始")
 	filled := flag.Int("filled", -1, "原委托累计成交手数，撤余前未成交填 0")
+	strategy := flag.String("strategy", "", "仅查询本人的指定策略编号")
 	offset := flag.Int("offset", 0, "查询时跳过的本人委托笔数")
 	flag.Parse()
+	if *strategy != "" && *control != "query" {
+		return errors.New("-strategy 仅用于 -orders query")
+	}
 	if *control != "" {
 		if *simulate || *enroll || *book == "" || !slices.Contains([]string{"query", "cancel", "confirm", "fill"}, *control) ||
 			*control != "query" && (*request == "" || *row < 1 || *offset != 0) ||
@@ -238,6 +242,9 @@ func run() error {
 			b, err = post("simulate", batch, s.Token)
 		} else {
 			q := map[string]any{"action": *control, "request": *request, "row": *row, "offset": *offset}
+			if *strategy != "" {
+				q["strategy"] = *strategy
+			}
 			if *control == "confirm" || *control == "fill" {
 				q["filled"] = *filled
 			}

@@ -12,15 +12,19 @@ import (
 )
 
 type mandatePolicy struct {
+	ChildScope string `json:"childScope,omitempty"`
+	quantityLimits
 	// Absent only on legacy payloads, whose manual permission was implicit.
-	Manual    *bool    `json:"manual,omitempty"`
-	Markets   []string `json:"markets"`
-	Products  []string `json:"products"`
-	Contracts []string `json:"contracts"`
-	Rights    []string `json:"rights"`
+	Manual           *bool    `json:"manual,omitempty"`
+	RestrictCounters bool     `json:"restrictCounters,omitempty"`
+	Counters         []string `json:"counters,omitempty"`
+	Markets          []string `json:"markets"`
+	Products         []string `json:"products"`
+	Contracts        []string `json:"contracts"`
+	Rights           []string `json:"rights"`
 }
 
-const mandateRights = "buy sell open close closeToday market limit condition speculation hedge arbitrage day night auction strategy algorithm deposit withdraw overnight"
+const mandateRights = "buy sell open close closeToday todayFirst market limit condition speculation hedge arbitrage day night auction strategy algorithm deposit withdraw overnight"
 
 type mandateError string
 
@@ -37,6 +41,27 @@ func mandateHas(codes []string, key string) bool {
 // Empty commodity lists mean no trading. Only an explicit wildcard expands
 // permission to other instruments under the selected parents.
 func (p mandatePolicy) validate(ctx context.Context, tx pgx.Tx) error {
+	if p.ChildScope != "" && p.ChildScope != "restrict" && p.ChildScope != "independent" {
+		return mandateError("子账户交易范围设置无效")
+	}
+	if _, err := p.numbers(); err != nil {
+		return err
+	}
+	if p.RestrictCounters || len(p.Counters) > 0 {
+		if !p.RestrictCounters || len(p.Counters) == 0 || len(p.Counters) > 100 || !uniqueValid(p.Counters, bindingCode.MatchString) {
+			return mandateError("限制柜台时请指定 1 至 100 个不重复的柜台账户编号")
+		}
+		var count int
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM manager_counter_accounts WHERE enabled AND code=ANY($1)", p.Counters).Scan(&count); err != nil {
+			return err
+		}
+		if count != len(p.Counters) {
+			return mandateError("柜台账户不存在或未启用")
+		}
+	}
+	if p.grants("todayFirst") && (!p.grants("close") || !p.grants("closeToday")) {
+		return mandateError("普通平仓优先平今须同时授予平仓和平今权限")
+	}
 	allowed := strings.Fields(mandateRights)
 	if p.Markets == nil || p.Products == nil || p.Contracts == nil || p.Rights == nil || !uniqueValid(p.Rights, func(r string) bool { return slices.Contains(allowed, r) }) {
 		return mandateError("交易权限不完整、重复或未定义")
@@ -127,6 +152,9 @@ func mandateStatus(status, action, offset string) string {
 // Resolve all inputs within the caller's transaction. No external order is
 // created. Missing or stale sources always yield a denial.
 func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, grant *mandateEntry) (string, error) {
+	return q.evaluateWithMaster(ctx, tx, status, grant, nil)
+}
+func (q mandateProbe) evaluateWithMaster(ctx context.Context, tx pgx.Tx, status string, grant *mandateEntry, decision *familyDecision) (string, error) {
 	if msg := mandateStatus(status, q.Action, q.Offset); msg != "" {
 		return msg, nil
 	}
@@ -161,8 +189,18 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 	if route.Managed && route.Denial != "" {
 		return route.Denial, nil
 	}
+	if (p.RestrictCounters || len(p.Counters) > 0) && (!route.Managed || !slices.Contains(p.Counters, route.Counter)) {
+		return "当前市场路由的柜台账户未授权", nil
+	}
 	if !slices.Contains(p.Markets, market) || !mandateHas(p.Products, product) || !mandateHas(p.Contracts, q.Contract) {
 		return "市场、品种或合约未授权", nil
+	}
+	proof, reason, err := q.masterScope(ctx, tx, route.Master, market, product)
+	if decision != nil {
+		decision.MasterScope = proof
+	}
+	if err != nil || reason != "" {
+		return reason, err
 	}
 	if expired || (stage != "listed" && stage != "resumed") {
 		return "合约尚无有效上市记录、已到期或不可交易", nil
@@ -179,6 +217,9 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 		return "未匹配指定交易日的有效交易时段", nil
 	}
 	checks := [][2]string{{clock.Phase, "交易时段"}, {q.Direction, "买卖方向"}, {q.Offset, "开平方向"}, {q.OrderType, "委托类型"}, {q.Purpose, "交易用途"}}
+	if q.OrderType == "condition" {
+		checks = append(checks, [2]string{"limit", "条件单触发后的限价委托"})
+	}
 	if q.Mode == "manual" && p.Manual != nil && !*p.Manual {
 		return "手工交易未授权", nil
 	}
@@ -186,6 +227,9 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 		checks = append(checks, [2]string{q.Mode, "策略或程序化交易"})
 	}
 	if q.Overnight {
+		if q.Offset != "open" {
+			return "隔夜预留仅适用于开仓", nil
+		}
 		checks = append(checks, [2]string{"overnight", "隔夜持仓"})
 	}
 	for _, pair := range checks {

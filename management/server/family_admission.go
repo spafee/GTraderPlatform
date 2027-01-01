@@ -12,36 +12,49 @@ import (
 
 type familyOrder struct {
 	mandateProbe
-	Batch  int    `json:"batch,omitempty"`
-	Trader string `json:"trader"`
-	Price  string `json:"price"`
-	Lots   int    `json:"lots"`
-	Filled int    `json:"filled"`
-	Cancel bool   `json:"cancel"`
+	MarketTop *marketTop `json:"marketTop,omitempty"`
+	Top       *simTop    `json:"top,omitempty"`
+	Batch     int        `json:"batch,omitempty"`
+	Trader    string     `json:"trader"`
+	Strategy  string     `json:"strategy,omitempty"`
+	Price     string     `json:"price"`
+	Lots      int        `json:"lots"`
+	Filled    int        `json:"filled"`
+	Cancel    bool       `json:"cancel"`
 }
 
 type familyDecision struct {
-	Batch           int        `json:"batch"`
-	Executed        int        `json:"executed"`
-	Cancelled       int        `json:"cancelled"`
-	Working         int        `json:"working"`
-	Position        int64      `json:"position"`
-	Account         string     `json:"account"`
-	Reason          string     `json:"reason"`
-	Master          string     `json:"master"`
-	Counter         string     `json:"counter"`
-	Vendor          string     `json:"vendor"`
-	CounterVersion  int64      `json:"counterVersion"`
-	Grant           string     `json:"grant"`
-	Receipt         string     `json:"receipt"`
-	Revision        int64      `json:"revision"`
-	FundVersion     int64      `json:"fundVersion"`
-	Quote           rateResult `json:"quote"`
-	Token           string     `json:"token"`
-	Remaining       string     `json:"remaining"`
-	FamilyRemaining string     `json:"familyRemaining"`
-	FilledMargin    string     `json:"filledMargin"`
-	FilledFee       string     `json:"filledFee"`
+	MasterScope        *masterScopeReceipt `json:"masterScope,omitempty"`
+	IOCPrice           string              `json:"iocPrice,omitempty"`
+	observed           bool
+	ownerStatus        int64
+	Caps               *quantityLimits `json:"caps,omitempty"`
+	Before             *quantityUsage  `json:"before,omitempty"`
+	Released           string          `json:"released,omitempty"`
+	Realized           string          `json:"realized,omitempty"`
+	released, realized int64
+	Batch              int        `json:"batch"`
+	Strategy           string     `json:"strategy,omitempty"`
+	Executed           int        `json:"executed"`
+	Cancelled          int        `json:"cancelled"`
+	Working            int        `json:"working"`
+	Position           int64      `json:"position"`
+	Account            string     `json:"account"`
+	Reason             string     `json:"reason"`
+	Master             string     `json:"master"`
+	Counter            string     `json:"counter"`
+	Vendor             string     `json:"vendor"`
+	CounterVersion     int64      `json:"counterVersion"`
+	Grant              string     `json:"grant"`
+	Receipt            string     `json:"receipt"`
+	Revision           int64      `json:"revision"`
+	FundVersion        int64      `json:"fundVersion"`
+	Quote              rateResult `json:"quote"`
+	Token              string     `json:"token"`
+	Remaining          string     `json:"remaining"`
+	FamilyRemaining    string     `json:"familyRemaining"`
+	FilledMargin       string     `json:"filledMargin"`
+	FilledFee          string     `json:"filledFee"`
 
 	snapshot                                                      rateSnapshot
 	ticks, available, total, margin, fee, filledMargin, filledFee int64
@@ -60,6 +73,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		fail(c, 400, "一次联验合计限 1 至 64 笔")
 		return
 	}
+	points := marketHistory{}
 	last := 0
 	for i := range req.Orders {
 		q := &req.Orders[i]
@@ -71,7 +85,16 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 			return
 		}
 		last = q.Batch
+		if !q.resolveMarketOrder() || !points.advance(*q) {
+			fail(c, 400, "市价单须提供一秒内有效且序号递增的模拟盘口，不得指定限价、成交或撤余")
+			return
+		}
+		if q.Top != nil && (desk == nil || len(req.Orders) != 1 || !q.validTop()) {
+			fail(c, 400, "盘口联验仅支持交易员单笔策略开仓，须核对连续行情、时间及买卖盘，不得预填成交或撤单")
+			return
+		}
 		if !q.validate() || q.Action != "order" || !bindingCode.MatchString(q.Trader) ||
+			q.Strategy != "" && (q.Mode != "strategy" || !bindingCode.MatchString(q.Strategy)) ||
 			!opsDecimal.MatchString(q.Price) || rateNumber(q.Price).Sign() <= 0 || q.Lots < 1 || q.Lots > 999999999 ||
 			q.Filled < 0 || q.Filled > q.Lots || q.Cancel && q.Filled == q.Lots ||
 			q.At != req.Orders[0].At || q.Day != req.Orders[0].Day {
@@ -98,7 +121,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		p := actor(c)
 		if desk != nil {
 			var e error
-			p, e = traderScope(ctx, tx, c.GetHeader("Authorization"))
+			p, e = desk.traderScope(ctx, tx, c.GetHeader("Authorization"))
 			if e != nil {
 				return e
 			}
@@ -117,7 +140,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		var master, currency string
 		for i, q := range req.Orders {
 			r := &rows[i]
-			r.Account, r.Batch = q.Account, q.Batch
+			r.Account, r.Batch, r.Strategy = q.Account, q.Batch, q.Strategy
 			reason, err := q.compile(ctx, tx, p, r)
 			if err != nil {
 				var problem rateIssue
@@ -167,7 +190,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 }
 
 func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *familyDecision) (string, error) {
-	status, rev, err := mandateAccount(ctx, tx, p, q.Account, false)
+	status, versions, err := tradingVersions(ctx, tx, p, q.Account)
 	if err != nil {
 		return "", err
 	}
@@ -183,15 +206,27 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	if err != nil {
 		return "", err
 	}
-	if msg, e := q.evaluate(ctx, tx, status, g); msg != "" || e != nil {
+	if msg, e := q.evaluateWithMaster(ctx, tx, status, g, r); msg != "" || e != nil {
 		return msg, e
 	}
-	if g == nil || g.Receipt == "" || g.Revision != rev {
+	if !versions.accepts(g) {
 		return "缺少授权回执或账户版本已变更，请重新核对授权", nil
 	}
-	r.Revision, r.Grant, r.Receipt = rev, g.ID, g.Receipt
-	if q.OrderType != "limit" || q.Offset != "open" || q.Purpose == "arbitrage" || q.Overnight {
-		return "联验仅支持日内单腿投机或套保限价开仓", nil
+	r.Revision, r.Grant, r.Receipt = versions.current, g.ID, g.Receipt
+	if g.Policy.quantityLimits != (quantityLimits{}) {
+		if _, e := g.Policy.numbers(); e != nil {
+			return "", e
+		}
+		r.Caps = &g.Policy.quantityLimits
+	}
+	if q.OrderType != "limit" && q.OrderType != "market" && (q.OrderType != "condition" || !q.validTop()) {
+		return "条件限价单须提供策略盘口", nil
+	}
+	if q.Offset == "close" && !g.Policy.grants("closeToday") {
+		return "仅有今仓，须同时授予平今权限", nil
+	}
+	if q.Offset == "close" && !g.Policy.grants("todayFirst") {
+		return "普通平仓未核准优先平今，请指定平今", nil
 	}
 	s, err := loadRateSnapshot(ctx, tx, q.Account, q.Contract, q.Day)
 	if err != nil {
@@ -205,21 +240,32 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return route.Denial, nil
 	}
 	r.Master, r.Counter = route.Master, route.Counter
+	var bid, ask *string
+	if q.MarketTop != nil {
+		bid, ask = &q.MarketTop.Bid, &q.MarketTop.Ask
+	}
 	var tick string
 	var valid bool
 	err = tx.QueryRow(ctx, `SELECT a.vendor,a.version,c.tick::text,
    NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)
    AND l.contract IS NOT NULL AND $5 BETWEEN l.minlots AND l.maxlots AND $3::text::numeric>=l.lowerlimit
    AND $3::text::numeric<=l.upperlimit
+   AND ($6::text IS NULL OR ($6::text::numeric>=l.lowerlimit AND $7::text::numeric<=l.upperlimit))
    FROM manager_counter_accounts a CROSS JOIN manager_ops_contract c
    LEFT JOIN manager_ops_rule l ON l.contract=c.code AND l.day=$4::date
-   WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots).Scan(&r.Vendor, &r.CounterVersion, &tick, &valid)
+   WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots, bid, ask).Scan(&r.Vendor, &r.CounterVersion, &tick, &valid)
 	if err != nil {
 		return "", err
 	}
 	step := rateNumber(tick)
 	if !valid || step.Sign() <= 0 {
 		return "请核对期货合约、当日交易规则、价格和手数范围", nil
+	}
+	if q.MarketTop != nil {
+		if !q.MarketTop.aligned(step) {
+			return "盘口不符合最小变动价位或超出范围", nil
+		}
+		r.IOCPrice = q.Price
 	}
 	ticks := new(big.Rat).Quo(rateNumber(q.Price), step)
 	if !ticks.IsInt() || !ticks.Num().IsInt64() {
@@ -228,20 +274,23 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	r.ticks = ticks.Num().Int64()
 	r.snapshot = s
 	in := q.rateTrial(q.Lots)
-	r.Quote, err = s.quote(in)
+	r.Quote, err = q.orderQuote(s, in)
 	if err != nil {
 		return "", err
 	}
-	if reason := r.amounts(r.Quote, false); reason != "" {
+	if q.unitValue(*r) == 0 {
+		return "每手合约价值超出币种精度或金额范围", nil
+	}
+	if reason := r.amounts(r.Quote, false, q.closing()); reason != "" {
 		return reason, nil
 	}
 	if q.Filled > 0 {
 		in.Lots = q.Filled
-		filled, e := s.quote(in)
+		filled, e := q.orderQuote(s, in)
 		if e != nil {
 			return "", e
 		}
-		if reason := r.amounts(filled, true); reason != "" {
+		if reason := r.amounts(filled, true, q.closing()); reason != "" {
 			return reason, nil
 		}
 		r.FilledMargin, r.FilledFee = filled.Margin.Amount, filled.Fee.Amount
@@ -249,7 +298,7 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	return r.budget(ctx, tx, q.Day)
 }
 
-func (r *familyDecision) amounts(v rateResult, fill bool) string {
+func (r *familyDecision) amounts(v rateResult, fill, closing bool) string {
 	if v.Margin.Missing != "" {
 		return v.Margin.Missing
 	}
@@ -258,7 +307,7 @@ func (r *familyDecision) amounts(v rateResult, fill bool) string {
 	}
 	m, e := minorValue(v.Margin.Amount, v.Digits)
 	f, h := minorValue(v.Fee.Amount, v.Digits)
-	if e != nil || h != nil || m <= 0 || f < 0 || m > 1<<63-1-f {
+	if e != nil || h != nil || m < 0 || (m == 0) != closing || f < 0 || m > 1<<63-1-f {
 		return "无法确定正保证金及有效手续费"
 	}
 	if fill {
@@ -300,11 +349,32 @@ func (r *familyDecision) budget(ctx context.Context, tx pgx.Tx, day string) (str
 
 func (q familyOrder) rateTrial(lots int) rateTrial {
 	in := trialRateInput(q.Account, q.Contract, q.Day, q.Price, "多", lots)
-	if q.Direction == "sell" {
+	if q.closing() {
+		in.Action = "closeToday"
+	}
+	if (q.Direction == "sell") != q.closing() {
 		in.Side = "short"
 	}
-	if q.Purpose == "hedge" {
-		in.Hedge = "hedge"
+	if q.Overnight {
+		in.Holding = "night"
+	}
+	if q.Purpose != "speculation" {
+		in.Hedge = q.Purpose
 	}
 	return in
+}
+
+// A close reserves the current close-today fee, not a second position margin.
+func (q familyOrder) orderQuote(s rateSnapshot, in rateTrial) (rateResult, error) {
+	if !q.closing() {
+		return s.quote(in)
+	}
+	out := rateResult{rateContract: s.rateContract, Digits: s.Digits, Rounding: s.Rounding}
+	if err := s.check(in); err != nil {
+		return out, err
+	}
+	out.Margin.Amount = minorDisplay(0, s.Digits)
+	var err error
+	out.Fee, _, err = quoteRate(s.Rules, in, "fee", rateNotional(in.Price, in.Lots, s.Multiplier), s.Digits, s.Rounding)
+	return out, err
 }

@@ -26,6 +26,10 @@ test('independent review of exchange floor and account margin trial', async ({
   await page.goto('/#/rates')
   await page.getByRole('button', { name: '新增申请' }).click()
   const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('层级').selectOption('counter')
+  await expect(dialog.getByLabel('作用对象')).toHaveAttribute('placeholder', '柜台账户编号')
+  await dialog.getByLabel('层级').selectOption('master')
+  await expect(dialog.getByLabel('作用对象')).toHaveAttribute('placeholder', '主账户编号')
   await dialog.getByLabel('层级').selectOption('exchange')
   await dialog.getByLabel('作用对象').fill('CFFEX')
   await dialog.getByLabel('生效日期').fill('2026-12-25')
@@ -41,6 +45,23 @@ test('independent review of exchange floor and account margin trial', async ({
   await expect(row).toContainText('待复核')
   await row.getByRole('button', { name: '详情' }).click()
   await expect(dialog).toContainText('其他有复核权限')
+  await dialog.getByRole('button', { name: '试算本次调整' }).click()
+  const compare = page.getByRole('dialog', { name: /费率调整试算/ })
+  await compare.getByLabel('账户编号').fill('8001001')
+  await compare.getByLabel('合约代码').fill('IF2701')
+  await compare.getByLabel('成交价格').fill('100')
+  await compare.getByLabel('交易日').fill('2026-12-25')
+  await compare.getByRole('button', { name: '开始试算' }).click()
+  const impact = compare.getByRole('table', { name: '本次费率调整影响' })
+  await expect(impact.getByRole('row').nth(1).getByRole('cell')).toHaveText([
+    '不可用',
+    '3600.00',
+    '不可用',
+  ])
+  await compare.getByLabel('成交价格').fill('101')
+  await expect(impact).toHaveCount(0)
+  await compare.getByRole('button', { name: '关闭', exact: true }).click()
+  await expect(compare).toHaveCount(0)
   await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   const reviewer = await browser.newPage({ baseURL })
   try {

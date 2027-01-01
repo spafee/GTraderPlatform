@@ -26,6 +26,10 @@ func workerFixture(t *testing.T) (*pgxpool.Pool, string, string) {
 		t.Skip("provide a built MANAGER_TEST_BINARY")
 	}
 	db := testDB(t)
+	return db, binary, fixtureDSN(t, db)
+}
+func fixtureDSN(t *testing.T, db *pgxpool.Pool) string {
+	t.Helper()
 	schema := db.Config().ConnConfig.RuntimeParams["search_path"]
 	if !regexp.MustCompile(`^[a-z0-9_]+$`).MatchString(schema) || schema == "public" {
 		t.Fatal("expected a private schema")
@@ -43,15 +47,28 @@ func workerFixture(t *testing.T) (*pgxpool.Pool, string, string) {
 	} else {
 		dsn += " search_path=" + schema
 	}
-	return db, binary, dsn
+	return dsn
 }
+
+// Keep the same PostgreSQL authentication as the private fixture when
+// credentials aren't embedded in the DSN. Never inherit operator settings.
+func fixtureProcessEnv(dsn string, settings ...string) []string {
+	env := []string{"DATABASE_URL=" + dsn, "MANAGER_DATA_PROFILE=demo", "TZ=UTC"}
+	for _, key := range []string{"PGPASSWORD", "PGPASSFILE"} {
+		if v, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+v)
+		}
+	}
+	return append(env, settings...)
+}
+
 func TestProcessWorker(t *testing.T) {
 	db, binary, dsn := workerFixture(t)
 	ctx, stop := context.WithTimeout(t.Context(), 40*time.Second)
 	defer stop()
 	create := func(mode string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binary)
-		cmd.Env = []string{"DATABASE_URL=" + dsn, "MANAGER_DATA_PROFILE=demo", "MANAGER_MODE=" + mode, "TZ=UTC"}
+		cmd.Env = fixtureProcessEnv(dsn, "MANAGER_MODE="+mode)
 		cmd.Stderr = os.Stderr
 		return cmd
 	}
@@ -107,7 +124,7 @@ func TestProcessStandbyHandoff(t *testing.T) {
 	defer stop()
 	start := func(name string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binary)
-		cmd.Env = []string{"DATABASE_URL=" + dsn, "MANAGER_DATA_PROFILE=demo", "MANAGER_MODE=worker", "PGAPPNAME=" + name, "TZ=UTC"}
+		cmd.Env = fixtureProcessEnv(dsn, "MANAGER_MODE=worker", "PGAPPNAME="+name)
 		cmd.Stderr = os.Stderr
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)

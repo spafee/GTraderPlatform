@@ -117,8 +117,11 @@ func postFundEvent(ctx context.Context, tx pgx.Tx, user string, q fundRequest, p
 	}
 	for id := range changed {
 		tag, err := tx.Exec(ctx, `UPDATE manager_accounts a SET equity=b.equity,fee=b.fee,held=b.held,
-            frozen_margin=b.frozen_margin,frozen_fee=b.frozen_fee,version=a.version+1
-            FROM manager_fund_balances b WHERE a.id=$1 AND b.account_id=a.id AND b.currency='CNY' AND b.day=$2`, id, q.Day)
+            frozen_margin=b.frozen_margin,frozen_fee=b.frozen_fee,version=a.version+1,
+            allocation_versions=CASE WHEN $3 THEN int8range(
+              CASE WHEN a.allocation_versions @> a.version THEN lower(a.allocation_versions) ELSE a.version END,
+              a.version+1,'[]') ELSE 'empty'::int8range END
+            FROM manager_fund_balances b WHERE a.id=$1 AND b.account_id=a.id AND b.currency='CNY' AND b.day=$2`, id, q.Day, q.Kind == "allocation" && plan.Allocation)
 		if err != nil {
 			return err
 		}

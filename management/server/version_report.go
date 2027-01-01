@@ -48,6 +48,8 @@ type historyLine struct {
 	Delta   *dailyStatement `json:"delta,omitempty"`
 }
 type ledgerHistory struct {
+	original marketwire.Receipt
+	verified dailyCard     // Internal only. The API and snapshot retain their existing shape.
 	Stream   string        `json:"stream"`
 	Market   string        `json:"market"`
 	Account  string        `json:"account"`
@@ -157,6 +159,7 @@ func verifiedHistory(ctx context.Context, q interface {
 			line.Delta = &d
 		}
 		r.Items = append(r.Items, line)
+		r.verified, r.original = card, orig
 	}
 	if err = rows.Err(); err != nil {
 		return err

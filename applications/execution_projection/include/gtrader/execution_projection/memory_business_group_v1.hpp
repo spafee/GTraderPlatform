@@ -209,6 +209,23 @@ public:
   [[nodiscard]] std::vector<FencedCounterV1::Channel> reauthorize(
       const Replay&,const Authorization&);
 private:
+  // Same causal transition for the continuous quote path and offline
+  // direct instructions. Never expose the private book or its send rights.
+  static bool seal_book(trading_sim::PreallocatedRiskOmsV1& oms) {
+    if (!oms.seal()) return false;
+    oms.route_claim_state_.store(trading_sim::PreallocatedRiskOmsV1::kRouteFrozen);
+    oms.causal_transition_frozen_=true;
+    return true;
+  }
+  static trading_sim::RiskOmsStatusV1 reserve_order(trading_sim::PreallocatedRiskOmsV1& oms,
+      const trading_sim::RiskOmsCommandV1& command,std::uint64_t& token) {
+    using Status=trading_sim::RiskOmsStatusV1;
+    const auto prepared=oms.prepare_causal(command);
+    if (prepared.status()!=Status::Ready) return prepared.status();
+    if (!prepared.prospective_token()) return Status::Invalid;
+    token=*prepared.prospective_token();
+    return oms.apply(prepared).status;
+  }
   // Only the daily controller can attest an exact working set.
   std::vector<FencedCounterV1::Channel> activate_reconciled(
       const Replay&,const Authorization&,bool working);

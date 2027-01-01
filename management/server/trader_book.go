@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +33,10 @@ type traderDesk struct {
 	receipts  map[[2]string]*bookReceipt
 	orders    []*bookOrder
 	recorded  int
-	published atomic.Pointer[[]fundPicture]
+	published atomic.Pointer[deskPicture]
+	latest    *orderChange
+	journal   *deskJournal
+	sealed    bool
 }
 
 type bookReceipt struct {
@@ -48,14 +53,22 @@ type bookTicket struct {
 }
 
 type traderBook struct {
+	closings       map[string]deskClosing
+	marks          map[string]deskAdjustment
+	market         marketHistory
+	signals        []signalRecord
 	opening        bookBases
 	digits         int
 	scopes         map[[2]string]bool
 	master         string
 	ids            map[string]int
 	used, partials int
+	ownerVersion   uint64
+	lastImage      string
+	retainProof    bool
 	check          *familyCheck
 	process        *os.Process
+	exitErr        error
 	writer         io.WriteCloser
 	reader         *bufio.Reader
 	output         *os.File
@@ -91,6 +104,14 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 	if err != nil {
 		return err
 	}
+	if err = d.plan(t, master, currency, digits, members, orders, rows); err != nil {
+		return err
+	}
+	t.updates, err = t.book.allocations(ctx, tx, currency, members)
+	return err
+}
+
+func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, members bookBases, orders []familyOrder, rows []familyDecision) error {
 	for id := range members {
 		if prior := d.assigned[[2]string{id, currency}]; prior != "" && prior != master {
 			return bookConflict("交易账户归属已变化，须核对原账簿")
@@ -98,11 +119,14 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 	}
 	key := [2]string{master, currency}
 	b := d.books[key]
+	if b != nil && b.stopped() {
+		return bookConflict("模拟核心已停止，保留原占用，须交接核对")
+	}
 	if b == nil {
 		if len(d.books) >= 8 {
 			return bookConflict("模拟账簿数量已达上限")
 		}
-		b = &traderBook{master: master, opening: members, digits: digits, ids: make(map[string]int), scopes: make(map[[2]string]bool), check: newFamilyCheck()}
+		b = &traderBook{retainProof: d.journal != nil, master: master, opening: members, digits: digits, ids: make(map[string]int), scopes: make(map[[2]string]bool), check: newFamilyCheck()}
 	}
 	at, _ := time.Parse(time.RFC3339, orders[0].At)
 	if at.Before(b.latest) {
@@ -111,9 +135,9 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 	if digits != b.digits {
 		return bookConflict("币种精度变化")
 	}
-	t.updates, err = b.allocations(ctx, tx, currency, members)
-	if err != nil {
-		return err
+	points := maps.Clone(b.market)
+	if points == nil {
+		points = marketHistory{}
 	}
 	scopes := map[[2]string]bool{}
 	n := 0
@@ -125,9 +149,46 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 			return bookConflict("币种精度变化")
 		}
 		n++
+		if !points.advance(orders[i]) {
+			return bookConflict("该合约的模拟市价盘口已使用或时间倒退")
+		}
 		k := [2]string{r.Account, orders[i].Contract}
+		for _, prior := range d.books {
+			if prior != b && prior.scopes[k] {
+				return bookConflict("合约已在其他模拟账簿核算，请核对原有持仓与数量占用")
+			}
+		}
+		if q := orders[i]; q.Strategy != "" && q.Top == nil {
+			for _, other := range d.books {
+				for _, previous := range other.signals {
+					if previous.conditional && previous.trader == q.Trader && previous.strategy == q.Strategy {
+						return bookConflict("条件单策略编号不可改为直接委托")
+					}
+				}
+			}
+		}
 		if !b.scopes[k] {
 			scopes[k] = true
+		}
+	}
+	for i, q := range orders {
+		if q.Top != nil {
+			if len(orders) != 1 || n != 1 {
+				return errFamilyReceipt
+			}
+			for _, other := range d.books {
+				if other == b {
+					continue
+				}
+				for _, previous := range other.signals {
+					if previous.trader == q.Trader && previous.strategy == q.Strategy && (previous.conditional || q.OrderType == "condition") {
+						return bookConflict("条件单策略编号已绑定其他账簿")
+					}
+				}
+			}
+			if _, err := b.nextSignal(q, rows[i]); err != nil {
+				return err
+			}
 		}
 	}
 	if b.used+n > 256 || len(b.scopes)+len(scopes) > 32 {
@@ -143,6 +204,7 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 		for k := range scopes {
 			b.scopes[k] = true
 		}
+		b.market = points
 		b.latest = at
 		b.used += n
 	}
@@ -154,7 +216,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v1")
+	cmd := exec.Command(bin, "--family-book-v11")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -178,10 +240,20 @@ func (b *traderBook) start() error {
 	b.reader = bufio.NewReader(out)
 	b.output = out
 	b.done = make(chan struct{})
-	go func() { _ = cmd.Wait(); close(b.done) }()
+	go func() { b.exitErr = cmd.Wait(); close(b.done) }()
 	return nil
 }
+func (b *traderBook) stopped() bool {
+	select {
+	case <-b.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *traderBook) freeze() {
+	b.lastImage = ""
 	b.frozen = true
 	if b.process != nil {
 		_ = b.process.Kill()
@@ -202,19 +274,57 @@ func (b *traderBook) apply(orders []familyOrder, rows []familyDecision) error {
 		}
 	}
 	input, n := familyInput(b.ids, orders, rows)
+	if orders[0].Top != nil {
+		return b.applySignal(orders[0], &rows[0], input)
+	}
 	out, err := b.exchange(input, n)
 	if err != nil {
 		return err
 	}
-	return b.check.verify(orders, rows, out)
+	if err := b.check.verify(orders, rows, &out.Buffer); err != nil {
+		return err
+	}
+	return b.verifyCut(out.cut)
 }
-func (b *traderBook) exchange(input string, n int) (*bytes.Buffer, error) {
+
+type ownerResponse struct {
+	bytes.Buffer
+	cut string
+}
+
+func (b *traderBook) expectedCut(version uint64) string {
+	var gross, day int64
+	for _, u := range b.check.usage {
+		gross += u.Gross
+		day += u.Day
+	}
+	return fmt.Sprintln("end", b.ids[b.master], b.used, version, b.check.sequence, b.check.family, b.check.working, gross, day)
+}
+
+// Verify a complete transition, including updates with no new orders.
+// Only advance the version after all individual receipts also match.
+func (b *traderBook) verifyCut(cut string) error {
+	next := b.ownerVersion + 1
+	if next == 0 || b.check.working < 0 || cut != b.expectedCut(next) {
+		return errFamilyReceipt
+	}
+	b.ownerVersion = next
+	return nil
+}
+func (b *traderBook) exchange(input string, n int) (*ownerResponse, error) {
+	// Invalidate the previous proof before the first byte of a mutation.
+	// A short write or incomplete reply can never fall back to an older cut.
+	b.lastImage = ""
+	return b.readOwner(input, n, b.retainProof)
+}
+
+func (b *traderBook) readOwner(input string, n int, retain bool) (*ownerResponse, error) {
 	timer := time.AfterFunc(3*time.Second, func() { _ = b.process.Kill() })
 	defer timer.Stop()
 	if _, err := io.WriteString(b.writer, input); err != nil {
 		return nil, err
 	}
-	var out bytes.Buffer
+	var out ownerResponse
 	for i := 0; i < n; i++ {
 		line, err := b.reader.ReadSlice('\n')
 		if err != nil {
@@ -223,8 +333,40 @@ func (b *traderBook) exchange(input string, n int) (*bytes.Buffer, error) {
 		out.Write(line)
 	}
 	end, err := b.reader.ReadSlice('\n')
-	if err != nil || string(end) != fmt.Sprintf("end %d %d\n", b.ids[b.master], b.used) || !timer.Stop() {
+	if err != nil {
 		return nil, errFamilyReceipt
+	}
+	out.cut = string(end)
+	var proof strings.Builder
+	if retain {
+		// Cold protocol only. The C++ owner never waits for durable storage.
+		if _, err := io.WriteString(b.writer, fmt.Sprintln(b.ids[b.master], -3)); err != nil {
+			return nil, err
+		}
+		// Same bounded capacities as FamilyBook. No unbounded read on a bad reply.
+		for i := 0; ; i++ {
+			// FIFO storage admits at most four parcels per command.
+			if i > 512+32+256+256+4*256+32 {
+				return nil, errFamilyReceipt
+			}
+			line, err := b.reader.ReadSlice('\n')
+			if err != nil || len(line) > 1024 {
+				return nil, errFamilyReceipt
+			}
+			proof.Write(line)
+			if bytes.HasPrefix(line, []byte("end ")) {
+				if string(line) != out.cut {
+					return nil, errFamilyReceipt
+				}
+				break
+			}
+		}
+	}
+	if !timer.Stop() {
+		return nil, errFamilyReceipt
+	}
+	if retain {
+		b.lastImage = proof.String()
 	}
 	return &out, nil
 }
@@ -242,23 +384,38 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		fail(c, 409, "模拟回执容量不足，原回执继续保留")
 		return
 	}
+	defer d.publishFunds()
+	var event deskEvent
+	if d.journal != nil {
+		event = captureAdmission(t, orders, rows)
+	}
+	body, err := d.execute(t, orders, rows)
+	if err != nil {
+		fail(c, 503, "模拟账簿已冻结，结果未决，请勿重发")
+		return
+	}
+	if d.journal != nil {
+		event.Expected = body
+		d.journal.Events = append(d.journal.Events, event)
+	}
+	c.Data(200, "application/json; charset=utf-8", body)
+}
+
+func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDecision) ([]byte, error) {
 	// Record the request before writing to the owner. An incomplete outcome
 	// remains unresolved even if a later permission check would reject it.
 	record := &bookReceipt{digest: t.digest}
 	d.receipts[t.key] = record
 	d.recorded += len(rows)
 	if t.book != nil {
-		defer d.publishFunds()
 		if err := t.book.reallocate(t.updates); err != nil {
 			t.book.freeze()
-			fail(c, 503, "划拨回执未决，账簿已冻结，禁止重发")
-			return
+			return nil, err
 		}
 		t.bind()
 		if err := t.book.apply(orders, rows); err != nil {
 			t.book.freeze()
-			fail(c, 503, "模拟账簿已冻结，结果未决，请勿重发")
-			return
+			return nil, err
 		}
 	}
 	body, err := json.Marshal(gin.H{"offline": true, "orders": rows, "book": d.epoch, "request": t.key[1]})
@@ -266,14 +423,23 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		if t.book != nil {
 			t.book.freeze()
 		}
-		internal(c, err)
-		return
+		return nil, err
 	}
 	for i, r := range rows {
+		// Only a single compiled quote reaches applySignal. A local policy
+		// denial has no book and must not appear as an evaluated quote.
+		if t.book != nil && orders[i].Top != nil {
+			d.captureSignal(t.key[1], orders[i], r)
+		}
+		if r.observed {
+			continue
+		} // No order or rejection when the threshold was not met.
+		o := &bookOrder{book: t.book, request: t.key[1], row: i + 1, order: orders[i], decision: r}
+		d.captureOrder(o)
 		if r.Token != "" {
-			d.orders = append(d.orders, &bookOrder{book: t.book, request: t.key[1], row: i + 1, order: orders[i], decision: r})
+			d.orders = append(d.orders, o)
 		}
 	}
 	record.body = body
-	c.Data(200, "application/json; charset=utf-8", body)
+	return body, nil
 }

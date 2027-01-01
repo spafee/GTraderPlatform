@@ -60,6 +60,19 @@ func TestRateReviewAndTrial(t *testing.T) {
 	id := submitRate(t, &admin, rules, 200)
 	submitRate(t, &admin, rules, 409)
 	const approve = `{"decision":"approved","reason":"独立复核通过"}`
+	preview := func() rateImpact {
+		t.Helper()
+		var result rateImpact
+		w := checker.call("POST", "rates/trial?id="+id, bulkBody(t, in), 200)
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Batch != id {
+			t.Fatal(w.Body.String())
+		}
+		return result
+	}
+	initial := preview()
+	if initial.MarginDelta != "" || initial.Before.Margin.Amount != "" || initial.After.Margin.Amount != "7200.00" || initial.After.Fee.Amount != "4.80" {
+		t.Fatal(initial)
+	}
 	path := "rates/" + id + "/review"
 	admin.call("POST", path, approve, 403)
 	if out := trial(); out.Margin.Amount != "" || out.Margin.Missing == "" || out.Fee.Amount != "" {
@@ -71,6 +84,7 @@ func TestRateReviewAndTrial(t *testing.T) {
 	}
 	checker.call("POST", path, approve, 200)
 	checker.call("POST", path, approve, 409)
+	checker.call("POST", "rates/trial?id="+id, bulkBody(t, in), 409)
 	out := trial()
 	if out.Margin.Amount != "7200.00" || out.Fee.Amount != "4.80" || out.Margin.Company == nil || out.Margin.Company.Rule.Scope != "account" || out.Margin.Floor == nil || out.Margin.Floor.Batch != id {
 		t.Fatalf("floor, layered source or rebates incorrect: %+v", out)
@@ -85,6 +99,15 @@ func TestRateReviewAndTrial(t *testing.T) {
 	next.Percent = "18"
 	next.End = "2026-12-25"
 	id = submitRate(t, &admin, []rateRule{next}, 200)
+	proposed := preview()
+	if proposed.Before.Margin.Amount != "7200.00" || proposed.After.Margin.Amount != "10800.00" || proposed.MarginDelta != "3600.00" || proposed.FeeDelta != "0.00" || trial().Margin.Amount != "7200.00" {
+		t.Fatal(proposed)
+	}
+	in.Day = "2026-12-26"
+	if preview().After.Margin.Amount != "15000.00" {
+		t.Fatal("expired revision resurrected prior price")
+	}
+	in.Day = "2026-12-25"
 	checker.call("POST", "rates/"+id+"/review", approve, 200)
 	if trial().Margin.Amount != "10800.00" {
 		t.Fatal("approved revision not selected")
@@ -113,6 +136,7 @@ func TestRateBatchAtomicityAndScope(t *testing.T) {
 		t.Fatal("restricted operator saw another account")
 	}
 	checker.call("POST", "rates/"+id+"/review", `{"decision":"approved","reason":"测试"}`, 404)
+	checker.call("POST", "rates/trial?id="+id, `{"account":"8001002","contract":"IF2701","day":"2026-12-25","side":"long","hedge":"spec","holding":"day","event":"normal","action":"open","price":"100","lots":1,"mode":"single"}`, 404)
 	checker.call("POST", "rates/trial", `{"account":"8001001","contract":"IF2701","day":"2026-12-25","side":"long","hedge":"spec","holding":"day","event":"normal","action":"open","price":"100","lots":1,"mode":"single"}`, 404)
 }
 

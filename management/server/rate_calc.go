@@ -35,8 +35,8 @@ func (in rateTrial) validate() error {
 	if !idPattern.MatchString(in.Account) || !opsCode.MatchString(in.Contract) || !opsDate(in.Day) || !opsDecimal.MatchString(in.Price) || rateNumber(in.Price).Sign() <= 0 || in.Lots < 1 || in.Lots > 999999999 {
 		return rateBad("请检查账户、合约、日期、正价格与手数")
 	}
-	if !slices.Contains([]string{"long", "short"}, in.Side) || !slices.Contains([]string{"spec", "hedge"}, in.Hedge) || !slices.Contains([]string{"day", "night"}, in.Holding) || !slices.Contains([]string{"normal", "delivery", "holiday"}, in.Event) || !slices.Contains(rateActions, in.Action) {
-		return rateBad("请核对方向、投保、持仓、收费动作与情景")
+	if !slices.Contains([]string{"long", "short"}, in.Side) || !slices.Contains([]string{"spec", "hedge", "arbitrage"}, in.Hedge) || !slices.Contains([]string{"day", "night"}, in.Holding) || !slices.Contains([]string{"normal", "delivery", "holiday"}, in.Event) || !slices.Contains(rateActions, in.Action) {
+		return rateBad("请核对方向、交易用途、持仓、收费动作与情景")
 	}
 	for _, prior := range []*int{in.PriorDayLots, in.PriorMonthLots} {
 		if prior != nil && (*prior < 0 || int64(*prior) > maxRateVolume-int64(in.Lots)) {
@@ -107,7 +107,12 @@ func (s rateService) trial(c *gin.Context) {
 		return
 	}
 	p, ctx := actor(c), c.Request.Context()
+	id, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	var out rateResult
+	var comparison rateImpact
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var group string
 		err := tx.QueryRow(ctx, "SELECT group_name FROM manager_accounts WHERE id=$1", in.Account).Scan(&group)
@@ -117,11 +122,19 @@ func (s rateService) trial(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if id != 0 {
+			comparison, err = previewRateChange(ctx, tx, p, in, id)
+			return err
+		}
 		out, err = resolveRates(ctx, tx, in)
 		return err
 	})
 	if err != nil {
 		rateFailure(c, err)
+		return
+	}
+	if id != 0 {
+		c.JSON(200, comparison)
 		return
 	}
 	c.JSON(200, out)
@@ -133,7 +146,12 @@ func resolveRates(ctx context.Context, tx pgx.Tx, in rateTrial) (rateResult, err
 	if err := in.validate(); err != nil {
 		return rateResult{}, err
 	}
-	snapshot, err := loadRateSnapshot(ctx, tx, in.Account, in.Contract, in.Day)
+	return quoteRateVersion(ctx, tx, in, 0)
+}
+
+// Only an authorized trial may pass a nonzero pending batch.
+func quoteRateVersion(ctx context.Context, tx pgx.Tx, in rateTrial, batch int64) (rateResult, error) {
+	snapshot, err := selectRateSnapshot(ctx, tx, in.Account, in.Contract, in.Day, nil, batch)
 	if errors.Is(err, errCurrencyRule) {
 		out := rateResult{rateContract: snapshot.rateContract}
 		out.Margin.Missing, out.Fee.Missing = err.Error(), err.Error()

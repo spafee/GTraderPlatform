@@ -67,7 +67,7 @@ func TestMandateTemplateAndReview(t *testing.T) {
 	admin.call("POST", review, mandateApprove, 409)
 	admin.call("POST", "mandates/"+batch[1]+"/review", `{"approve":false,"reason":"不予批准"}`, 200)
 	check(mandateTestAt, true, "")
-	for _, tc := range [][3]string{{"buy", "sell", "买卖"}, {"02:00", "03:30", "交易时段"}, {"manual", "strategy", "策略"}, {"false", "true", "隔夜"}, {"open", "close", "开平"}, {"speculation", "hedge", "用途"}, {"limit", "market", "类型"}, {"8001001", "8001002", "无有效授权"}} {
+	for _, tc := range [][3]string{{"buy", "sell", "买卖"}, {"02:00", "03:30", "交易时段"}, {"manual", "strategy", "策略"}, {"false", "true", "隔夜"}, {"open", "close", "开平"}, {"speculation", "hedge", "用途"}, {"limit", "market", "类型"}, {"limit", "condition", "类型"}, {"8001001", "8001002", "无有效授权"}} {
 		check(strings.Replace(mandateTestAt, tc[0], tc[1], 1), false, tc[2])
 	}
 	check(`{"account":"8001001","day":"2026-12-25","action":"deposit"}`, true, "")

@@ -54,7 +54,7 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		return r.Token
 	}
 	request := "first"
-	send := func(token string, o familyOrder) *httptest.ResponseRecorder {
+	sendRef := func(request, token string, o familyOrder) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/trader/simulate", strings.NewReader(fundJSON(a, map[string]any{"orders": []familyOrder{o}})))
 		req.Header.Set("X-GTrader-Request", "1")
 		req.Header.Set("Content-Type", "application/json")
@@ -65,6 +65,7 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		a.r.ServeHTTP(w, req)
 		return w
 	}
+	send := func(token string, o familyOrder) *httptest.ResponseRecorder { return sendRef(request, token, o) }
 	trade := func(token string, o familyOrder, code int) string {
 		w := send(token, o)
 		if w.Code != code {
@@ -234,6 +235,32 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		}
 	}
 	checkFunds(order.Account, `"held":"721440.00"`, `"pending":1`, `"margin":"240000.00"`, `"fee":"480.00"`, `"remaining":"38080.00"`)
+	monitor := func(filter string) []orderPicture {
+		t.Helper()
+		got := a.call("GET", viewPath+order.Account+filter, "", 200)
+		var result struct {
+			Orders   []orderPicture
+			Total    int
+			Snapshot string
+		}
+		if json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Total != len(result.Orders) || result.Snapshot == "" {
+			t.Fatal(got.Body.String())
+		}
+		return result.Orders
+	}
+	a.call("GET", viewPath+order.Account+"&page=2&snapshot=old", "", 409)
+	a.call("GET", viewPath+order.Account+"&state=xx", "", 400)
+	if rows := monitor("&filter=first"); len(rows) != 2 || rows[0].State != "pending" || rows[0].Held != "601200.00" || rows[0].Trader != "T01" || rows[1].Trader != "T03" || rows[1].State != "rejected" || rows[1].Held != "" {
+		t.Fatal(rows)
+	}
+	if rows := monitor("&filter=first&state=active"); len(rows) != 1 || rows[0].Working != 5 {
+		t.Fatal(rows)
+	}
+	initial := monitor("&filter=first")
+	original := initial[0].Evidence
+	if original == nil || original.Grant == "" || original.Receipt == "" || original.Master != "931001" || original.Vendor != "CTP" || original.Fee != "1200.00" || len(original.Sources) != 4 || initial[1].Evidence != nil {
+		t.Fatalf("original admission %+v", original)
+	}
 	lookup(token, "first", "cancel", 0, 200, `"replay":true`)
 	lookup(peer, "first", "fill", 1, 404)
 	lookup(token, "first", "fill", 0, 400)
@@ -259,6 +286,12 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	lookup(token, "first", "confirm", 2, 200, `"replay":true`, `"remaining":"398800.00"`)
 	lookup(token, "first", "confirm", 1, 409)
 	lookup(token, "first", "query", 0, 200, `"state":"cancelled"`)
+	if rows := monitor("&filter=first&state=active"); len(rows) != 0 {
+		t.Fatal("old working state resurrected", rows)
+	}
+	if rows := monitor("&filter=first&state=cancelled"); len(rows) != 1 || rows[0].Cancelled != 3 || rows[0].Executed != 2 || rows[0].Fee != "480.00" || rows[0].Held != "0.00" {
+		t.Fatal(rows)
+	}
 	request = "after-release"
 	if got := trade(peer, large, 200); !strings.Contains(got, `"remaining":"278320.00"`) || !strings.Contains(got, `"filledFee":"480.00"`) {
 		t.Fatal("missing released cash", got)
@@ -281,13 +314,8 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		request = clientID + "-pending"
 		trade(token, different, 409)
 		fundReview(b, item.ID, "approve", 200)
-		for _, id := range submitMandates(t, *a, `["931003"]`, tradeDay, "", `"policy":`+mandateFixturePolicy, 200) {
-			b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
-		}
-		if err := receivePermissions(t.Context(), f.db); err != nil {
-			t.Fatal(err)
-		}
-		token = login(traderlogin.Sign("T01", allowed, key), 200)
+		// Keep the existing login and reviewed grant through both
+		// allocations, including a rejected hold and the return to the master.
 	}
 	declined := fundInput{ClientID: "declined-grant", Kind: "allocation", Account: "931001", Peer: "931003", Currency: "CNY", Amount: "500000", Reason: "拒绝划拨"}
 	held := fundSend(a, fundPreview(a, declined, "500000.00"))
@@ -316,6 +344,15 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	request = "child-returned"
 	if got := trade(token, child, 200); !strings.Contains(got, "本户可用额度不足") {
 		t.Fatal(got)
+	}
+	token = exerciseRouteSwitch(t, f, order, book, token, func() string { return login(traderlogin.Sign("T01", allowed, key), 200) }, sendRef, lookup)
+	after := monitor("&filter=first&state=cancelled")
+	if len(after) != 1 || fundJSON(a, after[0].Evidence) != fundJSON(a, original) {
+		t.Fatal("admission terms changed", after)
+	}
+	switched := monitor("&filter=HK01&state=cancelled")
+	if len(switched) != 1 || switched[0].Evidence == nil || switched[0].Evidence.Vendor != "TAP" || switched[0].Evidence.Grant == original.Grant {
+		t.Fatal("missing historical route", switched)
 	}
 	request = "partial"
 	partial := order

@@ -51,7 +51,7 @@ type rateRule struct {
 	Version   int        `json:"version"`
 }
 
-var rateLevels = []string{"system", "exchange", "product", "contract", "group", "account"}
+var rateLevels = []string{"system", "exchange", "product", "contract", "counter", "group", "master", "account"}
 var rateActions = []string{"open", "close", "closeToday", "closeYesterday", "order", "cancel", "other"}
 
 type rateIssue struct {
@@ -89,8 +89,8 @@ func (r rateRule) validate() error {
 	if !opsDate(r.Start) || r.End != "" && (!opsDate(r.End) || r.End < r.Start) || r.Version < 0 || r.Version > 2147483646 {
 		return rateBad("请核对版本和起止日期")
 	}
-	if !slices.Contains([]string{"any", "long", "short"}, r.Side) || !slices.Contains([]string{"any", "spec", "hedge"}, r.Hedge) || !slices.Contains([]string{"any", "day", "night"}, r.Holding) || !slices.Contains([]string{"any", "normal", "delivery", "holiday"}, r.Event) {
-		return rateBad("请核对方向、投保、持仓及调整情景")
+	if !slices.Contains([]string{"any", "long", "short"}, r.Side) || !slices.Contains([]string{"any", "spec", "hedge", "arbitrage"}, r.Hedge) || !slices.Contains([]string{"any", "day", "night"}, r.Holding) || !slices.Contains([]string{"any", "normal", "delivery", "holiday"}, r.Event) {
+		return rateBad("请核对方向、交易用途、持仓及调整情景")
 	}
 	if !ratePct(r.Percent) || !opsDecimal.MatchString(r.Fixed) || !opsDecimal.MatchString(r.Minimum) || !ratePct(r.Discount) || !ratePct(r.Rebate) {
 		return rateBad("请按十进制填写金额与比例，最多 8 位小数，比例为 0 至 100")
@@ -197,6 +197,10 @@ func (r rateRule) checkWrite(ctx context.Context, tx pgx.Tx, p principal) error 
 		switch r.Scope {
 		case "system":
 			exists = true
+		case "master":
+			err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_accounts WHERE id=$1 AND level='主账户' AND status<>'已销户')", r.Target).Scan(&exists)
+		case "counter":
+			err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_counter_accounts WHERE code=$1 AND enabled)", r.Target).Scan(&exists)
 		case "exchange":
 			err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_ops_exchange WHERE code=$1)", r.Target).Scan(&exists)
 		case "product":

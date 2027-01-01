@@ -2,12 +2,27 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 )
 
-func TestFamilyAdmission(t *testing.T) {
+func familyFixture(t *testing.T) (fundFixture, familyOrder) {
+	return familyFixtureWithPolicy(t, mandateFixturePolicy)
+}
+func familyFixtureWithPolicy(t *testing.T, policy string) (fundFixture, familyOrder) {
+	t.Helper()
+	f, q := emptyFamily(t, policy)
+	_, err := f.db.Exec(t.Context(), `UPDATE manager_fund_balances SET equity=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END,balance=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END WHERE account_id IN ('931001','931002','931003')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, q
+}
+
+func emptyFamily(t *testing.T, policy string) (fundFixture, familyOrder) {
+	t.Helper()
 	if os.Getenv("MANAGER_MARKET_SOURCE") == "" {
 		t.Skip("requires isolated manager_market_source")
 	}
@@ -26,20 +41,22 @@ func TestFamilyAdmission(t *testing.T) {
 		open(id, "子账户", "931001")
 		a.call("PUT", "accounts/"+id+"/bindings", `{"version":1,"traders":["T01","T03"],"funds":[],"counters":[],"reason":"授权"}`, 200)
 	}
-	for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+mandateFixturePolicy, 200) {
+	for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+policy, 200) {
 		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
 	}
 	id := submitRate(t, a, []rateRule{sampleRate("margin", "exchange", "CFFEX", "10"), sampleRate("fee", "exchange", "CFFEX", "0.01"), sampleRate("margin", "system", "", "10"), sampleRate("fee", "system", "", "0.01")}, 200)
 	b.call("POST", "rates/"+id+"/review", `{"decision":"approved","reason":"复核"}`, 200)
-	_, err := f.db.Exec(t.Context(), `UPDATE manager_fund_balances SET equity=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END,balance=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END WHERE account_id IN ('931001','931002','931003')`)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var q familyOrder
-	if err = json.Unmarshal([]byte(mandateTestAt), &q); err != nil {
+	if err := json.Unmarshal([]byte(mandateTestAt), &q); err != nil {
 		t.Fatal(err)
 	}
 	q.Account, q.Trader, q.Price, q.Lots = "931002", "T01", "4000", 5
+	return f, q
+}
+func TestFamilyAdmission(t *testing.T) {
+	f, q := familyFixture(t)
+	a, b := &f.admin, &f.reviewer
+	var err error
 	check := func(orders ...familyOrder) []familyDecision {
 		t.Helper()
 		w := a.call("POST", "mandates/family", bulkBody(t, map[string]any{"orders": orders}), 200)
@@ -63,7 +80,14 @@ func TestFamilyAdmission(t *testing.T) {
 	if w := a.call("GET", path, "", 200); strings.Count(w.Body.String(), "已接收，须逐单核验") != 2 {
 		t.Fatal(w.Body.String())
 	}
+	desk := newTraderDesk(accounts{f.db})
+	if err = desk.resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a.r = routerWithDesk(f.db, &sessions{db: f.db}, "", desk)
+	b.r = a.r
 	exerciseTraderLogin(t, &f, q)
+	verifyFamilyRestart(t, &f, desk)
 	z, x, y, h := q, q, q, q
 	z.Account = "931003"
 	x.Trader = "T02"
@@ -143,19 +167,45 @@ func TestFamilyAdmission(t *testing.T) {
 	if r := check(q)[0]; !strings.Contains(r.Reason, "合计") {
 		t.Fatal(r)
 	}
-	a.call("PUT", "accounts/931002/bindings", `{"version":2,"traders":[],"funds":[],"counters":[],"reason":"撤权"}`, 200)
+	a.call("PUT", "accounts/931002/bindings", `{"version":4,"traders":[],"funds":[],"counters":[],"reason":"撤权"}`, 200)
 	if r := check(q)[0]; !strings.Contains(r.Reason, "未绑定") {
 		t.Fatal(r)
 	}
 }
 
 func TestFamilyVerifyIsAtomic(t *testing.T) {
-	const receipt = "1 1 11 3 4 5 0 1 90 190 0 0 1 0"
+	const receipt = "1 1 11 3 4 5 0 1 90 190 0 0 1 0 0 0 0 0 0 0 0"
 	for _, line := range []string{receipt, "", "2" + receipt[1:], receipt + " 1", strings.Replace(receipt, "11", "12", 1), strings.Replace(receipt, "90", "91", 1), strings.Replace(receipt, "1 0", "1 9", 1)} {
 		rows := []familyDecision{{Account: "000001", Grant: "11", Revision: 3, CounterVersion: 4, FundVersion: 5, available: 100, total: 200, margin: 10}}
 		err := verifyFamily([]familyOrder{{Lots: 1, Batch: 1}}, rows, strings.NewReader(line))
 		if (err == nil) != (line == receipt) {
 			t.Fatal(line, err)
 		}
+	}
+}
+
+func TestFamilyCounterScope(t *testing.T) {
+	f, q := familyFixture(t)
+	a, b := &f.admin, &f.reviewer
+	a.call("POST", "counter-accounts", strings.NewReplacer("CN01", "hk001", "CTP", "TAP", "000123", "000456", "USER01", "USER02").Replace(gatewayDraft), 200)
+	verify := func(allowed bool) {
+		t.Helper()
+		check := a.call("POST", "mandates/check", bulkBody(t, q.mandateProbe), 200).Body.String()
+		result := a.call("POST", "mandates/family", bulkBody(t, map[string]any{"orders": []familyOrder{q}}), 200).Body.String()
+		if !strings.Contains(check, fmt.Sprintf(`"allowed":%t`, allowed)) || (!allowed && (!strings.Contains(check, "柜台账户未授权") || !strings.Contains(result, "柜台账户未授权"))) || (allowed && !strings.Contains(result, `"counter":"CN01"`)) {
+			t.Fatalf("trial=%s admission=%s", check, result)
+		}
+	}
+	if err := receivePermissions(t.Context(), f.db); err != nil {
+		t.Fatal(err)
+	}
+	for i, list := range []string{`["hk001"]`, `["hk001","CN01"]`} {
+		ids := submitMandates(t, *a, `["931002"]`, tradeDay, "", `"policy":{"restrictCounters":true,"counters":`+list+","+mandateFixturePolicy[1:], 200)
+		verify(i == 0)
+		b.call("POST", "mandates/"+ids[0]+"/review", mandateApprove, 200)
+		if err := receivePermissions(t.Context(), f.db); err != nil {
+			t.Fatal(err)
+		}
+		verify(i == 1)
 	}
 }

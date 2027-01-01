@@ -80,16 +80,17 @@ func (b *traderBook) allocations(ctx context.Context, tx pgx.Tx, currency string
 		if old.allocated != now.allocated || old.cash < 0 || now.cash < 0 || old.version >= now.version || old.ledger >= now.ledger || len(ids) >= 256 {
 			return nil, baseConflict
 		}
-		spent := int64(0)
+		prior := old.cash
 		if cash, ok := b.check.remaining[id]; ok {
-			spent = old.cash - cash
+			prior = cash
 		}
-		if spent < 0 || spent > now.cash {
+		remaining, valid := checkedCash(prior, now.cash-old.cash)
+		if !valid || remaining < 0 {
 			return nil, bookConflict("划拨后的余额不足以覆盖原有交易占用")
 		}
 		ids = append(ids, id)
 		marks = append(marks, old.ledger)
-		updates = append(updates, allocationChange{id, old, now, now.cash - spent})
+		updates = append(updates, allocationChange{id, old, now, remaining})
 	}
 	if len(ids) == 0 {
 		return nil, nil
@@ -179,7 +180,7 @@ func (b *traderBook) reallocate(updates []allocationChange) error {
 		fmt.Fprintln(&expected, "fund", b.ids[u.id], u.after.version, u.after.cash, u.remaining, b.check.family)
 	}
 	out, err := b.exchange(input.String(), len(updates))
-	if err != nil || out.String() != expected.String() {
+	if err != nil || out.String() != expected.String() || b.verifyCut(out.cut) != nil {
 		return errFamilyReceipt
 	}
 	for _, u := range updates {

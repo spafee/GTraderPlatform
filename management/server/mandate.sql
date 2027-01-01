@@ -79,3 +79,25 @@ ALTER TABLE manager_trader_login_policy
  ADD COLUMN IF NOT EXISTS preferred_account text NOT NULL DEFAULT '',
  ADD COLUMN IF NOT EXISTS valid_from timestamptz,
  ADD COLUMN IF NOT EXISTS valid_until timestamptz;
+
+-- Pin a private, in-memory simulation to the first validated login of
+-- the business day. Loss of that process must not re-grant opening cash.
+CREATE TABLE IF NOT EXISTS manager_trader_desks (
+ day date PRIMARY KEY,
+ epoch text UNIQUE NOT NULL CHECK(length(epoch)>0),
+ started_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+-- Old sessions have no book identity. Preserve their nonce tombstones.
+ALTER TABLE manager_trader_sessions ADD COLUMN IF NOT EXISTS epoch text REFERENCES manager_trader_desks(epoch);
+
+-- Created only after the dedicated HTTP server drains cleanly. Recovery
+-- consumes the complete image in the same transaction as session expiry.
+CREATE TABLE IF NOT EXISTS manager_trader_handoff (
+ epoch text PRIMARY KEY REFERENCES manager_trader_desks(epoch),
+ payload bytea NOT NULL CHECK(octet_length(payload) BETWEEN 1 AND 67108864),
+ digest bytea NOT NULL CHECK(octet_length(digest)=32),
+ event_count integer NOT NULL CHECK(event_count BETWEEN 0 AND 12288),
+ row_count integer NOT NULL CHECK(row_count BETWEEN 0 AND 4096),
+ order_count integer NOT NULL CHECK(order_count BETWEEN 0 AND row_count),
+ sealed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);

@@ -9,13 +9,17 @@ func TestTraderBookStopsOnOwnerLoss(t *testing.T) {
 	if os.Getenv("MANAGER_MARKET_SOURCE") == "" {
 		t.Skip("requires private manager_market_source")
 	}
-	b := &traderBook{master: "001", ids: map[string]int{}, check: newFamilyCheck(), used: 1}
+	b := &traderBook{retainProof: true, master: "001", ids: map[string]int{}, check: newFamilyCheck(), used: 1}
 	defer b.freeze()
-	orders := []familyOrder{{mandateProbe: mandateProbe{Account: "002", Contract: "IF2701"}, Trader: "T01", Lots: 1, Batch: 1}}
+	orders := []familyOrder{{mandateProbe: mandateProbe{Account: "002", Contract: "IF2701", Purpose: "speculation"}, Trader: "T01", Price: "1", Lots: 1, Batch: 1}}
 	row := familyDecision{Master: "001", Account: "002", Grant: "1", Counter: "C1", CounterVersion: 1, Revision: 1, FundVersion: 1, available: 100, total: 100, margin: 10, ticks: 1}
+	row.Quote.Multiplier = 1
 	row.Quote.Market = "CFFEX"
 	if err := b.apply(orders, []familyDecision{row}); err != nil {
 		t.Fatal(err)
+	}
+	if b.lastImage == "" {
+		t.Fatal("no retained receipt")
 	}
 	original := b.process
 	if err := original.Kill(); err != nil {
@@ -24,6 +28,9 @@ func TestTraderBookStopsOnOwnerLoss(t *testing.T) {
 	b.used++
 	if err := b.apply(orders, []familyDecision{row}); err == nil {
 		t.Fatal("lost owner recreated")
+	}
+	if b.lastImage != "" {
+		t.Fatal("previous proof survived uncertain write")
 	}
 	b.freeze()
 	if b.process != original || b.check.remaining["002"] != 90 || b.apply(orders, []familyDecision{row}) == nil {
@@ -39,7 +46,7 @@ func TestTraderFundsSnapshot(t *testing.T) {
 	o := &bookOrder{book: b, decision: familyDecision{Account: "A", margin: 64, fee: 6, filledMargin: 32, filledFee: 3, Working: 1}}
 	d := &traderDesk{books: map[[2]string]*traderBook{{"M", "CNY"}: b}, orders: []*bookOrder{o}}
 	d.publishFunds()
-	p := (*d.published.Load())[0]
+	p := d.published.Load().funds[0]
 	b.opening["A"] = bookBase{}
 	b.check.remaining["A"] = 0
 	o.decision.Working = 0
@@ -52,5 +59,14 @@ func TestTraderFundsSnapshot(t *testing.T) {
 	close(done)
 	if r := p.row("A"); r["remaining"] != nil || r["family"] != nil || r["warning"] == nil {
 		t.Fatal(r)
+	}
+}
+
+func TestTraderPurposeCode(t *testing.T) {
+	for purpose, want := range map[string]int{"speculation": 0, "hedge": 1, "arbitrage": 2, "": 3, "other": 3} {
+		q := familyOrder{mandateProbe: mandateProbe{Purpose: purpose}}
+		if q.purposeCode() != want {
+			t.Fatal(purpose, q.purposeCode())
+		}
 	}
 }

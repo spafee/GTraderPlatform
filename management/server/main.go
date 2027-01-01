@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -48,7 +49,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 10
+const schemaVersion = 15
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -138,6 +139,9 @@ func readBody(c *gin.Context, value any) bool {
 }
 
 func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
+	return routerWithDesk(db, auth, web, newTraderDesk(accounts{db}))
+}
+func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDesk) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ any) { fail(c, 500, "服务异常") }))
 	if web != "" {
@@ -168,11 +172,17 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
 	})
+	// The separate service never registers operator mutations or user login.
+	if os.Getenv("MANAGER_MODE") == "trader" || os.Getenv("MANAGER_SEPARATE_TRADER") != "1" {
+		api.POST("/trader/login", traderBusinessDay, desk.traderLogin)
+		api.POST("/trader/simulate", traderBusinessDay, desk.traderAdmission)
+		api.POST("/trader/orders", traderBusinessDay, desk.traderOrders)
+		api.GET("/mandates/trading-book", auth.authenticate, requireAdmin, traderBusinessDay, entireScope, require("accounts.read"), require("mandates.read"), require("funds.read"), require("rates.read"), require("trades.read"), desk.tradingBook)
+	}
+	if os.Getenv("MANAGER_MODE") == "trader" {
+		return r
+	}
 	api.POST("/login", auth.login)
-	desk := newTraderDesk(accounts{db})
-	api.POST("/trader/login", desk.traderLogin)
-	api.POST("/trader/simulate", desk.traderAdmission)
-	api.POST("/trader/orders", desk.traderOrders)
 	secured := api.Group("", auth.authenticate)
 	secured.GET("/live", auth.live)
 	secured.GET("/monitor/settled-batch", requireAdmin, auth.settledBatch)
@@ -219,7 +229,6 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerTopology(secured, a)
 	registerRates(secured, db)
 	registerMandates(secured, a)
-	secured.GET("/mandates/trading-book", requireAdmin, entireScope, require("accounts.read"), require("mandates.read"), require("funds.read"), require("rates.read"), require("trades.read"), desk.tradingBook)
 	registerFunds(secured, db)
 	registerLedger(secured, a)
 	registerReconcile(secured, db)
@@ -253,7 +262,7 @@ func run() error {
 		return err
 	}
 	mode := os.Getenv("MANAGER_MODE")
-	if mode != "" && mode != "worker" && mode != "api" && mode != "migrate" && mode != "settlement" && mode != "inspect" && mode != "snapshot" && mode != "rehearse" {
+	if mode != "" && mode != "worker" && mode != "api" && mode != "trader" && mode != "migrate" && mode != "settlement" && mode != "inspect" && mode != "snapshot" && mode != "rehearse" {
 		return errors.New("invalid MANAGER_MODE")
 	}
 	if dataProfile == "empty" && mode != "migrate" {
@@ -261,9 +270,17 @@ func run() error {
 	}
 	if dataProfile == "runtime" && mode != "migrate" {
 		_, _, configured := runtimeSource()
-		if !configured || (mode != "api" && mode != "worker" && mode != "settlement" && mode != "inspect") {
-			return errors.New("runtime requires a named observation source and separate api, worker or inspect process")
+		if !configured || (mode != "api" && mode != "trader" && mode != "worker" && mode != "settlement" && mode != "inspect") {
+			return errors.New("runtime requires a named observation source and separate api, trader, worker, settlement or inspect process")
 		}
+	}
+	traderOnly := mode == "trader"
+	split := os.Getenv("MANAGER_SEPARATE_TRADER")
+	if split != "" && split != "0" && split != "1" {
+		return errors.New("invalid MANAGER_SEPARATE_TRADER")
+	}
+	if traderOnly && (os.Getenv("MANAGER_LOCAL_PORT") == "" || os.Getenv("MANAGER_CONTAINER") == "1") {
+		return errors.New("trader requires a dedicated loopback MANAGER_LOCAL_PORT")
 	}
 	serve := mode == "" || mode == "api"
 	lifecycle, shutdown := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -297,7 +314,7 @@ func run() error {
 			return fmt.Errorf("check MANAGER_DATA_PROFILE and run migration: %w", err)
 		}
 	}
-	if dataProfile == "runtime" && (serve || mode == "worker" || mode == "settlement") {
+	if dataProfile == "runtime" && (serve || traderOnly || mode == "worker" || mode == "settlement") {
 		runGuards, err = jobPool(ctx, db, 12)
 		if err != nil {
 			return err
@@ -307,8 +324,8 @@ func run() error {
 			return err
 		}
 	}
-	if dataProfile == "runtime" && runtimeDay == "" && mode == "settlement" {
-		return errors.New("settlement requires confirmed run")
+	if dataProfile == "runtime" && runtimeDay == "" && (traderOnly || mode == "settlement") {
+		return fmt.Errorf("%s requires confirmed run", mode)
 	}
 	if dataProfile == "runtime" && runtimeDay == "" && mode == "worker" {
 		stop := workers(lifecycle, db, scheduledJob{"runtime", 5 * time.Second, 4 * time.Second, sampleRuntime}, scheduledJob{"events", 5 * time.Second, 4 * time.Second, projectEvents})
@@ -349,21 +366,26 @@ func run() error {
 		stopCalculations := electWorkers(lifecycle, cold, "settlement", func(ctx context.Context) func() { return workers(ctx, cold, calculationJobs()...) })
 		defer stopCalculations()
 	}
-	if !serve {
+	if !serve && !traderOnly {
 		<-lifecycle.Done()
 		return nil
 	}
-	auth, err := newSessions(db, admin, viewer)
-	if err != nil {
-		return err
+	auth := &sessions{db: db}
+	web := ""
+	if serve {
+		web = "../web/dist"
+		auth, err = newSessions(db, admin, viewer)
+		if err != nil {
+			return err
+		}
+		stopHeartbeat := workers(lifecycle, db, scheduledJob{"monitor", 30 * time.Second, 10 * time.Second, runMonitor})
+		defer stopHeartbeat()
 	}
-	// Heartbeat is collected in the actual API process even with a separate worker.
-	stopHeartbeat := workers(lifecycle, db, scheduledJob{"monitor", 30 * time.Second, 10 * time.Second, runMonitor})
-	defer stopHeartbeat()
 	gin.SetMode(gin.ReleaseMode)
+	desk := newTraderDesk(accounts{db})
 	srv := http.Server{
 		Addr:              "127.0.0.1:8080",
-		Handler:           router(db, auth, "../web/dist"),
+		Handler:           routerWithDesk(db, auth, web, desk),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}
@@ -377,18 +399,50 @@ func run() error {
 	if os.Getenv("MANAGER_CONTAINER") == "1" {
 		srv.Addr = "0.0.0.0:8080"
 	}
-	closed := make(chan struct{})
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	var stopMarks func()
+	if traderOnly {
+		var marks *pgxpool.Pool
+		if os.Getenv("MANAGER_TRADER_MARKS") == "1" {
+			marks, err = jobPool(lifecycle, db, 1)
+			if err != nil {
+				return err
+			}
+			defer marks.Close()
+		}
+		if err = desk.resume(ctx); err != nil {
+			return err
+		}
+		if marks != nil {
+			stopMarks = workers(lifecycle, marks, scheduledJob{"desk settlement", time.Second, 0, desk.watchMarks})
+			defer stopMarks()
+		}
+	}
+	closed := make(chan error, 1)
 	go func() {
-		defer close(closed)
 		<-lifecycle.Done()
 		drain, done := context.WithTimeout(context.Background(), 8*time.Second)
 		defer done()
-		_ = srv.Shutdown(drain)
+		closed <- srv.Shutdown(drain)
 	}()
-	log.Printf("offline manager listening at http://%s", srv.Addr)
-	err = srv.ListenAndServe()
+	log.Printf("offline manager listening at http://%s mode=%s", srv.Addr, mode)
+	err = srv.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
-		<-closed
+		if err = <-closed; err != nil {
+			return err
+		}
+		if traderOnly {
+			save, done := context.WithTimeout(context.Background(), 10*time.Second)
+			defer done()
+			if stopMarks != nil {
+				stopMarks()
+			}
+			return desk.seal(save)
+		}
 		return nil
 	}
 	return err

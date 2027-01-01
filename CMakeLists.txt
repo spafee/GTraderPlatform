@@ -152,6 +152,7 @@ endif()
 
 add_library(gtrader_memory_business_sim STATIC
   applications/execution_projection/src/continuous_trading_v1.cpp
+  applications/execution_projection/src/family_book_v1.cpp
   applications/execution_projection/src/memory_settlement_delivery_v1.cpp
   applications/execution_projection/src/memory_archive_relay_v1.cpp
   applications/execution_projection/src/memory_business_group_v1.cpp
@@ -301,7 +302,7 @@ if(BUILD_TESTING)
     add_test(NAME CQG_schema COMMAND gtrader_CQG_schema_test "${GTRADER_CQG_DESCRIPTOR}")
   endif()
   foreach(item IN ITEMS counter_contention counter_account_cut counter_amend fix_amend fix_amend_route native_amend counter_journal counter_replay counter_cut counter_routes counter_rotation counter_position_risk counter_guard counter_isolation ibkr_counter cqg_counter fix_frame fix_counter fix_query
-      offline_order unified_counter rolling_accounts memory_parallel memory_depth continuous_trading memory_business_group memory_business_trace async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
+      offline_order unified_counter family_book rolling_accounts memory_parallel memory_depth continuous_trading memory_business_group memory_business_trace async_memory_writer memory_generation memory_order_carry memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
       counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity system_config)
@@ -319,7 +320,7 @@ if(BUILD_TESTING)
     if(item STREQUAL "native_amend" AND GTRADER_CTP_INCLUDE AND GTRADER_TAP_INCLUDE)
       target_compile_definitions(gtrader_native_amend_v1_test PRIVATE GTRADER_COUNTER_ALL_NATIVE)
       target_link_libraries(gtrader_native_amend_v1_test PRIVATE gtrader_CTP_counter_sim gtrader_TAP_counter_sim)
-    elseif(item MATCHES "^(counter_contention|counter_account_cut|counter_amend|fix_amend|fix_amend_route|native_amend|counter_journal|counter_replay|counter_cut|counter_routes|counter_rotation|counter_guard|ibkr_counter|cqg_counter|fix_counter|unified_counter|rolling_accounts|memory_parallel|memory_depth|continuous_trading|memory_business_group|memory_business_trace)$")
+    elseif(item MATCHES "^(counter_contention|counter_account_cut|counter_amend|fix_amend|fix_amend_route|native_amend|counter_journal|counter_replay|counter_cut|counter_routes|counter_rotation|counter_guard|ibkr_counter|cqg_counter|fix_counter|unified_counter|family_book|rolling_accounts|memory_parallel|memory_depth|continuous_trading|memory_business_group|memory_business_trace)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_business_sim)
     elseif(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
@@ -336,7 +337,7 @@ if(BUILD_TESTING)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
-    if(item MATCHES "^(continuous_trading|memory_business_group|memory_business_trace|async_memory_writer|counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
+    if(item MATCHES "^(family_book|continuous_trading|memory_business_group|memory_business_trace|async_memory_writer|counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
        item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()

@@ -66,6 +66,7 @@ struct Feed {
       // from write(). These are wall intervals, including scheduling delay.
       U proof_open{},proof_write{},proof_sync{},proof_close{},proof_directory{};
       U stage{},stage_launch{},stage_join{};
+      S::Source::CopyTimings archives{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_stage_launch_ns="<<stage_launch
                  <<' '<<side<<"_stage_join_ns="<<stage_join
@@ -84,16 +85,37 @@ struct Feed {
                  <<' '<<side<<"_proof_check_ns="<<proof_check
                  <<' '<<side<<"_owner_recheck_ns="<<owner_recheck
                  <<' '<<side<<"_file_register_ns="<<file_register;
+        constexpr std::array roles{"local","origin","controller"};
+        for (U i=0;i<archives.size();++i) {
+          const auto& t=archives[i];
+          const auto field=[&](const char* key,U value) {
+            std::cerr<<' '<<side<<'_'<<roles[i]<<'_'<<key<<'='<<value;
+          };
+          field("elapsed_ns",t.elapsed);
+          field("write_ns",t.write);
+          field("sync_ns",t.sync);
+          field("readback_ns",t.readback);
+          field("other_ns",t.elapsed-t.write-t.sync-t.readback);
+          field("bytes",t.bytes);
+          field("commits",t.commits);
+        }
       }
     } cut[2];
     struct Receipt {
       U elapsed{},intent{},write{},lookup{},verify{},blocks{};
       U submit_calls{},lookup_calls{};
+      U lookup_open{},lookup_sync{},lookup_close{},lookup_read{},lookup_stamp{},lookup_resolve{};
       U pending{},encode{},open{},payload{},sync{},close{},link{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_receipt_ns="<<elapsed
                  <<' '<<side<<"_intent_ns="<<intent<<' '<<side<<"_write_ns="<<write
                  <<' '<<side<<"_lookup_ns="<<lookup<<' '<<side<<"_verify_ns="<<verify
+                 <<' '<<side<<"_lookup_open_ns="<<lookup_open
+                 <<' '<<side<<"_lookup_sync_ns="<<lookup_sync
+                 <<' '<<side<<"_lookup_close_ns="<<lookup_close
+                 <<' '<<side<<"_lookup_read_ns="<<lookup_read
+                 <<' '<<side<<"_lookup_stamp_ns="<<lookup_stamp
+                 <<' '<<side<<"_lookup_resolve_ns="<<lookup_resolve
                  <<' '<<side<<"_pending_ns="<<pending
                  <<' '<<side<<"_pending_encode_ns="<<encode
                  <<' '<<side<<"_pending_open_ns="<<open
@@ -107,6 +129,7 @@ struct Feed {
       }
     } receipt[2];
     S::Retirement::PrimaryJoin primary[2];
+    S::Retirement::ReplicaJoin replica[2];
   };
   std::vector<Timing> timing;
   std::vector<Sample> rows;
@@ -244,12 +267,24 @@ struct Feed {
       t.receipt[0].print("first");
       t.receipt[1].print("second");
       for (U side=0;side<2;++side) {
+        const auto& r=t.replica[side];
+        const char* replica=side ? " second_replica_" : " first_replica_";
+        std::cerr<<replica<<"attempt="<<r.attempt<<replica<<"published="<<r.published
+                 <<replica<<"confirmed="<<r.confirmed<<replica<<"in_flight="<<r.in_flight
+                 <<replica<<"queued="<<r.queued<<replica<<"final="<<r.final_confirmed
+                 <<replica<<"join_ns="<<r.join_ns;
         const auto& p=t.primary[side];
         const char* prefix=side ? " second_primary_" : " first_primary_";
         std::cerr<<prefix<<"published="<<p.published<<prefix<<"confirmed="<<p.confirmed
                  <<prefix<<"in_flight="<<p.in_flight<<prefix<<"queued="<<p.queued
                  <<prefix<<"verified="<<p.verified<<prefix<<"join_ns="<<p.join_ns
-                 <<prefix<<"early_seal="<<p.early_seal<<prefix<<"recheck_ns="<<p.recheck_ns;
+                 <<prefix<<"early_seal="<<p.early_seal<<prefix<<"recheck_ns="<<p.recheck_ns
+                 <<prefix<<"join_phase="<<static_cast<U>(p.phase)
+                 <<prefix<<"write_ns="<<p.io.write<<prefix<<"sync_ns="<<p.io.sync
+                 <<prefix<<"longest_write_ns="<<p.longest_write_ns
+                 <<prefix<<"longest_sync_ns="<<p.longest_sync_ns
+                 <<prefix<<"bytes="<<p.io.bytes<<prefix<<"sync_calls="<<p.io.commits
+                 <<prefix<<"readback_ns="<<p.io.readback;
       }
       std::cerr<<" cleanup_dispatch_ns="<<t.dispatch<<" cleanup_seal_ns="<<t.seal
                <<" cleanup_release_ns="<<t.release<<" cleanup_notice_ns="<<t.notice
@@ -489,7 +524,7 @@ public:
 enum class Mode {
   Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,
   HoldRelease,ReplaceDirectory,LostPrimary,LostAfterPublish,ReplaceStage,ReplaceBoundProof,
-  ReplaceRegisteredProof,DenySecondStage,HoldFirstCut,HoldSecondCut,HoldSecondBusiness
+  ReplaceRegisteredProof,DenySecondStage,HoldFirstCut,HoldSecondCut,HoldSecondBusiness,LateFirstBusiness
 };
 
 // Retain file identities and receipts, never a retired source or its lease.
@@ -618,8 +653,8 @@ public:
   std::atomic<const char*> close_stage{"idle"},receipt_phase{"idle"};
   std::atomic<bool> held{},release{},hold_business{};
 
-  // Small offline fixture only. The real sync still runs after fencing.
-  static int sync_second(void* context,int fd) noexcept {
+  // Small offline fixture only. The real sync still runs after release.
+  static int sync_business(void* context,int fd) noexcept {
     auto& h=*static_cast<History*>(context);
     if (h.hold_business.exchange(false)) {
       h.held=true;
@@ -638,6 +673,7 @@ public:
     bool hold;
     U write_start{},lookup_start{},stamp{};
     Sink::Pending times{};
+    Sink::LookupTimes read_times{};
     bool linked{};
     Receiver(History& h,Feed::Timing::Receipt& timing,const Path& dir,bool inject)
         :history(h),detail(timing),sink(dir,h.scenario.budget()/8+6*sizeof(U)),hold(inject) {}
@@ -671,8 +707,7 @@ public:
         history.release.wait(false);
         return {};
       }
-      history.receipt_phase="lookup";
-      auto receipt=sink.lookup(key);
+      auto receipt=sink.read_receipt(key,&read_times,&history.receipt_phase);
       stamp=sink.stamp;
       return receipt;
     }
@@ -718,7 +753,7 @@ public:
              checked-bound,pinned-checked,end-pinned,
              pub.opened-times.retain.encoded,pub.written-pub.opened,pub.synced-pub.written,
              pub.closed-pub.synced,times.retain.published-pub.closed,
-             times.stage,times.launch,times.join},std::move(image)};
+             times.stage,times.launch,times.join,times.archives},std::move(image)};
   }
 
   // The first counter window is already revoked. Seal it and reconcile
@@ -806,6 +841,14 @@ public:
         detail.intent=write-receipt_start;
         detail.write=receiver.lookup_start-write;
         detail.lookup=verify-receiver.lookup_start;
+        // Publish the breakdown only for a resolved and verified receipt.
+        const auto& t=receiver.read_times;
+        detail.lookup_open=t.opened-receiver.lookup_start;
+        detail.lookup_sync=t.synced-t.opened;
+        detail.lookup_close=t.closed-t.synced;
+        detail.lookup_read=t.read-t.closed;
+        detail.lookup_stamp=t.stamped-t.read;
+        detail.lookup_resolve=verify-t.stamped;
         detail.verify=end-verify;
         receipt_phase="retain";
         prepared.pin.stamp=result.stamp;
@@ -923,7 +966,7 @@ std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar
     auto c=S::successor(prior,day).value();
     runtime::JournalCommitIoV1 io;
     if (mode==Mode::HoldSecondBusiness && term==2)
-      io={&history,nullptr,History::sync_second};
+      io={&history,nullptr,History::sync_business};
     auto prepared=S::prepare(c,{c.group,day,term,barrier},
                              root/("generation-"+std::to_string(c.group.generation)),io);
     require(bool(prepared),"rolling successor");
@@ -960,10 +1003,17 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   d.limits.max_open_layers=2*s.accounts*s.contracts;
   d.limits.history_days=days;
   d.rates=calendar.rates(s,0);
-  auto owner=d.start();
+  const bool late_first=mode==Mode::LateFirstBusiness;
+  const auto first_generation=d.c.group.generation;
+  auto owner=late_first ? d.start({&history,nullptr,History::sync_business}) : d.start();
+  if (mode==Mode::HoldRelease)
+    require(owner->standby(d.c.group.generation,d.root/"release-replica"),"release fixture replica");
   auto guard=std::make_unique<Guard>(*owner,d.root,d.options,Guard::Files{},
                                       [&history] {return history.retained.audit();},&placement);
-  U archive_backlog=0,peak_live=0,seal_candidate=0,early_seals=0;
+  U archive_backlog=0,peak_live=0,early_seals=0;
+  // A lagging first primary can catch up during the third live window.
+  // Keep both revoked generations until their pair leaves supervision.
+  std::array<U,2> seal_candidates{};
   History::First first;
   Controller::Closing closing;
   // Keep the ticket outside the launch closure. If thread creation fails,
@@ -1010,13 +1060,15 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       require(!history.failed.load(),"rolling first cut failed");
       // The previous receiver is revoked, its final reports applied and
       // its permit transferred. Overlap primary readback with the cold cut.
-      if (seal_candidate && owner->seal_revoked_daily(seal_candidate)) {
-        ++early_seals;
-        seal_candidate=0;
+      for (auto& generation:seal_candidates) {
+        if (generation && owner->seal_revoked_daily(generation)) {
+          ++early_seals;
+          generation=0;
+        }
       }
       if (closing.valid()) {
         if (hold || !ready(closing)) return;
-        seal_candidate=0;
+        seal_candidates={};
         retired=closing.get();
         guard->check(true); // Last live sample before both primaries leave supervision.
         require(owner->publish_retirement(*retired),"rolling publication");
@@ -1037,6 +1089,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
           const auto cpu=release_cpu_ns();
           cleanup_stage="release";
           if (mode==Mode::HoldRelease && term==3) history.release.wait(false);
+          cleanup_stage="replica_join";
+          require(retired->join_daily_replicas(timing.replica),"rolling replica join");
+          cleanup_stage="release";
           retired.reset();
           const auto end_cpu=release_cpu_ns();
           if (cpu && end_cpu && *end_cpu>=*cpu) {
@@ -1077,13 +1132,13 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
       service();
       require(cleanup.valid() && !next.valid(),"cleanup fixture setup");
     }
-    if (mode==Mode::HoldSecondBusiness && term==2) {
+    if ((mode==Mode::HoldSecondBusiness && term==2) || (late_first && term==1)) {
       // A prebuilt writer can sync its pins long before the first quote.
       // Arm only after every configuration row has been confirmed.
       const auto deadline=Clock::now()+5s;
       for (;;) {
         const auto w=owner->window(d.c.group.generation).value();
-        require(!w.failed && Clock::now()<deadline,"second primary setup");
+        require(!w.failed && Clock::now()<deadline,"primary configuration setup");
         if (w.published && w.primary_confirmed==w.published) {
           configured_rows=w.published;
           break;
@@ -1091,6 +1146,27 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         std::this_thread::sleep_for(1ms);
       }
       history.hold_business=true;
+    }
+    if (late_first && term==3) {
+      // Test only. Keep the first primary behind until both receivers
+      // have been revoked, then allow both writers to catch up before
+      // the first service turn of the third segment.
+      const auto deadline=Clock::now()+5s;
+      while (!history.held.load()) {
+        require(Clock::now()<deadline,"first sync not held");
+        std::this_thread::sleep_for(1ms);
+      }
+      const auto stalled=owner->window(first_generation).value();
+      require(stalled.primary_confirmed==configured_rows && stalled.primary_gap>0,
+              "first primary did not fall behind");
+      history.release=true;
+      history.release.notify_all();
+      for (auto generation:{first_generation,d.c.group.generation-1}) {
+        while (owner->window(generation).value().primary_gap) {
+          require(Clock::now()<deadline,"primary catchup");
+          std::this_thread::sleep_for(1ms);
+        }
+      }
     }
     if (mode==Mode::HoldRelease && term==3) {
       // Fixture setup only. The actual third window runs without waiting.
@@ -1128,12 +1204,12 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     const auto after=owner->monitor(0,1).value();
     require(!after.failed_writers && !after.state.denials && !after.state.active,
             "rolling order reconciliation");
-    if (mode==Mode::HoldSecondBusiness && term==2) {
+    if ((mode==Mode::HoldSecondBusiness && term==2) || (late_first && term==1)) {
       // The join snapshot may be taken after fencing has resumed the writer.
       // Check the unconfirmed business prefix while the owner still has it.
       const auto w=owner->window(d.c.group.generation).value();
       require(configured_rows && w.primary_confirmed==configured_rows && w.primary_gap>0,
-              "second primary advanced while held");
+              "primary advanced while held");
     }
     auto& measurement=feed.timing[term-1];
     measurement.published=after.published;
@@ -1145,7 +1221,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
-    const bool fixture=mode==Mode::Fixture || mode==Mode::ReplaceDirectory || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
+    const bool fixture=late_first || mode==Mode::Fixture || mode==Mode::ReplaceDirectory || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
                        mode==Mode::ReplaceStage || mode==Mode::ReplaceBoundProof ||
                        mode==Mode::ReplaceRegisteredProof || mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) || (held_term && !held_pair) ||
@@ -1230,7 +1306,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
             owner->advance(successor.barrier),"rolling transition");
     // Original lost-primary fixture exercises the deferred seal path.
     // LostAfterPublish removes the file at reclamation with overlap enabled.
-    seal_candidate=mode==Mode::LostPrimary && term==3 ? 0 : d.c.group.generation;
+    seal_candidates[(term-1)%2]=mode==Mode::LostPrimary && term==3 ? 0 : d.c.group.generation;
     if (term%2) first=history.stage(*owner,std::move(d.w),placement,mode==Mode::ReplaceStage && term==1);
     else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement,
                                term==2*days-2 ? held_index : std::nullopt,

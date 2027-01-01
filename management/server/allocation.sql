@@ -30,3 +30,7 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER manager_guard_allocation BEFORE UPDATE ON manager_fund_balances
 FOR EACH ROW EXECUTE FUNCTION manager_allocation_guard();
+
+-- Only the allocation posting transaction may extend this interval. Old
+-- versions have no evidence, so migrations grant no retrospective continuity.
+ALTER TABLE manager_accounts ADD COLUMN IF NOT EXISTS allocation_versions int8range NOT NULL DEFAULT 'empty';

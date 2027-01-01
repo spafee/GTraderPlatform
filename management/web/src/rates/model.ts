@@ -4,13 +4,15 @@ export const levels = {
   exchange: '交易所底线',
   product: '品种',
   contract: '合约',
+  counter: '柜台账户',
   group: '账户组模板',
+  master: '主账户及其子账户',
   account: '账户',
 }
 export const statusText = { pending: '待复核', approved: '已通过', rejected: '已驳回' }
 export const choices = {
   side: { long: '多头', short: '空头' },
-  hedge: { spec: '投机', hedge: '套保' },
+  hedge: { spec: '投机', hedge: '套保', arbitrage: '套利' },
   holding: { day: '日内', night: '隔夜' },
   event: { normal: '常规', delivery: '临近交割', holiday: '节假日' },
   action: {
@@ -26,7 +28,7 @@ export const choices = {
 } satisfies Record<string, Record<string, string>>
 export const labels = {
   side: '方向',
-  hedge: '投保',
+  hedge: '交易用途',
   holding: '持仓',
   event: '调整情景',
   action: '收费动作',

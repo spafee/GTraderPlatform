@@ -17,6 +17,7 @@ using Venues=std::vector<std::unique_ptr<End>>;
 struct CutTimes {
   U copies{},replay{},project{},stage{},launch{},join{};
   RecoveryV2::RetainTimes retain;
+  S::Source::CopyTimings archives{};
 };
 // An empty directory for the already active second segment. Holding the
 // descriptor prevents reuse of the original inode before the cold cut.
@@ -58,7 +59,8 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
   std::optional<runtime::ReplaySealV1> local,origin,controller;
   if (parallel_copies) {
     const auto path=RecoveryV2::control(dir.parent_path())/(dir.filename().string()+".owner");
-    auto files=src.copy_set({dir/"local",dir/"origin",path},tip);
+    const std::array paths{dir/"local",dir/"origin",path};
+    auto files=times ? src.copy_set_timed(paths,tip,times->archives) : src.copy_set(paths,tip);
     require(bool(files),"fixed segment copies");
     local=files->at(0);
     origin=files->at(1);

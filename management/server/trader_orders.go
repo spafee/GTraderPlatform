@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -20,11 +21,12 @@ type bookOrder struct {
 	pending, confirmed bool
 }
 type orderControl struct {
-	Action  string `json:"action"`
-	Request string `json:"request"`
-	Row     int    `json:"row"`
-	Filled  *int   `json:"filled"`
-	Offset  int    `json:"offset"`
+	Strategy string `json:"strategy"`
+	Action   string `json:"action"`
+	Request  string `json:"request"`
+	Row      int    `json:"row"`
+	Filled   *int   `json:"filled"`
+	Offset   int    `json:"offset"`
 }
 type orderView struct {
 	familyDecision
@@ -37,17 +39,17 @@ type orderView struct {
 
 func (o *bookOrder) view() orderView {
 	b := o.book
-	select {
-	case <-b.done:
-		if !b.frozen {
-			b.freeze()
-		}
-	default:
-	}
 	r := o.decision
 	r.Position = b.check.positions[[2]string{r.Account, o.order.Contract}]
 	r.Remaining = minorDisplay(b.check.remaining[r.Account], b.digits)
 	r.FamilyRemaining = minorDisplay(b.check.family, b.digits)
+	return orderView{r, o.request, o.row, o.order, o.state(), b.frozen || b.stopped()}
+}
+func (o *bookOrder) state() string {
+	r := o.decision
+	if r.Token == "" {
+		return "rejected"
+	}
 	state := "working"
 	switch {
 	case o.pending:
@@ -57,7 +59,7 @@ func (o *bookOrder) view() orderView {
 	case r.Executed == o.order.Lots:
 		state = "filled"
 	}
-	return orderView{r, o.request, o.row, o.order, state, b.frozen}
+	return state
 }
 
 func (d *traderDesk) traderOrders(c *gin.Context) {
@@ -75,7 +77,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	cancel := q.Action == "cancel" && filled == 0
 	confirm := q.Action == "confirm" && q.Filled != nil && filled >= 0 && filled < 1000000000
 	fill := q.Action == "fill" && filled > 0 && filled < 1000000000
-	if !query && !(validRef && validRow && q.Offset == 0 && (cancel || confirm || fill)) {
+	if q.Strategy != "" && (!query || !bindingCode.MatchString(q.Strategy)) || !query && !(validRef && validRow && q.Offset == 0 && (cancel || confirm || fill)) {
 		fail(c, 400, "请核对操作、原请求编号、行号和模拟成交手数")
 		return
 	}
@@ -92,7 +94,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	var p principal
 	err := pgx.BeginTxFunc(ctx, d.db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var e error
-		p, e = traderScope(ctx, tx, c.GetHeader("Authorization"))
+		p, e = d.traderScope(ctx, tx, c.GetHeader("Authorization"))
 		return e
 	})
 	if errors.Is(err, errTraderLogin) {
@@ -108,7 +110,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	skip := q.Offset
 	for _, o := range d.orders {
 		if o.order.Trader != p.Username || !slices.Contains(p.Accounts, o.order.Account) || o.order.Day != tradeDay ||
-			q.Request != "" && q.Request != o.request || q.Row != 0 && q.Row != o.row {
+			q.Strategy != "" && o.order.Strategy != q.Strategy || q.Request != "" && q.Request != o.request || q.Row != 0 && q.Row != o.row {
 			continue
 		}
 		if skip > 0 {
@@ -133,7 +135,20 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 				return
 			}
 		}
-		items = append(items, o.view())
+		view := o.view()
+		if q.Action != "query" && !replay {
+			d.captureOrder(o)
+		}
+		if d.journal != nil && q.Action != "query" && !replay {
+			body, e := json.Marshal(view)
+			if e != nil {
+				o.book.freeze()
+				internal(c, e)
+				return
+			}
+			d.journal.Events = append(d.journal.Events, deskEvent{Request: o.request, Trader: o.order.Trader, Row: o.row, Action: q.Action, Filled: filled, Expected: body})
+		}
+		items = append(items, view)
 	}
 	if q.Request != "" && len(items) == 0 {
 		fail(c, 404, "未找到可操作的委托")
@@ -163,6 +178,9 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	if b.frozen {
 		return false, errFamilyReceipt
 	}
+	if b.stopped() {
+		return false, bookConflict("模拟核心已停止，保留原占用，须交接核对")
+	}
 	intermediate := action == "fill" && filled < o.order.Lots
 	if intermediate && b.partials >= 256 {
 		return false, bookConflict("中间成交回报已达上限，仍可全部成交或撤余")
@@ -171,8 +189,8 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	release := int64(0)
 	delta := int64(filled - r.Executed)
 	if delta > 0 {
-		quote, err := r.snapshot.quote(o.order.rateTrial(filled))
-		if err != nil || r.amounts(quote, true) != "" || r.filledMargin < o.decision.filledMargin || r.filledFee < o.decision.filledFee ||
+		quote, err := o.order.orderQuote(r.snapshot, o.order.rateTrial(filled))
+		if err != nil || r.amounts(quote, true, o.order.closing()) != "" || r.filledMargin < o.decision.filledMargin || r.filledFee < o.decision.filledFee ||
 			filled == o.order.Lots && (r.margin != r.filledMargin || r.fee != r.filledFee) {
 			return false, bookConflict("按原单费率无法核对累计成交金额")
 		}
@@ -201,14 +219,28 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	if o.order.Direction == "sell" {
 		delta = -delta
 	}
-	remaining := b.check.remaining[r.Account] + release
-	family := b.check.family + release
+	margin, pnl, err := b.check.inventory.settle(o.order, &r, o.decision.Executed, o.decision.filledMargin, phase == 2)
+	if err != nil {
+		return false, err
+	}
+	remaining, ok := checkedCash(b.check.remaining[r.Account], margin, pnl, release)
+	family, valid := checkedCash(b.check.family, margin, pnl, release)
+	if !ok || !valid {
+		return false, errFamilyReceipt
+	}
 	position := b.check.positions[key] + delta
-	expected := fmt.Sprintln("cancel", r.Token, phase, acct, trader, contract, b.ids[r.Counter], r.CounterVersion, r.Executed, r.Cancelled, r.Working, position, remaining, family)
+	expected := fmt.Sprintln("cancel", r.Token, phase, acct, trader, contract, b.ids[r.Counter], r.CounterVersion, r.Executed, r.Cancelled, r.Working, position, remaining, family, margin, pnl)
 	if out.String() != expected {
 		return false, errFamilyReceipt
 	}
+	if b.check.releaseQuantity(o.order, r.Executed-o.decision.Executed, r.Cancelled) != nil {
+		return false, errFamilyReceipt
+	}
 	b.check.remaining[r.Account], b.check.family, b.check.positions[key] = remaining, family, position
+	b.check.working += int64(r.Working - o.decision.Working)
+	if err := b.verifyCut(out.cut); err != nil {
+		return false, err
+	}
 	if intermediate {
 		b.partials++
 	}

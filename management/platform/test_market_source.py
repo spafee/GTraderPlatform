@@ -464,6 +464,214 @@ def family(binary):
         assert failed.returncode != 0 and not failed.stdout, failed
 
 
+    # Opening a long and a short does not net their available close claims.
+    # First close releases floor(301/3) and the last two release the residual.
+    def intraday(data):
+        return subprocess.run([binary, "--family-book-v2"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    def leg(sell, lots, filled, margin, unit, close, hedge=0, route=6, version=1):
+        return (f"1 1500 1\n1 1 2 3 4 5 {route} {version} 7 2 3 {sell} {lots} {filled} 0 "
+                f"{unit} 1000 {margin} 0 {margin} 0 {close} {hedge} 1 {unit}\n")
+
+    base = leg(0, 3, 3, 301, 100, 0) + leg(1, 3, 3, 300, 100, 0)
+    part = leg(1, 1, 1, 0, 101, 1)
+    rest = leg(1, 2, 2, 0, 99, 1)
+    series_result = intraday(base + part + rest + leg(0, 3, 3, 0, 99, 1))
+    assert series_result.returncode == 0, series_result
+    assert series_result.stdout.splitlines()[4::2] == [
+        "1 1 7 2 1 3 0 3 500 1000 1 0 0 -1 100 1",
+        "1 1 7 2 1 3 0 4 699 1199 2 0 0 -3 201 -2",
+        "1 1 7 2 1 3 0 5 1002 1502 3 0 0 0 300 3",
+    ], series_result
+    for mismatch in [{"route": 8}, {"version": 2}, {"hedge": 1}]:
+        rejected = intraday(base + leg(1, 1, 1, 0, 100, 1, **mismatch))
+        assert rejected.returncode == 0 and rejected.stdout.splitlines()[-2].split()[6:10] == [
+            "3", "0", "399", "899"], rejected
+    for bad in (leg(1, 1, 1, 10, 100, 1), leg(1, 1, 1, 0, 100, 2),
+                leg(1, 3, 3, 0, 2**62, 1), leg(1, 1, 1, 0, 100, 1, hedge=2)):
+        invalid = intraday(bad)
+        assert invalid.returncode != 0 and not invalid.stdout, invalid
+
+    # Limits include previously unbounded opens. Pending cancels keep
+    # the full claim until the confirmed residual is known.
+    def capped(data):
+        return subprocess.run([binary, "--family-book-v3"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    def opening(n, limits):
+        return (f"1 1500 1\n1 1 2 8 4 9 6 1 7 2 3 1 {n} 0 0 101 1000 "
+                f"{100*n} 0 0 0 0 0 1 101 {limits}\n")
+
+    initial = opening(5, "0 0 0")
+    attempt = opening(2, "2 5 6")
+    pending_close = "1 -1 1 2 8 9 1 0 0 0\n"
+    confirmed = "1 -1 1 2 8 9 2 2 200 0\n"
+    test = capped(initial + pending_close + attempt + confirmed + attempt +
+                  opening(3, "2 5 6") + opening(3, "3 10 6"))
+    assert test.returncode == 0, test
+    admissions = [line.split() for line in test.stdout.splitlines() if line.startswith("1 ")]
+    assert [int(row[6]) for row in admissions] == [0, 5, 0, 4, 6], test
+    assert [row[-2:] for row in admissions] == [
+        ["0", "0"], ["5", "5"], ["2", "2"], ["4", "4"], ["4", "4"]], test
+    for limits in ("-1 0 0", "0 1000000000 0", "0 0 -1", "0 1"):
+        invalid = capped(opening(1, limits))
+        assert invalid.returncode != 0 and not invalid.stdout, invalid
+
+    # A pending cancellation changes the owner version, even when no new
+    # admission is made. Confirmed residuals are retained by Risk only.
+    cuts = subprocess.run([binary, "--family-book-v4"], text=True, capture_output=True,
+                          input=initial + pending_close + attempt + confirmed + attempt, timeout=5)
+    assert cuts.returncode == 0 and cuts.stdout.splitlines()[1::2] == [
+        "end 1 1 1 1 1000 5 5 5",
+        "end 1 1 2 1 1000 5 5 5",
+        "end 1 2 3 1 1000 5 5 5",
+        "end 1 2 4 1 1300 0 2 2",
+        "end 1 3 5 2 1100 2 4 4",
+    ], cuts
+
+    checkpoint = subprocess.run([binary, "--family-book-v5"], text=True, capture_output=True,
+                                input=initial + pending_close + confirmed + "1 -3\n1 -3\n", timeout=5)
+    assert checkpoint.returncode == 0 and checkpoint.stdout.splitlines()[-6:] == 2 * [
+        "balance 2 3 1000 800", "scope 2 9 0 3 2 2 -2", "end 1 1 3 1 1300 0 2 2",
+    ], checkpoint
+    wrong = subprocess.run([binary, "--family-book-v5"], text=True, capture_output=True,
+                           input=initial + "2 -3\n", timeout=5)
+    assert wrong.returncode != 0 and "scope " not in wrong.stdout
+
+    # Register after a direct hold. A sell threshold of 101 is crossed
+    # on the second observation. The original 500 must still be frozen.
+    def signal(fresh, seq, bid):
+        return (f"1 -4 {fresh} 1 1500 CNY 2 1 0 20261225 {seq} 101 102 103 "
+                f"{bid} 102 2 3\n" + initial.split("\n", 1)[1])
+
+    def mixed(data):
+        return subprocess.run([binary, "--family-book-v6"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    quiet = signal(1, 1, 100)
+    cross = signal(0, 2, 101)
+    observed = mixed(initial + quiet + cross + "1 -3\n")
+    lines = observed.stdout.splitlines()
+    assert observed.returncode == 0 and lines[2:4] == [
+        "observed", "end 1 1 2 1 1000 5 5 5"], observed
+    assert lines[-1] == "end 1 2 3 2 500 10 10 10" and lines[-3].startswith(
+        "signal 2 1 CNY 2 1 0 20261225 1 ") and lines[-2].endswith(" 0 2"), observed
+    for invalid in (quiet, signal(0, 3, 101), signal(0, 2, 102)):
+        assert mixed(initial + quiet + invalid).returncode != 0
+
+    # A conditional order consumes its one attempt even when risk rejects.
+    def once(data):
+        return subprocess.run([binary, "--family-book-v7"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    armed = quiet.replace("1 -4 ", "1 -5 ")
+    fire = cross.replace("1 -4 ", "1 -5 ")
+    again = signal(0, 3, 101).replace("1 -4 ", "1 -5 ")
+    # The v8 strategy cannot silently change its position purpose.
+    def by_purpose(data, purpose):
+        header, row = data.split("\n", 1)
+        fields = row.split()
+        fields[22] = str(purpose)
+        return header + "\n" + " ".join(fields) + "\n"
+
+    def book8(data):
+        return subprocess.run([binary, "--family-book-v8"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    def book9(data):
+        return subprocess.run([binary, "--family-book-v9"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    def intent(data, night):
+        return data.rstrip() + f" {night}\n"
+
+    # Locked and residual parcels keep the original holding intent. A
+    # same-day close consumes FIFO and must never declare carry itself.
+    def carry(sell, lots, price, closing, night):
+        row = leg(sell, lots, lots, 0 if closing else 100 * lots, price, closing)
+        return intent(row.rstrip() + " 0 0 0", night)
+
+    night = carry(0, 3, 100, 0, 1)
+    day = carry(0, 2, 100, 0, 0)
+    unwind = carry(1, 2, 101, 1, 0)
+    checked = book9(night + day + unwind + "1 -3\n")
+    assert checked.returncode == 0 and "scope 2 5 0 0 3 5 3 1\n" in checked.stdout, checked
+    assert "parcel " not in checked.stdout
+    # A refused close advances the private attempt but consumes no public
+    # serial. A later partial close must identify its lock by serial 3.
+    blocked = intent(leg(1, 2, 1, 0, 101, 1).rstrip() + " 0 0 0", 0)
+    proof = subprocess.run([binary, "--family-book-v10"], text=True,
+                           input=unwind + night + day + blocked + "1 -3\n",
+                           capture_output=True, timeout=5)
+    assert proof.returncode == 0, proof
+    assert [x for x in proof.stdout.splitlines() if x.startswith("parcel ")] == [
+        "parcel 2 5 6 1 0 0 1 1 3 100 100 1",
+        "parcel 2 5 6 1 0 0 1 1 0 100 100 1",
+        "parcel 2 5 6 1 0 0 1 2 0 100 200 0",
+    ], proof
+    # One of three original lots survives the post-cut close. The two
+    # subsequently opened lots retain their own basis across both marks.
+    stamp = "4 1 2 1 20261102"
+    original = "2 5 6 1 0 0 1 3 0 100 300 1"
+    def publish(rev, value, margin, gain):
+        return f"1 -7 {stamp} {rev} 1 {original} {value} {margin} {gain}\n"
+    initial = publish(1, 110, 80, 30)
+    data = (night + f"1 -6 {stamp}\n" + day + unwind + publish(1, 110, 80, 31)
+            + initial + initial + publish(2, 105, 90, 15) + "1 -3\n")
+    settlement = subprocess.run([binary, "--family-book-v11"], text=True,
+                                input=data, capture_output=True, timeout=5)
+    lines = settlement.stdout.splitlines()
+    assert settlement.returncode == 0 and f"cutoff 1 {stamp} 1" in lines, settlement
+    assert "parcel " + original in lines and lines.count("publish_refused") == 1
+    assert lines.count(f"published 1 {stamp} 1 4") == 2
+    assert lines.count(f"published 1 {stamp} 2 5") == 2
+    assert "parcel 2 5 6 1 0 0 1 1 0 105 90 1" in lines
+    assert "parcel 2 5 6 1 0 0 1 2 0 100 200 0" in lines
+    assert lines[-1] == "end 1 3 5 3 1217 0 3 5", settlement
+    assert book9(carry(1, 1, 100, 1, 1)).returncode != 0
+    assert book9(carry(0, 1, 100, 0, 2)).returncode != 0
+    assert book9(intent(armed, 1) + intent(fire, 0)).returncode != 0
+    overnight = book9(intent(armed, 1) + intent(fire, 1) + "1 -3\n")
+    assert overnight.returncode == 0 and any(
+        line.startswith("working ") and line.endswith(" 1")
+        for line in overnight.stdout.splitlines()), overnight
+
+    arb = by_purpose(armed, 2)
+    assert once(arb).returncode != 0
+    assert book8(by_purpose(armed, 3)).returncode != 0
+    assert book8(arb + fire).returncode != 0
+    trade = book8(arb + by_purpose(fire, 2) + "1 -3\n")
+    assert trade.returncode == 0 and trade.stdout.count("condition ") == 2, trade
+    assert trade.stdout.endswith("end 1 1 2 1 1000 5 5 5\n"), trade
+
+    accepted = once(armed + fire + "1 -3\n")
+    assert accepted.returncode == 0 and accepted.stdout.count("condition ") == 2, accepted
+    assert accepted.stdout.endswith("end 1 1 2 1 1000 5 5 5\n"), accepted
+    assert mixed(armed).returncode != 0
+    for invalid in (armed + cross, quiet + fire, armed + fire + again):
+        assert once(invalid).returncode != 0
+
+    # A quiet observation already pinned cash even though zero order
+    # rows have reached risk. Update only with balanced, current bases.
+    allocation = "1 -2 2\n2 3 1000 4 400\n3 1 500 2 1100\n"
+    updated = cross.replace(" 7 2 3 1 5 0 0 101 1000 ", " 7 2 4 1 5 0 0 101 400 ")
+    after = mixed(quiet + allocation + updated + "1 -3\n")
+    assert after.returncode == 0 and after.stdout.splitlines()[:5] == [
+        "observed", "end 1 0 1 0 1500 0 0 0", "fund 2 4 400 400 1500",
+        "fund 3 2 1100 1100 1500", "end 1 0 2 0 1500 0 0 0"], after
+    assert after.stdout.splitlines()[5].split()[6:10] == ["1", "0", "400", "1500"], after
+    assert after.stdout.endswith("end 1 1 3 0 1500 0 0 0\n"), after
+    refused = armed + allocation + updated.replace("1 -4 ", "1 -5 ")
+    rejected = once(refused + "1 -3\n")
+    assert rejected.returncode == 0 and rejected.stdout.count("condition ") == 2, rejected
+    assert rejected.stdout.endswith("end 1 1 3 0 1500 0 0 0\n"), rejected
+    assert once(refused + again.replace(" 7 2 3 1 5 0 0 101 1000 ", " 7 2 4 1 5 0 0 101 400 ")).returncode != 0
+    for bad in (allocation, quiet + allocation.replace("3 1000", "2 1000"),
+                quiet + allocation.replace("1100", "1101")):
+        invalid = mixed(bad)
+        assert invalid.returncode != 0 and "fund " not in invalid.stdout, invalid
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)

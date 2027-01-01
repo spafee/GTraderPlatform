@@ -92,7 +92,29 @@ def timeline(stderr, terms, count, interval, complete=True):
                 assert verified == confirmed == published > 0 and term % 2 == 0
             else:
                 assert recheck == 0
+            assert sample[prefix + "join_phase"] in range(5)
+            for call in ("write_ns", "sync_ns"):
+                assert 0 <= sample[prefix + "longest_" + call] <= sample[prefix + call]
+            if verified:
+                assert sample[prefix + "bytes"] > 0 and sample[prefix + "sync_calls"] > 0
+                assert sample[prefix + "readback_ns"] >= 0
+            if term % 2:
+                assert all(v == 0 for k, v in sample.items() if k.startswith(prefix))
             waits += wait + recheck
+        replica_wait = 0
+        for side in ("first", "second"):
+            prefix = side + "_replica_"
+            attempt, published, confirmed, writing, queued, final, wait = (
+                sample[prefix + key] for key in
+                ("attempt", "published", "confirmed", "in_flight", "queued", "final", "join_ns"))
+            assert published == confirmed + writing + queued
+            assert 0 <= confirmed <= final <= published
+            if not attempt:
+                assert published == wait == 0
+            else:
+                assert term % 2 == 0 and published == sample[side + "_primary_published"]
+            replica_wait += wait
+        assert replica_wait <= sample["cleanup_release_ns"]
         if term % 2:
             assert sample["directory_ns"] == 0
         elif complete:
@@ -117,6 +139,17 @@ def timeline(stderr, terms, count, interval, complete=True):
         for side in ("first", "second"):
             cut = [sample[f"{side}_{name}_ns"] for name in ("copies", "replay", "project", "retain")]
             assert min(cut) >= 0 and sum(cut) == sample[f"{side}_cut_ns"], sample
+            sizes, commits = set(), set()
+            for role in ("local", "origin", "controller"):
+                prefix = f"{side}_{role}_"
+                parts = [sample[prefix + key + "_ns"] for key in ("write", "sync", "readback", "other")]
+                assert min(parts) >= 0 and sum(parts) == sample[prefix + "elapsed_ns"] <= cut[0], sample
+                sizes.add(sample[prefix + "bytes"])
+                commits.add(sample[prefix + "commits"])
+            assert len(sizes) == len(commits) == 1, sample
+            # Even the capacity fixture fits in one 8192-row snapshot.
+            assert commits == {int(bool(cut[0]))}, sample
+            assert min(sizes) > 0 if cut[0] else sizes == {0}, sample
             retained = [sample[f"{side}_{name}_ns"] for name in (
                 "owner_check", "proof_encode", "proof_publish", "file_bind",
                 "proof_check", "owner_recheck", "file_register", "stage_launch", "stage_join")]
@@ -138,6 +171,10 @@ def timeline(stderr, terms, count, interval, complete=True):
                 phases = [sample[f"{side}_{name}_ns"] for name in ("intent", "write", "lookup", "verify")]
                 assert min(phases) >= 0 and sum(phases) == sample[f"{side}_receipt_ns"], sample
                 assert sum(pending) == sample[f"{side}_write_ns"], sample
+                lookup = [sample[f"{side}_lookup_{name}_ns"] for name in
+                          ("open", "sync", "close", "read", "stamp", "resolve")]
+                assert min(lookup) >= 0 and sum(lookup) == sample[f"{side}_lookup_ns"], sample
+                assert lookup[1] > 0 and lookup[3] > 0, sample
                 assert sample[f"{side}_blocks"] > 0, sample
     return samples
 
@@ -276,6 +313,18 @@ def check_boundary(stderr, term, closing):
     return samples
 
 
+def late_first_business(root):
+    run = subprocess.run(command(root, 2, test="late-first-business", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr[-1000:]
+    samples = timeline(run.stderr, 5, 32, 0)
+    assert samples[0]["gap"] >= 96
+    for side in ("first", "second"):
+        assert samples[1][side + "_primary_early_seal"] == 1, side
+        assert samples[1][side + "_primary_verified"] == 103
+    assert "recovered=1 frozen=0" in run.stdout
+
+
 def held_business(root):
     # The actual second primary synchronizes its configuration first.
     # The next batch stays unconfirmed through the third-slot fence.
@@ -291,6 +340,9 @@ def held_business(root):
     assert live["segment"] == 9 and not live["failed"]
     pair = samples[1]
     assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
+    # The injected sync still executes, and its wait is part of the observed call.
+    assert pair["second_primary_sync_calls"] >= 2
+    assert pair["second_primary_longest_sync_ns"] > 0
     assert pair["gap"] >= 96  # All 32 quote, submit, fill triples still outstanding.
     for side in ("first", "second"):
         assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
@@ -324,6 +376,8 @@ def held_release(root):
     for side in ("first", "second"):
         assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
         assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
+    assert pair["first_replica_attempt"] == 1
+    assert pair["first_replica_final"] == pair["first_replica_published"] == 103
     assert pair["cleanup_release_ns"] > 0 and pair["cleanup_seal_ns"] > 0
     assert pair["cleanup_notice_ns"] == pair["cleanup_collect_ns"] == 0
     assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
@@ -376,6 +430,8 @@ def held_receipt(root, rounds=4, *, side="first"):
     assert (pair["first_receipt_ns"] > 0) == second
     assert (pair["first_blocks"] > 0) == second
     assert pair["second_receipt_ns"] == pair["second_blocks"] == 0
+    for name in ("open", "sync", "close", "read", "stamp", "resolve"):
+        assert pair[f"{side}_lookup_{name}_ns"] == 0
     assert "rolling_completed" not in run.stdout and not (root / "new").exists()
     assert not (root / "manifest").exists() and not (root / "segments" / "15").exists()
     # The second stage may exist while the first lookup is held. It must
@@ -546,6 +602,7 @@ with tempfile.TemporaryDirectory() as folder:
         missing(base / "proof", "segments.control/2.proof")
         lost_primary(base / "primary-seal", "lost-primary")
         lost_primary(base / "late-loss", "lost-after-publish")
+        late_first_business(base / "late-first")
         held_business(base / "blocked-business")
         held_release(base / "blocked-release")
         replaced_directory(base / "replaced-directory")

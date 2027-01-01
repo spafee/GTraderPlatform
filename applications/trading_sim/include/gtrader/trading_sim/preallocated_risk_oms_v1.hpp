@@ -13,8 +13,6 @@
 #include <thread>
 #include <vector>
 
-namespace family_admission { class OfflineSeries; }
-
 namespace gtrader::client::v1 { class OfflineTraderImpl; }
 
 namespace gtrader::execution_projection {
@@ -141,7 +139,6 @@ public:
 // Gateway send authority is implied by an Applied result.
 class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
-  friend class ::family_admission::OfflineSeries;
   friend class execution_projection::InMemoryExecutionV1;
   friend class execution_projection::MemoryBusinessGroupV1;
   friend class gtrader::client::v1::OfflineTraderImpl;

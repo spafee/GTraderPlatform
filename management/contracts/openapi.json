@@ -129,9 +129,13 @@
                     "type": "integer",
                     "description": "fill 与 confirm 必填，原委托累计成交手数，包含此前已成交量"
                   },
+                  "strategy": {
+                    "type": "string",
+                    "description": "仅供 query 按本人的策略编号精确筛选"
+                  },
                   "offset": {
                     "type": "integer",
-                    "description": "仅限无筛选查询，每页 64 笔"
+                    "description": "仅限未指定请求号的查询，按筛选后结果每页 64 笔"
                   }
                 }
               }
@@ -171,6 +175,7 @@
     "/trader/simulate": {
       "post": {
         "operationId": "traderSimulate",
+        "description": "单笔日内策略限价开仓可附加 top 对象。sequence 从 1 连续递增，exchange、received 为 RFC3339 时间，至 at 不超过 1 秒，bidTicks、askTicks 为正整数价位且买价低于卖价，bidLots、askLots 为正手数。必须指定 strategy，禁止预填成交及撤单。未触发也推进序号。数量限制使用已复核并收到回执的授权。caps 为原单上限，before.gross 和 before.day 是委托前的持仓与当日开仓占用，均含未成交开仓数量。",
         "summary": "在登录授权范围内执行离线核心联验",
         "parameters": [
           {
@@ -1677,6 +1682,7 @@
       },
       "post": {
         "operationId": "postMandates",
+        "description": "policy 的 orderLots、grossLots、dayLots 分别为单笔、合约持仓和当日开仓上限。以 1 至 999999999 的十进制整数字符串表示，空字符串或未指定表示不附加该项限制。",
         "tags": [
           "交易权限"
         ],
@@ -4842,10 +4848,11 @@
     "/mandates/trading-book": {
       "get": {
         "operationId": "getMandatesTradingBook",
+        "description": "rows[].positions 按原柜台版本、合约、方向、投保和乘数分列今仓，lots、locked、free 分别为持仓、锁定及未锁定手数。空数组表示无今仓，缺失表示不可用。average 为加权均价，notional 为剩余开仓名义金额，margin 为持仓保证金。orders[].evidence 仅随已准入委托返回。at 为原模拟时间，master、vendor、counterVersion、revision、fundVersion、grant、receipt 为原主账户、柜台类型及版本、账户与资金版本、授权编号和回执。margin、fee 为全单预占金额。sources 记录原费率种类、层级、目标、批次、版本和生效日。编号、版本和金额均为字符串。",
         "tags": [
           "交易权限"
         ],
-        "summary": "核对本实例交易日模拟资金与主子额度版本",
+        "summary": "核对本实例交易日模拟资金、主子额度版本、合约用量与委托回执",
         "parameters": [
           {
             "in": "query",
@@ -4862,11 +4869,15 @@
             "schema": {
               "type": "string"
             }
-          }
+          },
+          {"in":"query","name":"state","schema":{"type":"string","enum":["","active","working","pending","filled","cancelled","rejected"]}},
+          {"in":"query","name":"filter","description":"精确匹配交易员、策略、请求号、合约或柜台编号","schema":{"type":"string","maxLength":32}},
+          {"in":"query","name":"page","schema":{"type":"integer","minimum":1,"maximum":137}},
+          {"in":"query","name":"snapshot","description":"第 2 页起须提交首页返回的快照号，委托变更返回 409","schema":{"type":"string"}}
         ],
         "responses": {
           "200": {
-            "description": "请求成功。业务状态及数据完整性以响应为准。",
+            "description": "rows[].quantities 按合约核对当日开仓成交 opened、开仓挂单 working、双向持仓 position、持仓占用 gross、当日开仓占用 day（整数手）。当前授权及版本可确认时返回 currentGrant、currentCaps。仅设置相应上限时提供 grossLeft、dayLeft（非负整数字符串）。核对异常见 quantityWarning。缺失值不可视为零。",
             "content": {
               "application/json": {
                 "schema": {
@@ -4895,6 +4906,7 @@
           "交易权限"
         ],
         "summary": "主子账户离线核心联验",
+        "description": "日内限价开仓 open、平今 closeToday。普通平仓 close 还需核准平仓、平今和 todayFirst。仅匹配同柜台版本今仓。平仓回执 released 和 realized 为累计释放保证金和平仓盈亏，使用币种金额字符串。",
         "requestBody": {
           "required": true,
           "content": {

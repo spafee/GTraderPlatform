@@ -1,4 +1,8 @@
 #include "memory_business_internal.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <unistd.h>
 
 namespace gtrader::execution_projection {
 using namespace business;
@@ -200,10 +204,63 @@ std::optional<runtime::ReplaySealV1> ContinuousTradingV1::Source::archive_image(
       },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Snapshot,pins.size()+rows.size()).seal;
 } catch (...) { return {}; }
 
+namespace {
+using CopyTiming=ContinuousTradingV1::Source::CopyTiming;
+using CopyClock=std::chrono::steady_clock;
+U copy_ns(CopyClock::time_point start) noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(CopyClock::now()-start).count();
+}
+using PrimaryJoin=ContinuousTradingV1::Retirement::PrimaryJoin;
+using Phase=PrimaryJoin::Phase;
+struct TimedIo {
+  runtime::JournalCommitIoV1 base;
+  CopyTiming& totals;
+  std::atomic<Phase>* phase;
+  PrimaryJoin& primary;
+};
+// Keep short-write and EINTR handling in journal_commit_bytes_v1.
+ssize_t timed_write(void* context,int fd,const std::uint8_t* data,std::size_t size) noexcept {
+  auto& [base,t,phase,primary]=*static_cast<TimedIo*>(context);
+  if (phase) phase->store(Phase::Write,std::memory_order_relaxed);
+  const auto start=CopyClock::now();
+  const auto n=base.write ? base.write(base.context,fd,data,size) : ::write(fd,data,size);
+  const auto error=errno;
+  const auto elapsed=copy_ns(start);
+  if (phase) {
+    phase->store(Phase::Other,std::memory_order_relaxed);
+    primary.longest_write_ns=std::max(primary.longest_write_ns,elapsed);
+  }
+  t.write+=elapsed;
+  if (n>0) t.bytes+=n;
+  errno=error;
+  return n;
+}
+int timed_sync(void* context,int fd) noexcept {
+  auto& [base,t,phase,primary]=*static_cast<TimedIo*>(context);
+  if (phase) phase->store(Phase::Sync,std::memory_order_relaxed);
+  const auto start=CopyClock::now();
+  const auto rc=base.sync ? base.sync(base.context,fd) : ::fsync(fd);
+  const auto error=errno;
+  const auto elapsed=copy_ns(start);
+  if (phase) {
+    phase->store(Phase::Other,std::memory_order_relaxed);
+    primary.longest_sync_ns=std::max(primary.longest_sync_ns,elapsed);
+  }
+  t.sync+=elapsed;
+  ++t.commits;
+  errno=error;
+  return rc;
+}
+}
+
 void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem::path& path,
-                           runtime::JournalCommitIoV1 io,bool mirror,std::optional<Word> through) {
+                           runtime::JournalCommitIoV1 io,bool mirror,std::optional<Word> through,CopyTiming* timing) {
   sink.worker.start([&w=*this,&sink,&rows=history.rows,path,scope=history.config.group,io,mirror,
-                     through,coalesce=history.config.coalesce_archive](auto& worker) {
+                     through,timing,coalesce=history.config.coalesce_archive](auto& worker) {
+    if (timing && (!through || !mirror || io.write || io.sync)) return false;
+    const bool primary=coalesce && !mirror && !through;
+    auto* stats=primary ? &sink.timing.io : timing;
+    const auto start=stats ? CopyClock::now() : CopyClock::time_point{};
     if (through) worker.request_stop();
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
@@ -235,6 +292,9 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       // syncs without changing the live confirmation window or relay frames.
       const auto limit=!through || io.write ? runtime::ArchiveBatchV1::Standard :
           (coalesce && !io.sync ? runtime::ArchiveBatchV1::Snapshot : runtime::ArchiveBatchV1::Burst);
+      // Select the original batch size before wrapping either I/O path.
+      TimedIo timed{io,stats ? *stats : sink.timing.io,primary ? &sink.phase : nullptr,sink.timing};
+      const auto commit_io=stats ? runtime::JournalCommitIoV1{&timed,timed_write,timed_sync} : io;
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();
@@ -261,11 +321,13 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
               return Poll::Finished;
             }
             return offer(out);
-          },io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0);
+          },commit_io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0);
       if (!result.seal) { sink.result=result; return false; }
       compact();
       Record expected;
       U verified=0;
+      if (primary) sink.phase.store(Phase::Readback,std::memory_order_relaxed);
+      const auto read_start=stats ? CopyClock::now() : CopyClock::time_point{};
       if (runtime::detail::read_archive_v1(path,*result.seal,Codec::width,[&](const Record& got){
         if (verified==cursor) return false;
         render(expected,verified++);
@@ -277,13 +339,31 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
             e.correlation_id==expected.event.correlation_id &&
             e.causation_id==expected.event.causation_id && got.payload==expected.payload;
       }) && verified==cursor) sink.result=result;
+      if (stats) {
+        stats->readback=copy_ns(read_start);
+        stats->elapsed=copy_ns(start);
+      }
+      if (primary) sink.phase.store(Phase::Done,std::memory_order_relaxed);
     } catch (...) { sink.result.status=runtime::ArchiveStatusV1::Unknown; }
     return sink.result.seal.has_value();
   });
 }
 
 std::optional<std::array<runtime::ReplaySealV1,3>> ContinuousTradingV1::Source::copy_set(
-    const std::array<std::filesystem::path,3>& paths,U tip) const try {
+    const std::array<std::filesystem::path,3>& paths,U tip) const {
+  return copy_files(paths,tip,nullptr);
+}
+
+std::optional<std::array<runtime::ReplaySealV1,3>> ContinuousTradingV1::Source::copy_set_timed(
+    const std::array<std::filesystem::path,3>& paths,U tip,CopyTimings& times) const {
+  CopyTimings staged{};
+  auto seals=copy_files(paths,tip,&staged);
+  times=seals ? staged : CopyTimings{};
+  return seals;
+}
+
+std::optional<std::array<runtime::ReplaySealV1,3>> ContinuousTradingV1::Source::copy_files(
+    const std::array<std::filesystem::path,3>& paths,U tip,CopyTimings* times) const try {
   if (runtime::HotPathIoScopeV1::active() || !group_ || !group_->in_process() ||
       group_->on_owner() || group_->isolated_) return {};
   auto& writer=*group_->writer_;
@@ -300,7 +380,7 @@ std::optional<std::array<runtime::ReplaySealV1,3>> ContinuousTradingV1::Source::
   Group::Writer::Attempt local(1),origin(1),control(1);
   const std::array attempts{&local,&origin,&control};
   for (U i=0;i<paths.size();++i)
-    writer.launch(*attempts[i],*group_->history_,paths[i],{},true,rows);
+    writer.launch(*attempts[i],*group_->history_,paths[i],{},true,rows,times ? &(*times)[i] : nullptr);
   std::array<runtime::ReplaySealV1,3> seals;
   for (U i=0;i<attempts.size();++i) {
     auto& copy=*attempts[i];
