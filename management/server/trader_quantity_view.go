@@ -58,8 +58,8 @@ func (p fundPicture) quantities(id string, positions []positionPicture) ([]contr
 	return out, true
 }
 
-func compareLimits(rows []contractUsage, g *mandateEntry, rev int64) bool {
-	if g == nil || g.Receipt == "" || g.Revision != rev {
+func compareLimits(rows []contractUsage, g *mandateEntry, versions grantVersions) bool {
+	if !versions.accepts(g) {
 		return false
 	}
 	caps, err := g.Policy.numbers()

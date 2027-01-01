@@ -189,7 +189,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 }
 
 func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *familyDecision) (string, error) {
-	status, rev, err := mandateAccount(ctx, tx, p, q.Account, false)
+	status, versions, err := tradingVersions(ctx, tx, p, q.Account)
 	if err != nil {
 		return "", err
 	}
@@ -208,10 +208,10 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	if msg, e := q.evaluate(ctx, tx, status, g); msg != "" || e != nil {
 		return msg, e
 	}
-	if g == nil || g.Receipt == "" || g.Revision != rev {
+	if !versions.accepts(g) {
 		return "缺少授权回执或账户版本已变更，请重新核对授权", nil
 	}
-	r.Revision, r.Grant, r.Receipt = rev, g.ID, g.Receipt
+	r.Revision, r.Grant, r.Receipt = versions.current, g.ID, g.Receipt
 	if g.Policy.quantityLimits != (quantityLimits{}) {
 		if _, e := g.Policy.numbers(); e != nil {
 			return "", e

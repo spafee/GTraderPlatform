@@ -87,6 +87,25 @@ func currentMandate(ctx context.Context, tx pgx.Tx, account, day string) (*manda
 	return &m, nil
 }
 
+// A profile edit leaves the prior interval behind. A later allocation
+// starts at that newer version and cannot revive an earlier grant.
+const grantFloorSQL = `CASE WHEN allocation_versions @> version THEN lower(allocation_versions) ELSE version END`
+
+const tradingAccountsSQL = `(SELECT id,name,parent_id,status,purpose,version,` + grantFloorSQL + ` AS grant_floor FROM manager_accounts)`
+
+type grantVersions struct{ floor, current int64 }
+
+func (v grantVersions) accepts(g *mandateEntry) bool {
+	return g != nil && g.Receipt != "" && v.floor > 0 && g.Revision >= v.floor && g.Revision <= v.current
+}
+
+func tradingVersions(ctx context.Context, tx pgx.Tx, p principal, id string) (string, grantVersions, error) {
+	var status string
+	var v grantVersions
+	err := tx.QueryRow(ctx, "SELECT status,version,"+grantFloorSQL+" FROM manager_accounts WHERE "+accountScopeSQL+" AND id=$4", append(p.scopeArgs(), id)...).Scan(&status, &v.current, &v.floor)
+	return status, v, err
+}
+
 func mandateAccount(ctx context.Context, tx pgx.Tx, p principal, id string, lock bool) (string, int64, error) {
 	var status string
 	var rev int64

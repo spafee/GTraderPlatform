@@ -13,6 +13,16 @@ func familyFixture(t *testing.T) (fundFixture, familyOrder) {
 }
 func familyFixtureWithPolicy(t *testing.T, policy string) (fundFixture, familyOrder) {
 	t.Helper()
+	f, q := emptyFamily(t, policy)
+	_, err := f.db.Exec(t.Context(), `UPDATE manager_fund_balances SET equity=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END,balance=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END WHERE account_id IN ('931001','931002','931003')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, q
+}
+
+func emptyFamily(t *testing.T, policy string) (fundFixture, familyOrder) {
+	t.Helper()
 	if os.Getenv("MANAGER_MARKET_SOURCE") == "" {
 		t.Skip("requires isolated manager_market_source")
 	}
@@ -36,12 +46,8 @@ func familyFixtureWithPolicy(t *testing.T, policy string) (fundFixture, familyOr
 	}
 	id := submitRate(t, a, []rateRule{sampleRate("margin", "exchange", "CFFEX", "10"), sampleRate("fee", "exchange", "CFFEX", "0.01"), sampleRate("margin", "system", "", "10"), sampleRate("fee", "system", "", "0.01")}, 200)
 	b.call("POST", "rates/"+id+"/review", `{"decision":"approved","reason":"复核"}`, 200)
-	_, err := f.db.Exec(t.Context(), `UPDATE manager_fund_balances SET equity=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END,balance=CASE account_id WHEN '931001' THEN 500000 WHEN '931002' THEN 1000000 ELSE 0 END WHERE account_id IN ('931001','931002','931003')`)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var q familyOrder
-	if err = json.Unmarshal([]byte(mandateTestAt), &q); err != nil {
+	if err := json.Unmarshal([]byte(mandateTestAt), &q); err != nil {
 		t.Fatal(err)
 	}
 	q.Account, q.Trader, q.Price, q.Lots = "931002", "T01", "4000", 5

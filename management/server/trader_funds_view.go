@@ -149,8 +149,8 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 					if err != nil {
 						return err
 					}
-					var revision int64
-					err = tx.QueryRow(ctx, "SELECT version FROM manager_accounts WHERE id=$1", id).Scan(&revision)
+					var revision grantVersions
+					err = tx.QueryRow(ctx, "SELECT version,"+grantFloorSQL+" FROM manager_accounts WHERE id=$1", id).Scan(&revision.current, &revision.floor)
 					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 						return err
 					}

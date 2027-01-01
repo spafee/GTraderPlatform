@@ -69,7 +69,7 @@ func TestTraderQuantityView(t *testing.T) {
 	}
 	g := &mandateEntry{Revision: 1, Receipt: "ok"}
 	g.Policy.quantityLimits = quantityLimits{GrossLots: "5", DayLots: "11"}
-	if compareLimits(rows, g, 2) || !compareLimits(rows, g, 1) || rows[0].GrossLeft != "0" || rows[0].DayLeft != "2" {
+	if compareLimits(rows, g, grantVersions{2, 2}) || !compareLimits(rows, g, grantVersions{1, 1}) || rows[0].GrossLeft != "0" || rows[0].DayLeft != "2" {
 		t.Fatal(rows)
 	}
 	p.quantitiesByKey[key] = quantityUsage{6, 8}
