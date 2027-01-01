@@ -86,3 +86,9 @@
 - GET /api/policy/market-lots 支持 market、id、page 和 size。
 - POST /api/policy/market-lots 按 market、day、draft 和 reason 申请，回退使用 source 替代 draft。
 - POST /api/policy/market-lots/{id}/review 传入 decision 和 reason，决定为 approved 或 rejected。
+
+### 管理用户的部门归属
+
+管理库 25 为现有用户增加独立的部门和部门版本，升级时默认为未分配。管理员在用户列表的「部门」列点击「设置部门」或现有名称，可以选择已有部门、输入新名称（最多 40 字），或清空解除归属。填写原因、核对前后值后保存。搜索框可以按部门查找。内置用户和单一账户登录名不参与部门分配。
+
+部门用于人员归类。调部门保持原有用户组、角色、授权范围和在线会话。如需调整授权，另行操作用户组或角色。部门版本冲突时刷新后核对，同一事务记录变更前后的部门、版本和原因。

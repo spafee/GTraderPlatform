@@ -12,6 +12,8 @@ export interface AccessGroup {
   version: number
 }
 export interface AccessUser {
+  department?: string
+  departmentVersion?: number
   accountId?: string
   accountRun?: string
   mustChangePassword?: boolean
@@ -42,7 +44,7 @@ export interface AccessSnapshot {
 export type Edit =
   | { kind: 'users'; user?: AccessUser; action?: 'toggle' }
   | { kind: 'users'; action: 'account-login'; user?: never }
-  | { kind: 'users'; action: 'reset-password' | 'lock' | 'unlock'; user: AccessUser }
+  | { kind: 'users'; action: 'department' | 'reset-password' | 'lock' | 'unlock'; user: AccessUser }
   | { kind: 'groups'; group?: AccessGroup }
   | { kind: 'roles'; role?: AccessRole }
   | { kind: 'sessions'; username: string }

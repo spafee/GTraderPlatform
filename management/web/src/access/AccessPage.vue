@@ -28,7 +28,8 @@ const search = shallowRef('')
 const page = shallowRef(1)
 const edit = shallowRef<Edit>()
 const hints = {
-  users: '平台密码与柜台交易密码分开管理。可按登录名或交易账户编号查找。管理员请在侧栏修改自己的密码。',
+  users:
+    '平台密码与柜台交易密码分开管理。可按登录名、部门或交易账户编号查找。管理员请在侧栏修改自己的密码。',
   groups: '同一用户组内共享角色。账户组与独立账户按并集授权。',
   roles: '按职责授予权限。调整角色将影响绑定该角色的所有用户组。',
   sessions: '按登录名汇总共享管理库的会话。强制下线会结束该用户在所有实例和设备上的会话。',
@@ -49,6 +50,7 @@ const results = computed(() => {
     users: (data.value?.users ?? []).filter((u) =>
       matches(
         u.username,
+        u.department ?? '',
         u.accountId ?? '',
         u.accountRun ?? '',
         u.group ?? '',
@@ -152,6 +154,7 @@ function close(blocked: boolean) {
           <thead>
             <tr>
               <th>登录名</th>
+              <th>部门</th>
               <th>用户组</th>
               <th>角色</th>
               <th>交易账户范围</th>
@@ -163,6 +166,17 @@ function close(blocked: boolean) {
           <tbody>
             <tr v-for="u in slice(results.users)" :key="u.username">
               <td class="identifier">{{ u.username }}</td>
+              <td>
+                <button
+                  v-if="!proofOnly && !u.builtin && !u.accountId && u.departmentVersion !== undefined"
+                  class="link"
+                  :aria-label="'调整部门 ' + u.username"
+                  @click="edit = { kind: 'users', user: u, action: 'department' }"
+                >
+                  {{ u.department || '设置部门' }}
+                </button>
+                <span v-else>{{ u.department || '—' }}</span>
+              </td>
               <td>{{ u.builtin ? '系统内置' : u.accountId ? '单一账户' : u.group }}</td>
               <td>
                 {{
