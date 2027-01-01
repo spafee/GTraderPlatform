@@ -280,6 +280,9 @@ static void backlog(const Path& dir) {
   const auto tip=src.progress().published;
   const std::array<Path,3> files{dir/"set-local",dir/"set-origin",dir/"set-owner"};
   assert(!src.copy_set(files,tip));
+  S::Source::CopyTimings stats{};
+  stats.back().bytes=1;
+  assert(!src.copy_set_timed(files,tip,stats) && !stats.back().bytes);
   std::async(std::launch::async,[&] {
     // The reservation alone is a valid older prefix, not the submitted tip.
     assert(!src.copy_set({dir/"prior-a",dir/"prior-b",dir/"prior-c"},tip-1));
@@ -296,6 +299,17 @@ static void backlog(const Path& dir) {
     };
     const auto original=read(dir/"earlier",saved.file);
     const auto copies=src.copy_set(files,tip).value();
+    const std::array<Path,3> measured{dir/"m-local",dir/"m-origin",dir/"m-owner"};
+    const auto timed=src.copy_set_timed(measured,tip,stats).value();
+    for (U i=0;i<stats.size();++i) {
+      const auto& t=stats[i];
+      assert(t.bytes==original.size() && t.commits && t.commits==stats.front().commits);
+      assert(t.elapsed>=t.write+t.sync+t.readback && read(measured[i],timed[i].file)==original);
+    }
+    assert(!src.copy_set_timed({dir/"m-a",dir/"other",dir/"m-c"},tip,stats));
+    for (const auto& t:stats)
+      assert(!t.elapsed && !t.write && !t.sync && !t.readback && !t.bytes && !t.commits);
+    assert(runtime::verified_file_cut_v1(dir/"other")==wrong->file);
     for (U i=0;i<copies.size();++i) {
       const auto& copy=copies[i];
       assert(copy.manifest==saved.manifest && copy.cut.scope==saved.cut.scope &&

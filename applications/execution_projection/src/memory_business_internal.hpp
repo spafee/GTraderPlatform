@@ -172,6 +172,9 @@ struct MemoryBusinessGroupV1::Writer {
     bool early_seal{};
     runtime::ArchiveDiagnosticV1 diagnostic;
     runtime::ArchiveResultV1 result;
+    using PrimaryJoin=ContinuousTradingV1::Retirement::PrimaryJoin;
+    std::atomic<PrimaryJoin::Phase> phase{};
+    PrimaryJoin timing; // Cold writer only until join.
     runtime::AsyncArchiveWorkerV1 worker;
   };
   // Cold coordination only. The producer uses only published, never this lock.
@@ -179,7 +182,8 @@ struct MemoryBusinessGroupV1::Writer {
   std::shared_ptr<Attempt> active,replica;
   std::atomic_flag copying{};
   void launch(Attempt&,History&,const std::filesystem::path&,runtime::JournalCommitIoV1,
-              bool mirror,std::optional<Word> through={});
+              bool mirror,std::optional<Word> through={},
+              ContinuousTradingV1::Source::CopyTiming* timing=nullptr);
   std::shared_ptr<Attempt> snapshot(bool mirror=false) const {
     std::lock_guard lock(monitoring);
     return mirror ? replica : active;

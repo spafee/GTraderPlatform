@@ -71,6 +71,16 @@ public:
     // and controller files. No progress or delivery is implied by the set.
     [[nodiscard]] std::optional<std::array<runtime::ReplaySealV1,3>> copy_set(
         const std::array<std::filesystem::path,3>& paths,U published_through) const;
+    // Observations only. Per-worker wall intervals in ns, in paths order.
+    // A failed set clears all three observations, including partial writes.
+    struct CopyTiming { U elapsed{},write{},sync{},readback{},bytes{},commits{}; };
+    using CopyTimings=std::array<CopyTiming,3>;
+    [[nodiscard]] std::optional<std::array<runtime::ReplaySealV1,3>> copy_set_timed(
+        const std::array<std::filesystem::path,3>& paths,U published_through,CopyTimings&) const;
+  private:
+    std::optional<std::array<runtime::ReplaySealV1,3>> copy_files(
+        const std::array<std::filesystem::path,3>&,U,CopyTimings*) const;
+  public:
     // Copy an earlier observed progress().published, inclusive of pins.
     // Requires at least one business row and never follows a moving tip.
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_through(
@@ -498,8 +508,20 @@ public:
     // The original-file check follows join. A rejected seal contributes
     // no verified rows, even when the background readback succeeded.
     U early_seal{},recheck_ns{};
+    // Coalescing primary only. Sample the phase at join entry, then read
+    // whole-attempt counters after join. These times overlap trading.
+    enum class Phase : U { Other, Write, Sync, Readback, Done };
+    Phase phase{};
+    Source::CopyTiming io{};
+    U longest_write_ns{},longest_sync_ns{};
   };
   [[nodiscard]] bool finish_daily_primaries_with_stats(std::span<PrimaryJoin> observations);
+  // On the exclusive release worker, observe the same stopped replicas
+  // the writer destructor must join. This never grants a primary seal.
+  struct ReplicaJoin {
+    U attempt{},published{},confirmed{},in_flight{},queued{},final_confirmed{},join_ns{};
+  };
+  [[nodiscard]] bool join_daily_replicas(std::span<ReplicaJoin> observations);
   // A copied value, valid only after preparation and before publication.
   [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
     return replacement_ && !published_ ? replacement_->statement() : std::nullopt;

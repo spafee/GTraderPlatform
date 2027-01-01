@@ -140,6 +140,7 @@ int main(int argc,char** argv) try {
       else if (test=="hold-release" && days==2) mode=Mode::HoldRelease;
       else if (test=="hold-first-cut" && days==2) mode=Mode::HoldFirstCut;
       else if (test=="hold-second-cut" && days==2) mode=Mode::HoldSecondCut;
+      else if (test=="late-first-business" && days==2) mode=Mode::LateFirstBusiness;
       else if (test=="hold-second-business" && days==2) mode=Mode::HoldSecondBusiness;
       else if (test=="hold-first-receipt" && days>=2) mode=Mode::HoldFirstReceipt;
       else if (test=="hold-second-receipt" && days>=2) mode=Mode::HoldSecondReceipt;
