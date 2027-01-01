@@ -530,6 +530,15 @@ def family(binary):
         "end 1 3 5 2 1100 2 4 4",
     ], cuts
 
+    checkpoint = subprocess.run([binary, "--family-book-v5"], text=True, capture_output=True,
+                                input=initial + pending_close + confirmed + "1 -3\n1 -3\n", timeout=5)
+    assert checkpoint.returncode == 0 and checkpoint.stdout.splitlines()[-6:] == 2 * [
+        "balance 2 3 1000 800", "scope 2 9 0 3 2 2 -2", "end 1 1 3 1 1300 0 2 2",
+    ], checkpoint
+    wrong = subprocess.run([binary, "--family-book-v5"], text=True, capture_output=True,
+                           input=initial + "2 -3\n", timeout=5)
+    assert wrong.returncode != 0 and "scope " not in wrong.stdout
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)

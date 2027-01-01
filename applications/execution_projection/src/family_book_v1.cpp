@@ -382,6 +382,43 @@ std::optional<Book::Snapshot> Book::snapshot() const {
   return cut;
 }
 
+std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
+  const auto cut=snapshot();
+  const auto& s=*state_;
+  if (!cut || !s.stream || master!=cut->master || s.cash.size()!=s.opening.size()) return {};
+  Checkpoint out{*cut,{},{},{}};
+  out.balances.reserve(s.opening.size());
+  out.scopes.reserve(s.lanes.size());
+  for (const auto& [id,base]:s.opening) {
+    const auto it=s.cash.find(id);
+    if (it==s.cash.end()) return {};
+    out.balances.push_back({id,base.second,base.first,it->second});
+  }
+  for (const auto& [k,lane]:s.lanes) {
+    const auto position=lane.core.position_lots(1,k.first,k.second);
+    if (!position) return {};
+    const auto& u=lane.usage;
+    out.scopes.push_back({k.first,k.second,u.working,u.confirmed,u.gross,u.day,*position});
+  }
+  U working{};
+  out.orders.reserve(s.sequence);
+  for (U i=0;i<s.sequence;++i) {
+    const auto& entry=s.working[i];
+    if (!entry.core) continue;
+    const auto& x=entry.order;
+    const auto order=entry.core->order_view(1,entry.id);
+    const auto hold=entry.core->hold_view(1,entry.id);
+    if (!order || !hold || !hold->lots || hold->cancel_confirmed ||
+        hold->cancel_pending!=entry.pending || order->executed!=x.filled ||
+        order->external!=hold->lots || hold->lots!=x.lots-x.filled) return {};
+    working+=hold->lots;
+    out.orders.push_back({i+1,x.account,x.trader,x.instrument,x.route,x.counter_version,
+                          x.filled,hold->lots,entry.pending,x.margin-x.filled_margin,x.fee-x.filled_fee});
+  }
+  if (working!=cut->working) return {};
+  return out;
+}
+
 bool Book::admit(U key,I total,std::span<const Instruction> orders,std::span<Result> out) {
   auto& s=*state_;
   if (!s.ready()) return false;

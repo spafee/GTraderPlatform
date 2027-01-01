@@ -61,6 +61,12 @@ int main() {
   Book::Confirmation reply;
   count_owner_allocations=true;
   assert(book.report(1,{1,2,11,9,1,0,0,0},reply));
+  count_owner_allocations=false;
+  const auto pending=book.checkpoint(1);
+  assert(pending && pending->orders.size()==3 && pending->orders[0].pending &&
+         pending->orders[0].route==31 && pending->orders[0].margin==500 &&
+         pending->orders[0].fee==10 && pending->orders[0].serial==1);
+  count_owner_allocations=true;
   assert(reply.route==31 && reply.version==1 && reply.result.family==72);
   assert(book.report(1,{1,2,11,9,3,1,100,2},reply));
   assert(reply.result.working==4 && reply.result.position==1 && reply.result.family==72);
@@ -71,6 +77,17 @@ int main() {
   const auto cut=book.snapshot();
   assert(cut && cut->seen==4 && cut->remaining==378 && cut->admitted==3 &&
          cut->version==7 && cut->working==9 && cut->gross==11 && cut->day==11);
+  const auto image=book.checkpoint(1);
+  assert(!book.checkpoint(2) && image && image->cut.version==7);
+  assert(image->orders.size()==2 && image->orders[0].serial==2 && image->orders[1].serial==3);
+  assert(image->balances.size()==2 && image->scopes.size()==3);
+  assert(image->balances[0].account==2 && image->balances[0].remaining==336 &&
+         image->balances[0].opening==1050 && image->balances[0].version==2);
+  assert(image->balances[1].account==3 && image->balances[1].remaining==42);
+  const auto& x=image->scopes[1];
+  assert(x.account==2 && x.instrument==9 && x.working==0 && x.confirmed==3 &&
+         x.gross==2 && x.day==2 && x.position==2);
+  assert(book.snapshot()->version==7);
   // A changed venue for an existing instrument isolates only this book.
   next.venue=8;
   const auto prior=one[0].token;
