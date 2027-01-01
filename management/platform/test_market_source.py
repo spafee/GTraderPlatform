@@ -560,6 +560,21 @@ def family(binary):
     for invalid in (quiet, signal(0, 3, 101), signal(0, 2, 102)):
         assert mixed(initial + quiet + invalid).returncode != 0
 
+    # A quiet observation already pinned cash even though zero order
+    # rows have reached risk. Update only with balanced, current bases.
+    allocation = "1 -2 2\n2 3 1000 4 400\n3 1 500 2 1100\n"
+    updated = cross.replace(" 7 2 3 1 5 0 0 101 1000 ", " 7 2 4 1 5 0 0 101 400 ")
+    after = mixed(quiet + allocation + updated + "1 -3\n")
+    assert after.returncode == 0 and after.stdout.splitlines()[:5] == [
+        "observed", "end 1 0 1 0 1500 0 0 0", "fund 2 4 400 400 1500",
+        "fund 3 2 1100 1100 1500", "end 1 0 2 0 1500 0 0 0"], after
+    assert after.stdout.splitlines()[5].split()[6:10] == ["1", "0", "400", "1500"], after
+    assert after.stdout.endswith("end 1 1 3 0 1500 0 0 0\n"), after
+    for bad in (allocation, quiet + allocation.replace("3 1000", "2 1000"),
+                quiet + allocation.replace("1100", "1101")):
+        invalid = mixed(bad)
+        assert invalid.returncode != 0 and "fund " not in invalid.stdout, invalid
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)

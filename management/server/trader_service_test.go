@@ -141,6 +141,12 @@ func TestTraderSplitProcess(t *testing.T) {
 	}
 	send("quiet", signal, "行情未触发策略")
 	checkTop("duplicate", 409)
+	// Before the first order, a quiet observation has already pinned every
+	// sibling. Reconcile a reviewed transfer on two idle family members.
+	in := fundInput{ClientID: "quiet-transfer", Kind: "allocation", Account: "931001", Peer: "931003", Currency: "CNY", Amount: "100", Reason: "仅观察后划拨"}
+	transfer := fundSend(a, fundPreview(a, in, "100.00"))
+	client.call("POST", "trader/simulate?ref=held-quiet", fundJSON(a, map[string]any{"orders": []familyOrder{order}}), 409)
+	fundReview(b, transfer.ID, "approve", 200)
 	signal.Top.Sequence = 3
 	checkTop("gap", 409)
 	signal.Top.Sequence = 1
@@ -153,6 +159,7 @@ func TestTraderSplitProcess(t *testing.T) {
 	signal.Top.Ask = 20000
 	send("first", order, `"remaining":"398800.00"`)
 	send("signal-denied", signal, "本户可用额度不足")
+	t.Log("verified reviewed allocation after quiet observation before the first order")
 	stopAdmin()
 	t.Log("management API exited with a five-lot hold")
 	send("second", order, "本户可用额度不足")
