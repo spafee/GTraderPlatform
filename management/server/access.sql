@@ -68,3 +68,15 @@ CREATE TABLE IF NOT EXISTS manager_mfa_key (
 
 -- Empty means all parameter markets, independent of the account scope.
 ALTER TABLE manager_user_groups ADD COLUMN IF NOT EXISTS parameter_markets text[] NOT NULL DEFAULT '{}';
+
+-- One personal view per page and data source. Retain the revision on reset
+-- so that a stale browser cannot republish the previous filters.
+CREATE TABLE IF NOT EXISTS manager_account_views (
+ owner_name text NOT NULL REFERENCES manager_users(username),
+ page text NOT NULL CHECK (page IN ('accounts','stats','risk')),
+ source text NOT NULL CHECK (source IN ('management','run')),
+ version bigint NOT NULL CHECK(version>0),
+ scope text NOT NULL,
+ settings jsonb,
+ PRIMARY KEY(owner_name,page,source)
+);

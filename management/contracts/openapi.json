@@ -901,6 +901,156 @@
         }
       }
     },
+    "/account-view": {
+      "get": {
+        "operationId": "getAccountView",
+        "summary": "查询个人表格设置",
+        "parameters": [
+          {
+            "name": "view",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "accounts",
+                "stats",
+                "risk"
+              ]
+            },
+            "in": "query"
+          },
+          {
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "management",
+                "run"
+              ]
+            },
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前版本及个人设置，无设置时 settings 为空"
+          },
+          "400": {
+            "description": "设置无效"
+          },
+          "403": {
+            "description": "权限或数据来源不可用"
+          },
+          "409": {
+            "description": "版本已变化"
+          }
+        }
+      },
+      "put": {
+        "operationId": "putAccountView",
+        "summary": "保存或重置个人表格设置",
+        "parameters": [
+          {
+            "name": "view",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "accounts",
+                "stats",
+                "risk"
+              ]
+            },
+            "in": "query"
+          },
+          {
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "management",
+                "run"
+              ]
+            },
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前版本及个人设置，无设置时 settings 为空"
+          },
+          "400": {
+            "description": "设置无效"
+          },
+          "403": {
+            "description": "权限或数据来源不可用"
+          },
+          "409": {
+            "description": "版本已变化"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer"
+                  },
+                  "reset": {
+                    "type": "boolean"
+                  },
+                  "settings": {
+                    "type": "object",
+                    "properties": {
+                      "sort": {
+                        "type": "string"
+                      },
+                      "dir": {
+                        "type": "string"
+                      },
+                      "q": {
+                        "type": "string"
+                      },
+                      "group": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string"
+                      },
+                      "size": {
+                        "type": "integer",
+                        "enum": [
+                          10,
+                          20,
+                          50
+                        ]
+                      },
+                      "alert": {
+                        "type": "boolean"
+                      },
+                      "columns": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/accounts": {
       "get": {
         "operationId": "getAccounts",

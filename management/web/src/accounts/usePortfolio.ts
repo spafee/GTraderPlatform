@@ -1,3 +1,4 @@
+import { standard, type Layout, type SavedView, type ViewSettings } from './tableView'
 import { computed, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Portfolio, PortfolioView, Sort, PortfolioRow } from '../types'
@@ -78,6 +79,72 @@ export function usePortfolio(view: PortfolioView) {
   function find(value: string) {
     return apply({ portfolio: source.value, id: undefined, q: value.trim() || undefined })
   }
+  const columns = shallowRef(standard(view).columns)
+  const viewPath = computed(() =>
+    view === 'home'
+      ? ''
+      : '/api/account-view?view=' + view + '&source=' + (runtime.value ? 'run' : 'management'),
+  )
+  const preferences = useRead<SavedView>(viewPath)
+  const settings = computed<ViewSettings>(() => ({
+    columns: columns.value,
+    sort: sort.value,
+    dir: dir.value,
+    size: size.value,
+    q: query.value,
+    group: group.value,
+    status: status.value,
+    alert: alertOnly.value,
+  }))
+  function setLayout(layout: Layout) {
+    columns.value = [...layout.columns]
+    sort.value = layout.sort
+    dir.value = layout.dir
+    size.value = layout.size
+    current.value = 1
+  }
+  // Switching data sources discards the previous layout synchronously.
+  // An in-flight read must not undo a later sort or pagination choice.
+  let interacted = false
+  watch(
+    viewPath,
+    () => {
+      setLayout(standard(view))
+      interacted = false
+    },
+    { flush: 'sync' },
+  )
+  watch(
+    [sort, dir, size, current],
+    () => {
+      interacted = true
+    },
+    { flush: 'sync' },
+  )
+  watch(preferences.data, (value) => {
+    if (value?.settings && !interacted) setLayout(value.settings)
+  })
+  function useSaved() {
+    const saved = preferences.data.value?.settings
+    if (!saved) return
+    setLayout(saved)
+    selectedID.value = ''
+    return router.replace({
+      name: view,
+      query: {
+        portfolio: source.value,
+        q: saved.q || undefined,
+        group: saved.group || undefined,
+        status: saved.status || undefined,
+        alert: view === 'risk' ? String(saved.alert) : undefined,
+      },
+    })
+  }
+  function savedView(value: SavedView) {
+    interacted = true
+    preferences.data.value = value
+    setLayout(value.settings ?? standard(view))
+  }
   const exporting = shallowRef(false)
   const search = computed(() =>
     new URLSearchParams({
@@ -149,6 +216,12 @@ export function usePortfolio(view: PortfolioView) {
     }
   }
   return {
+    columns,
+    settings,
+    preferences,
+    viewPath,
+    useSaved,
+    savedView,
     runtime,
     canReadRun,
     changeSource,

@@ -10,6 +10,7 @@ import { useRead } from './useRead'
 import { normalizeGroups, type Directory } from './accounts/directory'
 import { money, timestamp } from './format'
 import { usePortfolio } from './accounts/usePortfolio'
+import ViewDialog from './accounts/ViewDialog.vue'
 import AccountTable from './accounts/AccountTable.vue'
 import AccountDetail from './accounts/AccountDetail.vue'
 import EditorDialog from './accounts/EditorDialog.vue'
@@ -28,6 +29,12 @@ const visibleGroups = computed(() =>
 )
 const {
   runtime,
+  columns,
+  settings,
+  preferences,
+  viewPath,
+  useSaved,
+  savedView,
   canReadRun,
   changeSource,
   source,
@@ -52,6 +59,13 @@ const {
   download,
   exporting,
 } = usePortfolio(props.page)
+const configuring = shallowRef(false)
+watch(viewPath, () => (configuring.value = false))
+function restoreView() {
+  lookup.value = preferences.data.value?.settings?.q ?? ''
+  drawer.value = false
+  useSaved()
+}
 const edit = shallowRef<Account | null>(),
   drawer = shallowRef(false)
 const home = props.page === 'home',
@@ -211,10 +225,34 @@ const title = computed(() =>
       >
       <button class="link" @click="clear">重置</button>
       <span class="grow"></span>
+      <button
+        v-if="preferences.error.value"
+        class="link"
+        :title="preferences.error.value"
+        @click="preferences.refresh"
+      >
+        重试表格设置
+      </button>
+      <button v-else class="link" :disabled="!preferences.data.value" @click="configuring = true">
+        表格设置
+      </button>
       <button class="icon" title="刷新数据" aria-label="刷新数据" @click="refresh">
         <RefreshCw :size="16" />
       </button>
     </div>
+    <ViewDialog
+      v-if="configuring && preferences.data.value"
+      :key="viewPath"
+      :path="viewPath"
+      :page="page"
+      :runtime="runtime"
+      :current="settings"
+      :saved="preferences.data.value"
+      @applied="savedView"
+      @restore="restoreView"
+      @retry="preferences.refresh"
+      @close="configuring = false"
+    />
     <p v-if="directory.error.value" role="alert" class="negative">
       账户组读取失败 <button class="link" @click="directory.refresh">重试</button>
     </p>
@@ -272,6 +310,8 @@ const title = computed(() =>
             </div>
           </div>
           <AccountTable
+            :key="columns.join(',')"
+            :layout="columns"
             :runtime="runtime"
             :view="page"
             :items="data.items"
