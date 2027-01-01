@@ -43,6 +43,10 @@ func fundDigest(values ...any) (string, error) {
 
 func (s fundService) submit(preview bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if !actor(c).Can("funds.write") && !actor(c).Can("funds.submit") {
+			fail(c, 403, "缺少资金经办权限")
+			return
+		}
 		var input fundInput
 		if !readBody(c, &input) {
 			return
@@ -85,6 +89,12 @@ func (s fundService) submit(preview bool) gin.HandlerFunc {
 			}
 			owners, err := lockFundAccounts(ctx, tx, user, q)
 			if err != nil {
+				return err
+			}
+			// A reversal inherits the original minimum approval depth, never its signatures.
+			plan.TwoStage = plan.TwoStage || !user.Can("funds.write")
+			q.TwoStage = plan.TwoStage
+			if err = checkFundGrant(ctx, tx, user.Username, owners, "submit", q.TwoStage); err != nil {
 				return err
 			}
 			if err = fundPolicy(ctx, tx, q, &plan, owners); err != nil {
@@ -137,7 +147,7 @@ func (s fundService) submit(preview bool) gin.HandlerFunc {
 
 // Original authority can be revoked while a transfer is pending. Do not
 // complete it under the reviewer's scope alone. Rejection remains available.
-func checkFundApplicant(ctx context.Context, tx pgx.Tx, name string, owners map[string]account) error {
+func checkFundGrant(ctx context.Context, tx pgx.Tx, name string, owners map[string]account, role string, twoStage bool) error {
 	if name == "admin" {
 		return nil
 	}
@@ -152,7 +162,19 @@ func checkFundApplicant(ctx context.Context, tx pgx.Tx, name string, owners map[
 	if err != nil {
 		return err
 	}
-	if !p.Can("accounts.read") || !p.Can("funds.read") || !p.Can("funds.write") {
+	if !p.Can("accounts.read") || !p.Can("funds.read") {
+		return errFundChanged
+	}
+	switch role {
+	case "submit":
+		if !p.Can("funds.write") && !(twoStage && p.Can("funds.submit")) {
+			return errFundChanged
+		}
+	case "review", "final":
+		if !p.Can("review") || role == "final" && !p.Can("funds.final") {
+			return errFundChanged
+		}
+	default:
 		return errFundChanged
 	}
 	for _, a := range owners {
@@ -163,9 +185,32 @@ func checkFundApplicant(ctx context.Context, tx pgx.Tx, name string, owners map[
 	return nil
 }
 
+// Do not hand off a hold to a stage that no other operator can resolve.
+// This is an availability check only. Final authorization is checked again
+// under row locks when the actual decision is made.
+func fundFinalAvailable(ctx context.Context, tx pgx.Tx, q fundRequest, first string) error {
+	var possible bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_users u
+ LEFT JOIN manager_user_groups g ON g.name=u.group_name
+ LEFT JOIN manager_roles r ON r.name=g.role_name
+ WHERE u.enabled AND NOT u.locked AND NOT u.must_change AND u.username NOT IN ($1,$2)
+ AND (u.username='admin' OR (
+ r.permissions @> ARRAY['accounts.read','funds.read','funds.final','review']::text[]
+ AND (g.all_accounts OR NOT EXISTS(SELECT FROM manager_accounts a
+ WHERE a.id IN ($3,$4) AND NOT (a.group_name=ANY(g.account_groups) OR a.id=ANY(g.account_ids)))))))`, q.Applicant, first, q.Account, q.Peer).Scan(&possible)
+	if err != nil {
+		return err
+	}
+	if !possible {
+		return fundError("没有覆盖本申请账户的独立终审人，请调整复核分工")
+	}
+	return nil
+}
+
 func (s fundService) review(c *gin.Context) {
 	var in struct {
 		Decision string `json:"decision"`
+		Stage    string `json:"stage"`
 		Reason   string `json:"reason"`
 	}
 	if !readBody(c, &in) {
@@ -188,6 +233,25 @@ func (s fundService) review(c *gin.Context) {
 		if q.Applicant == user.Username {
 			return errScope
 		}
+		// The caller must name the stage it inspected. A stale first review
+		// must not become a final decision, even for an administrator.
+		stage := ""
+		if q.TwoStage {
+			stage = "first"
+			if q.FirstReviewer != "" {
+				if in.Stage == "first" && q.FirstReviewer == user.Username && in.Decision == "approve" && in.Reason == q.FirstNote {
+					saved = q
+					return nil
+				}
+				stage = "final"
+			}
+		}
+		if in.Stage != stage {
+			return errFundChanged
+		}
+		if stage == "final" && (q.FirstReviewer == user.Username || !user.Can("funds.final")) {
+			return errScope
+		}
 		if q.State != "pending" {
 			if q.Reviewer == user.Username && q.ReviewNote == in.Reason &&
 				(in.Decision == "approve" && q.State == "approved" || in.Decision == "reject" && q.State == "rejected") {
@@ -200,9 +264,16 @@ func (s fundService) review(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		role := "review"
+		if stage == "final" {
+			role = "final"
+		}
+		if err = checkFundGrant(ctx, tx, user.Username, owners, role, q.TwoStage); err != nil {
+			return err
+		}
 		event, state, action := "release", "rejected", "驳回资金申请"
 		if in.Decision == "approve" {
-			if err = checkFundApplicant(ctx, tx, q.Applicant, owners); err != nil {
+			if err = checkFundGrant(ctx, tx, q.Applicant, owners, "submit", q.TwoStage); err != nil {
 				return err
 			}
 			if err = fundPolicy(ctx, tx, q, &plan, owners); err != nil {
@@ -210,6 +281,27 @@ func (s fundService) review(c *gin.Context) {
 			}
 			if err = priceFundPlan(ctx, tx, &q, &plan, true); err != nil {
 				return err
+			}
+			if stage == "first" {
+				if err = fundFinalAvailable(ctx, tx, q, user.Username); err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `UPDATE manager_fund_requests SET plan=plan||jsonb_build_object(
+     'firstReviewer',$2::text,'firstNote',$3::text,'firstAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
+     WHERE id=$1::text::bigint`, id, user.Username, in.Reason)
+				if err != nil {
+					return err
+				}
+				saved, _, err = readFundRequest(ctx, tx, user, id, false)
+				if err != nil {
+					return err
+				}
+				return audit(ctx, tx, user.Username, "初审通过资金申请", id, in.Reason, q, saved)
+			}
+			if stage == "final" {
+				if err = checkFundGrant(ctx, tx, q.FirstReviewer, owners, "review", true); err != nil {
+					return err
+				}
 			}
 			event, state, action = "post", "approved", "通过资金申请"
 		}

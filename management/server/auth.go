@@ -29,7 +29,7 @@ var accessPermissions = []string{
 	"mandates.read", "mandates.write", "rates.read", "rates.write",
 	"accounts.read", "accounts.write", "accounts.export", "trades.read",
 	"reference.read", "reference.write", "reference.export", "settlement.read", "settlement.write", "settlement.export", "settlement.correct", "settlement.republish",
-	"funds.read", "funds.write", "funds.export", "review", "report.read", "report.export",
+	"funds.read", "funds.write", "funds.submit", "funds.final", "funds.export", "review", "report.read", "report.export",
 	"monitor.read", "system.write", "audit.read",
 }
 var viewerPermissions = []string{

@@ -27,7 +27,7 @@ var accessRequires = map[string]string{
 	"risk.read": "trades.read", "risk.write": "risk.read", "risk.liquidate": "risk.read", "platform.run": "monitor.read",
 	"mandates.read": "accounts.read", "rates.read": "accounts.read", "mandates.write": "mandates.read", "rates.write": "rates.read",
 	"accounts.write": "accounts.read", "accounts.export": "accounts.read", "trades.read": "accounts.read",
-	"funds.read": "accounts.read", "funds.write": "funds.read", "funds.export": "funds.read",
+	"funds.read": "accounts.read", "funds.write": "funds.read", "funds.submit": "funds.read", "funds.final": "funds.read", "funds.export": "funds.read",
 	"reference.export": "reference.read", "reference.write": "reference.read", "system.write": "reference.read",
 	"settlement.write": "settlement.read", "settlement.export": "settlement.read", "settlement.correct": "settlement.read", "settlement.republish": "settlement.read", "report.export": "report.read",
 }
@@ -193,6 +193,12 @@ func (in *accessChange) validate(kind string) string {
 		}
 		if slices.Contains(in.Permissions, "risk.read") && !slices.Contains(in.Permissions, "funds.read") {
 			return "风险查询需要资金查询权限"
+		}
+		if slices.Contains(in.Permissions, "funds.write") && slices.Contains(in.Permissions, "funds.submit") {
+			return "普通资金办理与分级经办只能选择一项"
+		}
+		if slices.Contains(in.Permissions, "funds.final") && !slices.Contains(in.Permissions, "review") {
+			return "资金终审需要业务复核权限"
 		}
 		for _, p := range in.Permissions {
 			if dep, ok := accessRequires[p]; ok && !slices.Contains(in.Permissions, dep) {
