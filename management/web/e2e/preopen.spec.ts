@@ -45,3 +45,36 @@ test('viewer has no opening checks entry', async ({ page }) => {
   await login(page, 'viewer')
   await expect(page.getByRole('link', { name: '开盘前检查' })).toHaveCount(0)
 })
+
+for (const [item, category] of [
+  ['品种规格', '品种规格'],
+  ['最后交易日', '合约'],
+  ['合约', '合约'],
+  ['结算汇率', '汇率'],
+]) {
+  test(`preopen opens the correct reference category for ${item}`, async ({ page }) => {
+    await login(page, 'admin')
+    await page.getByRole('link', { name: '开盘前检查' }).click()
+    const scenario = await fillPreopen(page)
+    await page.route('**/api/mandates/preopen', (route) =>
+      route.fulfill({
+        json: {
+          scenario,
+          checked: '2026-12-24T10:00:00Z',
+          items: [{ item, state: 'review', detail: '请核对' }],
+        },
+      }),
+    )
+    await page.getByRole('button', { name: '开始检查' }).click()
+    if (item === '结算汇率' || item === '最后交易日')
+      await page.setViewportSize({ width: 390, height: 844 })
+    const table = page.getByRole('table', { name: '开盘前检查结果' })
+    await table.getByRole('link', { name: item, exact: true }).click()
+    const nav = page.getByRole('navigation', { name: '基础数据分类' })
+    await expect(nav.getByRole('button', { name: category, exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    await expect(page.getByRole('table', { name: category, exact: true })).toBeVisible()
+  })
+}

@@ -9,11 +9,13 @@ const links: Record<string, string> = {
   交易账户: '/account-links',
   登录策略: '/mandates',
   授权回执: '/mandates',
-  合约: '/reference',
+  合约: '/reference?catalog=contract',
+  最后交易日: '/reference?catalog=contract',
+  品种规格: '/reference?catalog=productspec',
   交易日与时段: '/calendar',
   柜台路由: '/account-links',
   柜台连接: '/counter-accounts',
-  结算汇率: '/reference',
+  结算汇率: '/reference?catalog=fx',
   保证金与手续费: '/rates',
   一手买开试算: '/funds',
   模拟业务日: '/rollover',
@@ -141,13 +143,15 @@ async function inspect() {
           <tr v-for="row in visible" :key="row.item">
             <th>
               <router-link
+                v-if="links[row.item]"
                 :to="
                   row.item === '上日结算' && report.previous
                     ? links[row.item] + '&day=' + report.previous
-                    : links[row.item] || '/preopen'
+                    : links[row.item]
                 "
                 >{{ row.item }}</router-link
               >
+              <span v-else>{{ row.item }}</span>
             </th>
             <td :class="row.state">{{ labels[row.state] }}</td>
             <td>{{ row.detail }}</td>

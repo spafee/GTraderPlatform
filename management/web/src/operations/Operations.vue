@@ -16,9 +16,9 @@ const focus = computed(() =>
     : '',
 )
 watch(
-  focus,
-  (id) => {
-    if (id) reference.value = 'price'
+  [focus, () => (props.page === 'reference' ? route?.query.catalog : undefined)],
+  ([id, requested]) => {
+    reference.value = id ? 'price' : (references.find((entry) => entry === requested) ?? 'exchange')
   },
   { immediate: true },
 )
