@@ -156,3 +156,33 @@ func TestPreopenFX(t *testing.T) {
 	}
 	check("ok")
 }
+
+func TestPreopenFXFreshness(t *testing.T) {
+	db := testDB(t)
+	ctx := t.Context()
+	_, err := db.Exec(ctx, `INSERT INTO manager_ops_fx(base,quote,day,rate,basis,version) VALUES
+ ('EUR','CNY','2027-01-11',6,'settlement',1),
+ ('EUR','CNY','2027-01-12',7,'settlement',3),
+ ('EUR','CNY','2027-01-14',8,'legacy',1),
+ ('EUR','CNY','2027-01-16',9,'settlement',5)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(day, state, detail string) {
+		t.Helper()
+		var report openingReport
+		err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error { return report.fx(ctx, tx, "EUR", day) })
+		if err != nil || len(report.Items) != 1 || report.Items[0].State != state || !strings.Contains(report.Items[0].Detail, detail) {
+			t.Fatal(err, report)
+		}
+	}
+	check("2027-01-10", "review", "缺少当日")
+	check("2027-01-15", "review", "最近记录 2027-01-12 · 版本 3，未沿用")
+	check("2027-01-16", "ok", "版本 5")
+	for _, rate := range []string{"NaN", "0.000000001", "10000000000"} {
+		if _, err = db.Exec(ctx, `UPDATE manager_ops_fx SET rate=$1::text::numeric WHERE base='EUR' AND quote='CNY' AND day='2027-01-16' AND basis='settlement'`, rate); err != nil {
+			t.Fatal(err)
+		}
+		check("2027-01-16", "review", "数值异常")
+	}
+}

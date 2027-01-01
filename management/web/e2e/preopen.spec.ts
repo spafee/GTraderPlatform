@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { fillPreopen } from './preopen-form'
 import { login } from './login'
 
 test('preopen checks the explicit scenario, never reuses old results and links the prior settlement', async ({
@@ -6,24 +7,7 @@ test('preopen checks the explicit scenario, never reuses old results and links t
 }) => {
   await login(page, 'admin')
   await page.getByRole('link', { name: '开盘前检查' }).click()
-  const input = {
-    trader: 'T01',
-    account: '931002',
-    contract: 'IF2701',
-    price: '4000',
-    day: '2026-12-25',
-    at: '2026-12-25T10:00:00+08:00',
-  }
-  for (const [label, v] of Object.entries({
-    交易员: input.trader,
-    子账户: input.account,
-    合约: input.contract,
-    试算价格: input.price,
-    交易日: input.day,
-    '拟交易时刻（北京时间）': '2026-12-25T10:00',
-  })) {
-    await page.getByLabel(label, { exact: true }).fill(v)
-  }
+  const input = await fillPreopen(page)
   const button = page.getByRole('button', { name: '开始检查' })
   const table = page.getByRole('table', { name: '开盘前检查结果' })
   await button.click()
@@ -61,3 +45,36 @@ test('viewer has no opening checks entry', async ({ page }) => {
   await login(page, 'viewer')
   await expect(page.getByRole('link', { name: '开盘前检查' })).toHaveCount(0)
 })
+
+for (const [item, category] of [
+  ['品种规格', '品种规格'],
+  ['最后交易日', '合约'],
+  ['合约', '合约'],
+  ['结算汇率', '汇率'],
+]) {
+  test(`preopen opens the correct reference category for ${item}`, async ({ page }) => {
+    await login(page, 'admin')
+    await page.getByRole('link', { name: '开盘前检查' }).click()
+    const scenario = await fillPreopen(page)
+    await page.route('**/api/mandates/preopen', (route) =>
+      route.fulfill({
+        json: {
+          scenario,
+          checked: '2026-12-24T10:00:00Z',
+          items: [{ item, state: 'review', detail: '请核对' }],
+        },
+      }),
+    )
+    await page.getByRole('button', { name: '开始检查' }).click()
+    if (item === '结算汇率' || item === '最后交易日')
+      await page.setViewportSize({ width: 390, height: 844 })
+    const table = page.getByRole('table', { name: '开盘前检查结果' })
+    await table.getByRole('link', { name: item, exact: true }).click()
+    const nav = page.getByRole('navigation', { name: '基础数据分类' })
+    await expect(nav.getByRole('button', { name: category, exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    await expect(page.getByRole('table', { name: category, exact: true })).toBeVisible()
+  })
+}
