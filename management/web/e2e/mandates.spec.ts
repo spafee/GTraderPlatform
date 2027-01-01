@@ -80,6 +80,22 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
             basis: '主子资金或成员已变化，待核对',
             held: '12345.6789',
             pending: 1,
+            positions: [
+              {
+                contract: 'IF2701',
+                counter: 'CN01',
+                counterVersion: '9007199254740993',
+                purpose: 'speculation',
+                side: 'long',
+                multiplier: '300',
+                lots: 2,
+                locked: 1,
+                free: 1,
+                average: '4000.12345678',
+                notional: '2400074.0741',
+                margin: '240000.00',
+              },
+            ],
           },
         ],
       },
@@ -87,6 +103,20 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   )
   await btn('刷新快照').click()
   await expect(dialog.locator('dd').filter({ hasText: '12,345.6789' })).toBeVisible()
+  const positions = dialog.getByRole('table', { name: '当日持仓 USD' })
+  await expect(positions.getByRole('cell')).toHaveText([
+    'IF2701',
+    'CN01 / 9007199254740993',
+    '投机',
+    '多',
+    '2',
+    '1',
+    '1',
+    '300',
+    '4,000.12345678',
+    '2,400,074.0741',
+    '240,000.00',
+  ])
   const orders = dialog.getByRole('table', { name: '模拟委托明细' })
   await expect(orders).toContainText('00091 / 1')
   await expect(orders).toContainText('待撤')
