@@ -77,12 +77,14 @@ def check_bc_rank(n, slow, basis_points, value):
 
 def check_business_diagnostics(totals, crossings, splits, routes, bc):
     """Reconcile optional BC diagnostics emitted after the measured window."""
+    edges = ("business_core_first_1us", "business_core_last_1us")
+    fine = any(key in totals for key in edges)
     if crossings is None:
-        if splits:
+        if splits or fine:
             raise ValueError("missing crossing summary")
         return
 
-    def counts(values):
+    def counts(values, population_sum=totals["orders"]):
         slow, samples = [], 0
         for value in values:
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]+/[0-9]+", value):
@@ -92,7 +94,7 @@ def check_business_diagnostics(totals, crossings, splits, routes, bc):
                 raise ValueError("BC misses exceed population")
             samples += population
             slow.append(missed)
-        if samples != totals["orders"]:
+        if samples != population_sum:
             raise ValueError("wrong BC population")
         return slow
 
@@ -106,6 +108,14 @@ def check_business_diagnostics(totals, crossings, splits, routes, bc):
     bins = counts(phase.split(","))
     if len(bins) != 20 or sum(counts(crossings.values())) != sum(bins) or sum(bins) != sum(expected):
         raise ValueError("BC slow totals disagree")
+    if fine:
+        for key, index in zip(edges, (0, 19)):
+            raw = totals.get(key)
+            if not isinstance(raw, str) or len(raw.split(",")) != 50:
+                raise ValueError("missing or malformed BC start bins")
+            population = int(phase.split(",")[index].split("/")[1])
+            if sum(counts(raw.split(","), population)) != bins[index]:
+                raise ValueError("fine BC misses disagree with 50 us summary")
     for key, rank in (("p50_ns", 5000), ("p99_ns", 9900), ("p999_ns", 9990), ("p9999_ns", 9999)):
         if key in bc:
             check_bc_rank(totals["orders"], sum(bins), rank, bc[key])

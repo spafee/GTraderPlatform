@@ -64,6 +64,22 @@ void check_cadence() {
   require(out.str().find("total_990_999us=")==std::string::npos,"idle denominator unavailable");
   require(out.str().find("slow_0_49us=1,0,")!=std::string::npos &&
           out.str().find(" total_")==std::string::npos,"idle starts have no denominator");
+  // The same absolute B clock drives the business summary. Keep both
+  // endpoints of the 40+10 bin join and wrap at exactly one millisecond.
+  CorePhase all,missed;
+  for (U b:{49999,50000,949999,950000,989999,990000,999999,1000000}) all.record(b);
+  for (U b:{49999,989999,999999}) missed.record(b);
+  std::ostringstream report;
+  missed.report_edges(report,all);
+  std::ostringstream expected;
+  expected<<"business_core_first_1us=0/1";
+  for (int i=1;i<49;++i) expected<<",0/0";
+  expected<<",1/1\nbusiness_core_last_1us=0/1";
+  for (int i=1;i<39;++i) expected<<",0/0";
+  expected<<",1/1,0/1";
+  for (int i=41;i<49;++i) expected<<",0/0";
+  expected<<",1/1\n";
+  require(report.str()==expected.str(),"business BC phase boundaries");
   struct Sample { U b,c; };
   const std::array<Sample,5> rows{{{0,10000},{999,11000},{990000,1000000},{1990000,2000001},{2999999,3000000}}};
   std::vector<U> scratch;

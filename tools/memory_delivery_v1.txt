@@ -1,4 +1,5 @@
 CMakeLists.txt
+applications/continuous_sim/core_phase.hpp
 applications/continuous_sim/placement_v1.hpp
 applications/crossing/include/gtrader/crossing/crossing.hpp
 applications/crossing/src/crossing.cpp
