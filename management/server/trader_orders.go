@@ -93,7 +93,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	var p principal
 	err := pgx.BeginTxFunc(ctx, d.db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var e error
-		p, e = traderScope(ctx, tx, c.GetHeader("Authorization"))
+		p, e = d.traderScope(ctx, tx, c.GetHeader("Authorization"))
 		return e
 	})
 	if errors.Is(err, errTraderLogin) {

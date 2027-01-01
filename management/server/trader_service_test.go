@@ -1,0 +1,179 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"gtrader/manager/internal/traderlogin"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Exercise the production entry point in a child, also on race-test CI
+// where a separate manager binary isn't built.
+func TestSplitChild(t *testing.T) {
+	if os.Getenv("MANAGER_TEST_CHILD") != "trader-split" {
+		t.Skip("subprocess only")
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
+	t.Helper()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-test.run=^TestSplitChild$"}
+	if b := os.Getenv("MANAGER_TEST_BINARY"); b != "" {
+		binary = b
+		args = nil
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_, port, _ := net.SplitHostPort(addr)
+	l.Close()
+	cmd := exec.CommandContext(t.Context(), binary, args...)
+	cmd.Env = []string{"MANAGER_TEST_CHILD=trader-split", "MANAGER_SEPARATE_TRADER=1", "MANAGER_MODE=" + mode, "MANAGER_DATA_PROFILE=demo", "MANAGER_LOCAL_PORT=" + port, "DATABASE_URL=" + dsn, "TZ=UTC"}
+	if mode == "api" {
+		cmd.Env = append(cmd.Env, "MANAGER_ADMIN_PASSWORD="+testPassword("admin"), "MANAGER_VIEWER_PASSWORD="+testPassword("viewer"))
+	} else {
+		cmd.Env = append(cmd.Env, "MANAGER_MARKET_SOURCE="+os.Getenv("MANAGER_MARKET_SOURCE"))
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Signal(os.Interrupt)
+			if err := cmd.Wait(); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	for limit := time.Now().Add(10 * time.Second); time.Now().Before(limit); {
+		conn, e := net.DialTimeout("tcp4", addr, 100*time.Millisecond)
+		if e == nil {
+			conn.Close()
+			target := &url.URL{Scheme: "http", Host: addr}
+			return httputil.NewSingleHostReverseProxy(target), stop
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("test process unavailable", mode)
+	return nil, nil
+}
+
+func TestTraderSplitProcess(t *testing.T) {
+	f, order := familyFixture(t)
+	if err := receivePermissions(t.Context(), f.db); err != nil {
+		t.Fatal(err)
+	}
+	dsn := fixtureDSN(t, f.db)
+	a, b := &f.admin, &f.reviewer
+	var stopAdmin func()
+	a.r, stopAdmin = splitProcess(t, dsn, "api")
+	defer func() { stopAdmin() }()
+	b.r = a.r
+	a.call("GET", "me", "", 200)
+	a.call("POST", "trader/login", "{}", 404)
+	trade, stopTrader := splitProcess(t, dsn, "trader")
+	defer stopTrader()
+	client := clientFixture{t: t, r: trade}
+	client.call("POST", "login", "{}", 404)
+	client.call("GET", "me", "", 404)
+	const addr = "02:00:00:00:00:01"
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	const path = "mandates/devices"
+	w := a.call("POST", path, fundJSON(a, map[string]any{"trader": "T01", "window": traderWindow{Preferred: order.Account}, "restricted": true, "version": 0, "addresses": []string{addr}, "keys": []string{base64.StdEncoding.EncodeToString(pub)}, "reason": "独立进程联验"}), 200)
+	var v deviceView
+	if json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Pending == nil {
+		t.Fatal("pending policy")
+	}
+	b.call("POST", path, fundJSON(a, map[string]any{"trader": "T01", "version": v.Pending.Version, "decision": "approved", "reason": "独立进程复核"}), 200)
+	sign := func() string { return fundJSON(a, traderlogin.Sign("T01", addr, key)) }
+	var session struct{ Token, Book string }
+	w = client.call("POST", "trader/login", sign(), 200)
+	if json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Token == "" || session.Book == "" {
+		t.Fatal("missing session")
+	}
+	client.r = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("Authorization", "Bearer "+session.Token)
+		r.Header.Set("X-Trading-Book", session.Book)
+		r.Header.Set("X-Order-Request", r.URL.Query().Get("ref"))
+		trade.ServeHTTP(w, r)
+	})
+	send := func(ref string, q familyOrder, want string) {
+		t.Helper()
+		got := client.call("POST", "trader/simulate?ref="+ref, fundJSON(a, map[string]any{"orders": []familyOrder{q}}), 200)
+		if !strings.Contains(got.Body.String(), want) {
+			t.Fatal(got.Body.String())
+		}
+	}
+	send("first", order, `"remaining":"398800.00"`)
+	stopAdmin()
+	t.Log("management API exited with a five-lot hold")
+	send("second", order, "本户可用额度不足")
+	step := func(action string, n int, want string) {
+		t.Helper()
+		got := client.call("POST", "trader/orders", fundJSON(a, orderControl{Action: action, Request: "first", Row: 1, Filled: &n}), 200)
+		if !strings.Contains(got.Body.String(), want) {
+			t.Fatal(got.Body.String())
+		}
+	}
+	step("query", 0, `"working":5`)
+	// Expired credentials confer no trading right during the API outage.
+	if _, err := f.db.Exec(t.Context(), "UPDATE manager_trader_sessions SET expires_at=now()-interval '1 second' WHERE digest=$1", sessionDigest(session.Token)); err != nil {
+		t.Fatal(err)
+	}
+	client.call("POST", "trader/simulate?ref=expired", fundJSON(a, map[string]any{"orders": []familyOrder{order}}), 401)
+	old := session
+	w = client.call("POST", "trader/login", sign(), 200)
+	if json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Token == old.Token || session.Book != old.Book {
+		t.Fatal("login during outage changed book")
+	}
+	step("query", 0, `"remaining":"398800.00"`)
+	step("cancel", 0, `"state":"pending"`)
+	step("confirm", 2, `"remaining":"759520.00"`)
+	send("next", order, `"remaining":"158320.00"`)
+	a.r, stopAdmin = splitProcess(t, dsn, "api")
+	a.call("GET", "me", "", 200)
+	query := "mandates/trading-book?day=" + tradeDay + "&account=" + order.Account
+	a.call("GET", query, "", 404)
+	client.call("GET", query, "", 401)
+	client.cookie = a.cookie
+	if got := client.call("GET", query, "", 200); !strings.Contains(got.Body.String(), `"remaining":"158320.00"`) {
+		t.Fatal(got.Body.String())
+	}
+	step("query", 0, `"position":2`)
+	// A parallel process cannot acquire the book, even with a valid proof.
+	other, stopOther := splitProcess(t, dsn, "trader")
+	defer stopOther()
+	client.r = other
+	client.call("POST", "trader/login", sign(), 409)
+	client.call("GET", query, "", 409)
+	stopTrader()
+	client.call("POST", "trader/login", sign(), 409)
+	client.call("GET", query, "", 409)
+	t.Log("same-day owner loss did not grant a new opening balance")
+}

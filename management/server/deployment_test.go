@@ -26,6 +26,10 @@ func workerFixture(t *testing.T) (*pgxpool.Pool, string, string) {
 		t.Skip("provide a built MANAGER_TEST_BINARY")
 	}
 	db := testDB(t)
+	return db, binary, fixtureDSN(t, db)
+}
+func fixtureDSN(t *testing.T, db *pgxpool.Pool) string {
+	t.Helper()
 	schema := db.Config().ConnConfig.RuntimeParams["search_path"]
 	if !regexp.MustCompile(`^[a-z0-9_]+$`).MatchString(schema) || schema == "public" {
 		t.Fatal("expected a private schema")
@@ -43,7 +47,7 @@ func workerFixture(t *testing.T) (*pgxpool.Pool, string, string) {
 	} else {
 		dsn += " search_path=" + schema
 	}
-	return db, binary, dsn
+	return dsn
 }
 func TestProcessWorker(t *testing.T) {
 	db, binary, dsn := workerFixture(t)

@@ -93,7 +93,17 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 	ctx := c.Request.Context()
 	rows := []gin.H{}
 	snap := d.published.Load()
-	if snap != nil {
+	if snap == nil {
+		var other bool
+		if err := d.db.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_trader_desks WHERE day=$1::date AND epoch<>$2)", tradeDay, d.epoch).Scan(&other); err != nil {
+			internal(c, err)
+			return
+		}
+		if other {
+			fail(c, 409, "该交易日已绑定其他模拟账簿，请核对原实例")
+			return
+		}
+	} else {
 		err := pgx.BeginTxFunc(ctx, d.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 			for _, p := range *snap {
 				if _, ok := p.bases[id]; !ok {
@@ -136,4 +146,10 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(200, gin.H{"account": id, "day": tradeDay, "offline": true, "rows": rows})
+}
+
+func traderBusinessDay(c *gin.Context) {
+	if mode, _ := profile(); mode == "runtime" && (actor(c).RunAccount || runtimeDay == "") {
+		fail(c, 403, "当前交易日不可核账")
+	}
 }

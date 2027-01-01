@@ -101,7 +101,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		p := actor(c)
 		if desk != nil {
 			var e error
-			p, e = traderScope(ctx, tx, c.GetHeader("Authorization"))
+			p, e = desk.traderScope(ctx, tx, c.GetHeader("Authorization"))
 			if e != nil {
 				return e
 			}
