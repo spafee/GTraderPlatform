@@ -128,12 +128,12 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 	snap := d.published.Load()
 	if snap == nil {
 		var other bool
-		if err := d.db.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_trader_desks WHERE day=$1::date AND epoch<>$2)", tradeDay, d.epoch).Scan(&other); err != nil {
+		if err := d.db.QueryRow(ctx, deskConflictSQL, tradeDay, d.epoch).Scan(&other); err != nil {
 			internal(c, err)
 			return
 		}
 		if other {
-			fail(c, 409, "该交易日已绑定其他模拟账簿，请核对原实例")
+			fail(c, 409, "模拟账簿已绑定其他交易日或实例，请核对原账簿")
 			return
 		}
 	} else if len(snap.funds) > 0 {

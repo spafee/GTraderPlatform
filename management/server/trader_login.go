@@ -13,8 +13,43 @@ import (
 	"gtrader/manager/internal/traderlogin"
 )
 
-var errDeskConflict = errors.New("another simulation owns this day")
+var errDeskConflict = errors.New("unresolved simulation binding")
 var errTraderLogin = errors.New("trader login refused")
+
+// A desk has no verified cross-day carry yet. The absence of today's
+// handoff cannot release the prior desk's reservations. Only first binding
+// needs serialization across traders, including processes with different dates.
+func bindTraderDay(ctx context.Context, tx pgx.Tx, day, epoch string) error {
+	var occupied bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT FROM manager_trader_desks)").Scan(&occupied); err != nil {
+		return err
+	}
+	if !occupied {
+		// Under READ COMMITTED the statement after the lock sees a winning
+		// login's commit, or can claim the empty desk if that login rolled back.
+		if _, err := tx.Exec(ctx, "LOCK TABLE manager_trader_desks IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO manager_trader_desks(day,epoch)
+    SELECT $1::date,$2 WHERE NOT EXISTS (SELECT FROM manager_trader_desks)`, day, epoch); err != nil {
+			return err
+		}
+	}
+	return verifyTraderBinding(ctx, tx, day, epoch)
+}
+
+func verifyTraderBinding(ctx context.Context, tx pgx.Tx, day, epoch string) error {
+	var conflict bool
+	if err := tx.QueryRow(ctx, deskConflictSQL, day, epoch).Scan(&conflict); err != nil {
+		return err
+	}
+	if conflict {
+		return errDeskConflict
+	}
+	return nil
+}
+
+const deskConflictSQL = `SELECT EXISTS(SELECT FROM manager_trader_desks WHERE day<>$1::date OR epoch<>$2)`
 
 func (a *traderDesk) traderLogin(c *gin.Context) {
 	var q traderlogin.Proof
@@ -32,7 +67,7 @@ func (a *traderDesk) traderLogin(c *gin.Context) {
 	var revisions []byte
 	var expires time.Time
 	var preferred string
-	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
+	err := pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197716,hashtext($1))", q.Trader); err != nil {
 			return err
 		}
@@ -56,15 +91,8 @@ func (a *traderDesk) traderLogin(c *gin.Context) {
 			return errTraderLogin
 		}
 		// This cold binding is part of login, never the C++ admission path.
-		if _, err = tx.Exec(ctx, "INSERT INTO manager_trader_desks(day,epoch) VALUES($1::date,$2) ON CONFLICT(day) DO NOTHING", tradeDay, a.epoch); err != nil {
+		if err = bindTraderDay(ctx, tx, tradeDay, a.epoch); err != nil {
 			return err
-		}
-		var owner string
-		if err = tx.QueryRow(ctx, "SELECT epoch FROM manager_trader_desks WHERE day=$1::date", tradeDay).Scan(&owner); err != nil {
-			return err
-		}
-		if owner != a.epoch {
-			return errDeskConflict
 		}
 		// Keep nonce tombstones for longer than the signature lifetime even if
 		// a device is revoked. A new approval never restores an older session.
@@ -83,7 +111,7 @@ func (a *traderDesk) traderLogin(c *gin.Context) {
 		return audit(ctx, tx, "交易员/"+q.Trader, "交易员登录", q.Trader, "离线客户端", nil, gin.H{"version": p.Version, "restricted": p.Restricted, "accounts": len(ids)})
 	})
 	if errors.Is(err, errDeskConflict) {
-		fail(c, 409, "该交易日已绑定其他模拟账簿，请核对原实例，禁止重复上场")
+		fail(c, 409, "模拟账簿已绑定其他交易日或实例，请核对原账簿，禁止重复上场")
 		return
 	}
 	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errTraderLogin) {
