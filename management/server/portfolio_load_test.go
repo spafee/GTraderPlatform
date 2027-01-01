@@ -391,6 +391,7 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	}
 	if !stress {
 		verifyFamilyClose(t, &a, &reviewer, closeURL, 3, before)
+		verifyOpeningHistory(t, db, bindings[0], dates[1], dates[2])
 	}
 	// Normal settlement must inherit the corrected quantities, even if closes
 	// from the current trading day were already accepted on the previous book.

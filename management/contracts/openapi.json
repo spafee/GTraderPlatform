@@ -4911,6 +4911,14 @@
         }
       }
     },
+    "/mandates/preopen": {
+      "post": {
+        "operationId":"inspectPreopen","tags":["交易权限"],"summary":"管理员按拟交易场景只读核对开盘准备情况",
+        "description":"仅用于模拟管理业务。返回 scenario、checked 与 items，每项包含 item、state（ok、review、blocked）和 detail。无实盘连接证明，不接单或下发指令。",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["account","trader","day","at","contract","price"],"properties":{"account":{"type":"string"},"trader":{"type":"string"},"day":{"type":"string","format":"date"},"at":{"type":"string","format":"date-time"},"contract":{"type":"string"},"price":{"type":"string"}}}}}},
+        "responses":{"200":{"description":"只读检查清单"},"400":{"description":"场景参数错误"},"403":{"description":"无权限"}}
+      }
+    },
     "/mandates/family": {
       "post": {
         "operationId": "postMandatesFamily",
