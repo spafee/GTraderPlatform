@@ -58,6 +58,7 @@ func settlementPicture(b *traderBook) []monitorSettlement {
 }
 
 type monitorFamily struct {
+	Performance []deskPerformance   `json:"performance"`
 	Settlements []monitorSettlement `json:"settlements"`
 	Master      string              `json:"master"`
 	Currency    string              `json:"currency"`
@@ -73,27 +74,9 @@ type monitorFamily struct {
 // request line, never double-counting partial fills or pending cancels.
 func (s *deskPicture) familyBuckets(bases bookBases, currency string) []monitorBucket {
 	out := []monitorBucket{}
-	type key struct {
-		account, trader, request string
-		line                     int
-	}
-	seen := map[key]bool{}
 	index := map[[4]string]int{}
-	for e := s.latest; e != nil; e = e.previous {
-		if _, ok := bases[e.account]; !ok || e.signal != nil {
-			continue
-		}
+	s.visitFamily(bases, currency, func(e *orderChange) {
 		r := e.item
-		k := key{e.account, r.Trader, r.Request, r.Row}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		// An early rejection may have no currency. Keep it separate from
-		// priced orders and do not assign it to the selected currency.
-		if r.Currency != currency && r.Currency != "" {
-			continue
-		}
 		group := [4]string{e.account, r.Trader, r.Contract, r.Currency}
 		i, ok := index[group]
 		if !ok {
@@ -111,8 +94,33 @@ func (s *deskPicture) familyBuckets(bases bookBases, currency string) []monitorB
 		if r.State == "rejected" {
 			b.Rejected++
 		}
-	}
+	})
 	return out
+}
+func (s *deskPicture) visitFamily(bases bookBases, currency string, visit func(*orderChange)) {
+	type key struct {
+		account, trader, request string
+		line                     int
+	}
+	seen := map[key]bool{}
+
+	for e := s.latest; e != nil; e = e.previous {
+		if _, ok := bases[e.account]; !ok || e.signal != nil {
+			continue
+		}
+		r := e.item
+		k := key{e.account, r.Trader, r.Request, r.Row}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		// An early rejection may have no currency. Keep it separate from
+		// priced orders and do not assign it to the selected currency.
+		if r.Currency != currency && r.Currency != "" {
+			continue
+		}
+		visit(e)
+	}
 }
 
 func (d *traderDesk) familyMonitor(c *gin.Context, s *deskPicture, master string) {
@@ -133,6 +141,9 @@ func (d *traderDesk) familyMonitor(c *gin.Context, s *deskPicture, master string
 			}
 			out.At, out.Pin = p.at, d.pictureID(s)
 			out.Buckets = s.familyBuckets(p.bases, currency)
+			if actor(c).Can("report.read") {
+				out.Performance = s.performance(p.bases, currency, p.digits)
+			}
 			for _, id := range slices.Sorted(maps.Keys(p.bases)) {
 				row := p.row(id)
 				row["account"] = id

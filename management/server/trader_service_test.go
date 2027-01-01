@@ -490,6 +490,20 @@ func TestTraderSplitProcess(t *testing.T) {
 			t.Fatal(match, got)
 		}
 	}
+	var perf struct {
+		Performance []struct {
+			Account, Trader, Contract, Product, Counter, Fee, Realized, Net string
+			Executed, Lines                                                 int
+		}
+	}
+	family := client.call("GET", "mandates/trading-book?day="+tradeDay+"&account=931001&view=family&currency=CNY", "", 200)
+	if json.Unmarshal(family.Body.Bytes(), &perf) != nil || len(perf.Performance) != 1 {
+		t.Fatalf("performance: %+v", perf)
+	}
+	line := perf.Performance[0]
+	if line.Account != order.Account || line.Trader == "" || line.Contract != "IF2701" || line.Product != "IF" || line.Counter != "CN01" || line.Executed != 4 || line.Lines != 3 || line.Fee != "960.00" || line.Realized != "0.00" || line.Net != "-960.00" {
+		t.Fatalf("replayed or missing executions: %+v", line)
+	}
 	stopRestored()
 	// Consume the same handoff concurrently. At most one candidate receives its original epoch.
 	results := make(chan *traderDesk, 2)

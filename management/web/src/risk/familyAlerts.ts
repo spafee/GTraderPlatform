@@ -44,6 +44,7 @@ export type Monitor = {
   basis: string
   remaining: string
   members: Member[]
+  performance?: import('./performance').Performance[] | null
   buckets: Bucket[]
   settlements?: {
     market: string

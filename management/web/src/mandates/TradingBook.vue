@@ -5,7 +5,16 @@ import { rights, type TradePurpose, when, quantityText, type Caps, type Usage } 
 const props = defineProps<{
   account: string
   day: string
-  drill?: { pin: string; trader: string; contract: string; currency: string }
+  drill?: {
+    market?: string
+    product?: string
+    counter?: string
+    counterVersion?: string
+    pin: string
+    trader: string
+    contract: string
+    currency: string
+  }
 }>()
 defineEmits<{ close: [] }>()
 const fields = {
@@ -220,8 +229,10 @@ function amount(value?: string) {
   <el-dialog :model-value="true" title="模拟资金核对" width="min(1160px,96vw)" @close="$emit('close')">
     <p>交易账户 {{ account }} · {{ day }} · 仅限当前实例离线模拟</p>
     <p v-if="drill">
-      委托范围 · {{ drill.trader }} · {{ drill.contract }} ·
-      {{ drill.currency || '未定币种' }}。资金和持仓展示账户全貌。
+      委托范围 · {{ drill.trader }} · {{ drill.contract }} · {{ drill.currency || '未定币种'
+      }}<template v-if="drill.counter">
+        · {{ drill.counter }} v{{ drill.counterVersion }} · 仅含已成交委托</template
+      >。资金和持仓展示账户全貌。
     </p>
     <p v-if="error" role="alert" class="negative">{{ error }}</p>
     <p v-else-if="!data" role="status">读取中…</p>
