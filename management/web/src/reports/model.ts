@@ -1,3 +1,4 @@
+import { actions, sources, scopes } from '../risk/model'
 import { format } from '../ledger/model'
 import { timestamp } from '../format'
 import { groupKinds } from '../accounts/directory'
@@ -54,6 +55,9 @@ export type Job = {
   error: string
 }
 const values: Record<string, Record<string, string>> = {
+  riskAction: actions,
+  riskSource: sources,
+  riskScope: scopes,
   groupType: Object.fromEntries([...groupKinds, '未分类'].map((value) => [value, value])),
   orderStatus: { filled: '全成', rejected: '废单', abnormal: '异常', canceled: '已撤', pending: '未决' },
   fillStatus: { effective: '原样有效', reversed: '已冲销', corrected: '已更正' },
@@ -75,7 +79,7 @@ const values: Record<string, Record<string, string>> = {
 export function options(kind: string, key: string): Record<string, string> | undefined {
   if (key === 'state') {
     const keys =
-      kind === 'settlement'
+      kind === 'settlement' || kind === 'riskEvents'
         ? ['approved', 'pending', 'rejected']
         : ['matched', 'extra', 'missing', 'difference']
     return Object.fromEntries(keys.map((k) => [k, values.state[k]]))
