@@ -11,6 +11,16 @@ const policy = defineModel<Policy>({ required: true })
   </div>
   <p class="muted">三项全空表示禁止交易。选择“授权范围内全部”将覆盖上级范围内今后新增的品种或合约。</p>
   <div class="rights">
+    <div>
+      <strong>下单来源</strong
+      ><label
+        ><input
+          type="checkbox"
+          :checked="policy.manual ?? true"
+          @change="policy.manual = ($event.target as HTMLInputElement).checked"
+        />手工交易</label
+      >
+    </div>
     <div v-for="s in sets" :key="s.name">
       <strong>{{ s.name }}</strong>
       <label v-for="key in s.keys" :key="key"
@@ -42,7 +52,7 @@ p {
   display: grid;
   align-items: center;
   gap: 8px;
-  grid-template-columns: 100px repeat(4, 1fr);
+  grid-template-columns: 100px repeat(5, 1fr);
   min-height: 38px;
   border-bottom: 1px solid var(--line);
 }

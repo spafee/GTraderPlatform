@@ -22,6 +22,12 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   const btn = (name: string) => dialog.getByRole('button', { name, exact: true })
   await expect(page.getByText('当日无有效授权', { exact: false })).toBeVisible()
   await page.getByRole('button', { name: '权限模板', exact: true }).click()
+  const manual = dialog.getByRole('checkbox', { name: '手工交易', exact: true })
+  await expect(manual).not.toBeChecked()
+  const today = dialog.getByRole('checkbox', { name: '平今', exact: true })
+  await today.check()
+  await expect(dialog.getByRole('checkbox', { name: '平仓', exact: true })).not.toBeChecked()
+  await today.uncheck()
   const name = '入金模板' + suffix
   await dialog.getByRole('textbox', { name: '模板名称' }).fill(name)
   await dialog.getByRole('checkbox', { name: '入金' }).check()

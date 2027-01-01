@@ -13,3 +13,16 @@ it('粘贴的编号保持前导零，禁止市场全选与不完整的上下级�
   p.markets = ['*']
   expect(policyIssue(p)).toContain('不能用于交易所')
 })
+it('区分手工、平今和平仓，旧版权限保持明确提示', () => {
+  const p = blank()
+  p.markets = ['CFFEX']
+  p.products = ['IF']
+  p.contracts = ['IF2701']
+  p.rights = ['closeToday']
+  const summary = () => policySummary(p).map((x) => x.after)
+  expect(summary()).toContain('禁止')
+  expect(summary()).toContain('平今')
+  expect(summary()).not.toContain('平仓')
+  delete p.manual
+  expect(summary()).toContain('允许（旧版规则）')
+})

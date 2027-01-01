@@ -21,7 +21,7 @@ const dimensions: {
   values: (Right | 'manual')[]
 }[] = [
   { key: 'direction', label: '方向', values: ['buy', 'sell'] },
-  { key: 'offset', label: '开平', values: ['open', 'close'] },
+  { key: 'offset', label: '开平', values: ['open', 'close', 'closeToday'] },
   { key: 'orderType', label: '委托类型', values: ['limit', 'market', 'condition'] },
   { key: 'purpose', label: '交易用途', values: ['speculation', 'hedge', 'arbitrage'] },
   { key: 'mode', label: '交易方式', values: ['manual', 'strategy', 'algorithm'] },
