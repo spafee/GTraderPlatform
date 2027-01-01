@@ -130,18 +130,9 @@ func TestTraderSplitProcess(t *testing.T) {
 	client := clientFixture{t: t, r: trade}
 	client.call("POST", "login", "{}", 404)
 	client.call("GET", "me", "", 404)
-	const addr = "02:00:00:00:00:01"
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	const path = "mandates/devices"
-	w := a.call("POST", path, fundJSON(a, map[string]any{"trader": "T01", "window": traderWindow{Preferred: order.Account}, "restricted": true, "version": 0, "addresses": []string{addr}, "keys": []string{base64.StdEncoding.EncodeToString(pub)}, "reason": "独立进程联验"}), 200)
-	var v deviceView
-	if json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Pending == nil {
-		t.Fatal("pending policy")
-	}
-	b.call("POST", path, fundJSON(a, map[string]any{"trader": "T01", "version": v.Pending.Version, "decision": "approved", "reason": "独立进程复核"}), 200)
-	sign := func() string { return fundJSON(a, traderlogin.Sign("T01", addr, key)) }
+	sign := approveSplitTrader(t, a, b, order.Account)
 	var session struct{ Token, Book string }
-	w = client.call("POST", "trader/login", sign(), 200)
+	w := client.call("POST", "trader/login", sign(), 200)
 	if json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Token == "" || session.Book == "" {
 		t.Fatal("missing session")
 	}
@@ -485,4 +476,18 @@ func TestTraderSplitProcess(t *testing.T) {
 		t.Fatal("image reused")
 	}
 
+}
+
+func approveSplitTrader(t *testing.T, a, b *clientFixture, preferred string) func() string {
+	t.Helper()
+	const addr = "02:00:00:00:00:01"
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	const path = "mandates/devices"
+	w := a.call("POST", path, fundJSON(a, map[string]any{"trader": "T01", "window": traderWindow{Preferred: preferred}, "restricted": true, "version": 0, "addresses": []string{addr}, "keys": []string{base64.StdEncoding.EncodeToString(pub)}, "reason": "独立进程联验"}), 200)
+	var v deviceView
+	if json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Pending == nil {
+		t.Fatal("pending policy")
+	}
+	b.call("POST", path, fundJSON(a, map[string]any{"trader": "T01", "version": v.Pending.Version, "decision": "approved", "reason": "独立进程复核"}), 200)
+	return func() string { return fundJSON(a, traderlogin.Sign("T01", addr, key)) }
 }
