@@ -24,15 +24,7 @@ func exerciseRouteSwitch(t *testing.T, f *fundFixture, order familyOrder, book, 
 		}
 	}
 	// Two equal-cost contracts exercise distinct Risk/OMS lanes sharing one balance.
-	if _, err := f.db.Exec(t.Context(), `
- INSERT INTO manager_ops_contract(code,product,expires,multiplier,tick)
- SELECT 'IF2702',product,expires+28,multiplier,tick FROM manager_ops_contract WHERE code='IF2701';
- INSERT INTO manager_ops_lifecycle(contract,day,stage,note)
- SELECT 'IF2702',day,stage,note FROM manager_ops_lifecycle WHERE contract='IF2701';
- INSERT INTO manager_ops_rule(contract,day,minlots,maxlots,lowerlimit,upperlimit)
- SELECT 'IF2702',day,minlots,maxlots,lowerlimit,upperlimit FROM manager_ops_rule WHERE contract='IF2701'`); err != nil {
-		t.Fatal(err)
-	}
+	addSecondContract(t, f)
 	denied := order
 	denied.Contract = "IF2702"
 	submit("unapproved-contract", denied, 200, "合约未授权")
@@ -137,4 +129,17 @@ func exerciseRouteSwitch(t *testing.T, f *fundFixture, order familyOrder, book, 
 	lookup(token, winner, "cancel", 0, 200, `"counter":"HK01"`, `"strategy":"`+winner+`"`)
 	lookup(token, winner, "confirm", 0, 200, `"counter":"HK01"`, `"remaining":"398560.00"`)
 	return token
+}
+
+func addSecondContract(t *testing.T, f *fundFixture) {
+	t.Helper()
+	if _, err := f.db.Exec(t.Context(), `
+ INSERT INTO manager_ops_contract(code,product,expires,multiplier,tick)
+ SELECT 'IF2702',product,expires+28,multiplier,tick FROM manager_ops_contract WHERE code='IF2701';
+ INSERT INTO manager_ops_lifecycle(contract,day,stage,note)
+ SELECT 'IF2702',day,stage,note FROM manager_ops_lifecycle WHERE contract='IF2701';
+ INSERT INTO manager_ops_rule(contract,day,minlots,maxlots,lowerlimit,upperlimit)
+ SELECT 'IF2702',day,minlots,maxlots,lowerlimit,upperlimit FROM manager_ops_rule WHERE contract='IF2701'`); err != nil {
+		t.Fatal(err)
+	}
 }
