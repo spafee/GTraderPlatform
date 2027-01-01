@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { api, errorText } from '../api'
 import { useRead } from '../useRead'
+import { quantityText, type Caps, type Usage } from './model'
 import TraderAccounts from './TraderAccounts.vue'
 import AccountPicker from '../shared/AccountPicker.vue'
 import type { Profile } from '../accounts/directory'
@@ -10,6 +11,8 @@ const props = defineProps<{ account: string; day: string }>()
 defineEmits<{ close: [] }>()
 type Cost = { amount?: string; company?: { batch: string }; floor?: { batch: string } }
 type Decision = {
+  caps?: Caps
+  before?: Usage
   strategy?: string
   batch: number
   account: string
@@ -250,6 +253,9 @@ async function run() {
           <strong :class="rows[i].reason ? 'negative' : 'positive'">{{
             rows[i].reason || '模拟准入 #' + rows[i].token
           }}</strong>
+          <div v-if="rows[i].caps && rows[i].before">
+            {{ quantityText(rows[i].caps!, rows[i].before!) }}
+          </div>
           <div v-if="rows[i].counter">
             主户 {{ rows[i].master }} → {{ rows[i].vendor }} {{ rows[i].counter }} v{{
               rows[i].counterVersion

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { sets, rights, type Policy } from './model'
+import { capFields, sets, rights, type Policy } from './model'
 import CodeList from './CodeList.vue'
 const policy = defineModel<Policy>({ required: true })
 const counterText = ref('')
@@ -50,6 +50,22 @@ function toggleCounter(enabled: boolean) {
         ? '编号区分大小写。主账户切换到名单外的柜台时，拒绝新单，原委托仍归原柜台。'
         : '沿用主账户市场路由，主账户调整路由后按新路由核验。'
     }}
+  </p>
+  <div class="scope-fields">
+    <label v-for="(label, key) in capFields" :key="key"
+      >{{ label }}
+      <el-input
+        v-model="policy[key]"
+        :aria-label="label"
+        inputmode="numeric"
+        placeholder="留空不加限额"
+        clearable
+        ><template #append>手</template></el-input
+      >
+    </label>
+  </div>
+  <p class="muted">
+    每户每合约独立计算，所有交易员和策略共用。持仓按多空合计，持仓和当日开仓均含未成交开仓单。确认撤余后释放未成交量，平仓不恢复当日开仓额度。仅用于离线模拟。
   </p>
   <div class="rights">
     <div>

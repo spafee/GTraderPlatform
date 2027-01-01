@@ -226,7 +226,7 @@ func TestTraderSplitProcess(t *testing.T) {
 	profile.Status = "只平仓"
 	updateProfile(a, profile, 200)
 	b.r = a.r
-	policy := strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","sell","closeToday"`, 1)
+	policy := strings.Replace(`{"grossLots":"1","dayLots":"1",`+mandateFixturePolicy[1:], `"deposit"`, `"deposit","sell","closeToday"`, 1)
 	for _, id := range submitMandates(t, *a, `["931002"]`, tradeDay, "", `"policy":`+policy, 200) {
 		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
 	}
@@ -261,7 +261,7 @@ func TestTraderSplitProcess(t *testing.T) {
 		}
 	}
 	inventory(2, 0, "240000.00")
-	send("reduce", reduction, `"working":2`)
+	send("reduce", reduction, `"before":{"gross":2,"day":2}`)
 	inventory(2, 2, "240000.00")
 	send("blocked", reduction, "可平今仓不足")
 	report := func(op string, n int, want string) {

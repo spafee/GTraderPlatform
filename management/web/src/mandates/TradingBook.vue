@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useRead } from '../useRead'
-import { when } from './model'
+import { when, quantityText, type Caps, type Usage } from './model'
 const props = defineProps<{ account: string; day: string }>()
 defineEmits<{ close: [] }>()
 const fields = {
@@ -76,6 +76,8 @@ type Evidence = {
   }[]
 }
 type Order = {
+  caps?: Caps
+  before?: Usage
   evidence?: Evidence
   offset?: string
   realized?: string
@@ -296,6 +298,7 @@ function amount(value?: string) {
                 <tr v-if="expanded === o && o.evidence">
                   <td colspan="13" class="evidence">
                     <strong>委托准入依据 · {{ when(o.evidence.at) }}（北京时间）</strong>
+                    <p v-if="o.caps && o.before">{{ quantityText(o.caps, o.before) }}</p>
                     <dl>
                       <div>
                         <dt>主账户</dt>
@@ -351,7 +354,12 @@ function amount(value?: string) {
                   </td>
                 </tr>
                 <tr v-if="o.reason">
-                  <td class="warn" colspan="13">{{ o.reason }}</td>
+                  <td class="warn" colspan="13">
+                    {{ o.reason
+                    }}<template v-if="o.caps && o.before">
+                      · {{ quantityText(o.caps, o.before) }}</template
+                    >
+                  </td>
                 </tr>
               </template>
             </tbody>

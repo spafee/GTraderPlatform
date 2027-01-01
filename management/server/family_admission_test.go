@@ -165,7 +165,7 @@ func TestFamilyAdmission(t *testing.T) {
 }
 
 func TestFamilyVerifyIsAtomic(t *testing.T) {
-	const receipt = "1 1 11 3 4 5 0 1 90 190 0 0 1 0 0 0"
+	const receipt = "1 1 11 3 4 5 0 1 90 190 0 0 1 0 0 0 0 0 0 0 0"
 	for _, line := range []string{receipt, "", "2" + receipt[1:], receipt + " 1", strings.Replace(receipt, "11", "12", 1), strings.Replace(receipt, "90", "91", 1), strings.Replace(receipt, "1 0", "1 9", 1)} {
 		rows := []familyDecision{{Account: "000001", Grant: "11", Revision: 3, CounterVersion: 4, FundVersion: 5, available: 100, total: 200, margin: 10}}
 		err := verifyFamily([]familyOrder{{Lots: 1, Batch: 1}}, rows, strings.NewReader(line))

@@ -17,11 +17,36 @@ using namespace gtrader::contracts;
 
 struct Instruction {
   U batch{1};
+  U max_order{},max_gross{},max_day{};
   U closing{},hedge{},multiplier{},claim{};
   I value{};
   U row, account, trader, venue, instrument, route, counter_version, mandate, revision, fund_version;
   U sell, lots, filled, cancel;
   I ticks, available, margin, fee, filled_margin, filled_fee;
+};
+
+// Per account and instrument, including all strategies, both sides and
+// historical routes. Count working opens even before caps are configured.
+struct QuantityUsage {
+  U gross{},day{};
+  U denied(const Instruction& x) const {
+    if (x.max_order && x.lots>x.max_order) return 4;
+    if (x.closing) return 0;
+    if (x.max_gross && gross+x.lots>x.max_gross) return 5;
+    if (x.max_day && day+x.lots>x.max_day) return 6;
+    return 0;
+  }
+  void reserve(const Instruction& x) {
+    if (!x.closing) { gross+=x.lots; day+=x.lots; }
+  }
+  bool report(const Instruction& x,U prior) {
+    const U cancelled=(!x.closing && x.cancel) ? x.lots-x.filled : 0;
+    const U reduced=x.closing ? x.filled-prior : cancelled;
+    if (gross<reduced || day<cancelled) return false;
+    gross-=reduced;
+    day-=cancelled;
+    return true;
+  }
 };
 
 inline bool apply_reports(PreallocatedRiskOmsV1& core, const Instruction& x,
@@ -74,6 +99,7 @@ inline bool apply_reports(PreallocatedRiskOmsV1& core, const Instruction& x,
 
 struct Result {
   U status{},token{},executed{},cancelled{},working{};
+  QuantityUsage before{};
   I account{},family{},position{},released{},pnl{};
 };
 
@@ -84,6 +110,7 @@ struct WorkingOrder {
   PreallocatedRiskOmsV1* core{};
   U id{},token{};
   bool pending{};
+  QuantityUsage* usage{};
 };
 
 inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& partials,
@@ -122,6 +149,7 @@ inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& pa
                                          result.released,result.pnl) ||
                        !credit(cash.at(account),result.released) || !credit(family,result.released) ||
                        !credit(cash.at(account),result.pnl) || !credit(family,result.pnl))) return false;
+      if (extended && (!entry.usage || !entry.usage->report(x,entry.order.filled))) return false;
       entry.order=x;
       if (phase==2) entry.pending=false;
     }
@@ -197,17 +225,20 @@ inline bool allocate(std::map<U,I>& cash,std::map<U,std::pair<I,U>>& opening,I f
 // existing OMS to this owner or obtain its protected state.
 class OfflineSeries final {
   OfflineSeries() = delete;
-  static bool execute(PreallocatedRiskOmsV1&, const Instruction&, U, I&, I&, Result&, DayInventory&);
+  static bool execute(PreallocatedRiskOmsV1&, const Instruction&, U, I&, I&, Result&, DayInventory&, QuantityUsage&);
 public:
-  static int run(bool series, bool stream=false,bool extended=false);
+  static int run(bool series, bool stream=false,bool extended=false,bool limits=false);
 };
 
 // Single owner serializes all strategies and instruments against both caps.
 // All allocations and wire operations happen outside this function.
 inline bool OfflineSeries::execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
-                    I& account, I& family, Result& result, DayInventory& inventory) {
+                    I& account, I& family, Result& result, DayInventory& inventory, QuantityUsage& usage) {
   const I amount=x.margin+x.fee;
   const auto side=x.sell ? Side::Sell : Side::Buy;
+  result.before=usage;
+  result.status=usage.denied(x);
+  if (result.status) return true;
   if (amount && amount>account) result.status=1;
   else if (amount && amount>family) result.status=2;
   else if (x.closing && !inventory.reserve(x,x.claim)) result.status=3;
@@ -219,6 +250,7 @@ inline bool OfflineSeries::execute(PreallocatedRiskOmsV1& core, const Instructio
     if (admitted.status!=RiskOmsStatusV1::Applied || !admitted.hold ||
         admitted.hold->lots!=x.lots || !admitted.admission) return false;
     result.token=admitted.admission->token;
+    usage.reserve(x);
     account-=amount;
     family-=amount;
     const auto replay=core.apply(core.prepare_causal(cmd));
@@ -228,12 +260,13 @@ inline bool OfflineSeries::execute(PreallocatedRiskOmsV1& core, const Instructio
   return true;
 }
 
-inline int OfflineSeries::run(bool series, bool stream,bool extended) {
+inline int OfflineSeries::run(bool series, bool stream,bool extended,bool limits) {
   DayInventory inventory;
   constexpr U capacity=256;
   struct Lane {
     PreallocatedRiskOmsV1 core;
     U next{}, admitted{};
+    QuantityUsage usage;
     // One initial and one terminal execution per order plus a shared
     // book budget of n intermediate partial reports. No hot-path resize.
     Lane(U n,bool live_book) : core(1,2*n,n,n,n,1,live_book ? 3*n : n,1) {}
@@ -267,7 +300,7 @@ inline int OfflineSeries::run(bool series, bool stream,bool extended) {
     std::vector<std::pair<Lane*,U>> bindings;
     bindings.reserve(count);
     std::map<U,std::pair<U,U>> routes;
-    std::map<U,std::tuple<U,U,U>> grants;
+    std::map<U,std::tuple<U,U,U,U,U,U>> grants;
     std::map<U,U> owners;
     U last_row=0,last_batch=0;
     for (auto& x:orders) {
@@ -279,6 +312,8 @@ inline int OfflineSeries::run(bool series, bool stream,bool extended) {
             >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee)
           || (extended && (!(std::cin>>x.closing>>x.hedge>>x.multiplier>>x.value) ||
                            x.closing>1 || x.hedge>1 || !x.multiplier || x.value<=0))
+          || (limits && (!(std::cin>>x.max_order>>x.max_gross>>x.max_day) ||
+                         x.max_order>999999999 || x.max_gross>999999999 || x.max_day>999999999))
           || x.row<=last_row || x.row>64 || !x.fund_version || !x.account || !x.trader || !x.venue || !x.instrument || !x.route ||
           !x.counter_version || !x.mandate || !x.revision || x.sell>1 || !x.lots ||
           x.lots>999999999 || (extended && x.value>INT64_MAX/static_cast<I>(x.lots)) ||
@@ -291,7 +326,7 @@ inline int OfflineSeries::run(bool series, bool stream,bool extended) {
       x.claim=seen-count+bindings.size()+1;
       const auto route=std::pair{x.route,x.counter_version};
       last_row=x.row;
-      const auto grant=std::tuple{x.mandate,x.revision,x.fund_version};
+      const auto grant=std::tuple{x.mandate,x.revision,x.fund_version,x.max_order,x.max_gross,x.max_day};
       if (venues.emplace(x.instrument,x.venue).first->second!=x.venue ||
           owners.emplace(x.mandate,x.account).first->second!=x.account ||
           routes.emplace(x.venue,route).first->second!=route ||
@@ -325,7 +360,7 @@ inline int OfflineSeries::run(bool series, bool stream,bool extended) {
       for (U i=first;i<end;++i) {
         const auto& x=orders[i];
         const auto [lane,id]=bindings[i];
-        if (!execute(lane->core,x,id,cash.at(x.account),family,results[i],inventory)) return 3;
+        if (!execute(lane->core,x,id,cash.at(x.account),family,results[i],inventory,lane->usage)) return 3;
       }
       // After each admission cut, release only confirmed residuals.
       for (U i=first;i<end;++i) {
@@ -337,6 +372,7 @@ inline int OfflineSeries::run(bool series, bool stream,bool extended) {
           if (extended && (!inventory.settle(x,x.claim,0,0,r.released,r.pnl) ||
                            !credit(cash.at(x.account),r.released) || !credit(family,r.released) ||
                            !credit(cash.at(x.account),r.pnl) || !credit(family,r.pnl))) return 3;
+          if (extended && !lane->usage.report(x,0)) return 3;
           if (x.cancel) {
             const I release=(x.margin+x.fee)-(x.filled_margin+x.filled_fee);
             if (!credit(cash.at(x.account),release) || !credit(family,release)) return 3;
@@ -353,7 +389,7 @@ inline int OfflineSeries::run(bool series, bool stream,bool extended) {
         if (!r.token) continue;
         // Publish a book-wide serial only after reconciling the lane token.
         if (stream && !x.cancel && x.filled<x.lots)
-          working[sequence]={x,&lane->core,id,r.token,false};
+          working[sequence]={x,&lane->core,id,r.token,false,&lane->usage};
         r.token=++sequence;
         const auto view=lane->core.order_view(1,id);
         if (!view) return 3;
@@ -370,6 +406,8 @@ inline int OfflineSeries::run(bool series, bool stream,bool extended) {
                <<x.fund_version<<' '<<r.status<<' '<<r.token<<' '<<r.account<<' '<<r.family
                <<' '<<r.executed<<' '<<r.cancelled<<' '<<r.working<<' '<<r.position;
       if (extended) std::cout<<' '<<r.released<<' '<<r.pnl;
+      if (limits) std::cout<<' '<<x.max_order<<' '<<x.max_gross<<' '<<x.max_day
+                           <<' '<<r.before.gross<<' '<<r.before.day;
       std::cout<<'\n';
     }
     if (stream) std::cout<<"end "<<master<<' '<<seen<<'\n';

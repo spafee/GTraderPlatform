@@ -133,6 +133,11 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 		}
 		n++
 		k := [2]string{r.Account, orders[i].Contract}
+		for _, prior := range d.books {
+			if prior != b && prior.scopes[k] {
+				return bookConflict("合约已在其他模拟账簿核算，请核对原有持仓与数量占用")
+			}
+		}
 		if !b.scopes[k] {
 			scopes[k] = true
 		}
@@ -161,7 +166,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v2")
+	cmd := exec.Command(bin, "--family-book-v3")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {

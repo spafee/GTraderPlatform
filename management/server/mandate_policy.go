@@ -12,6 +12,7 @@ import (
 )
 
 type mandatePolicy struct {
+	quantityLimits
 	// Absent only on legacy payloads, whose manual permission was implicit.
 	Manual           *bool    `json:"manual,omitempty"`
 	RestrictCounters bool     `json:"restrictCounters,omitempty"`
@@ -39,6 +40,9 @@ func mandateHas(codes []string, key string) bool {
 // Empty commodity lists mean no trading. Only an explicit wildcard expands
 // permission to other instruments under the selected parents.
 func (p mandatePolicy) validate(ctx context.Context, tx pgx.Tx) error {
+	if _, err := p.numbers(); err != nil {
+		return err
+	}
 	if p.RestrictCounters || len(p.Counters) > 0 {
 		if !p.RestrictCounters || len(p.Counters) == 0 || len(p.Counters) > 100 || !uniqueValid(p.Counters, bindingCode.MatchString) {
 			return mandateError("限制柜台时请指定 1 至 100 个不重复的柜台账户编号")

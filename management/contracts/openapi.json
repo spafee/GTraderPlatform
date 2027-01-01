@@ -175,6 +175,7 @@
     "/trader/simulate": {
       "post": {
         "operationId": "traderSimulate",
+        "description": "数量限制使用已复核并收到回执的授权。caps 为原单上限，before.gross 和 before.day 是委托前的持仓与当日开仓占用，均含未成交开仓数量。",
         "summary": "在登录授权范围内执行离线核心联验",
         "parameters": [
           {
@@ -1681,6 +1682,7 @@
       },
       "post": {
         "operationId": "postMandates",
+        "description": "policy 的 orderLots、grossLots、dayLots 分别为单笔、合约持仓和当日开仓上限。以 1 至 999999999 的十进制整数字符串表示，空字符串或未指定表示不附加该项限制。",
         "tags": [
           "交易权限"
         ],

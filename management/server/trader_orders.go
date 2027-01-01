@@ -237,6 +237,9 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	if out.String() != expected {
 		return false, errFamilyReceipt
 	}
+	if b.check.releaseQuantity(o.order, r.Executed-o.decision.Executed, r.Cancelled) != nil {
+		return false, errFamilyReceipt
+	}
 	b.check.remaining[r.Account], b.check.family, b.check.positions[key] = remaining, family, position
 	if intermediate {
 		b.partials++
