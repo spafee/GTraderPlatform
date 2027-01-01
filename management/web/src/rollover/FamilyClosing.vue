@@ -16,6 +16,7 @@ type Line = {
   bill: Record<string, string> | null
 }
 type Book = Line & {
+  exchangeMargin?: string
   stream: string
   market: string
   contract: string
@@ -229,7 +230,10 @@ async function submit(action: 'submit' | 'confirm') {
                 <th>市场</th>
                 <th>合约</th>
                 <th>柜台</th>
+                <th>开仓 / 平今 / 平昨（手）</th>
                 <th>结存手数</th>
+                <th>交易所保证金</th>
+                <th>交易所费用</th>
                 <th>余额</th>
                 <th>上场状态</th>
               </tr>
@@ -240,7 +244,13 @@ async function submit(action: 'submit' | 'confirm') {
                 <td>{{ b.market }}</td>
                 <td>{{ b.contract }}</td>
                 <td>{{ b.counter || '未关联' }}</td>
+                <td>
+                  {{ decimalLabel(b.bill?.opened) }} / {{ decimalLabel(b.bill?.closeToday) }} /
+                  {{ decimalLabel(b.bill?.closeYesterday) }}
+                </td>
                 <td>{{ decimalLabel(b.bill?.closingLots) }}</td>
+                <td>{{ decimalLabel(b.exchangeMargin || undefined) }}</td>
+                <td>{{ decimalLabel(b.bill?.exchangeCost) }}</td>
                 <td>{{ decimalLabel(b.bill?.balance) }} {{ b.currency }}</td>
                 <td>
                   <router-link
@@ -274,7 +284,7 @@ async function submit(action: 'submit' | 'confirm') {
       </ul>
       <template v-if="canSubmit && !canReview">
         <p>
-          合约行填写结存手数、持仓盈亏、平仓盈亏和交易所费用。TOTAL
+          合约行依次填写结存手数、持仓盈亏、平仓盈亏、交易所费用、开仓手数、平今手数、平昨手数和交易所保证金。保证金按各账簿结算价和交易所隔夜标准计算，不含客户加收。TOTAL
           行仅填写最后三列的期初余额、净入金和期末余额。保留账号前导零，重新提交后需另一人复核。
         </p>
         <el-input v-model="csv" aria-label="柜台结算单" type="textarea" :rows="6" :disabled="busy" />
