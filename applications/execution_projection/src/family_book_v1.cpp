@@ -139,6 +139,9 @@ struct ContinuousTradingV1::FamilyBook::State {
   std::vector<FamilyWorkingOrder> working;
   State(bool live,bool intraday) : stream(live),extended(intraday),working(live ? capacity : 0) {}
 
+  // Binding alone is configuration. The first complete observation or
+  // admission pins an accountable balance even without an accepted order.
+  bool initialized() const { return seen || !observations.empty(); }
   bool ready() const { return owner==std::this_thread::get_id() && !isolated; }
 
   static bool execute(PreallocatedRiskOmsV1& core,const Entry& x,U id,
@@ -388,7 +391,7 @@ Book::~FamilyBook()=default;
 
 std::optional<Book::Snapshot> Book::snapshot() const {
   const auto& s=*state_;
-  if (!s.ready() || (!s.seen && s.observations.empty())) return {};
+  if (!s.ready() || !s.initialized()) return {};
   Snapshot cut{s.master,s.seen,s.version,s.sequence,s.family};
   for (const auto& [key,lane]:s.lanes) {
     const auto reserved=lane.core.reserved_lots({1,key.first,key.second});
@@ -440,10 +443,13 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
 
 bool Book::bind(U key,I total,contracts::TradingDayV1 day,std::span<const Strategy> bindings) {
   auto& s=*state_;
-  if (!s.ready() || !s.stream || !s.extended || s.master || !key || total<0 ||
-      !day.valid() || bindings.empty() || bindings.size()>32) return false;
+  if (!s.ready() || !s.stream || !s.extended || !key || total<0 ||
+      (s.master && (s.master!=key || s.initial!=total)) ||
+      (!s.signals.empty() && s.day!=day) ||
+      !day.valid() || bindings.empty() || bindings.size()>32-s.signals.size()) return false;
   s.isolated=true;
   U budget{};
+  for (const auto& pair:s.signals) budget+=pair.second.binding.config.max_sequence;
   for (const auto& b:bindings) {
     const auto& c=b.config;
     const auto& r=b.reference;
@@ -468,8 +474,10 @@ bool Book::bind(U key,I total,contracts::TradingDayV1 day,std::span<const Strate
     budget+=c.max_sequence;
   }
   s.observations.reserve(budget);
-  s.master=key;
-  s.initial=s.family=total;
+  if (!s.master) {
+    s.master=key;
+    s.initial=s.family=total;
+  }
   s.day=day;
   s.isolated=false;
   return true;
@@ -553,7 +561,7 @@ bool Book::allocate(U key,std::span<Update> changes) {
   auto& s=*state_;
   if (!s.ready()) return false;
   s.isolated=true;
-  if (!s.stream || !s.seen || key!=s.master || changes.size()>capacity) return false;
+  if (!s.stream || !s.initialized() || key!=s.master || changes.size()>capacity) return false;
   std::array<Update,capacity> staged{};
   std::ranges::copy(changes,staged.begin());
   if (!s.allocate(std::span{staged}.first(changes.size()))) return false;

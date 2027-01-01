@@ -2,6 +2,7 @@
 
 #include <gtrader/execution_projection/family_book_v1.hpp>
 #include <iostream>
+#include <algorithm>
 #include <vector>
 
 // Cold protocol adapter. No access to OMS internals, live partitions,
@@ -42,24 +43,17 @@ class OfflineSeries final {
     return true;
   }
 
-  static bool batch(Book& book,U key,I total,bool series,bool stream,bool extended,bool limits) {
-    U count{};
-    if (!(std::cin>>count) || !count || count>64) return false;
-    std::vector<Book::Instruction> orders(count);
-    std::vector<Book::Result> results(count);
-    for (auto& x:orders) {
+  static bool read_order(Book::Instruction& x,bool series,bool extended,bool limits) {
       if ((series && !(std::cin>>x.batch)) ||
           !(std::cin>>x.row>>x.account>>x.trader>>x.venue>>x.instrument>>x.route
             >>x.counter_version>>x.mandate>>x.revision>>x.fund_version>>x.sell>>x.lots>>x.filled
             >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee) ||
           (extended && !(std::cin>>x.closing>>x.hedge>>x.multiplier>>x.value)) ||
           (limits && !(std::cin>>x.max_order>>x.max_gross>>x.max_day))) return false;
-    }
-    if (!stream && !(std::cin>>std::ws).eof()) return false;
-    if (!book.admit(key,total,orders,results)) return false;
-    for (U i=0;i<count;++i) {
-      const auto& x=orders[i];
-      const auto& r=results[i];
+      return true;
+  }
+
+  static void print_result(const Book::Instruction& x,const Book::Result& r,bool series,bool extended,bool limits) {
       if (series) std::cout<<x.batch<<' ';
       std::cout<<x.row<<' '<<x.mandate<<' '<<x.revision<<' '<<x.counter_version<<' '
                <<x.fund_version<<' '<<r.status<<' '<<r.token<<' '<<r.account<<' '<<r.family
@@ -68,12 +62,78 @@ class OfflineSeries final {
       if (limits) std::cout<<' '<<x.max_order<<' '<<x.max_gross<<' '<<x.max_day
                            <<' '<<r.before.gross<<' '<<r.before.day;
       std::cout<<'\n';
+  }
+
+  static bool observe(Book& book,U key) {
+    using namespace gtrader;
+    U fresh{},id{},evaluated{},digits{},scale{};
+    I opening{},tick{};
+    std::string currency;
+    strategy_sim::NormalizedTopOfBookV1 q{};
+    Book::Instruction x;
+    if (!(std::cin>>fresh>>id>>opening>>currency>>digits>>tick>>scale>>q.trading_day.yyyymmdd
+           >>q.sequence>>q.exchange_time_ns>>q.receive_time_ns>>evaluated
+           >>q.bid_ticks>>q.ask_ticks>>q.bid_lots>>q.ask_lots) ||
+        !read_order(x,true,true,true) || fresh>1 || !id || id>32 || scale>9 || digits>9) return false;
+    q.source={1,x.venue,x.instrument,1};
+    q.venue=x.venue;
+    q.instrument=x.instrument;
+    q.trading_day.calendar_id=q.trading_day.calendar_revision=1;
+    if (fresh) {
+      const Book::Strategy binding{id,
+        {q.source,x.account,x.trader,x.venue,x.instrument,x.sell ? contracts::Side::Sell : contracts::Side::Buy,
+         x.ticks,x.lots,id*Book::capacity,Book::capacity,1000000000},
+        {{1,1,currency,static_cast<std::uint8_t>(digits)},{1,1,"UTC"},{1,x.account,x.trader,1},
+         {x.venue,x.instrument,1,1,1,{tick,static_cast<std::uint8_t>(scale)},{1,0},{static_cast<I>(x.multiplier),0}}},
+        x.available,x.fund_version};
+      if (!book.bind(key,opening,q.trading_day,{&binding,1})) return false;
+    }
+    Book::Result r;
+    const auto step=book.quote(key,id,q,evaluated,evaluated,x,r);
+    using Step=execution_projection::BusinessStepV1;
+    if (step!=Step::Reserved && step!=Step::Observed) return false;
+    if (r.status || r.token) print_result(x,r,true,true,true);
+    else std::cout<<"observed\n";
+    return true;
+  }
+
+  static void observations(const Book::Checkpoint& cut) {
+    for (const auto& o:cut.observations) {
+      const auto& q=o.quote;
+      const auto& x=o.terms;
+      const auto it=std::ranges::find(cut.strategies,o.strategy,&Book::Strategy::id);
+      if (it==cut.strategies.end()) { std::cout.setstate(std::ios::failbit); return; }
+      const auto& b=*it;
+      const auto& tick=b.reference.instrument.price_tick;
+      std::cout<<"signal "<<o.version<<' '<<o.strategy<<' '<<b.reference.currency.code<<' '
+               <<U(b.reference.currency.minor_units)<<' '<<tick.coefficient<<' '<<U(tick.scale)<<' '
+               <<q.trading_day.yyyymmdd<<' '<<q.sequence<<' '<<q.exchange_time_ns<<' '<<q.receive_time_ns<<' '
+               <<o.evaluated<<' '<<q.bid_ticks<<' '<<q.ask_ticks<<' '<<q.bid_lots<<' '<<q.ask_lots<<' '
+               <<x.account<<' '<<x.trader<<' '<<x.venue<<' '<<x.instrument<<' '<<x.route<<' '<<x.counter_version
+               <<' '<<x.mandate<<' '<<x.revision<<' '<<x.fund_version<<' '<<x.sell<<' '<<x.lots<<' '<<x.ticks
+               <<' '<<x.available<<' '<<x.margin<<' '<<x.fee<<' '<<x.hedge<<' '<<x.multiplier<<' '<<x.value
+               <<' '<<x.max_order<<' '<<x.max_gross<<' '<<x.max_day<<' '<<o.status<<' '<<o.token<<'\n';
+    }
+  }
+
+  static bool batch(Book& book,U key,I total,bool series,bool stream,bool extended,bool limits) {
+    U count{};
+    if (!(std::cin>>count) || !count || count>64) return false;
+    std::vector<Book::Instruction> orders(count);
+    std::vector<Book::Result> results(count);
+    for (auto& x:orders) if (!read_order(x,series,extended,limits)) return false;
+    if (!stream && !(std::cin>>std::ws).eof()) return false;
+    if (!book.admit(key,total,orders,results)) return false;
+    for (U i=0;i<count;++i) {
+      const auto& x=orders[i];
+      const auto& r=results[i];
+      print_result(x,r,series,extended,limits);
     }
     return true;
   }
 
 public:
-  static int run(bool series,bool stream=false,bool extended=false,bool limits=false,bool versioned=false,bool checkpoints=false) {
+  static int run(bool series,bool stream=false,bool extended=false,bool limits=false,bool versioned=false,bool checkpoints=false,bool signals=false) {
     Book book(stream,extended);
     do {
       U key{};
@@ -91,6 +151,9 @@ public:
           std::cout<<"working "<<o.serial<<' '<<o.account<<' '<<o.trader<<' '<<o.instrument
                    <<' '<<o.route<<' '<<o.version<<' '<<o.filled<<' '<<o.working<<' '<<o.pending
                    <<' '<<o.margin<<' '<<o.fee<<'\n';
+        if (signals) observations(*final);
+      } else if (stream && signals && total==-4) {
+        if (!observe(book,key)) return 3;
       } else if (stream && total==-1) {
         if (!report(book,key,extended)) return 3;
       } else if (stream && total==-2) {

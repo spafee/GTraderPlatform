@@ -9,6 +9,9 @@ import (
 )
 
 func familyFixture(t *testing.T) (fundFixture, familyOrder) {
+	return familyFixtureWithPolicy(t, mandateFixturePolicy)
+}
+func familyFixtureWithPolicy(t *testing.T, policy string) (fundFixture, familyOrder) {
 	t.Helper()
 	if os.Getenv("MANAGER_MARKET_SOURCE") == "" {
 		t.Skip("requires isolated manager_market_source")
@@ -28,7 +31,7 @@ func familyFixture(t *testing.T) (fundFixture, familyOrder) {
 		open(id, "子账户", "931001")
 		a.call("PUT", "accounts/"+id+"/bindings", `{"version":1,"traders":["T01","T03"],"funds":[],"counters":[],"reason":"授权"}`, 200)
 	}
-	for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+mandateFixturePolicy, 200) {
+	for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+policy, 200) {
 		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
 	}
 	id := submitRate(t, a, []rateRule{sampleRate("margin", "exchange", "CFFEX", "10"), sampleRate("fee", "exchange", "CFFEX", "0.01"), sampleRate("margin", "system", "", "10"), sampleRate("fee", "system", "", "0.01")}, 200)

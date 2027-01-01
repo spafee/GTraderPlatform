@@ -153,6 +153,7 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 			if got != caps || before != usage {
 				return errFamilyReceipt
 			}
+			r.ownerStatus = status
 			limit, reason := usage.check(caps, orders[i])
 			reports[i] = [2]int64{released, gain}
 			amount := r.margin + r.fee

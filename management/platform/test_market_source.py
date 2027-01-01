@@ -539,6 +539,42 @@ def family(binary):
                            input=initial + "2 -3\n", timeout=5)
     assert wrong.returncode != 0 and "scope " not in wrong.stdout
 
+    # Register after a direct hold. A sell threshold of 101 is crossed
+    # on the second observation. The original 500 must still be frozen.
+    def signal(fresh, seq, bid):
+        return (f"1 -4 {fresh} 1 1500 CNY 2 1 0 20261225 {seq} 101 102 103 "
+                f"{bid} 102 2 3\n" + initial.split("\n", 1)[1])
+
+    def mixed(data):
+        return subprocess.run([binary, "--family-book-v6"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    quiet = signal(1, 1, 100)
+    cross = signal(0, 2, 101)
+    observed = mixed(initial + quiet + cross + "1 -3\n")
+    lines = observed.stdout.splitlines()
+    assert observed.returncode == 0 and lines[2:4] == [
+        "observed", "end 1 1 2 1 1000 5 5 5"], observed
+    assert lines[-1] == "end 1 2 3 2 500 10 10 10" and lines[-3].startswith(
+        "signal 2 1 CNY 2 1 0 20261225 1 ") and lines[-2].endswith(" 0 2"), observed
+    for invalid in (quiet, signal(0, 3, 101), signal(0, 2, 102)):
+        assert mixed(initial + quiet + invalid).returncode != 0
+
+    # A quiet observation already pinned cash even though zero order
+    # rows have reached risk. Update only with balanced, current bases.
+    allocation = "1 -2 2\n2 3 1000 4 400\n3 1 500 2 1100\n"
+    updated = cross.replace(" 7 2 3 1 5 0 0 101 1000 ", " 7 2 4 1 5 0 0 101 400 ")
+    after = mixed(quiet + allocation + updated + "1 -3\n")
+    assert after.returncode == 0 and after.stdout.splitlines()[:5] == [
+        "observed", "end 1 0 1 0 1500 0 0 0", "fund 2 4 400 400 1500",
+        "fund 3 2 1100 1100 1500", "end 1 0 2 0 1500 0 0 0"], after
+    assert after.stdout.splitlines()[5].split()[6:10] == ["1", "0", "400", "1500"], after
+    assert after.stdout.endswith("end 1 1 3 0 1500 0 0 0\n"), after
+    for bad in (allocation, quiet + allocation.replace("3 1000", "2 1000"),
+                quiet + allocation.replace("1100", "1101")):
+        invalid = mixed(bad)
+        assert invalid.returncode != 0 and "fund " not in invalid.stdout, invalid
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)
