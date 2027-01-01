@@ -109,7 +109,20 @@ func run() error {
 	simulate := flag.Bool("simulate", false, "从标准输入读取离线联验 JSON")
 	book := flag.String("book", "", "登录显示的模拟账簿编号")
 	request := flag.String("request", "", "本交易员的唯一委托请求编号")
+	control := flag.String("orders", "", "查询 query、发起撤单 cancel、模拟撤余确认 confirm")
+	row := flag.Int("row", 0, "原请求行号，从 1 开始")
+	filled := flag.Int("filled", -1, "模拟撤余确认前成交手数，未成交填 0")
+	offset := flag.Int("offset", 0, "查询时跳过的本人委托笔数")
 	flag.Parse()
+	if *control != "" {
+		if *simulate || *enroll || *book == "" || !slices.Contains([]string{"query", "cancel", "confirm"}, *control) ||
+			*control != "query" && (*request == "" || *row < 1 || *offset != 0) ||
+			*control == "confirm" && *filled < 0 || *control != "confirm" && *filled != -1 {
+			return errors.New("请核对 -orders 操作与 -book，撤单须给出原 -request 和 -row，确认须指定 -filled")
+		}
+	} else if *row != 0 || *filled != -1 || *offset != 0 {
+		return errors.New("请指定 -orders 操作")
+	}
 	if *host == "" || *trader == "" || *file == "" || strings.ContainsAny(*host, "/?#@") {
 		return errors.New("需要 -server host:port -trader 编号 -identity 文件")
 	}
@@ -184,7 +197,7 @@ func run() error {
 			return nil, err
 		}
 		defer res.Body.Close()
-		if path == "simulate" && res.StatusCode != 200 {
+		if token != "" && res.StatusCode != 200 {
 			return nil, fmt.Errorf("模拟请求未获成功回执，HTTP %d，请核对原账簿和请求编号，勿换号重发", res.StatusCode)
 		}
 		if res.StatusCode != 200 {
@@ -213,15 +226,23 @@ func run() error {
 	}
 	fmt.Fprintln(os.Stderr, "本次会话截止", s.Expires.UTC().Format(time.RFC3339))
 	fmt.Fprintln(os.Stderr, "模拟账簿", s.Book)
-	if *simulate {
+	if *simulate || *control != "" {
 		if s.Book != *book {
 			return errors.New("模拟账簿已变化，未提交，请先核账")
 		}
-		batch, err = resolvePreferred(batch, s.Preferred, s.Accounts)
-		if err != nil {
-			return err
+		if *simulate {
+			batch, err = resolvePreferred(batch, s.Preferred, s.Accounts)
+			if err != nil {
+				return err
+			}
+			b, err = post("simulate", batch, s.Token)
+		} else {
+			q := map[string]any{"action": *control, "request": *request, "row": *row, "offset": *offset}
+			if *control == "confirm" {
+				q["filled"] = *filled
+			}
+			b, err = post("orders", q, s.Token)
 		}
-		b, err = post("simulate", batch, s.Token)
 		if err != nil {
 			return err
 		}

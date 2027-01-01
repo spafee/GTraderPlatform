@@ -199,6 +199,54 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	if got := trade(token, different, 200); !strings.Contains(got, `"position":2`) || !strings.Contains(got, `"remaining":"38080.00"`) {
 		t.Fatal("cross-trader position", got)
 	}
+	lookup := func(session, ref, action string, filled, code int, expected ...string) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/trader/orders", strings.NewReader(fundJSON(a, map[string]any{"action": action, "request": ref, "row": 1, "filled": filled})))
+		req.Header.Set("X-GTrader-Request", "1")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Trading-Book", book)
+		req.Header.Set("Authorization", "Bearer "+session)
+		out := httptest.NewRecorder()
+		a.r.ServeHTTP(out, req)
+		if out.Code != code {
+			t.Fatalf("orders %s %d %.160s", action, out.Code, out.Body.String())
+		}
+		for _, part := range expected {
+			if !strings.Contains(out.Body.String(), part) {
+				t.Fatalf("missing %s: %.700s", part, out.Body.String())
+			}
+		}
+	}
+	lookup(peer, "third", "cancel", 0, 404)
+	lookup(token, "first", "query", 0, 200, `"state":"working"`, `"remaining":"38080.00"`)
+	lookup(token, "first", "confirm", 0, 409)
+	lookup(token, "first", "cancel", 0, 200, `"state":"pending"`, `"working":5`, `"remaining":"38080.00"`)
+	lookup(token, "first", "cancel", 0, 200, `"replay":true`)
+	lookup(token, "first", "confirm", 5, 409)
+	request = "pending"
+	if got := trade(token, different, 200); !strings.Contains(got, "本户可用额度不足") {
+		t.Fatal("early release", got)
+	}
+	token = login(traderlogin.Sign("T01", allowed, key), 200)
+	// An approved change between cancel and report affects only new orders.
+	fee := sampleRate("fee", "account", "931002", "0.03")
+	updateFee := func() {
+		id := submitRate(t, a, []rateRule{fee}, 200)
+		b.call("POST", "rates/"+id+"/review", `{"decision":"approved","reason":"费率版本联验"}`, 200)
+	}
+	updateFee()
+	lookup(token, "first", "confirm", 2, 200, `"executed":2`, `"cancelled":3`, `"working":0`, `"remaining":"398800.00"`, `"position":4`, `"filledFee":"480.00"`, `"counter":"CN01"`)
+	lookup(token, "first", "confirm", 2, 200, `"replay":true`, `"remaining":"398800.00"`)
+	lookup(token, "first", "confirm", 1, 409)
+	lookup(token, "first", "query", 0, 200, `"state":"cancelled"`)
+	request = "after-release"
+	if got := trade(peer, large, 200); !strings.Contains(got, `"remaining":"278320.00"`) || !strings.Contains(got, `"filledFee":"480.00"`) {
+		t.Fatal("missing released cash", got)
+	}
+	lookup(token, "third", "cancel", 0, 200, `"state":"pending"`)
+	lookup(token, "third", "confirm", 0, 200, `"remaining":"398560.00"`, `"position":5`)
+	fee.Version, fee.Percent = 1, "0.01"
+	updateFee()
 	// A version change on an idle sibling matters even with unchanged totals.
 	if _, err := f.db.Exec(t.Context(), "UPDATE manager_fund_balances SET version=version+1 WHERE account_id='931003'"); err != nil {
 		t.Fatal(err)
@@ -213,6 +261,7 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	wrong.Trader = "T02"
 	trade(token, wrong, 403)
 	approve(false, []string{})
+	lookup(token, "first", "query", 0, 401)
 	trade(token, order, 401)
 	token = login(traderlogin.Sign("T01", other, key), 200)
 	login(traderlogin.Sign("T01", other, foreign), 401)

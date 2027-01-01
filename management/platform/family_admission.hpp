@@ -24,8 +24,8 @@ struct Instruction {
 };
 
 inline bool apply_reports(PreallocatedRiskOmsV1& core, const Instruction& x,
-                          U id, U token, Side side) {
-  if (x.cancel && core.begin_external_cancel(1,id,id)!=CancelRequestStatusV1::Accepted)
+                          U id, U token, Side side, bool pending=false) {
+  if (x.cancel && core.begin_external_cancel(1,id,id)!=(pending ? CancelRequestStatusV1::Replay : CancelRequestStatusV1::Accepted))
     return false;
   // A fill may arrive while the cancellation is pending.
   if (x.filled) {
@@ -74,6 +74,66 @@ struct Result {
   I account{},family{},position{};
 };
 
+// Each accepted working order retains its original routing and reservation.
+// This is local to the simulation. No trading channel can publish these reports.
+struct WorkingOrder {
+  Instruction order{};
+  PreallocatedRiskOmsV1* core{};
+  U id{},token{};
+  bool pending{};
+};
+
+inline bool cancel_working(std::vector<WorkingOrder>& working, U sequence,
+                           std::map<U,I>& cash,I& family) {
+  U serial{},account{},trader{},instrument{},phase{},filled{};
+  I margin{},fee{};
+  if (!(std::cin>>serial>>account>>trader>>instrument>>phase>>filled>>margin>>fee) ||
+      !serial || serial>sequence || (phase!=1 && phase!=2)) return false;
+  auto& entry=working[serial-1];
+  auto x=entry.order;
+  if (!entry.core || x.account!=account || x.trader!=trader || x.instrument!=instrument ||
+      entry.pending!=(phase==2) || filled>=x.lots || margin<0 || fee<0 ||
+      margin>x.margin || fee>x.fee || (phase==1 && filled) ||
+      (filled ? !margin : (margin || fee))) return false;
+  Result result{};
+  {
+    gtrader::runtime::HotPathIoScopeV1 guard;
+    auto& core=*entry.core;
+    if (phase==1) {
+      if (core.begin_external_cancel(1,entry.id,entry.id)!=CancelRequestStatusV1::Accepted)
+        return false;
+      entry.pending=true;
+    } else {
+      x.cancel=1;
+      x.filled=filled;
+      if (!apply_reports(core,x,entry.id,entry.token,x.sell ? Side::Sell : Side::Buy,true))
+        return false;
+    }
+    const auto view=core.order_view(1,entry.id);
+    const auto hold=core.hold_view(1,entry.id);
+    if (!view || !hold || hold->cancel_pending!=(phase==1) ||
+        hold->cancel_confirmed!=(phase==2) || view->executed!=filled ||
+        view->external!=(phase==1 ? x.lots : 0) ||
+        view->cancelled!=(phase==2 ? x.lots-filled : 0)) return false;
+    if (phase==2) {
+      const I release=(x.margin-margin)+(x.fee-fee);
+      cash.at(account)+=release;
+      family+=release;
+      entry.core=nullptr;
+    }
+    result.executed=view->executed;
+    result.cancelled=view->cancelled;
+    result.working=view->external;
+    result.position=core.position_lots(1,account,instrument).value_or(0);
+    result.account=cash.at(account);
+    result.family=family;
+  }
+  std::cout<<"cancel "<<serial<<' '<<phase<<' '<<account<<' '<<trader<<' '<<instrument
+           <<' '<<x.route<<' '<<x.counter_version<<' '<<result.executed<<' '<<result.cancelled
+           <<' '<<result.working<<' '<<result.position<<' '<<result.account<<' '<<result.family<<'\n';
+  return true;
+}
+
 // Only the numeric stream entry point is public. No caller can pass an
 // existing OMS to this owner or obtain its protected state.
 class OfflineSeries final {
@@ -121,10 +181,18 @@ inline int OfflineSeries::run(bool series, bool stream) {
   std::map<U,U> venues;
   I family{},initial{};
   U master{},seen{},sequence{};
+  std::vector<WorkingOrder> working(stream ? capacity : 0);
   do {
     U key{},count{};
     I total{};
-    if (!(std::cin>>key>>total>>count) || !key || total<0 || !count || count>64 ||
+    if (!(std::cin>>key>>total) || !key) return 2;
+    if (stream && total==-1) {
+      if (!seen || key!=master || !cancel_working(working,sequence,cash,family)) return 3;
+      std::cout<<"end "<<master<<' '<<seen<<'\n';
+      if (!std::cout.flush()) return 3;
+      continue;
+    }
+    if (!(std::cin>>count) || total<0 || !count || count>64 ||
         count>capacity-seen) return 2;
     if (!seen) { master=key; initial=family=total; }
     if (key!=master || total!=initial) return 2;
@@ -212,6 +280,8 @@ inline int OfflineSeries::run(bool series, bool stream) {
         r.position=lane->core.position_lots(1,x.account,x.instrument).value_or(0);
         if (!r.token) continue;
         // Publish a book-wide serial only after reconciling the lane token.
+        if (stream && !x.cancel && !x.filled)
+          working[sequence]={x,&lane->core,id,r.token,false};
         r.token=++sequence;
         const auto view=lane->core.order_view(1,id);
         if (!view) return 3;

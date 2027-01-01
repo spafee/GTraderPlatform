@@ -84,6 +84,89 @@
         "security": []
       }
     },
+    "/trader/orders": {
+      "post": {
+        "operationId": "traderOrders",
+        "summary": "查询本人离线委托、发起撤单或模拟确认撤余",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Trading-Book",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "query",
+                      "cancel",
+                      "confirm"
+                    ]
+                  },
+                  "request": {
+                    "type": "string",
+                    "description": "原始委托请求号"
+                  },
+                  "row": {
+                    "type": "integer",
+                    "description": "原始委托行号，从 1 开始"
+                  },
+                  "filled": {
+                    "type": "integer",
+                    "description": "confirm 必填，模拟撤余前已成交手数"
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "仅限无筛选查询，每页 64 笔"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回本人可见委托及最新已核对状态"
+          },
+          "400": {
+            "description": "格式无效"
+          },
+          "401": {
+            "description": "会话无效"
+          },
+          "404": {
+            "description": "没有可见委托"
+          },
+          "409": {
+            "description": "状态或账簿不匹配"
+          },
+          "429": {
+            "description": "未受理"
+          },
+          "503": {
+            "description": "核心冻结或回执未决"
+          }
+        },
+        "security": [
+          {
+            "TraderSession": []
+          }
+        ]
+      }
+    },
     "/trader/simulate": {
       "post": {
         "operationId": "traderSimulate",

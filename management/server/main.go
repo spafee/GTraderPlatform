@@ -172,6 +172,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	desk := newTraderDesk(accounts{db})
 	api.POST("/trader/login", desk.traderLogin)
 	api.POST("/trader/simulate", desk.traderAdmission)
+	api.POST("/trader/orders", desk.traderOrders)
 	secured := api.Group("", auth.authenticate)
 	secured.GET("/live", auth.live)
 	secured.GET("/monitor/settled-batch", requireAdmin, auth.settledBatch)
