@@ -49,11 +49,26 @@ public:
     U serial,account,trader,instrument,route,version,filled,working,pending;
     I margin,fee;
   };
+  // Cold configuration, sealed before the first direct or quote turn.
+  struct Strategy {
+    U id{};
+    strategy_sim::StrategyIntentConfigV1 config;
+    contracts::MarketReferenceV1 reference;
+    I available{};
+    U fund_version{};
+  };
+  struct Observation {
+    U strategy{},evaluated{},now{},version{},status{},token{};
+    strategy_sim::NormalizedTopOfBookV1 quote;
+    Instruction terms;
+  };
   struct Checkpoint {
     Snapshot cut;
     std::vector<Balance> balances;
     std::vector<Scope> scopes;
     std::vector<Outstanding> orders;
+    std::vector<Strategy> strategies;
+    std::vector<Observation> observations;
   };
   // Cold owner-only read. Does not advance the version or grant admission.
   [[nodiscard]] std::optional<Checkpoint> checkpoint(U master) const;
@@ -65,6 +80,10 @@ public:
   FamilyBook& operator=(const FamilyBook&)=delete;
   [[nodiscard]] std::optional<Snapshot> snapshot() const;
   [[nodiscard]] bool admit(U master,I opening,std::span<const Instruction>,std::span<Result>);
+  // Trusted controller supplies current priced terms, never a signal or fill.
+  [[nodiscard]] bool bind(U master,I opening,contracts::TradingDayV1,std::span<const Strategy>);
+  [[nodiscard]] BusinessStepV1 quote(U master,U strategy,const strategy_sim::NormalizedTopOfBookV1&,
+                                     U evaluated,U now,const Instruction& terms,Result&);
   [[nodiscard]] bool report(U master,const Report&,Confirmation&);
   [[nodiscard]] bool allocate(U master,std::span<Update>);
 };

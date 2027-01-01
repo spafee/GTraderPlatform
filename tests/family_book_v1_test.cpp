@@ -33,7 +33,89 @@ static Book::Instruction open(U row,U account,U instrument,U lots,std::int64_t f
   return x;
 }
 
+static void mixed_entry() {
+  using namespace gtrader;
+  using Step=execution_projection::BusinessStepV1;
+  const contracts::TradingDayV1 day{2,1,20241128};
+  Book::Strategy first{1,{{1,20,3,7},3,11,7,8,contracts::Side::Buy,100,4,99,8,10},
+      {{1,1,"USD",2},{2,1,"America/New_York"},{1,3,11,1},{7,8,1,1,2,{1,2},{1,0},{1,0}}},500,1};
+  auto second=first;
+  second.id=2;
+  second.config.intent_id_base=199;
+  second.config.lots=1;
+  std::array strategies{first,second};
+  Book b;
+  assert(b.bind(1,800,day,strategies));
+  strategy_sim::NormalizedTopOfBookV1 q{first.config.source,1,7,8,100,101,day,98,101,2,4};
+  auto terms=open(1,3,8,4,500);
+  auto small=open(1,3,8,1,500);
+  Book::Result row;
+  auto signal=[&](U id,const auto& order) {
+    test::count_owner_allocations=true;
+    const auto step=b.quote(1,id,q,q.receive_time_ns+1,q.receive_time_ns+1,order,row);
+    test::count_owner_allocations=false;
+    assert(!test::owner_allocations && !test::owner_deallocations);
+    return step;
+  };
+  assert(signal(1,terms)==Step::Observed && !row.token);
+  assert(b.checkpoint(1)->cut.remaining==800);
+  auto direct=open(1,2,9,3,600);
+  assert(b.admit(1,800,{&direct,1},{&row,1}) && row.token==1 && row.family==494);
+  assert(signal(2,small)==Step::Observed);
+  q.sequence=2;
+  q.ask_ticks=99;
+  auto wrong=terms;
+  ++wrong.trader;
+  assert(signal(1,wrong)==Step::Refused && !row.token);
+  assert(signal(1,terms)==Step::Reserved && row.token==2 && row.family==86);
+  assert(signal(1,terms)==Step::Replay && !row.token && b.snapshot()->version==4);
+  // Same source, different strategy. The sub-account has only 92 left.
+  assert(signal(2,small)==Step::Observed && row.status==1 && row.account==92);
+  direct=open(1,2,9,1,600);
+  assert(b.admit(1,800,{&direct,1},{&row,1}) && row.status==2 && row.family==86);
+  Book::Confirmation r;
+  assert(b.report(1,{2,3,11,8,1,0,0,0},r) && r.result.family==86);
+  assert(b.report(1,{2,3,11,8,3,1,100,2},r) && r.result.family==86);
+  assert(b.report(1,{2,3,11,8,2,1,100,2},r) && r.result.family==392);
+  assert(signal(2,small)==Step::Replay && !row.token);
+  q.sequence=3;
+  small.route=44;
+  small.counter_version=2;
+  assert(signal(2,small)==Step::Reserved && row.token==3 && row.family==290);
+  small.max_gross=2;
+  assert(b.admit(1,800,{&small,1},{&row,1}) && row.status==5 && row.before.gross==2);
+  const auto cut=b.checkpoint(1);
+  assert(cut && cut->cut.admitted==3 && cut->cut.working==4 && cut->cut.remaining==290);
+  assert(cut->orders[1].route==44 && cut->observations.size()==5 &&
+         cut->observations[2].token==2 && cut->observations[3].status==1 &&
+         cut->observations[4].token==3 && cut->strategies.size()==2);
+  assert(cut->observations[4].terms.route==44 && cut->observations[2].terms.route==31);
+  q.trading_day.yyyymmdd++;
+  assert(signal(1,terms)==Step::Refused);
+  q.trading_day=day;
+  q.ask_lots++;
+  assert(signal(1,terms)==Step::Isolated && !b.snapshot());
+  assert(!b.admit(1,800,{&direct,1},{&row,1}));
+
+  // Reverse the funding pressure: a direct hold blocks a new signal.
+  Book reverse;
+  assert(reverse.bind(1,500,day,strategies));
+  assert(reverse.admit(1,500,{&direct,1},{&row,1}) && row.family==398);
+  q.sequence=1;
+  assert(reverse.quote(1,1,q,102,111,terms,row)==Step::Refused);
+  assert(reverse.quote(1,1,q,102,103,terms,row)==Step::Observed &&
+         row.status==2 && !row.token && row.family==398);
+  assert(reverse.report(1,{1,2,11,9,1,0,0,0},r));
+  assert(reverse.report(1,{1,2,11,9,2,0,0,0},r) && r.result.family==500);
+  assert(reverse.quote(1,1,q,102,104,terms,row)==Step::Replay && !row.token);
+  q.sequence=2;
+  assert(reverse.quote(1,1,q,102,105,terms,row)==Step::Reserved && row.family==92);
+  q.sequence=4;
+  assert(reverse.quote(1,1,q,102,106,terms,row)==Step::Isolated && !reverse.snapshot());
+}
+
 int main() {
+  mixed_entry();
   using namespace gtrader::test;
   Book book;
   assert(!book.snapshot());

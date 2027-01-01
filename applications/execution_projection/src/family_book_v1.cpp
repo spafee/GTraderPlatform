@@ -112,6 +112,16 @@ struct ContinuousTradingV1::FamilyBook::State {
   const bool stream,extended;
   bool isolated{};
   DayInventory inventory;
+  struct Signal {
+    Strategy binding;
+    strategy_sim::InMemoryQuoteEvaluatorV1 evaluator;
+    std::vector<U> rows;
+    explicit Signal(const Strategy& b):binding(b),evaluator(b.config,b.reference) {}
+  };
+  std::map<U,Signal> signals;
+  contracts::TradingDayV1 day{};
+  U clock{};
+  std::vector<Observation> observations;
   struct Lane {
     PreallocatedRiskOmsV1 core;
     U next{}, admitted{};
@@ -254,18 +264,43 @@ struct ContinuousTradingV1::FamilyBook::State {
     return true;
   }
 
+  bool prepare(const Instruction& x,U count) {
+    if (venues.try_emplace(x.instrument,x.venue).first->second!=x.venue ||
+        (opening.size()>=512 && !opening.contains(x.account)) ||
+        opening.try_emplace(x.account,std::pair{x.available,x.fund_version}).first->second!=
+            std::pair{x.available,x.fund_version}) return false;
+    cash.try_emplace(x.account,x.available);
+    const auto scope=std::pair{x.account,x.instrument};
+    if (stream && lanes.size()>=32 && !lanes.count(scope)) return false;
+    const U n=stream ? capacity : count;
+    auto [it,fresh]=lanes.try_emplace(scope,n,stream);
+    auto& lane=it->second;
+    if (fresh) {
+      auto& core=lane.core;
+      if (!core.preload_limit({1,x.account,x.instrument},n*999999999ULL)) return false;
+      // The sealed lane has one buy/sell pair per future command, as
+      // in OfflineTraderImpl. Slots are never recycled or rebound.
+      for (U i=1;i<=2*n;++i)
+        if (!core.preload_order({1,i,1,x.account,x.venue,x.instrument,999999999,
+                                 i%2 ? Side::Buy : Side::Sell})) return false;
+      if (!Group::seal_book(core)) return false;
+    }
+    return true;
+  }
+
   bool admit(U key,I total,std::span<const Instruction> input,std::span<Result> results) {
     const auto count=input.size();
     if (!key || (!stream && seen) || total<0 || !count || count>64 ||
         count>capacity-seen || results.size()!=count) return false;
-    std::vector<Entry> orders(count);
+    std::array<Entry,64> storage;
+    auto orders=std::span{storage}.first(count);
     for (U i=0;i<count;++i) static_cast<Instruction&>(orders[i])=input[i];
     std::ranges::fill(results,Result{});
-    if (!seen) { master=key; initial=family=total; }
+    if (!master) { master=key; initial=family=total; }
     if (key!=master || total!=initial) return false;
     seen+=count;
-    std::vector<std::pair<Lane*,U>> bindings;
-    bindings.reserve(count);
+    std::array<std::pair<Lane*,U>,64> bindings;
+    U bound{};
     std::map<U,std::pair<U,U>> routes;
     std::map<U,std::tuple<U,U,U,U,U,U>> grants;
     std::map<U,U> owners;
@@ -285,33 +320,16 @@ struct ContinuousTradingV1::FamilyBook::State {
           x.available<0 || (x.closing ? x.margin!=0 : x.margin<=0) || x.fee<0 || x.margin>INT64_MAX-x.fee ||
           x.filled_margin<0 || x.filled_fee<0 || x.filled_margin>x.margin ||
           x.filled_fee>x.fee || (!x.filled && (x.filled_margin || x.filled_fee))) return false;
-      x.claim=seen-count+bindings.size()+1;
+      x.claim=seen-count+bound+1;
       const auto route=std::pair{x.route,x.counter_version};
       last_row=x.row;
       const auto grant=std::tuple{x.mandate,x.revision,x.fund_version,x.max_order,x.max_gross,x.max_day};
-      if (venues.emplace(x.instrument,x.venue).first->second!=x.venue ||
-          owners.emplace(x.mandate,x.account).first->second!=x.account ||
+      if (count>1 && (owners.emplace(x.mandate,x.account).first->second!=x.account ||
           routes.emplace(x.venue,route).first->second!=route ||
-          grants.emplace(x.account,grant).first->second!=grant ||
-          opening.emplace(x.account,std::pair{x.available,x.fund_version}).first->second!=
-            std::pair{x.available,x.fund_version}) return false;
-      cash.try_emplace(x.account,x.available);
-      const auto scope=std::pair{x.account,x.instrument};
-      if (stream && lanes.size()>=32 && !lanes.count(scope)) return false;
-      const U n=stream ? capacity : count;
-      auto [it,fresh]=lanes.try_emplace(scope,n,stream);
-      auto& lane=it->second;
-      if (fresh) {
-        auto& core=lane.core;
-        if (!core.preload_limit({1,x.account,x.instrument},n*999999999ULL)) return false;
-        // The sealed lane has one buy/sell pair per future command, as
-        // in OfflineTraderImpl. Slots are never recycled or rebound.
-        for (U i=1;i<=2*n;++i)
-          if (!core.preload_order({1,i,1,x.account,x.venue,x.instrument,999999999,
-                                   i%2 ? Side::Buy : Side::Sell})) return false;
-        if (!Group::seal_book(core)) return false;
-      }
-      bindings.emplace_back(&lane,2*(lane.next++)+1+x.sell);
+          grants.emplace(x.account,grant).first->second!=grant)) return false;
+      if (!prepare(x,count)) return false;
+      auto& lane=lanes.at({x.account,x.instrument});
+      bindings[bound++]={&lane,2*(lane.next++)+1+x.sell};
     }
     for (U first=0,end=0;first<count;first=end) {
       while (end<count && orders[end].batch==orders[first].batch) ++end;
@@ -370,7 +388,7 @@ Book::~FamilyBook()=default;
 
 std::optional<Book::Snapshot> Book::snapshot() const {
   const auto& s=*state_;
-  if (!s.ready() || !s.seen) return {};
+  if (!s.ready() || (!s.seen && s.observations.empty())) return {};
   Snapshot cut{s.master,s.seen,s.version,s.sequence,s.family};
   for (const auto& [key,lane]:s.lanes) {
     const auto reserved=lane.core.reserved_lots({1,key.first,key.second});
@@ -386,7 +404,8 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
   const auto cut=snapshot();
   const auto& s=*state_;
   if (!cut || !s.stream || master!=cut->master || s.cash.size()!=s.opening.size()) return {};
-  Checkpoint out{*cut,{},{},{}};
+  Checkpoint out{*cut,{},{},{},{},s.observations};
+  for (const auto& pair:s.signals) out.strategies.push_back(pair.second.binding);
   out.balances.reserve(s.opening.size());
   out.scopes.reserve(s.lanes.size());
   for (const auto& [id,base]:s.opening) {
@@ -417,6 +436,94 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
   }
   if (working!=cut->working) return {};
   return out;
+}
+
+bool Book::bind(U key,I total,contracts::TradingDayV1 day,std::span<const Strategy> bindings) {
+  auto& s=*state_;
+  if (!s.ready() || !s.stream || !s.extended || s.master || !key || total<0 ||
+      !day.valid() || bindings.empty() || bindings.size()>32) return false;
+  s.isolated=true;
+  U budget{};
+  for (const auto& b:bindings) {
+    const auto& c=b.config;
+    const auto& r=b.reference;
+    if (!b.id || c.source.tenant!=1 || c.max_sequence>capacity ||
+        r.calendar.id!=day.calendar_id || r.calendar.revision!=day.calendar_revision ||
+        r.instrument.contract_multiplier.scale || c.lots>999999999) return false;
+    for (const auto& pair:s.signals) {
+      const auto& old=pair.second.binding;
+      if (old.reference.currency!=r.currency || old.reference.calendar!=r.calendar ||
+          (old.config.instrument==c.instrument && old.reference.instrument!=r.instrument)) return false;
+    }
+    Instruction seed{};
+    seed.account=c.account;
+    seed.instrument=c.instrument;
+    seed.venue=c.venue;
+    seed.available=b.available;
+    seed.fund_version=b.fund_version;
+    if (b.available<0 || !b.fund_version || !r.valid() || !s.prepare(seed,capacity)) return false;
+    auto [it,fresh]=s.signals.try_emplace(b.id,b);
+    if (!fresh || !it->second.evaluator.preallocate_history()) return false;
+    it->second.rows.reserve(c.max_sequence);
+    budget+=c.max_sequence;
+  }
+  s.observations.reserve(budget);
+  s.master=key;
+  s.initial=s.family=total;
+  s.day=day;
+  s.isolated=false;
+  return true;
+}
+
+BusinessStepV1 Book::quote(U key,U strategy,const strategy_sim::NormalizedTopOfBookV1& q,
+                            U evaluated,U now,const Instruction& x,Result& result) {
+  using Q=strategy_sim::QuoteDecisionStatusV1;
+  auto& s=*state_;
+  result={};
+  if (!s.ready() || !key || key!=s.master || q.trading_day!=s.day || now<s.clock ||
+      !s.signals.contains(strategy)) return Step::Refused;
+  auto& signal=s.signals.at(strategy);
+  const auto& c=signal.binding.config;
+  const MemoryDispatchTimeV1 time{q.exchange_time_ns,q.receive_time_ns,evaluated,c.max_age_ns};
+  if (!time.fresh(now,0) || !q.sequence || q.sequence>c.max_sequence ||
+      q.source!=c.source || q.venue!=c.venue || q.instrument!=c.instrument ||
+      x.account!=c.account || x.trader!=c.book || x.venue!=c.venue || x.instrument!=c.instrument ||
+      x.sell!=U(c.side==Side::Sell) || x.ticks!=c.threshold_ticks || x.lots!=c.lots ||
+      x.multiplier!=U(signal.binding.reference.instrument.contract_multiplier.coefficient) ||
+      x.closing || x.filled || x.cancel || x.filled_fee || x.filled_margin) return Step::Refused;
+  s.isolated=true;
+  strategy_sim::QuoteDecisionV1 decision;
+  {
+    runtime::HotPathIoScopeV1 guard;
+    // All strategies reading a feed must agree on the original observation.
+    for (const auto& pair:s.signals) {
+      const auto& peer=pair.second;
+      const auto& other=peer.binding.config;
+      if (other.source==q.source && other.instrument==q.instrument && q.sequence<=peer.rows.size() &&
+          s.observations[peer.rows[q.sequence-1]].quote!=q) return Step::Isolated;
+    }
+    decision=signal.evaluator.evaluate(q,evaluated);
+  }
+  if (decision.status==Q::ReplayCandidate || decision.status==Q::ReplayNoSignal) {
+    s.isolated=false;
+    return Step::Replay;
+  }
+  if (decision.status==Q::Candidate) {
+    // The evaluator supplies the intent. Map its sequence to the same OMS
+    // slot namespace as a direct order; keep the source identity in the cut.
+    if (!decision.intent) return Step::Isolated;
+    auto order=x;
+    order.ticks=decision.intent->limit_price_ticks;
+    order.lots=decision.intent->open_quantity_lots;
+    Result row{};
+    if (!s.admit(key,s.initial,{&order,1},{&row,1})) return Step::Isolated;
+    result=row;
+  } else if (decision.status!=Q::NoSignal) return Step::Isolated;
+  s.clock=now;
+  signal.rows.push_back(s.observations.size());
+  s.observations.push_back({strategy,evaluated,now,++s.version,result.status,result.token,q,x});
+  s.isolated=false;
+  return result.token ? Step::Reserved : Step::Observed;
 }
 
 bool Book::admit(U key,I total,std::span<const Instruction> orders,std::span<Result> out) {
