@@ -43,6 +43,13 @@ export type Monitor = {
   remaining: string
   members: Member[]
   buckets: Bucket[]
+  settlements?: {
+    market: string
+    day: string
+    calendarVersion: string
+    ownerCut: string
+    revision: string
+  }[]
 }
 export const filters = ['全部', '风险预警', '待撤', '拒单', '待核对'] as const
 export type Filter = (typeof filters)[number]
