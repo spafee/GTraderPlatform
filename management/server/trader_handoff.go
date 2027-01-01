@@ -143,6 +143,11 @@ func (d *traderDesk) resume(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		// A legacy database may contain several dates. Do not consume even
+		// a valid image if the funding lineage is ambiguous.
+		if err = verifyTraderBinding(ctx, tx, tradeDay, epoch); err != nil {
+			return err
+		}
 		sum := sha256.Sum256(raw)
 		if !bytes.Equal(sum[:], expected) {
 			return errHandoff
