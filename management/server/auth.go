@@ -87,6 +87,7 @@ type grantVersion struct {
 	userVersion, groupVersion, roleVersion int64
 }
 type sessions struct {
+	factor    factorStore
 	batchRoot string
 	feeds     map[string]*archivefeed.Source
 	uat       *uatorders.Batch
@@ -116,7 +117,11 @@ func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &sessions{db: db, uat: batch, feeds: feeds, batchRoot: root}
+	factor, err := loadFactorStore()
+	if err != nil {
+		return nil, err
+	}
+	a := &sessions{factor: factor, db: db, uat: batch, feeds: feeds, batchRoot: root}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for name, password := range map[string]string{"admin": admin, "viewer": viewer} {
@@ -209,6 +214,7 @@ func (a *sessions) login(c *gin.Context) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		Code     string `json:"code"`
 	}
 	if !readBody(c, &req) {
 		return
@@ -255,6 +261,9 @@ func (a *sessions) login(c *gin.Context) {
 		if fresh != v {
 			return pgx.ErrNoRows
 		}
+		if e = a.factor.verify(ctx, tx, req.Username, req.Code, false); e != nil {
+			return e
+		}
 		if e = clearFailures(ctx, tx, v); e != nil {
 			return e
 		}
@@ -268,6 +277,16 @@ func (a *sessions) login(c *gin.Context) {
 		}
 		return audit(ctx, tx, req.Username, "登录", "管理端", "", nil, nil)
 	})
+	if errors.Is(err, errFactorKey) {
+		fail(c, 503, "动态口令服务不可用")
+		return
+	}
+	if errors.Is(err, errFactor) {
+		if a.recordFailure(c, v) {
+			fail(c, 401, "请核对动态口令，已使用的口令不能重复登录")
+		}
+		return
+	}
 	if errors.Is(err, errThrottled) {
 		throttle(c)
 		return

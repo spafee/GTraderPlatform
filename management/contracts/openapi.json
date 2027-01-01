@@ -5100,6 +5100,12 @@
         }
       }
     },
+    "/mfa": {
+      "get": {"operationId":"getFactorStatus","tags":["登录"],"summary":"本人动态口令状态","responses":{"200":{"description":"enabled 已绑定，available 本实例已配置密钥"}}},
+      "post": {"operationId":"changeFactor","tags":["登录"],"summary":"申请绑定、确认或停用本人的动态口令",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["begin","confirm","disable"]},"password":{"type":"string","writeOnly":true},"ticket":{"type":"string","writeOnly":true},"code":{"type":"string","writeOnly":true,"pattern":"^[0-9]{6}$"}}}}}},
+        "responses":{"200":{"description":"begin 返回一次性展示的 secret 和五分钟有效的 ticket，确认或停用后重新登录"},"400":{"description":"密码或口令无效"},"409":{"description":"绑定状态变化"},"429":{"description":"尝试过多"},"503":{"description":"密钥不可用"}}}
+    },
     "/login": {
       "post": {
         "operationId": "postLogin",
@@ -8578,6 +8584,7 @@
       "Login": {
         "type": "object",
         "properties": {
+          "code":{"type":"string","pattern":"^[0-9]{6}$","writeOnly":true,"description":"已启用动态口令时必填"},
           "username": {
             "type": "string"
           },

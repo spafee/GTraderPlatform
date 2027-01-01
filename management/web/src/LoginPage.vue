@@ -7,13 +7,14 @@ import { useSession } from './session'
 const session = useSession()
 const username = shallowRef('')
 const password = shallowRef('')
+const code = shallowRef('')
 const busy = shallowRef(false)
 async function submit() {
   if (busy.value) return
   busy.value = true
-  await session.login(username.value.trim(), password.value)
+  await session.login(username.value.trim(), password.value, code.value.trim())
   busy.value = false
-  password.value = ''
+  password.value = code.value = ''
 }
 </script>
 <template>
@@ -49,6 +50,16 @@ async function submit() {
               size="large"
               show-password
               placeholder="请输入密码…"
+          /></label>
+          <label
+            >动态口令<el-input
+              v-model="code"
+              name="code"
+              autocomplete="one-time-code"
+              inputmode="numeric"
+              maxlength="6"
+              size="large"
+              placeholder="仅已启用的用户填写 6 位口令"
           /></label>
           <span v-if="session.passwordUpdated" role="status" class="positive"
             >密码已修改，请使用新密码重新登录</span
