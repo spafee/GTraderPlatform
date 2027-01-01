@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -48,7 +49,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 11
+const schemaVersion = 12
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -138,6 +139,9 @@ func readBody(c *gin.Context, value any) bool {
 }
 
 func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
+	return routerWithDesk(db, auth, web, newTraderDesk(accounts{db}))
+}
+func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDesk) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ any) { fail(c, 500, "服务异常") }))
 	if web != "" {
@@ -170,7 +174,6 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	})
 	// The separate service never registers operator mutations or user login.
 	if os.Getenv("MANAGER_MODE") == "trader" || os.Getenv("MANAGER_SEPARATE_TRADER") != "1" {
-		desk := newTraderDesk(accounts{db})
 		api.POST("/trader/login", traderBusinessDay, desk.traderLogin)
 		api.POST("/trader/simulate", traderBusinessDay, desk.traderAdmission)
 		api.POST("/trader/orders", traderBusinessDay, desk.traderOrders)
@@ -379,9 +382,10 @@ func run() error {
 		defer stopHeartbeat()
 	}
 	gin.SetMode(gin.ReleaseMode)
+	desk := newTraderDesk(accounts{db})
 	srv := http.Server{
 		Addr:              "127.0.0.1:8080",
-		Handler:           router(db, auth, web),
+		Handler:           routerWithDesk(db, auth, web, desk),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}
@@ -395,18 +399,34 @@ func run() error {
 	if os.Getenv("MANAGER_CONTAINER") == "1" {
 		srv.Addr = "0.0.0.0:8080"
 	}
-	closed := make(chan struct{})
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if traderOnly {
+		if err = desk.resume(ctx); err != nil {
+			return err
+		}
+	}
+	closed := make(chan error, 1)
 	go func() {
-		defer close(closed)
 		<-lifecycle.Done()
 		drain, done := context.WithTimeout(context.Background(), 8*time.Second)
 		defer done()
-		_ = srv.Shutdown(drain)
+		closed <- srv.Shutdown(drain)
 	}()
 	log.Printf("offline manager listening at http://%s mode=%s", srv.Addr, mode)
-	err = srv.ListenAndServe()
+	err = srv.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
-		<-closed
+		if err = <-closed; err != nil {
+			return err
+		}
+		if traderOnly {
+			save, done := context.WithTimeout(context.Background(), 10*time.Second)
+			defer done()
+			return desk.seal(save)
+		}
 		return nil
 	}
 	return err
