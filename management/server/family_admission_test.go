@@ -97,6 +97,29 @@ func TestFamilyAdmission(t *testing.T) {
 	if rows[0].Position != 5 || rows[0].Executed != 5 || rows[1].Working != 3 || rows[1].Position != 5 {
 		t.Fatal(rows)
 	}
+	// Later batches can spend confirmed releases, never unconfirmed ones.
+	next, third := full, small
+	next.Batch, third.Batch = 2, 3
+	rows = check(h, q, next, third)
+	if rows[0].Remaining != "759520.00" || rows[0].Position != 2 || rows[1].Token != "" ||
+		rows[2].Token != "2" || rows[2].Position != 7 || rows[2].Remaining != "158320.00" ||
+		rows[3].Token != "" || rows[3].Position != 7 || rows[3].FamilyRemaining != "658320.00" {
+		t.Fatal(rows)
+	}
+	// An entirely filtered batch must not clear prior reservations.
+	skipped := x
+	skipped.Batch = 2
+	rows = check(full, skipped, third)
+	if rows[1].Reason == "" || rows[2].Batch != 3 || rows[2].Position != 5 || rows[2].Remaining != "38080.00" {
+		t.Fatal(rows)
+	}
+	rows = check(q, next)
+	if rows[0].Working != 5 || rows[1].Token != "" || rows[1].Remaining != "398800.00" {
+		t.Fatal(rows)
+	}
+	for _, invalid := range [][]familyOrder{{next}, {q, third}, {q, next, q}} {
+		a.call("POST", "mandates/family", bulkBody(t, map[string]any{"orders": invalid}), 400)
+	}
 	tick := q
 	tick.Price = "4000.1"
 	if r := check(tick)[0]; !strings.Contains(r.Reason, "价位") {
@@ -127,10 +150,10 @@ func TestFamilyAdmission(t *testing.T) {
 }
 
 func TestFamilyVerifyIsAtomic(t *testing.T) {
-	const receipt = "1 11 3 4 5 0 1 90 190 0 0 1 0"
-	for _, line := range []string{receipt, "", receipt + " 1", strings.Replace(receipt, "11", "12", 1), strings.Replace(receipt, "90", "91", 1), strings.Replace(receipt, "1 0", "1 9", 1)} {
+	const receipt = "1 1 11 3 4 5 0 1 90 190 0 0 1 0"
+	for _, line := range []string{receipt, "", "2" + receipt[1:], receipt + " 1", strings.Replace(receipt, "11", "12", 1), strings.Replace(receipt, "90", "91", 1), strings.Replace(receipt, "1 0", "1 9", 1)} {
 		rows := []familyDecision{{Account: "000001", Grant: "11", Revision: 3, CounterVersion: 4, FundVersion: 5, available: 100, total: 200, margin: 10}}
-		err := verifyFamily([]familyOrder{{Lots: 1}}, rows, strings.NewReader(line))
+		err := verifyFamily([]familyOrder{{Lots: 1, Batch: 1}}, rows, strings.NewReader(line))
 		if (err == nil) != (line == receipt) {
 			t.Fatal(line, err)
 		}
