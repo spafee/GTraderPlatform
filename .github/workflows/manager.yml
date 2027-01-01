@@ -71,8 +71,20 @@ jobs:
           python3 ../platform/test_market_source.py "$MANAGER_MARKET_SOURCE"
           go mod verify
           go vet ./...
-          go test -timeout 18m -v -race -count=1 ./...
           set -eo pipefail
+          # Playwright shares an output directory. Keep both browser suites together.
+          # Each Go test has its own temporary schema, bridge directory and port.
+          browser='^Test(Browser|RuntimeBrowser)$'
+          go test -timeout 18m -v -race -count=1 -run "$browser" . >"$RUNNER_TEMP/browser.log" 2>&1 &
+          browser_pid=$!
+          failed=0
+          go test -timeout 18m -v -race -count=1 -skip "$browser" ./... | tee "$RUNNER_TEMP/service.log" || failed=1
+          wait "$browser_pid" || failed=1
+          cat "$RUNNER_TEMP/browser.log"
+          test "$failed" = 0
+          grep -q '^--- PASS: TestBrowser ' "$RUNNER_TEMP/browser.log"
+          grep -q '^--- PASS: TestRuntimeBrowser ' "$RUNNER_TEMP/browser.log"
+          grep -q '^--- PASS: TestFamilyAdmission ' "$RUNNER_TEMP/service.log"
           MANAGER_PORTFOLIO_LOAD=1 go test -timeout 5m -count=1 -v -run '^TestPortfolioLoad$' . | tee "$RUNNER_TEMP/manager-intervals.log"
           grep -q '^--- PASS: TestPortfolioLoad' "$RUNNER_TEMP/manager-intervals.log"
 

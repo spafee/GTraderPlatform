@@ -17,6 +17,8 @@ func registerMandates(r *gin.RouterGroup, a accounts) {
 	g.POST("", require("mandates.write"), a.proposeMandates)
 	g.POST("/:id/review", require("review"), a.reviewMandate)
 	g.POST("/check", a.checkMandate)
+	g.GET("/trader-accounts", requireAdmin, entireScope, a.traderAccounts)
+	g.POST("/family", requireAdmin, entireScope, require("rates.read"), require("funds.read"), a.familyAdmission)
 }
 func (a accounts) mandateTemplates(c *gin.Context) {
 	rows, err := a.db.Query(c.Request.Context(), "SELECT name,version,policy FROM manager_mandate_templates ORDER BY name")

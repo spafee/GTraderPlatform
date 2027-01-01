@@ -1,3 +1,4 @@
+#include "family_admission.hpp"
 // Private offline market. The pipe has no order, quote or funding commands.
 // Only this process's simulation owner holds an active counter channel.
 #include "simulation_v1.hpp"
@@ -835,6 +836,7 @@ void multiplexed(std::unique_ptr<Controller>& control,const Path& root,U start,
 }
 
 int main(int argc,char** argv) try {
+  if (argc==2 && std::string_view(argv[1])=="--family-admission-v1") return family_admission::run();
   // The management service never supplies this switch. Its default mode
   // cannot silently create a fixed-rate account from a truncated command.
   const bool legacy=argc==5 && std::string_view(argv[4])=="--legacy-fixture";

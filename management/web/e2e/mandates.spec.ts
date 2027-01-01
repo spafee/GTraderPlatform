@@ -86,3 +86,21 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
     await peer.close()
   }
 })
+
+test('离线核心联验拒绝未绑定交易员，修改批次后清除回执', async ({ page }) => {
+  await login(page, 'admin')
+  await page.goto('/#/mandates?account=8001001')
+  await page.getByRole('button', { name: '核心联验', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('交易员编号').fill('unbound-demo')
+  await dialog.getByLabel('合约', { exact: true }).fill('IF2701')
+  await dialog.getByRole('button', { name: '查看该交易员的账户' }).click()
+  await expect(dialog).toContainText('未找到该交易员绑定的账户')
+  await dialog.getByLabel('委托限价').fill('4000')
+  await dialog.getByRole('button', { name: '加入批次' }).click()
+  await dialog.getByRole('button', { name: '执行离线联验' }).click()
+  await expect(dialog).toContainText('交易员未绑定该交易账户')
+  await dialog.getByRole('button', { name: '移除' }).click()
+  await expect(dialog).not.toContainText('交易员未绑定该交易账户')
+  await expect(dialog.getByRole('button', { name: '执行离线联验' })).toBeDisabled()
+})
