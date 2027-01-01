@@ -10,6 +10,7 @@ import { useRead } from './useRead'
 import { normalizeGroups, type Directory } from './accounts/directory'
 import { money, timestamp } from './format'
 import { usePortfolio } from './accounts/usePortfolio'
+import AccountTree from './accounts/AccountTree.vue'
 import ViewDialog from './accounts/ViewDialog.vue'
 import AccountTable from './accounts/AccountTable.vue'
 import AccountDetail from './accounts/AccountDetail.vue'
@@ -60,6 +61,14 @@ const {
   download,
   exporting,
 } = usePortfolio(props.page)
+const tree = shallowRef(false)
+watch(viewPath, () => (tree.value = false))
+async function locateAccount(id: string) {
+  tree.value = false
+  lookup.value = ''
+  await router.push({ name: 'accounts', query: { id, portfolio: source.value } })
+  if (small.value) drawer.value = true
+}
 const configuring = shallowRef(false)
 watch(viewPath, () => (configuring.value = false))
 function restoreView() {
@@ -226,6 +235,7 @@ const title = computed(() =>
       >
       <button class="link" @click="clear">重置</button>
       <span class="grow"></span>
+      <button v-if="accounts && !runtime" class="link" @click="tree = true">主子账户树</button>
       <button
         v-if="preferences.error.value"
         class="link"
@@ -241,6 +251,12 @@ const title = computed(() =>
         <RefreshCw :size="16" />
       </button>
     </div>
+    <AccountTree
+      v-if="tree && accounts && !runtime"
+      include-closed
+      @close="tree = false"
+      @pick="locateAccount"
+    />
     <ViewDialog
       v-if="configuring && preferences.data.value"
       :key="viewPath"

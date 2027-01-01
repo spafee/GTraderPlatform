@@ -253,6 +253,7 @@ func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDe
 	registerMonitor(secured, db)
 	registerReports(secured, db)
 	secured.GET("/approvals", a.approvals)
+	secured.GET("/account-tree", require("accounts.read"), a.accountTree)
 	secured.GET("/account-view", require("accounts.read"), a.viewSettings)
 	secured.PUT("/account-view", require("accounts.read"), a.viewSettings)
 	secured.GET("/accounts", require("accounts.read"), a.list)
