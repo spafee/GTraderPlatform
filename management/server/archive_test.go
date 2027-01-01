@@ -145,3 +145,100 @@ func TestBusinessArchiveV5(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 }
+
+func TestBusinessArchiveCounterEvidence(t *testing.T) {
+	ctx := t.Context()
+	src, dst := testDB(t), testDB(t)
+	_, err := src.Exec(ctx, `
+ INSERT INTO manager_counter_accounts VALUES ('ARCH','CTP','demo','private','000123','mock','','','private-key-ref',false,1);
+ INSERT INTO manager_trade_links SELECT 'run1','original',id FROM manager_accounts ORDER BY id LIMIT 1;
+ INSERT INTO manager_counter_statements(counter,day,basis,details,totals,splits,author,reason)
+ VALUES ('ARCH','2026-12-25','{}','[]','{"fee":"1.20"}','[]','maker','check');
+ INSERT INTO manager_close_checks(day,counter,previous,snapshot,evidence,author,reviewer,reason)
+ VALUES ('2026-12-25','ARCH','','snapshot1','{"lots":3}','maker','checker','review');
+ INSERT INTO manager_portfolio_funds SELECT account_id,currency,2,100,10 FROM manager_fund_balances LIMIT 1;
+ INSERT INTO manager_portfolio(stream,market,account_id,contract,product,currency,allocation,creator,reason)
+ SELECT 'PF-900','CFFEX',account_id,'IF2701','IF',currency,10,'maker','test' FROM manager_portfolio_funds LIMIT 1;
+ INSERT INTO manager_close_routes SELECT stream,account_id,'ARCH','CTP','demo','000123' FROM manager_portfolio WHERE stream='PF-900';`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "close")
+	digest, err := writeArchive(ctx, src, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"counter_accounts", "account_routes", "trader_login_policy", "mfa", "mfa_key"} {
+		if _, e := os.Stat(filepath.Join(dir, name+".copy")); !os.IsNotExist(e) {
+			t.Fatal(name)
+		}
+	}
+	restored, err := rehearseArchive(ctx, dst, dir, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := pgx.Identifier{restored}.Sanitize()
+	defer dst.Exec(context.Background(), "DROP SCHEMA "+ns+" CASCADE")
+	var ok bool
+	err = dst.QueryRow(ctx, strings.ReplaceAll(`SELECT EXISTS(SELECT FROM @close_routes r
+ JOIN @counter_statements s USING(counter) JOIN @close_checks c USING(counter,day)
+ WHERE r.stream='PF-900' AND r.external='000123' AND s.totals->>'fee'='1.20'
+ AND c.reviewer='checker' AND c.snapshot='snapshot1' AND c.evidence->>'lots'='3')
+ AND EXISTS(SELECT FROM @trade_links WHERE run='run1' AND original='original')`, "@", ns+".manager_")).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err = dst.Exec(ctx, "DELETE FROM "+ns+".manager_close_checks"); err == nil {
+		t.Fatal("writable checks")
+	}
+	if err = os.Truncate(filepath.Join(dir, "close_checks.copy"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = rehearseArchive(ctx, dst, dir, digest); err == nil {
+		t.Fatal("lost review accepted")
+	}
+}
+
+func TestBusinessArchiveV6(t *testing.T) {
+	ctx := t.Context()
+	src, dst := testDB(t), testDB(t)
+	dir := filepath.Join(t.TempDir(), "v6")
+	if _, err := writeArchive(ctx, src, dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "manifest.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m archiveManifest
+	if err = json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Files = m.Files[:len(strings.Fields(v6ArchiveTables))]
+	save := func() string {
+		t.Helper()
+		data, e := json.Marshal(m)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = os.WriteFile(path, data, 0600); e != nil {
+			t.Fatal(e)
+		}
+		return checksum(data)
+	}
+	if _, err = rehearseArchive(ctx, dst, dir, save()); err == nil {
+		t.Fatal("v7 accepted incomplete list")
+	}
+	m.Format = "manager-business-v6-copy1"
+	restored, err := rehearseArchive(ctx, dst, dir, save())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := pgx.Identifier{restored}.Sanitize()
+	defer dst.Exec(context.Background(), "DROP SCHEMA "+ns+" CASCADE")
+	var ok bool
+	if err = dst.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NULL", restored+".manager_price_reviews", restored+".manager_close_checks").Scan(&ok); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+}
