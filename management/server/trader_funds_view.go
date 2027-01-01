@@ -17,6 +17,7 @@ type bookUsage struct {
 	pending                     int
 }
 type fundPicture struct {
+	quantitiesByKey  map[[2]string]quantityUsage
 	inventory        dayInventory
 	facts            []positionFact
 	currency, master string
@@ -39,7 +40,7 @@ func (d *traderDesk) publishFunds() {
 	for k, b := range d.books {
 		usage := map[string]bookUsage{}
 		indices[b] = len(pictures)
-		pictures = append(pictures, fundPicture{inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
+		pictures = append(pictures, fundPicture{quantitiesByKey: maps.Clone(b.check.usage), inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
 	}
 	for _, o := range d.orders {
 		r := &o.decision
@@ -93,6 +94,11 @@ func (p fundPicture) row(id string) gin.H {
 	}
 	if positions, verified := p.positions(id, u.margin); verified {
 		r["positions"] = positions
+		if q, ok := p.quantities(id, positions); ok {
+			r["quantities"] = q
+		} else {
+			r["quantityWarning"] = "开仓成交、挂单或持仓与数量占用不一致"
+		}
 	} else {
 		r["positionWarning"] = "今仓数量、占用或保证金与委托回执不一致"
 	}
@@ -131,6 +137,23 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 				}
 				r := p.row(id)
 				rows = append(rows, r)
+				if q, ok := r["quantities"].([]contractUsage); ok && len(q) > 0 {
+					grant, err := currentMandate(ctx, tx, id, tradeDay)
+					if err != nil {
+						return err
+					}
+					var revision int64
+					err = tx.QueryRow(ctx, "SELECT version FROM manager_accounts WHERE id=$1", id).Scan(&revision)
+					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+						return err
+					}
+					if err == nil && compareLimits(q, grant, revision) {
+						r["currentCaps"] = grant.Policy.quantityLimits
+						r["currentGrant"] = grant.ID
+					} else {
+						r["quantityWarning"] = "当前授权、接收回执或账户版本待核对，仅显示快照用量"
+					}
+				}
 				digits, _, err := currencyRule(ctx, tx, p.currency)
 				if errors.Is(err, errCurrencyRule) || err == nil && digits != p.digits {
 					r["basis"] = "币种精度待核对"

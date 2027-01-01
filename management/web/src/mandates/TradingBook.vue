@@ -29,6 +29,17 @@ type Position = {
   margin: string
 }
 type Row = {
+  currentGrant?: string
+  currentCaps?: Caps
+  quantityWarning?: string
+  quantities?: (Usage & {
+    contract: string
+    opened: number
+    working: number
+    position: number
+    grossLeft?: string
+    dayLeft?: string
+  })[]
   positions?: Position[]
   positionWarning?: string
   currency: string
@@ -164,6 +175,51 @@ function amount(value?: string) {
           <dd>{{ amount(r[key]) }}</dd>
         </div>
       </dl>
+      <strong>合约用量 · {{ r.currency }}（手）</strong>
+      <p v-if="r.quantityWarning" class="warn" role="alert">{{ r.quantityWarning }}</p>
+      <p v-if="!r.quantities && !r.quantityWarning">数量占用不可用</p>
+      <p v-else-if="r.quantities?.length === 0">暂无开仓记录</p>
+      <template v-if="r.quantities?.length">
+        <p v-if="r.currentCaps">
+          当前授权 {{ r.currentGrant }} · 单笔 {{ r.currentCaps.orderLots ?? '未设' }} · 持仓
+          {{ r.currentCaps.grossLots ?? '未设' }} · 当日开仓 {{ r.currentCaps.dayLots ?? '未设' }}
+        </p>
+        <div class="grid-scroll positions">
+          <table class="quantities" :aria-label="'合约用量 ' + r.currency">
+            <thead>
+              <tr>
+                <th>合约</th>
+                <th>当日开仓成交</th>
+                <th>开仓挂单</th>
+                <th>双向持仓</th>
+                <th>持仓占用</th>
+                <th>持仓额度剩余</th>
+                <th>当日开仓占用</th>
+                <th>当日开仓额度剩余</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="q in r.quantities" :key="q.contract">
+                <td>{{ q.contract }}</td>
+                <td>{{ q.opened }}</td>
+                <td>{{ q.working }}</td>
+                <td>{{ q.position }}</td>
+                <td>{{ q.gross }}</td>
+                <td :class="{ warn: q.grossLeft === '0' }">
+                  {{ q.grossLeft ?? (r.currentCaps && !r.currentCaps.grossLots ? '未设' : '—') }}
+                </td>
+                <td>{{ q.day }}</td>
+                <td :class="{ warn: q.dayLeft === '0' }">
+                  {{ q.dayLeft ?? (r.currentCaps && !r.currentCaps.dayLots ? '未设' : '—') }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          两项占用均含开仓挂单，撤余确认后释放。剩余按当前授权与快照计算，实际下单还需核验权限、资金和交易规则。
+        </p>
+      </template>
       <strong>当日持仓 · {{ r.currency }}</strong>
       <p v-if="r.positionWarning" role="alert" class="warn">{{ r.positionWarning }}</p>
       <p v-else-if="!r.positions">当前持仓不可用</p>
@@ -451,6 +507,8 @@ th:nth-child(-n + 5) {
   max-height: 24vh;
   margin: 8px 0;
 }
+.quantities td:nth-child(n + 2),
+.quantities th:nth-child(n + 2),
 .positions td:nth-child(5),
 .positions th:nth-child(5) {
   text-align: right;

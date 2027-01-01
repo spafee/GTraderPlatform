@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -177,6 +178,26 @@ func TestTraderSplitProcess(t *testing.T) {
 		}
 		return fundJSON(a, result.Orders[0].Evidence)
 	}
+	checkUsage := func(working int64, grant bool) {
+		t.Helper()
+		got := client.call("GET", query+"&filter=missing", "", 200)
+		var v struct {
+			Rows []struct {
+				Quantities      []contractUsage
+				CurrentCaps     *quantityLimits
+				QuantityWarning string
+			}
+		}
+		if json.Unmarshal(got.Body.Bytes(), &v) != nil || len(v.Rows) != 1 || len(v.Rows[0].Quantities) != 1 {
+			t.Fatalf("missing quantity usage %.480s", got.Body.String())
+		}
+		r := v.Rows[0]
+		q := r.Quantities[0]
+		if q.Working != working || q.Day != 2+working || q.Gross != 2+working || (r.CurrentCaps != nil) != grant || (r.QuantityWarning == "") != grant {
+			t.Fatal(r)
+		}
+	}
+	checkUsage(5, true)
 	originalEvidence := pendingEvidence()
 	// A parallel process cannot acquire the book, even with a valid proof.
 	other, stopOther := splitProcess(t, dsn, "trader")
@@ -198,6 +219,7 @@ func TestTraderSplitProcess(t *testing.T) {
 	if got := client.call("GET", query+"&filter=next&state=pending", "", 200); !strings.Contains(got.Body.String(), `"total":1`) || !strings.Contains(got.Body.String(), `"state":"pending"`) {
 		t.Fatal("missing restored admin order")
 	}
+	checkUsage(5, true)
 	if pendingEvidence() != originalEvidence {
 		t.Fatal("planned handoff changed admission evidence")
 	}
@@ -219,12 +241,14 @@ func TestTraderSplitProcess(t *testing.T) {
 			t.Fatal(got.Body.String())
 		}
 	}
+	checkUsage(0, true)
 	t.Log("planned restart recovered original hold, fees, cancellation and position")
 	// A status change invalidates the old revision. The login may still
 	// reduce today's exposure once the new permission has a core receipt.
 	profile := profileFor(a, order.Account).Account
 	profile.Status = "只平仓"
 	updateProfile(a, profile, 200)
+	checkUsage(0, false)
 	b.r = a.r
 	policy := strings.Replace(`{"grossLots":"1","dayLots":"1",`+mandateFixturePolicy[1:], `"deposit"`, `"deposit","sell","closeToday"`, 1)
 	for _, id := range submitMandates(t, *a, `["931002"]`, tradeDay, "", `"policy":`+policy, 200) {
@@ -244,10 +268,17 @@ func TestTraderSplitProcess(t *testing.T) {
 		t.Helper()
 		got := client.call("GET", query, "", 200)
 		var result struct {
-			Rows []struct{ Positions []positionPicture }
+			Rows []struct {
+				Positions  []positionPicture
+				Quantities []contractUsage
+			}
 		}
 		if json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Rows) != 1 || result.Rows[0].Positions == nil {
 			t.Fatalf("missing inventory: %.450s", got.Body.String())
+		}
+		u := result.Rows[0].Quantities
+		if len(u) != 1 || u[0].Gross != int64(n) || u[0].Day != 2 || u[0].DayLeft != "0" || u[0].GrossLeft != strconv.Itoa(max(0, 1-n)) {
+			t.Fatal(u)
 		}
 		rows := result.Rows[0].Positions
 		if n == 0 {
