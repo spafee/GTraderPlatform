@@ -435,39 +435,35 @@ class Retained {
   U cursor{}; // one supervisor at a time
 public:
   explicit Retained(U segments):entries(1+7*segments) {}
-  void append(std::initializer_list<Path> files) {
-    std::lock_guard lock(append_mutex);
-    U n=published.load();
-    for (const auto& path:files) entries.at(n++)={path,sealed_metadata(path).value()};
-    published.store(n,std::memory_order_release);
-  }
-  // Capture before pinning. The two cold workers can finish out of order,
-  // so assign the stable range only when the entire cut is ready to publish.
-  using Cut=std::array<Entry,4>;
-  static Cut bind(std::array<Path,4> files) {
-    Cut cut;
-    for (U i=0;i<cut.size();++i) {
-      cut[i].path=std::move(files[i]);
-      cut[i].expected=sealed_metadata(cut[i].path).value();
+  struct Range { U start,count; };
+  // Bind before verifying the contents. Publish a stable range only
+  // when every file still has the identity observed before the read.
+  template<std::size_t N>
+  static auto bind(std::array<Path,N> files) {
+    std::array<Entry,N> bound;
+    for (U i=0;i<N;++i) {
+      bound[i].path=std::move(files[i]);
+      bound[i].expected=sealed_metadata(bound[i].path).value();
     }
-    return cut;
+    return bound;
   }
-  U register_cut(Cut&& cut) {
+  template<std::size_t N>
+  Range register_files(std::array<Entry,N>&& files,const char* error) {
     std::lock_guard lock(append_mutex);
     const U start=published.load();
-    for (U i=0;i<cut.size();++i) {
-      require(cut[i].intact(),"rolling proof changed before registration");
-      entries.at(start+i)=std::move(cut[i]);
+    for (U i=0;i<N;++i) {
+      require(files[i].intact(),error);
+      entries.at(start+i)=std::move(files[i]);
     }
-    published.store(start+cut.size(),std::memory_order_release);
-    return start;
+    published.store(start+N,std::memory_order_release);
+    return {start,N};
   }
   // The delivery worker checks the same immutable identities, without
   // borrowing the supervisor's cursor or locking out its periodic audit.
-  bool audit_cut(U start) const {
+  bool audit_files(Range files) const {
+    const auto [start,count]=files;
     const U n=published.load(std::memory_order_acquire);
-    constexpr U count=std::tuple_size_v<Cut>;
-    if (start>n || count>n-start) return false;
+    if (!count || start>n || count>n-start) return false;
     for (U i=0;i<count;++i) if (!entries[start+i].intact()) return false;
     return !lost.load();
   }
@@ -489,7 +485,9 @@ public:
 enum class Mode {
   Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,
   HoldRelease,ReplaceDirectory,LostPrimary,LostAfterPublish,ReplaceStage,ReplaceBoundProof,
-  ReplaceRegisteredProof,DenySecondStage,HoldFirstCut,HoldSecondCut,HoldSecondBusiness
+  ReplaceRegisteredProof,ReplaceFirstProofAfterFirst,ReplaceSecondProofAfterFirst,
+  ReplaceVerifiedReceipt,ReplaceReceiptAfterFirst,ReplaceReceiptAfterSecond,
+  DenySecondStage,HoldFirstCut,HoldSecondCut,HoldSecondBusiness
 };
 
 // Retain file identities and receipts, never a retired source or its lease.
@@ -588,10 +586,10 @@ public:
   const U held_cut;
   const Mode mode;
   // Test only. Keep every byte but change the identity at one cut boundary.
-  void replace_proof(const Path& proof) const {
+  void replace_file(const Path& path) const {
     const auto original=control/"2.original";
-    std::filesystem::rename(proof,original);
-    std::filesystem::copy_file(original,proof);
+    std::filesystem::rename(path,original);
+    std::filesystem::copy_file(original,path);
   }
   History(const Controller& d,const Calendar& plan,U limit,U held_term,Mode test_mode)
       :root(d.root/"segments"),control(RecoveryV2::control(root)),scenario(d.s),
@@ -599,7 +597,7 @@ public:
        second_stage_limit(limit),held_cut(held_term),mode(test_mode) {
     require(std::filesystem::create_directory(root),"rolling history directory");
     RecoveryV2::begin(root,scenario);
-    retained.append({control/"start"});
+    retained.register_files(Retained::bind(std::array{control/"start"}),"rolling start changed");
     pins.reserve(2*(plan.dates.size()-1));
   }
 
@@ -607,7 +605,7 @@ public:
     U term;
     ReconciledSegment item;
     Pin pin;
-    U file_offset;
+    Retained::Range cut_files;
     Feed::Timing::Cut timing;
     std::unique_ptr<OfflineReceiptImageV1> image{};
   };
@@ -694,14 +692,14 @@ public:
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
     // supervisor observes the same paths as soon as the cut is prepared.
-    auto files=Retained::bind({dir/"origin",dir/"local",proof,owner});
+    auto files=Retained::bind(std::array{dir/"origin",dir/"local",proof,owner});
     const auto bound=elapsed_ns();
     const auto proof_file=runtime::verified_file_cut_v1(proof).value();
     const auto checked=elapsed_ns();
     Pin pin{cut.local,cut.origin,proof_file,runtime::verified_file_cut_v1(owner).value(),0};
     const auto pinned=elapsed_ns();
-    if (mode==Mode::ReplaceBoundProof && w.term==2) replace_proof(proof);
-    const auto file_offset=retained.register_cut(std::move(files));
+    if (mode==Mode::ReplaceBoundProof && w.term==2) replace_file(proof);
+    const auto cut_files=retained.register_files(std::move(files),"rolling proof changed before registration");
     const auto end=elapsed_ns();
     // Small fixtures only. Keep the verified cut private until the live
     // owner is fenced. Neither the owner nor the other cut waits here.
@@ -710,7 +708,7 @@ public:
       release.wait(false);
     }
     const auto& pub=times.retain.publication;
-    return {w.term,std::move(item),pin,file_offset,
+    return {w.term,std::move(item),pin,cut_files,
             {end-start,times.copies-start,times.replay-times.copies,
              times.project-times.replay,end-times.project,
              times.retain.checked-times.project-times.launch,times.retain.encoded-times.retain.checked,
@@ -779,10 +777,13 @@ public:
       const auto submit=elapsed_ns();
       require(directory->matches(root/std::to_string(batch[1].term)),
               "changed second directory");
-      if (mode==Mode::ReplaceRegisteredProof && batch[1].term==2) replace_proof(control/"2.proof");
-      require(batch[0].term==pins.size()+1 && batch[1].term==batch[0].term+1 &&
-              retained.audit_cut(batch[0].file_offset) && retained.audit_cut(batch[1].file_offset),
+      if (mode==Mode::ReplaceRegisteredProof && batch[1].term==2) replace_file(control/"2.proof");
+      const auto cuts_intact=[&] {
+        return retained.audit_files(batch[0].cut_files) && retained.audit_files(batch[1].cut_files);
+      };
+      require(batch[0].term==pins.size()+1 && batch[1].term==batch[0].term+1 && cuts_intact(),
               "rolling settlement cutoff changed");
+      std::array<Retained::Range,2> receipt_files{};
       std::array<std::unique_ptr<D>,2> receipts;
       const std::atomic<bool> single_lookup{true};
       for (U j=0;j<2;++j) {
@@ -798,6 +799,14 @@ public:
         auto result=confirm_segment(std::move(prepared.item),receiver,dir,single_lookup);
         const auto verify=elapsed_ns();
         receipt_phase="verify";
+        const auto& id=result.receipt->key();
+        std::string marker="settlement-v1";
+        for (U n:{id.consumer,id.scope.tenant,id.scope.partition,id.scope.generation,
+                  id.scope.revision,id.ordinal}) {
+          marker.push_back('-');
+          marker+=std::to_string(n);
+        }
+        auto files=Retained::bind(std::array{dir/"committed",dir/"pending",dir/marker});
         require(Storage::verify_receipt(dir,result.stamp,&detail.blocks),"rolling settlement receipt");
         const auto end=elapsed_ns();
         // An ambiguous intent can go straight to lookup without submit.
@@ -808,17 +817,22 @@ public:
         detail.lookup=verify-receiver.lookup_start;
         detail.verify=end-verify;
         receipt_phase="retain";
+        if (prepared.term==1 && mode==Mode::ReplaceVerifiedReceipt) replace_file(dir/"committed");
+        receipt_files[j]=retained.register_files(std::move(files),"rolling receipt changed before registration");
         prepared.pin.stamp=result.stamp;
         pins.push_back(prepared.pin);
-        const auto& id=result.receipt->key();
-        std::string marker="settlement-v1";
-        for (U n:{id.consumer,id.scope.tenant,id.scope.partition,id.scope.generation,
-                  id.scope.revision,id.ordinal}) {
-          marker.push_back('-');
-          marker+=std::to_string(n);
-        }
-        retained.append({dir/"committed",dir/"pending",dir/marker});
         receipts[j]=std::move(result.receipt);
+        if (prepared.term==1 && mode==Mode::ReplaceFirstProofAfterFirst) replace_file(control/"1.proof");
+        if (prepared.term==1 && mode==Mode::ReplaceSecondProofAfterFirst) replace_file(control/"2.proof");
+        if ((prepared.term==1 && mode==Mode::ReplaceReceiptAfterFirst) ||
+            (prepared.term==2 && mode==Mode::ReplaceReceiptAfterSecond))
+          replace_file(root/"1"/"committed");
+        // Confirmation may outlast the supervisor's last sample. Recheck
+        // just this pair before the next intent or retirement preparation.
+        receipt_phase="reaudit";
+        require(cuts_intact(),"rolling settlement cutoff changed");
+        for (U i=0;i<=j;++i)
+          require(retained.audit_files(receipt_files[i]),"rolling confirmed receipt changed");
         receipt_phase="idle";
       }
       close_stage="ledger";
@@ -1147,7 +1161,10 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     // preparation. Joining a cold worker during teardown grants no rights.
     const bool fixture=mode==Mode::Fixture || mode==Mode::ReplaceDirectory || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
                        mode==Mode::ReplaceStage || mode==Mode::ReplaceBoundProof ||
-                       mode==Mode::ReplaceRegisteredProof || mode==Mode::DenySecondStage ||
+                       mode==Mode::ReplaceFirstProofAfterFirst || mode==Mode::ReplaceSecondProofAfterFirst ||
+                       mode==Mode::ReplaceReceiptAfterFirst || mode==Mode::ReplaceReceiptAfterSecond ||
+                       mode==Mode::ReplaceRegisteredProof || mode==Mode::ReplaceVerifiedReceipt ||
+                       mode==Mode::DenySecondStage ||
                        (held_index && !held_lookup) || (held_term && !held_pair) ||
                        ((mode==Mode::HoldClose || mode==Mode::HoldCleanup ||
                          mode==Mode::HoldSecondBusiness || mode==Mode::HoldRelease) && !retiring);

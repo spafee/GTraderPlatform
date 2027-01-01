@@ -425,6 +425,32 @@ def replaced_bound_proof(root, phase="bound"):
     assert not list(root.glob("segments/*/committed"))
 
 
+def replaced_during_delivery(root, fault, relative, delivered):
+    # A fresh inode with identical bytes must not allow another intent or
+    # retirement. An already confirmed receipt is never sent again.
+    run = subprocess.run(command(root, 2, test=fault, interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    original = root / "segments.control/2.original"
+    changed = root / relative
+    assert original.read_bytes() == changed.read_bytes() and not original.samefile(changed)
+    assert run.returncode == 1 and "rolling admission closed frozen=1" in run.stderr, run
+    pair, = [fields(line, "rolling_timing") for line in run.stderr.splitlines()
+             if line.startswith("rolling_timing term=2 ")]
+    for term, side in enumerate(("first", "second"), 1):
+        sent = term <= delivered
+        assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == int(sent), fault
+        assert (pair[f"{side}_receipt_ns"] > 0) == sent
+        assert (pair[f"{side}_blocks"] > 0) == sent
+        assert (root / "segments" / str(term) / ".stage").exists() != sent
+    for name in ("pending", "committed", "settlement-v1-*"):
+        assert sorted(int(p.parent.name) for p in root.glob(f"segments/*/{name}")) == list(range(1, delivered+1))
+    assert pair["cleanup_ns"] == pair["cleanup_dispatch_ns"] == 0
+    assert pair["first_primary_published"] == pair["second_primary_published"] == 0
+    assert not (root / "generation-10").exists()
+    assert "rolling_day " not in run.stdout and "rolling_completed" not in run.stdout
+    assert not (root / "manifest").exists() and not (root / "new").exists()
+
+
 def replaced_stage(root):
     run = subprocess.run(command(root, 2, test="replace-stage", interval_us=0),
                          capture_output=True, text=True, timeout=30)
@@ -539,6 +565,13 @@ with tempfile.TemporaryDirectory() as folder:
         held_receipt(base / "second-lookup", side="second")
         for phase in ("bound", "registered"):
             replaced_bound_proof(base / phase, phase)
+        for fault, relative, delivered in (
+                ("replace-first-proof-after-first", "segments.control/1.proof", 1),
+                ("replace-second-proof-after-first", "segments.control/2.proof", 1),
+                ("replace-verified-receipt", "segments/1/committed", 1),
+                ("replace-receipt-after-first", "segments/1/committed", 1),
+                ("replace-receipt-after-second", "segments/1/committed", 2)):
+            replaced_during_delivery(base / fault, fault, relative, delivered)
         replaced_stage(base / "replaced")
         denied_second_stage(base / "denied")
         missed_barrier(base / "blocked")
