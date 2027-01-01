@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +22,7 @@ import (
 
 // Versioned allowlist. Deliberately no credentials, login sessions, grants,
 // generated files or runnable configuration. This is a business archive.
-const archiveTables = `accounts account_groups account_templates account_events account_funds account_counters account_terminals account_traders
+const oldArchiveTables = `accounts account_groups account_templates account_events account_funds account_counters account_terminals account_traders
 audit book_modes daily_closings daily_owners daily_terms fund_balances fund_ledger fund_requests history
 mandates mandate_templates market_intents market_runs market_versions monitor_alerts monitor_samples
 ops_calendar ops_category ops_contract ops_currency ops_exchange ops_fx ops_lifecycle ops_mapping ops_option ops_parameter ops_price ops_product ops_region ops_rule ops_session
@@ -29,7 +31,10 @@ revision_entries revision_epochs revision_intents revision_jobs revision_plans r
 roll_calendar roll_openings roll_parameters roll_plans roll_state runtime_samples settlement_heads settlement_reviews settlement_trials
 trade_adjustments trade_counter_facts trade_cuts trade_fill_facts trade_frames trade_order_facts v2_checks v2_events v2_proofs v2_windows`
 
+const archiveTables = oldArchiveTables + " ops_productsession ops_productspec ops_priceinput price_reviews market_rules desk_risk_targets desk_risk_checks"
+
 type archiveFile struct {
+	Columns       []string `json:",omitempty"`
 	Table, SHA256 string
 	Rows          int64
 }
@@ -39,7 +44,8 @@ type archiveManifest struct {
 	Files   []archiveFile
 }
 
-const archiveFormat = "manager-business-v5-copy1"
+const archiveFormat = "manager-business-v6-copy1"
+const previousArchiveFormat = "manager-business-v5-copy1"
 const legacyArchiveFormat = "manager-business-v4-copy1"
 
 var errArchive = errors.New("incomplete or inconsistent manager archive")
@@ -48,6 +54,61 @@ func checksum(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
+
+// Binary COPY is positional. In particular market_rules.setting is appended
+// on upgraded installations but precedes day on new installations.
+func archiveColumns(ctx context.Context, tx pgx.Tx, name string) ([]string, error) {
+	var cols []string
+	err := tx.QueryRow(ctx, `SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
+ WHERE attrelid=$1::text::regclass AND attnum>0 AND NOT attisdropped`, "manager_"+name).Scan(&cols)
+	if err == nil && len(cols) == 0 {
+		return nil, errArchive
+	}
+	return cols, err
+}
+
+func restoreProjection(info archiveFile, format string, local []string, input *os.File) (string, error) {
+	if format == archiveFormat {
+		expected, got := slices.Clone(local), slices.Clone(info.Columns)
+		slices.Sort(expected)
+		slices.Sort(got)
+		if !slices.Equal(expected, got) {
+			return "", errArchive
+		}
+		local = info.Columns
+	} else {
+		if len(info.Columns) > 0 {
+			return "", errArchive
+		}
+		// Pre-v6 writers never emitted COPY extensions. Only known appended
+		// fields can be omitted. An empty archive table has no row width.
+		trailing := map[string]string{"accounts": "allocation_versions", "ops_contract": "lasttrade", "risk_cases": "restore_id"}[info.Table]
+		if format == legacyArchiveFormat && info.Table == "v2_checks" {
+			trailing = "summary"
+		}
+		if trailing != "" {
+			var header [21]byte
+			if _, err := input.ReadAt(header[:], 0); err != nil || binary.BigEndian.Uint32(header[15:19]) != 0 {
+				return "", errArchive
+			}
+			width := int(binary.BigEndian.Uint16(header[19:]))
+			if width == 65535 || width == len(local)-1 {
+				if len(local) < 2 || local[len(local)-1] != trailing {
+					return "", errArchive
+				}
+				local = local[:len(local)-1]
+			} else if width != len(local) || info.Table == "v2_checks" {
+				return "", errArchive
+			}
+		}
+	}
+	quoted := make([]string, len(local))
+	for i, col := range local {
+		quoted[i] = pgx.Identifier{col}.Sanitize()
+	}
+	return strings.Join(quoted, ","), nil
+}
+
 func writeArchive(ctx context.Context, db *pgxpool.Pool, dir string) (string, error) {
 	if !filepath.IsAbs(dir) {
 		return "", errArchive
@@ -66,6 +127,10 @@ func writeArchive(ctx context.Context, db *pgxpool.Pool, dir string) (string, er
 			return e
 		}
 		for _, name := range strings.Fields(archiveTables) {
+			cols, e := archiveColumns(ctx, tx, name)
+			if e != nil {
+				return e
+			}
 			f, e := root.OpenFile(name+".copy", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 			if e != nil {
 				return e
@@ -79,7 +144,7 @@ func writeArchive(ctx context.Context, db *pgxpool.Pool, dir string) (string, er
 			if e = errors.Join(e, f.Close()); e != nil {
 				return e
 			}
-			manifest.Files = append(manifest.Files, archiveFile{name, hex.EncodeToString(h.Sum(nil)), tag.RowsAffected()})
+			manifest.Files = append(manifest.Files, archiveFile{Table: name, Columns: cols, SHA256: hex.EncodeToString(h.Sum(nil)), Rows: tag.RowsAffected()})
 		}
 		return nil
 	})
@@ -128,8 +193,16 @@ func rehearseArchive(ctx context.Context, db *pgxpool.Pool, dir, digest string) 
 		return "", err
 	}
 	var m archiveManifest
+	if checksum(raw) != digest || json.Unmarshal(raw, &m) != nil {
+		return "", errArchive
+	}
 	names := strings.Fields(archiveTables)
-	if checksum(raw) != digest || json.Unmarshal(raw, &m) != nil || (m.Format != archiveFormat && m.Format != legacyArchiveFormat) || len(m.Files) != len(names) {
+	if m.Format == legacyArchiveFormat || m.Format == previousArchiveFormat {
+		names = strings.Fields(oldArchiveTables)
+	} else if m.Format != archiveFormat {
+		return "", errArchive
+	}
+	if len(m.Files) != len(names) {
 		return "", errArchive
 	}
 	schema := "drill_" + strings.ToLower(rand.Text())
@@ -145,18 +218,20 @@ func rehearseArchive(ctx context.Context, db *pgxpool.Pool, dir, digest string) 
 			}
 			target := pgx.Identifier{schema, "manager_" + name}.Sanitize()
 			source := pgx.Identifier{"manager_" + name}.Sanitize()
-			columns := "*"
-			// Binary COPY is positional. Reconstruct the v4 shape before
-			// checking its digest, leaving the restored archive read-only.
-			if name == "v2_checks" && m.Format == legacyArchiveFormat {
-				columns = "run,observed,segments,confirmed,frozen,captured_at"
-			}
-			if _, e := tx.Exec(ctx, "CREATE TABLE "+target+" AS SELECT "+columns+" FROM "+source+" WITH NO DATA"); e != nil {
+			local, e := archiveColumns(ctx, tx, name)
+			if e != nil {
 				return e
 			}
 			input, e := root.Open(name + ".copy")
 			if e != nil {
 				return e
+			}
+			columns, e := restoreProjection(info, m.Format, local, input)
+			if e == nil {
+				_, e = tx.Exec(ctx, "CREATE TABLE "+target+" AS SELECT "+columns+" FROM "+source+" WITH NO DATA")
+			}
+			if e != nil {
+				return errors.Join(e, input.Close())
 			}
 			h := sha256.New()
 			tag, e := tx.Conn().PgConn().CopyFrom(ctx, io.TeeReader(input, h), "COPY "+target+" FROM STDIN (FORMAT binary)")
