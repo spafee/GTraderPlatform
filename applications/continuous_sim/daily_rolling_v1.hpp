@@ -129,6 +129,7 @@ struct Feed {
       }
     } receipt[2];
     S::Retirement::PrimaryJoin primary[2];
+    S::Retirement::ReplicaJoin replica[2];
   };
   std::vector<Timing> timing;
   std::vector<Sample> rows;
@@ -266,6 +267,12 @@ struct Feed {
       t.receipt[0].print("first");
       t.receipt[1].print("second");
       for (U side=0;side<2;++side) {
+        const auto& r=t.replica[side];
+        const char* replica=side ? " second_replica_" : " first_replica_";
+        std::cerr<<replica<<"attempt="<<r.attempt<<replica<<"published="<<r.published
+                 <<replica<<"confirmed="<<r.confirmed<<replica<<"in_flight="<<r.in_flight
+                 <<replica<<"queued="<<r.queued<<replica<<"final="<<r.final_confirmed
+                 <<replica<<"join_ns="<<r.join_ns;
         const auto& p=t.primary[side];
         const char* prefix=side ? " second_primary_" : " first_primary_";
         std::cerr<<prefix<<"published="<<p.published<<prefix<<"confirmed="<<p.confirmed
@@ -997,6 +1004,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   d.limits.history_days=days;
   d.rates=calendar.rates(s,0);
   auto owner=d.start();
+  if (mode==Mode::HoldRelease)
+    require(owner->standby(d.c.group.generation,d.root/"release-replica"),"release fixture replica");
   auto guard=std::make_unique<Guard>(*owner,d.root,d.options,Guard::Files{},
                                       [&history] {return history.retained.audit();},&placement);
   U archive_backlog=0,peak_live=0,seal_candidate=0,early_seals=0;
@@ -1073,6 +1082,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
           const auto cpu=release_cpu_ns();
           cleanup_stage="release";
           if (mode==Mode::HoldRelease && term==3) history.release.wait(false);
+          cleanup_stage="replica_join";
+          require(retired->join_daily_replicas(timing.replica),"rolling replica join");
+          cleanup_stage="release";
           retired.reset();
           const auto end_cpu=release_cpu_ns();
           if (cpu && end_cpu && *end_cpu>=*cpu) {

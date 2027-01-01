@@ -1873,6 +1873,31 @@ bool Session::Retirement::finish_daily_primaries_with_stats(std::span<PrimaryJoi
   return true;
 }
 
+bool Session::Retirement::join_daily_replicas(std::span<ReplicaJoin> observations) {
+  if (runtime::HotPathIoScopeV1::active() || !published_ || retired_.empty() ||
+      observations.size()!=retired_.size()) return false;
+  std::fill(observations.begin(),observations.end(),ReplicaJoin{});
+  for (const auto& segment:retired_) {
+    const auto& group=*segment.group;
+    if (!segment.daily || !group.in_process() || group.on_owner() || !group.stopped_) return false;
+    auto& out=observations.front();
+    observations=observations.subspan(1);
+    const auto mirror=group.writer_->snapshot(true);
+    if (!mirror) continue;
+    // No replacement after request_archive_stop. A failed replica is
+    // observed as-is, never used to release or credit the primary.
+    const auto p=group.replica_progress();
+    if (!p) return false;
+    out={p->attempt,p->published,p->local.confirmed,p->in_flight,p->queued};
+    const auto start=std::chrono::steady_clock::now();
+    mirror->worker.join();
+    out.join_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    out.final_confirmed=mirror->worker.progress().confirmed;
+  }
+  return true;
+}
+
 bool Session::publish_checked_retirement(Retirement& ticket,bool checkpoint) {
   if (runtime::HotPathIoScopeV1::active() || owner_!=std::this_thread::get_id() ||
       !active().on_owner() || !safe() ||
