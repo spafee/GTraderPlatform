@@ -83,8 +83,8 @@ watch([queue, at], invalidate, { deep: true, flush: 'sync' })
 function add() {
   const q = order()
   if (!q.account || !q.trader || !q.contract || !q.price || !at.value || queue.value.length >= 64) return
-  if (q.cancel ? q.filled >= q.lots : q.filled !== 0 && q.filled !== q.lots) {
-    error.value = '部分成交请勾选撤余，全部成交请取消撤余。'
+  if (q.cancel && q.filled >= q.lots) {
+    error.value = '全部成交后没有剩余挂单，请取消撤余。'
     return
   }
   const previous = queue.value.at(-1)
@@ -219,7 +219,10 @@ async function run() {
         <div>
           {{ q.purpose === 'hedge' ? '套保' : '投机' }} ·
           {{ q.mode === 'manual' ? '手动' : q.mode === 'strategy' ? '策略' : '程序化' }} · 成交
-          {{ q.filled }} 手 {{ q.cancel ? '并撤余' : '' }}
+          {{ q.filled }} 手
+          {{
+            q.cancel ? '并撤余' : q.filled < q.lots ? '· 剩余挂单 ' + (q.lots - q.filled) + ' 手' : ''
+          }}
         </div>
         <template v-if="rows[i]">
           <strong :class="rows[i].reason ? 'negative' : 'positive'">{{

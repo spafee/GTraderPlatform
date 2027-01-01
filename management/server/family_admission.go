@@ -74,8 +74,8 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		if !q.validate() || q.Action != "order" || !bindingCode.MatchString(q.Trader) ||
 			!opsDecimal.MatchString(q.Price) || rateNumber(q.Price).Sign() <= 0 || q.Lots < 1 || q.Lots > 999999999 ||
 			q.Filled < 0 || q.Filled > q.Lots || q.Cancel && q.Filled == q.Lots ||
-			!q.Cancel && q.Filled > 0 && q.Filled < q.Lots || q.At != req.Orders[0].At || q.Day != req.Orders[0].Day {
-			fail(c, 400, "请核对同一交易日、时刻、交易员、价格及手数，部分成交须模拟撤余")
+			q.At != req.Orders[0].At || q.Day != req.Orders[0].Day {
+			fail(c, 400, "请核对同一交易日、时刻、交易员、价格及手数，全部成交不能再撤余")
 			return
 		}
 	}

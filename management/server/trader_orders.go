@@ -74,7 +74,8 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	query := q.Action == "query" && filled == 0 && q.Offset >= 0 && ((q.Request == "" && q.Row == 0) || (validRef && (q.Row == 0 || validRow) && q.Offset == 0))
 	cancel := q.Action == "cancel" && filled == 0
 	confirm := q.Action == "confirm" && q.Filled != nil && filled >= 0 && filled < 1000000000
-	if !query && !(validRef && validRow && q.Offset == 0 && (cancel || confirm)) {
+	fill := q.Action == "fill" && filled > 0 && filled < 1000000000
+	if !query && !(validRef && validRow && q.Offset == 0 && (cancel || confirm || fill)) {
 		fail(c, 400, "请核对操作、原请求编号、行号和模拟成交手数")
 		return
 	}
@@ -120,7 +121,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 		}
 		if q.Action != "query" {
 			defer d.publishFunds()
-			replay, err = o.cancel(q.Action, filled)
+			replay, err = o.report(q.Action, filled)
 			var conflict bookConflict
 			if errors.As(err, &conflict) {
 				fail(c, 409, conflict.Error())
@@ -128,7 +129,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 			}
 			if err != nil {
 				o.book.freeze()
-				fail(c, 503, "撤单回执未决，保留冻结，禁止重发")
+				fail(c, 503, "模拟回执未决，保留冻结，禁止重发")
 				return
 			}
 		}
@@ -143,32 +144,52 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 
 // Only this simulation endpoint can drive a synthetic confirmation. It
 // cannot change a real counter order, balance or position.
-func (o *bookOrder) cancel(action string, filled int) (bool, error) {
+func (o *bookOrder) report(action string, filled int) (bool, error) {
 	b, r := o.book, o.decision
 	if action == "cancel" && (o.pending || o.confirmed) || action == "confirm" && o.confirmed && filled == r.Executed {
 		return true, nil
 	}
-	if r.Working == 0 || filled >= r.Working || action == "confirm" && !o.pending {
-		return false, bookConflict("原单状态或撤余数量不匹配")
+	// Both fill and confirm name cumulative quantities. Never add a
+	// duplicate receipt twice or reprice an earlier execution.
+	if action == "fill" && filled == r.Executed && filled > 0 {
+		return true, nil
+	}
+	if action == "cancel" {
+		filled = r.Executed
+	}
+	if r.Working == 0 || filled < r.Executed || filled > o.order.Lots || action == "confirm" && (!o.pending || filled == o.order.Lots) {
+		return false, bookConflict("原单状态或累计成交手数不匹配")
 	}
 	if b.frozen {
 		return false, errFamilyReceipt
 	}
+	intermediate := action == "fill" && filled < o.order.Lots
+	if intermediate && b.partials >= 256 {
+		return false, bookConflict("中间成交回报已达上限，仍可全部成交或撤余")
+	}
 	phase := 1
 	release := int64(0)
-	if action == "confirm" {
-		phase = 2
-		if filled > 0 {
-			quote, err := r.snapshot.quote(o.order.rateTrial(filled))
-			if err != nil || r.amounts(quote, true) != "" {
-				return false, bookConflict("按原单费率无法核对成交金额")
-			}
-			r.FilledMargin, r.FilledFee = quote.Margin.Amount, quote.Fee.Amount
+	delta := int64(filled - r.Executed)
+	if delta > 0 {
+		quote, err := r.snapshot.quote(o.order.rateTrial(filled))
+		if err != nil || r.amounts(quote, true) != "" || r.filledMargin < o.decision.filledMargin || r.filledFee < o.decision.filledFee ||
+			filled == o.order.Lots && (r.margin != r.filledMargin || r.fee != r.filledFee) {
+			return false, bookConflict("按原单费率无法核对累计成交金额")
 		}
-		release = (r.margin - r.filledMargin) + (r.fee - r.filledFee)
+		r.FilledMargin, r.FilledFee = quote.Margin.Amount, quote.Fee.Amount
 		r.Executed = filled
-		r.Cancelled = r.Working - filled
-		r.Working = 0
+		r.Working = o.order.Lots - filled
+	}
+	switch action {
+	case "confirm":
+		phase = 2
+		release = (r.margin - r.filledMargin) + (r.fee - r.filledFee)
+		r.Cancelled, r.Working = r.Working, 0
+	case "fill":
+		phase = 3
+	case "cancel":
+	default:
+		return false, bookConflict("未知回报")
 	}
 	acct, trader, contract := b.ids[r.Account], b.ids[o.order.Trader], b.ids[o.order.Contract]
 	input := fmt.Sprintln(b.ids[b.master], -1, r.Token, acct, trader, contract, phase, filled, r.filledMargin, r.filledFee)
@@ -177,7 +198,6 @@ func (o *bookOrder) cancel(action string, filled int) (bool, error) {
 		return false, err
 	}
 	key := [2]string{r.Account, o.order.Contract}
-	delta := int64(filled)
 	if o.order.Direction == "sell" {
 		delta = -delta
 	}
@@ -189,6 +209,9 @@ func (o *bookOrder) cancel(action string, filled int) (bool, error) {
 		return false, errFamilyReceipt
 	}
 	b.check.remaining[r.Account], b.check.family, b.check.positions[key] = remaining, family, position
-	o.pending, o.confirmed, o.decision = phase == 1, phase == 2, r
+	if intermediate {
+		b.partials++
+	}
+	o.pending, o.confirmed, o.decision = (phase == 1 || o.pending) && r.Working > 0, phase == 2, r
 	return false, nil
 }

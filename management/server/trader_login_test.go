@@ -235,6 +235,13 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	}
 	checkFunds(order.Account, `"held":"721440.00"`, `"pending":1`, `"margin":"240000.00"`, `"fee":"480.00"`, `"remaining":"38080.00"`)
 	lookup(token, "first", "cancel", 0, 200, `"replay":true`)
+	lookup(peer, "first", "fill", 1, 404)
+	lookup(token, "first", "fill", 0, 400)
+	lookup(token, "first", "fill", 6, 409)
+	lookup(token, "first", "fill", 1, 200, `"state":"pending"`, `"executed":1`, `"working":4`, `"position":3`, `"remaining":"38080.00"`)
+	lookup(token, "first", "fill", 1, 200, `"replay":true`, `"position":3`)
+	checkFunds(order.Account, `"held":"601200.00"`, `"margin":"360000.00"`, `"fee":"720.00"`, `"pending":1`)
+	lookup(token, "first", "confirm", 0, 409)
 	lookup(token, "first", "confirm", 5, 409)
 	request = "pending"
 	if got := trade(token, different, 200); !strings.Contains(got, "本户可用额度不足") {
@@ -310,6 +317,19 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	if got := trade(token, child, 200); !strings.Contains(got, "本户可用额度不足") {
 		t.Fatal(got)
 	}
+	request = "partial"
+	partial := order
+	partial.Lots, partial.Filled = 3, 1
+	if got := trade(token, partial, 200); !strings.Contains(got, `"working":2`) || !strings.Contains(got, `"position":6`) {
+		t.Fatal(got)
+	}
+	lookup(token, "partial", "fill", 2, 200, `"working":1`, `"position":7`)
+	lookup(token, "partial", "fill", 1, 409)
+	lookup(token, "partial", "cancel", 0, 200, `"state":"pending"`, `"executed":2`)
+	lookup(token, "partial", "fill", 3, 200, `"state":"filled"`, `"position":8`, `"remaining":"37840.00"`)
+	lookup(token, "partial", "fill", 3, 200, `"replay":true`, `"position":8`)
+	lookup(token, "partial", "confirm", 2, 409)
+	checkFunds(order.Account, `"held":"0.00"`, `"pending":0`, `"remaining":"37840.00"`)
 	// A version change on an idle sibling matters even with unchanged totals.
 	if _, err := f.db.Exec(t.Context(), "UPDATE manager_fund_balances SET version=version+1 WHERE account_id='931003'"); err != nil {
 		t.Fatal(err)

@@ -113,6 +113,7 @@
                     "enum": [
                       "query",
                       "cancel",
+                      "fill",
                       "confirm"
                     ]
                   },
@@ -126,7 +127,7 @@
                   },
                   "filled": {
                     "type": "integer",
-                    "description": "confirm 必填，模拟撤余前已成交手数"
+                    "description": "fill 与 confirm 必填，原委托累计成交手数，包含此前已成交量"
                   },
                   "offset": {
                     "type": "integer",

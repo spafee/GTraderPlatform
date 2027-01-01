@@ -24,15 +24,17 @@ struct Instruction {
 };
 
 inline bool apply_reports(PreallocatedRiskOmsV1& core, const Instruction& x,
-                          U id, U token, Side side, bool pending=false) {
+                          U id, U token, Side side, bool pending=false, U previous=0) {
   if (x.cancel && core.begin_external_cancel(1,id,id)!=(pending ? CancelRequestStatusV1::Replay : CancelRequestStatusV1::Accepted))
     return false;
   // A fill may arrive while the cancellation is pending.
-  if (x.filled) {
+  if (x.filled>previous) {
     BoundTradeV1 t{};
     auto& r=t.report;
-    r.envelope={2*id,1,x.venue,70,2*id,x.route,0,1};
-    r.execution_id=id;
+    // Unique per lane, order and cumulative report. Reapply only the delta.
+    const U execution=(id<<32)|x.filled;
+    r.envelope={execution,1,x.venue,70,execution,x.route,0,1};
+    r.execution_id=execution;
     r.order_id=id;
     r.order_revision=1;
     r.account_id=x.account;
@@ -40,7 +42,7 @@ inline bool apply_reports(PreallocatedRiskOmsV1& core, const Instruction& x,
     r.venue_id=x.venue;
     r.instrument_id=x.instrument;
     r.side=side;
-    r.quantity_lots=x.filled;
+    r.quantity_lots=x.filled-previous;
     r.price_ticks=x.ticks;
     t.route_plan_id=x.route;
     t.expected_venue_session_id=x.counter_version;
@@ -83,18 +85,23 @@ struct WorkingOrder {
   bool pending{};
 };
 
-inline bool cancel_working(std::vector<WorkingOrder>& working, U sequence,
+inline bool update_working(std::vector<WorkingOrder>& working, U sequence, U& partials,
                            std::map<U,I>& cash,I& family) {
   U serial{},account{},trader{},instrument{},phase{},filled{};
   I margin{},fee{};
   if (!(std::cin>>serial>>account>>trader>>instrument>>phase>>filled>>margin>>fee) ||
-      !serial || serial>sequence || (phase!=1 && phase!=2)) return false;
+      !serial || serial>sequence || (phase<1 || phase>3)) return false;
   auto& entry=working[serial-1];
   auto x=entry.order;
   if (!entry.core || x.account!=account || x.trader!=trader || x.instrument!=instrument ||
-      entry.pending!=(phase==2) || filled>=x.lots || margin<0 || fee<0 ||
-      margin>x.margin || fee>x.fee || (phase==1 && filled) ||
-      (filled ? !margin : (margin || fee))) return false;
+      (phase==1 && entry.pending) || (phase==2 && !entry.pending) ||
+      filled<x.filled || filled>x.lots || (phase!=3 && filled==x.lots) ||
+      (phase==1 && filled!=x.filled) || (phase==3 && filled==x.filled) ||
+      margin<x.filled_margin || fee<x.filled_fee || margin>x.margin || fee>x.fee ||
+      (filled==x.filled && (margin!=x.filled_margin || fee!=x.filled_fee)) ||
+      (filled==x.lots && (margin!=x.margin || fee!=x.fee)) ||
+      (filled && !margin)) return false;
+  if (phase==3 && filled<x.lots && ++partials>working.size()) return false;
   Result result{};
   {
     gtrader::runtime::HotPathIoScopeV1 guard;
@@ -104,17 +111,23 @@ inline bool cancel_working(std::vector<WorkingOrder>& working, U sequence,
         return false;
       entry.pending=true;
     } else {
-      x.cancel=1;
+      x.cancel=phase==2;
       x.filled=filled;
-      if (!apply_reports(core,x,entry.id,entry.token,x.sell ? Side::Sell : Side::Buy,true))
-        return false;
+      x.filled_margin=margin;
+      x.filled_fee=fee;
+      if (!apply_reports(core,x,entry.id,entry.token,x.sell ? Side::Sell : Side::Buy,
+                         entry.pending,entry.order.filled)) return false;
+      entry.order=x;
+      if (phase==2) entry.pending=false;
     }
     const auto view=core.order_view(1,entry.id);
     const auto hold=core.hold_view(1,entry.id);
-    if (!view || !hold || hold->cancel_pending!=(phase==1) ||
+    if (!view || !hold || hold->cancel_pending!=entry.pending ||
         hold->cancel_confirmed!=(phase==2) || view->executed!=filled ||
-        view->external!=(phase==1 ? x.lots : 0) ||
+        view->external!=(phase==2 ? 0 : x.lots-filled) ||
+        hold->lots!=view->external ||
         view->cancelled!=(phase==2 ? x.lots-filled : 0)) return false;
+    if (filled==x.lots) entry.core=nullptr;
     if (phase==2) {
       const I release=(x.margin-margin)+(x.fee-fee);
       cash.at(account)+=release;
@@ -214,14 +227,16 @@ inline int OfflineSeries::run(bool series, bool stream) {
   struct Lane {
     PreallocatedRiskOmsV1 core;
     U next{}, admitted{};
-    explicit Lane(U n) : core(1,2*n,n,n,n,1,n,1) {}
+    // One initial and one terminal execution per order plus a shared
+    // book budget of n intermediate partial reports. No hot-path resize.
+    Lane(U n,bool live_book) : core(1,2*n,n,n,n,1,live_book ? 3*n : n,1) {}
   };
   std::map<std::pair<U,U>,Lane> lanes;
   std::map<U,I> cash;
   std::map<U,std::pair<I,U>> opening;
   std::map<U,U> venues;
   I family{},initial{};
-  U master{},seen{},sequence{};
+  U master{},seen{},sequence{},partials{};
   std::vector<WorkingOrder> working(stream ? capacity : 0);
   do {
     U key{},count{};
@@ -229,7 +244,7 @@ inline int OfflineSeries::run(bool series, bool stream) {
     if (!(std::cin>>key>>total) || !key) return 2;
     if (stream && (total==-1 || total==-2)) {
       if (!seen || key!=master) return 3;
-      if (total==-1 ? !cancel_working(working,sequence,cash,family) :
+      if (total==-1 ? !update_working(working,sequence,partials,cash,family) :
                        !allocate(cash,opening,family)) return 3;
       std::cout<<"end "<<master<<' '<<seen<<'\n';
       if (!std::cout.flush()) return 3;
@@ -258,7 +273,8 @@ inline int OfflineSeries::run(bool series, bool stream) {
           || x.row<=last_row || x.row>64 || !x.fund_version || !x.account || !x.trader || !x.venue || !x.instrument || !x.route ||
           !x.counter_version || !x.mandate || !x.revision || x.sell>1 || !x.lots ||
           x.lots>999999999 || x.filled>x.lots || x.cancel>1 || x.ticks<=0 ||
-          (x.cancel ? x.filled==x.lots : x.filled && x.filled!=x.lots) ||
+          (x.cancel && x.filled==x.lots) || (x.filled && !x.filled_margin) ||
+          (x.filled==x.lots && (x.margin!=x.filled_margin || x.fee!=x.filled_fee)) ||
           x.available<0 || x.margin<=0 || x.fee<0 || x.margin>INT64_MAX-x.fee ||
           x.filled_margin<0 || x.filled_fee<0 || x.filled_margin>x.margin ||
           x.filled_fee>x.fee || (!x.filled && (x.filled_margin || x.filled_fee))) return 2;
@@ -275,7 +291,7 @@ inline int OfflineSeries::run(bool series, bool stream) {
       const auto scope=std::pair{x.account,x.instrument};
       if (stream && lanes.size()>=32 && !lanes.count(scope)) return 2;
       const U n=stream ? capacity : count;
-      auto [it,fresh]=lanes.try_emplace(scope,n);
+      auto [it,fresh]=lanes.try_emplace(scope,n,stream);
       auto& lane=it->second;
       if (fresh) {
         auto& core=lane.core;
@@ -323,7 +339,7 @@ inline int OfflineSeries::run(bool series, bool stream) {
         r.position=lane->core.position_lots(1,x.account,x.instrument).value_or(0);
         if (!r.token) continue;
         // Publish a book-wide serial only after reconciling the lane token.
-        if (stream && !x.cancel && !x.filled)
+        if (stream && !x.cancel && x.filled<x.lots)
           working[sequence]={x,&lane->core,id,r.token,false};
         r.token=++sequence;
         const auto view=lane->core.order_view(1,id);
