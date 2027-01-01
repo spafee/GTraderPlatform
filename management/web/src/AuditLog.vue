@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, shallowRef } from 'vue'
 import { Search, SlidersHorizontal } from '@lucide/vue'
+import { fundAuditId, fundAuditValue, fundTitles } from './funds/audit'
 import { roleSummary } from './access/model'
 import PriceAuditTrace from './PriceAuditTrace.vue'
 import { timestamp } from './format'
@@ -70,6 +71,10 @@ type RuleTrace = {
   activeValue: string | null
 }
 const session = useSession()
+const fundId = computed(() => fundAuditId(detail.value))
+const fundLinks = computed(
+  () => fundId.value && session.can('accounts.read') && session.can('funds.read'),
+)
 const ruleUrl = computed(() => {
   const entry = detail.value
   if (
@@ -186,11 +191,14 @@ function flatten(snapshot: Entry['before']) {
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         walk(value as Record<string, unknown>, parts)
       } else {
-        const label = parts
-          .filter((p) => p !== 'fields')
-          .map((p) => titles[p] || p)
-          .join(' / ')
-        fields.set(JSON.stringify(parts), { label, value })
+        const fund = fundId.value && parts.length === 1
+        const label =
+          (fund && fundTitles[key]) ||
+          parts
+            .filter((p) => p !== 'fields')
+            .map((p) => titles[p] || p)
+            .join(' / ')
+        fields.set(JSON.stringify(parts), { label, value: fund ? fundAuditValue(obj, key) : value })
       }
     }
   }
@@ -356,6 +364,17 @@ const changes = computed(() => {
       <dt>请求编号</dt>
       <dd>{{ detail.requestId || '—' }}</dd>
     </dl>
+    <nav v-if="fundLinks" aria-label="资金核对" class="toolbar">
+      <RouterLink
+        v-if="session.user?.dataProfile !== 'runtime' || session.user.role !== 'viewer'"
+        class="link"
+        :to="{ path: '/funds', query: { id: fundId } }"
+        >查看资金申请</RouterLink
+      >
+      <RouterLink class="link" :to="{ path: '/ledger', query: { request: fundId } }"
+        >查看资金流水</RouterLink
+      >
+    </nav>
     <PriceAuditTrace
       v-if="
         detail.result === 'success' &&
