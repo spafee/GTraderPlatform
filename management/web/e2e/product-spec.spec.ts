@@ -1,0 +1,36 @@
+import { expect, test } from '@playwright/test'
+import { login } from './login'
+
+test('新增合约须主动套用品种规格，换品种清除原值', async ({ page }) => {
+  await login(page, 'admin')
+  await page.getByRole('link', { name: '基础数据', exact: true }).click()
+  await page.getByRole('button', { name: '品种规格', exact: true }).click()
+  await expect(page.getByRole('row').filter({ hasText: '千克/手' })).toContainText('AG')
+  await page.getByRole('button', { name: '合约', exact: true }).click()
+  await page.getByRole('button', { name: '新增合约', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const select = async (code: string) => {
+    await dialog.locator('#ops-product').fill(code)
+    await page.getByRole('option', { name: new RegExp('^' + code + '( · |$)') }).click()
+  }
+  await select('AG')
+  await expect(dialog).toContainText('千克/手')
+  await expect(dialog.locator('#ops-multiplier')).toHaveValue('')
+  await dialog.getByRole('button', { name: '套用品种规格' }).click()
+  await expect(dialog.locator('#ops-multiplier')).toHaveValue('15')
+  await expect(dialog.locator('#ops-tick')).toHaveValue('1')
+  await select('IC')
+  await expect(dialog).toContainText('尚无规格')
+  await expect(dialog.locator('#ops-multiplier')).toHaveValue('')
+  await expect(dialog.locator('#ops-tick')).toHaveValue('')
+  await select('IF')
+  await dialog.getByRole('button', { name: '套用品种规格' }).click()
+  await dialog.locator('#ops-code').fill('IF3012')
+  await dialog.locator('#ops-expires').fill('2030-12-20')
+  await dialog.locator('#ops-reason').fill('验证规格快照')
+  await dialog.getByRole('button', { name: '核对变更' }).click()
+  await expect(dialog).toContainText('0.2')
+  await dialog.getByRole('button', { name: '确认保存' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByRole('row').filter({ hasText: 'IF3012' })).toContainText('300')
+})

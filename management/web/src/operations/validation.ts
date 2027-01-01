@@ -28,6 +28,7 @@ function fieldError(kind: Kind, field: Field, values: Fields) {
   )
     return label + '请填写有效日期和时间，精确到分钟'
   if (input === 'time' && !timePattern.test(value)) return label + '请使用 24 小时制，精确到分钟'
+  if (id === 'tradeunit' && Array.from(value).length > 40) return '交易单位最多 40 个字'
   if (id === 'digits') return /^[0-8]$/.test(value) ? '' : '结算精度应为 0–8 位'
   if ((kind === 'currency' && id === 'code') || ['currency', 'base', 'quote'].includes(id))
     return currencyPattern.test(value) ? '' : label + '应为三个大写字母'

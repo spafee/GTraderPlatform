@@ -133,6 +133,9 @@ func (r *openingReport) inspect(ctx context.Context, tx pgx.Tx, p principal, q f
 	} else {
 		r.check("合约", "ok", fmt.Sprintf("%s · %s · 乘数 %d", ref.Market, ref.Product, ref.Multiplier))
 	}
+	if err := r.productSpec(ctx, tx, q.Contract); err != nil {
+		return err
+	}
 	var clock marketClockResult
 	err = resolveProductClock(ctx, tx, ref.Market, ref.Product, at, &clock)
 	if err != nil && !errors.Is(err, errWallClock) && !errors.Is(err, pgx.ErrNoRows) {
@@ -271,5 +274,29 @@ func (r *openingReport) settlement(ctx context.Context, tx pgx.Tx, q familyOrder
 		return nil
 	}
 	r.check("上日结算", "ok", h.Day+" · 组合账簿已上场，第 "+h.Items[len(h.Items)-1].Version+" 版")
+	return nil
+}
+
+// Compare exact database decimals. A template discrepancy needs review but
+// must not rewrite the contract used for pricing, margin or settlement.
+func (r *openingReport) productSpec(ctx context.Context, tx pgx.Tx, contract string) error {
+	var version int
+	var matches bool
+	var unit, m, tick, cm, ct string
+	err := tx.QueryRow(ctx, `SELECT s.version,s.multiplier=c.multiplier AND s.tick=c.tick,s.tradeunit,s.multiplier::text,s.tick::text,c.multiplier::text,c.tick::text
+ FROM manager_ops_contract c JOIN manager_ops_productspec s ON s.product=c.product WHERE c.code=$1`, contract).Scan(&version, &matches, &unit, &m, &tick, &cm, &ct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		r.check("品种规格", "review", "未维护品种规格，请核对合约乘数和最小变动价位")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	description := fmt.Sprintf("品种版本 %d · 乘数 %s · 最小变动价位 %s · %s", version, m, tick, unit)
+	if matches {
+		r.check("品种规格", "ok", description)
+	} else {
+		r.check("品种规格", "review", description+"。合约乘数 "+cm+"，最小变动价位 "+ct+"，请核对差异，仍按合约值计算")
+	}
 	return nil
 }

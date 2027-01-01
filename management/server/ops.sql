@@ -175,3 +175,12 @@ CREATE TABLE IF NOT EXISTS manager_ops_productsession (
     ELSE openat='' AND closeat='' END)
 );
 CREATE INDEX IF NOT EXISTS manager_productsession_parent ON manager_ops_productsession(market,day,slot);
+
+-- Templates only. Historical and active contracts keep their explicit values.
+CREATE TABLE IF NOT EXISTS manager_ops_productspec (
+ product text PRIMARY KEY REFERENCES manager_ops_product(code),
+ multiplier integer NOT NULL CHECK (multiplier > 0),
+ tick numeric NOT NULL CHECK (tick > 0),
+ tradeunit text NOT NULL CHECK (length(btrim(tradeunit)) BETWEEN 1 AND 40),
+ version integer NOT NULL DEFAULT 1
+);

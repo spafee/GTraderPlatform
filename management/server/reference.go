@@ -26,6 +26,7 @@ var opsTables = map[string]opsTable{
 	"category":       referenceTable("category", "品种类别", "code", "name", ""),
 	"currency":       referenceTable("currency", "币种", "code", "name digits rounding", ""),
 	"exchange":       referenceTable("exchange", "交易所", "code", "name timezone region", ""),
+	"productspec":    referenceTable("productspec", "品种规格", "product", "multiplier tick tradeunit", "product"),
 	"product":        referenceTable("product", "品种", "code", "market name currency category", ""),
 	"contract":       referenceTable("contract", "合约", "code", "product expires multiplier tick", ""),
 	"lifecycle":      referenceTable("lifecycle", "合约生命周期", "contract day", "stage note", "day DESC,contract"),
@@ -191,6 +192,10 @@ func (t opsTable) validate(ch *opsChange) string {
 		case "starttime", "endtime":
 			if !opsClock.MatchString(v) {
 				return "请按 HH:MM 填写当地时间"
+			}
+		case "tradeunit":
+			if !validText(v, 40) {
+				return "请填写交易单位，最多40个字"
 			}
 		case "multiplier", "minlots", "maxlots", "value", "rate", "tick", "strike", "lowerlimit", "upperlimit", "prevclose", "prevsettle", "settlement":
 			if key == "multiplier" || key == "minlots" || key == "maxlots" || (key == "value" && f["setting"] == "maxLots") {

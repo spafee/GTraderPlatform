@@ -86,3 +86,9 @@ INSERT INTO manager_ops_productsession(market,product,day,slot,arrangement,opena
  FROM manager_ops_session s JOIN manager_ops_product p ON p.market=s.market
  WHERE s.market='SHFE' AND p.code='AG' AND s.day='2026-12-24' AND s.slot='AM'
  ON CONFLICT DO NOTHING;
+
+INSERT INTO manager_ops_productspec(product,multiplier,tick,tradeunit)
+ SELECT p.code,v.multiplier,v.tick,v.tradeunit FROM manager_ops_product p JOIN
+ (VALUES ('AG',15,1,'千克/手'),('IF',300,0.2,'元/点/手')) AS v(code,multiplier,tick,tradeunit)
+ ON p.code=v.code
+ ON CONFLICT DO NOTHING;
