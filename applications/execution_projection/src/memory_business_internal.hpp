@@ -179,7 +179,8 @@ struct MemoryBusinessGroupV1::Writer {
   std::shared_ptr<Attempt> active,replica;
   std::atomic_flag copying{};
   void launch(Attempt&,History&,const std::filesystem::path&,runtime::JournalCommitIoV1,
-              bool mirror,std::optional<Word> through={});
+              bool mirror,std::optional<Word> through={},
+              ContinuousTradingV1::Source::CopyTiming* timing=nullptr);
   std::shared_ptr<Attempt> snapshot(bool mirror=false) const {
     std::lock_guard lock(monitoring);
     return mirror ? replica : active;

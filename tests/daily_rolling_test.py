@@ -117,6 +117,17 @@ def timeline(stderr, terms, count, interval, complete=True):
         for side in ("first", "second"):
             cut = [sample[f"{side}_{name}_ns"] for name in ("copies", "replay", "project", "retain")]
             assert min(cut) >= 0 and sum(cut) == sample[f"{side}_cut_ns"], sample
+            sizes, commits = set(), set()
+            for role in ("local", "origin", "controller"):
+                prefix = f"{side}_{role}_"
+                parts = [sample[prefix + key + "_ns"] for key in ("write", "sync", "readback", "other")]
+                assert min(parts) >= 0 and sum(parts) == sample[prefix + "elapsed_ns"] <= cut[0], sample
+                sizes.add(sample[prefix + "bytes"])
+                commits.add(sample[prefix + "commits"])
+            assert len(sizes) == len(commits) == 1, sample
+            # Even the capacity fixture fits in one 8192-row snapshot.
+            assert commits == {int(bool(cut[0]))}, sample
+            assert min(sizes) > 0 if cut[0] else sizes == {0}, sample
             retained = [sample[f"{side}_{name}_ns"] for name in (
                 "owner_check", "proof_encode", "proof_publish", "file_bind",
                 "proof_check", "owner_recheck", "file_register", "stage_launch", "stage_join")]

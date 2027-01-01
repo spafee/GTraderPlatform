@@ -66,6 +66,7 @@ struct Feed {
       // from write(). These are wall intervals, including scheduling delay.
       U proof_open{},proof_write{},proof_sync{},proof_close{},proof_directory{};
       U stage{},stage_launch{},stage_join{};
+      S::Source::CopyTimings archives{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_stage_launch_ns="<<stage_launch
                  <<' '<<side<<"_stage_join_ns="<<stage_join
@@ -84,6 +85,20 @@ struct Feed {
                  <<' '<<side<<"_proof_check_ns="<<proof_check
                  <<' '<<side<<"_owner_recheck_ns="<<owner_recheck
                  <<' '<<side<<"_file_register_ns="<<file_register;
+        constexpr std::array roles{"local","origin","controller"};
+        for (U i=0;i<archives.size();++i) {
+          const auto& t=archives[i];
+          const auto field=[&](const char* key,U value) {
+            std::cerr<<' '<<side<<'_'<<roles[i]<<'_'<<key<<'='<<value;
+          };
+          field("elapsed_ns",t.elapsed);
+          field("write_ns",t.write);
+          field("sync_ns",t.sync);
+          field("readback_ns",t.readback);
+          field("other_ns",t.elapsed-t.write-t.sync-t.readback);
+          field("bytes",t.bytes);
+          field("commits",t.commits);
+        }
       }
     } cut[2];
     struct Receipt {
@@ -718,7 +733,7 @@ public:
              checked-bound,pinned-checked,end-pinned,
              pub.opened-times.retain.encoded,pub.written-pub.opened,pub.synced-pub.written,
              pub.closed-pub.synced,times.retain.published-pub.closed,
-             times.stage,times.launch,times.join},std::move(image)};
+             times.stage,times.launch,times.join,times.archives},std::move(image)};
   }
 
   // The first counter window is already revoked. Seal it and reconcile
