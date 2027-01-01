@@ -50,3 +50,33 @@ func (a accounts) trace(c *gin.Context) {
 	}
 	c.JSON(200, gin.H{"items": items[:min(100, len(items))], "more": len(items) > 100})
 }
+
+// ruleTrace reads both decisions and the applicable rule in one snapshot.
+// Selection is not proof that an order or a valuation actually used it.
+func (a accounts) ruleTrace(c *gin.Context) {
+	key := c.Query("requestId")
+	if !traceID.MatchString(key) {
+		fail(c, 400, "请求编号无效")
+		return
+	}
+	var data []byte
+	err := a.db.QueryRow(c.Request.Context(), `SELECT jsonb_build_object(
+ 'id',r.id::text,'setting',r.setting,'market',r.market,'day',to_char(r.day,'YYYY-MM-DD'),
+ 'state',r.state,'draft',r.draft,'base',r.base::text,'prior',trim_scale(r.prior)::text,'amount',trim_scale(r.amount)::text,
+ 'applicant',r.applicant,'reason',r.reason,'submittedAt',r.submitted_at,'applyRequest',coalesce(r.apply_request,''),
+ 'reviewer',r.reviewer,'note',r.note,'reviewedAt',r.reviewed_at,'reviewRequest',coalesce(r.review_request,''),
+ 'tradeDay',$2::text,'activeID',coalesce(active.id::text,''),'activeValue',trim_scale(active.amount)::text)
+ FROM manager_market_rules r LEFT JOIN LATERAL (
+  SELECT id,amount FROM manager_market_rules WHERE market=r.market AND setting=r.setting
+   AND day<=$2::text::date AND state='approved' ORDER BY day DESC,id DESC LIMIT 1
+ ) active ON true WHERE r.apply_request=$1 OR r.review_request=$1`, key, tradeDay).Scan(&data)
+	if err == pgx.ErrNoRows {
+		fail(c, 404, "没有可核对的市场参数请求记录")
+		return
+	}
+	if err != nil {
+		internal(c, err)
+		return
+	}
+	c.Data(200, "application/json; charset=utf-8", data)
+}
