@@ -210,8 +210,11 @@ func (q mandateProbe) evaluateWithMaster(ctx context.Context, tx pgx.Tx, status 
 		return "", mandateError("无效的交易时刻")
 	}
 	var clock marketClockResult
-	if err = resolveMarketClock(ctx, tx, market, at, &clock); err != nil {
+	if err = resolveProductClock(ctx, tx, market, product, at, &clock); err != nil {
 		return "", err
+	}
+	if clock.productBlocked() {
+		return "该品种在指定时刻休市或不在品种交易时段内", nil
 	}
 	if clock.State != "session" || clock.TradingDay == nil || *clock.TradingDay != q.Day {
 		return "未匹配指定交易日的有效交易时段", nil

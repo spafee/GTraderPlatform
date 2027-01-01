@@ -22,34 +22,36 @@ func referenceTable(kind, label, keys, fields, order string) opsTable {
 }
 
 var opsTables = map[string]opsTable{
-	"region":    referenceTable("region", "国家地区", "code", "country area regulator", ""),
-	"category":  referenceTable("category", "品种类别", "code", "name", ""),
-	"currency":  referenceTable("currency", "币种", "code", "name digits rounding", ""),
-	"exchange":  referenceTable("exchange", "交易所", "code", "name timezone region", ""),
-	"product":   referenceTable("product", "品种", "code", "market name currency category", ""),
-	"contract":  referenceTable("contract", "合约", "code", "product expires multiplier tick", ""),
-	"lifecycle": referenceTable("lifecycle", "合约生命周期", "contract day", "stage note", "day DESC,contract"),
-	"option":    referenceTable("option", "期权参数", "contract", "underlying strike side exercise", "contract"),
-	"fx":        referenceTable("fx", "汇率", "base quote day basis", "rate", "day DESC,base,quote,basis"),
-	"rule":      referenceTable("rule", "交易规则", "contract day", "minlots maxlots lowerlimit upperlimit", "day DESC,contract"),
-	"price":     referenceTable("price", "价格数据", "contract day", "prevclose prevsettle settlement", "day DESC,contract"),
-	"mapping":   referenceTable("mapping", "柜台映射", "counter entity internal", "external", "counter,entity,internal"),
-	"calendar":  referenceTable("calendar", "交易日历", "market day", "state note daytype", "day DESC,market"),
-	"session":   referenceTable("session", "交易时段", "market day slot", "phase startday starttime endday endtime", "day DESC,market,startday,starttime,slot"),
-	"parameter": referenceTable("parameter", "参数草稿", "market setting day", "value", "day DESC,market,setting"),
+	"region":         referenceTable("region", "国家地区", "code", "country area regulator", ""),
+	"category":       referenceTable("category", "品种类别", "code", "name", ""),
+	"currency":       referenceTable("currency", "币种", "code", "name digits rounding", ""),
+	"exchange":       referenceTable("exchange", "交易所", "code", "name timezone region", ""),
+	"product":        referenceTable("product", "品种", "code", "market name currency category", ""),
+	"contract":       referenceTable("contract", "合约", "code", "product expires multiplier tick", ""),
+	"lifecycle":      referenceTable("lifecycle", "合约生命周期", "contract day", "stage note", "day DESC,contract"),
+	"option":         referenceTable("option", "期权参数", "contract", "underlying strike side exercise", "contract"),
+	"fx":             referenceTable("fx", "汇率", "base quote day basis", "rate", "day DESC,base,quote,basis"),
+	"rule":           referenceTable("rule", "交易规则", "contract day", "minlots maxlots lowerlimit upperlimit", "day DESC,contract"),
+	"price":          referenceTable("price", "价格数据", "contract day", "prevclose prevsettle settlement", "day DESC,contract"),
+	"mapping":        referenceTable("mapping", "柜台映射", "counter entity internal", "external", "counter,entity,internal"),
+	"calendar":       referenceTable("calendar", "交易日历", "market day", "state note daytype", "day DESC,market"),
+	"productsession": referenceTable("productsession", "品种时段", "market product day slot", "arrangement openat closeat", "day DESC,market,product,slot"),
+	"session":        referenceTable("session", "交易时段", "market day slot", "phase startday starttime endday endtime", "day DESC,market,startday,starttime,slot"),
+	"parameter":      referenceTable("parameter", "参数草稿", "market setting day", "value", "day DESC,market,setting"),
 }
 
 var opsChoices = map[string]map[string]string{
-	"rounding": {"half_up": "四舍五入", "half_even": "银行家舍入", "truncate": "截断"},
-	"stage":    {"listed": "上市", "suspended": "停牌", "resumed": "复牌", "expired": "到期", "delivered": "交割", "delisted": "摘牌"},
-	"side":     {"call": "认购", "put": "认沽"},
-	"exercise": {"european": "欧式", "american": "美式"},
-	"basis":    {"realtime": "实时快照", "settlement": "结算汇率", "legacy": "历史未分类"},
-	"entity":   {"exchange": "交易所", "product": "品种", "contract": "合约"},
-	"state":    {"open": "交易日", "closed": "休市"},
-	"daytype":  {"workday": "工作日", "holiday": "节假日", "special": "特殊交易日"},
-	"phase":    {"day": "日盘", "night": "夜盘", "auction": "集合竞价", "break": "休市"},
-	"setting":  {"riskAlert": "风险度预警线", "maxLots": "单笔手数上限"},
+	"arrangement": {"inherit": "跟随市场", "closed": "休市", "window": "指定时段"},
+	"rounding":    {"half_up": "四舍五入", "half_even": "银行家舍入", "truncate": "截断"},
+	"stage":       {"listed": "上市", "suspended": "停牌", "resumed": "复牌", "expired": "到期", "delivered": "交割", "delisted": "摘牌"},
+	"side":        {"call": "认购", "put": "认沽"},
+	"exercise":    {"european": "欧式", "american": "美式"},
+	"basis":       {"realtime": "实时快照", "settlement": "结算汇率", "legacy": "历史未分类"},
+	"entity":      {"exchange": "交易所", "product": "品种", "contract": "合约"},
+	"state":       {"open": "交易日", "closed": "休市"},
+	"daytype":     {"workday": "工作日", "holiday": "节假日", "special": "特殊交易日"},
+	"phase":       {"day": "日盘", "night": "夜盘", "auction": "集合竞价", "break": "休市"},
+	"setting":     {"riskAlert": "风险度预警线", "maxLots": "单笔手数上限"},
 }
 
 type referenceError string
@@ -145,6 +147,13 @@ func (t opsTable) validate(ch *opsChange) string {
 	for _, key := range cols {
 		raw, ok := f[key]
 		v := strings.TrimSpace(raw)
+		if key == "openat" || key == "closeat" {
+			if !ok || (f["arrangement"] == "window" && !productTime(v)) || (f["arrangement"] != "window" && v != "") {
+				return "指定时段须填写当地起止日期和时间，跟随市场或休市时请留空"
+			}
+			f[key] = v
+			continue
+		}
 		if !ok || ((key != "note" || v != "") && !validText(v, 80)) {
 			return "请填写必填项，每项最多 80 个字"
 		}

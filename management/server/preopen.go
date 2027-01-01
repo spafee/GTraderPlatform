@@ -134,12 +134,14 @@ func (r *openingReport) inspect(ctx context.Context, tx pgx.Tx, p principal, q f
 		r.check("合约", "ok", fmt.Sprintf("%s · %s · 乘数 %d", ref.Market, ref.Product, ref.Multiplier))
 	}
 	var clock marketClockResult
-	err = resolveMarketClock(ctx, tx, ref.Market, at, &clock)
+	err = resolveProductClock(ctx, tx, ref.Market, ref.Product, at, &clock)
 	if err != nil && !errors.Is(err, errWallClock) && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	validDay := err == nil && clock.State == "session" && clock.TradingDay != nil && *clock.TradingDay == q.Day
-	if !validDay {
+	if clock.productBlocked() {
+		r.check("交易日与时段", "blocked", "该品种在指定时刻休市或不在品种交易时段内")
+	} else if !validDay {
 		r.check("交易日与时段", "blocked", "拟交易时刻未匹配该交易日的有效时段")
 	} else {
 		r.check("交易日与时段", "ok", clock.Timezone+" · "+clock.Local)

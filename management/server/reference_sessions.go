@@ -14,6 +14,8 @@ func (t opsTable) checkReferences(ctx context.Context, tx pgx.Tx, f map[string]s
 		if old != nil && old.Fields["timezone"] != f["timezone"] {
 			return checkMarketSchedule(ctx, tx, f["code"], f["timezone"])
 		}
+	case "manager_ops_productsession":
+		return checkProductSession(ctx, tx, f)
 	case "manager_ops_session":
 		return checkNewSession(ctx, tx, f)
 	}
@@ -77,6 +79,14 @@ func checkNewSession(ctx context.Context, tx pgx.Tx, f map[string]string) error 
 	if overlap {
 		return sessionCollision
 	}
+	var conflict bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM manager_ops_productsession WHERE market=$1 AND day=$2 AND slot=$3 AND arrangement='window' AND (openat<$4 OR closeat>$5 OR $6='break'))`, f["market"], f["day"], f["slot"], v.startDay+"T"+v.startTime, v.endDay+"T"+v.endTime, f["phase"]).Scan(&conflict)
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return referenceError("已有品种时段超出新范围，请先调整品种时段")
+	}
 	return nil
 }
 
@@ -105,5 +115,56 @@ func checkMarketSchedule(ctx context.Context, tx pgx.Tx, market, zone string) er
 		}
 		lastEnd = end
 	}
-	return rows.Err()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	windows, err := tx.Query(ctx, "SELECT openat,closeat FROM manager_ops_productsession WHERE market=$1 AND arrangement='window'", market)
+	if err != nil {
+		return err
+	}
+	defer windows.Close()
+	for windows.Next() {
+		var a, b string
+		if err = windows.Scan(&a, &b); err != nil {
+			return err
+		}
+		if _, _, err = productBounds(a, b, zone); err != nil {
+			return err
+		}
+	}
+	return windows.Err()
+}
+
+func productTime(s string) bool {
+	return len(s) == 16 && s[10] == 'T' && opsDate(s[:10]) && opsClock.MatchString(s[11:])
+}
+
+func productBounds(a, b, zone string) (time.Time, time.Time, error) {
+	if !productTime(a) || !productTime(b) {
+		return time.Time{}, time.Time{}, referenceError("品种时段格式应为 YYYY-MM-DDTHH:MM")
+	}
+	return (localInterval{a[:10], a[11:], b[:10], b[11:]}).resolve(zone)
+}
+
+// Serialize with edits of the parent slot and its time zone. The product
+// cannot change the trading day, reopen a break, or extend exchange hours.
+func checkProductSession(ctx context.Context, tx pgx.Tx, f map[string]string) error {
+	var lo, hi, phase, zone string
+	err := tx.QueryRow(ctx, `SELECT to_char(s.startday,'YYYY-MM-DD')||'T'||s.starttime,to_char(s.endday,'YYYY-MM-DD')||'T'||s.endtime,s.phase
+ FROM manager_ops_session s JOIN manager_ops_product p ON s.market=p.market
+ WHERE s.market=$1 AND s.day=$2 AND s.slot=$3 AND p.code=$4 FOR SHARE OF s`, f["market"], f["day"], f["slot"], f["product"]).Scan(&lo, &hi, &phase)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return referenceError("品种须属于所选市场，且交易日和时段代码须已登记")
+	}
+	if err != nil || f["arrangement"] != "window" {
+		return err
+	}
+	if err = tx.QueryRow(ctx, "SELECT timezone FROM manager_ops_exchange WHERE code=$1 FOR SHARE", f["market"]).Scan(&zone); err != nil {
+		return err
+	}
+	if phase == "break" || f["openat"] < lo || f["closeat"] > hi {
+		return referenceError("品种时段须在市场交易时段内，不能占用休息时段")
+	}
+	_, _, err = productBounds(f["openat"], f["closeat"], zone)
+	return err
 }

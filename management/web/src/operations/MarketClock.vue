@@ -7,6 +7,8 @@ import type { Page } from './schema'
 
 const states = {
   session: '交易时段',
+  productClosed: '品种休市',
+  productOutside: '不在品种交易时段内',
   break: '盘间休息',
   closed: '休市',
   outside: '不在已维护时段内',
@@ -15,6 +17,10 @@ const states = {
 const phases = { day: '日盘', night: '夜盘', auction: '集合竞价', break: '休市' }
 const dates = { workday: '工作日', holiday: '节假日', special: '特殊交易日' }
 interface Clock {
+  product?: string
+  arrangement?: string
+  openAt?: string
+  closeAt?: string
   market: string
   timezone: string
   local: string
@@ -31,13 +37,22 @@ const props = defineProps<{ revision: number }>()
 const query = shallowRef('')
 const runtime = useSession().user?.dataProfile === 'runtime'
 const market = shallowRef(runtime ? '' : 'SHFE')
+const product = shallowRef('')
+watch(market, () => {
+  product.value = ''
+})
 const at = shallowRef(runtime ? new Date().toISOString().slice(0, 16) : '2026-12-24T13:00')
 const markets = useRead<Page>(
   computed(() => '/api/ops/exchange?q=' + encodeURIComponent(query.value.trim())),
 )
 const path = computed(() =>
   market.value && at.value && at.value.length === 16
-    ? '/api/market-clock?' + new URLSearchParams({ market: market.value, at: at.value + ':00Z' })
+    ? '/api/market-clock?' +
+      new URLSearchParams({
+        market: market.value,
+        ...(product.value ? { product: product.value } : {}),
+        at: at.value + ':00Z',
+      })
     : '',
 )
 const { data, error, refresh } = useRead<Clock>(path)
@@ -73,6 +88,14 @@ function now() {
           :label="r.fields.code + ' · ' + r.fields.name"
         />
       </el-select>
+      <label
+        >品种<input
+          v-model.trim="product"
+          aria-label="时钟品种"
+          placeholder="留空按市场"
+          maxlength="32"
+          size="12"
+      /></label>
       <label>查询时刻（UTC）<input v-model="at" type="datetime-local" id="clock-at" required /></label>
       <button class="link" @click="now">当前时刻</button>
       <button class="icon" aria-label="刷新市场时钟" @click="refresh"><RefreshCw :size="16" /></button>
@@ -99,6 +122,16 @@ function now() {
       </div>
     </div>
     <p v-else role="status">{{ error || (path ? '正在读取时段…' : '请选择交易所和完整查询时刻') }}</p>
+    <p v-if="data?.product">
+      {{ data.product }} ·
+      {{
+        data.arrangement === 'window'
+          ? data.openAt?.replace('T', ' ') + ' 至 ' + data.closeAt?.replace('T', ' ') + '（当地时间）'
+          : data.arrangement === 'closed'
+            ? '品种休市'
+            : '跟随市场'
+      }}
+    </p>
     <p>按离线日历预览，夜盘按时段所属交易日计算。此处查询不会切换系统日期。</p>
   </section>
 </template>

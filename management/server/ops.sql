@@ -159,3 +159,19 @@ CREATE TABLE IF NOT EXISTS manager_ops_session (
     CHECK ((startday,starttime)<(endday,endtime))
 );
 CREATE INDEX IF NOT EXISTS manager_ops_session_start ON manager_ops_session(market,startday,starttime);
+
+-- A product may narrow one exchange slot. No row means inheritance.
+CREATE UNIQUE INDEX IF NOT EXISTS manager_ops_product_market_code ON manager_ops_product(market,code);
+CREATE TABLE IF NOT EXISTS manager_ops_productsession (
+ market text NOT NULL, product text NOT NULL, day date NOT NULL, slot text NOT NULL,
+ arrangement text NOT NULL CHECK(arrangement IN ('inherit','closed','window')),
+ openat text NOT NULL, closeat text NOT NULL,
+ version integer NOT NULL DEFAULT 1,
+ PRIMARY KEY(market,product,day,slot),
+ FOREIGN KEY(market,product) REFERENCES manager_ops_product(market,code),
+ FOREIGN KEY(market,day,slot) REFERENCES manager_ops_session(market,day,slot),
+ CHECK(CASE WHEN arrangement='window' THEN
+    char_length(openat)=16 AND char_length(closeat)=16 AND openat<closeat
+    ELSE openat='' AND closeat='' END)
+);
+CREATE INDEX IF NOT EXISTS manager_productsession_parent ON manager_ops_productsession(market,day,slot);

@@ -19,6 +19,14 @@ function fieldError(kind: Kind, field: Field, values: Fields) {
   if (!value) return field.optional ? '' : '请填写' + label
   if (choices && !Object.hasOwn(choices, value)) return '请选择有效的' + label
   if (input === 'date' && !isDate(value)) return '请填写有效的' + label
+  if (
+    input === 'datetime-local' &&
+    (value.length !== 16 ||
+      value[10] !== 'T' ||
+      !isDate(value.slice(0, 10)) ||
+      !timePattern.test(value.slice(11)))
+  )
+    return label + '请填写有效日期和时间，精确到分钟'
   if (input === 'time' && !timePattern.test(value)) return label + '请使用 24 小时制，精确到分钟'
   if (id === 'digits') return /^[0-8]$/.test(value) ? '' : '结算精度应为 0–8 位'
   if ((kind === 'currency' && id === 'code') || ['currency', 'base', 'quote'].includes(id))
@@ -60,6 +68,12 @@ export function validateRecord(kind: Kind, fields: Fields) {
         (fields.state === 'closed' && fields.daytype === 'workday')
       )
         return '工作日须安排交易，节假日须安排休市，例外请选特殊交易日'
+      break
+    case 'productsession':
+      if (fields.arrangement === 'window') {
+        if (!fields.openat || !fields.closeat) return '指定时段须填写当地开始和结束时刻'
+        if (fields.openat >= fields.closeat) return '结束时刻须晚于开始时刻'
+      } else if (fields.openat || fields.closeat) return '跟随市场或休市时请留空起止时刻'
       break
     case 'session':
       if (fields.startday + fields.starttime >= fields.endday + fields.endtime)
