@@ -39,7 +39,7 @@ func TestTraderFundsSnapshot(t *testing.T) {
 	o := &bookOrder{book: b, decision: familyDecision{Account: "A", margin: 64, fee: 6, filledMargin: 32, filledFee: 3, Working: 1}}
 	d := &traderDesk{books: map[[2]string]*traderBook{{"M", "CNY"}: b}, orders: []*bookOrder{o}}
 	d.publishFunds()
-	p := (*d.published.Load())[0]
+	p := d.published.Load().funds[0]
 	b.opening["A"] = bookBase{}
 	b.check.remaining["A"] = 0
 	o.decision.Working = 0

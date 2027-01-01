@@ -26,6 +26,30 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await page.route('**/api/mandates/trading-book?*', (route) =>
     route.fulfill({
       json: {
+        total: 31,
+        size: 30,
+        snapshot: 'A-31',
+        orders: [
+          {
+            trader: 'T01',
+            strategy: 'S1',
+            request: '00091',
+            row: 1,
+            contract: 'IF2701',
+            counter: 'CN01',
+            currency: 'USD',
+            direction: 'buy',
+            price: '4000',
+            lots: 5,
+            executed: 2,
+            cancelled: 0,
+            working: 3,
+            state: 'pending',
+            held: '12345.6789',
+            margin: '240000.00',
+            fee: '480.00',
+          },
+        ],
         rows: [
           {
             currency: 'USD',
@@ -40,7 +64,25 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
     }),
   )
   await btn('刷新快照').click()
-  await expect(dialog.getByText('12,345.6789')).toBeVisible()
+  await expect(dialog.locator('dd').filter({ hasText: '12,345.6789' })).toBeVisible()
+  const orders = dialog.getByRole('table', { name: '模拟委托明细' })
+  await expect(orders).toContainText('00091 / 1')
+  await expect(orders).toContainText('待撤')
+  await expect(orders).toContainText('12,345.6789')
+  const second = page.waitForRequest(
+    (r) => r.url().includes('/mandates/trading-book?') && r.url().includes('page=2'),
+  )
+  await btn('下一页').click()
+  expect(new URL((await second).url()).searchParams.get('snapshot')).toBe('A-31')
+  await dialog.getByLabel('精确查询委托').fill('T01')
+  const filtered = page.waitForRequest(
+    (r) => r.url().includes('/mandates/trading-book?') && r.url().includes('filter=T01'),
+  )
+  await dialog.getByLabel('委托状态').selectOption('active')
+  const params = new URL((await filtered).url()).searchParams
+  expect(params.get('page')).toBe('1')
+  expect(params.get('state')).toBe('active')
+  await expect(orders).toBeVisible()
   await expect(dialog.getByText(/撤单待确认/)).toBeVisible()
   await expect(dialog.getByText(/主子资金或成员已变化/)).toBeVisible()
   await btn('关闭').click()

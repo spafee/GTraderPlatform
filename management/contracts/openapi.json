@@ -4847,9 +4847,13 @@
       "get": {
         "operationId": "getMandatesTradingBook",
         "tags": [
-          "交易权限"
+          "交易权限",
+          {"in":"query","name":"state","schema":{"type":"string","enum":["","active","working","pending","filled","cancelled","rejected"]}},
+          {"in":"query","name":"filter","description":"精确匹配交易员、策略、请求号、合约或柜台编号","schema":{"type":"string","maxLength":32}},
+          {"in":"query","name":"page","schema":{"type":"integer","minimum":1,"maximum":137}},
+          {"in":"query","name":"snapshot","description":"第 2 页起须提交首页返回的快照号，委托变更返回 409","schema":{"type":"string"}}
         ],
-        "summary": "核对本实例交易日模拟资金与主子额度版本",
+        "summary": "核对本实例交易日模拟资金、主子额度版本与委托回执",
         "parameters": [
           {
             "in": "query",

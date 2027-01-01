@@ -31,7 +31,8 @@ type traderDesk struct {
 	receipts  map[[2]string]*bookReceipt
 	orders    []*bookOrder
 	recorded  int
-	published atomic.Pointer[[]fundPicture]
+	published atomic.Pointer[deskPicture]
+	latest    *orderChange
 	journal   *deskJournal
 }
 
@@ -248,9 +249,7 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		fail(c, 409, "模拟回执容量不足，原回执继续保留")
 		return
 	}
-	if t.book != nil {
-		defer d.publishFunds()
-	}
+	defer d.publishFunds()
 	var event deskEvent
 	if d.journal != nil {
 		event = captureAdmission(t, orders, rows)
@@ -292,8 +291,10 @@ func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDe
 		return nil, err
 	}
 	for i, r := range rows {
+		o := &bookOrder{book: t.book, request: t.key[1], row: i + 1, order: orders[i], decision: r}
+		d.captureOrder(o)
 		if r.Token != "" {
-			d.orders = append(d.orders, &bookOrder{book: t.book, request: t.key[1], row: i + 1, order: orders[i], decision: r})
+			d.orders = append(d.orders, o)
 		}
 	}
 	record.body = body

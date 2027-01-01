@@ -53,7 +53,7 @@ func (d *traderDesk) publishFunds() {
 		byBook[o.book][r.Account] = u
 	}
 	slices.SortFunc(pictures, func(a, b fundPicture) int { return strings.Compare(a.currency, b.currency) })
-	d.published.Store(&pictures)
+	d.published.Store(&deskPicture{pictures, d.latest, now})
 }
 
 func (p fundPicture) row(id string) gin.H {
@@ -103,9 +103,9 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 			fail(c, 409, "该交易日已绑定其他模拟账簿，请核对原实例")
 			return
 		}
-	} else {
+	} else if len(snap.funds) > 0 {
 		err := pgx.BeginTxFunc(ctx, d.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-			for _, p := range *snap {
+			for _, p := range snap.funds {
 				if _, ok := p.bases[id]; !ok {
 					continue
 				}
@@ -145,7 +145,12 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 		}
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(200, gin.H{"account": id, "day": tradeDay, "offline": true, "rows": rows})
+	out, ok := d.monitorOrders(c, snap, id)
+	if !ok {
+		return
+	}
+	out["account"], out["day"], out["offline"], out["rows"] = id, tradeDay, true, rows
+	c.JSON(200, out)
 }
 
 func traderBusinessDay(c *gin.Context) {

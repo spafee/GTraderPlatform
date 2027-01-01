@@ -185,6 +185,9 @@ func TestTraderSplitProcess(t *testing.T) {
 	trade = restored
 	client.r = authorized
 	client.call("POST", "trader/orders", `{"action":"query"}`, 401)
+	if got := client.call("GET", query+"&filter=next&state=pending", "", 200); !strings.Contains(got.Body.String(), `"total":1`) || !strings.Contains(got.Body.String(), `"state":"pending"`) {
+		t.Fatal("missing restored admin order")
+	}
 	previous := session
 	w = client.call("POST", "trader/login", sign(), 200)
 	if json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Book != previous.Book || session.Token == previous.Token {

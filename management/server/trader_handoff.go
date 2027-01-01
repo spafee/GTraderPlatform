@@ -193,6 +193,7 @@ func (d *traderDesk) restoreEvent(e deskEvent) error {
 			if err != nil || repeat {
 				return errHandoff
 			}
+			d.captureOrder(o)
 			got, err := json.Marshal(o.view())
 			if err != nil || !bytes.Equal(got, e.Expected) {
 				return errHandoff
