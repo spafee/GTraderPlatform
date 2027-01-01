@@ -12,16 +12,18 @@ import (
 
 type familyOrder struct {
 	mandateProbe
-	Batch  int    `json:"batch,omitempty"`
-	Trader string `json:"trader"`
-	Price  string `json:"price"`
-	Lots   int    `json:"lots"`
-	Filled int    `json:"filled"`
-	Cancel bool   `json:"cancel"`
+	Batch    int    `json:"batch,omitempty"`
+	Trader   string `json:"trader"`
+	Strategy string `json:"strategy,omitempty"`
+	Price    string `json:"price"`
+	Lots     int    `json:"lots"`
+	Filled   int    `json:"filled"`
+	Cancel   bool   `json:"cancel"`
 }
 
 type familyDecision struct {
 	Batch           int        `json:"batch"`
+	Strategy        string     `json:"strategy,omitempty"`
 	Executed        int        `json:"executed"`
 	Cancelled       int        `json:"cancelled"`
 	Working         int        `json:"working"`
@@ -72,6 +74,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		}
 		last = q.Batch
 		if !q.validate() || q.Action != "order" || !bindingCode.MatchString(q.Trader) ||
+			q.Strategy != "" && (q.Mode != "strategy" || !bindingCode.MatchString(q.Strategy)) ||
 			!opsDecimal.MatchString(q.Price) || rateNumber(q.Price).Sign() <= 0 || q.Lots < 1 || q.Lots > 999999999 ||
 			q.Filled < 0 || q.Filled > q.Lots || q.Cancel && q.Filled == q.Lots ||
 			q.At != req.Orders[0].At || q.Day != req.Orders[0].Day {
@@ -117,7 +120,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		var master, currency string
 		for i, q := range req.Orders {
 			r := &rows[i]
-			r.Account, r.Batch = q.Account, q.Batch
+			r.Account, r.Batch, r.Strategy = q.Account, q.Batch, q.Strategy
 			reason, err := q.compile(ctx, tx, p, r)
 			if err != nil {
 				var problem rateIssue

@@ -10,6 +10,7 @@ const props = defineProps<{ account: string; day: string }>()
 defineEmits<{ close: [] }>()
 type Cost = { amount?: string; company?: { batch: string }; floor?: { batch: string } }
 type Decision = {
+  strategy?: string
   batch: number
   account: string
   reason: string
@@ -42,6 +43,7 @@ const draft = ref({
   direction: 'buy',
   purpose: 'speculation',
   mode: 'manual',
+  strategy: '',
   price: '',
   lots: 1,
   filled: 0,
@@ -51,6 +53,7 @@ const nextBatch = ref(false)
 function order() {
   return {
     ...draft.value,
+    strategy: draft.value.mode === 'strategy' ? draft.value.strategy : '',
     batch: 1,
     account: account.value,
     trader: trader.value,
@@ -118,6 +121,7 @@ async function run() {
       result.orders.length !== queue.value.length ||
       result.orders.some(
         (r, i) =>
+          (r.strategy ?? '') !== queue.value[i].order.strategy ||
           r.batch !== queue.value[i].order.batch ||
           r.account !== queue.value[i].order.account ||
           (!r.token && !r.reason),
@@ -180,6 +184,13 @@ async function run() {
             <option value="algorithm">程序化</option>
           </select></label
         >
+        <label v-if="draft.mode === 'strategy'"
+          >策略编号<input
+            v-model.trim="draft.strategy"
+            maxlength="32"
+            pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}"
+            placeholder="选填，如 S01"
+        /></label>
         <label
           >委托限价<input v-model.trim="draft.price" inputmode="decimal" required placeholder="输入价格"
         /></label>
@@ -218,8 +229,8 @@ async function run() {
         >
         <div>
           {{ q.purpose === 'hedge' ? '套保' : '投机' }} ·
-          {{ q.mode === 'manual' ? '手动' : q.mode === 'strategy' ? '策略' : '程序化' }} · 成交
-          {{ q.filled }} 手
+          {{ q.mode === 'manual' ? '手动' : q.mode === 'strategy' ? '策略' : '程序化' }}
+          {{ q.strategy }} · 成交 {{ q.filled }} 手
           {{
             q.cancel ? '并撤余' : q.filled < q.lots ? '· 剩余挂单 ' + (q.lots - q.filled) + ' 手' : ''
           }}
