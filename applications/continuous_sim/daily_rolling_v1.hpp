@@ -1,6 +1,7 @@
 #pragma once
 #include "daily_controller_v1.hpp"
 #include <mutex>
+#include <time.h>
 
 namespace {
 namespace daily_app {
@@ -52,6 +53,62 @@ struct Feed {
     U b{},c{},d{};
     bool active{};
   };
+  // One fixed cell per segment. The close worker only writes the cut and
+  // receipt fields of the second segment. Read them only after its future joins.
+  struct Timing {
+    U entered{},published{},confirmed{},pending{},prepared{},cleanup{};
+    U directory{},dispatch{},seal{},release{},notice{},collect{},release_cpu{},cpu_valid{};
+    U in_flight{},queued{};
+    struct Cut {
+      U elapsed{},copies{},replay{},project{},retain{};
+      U owner_check{},proof_encode{},proof_publish{},file_bind{},proof_check{},owner_recheck{},file_register{};
+      // Open includes stamping and path setup. Directory includes return
+      // from write(). These are wall intervals, including scheduling delay.
+      U proof_open{},proof_write{},proof_sync{},proof_close{},proof_directory{};
+      U stage{},stage_launch{},stage_join{};
+      void print(const char* side) const {
+        std::cerr<<' '<<side<<"_stage_launch_ns="<<stage_launch
+                 <<' '<<side<<"_stage_join_ns="<<stage_join
+                 <<' '<<side<<"_stage_ns="<<stage<<' '<<side<<"_cut_ns="<<elapsed<<' '<<side<<"_copies_ns="<<copies
+                 <<' '<<side<<"_replay_ns="<<replay<<' '<<side<<"_project_ns="<<project
+                 <<' '<<side<<"_retain_ns="<<retain
+                 <<' '<<side<<"_owner_check_ns="<<owner_check
+                 <<' '<<side<<"_proof_encode_ns="<<proof_encode
+                 <<' '<<side<<"_proof_publish_ns="<<proof_publish
+                 <<' '<<side<<"_proof_open_ns="<<proof_open
+                 <<' '<<side<<"_proof_write_ns="<<proof_write
+                 <<' '<<side<<"_proof_sync_ns="<<proof_sync
+                 <<' '<<side<<"_proof_close_ns="<<proof_close
+                 <<' '<<side<<"_proof_directory_ns="<<proof_directory
+                 <<' '<<side<<"_file_bind_ns="<<file_bind
+                 <<' '<<side<<"_proof_check_ns="<<proof_check
+                 <<' '<<side<<"_owner_recheck_ns="<<owner_recheck
+                 <<' '<<side<<"_file_register_ns="<<file_register;
+      }
+    } cut[2];
+    struct Receipt {
+      U elapsed{},intent{},write{},lookup{},verify{},blocks{};
+      U submit_calls{},lookup_calls{};
+      U pending{},encode{},open{},payload{},sync{},close{},link{};
+      void print(const char* side) const {
+        std::cerr<<' '<<side<<"_receipt_ns="<<elapsed
+                 <<' '<<side<<"_intent_ns="<<intent<<' '<<side<<"_write_ns="<<write
+                 <<' '<<side<<"_lookup_ns="<<lookup<<' '<<side<<"_verify_ns="<<verify
+                 <<' '<<side<<"_pending_ns="<<pending
+                 <<' '<<side<<"_pending_encode_ns="<<encode
+                 <<' '<<side<<"_pending_open_ns="<<open
+                 <<' '<<side<<"_pending_write_ns="<<payload
+                 <<' '<<side<<"_pending_sync_ns="<<sync
+                 <<' '<<side<<"_pending_close_ns="<<close
+                 <<' '<<side<<"_pending_link_ns="<<link
+                 <<' '<<side<<"_blocks="<<blocks
+                 <<' '<<side<<"_submit_calls="<<submit_calls
+                 <<' '<<side<<"_lookup_calls="<<lookup_calls;
+      }
+    } receipt[2];
+    S::Retirement::PrimaryJoin primary[2];
+  };
+  std::vector<Timing> timing;
   std::vector<Sample> rows;
   std::vector<U> pauses,preparation,boundaries;
   alignas(64) std::atomic<U> published{};
@@ -60,6 +117,7 @@ struct Feed {
   Feed(const Controller& d,const Calendar& calendar,U terms) {
     const auto& s=d.s;
     auto c=d.c;
+    timing.resize(terms);
     rows.reserve(s.count()*terms);
     pauses.reserve(terms-1);
     preparation.reserve(terms-1);
@@ -76,15 +134,14 @@ struct Feed {
       t+=10;
     }
   }
-  void start(U interval,bool dedicated) {
-    thread.start([this,interval,dedicated](const auto& stop) {
+  void start(U interval,bool dedicated,bool sibling) {
+    thread.start([this,interval,dedicated,sibling](const auto& stop) {
       const auto start=Clock::now();
       start_ns=U(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count());
       step_ns=interval*1000;
       for (U i=0;i<rows.size() && !stop.load() && !interrupted.load();++i) {
         const auto due=start+std::chrono::microseconds(i*interval);
-        if (interval>=150 && (!dedicated || interval>250)) std::this_thread::sleep_until(due-100us);
-        while (Clock::now()<due) relax_cpu();
+        wait_for_tick(due,interval,dedicated,sibling);
         rows[i].a=elapsed_ns();
         published.store(i+1,std::memory_order_release);
       }
@@ -94,6 +151,7 @@ struct Feed {
     const auto active=elapsed_ns();
     const auto& s=d.s;
     const auto offset=(d.term-1)*s.count();
+    if (offset) timing[d.term-1].entered=active;
     auto& tickets=d.w.tickets;
     U now=0,reported=0;
     auto fill=[&] {
@@ -133,8 +191,14 @@ struct Feed {
       try {
         runtime::HotPathIoScopeV1 hot;
         row.b=elapsed_ns();
-        require(owner.quote(k,row.quote,t+3,t+3,ticket.handle)==B::Reserved,"rolling quote");
-        require(owner.submit(ticket.handle,t+4,ticket.command)==B::Submitted,"rolling submit");
+        // Sample the supervisor only after a refusal. A concurrent block
+        // describes the observed state, not necessarily the cause.
+        if (owner.quote(k,row.quote,t+3,t+3,ticket.handle)!=B::Reserved)
+          throw std::runtime_error(guard.supervisor.blocked() ?
+              "daily supervisor blocked at rolling quote" : "rolling quote");
+        if (owner.submit(ticket.handle,t+4,ticket.command)!=B::Submitted)
+          throw std::runtime_error(guard.supervisor.blocked() ?
+              "daily supervisor blocked at rolling submit" : "rolling submit");
         row.c=elapsed_ns();
         d.dispatch(k,ticket.command,t);
         row.d=elapsed_ns();
@@ -158,6 +222,40 @@ struct Feed {
     // Entry to trade follows the new segment's admission and supervisor
     // checks. Reuse its timestamp, without waiting for the next scheduled A.
     if (offset) boundaries.push_back(active);
+  }
+  // Called outside run(), including after fencing on a missed boundary.
+  // Never inspect a sample the consumer has not acquired from the producer.
+  void trace(U count) const {
+    for (U i=0;i<timing.size() && i<completed/count;++i) {
+      const auto& t=timing[i];
+      if (!t.published) break;
+      const auto& first_row=rows[i*count];
+      U slow=0;
+      for (U n=i*count;n<(i+1)*count;++n) slow+=CorePhase::over(rows[n].b,rows[n].c);
+      std::cerr<<"rolling_timing term="<<i+1<<" published="<<t.published
+               <<" confirmed="<<t.confirmed<<" gap="<<t.published-t.confirmed
+               <<" in_flight="<<t.in_flight<<" queued="<<t.queued
+               <<" pending="<<t.pending<<" due_ns="<<i*count*step_ns
+               <<" entered_ns="<<(t.entered>start_ns ? t.entered-start_ns : 0)
+               <<" first_a_ns="<<first_row.a-start_ns<<" first_b_ns="<<first_row.b-start_ns
+               <<" last_d_ns="<<rows[(i+1)*count-1].d-start_ns<<" slow_bc="<<slow;
+      t.cut[0].print("first");
+      t.cut[1].print("second");
+      t.receipt[0].print("first");
+      t.receipt[1].print("second");
+      for (U side=0;side<2;++side) {
+        const auto& p=t.primary[side];
+        const char* prefix=side ? " second_primary_" : " first_primary_";
+        std::cerr<<prefix<<"published="<<p.published<<prefix<<"confirmed="<<p.confirmed
+                 <<prefix<<"in_flight="<<p.in_flight<<prefix<<"queued="<<p.queued
+                 <<prefix<<"verified="<<p.verified<<prefix<<"join_ns="<<p.join_ns
+                 <<prefix<<"early_seal="<<p.early_seal<<prefix<<"recheck_ns="<<p.recheck_ns;
+      }
+      std::cerr<<" cleanup_dispatch_ns="<<t.dispatch<<" cleanup_seal_ns="<<t.seal
+               <<" cleanup_release_ns="<<t.release<<" cleanup_notice_ns="<<t.notice
+               <<" cleanup_collect_ns="<<t.collect<<" cleanup_release_cpu_ns="<<t.release_cpu
+               <<" cleanup_cpu_valid="<<t.cpu_valid<<" cleanup_ns="<<t.cleanup<<" directory_ns="<<t.directory<<" prepared_ns="<<t.prepared<<'\n';
+    }
   }
   // All routes are complete round robins, including the active tail.
   // Reuse one route's scratch across stages, after the producer has stopped.
@@ -206,6 +304,7 @@ struct Feed {
     std::cout<<"application_core_over_10us_by_phase_50us=";
     for (U i=0;i<total.size();++i) std::cout<<(i?",":"")<<over[i]<<"/"<<total[i];
     std::cout<<'\n';
+    CoreCadence::report_bc(rows,values,std::cerr);
   }
   void report(const Scenario& s) {
     const auto p99=[](auto& values) {
@@ -324,7 +423,11 @@ struct Expected {
 // entry is visible to the supervisor after the release store, even while
 // the next segment is being recorded. The owner never scans this list.
 class Retained {
-  struct Entry { Path path; Metadata expected; };
+  struct Entry {
+    Path path;
+    Metadata expected;
+    bool intact() const { return sealed_metadata(path)==expected; }
+  };
   std::vector<Entry> entries;
   std::atomic<U> published{};
   std::mutex append_mutex; // cold publishers only, never the owner or supervisor
@@ -338,6 +441,36 @@ public:
     for (const auto& path:files) entries.at(n++)={path,sealed_metadata(path).value()};
     published.store(n,std::memory_order_release);
   }
+  // Capture before pinning. The two cold workers can finish out of order,
+  // so assign the stable range only when the entire cut is ready to publish.
+  using Cut=std::array<Entry,4>;
+  static Cut bind(std::array<Path,4> files) {
+    Cut cut;
+    for (U i=0;i<cut.size();++i) {
+      cut[i].path=std::move(files[i]);
+      cut[i].expected=sealed_metadata(cut[i].path).value();
+    }
+    return cut;
+  }
+  U register_cut(Cut&& cut) {
+    std::lock_guard lock(append_mutex);
+    const U start=published.load();
+    for (U i=0;i<cut.size();++i) {
+      require(cut[i].intact(),"rolling proof changed before registration");
+      entries.at(start+i)=std::move(cut[i]);
+    }
+    published.store(start+cut.size(),std::memory_order_release);
+    return start;
+  }
+  // The delivery worker checks the same immutable identities, without
+  // borrowing the supervisor's cursor or locking out its periodic audit.
+  bool audit_cut(U start) const {
+    const U n=published.load(std::memory_order_acquire);
+    constexpr U count=std::tuple_size_v<Cut>;
+    if (start>n || count>n-start) return false;
+    for (U i=0;i<count;++i) if (!entries[start+i].intact()) return false;
+    return !lost.load();
+  }
   // At most 64 lstat calls per tick. No payload read on a live session.
   // Loss is sticky, including across the handoff to the restart guard.
   bool audit(bool full=false) {
@@ -347,10 +480,16 @@ public:
     for (U left=full?n:std::min<U>(n,64);left;--left) {
       const auto& e=entries[cursor];
       cursor=(cursor+1)%n;
-      if (sealed_metadata(e.path)!=e.expected) { lost=true;return false; }
+      if (!e.intact()) { lost=true;return false; }
     }
     return true;
   }
+};
+
+enum class Mode {
+  Continuous,Fixture,HoldNext,HoldClose,HoldFirstReceipt,HoldSecondReceipt,HoldCleanup,
+  HoldRelease,ReplaceDirectory,LostPrimary,LostAfterPublish,ReplaceStage,ReplaceBoundProof,
+  ReplaceRegisteredProof,DenySecondStage,HoldFirstCut,HoldSecondCut,HoldSecondBusiness
 };
 
 // Retain file identities and receipts, never a retired source or its lease.
@@ -445,9 +584,19 @@ class History {
 public:
   Retained retained;
   U lookups{};
-  History(const Controller& d,const Calendar& plan)
+  const U second_stage_limit;
+  const U held_cut;
+  const Mode mode;
+  // Test only. Keep every byte but change the identity at one cut boundary.
+  void replace_proof(const Path& proof) const {
+    const auto original=control/"2.original";
+    std::filesystem::rename(proof,original);
+    std::filesystem::copy_file(original,proof);
+  }
+  History(const Controller& d,const Calendar& plan,U limit,U held_term,Mode test_mode)
       :root(d.root/"segments"),control(RecoveryV2::control(root)),scenario(d.s),
-       calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)) {
+       calendar(plan),initial(d.c),pool(d.resources.readers()),retained(2*(plan.dates.size()-1)),
+       second_stage_limit(limit),held_cut(held_term),mode(test_mode) {
     require(std::filesystem::create_directory(root),"rolling history directory");
     RecoveryV2::begin(root,scenario);
     retained.append({control/"start"});
@@ -458,75 +607,181 @@ public:
     U term;
     ReconciledSegment item;
     Pin pin;
-    std::unique_ptr<Retained> files;
-    U elapsed;
+    U file_offset;
+    Feed::Timing::Cut timing;
+    std::unique_ptr<OfflineReceiptImageV1> image{};
   };
   using First=std::future<Prepared>;
   std::atomic<bool> failed{};
   // Sample only after missing a boundary. Never read the closing worker's
   // unfinished timing counters or use this observation to grant a slot.
-  std::atomic<const char*> close_stage{"idle"};
+  std::atomic<const char*> close_stage{"idle"},receipt_phase{"idle"};
+  std::atomic<bool> held{},release{},hold_business{};
+
+  // Small offline fixture only. The real sync still runs after fencing.
+  static int sync_second(void* context,int fd) noexcept {
+    auto& h=*static_cast<History*>(context);
+    if (h.hold_business.exchange(false)) {
+      h.held=true;
+      h.release.wait(false);
+    }
+    return ::fsync(fd);
+  }
+
+  // Time the actual consumer calls on the close worker. Intent includes
+  // the cutoff checks and durable marker. Lookup includes resolution.
+  struct Receiver final:D::Consumer {
+    History& history;
+    Feed::Timing::Receipt& detail;
+    Sink sink;
+    OfflineReceiptImageV1* image{};
+    bool hold;
+    U write_start{},lookup_start{},stamp{};
+    Sink::Pending times{};
+    bool linked{};
+    Receiver(History& h,Feed::Timing::Receipt& timing,const Path& dir,bool inject)
+        :history(h),detail(timing),sink(dir,h.scenario.budget()/8+6*sizeof(U)),hold(inject) {}
+    D::Attempt submit(const D::Receipt& r,const D::Receipt* prior) override {
+      ++detail.submit_calls;
+      write_start=elapsed_ns();
+      history.receipt_phase="write";
+      const auto result=sink.publish(r,prior,&times,image);
+      linked=result==D::Attempt::Submitted;
+      return result;
+    }
+    std::optional<D::Receipt> lookup(const D::Key& key) override {
+      // Count entry even when an unresolved lookup prevents confirmation.
+      ++detail.lookup_calls;
+      lookup_start=elapsed_ns();
+      // Keep a completed publication visible even if lookup never resolves.
+      if (linked && detail.lookup_calls==1) {
+        detail.pending=lookup_start-write_start;
+        detail.encode=times.encoded-write_start;
+        detail.open=times.opened-times.encoded;
+        detail.payload=times.written-times.opened;
+        detail.sync=times.synced-times.written;
+        detail.close=times.closed-times.synced;
+        detail.link=lookup_start-times.closed;
+      }
+      if (hold) {
+        // Test only. Leave the published receipt ambiguous until the
+        // live window is fenced. Never grant a retry on teardown.
+        history.receipt_phase="lookup_held";
+        history.held=true;
+        history.release.wait(false);
+        return {};
+      }
+      history.receipt_phase="lookup";
+      auto receipt=sink.lookup(key);
+      stamp=sink.stamp;
+      return receipt;
+    }
+  };
   U first_max{},second_max{},first_wait_max{},delivery_max{},ledger_max{},close_max{};
   U overlapped{};
 
-  Prepared prepare(S::Source source,Window w) {
+  Prepared prepare(S::Source source,Window w,const ReservedSegmentDirectory* reserved=nullptr) {
+    require(bool(reserved)==(w.term%2==0),"segment directory ownership");
     const auto start=elapsed_ns();
     const auto key=std::to_string(w.term);
     const auto dir=root/key;
+    CutTimes times;
+    std::unique_ptr<OfflineReceiptImageV1> image;
+    if (w.term%2==0) image=std::make_unique<OfflineReceiptImageV1>();
     auto item=reconcile_segment(std::move(source),std::move(w.config),std::move(w.venues),
-                                at(w.term),dir,true);
+                                at(w.term),dir,true,&times,{image.get(),second_stage_limit,reserved});
     const auto& cut=*item.receipt->projection()->cut;
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
     // supervisor observes the same paths as soon as the cut is prepared.
-    auto files=std::make_unique<Retained>(1);
-    files->append({dir/"origin",dir/"local",proof,owner});
-    Pin pin{cut.local,cut.origin,runtime::verified_file_cut_v1(proof).value(),
-            runtime::verified_file_cut_v1(owner).value(),0};
-    retained.append({dir/"origin",dir/"local",proof,owner});
-    return {w.term,std::move(item),pin,std::move(files),elapsed_ns()-start};
+    auto files=Retained::bind({dir/"origin",dir/"local",proof,owner});
+    const auto bound=elapsed_ns();
+    const auto proof_file=runtime::verified_file_cut_v1(proof).value();
+    const auto checked=elapsed_ns();
+    Pin pin{cut.local,cut.origin,proof_file,runtime::verified_file_cut_v1(owner).value(),0};
+    const auto pinned=elapsed_ns();
+    if (mode==Mode::ReplaceBoundProof && w.term==2) replace_proof(proof);
+    const auto file_offset=retained.register_cut(std::move(files));
+    const auto end=elapsed_ns();
+    // Small fixtures only. Keep the verified cut private until the live
+    // owner is fenced. Neither the owner nor the other cut waits here.
+    if (w.term==held_cut) {
+      held=true;
+      release.wait(false);
+    }
+    const auto& pub=times.retain.publication;
+    return {w.term,std::move(item),pin,file_offset,
+            {end-start,times.copies-start,times.replay-times.copies,
+             times.project-times.replay,end-times.project,
+             times.retain.checked-times.project-times.launch,times.retain.encoded-times.retain.checked,
+             times.retain.published-times.retain.encoded,bound-times.retain.published-times.join,
+             checked-bound,pinned-checked,end-pinned,
+             pub.opened-times.retain.encoded,pub.written-pub.opened,pub.synced-pub.written,
+             pub.closed-pub.synced,times.retain.published-pub.closed,
+             times.stage,times.launch,times.join},std::move(image)};
   }
 
   // The first counter window is already revoked. Seal it and reconcile
   // its evidence while the second segment trades. No submission here.
-  First stage(S& owner,Window w,const Placement& placement) {
+  First stage(S& owner,Window w,const Placement& placement,bool replace_stage) {
     auto source=owner.source(w.config.group.generation).value();
-    return std::async(std::launch::async,[this,&placement,w=std::move(w),
+    return std::async(std::launch::async,[this,&placement,replace_stage,w=std::move(w),
                                          source=std::move(source)]() mutable {
       try {
         placement.leave();
-        return prepare(std::move(source),std::move(w));
+        auto prepared=prepare(std::move(source),std::move(w));
+        const auto start=elapsed_ns();
+        prepared.image=std::make_unique<OfflineReceiptImageV1>();
+        require(prepared.image->stage(*prepared.item.receipt,root/std::to_string(prepared.term),
+                                      scenario.budget()/8),"rolling receipt stage");
+        prepared.timing.stage=elapsed_ns()-start;
+        if (replace_stage) {
+          // Test only. Preserve every byte but replace the original inode.
+          const auto dir=root/std::to_string(prepared.term);
+          std::filesystem::copy_file(dir/".stage",dir/".copy");
+          std::filesystem::rename(dir/".copy",dir/".stage");
+        }
+        return prepared;
       } catch (...) { failed=true;throw; }
     });
   }
 
   // The controller has advanced the economic date and captured both cuts.
   // An ambiguous delivery gets a single lookup and no resubmission.
-  Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement) {
+  Controller::Closing close(S& owner,U day,First first,Window last,const Placement& placement,
+                            Feed::Timing& timing,std::optional<U> held_index,
+                            std::unique_ptr<ReservedSegmentDirectory> reserved) {
     auto ticket=owner.capture_retirement(last.config.group.generation);
-    require(ticket && first.valid(),"rolling retirement cut");
+    require(ticket && first.valid() && reserved,"rolling retirement cut");
     auto source=owner.source(last.config.group.generation).value();
     close_stage="queued";
-    return std::async(std::launch::async,[this,&placement,day,first=std::move(first),
+    return std::async(std::launch::async,[this,&placement,&timing,day,held_index,first=std::move(first),reserved=std::move(reserved),
         last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
       placement.leave();
       const auto start=elapsed_ns();
+      // Drop the pin on this worker, even if the future keeps its closure.
+      auto directory=std::move(reserved);
       if (ready(first)) ++overlapped;
       // The second cut does not depend on completion of the first. Only
       // the ordered delivery below requires both fully reconciled snapshots.
       close_stage="second_cut";
       const auto ending=calendar.closing(last.config,scenario,day);
-      auto second=prepare(std::move(source),std::move(last));
+      auto second=prepare(std::move(source),std::move(last),directory.get());
       close_stage="first_wait";
       const auto wait_start=elapsed_ns();
       std::array batch{first.get(),std::move(second)};
       close_stage="audit";
       first_wait_max=std::max(first_wait_max,elapsed_ns()-wait_start);
-      first_max=std::max(first_max,batch[0].elapsed);
-      second_max=std::max(second_max,batch[1].elapsed);
+      timing.cut[0]=batch[0].timing;
+      timing.cut[1]=batch[1].timing;
+      first_max=std::max(first_max,timing.cut[0].elapsed);
+      second_max=std::max(second_max,timing.cut[1].elapsed);
       const auto submit=elapsed_ns();
+      require(directory->matches(root/std::to_string(batch[1].term)),
+              "changed second directory");
+      if (mode==Mode::ReplaceRegisteredProof && batch[1].term==2) replace_proof(control/"2.proof");
       require(batch[0].term==pins.size()+1 && batch[1].term==batch[0].term+1 &&
-              batch[0].files->audit(true) && batch[1].files->audit(true),
+              retained.audit_cut(batch[0].file_offset) && retained.audit_cut(batch[1].file_offset),
               "rolling settlement cutoff changed");
       std::array<std::unique_ptr<D>,2> receipts;
       const std::atomic<bool> single_lookup{true};
@@ -534,8 +789,25 @@ public:
         close_stage=j ? "second_receipt" : "first_receipt";
         auto& prepared=batch[j];
         const auto dir=root/std::to_string(prepared.term);
-        auto result=confirm_segment(std::move(prepared.item),scenario,dir,single_lookup);
-        require(Storage::verify_receipt(dir,result.stamp),"rolling settlement receipt");
+        receipt_phase="intent";
+        const auto receipt_start=elapsed_ns();
+        auto& detail=timing.receipt[j];
+        Receiver receiver(*this,detail,dir,held_index==j);
+        require(bool(prepared.image),"rolling stage ownership");
+        receiver.image=prepared.image.get();
+        auto result=confirm_segment(std::move(prepared.item),receiver,dir,single_lookup);
+        const auto verify=elapsed_ns();
+        receipt_phase="verify";
+        require(Storage::verify_receipt(dir,result.stamp,&detail.blocks),"rolling settlement receipt");
+        const auto end=elapsed_ns();
+        // An ambiguous intent can go straight to lookup without submit.
+        const auto write=receiver.write_start ? receiver.write_start : receiver.lookup_start;
+        detail.elapsed=end-receipt_start;
+        detail.intent=write-receipt_start;
+        detail.write=receiver.lookup_start-write;
+        detail.lookup=verify-receiver.lookup_start;
+        detail.verify=end-verify;
+        receipt_phase="retain";
         prepared.pin.stamp=result.stamp;
         pins.push_back(prepared.pin);
         const auto& id=result.receipt->key();
@@ -547,6 +819,7 @@ public:
         }
         retained.append({dir/"committed",dir/"pending",dir/marker});
         receipts[j]=std::move(result.receipt);
+        receipt_phase="idle";
       }
       close_stage="ledger";
       const auto ledger=elapsed_ns();
@@ -625,23 +898,52 @@ struct Successor {
   Window window;
   std::vector<S::Tariff> rates;
   std::unique_ptr<S::Prepared> prepared;
-  U barrier,elapsed;
+  U barrier,elapsed,prepared_at;
+  std::unique_ptr<ReservedSegmentDirectory> reserved{};
+  U directory_ns{};
 };
-enum class Mode { Continuous,Fixture,HoldNext,HoldClose,LostPrimary,LostAfterPublish };
+// Cold release only. CPU is a separate observation, never a credit or timeout.
+std::optional<U> release_cpu_ns() {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+  timespec t{};
+  if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)==0)
+    return U(t.tv_sec)*1000000000ULL+U(t.tv_nsec);
+#endif
+  return {};
+}
+
 std::future<Successor> prepare_next(const Controller& d,const Calendar& calendar,
-                                    const Placement& placement,Mode mode) {
+                                    const Placement& placement,Mode mode,History& history) {
   // An unstarted job gives the fault test a deterministic missed barrier.
   const auto policy=mode==Mode::HoldNext ? std::launch::deferred : std::launch::async;
-  return std::async(policy,[&calendar,&placement,root=d.root,s=d.s,prior=d.c,
+  return std::async(policy,[&calendar,&placement,&history,mode,root=d.root,s=d.s,prior=d.c,
       term=d.term+1,barrier=d.clock_at(d.s.count())] {
     placement.leave();
     const auto before=elapsed_ns(),day=calendar.venue(term);
     auto c=S::successor(prior,day).value();
+    runtime::JournalCommitIoV1 io;
+    if (mode==Mode::HoldSecondBusiness && term==2)
+      io={&history,nullptr,History::sync_second};
     auto prepared=S::prepare(c,{c.group,day,term,barrier},
-                             root/("generation-"+std::to_string(c.group.generation)));
+                             root/("generation-"+std::to_string(c.group.generation)),io);
     require(bool(prepared),"rolling successor");
-    return Successor{Window(std::move(c),term,s),calendar.rates(s,(term-1)/2),
-                     std::move(prepared),barrier,elapsed_ns()-before};
+    Successor result{Window(std::move(c),term,s),calendar.rates(s,(term-1)/2),
+                     std::move(prepared),barrier,0,0};
+    // term is the successor. Only reserve for the current even window,
+    // never for the unadmitted successor. Never create a receipt here.
+    if (term%2) {
+      const auto start=elapsed_ns();
+      const auto dir=root/"segments"/std::to_string(term-1);
+      result.reserved=std::make_unique<ReservedSegmentDirectory>(dir);
+      result.directory_ns=elapsed_ns()-start;
+      if (mode==Mode::ReplaceDirectory && term==3) {
+        std::filesystem::rename(dir,root/"detached-directory");
+        require(std::filesystem::create_directory(dir),"replace directory fixture");
+      }
+    }
+    result.prepared_at=elapsed_ns();
+    result.elapsed=result.prepared_at-before;
+    return result;
   });
 }
 
@@ -651,7 +953,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   // pair. With two SMT cores this shares the owner core with the feed,
   // never with archive, verification or destructor work.
   Placement placement(s.interval_us && feed.rows.size()>=200000,2);
-  History history(d,calendar);
+  const U held_term=mode==Mode::HoldFirstCut ? 1 : mode==Mode::HoldSecondCut ? 2 : 0;
+  History history(d,calendar,mode==Mode::DenySecondStage ? 0 : s.budget()/8,held_term,mode);
   Expected expected(s.accounts);
   std::vector<Expected::Day> reports(days);
   d.limits.max_open_layers=2*s.accounts*s.contracts;
@@ -666,19 +969,35 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
   // Keep the ticket outside the launch closure. If thread creation fails,
   // FenceOnError below must revoke the live window before destruction joins.
   std::unique_ptr<S::Retirement> retired;
+  // Compare the three serial stages from the SAME pair. The final
+  // retirement has no next window and is excluded only from this diagnostic.
+  struct Turn { U term{},total{},close{},cleanup{},prepare{}; } longest;
+  U turn_start{},turnovers{};
+  std::atomic<const char*> cleanup_stage{"idle"};
   std::future<void> cleanup;
   U cleanup_started{},cleanup_max{},cleaned{},preparing_since{};
   std::future<Successor> next;
+  // Unwind in this order: revoke admission, unblock a held fixture,
+  // then join closing. A setup exception must not strand the worker.
+  struct ReleaseFixture {
+    std::atomic<bool>& flag;
+    ~ReleaseFixture() { flag=true; flag.notify_all(); }
+  } release_fixture{history.release};
   Controller::FenceOnError revoke_before_join{d};
+  U configured_rows{};
+  std::optional<U> held_index;
+  if (mode==Mode::HoldFirstReceipt) held_index=0;
+  if (mode==Mode::HoldSecondReceipt) held_index=1;
   guard->check(true);
   d.w.open();
   placement.producer();
-  feed.start(s.interval_us,placement.dedicated_feed());
+  feed.start(s.interval_us,placement.dedicated_feed(),placement.sibling_feed());
   placement.enter();
   for (U term=1;term<=2*days+1;++term) {
     const bool tail=term==2*days+1,retiring=closing.valid();
     // Let the first two fixture segments finish, then withhold publication
     // of the closed pair until the three-slot boundary is reached.
+    const bool hold_cleanup=mode==Mode::HoldCleanup && retiring && !tail;
     const bool hold=mode==Mode::HoldClose && retiring && !tail;
     guard->check(true);
     const auto m=owner->monitor(0,1).value();
@@ -702,40 +1021,136 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         guard->check(true); // Last live sample before both primaries leave supervision.
         require(owner->publish_retirement(*retired),"rolling publication");
         cleanup_started=elapsed_ns();
-        cleanup=std::async(std::launch::async,[&placement,&retired,&d,mode,term] {
+        cleanup_stage="queued";
+        cleanup=std::async(hold_cleanup ? std::launch::deferred : std::launch::async,[&placement,&retired,&cleanup_stage,&d,mode,term,
+            &timing=feed.timing[term-2],cleanup_started,&history] {
           placement.leave();
           if (mode==Mode::LostAfterPublish && term==5)
             std::filesystem::rename(d.root/"generation-9",d.root/"detached");
-          require(retired->finish_daily_primaries(),"rolling primary seal");
+          const auto sealing=elapsed_ns();
+          timing.dispatch=sealing-cleanup_started;
+          cleanup_stage="primary_seal";
+          const bool sealed=retired->finish_daily_primaries_with_stats(timing.primary);
+          const auto releasing=elapsed_ns();
+          timing.seal=releasing-sealing;
+          require(sealed,"rolling primary seal");
+          const auto cpu=release_cpu_ns();
+          cleanup_stage="release";
+          if (mode==Mode::HoldRelease && term==3) history.release.wait(false);
           retired.reset();
+          const auto end_cpu=release_cpu_ns();
+          if (cpu && end_cpu && *end_cpu>=*cpu) {
+            timing.cpu_valid=1;
+            timing.release_cpu=*end_cpu-*cpu;
+          }
+          timing.release=elapsed_ns()-releasing;
+          cleanup_stage="done";
         });
       }
       if (cleanup.valid()) {
         if (!ready(cleanup)) return;
+        const auto noticed=elapsed_ns();
         cleanup.get();
         owner->poll_drains();
         const auto state=owner->monitor(0,1).value();
         require(state.free_segments==2 && state.state.live_segments==1 && !state.draining,
                 "rolling slot leak");
-        cleanup_max=std::max(cleanup_max,elapsed_ns()-cleanup_started);
+        // Read worker fields only after get(). Notice includes future
+        // publication and polling, collect includes checking the credits.
+        auto& timing=feed.timing[term-2];
+        const auto collected=elapsed_ns();
+        timing.notice=noticed-cleanup_started-timing.dispatch-timing.seal-timing.release;
+        timing.collect=collected-noticed;
+        timing.cleanup=collected-cleanup_started;
+        cleanup_max=std::max(cleanup_max,timing.cleanup);
         ++cleaned;
       }
       if (!tail && !next.valid()) {
         preparing_since=elapsed_ns();
-        next=prepare_next(d,calendar,placement,mode);
+        next=prepare_next(d,calendar,placement,mode,history);
       }
     };
+    // Test-only setup: withhold the cleanup job, not the first receipt.
+    // No wait is introduced in continuous mode or at the tested barrier.
+    if (hold_cleanup) {
+      closing.wait();
+      service();
+      require(cleanup.valid() && !next.valid(),"cleanup fixture setup");
+    }
+    if (mode==Mode::HoldSecondBusiness && term==2) {
+      // A prebuilt writer can sync its pins long before the first quote.
+      // Arm only after every configuration row has been confirmed.
+      const auto deadline=Clock::now()+5s;
+      for (;;) {
+        const auto w=owner->window(d.c.group.generation).value();
+        require(!w.failed && Clock::now()<deadline,"second primary setup");
+        if (w.published && w.primary_confirmed==w.published) {
+          configured_rows=w.published;
+          break;
+        }
+        std::this_thread::sleep_for(1ms);
+      }
+      history.hold_business=true;
+    }
+    if (mode==Mode::HoldRelease && term==3) {
+      // Fixture setup only. The actual third window runs without waiting.
+      const auto deadline=Clock::now()+5s;
+      while (std::string_view(cleanup_stage.load())!="release") {
+        require(Clock::now()<deadline,"retired release hold");
+        service();
+        std::this_thread::sleep_for(1ms);
+      }
+      require(cleanup.valid() && !next.valid(),"retired release setup");
+    }
+    if (mode==Mode::HoldSecondBusiness && term==3) {
+      const auto deadline=Clock::now()+5s;
+      while (!history.held.load() || std::string_view(cleanup_stage.load())!="primary_seal") {
+        require(Clock::now()<deadline,"second primary hold");
+        service();
+        std::this_thread::sleep_for(1ms);
+      }
+      require(cleanup.valid() && !next.valid(),"second primary cleanup");
+    }
+    const bool held_lookup=held_index && term==2*days-1;
+    const bool held_pair=held_term && term==3;
+    if (held_lookup || held_pair) {
+      const auto deadline=Clock::now()+5s;
+      // For the first-cut fixture the second worker may still be sealing.
+      // Wait for the requested state before starting the third segment.
+      while (!history.held.load() ||
+             (held_term==1 && std::string_view(history.close_stage.load())!="first_wait")) {
+        require(closing.valid() && !ready(closing) && Clock::now()<deadline,"rolling fixture setup");
+        std::this_thread::sleep_for(1ms);
+      }
+    }
     feed.trade(d,*owner,*guard,service);
     const auto before=elapsed_ns();
     const auto after=owner->monitor(0,1).value();
     require(!after.failed_writers && !after.state.denials && !after.state.active,
             "rolling order reconciliation");
+    if (mode==Mode::HoldSecondBusiness && term==2) {
+      // The join snapshot may be taken after fencing has resumed the writer.
+      // Check the unconfirmed business prefix while the owner still has it.
+      const auto w=owner->window(d.c.group.generation).value();
+      require(configured_rows && w.primary_confirmed==configured_rows && w.primary_gap>0,
+              "second primary advanced while held");
+    }
+    auto& measurement=feed.timing[term-1];
+    measurement.published=after.published;
+    measurement.confirmed=after.confirmed;
+    measurement.pending=after.pending_business;
+    measurement.in_flight=after.in_flight;
+    measurement.queued=after.queued;
     archive_backlog=std::max(archive_backlog,after.backlog);
     // trade() has drained outstanding reports and revoked this window.
     // Never queue the next segment behind settlement, writer cleanup or
     // preparation. Joining a cold worker during teardown grants no rights.
-    const bool fixture=mode==Mode::Fixture || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
-                       (mode==Mode::HoldClose && !retiring);
+    const bool fixture=mode==Mode::Fixture || mode==Mode::ReplaceDirectory || mode==Mode::LostPrimary || mode==Mode::LostAfterPublish ||
+                       mode==Mode::ReplaceStage || mode==Mode::ReplaceBoundProof ||
+                       mode==Mode::ReplaceRegisteredProof || mode==Mode::DenySecondStage ||
+                       (held_index && !held_lookup) || (held_term && !held_pair) ||
+                       ((mode==Mode::HoldClose || mode==Mode::HoldCleanup ||
+                         mode==Mode::HoldSecondBusiness || mode==Mode::HoldRelease) && !retiring);
     if (!tail && !fixture) {
       // The final reports may have crossed the completion of a cold task.
       // Consume its result once without waiting or changing any timestamp.
@@ -747,16 +1162,20 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
         std::cerr<<"rolling_boundary term="<<term<<" closing="<<closing.valid()
                  <<" cleanup="<<cleanup.valid()<<" prepared="<<next.valid()
                  <<" cleanup_age_ns="<<(cleanup.valid() ? elapsed_ns()-cleanup_started : 0)
+                 <<" cleanup_stage="<<(cleanup.valid() ? cleanup_stage.load() : "idle")
+                 <<" turn_age_ns="<<(retiring ? elapsed_ns()-turn_start : 0)
                  <<" cleanup_max_ns="<<cleanup_max
                  <<" preparation_age_ns="<<(next.valid() ? elapsed_ns()-preparing_since : 0)
                  <<" pending_rows="<<after.pending_business<<" archive_backlog="<<after.backlog
                  <<" queue_peak="<<feed.backlog<<" prior_close_max_ns="<<(closing.valid() ? 0 : history.close_max)
                  <<" standby="<<guard->supervisor.switches()
-                 <<" close_stage="<<stage<<" stalled_samples="<<stall.samples
+                 <<" close_stage="<<stage<<" receipt_phase="<<history.receipt_phase.load()
+                 <<" stalled_samples="<<stall.samples
                  <<" stalled_events="<<stall.events<<" stalled_ns="<<stall.duration_ns<<std::endl;
         for (const auto& w:windows)
           std::cerr<<"rolling_writer segment="<<w.segment<<" published="<<w.published
                    <<" confirmed="<<w.primary_confirmed<<" gap="<<w.primary_gap
+                   <<" in_flight="<<w.in_flight<<" queued="<<w.queued
                    <<" failed="<<w.failed<<" verified="<<w.verified_copy
                    <<" standby_attempt="<<w.backup_attempt
                    <<" standby_confirmed="<<w.backup_confirmed<<" standby_failed="<<w.backup_failed<<'\n';
@@ -797,14 +1216,25 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     }
     if (tail) break;
     auto successor=next.get();
+    measurement.prepared=successor.elapsed;
+    measurement.directory=successor.directory_ns;
+    if (retiring) {
+      ++turnovers;
+      const auto total=successor.prepared_at-turn_start;
+      if (total>longest.total)
+        longest={term,total,cleanup_started-turn_start,preparing_since-cleanup_started,
+                 successor.prepared_at-preparing_since};
+    }
     feed.preparation.push_back(successor.elapsed);
     require(owner->arm(*successor.prepared,successor.rates) &&
             owner->advance(successor.barrier),"rolling transition");
     // Original lost-primary fixture exercises the deferred seal path.
     // LostAfterPublish removes the file at reclamation with overlap enabled.
     seal_candidate=mode==Mode::LostPrimary && term==3 ? 0 : d.c.group.generation;
-    if (term%2) first=history.stage(*owner,std::move(d.w),placement);
-    else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement);
+    if (term%2) first=history.stage(*owner,std::move(d.w),placement,mode==Mode::ReplaceStage && term==1);
+    else closing=history.close(*owner,term/2-1,std::move(first),std::move(d.w),placement,measurement,
+                               term==2*days-2 ? held_index : std::nullopt,
+                               std::move(successor.reserved));
     d.w=std::move(successor.window);
     d.c=d.w.config;
     d.rates=std::move(successor.rates);
@@ -813,6 +1243,7 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
     d.count=0;
     d.sources.assign(s.routes(),1);
     d.w.open();
+    if (term%2==0) turn_start=before;
     feed.pauses.push_back(elapsed_ns()-before);
   }
   placement.leave();
@@ -858,6 +1289,9 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
            <<" first_wait_max_ns="<<history.first_wait_max<<" second_cut_max_ns="<<history.second_max
            <<" delivery_max_ns="<<history.delivery_max<<" ledger_max_ns="<<history.ledger_max
            <<" close_max_ns="<<history.close_max
+           <<" turnovers="<<turnovers<<" turn_term="<<longest.term<<" turn_max_ns="<<longest.total
+           <<" turn_close_ns="<<longest.close<<" turn_cleanup_ns="<<longest.cleanup
+           <<" turn_prepare_ns="<<longest.prepare
            <<" cleanups="<<cleaned<<" cleanup_max_ns="<<cleanup_max
            <<" recovery_ns="<<recovery<<" peak_rss_bytes="<<rss<<" files_bytes="<<bytes
            <<" early_seals="<<early_seals<<" standby_switches="<<switches<<" archive_backlog_peak="<<archive_backlog<<" recovered=1 frozen=0";
@@ -879,7 +1313,7 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   // vectors per cut, including growth of the serialized row buffers.
   const auto buffers=6*U(runtime::ArchiveBatchV1::Snapshot)*2048;
   const auto bytes=history+buffers+days*sizeof(rolling::Expected::Day)+orders*(sizeof(rolling::Feed::Sample)+3*sizeof(U))+
-                   terms*(2048+sizeof(U)+7*root.native().size());
+                   terms*(2048+sizeof(U)+sizeof(rolling::Feed::Timing)+7*root.native().size());
   require(bytes<s.memory() && orders*std::max<U>(s.interval_us,1)<INT64_MAX/1000 &&
           orders*(s.mixed+1)<=capital/400,"rolling workload budget");
   rolling::Calendar calendar(s,days);
@@ -889,7 +1323,9 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   Controller d(root,s,policy,s.memory());
   auto feed_budget=d.resources.readers().reserve(U(bytes));
   const auto storage=__uint128_t(terms)*((1ULL<<20)+(s.count()<<15));
-  require(feed_budget && storage+policy.min_disk<d.sample.disk_available,
+  // Two images per pair. No next first cut before retirement. Links share data.
+  const auto stage_bytes=2*(__uint128_t(s.budget())/8+6*sizeof(U));
+  require(feed_budget && storage+stage_bytes+policy.min_disk<d.sample.disk_available,
           "rolling history budget");
   // Reserve the other two reusable slots once. Historical cuts retain no
   // lease and never require one open file descriptor per past segment.
@@ -899,10 +1335,12 @@ int run_rolling(const Path& root,Scenario s,U days,DailyOptions policy,rolling::
   rolling::Feed feed(d,calendar,terms);
   try { rolling::run(d,calendar,feed,days,mode); }
   catch (...) {
+    feed.trace(s.count());
     std::cerr<<"rolling_stopped completed="<<feed.completed
              <<" refused="<<feed.refused<<"\n";
     throw;
   }
+  feed.trace(s.count());
   return 0;
 } catch (...) {
   std::cerr<<"rolling admission closed frozen=1\n";

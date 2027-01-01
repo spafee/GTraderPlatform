@@ -59,6 +59,7 @@ def verify_windows(text, bins, expected):
     if (totals(bins) != expected or totals(bins[:2]) != totals(windows[:19])
             or totals(bins[2:]) != windows[19]):
         raise ValueError("phase counts disagree with the full sample")
+    return windows
 
 
 def verify_cadence(lines, kind, over):
@@ -76,18 +77,92 @@ def verify_cadence(lines, kind, over):
         raise ValueError(f"{kind} cadence disagrees with the slow sample")
 
 
-def baseline(lines):
+def verify_edges(lines, kind, windows, crossing, required):
+    # Older runs lack the leading edge or the whole short-cadence row.
+    rows = list(read_rows(lines, "core_short_cadence"))
+    if not required and not any("slow_0_49us" in row or "slow_950_989us" in row for row in rows):
+        return
+    if len(rows) != 1:
+        raise ValueError(f"expected one {kind} short cadence, found {len(rows)}")
+    row = rows[0]
+    sizes = {"0_49us": 50, "950_989us": 40, "990_999us": 10}
+    lags = ("lag1", "lag2", "lag4")
+    prefixes = ("slow", "total") if kind == "bc" else ("slow",)
+    names = {f"{prefix}_{part}" for part in sizes for prefix in prefixes}
+    if row.pop("core_short_cadence") != kind or set(row) != {"n", *lags, *names}:
+        raise ValueError("unexpected short cadence fields")
+    for key, text in row.items():
+        values = text.split(",")
+        size = sizes[key.split("_", 1)[1]] if key in names else 1
+        if len(values) != size or any(not (v.isascii() and v.isdecimal()) for v in values):
+            raise ValueError(f"invalid short cadence field {key}")
+        row[key] = list(map(int, values))
+    n = totals(windows)[0]
+    if row["n"][0] != n or any(row[k][0] > max(0, n - 1) for k in lags):
+        raise ValueError("short cadence disagrees with slow sample")
+    for index, prefix in enumerate(prefixes):
+        start = sum(row[f"{prefix}_0_49us"])
+        end = sum(row[f"{prefix}_950_989us"]) + sum(row[f"{prefix}_990_999us"])
+        if (start, end) != (windows[0][index], windows[-1][index]):
+            raise ValueError("microsecond bins disagree with 50 us windows")
+    # A BC interval longer than 10 us starting in the last 10 us must cross.
+    if sum(row["slow_990_999us"]) > crossing:
+        raise ValueError("missing millisecond crossings")
+    if kind == "bc":
+        for part in sizes:
+            if any(s > t for s, t in zip(row["slow_" + part], row["total_" + part])):
+                raise ValueError("more slow starts than starts in one microsecond")
+
+
+def baseline(lines, *, require_edges=False):
     clock = single(lines, "idle_clock_ns")
     if int(clock["idle_clock_ns"]) < 5_000_000_000 or int(clock["n"]) <= 0:
         raise ValueError("incomplete idle control")
     bins = histogram(single(lines, "idle_core_phase")["idle_core_phase"], 4)
     key = "idle_core_over_10us_by_phase_50us"
-    verify_windows(single(lines, key)[key], bins, (int(clock["over_budget"]), int(clock["n"])))
+    windows = verify_windows(single(lines, key)[key], bins, (int(clock["over_budget"]), int(clock["n"])))
     verify_cadence(lines, "idle", int(clock["over_budget"]))
+    verify_edges(lines, "idle", windows, bins[3][0], require_edges)
     return owner(lines), bins
 
 
-def compare(lines, bindings, control):
+def verify_pressure(lines, routes, windows, required):
+    rows = list(read_rows(lines, "binding_pressure"))
+    if not rows and not required:  # Historical reports predate the pressure breakdown.
+        return
+    if sorted(int(row["binding_pressure"]) for row in rows) != sorted(routes):
+        raise ValueError("expected one pressure report per binding")
+    tails = {}
+    for stage in ("AB", "AC"):
+        data = list(read_rows(lines, "binding_tail", stage=stage))
+        if sorted(int(t["binding_tail"]) for t in data) != sorted(routes):
+            raise ValueError(f"expected one {stage} tail per binding")
+        tails[stage] = {int(t["binding_tail"]): t for t in data}
+    phases = []
+    for row in rows:
+        k = int(row["binding_pressure"])
+        slow, n = totals(routes[k])
+        groups = histogram(row["bc_by_late_ab"], 4)
+        if totals(groups) != (slow, n):
+            raise ValueError(f"binding {k} pressure differs from BC tail")
+        # Overlap is a subset, not a fifth category. Both slow and non-slow
+        # orders in this subset must fit their respective full populations.
+        (hits, overlap), = histogram(row["overlap"], 1)
+        if hits > slow or overlap - hits > n - slow:
+            raise ValueError(f"binding {k} invalid overlap subset")
+        before, during = int(row["ac_before"]), int(row["ac_during"])
+        if not 0 <= before <= totals(groups[2:])[1] or not 0 <= during <= n - before:
+            raise ValueError(f"binding {k} invalid AC breakdown")
+        for stage, over in (("AB", before), ("AC", before + during)):
+            tail = tails[stage][k]
+            if (int(tail["n"]), int(tail["budget_ns"]), int(tail["over_budget"])) != (n, 50000, over):
+                raise ValueError(f"binding {k} pressure differs from {stage} tail")
+        phases.append(verify_windows(row["phase_50us"], routes[k], (slow, n)))
+    if [totals(group) for group in zip(*phases)] != windows:
+        raise ValueError("binding phases differ from full BC windows")
+
+
+def compare(lines, bindings, control, *, require_pressure=False, require_edges=False):
     cpu, idle = control
     if owner(lines) != cpu:
         raise ValueError("owner CPU placement differs from idle control")
@@ -112,18 +187,20 @@ def compare(lines, bindings, control):
     if int(stage["budget_ns"]) != 10000 or int(stage["n"]) != 200000:
         raise ValueError("unexpected BC workload")
     key = "application_core_over_10us_by_phase_50us"
-    verify_windows(single(lines, key)[key], [totals(group) for group in zip(*routes.values())],
-                   (int(stage["over_budget"]), int(stage["n"])))
+    windows = verify_windows(single(lines, key)[key], [totals(group) for group in zip(*routes.values())],
+                             (int(stage["over_budget"]), int(stage["n"])))
+    verify_pressure(lines, routes, windows, require_pressure)
     verify_cadence(lines, "bc", int(stage["over_budget"]))
+    verify_edges(lines, "bc", windows, sum(r[3][0] for r in routes.values()), require_edges)
     for k, bins in sorted(routes.items()):
         # Four pairs of raw fractions. An empty bin (0/0) is not a zero rate.
         pairs = ",".join(f"{a}/{b}:{c}/{d}" for (a, b), (c, d) in zip(bins, idle))
         yield f"binding={k} bc_vs_idle={pairs}"
 
 
-def main(folder):
+def main(folder, *, require_pressure=False, require_edges=False):
     try:
-        control = baseline((folder / "idle-clock").read_text().splitlines())
+        control = baseline((folder / "idle-clock").read_text().splitlines(), require_edges=require_edges)
     except (OSError, KeyError, ValueError) as error:
         print(f"idle-clock: control unavailable ({error})", file=sys.stderr)
         return 1
@@ -131,7 +208,8 @@ def main(folder):
     for name, bindings in workloads():
         try:
             lines = (folder / name).read_text().splitlines()
-            for row in compare(lines, bindings, control):
+            for row in compare(lines, bindings, control, require_pressure=require_pressure,
+                               require_edges=require_edges):
                 print(f"clock_control={name} {row}")
         except (OSError, KeyError, ValueError) as error:
             print(f"{name}: comparison unavailable ({error})", file=sys.stderr)
@@ -145,4 +223,4 @@ def main(folder):
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1])))
+    sys.exit(main(Path(sys.argv[1]), require_pressure=True, require_edges=True))

@@ -4,6 +4,7 @@
 #include <bit>
 #include <gtrader/execution_projection/continuous_trading_v1.hpp>
 #include <mutex>
+#include <span>
 
 namespace gtrader::execution_projection {
 namespace business {
@@ -23,6 +24,9 @@ class HistoryRows final {
 public:
   static constexpr std::size_t block_size=512;
 private:
+  // Cold compaction uses one temporary mask pair per confirmed row.
+  struct Masks { U input,result; };
+  using BlockMasks=std::array<Masks,block_size>;
   struct Packed {
     // A packed row needs at most 96 nonzero words and two masks.
     static_assert(block_size*(sizeof(Row)/sizeof(U)+2)<=UINT16_MAX);
@@ -42,6 +46,7 @@ private:
   std::size_t unused_rows_{};
   bool frozen_{};
 public:
+  static constexpr U mask_bytes=sizeof(BlockMasks);
   static constexpr U metadata=sizeof(Block)+2*sizeof(void*);
   void reserve(std::size_t capacity);
   std::size_t size() const noexcept { return used_; }
@@ -58,6 +63,26 @@ public:
       blocks_[warmed_/block_size].raw[warmed_%block_size]={};
       ++warmed_;
     }
+  }
+  // A prefaulted suffix may already be cold. Hint only initialized private
+  // rows, looking up each block separately. freeze() releases unused blocks.
+  void prefetch_next(std::size_t count) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    if (frozen_) return;
+    const auto end=used_+std::min(count,warmed_-used_);
+    for (auto i=used_;i<end;++i) {
+      const auto& row=blocks_[i/block_size].raw[i%block_size];
+      // The owner is idle and these rows are already initialized. Read
+      // both ends as the row can straddle a page ignored by cache hints.
+      (void)*static_cast<const volatile U*>(&row.input.front());
+      (void)*static_cast<const volatile U*>(&row.result.back());
+      const auto bytes=std::as_bytes(std::span{&row,1});
+      for (std::size_t j=0;j<bytes.size();j+=64) __builtin_prefetch(bytes.data()+j,1);
+      __builtin_prefetch(&bytes.back(),1); // The row need not be cache-line aligned.
+    }
+#else
+    (void)count;
+#endif
   }
   template<class Fill> bool append(Fill fill) {
     if (frozen_ || used_==capacity_) return false;
@@ -139,7 +164,10 @@ struct MemoryBusinessGroupV1::Writer {
   }
   struct Attempt {
     explicit Attempt(Word n):number(n) {}
+    ArchiveProgress progress(const Writer&,const History&) const noexcept;
     const Word number;
+    // Only this attempt's cold consumer writes the offered prefix.
+    std::atomic<Word> offered{};
     std::filesystem::path primary_path;
     bool early_seal{};
     runtime::ArchiveDiagnosticV1 diagnostic;

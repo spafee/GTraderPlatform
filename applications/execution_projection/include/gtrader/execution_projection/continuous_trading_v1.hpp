@@ -156,6 +156,7 @@ public:
     bool failed;
     bool copy_lost{},backup_failed{};
     U backup_attempt{},backup_confirmed{};
+    U in_flight{},queued{}; // Primary observations only, including configuration rows.
   };
   [[nodiscard]] std::optional<Window> window(U segment) const;
   struct Monitor {
@@ -166,6 +167,7 @@ public:
     U next_bytes{},pending_business{},high_rows{},resume_rows{};
     bool fits_next{},protecting{};
     std::optional<U> estimated_ns_to_high{};
+    U in_flight{},queued{}; // Split of backlog, independent of pending_business.
   };
   // Cold, owner-side control tick. Refresh conservative credits, estimate
   // backlog growth and release protection only below the resume threshold.
@@ -485,6 +487,16 @@ public:
   // Joins only stopped primaries after publication. Verified-copy retirement
   // elsewhere does not require a successful primary seal.
   [[nodiscard]] bool finish_daily_primaries();
+  // Cold-worker observations in retirement order. Each prefix is sampled
+  // just before that join. Supply one cell per retired primary or an
+  // empty span to skip sampling. Unvisited cells stay zero on failure.
+  struct PrimaryJoin {
+    U published{},confirmed{},in_flight{},queued{},verified{},join_ns{};
+    // The original-file check follows join. A rejected seal contributes
+    // no verified rows, even when the background readback succeeded.
+    U early_seal{},recheck_ns{};
+  };
+  [[nodiscard]] bool finish_daily_primaries_with_stats(std::span<PrimaryJoin> observations);
   // A copied value, valid only after preparation and before publication.
   [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
     return replacement_ && !published_ ? replacement_->statement() : std::nullopt;

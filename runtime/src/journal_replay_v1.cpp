@@ -8,6 +8,8 @@
 
 #if defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
 #include <arm_acle.h>
+#elif defined(GTRADER_JOURNAL_LIBDEFLATE)
+#include <libdeflate.h>
 #endif
 
 namespace gtrader::runtime {
@@ -38,6 +40,10 @@ void JournalCrc32V1::update(std::span<const std::uint8_t> bytes) noexcept {
     bytes=bytes.subspan(sizeof(word));
   }
   for (const auto byte:bytes) running_=__crc32b(running_,byte);
+#elif defined(GTRADER_JOURNAL_LIBDEFLATE)
+  // libdeflate takes and returns complemented IEEE CRCs. A null pointer
+  // requests initialization, whereas an empty journal update is a no-op.
+  if (!bytes.empty()) running_=~libdeflate_crc32(value(),bytes.data(),bytes.size());
 #else
   static constexpr auto table=[] {
     std::array<std::array<std::uint32_t,256>,8> entries{};

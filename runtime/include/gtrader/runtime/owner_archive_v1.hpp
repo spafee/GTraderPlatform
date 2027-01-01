@@ -7,10 +7,12 @@
 #include <gtrader/runtime/verified_file_cut_v1.hpp>
 
 #include <array>
+#include <chrono>
 #include <concepts>
 #include <functional>
 #include <optional>
 #include <span>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -80,7 +82,19 @@ struct ArchiveExposureV1 {
 // producer must have signalled its final stop before the worker binds.
 enum class ArchiveBatchV1 : unsigned { Standard=64, Burst=512, Snapshot=8192 };
 
+enum class ArchiveIdleV1 { Immediate, Coalesce };
+
 namespace detail {
+// Budget from the empty poll, including the commit it triggers. The next
+// poll can drain a complete live batch immediately, even before expiry.
+constexpr std::chrono::steady_clock::duration archive_wait_v1(
+    std::chrono::steady_clock::duration elapsed,std::uint64_t pending,bool closing) noexcept {
+  constexpr auto window=std::chrono::milliseconds{2};
+  if (closing || pending>=static_cast<unsigned>(ArchiveBatchV1::Standard) ||
+      elapsed>=window) return {};
+  return window-elapsed;
+}
+
 struct ArchiveRowV1 {
   EventEnvelopeV1 event{};
   std::uint64_t ordinal{},source_ns{},owner_ns{};
@@ -100,6 +114,11 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*);
 ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*,ArchiveBatchV1);
+// A cold snapshot's known row count sizes scratch only. The actual producer
+// and final cut still determine every byte, commit boundary and confirmation.
+ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
+    std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*,
+    ArchiveBatchV1,std::uint64_t snapshot_rows);
 bool read_archive_v1(const std::filesystem::path&,const ReplaySealV1&,
     std::size_t,const ArchiveReadV1&,ArchiveDiagnosticV1&);
 bool read_archive_range_v1(const std::filesystem::path&,const ReplaySealV1&,
@@ -226,7 +245,8 @@ template<class Input,class Observation,class Codec>
 [[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
     ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
     const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
-    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress,ArchiveBatchV1 batch) noexcept {
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress,ArchiveBatchV1 batch,
+    ArchiveIdleV1 idle) noexcept {
   using Layout=std::remove_cvref_t<Codec>;
   using Poll=detail::ArchivePollV1;
   diagnostic={};
@@ -239,13 +259,28 @@ template<class Input,class Observation,class Codec>
   if (manifest.domain!=Layout::domain || manifest.schema!=Layout::schema ||
       !manifest.valid() || manifest.scope!=recorder.scope() || !recorder.bind_archive()) return {};
   try {
+    using Clock=std::chrono::steady_clock;
+    std::optional<Clock::time_point> idle_since;
     auto result=detail::write_archive_v1(path,manifest,Layout::width,
         [&](detail::ArchiveRowV1& out,ReplayCutV1& cut) {
+          // An Empty poll flushes any partial batch first. Only the next
+          // poll may coalesce sparse arrivals, never a full batch or backlog.
+          if (idle_since) {
+            const auto queued=recorder.pending();
+            const auto delay=detail::archive_wait_v1(Clock::now()-*idle_since,queued,
+                                                      stopped.load(std::memory_order_acquire));
+            if (delay>Clock::duration::zero()) std::this_thread::sleep_for(delay);
+            idle_since.reset();
+          }
           // Observe stop BEFORE checking for empty to include the last publish.
           const bool done=stopped.load(std::memory_order_acquire);
           const auto taken=recorder.take();
           if (taken.status==QueueStatusV1::Empty) {
-            if (!done) return Poll::Empty;
+            if (!done) {
+              if (idle==ArchiveIdleV1::Coalesce && batch==ArchiveBatchV1::Burst)
+                idle_since=Clock::now();
+              return Poll::Empty;
+            }
             cut=recorder.cut();
             return Poll::Finished;
           }
@@ -280,7 +315,8 @@ template<class Input,class Observation,class Codec>
           }
           diagnostic.first={r.ordinal,"payload"};
           return Poll::Invalid;
-        },io,diagnostic,progress,batch);
+        },io,diagnostic,progress,batch,
+        batch==ArchiveBatchV1::Snapshot ? recorder.cut().attempted : 0);
     // After quiescence, validate the complete cold stream, including
     // duplicate identities and source slots, before releasing any seal.
     ArchiveDiagnosticV1 cold;
@@ -300,6 +336,16 @@ template<class Input,class Observation,class Codec>
     }
     return result;
   } catch (...) { return {ArchiveStatusV1::Unknown}; }
+}
+
+// Preserve the original batch callback type for SDK consumers.
+template<class Input,class Observation,class Codec>
+[[nodiscard]] ArchiveResultV1 archive_owner_v1(const std::filesystem::path& path,
+    ReplayManifestV1 manifest,OwnerRecorderV1<Input,Observation>& recorder,
+    const std::atomic<bool>& stopped,Codec&& codec,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* progress,ArchiveBatchV1 batch) noexcept {
+  return archive_owner_v1(path,manifest,recorder,stopped,std::forward<Codec>(codec),
+                          io,diagnostic,progress,batch,ArchiveIdleV1::Immediate);
 }
 
 template<class Input,class Observation,class Codec>

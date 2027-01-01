@@ -156,6 +156,7 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
       !add(bytes,c.active_slots,192) || !add(bytes,events,sizeof(Row)) ||
       !add(bytes,(events-1)/HistoryRows::block_size+1,HistoryRows::metadata) ||
       !add(bytes,std::min<U>(events,HistoryRows::block_size),sizeof(Row)) ||
+      !add(bytes,1,HistoryRows::mask_bytes) ||
       !add(bytes,slots,2048) || !add(bytes,quotes,144) ||
       !add(bytes,fills,1280) || !add(bytes,reports+corrections,128) ||
       !add(bytes,corrections,64) || !add(bytes,c.partitions.size(),16384) ||
@@ -399,12 +400,11 @@ std::optional<BusinessBalanceV1> Group::balance(Word lane) const {
   auto result=l.view;
   result.revoked=lanes_[l.root]->view.revoked;
   if (l.plan.intent_id) {
-    const auto hold=l.oms.hold_view(s.tenant_id,l.reservation);
-    const auto order=l.oms.order_view(s.tenant_id,l.order);
-    if (!hold || !order || hold->order!=l.order) return {};
-    result.reserved=hold->lots+hold->cancelled_lots;
+    const auto amounts=l.oms.order_quantities(s.tenant_id,l.reservation,l.order);
+    if (!amounts) return {};
+    result.reserved=amounts->reserved;
     result.position=l.cfg.strategy.side==Side::Buy ?
-        std::int64_t(order->executed) : -std::int64_t(order->executed);
+        std::int64_t(amounts->executed) : -std::int64_t(amounts->executed);
   }
   return result;
 }
@@ -451,9 +451,19 @@ void Group::warm_next(Word strategy) noexcept {
   if (const auto pos=oms.position_index_.find(key)) touch(oms.positions_[*pos]);
   if (const auto slot=oms.order_index_.find({next.cfg.scope.tenant_id,next.order}))
     touch(oms.orders_[*slot]);
-  if (oms.hold_index_.size()<oms.holds_.size()) touch(oms.holds_[oms.hold_index_.size()]);
-  if (oms.risk_command_index_.size()<oms.receipts_.size())
-    touch(oms.receipts_[oms.risk_command_index_.size()]);
+  // A cache hint may skip the second page of a split slot. Read the
+  // initialized trailing flags too, without inspecting an absent payload.
+  if (oms.hold_index_.size()<oms.holds_.size()) {
+    const auto& hold=oms.holds_[oms.hold_index_.size()];
+    touch(hold);
+    (void)*static_cast<const volatile bool*>(&hold.used);
+  }
+  if (oms.risk_command_index_.size()<oms.receipts_.size()) {
+    const auto& receipt=oms.receipts_[oms.risk_command_index_.size()];
+    touch(receipt);
+    const volatile bool has_hold=receipt.result.hold.has_value();
+    (void)has_hold;
+  }
   oms.risk_command_index_.warm_next();
   oms.oms_command_index_.warm_next();
   oms.intent_index_.warm_next();
@@ -463,6 +473,7 @@ void Group::warm_next(Word strategy) noexcept {
   // Never access unconstructed storage or modify the immutable prefix.
   // The writer only sees the released count and stable addresses.
   history_->rows.warm_next(3);
+  history_->rows.prefetch_next(2); // Upcoming quote and submission.
 }
 
 Step Group::quote(Word i,const Quote& q,Word evaluated,Word now,const Evidence* proof) {
@@ -621,8 +632,13 @@ bool Group::publish(const Event& e,Step result,const Fact& request) {
     *at++=U(result);
     if (!record(e.lane,at) || (e.op==Op::Pair && !record(e.peer,at))) return false;
     if (result==Step::Withdrawn) *at++=lanes_[e.lane]->view.withdrawn;
-    const auto words=memory_route_words_v1(request);
-    std::copy(words.begin(),words.end(),at);
+    // turn() starts with an empty request. Only a generated outbound
+    // command needs to replace the canonical zeros supplied by append().
+    static_assert(memory_route_words_v1(Fact{})==MemoryRouteWordsV1{});
+    if (request.kind!=Kind{}) {
+      const auto words=memory_route_words_v1(request);
+      std::copy(words.begin(),words.end(),at);
+    }
     if (result==Step::Reserved && (history_->config.generation_orders ||
         history_->config.active_slots!=default_daily_order_slots_v1)) {
       r[46]=generation_;

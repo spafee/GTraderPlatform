@@ -57,9 +57,52 @@ using Fact=MemoryRouteFactV1;
 using Side=contracts::Side;
 using Path=std::filesystem::path;
 
+void archive_wait_budget() {
+  using runtime::detail::archive_wait_v1;
+  constexpr auto batch=static_cast<unsigned>(runtime::ArchiveBatchV1::Standard);
+  // Empty triggers a commit. Its sync can consume part or all of the wait
+  // budget, and the owner can publish the next batch before that sync ends.
+  assert(archive_wait_v1(0us,0,false)==2ms);
+  assert(archive_wait_v1(500us,batch-1,false)==1500us);
+  assert(archive_wait_v1(2ms,1,false)==0us);
+  assert(archive_wait_v1(300ms,0,false)==0us);
+  assert(archive_wait_v1(50us,batch,false)==0us);
+  assert(archive_wait_v1(50us,batch+1,false)==0us);
+  assert(archive_wait_v1(0us,0,true)==0us);
+}
+
+void compacted_history_masks() {
+  using Rows=business::HistoryRows;
+  constexpr auto n=Rows::block_size;
+  Rows rows;
+  rows.reserve(3*n+1);
+  // Two masks per row are transient and shared across consecutive blocks.
+  const auto bound=(4*n+1)*sizeof(business::Row)+4*Rows::metadata+2*n*sizeof(business::U);
+  assert(rows.retained_bound()==bound);
+  const auto sample=[](std::size_t i) {
+    business::Row r{};
+    if (i<n) {
+      r.input.fill(UINT64_MAX);
+      r.result.fill(UINT64_MAX);
+    } else if (i<2*n) {
+      r.input[i%48]=UINT64_MAX-i;
+      r.result[47-i%48]=i+1;
+    }
+    return r;
+  };
+  for (std::size_t i=0;i<3*n+1;++i)
+    assert(rows.append([&](business::Row& r) { r=sample(i); return true; }));
+  rows.retire(2*n-1);
+  assert(!rows.reclaimed()); // Dense first block, incomplete confirmation of the second.
+  rows.retire(3*n+1);
+  assert(rows.reclaimed() && rows.retained_bound()+rows.reclaimed()==bound);
+  for (std::size_t i=0;i<3*n+1;++i) assert(rows[i]==sample(i));
+}
+
 void unpublished_rows() {
   business::HistoryRows rows;
   constexpr auto block=business::HistoryRows::block_size;
+  rows.prefetch_next(2); // No storage yet.
   rows.reserve(block+2);
   const business::Row blank{};
   const auto append=[&](std::size_t n) {
@@ -71,25 +114,32 @@ void unpublished_rows() {
     }));
     assert(rows.size()==n+1 && rows.back().result.back()==n+2);
   };
+  rows.prefetch_next(SIZE_MAX); // No initialized rows yet.
   append(0); // Cold path without any idle time.
   for (std::size_t i=1;i<block;++i) {
     rows.warm_next(3);
     rows.warm_next(3);
+    rows.prefetch_next(2); // Last pair spans two separately allocated blocks.
     append(i);
   }
   rows.retire(block);
+  rows.prefetch_next(0);
+  rows.prefetch_next(SIZE_MAX); // Clip to the two warmed rows after retirement.
   assert(rows.reclaimed() && rows[0].input[0]==1);
   assert(rows.retained_bound(true)+2*sizeof(business::Row)==rows.retained_bound());
   assert(!rows.append([&](business::Row& row) {
-    row.input.back()=123;
-    row.result.front()=456;
+    row.input.front()=row.input.back()=123;
+    row.result.front()=row.result.back()=456;
     return false;
   }));
+  rows.prefetch_next(SIZE_MAX); // Rejection invalidated both touched endpoints.
   assert(rows.size()==block && rows.back().input.front()==block);
   append(block);
   assert(rows.retained_bound(true)==rows.retained_bound() && rows[0].input[0]==1);
   rows.warm_next(3); // Capacity ends inside this block.
+  rows.prefetch_next(2);
   append(block+1);
+  rows.prefetch_next(2);
   assert(!rows.append([](business::Row&) { return true; }));
   assert(rows.size()==block+2 && rows[block].input.back()==0);
   business::HistoryRows closed;
@@ -97,6 +147,7 @@ void unpublished_rows() {
   closed.warm_next(2);
   closed.freeze();
   closed.warm_next(1);
+  closed.prefetch_next(SIZE_MAX); // The unused block has been released.
   assert(closed.empty() && !closed.append([](business::Row&) { return true; }));
 }
 
@@ -360,6 +411,21 @@ void live_prefix(const Path& dir) {
   primary.go.release();
   auto complete=owner->finish();
   assert(complete && complete->cut.attempted==published+2);
+  // Check the archived request words independently of the business replay.
+  // Neither the quote nor the incoming fill may carry an outbound request.
+  const auto rows=runtime::load_owner_archive_v1<business::Input,business::Result>(
+      dir/"prefix-primary",complete->manifest,*complete,business::Codec{});
+  assert(rows && rows->size()>=4 && submit.kind==Kind::Submit && cancel.kind==Kind::CancelRequest);
+  const auto check_request=[&](std::size_t i,Step step,const MemoryRouteWordsV1& words) {
+    const auto& result=(*rows)[rows->size()-4+i].expected;
+    assert(result.front()==std::uint64_t(step));
+    // One step and eleven balance words precede the single-lane request.
+    assert(std::equal(words.begin(),words.end(),result.begin()+12));
+  };
+  check_request(0,Step::Reserved,{});
+  check_request(1,Step::Submitted,memory_route_words_v1(submit));
+  check_request(2,Step::Reported,{});
+  check_request(3,Step::CancelRequested,memory_route_words_v1(cancel));
   auto reader=Group::Replay::resume_reports(std::move(snapshot),dir/"prefix-primary",
                                            *complete,dir/"from-live");
   Fact retry{};
@@ -459,6 +525,11 @@ void scenario(const Path& dir) {
   assert(group->balance(0)->reserved==2);
   assert(group->close_day(20241129,112)==Step::DayClosed);
   assert(group->report(0,scope,late,113)==Step::Reported);
+  // A late fill consumes one cancelled lot. Read the current reservation
+  // and execution together before a correction can change either again.
+  const auto after_late=group->balance(0);
+  assert(after_late && after_late->position==7 && after_late->reserved==1 &&
+         after_late->internal==4 && after_late->external==3 && after_late->cancelled);
   assert(group->correct(0,replace,114)==Step::Corrected);
   auto before=group->balance(0);
   assert(before && before->position==6 && before->reserved==2 && before->notional_ticks==591);
@@ -466,6 +537,8 @@ void scenario(const Path& dir) {
   assert(group->correct(0,replace,115)==Step::Replay);
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
+  assert(!std::async(std::launch::async,[&] { return group->balance(0); }).get());
+  assert(after_late->position==7 && after_late->reserved==1);
   const auto end=group->balance(0);
   assert(end && end->position==5 && end->reserved==3 && end->external==1 &&
       end->internal==4 && end->notional_ticks==494 && end->cancelled && end->revoked);
@@ -2414,6 +2487,14 @@ void rolling(const Path& dir) {
     assert(group->active_count()==0 && !group->order_lane(0,n-1));
     auto now=104+n;
     assert(group->quote(0,f.quote(n),now,now)==Step::Reserved);
+    // Warming the next hold and receipt must leave this live reservation
+    // intact, including when the last admissible slot was just issued.
+    group->warm_next(0);
+    group->warm_next(0);
+    const auto warmed=group->capacity(0);
+    assert(warmed && warmed->issued==n && warmed->observed==n &&
+           warmed->active_slots==1 && warmed->published_rows==3*(n-1)+1 &&
+           group->account_reserved(10)==8);
     auto slot=group->order_lane(0,n-1);
     assert(slot && group->submit(*slot,now,out)==Step::Submitted);
     assert(group->find_order(out.plan.order_id)==slot && group->account_reserved(10)==8);
@@ -2422,7 +2503,11 @@ void rolling(const Path& dir) {
     assert(group->report(*slot,p.scope,fill,now)==Step::Reported);
   }
   assert(group->position(10,7,99)==2048 && group->account_reserved(10)==0);
-  assert(!group->archive_progress().reclaimed_payload_bytes);
+  // Both writers reached their first sync before any of the 256 triples.
+  const auto primary=group->archive_progress();
+  assert(!primary.reclaimed_payload_bytes && !primary.local.confirmed &&
+         primary.in_flight && primary.queued==3*256 &&
+         primary.in_flight+primary.queued==primary.published);
   stall.go.release();
   const auto deadline=std::chrono::steady_clock::now()+10s;
   while (!group->archive_progress().reclaimed_payload_bytes) {
@@ -2452,6 +2537,9 @@ void rolling(const Path& dir) {
   assert(group->finish() && group->capacity(0)->unused_bytes_released==frozen->unused_bytes_released);
   const auto lag=group->replica_progress();
   assert(lag && lag->published==seal->cut.attempted && !lag->local.confirmed && !lag->local.verified);
+  assert(lag->in_flight==primary.in_flight && lag->queued==primary.queued);
+  const auto drained=group->archive_progress();
+  assert(drained.local.confirmed==drained.published && !drained.in_flight && !drained.queued);
   replica.go.release();
   auto mirror=group->finish_replica();
   assert(mirror && mirror->cut.attempted==seal->cut.attempted &&
@@ -2726,7 +2814,34 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
         std::sort(samples.begin(),samples.end());
         return size_t(samples[per_route*99/100]);
       };
+      // Join slow BC samples to their own queue, scheduled ingress and clock
+      // phase after the measured run. Whole-route percentiles are independent.
+      U classified=0;
       for (U r=0;r<routes;++r) {
+        const auto release=route_p99(r,scheduled,arrivals);
+        const auto queue=route_p99(r,arrivals,input);
+        const auto quote=route_p99(r,input,before_submit);
+        const auto submit=route_p99(r,before_submit,submitted);
+        std::array<U,4> split{};
+        std::array<U,20> phase{};
+        U slow=0,late=0,queued=0;
+        for (U i=r;i<count;i+=routes) {
+          if (submitted[i]-input[i]<=10000) continue;
+          ++slow;
+          late+=arrivals[i]-scheduled[i]>10000;
+          queued+=input[i]-arrivals[i]>10000;
+          ++phase[((epoch+input[i])%1000000)/50000];
+          const auto part=unsigned(before_submit[i]-input[i]>10000)
+                          +2*unsigned(submitted[i]-before_submit[i]>10000);
+          ++split[part];
+        }
+        classified+=slow;
+        std::printf("controller_split=%zu due_A_p99_ns=%zu AB_p99_ns=%zu quote_p99_ns=%zu submit_p99_ns=%zu "
+                    "slow_bc=%zu late_input=%zu queued=%zu combined=%zu quote_only=%zu submit_only=%zu both=%zu phase_50us=",
+            size_t(r),release,queue,quote,submit,size_t(slow),size_t(late),size_t(queued),
+            size_t(split[0]),size_t(split[1]),size_t(split[2]),size_t(split[3]));
+        for (U i=0;i<phase.size();++i) std::printf("%s%zu",i?",":"",size_t(phase[i]));
+        std::puts("");
         const auto ac=route_p99(r,arrivals,submitted);
         const auto ad=route_p99(r,arrivals,accepted);
         // Keep the sorted BC values for the extra ranks. In a 6250-order
@@ -2743,6 +2858,7 @@ bool daily_capacity(const Path& dir,std::uint64_t rate,bool soak=false,bool clos
             size_t(samples.back()),size_t(index),size_t(before_submit[index]-input[index]),
             size_t(submitted[index]-before_submit[index]));
       }
+      assert(classified==slow_quote+slow_submit+slow_both+slow_combined);
     }
     passed=core<=10000 && order<=50000 && counter<=100000;
     std::sort(elapsed.begin(),elapsed.end());
@@ -3574,6 +3690,8 @@ int main(int argc,char** argv) {
     return (passed || functional) ? 0 : 1;
   }
   assert(argc==1);
+  archive_wait_budget();
+  compacted_history_masks();
   unpublished_rows();
   for (auto mode:{"unix","tcp","authenticated-tcp"}) transport(root,mode);
   continuous(root);

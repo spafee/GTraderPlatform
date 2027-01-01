@@ -1,5 +1,6 @@
 #include "../applications/continuous_sim/recovery_v2.hpp"
 #include <sys/wait.h>
+#include <iterator>
 
 namespace {
 namespace fs=std::filesystem;
@@ -81,6 +82,9 @@ void detached(const Scenario& s,const Path& controller,const Path& segment) {
   auto legacy=D::prepare_legacy_lookup(*replay,18,1,local,proof,endpoints,limit);
   const auto unused=controller.parent_path()/(controller.filename().string()+"-unused");
   require(fs::create_directory(unused),"unused directory");
+  OfflineReceiptImageV1 image;
+  require(receipt && legacy && !image.stage(*receipt,unused,limit) &&
+          !image.stage(*legacy,unused,limit) && fs::is_empty(unused),"staged inspection snapshot");
   Sink sink(unused);
   require(receipt && legacy && receipt->submit_once(sink,unused)==D::Status::Unknown &&
           legacy->submit_once(sink,unused)==D::Status::Unknown && fs::is_empty(unused),
@@ -90,6 +94,29 @@ void detached(const Scenario& s,const Path& controller,const Path& segment) {
   std::vector<End::Channel> channels;
   require(!S::resume(config,local,seal,proof,endpoints,latest,pool,restart,channels) &&
           channels.empty() && fs::is_empty(unused),"history renewed trading permission");
+}
+
+void timed_publication(const Path& base) {
+  const auto plain=base/"untimed.proof",timed=base/"timed.proof";
+  const control_v2::Words words{1,2,3,UINT64_MAX};
+  control_v2::write(plain,words);
+  control_v2::WriteTimes times;
+  const auto start=elapsed_ns();
+  control_v2::write(timed,words,&times);
+  require(start<=times.opened && times.opened<=times.written && times.written<=times.synced &&
+          times.synced<=times.closed && times.closed<=elapsed_ns(),"proof publication boundaries");
+  const auto bytes=[](const Path& path) {
+    std::ifstream input(path,std::ios::binary);
+    require(bool(input),"open published proof");
+    return std::string(std::istreambuf_iterator<char>(input),{});
+  };
+  require(bytes(plain)==bytes(timed) && control_v2::read(timed,4096)==words,"timed proof bytes");
+  bool rejected=false;
+  try { control_v2::write(timed,{9},&times); }
+  catch (const std::runtime_error& e) {
+    rejected=std::string_view(e.what())=="exclusive control evidence";
+  }
+  require(rejected && bytes(plain)==bytes(timed),"immutable timed proof");
 }
 
 void test(const Path& base,const char* binary) {
@@ -237,6 +264,7 @@ int main(int argc,char** argv) try {
   require(argc==2,"continuous simulator executable");
   char temp[]="/tmp/continuous-inspect-XXXXXX";
   require(mkdtemp(temp)!=nullptr,"temporary recovery fixture");
+  timed_publication(temp);
   test(temp,argv[1]);
   fs::remove_all(temp);
   return 0;

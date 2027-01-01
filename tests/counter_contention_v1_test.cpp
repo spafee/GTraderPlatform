@@ -192,10 +192,7 @@ bool timed(const Path& root,bool full) {
   const auto scheduling_start=owner_scheduling();
   for (U i=0;i<scene.count();++i) {
     const U j=i%bindings;
-    if (!feed.arrived(i)) {
-      group->warm_next(j);
-      while (!feed.arrived(i)) relax_cpu();
-    }
+    feed.wait(i,[&] {group->warm_next(j);});
     gtrader::runtime::HotPathIoScopeV1 hot;
     auto& lane=lanes[j];
     auto& gateway=*lane.bridge;

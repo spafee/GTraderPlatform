@@ -91,6 +91,9 @@ class CounterSessionIdsV1 final {
     const auto text=ref.view();
     if (text.empty() || text.size()>50) return false;
     id=offline::native_id_key<7>(text);
+    return available_key(ref,id);
+  }
+  bool available_key(const Id& ref,const ReferenceKey& id) const {
     return !references_.find(id) && (!changes_ || !changes_->find(key_for(ref,1)));
   }
   bool submit_key(const ReferenceKey& id,U order) { return references_.insert(id,order); }
@@ -670,6 +673,14 @@ public:
         check_account();
         return Step::Isolated;
       }
+      if constexpr (Protocol::vendor==Vendor::Tap) {
+        if (depth.state_evidence) {
+          // reserve() appended exactly this order on the owner thread.
+          auto& order=positions_->orders_.back();
+          order.submit_from=now;
+          order.submit_through=gateway_.protocol_.submit_through(*depth.state_evidence);
+        }
+      }
       unreserved_-=lots_;
       if (trader_ && decision.converted()) positions_->ledger_->conversion=ticket;
       if (capture_) {
@@ -719,11 +730,21 @@ public:
   Step submit(Ticket t,Id reference,U now) {
     const auto native=native_offset(t.order);
     if (!current(now) || stage()!=Stage::Ready || !gateway_.instrument_ready() || !reference ||
-        !owns(t) || positions_->frozen() || !gateway_.supports(native) ||
+        !gateway_.owns(t) || positions_->frozen() || !gateway_.supports(native) ||
         reference.view().size()>50) return Step::Refused;
+    const auto slot=positions_->owned_index(gateway_.binding().scope,t);
+    if (!slot) return Step::Refused;
     // A replay never binds another client reference or consumes a slot
     // reserved for a later acknowledgement or trade.
     const bool prior=gateway_.submitted(t);
+    if constexpr (Protocol::vendor==Vendor::Tap) {
+      auto& reservation=positions_->orders_[*slot];
+      if (!prior && (now<reservation.submit_from || now>reservation.submit_through)) {
+        // A later call with a rewound clock cannot revive this reservation.
+        reservation.submit_through=0;
+        return Step::Refused;
+      }
+    }
     if (stopped(prior) || (!prior && revised(t))) return Step::Refused;
     // Only the fresh-submission path computes this key. Reuse it for
     // both the session claim and the local report index on this turn.
@@ -802,9 +823,11 @@ public:
     }
     auto& slot=gateway_.slots_[*n];
     constexpr bool rename=Protocol::vendor==Vendor::Fix || Protocol::vendor==Vendor::Cqg;
+    CounterSessionIdsV1::ReferenceKey alias;
     if (!slot.acknowledged() || slot.frozen() || slot.completed || slot.deferred ||
         slot.cancel_id() || slot.request.ticket!=t || a.reference.view().size()>50 ||
-        (rename ? !gateway_.unused(a.reference) || (shared_ids_ && !shared_ids_->available(a.reference))
+        (rename ? !gateway_.unused(a.reference,alias) ||
+                  (shared_ids_ && !shared_ids_->available_key(a.reference,alias))
                 : a.reference!=slot.reference())) return AmendResult::Refused;
     AmendCommand command{t,slot.accepted,a.id,a.revision,a.lots,a.limit_ticks,a.reference};
     auto& live=command.current;
@@ -838,7 +861,8 @@ public:
             {a.id,a.revision,a.lots,a.limit_ticks},live.filled,now,std::cref(capture))!=Step::AmendRequested)
           return false;
       } else if (!capture(0)) return false;
-      if (!book->record(*n,a,live.reference) || (shared_ids_ && !shared_ids_->changed(a,rename))) {
+      if (!book->record_checked(*n,a,live.reference,rename ? &alias : nullptr) ||
+          (shared_ids_ && !shared_ids_->changed(a,rename))) {
         refused=freeze_amend();
         return false;
       }

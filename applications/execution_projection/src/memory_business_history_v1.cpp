@@ -65,14 +65,14 @@ void HistoryRows::freeze() noexcept {
 
 U HistoryRows::retained_bound(bool prefix_only) const noexcept {
   // reserve() and Budget::compute checked these products. Include one
-  // transient block while an independent archive worker may still compact.
+  // transient block and its masks while an independent archive worker may still compact.
   const auto blocks=capacity_/block_size+(capacity_%block_size!=0);
   // Price the same prefix that freeze() would retain, without releasing
   // the live owner's separately funded append space.
   const auto retained=prefix_only ?
       std::min(capacity_,(used_/block_size+(used_%block_size!=0))*block_size) :
       capacity_-unused_rows_;
-  return retained*sizeof(Row)-reclaimed()+blocks*metadata+
+  return retained*sizeof(Row)-reclaimed()+blocks*metadata+mask_bytes+
       std::min(retained,block_size)*sizeof(Row);
 }
 
@@ -84,18 +84,21 @@ void HistoryRows::retire(std::size_t confirmed) noexcept {
     if (!block.image) {
       try {
         auto packed=std::make_unique<Packed>();
+        // Confirmed rows are immutable. Reuse the sizing masks for encoding,
+        // then still compare every decoded row against the original.
+        BlockMasks masks;
         std::size_t count=2*block_size;
         for (std::size_t i=0;i<block_size;++i) {
           const auto& r=block.raw[i];
-          count+=std::popcount(mask_of(r.input))+std::popcount(mask_of(r.result));
+          masks[i]={mask_of(r.input),mask_of(r.result)};
+          count+=std::popcount(masks[i].input)+std::popcount(masks[i].result);
         }
         if (count*sizeof(U)+sizeof(Packed)>=block_size*sizeof(Row)) {
           retired_+=block_size;
           continue;
         }
         packed->words.reserve(count);
-        const auto encode=[&](const auto& values) {
-          U bits=mask_of(values);
+        const auto encode=[&](const auto& values,U bits) {
           packed->words.push_back(bits);
           while (bits) {
             packed->words.push_back(values[std::countr_zero(bits)]);
@@ -104,8 +107,8 @@ void HistoryRows::retire(std::size_t confirmed) noexcept {
         };
         for (std::size_t i=0;i<block_size;++i) {
           packed->offsets[i]=static_cast<std::uint16_t>(packed->words.size());
-          encode(block.raw[i].input);
-          encode(block.raw[i].result);
+          encode(block.raw[i].input,masks[i].input);
+          encode(block.raw[i].result,masks[i].result);
           if (packed->read(i)!=block.raw[i]) return;
         }
         block.image=std::move(packed);

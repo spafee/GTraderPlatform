@@ -159,6 +159,25 @@ void burst(const Path& path,bool fail) {
   }
 }
 
+// A sparse live tail must be confirmed without a second publish or stop.
+// While sync is blocked the remaining burst must stay available to drain.
+void sparse_tail(const Path& path) {
+  Gate gate;
+  gtrader::test::CounterArchiveIoV1 timing({&gate,nullptr,Gate::sync});
+  CounterJournalV1 journal(manifest,8192,path,timing.io());
+  const auto e=notice('A');
+  assert(journal.append(e,view,1) && gate.entered.try_acquire_for(20s));
+  for (U i=2;i<=1026;++i) assert(journal.append(e,view,i));
+  assert(!journal.progress().confirmed);
+  gate.resume.release();
+  const auto deadline=std::chrono::steady_clock::now()+20s;
+  while (journal.progress().confirmed<1026 && std::chrono::steady_clock::now()<deadline)
+    std::this_thread::sleep_for(1ms);
+  assert(journal.progress().confirmed==1026);
+  assert(journal.finish().seal && gate.syncs==4 && timing.batch_max_rows==512);
+  assert(journal.progress().verified==1026 && !journal.cut().first_loss);
+}
+
 struct Playback {
   std::vector<CounterEventV1> observed;
   bool apply(const EventEnvelopeV1& envelope,const CounterEventV1& e,BusinessClockV1 clock) {
@@ -507,6 +526,16 @@ int main() {
   using Worker=AsyncArchiveWorkerV1;
   assert(!ArchiveExposureV1::observe({manifest.scope,3,2},{Worker::State::Running,2,0},0));
   assert(!ArchiveExposureV1::observe({manifest.scope,3,0},{Worker::State::Drained,2,2},0));
+  // Empty always ends the current batch. Coalescing is only eligible
+  // on the subsequent poll, after confirmation, with no significant backlog.
+  using gtrader::runtime::detail::archive_wait_v1;
+  static_assert(archive_wait_v1(0us,0,true)==0us);
+  static_assert(archive_wait_v1(0us,64,false)==0us);
+  static_assert(archive_wait_v1(0us,63,false)==2ms);
+  static_assert(archive_wait_v1(550us,63,false)==1450us);
+  static_assert(archive_wait_v1(2ms,0,false)==0us);
+  static_assert(archive_wait_v1(200ms,1,false)==0us);
+  sparse_tail(root/"sparse");
   burst(root/"burst",false);
   burst(root/"uncertain",true);
   slow(root/"slow",false);

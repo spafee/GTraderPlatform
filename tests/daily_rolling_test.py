@@ -55,6 +55,101 @@ def diagnostics(lines, routes, orders):
     assert counts(phases, 20, orders) == total_slow
 
 
+def timeline(stderr, terms, count, interval, complete=True):
+    samples = [fields(line, "rolling_timing") for line in stderr.splitlines()
+               if line.startswith("rolling_timing ")]
+    assert len(samples) == terms
+    for term, sample in enumerate(samples, 1):
+        assert sample["term"] == term
+        assert sample["published"] == sample["confirmed"] + sample["gap"]
+        assert sample["in_flight"] >= 0 and sample["queued"] >= 0
+        assert sample["gap"] == sample["in_flight"] + sample["queued"]
+        assert sample["published"] > 0 and sample["pending"] >= 0
+        assert sample["due_ns"] == (term - 1) * count * interval * 1000
+        assert sample["due_ns"] <= sample["first_a_ns"] <= sample["first_b_ns"] <= sample["last_d_ns"]
+        assert 0 <= sample["slow_bc"] <= count
+        if term > 1:
+            assert samples[term-2]["last_d_ns"] <= sample["entered_ns"] <= sample["first_b_ns"]
+        if complete and term < terms:
+            assert sample["prepared_ns"] > 0
+        # Only the even member owns the pair's cold join observations.
+        waits = 0
+        for side in ("first", "second"):
+            prefix = side + "_primary_"
+            published, confirmed, writing, queued, verified, wait = (
+                sample[prefix + key] for key in
+                ("published", "confirmed", "in_flight", "queued", "verified", "join_ns"))
+            assert min(confirmed, writing, queued, verified, wait) >= 0
+            assert published == confirmed + writing + queued
+            assert verified <= published
+            if term % 2:
+                assert published == verified == wait == 0
+            elif complete:
+                assert verified == published > 0
+            early, recheck = sample[prefix + "early_seal"], sample[prefix + "recheck_ns"]
+            assert early in (0, 1) and recheck >= 0
+            if early:
+                assert verified == confirmed == published > 0 and term % 2 == 0
+            else:
+                assert recheck == 0
+            waits += wait + recheck
+        if term % 2:
+            assert sample["directory_ns"] == 0
+        elif complete:
+            assert 0 < sample["directory_ns"] <= sample["prepared_ns"]
+        if complete and term % 2 == 0:
+            phases = [sample["cleanup_" + name + "_ns"] for name in
+                      ("dispatch", "seal", "release", "notice", "collect")]
+            assert min(phases) >= 0 and sum(phases) == sample["cleanup_ns"]
+            assert waits <= phases[1]
+            assert sample["cleanup_cpu_valid"] in (0, 1)
+            if not sample["cleanup_cpu_valid"]:
+                assert sample["cleanup_release_cpu_ns"] == 0
+            assert min(sample[k] for k in ("first_cut_ns", "second_cut_ns",
+                       "first_receipt_ns", "second_receipt_ns", "cleanup_ns")) > 0
+            for side in ("first", "second"):
+                assert sample[f"{side}_stage_ns"] > 0 and sample[f"{side}_pending_sync_ns"] == 0
+            assert sample["second_stage_launch_ns"] > 0
+            assert sample["second_stage_ns"] <= sample["second_retain_ns"]
+        assert sample["first_stage_launch_ns"] == sample["first_stage_join_ns"] == 0
+        # A failed boundary may still publish a cut after the worker joins.
+        # Its measured parts must reconcile even when the receipt never finished.
+        for side in ("first", "second"):
+            cut = [sample[f"{side}_{name}_ns"] for name in ("copies", "replay", "project", "retain")]
+            assert min(cut) >= 0 and sum(cut) == sample[f"{side}_cut_ns"], sample
+            retained = [sample[f"{side}_{name}_ns"] for name in (
+                "owner_check", "proof_encode", "proof_publish", "file_bind",
+                "proof_check", "owner_recheck", "file_register", "stage_launch", "stage_join")]
+            assert min(retained) >= 0 and sum(retained) == sample[f"{side}_retain_ns"], sample
+            publication = [sample[f"{side}_proof_{name}_ns"] for name in (
+                "open", "write", "sync", "close", "directory")]
+            assert min(publication) >= 0 and sum(publication) == sample[f"{side}_proof_publish_ns"], sample
+            calls = (sample[f"{side}_submit_calls"], sample[f"{side}_lookup_calls"])
+            # In a fresh directory even a held lookup follows a successful link.
+            pending = [sample[f"{side}_pending_{name}_ns"] for name in (
+                "encode", "open", "write", "sync", "close", "link")]
+            assert min(pending) >= 0 and sum(pending) == sample[f"{side}_pending_ns"], sample
+            assert (sum(pending) > 0) == (calls == (1, 1)), sample
+            if term % 2:
+                assert calls == (0, 0), sample
+            if sample[f"{side}_receipt_ns"]:
+                # These runs start in a fresh directory, without a prior intent.
+                assert calls == (1, 1), sample
+                phases = [sample[f"{side}_{name}_ns"] for name in ("intent", "write", "lookup", "verify")]
+                assert min(phases) >= 0 and sum(phases) == sample[f"{side}_receipt_ns"], sample
+                assert sum(pending) == sample[f"{side}_write_ns"], sample
+                assert sample[f"{side}_blocks"] > 0, sample
+    return samples
+
+
+def check_turnover(result):
+    # Only the last pair drains without preparing another successor.
+    assert result["turnovers"] == result["days"] - 1
+    assert 3 <= result["turn_term"] < result["segments"] and result["turn_term"] % 2 == 1
+    parts = [result[f"turn_{part}_ns"] for part in ("close", "cleanup", "prepare")]
+    assert min(parts) > 0 and sum(parts) == result["turn_max_ns"]
+
+
 def rolling(root, capacity):
     days = 50
     rounds, lots = (250, 1) if capacity else (4, 2)
@@ -62,10 +157,12 @@ def rolling(root, capacity):
                    order_slots=500000) if capacity else {}
     cmd = command(root, days, test=None if capacity else "fixture", **options)
     # Keep CPU placement and partial progress on a failed boundary as well.
-    result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, timeout=480)
+    result = subprocess.run(cmd, text=True, capture_output=True, timeout=480)
+    print(result.stderr, file=sys.stderr, end="", flush=True)
     if result.returncode:
         print(result.stdout, flush=True)
         result.check_returncode()
+    samples = timeline(result.stderr, 101, rounds * 8, 250)
     output = result.stdout.splitlines()
     if output[0].startswith("allowed_cpus="):
         print(output.pop(0), flush=True)
@@ -93,6 +190,9 @@ def rolling(root, capacity):
     assert result["settled"] == 8 * rounds * 100 and result["orders"] == 8 * rounds * 101
     assert result["recovery_ns"] > 0 and result["peak_rss_bytes"] and result["files_bytes"]
     assert result["samples"] == result["orders"] and result["active_samples"] <= result["orders"]
+    check_turnover(result)
+    assert result["early_seals"] == sum(
+        s[side + "_primary_early_seal"] for s in samples for side in ("first", "second"))
     assert 0 <= result["early_seals"] <= result["segments"]
     assert result["cleanups"] == days and result["cleanup_max_ns"] > 0
     assert result["prepare_max_ns"] >= result["prepare_p99_ns"] > 0
@@ -118,6 +218,7 @@ def rolling(root, capacity):
     assert result["refused"] == result["frozen"] == 0
     assert 0 < result["BC_p99_ns"] <= result["AC_p99_ns"] <= result["AD_p99_ns"]
     assert result["max_queue_ns"] > 0 and 0 <= result["backlog_peak"] < result["orders"]
+    assert not list(root.glob("segments/*/.stage"))
     assert sum(1 for _ in (root / "segments").glob("*/committed")) == 100
     assert (root / "new").stat().st_size > 0
     if capacity:
@@ -128,6 +229,8 @@ def rolling(root, capacity):
             assert result["AC_p99_ns"] <= 50000
             assert result["AD_p99_ns"] <= 100000
         assert 0 < result["active_BC_p99_ns"] <= result["active_AC_p99_ns"] <= result["active_AD_p99_ns"]
+        from daily_rolling_receipts import check_receipts
+        check_receipts(root)
 
 
 def extended_history(root):
@@ -152,6 +255,7 @@ def extended_history(root):
 
 
 def check_boundary(stderr, term, closing):
+    samples = timeline(stderr, term, 32, 0, complete=False)
     boundary, = [line for line in stderr.splitlines() if line.startswith("rolling_boundary ")]
     row = dict(pair.split("=") for pair in boundary.split()[1:])
     assert int(row["term"]) == term and int(row["closing"]) == closing
@@ -164,9 +268,183 @@ def check_boundary(stderr, term, closing):
                if line.startswith("rolling_writer ")]
     assert len(windows) == len({w["segment"] for w in windows}) == term
     for w in windows:
-        assert w["published"] == w["confirmed"] + w["gap"]
+        assert 0 <= w["in_flight"] <= 64 and w["queued"] >= 0
+        assert w["published"] == w["confirmed"] + w["in_flight"] + w["queued"]
+        assert not w["failed"] and w["published"] == w["confirmed"] + w["gap"]
         assert 0 <= w["standby_confirmed"] <= w["published"]
         assert 0 <= w["verified"] <= w["published"]
+    return samples
+
+
+def held_business(root):
+    # The actual second primary synchronizes its configuration first.
+    # The next batch stays unconfirmed through the third-slot fence.
+    run = subprocess.run(command(root, 2, test="hold-second-business", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    samples = timeline(run.stderr, 3, 32, 0, complete=False)
+    assert "rolling_boundary term=3 closing=0 cleanup=1 prepared=0" in run.stderr
+    assert "cleanup_stage=primary_seal" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    live, = [fields(line, "rolling_writer") for line in run.stderr.splitlines()
+             if line.startswith("rolling_writer ")]
+    assert live["segment"] == 9 and not live["failed"]
+    pair = samples[1]
+    assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
+    assert pair["gap"] >= 96  # All 32 quote, submit, fill triples still outstanding.
+    for side in ("first", "second"):
+        assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
+        assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
+    assert "rolling_completed" not in run.stdout and not (root / "manifest").exists()
+    assert not (root / "new").exists() and not (root / "segments/3").exists()
+
+
+def replaced_directory(root):
+    run = subprocess.run(command(root, 2, test="replace-directory", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "reserved segment directory" in run.stderr, run
+    assert "frozen=1" in run.stderr and "rolling_completed" not in run.stdout
+    assert not list((root / "segments/2").iterdir())
+    assert not list((root / "detached-directory").iterdir())
+    assert not (root / "manifest").exists() and not (root / "new").exists()
+    for name in ("pending", "committed", "settlement-v1-*"):
+        assert not list(root.glob(f"segments/*/{name}"))
+
+
+def held_release(root):
+    # All four seals are complete, but the retired pair still owns its slots.
+    run = subprocess.run(command(root, 2, test="hold-release", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    assert "rolling_boundary term=3 closing=0 cleanup=1 prepared=0" in run.stderr
+    assert "cleanup_stage=release" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    samples = timeline(run.stderr, 3, 32, 0, complete=False)
+    pair = samples[1]
+    for side in ("first", "second"):
+        assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
+        assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
+    assert pair["cleanup_release_ns"] > 0 and pair["cleanup_seal_ns"] > 0
+    assert pair["cleanup_notice_ns"] == pair["cleanup_collect_ns"] == 0
+    assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
+    assert "rolling_completed" not in run.stdout and not (root / "manifest").exists()
+    assert not (root / "new").exists() and not (root / "segments/3").exists()
+
+
+def held_cut(root, side):
+    # Do not depend on the host filesystem taking longer than a live window.
+    run = subprocess.run(command(root, 2, test=f"hold-{side}-cut", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    samples = check_boundary(run.stderr, 3, 1)
+    stage = "first_wait" if side == "first" else "second_cut"
+    assert f"close_stage={stage} receipt_phase=idle" in run.stderr
+    assert "rolling_boundary term=3 closing=1 cleanup=0 prepared=0" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    # After fencing, joining can still finish the two valid cold receipts.
+    # It must not return either credit to the owner or start segment four.
+    pair = samples[1]
+    assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
+    for index, part in enumerate(("first", "second"), 1):
+        segment = root / "segments" / str(index)
+        assert (segment / "pending").samefile(segment / "committed")
+        assert not (segment / ".stage").exists()
+        assert pair[f"{part}_submit_calls"] == pair[f"{part}_lookup_calls"] == 1
+        assert pair[f"{part}_blocks"] > 0 and pair[f"{part}_receipt_ns"] > 0
+    for name in ("settlement-v1-*", "pending", "committed"):
+        assert sorted(p.parent.name for p in root.glob(f"segments/*/{name}")) == ["1", "2"]
+    assert "rolling_completed" not in run.stdout and not (root / "new").exists()
+    assert not (root / "manifest").exists() and not (root / "segments/4").exists()
+
+
+def held_receipt(root, rounds=4, *, side="first"):
+    # Hold one lookup after linking the receipt. With segment 15 occupying
+    # the third slot, even two committed files cannot admit segment 16.
+    run = subprocess.run(command(root, 8, test=f"hold-{side}-receipt", interval_us=0,
+                                 rounds=rounds, depth=min(rounds, 32), budget_mib=8192, mixed=0),
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    samples = timeline(run.stderr, 15, 8 * rounds, 0, complete=False)
+    assert "rolling_boundary term=15 closing=1 cleanup=0 prepared=0" in run.stderr, run
+    assert f"close_stage={side}_receipt receipt_phase=lookup_held" in run.stderr, run
+    assert f"rolling_stopped completed={120 * rounds} refused=0" in run.stderr and "frozen=1" in run.stderr
+    pair = samples[13]
+    assert pair["cleanup_ns"] == samples[14]["prepared_ns"] == 0
+    assert pair["first_submit_calls"] == pair["first_lookup_calls"] == 1
+    second = side == "second"
+    assert pair["second_submit_calls"] == pair["second_lookup_calls"] == int(second)
+    assert (pair["first_receipt_ns"] > 0) == second
+    assert (pair["first_blocks"] > 0) == second
+    assert pair["second_receipt_ns"] == pair["second_blocks"] == 0
+    assert "rolling_completed" not in run.stdout and not (root / "new").exists()
+    assert not (root / "manifest").exists() and not (root / "segments" / "15").exists()
+    # The second stage may exist while the first lookup is held. It must
+    # never be mistaken for a delivery or allow retirement.
+    assert (root / "segments/14/.stage").exists() == (not second)
+    expected = list(range(1, 15 if second else 14))
+    for name in ("committed", "pending", "settlement-v1-*"):
+        assert sorted(int(p.parent.name) for p in root.glob(f"segments/*/{name}")) == expected
+    # Each segment advances one generation, starting at 7. Only the held
+    # receipt may be reported as unresolved when the worker exits.
+    pending = [line for line in run.stderr.splitlines() if line.startswith("settlement pending ")]
+    assert pending == [f"settlement pending generation={expected[-1] + 6}"], pending
+
+
+def denied_second_stage(root):
+    # The projection and proof are available but the second worker has no
+    # image budget. Neither segment may acquire an intent in this case.
+    run = subprocess.run(command(root, 2, test="deny-second-stage", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling admission closed frozen=1" in run.stderr, run
+    assert "rolling second receipt stage" in run.stderr, run
+    assert (root / "segments.control/2.proof").is_file()
+    assert (root / "segments/1/.stage").is_file()
+    assert not (root / "segments/2/.stage").exists()
+    for name in ("pending", "committed", "settlement-v1-*"):
+        assert not list(root.glob(f"segments/*/{name}"))
+    samples = timeline(run.stderr, 3, 32, 0, complete=False)
+    for row in samples:
+        for side in ("first", "second"):
+            assert row[f"{side}_submit_calls"] == row[f"{side}_lookup_calls"] == 0
+    assert not (root / "manifest").exists() and not (root / "new").exists()
+
+
+def replaced_bound_proof(root, phase="bound"):
+    run = subprocess.run(command(root, 2, test=f"replace-{phase}-proof", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    original = root / "segments.control/2.original"
+    proof = root / "segments.control/2.proof"
+    assert original.read_bytes() == proof.read_bytes() and not original.samefile(proof)
+    assert run.returncode == 1 and "rolling admission closed frozen=1" in run.stderr, run
+    if phase == "bound":
+        assert "rolling proof changed before registration" in run.stderr, run.stderr
+    # Once registered, either the supervisor or the delivery worker can notice first.
+    assert not (root / "manifest").exists() and not run.stdout.count("rolling_day ")
+    assert not list(root.glob("segments/*/settlement-v1-*"))
+    assert not list(root.glob("segments/*/pending"))
+    assert not list(root.glob("segments/*/committed"))
+
+
+def replaced_stage(root):
+    run = subprocess.run(command(root, 2, test="replace-stage", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 1 and "rolling admission closed frozen=1" in run.stderr, run
+    assert run.stderr.count("settlement pending generation=7") == 1
+    # Unlike the held-lookup cases, publication failed before any pending link.
+    samples = [fields(line, "rolling_timing") for line in run.stderr.splitlines()
+               if line.startswith("rolling_timing ")]
+    assert [row["term"] for row in samples] == [1, 2, 3]
+    pair = samples[1]
+    assert pair["first_pending_ns"] == 0 and pair["second_receipt_ns"] == 0
+    assert pair["first_stage_ns"] > 0 and pair["first_receipt_ns"] == 0
+    assert pair["first_submit_calls"] == pair["first_lookup_calls"] == 1
+    assert pair["second_submit_calls"] == pair["second_lookup_calls"] == 0
+    assert len(list(root.glob("segments/*/settlement-v1-*"))) == 1
+    assert (root / "segments/1/.stage").is_file()
+    assert (root / "segments/2/.stage").is_file()
+    for name in ("pending", "committed"):
+        assert not list(root.glob(f"segments/*/{name}"))
+    assert not (root / "manifest").exists() and not (root / "new").exists()
 
 
 def missed_barrier(root):
@@ -189,6 +467,15 @@ def missed_barrier(root):
     assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (busy / "new").exists(), run
     assert not (busy / "manifest").exists() and not (busy / "segments" / "3").exists()
+    cleanup = root.with_name("cleanup")
+    run = subprocess.run(command(cleanup, 2, test="hold-cleanup", interval_us=0),
+                         capture_output=True, text=True, timeout=15)
+    assert run.returncode == 1 and "rolling segment credits exhausted" in run.stderr, run
+    timeline(run.stderr, 3, 32, 0, complete=False)
+    assert "rolling_boundary term=3 closing=0 cleanup=1 prepared=0" in run.stderr
+    assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
+    assert "rolling_completed" not in run.stdout and not (cleanup / "new").exists()
+    assert not (cleanup / "manifest").exists() and not (cleanup / "segments" / "3").exists()
     large = root.with_name("large-fixture")
     run = subprocess.run(command(large, 50, rounds=250, budget_mib=8192),
                          capture_output=True, text=True, timeout=15)
@@ -222,6 +509,15 @@ def lost_primary(root, fault):
     assert run.returncode == 1 and "rolling primary seal" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (root / "new").exists(), run
     assert (root / "detached").is_file() and not (root / "generation-9").exists()
+    # The first primary in the second pair loses its file. Do not report
+    # the unvisited second primary as sealed or reuse the previous pair.
+    failed, = [fields(line, "rolling_timing") for line in run.stderr.splitlines()
+               if line.startswith("rolling_timing term=4 ")]
+    assert failed["first_primary_published"] > 0 and failed["first_primary_verified"] == 0
+    if fault == "lost-primary":
+        assert failed["first_primary_early_seal"] == failed["first_primary_recheck_ns"] == 0
+    assert failed["cleanup_ns"] == 0
+    assert all(value == 0 for key, value in failed.items() if key.startswith("second_primary_"))
     stopped = next(line for line in run.stderr.splitlines() if line.startswith("rolling_stopped "))
     assert 4 * 32 <= fields(stopped, "rolling_stopped")["completed"] <= 5 * 32, run
     assert all((root / "segments" / str(n) / "committed").is_file() for n in range(1, 5))
@@ -237,11 +533,22 @@ with tempfile.TemporaryDirectory() as folder:
     capacity = bool(sys.argv[2:])
     rolling(base / "long", capacity)
     if not capacity:
+        for side in ("first", "second"):
+            held_cut(base / f"{side}-cut", side)
+        held_receipt(base / "first-lookup")
+        held_receipt(base / "second-lookup", side="second")
+        for phase in ("bound", "registered"):
+            replaced_bound_proof(base / phase, phase)
+        replaced_stage(base / "replaced")
+        denied_second_stage(base / "denied")
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
         lost_primary(base / "primary-seal", "lost-primary")
         lost_primary(base / "late-loss", "lost-after-publish")
+        held_business(base / "blocked-business")
+        held_release(base / "blocked-release")
+        replaced_directory(base / "replaced-directory")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
                                     ("disk", 5, {"min_disk": 2**63})]:
             run = subprocess.run(command(base / name, days, **options), capture_output=True,

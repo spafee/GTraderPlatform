@@ -805,12 +805,11 @@ struct MixedLoad {
       };
       for (U i=0;i<scene.count();++i) {
         const U index=(term-1)*scene.count()+i,k=i%route_count;
-        if (!feed.arrived(index)) {
+        feed.wait(index,[&] {
           warm[index]=1;
           group->warm_next(k);
           warm_snapshot(w.lanes[k]);
-          while (!feed.arrived(index)) relax_cpu();
-        }
+        });
         // Capture the owner's outstanding prefix *during* the single slow
         // sync. No extra clock, waiting or sample selection on the producer.
         if (joint && index>128 && !slow_cut && !(index%8) && archive.blocking.load()) {

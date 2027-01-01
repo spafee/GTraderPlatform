@@ -130,7 +130,19 @@ int main(int argc,char** argv) try {
     if (rolling_test) {
       const std::string_view test=argv[5];
       if (test=="fixture") mode=Mode::Fixture;
+      else if (test=="deny-second-stage" && days>=2) mode=Mode::DenySecondStage;
+      else if (test=="replace-registered-proof" && days==2) mode=Mode::ReplaceRegisteredProof;
+      else if (test=="replace-bound-proof" && days==2) mode=Mode::ReplaceBoundProof;
+      else if (test=="replace-stage" && days>=2) mode=Mode::ReplaceStage;
       else if (test=="hold-next") mode=Mode::HoldNext;
+      else if (test=="hold-cleanup" && days>=2) mode=Mode::HoldCleanup;
+      else if (test=="replace-directory" && days==2) mode=Mode::ReplaceDirectory;
+      else if (test=="hold-release" && days==2) mode=Mode::HoldRelease;
+      else if (test=="hold-first-cut" && days==2) mode=Mode::HoldFirstCut;
+      else if (test=="hold-second-cut" && days==2) mode=Mode::HoldSecondCut;
+      else if (test=="hold-second-business" && days==2) mode=Mode::HoldSecondBusiness;
+      else if (test=="hold-first-receipt" && days>=2) mode=Mode::HoldFirstReceipt;
+      else if (test=="hold-second-receipt" && days>=2) mode=Mode::HoldSecondReceipt;
       else if (test=="hold-close" && days>=2) mode=Mode::HoldClose;
       else if (test=="lost-after-publish" && days>=2) mode=Mode::LostAfterPublish;
       else if (test=="lost-primary" && days>=2) mode=Mode::LostPrimary;

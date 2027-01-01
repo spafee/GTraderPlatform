@@ -72,6 +72,31 @@ func TestQtMirror(t *testing.T) {
 	}
 }
 
+func TestQtStarting(t *testing.T) {
+	for _, stage := range []string{"WAITING", "BLOCKED"} {
+		b, err := NewBatch(t.TempDir(), "boot", "qt", "TAP")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const prefix = "UAT1\tboot\tTAP\t"
+		const start = prefix + "STARTING\n"
+		for _, bad := range []string{start + "client\n", prefix + "STARTING", "UAT1SIM\tboot\tTAP\tSTARTING\n"} {
+			if _, err := b.parseQt(bad); err == nil {
+				t.Fatal("invalid startup frame")
+			}
+		}
+		for _, want := range []string{"STARTING", "STARTING", stage} {
+			r, err := b.parseQt(prefix + want + "\n")
+			if err != nil || r.Stage != want || len(r.Orders) != 0 || r.Source != "qt" {
+				t.Fatal(want, r, err)
+			}
+		}
+		if _, err := b.parseQt(start); err == nil {
+			t.Fatal("startup after", stage)
+		}
+	}
+}
+
 func TestMissingQuoteState(t *testing.T) {
 	b, err := NewBatch(t.TempDir(), "blocked", "qt", "TAP")
 	if err != nil {
@@ -84,6 +109,59 @@ func TestMissingQuoteState(t *testing.T) {
 	for _, state := range []string{"WAITING", "INSERTING", "CANCELED"} {
 		if _, err := b.parseQt(prefix + state + "\n"); err == nil {
 			t.Fatal("blocked session changed state")
+		}
+	}
+}
+
+func TestSimulatorMirrors(t *testing.T) {
+	for _, tc := range []struct{ source, version string }{
+		{"qt-simulator", "UAT1SIM"}, {"qt-replay", "UAT1REPLAY"},
+	} {
+		for _, vendor := range []string{"CTP", "TAP"} {
+			t.Run(tc.source+vendor, func(t *testing.T) {
+				b, err := NewBatch(t.TempDir(), "desk", tc.source, vendor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				header := tc.version + "\tdesk\t" + vendor + "\t"
+				frame := func(state string) string {
+					var rows string
+					for _, src := range []string{"client", "platform", "counter"} {
+						rows += src + "\tdesk\t" + vendor + "\t20261231\tGC2701\t000000000042\t      A123456\tBUY\t21000\t1\t" + state + "\t0\n"
+					}
+					return rows
+				}
+				w, c := frame("WORKING"), frame("CANCELED")
+				active, done := header+"WORKING\n"+w, header+"CANCELED\n"+w+c
+				reject := func(s string) {
+					t.Helper()
+					if r, e := b.parseQt(s); e == nil || r != nil {
+						t.Fatal("accepted invalid mirror")
+					}
+				}
+				reject(header + "STARTING\n")
+				if tc.source == "qt-replay" {
+					reject(header + "BLOCKED\n")
+					reject(header + "INSERTING\n")
+					reject(header + "CANCELING\n" + w)
+				}
+				for _, v := range []string{"UAT1", "UAT1SIM", "UAT1REPLAY"} {
+					if v != tc.version {
+						reject(strings.Replace(active, tc.version, v, 1))
+					}
+				}
+				for _, bad := range []string{strings.Replace(active, "A123456", "A123457", 1), strings.Replace(active, "      A", "     A", 1), strings.ReplaceAll(active, "000000000042", "0000000000042"), strings.ReplaceAll(active, "\t0\n", "\t1\n")} {
+					reject(bad)
+				}
+				if r, e := b.parseQt(active); e != nil || r.Source != tc.source || r.Orders[vendor][0].Working.Sys != "      A123456" {
+					t.Fatal(r, e)
+				}
+				reject(strings.ReplaceAll(done, "A123456", "A123457"))
+				if r, e := b.parseQt(done); e != nil || r.Orders[vendor][2].Canceled.State != "CANCELED" {
+					t.Fatal(r, e)
+				}
+				reject(active)
+			})
 		}
 	}
 }

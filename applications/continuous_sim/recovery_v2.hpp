@@ -1,5 +1,6 @@
 #pragma once
 #include "control_evidence_v2.hpp"
+#include "timing_v2.hpp"
 #include <functional>
 
 namespace {
@@ -35,9 +36,14 @@ public:
 
   // Called after independent receiver reconciliation and before any attempt
   // at settlement. Read the published owner directly, not the local archive.
+  // Optional monotonic boundaries on the cold worker, never on the order path.
+  struct RetainTimes {
+    U checked{},encoded{},published{};
+    control_v2::WriteTimes publication{};
+  };
   static void retain(const Path& segment,const Scenario& s,const Config& c,
                      const R::Reconciliation& proof,const S::Source& src,
-                     std::optional<runtime::ReplaySealV1> seal={}) {
+                     std::optional<runtime::ReplaySealV1> seal={},RetainTimes* times=nullptr) {
     using namespace control_v2;
     require(!runtime::HotPathIoScopeV1::active() && !proof.receivers.empty(),"control evidence");
     const auto root=control(segment.parent_path());
@@ -52,9 +58,11 @@ public:
               runtime::verified_file_cut_v1(owner)==seal->file,"changed independent owner cutoff");
     } else seal=src.copy(owner);
     require(seal && seal->cut.attempted==src.progress().published,"independent owner cutoff");
-    auto data=encode(c,proof,*seal);
-    require(data.size()<s.budget()/8/sizeof(U),"control evidence budget");
-    control_v2::write(root/(key+".proof"),std::move(data));
+    if (times) times->checked=elapsed_ns();
+    auto data=encode(c,proof,*seal,s.budget()/8/sizeof(U));
+    if (times) times->encoded=elapsed_ns();
+    control_v2::write(root/(key+".proof"),std::move(data),times ? &times->publication : nullptr);
+    if (times) times->published=elapsed_ns();
   }
 
   static void finish(const Path& dir,const Scenario& s,U term,const Book& book) {

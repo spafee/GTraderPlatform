@@ -1,5 +1,6 @@
 #pragma once
 #include "scene_v2.hpp"
+#include "timing_v2.hpp"
 #include <bit>
 #include <sys/stat.h>
 
@@ -25,13 +26,19 @@ inline void sync_directory(const Path& path) {
   require(!::close(fd) && !status,"control directory sync");
 }
 
-inline void write(const Path& file,Words data) {
+using WriteTimes=ColdWriteTimes;
+
+inline void write(const Path& file,Words data,WriteTimes* times=nullptr) {
   data.push_back(Storage::stamp(data));
   const int fd=::open(file.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
   require(fd>=0,"exclusive control evidence");
+  runtime::JournalCommitIoV1 io{};
+  if (times) io=times->begin();
   const auto status=runtime::journal_commit_bytes_v1(fd,
-      {reinterpret_cast<const std::uint8_t*>(data.data()),data.size()*sizeof(U)});
+      {reinterpret_cast<const std::uint8_t*>(data.data()),data.size()*sizeof(U)},io);
+  if (times) times->synced=elapsed_ns();
   require(!::close(fd) && status==runtime::JournalCommitStatusV1::Durable,"control evidence sync");
+  if (times) times->closed=elapsed_ns();
   sync_directory(file.parent_path());
 }
 
@@ -70,7 +77,7 @@ inline Words closing(U term,const Book& book,const Scenario& s) {
   return data;
 }
 
-inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& owner) {
+inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& owner,U limit_words) {
   const auto& m=owner.manifest;
   const auto& g=c.group;
   const auto& f=owner.file;
@@ -80,10 +87,20 @@ inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& o
           origin.cut.attempted==owner.cut.attempted && f.length==f.file_size &&
           f.length==origin.file.length && f.crc32==origin.file.crc32 &&
           proof.receivers.size()==c.partitions.size(),"controller cutoff");
-  Words w{format,g.tenant,g.partition,proof.generation,g.revision,proof.trading_day,
+  // The immutable spans already tell us the exact wire length. Reserve
+  // once, including the stamp appended by write(), within the same limit.
+  const U header[]{format,g.tenant,g.partition,proof.generation,g.revision,proof.trading_day,
           m.domain,m.schema,m.code,m.configuration,m.initial,m.references,m.seed,m.experiment,
           owner.cut.attempted,f.device,f.inode,f.length,f.crc32,origin.file.device,origin.file.inode,
           proof.accounts.size(),proof.positions.size(),proof.orders.size(),proof.receivers.size()};
+  using Size=__uint128_t;
+  Size count=std::size(header)+Size(14)*proof.accounts.size()+Size(4)*proof.positions.size()
+             +Size(18)*proof.orders.size()+Size(8)*proof.receivers.size();
+  for (const auto& h:proof.receivers) count+=Size(MemoryRouteWordsV1{}.size())*h.facts().size();
+  Words w;
+  require(count<limit_words && count<w.max_size(),"control evidence budget");
+  w.reserve(static_cast<std::size_t>(count)+1);
+  w.insert(w.end(),std::begin(header),std::end(header));
   for (const auto& a:proof.accounts) {
     const auto& t=a.terms;
     const auto& b=a.cash;
@@ -110,6 +127,7 @@ inline Words encode(const Config& c,const R::Reconciliation& proof,const Seal& o
       w.insert(w.end(),row.begin(),row.end());
     }
   }
+  require(w.size()==count,"control evidence length");
   return w;
 }
 

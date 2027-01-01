@@ -204,6 +204,13 @@ class PreallocatedRiskOmsV1 {
   // GRC1 route authority before the first applied fill.
   std::atomic<std::uint32_t> route_claim_state_{};
   [[nodiscard]] bool on_owner() const noexcept;
+  // One owner-only lookup of both sides of the reservation. Return values,
+  // never pointers into slots that the next command can mutate.
+  struct OrderQuantities {
+    std::uint64_t reserved,executed;
+  };
+  [[nodiscard]] std::optional<OrderQuantities> order_quantities(
+      std::uint64_t tenant,std::uint64_t reservation,std::uint64_t order) const noexcept;
   [[nodiscard]] detail::PreparationOriginV1 preparation_origin() const noexcept {
     return {instance_,generation_,this,causal_transition_frozen_};
   }

@@ -130,8 +130,17 @@ void UatWindow::serve() {
   // A local reader gets one immutable snapshot, never a command channel.
   while (auto* socket=mirror.nextPendingConnection()) {
     connect(socket,&QLocalSocket::disconnected,socket,&QObject::deleteLater);
-    const QByteArray state=phase==Phase::Blocked?"BLOCKED":phase==Phase::Finished?"CANCELED":phase==Phase::Working?"WORKING":
-                           phase==Phase::Canceling?"CANCELING":phase==Phase::Inserting?"INSERTING":"WAITING";
+    QByteArray state;
+    switch (phase) {
+      case Phase::Starting: state="STARTING"; break;
+      case Phase::Ready: state="WAITING"; break;
+      case Phase::Blocked: state="BLOCKED"; break;
+      case Phase::Inserting: state="INSERTING"; break;
+      case Phase::Working: state="WORKING"; break;
+      case Phase::Canceling: state="CANCELING"; break;
+      case Phase::Finished: state="CANCELED"; break;
+      case Phase::Failed: socket->disconnectFromServer(); continue;
+    }
     socket->write("UAT1\t"+run+"\t"+vendor+"\t"+state+"\n"+rows);
     socket->disconnectFromServer();
   }

@@ -69,19 +69,124 @@ def memory():
     return fields
 
 
+def check_bc_rank(n, slow, basis_points, value):
+    """Match the producer's zero-based sorted[n * p / 10000] against the slow suffix."""
+    if (value > 10000) != (n * basis_points // 10000 >= n - slow):
+        raise ValueError("BC rank disagrees with slow count")
+
+
+def check_business_diagnostics(totals, crossings, splits, routes, bc):
+    """Reconcile optional BC diagnostics emitted after the measured window."""
+    if crossings is None:
+        if splits:
+            raise ValueError("missing crossing summary")
+        return
+
+    def counts(values):
+        slow, samples = [], 0
+        for value in values:
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]+/[0-9]+", value):
+                raise ValueError("invalid BC counters")
+            missed, population = map(int, value.split("/"))
+            if missed > population:
+                raise ValueError("BC misses exceed population")
+            samples += population
+            slow.append(missed)
+        if samples != totals["orders"]:
+            raise ValueError("wrong BC population")
+        return slow
+
+    if set(crossings) != {"neither", "quote", "submit", "both"}:
+        raise ValueError("wrong crossing categories")
+    parts = ("quote_only", "submit_only", "both", "combined")
+    expected = [totals["bc_" + name] for name in parts]
+    phase = totals["business_core_over_10us_by_phase_50us"]
+    if not isinstance(phase, str):
+        raise ValueError("invalid phase summary")
+    bins = counts(phase.split(","))
+    if len(bins) != 20 or sum(counts(crossings.values())) != sum(bins) or sum(bins) != sum(expected):
+        raise ValueError("BC slow totals disagree")
+    for key, rank in (("p50_ns", 5000), ("p99_ns", 9900), ("p999_ns", 9990), ("p9999_ns", 9999)):
+        if key in bc:
+            check_bc_rank(totals["orders"], sum(bins), rank, bc[key])
+    if (totals["bc_worst_quote_ns"] + totals["bc_worst_submit_ns"] != bc["max_ns"]
+            or not 0 <= totals["bc_worst_index"] < totals["orders"]):
+        raise ValueError("BC worst sample mismatch")
+    if not splits:
+        return  # The original crossing format has no per-route breakdown.
+    if set(splits) != set(routes) or set(splits) != set(range(totals["routes"])):
+        raise ValueError("missing controller split")
+    names = set(parts) | {"due_A_p99_ns", "AB_p99_ns", "quote_p99_ns", "submit_p99_ns",
+                          "slow_bc", "late_input", "queued", "phase_50us"}
+    tail_keys = {"BC_p999_ns", "BC_p9999_ns", "BC_max_ns", "BC_index", "BC_quote_ns", "BC_submit_ns"}
+    observed = [0] * 20
+    for index, row in splits.items():
+        if set(row) != names or any(not isinstance(row[k], int) for k in names - {"phase_50us"}):
+            raise ValueError("invalid controller split")
+        raw = row["phase_50us"]
+        if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(,[0-9]+){19}", raw):
+            raise ValueError("invalid controller phase counts")
+        phases = list(map(int, raw.split(",")))
+        slow = row["slow_bc"]
+        if (not max(row["late_input"], row["queued"]) <= slow <= totals["orders_per_route"]
+                or sum(phases) != slow or sum(row[k] for k in parts) != slow):
+            raise ValueError("controller slow counts disagree")
+        route = routes[index]
+        check_bc_rank(route["n"], slow, 9900, route["BC_ns"])
+        # Each half exceeding the budget necessarily belongs to the slow BC suffix.
+        # Do not sum the two percentiles, which can come from different samples.
+        for part in ("quote", "submit"):
+            rank = row[part + "_p99_ns"]
+            check_bc_rank(route["n"], row[part + "_only"] + row["both"], 9900, rank)
+            if rank > route["BC_ns"]:
+                raise ValueError("component P99 exceeds BC P99")
+        if not tail_keys.issubset(route):
+            raise ValueError("missing BC route tail")
+        check_bc_rank(route["n"], slow, 9990, route["BC_p999_ns"])
+        check_bc_rank(route["n"], slow, 9999, route["BC_p9999_ns"])
+        # With 6250 samples, the P99.99 rank is the last element.
+        if (not route["BC_ns"] <= route["BC_p999_ns"] <= route["BC_p9999_ns"] == route["BC_max_ns"]
+                or route["BC_max_ns"] != route["BC_quote_ns"] + route["BC_submit_ns"]
+                or not 0 <= route["BC_index"] < totals["orders"]
+                or route["BC_index"] % totals["routes"] != index):
+            raise ValueError("BC route peak mismatch")
+        if route["BC_max_ns"] > 10000:
+            category = int(route["BC_quote_ns"] > 10000) + 2 * int(route["BC_submit_ns"] > 10000)
+            if not row[("combined", "quote_only", "submit_only", "both")[category]]:
+                raise ValueError("BC peak absent from component counts")
+        observed = [a + b for a, b in zip(observed, phases)]
+    # The producer scans in order and replaces a peak only on strict increase.
+    peak = max(routes.values(), key=lambda r: (r["BC_max_ns"], -r["BC_index"]))
+    if (peak["BC_max_ns"] != bc["max_ns"] or peak["BC_index"] != totals["bc_worst_index"]
+            or peak["BC_quote_ns"] != totals["bc_worst_quote_ns"]
+            or peak["BC_submit_ns"] != totals["bc_worst_submit_ns"]):
+        raise ValueError("BC route peak disagrees with stage sample")
+    if observed != bins or [sum(r[k] for r in splits.values()) for k in parts] != expected:
+        raise ValueError("controller splits disagree with aggregate")
+
+
 def business_metrics(data):
     """Validate a complete business-group run independently of its exit code."""
     totals, stages, routes, threads = {}, {}, {}, {}
+    crossings, splits = None, {}
     for line in data.splitlines():
+        fields = line.split()
+        crossing = fields[:1] == ["business_core_over_10us_by_ms_crossing"]
         row = {}
-        for field in line.split():
+        for field in fields[1:] if crossing else fields:
             name, raw = field.split("=")
             if name in row:
                 raise ValueError("duplicate metric " + name)
             row[name] = int(raw) if raw.isdecimal() else raw
-        category = next((key for key in ("stage", "route", "thread") if key in row), None)
+        if crossing:
+            if crossings is not None:
+                raise ValueError("duplicate crossing summary")
+            crossings = row
+            continue
+        category = next((key for key in ("stage", "route", "thread", "controller_split") if key in row), None)
         if category:
-            table = {"stage": stages, "route": routes, "thread": threads}[category]
+            table = {"stage": stages, "route": routes, "thread": threads,
+                     "controller_split": splits}[category]
             index = row.pop(category)
             if index in table:
                 raise ValueError("duplicate " + category)
@@ -100,6 +205,7 @@ def business_metrics(data):
     for key, value in expected.items():
         if totals.get(key) != value:
             raise ValueError("missing or incorrect " + key)
+    check_business_diagnostics(totals, crossings, splits, routes, stages["BC"])
     day = 86400 * 10**9
     if not (day <= totals["arrival_ns"] <= totals["accepted_ns"] < day + 1000250000
             and totals["drain_ns"] == totals["accepted_ns"] - totals["arrival_ns"]
@@ -127,7 +233,12 @@ def business_metrics(data):
     for key in ("p50_ns", "p99_ns", "max_ns", "over_1ms"):
         if totals[key] != stages["AD"][key]:
             raise ValueError("AD disagrees with total " + key)
-    return dict(totals=totals, stages=stages, bindings=routes, threads=threads)
+    result = dict(totals=totals, stages=stages, bindings=routes, threads=threads)
+    if crossings is not None:
+        result["crossings"] = crossings
+    if splits:
+        result["controller_splits"] = splits
+    return result
 
 
 def capture_progress(metrics, report):

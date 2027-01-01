@@ -93,6 +93,85 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(r["guard_reasons"], ["timeout"])
         self.assertEqual(self.supervise(3072, 8192, 87119, finish=87120)["state"], "passed")
 
+    def test_business_diagnostics(self):
+        # Archived runs predate the optional crossing and per-route records.
+        old = (Path(__file__).resolve().parents[1] / "docs/verification/linux-soak-1230/host-5.txt").read_text()
+        self.assertEqual(soak.business_metrics(old)["totals"]["orders"], 200000)
+        crossing = ("business_core_over_10us_by_ms_crossing "
+                    "neither=10/199997 quote=2/2 submit=1/1 both=0/0\n")
+        # Distribute the historical 13 slow samples over the 32 route records.
+        def split(i):
+            counts = [int(i < 8 or i == 12), int(9 <= i < 12), 0, int(i == 8)]
+            slow = sum(counts)
+            phases = [0] * 20
+            if slow:
+                phases[[0, 1, 1, 4, 14][i] if i < 5 else 19] = 1
+            return (f"controller_split={i} due_A_p99_ns=1 AB_p99_ns=2 quote_p99_ns=3 submit_p99_ns=4 "
+                    f"slow_bc={slow} late_input=0 queued=0 combined={counts[3]} quote_only={counts[0]} "
+                    f"submit_only={counts[1]} both=0 phase_50us=" + ",".join(map(str, phases)) + "\n")
+
+        main = old.rstrip() + "\n" + crossing
+        self.assertEqual(soak.business_metrics(main)["crossings"]["quote"], "2/2")
+        def with_tail(line):
+            if not line.startswith("route="):
+                return line
+            i = int(line.split()[0].split("=")[1])
+            peak = 44890 if i == 12 else (12000 if i < 12 else 9000)
+            index = 98924 if i == 12 else i
+            submit = 2000 if i == 8 else (11700 if 9 <= i < 12 else 300)
+            return (line + f" BC_p999_ns=8000 BC_p9999_ns={peak} BC_max_ns={peak}"
+                    f" BC_index={index} BC_quote_ns={peak-submit} BC_submit_ns={submit}")
+
+        full = "".join(with_tail(line) + "\n" for line in main.splitlines())
+        full += "".join(split(i) for i in range(32))
+        self.assertEqual(len(soak.business_metrics(full)["controller_splits"]), 32)
+        with patch.dict(os.environ, GTRADER_SOAK_OWNER_LEAD_MS="1"):
+            self.assertEqual(self.supervise(3072, 8192, 86430, business=full)["state"], "passed")
+            self.assertEqual(self.supervise(3072, 8192, 86399, business=full)["state"], "failed")
+        # Equal maxima use the earliest sample, not the lowest numbered route.
+        tied = full.replace("BC_p9999_ns=12000 BC_max_ns=12000 BC_index=0 BC_quote_ns=11700",
+                            "BC_p9999_ns=44890 BC_max_ns=44890 BC_index=99200 BC_quote_ns=44590")
+        self.assertNotEqual(tied, full)
+        self.assertEqual(soak.business_metrics(tied)["totals"]["bc_worst_index"], 98924)
+        # Plausible totals can still hide a route or stage with an impossible rank.
+        for invalid in (tied.replace("bc_worst_index=98924", "bc_worst_index=99200"),
+                        full.replace("bc_worst_index=98924", "bc_worst_index=98956"),
+                        full.replace("bc_worst_index=98924", "bc_worst_index=98925"),
+                        full.replace("bc_worst_quote_ns=44590 bc_worst_submit_ns=300",
+                                     "bc_worst_quote_ns=44589 bc_worst_submit_ns=301"),
+                        full.replace("quote_p99_ns=3", "quote_p99_ns=10001", 1),
+                        full.replace("quote_p99_ns=3", "quote_p99_ns=2521", 1),
+                        full.replace("submit_p99_ns=4", "submit_p99_ns=10001", 1),
+                        full.replace("BC_quote_ns=11700 BC_submit_ns=300",
+                                     "BC_quote_ns=300 BC_submit_ns=11700", 1),
+                        full.replace("BC_ns=2520", "BC_ns=10001", 1),
+                        full.replace("p999_ns=5950", "p999_ns=10001", 1),
+                        full.replace("bc_worst_quote_ns=44590", "bc_worst_quote_ns=44591"),
+                        full.replace("BC_p999_ns=8000", "BC_p999_ns=11000", 1),
+                        full.replace("BC_index=0 ", "BC_index=1 ", 1),
+                        full.replace("BC_max_ns=12000 ", "", 1),
+                        full.replace("BC_submit_ns=300", "BC_submit_ns=301", 1),
+                        full + crossing, full + split(0), full.replace(split(4), ""),
+                        full.replace("quote=2/2", "quote=3/2"), full.replace("both=0/0", "both=0/1"),
+                        full.replace("phase_50us=1,", "phase_50us=0,", 1),
+                        full.replace("slow_bc=1", "slow_bc=2", 1),
+                        full.replace("queued=0", "queued=2", 1), full + "unknown_tag a=1\n",
+                        full.replace("submit=1/1", "orders=1/1"),
+                        full.replace("quote_only=1 submit_only=0", "quote_only=0 submit_only=1", 1)):
+            with self.assertRaises(ValueError):
+                soak.business_metrics(invalid)
+
+    def test_slow_rank_boundaries(self):
+        for n, rank, first_slow in ((6250, 9900, 63), (6250, 9990, 7), (6250, 9999, 1),
+                                    (200000, 9900, 2000), (200000, 9999, 20)):
+            with self.subTest(n=n, rank=rank):
+                soak.check_bc_rank(n, first_slow - 1, rank, 10000)
+                soak.check_bc_rank(n, first_slow, rank, 10001)
+                with self.assertRaises(ValueError):
+                    soak.check_bc_rank(n, first_slow, rank, 10000)
+                with self.assertRaises(ValueError):
+                    soak.check_bc_rank(n, first_slow - 1, rank, 10001)
+
     def test_business_day(self):
         # Synthetic boundary data for the parser only, never a duration sample.
         rows = [

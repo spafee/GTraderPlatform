@@ -7,6 +7,11 @@
 #include <bit>
 
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <semaphore>
+#include <unistd.h>
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
@@ -132,6 +137,89 @@ public:
   }
 };
 
+// Keep the recorder live across two blocked syncs. The first flush observes
+// an empty queue; the next poll sees the entire projection backlog at once.
+void coalesced_positions(U backlog,bool fail_second) {
+  using namespace std::chrono_literals;
+  using Worker=AsyncArchiveWorkerV1;
+  constexpr ReplayManifestV1 scenario{scope,PositionCodec::domain,PositionCodec::schema,2,3,4,5,0};
+  const U count=backlog+2;
+  Recorder recorder(scope,count);
+  PositionConsumer live(&recorder);
+  Scratch temporary;
+  const auto file=std::filesystem::path{temporary.directory}/"coalesced.goa";
+  Worker worker;
+  struct Gate {
+    std::binary_semaphore entered{0},resume{0};
+    bool fail{};
+    unsigned calls{};
+    static int sync(void* raw,int fd) noexcept {
+      auto& gate=*static_cast<Gate*>(raw);
+      assert(!HotPathIoScopeV1::active());
+      if (++gate.calls<=2) {
+        gate.entered.release();
+        assert(gate.resume.try_acquire_for(30s));
+      }
+      if (gate.calls==2 && gate.fail) { errno=EIO;return -1; }
+      return ::fsync(fd);
+    }
+  } gate;
+  gate.fail=fail_second;
+  ArchiveResultV1 result;
+  ArchiveDiagnosticV1 report;
+  std::atomic<bool> stopped{};
+  U now=100;
+  const BusinessClockV1 clock{&now,[](const void* p) noexcept {return *static_cast<const U*>(p);}};
+  const EventEnvelopeV1 first{1,1,7,90,1,80,81,1};
+  const Fill buy{500,1,90,Side::Buy};
+  assert(live.apply(first,buy,clock));
+  worker.start([&](Worker& progress) {
+    result=archive_owner_v1(file,scenario,recorder,stopped,PositionCodec{},
+        {&gate,nullptr,Gate::sync},report,&progress,ArchiveBatchV1::Burst,ArchiveIdleV1::Coalesce);
+    return result.status==ArchiveStatusV1::Sealed;
+  });
+  assert(gate.entered.try_acquire_for(30s));
+  std::int64_t expected=1;
+  for (U i=1;i<=backlog;++i) {
+    ++now;
+    const bool sell=i%2;
+    const EventEnvelopeV1 event{i+1,1,7,90+i%2,1+i/2,80,81,1};
+    const Fill fill{500+i,sell ? 2U : 1U,90+i,sell ? Side::Sell : Side::Buy};
+    assert(live.apply(event,fill,clock));
+    expected+=sell ? -2 : 1;
+    assert(live.current.facts==i+1 && live.current.delta==expected);
+  }
+  assert(recorder.pending()==backlog && !worker.progress().confirmed);
+  gate.resume.release();
+  assert(gate.entered.try_acquire_for(30s));
+  assert(worker.progress().confirmed==1 && !recorder.pending());
+  ++now;
+  assert(live.duplicate(first,buy,clock));
+  assert(live.current.facts==count-1 && live.current.repeated && live.current.delta==expected);
+  stopped.store(true,std::memory_order_release);
+  worker.request_stop();
+  gate.resume.release();
+  worker.join();
+  const auto progress=worker.progress();
+  assert(!report.first && !report.missing && report.confirmed_through==progress.confirmed);
+  if (fail_second) {
+    assert(gate.calls==2 && progress.state==Worker::State::Failed);
+    assert(result.status==ArchiveStatusV1::Unknown && !result.seal);
+    assert(progress.confirmed==1 && !progress.verified && recorder.pending()==1);
+    assert(report.uncertain && report.uncertain->first==2 && report.uncertain->last==count-1);
+    return;
+  }
+  assert(gate.calls==3 && progress.state==Worker::State::Drained);
+  assert(!report.uncertain && progress.confirmed==count && progress.verified==count);
+  assert(!recorder.pending() && result.seal && result.seal->cut.attempted==count);
+  const auto restored=ReplaySourceV1<Fill,Observation>::load(file,*result.seal,PositionCodec{});
+  assert(restored && restored->records().size()==count);
+  PositionConsumer isolated;
+  Replay player(scenario,*restored);
+  for (U i=0;i<count;++i) assert(player.step(isolated));
+  assert(player.complete() && isolated.compare(live.current).empty());
+}
+
 void exercise(bool sell_first) {
   Recorder recorder(scope,3);
   PositionConsumer live(&recorder);
@@ -215,4 +303,8 @@ void exercise(bool sell_first) {
 int main() {
   exercise(false);
   exercise(true);
+  for (U backlog:{63,64}) {
+    coalesced_positions(backlog,false);
+    coalesced_positions(backlog,true);
+  }
 }

@@ -49,6 +49,18 @@ target_include_directories(gtrader_partition_runtime PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_link_libraries(gtrader_partition_runtime PUBLIC Threads::Threads)
+# GOA1 needs IEEE CRC32, not the Castagnoli instruction on x86. Use the
+# system library's CPU dispatch where available. Preserve standalone builds.
+set(runtime_use_libdeflate OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  find_package(libdeflate CONFIG QUIET)
+  if(TARGET libdeflate::libdeflate_shared)
+    set(runtime_use_libdeflate ON)
+    target_compile_definitions(gtrader_partition_runtime PRIVATE GTRADER_JOURNAL_LIBDEFLATE=1)
+    target_link_libraries(gtrader_partition_runtime PRIVATE libdeflate::libdeflate_shared)
+  endif()
+endif()
+message(STATUS "Runtime journal CRC32 with libdeflate: ${runtime_use_libdeflate}")
 target_include_directories(gtrader_partition_runtime PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
 if(GTRADER_RUNTIME_TCP_AUTH_CRYPTO AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))

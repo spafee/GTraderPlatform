@@ -142,3 +142,51 @@ it('polls the open Qt order, distinguishes a pending cancel and clears a lost fe
     vi.useRealTimers()
   }
 })
+
+it.each([
+  ['qt-simulator', 'Qt 外部模拟站点', '实时'],
+  ['qt-replay', 'Qt 历史回放', '回放'],
+])('keeps the declared origin visible throughout %s', async (source, label, marker) => {
+  vi.useFakeTimers()
+  try {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ ...report, source, stage: 'WAITING', orders: {} }))
+      .mockResolvedValueOnce(Response.json({ ...report, source, stage: 'CANCELED' }))
+    vi.stubGlobal('fetch', fetch)
+    const wrapper = page()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(label)
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(wrapper.text()).toContain(working.ref)
+    expect(wrapper.get('tbody').text()).toContain(marker)
+    if (source === 'qt-replay') expect(wrapper.text()).not.toContain('实时')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('distinguishes Qt startup from a ready order desk before a TAP block', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const frame = (stage: string) => Response.json({ ...report, source: 'qt', stage, orders: {} })
+    const fetch = vi.fn().mockResolvedValueOnce(frame('STARTING')).mockResolvedValueOnce(frame('BLOCKED'))
+    vi.stubGlobal('fetch', fetch)
+    const wrapper = page()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('等待平台登录')
+    expect(wrapper.text()).not.toContain('等待 Qt 报单')
+    expect(wrapper.text()).not.toContain('已撤')
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(wrapper.text()).toContain('未预占，禁止报单')
+    expect(wrapper.text()).not.toContain('等待平台登录')
+    expect(wrapper.find('table').exists()).toBe(false)
+    wrapper.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})

@@ -76,6 +76,71 @@ class ClockComparisonTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(compare(lines, 5, baseline(IDLE)))
 
+    def test_binding_pressure(self):
+        for bindings in (5, 16):
+            n = 200000 // bindings
+            rows = report(bindings)
+            for k in range(bindings):
+                rows += [f"binding_tail={k} stage=AB n={n} budget_ns=50000 over_budget=1",
+                         f"binding_tail={k} stage=AC n={n} budget_ns=50000 over_budget=2",
+                         f"binding_pressure={k} bc_by_late_ab=1/{n-3},0/1,0/2,0/0 "
+                         f"overlap=0/2 ac_before=1 ac_during=1 phase_50us=" + windows(f"0/{n-1}", "1/1")]
+
+            def audit(lines):
+                return list(compare(lines, bindings, baseline(IDLE)))
+
+            with self.assertRaises(ValueError):
+                list(compare(report(bindings), bindings, baseline(IDLE), require_pressure=True))
+            self.assertEqual(audit(rows), audit(report(bindings)))
+            last = rows[-1]
+            for bad in (rows[:-1], rows + [last], rows[:-3] + [last], rows + [rows[-2]],
+                        rows[:-1] + [last.replace("overlap=0/2", "overlap=2/2")],
+                        rows[:-1] + [last.replace("overlap=0/2", f"overlap=0/{n}")],
+                        rows[:-1] + [last.replace("ac_before=1", "ac_before=0")],
+                        rows[:-1] + [last.replace("ac_during=1", "ac_during=0")],
+                        rows[:-1] + [last.replace("ac_during=1", "ac_during=-1")],
+                        rows[:-1] + [last.replace("ab=1/", "ab=0/")],
+                        rows[:-1] + [last.replace("0/1,0/2", "0/3,0/0")],
+                        rows[:-1] + [last.replace(f"0/{n-1},0/0", f"0/{n-2},0/1")],
+                        rows[:-1] + [last.replace(",1/1", ",0/1")]):
+                with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
+                    audit(bad)
+
+    def test_microsecond_counts_on_both_sides(self):
+        def bins(size, first=0):
+            return ",".join(map(str, [first] + [0] * (size - 1)))
+
+        def row(kind, n):
+            leading = int(kind == "idle")
+            last = n - leading
+            text = (f"core_short_cadence={kind} n={n} lag1=0 lag2=0 lag4=0 "
+                    f"slow_990_999us={bins(10, last)} slow_0_49us={bins(50, leading)} "
+                    f"slow_950_989us={bins(40)}")
+            if kind == "bc":
+                text += (f" total_990_999us={bins(10, last)} total_0_49us={bins(50, 200000-n)} "
+                         f"total_950_989us={bins(40)}")
+            return text
+
+        idle, bc = row("idle", 3), row("bc", 5)
+        control = baseline(IDLE + [idle], require_edges=True)
+        self.assertEqual(len(list(compare(report(5) + [bc], 5, control, require_edges=True))), 5)
+        # Keep every 50 us count but remove one required crossing.
+        noncrossing = [s.replace("0/47,2/2", "1/48,1/1") for s in IDLE]
+        with self.assertRaisesRegex(ValueError, "missing millisecond crossings"):
+            baseline(noncrossing + [idle], require_edges=True)
+        for tail in ([], [idle, idle], [idle + " total_0_49us=" + bins(50)],
+                     [idle.replace("slow_0_49us=1", "slow_0_49us=0")]):
+            with self.assertRaises(ValueError):
+                baseline(IDLE + tail, require_edges=True)
+        for tail in ([], [bc, bc], [bc + " n=5"], [bc.replace("lag4=0", "lag4=5")],
+                     [bc.replace("n=5", "n=6")], [bc.replace("=bc", "=idle")],
+                     [bc.replace("0_49us=199995", "0_49us=199994")],
+                     [bc.replace("slow_990_999us=5,0", "slow_990_999us=4,1")],
+                     [bc.replace("slow_950_989us=0,", "slow_950_989us=")],
+                     [bc.replace("slow_0_49us=0", "slow_0_49us=-1")]):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                list(compare(report(5) + tail, 5, control, require_edges=True))
+
     def test_incomplete_control(self):
         for before, after in [("5000000001", "4999999999"), ("n=100", "n=101"),
                               ("1/51", "1/52"), ("2/2", "2/1")]:

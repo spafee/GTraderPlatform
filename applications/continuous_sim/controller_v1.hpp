@@ -14,13 +14,46 @@ struct Confirmed {
 using Venues=std::vector<std::unique_ptr<End>>;
 // Keep the owner cutoff pinned until the one permitted submit. Preparation
 // alone creates no intent and transfers no receipt to the consumer.
+struct CutTimes {
+  U copies{},replay{},project{},stage{},launch{},join{};
+  RecoveryV2::RetainTimes retain;
+};
+// An empty directory for the already active second segment. Holding the
+// descriptor prevents reuse of the original inode before the cold cut.
+class ReservedSegmentDirectory {
+  int fd=-1;
+public:
+  explicit ReservedSegmentDirectory(const Path& path) {
+    require(!runtime::HotPathIoScopeV1::active() && std::filesystem::create_directory(path),
+            "reserve segment directory");
+    fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    require(fd>=0,"open segment directory");
+  }
+  ReservedSegmentDirectory(const ReservedSegmentDirectory&)=delete;
+  ~ReservedSegmentDirectory() { if (fd>=0) ::close(fd); }
+  bool matches(const Path& path) const {
+    struct stat original{},current{};
+    return !::fstat(fd,&original) && !::lstat(path.c_str(),&current) &&
+           S_ISDIR(current.st_mode) && original.st_dev==current.st_dev &&
+           original.st_ino==current.st_ino;
+  }
+};
+struct ParallelStage {
+  OfflineReceiptImageV1* image{};
+  U limit{};
+  const ReservedSegmentDirectory* reserved{};
+};
 struct ReconciledSegment {
   std::shared_ptr<S::Source> source;
   std::unique_ptr<D> receipt;
 };
 ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenario s,const Path& dir,
-                                    bool parallel_copies=false) {
-  require(std::filesystem::create_directory(dir),"segment directory");
+                                    bool parallel_copies=false,CutTimes* times=nullptr,
+                                    ParallelStage stage={}) {
+  if (stage.reserved) {
+    require(stage.reserved->matches(dir) && std::filesystem::is_empty(dir),
+            "reserved segment directory");
+  } else require(std::filesystem::create_directory(dir),"segment directory");
   const auto tip=src.progress().published;
   std::optional<runtime::ReplaySealV1> local,origin,controller;
   if (parallel_copies) {
@@ -35,9 +68,11 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
     origin=src.copy(dir/"origin");
   }
   require(local && origin && tip==origin->cut.attempted,"cold archive");
+  if (times) times->copies=elapsed_ns();
   R::BudgetPool pool(2*s.budget());
   auto replay=src.verify(dir/"local",*local,tip,pool);
   require(bool(replay),"verify published segment");
+  if (times) times->replay=elapsed_ns();
   // Source::verify has already replayed and compared the entire prefix.
   // Size these buffers from the admitted scenario, not the receiver data.
   std::vector<R::AccountCut> accounts;
@@ -66,13 +101,31 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
                origin : std::nullopt;
       },pool,s.budget()/8);
   require(bool(receipt),"counter reconciliation");
-  RecoveryV2::retain(dir,s,c,proof,src,controller);
+  if (times) times->project=elapsed_ns();
+  // The verified projection is immutable. Its private image does not use
+  // the control evidence writer. Join before either delivery is eligible.
+  // The future is destroyed before receipt even if retaining proof throws.
+  std::future<U> writing;
+  if (stage.image) {
+    require(times && controller,"rolling stage requires independent cutoff");
+    writing=std::async(std::launch::async,[stage,&dir,&receipt,limit=std::min(stage.limit,s.budget()/8)] {
+      const auto start=elapsed_ns();
+      require(stage.image->stage(*receipt,dir,limit),"rolling second receipt stage");
+      return elapsed_ns()-start;
+    });
+    times->launch=elapsed_ns()-times->project;
+  }
+  RecoveryV2::retain(dir,s,c,proof,src,controller,times ? &times->retain : nullptr);
+  if (stage.image) {
+    times->stage=writing.get();
+    times->join=elapsed_ns()-times->retain.published;
+  }
+  if (stage.reserved) require(stage.reserved->matches(dir),"changed segment directory");
   return {std::move(pin),std::move(receipt)};
 }
 
-Confirmed confirm_segment(ReconciledSegment item,const Scenario& s,const Path& dir,
+Confirmed confirm_segment(ReconciledSegment item,auto& sink,const Path& dir,
                           const std::atomic<bool>& stop) {
-  Sink sink(dir,s.budget()/8+6*sizeof(U));
   require(submit_and_resolve(*item.receipt,sink,dir,stop)==D::Status::Confirmed,"settlement unresolved");
   return {std::move(item.receipt),sink.stamp};
 }
@@ -80,7 +133,8 @@ Confirmed confirm_segment(ReconciledSegment item,const Scenario& s,const Path& d
 Confirmed reconcile_run(S::Source src,Config c,Venues venues,Scenario s,Path dir,
                         const std::atomic<bool>& stop) {
   auto item=reconcile_segment(std::move(src),std::move(c),std::move(venues),s,dir);
-  return confirm_segment(std::move(item),s,dir,stop);
+  Sink sink(dir,s.budget()/8+6*sizeof(U));
+  return confirm_segment(std::move(item),sink,dir,stop);
 }
 
 bool ready(auto& task) {

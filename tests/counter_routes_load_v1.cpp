@@ -236,10 +236,9 @@ struct Workload {
     // request at A. Do not inspect the request or warm its order before A.
     U now=scenario.start(1)+10*requests.size();
     for (U i=0;i<requests.size();++i) {
-      if (!feed.arrived(i)) {
+      feed.wait(i,[&] {
         std::visit([](auto& lane){lane.gateway->warm_amend_writer();},lanes[i%route_count]);
-        while (!feed.arrived(i)) relax_cpu();
-      }
+      });
       {
         runtime::HotPathIoScopeV1 hot;
         auto& m=samples[i];
@@ -264,11 +263,10 @@ struct Workload {
     };
     for (U i=0;i<samples.size();++i) {
       const auto k=i%route_count;
-      if (!feed.arrived(i)) {
+      feed.wait(i,[&] {
         group.warm_next(k);
         warm_snapshot(lanes[k]);
-        while (!feed.arrived(i)) relax_cpu();
-      }
+      });
       {
         runtime::HotPathIoScopeV1 hot;
         auto q=feed.tick(i);

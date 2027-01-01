@@ -197,7 +197,7 @@ std::optional<runtime::ReplaySealV1> ContinuousTradingV1::Source::archive_image(
         render_row(out,config.group,row,i,pin);
         ++i;
         return Poll::Row;
-      },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Snapshot).seal;
+      },{},diagnostic,nullptr,runtime::ArchiveBatchV1::Snapshot,pins.size()+rows.size()).seal;
 } catch (...) { return {}; }
 
 void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem::path& path,
@@ -222,7 +222,14 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
         const auto synced=worker.progress().confirmed;
         if (!mirror && synced>w.pins.size()) rows.retire(synced-w.pins.size());
       };
-      bool caught_up=false;
+      using Clock=std::chrono::steady_clock;
+      std::optional<Clock::time_point> idle_since;
+      const auto offer=[&](Record& out) {
+        render(out,cursor++);
+        // Keep readback and immutable snapshot copies out of the live cursor.
+        if (!through) sink.offered.store(cursor,std::memory_order_release);
+        return Poll::Row;
+      };
       U count=w.pins.size();
       // A local immutable cut is already published in full. Amortize its
       // syncs without changing the live confirmation window or relay frames.
@@ -232,23 +239,29 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();
             // Drain the acquired immutable prefix before reading the owner cursor again.
-            if (cursor<count) { render(out,cursor++); return Poll::Row; }
-            // Returning Empty flushes all staged records. Only on the next
-            // poll can the worker wait to coalesce a new burst. Never delay a
-            // nonempty batch or a backlog, and bypass the wait on shutdown.
-            if (coalesce && caught_up && !worker.closing())
-              std::this_thread::sleep_for(std::chrono::milliseconds{2});
-            caught_up=false;
+            if (cursor<count) return offer(out);
+            // Empty flushes staged rows before this callback runs again.
+            // Observe publication again after any wait and after the stop
+            // check below. This first load only decides whether to sleep.
+            if (idle_since) {
+              const auto pending=w.published.load(std::memory_order_acquire)-(cursor-w.pins.size());
+              const auto delay=runtime::detail::archive_wait_v1(
+                  Clock::now()-*idle_since,pending,worker.closing());
+              if (delay>Clock::duration::zero()) std::this_thread::sleep_for(delay);
+              idle_since.reset();
+            }
             const bool done=through.has_value() || worker.closing();
             count=w.pins.size()+(through ? *through : w.published.load(std::memory_order_acquire));
             if (cursor==count) {
-              if (!done) { caught_up=true; return Poll::Empty; }
+              if (!done) {
+                if (coalesce) idle_since=Clock::now();
+                return Poll::Empty;
+              }
               cut={scope,count,0};
               return Poll::Finished;
             }
-            render(out,cursor++);
-            return Poll::Row;
-          },io,sink.diagnostic,&worker,limit);
+            return offer(out);
+          },io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0);
       if (!result.seal) { sink.result=result; return false; }
       compact();
       Record expected;
@@ -365,12 +378,22 @@ std::optional<Group::Cut> Group::checkpoint() {
   return cut;
 }
 
+Group::ArchiveProgress Group::Writer::Attempt::progress(const Writer& writer,
+                                                      const History& history) const noexcept {
+  // No retry or wait. A confirmation can overtake the first load. In that
+  // case count only confirmed rows as offered and conservatively assign
+  // any new work to queued. Read publication last to cover both cursors.
+  const auto seen=offered.load(std::memory_order_acquire);
+  const auto local=worker.progress();
+  const auto sent=std::max(seen,local.confirmed);
+  const auto published=writer.pins.size()+writer.published.load(std::memory_order_acquire);
+  return {published,local,history.rows.reclaimed(),number,sent-local.confirmed,published-sent};
+}
+
 Group::ArchiveProgress Group::archive_progress() const noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
   const auto attempt=writer_->snapshot();
-  const auto local=attempt->worker.progress();
-  return {writer_->pins.size()+writer_->published.load(std::memory_order_acquire),local,
-          history_->rows.reclaimed(),attempt->number};
+  return attempt->progress(*writer_,*history_);
 }
 
 std::optional<runtime::ArchiveDiagnosticV1> Group::archive_diagnostic() const noexcept {
@@ -396,9 +419,7 @@ std::optional<Group::ArchiveProgress> Group::replica_progress() const noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
   const auto mirror=writer_->snapshot(true);
   if (!mirror) return {};
-  const auto local=mirror->worker.progress();
-  return ArchiveProgress{writer_->pins.size()+writer_->published.load(std::memory_order_acquire),
-                         local,history_->rows.reclaimed(),mirror->number};
+  return mirror->progress(*writer_,*history_);
 }
 
 bool Group::request_archive_stop() noexcept {

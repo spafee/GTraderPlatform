@@ -71,6 +71,9 @@ static void exercise(const Path& path) {
   source.reset();
   for (int i=0;i<5000 && !s->monitor(0,1)->failed_writers;++i) usleep(1000);
   assert(s->monitor(0,1)->alarm==S::Alarm::Failed);
+  const auto failed=s->window(first.segment).value();
+  assert(failed.failed && failed.primary_gap==failed.published &&
+         failed.primary_confirmed+failed.in_flight+failed.queued==failed.published);
   arm(b,2,110);
   assert(!s->advance(109) && !s->disarm(110));
   auto q=quote(b,114);
@@ -303,6 +306,8 @@ static void backlog(const Path& dir) {
   const auto paused=s->window(h.segment).value();
   assert(paused.published==tip && !paused.verified_copy && !paused.primary_confirmed &&
          paused.primary_gap==tip && !paused.receiver_ack);
+  assert(paused.in_flight && paused.in_flight+paused.queued==tip);
+  assert(forecast.in_flight==paused.in_flight && forecast.queued==paused.queued);
   test::owner_allocations=test::owner_deallocations=0;
   test::count_owner_allocations=true;
   {
@@ -336,6 +341,9 @@ static void backlog(const Path& dir) {
     return seal;
   }).get();
   auto w=s->window(h.segment).value();
+  // A verified copy cannot credit a stalled primary or change its staged batch.
+  assert(w.in_flight==paused.in_flight && w.queued==paused.queued+w.published-tip &&
+         w.queued>paused.queued && w.primary_gap==w.in_flight+w.queued);
   assert(w.published==snapshot.cut.attempted && w.primary_gap && !w.unverified_rows &&
          w.unacknowledged_rows==w.published && !w.receiver_ack);
   assert(!s->sample(0,10,500)->protecting);
@@ -343,7 +351,8 @@ static void backlog(const Path& dir) {
   assert(s->window(h.segment)->unverified_rows==1);
   gate.resume.release();
   for (int i=0;i<5000 && s->window(h.segment)->primary_gap;++i) usleep(1000);
-  assert(!s->window(h.segment)->primary_gap);
+  const auto drained=s->window(h.segment).value();
+  assert(!drained.primary_gap && !drained.in_flight && !drained.queued);
 }
 // The controller and simulated counter outlive the owner process. The owner
 // exits without closing its primary archive. No real endpoint is involved.
