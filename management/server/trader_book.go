@@ -48,20 +48,20 @@ type bookTicket struct {
 }
 
 type traderBook struct {
-	opening bookBases
-	digits  int
-	scopes  map[[2]string]bool
-	master  string
-	ids     map[string]int
-	used    int
-	check   *familyCheck
-	process *os.Process
-	writer  io.WriteCloser
-	reader  *bufio.Reader
-	output  *os.File
-	latest  time.Time
-	done    chan struct{}
-	frozen  bool
+	opening        bookBases
+	digits         int
+	scopes         map[[2]string]bool
+	master         string
+	ids            map[string]int
+	used, partials int
+	check          *familyCheck
+	process        *os.Process
+	writer         io.WriteCloser
+	reader         *bufio.Reader
+	output         *os.File
+	latest         time.Time
+	done           chan struct{}
+	frozen         bool
 }
 
 type bookConflict string

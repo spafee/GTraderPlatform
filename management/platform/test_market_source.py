@@ -493,6 +493,35 @@ def family(binary):
         failure = book(working + invalid)
         assert failure.returncode != 0, failure
         assert failure.stdout.count("cancel 1 2") == int(invalid == pending+report+report)
+    # Cumulative partial reports, including a late trade while pending.
+    partial = working.replace("5 0 0 101", "5 1 0 101").replace("500 10 0 0", "500 10 100 2")
+    progress = "1 -1 1 2 8 9 3 2 200 4\n"
+    request = "1 -1 1 2 8 9 1 2 200 4\n"
+    late = "1 -1 1 2 8 9 3 3 300 6\n"
+    confirm = "1 -1 1 2 8 9 2 4 400 8\n"
+    result = book(partial + progress + request + late + confirm)
+    assert result.returncode == 0 and result.stdout.splitlines()[::2] == [
+        "1 2 7 2 1 3 0 1 490 990 1 0 4 -1",
+        "cancel 1 3 2 8 9 6 1 2 0 3 -2 490 990",
+        "cancel 1 1 2 8 9 6 1 2 0 3 -2 490 990",
+        "cancel 1 3 2 8 9 6 1 3 0 2 -3 490 990",
+        "cancel 1 2 2 8 9 6 1 4 1 0 -4 592 1092",
+    ], result
+    final = "1 -1 1 2 8 9 3 5 500 10\n"
+    for prefix in (partial,partial+progress+request):
+        done = book(prefix+final)
+        assert done.returncode == 0 and done.stdout.splitlines()[-2] == "cancel 1 3 2 8 9 6 1 5 0 0 -5 490 990", done
+    for bad in [progress,progress.replace("2 200","1 100"),final.replace("500 10","400 8"),
+                progress.replace("2 200","3 100"),request.replace("200 4","300 4")]:
+        assert book(partial + progress + bad).returncode != 0
+    same = book(partial+progress+request+report)
+    assert same.returncode == 0 and same.stdout.splitlines()[-2] == "cancel 1 2 2 8 9 6 1 2 3 0 -2 796 1296", same
+    # Exhaust the shared intermediate budget. Final reports must still fit.
+    large = working.replace("5 0 0 101", "300 0 0 101")
+    steps = "".join(f"1 -1 1 2 8 9 3 {n} {n} 0\n" for n in range(1,257))
+    terminal = book(large+steps+"1 -1 1 2 8 9 3 300 500 10\n")
+    assert terminal.returncode == 0 and terminal.stdout.splitlines()[-2] == "cancel 1 3 2 8 9 6 1 300 0 0 -300 490 990", terminal
+    assert book(large+steps+"1 -1 1 2 8 9 3 257 257 0\n").returncode != 0
     allocation = "1 -2 2\n1 1 500 3 100\n2 3 1000 4 1400\n"
     funded = working.replace("7 2 3 1", "7 2 4 1").replace("1000", "1400")
     moved = book(working + allocation + funded)

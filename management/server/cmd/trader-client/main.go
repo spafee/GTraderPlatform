@@ -109,16 +109,16 @@ func run() error {
 	simulate := flag.Bool("simulate", false, "从标准输入读取离线联验 JSON")
 	book := flag.String("book", "", "登录显示的模拟账簿编号")
 	request := flag.String("request", "", "本交易员的唯一委托请求编号")
-	control := flag.String("orders", "", "查询 query、发起撤单 cancel、模拟撤余确认 confirm")
+	control := flag.String("orders", "", "查询 query、发起撤单 cancel、累计成交 fill、模拟撤余确认 confirm")
 	row := flag.Int("row", 0, "原请求行号，从 1 开始")
-	filled := flag.Int("filled", -1, "模拟撤余确认前成交手数，未成交填 0")
+	filled := flag.Int("filled", -1, "原委托累计成交手数，撤余前未成交填 0")
 	offset := flag.Int("offset", 0, "查询时跳过的本人委托笔数")
 	flag.Parse()
 	if *control != "" {
-		if *simulate || *enroll || *book == "" || !slices.Contains([]string{"query", "cancel", "confirm"}, *control) ||
+		if *simulate || *enroll || *book == "" || !slices.Contains([]string{"query", "cancel", "confirm", "fill"}, *control) ||
 			*control != "query" && (*request == "" || *row < 1 || *offset != 0) ||
-			*control == "confirm" && *filled < 0 || *control != "confirm" && *filled != -1 {
-			return errors.New("请核对 -orders 操作与 -book，撤单须给出原 -request 和 -row，确认须指定 -filled")
+			*control == "confirm" && *filled < 0 || *control == "fill" && *filled <= 0 || *control != "confirm" && *control != "fill" && *filled != -1 {
+			return errors.New("请核对 -orders 操作与 -book，回报须给出原 -request 和 -row，成交及撤余确认须指定累计 -filled")
 		}
 	} else if *row != 0 || *filled != -1 || *offset != 0 {
 		return errors.New("请指定 -orders 操作")
@@ -238,7 +238,7 @@ func run() error {
 			b, err = post("simulate", batch, s.Token)
 		} else {
 			q := map[string]any{"action": *control, "request": *request, "row": *row, "offset": *offset}
-			if *control == "confirm" {
+			if *control == "confirm" || *control == "fill" {
 				q["filled"] = *filled
 			}
 			b, err = post("orders", q, s.Token)
