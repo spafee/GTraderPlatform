@@ -51,7 +51,7 @@ type rateRule struct {
 	Version   int        `json:"version"`
 }
 
-var rateLevels = []string{"system", "exchange", "product", "contract", "group", "account"}
+var rateLevels = []string{"system", "exchange", "product", "contract", "counter", "group", "master", "account"}
 var rateActions = []string{"open", "close", "closeToday", "closeYesterday", "order", "cancel", "other"}
 
 type rateIssue struct {
@@ -197,6 +197,10 @@ func (r rateRule) checkWrite(ctx context.Context, tx pgx.Tx, p principal) error 
 		switch r.Scope {
 		case "system":
 			exists = true
+		case "master":
+			err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_accounts WHERE id=$1 AND level='主账户' AND status<>'已销户')", r.Target).Scan(&exists)
+		case "counter":
+			err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_counter_accounts WHERE code=$1 AND enabled)", r.Target).Scan(&exists)
 		case "exchange":
 			err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_ops_exchange WHERE code=$1)", r.Target).Scan(&exists)
 		case "product":

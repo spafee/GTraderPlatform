@@ -48,7 +48,7 @@ func revisionStart(ctx context.Context, tx pgx.Tx, j revisionJob, old dailyCard)
 	c := old
 	var err error
 	if j.Rates {
-		s, e := loadRateSnapshot(ctx, tx, old.View.Account, old.View.Contract, j.Day)
+		s, e := repriceSnapshot(ctx, tx, old.Snapshot, j.Day)
 		if e != nil {
 			return c, pricingError(e)
 		}
