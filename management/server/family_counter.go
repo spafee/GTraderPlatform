@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/csv"
 	"io"
+	"math/big"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -32,8 +34,34 @@ type counterClose struct {
 	expected    map[[8]string][]string
 }
 
-var clearingColumns = []string{"day", "counter", "vendor", "broker", "external", "market", "contract", "currency", "closingLots", "holdingPnl", "closePnl", "exchangeCost", "opening", "netTransfers", "closing"}
+var clearingColumns = []string{"day", "counter", "vendor", "broker", "external", "market", "contract", "currency", "closingLots", "holdingPnl", "closePnl", "exchangeCost", "opened", "closeToday", "closeYesterday", "exchangeMargin", "opening", "netTransfers", "closing"}
 var clearingNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,29})(\.[0-9]{1,8})?$`)
+
+// Use the verified day's exchange layer alone. Preserve the original
+// snapshot and round once per book after valuing its adjusted closing lots.
+func clearingMargin(card dailyCard, lots string) (string, error) {
+	n, err := strconv.ParseInt(lots, 10, 64)
+	if err != nil || n < 0 || strconv.FormatInt(n, 10) != lots {
+		return "", dailyError("结存手数无效")
+	}
+	s := card.Snapshot
+	var rules []rateCandidate
+	for _, r := range s.Rules {
+		if r.Rule.Scope == "exchange" && r.Rule.Kind == "margin" {
+			rules = append(rules, r)
+		}
+	}
+	s.Rules = rules
+	m, err := s.marginPerLot(card.overnight(card.View.Mark))
+	if err != nil || m == nil || m.Sign() <= 0 {
+		return "", dailyError("缺少交易所隔夜保证金依据")
+	}
+	return moneyText(m.Mul(m, big.NewRat(n, 1)), s.Digits, s.Rounding)
+}
+
+var clearingLabels = [...]string{"结存手数", "持仓盈亏", "平仓盈亏", "交易所费用", "开仓手数", "平今手数", "平昨手数", "交易所保证金"}
+
+const cashStart = 8 + len(clearingLabels)
 
 // Aggregate by the actual venue and instrument across all routed families.
 // Internal commission markups are not exchange charges.
@@ -50,6 +78,10 @@ func (c *counterClose) prepare(day string) error {
 			c.Issue = "存在未核验的账簿"
 			return nil
 		}
+		if b.ExchangeMargin == "" {
+			c.Issue = "交易所隔夜保证金依据待核对"
+			return nil
+		}
 		key := [8]string{day, c.Code, c.Vendor, c.Broker, c.External, b.Market, b.Contract, b.Currency}
 		total := key
 		total[5], total[6] = "TOTAL", "-"
@@ -59,10 +91,10 @@ func (c *counterClose) prepare(day string) error {
 		v := c.expected[key]
 		if v == nil {
 			keys = append(keys, key)
-			v = make([]string, 4)
+			v = make([]string, len(clearingLabels))
 			c.expected[key] = v
 		}
-		for i, n := range []string{b.Bill.ClosingLots, b.Bill.HoldingPnL, b.Bill.ClosePnL, b.Bill.ExchangeCost} {
+		for i, n := range []string{b.Bill.ClosingLots, b.Bill.HoldingPnL, b.Bill.ClosePnL, b.Bill.ExchangeCost, b.Bill.Opened, b.Bill.CloseToday, b.Bill.CloseYesterday, b.ExchangeMargin} {
 			v[i] = closeAdd(v[i], n)
 		}
 	}
@@ -75,12 +107,12 @@ func (c *counterClose) prepare(day string) error {
 	w := csv.NewWriter(&buf)
 	_ = w.Write(clearingColumns)
 	for _, k := range keys {
-		_ = w.Write(append(k[:], make([]string, 7)...))
+		_ = w.Write(append(k[:], make([]string, len(clearingColumns)-8)...))
 	}
 	w.Flush()
 	c.Template = buf.String()
 	var err error
-	c.Snapshot, err = fundDigest(day, c.books)
+	c.Snapshot, err = fundDigest(day, clearingColumns, c.books)
 	return err
 }
 func negateAmount(s string) string {
@@ -112,29 +144,29 @@ func (c *counterClose) compare(raw string) error {
 		// For each currency compare the independent broker balance movement
 		// net of transfers. Do not substitute customer balances for broker cash.
 		if len(want) == 1 {
-			if !slices.Equal(row[8:12], []string{"", "", "", ""}) {
+			if strings.Join(row[8:cashStart], "") != "" {
 				return rollIssue{400, "汇总行只填写期初、净入金和期末"}
 			}
-			for _, x := range row[12:] {
+			for _, x := range row[cashStart:] {
 				if !clearingNumber.MatchString(x) {
 					return rollIssue{400, "缺少柜台资金数据或格式错误"}
 				}
 			}
-			actual := closeAdd(closeAdd(row[14], negateAmount(row[12])), negateAmount(row[13]))
+			actual := closeAdd(closeAdd(row[cashStart+2], negateAmount(row[cashStart])), negateAmount(row[cashStart+1]))
 			if rateNumber(actual).Cmp(rateNumber(want[0])) != 0 {
 				c.Differences = append(c.Differences, key[7]+" 扣除净入金后的资金变动，内部 "+want[0]+"，柜台 "+actual)
 			}
 			continue
 		}
-		if !slices.Equal(row[12:], []string{"", "", ""}) {
+		if !slices.Equal(row[cashStart:], []string{"", "", ""}) {
 			return rollIssue{400, "合约行不得填写柜台资金汇总"}
 		}
-		for i, x := range row[8:12] {
-			if !clearingNumber.MatchString(x) || i == 0 && strings.Contains(x, ".") {
-				return rollIssue{400, "请核对结存手数与金额"}
+		for i, x := range row[8:cashStart] {
+			if !clearingNumber.MatchString(x) || (i == 0 || i >= 4 && i <= 6) && strings.ContainsAny(x, "-.") || (i == 7 && strings.HasPrefix(x, "-")) {
+				return rollIssue{400, "手数须为非负整数，交易所保证金须为非负金额，请核对各列"}
 			}
 			if rateNumber(x).Cmp(rateNumber(want[i])) != 0 {
-				c.Differences = append(c.Differences, key[5]+" "+key[6]+" "+key[7]+" "+[]string{"结存手数", "持仓盈亏", "平仓盈亏", "交易所费用"}[i]+"，内部 "+want[i]+"，柜台 "+x)
+				c.Differences = append(c.Differences, key[5]+" "+key[6]+" "+key[7]+" "+clearingLabels[i]+"，内部 "+want[i]+"，柜台 "+x)
 			}
 		}
 	}
