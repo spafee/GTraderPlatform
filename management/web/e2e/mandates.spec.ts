@@ -174,6 +174,53 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await expect(orders).toBeVisible()
   await expect(dialog.getByText(/撤单待确认/)).toBeVisible()
   await expect(dialog.getByText(/主子资金或成员已变化/)).toBeVisible()
+  await page.route('**/api/mandates/trading-book?*state=signals*', (route) =>
+    route.fulfill({
+      json: {
+        rows: [],
+        orders: [],
+        total: 3,
+        size: 30,
+        snapshot: 'A-34',
+        observations: ['admitted', 'denied', 'quiet'].map((result, i) => ({
+          result,
+          request: 'Q' + i,
+          trader: 'T01',
+          strategy: 'S1',
+          contract: 'IF2701',
+          counter: 'CN01',
+          direction: i === 1 ? 'sell' : 'buy',
+          threshold: i === 0 ? '9007199254740994' : '9007199254740993',
+          bid: '9007199254740993',
+          bidLots: '2',
+          ask: i === 2 ? '9007199254740995' : '9007199254740994',
+          askLots: '3',
+          sequence: 3 - i,
+          exchange: '2026-12-25T02:00:00.123456789Z',
+          received: '2026-12-25T02:00:00.223456789Z',
+          at: '2026-12-25T02:00:00.323456789Z',
+          reason: i === 1 ? '本户可用额度不足' : '',
+        })),
+      },
+    }),
+  )
+  await dialog.getByLabel('委托状态').selectOption('signals')
+  const observations = dialog.getByRole('table', { name: '策略观察明细' })
+  for (const label of [
+    '触发后准入',
+    '触发后拒绝',
+    '未触发',
+    '本户可用额度不足',
+    '卖一 ≤ 9007199254740993',
+    '买一 ≥ 9007199254740993',
+    '9007199254740995 × 3',
+    '2026-12-25T02:00:00.123456789Z',
+  ])
+    await expect(observations).toContainText(label)
+  await expect(orders).toHaveCount(0)
+  await dialog.getByLabel('委托状态').selectOption('')
+  await expect(orders).toBeVisible()
+  await expect(observations).toHaveCount(0)
   await btn('关闭').click()
   await expect(dialog).toBeHidden()
   await page.getByRole('button', { name: '权限模板', exact: true }).click()

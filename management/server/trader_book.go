@@ -394,6 +394,11 @@ func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDe
 		return nil, err
 	}
 	for i, r := range rows {
+		// Only a single compiled quote reaches applySignal. A local policy
+		// denial has no book and must not appear as an evaluated quote.
+		if t.book != nil && orders[i].Top != nil {
+			d.captureSignal(t.key[1], orders[i], r)
+		}
 		if r.observed {
 			continue
 		} // No order or rejection when the threshold was not met.

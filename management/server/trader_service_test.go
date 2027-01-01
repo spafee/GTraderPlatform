@@ -194,6 +194,28 @@ func TestTraderSplitProcess(t *testing.T) {
 	if got := client.call("GET", query, "", 200); !strings.Contains(got.Body.String(), `"remaining":"158320.00"`) {
 		t.Fatal(got.Body.String())
 	}
+	checkSignals := func(count int) {
+		t.Helper()
+		got := client.call("GET", query+"&state=signals&filter=signal-A", "", 200)
+		var result struct {
+			Total        int
+			Observations []struct {
+				Request, Result, Threshold, Bid, Ask, Reason string
+				Sequence                                     int
+			}
+		}
+		if json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Total != count || len(result.Observations) != count {
+			t.Fatalf("missing signal history %.600s", got.Body.String())
+		}
+		all := result.Observations
+		quiet, denied := all[count-1], all[count-2]
+		if quiet.Sequence != 1 || quiet.Request != "quiet" || quiet.Result != "quiet" || quiet.Bid != "19999" || quiet.Ask != "20001" || quiet.Threshold != "20000" ||
+			denied.Sequence != 2 || denied.Result != "denied" || denied.Reason != "本户可用额度不足" ||
+			count == 3 && (all[0].Sequence != 3 || all[0].Result != "admitted" || all[0].Request != "signal-admitted") {
+			t.Fatal(all)
+		}
+	}
+	checkSignals(2)
 	step("query", 0, `"position":2`)
 	client.call("POST", "trader/orders", `{"action":"cancel","request":"next","row":1}`, 200)
 	pendingEvidence := func() string {
@@ -270,6 +292,7 @@ func TestTraderSplitProcess(t *testing.T) {
 		}
 	}
 	checkUsage(0, true)
+	checkSignals(2)
 	t.Log("planned restart recovered original hold, fees, cancellation and position")
 	send("signal-denied", signal, "本户可用额度不足")
 	checkTop("duplicate-after-recovery", 409)
@@ -302,6 +325,7 @@ func TestTraderSplitProcess(t *testing.T) {
 	send("no-open", order, "只平仓")
 	signal.Top.Sequence = 4
 	send("withdrawn-signal", signal, "只平仓")
+	checkSignals(3) // Pre-admission refusals are not core observations.
 	reduction := order
 	reduction.Direction, reduction.Offset, reduction.Lots, reduction.Price = "sell", "closeToday", 2, "4010"
 	inventory := func(n, locked int, margin string) {
