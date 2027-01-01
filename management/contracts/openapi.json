@@ -901,6 +901,88 @@
         }
       }
     },
+    "/account-tree": {
+      "get": {
+        "operationId": "getAccountTree",
+        "summary": "按可见范围分页查询内部账户，传 parent 展开下级，默认排除已销户",
+        "parameters": [
+          {
+            "name": "parent",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exclude",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "includeClosed",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "items 为账户节点，selectable 表示匹配条件，children 为可见子账户数，more 表示还有下一页"
+          },
+          "400": {
+            "description": "无效查询"
+          },
+          "403": {
+            "description": "无账户读取权限"
+          }
+        }
+      }
+    },
     "/account-view": {
       "get": {
         "operationId": "getAccountView",
