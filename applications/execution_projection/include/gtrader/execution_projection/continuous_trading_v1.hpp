@@ -454,6 +454,7 @@ private:
   U last_ns_{},last_pending_{},last_active_{},last_oldest_{};
   std::optional<U> free_slots(U limit) const;
   // Owner-only callers already hold the validated lane account index.
+  std::optional<Exposure> daily_exposure(U index,U skip,U filled,U base) const;
   std::optional<Exposure> exposure_at(U account_index) const;
   bool protect();
   ContinuousTradingV1()=default;

@@ -96,6 +96,9 @@ func (b *bridge) execute(q marketwire.Request) (r marketwire.Receipt, err error)
 		line += fmt.Sprintf("%d %s %s", q.Previous, mode, marketwire.EncodeChain(q.Rows))
 	} else {
 		line += q.Current.Token() + " " + q.Following.Token()
+		if q.Action == "publish" {
+			line += " " + q.Expected
+		}
 	}
 	reply, err := p.exchange(head, line)
 	replied := time.Now()

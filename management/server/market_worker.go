@@ -334,6 +334,9 @@ func claimStep(ctx context.Context, tx pgx.Tx, r clockRun, step string) (cmd mar
 		return cmd, e
 	}
 	q.Current, q.Following = pair.Current.Terms, pair.Next.Terms
+	if step == "publish" {
+		q.Expected, q.RequireCarry = r.Evidence, true
+	}
 	if !q.Valid() {
 		return cmd, dailyError("执行登记与费率快照不匹配")
 	}

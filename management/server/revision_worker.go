@@ -18,7 +18,7 @@ import (
 func revisionCommand(j revisionJob, p revisionPlan) marketwire.Request {
 	last := p.Days[len(p.Days)-1]
 	return marketwire.Request{Key: marketwire.Key{Market: j.Market, Day: j.Through, Next: p.Next, Version: j.ID,
-		Action: "revise", Nonce: j.Nonce, Current: last.Terms, Prepared: j.Prepared, Previous: p.Previous,
+		Action: "revise", RequireCarry: true, Nonce: j.Nonce, Current: last.Terms, Prepared: j.Prepared, Previous: p.Previous,
 		Chain: marketwire.ChainID(p.Days), Expected: last.Bill.Evidence()}, Rows: p.Days}
 }
 
