@@ -58,6 +58,31 @@ test('价格数据分离录入、复核和生效，提交人不可自审', async
     await expect(trace).toContainText('核对结算价')
     await trace.getByRole('button', { name: '查看复核记录' }).click()
     await expect(logs).toContainText('复核结算价')
+    for (const day of ['2026-12-24', '2026-12-25']) {
+      await releasePost(page.request, 'ops/price', {
+        fields: { day, contract: 'AG2703', prevclose: '98', prevsettle: '99', settlement: '100' },
+        version: 0,
+        reason: '核对批次',
+      })
+    }
+    await reviewer.getByRole('button', { name: '待复核', exact: true }).click()
+    const prices = reviewer.getByRole('region', { name: '结算价复核' })
+    await prices.getByRole('button', { name: '刷新价格' }).click()
+    const choices = prices.getByRole('checkbox', { name: /选择 AG2703/ })
+    await expect(choices).toHaveCount(2)
+    await choices.first().check()
+    const batch = prices.getByRole('button', { name: /批量复核/ })
+    await expect(batch).toBeDisabled()
+    await choices.last().check()
+    await batch.click()
+    const dialog = reviewer.getByRole('dialog', { name: '批量复核结算价' })
+    await expect(dialog.getByRole('article')).toHaveCount(2)
+    await expect(dialog.getByRole('button', { name: '整批通过并生效' })).toBeDisabled()
+    await dialog.getByLabel('批量复核意见').fill('两日价格均须重新核对')
+    await dialog.getByRole('button', { name: '整批驳回' }).click()
+    await expect(dialog).toHaveCount(0)
+    await prices.getByRole('button', { name: '复核记录' }).click()
+    await expect(prices.locator('.line').filter({ hasText: '已驳回' })).toHaveCount(2)
   } finally {
     await reviewer.close()
   }
