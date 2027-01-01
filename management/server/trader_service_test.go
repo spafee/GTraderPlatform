@@ -235,6 +235,8 @@ func TestTraderSplitProcess(t *testing.T) {
 	}
 	step("query", 0, `"remaining":"398800.00"`)
 	step("cancel", 0, `"state":"pending"`)
+	step("fill", 1, `"executed":1`)
+	step("fill", 1, `"replay":true`)
 	step("confirm", 2, `"remaining":"759520.00"`)
 	send("next", order, `"remaining":"158320.00"`)
 	a.r, stopAdmin = splitProcess(t, dsn, "api")
@@ -246,6 +248,28 @@ func TestTraderSplitProcess(t *testing.T) {
 	if got := client.call("GET", query, "", 200); !strings.Contains(got.Body.String(), `"remaining":"158320.00"`) {
 		t.Fatal(got.Body.String())
 	}
+	checkExecutions := func() int {
+		t.Helper()
+		got := client.call("GET", query+"&state=executions&filter=first", "", 200)
+		var result struct {
+			Total      int
+			Executions []executionPicture
+		}
+		if json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Total != 2 || len(result.Executions) != 2 {
+			t.Fatal(got.Body.String())
+		}
+		newer, older := result.Executions[0], result.Executions[1]
+		if newer.Sequence <= older.Sequence || newer.Phase != "confirm" || older.Phase != "pending" || newer.Executed != 2 || older.Executed != 1 {
+			t.Fatal(result)
+		}
+		for _, x := range result.Executions {
+			if x.Request != "first" || x.Row != 1 || x.Counter == "" || x.Delta != 1 || x.DeltaFee != "240.00" || x.DeltaMargin != "120000.00" {
+				t.Fatal(x)
+			}
+		}
+		return newer.Sequence
+	}
+	fillSequence := checkExecutions()
 	checkSignals := func(count int) {
 		t.Helper()
 		got := client.call("GET", query+"&state=signals&filter=signal-A", "", 200)
@@ -322,6 +346,9 @@ func TestTraderSplitProcess(t *testing.T) {
 		t.Fatal("missing restored admin order")
 	}
 	checkUsage(5, true)
+	if checkExecutions() != fillSequence {
+		t.Fatal("handoff changed fills")
+	}
 	if pendingEvidence() != originalEvidence {
 		t.Fatal("planned handoff changed admission evidence")
 	}

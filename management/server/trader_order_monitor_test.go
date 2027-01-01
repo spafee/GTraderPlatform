@@ -131,3 +131,45 @@ func TestTraderFamilyMonitor(t *testing.T) {
 	changed.at = s.at.Add(1)
 	lookup("admin", &changed, "&pin="+pin, 409)
 }
+
+func TestTraderExecutionPage(t *testing.T) {
+	d := newTraderDesk(accounts{})
+	add := func(id, trader string, n int, fee string) {
+		d.appendChange(&orderChange{account: id, item: orderPicture{Request: "req", Trader: trader, Row: 1, Contract: "X", Lots: 32, Executed: n, Fee: fee, Margin: "0.00"}})
+	}
+	for n := 1; n <= 31; n++ {
+		add("A", "T1", n, fmt.Sprintf("90071992547409.%02d", n))
+	}
+	add("B", "T1", 11, "1.00")
+	add("A", "T2", 2, "3.00")
+	add("A", "T1", 31, "90071992547409.31")
+	d.publishFunds()
+	query := func(path string, code int) gin.H {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/?state=executions"+path, nil)
+		got, ok := d.monitorOrders(c, d.published.Load(), "A")
+		if ok != (code == 200) || w.Code != code {
+			t.Fatal(ok, w.Code, w.Body)
+		}
+		return got
+	}
+	first := query("", 200)
+	f := first["executions"].([]executionPicture)
+	if first["total"] != 32 || len(f) != 30 || f[0].Trader != "T2" || f[1].DeltaFee != "0.01" || f[29].Executed != 3 {
+		t.Fatal(first)
+	}
+	page := "&page=2&snapshot=" + first["snapshot"].(string)
+	f = query(page, 200)["executions"].([]executionPicture)
+	if len(f) != 2 || f[0].DeltaFee != "0.01" || f[1].DeltaFee != "90071992547409.01" {
+		t.Fatal(f)
+	}
+	if query("&filter=T2", 200)["total"] != 1 {
+		t.Fatal("filter")
+	}
+	add("A", "T1", 32, "0.01")
+	d.publishFunds()
+	query(page, 409)
+	query("", 409)
+}

@@ -188,6 +188,41 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await expect(orders).toBeVisible()
   await expect(dialog.getByText(/撤单待确认/)).toBeVisible()
   await expect(dialog.getByText(/主子资金或成员已变化/)).toBeVisible()
+  await page.route('**/api/mandates/trading-book?*state=executions*', (route) =>
+    route.fulfill({
+      json: {
+        rows: [],
+        orders: [],
+        total: 1,
+        size: 30,
+        executions: [
+          {
+            sequence: 31,
+            phase: 'confirm',
+            request: 'req002',
+            row: 1,
+            trader: 'T01',
+            contract: 'IF2701',
+            counter: 'CN01',
+            evidence: { counterVersion: '7' },
+            direction: 'buy',
+            offset: 'open',
+            price: '4000',
+            delta: 1,
+            executed: 2,
+            deltaFee: '240.00',
+            deltaMargin: '120000.00',
+            currency: 'CNY',
+          },
+        ],
+      },
+    }),
+  )
+  await dialog.getByLabel('委托状态').selectOption('executions')
+  const fills = dialog.getByRole('table', { name: '模拟分次成交明细' })
+  for (const text of ['撤余确认时成交', 'req002 / 1', 'CN01 / 7', '240.00', '120,000.00'])
+    await expect(fills).toContainText(text)
+  await expect(orders).toHaveCount(0)
   await page.route('**/api/mandates/trading-book?*state=signals*', (route) =>
     route.fulfill({
       json: {
