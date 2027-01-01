@@ -53,6 +53,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
               fundVersion: '12',
               grant: '9007199254740993',
               receipt: 'ACK-00019',
+              masterScope: { mode: 'restrict', grant: '27', receipt: 'MASTER-ACK-27' },
               margin: '600000.00',
               fee: '1200.00',
               sources: [
@@ -159,6 +160,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await expect(trace).toHaveAttribute('aria-expanded', 'true')
   await expect(orders).toContainText('9007199254740993')
   await expect(orders).toContainText('ACK-00019')
+  await expect(orders).toContainText('MASTER-ACK-27')
   await expect(orders).toContainText('当日开仓占用 3 / 8')
   await expect(orders).toContainText('1,200.00 USD')
   await expect(orders).toContainText('费率批次 00034')
@@ -232,6 +234,12 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await btn('关闭').click()
   await expect(dialog).toBeHidden()
   await page.getByRole('button', { name: '权限模板', exact: true }).click()
+  const childScope = dialog.getByLabel('下属子账户范围')
+  await childScope.selectOption('restrict')
+  await expect(dialog).toContainText('双方均授权')
+  await childScope.selectOption('independent')
+  await expect(dialog).toContainText('解除主账户')
+  await childScope.selectOption('')
   const manual = dialog.getByRole('checkbox', { name: '手工交易', exact: true })
   await expect(manual).not.toBeChecked()
   const condition = dialog.getByRole('checkbox', { name: '条件单', exact: true })

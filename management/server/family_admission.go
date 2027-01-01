@@ -24,7 +24,8 @@ type familyOrder struct {
 }
 
 type familyDecision struct {
-	IOCPrice           string `json:"iocPrice,omitempty"`
+	MasterScope        *masterScopeReceipt `json:"masterScope,omitempty"`
+	IOCPrice           string              `json:"iocPrice,omitempty"`
 	observed           bool
 	ownerStatus        int64
 	Caps               *quantityLimits `json:"caps,omitempty"`
@@ -205,7 +206,7 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	if err != nil {
 		return "", err
 	}
-	if msg, e := q.evaluate(ctx, tx, status, g); msg != "" || e != nil {
+	if msg, e := q.evaluateWithMaster(ctx, tx, status, g, r); msg != "" || e != nil {
 		return msg, e
 	}
 	if !versions.accepts(g) {

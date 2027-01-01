@@ -53,7 +53,9 @@ export function quantityText(c: Caps, u: Usage) {
     (c.dayLots || '未设')
   )
 }
+export type ScopeReceipt = { mode: 'restrict' | 'independent'; grant: string; receipt: string }
 export type Policy = Caps & {
+  childScope?: 'restrict' | 'independent'
   manual?: boolean
   restrictCounters?: boolean
   counters?: string[]
@@ -148,6 +150,15 @@ export const policySummary = (p: Policy) => [
   {
     label: '合约',
     after: p.contracts[0] === '*' ? '所选品种下全部合约' : p.contracts.join('、') || '无',
+  },
+  {
+    label: '下属子账户范围',
+    after:
+      p.childScope === 'restrict'
+        ? '仅限以下交易所、品种和合约，同时核对子账户授权'
+        : p.childScope === 'independent'
+          ? '取消主账户品种及合约限制，按子账户独立授权'
+          : '不设置主账户范围',
   },
   {
     label: '柜台账户',

@@ -15,7 +15,13 @@ const rows = computed(() => [
   { label: '生效区间', after: validity(props.entry) },
   { label: '权限来源', after: origin(props.entry) },
   ...(props.entry.revokes
-    ? [{ label: '撤销范围', after: '全部交易及资金授权，含此前已批准的未来授权' }]
+    ? [
+        {
+          label: '撤销范围',
+          after:
+            '全部交易及资金授权，含此前已批准的未来授权。已设置下属范围的主账户撤权后，子账户也将暂停新委托',
+        },
+      ]
     : policySummary(props.entry.policy)),
   ...(props.entry.command
     ? [

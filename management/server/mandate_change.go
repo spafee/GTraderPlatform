@@ -134,6 +134,9 @@ func (a accounts) proposeMandates(c *gin.Context) {
 			if err != nil {
 				return err
 			}
+			if err := checkScopeChange(ctx, tx, p, account, req.From, req.Policy.ChildScope, req.Revokes); err != nil {
+				return err
+			}
 			if status == "已销户" {
 				return mandateError("已销户账户不可授权")
 			}
@@ -209,6 +212,9 @@ func (a accounts) reviewMandate(c *gin.Context) {
 		if *req.Approve {
 			if status == "已销户" || rev != before.Revision {
 				return errMandateChanged
+			}
+			if err := checkScopeChange(ctx, tx, p, before.Account, before.From, before.Policy.ChildScope, before.Revokes); err != nil {
+				return err
 			}
 			if err := before.Policy.validate(ctx, tx); err != nil {
 				return err

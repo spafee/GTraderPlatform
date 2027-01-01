@@ -22,6 +22,7 @@ type Decision = {
   vendor: string
   counter: string
   counterVersion: number
+  masterScope?: import('./model').ScopeReceipt
   grant: string
   revision: number
   fundVersion: number
@@ -352,6 +353,10 @@ async function run() {
               rows[i].counterVersion
             }}
             · 授权 #{{ rows[i].grant }} · 账户 v{{ rows[i].revision }}
+          </div>
+          <div v-if="rows[i].masterScope">
+            主账户范围 #{{ rows[i].masterScope?.grant }} ·
+            {{ rows[i].masterScope?.mode === 'restrict' ? '取主子交集' : '独立授权' }}
           </div>
           <div v-if="rows[i].remaining">
             预占测算（{{ rows[i].quote.currency }}）　保证金 {{ rows[i].quote.margin.amount }}　手续费

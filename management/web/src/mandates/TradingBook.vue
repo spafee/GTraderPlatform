@@ -75,6 +75,7 @@ type Evidence = {
   counterVersion: string
   revision: string
   fundVersion: string
+  masterScope?: import('./model').ScopeReceipt
   grant: string
   receipt: string
   margin: string
@@ -463,6 +464,14 @@ function amount(value?: string) {
                       <div>
                         <dt>授权编号</dt>
                         <dd>{{ o.evidence.grant }}</dd>
+                      </div>
+                      <div v-if="o.evidence.masterScope">
+                        <dt>主账户范围 / 原回执</dt>
+                        <dd>
+                          #{{ o.evidence.masterScope.grant }} ·
+                          {{ o.evidence.masterScope.mode === 'restrict' ? '取主子交集' : '独立授权' }} ·
+                          {{ o.evidence.masterScope.receipt }}
+                        </dd>
                       </div>
                       <div>
                         <dt>原预占保证金</dt>

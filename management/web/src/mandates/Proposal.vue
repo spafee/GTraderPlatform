@@ -78,6 +78,7 @@ function inherit() {
       orderLots: p.orderLots,
       grossLots: p.grossLots,
       dayLots: p.dayLots,
+      childScope: p.childScope,
       manual: p.manual ?? true,
       restrictCounters: p.restrictCounters ?? false,
       counters: [...(p.counters ?? [])],

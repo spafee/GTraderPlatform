@@ -195,17 +195,18 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 // Capture only the selected versions from the original accepted instruction.
 // Report processing and planned replay must never look up today's policies.
 type admissionEvidence struct {
-	At             string            `json:"at"`
-	Master         string            `json:"master"`
-	Vendor         string            `json:"vendor"`
-	CounterVersion string            `json:"counterVersion"`
-	Revision       string            `json:"revision"`
-	FundVersion    string            `json:"fundVersion"`
-	Grant          string            `json:"grant"`
-	Receipt        string            `json:"receipt"`
-	Margin         string            `json:"margin"`
-	Fee            string            `json:"fee"`
-	Sources        []admissionSource `json:"sources"`
+	MasterScope    *masterScopeReceipt `json:"masterScope,omitempty"`
+	At             string              `json:"at"`
+	Master         string              `json:"master"`
+	Vendor         string              `json:"vendor"`
+	CounterVersion string              `json:"counterVersion"`
+	Revision       string              `json:"revision"`
+	FundVersion    string              `json:"fundVersion"`
+	Grant          string              `json:"grant"`
+	Receipt        string              `json:"receipt"`
+	Margin         string              `json:"margin"`
+	Fee            string              `json:"fee"`
+	Sources        []admissionSource   `json:"sources"`
 }
 type admissionSource struct {
 	Kind    string `json:"kind"`
@@ -218,7 +219,7 @@ type admissionSource struct {
 
 func originalEvidence(q familyOrder, r familyDecision) *admissionEvidence {
 	e := &admissionEvidence{At: q.At, Master: r.Master, Vendor: r.Vendor, CounterVersion: strconv.FormatInt(r.CounterVersion, 10),
-		Revision: strconv.FormatInt(r.Revision, 10), FundVersion: strconv.FormatInt(r.FundVersion, 10), Grant: r.Grant, Receipt: r.Receipt,
+		Revision: strconv.FormatInt(r.Revision, 10), FundVersion: strconv.FormatInt(r.FundVersion, 10), Grant: r.Grant, Receipt: r.Receipt, MasterScope: r.MasterScope,
 		Margin: r.Quote.Margin.Amount, Fee: r.Quote.Fee.Amount, Sources: make([]admissionSource, 0, 4)}
 	for _, src := range []*rateSource{r.Quote.Margin.Floor, r.Quote.Margin.Company, r.Quote.Fee.Floor, r.Quote.Fee.Company} {
 		if src != nil {

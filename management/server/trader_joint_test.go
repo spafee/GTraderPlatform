@@ -42,6 +42,14 @@ func TestTraderJointOwner(t *testing.T) {
 	fundReview(b, allocation.ID, "approve", 200)
 	balances("500000.00", "1000000.00", "0.00")
 	t.Log("reviewed master deposit 1500000 and first allocation 1000000")
+	setMasterRange := func(contract string) string {
+		t.Helper()
+		payload := `"policy":{"childScope":"restrict",` + strings.Replace(mandateFixturePolicy, "IF2701", contract, 1)[1:]
+		id := submitMandates(t, *a, `["931001"]`, tradeDay, "", payload, 200)[0]
+		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
+		return id
+	}
+	setMasterRange("IF2701")
 	sign := approveSplitTrader(t, a, b, order.Account)
 	receive := func() {
 		t.Helper()
@@ -129,6 +137,9 @@ func TestTraderJointOwner(t *testing.T) {
 	}
 	receive()
 	login()
+	submit("route-needs-master", order, "主账户交易范围已失效")
+	parent := setMasterRange("*")
+	receive()
 	stopAPI()
 	type attempt struct {
 		ref, payload, account string
@@ -175,7 +186,7 @@ func TestTraderJointOwner(t *testing.T) {
 			t.Fatalf("%s HTTP %d %.350s", q.ref, w.Code, w.Body.String())
 		}
 		r := result.Orders[0]
-		if r.Account != q.account || r.Strategy != q.ref || r.Counter != "HK01" {
+		if r.Account != q.account || r.Strategy != q.ref || r.Counter != "HK01" || r.MasterScope == nil || r.MasterScope.Grant != parent || r.MasterScope.Receipt == "" {
 			t.Fatalf("%s %.600s", q.ref, w.Body.String())
 		}
 		wantFee := "1440.00"

@@ -12,6 +12,7 @@ import (
 )
 
 type mandatePolicy struct {
+	ChildScope string `json:"childScope,omitempty"`
 	quantityLimits
 	// Absent only on legacy payloads, whose manual permission was implicit.
 	Manual           *bool    `json:"manual,omitempty"`
@@ -40,6 +41,9 @@ func mandateHas(codes []string, key string) bool {
 // Empty commodity lists mean no trading. Only an explicit wildcard expands
 // permission to other instruments under the selected parents.
 func (p mandatePolicy) validate(ctx context.Context, tx pgx.Tx) error {
+	if p.ChildScope != "" && p.ChildScope != "restrict" && p.ChildScope != "independent" {
+		return mandateError("子账户交易范围设置无效")
+	}
 	if _, err := p.numbers(); err != nil {
 		return err
 	}
@@ -148,6 +152,9 @@ func mandateStatus(status, action, offset string) string {
 // Resolve all inputs within the caller's transaction. No external order is
 // created. Missing or stale sources always yield a denial.
 func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, grant *mandateEntry) (string, error) {
+	return q.evaluateWithMaster(ctx, tx, status, grant, nil)
+}
+func (q mandateProbe) evaluateWithMaster(ctx context.Context, tx pgx.Tx, status string, grant *mandateEntry, decision *familyDecision) (string, error) {
 	if msg := mandateStatus(status, q.Action, q.Offset); msg != "" {
 		return msg, nil
 	}
@@ -187,6 +194,13 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 	}
 	if !slices.Contains(p.Markets, market) || !mandateHas(p.Products, product) || !mandateHas(p.Contracts, q.Contract) {
 		return "市场、品种或合约未授权", nil
+	}
+	proof, reason, err := q.masterScope(ctx, tx, route.Master, market, product)
+	if decision != nil {
+		decision.MasterScope = proof
+	}
+	if err != nil || reason != "" {
+		return reason, err
 	}
 	if expired || (stage != "listed" && stage != "resumed") {
 		return "合约尚无有效上市记录、已到期或不可交易", nil

@@ -27,6 +27,28 @@ function toggleCounter(enabled: boolean) {
     <label>合约<CodeList v-model="policy.contracts" label="授权合约" kind="contract" /></label>
   </div>
   <p class="muted">三项全空表示禁止交易。选择“授权范围内全部”将覆盖上级范围内今后新增的品种或合约。</p>
+  <div class="parent-limit">
+    <strong>下属子账户范围</strong>
+    <select
+      aria-label="下属子账户范围"
+      :value="policy.childScope || ''"
+      @change="
+        policy.childScope = (($event.target as HTMLSelectElement).value ||
+          undefined) as Policy['childScope']
+      "
+    >
+      <option value="">不设置（普通授权）</option>
+      <option value="restrict">不得超出以上范围</option>
+      <option value="independent">按子账户独立授权</option>
+    </select>
+  </div>
+  <p v-if="policy.childScope" class="muted">
+    仅适用于交易主账户。{{
+      policy.childScope === 'restrict'
+        ? '各子账户仅可交易双方均授权的合约。以上三项全空时，子账户也不能提交新委托。'
+        : '解除主账户的交易所、品种和合约限制。子账户仍需独立授权。'
+    }}主账户授权到期、撤销或回执缺失时，子账户暂停新委托。
+  </p>
   <div class="counter-scope">
     <label
       ><input
@@ -90,6 +112,21 @@ function toggleCounter(enabled: boolean) {
   </p>
 </template>
 <style scoped>
+.parent-limit {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 12px 0;
+}
+.parent-limit select {
+  font: inherit;
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--el-bg-color);
+}
 .scope-fields {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
