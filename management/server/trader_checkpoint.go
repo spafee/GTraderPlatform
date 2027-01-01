@@ -100,6 +100,11 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 		fmt.Fprintln(&want, "working", r.Token, ids[q.Account], ids[q.Trader], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Executed, r.Working, pending, r.margin-r.filledMargin, r.fee-r.filledFee)
 		n++
 	}
+	for _, s := range b.signals {
+		fmt.Fprintf(&names, "signal %d %q %q %q %q\n", s.id, s.trader, s.strategy, s.account, s.contract)
+		want.WriteString(s.proof)
+		n++
+	}
 	// The proof must originate from the owner at exactly the last verified
 	// transition. Never manufacture it from the Go ledger after an exit.
 	if b.lastImage == "" || b.lastImage != want.String()+b.expectedCut(b.ownerVersion) {

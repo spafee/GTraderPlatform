@@ -175,7 +175,7 @@
     "/trader/simulate": {
       "post": {
         "operationId": "traderSimulate",
-        "description": "数量限制使用已复核并收到回执的授权。caps 为原单上限，before.gross 和 before.day 是委托前的持仓与当日开仓占用，均含未成交开仓数量。",
+        "description": "单笔日内策略限价开仓可附加 top 对象。sequence 从 1 连续递增，exchange、received 为 RFC3339 时间，至 at 不超过 1 秒，bidTicks、askTicks 为正整数价位且买价低于卖价，bidLots、askLots 为正手数。必须指定 strategy，禁止预填成交及撤单。未触发也推进序号。数量限制使用已复核并收到回执的授权。caps 为原单上限，before.gross 和 before.day 是委托前的持仓与当日开仓占用，均含未成交开仓数量。",
         "summary": "在登录授权范围内执行离线核心联验",
         "parameters": [
           {

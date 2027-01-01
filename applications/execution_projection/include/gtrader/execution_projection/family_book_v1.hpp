@@ -49,7 +49,7 @@ public:
     U serial,account,trader,instrument,route,version,filled,working,pending;
     I margin,fee;
   };
-  // Cold configuration, sealed before the first direct or quote turn.
+  // Cold registration before the first observation for each strategy. Existing funds stay pinned.
   struct Strategy {
     U id{};
     strategy_sim::StrategyIntentConfigV1 config;

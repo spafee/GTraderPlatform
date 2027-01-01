@@ -12,16 +12,19 @@ import (
 
 type familyOrder struct {
 	mandateProbe
-	Batch    int    `json:"batch,omitempty"`
-	Trader   string `json:"trader"`
-	Strategy string `json:"strategy,omitempty"`
-	Price    string `json:"price"`
-	Lots     int    `json:"lots"`
-	Filled   int    `json:"filled"`
-	Cancel   bool   `json:"cancel"`
+	Top      *simTop `json:"top,omitempty"`
+	Batch    int     `json:"batch,omitempty"`
+	Trader   string  `json:"trader"`
+	Strategy string  `json:"strategy,omitempty"`
+	Price    string  `json:"price"`
+	Lots     int     `json:"lots"`
+	Filled   int     `json:"filled"`
+	Cancel   bool    `json:"cancel"`
 }
 
 type familyDecision struct {
+	observed           bool
+	ownerStatus        int64
 	Caps               *quantityLimits `json:"caps,omitempty"`
 	Before             *quantityUsage  `json:"before,omitempty"`
 	Released           string          `json:"released,omitempty"`
@@ -78,6 +81,10 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 			return
 		}
 		last = q.Batch
+		if q.Top != nil && (desk == nil || len(req.Orders) != 1 || !q.validTop()) {
+			fail(c, 400, "盘口联验仅支持交易员单笔策略开仓，须核对连续行情、时间及买卖盘，不得预填成交或撤单")
+			return
+		}
 		if !q.validate() || q.Action != "order" || !bindingCode.MatchString(q.Trader) ||
 			q.Strategy != "" && (q.Mode != "strategy" || !bindingCode.MatchString(q.Strategy)) ||
 			!opsDecimal.MatchString(q.Price) || rateNumber(q.Price).Sign() <= 0 || q.Lots < 1 || q.Lots > 999999999 ||

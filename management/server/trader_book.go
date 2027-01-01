@@ -52,6 +52,7 @@ type bookTicket struct {
 }
 
 type traderBook struct {
+	signals        []signalRecord
 	opening        bookBases
 	digits         int
 	scopes         map[[2]string]bool
@@ -150,6 +151,16 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 			scopes[k] = true
 		}
 	}
+	for i, q := range orders {
+		if q.Top != nil {
+			if len(orders) != 1 || n != 1 {
+				return errFamilyReceipt
+			}
+			if _, err := b.nextSignal(q, rows[i]); err != nil {
+				return err
+			}
+		}
+	}
 	if b.used+n > 256 || len(b.scopes)+len(scopes) > 32 {
 		return bookConflict("模拟账簿容量不足，保留原冻结")
 	}
@@ -174,7 +185,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v5")
+	cmd := exec.Command(bin, "--family-book-v6")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -232,6 +243,9 @@ func (b *traderBook) apply(orders []familyOrder, rows []familyDecision) error {
 		}
 	}
 	input, n := familyInput(b.ids, orders, rows)
+	if orders[0].Top != nil {
+		return b.applySignal(orders[0], &rows[0], input)
+	}
 	out, err := b.exchange(input, n)
 	if err != nil {
 		return err
@@ -300,11 +314,11 @@ func (b *traderBook) readOwner(input string, n int, retain bool) (*ownerResponse
 		}
 		// Same bounded capacities as FamilyBook. No unbounded read on a bad reply.
 		for i := 0; ; i++ {
-			if i > 512+32+256 {
+			if i > 512+32+256+256 {
 				return nil, errFamilyReceipt
 			}
 			line, err := b.reader.ReadSlice('\n')
-			if err != nil || len(line) > 512 {
+			if err != nil || len(line) > 1024 {
 				return nil, errFamilyReceipt
 			}
 			proof.Write(line)
@@ -380,6 +394,9 @@ func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDe
 		return nil, err
 	}
 	for i, r := range rows {
+		if r.observed {
+			continue
+		} // No order or rejection when the threshold was not met.
 		o := &bookOrder{book: t.book, request: t.key[1], row: i + 1, order: orders[i], decision: r}
 		d.captureOrder(o)
 		if r.Token != "" {

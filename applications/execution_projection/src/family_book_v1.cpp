@@ -440,10 +440,13 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
 
 bool Book::bind(U key,I total,contracts::TradingDayV1 day,std::span<const Strategy> bindings) {
   auto& s=*state_;
-  if (!s.ready() || !s.stream || !s.extended || s.master || !key || total<0 ||
-      !day.valid() || bindings.empty() || bindings.size()>32) return false;
+  if (!s.ready() || !s.stream || !s.extended || !key || total<0 ||
+      (s.master && (s.master!=key || s.initial!=total)) ||
+      (!s.signals.empty() && s.day!=day) ||
+      !day.valid() || bindings.empty() || bindings.size()>32-s.signals.size()) return false;
   s.isolated=true;
   U budget{};
+  for (const auto& pair:s.signals) budget+=pair.second.binding.config.max_sequence;
   for (const auto& b:bindings) {
     const auto& c=b.config;
     const auto& r=b.reference;
@@ -468,8 +471,10 @@ bool Book::bind(U key,I total,contracts::TradingDayV1 day,std::span<const Strate
     budget+=c.max_sequence;
   }
   s.observations.reserve(budget);
-  s.master=key;
-  s.initial=s.family=total;
+  if (!s.master) {
+    s.master=key;
+    s.initial=s.family=total;
+  }
   s.day=day;
   s.isolated=false;
   return true;

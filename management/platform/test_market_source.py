@@ -539,6 +539,27 @@ def family(binary):
                            input=initial + "2 -3\n", timeout=5)
     assert wrong.returncode != 0 and "scope " not in wrong.stdout
 
+    # Register after a direct hold. A sell threshold of 101 is crossed
+    # on the second observation. The original 500 must still be frozen.
+    def signal(fresh, seq, bid):
+        return (f"1 -4 {fresh} 1 1500 CNY 2 1 0 20261225 {seq} 101 102 103 "
+                f"{bid} 102 2 3\n" + initial.split("\n", 1)[1])
+
+    def mixed(data):
+        return subprocess.run([binary, "--family-book-v6"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    quiet = signal(1, 1, 100)
+    cross = signal(0, 2, 101)
+    observed = mixed(initial + quiet + cross + "1 -3\n")
+    lines = observed.stdout.splitlines()
+    assert observed.returncode == 0 and lines[2:4] == [
+        "observed", "end 1 1 2 1 1000 5 5 5"], observed
+    assert lines[-1] == "end 1 2 3 2 500 10 10 10" and lines[-3].startswith(
+        "signal 2 1 CNY 2 1 0 20261225 1 ") and lines[-2].endswith(" 0 2"), observed
+    for invalid in (quiet, signal(0, 3, 101), signal(0, 2, 102)):
+        assert mixed(initial + quiet + invalid).returncode != 0
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)
