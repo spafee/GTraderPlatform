@@ -58,8 +58,10 @@ func TestDeskRouterDispatch(t *testing.T) {
 	call("GET", "/api/trader/orders", 405)
 	call("POST", "/api/trader/other", 404)
 	call("GET", "/api/mandates/trading-book", 201)
+	call("POST", "/api/mandates/trading-book/export", 201)
+	call("GET", "/api/mandates/trading-book/export", 405)
 	call("POST", "/api/trader/simulate", 502)
-	if count.Load() != 3 {
+	if count.Load() != 4 {
 		t.Fatal("unexpected replay", count.Load())
 	}
 	api.Close()

@@ -115,6 +115,9 @@ function reload() {
         <PerformanceTable
           v-if="data.performance"
           :rows="data.performance"
+          :master="data.master"
+          :pin="data.pin"
+          :day="day"
           :currency="currency"
           @inspect="(row) => (detail = { ...row, currency })"
         />

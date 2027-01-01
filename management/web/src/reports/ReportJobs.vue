@@ -38,9 +38,20 @@ async function create() {
   const { query, result } = props.source
   pending.value = true
   try {
-    const job = await api<Job>(path, {
+    const desk = query.kind === 'deskPerformance'
+    const job = await api<Job>(desk ? '/api/mandates/trading-book/export' : path, {
       method: 'POST',
-      body: JSON.stringify({ query, revision: result.revision }),
+      body: JSON.stringify(
+        desk
+          ? {
+              master: query.filters.master,
+              currency: query.filters.currency,
+              day: query.from,
+              axis: query.groups[0],
+              pin: result.revision,
+            }
+          : { query, revision: result.revision },
+      ),
     })
     if (!job.id) throw new Error('请核对任务中心登记情况')
     ElMessage.success('已提交 Excel 任务 #' + job.id)

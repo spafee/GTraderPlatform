@@ -178,11 +178,13 @@ func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDe
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
 	})
-	// The separate service never registers operator mutations or user login.
+	// The separate service has no account mutations or operator login.
+	// An export can only enqueue facts from the published picture.
 	if os.Getenv("MANAGER_MODE") == "trader" || os.Getenv("MANAGER_SEPARATE_TRADER") != "1" {
 		api.POST("/trader/login", traderBusinessDay, desk.traderLogin)
 		api.POST("/trader/simulate", traderBusinessDay, desk.traderAdmission)
 		api.POST("/trader/orders", traderBusinessDay, desk.traderOrders)
+		api.POST("/mandates/trading-book/export", auth.authenticate, requireAdmin, traderBusinessDay, entireScope, require("accounts.read"), require("mandates.read"), require("funds.read"), require("rates.read"), require("trades.read"), require("risk.read"), require("report.read"), require("report.export"), desk.exportPerformance)
 		api.GET("/mandates/trading-book", auth.authenticate, requireAdmin, traderBusinessDay, entireScope, require("accounts.read"), require("mandates.read"), require("funds.read"), require("rates.read"), require("trades.read"), desk.tradingBook)
 	}
 	if os.Getenv("MANAGER_MODE") == "trader" {

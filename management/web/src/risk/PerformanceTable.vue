@@ -1,13 +1,46 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { by, totals, type Performance, type Axis } from './performance'
-const props = defineProps<{ rows: Performance[]; currency: string }>()
+import { useSession } from '../session'
+import { useRead } from '../useRead'
+import ReportJobs from '../reports/ReportJobs.vue'
+import type { Options, Query } from '../reports/model'
+const props = defineProps<{
+  rows: Performance[]
+  currency: string
+  master: string
+  pin: string
+  day: string
+}>()
+const session = useSession()
+const exporting = ref(false)
+const options = useRead<Options>(computed(() => (exporting.value ? '/api/reports/options' : '')))
+
 defineEmits<{ inspect: [row: Performance] }>()
 const axis = ref<Axis>('trader'),
   focus = ref(''),
   find = ref(''),
   page = ref(1)
 const summary = computed(() => totals(props.rows, axis.value))
+const source = computed(() => {
+  const query: Query = {
+    kind: 'deskPerformance',
+    from: props.day,
+    to: props.day,
+    period: 'day',
+    filters: { master: props.master, currency: props.currency },
+    groups: [axis.value],
+    detail: false,
+  }
+  return {
+    query,
+    result: {
+      total: props.rows.length + summary.value.length,
+      revision: props.pin,
+      note: '导出当前币种全部分组和成交明细，不受关键词影响。快照变化时请返回主账户刷新。',
+    },
+  }
+})
 const matches = computed(() =>
   summary.value.filter((g) => g.name.toLowerCase().includes(find.value.trim().toLowerCase())),
 )
@@ -59,6 +92,9 @@ function choose(name: string) {
           ><strong>{{ chosen.name }}</strong></template
         >
         <span class="grow" /><span>{{ count }} 条</span>
+        <el-button v-if="session.can('report.export') && pin" @click="exporting = true"
+          >导出业绩</el-button
+        >
         <template v-if="count > size"
           ><button class="link" :disabled="page === 1" @click="page--">上一页</button>{{ page }} /
           {{ Math.ceil(count / size)
@@ -128,6 +164,12 @@ function choose(name: string) {
       </div>
     </template>
   </details>
+  <ReportJobs
+    v-if="exporting"
+    :kinds="options.data.value?.kinds || []"
+    :source="source"
+    @close="exporting = false"
+  />
 </template>
 <style scoped>
 summary {
