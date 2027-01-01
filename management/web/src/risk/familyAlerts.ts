@@ -9,7 +9,7 @@ export type Bucket = {
   pending: number
   rejected: number
 }
-type Member = {
+export type Member = {
   account: string
   base: string
   remaining?: string
@@ -19,6 +19,8 @@ type Member = {
   floating?: string
   dynamicEquity?: string
   riskPercent?: string
+  riskLineWarning?: string
+  riskLines?: { market: string; version: string; day: string; threshold: string; reached: boolean }[]
   valuationWarning?: string
   valuationAt?: string
   confirmedNet?: string
@@ -70,6 +72,8 @@ export function classify(data?: Monitor) {
       if (m.lossReached) notes.push('亏损触限')
       if (m.equityNonPositive) notes.push('权益非正')
       if (m.marginReached) notes.push('保证金占比 ≥ 100%')
+      for (const line of m.riskLines ?? [])
+        if (line.reached) notes.push(line.market + ' 风险度 ≥ ' + line.threshold + '%')
       if (notes.length) tags.push('风险预警')
     }
     const pending = m.pending ?? pendingByAccount.get(m.account)
@@ -93,6 +97,7 @@ export function classify(data?: Monitor) {
       m.positionWarning ||
       (m.lossWarning && !m.lossReached) ||
       (m.warning && !m.cashShort) ||
+      m.riskLineWarning ||
       (m.valuationWarning && !m.marginReached && !m.equityNonPositive)
     ) {
       tags.push('待核对')

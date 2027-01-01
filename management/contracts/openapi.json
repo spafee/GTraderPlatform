@@ -2568,6 +2568,136 @@
         }
       }
     },
+    "/policy/market-risk": {
+      "get": {
+        "operationId": "listMarketRiskLines",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "查询按市场发布的模拟风险度预警线",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "market",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "submitMarketRiskLines",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "申请发布草稿或回退市场风险度预警线",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "market": {
+                    "type": "string"
+                  },
+                  "day": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "draft": {
+                    "type": "integer"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/policy/market-risk/{id}/review": {
+      "post": {
+        "operationId": "reviewMarketRiskLines",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "独立复核市场风险度预警线",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "rejected"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/policy": {
       "get": {
         "operationId": "getPolicy",

@@ -259,8 +259,8 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
    AND ($6::text IS NULL OR ($6::text::numeric>=l.lowerlimit AND $7::text::numeric<=l.upperlimit))
    FROM manager_counter_accounts a CROSS JOIN manager_ops_contract c
    LEFT JOIN manager_ops_rule l ON l.contract=c.code AND l.day=$4::date
-   LEFT JOIN LATERAL (SELECT id,day,lots FROM manager_market_lot_policy
-    WHERE market=$8 AND day<=$4::date AND state='approved' ORDER BY day DESC,id DESC LIMIT 1) m ON true
+   LEFT JOIN LATERAL (SELECT id,day,amount::int AS lots FROM manager_market_rules
+    WHERE setting='maxLots' AND market=$8 AND day<=$4::date AND state='approved' ORDER BY day DESC,id DESC LIMIT 1) m ON true
    WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots, bid, ask, s.Market).Scan(&r.Vendor, &r.CounterVersion, &tick, &cap.ID, &cap.Day, &cap.Lots, &valid)
 	if err != nil {
 		return "", err
