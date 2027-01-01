@@ -184,9 +184,10 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
         snapshot: 'A-34',
         observations: ['admitted', 'denied', 'quiet'].map((result, i) => ({
           result,
+          conditional: i !== 1,
           request: 'Q' + i,
           trader: 'T01',
-          strategy: 'S1',
+          strategy: 'S' + i,
           contract: 'IF2701',
           counter: 'CN01',
           direction: i === 1 ? 'sell' : 'buy',
@@ -207,6 +208,8 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await dialog.getByLabel('委托状态').selectOption('signals')
   const observations = dialog.getByRole('table', { name: '策略观察明细' })
   for (const label of [
+    '一次条件单',
+    '连续策略',
     '触发后准入',
     '触发后拒绝',
     '未触发',
@@ -226,6 +229,10 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await page.getByRole('button', { name: '权限模板', exact: true }).click()
   const manual = dialog.getByRole('checkbox', { name: '手工交易', exact: true })
   await expect(manual).not.toBeChecked()
+  const condition = dialog.getByRole('checkbox', { name: '条件单', exact: true })
+  await condition.check()
+  await expect(dialog.getByText(/模拟条件限价单还须/)).toBeVisible()
+  await condition.uncheck()
   const today = dialog.getByRole('checkbox', { name: '平今', exact: true })
   await today.check()
   await expect(dialog.getByRole('checkbox', { name: '平仓', exact: true })).not.toBeChecked()

@@ -28,7 +28,7 @@ func simTime(s string) int64 {
 }
 func (q familyOrder) validTop() bool {
 	t := q.Top
-	if t == nil || q.Mode != "strategy" || !bindingCode.MatchString(q.Strategy) || q.Offset != "open" || q.Filled != 0 || q.Cancel || q.Batch != 1 {
+	if t == nil || (q.OrderType != "condition" && q.OrderType != "limit") || q.Mode != "strategy" || !bindingCode.MatchString(q.Strategy) || q.Offset != "open" || q.Filled != 0 || q.Cancel || q.Batch != 1 {
 		return false
 	}
 	x, y, z := simTime(t.Exchange), simTime(t.Received), simTime(q.At)
@@ -36,6 +36,7 @@ func (q familyOrder) validTop() bool {
 }
 
 type signalRecord struct {
+	conditional, consumed                                           bool
 	trader, strategy, account, contract, direction, purpose, market string
 	lots, id                                                        int
 	ticks, step                                                     int64
@@ -65,6 +66,7 @@ func (b *traderBook) nextSignal(q familyOrder, r familyDecision) (signalRecord, 
 	next.step = step.Num().Int64()
 	next.trader, next.strategy, next.account, next.contract, next.direction, next.purpose, next.market = q.Trader, q.Strategy, q.Account, q.Contract, q.Direction, q.Purpose, r.Quote.Market
 	next.lots, next.ticks, next.multiplier = q.Lots, r.ticks, r.Quote.Multiplier
+	next.conditional = q.OrderType == "condition"
 	next.top = *q.Top
 	var highest, last int
 	for _, p := range b.signals {
@@ -79,6 +81,9 @@ func (b *traderBook) nextSignal(q familyOrder, r familyDecision) (signalRecord, 
 		}
 		if p.trader != q.Trader || p.strategy != q.Strategy {
 			continue
+		}
+		if p.conditional != next.conditional || p.consumed {
+			return next, bookConflict("策略类型已绑定或条件已触发，重新设置请使用新编号")
 		}
 		if p.account != q.Account || p.contract != q.Contract || p.direction != q.Direction || p.purpose != q.Purpose || p.lots != q.Lots || p.ticks != r.ticks {
 			return next, bookConflict("策略的账户、合约或委托参数已变更")
@@ -115,7 +120,11 @@ func (b *traderBook) applySignal(q familyOrder, r *familyDecision, input string)
 		return errFamilyReceipt
 	}
 	meta := fmt.Sprintln(r.Quote.Currency, r.Quote.Digits, s.step, s.scale, strings.ReplaceAll(q.Day, "-", ""), top.Sequence, simTime(top.Exchange), simTime(top.Received), simTime(q.At), top.Bid, top.Ask, top.BidLots, top.AskLots)
-	cmd := fmt.Sprintf("%d -4 %d %d %d ", b.ids[b.master], fresh, s.id, r.total) + meta + terms
+	operation, label := -4, "signal"
+	if s.conditional {
+		operation, label = -5, "condition"
+	}
+	cmd := fmt.Sprintf("%d %d %d %d %d ", b.ids[b.master], operation, fresh, s.id, r.total) + meta + terms
 	out, err := b.exchange(cmd, 1)
 	if err != nil {
 		return err
@@ -166,7 +175,8 @@ func (b *traderBook) applySignal(q familyOrder, r *familyDecision, input string)
 		hedge = 1
 	}
 	ids := b.ids
-	s.proof = fmt.Sprintf("signal %d %d %s ", b.ownerVersion, s.id, strings.TrimSpace(meta)) + fmt.Sprintln(ids[q.Account], ids[q.Trader], ids[r.Quote.Market], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, r.ticks, r.available, r.margin, r.fee, hedge, r.Quote.Multiplier, q.unitValue(*r), caps[0], caps[1], caps[2], status, token)
+	s.consumed = s.conditional && triggered
+	s.proof = fmt.Sprintf("%s %d %d %s ", label, b.ownerVersion, s.id, strings.TrimSpace(meta)) + fmt.Sprintln(ids[q.Account], ids[q.Trader], ids[r.Quote.Market], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, r.ticks, r.available, r.margin, r.fee, hedge, r.Quote.Multiplier, q.unitValue(*r), caps[0], caps[1], caps[2], status, token)
 	b.signals = append(b.signals, s)
 	return nil
 }

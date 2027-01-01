@@ -484,13 +484,20 @@ bool Book::bind(U key,I total,contracts::TradingDayV1 day,std::span<const Strate
 }
 
 BusinessStepV1 Book::quote(U key,U strategy,const strategy_sim::NormalizedTopOfBookV1& q,
-                            U evaluated,U now,const Instruction& x,Result& result) {
+                            U evaluated,U now,const Instruction& x,Result& result,bool conditional) {
   using Q=strategy_sim::QuoteDecisionStatusV1;
   auto& s=*state_;
   result={};
   if (!s.ready() || !key || key!=s.master || q.trading_day!=s.day || now<s.clock ||
       !s.signals.contains(strategy)) return Step::Refused;
   auto& signal=s.signals.at(strategy);
+  if (conditional!=signal.binding.conditional) return Step::Refused;
+  // Preserve original-sequence replay checks. Once fired, no subsequent
+  // sequence can re-arm the same condition, even after funds are released.
+  if (conditional && !signal.rows.empty() && q.sequence>signal.rows.size()) {
+    const auto& last=s.observations[signal.rows.back()];
+    if (last.status || last.token) return Step::Refused;
+  }
   const auto& c=signal.binding.config;
   const MemoryDispatchTimeV1 time{q.exchange_time_ns,q.receive_time_ns,evaluated,c.max_age_ns};
   if (!time.fresh(now,0) || !q.sequence || q.sequence>c.max_sequence ||

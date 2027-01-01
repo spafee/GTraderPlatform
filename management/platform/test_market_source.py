@@ -560,6 +560,21 @@ def family(binary):
     for invalid in (quiet, signal(0, 3, 101), signal(0, 2, 102)):
         assert mixed(initial + quiet + invalid).returncode != 0
 
+    # A conditional order consumes its one attempt even when risk rejects.
+    def once(data):
+        return subprocess.run([binary, "--family-book-v7"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    armed = quiet.replace("1 -4 ", "1 -5 ")
+    fire = cross.replace("1 -4 ", "1 -5 ")
+    again = signal(0, 3, 101).replace("1 -4 ", "1 -5 ")
+    accepted = once(armed + fire + "1 -3\n")
+    assert accepted.returncode == 0 and accepted.stdout.count("condition ") == 2, accepted
+    assert accepted.stdout.endswith("end 1 1 2 1 1000 5 5 5\n"), accepted
+    assert mixed(armed).returncode != 0
+    for invalid in (armed + cross, quiet + fire, armed + fire + again):
+        assert once(invalid).returncode != 0
+
     # A quiet observation already pinned cash even though zero order
     # rows have reached risk. Update only with balanced, current bases.
     allocation = "1 -2 2\n2 3 1000 4 400\n3 1 500 2 1100\n"
@@ -570,6 +585,11 @@ def family(binary):
         "fund 3 2 1100 1100 1500", "end 1 0 2 0 1500 0 0 0"], after
     assert after.stdout.splitlines()[5].split()[6:10] == ["1", "0", "400", "1500"], after
     assert after.stdout.endswith("end 1 1 3 0 1500 0 0 0\n"), after
+    refused = armed + allocation + updated.replace("1 -4 ", "1 -5 ")
+    rejected = once(refused + "1 -3\n")
+    assert rejected.returncode == 0 and rejected.stdout.count("condition ") == 2, rejected
+    assert rejected.stdout.endswith("end 1 1 3 0 1500 0 0 0\n"), rejected
+    assert once(refused + again.replace(" 7 2 3 1 5 0 0 101 1000 ", " 7 2 4 1 5 0 0 101 400 ")).returncode != 0
     for bad in (allocation, quiet + allocation.replace("3 1000", "2 1000"),
                 quiet + allocation.replace("1100", "1101")):
         invalid = mixed(bad)

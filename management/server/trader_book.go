@@ -147,6 +147,15 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 				return bookConflict("合约已在其他模拟账簿核算，请核对原有持仓与数量占用")
 			}
 		}
+		if q := orders[i]; q.Strategy != "" && q.Top == nil {
+			for _, other := range d.books {
+				for _, previous := range other.signals {
+					if previous.conditional && previous.trader == q.Trader && previous.strategy == q.Strategy {
+						return bookConflict("条件单策略编号不可改为直接委托")
+					}
+				}
+			}
+		}
 		if !b.scopes[k] {
 			scopes[k] = true
 		}
@@ -155,6 +164,16 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 		if q.Top != nil {
 			if len(orders) != 1 || n != 1 {
 				return errFamilyReceipt
+			}
+			for _, other := range d.books {
+				if other == b {
+					continue
+				}
+				for _, previous := range other.signals {
+					if previous.trader == q.Trader && previous.strategy == q.Strategy && (previous.conditional || q.OrderType == "condition") {
+						return bookConflict("条件单策略编号已绑定其他账簿")
+					}
+				}
 			}
 			if _, err := b.nextSignal(q, rows[i]); err != nil {
 				return err
@@ -185,7 +204,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v6")
+	cmd := exec.Command(bin, "--family-book-v7")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {

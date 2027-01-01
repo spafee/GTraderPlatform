@@ -56,6 +56,7 @@ public:
     contracts::MarketReferenceV1 reference;
     I available{};
     U fund_version{};
+    bool conditional{}; // First matching quote consumes the attempt, including a risk refusal.
   };
   struct Observation {
     U strategy{},evaluated{},now{},version{},status{},token{};
@@ -83,7 +84,7 @@ public:
   // Trusted controller supplies current priced terms, never a signal or fill.
   [[nodiscard]] bool bind(U master,I opening,contracts::TradingDayV1,std::span<const Strategy>);
   [[nodiscard]] BusinessStepV1 quote(U master,U strategy,const strategy_sim::NormalizedTopOfBookV1&,
-                                     U evaluated,U now,const Instruction& terms,Result&);
+                                     U evaluated,U now,const Instruction& terms,Result&,bool conditional=false);
   [[nodiscard]] bool report(U master,const Report&,Confirmation&);
   [[nodiscard]] bool allocate(U master,std::span<Update>);
 };

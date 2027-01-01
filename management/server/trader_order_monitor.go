@@ -40,23 +40,24 @@ type orderPicture struct {
 // One immutable entry per verified quote, including quiet observations.
 // Tick values are strings so browser clients do not round 64-bit integers.
 type signalPicture struct {
-	Request   string `json:"request"`
-	Trader    string `json:"trader"`
-	Strategy  string `json:"strategy"`
-	Contract  string `json:"contract"`
-	Counter   string `json:"counter"`
-	Direction string `json:"direction"`
-	Sequence  int    `json:"sequence"`
-	At        string `json:"at"`
-	Exchange  string `json:"exchange"`
-	Received  string `json:"received"`
-	Bid       string `json:"bid"`
-	Ask       string `json:"ask"`
-	BidLots   string `json:"bidLots"`
-	AskLots   string `json:"askLots"`
-	Threshold string `json:"threshold"`
-	Result    string `json:"result"`
-	Reason    string `json:"reason,omitempty"`
+	Conditional bool   `json:"conditional"`
+	Request     string `json:"request"`
+	Trader      string `json:"trader"`
+	Strategy    string `json:"strategy"`
+	Contract    string `json:"contract"`
+	Counter     string `json:"counter"`
+	Direction   string `json:"direction"`
+	Sequence    int    `json:"sequence"`
+	At          string `json:"at"`
+	Exchange    string `json:"exchange"`
+	Received    string `json:"received"`
+	Bid         string `json:"bid"`
+	Ask         string `json:"ask"`
+	BidLots     string `json:"bidLots"`
+	AskLots     string `json:"askLots"`
+	Threshold   string `json:"threshold"`
+	Result      string `json:"result"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 type orderChange struct {
@@ -100,7 +101,7 @@ func (d *traderDesk) captureSignal(request string, q familyOrder, r familyDecisi
 	} else if r.Token == "" {
 		result = "denied"
 	}
-	s := &signalPicture{Request: request, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract,
+	s := &signalPicture{Conditional: q.OrderType == "condition", Request: request, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract,
 		Counter: r.Counter, Direction: q.Direction, Sequence: t.Sequence, At: q.At, Exchange: t.Exchange, Received: t.Received,
 		Bid: strconv.FormatInt(t.Bid, 10), Ask: strconv.FormatInt(t.Ask, 10), BidLots: strconv.Itoa(t.BidLots), AskLots: strconv.Itoa(t.AskLots),
 		Threshold: strconv.FormatInt(r.ticks, 10), Result: result, Reason: r.Reason}

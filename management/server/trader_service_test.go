@@ -86,10 +86,37 @@ func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
 }
 
 func TestTraderSplitProcess(t *testing.T) {
-	f, order := familyFixtureWithPolicy(t, strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","strategy"`, 1))
+	f, order := familyFixtureWithPolicy(t, strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","strategy","condition"`, 1))
 	if err := receivePermissions(t.Context(), f.db); err != nil {
 		t.Fatal(err)
 	}
+	// Vary one entitlement at a time on a private in-memory copy.
+	tx, err := f.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer tx.Rollback(t.Context())
+		g, err := currentMandate(t.Context(), tx, order.Account, order.Day)
+		if err != nil || g == nil {
+			t.Fatal("missing test permission")
+		}
+		probe := order.mandateProbe
+		probe.OrderType, probe.Mode = "condition", "strategy"
+		for _, omit := range []string{"", "strategy", "limit", "condition"} {
+			copyGrant := *g
+			copyGrant.Policy.Rights = nil
+			for _, right := range g.Policy.Rights {
+				if right != omit {
+					copyGrant.Policy.Rights = append(copyGrant.Policy.Rights, right)
+				}
+			}
+			msg, err := probe.evaluate(t.Context(), tx, "正常", &copyGrant)
+			if err != nil || (msg == "") != (omit == "") {
+				t.Fatalf("omitted %s: %s %v", omit, msg, err)
+			}
+		}
+	}()
 	dsn := fixtureDSN(t, f.db)
 	a, b := &f.admin, &f.reviewer
 	var stopAdmin func()
@@ -141,6 +168,13 @@ func TestTraderSplitProcess(t *testing.T) {
 	}
 	send("quiet", signal, "行情未触发策略")
 	checkTop("duplicate", 409)
+	once := signal
+	once.Strategy, once.OrderType = "once-A", "condition"
+	once.Top = nil
+	send("missing-top", once, "须提供策略盘口")
+	top := *signal.Top
+	once.Top = &top
+	send("condition-armed", once, "行情未触发策略")
 	// Before the first order, a quiet observation has already pinned every
 	// sibling. Reconcile a reviewed transfer on two idle family members.
 	in := fundInput{ClientID: "quiet-transfer", Kind: "allocation", Account: "931001", Peer: "931003", Currency: "CNY", Amount: "100", Reason: "仅观察后划拨"}
@@ -159,6 +193,8 @@ func TestTraderSplitProcess(t *testing.T) {
 	signal.Top.Ask = 20000
 	send("first", order, `"remaining":"398800.00"`)
 	send("signal-denied", signal, "本户可用额度不足")
+	top.Sequence, top.Ask = 2, 20000
+	send("condition-denied", once, "本户可用额度不足")
 	t.Log("verified reviewed allocation after quiet observation before the first order")
 	stopAdmin()
 	t.Log("management API exited with a five-lot hold")
@@ -296,6 +332,19 @@ func TestTraderSplitProcess(t *testing.T) {
 	t.Log("planned restart recovered original hold, fees, cancellation and position")
 	send("signal-denied", signal, "本户可用额度不足")
 	checkTop("duplicate-after-recovery", 409)
+	send("condition-denied", once, "本户可用额度不足")
+	top.Sequence = 3
+	blocked := func(ref string) {
+		t.Helper()
+		client.call("POST", "trader/simulate?ref="+ref, fundJSON(a, map[string]any{"orders": []familyOrder{once}}), 409)
+	}
+	blocked("condition-rearm")
+	once.OrderType = "limit"
+	blocked("condition-conversion")
+	once.Top = nil
+	blocked("condition-direct")
+	once.Top = &top
+	once.OrderType = "condition"
 	signal.Top.Sequence = 3
 	send("signal-admitted", signal, `"remaining":"158320.00"`)
 	send("manual-denied", order, "本户可用额度不足")
@@ -303,6 +352,22 @@ func TestTraderSplitProcess(t *testing.T) {
 		client.call("POST", "trader/orders", fundJSON(a, map[string]any{"action": op, "request": "signal-admitted", "row": 1, "filled": 0}), 200)
 	}
 	checkUsage(0, true)
+	once.Strategy = "once-B"
+	top.Sequence, top.Ask = 1, 20001
+	send("next-armed", once, "行情未触发策略")
+	top.Sequence, top.Ask = 2, 20000
+	send("next-admitted", once, `"remaining":"158320.00"`)
+	for _, op := range []string{"cancel", "confirm"} {
+		client.call("POST", "trader/orders", fundJSON(a, map[string]any{"action": op, "request": "next-admitted", "row": 1, "filled": 0}), 200)
+	}
+	top.Sequence = 3
+	blocked("condition-after-cancel")
+	gotCondition := client.call("GET", query+"&state=signals&filter=once-B", "", 200).Body.String()
+	if strings.Count(gotCondition, `"conditional":true`) != 2 || !strings.Contains(gotCondition, `"result":"admitted"`) {
+		t.Fatal(gotCondition)
+	}
+	checkUsage(0, true)
+	t.Log("one-shot rejection survived recovery and cancelled conditional order remained consumed")
 	t.Log("shared strategy and manual holds survived recovery without replaying the prior signal")
 	// A status change invalidates the old revision. The login may still
 	// reduce today's exposure once the new permission has a core receipt.
@@ -399,9 +464,9 @@ func TestTraderSplitProcess(t *testing.T) {
 		d := <-results
 		if d.epoch == session.Book {
 			owners++
-			if len(d.orders) != 5 || d.orders[1].decision.Cancelled != 5 ||
-				d.orders[2].request != "signal-admitted" || d.orders[2].decision.Cancelled != 5 || len(d.orders[2].book.signals) != 3 ||
-				d.orders[3].decision.realized != 300000 || d.orders[4].decision.Position != 0 {
+			if len(d.orders) != 6 || d.orders[1].decision.Cancelled != 5 ||
+				d.orders[2].request != "signal-admitted" || d.orders[2].decision.Cancelled != 5 || len(d.orders[2].book.signals) != 7 ||
+				d.orders[3].request != "next-admitted" || d.orders[3].decision.Cancelled != 5 || d.orders[4].decision.realized != 300000 || d.orders[5].decision.Position != 0 {
 				t.Error("lost post-restart confirmation")
 			}
 			for _, book := range d.books {

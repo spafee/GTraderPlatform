@@ -203,6 +203,9 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 		return "未匹配指定交易日的有效交易时段", nil
 	}
 	checks := [][2]string{{clock.Phase, "交易时段"}, {q.Direction, "买卖方向"}, {q.Offset, "开平方向"}, {q.OrderType, "委托类型"}, {q.Purpose, "交易用途"}}
+	if q.OrderType == "condition" {
+		checks = append(checks, [2]string{"limit", "条件单触发后的限价委托"})
+	}
 	if q.Mode == "manual" && p.Manual != nil && !*p.Manual {
 		return "手工交易未授权", nil
 	}

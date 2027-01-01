@@ -836,6 +836,7 @@ void multiplexed(std::unique_ptr<Controller>& control,const Path& root,U start,
 }
 
 int main(int argc,char** argv) try {
+  if (argc==2 && std::string_view(argv[1])=="--family-book-v7") return family_admission::OfflineSeries::run(true,true,true,true,true,true,true,true);
   if (argc==2 && std::string_view(argv[1])=="--family-book-v6") return family_admission::OfflineSeries::run(true,true,true,true,true,true,true);
   if (argc==2 && std::string_view(argv[1])=="--family-book-v5") return family_admission::OfflineSeries::run(true,true,true,true,true,true);
   if (argc==2 && std::string_view(argv[1])=="--family-book-v4") return family_admission::OfflineSeries::run(true,true,true,true,true);

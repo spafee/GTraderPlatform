@@ -36,13 +36,14 @@ func verifyInvalidHandoff(t *testing.T, f *fundFixture) {
 	if json.Unmarshal(raw, &snap) != nil || len(snap.Events) < 3 {
 		t.Fatal("missing event history")
 	}
-	if snap.Version != 3 || len(snap.Cuts) != 1 || snap.Cuts[0].Names == "" || snap.Cuts[0].Receipt == "" {
+	if snap.Version != 4 || len(snap.Cuts) != 1 || snap.Cuts[0].Names == "" || snap.Cuts[0].Receipt == "" {
 		t.Fatal("missing terminal proof")
 	}
 	for _, mutate := range []func(*deskJournal){
 		func(s *deskJournal) { s.Cuts = nil },
 		func(s *deskJournal) { s.Version = 1 },
 		func(s *deskJournal) { s.Version = 2 },
+		func(s *deskJournal) { s.Version = 3 },
 		func(s *deskJournal) { s.Cuts = append(s.Cuts, s.Cuts[0]) },
 		func(s *deskJournal) { s.Cuts[0].Currency = "OTHER" },
 		func(s *deskJournal) { s.Cuts[0].Names += "other" },
