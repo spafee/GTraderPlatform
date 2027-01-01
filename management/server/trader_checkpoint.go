@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -84,6 +85,10 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 		u := b.check.usage[k]
 		fmt.Fprintf(&names, "scope %d %q %d %q\n", a, k[0], c, k[1])
 		fmt.Fprintln(&want, "scope", a, c, qty[k].working, qty[k].confirmed, u.Gross, u.Day, b.check.positions[k])
+	}
+	for _, contract := range slices.Sorted(maps.Keys(b.market)) {
+		p := b.market[contract]
+		fmt.Fprintf(&names, "market %q %d %d\n", contract, p.sequence, p.exchange)
 	}
 	// d.orders is in book admission order even with interleaved books.
 	n := len(accounts) + len(scopes)

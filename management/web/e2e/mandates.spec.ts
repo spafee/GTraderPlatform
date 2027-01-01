@@ -359,3 +359,35 @@ test('离线核心联验拒绝未绑定交易员，修改批次后清除回执',
   await expect(dialog).not.toContainText('交易员未绑定该交易账户')
   await expect(dialog.getByRole('button', { name: '执行离线联验' })).toBeDisabled()
 })
+
+test('市价联验用模拟一档推导成交，切换类型不传限价或预填成交', async ({ page }) => {
+  await login(page, 'admin')
+  await page.goto('/#/mandates?account=8001001')
+  await page.getByRole('button', { name: '核心联验', exact: true }).click()
+  const d = page.getByRole('dialog')
+  await d.getByLabel('交易员编号').fill('unbound-demo')
+  await d.getByLabel('合约', { exact: true }).fill('IF2701')
+  await d.getByLabel('委托手数').fill('5')
+  await d.getByLabel('委托限价').fill('4100')
+  await d.getByLabel('模拟成交手数').fill('3')
+  await d.getByLabel('委托类型').selectOption({ label: '市价（最优一档，余撤）' })
+  await expect(d.getByLabel('委托限价')).toHaveCount(0)
+  await d.getByLabel('模拟买一价').fill('3999')
+  await d.getByLabel('模拟卖一价').fill('4000')
+  await d.getByLabel('卖一手数').fill('2')
+  await d.getByRole('button', { name: '加入批次' }).click()
+  await expect(d).toContainText('市价余撤')
+  await expect(d.getByLabel('盘口序号')).toHaveValue('2')
+  const sent = page.waitForRequest(
+    (req) => req.url().endsWith('/api/mandates/family') && req.method() === 'POST',
+  )
+  await d.getByRole('button', { name: '执行离线联验' }).click()
+  expect((await sent).postDataJSON().orders[0]).toMatchObject({
+    orderType: 'market',
+    price: '',
+    filled: 0,
+    cancel: false,
+    marketTop: { sequence: 1, ask: '4000', askLots: 2 },
+  })
+  await expect(d).toContainText('交易员未绑定该交易账户')
+})

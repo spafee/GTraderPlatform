@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +53,7 @@ type bookTicket struct {
 }
 
 type traderBook struct {
+	market         marketHistory
 	signals        []signalRecord
 	opening        bookBases
 	digits         int
@@ -131,6 +133,10 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 	if digits != b.digits {
 		return bookConflict("币种精度变化")
 	}
+	points := maps.Clone(b.market)
+	if points == nil {
+		points = marketHistory{}
+	}
 	scopes := map[[2]string]bool{}
 	n := 0
 	for i, r := range rows {
@@ -141,6 +147,9 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 			return bookConflict("币种精度变化")
 		}
 		n++
+		if !points.advance(orders[i]) {
+			return bookConflict("该合约的模拟市价盘口已使用或时间倒退")
+		}
 		k := [2]string{r.Account, orders[i].Contract}
 		for _, prior := range d.books {
 			if prior != b && prior.scopes[k] {
@@ -193,6 +202,7 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 		for k := range scopes {
 			b.scopes[k] = true
 		}
+		b.market = points
 		b.latest = at
 		b.used += n
 	}
