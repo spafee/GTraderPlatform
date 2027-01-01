@@ -227,14 +227,25 @@ func (r *openingReport) fx(ctx context.Context, tx pgx.Tx, currency, day string)
 	if currency == "CNY" {
 		r.check("结算汇率", "ok", "人民币本币无需折算")
 	} else {
-		var fx string
-		err := tx.QueryRow(ctx, `SELECT rate::text FROM manager_ops_fx WHERE base=$1 AND quote='CNY' AND basis='settlement' AND day=$2::date AND rate>0`, currency, day).Scan(&fx)
-		if errors.Is(err, pgx.ErrNoRows) {
-			r.check("结算汇率", "review", "缺少当日 "+currency+" 对人民币结算汇率")
-		} else if err != nil {
+		var fx, recorded string
+		var version int
+		var current bool
+		// A prior record explains a missing fixing but never supplies today's rate.
+		err := tx.QueryRow(ctx, `SELECT rate::text,to_char(day,'YYYY-MM-DD'),version,day=$2::date
+ FROM manager_ops_fx WHERE base=$1 AND quote='CNY' AND basis='settlement' AND day<=$2::date
+ ORDER BY day DESC LIMIT 1`, currency, day).Scan(&fx, &recorded, &version, &current)
+		missing := "缺少当日 " + currency + " 对人民币结算汇率"
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			r.check("结算汇率", "review", missing)
+		case err != nil:
 			return err
-		} else {
-			r.check("结算汇率", "ok", currency+" / CNY · "+fx)
+		case !current:
+			r.check("结算汇率", "review", fmt.Sprintf("%s · 最近记录 %s · 版本 %d，未沿用", missing, recorded, version))
+		case !opsDecimal.MatchString(fx) || rateNumber(fx).Sign() <= 0:
+			r.check("结算汇率", "review", fmt.Sprintf("%s / CNY · 版本 %d 数值异常，请核对当日结算汇率", currency, version))
+		default:
+			r.check("结算汇率", "ok", fmt.Sprintf("%s / CNY · %s · 版本 %d", currency, fx, version))
 		}
 	}
 	return nil
