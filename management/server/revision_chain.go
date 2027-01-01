@@ -113,9 +113,7 @@ func reviseChain(source []revisionSource, first dailyCard, adjustment int64) ([]
 			a.Adjustment += change
 		} else {
 			prev := source[i-1]
-			if !prev.Current.Published || prev.Next != before.Day || a.Segments != 2 ||
-				a.First-1 != prev.Bill.Through || a.Opening != prev.Bill.Balance ||
-				a.PriorLots != prev.Bill.Position || a.PriorTicks != prev.Bill.MarkTicks {
+			if !followsClosing(prev, src) {
 				return nil, nil, dailyError(before.Day + " 与上期的日期、成交段、资金或持仓衔接不一致")
 			}
 			a.PriorLots = days[i-1].Bill.Position

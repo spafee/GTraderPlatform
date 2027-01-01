@@ -163,6 +163,9 @@ func computeRevision(ctx context.Context, tx pgx.Tx, j revisionJob) (p revisionP
 	if len(history) > marketwire.MaxRevisionDays {
 		return p, dailyError("超出交易端可独立核验的 2048 个结算日")
 	}
+	if err = verifyRevisionOpening(ctx, tx, j.Market, history[0]); err != nil {
+		return p, err
+	}
 	if err = tx.QueryRow(ctx, `SELECT coalesce(max(serial),0) FROM manager_revision_receipts WHERE market=$1`, j.Market).Scan(&p.Previous); err != nil {
 		return p, err
 	}
