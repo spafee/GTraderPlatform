@@ -123,6 +123,10 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 		}
 		if q.Action != "query" {
 			defer d.publishFunds()
+			if !d.reportRoom(o, q.Action, filled) {
+				fail(c, 409, "模拟交接容量不足，保留原冻结")
+				return
+			}
 			replay, err = o.report(q.Action, filled)
 			var conflict bookConflict
 			if errors.As(err, &conflict) {
@@ -157,16 +161,19 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 	c.JSON(200, gin.H{"book": d.epoch, "request": q.Request, "orders": items, "offline": true, "replay": replay, "more": more})
 }
 
+func (o *bookOrder) repeatReport(action string, filled int) bool {
+	return action == "cancel" && (o.pending || o.confirmed) ||
+		action == "confirm" && o.confirmed && filled == o.decision.Executed ||
+		action == "fill" && filled == o.decision.Executed && filled > 0
+}
+
 // Only this simulation endpoint can drive a synthetic confirmation. It
 // cannot change a real counter order, balance or position.
 func (o *bookOrder) report(action string, filled int) (bool, error) {
 	b, r := o.book, o.decision
-	if action == "cancel" && (o.pending || o.confirmed) || action == "confirm" && o.confirmed && filled == r.Executed {
-		return true, nil
-	}
 	// Both fill and confirm name cumulative quantities. Never add a
 	// duplicate receipt twice or reprice an earlier execution.
-	if action == "fill" && filled == r.Executed && filled > 0 {
+	if o.repeatReport(action, filled) {
 		return true, nil
 	}
 	if action == "cancel" {
@@ -182,7 +189,7 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 		return false, bookConflict("模拟核心已停止，保留原占用，须交接核对")
 	}
 	intermediate := action == "fill" && filled < o.order.Lots
-	if intermediate && b.partials >= 256 {
+	if intermediate && b.partials >= bookPartialFills {
 		return false, bookConflict("中间成交回报已达上限，仍可全部成交或撤余")
 	}
 	phase := 1
