@@ -6539,6 +6539,7 @@
     "/market-schedule": {
       "get": {
         "operationId": "getMarketSchedule",
+        "description": "当前账簿的 backlog 返回已截止、上场未确认的批次数 count、容量 limit 和最早交易日 oldest（无积压为空字符串）。按当前状态统计，不随历史结算日期改变。",
         "tags": [
           "分市场调度"
         ],
@@ -7111,6 +7112,7 @@
     "/market-schedule/portfolio": {
       "get": {
         "operationId": "getPortfolio",
+        "description": "每行账簿的 backlog 返回已截止、上场未确认的批次数 count、容量 limit 和最早交易日 oldest（无积压为空字符串）。按当前状态统计，不随历史结算日期改变。",
         "tags": [
           "分市场调度"
         ],

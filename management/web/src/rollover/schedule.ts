@@ -81,7 +81,31 @@ export interface Run extends Schedule {
   available?: string
   ownerAt?: string
 }
+export interface PostingQueue {
+  count: number
+  limit: number
+  oldest: string
+}
+
+export function queueSummary(q: PostingQueue) {
+  const free = q.limit - q.count
+  return `待上场 ${q.count}/${q.limit} 批 · ${free > 0 ? '还可截止 ' + free + ' 批' : '截止容量已满'}`
+}
+
+export function queueHint(run: Run, busy: boolean | undefined) {
+  const { settle, publish } = run.steps
+  if (points.some((p) => run.steps[p] === 'frozen')) return '批次已冻结，请核查原回执，勿重发。'
+  if (busy === undefined) return '请先核对结算版本。'
+  if (busy) return '请先处理待决更正。'
+  if ([settle, publish].some((s) => s === 'queued' || s === 'running')) return '正在处理，请等待回执。'
+  if (settle !== 'done') return run.plan.settle.mode === 'manual' ? '等待人工结算。' : '等待计划结算。'
+  if (!run.evidence || !completeStatement(run.statement)) return '请核查结算单和凭据。'
+  if (!run.reviewer) return '等待独立复核结算单。'
+  return run.plan.publish.mode === 'manual' ? '等待人工上场。' : '等待计划上场及回执。'
+}
+
 export interface Snapshot {
+  backlog?: PostingQueue
   markets: Market[]
   market: string
   connected: boolean

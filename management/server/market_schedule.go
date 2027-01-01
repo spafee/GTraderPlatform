@@ -133,6 +133,27 @@ func idOf(c *gin.Context) (string, bool) {
 	}
 	return s, true
 }
+
+// A posting queue is live per ledger, even when viewing a historical statement.
+type postingQueue struct {
+	Count  int    `json:"count"`
+	Limit  int    `json:"limit"`
+	Oldest string `json:"oldest"`
+}
+
+func postingBacklog(runs []clockRun) postingQueue {
+	q := postingQueue{Limit: pendingMarketDays}
+	for _, r := range runs {
+		if r.awaitingPost() {
+			q.Count++
+			if q.Oldest == "" || r.Day < q.Oldest {
+				q.Oldest = r.Day
+			}
+		}
+	}
+	return q
+}
+
 func (s scheduleService) view(c *gin.Context) {
 	market := c.DefaultQuery("market", "SIMX")
 	ctx := c.Request.Context()
@@ -178,7 +199,11 @@ func (s scheduleService) view(c *gin.Context) {
 		if err = rows.Err(); err != nil {
 			return err
 		}
-		rows, err = tx.Query(ctx, `SELECT data FROM manager_market_runs WHERE market=$1 AND NOT superseded ORDER BY day DESC LIMIT 40`, market)
+		rows, err = tx.Query(ctx, `SELECT data FROM (
+ SELECT day,data FROM manager_market_runs WHERE market=$1 AND NOT superseded AND NOT closed
+ UNION ALL
+ (SELECT day,data FROM manager_market_runs WHERE market=$1 AND NOT superseded AND closed ORDER BY day DESC LIMIT 40)
+ ) batches ORDER BY day DESC`, market)
 		if err != nil {
 			return err
 		}
@@ -193,9 +218,6 @@ func (s scheduleService) view(c *gin.Context) {
 		if err = rows.Err(); err != nil {
 			return err
 		}
-		if pendingDays(runs) >= pendingMarketDays {
-			warning = "已有三批未上场，等待最早一批确认后再截止，当前交易继续"
-		}
 		_, _, e = nextPlan(ctx, tx, market)
 		var issue rollIssue
 		if errors.As(e, &issue) {
@@ -208,8 +230,12 @@ func (s scheduleService) view(c *gin.Context) {
 		rollFail(c, err)
 		return
 	}
+	backlog := postingBacklog(runs)
+	if backlog.Count >= backlog.Limit {
+		warning = "已有三批未上场，等待最早一批确认后再截止。" + warning
+	}
 	connected := marketwire.Connected(os.Getenv("MANAGER_MARKET_SOCKET"))
-	c.JSON(200, gin.H{"markets": markets, "market": market, "versions": versions, "runs": runs, "connected": connected, "warning": warning})
+	c.JSON(200, gin.H{"markets": markets, "market": market, "versions": versions, "runs": runs, "connected": connected, "warning": warning, "backlog": backlog})
 }
 func checkOperator(ctx context.Context, tx pgx.Tx, user string, grants ...string) error {
 	for _, grant := range append(grants, "rates.read") {
