@@ -105,6 +105,7 @@ func (p fundPicture) showLoss(ctx context.Context, tx pgx.Tx, members []gin.H) e
 			continue
 		}
 		if net <= -limit {
+			m["lossReached"] = true
 			m["lossWarning"] = "触及亏损限额，仅可平仓"
 		}
 	}
