@@ -29,7 +29,12 @@ func TestSplitChild(t *testing.T) {
 	}
 }
 
-func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
+type splitHandler struct {
+	http.Handler
+	port int
+}
+
+func splitProcess(t *testing.T, dsn, mode string) (*splitHandler, func()) {
 	t.Helper()
 	binary, err := os.Executable()
 	if err != nil {
@@ -54,6 +59,26 @@ func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
 	} else {
 		cmd.Env = append(cmd.Env, "MANAGER_MARKET_SOURCE="+os.Getenv("MANAGER_MARKET_SOURCE"))
 	}
+	return launchSplit(t, cmd, addr, mode)
+}
+
+// Run the production binary without inheriting database or account settings.
+func splitRouter(t *testing.T, binary string, api, trade *splitHandler) (http.Handler, func()) {
+	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	_, port, _ := net.SplitHostPort(addr)
+	cmd := exec.CommandContext(t.Context(), binary, "-listen", port, "-api", strconv.Itoa(api.port), "-trader", strconv.Itoa(trade.port))
+	cmd.Env = []string{"TZ=UTC"}
+	return launchSplit(t, cmd, addr, "desk-router")
+}
+
+func launchSplit(t *testing.T, cmd *exec.Cmd, addr, mode string) (*splitHandler, func()) {
+	t.Helper()
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -77,7 +102,7 @@ func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
 		if e == nil {
 			conn.Close()
 			target := &url.URL{Scheme: "http", Host: addr}
-			return httputil.NewSingleHostReverseProxy(target), stop
+			return &splitHandler{httputil.NewSingleHostReverseProxy(target), conn.RemoteAddr().(*net.TCPAddr).Port}, stop
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
