@@ -30,6 +30,7 @@ func (a accounts) traderLogin(c *gin.Context) {
 	var ids []string
 	var revisions []byte
 	var expires time.Time
+	var preferred string
 	err := pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(197716,hashtext($1))", q.Trader); err != nil {
 			return err
@@ -47,6 +48,9 @@ func (a accounts) traderLogin(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if slices.Contains(ids, p.Window.Preferred) {
+			preferred = p.Window.Preferred
+		}
 		if len(ids) == 0 {
 			return errTraderLogin
 		}
@@ -56,7 +60,10 @@ func (a accounts) traderLogin(c *gin.Context) {
 			return err
 		}
 		err = tx.QueryRow(ctx, `INSERT INTO manager_trader_sessions(digest,policy,nonce,accounts,expires_at)
- SELECT $1,$2,$3,$4,clock_timestamp()+interval '8 hours' WHERE abs(extract(epoch FROM clock_timestamp())-$5::bigint)<=60
+ SELECT $1,$2,$3,$4,least(clock_timestamp()+interval '8 hours',valid_until)
+ FROM manager_trader_login_policy WHERE id=$2 AND abs(extract(epoch FROM clock_timestamp())-$5::bigint)<=60
+ AND (valid_from IS NULL OR valid_from<=clock_timestamp())
+ AND (valid_until IS NULL OR valid_until>clock_timestamp())
  ON CONFLICT DO NOTHING RETURNING expires_at`, sessionDigest(token), p.Version, q.Nonce, revisions, q.Issued).Scan(&expires)
 		if err != nil {
 			return err
@@ -71,7 +78,7 @@ func (a accounts) traderLogin(c *gin.Context) {
 		internal(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"token": token, "expires": expires, "accounts": ids, "day": tradeDay})
+	c.JSON(200, gin.H{"token": token, "expires": expires, "accounts": ids, "preferred": preferred, "day": tradeDay})
 }
 
 // Revalidate membership and the approved device policy in the same read
@@ -85,6 +92,7 @@ func traderScope(ctx context.Context, tx pgx.Tx, auth string) (principal, error)
 	err := tx.QueryRow(ctx, `SELECT d.trader, ARRAY(SELECT t.account_id FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=d.trader AND s.accounts->>t.account_id=a.version::text AND a.purpose='交易账户' AND a.status='正常' AND a.parent_id IS NOT NULL)
  FROM manager_trader_sessions s JOIN manager_trader_login_policy d ON d.id=s.policy
  WHERE s.digest=$1 AND s.expires_at>clock_timestamp() AND d.state='approved'
+ AND (d.valid_from IS NULL OR d.valid_from<=clock_timestamp()) AND (d.valid_until IS NULL OR d.valid_until>clock_timestamp())
  AND NOT EXISTS(SELECT FROM manager_trader_login_policy n WHERE n.trader=d.trader AND n.state='approved' AND n.id>d.id)`, sessionDigest(token)).Scan(&p.Username, &p.Accounts)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && len(p.Accounts) == 0 {
 		return principal{}, errTraderLogin
