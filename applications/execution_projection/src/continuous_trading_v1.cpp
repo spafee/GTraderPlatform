@@ -14,6 +14,16 @@ using Group=MemoryBusinessGroupV1;
 using Config=BusinessGroupConfigV1;
 
 namespace {
+// Match Group's fill warmup on cold construction. Reserving alone leaves
+// the first write to each sequence page to the live report handler.
+std::shared_ptr<std::vector<U>> prepare_sequence(const Config& c,U fills) {
+  auto sequence=std::make_shared<std::vector<U>>();
+  sequence->reserve(fills);
+  sequence->resize(std::min(c.prefault_rows/3,fills));
+  sequence->clear();
+  return sequence;
+}
+
 bool valid(const Config& c,const Session::Permit& grant) {
   if (runtime::HotPathIoScopeV1::active() || c.partitions.empty() || !grant.term ||
       !grant.valid_from_ns || grant.scope!=c.group || !grant.day ||
@@ -147,8 +157,7 @@ std::unique_ptr<Session> Session::bootstrap(Config c,Permit permit,Limits limits
         {s.account_id,s.venue_id,s.instrument_id,0};
   }
   result->book_=std::make_shared<RollingAccountsV1>(limits.max_open_layers,limits.history_days);
-  result->live_.push_back({std::move(group),permit,std::make_shared<std::vector<U>>()});
-  result->live_.back().sequence->reserve(budget.fills);
+  result->live_.push_back({std::move(group),permit,prepare_sequence(c,budget.fills)});
   if (result->live_.back().sequence->capacity()>(limits.bytes-budget.bytes)/sizeof(U)) return {};
   result->bytes_=budget.bytes+result->live_.back().sequence->capacity()*sizeof(U);
   auto& initial=result->live_.back();
@@ -180,8 +189,7 @@ std::unique_ptr<Session::Prepared> Session::prepare(Config c,Permit permit,
   if (!valid(c,permit) || !budget.compute(c)) return {};
   auto next=std::make_unique<Prepared>();
   next->permit=permit;
-  next->sequence=std::make_shared<std::vector<U>>();
-  next->sequence->reserve(budget.fills);
+  next->sequence=prepare_sequence(c,budget.fills);
   next->group.reset(new Group(std::move(c)));
   if (!next->group->initialize() || !next->group->start_writer(path,io)) return {};
   return next;
@@ -1347,8 +1355,7 @@ std::unique_ptr<Session> Session::resume_daily(
           budget.fills>(plan.limits.bytes-out->bytes_-budget.bytes)/sizeof(U)) return {};
       Prepared next;
       next.permit=a.permit;
-      next.sequence=std::make_shared<std::vector<U>>();
-      next.sequence->reserve(budget.fills);
+      next.sequence=prepare_sequence(a.config,budget.fills);
       next.group=std::move(checked);
       if (out->active().history_->rows.empty() || !out->arm(next,a.tariffs) ||
           !out->advance(a.permit.valid_from_ns)) return {};

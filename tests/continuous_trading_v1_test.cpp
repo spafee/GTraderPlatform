@@ -36,7 +36,7 @@ static auto quote(const Config& c,U now) {
 static S::Permit grant(const Config& c,U term,U time) {
   return {c.group,c.partitions.front().scope.trading_day,term,time};
 }
-static void exercise(const Path& path) {
+static auto exercise(const Path& path,U prefault_rows) {
   test::MemoryFixture f;
   Config a{{1,99,7,11},{},{5,{}},{7,99,99,11,5},95,12,32};
   BusinessPartitionV1 p{{1,10,7,99,31,90,7,42,20241128,300,20,3,7},
@@ -44,6 +44,7 @@ static void exercise(const Path& path) {
   p.order_capacity=p.strategy.max_sequence=1;
   a.partitions.push_back(p);
   a.active_slots=2;
+  a.prefault_rows=prefault_rows;
   MemoryBusinessGroupV1::Replay::Funding terms{a.group,10,p.reference.currency,900,100,2};
   S::Limits limits{4,1ULL<<30,18,100};
   auto s=S::start(a,grant(a,1,90),limits,{&terms,1},path/"failed",
@@ -113,6 +114,7 @@ static void exercise(const Path& path) {
   const auto m=s->monitor(0,0).value();
   assert(!m.failed_writers && !m.free_segments && !m.draining && m.free_bytes &&
          m.alarm==S::Alarm::Exhausted);
+  return std::pair{m.free_bytes,m.next_bytes};
 }
 // Daily terms switch without heap work or storage access. A late fill
 // still consumes its own original reservation after the cutoff.
@@ -438,7 +440,11 @@ int main() {
   char tmp[]="/tmp/continuous-XXXXXX";
   const Path path=mkdtemp(tmp);
   owner_loss(path);
-  exercise(path);
+  const auto cold=exercise(path,0);
+  // Warm more than this segment's fill capacity. Both the initial and
+  // prepared segments must still accept their first fill, including a late one.
+  assert(std::filesystem::create_directory(path/"warm"));
+  assert(exercise(path/"warm",96)==cold);
   versioned(path);
   pressure(path);
   backlog(path);

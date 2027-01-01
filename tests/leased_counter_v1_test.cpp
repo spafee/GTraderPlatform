@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
+#include <iostream>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
@@ -87,6 +88,23 @@ void witness_loss(Config config) {
   assert(live && attempts==3 && final.revoke(*live));
 }
 
+void check_recovered_quote(End& end,const Config& config,const End::Channel& channel,bool stale) {
+  const auto original=config.directory->range().first_ref+1;
+  std::uint64_t ref=original;
+  const auto timing=stale ? first_quote : MemoryDispatchTimeV1{104,105,105,10};
+  const auto result=end.try_command(channel,2,scope,order,original,ref,timing,105);
+  assert(end.revoke(channel));
+  const auto cut=end.cut().value();
+  assert(cut.term==2);
+  if (stale) {
+    assert(result==Result::Isolated && !ref && cut.isolated);
+    assert(!cut.orders && !cut.facts && !cut.reserved);
+  } else {
+    assert(result==Result::Applied && ref==original && !cut.isolated);
+    assert(cut.orders==1 && cut.facts==1 && cut.reserved==4);
+  }
+}
+
 // A missing witness reply consumes the local term, but does not publish
 // a channel. Independent empty-account recovery still needs the feed cut.
 void witness_retry_barrier(Config config,bool throws,bool stale) {
@@ -116,20 +134,50 @@ void witness_retry_barrier(Config config,bool throws,bool stale) {
   proof.quote_barrier=104;
   const auto live=end.recover_empty(blank,proof,52);
   assert(live && attempts==2);
-  const auto original=config.directory->range().first_ref+1;
-  std::uint64_t ref=original;
-  const auto timing=stale ? first_quote : MemoryDispatchTimeV1{104,105,105,10};
-  const auto result=end.try_command(*live,2,scope,order,original,ref,timing,105);
-  assert(end.revoke(*live));
-  const auto cut=end.cut().value();
-  assert(cut.term==2);
-  if (stale) {
-    assert(result==Result::Isolated && !ref && cut.isolated);
-    assert(!cut.orders && !cut.facts && !cut.reserved);
-  } else {
-    assert(result==Result::Applied && ref==original && !cut.isolated);
-    assert(cut.orders==1 && cut.facts==1 && cut.reserved==4);
+  check_recovered_quote(end,config,*live,stale);
+}
+
+// Each invocation runs in a fresh process. The coordinator owns the witness
+// journal and supplies the original anchor even after a missing reply.
+void restart_witness(std::string_view mode) {
+  Config config{std::filesystem::current_path()/"lease",scope,8,55,
+                test::MemoryFixture{}.strategy,directory()};
+  config.witness_id=777;
+  unsigned attempts=0;
+  config.confirm=[&](const Config::Request& request) {
+    ++attempts;
+    std::cout<<"grant";
+    for (auto value:request) std::cout<<' '<<value;
+    std::cout<<std::endl;
+    std::string reply;
+    if (!(std::cin>>reply) || reply!="committed") return false;
+    for (auto value:request) {
+      std::uint64_t actual{};
+      if (!(std::cin>>actual) || actual!=value) return false;
+    }
+    return true;
+  };
+  if (mode=="lost") {
+    const auto id=End::provision(config).value();
+    End end(config,id,2,16);
+    const auto blank=end.cut().value();
+    assert(!end.activate(blank,0,51,0,104) && attempts==1 && end.cut()==blank);
+    return;
   }
+  End::Anchor id{};
+  assert(std::cin>>id.device>>id.inode);
+  End end(config,id,2,16);
+  const auto blank=end.cut().value();
+  auto proof=empty(id,1);
+  proof.quote_barrier=mode=="rollback" ? 103 : 104;
+  const auto live=end.recover_empty(blank,proof,52);
+  assert(attempts==1);
+  if (mode=="rollback" || mode=="wrong-owner" || mode=="split") {
+    assert(!live && end.cut()==blank);
+    return;
+  }
+  assert(live && (mode=="stale" || mode=="fresh"));
+  check_recovered_quote(end,config,*live,mode=="stale");
 }
 
 void binding(Config config) {
@@ -765,6 +813,11 @@ void competing_processes(Config config) {
 } // namespace
 
 int main(int argc,char** argv) {
+  if (argc==3 && std::string_view(argv[1])=="--restart-witness") {
+    ::alarm(15);
+    restart_witness(argv[2]);
+    return 0;
+  }
   const std::string_view mode=argc==2 ? argv[1] : "";
   if (argc!=1 && (argc!=2 || (mode!="--raw-split" && mode!="--raw-ambiguous"))) return 2;
   ::alarm(30);
