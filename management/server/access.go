@@ -52,7 +52,7 @@ func registerAccess(r *gin.RouterGroup, a *sessions) {
 // serialize request bodies or database credential columns into either output.
 const (
 	roleView  = `SELECT name,permissions,version FROM manager_roles`
-	groupView = `SELECT name,role_name AS role,all_accounts AS "allAccounts",account_groups AS groups,account_ids AS accounts,version FROM manager_user_groups`
+	groupView = `SELECT name,role_name AS role,all_accounts AS "allAccounts",account_groups AS groups,account_ids AS accounts,parameter_markets AS "parameterMarkets",version FROM manager_user_groups`
 	userView  = `SELECT username,department,department_version AS "departmentVersion",coalesce(group_name,'') AS "group",enabled,username IN ('admin','viewer') AS builtin,
  version,must_change AS "mustChangePassword",coalesce(account_id,'') AS "accountId",account_run AS "accountRun",locked,
  CASE WHEN locked_until>now() THEN locked_until END AS "lockedUntil",
@@ -68,13 +68,14 @@ type sessionInfo struct {
 }
 
 func (a *sessions) accessOverview(c *gin.Context) {
-	var roles, groups, users json.RawMessage
+	var roles, groups, users, markets json.RawMessage
 	err := a.db.QueryRow(c.Request.Context(), `
         WITH role_list AS (`+roleView+`), group_list AS (`+groupView+`),
         user_list AS (`+userView+`)
         SELECT coalesce((SELECT jsonb_agg(r ORDER BY name) FROM role_list r),'[]'),
                coalesce((SELECT jsonb_agg(g ORDER BY name) FROM group_list g),'[]'),
-               (SELECT jsonb_agg(u ORDER BY builtin DESC,username) FROM user_list u)`).Scan(&roles, &groups, &users)
+               (SELECT jsonb_agg(u ORDER BY builtin DESC,username) FROM user_list u),
+               coalesce((SELECT jsonb_agg(code ORDER BY code) FROM manager_ops_exchange),'[]')`).Scan(&roles, &groups, &users, &markets)
 	if err != nil {
 		internal(c, err)
 		return
@@ -95,7 +96,7 @@ func (a *sessions) accessOverview(c *gin.Context) {
 	if actor(c).DataProfile == "runtime" {
 		currentRun, _, _ = runtimeSource()
 	}
-	c.JSON(200, gin.H{"currentRun": currentRun, "roles": roles, "groups": groups, "users": users, "permissions": accessPermissions, "sessions": list})
+	c.JSON(200, gin.H{"parameterMarkets": markets, "currentRun": currentRun, "roles": roles, "groups": groups, "users": users, "permissions": accessPermissions, "sessions": list})
 }
 
 func (a *sessions) revoke(c *gin.Context) {
@@ -143,18 +144,19 @@ func invalidate(ctx context.Context, tx pgx.Tx, kind, name string) error {
 }
 
 type accessChange struct {
-	Name        string   `json:"name"`
-	Permissions []string `json:"permissions"`
-	Role        string   `json:"role"`
-	AllAccounts bool     `json:"allAccounts"`
-	Groups      []string `json:"groups"`
-	Accounts    []string `json:"accounts"`
-	Username    string   `json:"username"`
-	Password    string   `json:"password"`
-	Enabled     *bool    `json:"enabled"`
-	Group       string   `json:"group"`
-	Version     int64    `json:"version"`
-	Reason      string   `json:"reason"`
+	ParameterMarkets []string `json:"parameterMarkets"`
+	Name             string   `json:"name"`
+	Permissions      []string `json:"permissions"`
+	Role             string   `json:"role"`
+	AllAccounts      bool     `json:"allAccounts"`
+	Groups           []string `json:"groups"`
+	Accounts         []string `json:"accounts"`
+	Username         string   `json:"username"`
+	Password         string   `json:"password"`
+	Enabled          *bool    `json:"enabled"`
+	Group            string   `json:"group"`
+	Version          int64    `json:"version"`
+	Reason           string   `json:"reason"`
 }
 
 func accessName(s string) bool {
@@ -184,7 +186,7 @@ func (in *accessChange) validate(kind string) string {
 		return "请填写 1–200 字操作原因"
 	}
 	hasUser := in.Username != "" || in.Password != "" || in.Enabled != nil || in.Group != ""
-	hasScope := in.Role != "" || in.AllAccounts || in.Groups != nil || in.Accounts != nil
+	hasScope := in.ParameterMarkets != nil || in.Role != "" || in.AllAccounts || in.Groups != nil || in.Accounts != nil
 	switch kind {
 	case "roles":
 		if hasUser || hasScope || !accessName(in.Name) || len(in.Permissions) == 0 ||
@@ -212,6 +214,9 @@ func (in *accessChange) validate(kind string) string {
 		if in.AllAccounts != (len(in.Groups)+len(in.Accounts) == 0) || !uniqueValid(in.Groups, validGroup) || !uniqueValid(in.Accounts, idPattern.MatchString) {
 			return "请选择全部账户或指定有效的账户组、账户编号"
 		}
+		if !uniqueValid(in.ParameterMarkets, opsCode.MatchString) {
+			return "请核对市场参数范围"
+		}
 		if in.Groups == nil {
 			in.Groups = []string{}
 		}
@@ -229,6 +234,7 @@ func (in *accessChange) validate(kind string) string {
 	return ""
 }
 
+var errParameterMarket = errors.New("invalid parameter market")
 var errAccessScope = errors.New("audit scope")
 var errAccessParent = errors.New("missing parent or account")
 
@@ -282,8 +288,10 @@ func (a *sessions) saveAccess(c *gin.Context, kind string) {
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		fail(c, 401, "请重新登录")
+	case errors.Is(err, errParameterMarket):
+		fail(c, 400, "市场参数范围包含未登记的交易所")
 	case errors.Is(err, errAccessScope):
-		fail(c, 400, "操作日志权限需要全部账户范围")
+		fail(c, 400, "操作日志权限需要全部账户和全部市场参数范围")
 	case errors.Is(err, errAccessParent) || errors.As(err, &pg) && pg.Code == "23503":
 		fail(c, 400, "角色、用户组、账户组或指定账户不存在")
 	case errors.Is(err, errVersion) || errors.As(err, &pg) && pg.Code == "23505":
@@ -304,7 +312,7 @@ func (in *accessChange) save(ctx context.Context, tx pgx.Tx, admin, kind, key st
 	case "roles":
 		if slices.Contains(in.Permissions, "audit.read") {
 			var restricted bool
-			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_user_groups WHERE role_name=$1 AND NOT all_accounts)", key).Scan(&restricted)
+			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM manager_user_groups WHERE role_name=$1 AND (NOT all_accounts OR cardinality(parameter_markets)>0))", key).Scan(&restricted)
 			if err != nil {
 				return err
 			}
@@ -336,16 +344,36 @@ func (in *accessChange) save(ctx context.Context, tx pgx.Tx, admin, kind, key st
 		if count != len(in.Accounts) || groupCount != len(in.Groups) {
 			return errAccessParent
 		}
-		if auditAccess && !in.AllAccounts {
+		// An older editor may not send the field. Never widen such an edit.
+		if in.ParameterMarkets == nil {
+			in.ParameterMarkets = []string{}
+			if !creating {
+				err = tx.QueryRow(ctx, "SELECT parameter_markets FROM manager_user_groups WHERE name=$1", key).Scan(&in.ParameterMarkets)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return errVersion
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+		var markets int
+		if err = tx.QueryRow(ctx, "SELECT count(*) FROM manager_ops_exchange WHERE code=ANY($1::text[])", in.ParameterMarkets).Scan(&markets); err != nil {
+			return err
+		}
+		if markets != len(in.ParameterMarkets) {
+			return errParameterMarket
+		}
+		if auditAccess && (!in.AllAccounts || markets > 0) {
 			return errAccessScope
 		}
 		action, view = "用户组", groupView
-		args = []any{key, in.Role, in.AllAccounts, in.Groups, in.Accounts}
+		args = []any{key, in.Role, in.AllAccounts, in.Groups, in.Accounts, in.ParameterMarkets}
 		if creating {
-			stmt = "INSERT INTO manager_user_groups(name,role_name,all_accounts,account_groups,account_ids) VALUES($1,$2,$3,$4,$5)"
+			stmt = "INSERT INTO manager_user_groups(name,role_name,all_accounts,account_groups,account_ids,parameter_markets) VALUES($1,$2,$3,$4,$5,$6)"
 		} else {
 			stmt = `UPDATE manager_user_groups SET role_name=$2,all_accounts=$3,account_groups=$4,
-                account_ids=$5,version=version+1 WHERE name=$1`
+                account_ids=$5,parameter_markets=$6,version=version+1 WHERE name=$1`
 		}
 	case "users":
 		action, view, field = "管理用户", userView, "username"

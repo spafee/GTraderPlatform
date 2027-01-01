@@ -40,6 +40,7 @@ var viewerPermissions = []string{
 }
 
 type principal struct {
+	ParameterMarkets   []string `json:"parameterMarkets,omitempty"`
 	AutoSettlement     bool     `json:"autoSettlement,omitempty"`
 	ArchiveHosts       []string `json:"archiveHosts,omitempty"`
 	UATOrders          bool     `json:"uatOrders,omitempty"`
@@ -56,7 +57,7 @@ type principal struct {
 }
 
 func (p principal) Can(permission string) bool {
-	if !slices.Contains(accessPermissions, permission) || permission == "audit.read" && !p.AllAccounts {
+	if !slices.Contains(accessPermissions, permission) || permission == "audit.read" && (!p.AllAccounts || len(p.ParameterMarkets) > 0) {
 		return false
 	}
 	return p.Role == "admin" || slices.Contains(p.Permissions, permission)
@@ -156,7 +157,7 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 	var throttled bool
 	err = db.QueryRow(ctx, `
  SELECT u.version,coalesce(g.name,''),coalesce(g.version,0),coalesce(r.name,''),coalesce(r.version,0),
- r.permissions,coalesce(g.all_accounts,false),coalesce(g.account_groups,'{}'),coalesce(g.account_ids,'{}'),
+ r.permissions,coalesce(g.all_accounts,false),coalesce(g.account_groups,'{}'),coalesce(g.account_ids,'{}'),coalesce(g.parameter_markets,'{}'),
  coalesce(u.account_id,''),u.account_run,u.must_change,coalesce(u.locked_until>clock_timestamp(),false),
  CASE WHEN $2::boolean THEN u.password_hash END
  FROM manager_users u
@@ -164,7 +165,7 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
  LEFT JOIN manager_roles r ON r.name=g.role_name
  WHERE u.username=$1 AND u.enabled AND NOT u.locked`, name, login).
 		Scan(&v.userVersion, &v.group, &v.groupVersion, &v.role, &v.roleVersion, &p.Permissions,
-			&p.AllAccounts, &p.Groups, &p.Accounts, &account, &accountRun, &p.MustChangePassword, &throttled, &hash)
+			&p.AllAccounts, &p.Groups, &p.Accounts, &p.ParameterMarkets, &account, &accountRun, &p.MustChangePassword, &throttled, &hash)
 	if err != nil {
 		return p, v, nil, err
 	}

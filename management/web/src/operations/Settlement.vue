@@ -16,6 +16,7 @@ interface Candidate {
   activeLots?: number | null
 }
 interface Readiness {
+  parameterMarkets?: string[] | null
   day: string
   frozen: boolean
   items: Candidate[]
@@ -57,6 +58,9 @@ const { data, error, refresh } = useRead<Readiness>(url)
       <LockKeyhole :size="19" />
       <div>
         <strong>正式结算与切日已冻结</strong>
+        <p v-if="data?.parameterMarkets?.length">
+          仅显示已授权的市场参数 · {{ data.parameterMarkets.join('、') }}
+        </p>
         <p>
           以下管理账簿缺少独立共享截止和回执，更改日期仅预览资料。SIMX 离线段请在平台结算中单独核账。
         </p>

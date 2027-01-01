@@ -90,6 +90,10 @@ func listOps(c *gin.Context, db *pgxpool.Pool) {
 		fail(c, 400, err.Error())
 		return
 	}
+	if markets := actor(c).ParameterMarkets; c.Param("kind") == "parameter" && len(markets) > 0 {
+		args = append(args, markets)
+		from += fmt.Sprintf(" AND market=ANY($%d::text[])", len(args))
+	}
 	var total int
 	if err = tx.QueryRow(ctx, "SELECT count(*)"+from, args...).Scan(&total); err != nil {
 		fail(c, 500, "查询资料失败")
@@ -157,6 +161,12 @@ func saveOps(c *gin.Context, db *pgxpool.Pool) {
 		return
 	}
 	defer tx.Rollback(ctx)
+	if c.Param("kind") == "parameter" {
+		if err = parameterGrant(ctx, tx, actor(c).Username, ch.Fields["market"], "system.write"); err != nil {
+			policyFail(c, err)
+			return
+		}
+	}
 	updated, err := t.write(ctx, tx, c.GetString("username"), ch)
 	if err == nil {
 		err = tx.Commit(ctx)
@@ -276,7 +286,7 @@ func settlementReadiness(c *gin.Context, db *pgxpool.Pool) {
   (SELECT amount::int FROM manager_market_rules WHERE setting='maxLots' AND market=e.code AND state='approved' AND day<=$1::date ORDER BY day DESC,id DESC LIMIT 1),
  (SELECT amount::text FROM manager_market_rules WHERE setting='riskAlert' AND market=e.code AND state='approved' AND day<=$1::date ORDER BY day DESC,id DESC LIMIT 1)
  FROM manager_ops_exchange e LEFT JOIN manager_ops_calendar d ON d.market=e.code AND d.day=$1::date
- ORDER BY e.code`, day)
+ WHERE coalesce(cardinality($2::text[]),0)=0 OR e.code=ANY($2) ORDER BY e.code`, day, actor(c).ParameterMarkets)
 	if err != nil {
 		fail(c, 500, "读取结算前置条件失败")
 		return
@@ -296,5 +306,5 @@ func settlementReadiness(c *gin.Context, db *pgxpool.Pool) {
 		fail(c, 500, "结算前置条件不可用")
 		return
 	}
-	c.JSON(200, gin.H{"day": day, "items": items, "frozen": true})
+	c.JSON(200, gin.H{"day": day, "items": items, "frozen": true, "parameterMarkets": actor(c).ParameterMarkets})
 }

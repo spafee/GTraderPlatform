@@ -7,6 +7,7 @@ import {
   roleSummary,
   sameItems,
   scopeSummary,
+  parameterSummary,
   type AccessSnapshot,
   type Edit,
   type AccessGroup,
@@ -64,11 +65,16 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
   const all = shallowRef(group?.allAccounts ?? false)
   const accountGroups = shallowRef([...(group?.groups ?? [])])
   const accounts = shallowRef([...(group?.accounts ?? [])])
+  const selectedMarkets = shallowRef([...(group?.parameterMarkets ?? [])])
+  const limitMarkets = shallowRef(selectedMarkets.value.length > 0)
   const scope = computed<AccessGroup>(() => ({
     name: name.value.trim(),
     role: roleName.value,
     version: group?.version ?? 0,
     allAccounts: all.value,
+    ...(limitMarkets.value || group?.parameterMarkets?.length
+      ? { parameterMarkets: limitMarkets.value ? selectedMarkets.value : [] }
+      : {}),
     groups: all.value ? [] : accountGroups.value,
     accounts: all.value ? [] : accounts.value,
   }))
@@ -110,7 +116,9 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
     if (edit.kind === 'roles') {
       const error = permissionError(
         permissions.value,
-        snapshot.groups.some((g) => g.role === role?.name && !g.allAccounts),
+        snapshot.groups.some(
+          (g) => g.role === role?.name && (!g.allAccounts || !!g.parameterMarkets?.length),
+        ),
       )
       if (error) return error
       if (role && sameItems(permissions.value, role.permissions)) return '没有需要保存的变更'
@@ -118,7 +126,8 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
     if (edit.kind === 'groups') {
       const scopeValue = scope.value
       if (!selectedRole.value) return '请选择有效角色'
-      const error = permissionError(selectedRole.value.permissions, !all.value)
+      if (limitMarkets.value && !selectedMarkets.value.length) return '请至少选择一个参数市场'
+      const error = permissionError(selectedRole.value.permissions, !all.value || limitMarkets.value)
       if (error) return error
       if (!all.value && !scopeValue.groups.length && !scopeValue.accounts.length)
         return '请至少选择一个账户组或独立账户'
@@ -127,7 +136,8 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
         roleName.value === group.role &&
         all.value === group.allAccounts &&
         sameItems(group.groups, scopeValue.groups) &&
-        sameItems(group.accounts, scopeValue.accounts)
+        sameItems(group.accounts, scopeValue.accounts) &&
+        sameItems(group.parameterMarkets ?? [], scopeValue.parameterMarkets ?? [])
       )
         return '没有需要保存的变更'
     }
@@ -165,6 +175,7 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
     if (edit.kind === 'groups' || edit.kind === 'users') {
       const previous = group ?? snapshot.groups.find((g) => g.name === user?.group)
       add('角色', selectedGroup.value?.role ?? '不可用', previous?.role)
+      add('市场参数范围', parameterSummary(selectedGroup.value), previous && parameterSummary(previous))
       add('交易账户范围', scopeSummary(selectedGroup.value), previous && scopeSummary(previous))
     }
     if (!revoke) {
@@ -237,6 +248,8 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
     permissions,
     all,
     accountGroups,
+    limitMarkets,
+    selectedMarkets,
     accounts,
     reason,
     affected,

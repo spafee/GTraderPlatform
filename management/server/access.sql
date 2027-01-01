@@ -65,3 +65,6 @@ CREATE TABLE IF NOT EXISTS manager_mfa_key (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32)
 );
+
+-- Empty means all parameter markets, independent of the account scope.
+ALTER TABLE manager_user_groups ADD COLUMN IF NOT EXISTS parameter_markets text[] NOT NULL DEFAULT '{}';

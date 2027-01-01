@@ -40,7 +40,12 @@ test('role and group restrict the new operator, revoke ends the session and disa
   await page.getByRole('option', { name: role }).click()
   await page.locator('#access-accounts').fill('8001001')
   await page.getByRole('option', { name: /8001001 · 自营一号/ }).click()
+  await page.getByRole('checkbox', { name: '限定市场参数范围' }).check()
+  await page.locator('#access-parameter-markets').fill('CFFEX')
+  await page.getByRole('option', { name: 'CFFEX', exact: true }).click()
+  await page.locator('#access-reason').click()
   await confirmChange(page, '授予单一账户')
+  await expect(row(group)).toContainText('CFFEX')
   await expect(row(group)).toContainText('8001001')
 
   await tab('用户')

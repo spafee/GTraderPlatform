@@ -11,6 +11,7 @@ import {
   categories,
   roleSummary,
   scopeSummary,
+  parameterSummary,
   sessionSummary,
   type AccessSnapshot,
   type Edit,
@@ -57,7 +58,9 @@ const results = computed(() => {
         groups.get(u.group)?.role ?? '',
       ),
     ),
-    groups: (data.value?.groups ?? []).filter((g) => matches(g.name, g.role, scopeSummary(g))),
+    groups: (data.value?.groups ?? []).filter((g) =>
+      matches(g.name, g.role, scopeSummary(g), parameterSummary(g)),
+    ),
     roles: (data.value?.roles ?? []).filter((r) => matches(r.name, roleSummary(r.permissions))),
     sessions: sessions.value.filter((s) => matches(s.username)),
   }
@@ -255,6 +258,7 @@ function close(blocked: boolean) {
               <th>用户组</th>
               <th>角色</th>
               <th>交易账户范围</th>
+              <th>市场参数范围</th>
               <th>成员数</th>
               <th>版本</th>
               <th>操作</th>
@@ -265,6 +269,7 @@ function close(blocked: boolean) {
               <td class="identifier">{{ g.name }}</td>
               <td>{{ g.role }}</td>
               <td class="scope">{{ scopeSummary(g) }}</td>
+              <td class="scope">{{ parameterSummary(g) }}</td>
               <td>{{ data.users.filter((u) => u.group === g.name).length }}</td>
               <td class="muted">v{{ g.version }}</td>
               <td><button class="link" @click="edit = { kind: 'groups', group: g }">编辑</button></td>
