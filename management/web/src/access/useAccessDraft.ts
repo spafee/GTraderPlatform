@@ -17,6 +17,11 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
   const group = edit.kind === 'groups' ? edit.group : undefined
   const role = edit.kind === 'roles' ? edit.role : undefined
   const action = edit.kind === 'users' ? edit.action : undefined
+  const assigning = action === 'department'
+  const department = shallowRef(user?.department ?? '')
+  const departments = [...new Set(snapshot.users.map((u) => u.department ?? '').filter(Boolean))].sort(
+    (a, b) => a.localeCompare(b, 'zh'),
+  )
   const toggle = action === 'toggle'
   const reset = action === 'reset-password'
   const lock = action === 'lock' || action === 'unlock'
@@ -25,10 +30,14 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
   const endpoint = action === 'unlock' ? 'lock' : action && !toggle ? action : edit.kind
   const revoke = edit.kind === 'sessions'
   const create = !revoke && !user && !group && !role
-  const version = user?.version ?? group?.version ?? role?.version ?? 0
+  const version = assigning
+    ? user?.departmentVersion
+    : (user?.version ?? group?.version ?? role?.version ?? 0)
   function labels() {
     if (revoke) return ['强制下线', '确认下线']
     switch (action) {
+      case 'department':
+        return ['调整部门', '确认保存']
       case 'account-login':
         return ['新增交易账户登录名', '确认保存']
       case 'reset-password':
@@ -58,7 +67,7 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
   const scope = computed<AccessGroup>(() => ({
     name: name.value.trim(),
     role: roleName.value,
-    version,
+    version: group?.version ?? 0,
     allAccounts: all.value,
     groups: all.value ? [] : accountGroups.value,
     accounts: all.value ? [] : accounts.value,
@@ -80,7 +89,14 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
       if (create && !/^[a-z][a-z0-9_]{2,31}$/.test(name.value))
         return '登录名以小写字母开头，仅支持小写字母、数字和下划线，共 3–32 位'
       if (accountLogin && !accountId.value) return '请选择交易账户'
-      if (!accountLogin && !reset && !lock) {
+      if (assigning) {
+        department.value = department.value.trim()
+        if (!user?.group || user.builtin || user.accountId || version === undefined)
+          return '请刷新用户资料'
+        if ([...department.value].length > 40) return '部门名称限 40 字'
+        if (department.value === (user.department ?? '')) return '没有需要保存的变更'
+      }
+      if (!assigning && !accountLogin && !reset && !lock) {
         if (user?.builtin || user?.accountId) return '此用户不可编辑'
         if (!selectedGroup.value || !selectedRole.value) return '请选择有效用户组'
         if (!toggle && groupName.value === user?.group) return '没有需要保存的变更'
@@ -125,6 +141,12 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
       rows.push({ label, value, before: before === value ? undefined : before })
     }
     add(edit.kind === 'users' || revoke ? '登录名' : categories[edit.kind] + '名称', name.value)
+    if (assigning) {
+      add('部门版本', 'v' + version)
+      add('部门', department.value || '未分配', user?.department || '未分配')
+      add('操作原因', reason.value)
+      return rows
+    }
     if (version) add('当前版本', 'v' + version)
     if (accountId.value) add('交易账户', accountId.value)
     if (user?.accountRun) add('运行批次', user.accountRun)
@@ -167,6 +189,7 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
       case 'sessions':
         return { username: edit.username, reason: reason.value }
       case 'users':
+        if (assigning) return { ...common, username: name.value, department: department.value }
         if (accountLogin)
           return {
             accountId: accountId.value,
@@ -192,6 +215,9 @@ export function useAccessDraft(edit: Edit, snapshot: AccessSnapshot) {
   }
   return {
     endpoint,
+    assigning,
+    department,
+    departments,
     action,
     reset,
     accountLogin,

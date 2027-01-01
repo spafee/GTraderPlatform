@@ -36,6 +36,7 @@ func registerAccess(r *gin.RouterGroup, a *sessions) {
 	admin := r.Group("/access", requireAdmin)
 	r.POST("/password", a.changePassword)
 	admin.GET("", a.accessOverview)
+	admin.PUT("/department", a.changeDepartment)
 	admin.POST("/reset-password", a.manageIdentity)
 	admin.POST("/lock", a.manageIdentity)
 	admin.POST("/account-login", a.accountLogin)
@@ -52,7 +53,7 @@ func registerAccess(r *gin.RouterGroup, a *sessions) {
 const (
 	roleView  = `SELECT name,permissions,version FROM manager_roles`
 	groupView = `SELECT name,role_name AS role,all_accounts AS "allAccounts",account_groups AS groups,account_ids AS accounts,version FROM manager_user_groups`
-	userView  = `SELECT username,coalesce(group_name,'') AS "group",enabled,username IN ('admin','viewer') AS builtin,
+	userView  = `SELECT username,department,department_version AS "departmentVersion",coalesce(group_name,'') AS "group",enabled,username IN ('admin','viewer') AS builtin,
  version,must_change AS "mustChangePassword",coalesce(account_id,'') AS "accountId",account_run AS "accountRun",locked,
  CASE WHEN locked_until>now() THEN locked_until END AS "lockedUntil",
  CASE WHEN locked_until<=now() THEN 0 ELSE failed_attempts END AS "failedAttempts"
@@ -383,4 +384,50 @@ func (in *accessChange) save(ctx context.Context, tx pgx.Tx, admin, kind, key st
 		return err
 	}
 	return audit(ctx, tx, admin, action, key, in.Reason, before, after)
+}
+
+// Department is descriptive. Its revision must not invalidate the grant
+// revision used by existing sessions or allow editing any authorization.
+func (a *sessions) changeDepartment(c *gin.Context) {
+	if actor(c).DataProfile == "runtime" && runtimeDay == "" {
+		fail(c, 403, "运行核账仅支持单户登录管理")
+		return
+	}
+	var in struct {
+		Username   string  `json:"username"`
+		Department *string `json:"department"`
+		Version    *int64  `json:"version"`
+		Reason     string  `json:"reason"`
+	}
+	if !readBody(c, &in) {
+		return
+	}
+	in.Reason = strings.TrimSpace(in.Reason)
+	if !usernamePattern.MatchString(in.Username) || !accessName(in.Username) || in.Version == nil || *in.Version < 0 || in.Department == nil || !validText(in.Reason, 200) {
+		fail(c, 400, "请核对管理用户、部门、版本及操作原因")
+		return
+	}
+	next := *in.Department
+	if next != "" && (!validText(next, 40) || strings.TrimSpace(next) != next) {
+		fail(c, 400, "部门名称限 40 字，首尾不能有空格")
+		return
+	}
+	err := a.editIdentity(c, func(ctx context.Context, tx pgx.Tx) error {
+		var previous string
+		err := tx.QueryRow(ctx, `SELECT department FROM manager_users WHERE username=$1 AND group_name IS NOT NULL AND department_version=$2 FOR UPDATE`, in.Username, *in.Version).Scan(&previous)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errVersion
+		}
+		if err != nil {
+			return err
+		}
+		if previous == next {
+			return errVersion
+		}
+		if _, err = tx.Exec(ctx, `UPDATE manager_users SET department=$2, department_version=department_version+1 WHERE username=$1`, in.Username, next); err != nil {
+			return err
+		}
+		return audit(ctx, tx, actor(c).Username, "调整管理用户部门", in.Username, in.Reason, gin.H{"department": previous, "departmentVersion": *in.Version}, gin.H{"department": next, "departmentVersion": *in.Version + 1})
+	})
+	identityResult(c, err)
 }

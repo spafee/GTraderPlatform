@@ -169,3 +169,49 @@ func TestSharedSessionsAcrossReplicas(t *testing.T) {
 	}
 	admin.call("GET", "me", "", 401)
 }
+
+func TestAccessDepartment(t *testing.T) {
+	admin, user := accessFixture(t)
+	signInOperator(&user, accessPassword)
+	before := user.call("GET", "me", "", 200).Body.String()
+	const path = "access/department"
+	const body = `{"username":"operator01","department":"结算部","version":0,"reason":"入职登记"}`
+	user.call("PUT", path, body, 403)
+	admin.call("PUT", path, strings.Replace(body, "operator01", "admin", 1), 400)
+	admin.call("PUT", path, strings.Replace(body, "结算部", strings.Repeat("甲", 41), 1), 400)
+	admin.call("PUT", path, body, 200)
+	admin.call("PUT", path, body, 409)
+	check := func(name string, v int) {
+		t.Helper()
+		var view struct {
+			Users []struct {
+				Username, Department string
+				DepartmentVersion    int
+			}
+		}
+		if err := json.Unmarshal(admin.call("GET", "access", "", 200).Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range view.Users {
+			if u.Username == "operator01" && u.Department == name && u.DepartmentVersion == v {
+				return
+			}
+		}
+		t.Fatal("missing department", name, v)
+	}
+	check("结算部", 1)
+	admin.call("PUT", path, `{"username":"operator01","version":1,"reason":"漏填部门"}`, 400)
+	admin.call("PUT", path, `{"username":"operator01","department":"交易部","version":1,"reason":"部门调动"}`, 200)
+	check("交易部", 2)
+	admin.call("PUT", path, `{"username":"operator01","department":"","version":2,"reason":"取消归属"}`, 200)
+	check("", 3)
+	if got := user.call("GET", "me", "", 200).Body.String(); got != before {
+		t.Fatal("department changed grants")
+	}
+	log := admin.call("GET", "audit?size=100", "", 200).Body.String()
+	for _, key := range []string{"部门调动", "结算部", "交易部", "取消归属"} {
+		if !strings.Contains(log, key) {
+			t.Fatal("missing audit", key)
+		}
+	}
+}

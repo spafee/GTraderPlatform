@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS manager_users (
 ALTER TABLE manager_users
     DROP CONSTRAINT IF EXISTS manager_users_username_check,
     ALTER COLUMN group_name DROP NOT NULL,
+    ADD COLUMN IF NOT EXISTS department text NOT NULL DEFAULT '' CHECK (length(department)<=40),
+    ADD COLUMN IF NOT EXISTS department_version bigint NOT NULL DEFAULT 0 CHECK (department_version>=0),
     ADD COLUMN IF NOT EXISTS account_id text,
     ADD COLUMN IF NOT EXISTS account_run text NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS must_change boolean NOT NULL DEFAULT false,

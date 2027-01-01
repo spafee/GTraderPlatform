@@ -4100,6 +4100,87 @@
         }
       }
     },
+    "/access/department": {
+      "put": {
+        "operationId": "putAccessDepartment",
+        "tags": [
+          "操作员授权"
+        ],
+        "summary": "调整管理用户的部门归属，保留权限和会话",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "department",
+                  "version",
+                  "reason"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "username": {
+                    "type": "string"
+                  },
+                  "department": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "description": "空字符串解除部门归属"
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "部门版本 departmentVersion"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-GTrader-Request",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "请求成功。业务状态及数据完整性以响应为准。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "参数无效、未登录、拒绝授权、版本冲突、未决或服务不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/access/groups": {
       "post": {
         "operationId": "postAccessGroups",

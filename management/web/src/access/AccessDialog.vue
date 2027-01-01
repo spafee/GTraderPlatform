@@ -9,6 +9,9 @@ const props = defineProps<{ edit: Edit; snapshot: AccessSnapshot; runtime?: bool
 const emit = defineEmits<{ close: [blocked: boolean]; saved: [name: string, created: boolean] }>()
 const {
   endpoint,
+  assigning,
+  department,
+  departments,
   action,
   reset,
   lock,
@@ -97,7 +100,22 @@ async function save() {
       </div>
       <p v-else class="summary">{{ name }}</p>
       <template v-if="edit.kind === 'users'">
-        <div v-if="accountLogin" class="field">
+        <div v-if="assigning" class="field">
+          <label for="access-department">所属部门</label>
+          <input
+            id="access-department"
+            v-model="department"
+            list="access-departments"
+            class="department"
+            placeholder="选择或输入部门，清空可解除归属"
+            autocomplete="off"
+          />
+          <datalist id="access-departments">
+            <option v-for="d in departments" :key="d" :value="d" />
+          </datalist>
+          <p class="note">部门只用于人员归类。用户组、权限和在线会话保持不变。</p>
+        </div>
+        <div v-else-if="accountLogin" class="field">
           <span>绑定交易账户</span>
           <AccountPicker v-model="accountId" :runtime="runtime" label="选择交易账户" />
           <p class="note">
@@ -197,7 +215,8 @@ async function save() {
           </dd>
         </template>
       </dl>
-      <p v-if="!create" class="warn">
+      <p v-if="assigning" class="note">本次只调整部门，不改变授权或结束会话。</p>
+      <p v-else-if="!create" class="warn">
         涉及 {{ affected.size }} 位用户，查询时共
         {{ affectedSessions }} 个在线会话。确认后将结束相关用户的全部会话。
       </p>
@@ -223,6 +242,19 @@ async function save() {
   </el-dialog>
 </template>
 <style scoped>
+.department {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  padding: 8px 11px;
+  font: inherit;
+  color: inherit;
+  background: var(--el-input-bg-color, white);
+}
+.department:focus {
+  outline: 1px solid var(--el-color-primary);
+}
 .editor,
 .field {
   display: grid;
