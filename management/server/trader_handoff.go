@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -75,10 +76,12 @@ func (d *traderDesk) seal(ctx context.Context) error {
 			return errHandoff
 		}
 	}
-	if d.journal.Version != 2 {
+	if d.sealed || d.journal.Version != 2 {
 		return errHandoff
 	}
-	cuts, err := d.checkpoints()
+	d.sealed = true
+	exited := map[*traderBook]bool{}
+	cuts, err := d.checkpoints(exited)
 	if err != nil {
 		return err
 	}
@@ -86,6 +89,11 @@ func (d *traderDesk) seal(ctx context.Context) error {
 	// No further requests can enter. End all private owners before making
 	// the handoff visible to a replacement process.
 	for _, b := range d.books {
+		if exited[b] {
+			_ = b.writer.Close()
+			_ = b.output.Close()
+			continue
+		}
 		if err := b.writer.Close(); err != nil {
 			return errHandoff
 		}
@@ -111,6 +119,9 @@ func (d *traderDesk) seal(ctx context.Context) error {
 	}
 	if tag.RowsAffected() != 1 && len(d.journal.Events) > 0 {
 		return errHandoff
+	}
+	if len(exited) > 0 {
+		log.Printf("offline trader handoff stored after %d private owner exits; replay and checkpoint verification still required", len(exited))
 	}
 	return nil
 }
@@ -151,7 +162,7 @@ func (d *traderDesk) resume(ctx context.Context) error {
 		if d.recorded != rows || len(d.orders) != orders {
 			return errHandoff
 		}
-		cuts, err := d.checkpoints()
+		cuts, err := d.checkpoints(nil)
 		if err != nil || !slices.Equal(cuts, snap.Cuts) {
 			return errHandoff
 		}

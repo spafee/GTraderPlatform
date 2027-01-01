@@ -13,18 +13,20 @@ type deskCut struct {
 	Master, Currency, Names, Receipt string
 }
 
-func (d *traderDesk) checkpoints() ([]deskCut, error) {
+func (d *traderDesk) checkpoints(exited map[*traderBook]bool) ([]deskCut, error) {
 	cuts := make([]deskCut, 0, len(d.books))
 	for key, b := range d.books {
 		if b == nil || b.frozen || b.done == nil || key[0] != b.master || key[1] == "" || b.ownerVersion == 0 {
 			return nil, errHandoff
 		}
-		select {
-		case <-b.done:
-			return nil, errHandoff
-		default:
+		dead := b.stopped()
+		if dead {
+			if exited == nil || b.exitErr == nil {
+				return nil, errHandoff
+			}
+			exited[b] = true
 		}
-		cut, err := d.checkpoint(b, key[1])
+		cut, err := d.checkpoint(b, key[1], dead)
 		if err != nil {
 			return nil, err
 		}
@@ -36,7 +38,7 @@ func (d *traderDesk) checkpoints() ([]deskCut, error) {
 	return cuts, nil
 }
 
-func (d *traderDesk) checkpoint(b *traderBook, currency string) (deskCut, error) {
+func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (deskCut, error) {
 	var names, want strings.Builder
 	ids := b.ids
 	var accounts []string
@@ -98,9 +100,16 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string) (deskCut, error)
 		fmt.Fprintln(&want, "working", r.Token, ids[q.Account], ids[q.Trader], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Executed, r.Working, pending, r.margin-r.filledMargin, r.fee-r.filledFee)
 		n++
 	}
-	out, err := b.exchange(fmt.Sprintln(ids[b.master], -3), n)
-	if err != nil || out.String() != want.String() || out.cut != b.expectedCut(b.ownerVersion) {
+	// The proof must originate from the owner at exactly the last verified
+	// transition. Never manufacture it from the Go ledger after an exit.
+	if b.lastImage == "" || b.lastImage != want.String()+b.expectedCut(b.ownerVersion) {
 		return deskCut{}, errHandoff
 	}
-	return deskCut{b.master, currency, names.String(), out.String() + out.cut}, nil
+	if !dead {
+		out, err := b.readOwner(fmt.Sprintln(ids[b.master], -3), n, false)
+		if err != nil || out.String()+out.cut != b.lastImage {
+			return deskCut{}, errHandoff
+		}
+	}
+	return deskCut{b.master, currency, names.String(), b.lastImage}, nil
 }

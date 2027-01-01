@@ -132,3 +132,58 @@ func TestTraderOwnerCut(t *testing.T) {
 		t.Fatal("replay advanced owner cut")
 	}
 }
+
+// Lose the actual private C++ child, with an outstanding five-lot cancel.
+// No transmission or synthetic cancellation is allowed while it is absent.
+func verifyLostChildHandoff(t *testing.T, f *fundFixture, epoch string) {
+	t.Helper()
+	d := newTraderDesk(accounts{f.db})
+	if err := d.resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if d.epoch != epoch || len(d.books) != 1 || len(d.orders) != 2 {
+		t.Fatal("lost original desk")
+	}
+	o := d.orders[1]
+	b := o.book
+	if !o.pending || o.decision.Working != 5 || b.lastImage == "" {
+		t.Fatal("missing pending order proof")
+	}
+	original := b.process
+	if err := original.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-b.done
+	if b.exitErr == nil || !o.view().Frozen {
+		t.Fatal("exit was not observed")
+	}
+	if _, err := o.report("confirm", 0); err == nil || b.process != original || !o.pending {
+		t.Fatal("continued without core")
+	}
+	if err := d.plan(&bookTicket{}, b.master, o.decision.Quote.Currency, b.digits, b.opening, []familyOrder{o.order}, []familyDecision{o.decision}); err == nil {
+		t.Fatal("admitted against lost owner")
+	}
+	if _, err := d.checkpoints(nil); err == nil {
+		t.Fatal("accepted dead replacement during resume")
+	}
+	proof := b.lastImage
+	for _, bad := range []string{"", proof[:len(proof)-1], proof + "extra"} {
+		b.lastImage = bad
+		if _, err := d.checkpoints(map[*traderBook]bool{}); err == nil {
+			t.Fatal("accepted incomplete owner image")
+		}
+	}
+	b.lastImage = proof
+	b.ownerVersion++
+	if _, err := d.checkpoints(map[*traderBook]bool{}); err == nil {
+		t.Fatal("accepted old image")
+	}
+	b.ownerVersion--
+	if err := d.seal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if d.seal(t.Context()) == nil {
+		t.Fatal("published dead owner twice")
+	}
+	t.Log("reconciled the final verified child receipt with a pending five-lot hold")
+}

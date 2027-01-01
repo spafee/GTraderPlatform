@@ -39,18 +39,11 @@ type orderView struct {
 
 func (o *bookOrder) view() orderView {
 	b := o.book
-	select {
-	case <-b.done:
-		if !b.frozen {
-			b.freeze()
-		}
-	default:
-	}
 	r := o.decision
 	r.Position = b.check.positions[[2]string{r.Account, o.order.Contract}]
 	r.Remaining = minorDisplay(b.check.remaining[r.Account], b.digits)
 	r.FamilyRemaining = minorDisplay(b.check.family, b.digits)
-	return orderView{r, o.request, o.row, o.order, o.state(), b.frozen}
+	return orderView{r, o.request, o.row, o.order, o.state(), b.frozen || b.stopped()}
 }
 func (o *bookOrder) state() string {
 	r := o.decision
@@ -184,6 +177,9 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	}
 	if b.frozen {
 		return false, errFamilyReceipt
+	}
+	if b.stopped() {
+		return false, bookConflict("模拟核心已停止，保留原占用，须交接核对")
 	}
 	intermediate := action == "fill" && filled < o.order.Lots
 	if intermediate && b.partials >= 256 {

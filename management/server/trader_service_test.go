@@ -210,6 +210,7 @@ func TestTraderSplitProcess(t *testing.T) {
 	client.call("GET", query, "", 409)
 	t.Log("parallel owner did not grant a new opening balance")
 	verifyInvalidHandoff(t, &f)
+	verifyLostChildHandoff(t, &f, session.Book)
 
 	restored, stopRestored := splitProcess(t, dsn, "trader")
 	defer stopRestored()
