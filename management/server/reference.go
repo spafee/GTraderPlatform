@@ -28,7 +28,7 @@ var opsTables = map[string]opsTable{
 	"exchange":       referenceTable("exchange", "交易所", "code", "name timezone region", ""),
 	"productspec":    referenceTable("productspec", "品种规格", "product", "multiplier tick tradeunit", "product"),
 	"product":        referenceTable("product", "品种", "code", "market name currency category", ""),
-	"contract":       referenceTable("contract", "合约", "code", "product expires multiplier tick", ""),
+	"contract":       referenceTable("contract", "合约", "code", "product expires multiplier tick lasttrade", ""),
 	"lifecycle":      referenceTable("lifecycle", "合约生命周期", "contract day", "stage note", "day DESC,contract"),
 	"option":         referenceTable("option", "期权参数", "contract", "underlying strike side exercise", "contract"),
 	"fx":             referenceTable("fx", "汇率", "base quote day basis", "rate", "day DESC,base,quote,basis"),
@@ -104,7 +104,7 @@ var (
 )
 
 func isOpsDate(key string) bool {
-	return key == "day" || key == "expires" || key == "startday" || key == "endday"
+	return key == "day" || key == "expires" || key == "lasttrade" || key == "startday" || key == "endday"
 }
 
 func opsDate(value string) bool {
@@ -117,6 +117,8 @@ func opsDate(value string) bool {
 func (t opsTable) defaults(f map[string]string) {
 	var key, value string
 	switch t.table {
+	case "manager_ops_contract":
+		key, value = "lasttrade", ""
 	case "manager_ops_exchange":
 		key, value = "region", "UNKNOWN"
 	case "manager_ops_product":
@@ -136,6 +138,11 @@ func (t opsTable) defaults(f map[string]string) {
 
 func (t opsTable) validate(ch *opsChange) string {
 	f := ch.Fields
+	if t.table == "manager_ops_contract" && ch.Version > 0 {
+		if _, ok := f["lasttrade"]; !ok {
+			return "请使用新版合约模板，明确填写最后交易日或留空"
+		}
+	}
 	t.defaults(f)
 	cols := t.columns()
 	if len(f) != len(cols) {
@@ -148,6 +155,10 @@ func (t opsTable) validate(ch *opsChange) string {
 	for _, key := range cols {
 		raw, ok := f[key]
 		v := strings.TrimSpace(raw)
+		if key == "lasttrade" && ok && v == "" {
+			f[key] = ""
+			continue
+		}
 		if key == "openat" || key == "closeat" {
 			if !ok || (f["arrangement"] == "window" && !productTime(v)) || (f["arrangement"] != "window" && v != "") {
 				return "指定时段须填写当地起止日期和时间，跟随市场或休市时请留空"
@@ -217,6 +228,10 @@ func (t opsTable) validate(ch *opsChange) string {
 		}
 	}
 	switch t.table {
+	case "manager_ops_contract":
+		if f["lasttrade"] > f["expires"] {
+			return "最后交易日不能晚于到期日"
+		}
 	case "manager_ops_fx":
 		if f["base"] == f["quote"] {
 			return "基准币种与报价币种不能相同"

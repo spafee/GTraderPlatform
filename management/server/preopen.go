@@ -124,11 +124,21 @@ func (r *openingReport) inspect(ctx context.Context, tx pgx.Tx, p principal, q f
 		return err
 	}
 	var tradable bool
-	err = tx.QueryRow(ctx, `SELECT c.expires >= $2::date AND coalesce((SELECT stage FROM manager_ops_lifecycle WHERE contract=c.code AND day<=$2::date ORDER BY day DESC LIMIT 1),'') IN ('listed','resumed') AND c.tick>0 AND EXISTS(SELECT FROM manager_ops_rule WHERE contract=c.code AND day=$2::date) FROM manager_ops_contract c WHERE c.code=$1`, q.Contract, q.Day).Scan(&tradable)
+	var lastTrade string
+	err = tx.QueryRow(ctx, `SELECT c.expires >= $2::date AND coalesce((SELECT stage FROM manager_ops_lifecycle WHERE contract=c.code AND day<=$2::date ORDER BY day DESC LIMIT 1),'') IN ('listed','resumed') AND c.tick>0 AND EXISTS(SELECT FROM manager_ops_rule WHERE contract=c.code AND day=$2::date),coalesce(to_char(c.lasttrade,'YYYY-MM-DD'),'') FROM manager_ops_contract c WHERE c.code=$1`, q.Contract, q.Day).Scan(&tradable, &lastTrade)
 	if err != nil {
 		return err
 	}
-	if !tradable || ref.Multiplier <= 0 {
+	if lastTrade == "" {
+		r.check("最后交易日", "review", "未单独维护最后交易日，仍检查到期日和上市状态")
+	} else if q.Day > lastTrade {
+		r.check("最后交易日", "blocked", "已超过最后交易日 "+lastTrade)
+	} else {
+		r.check("最后交易日", "ok", lastTrade)
+	}
+	if q.Day > lastTrade && lastTrade != "" {
+		r.check("合约", "blocked", "已超过合约最后交易日")
+	} else if !tradable || ref.Multiplier <= 0 {
 		r.check("合约", "blocked", "请核对上市状态、到期日、乘数、价位和当日交易规则")
 	} else {
 		r.check("合约", "ok", fmt.Sprintf("%s · %s · 乘数 %d", ref.Market, ref.Product, ref.Multiplier))

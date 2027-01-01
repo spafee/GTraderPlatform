@@ -184,3 +184,8 @@ CREATE TABLE IF NOT EXISTS manager_ops_productspec (
  tradeunit text NOT NULL CHECK (length(btrim(tradeunit)) BETWEEN 1 AND 40),
  version integer NOT NULL DEFAULT 1
 );
+
+-- Nullable for existing contracts. Do not invent a last trading date from
+-- expiry: the two dates have distinct meanings for settlement.
+ALTER TABLE manager_ops_contract ADD COLUMN IF NOT EXISTS lasttrade date
+ CHECK(lasttrade IS NULL OR lasttrade <= expires);

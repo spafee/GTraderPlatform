@@ -35,7 +35,8 @@
 | currency | code | name, digits, rounding |
 | exchange | code | name, timezone, region |
 | product | code | market, name, currency, category |
-| contract | code | product, expires, multiplier, tick |
+| productspec | product | multiplier, tick, tradeunit |
+| contract | code | product, expires, multiplier, tick, lasttrade |
 | lifecycle | contract, day | stage, note |
 | option | contract | underlying, strike, side, exercise |
 | rule | contract, day | minlots, maxlots, lowerlimit, upperlimit |
@@ -44,6 +45,7 @@
 | fx | base, quote, day, basis | rate |
 | calendar | market, day | state, note, daytype |
 | session | market, day, slot | phase, startday, starttime, endday, endtime |
+| productsession | market, product, day, slot | arrangement, openat, closeat |
 
 - GET /ops/fx?base=USD&quote=CNY&day=2026-12-25&basis=settlement
 - GET /market-clock?market=SHFE&at=2026-12-24T13:00:00Z。传入带时区的 RFC 3339 时刻。
@@ -73,3 +75,9 @@
 管理库版本 20 新增 manager_ops_productspec。旧库升级不会从历史合约猜测规格。管理员在「基础数据 → 品种规格」按品种维护乘数、最小变动价位和交易单位。CSV/XLSX 字段顺序为 product、multiplier、tick、tradeunit，另按导出模板保留版本列。交易单位为计量说明，不参与二次乘算。
 
 在新增合约时，选择品种可看到该品种的规格及版本。点击「套用品种规格」将乘数和最小变动价位复制到草稿，可继续核对、修改，换品种会清空套用值。保存后交易、费率及结算保持使用合约自己的参数。修改或回退品种规格不改变任何已存在的合约、持仓和历史金额。开盘前检查对未维护或与合约不一致的规格提示复核。
+
+### 合约最后交易日
+
+管理库版本 21 为合约增加独立的最后交易日 lasttrade，不得晚于到期日 expires。管理端「基础数据 → 合约」以所属交易日填写。模拟委托按交易日比较，含最后交易日当天，仍须匹配日历、时段、上市状态和权限。超过最后交易日拒绝新委托。此项不改变已有挂单、撤单流程或结算使用的到期日。
+
+升级不推定存量合约的最后交易日。留空时开盘前检查提示复核，保留原到期日及上市状态限制。新建时旧接口可省略该字段，修改时必须显式给出日期或空字符串。重新导出 CSV/XLSX 模板，lasttrade 列位于 tick 和 version 之间。恢复旧版本合约时，历史未维护的最后交易日显示为「未单独设置」，复核后才可恢复。所有管理及模拟交易员入口须一致升级再使用该限制。

@@ -134,7 +134,13 @@ test('dependent lookups, rule bounds and counter code case survive a complete re
   await page.locator('#ops-expires').fill('2037-12-25')
   await page.locator('#ops-multiplier').fill('100')
   await page.locator('#ops-tick').fill('0.00000001')
+  await page.locator('#ops-lasttrade').fill('2037-12-26')
+  await page.getByRole('button', { name: '核对变更' }).click()
+  await expect(page.getByRole('dialog')).toContainText('最后交易日不能晚于到期日')
+  await page.locator('#ops-lasttrade').fill('2037-12-23')
   await confirmSave(page, '新增离线合约')
+  await expect(row(contract)).toContainText('2037-12-23')
+  await expect(row(contract)).toContainText('2037-12-25')
   await expect(row(contract)).toContainText('0.00000001')
 
   await openCatalogEditor(page, '交易规则')

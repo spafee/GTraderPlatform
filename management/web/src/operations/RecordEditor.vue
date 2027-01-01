@@ -122,7 +122,12 @@ async function submit() {
     @closed="emit('close', blocked)"
   >
     <form v-if="!review" id="ops-editor" class="ops-editor" :class="{ wide }" @submit.prevent="preview">
-      <p v-if="kind === 'session' || kind === 'productsession'" class="muted full">{{ catalog.hint }}</p>
+      <p
+        v-if="kind === 'session' || kind === 'productsession' || kind === 'contract'"
+        class="muted full"
+      >
+        {{ catalog.hint }}
+      </p>
       <div v-for="f in catalog.fields" :key="f.id" class="editor-field">
         <label :for="editing && f.immutable ? undefined : 'ops-' + f.id"
           >{{ f.label }}{{ unit(f) && '（' + unit(f) + '）' }}</label
