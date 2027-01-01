@@ -304,12 +304,7 @@ bool Group::initialize() {
       }
       if ((!n && !orders_.insert({p.order},lane)) || !cancel_ids_.insert({p.plan},0) ||
           !l->oms.preload_order({s.tenant_id,p.order,p.revision,s.account_id,s.venue_id,
-                                 s.instrument_id,p.strategy.lots,p.strategy.side}) || ((!n || n+1==parents) && !l->oms.seal())) return false;
-      if (!n || n+1==parents) {
-        // As in InMemoryExecutionV1, this private book never grants GRC1 claims.
-        l->oms.route_claim_state_.store(PreallocatedRiskOmsV1::kRouteFrozen);
-        l->oms.causal_transition_frozen_=true;
-      }
+                                 s.instrument_id,p.strategy.lots,p.strategy.side}) || ((!n || n+1==parents) && !seal_book(l->oms))) return false;
       lanes_[lane]=std::move(l);
     }
   }
@@ -739,10 +734,10 @@ Step Group::transition(const Event& e,Fact& out) {
   const U held=reserved_[l.account];
   if (held>c.limit || c.strategy.lots>c.limit-held) return Step::Observed;
   if (free_.empty() && work_.size()==slot_capacity()) return Step::Observed;
-  const auto prepared=l.oms.prepare_causal({l.plan_id,l.reservation,*decision.intent,l.order,c.revision,l.reservation});
-  if (prepared.status()==RiskOmsStatusV1::LimitExceeded) return Step::Observed;
-  if (prepared.status()!=RiskOmsStatusV1::Ready || !prepared.prospective_token() ||
-      l.oms.apply(prepared).status!=RiskOmsStatusV1::Applied) return Step::Isolated;
+  U token{};
+  const auto admission=reserve_order(l.oms,{l.plan_id,l.reservation,*decision.intent,l.order,c.revision,l.reservation},token);
+  if (admission==RiskOmsStatusV1::LimitExceeded) return Step::Observed;
+  if (admission!=RiskOmsStatusV1::Applied) return Step::Isolated;
   ++root.opened;
   if (segments_.empty() || segments_.back().admitted==window_) {
     generation_=history_->config.group.generation+segments_.size();
@@ -751,7 +746,7 @@ Step Group::transition(const Event& e,Fact& out) {
   ++segments_.back().admitted;
   ++segments_.back().active;
   Work work{*decision.intent,expiry,e.lane,generation_};
-  work.intent.risk_admission_token=*prepared.prospective_token();
+  work.intent.risk_admission_token=token;
   if (free_.empty()) {
     l.slot=work_.size();
     work_.push_back(work);

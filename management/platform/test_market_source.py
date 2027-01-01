@@ -518,6 +518,18 @@ def family(binary):
         invalid = capped(opening(1, limits))
         assert invalid.returncode != 0 and not invalid.stdout, invalid
 
+    # A pending cancellation changes the owner version, even when no new
+    # admission is made. Confirmed residuals are retained by Risk only.
+    cuts = subprocess.run([binary, "--family-book-v4"], text=True, capture_output=True,
+                          input=initial + pending_close + attempt + confirmed + attempt, timeout=5)
+    assert cuts.returncode == 0 and cuts.stdout.splitlines()[1::2] == [
+        "end 1 1 1 1 1000 5 5 5",
+        "end 1 1 2 1 1000 5 5 5",
+        "end 1 2 3 1 1000 5 5 5",
+        "end 1 2 4 1 1300 0 2 2",
+        "end 1 3 5 2 1100 2 4 4",
+    ], cuts
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)

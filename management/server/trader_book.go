@@ -56,6 +56,7 @@ type traderBook struct {
 	master         string
 	ids            map[string]int
 	used, partials int
+	ownerVersion   uint64
 	check          *familyCheck
 	process        *os.Process
 	exitErr        error
@@ -166,7 +167,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v3")
+	cmd := exec.Command(bin, "--family-book-v4")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -218,15 +219,39 @@ func (b *traderBook) apply(orders []familyOrder, rows []familyDecision) error {
 	if err != nil {
 		return err
 	}
-	return b.check.verify(orders, rows, out)
+	if err := b.check.verify(orders, rows, &out.Buffer); err != nil {
+		return err
+	}
+	return b.verifyCut(out.cut)
 }
-func (b *traderBook) exchange(input string, n int) (*bytes.Buffer, error) {
+
+type ownerResponse struct {
+	bytes.Buffer
+	cut string
+}
+
+// Verify a complete transition, including updates with no new orders.
+// Only advance the version after all individual receipts also match.
+func (b *traderBook) verifyCut(cut string) error {
+	var gross, day int64
+	for _, u := range b.check.usage {
+		gross += u.Gross
+		day += u.Day
+	}
+	next := b.ownerVersion + 1
+	if next == 0 || b.check.working < 0 || cut != fmt.Sprintln("end", b.ids[b.master], b.used, next, b.check.sequence, b.check.family, b.check.working, gross, day) {
+		return errFamilyReceipt
+	}
+	b.ownerVersion = next
+	return nil
+}
+func (b *traderBook) exchange(input string, n int) (*ownerResponse, error) {
 	timer := time.AfterFunc(3*time.Second, func() { _ = b.process.Kill() })
 	defer timer.Stop()
 	if _, err := io.WriteString(b.writer, input); err != nil {
 		return nil, err
 	}
-	var out bytes.Buffer
+	var out ownerResponse
 	for i := 0; i < n; i++ {
 		line, err := b.reader.ReadSlice('\n')
 		if err != nil {
@@ -235,9 +260,10 @@ func (b *traderBook) exchange(input string, n int) (*bytes.Buffer, error) {
 		out.Write(line)
 	}
 	end, err := b.reader.ReadSlice('\n')
-	if err != nil || string(end) != fmt.Sprintf("end %d %d\n", b.ids[b.master], b.used) || !timer.Stop() {
+	if err != nil || !timer.Stop() {
 		return nil, errFamilyReceipt
 	}
+	out.cut = string(end)
 	return &out, nil
 }
 

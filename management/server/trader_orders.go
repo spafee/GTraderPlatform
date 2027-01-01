@@ -241,6 +241,10 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 		return false, errFamilyReceipt
 	}
 	b.check.remaining[r.Account], b.check.family, b.check.positions[key] = remaining, family, position
+	b.check.working += int64(r.Working - o.decision.Working)
+	if err := b.verifyCut(out.cut); err != nil {
+		return false, err
+	}
 	if intermediate {
 		b.partials++
 	}

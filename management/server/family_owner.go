@@ -100,11 +100,11 @@ func verifyFamily(orders []familyOrder, rows []familyDecision, out io.Reader) er
 
 // Independent verifier only. The private C++ owner alone admits orders.
 type familyCheck struct {
-	usage            map[[2]string]quantityUsage
-	inventory        dayInventory
-	remaining        map[string]int64
-	positions        map[[2]string]int64
-	family, sequence int64
+	usage                     map[[2]string]quantityUsage
+	inventory                 dayInventory
+	remaining                 map[string]int64
+	positions                 map[[2]string]int64
+	family, sequence, working int64
 }
 
 func newFamilyCheck() *familyCheck {
@@ -209,6 +209,7 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 			if r.Executed != executed || r.Cancelled != cancelled || r.Working != working {
 				return errFamilyReceipt
 			}
+			v.working += int64(working)
 			balances[i] = [2]int64{a, f}
 		}
 		for i := start; i < end; i++ {

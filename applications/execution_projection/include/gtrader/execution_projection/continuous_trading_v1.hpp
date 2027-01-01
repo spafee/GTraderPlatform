@@ -24,6 +24,9 @@ public:
     Evidence(std::filesystem::path p,runtime::ReplaySealV1 s):path(std::move(p)),seal(s) {}
     [[nodiscard]] bool check() const noexcept;
   };
+  // Offline direct-entry mode only. Typed book operations cannot reach
+  // the quote session, active permits, archives or any counter channel.
+  class FamilyBook;
   struct Handle {
     U segment,order;
     bool operator==(const Handle&) const=default;
