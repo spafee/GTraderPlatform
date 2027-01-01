@@ -22,28 +22,31 @@ type familyOrder struct {
 }
 
 type familyDecision struct {
-	Batch           int        `json:"batch"`
-	Strategy        string     `json:"strategy,omitempty"`
-	Executed        int        `json:"executed"`
-	Cancelled       int        `json:"cancelled"`
-	Working         int        `json:"working"`
-	Position        int64      `json:"position"`
-	Account         string     `json:"account"`
-	Reason          string     `json:"reason"`
-	Master          string     `json:"master"`
-	Counter         string     `json:"counter"`
-	Vendor          string     `json:"vendor"`
-	CounterVersion  int64      `json:"counterVersion"`
-	Grant           string     `json:"grant"`
-	Receipt         string     `json:"receipt"`
-	Revision        int64      `json:"revision"`
-	FundVersion     int64      `json:"fundVersion"`
-	Quote           rateResult `json:"quote"`
-	Token           string     `json:"token"`
-	Remaining       string     `json:"remaining"`
-	FamilyRemaining string     `json:"familyRemaining"`
-	FilledMargin    string     `json:"filledMargin"`
-	FilledFee       string     `json:"filledFee"`
+	Released           string `json:"released,omitempty"`
+	Realized           string `json:"realized,omitempty"`
+	released, realized int64
+	Batch              int        `json:"batch"`
+	Strategy           string     `json:"strategy,omitempty"`
+	Executed           int        `json:"executed"`
+	Cancelled          int        `json:"cancelled"`
+	Working            int        `json:"working"`
+	Position           int64      `json:"position"`
+	Account            string     `json:"account"`
+	Reason             string     `json:"reason"`
+	Master             string     `json:"master"`
+	Counter            string     `json:"counter"`
+	Vendor             string     `json:"vendor"`
+	CounterVersion     int64      `json:"counterVersion"`
+	Grant              string     `json:"grant"`
+	Receipt            string     `json:"receipt"`
+	Revision           int64      `json:"revision"`
+	FundVersion        int64      `json:"fundVersion"`
+	Quote              rateResult `json:"quote"`
+	Token              string     `json:"token"`
+	Remaining          string     `json:"remaining"`
+	FamilyRemaining    string     `json:"familyRemaining"`
+	FilledMargin       string     `json:"filledMargin"`
+	FilledFee          string     `json:"filledFee"`
 
 	snapshot                                                      rateSnapshot
 	ticks, available, total, margin, fee, filledMargin, filledFee int64
@@ -193,8 +196,14 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return "缺少授权回执或账户版本已变更，请重新核对授权", nil
 	}
 	r.Revision, r.Grant, r.Receipt = rev, g.ID, g.Receipt
-	if q.OrderType != "limit" || q.Offset != "open" || q.Purpose == "arbitrage" || q.Overnight {
-		return "联验仅支持日内单腿投机或套保限价开仓", nil
+	if q.OrderType != "limit" || q.Purpose == "arbitrage" || q.Overnight {
+		return "联验仅支持日内单腿投机或套保限价委托", nil
+	}
+	if q.Offset == "close" && !g.Policy.grants("closeToday") {
+		return "仅有今仓，须同时授予平今权限", nil
+	}
+	if q.Offset == "close" && !g.Policy.grants("todayFirst") {
+		return "普通平仓未核准优先平今，请指定平今", nil
 	}
 	s, err := loadRateSnapshot(ctx, tx, q.Account, q.Contract, q.Day)
 	if err != nil {
@@ -231,20 +240,23 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	r.ticks = ticks.Num().Int64()
 	r.snapshot = s
 	in := q.rateTrial(q.Lots)
-	r.Quote, err = s.quote(in)
+	r.Quote, err = q.orderQuote(s, in)
 	if err != nil {
 		return "", err
 	}
-	if reason := r.amounts(r.Quote, false); reason != "" {
+	if q.unitValue(*r) == 0 {
+		return "每手合约价值超出币种精度或金额范围", nil
+	}
+	if reason := r.amounts(r.Quote, false, q.closing()); reason != "" {
 		return reason, nil
 	}
 	if q.Filled > 0 {
 		in.Lots = q.Filled
-		filled, e := s.quote(in)
+		filled, e := q.orderQuote(s, in)
 		if e != nil {
 			return "", e
 		}
-		if reason := r.amounts(filled, true); reason != "" {
+		if reason := r.amounts(filled, true, q.closing()); reason != "" {
 			return reason, nil
 		}
 		r.FilledMargin, r.FilledFee = filled.Margin.Amount, filled.Fee.Amount
@@ -252,7 +264,7 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	return r.budget(ctx, tx, q.Day)
 }
 
-func (r *familyDecision) amounts(v rateResult, fill bool) string {
+func (r *familyDecision) amounts(v rateResult, fill, closing bool) string {
 	if v.Margin.Missing != "" {
 		return v.Margin.Missing
 	}
@@ -261,7 +273,7 @@ func (r *familyDecision) amounts(v rateResult, fill bool) string {
 	}
 	m, e := minorValue(v.Margin.Amount, v.Digits)
 	f, h := minorValue(v.Fee.Amount, v.Digits)
-	if e != nil || h != nil || m <= 0 || f < 0 || m > 1<<63-1-f {
+	if e != nil || h != nil || m < 0 || (m == 0) != closing || f < 0 || m > 1<<63-1-f {
 		return "无法确定正保证金及有效手续费"
 	}
 	if fill {
@@ -303,11 +315,29 @@ func (r *familyDecision) budget(ctx context.Context, tx pgx.Tx, day string) (str
 
 func (q familyOrder) rateTrial(lots int) rateTrial {
 	in := trialRateInput(q.Account, q.Contract, q.Day, q.Price, "多", lots)
-	if q.Direction == "sell" {
+	if q.closing() {
+		in.Action = "closeToday"
+	}
+	if (q.Direction == "sell") != q.closing() {
 		in.Side = "short"
 	}
 	if q.Purpose == "hedge" {
 		in.Hedge = "hedge"
 	}
 	return in
+}
+
+// A close reserves the current close-today fee, not a second position margin.
+func (q familyOrder) orderQuote(s rateSnapshot, in rateTrial) (rateResult, error) {
+	if !q.closing() {
+		return s.quote(in)
+	}
+	out := rateResult{rateContract: s.rateContract, Digits: s.Digits, Rounding: s.Rounding}
+	if err := s.check(in); err != nil {
+		return out, err
+	}
+	out.Margin.Amount = minorDisplay(0, s.Digits)
+	var err error
+	out.Fee, _, err = quoteRate(s.Rules, in, "fee", rateNotional(in.Price, in.Lots, s.Multiplier), s.Digits, s.Rounding)
+	return out, err
 }

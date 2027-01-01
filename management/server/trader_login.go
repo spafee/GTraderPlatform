@@ -45,7 +45,7 @@ func (a *traderDesk) traderLogin(c *gin.Context) {
 		if p.Version == 0 || !slices.Contains(p.Keys, q.PublicKey) || p.Restricted && (mac == "" || !slices.Contains(p.Addresses, mac)) {
 			return errTraderLogin
 		}
-		err = tx.QueryRow(ctx, `SELECT coalesce(array_agg(t.account_id ORDER BY t.account_id),ARRAY[]::text[]), coalesce(jsonb_object_agg(t.account_id,a.version),'{}'::jsonb) FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=$1 AND a.purpose='交易账户' AND a.status='正常' AND a.parent_id IS NOT NULL`, q.Trader).Scan(&ids, &revisions)
+		err = tx.QueryRow(ctx, `SELECT coalesce(array_agg(t.account_id ORDER BY t.account_id),ARRAY[]::text[]), coalesce(jsonb_object_agg(t.account_id,a.version),'{}'::jsonb) FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=$1 AND a.purpose='交易账户' AND a.status IN ('正常','只平仓') AND a.parent_id IS NOT NULL`, q.Trader).Scan(&ids, &revisions)
 		if err != nil {
 			return err
 		}
@@ -105,7 +105,7 @@ func (a *traderDesk) traderScope(ctx context.Context, tx pgx.Tx, auth string) (p
 		return principal{}, errTraderLogin
 	}
 	var p principal
-	err := tx.QueryRow(ctx, `SELECT d.trader, ARRAY(SELECT t.account_id FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=d.trader AND s.accounts->>t.account_id=a.version::text AND a.purpose='交易账户' AND a.status='正常' AND a.parent_id IS NOT NULL)
+	err := tx.QueryRow(ctx, `SELECT d.trader, ARRAY(SELECT t.account_id FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=d.trader AND s.accounts->>t.account_id=a.version::text AND a.purpose='交易账户' AND a.status IN ('正常','只平仓') AND a.parent_id IS NOT NULL)
  FROM manager_trader_sessions s JOIN manager_trader_login_policy d ON d.id=s.policy
  JOIN manager_trader_desks k ON k.epoch=s.epoch AND k.day=$3::date
  WHERE s.digest=$1 AND s.epoch=$2 AND s.expires_at>clock_timestamp() AND d.state='approved'

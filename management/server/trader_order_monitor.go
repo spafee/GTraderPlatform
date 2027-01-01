@@ -11,6 +11,9 @@ import (
 // The desk appends one immutable row per verified change. Readers collapse
 // the bounded history off the owner path, never reading a live bookOrder.
 type orderPicture struct {
+	Offset    string             `json:"offset"`
+	Released  string             `json:"released,omitempty"`
+	Realized  string             `json:"realized,omitempty"`
 	Evidence  *admissionEvidence `json:"evidence,omitempty"`
 	Request   string             `json:"request"`
 	Row       int                `json:"row"`
@@ -45,7 +48,7 @@ type deskPicture struct {
 
 func (d *traderDesk) captureOrder(o *bookOrder) {
 	q, r := o.order, o.decision
-	row := orderPicture{Request: o.request, Row: o.row, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract, Counter: r.Counter, Currency: r.Quote.Currency, Direction: q.Direction, Price: q.Price, Lots: q.Lots, Executed: r.Executed, Cancelled: r.Cancelled, Working: r.Working, State: o.state(), Reason: r.Reason}
+	row := orderPicture{Offset: q.Offset, Released: r.Released, Realized: r.Realized, Request: o.request, Row: o.row, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract, Counter: r.Counter, Currency: r.Quote.Currency, Direction: q.Direction, Price: q.Price, Lots: q.Lots, Executed: r.Executed, Cancelled: r.Cancelled, Working: r.Working, State: o.state(), Reason: r.Reason}
 	if r.Token != "" {
 		row.Evidence = originalEvidence(q, r)
 		row.Margin = minorDisplay(r.filledMargin, r.Quote.Digits)

@@ -31,7 +31,7 @@ func (w traderWindow) validate(ctx context.Context, tx pgx.Tx, trader string) er
 		return mandateError("默认子账户编号无效")
 	}
 	rows, err := tx.Query(ctx, `SELECT a.id FROM manager_accounts a JOIN manager_account_traders t ON t.account_id=a.id
- WHERE t.trader=$1 AND a.id=$2 AND a.parent_id IS NOT NULL AND a.purpose='交易账户' AND a.status='正常' FOR SHARE OF a,t`, trader, w.Preferred)
+ WHERE t.trader=$1 AND a.id=$2 AND a.parent_id IS NOT NULL AND a.purpose='交易账户' AND a.status IN ('正常','只平仓') FOR SHARE OF a,t`, trader, w.Preferred)
 	if err != nil {
 		return err
 	}
@@ -40,7 +40,7 @@ func (w traderWindow) validate(ctx context.Context, tx pgx.Tx, trader string) er
 		if rows.Err() != nil {
 			return rows.Err()
 		}
-		return mandateError("默认账户必须是当前交易员已绑定的正常交易子账户")
+		return mandateError("默认账户必须是当前交易员已绑定的正常或只平仓交易子账户")
 	}
 	return nil
 }

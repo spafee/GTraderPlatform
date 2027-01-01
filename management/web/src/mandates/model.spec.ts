@@ -41,3 +41,12 @@ it('柜台限制严格匹配编号，不能用空名单或通配符代替授权'
   p.restrictCounters = false
   expect(policyIssue(p)).toContain('柜台账户')
 })
+
+it('普通平仓的今仓优先顺序须独立核准', () => {
+  const p = blank()
+  p.rights = ['close', 'todayFirst']
+  expect(policyIssue(p)).toContain('平今权限')
+  p.rights.push('closeToday')
+  expect(policyIssue(p)).toBe('')
+  expect(policySummary(p).map((x) => x.after)).toContain('优先平今')
+})

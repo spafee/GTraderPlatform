@@ -4,6 +4,7 @@ export const rights = {
   open: '开仓',
   close: '平仓',
   closeToday: '平今',
+  todayFirst: '优先平今',
   market: '市价单',
   limit: '限价单',
   condition: '条件单',
@@ -22,6 +23,7 @@ export const rights = {
 export type Right = keyof typeof rights
 export const sets: { name: string; keys: Right[] }[] = [
   { name: '方向与开平', keys: ['buy', 'sell', 'open', 'close', 'closeToday'] },
+  { name: '普通平仓顺序', keys: ['todayFirst'] },
   { name: '委托类型', keys: ['market', 'limit', 'condition'] },
   { name: '交易用途', keys: ['speculation', 'hedge', 'arbitrage'] },
   { name: '交易时段', keys: ['day', 'night', 'auction'] },
@@ -81,6 +83,11 @@ export function splitCodes(value: string) {
 }
 export function policyIssue(p: Policy) {
   const counters = p.counters ?? []
+  if (
+    p.rights.includes('todayFirst') &&
+    (!p.rights.includes('close') || !p.rights.includes('closeToday'))
+  )
+    return '普通平仓优先平今须同时授予平仓和平今权限'
   if (p.restrictCounters || counters.length) {
     if (
       !p.restrictCounters ||

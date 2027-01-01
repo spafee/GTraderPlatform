@@ -12,8 +12,9 @@ import (
 )
 
 type bookUsage struct {
-	margin, fee, held int64
-	pending           int
+	margin, fee, held, realized int64
+	invalid                     bool
+	pending                     int
 }
 type fundPicture struct {
 	currency, master string
@@ -41,11 +42,16 @@ func (d *traderDesk) publishFunds() {
 	for _, o := range d.orders {
 		r := &o.decision
 		u := byBook[o.book][r.Account]
-		// Verified receipts cap each component by the account's funded amount.
-		u.margin += r.filledMargin
-		u.fee += r.filledFee
+		add := func(dst *int64, delta int64) {
+			var ok bool
+			*dst, ok = checkedCash(*dst, delta)
+			u.invalid = u.invalid || !ok
+		}
+		add(&u.margin, r.filledMargin-r.released)
+		add(&u.fee, r.filledFee)
+		add(&u.realized, r.realized)
 		if r.Working > 0 {
-			u.held += (r.margin - r.filledMargin) + (r.fee - r.filledFee)
+			add(&u.held, (r.margin-r.filledMargin)+(r.fee-r.filledFee))
 		}
 		if o.pending {
 			u.pending++
@@ -76,9 +82,14 @@ func (p fundPicture) row(id string) gin.H {
 		return r
 	}
 	u := p.usage[id]
-	if left < 0 || max(0, base.cash)-left-u.held-u.margin != u.fee {
+	expected, valid := checkedCash(max(0, base.cash), u.realized, -u.held, -u.margin, -u.fee)
+	if u.invalid || u.margin < 0 || !valid || expected != left {
 		r["warning"] = "回执金额不一致，需核查"
 		return r
+	}
+	r["realized"] = money(u.realized)
+	if left < 0 || p.family < 0 {
+		r["warning"] = "平仓后可用资金不足，请核查"
 	}
 	r["remaining"], r["held"], r["margin"], r["fee"], r["pending"] = money(left), money(u.held), money(u.margin), money(u.fee), u.pending
 	return r
