@@ -610,6 +610,25 @@ def family(binary):
         "parcel 2 5 6 1 0 0 1 1 0 100 100 1",
         "parcel 2 5 6 1 0 0 1 2 0 100 200 0",
     ], proof
+    # One of three original lots survives the post-cut close. The two
+    # subsequently opened lots retain their own basis across both marks.
+    stamp = "4 1 2 1 20261102"
+    original = "2 5 6 1 0 0 1 3 0 100 300 1"
+    def publish(rev, value, margin, gain):
+        return f"1 -7 {stamp} {rev} 1 {original} {value} {margin} {gain}\n"
+    initial = publish(1, 110, 80, 30)
+    data = (night + f"1 -6 {stamp}\n" + day + unwind + publish(1, 110, 80, 31)
+            + initial + initial + publish(2, 105, 90, 15) + "1 -3\n")
+    settlement = subprocess.run([binary, "--family-book-v11"], text=True,
+                                input=data, capture_output=True, timeout=5)
+    lines = settlement.stdout.splitlines()
+    assert settlement.returncode == 0 and f"cutoff 1 {stamp} 1" in lines, settlement
+    assert "parcel " + original in lines and lines.count("publish_refused") == 1
+    assert lines.count(f"published 1 {stamp} 1 4") == 2
+    assert lines.count(f"published 1 {stamp} 2 5") == 2
+    assert "parcel 2 5 6 1 0 0 1 1 0 105 90 1" in lines
+    assert "parcel 2 5 6 1 0 0 1 2 0 100 200 0" in lines
+    assert lines[-1] == "end 1 3 5 3 1217 0 3 5", settlement
     assert book9(carry(1, 1, 100, 1, 1)).returncode != 0
     assert book9(carry(0, 1, 100, 0, 2)).returncode != 0
     assert book9(intent(armed, 1) + intent(fire, 0)).returncode != 0

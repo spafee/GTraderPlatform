@@ -15,6 +15,48 @@ using I=std::int64_t;
 class OfflineSeries final {
   OfflineSeries()=delete;
 
+  static void parcel(const Book::Parcel& p) {
+    std::cout<<"parcel "<<p.account<<' '<<p.instrument<<' '<<p.route<<' '<<p.version
+             <<' '<<p.hedge<<' '<<p.sell<<' '<<p.multiplier<<' '<<p.lots<<' '<<p.claim
+             <<' '<<p.value<<' '<<p.margin<<' '<<p.overnight<<'\n';
+  }
+
+  static void publication(const Book::Publication& receipt) {
+    const auto& k=receipt.key;
+    std::cout<<"published "<<k.master<<' '<<k.venue<<' '<<k.version<<' '<<k.day.calendar_id
+             <<' '<<k.day.calendar_revision<<' '<<k.day.yyyymmdd<<' '<<receipt.revision
+             <<' '<<receipt.owner_version<<'\n';
+  }
+
+  static bool settlement(Book& book,U master,bool publish) {
+    Book::SettlementKey k{};
+    k.master=master;
+    if (!(std::cin>>k.venue>>k.version>>k.day.calendar_id>>k.day.calendar_revision>>k.day.yyyymmdd))
+      return false;
+    const auto current=book.snapshot();
+    if (!current || current->master!=master) return false;
+    if (!publish) {
+      if (const auto cut=book.cutoff(k)) {
+        std::cout<<"cutoff "<<k.master<<' '<<k.venue<<' '<<k.version<<' '<<k.day.calendar_id
+                 <<' '<<k.day.calendar_revision<<' '<<k.day.yyyymmdd<<' '<<cut->parcels.size()<<'\n';
+        for (const auto& p:cut->parcels) parcel(p);
+      } else std::cout<<"cutoff_refused\n";
+      return true;
+    }
+    U revision{},count{};
+    if (!(std::cin>>revision>>count) || count>4*Book::capacity) return false;
+    std::vector<Book::Mark> marks(count);
+    for (auto& m:marks) {
+      auto& p=m.original;
+      if (!(std::cin>>p.account>>p.instrument>>p.route>>p.version>>p.hedge>>p.sell>>p.multiplier
+            >>p.lots>>p.claim>>p.value>>p.margin>>p.overnight>>m.unit_value>>m.margin_per_lot>>m.pnl))
+        return false;
+    }
+    if (const auto receipt=book.publish(k,revision,marks)) publication(*receipt);
+    else std::cout<<"publish_refused\n";
+    return true;
+  }
+
   static bool report(Book& book,U key,bool extended) {
     Book::Report q;
     Book::Confirmation out;
@@ -138,7 +180,7 @@ class OfflineSeries final {
 
 public:
   static int run(bool stream,unsigned version) {
-    if (!version || version>(stream ? 10u : 6u)) return 2;
+    if (!version || version>(stream ? 11u : 6u)) return 2;
     const bool series=stream || version>=2;
     const bool extended=version>=(stream ? 2u : 3u);
     const bool limits=version>=(stream ? 3u : 4u);
@@ -150,7 +192,9 @@ public:
       U key{};
       I total{};
       if (!(std::cin>>key>>total) || !key) return 2;
-      if (stream && checkpoints && total==-3) {
+      if (stream && version>=11 && (total==-6 || total==-7)) {
+        if (!settlement(book,key,total==-7)) return 3;
+      } else if (stream && checkpoints && total==-3) {
         const auto final=book.checkpoint(key);
         if (!final) return 3;
         for (const auto& b:final->balances)
@@ -161,10 +205,8 @@ public:
           if (terms.carry) std::cout<<' '<<s.overnight;
           std::cout<<'\n';
         }
-        if (version>=10) for (const auto& p:final->parcels)
-          std::cout<<"parcel "<<p.account<<' '<<p.instrument<<' '<<p.route<<' '<<p.version
-                   <<' '<<p.hedge<<' '<<p.sell<<' '<<p.multiplier<<' '<<p.lots<<' '<<p.claim
-                   <<' '<<p.value<<' '<<p.margin<<' '<<p.overnight<<'\n';
+        if (version>=10) for (const auto& p:final->parcels) parcel(p);
+        if (version>=11) for (const auto& r:final->publications) publication(r);
         for (const auto& o:final->orders) {
           std::cout<<"working "<<o.serial<<' '<<o.account<<' '<<o.trader<<' '<<o.instrument
                    <<' '<<o.route<<' '<<o.version<<' '<<o.filled<<' '<<o.working<<' '<<o.pending

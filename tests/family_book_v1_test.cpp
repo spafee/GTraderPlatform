@@ -143,7 +143,111 @@ static void mixed_entry() {
   assert(reverse.quote(1,1,q,102,106,terms,row)==Step::Isolated && !reverse.snapshot());
 }
 
+static void settlement_cut() {
+  using namespace gtrader::test;
+  Book book;
+  auto buy=open(1,2,9,4,1500);
+  auto sell=open(2,3,9,2,1000);
+  auto other=open(3,4,8,1,500);
+  other.venue=8;
+  sell.sell=1;
+  buy.overnight=sell.overnight=1;
+  buy.filled=3; buy.filled_margin=300; buy.filled_fee=6;
+  sell.filled=2; sell.filled_margin=200; sell.filled_fee=4;
+  other.filled=1; other.filled_margin=100; other.filled_fee=2;
+  std::array orders{buy,sell,other};
+  std::array<Book::Result,3> rows;
+  assert(book.admit(1,3000,orders,rows) && rows[2].family==2286);
+  const Book::SettlementKey key{1,7,1,{2,1,20241129}};
+  const Book::SettlementKey second{1,8,1,{3,1,20241128}};
+  const auto cut=book.cutoff(key);
+  const auto parallel=book.cutoff(second);
+  assert(cut && parallel && cut->parcels.size()==2 && parallel->parcels.size()==1);
+  auto next=key;
+  next.day.yyyymmdd=20241202;
+  assert(!book.cutoff(next));
+  std::array marks{Book::Mark{cut->parcels[0],110,80,30},Book::Mark{cut->parcels[1],110,80,-20}};
+  // A partial close splits the first parcel and preserves the unfilled lock.
+  auto close=open(1,2,9,2,1500);
+  close.sell=close.closing=close.filled=1;
+  close.margin=close.fee=0;
+  close.value=close.ticks=115;
+  Book::Result r;
+  assert(book.admit(1,3000,{&close,1},{&r,1}) && r.token==4 && r.pnl==15 && r.family==2401);
+  Book::Confirmation reply;
+  assert(book.report(1,{4,2,11,9,1,1,0,0},reply));
+  // The final lot belongs to the post-cut tail despite the old order ID.
+  assert(book.report(1,{1,2,11,9,3,4,400,8},reply));
+  assert(book.cutoff(key)->parcels==cut->parcels);
+  assert(!book.publish(key,2,marks) && !book.publish(key,1,{marks.data(),1}));
+  auto bad=marks;
+  bad[1].unit_value=111; bad[1].pnl=-22;
+  assert(!book.publish(key,1,bad));
+  bad=marks; bad[1].original.route++;
+  assert(!book.publish(key,1,bad));
+  bad=marks; bad[0].margin_per_lot=INT64_MAX;
+  assert(!book.publish(key,1,bad));
+  assert(book.snapshot()->remaining==2401 && book.snapshot()->version==4);
+  const auto allocations=owner_allocations, releases=owner_deallocations;
+  count_owner_allocations=true;
+  const auto receipt=book.publish(key,1,marks);
+  count_owner_allocations=false;
+  assert(allocations==owner_allocations && releases==owner_deallocations);
+  assert(receipt && receipt->owner_version==5 && book.publish(key,1,marks)==receipt);
+  const auto image=book.checkpoint(1);
+  assert(image && image->cut.remaining==2481 && image->orders.size()==1 &&
+         image->orders[0].serial==4 && image->orders[0].pending && image->cut.working==1);
+  assert(image->parcels.size()==5 && image->parcels[0].claim==4 && image->parcels[0].margin==80 &&
+         image->parcels[1].value==110 && image->parcels[2].margin==160 &&
+         image->parcels[3].value==100 && image->parcels[4].value==100 &&
+         image->publications.size()==1 && image->publications[0]==*receipt);
+  // A late fill consumes the repriced lock. Re-publication must neither
+  // restore it nor charge it again, even with an intervening venue cut.
+  assert(book.report(1,{4,2,11,9,3,2,0,0},reply));
+  assert(reply.result.pnl==5 && reply.result.released==80 && reply.result.family==2566);
+  assert(book.publish(key,1,marks)==receipt && book.snapshot()->version==6);
+  std::array correction{Book::Mark{cut->parcels[0],105,90,15},Book::Mark{cut->parcels[1],105,90,-10}};
+  assert(!book.publish(key,1,correction));
+  assert(book.publish(key,2,correction) && !book.publish(key,1,marks));
+  assert(book.snapshot()->remaining==2541);
+  const Book::Mark overseas{parallel->parcels.front(),106,101,6};
+  assert(book.publish(second,1,{&overseas,1}) && book.snapshot()->remaining==2546);
+  next.version=book.snapshot()->version;
+  const auto after=book.cutoff(next);
+  assert(after && after->parcels.size()==3 && after->parcels[0].value==105 &&
+         after->parcels[1].value==105 && after->parcels[2].value==100);
+  assert(!book.publish(key,3,correction) && book.snapshot()->remaining==2546);
+}
+
+static void rejected_settlement() {
+  Book book;
+  auto a=open(1,2,9,1,1500),b=open(2,3,10,1,1500);
+  a.filled=b.filled=1;
+  a.filled_margin=b.filled_margin=100;
+  a.filled_fee=b.filled_fee=2;
+  std::array rows{a,b};
+  std::array<Book::Result,2> results;
+  assert(book.admit(1,3000,rows,results));
+  const Book::SettlementKey k{1,7,1,{2,1,20241129}};
+  const auto cut=book.cutoff(k);
+  assert(cut && cut->parcels.size()==2);
+  std::array marks{Book::Mark{cut->parcels[0],110,90,10},
+                   Book::Mark{cut->parcels[1],INT64_MAX,100,INT64_MAX-100}};
+  // Overflow in the second account must not install the first account.
+  assert(!book.publish(k,1,marks));
+  const auto before=book.checkpoint(1);
+  assert(before && before->parcels==cut->parcels && before->publications.empty() &&
+         before->balances[0].remaining==1398 && before->balances[1].remaining==1398 &&
+         before->cut.remaining==2796 && before->cut.version==1);
+  marks[1]={cut->parcels[1],80,110,-20};
+  std::thread foreign([&]{assert(!book.publish(k,1,marks) && !book.cutoff(k));});
+  foreign.join();
+  assert(book.publish(k,1,marks) && book.snapshot()->remaining==2786);
+}
+
 int main() {
+  rejected_settlement();
+  settlement_cut();
   mixed_entry();
   using namespace gtrader::test;
   Book book;
