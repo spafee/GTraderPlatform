@@ -421,26 +421,29 @@ std::optional<Session::Exposure> Session::exposure(U account) const {
   return index ? exposure_at(*index) : std::nullopt;
 }
 
+std::optional<Session::Exposure> Session::daily_exposure(U index,U skip,U filled,U base) const {
+  // Bounded by the configured number of live segments. Never apply
+  // today's fee or margin retroactively to an older reservation or fill.
+  Exposure x{};
+  for (U n=skip;n<live_.size();++n) {
+    const auto& s=live_[n];
+    if (!s.daily) return {};
+    const auto& r=s.daily->accounts[index].risk;
+    if (r.held!=s.group->reserved_[index] || !add(x.held,r.held) || !add(x.filled,r.filled) ||
+        !add(x.commission,r.commission) || !add(x.used_margin,r.used_margin) ||
+        !add(x.frozen_margin,r.frozen_margin) || !add(x.frozen_fees,r.frozen_fees)) return {};
+  }
+  if (x.filled!=filled) return {};
+  x.available=base;
+  for (auto cost:{x.commission,x.used_margin,x.frozen_margin,x.frozen_fees})
+    x.available-=std::min(x.available,cost); // a settlement loss may exhaust new credit
+  return x;
+}
+
 std::optional<Session::Exposure> Session::exposure_at(U index) const {
   if (index>=capital_.size()) return {};
   const auto& a=capital_[index];
-  if (live_.back().daily) {
-    // Bounded by the configured number of live segments. Never apply
-    // today's fee or margin retroactively to an older reservation or fill.
-    Exposure x{};
-    for (const auto& s:live_) {
-      if (!s.daily) return {};
-      const auto& r=s.daily->accounts[index].risk;
-      if (r.held!=s.group->reserved_[index] || !add(x.held,r.held) || !add(x.filled,r.filled) ||
-          !add(x.commission,r.commission) || !add(x.used_margin,r.used_margin) ||
-          !add(x.frozen_margin,r.frozen_margin) || !add(x.frozen_fees,r.frozen_fees)) return {};
-    }
-    if (x.filled!=a.filled) return {};
-    x.available=a.base_available;
-    for (auto cost:{x.commission,x.used_margin,x.frozen_margin,x.frozen_fees})
-      x.available-=std::min(x.available,cost); // a settlement loss may exhaust new credit
-    return x;
-  }
+  if (live_.back().daily) return daily_exposure(index,0,a.filled,a.base_available);
   U held=0;
   for (const auto& s:live_) if (!add(held,s.group->reserved_[index])) return {};
   const auto cash=detail::counter_cash({a.base_available,a.terms.margin_per_lot,a.terms.fee_per_lot},
@@ -1760,6 +1763,7 @@ bool Session::publish_revision(Revision& r,Retirement* pending) {
   for (auto& c:r.credits_) {
     const auto at=active().accounts_.find({c.account});
     if (!at) return false;
+    if (!pending && live_.back().daily && !daily_exposure(*at,0,capital_[*at].filled,c.available)) return false;
     c.index=*at;
   }
   for (auto& change:r.changes_) {
@@ -1841,7 +1845,10 @@ bool Session::publish_checked_retirement(Retirement& ticket,bool checkpoint) {
   for (U i=0;i<capital_.size();++i) {
     const auto& a=capital_[i];
     const auto& change=ticket.adjustments_[i];
-    if (a.filled<change.deduct) return false;
+    // Recheck the surviving segments in the same owner turn, including
+    // orders accepted while the candidate was being prepared.
+    if (a.filled<change.deduct || (live_.back().daily &&
+        !daily_exposure(i,count,a.filled-change.deduct,change.available))) return false;
     if (checkpoint) {
       // Native retirement records the post-cut gross exposure. A loss
       // can exhaust credit after preparation while later orders are live.

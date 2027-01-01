@@ -15,6 +15,9 @@ import (
 )
 
 type Key struct {
+	// Old archived revisions predate same-turn exposure evidence. Pin the
+	// required format in new intents, including recovery lookups.
+	RequireCarry                              bool `json:",omitempty"`
 	Previous                                  int64
 	Prepared                                  bool
 	Chain, Expected                           string
@@ -27,6 +30,7 @@ type Request struct {
 	Rows   []RevisionDay `json:",omitempty"`
 }
 type Receipt struct {
+	Carry   string `json:",omitempty"`
 	Applied int64
 	Key
 	ActiveDay, Fills, Generation, Code, Evidence string
@@ -53,7 +57,7 @@ func (k Key) Valid() bool {
 	case "revise":
 		return k.Previous >= 0 && k.Previous < 1<<62 && k.Current.valid(k.Day, true) && k.Following == (Terms{}) && len(k.Chain) == 64 && k.Expected != "" && market.MatchString(k.Market) && nonce.MatchString(k.Nonce) && validDate(k.Day) && validDate(k.Next) && k.Next > k.Day && positive(k.Version)
 	case "cutoff", "roll", "settle", "publish":
-		if k.Previous != 0 || k.Prepared || k.Chain != "" || k.Expected != "" {
+		if k.RequireCarry != (k.Action == "publish" && k.Expected != "") || k.Previous != 0 || k.Prepared || k.Chain != "" || (k.Action != "publish" && k.Expected != "") {
 			return false
 		}
 	default:
@@ -65,7 +69,7 @@ func (r Receipt) Confirms(k Key) bool {
 	if r.Key != k || r.At.IsZero() || r.Code != "applied" || !validDate(r.ActiveDay) || (r.Fills != "0" && !positive(r.Fills)) || !positive(r.Generation) {
 		return false
 	}
-	if !k.Valid() || !positive(r.ActiveVersion) {
+	if !k.Valid() || !positive(r.ActiveVersion) || (k.RequireCarry && !r.validCarry()) || (!k.RequireCarry && r.Carry != "") {
 		return false
 	}
 	switch k.Action {

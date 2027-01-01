@@ -162,7 +162,19 @@ struct Segment {
 
 using Part=std::unique_ptr<Segment>;
 struct Timing { U samples{},sum_ns{},max_ns{},max_late_ns{},max_turn_ns{}; };
-struct State { U day{},fills{}; bool full{}; U version{},available{}; Timing timing{}; };
+// Captured by the trading owner at publication, formatted on the pipe thread.
+struct Carry {
+  I base,carried,position,tail_position;
+  U settled,revision;
+  S::Exposure tail;
+};
+struct State {
+  U day{},fills{};
+  bool full{};
+  U version{},available{};
+  Timing timing{};
+  std::optional<Carry> carry{};
+};
 
 // A single producer transfers one bounded control turn at a time. Only the
 // pipe side waits for acknowledgement. It also owns all heavy destruction.
@@ -336,11 +348,13 @@ public:
     return ok;
   }
 
-  bool publish(S::Retirement* ticket,U lots,S::Revision* revision=nullptr) {
+  bool publish(S::Retirement* ticket,U lots,State& applied,S::Revision* revision=nullptr) {
     bool done=false;
     turn([&] {
-      const I delta=revision?revision->candidate()->statement()->position-
-          (ticket?ticket->statement()->position:live_->settled().statement()->position):0;
+      const I prior=active_->terms ? (ticket?ticket->statement()->position:
+          live_->settled().statement()->position) : 0;
+      const I tail_position=I(net_)-prior;
+      const I delta=revision?revision->candidate()->statement()->position-prior:0;
       done=revision?live_->publish_revision(*revision,ticket):live_->publish_retirement(*ticket);
       if (!done) return;
       // The session already guarded every later trading day. Carry its
@@ -352,11 +366,14 @@ public:
       settled_+=lots;
       const auto& s=active_->config.partitions.front().scope;
       const auto risk=live_->exposure(s.account_id);
-      require(risk && !risk->held && risk->filled==fills_-settled_ &&
+      require(risk && risk->filled==fills_-settled_ &&
               live_->position(s.account_id,s.venue_id,s.instrument_id)==I(net_),"carry mismatch");
       if (active_->terms) {
         const auto& x=live_->settled().accounts().at(s.account_id);
         require(x.opened_lots+x.closed_lots==settled_,"settled fills mismatch");
+        applied={active_->permit.day,fills_,active_->full(),active_->terms->tariff.version,risk->available};
+        applied.carry=Carry{x.available,live_->settled().statement()->position,I(net_),tail_position,
+                            settled_,live_->settled().revision(),*risk};
       } else {
         require(risk->available==opening-(fee+margin)*fills_ &&
                 live_->settled().accounts().at(10).opened_lots==settled_,"carry mismatch");
@@ -545,6 +562,7 @@ struct Batch {
 struct Result {
   std::string code,evidence;
   U generation;
+  State applied{};
   Result(std::string c,U g,std::string e={}):code(std::move(c)),evidence(std::move(e)),generation(g) {}
 };
 
@@ -627,7 +645,7 @@ public:
     for (std::size_t i=0;i<suffix.size();++i)
       if (evidence(suffix[i])!=edits.expected[i]) return {"mismatch",last_cut_};
     Result done{"applied",suffix.back().through,evidence(suffix.back())};
-    if (!owner_.publish(pending,batch?batch->lots:0,&draft)) {
+    if (!owner_.publish(pending,batch?batch->lots:0,done.applied,&draft)) {
       if (draft.position_conflict()) return {"position_conflict",suffix.back().through};
       return {"stale",last_cut_};
     }
@@ -644,7 +662,7 @@ public:
     return std::pair{std::move(calculating_),worker_.get()};
   }
 
-  Result action(const std::string& op,Plan plan,bool multiplex) {
+  Result action(const std::string& op,Plan plan,bool multiplex,const std::string& expected) {
     if (bool(active_)!=bool(plan.current)) return {"wrong_mode",last_cut_};
     if (op=="status") return {state().full?"capacity":"ready",last_cut_};
     const U today=config_.partitions.front().scope.trading_day;
@@ -698,25 +716,40 @@ public:
       return {"started",batch.through};
     }
     if (!batch.ticket) return {"not_ready",batch.through};
-    if (!owner_.publish(batch.ticket.get(),batch.lots)) return {"stale",batch.through};
+    if (plan.current && expected!=batch.evidence) return {"mismatch",batch.through};
     Result done{"applied",batch.through,batch.evidence};
+    if (!owner_.publish(batch.ticket.get(),batch.lots,done.applied)) return {"stale",batch.through};
     finish_publish();
     return done;
   }
 };
 
 void emit(const std::string& op,const std::string& market,const std::string& day,
-          const std::string& token,const Plan& p,const Result& r,const State& state,U previous=0) {
+          const std::string& token,const Plan& p,const Result& r,const State& observed,U previous=0) {
+  const auto& state=r.applied.carry?r.applied:observed;
+  const auto write_carry=[&] {
+    if (!state.carry) return;
+    const auto& c=*state.carry;
+    const auto& x=c.tail;
+    std::cout<<"|base="<<c.base<<"|settled_lots="<<c.settled<<"|tail_lots="<<x.filled
+             <<"|tail_held="<<x.held<<"|tail_fee="<<x.commission<<"|tail_margin="<<x.used_margin
+             <<"|tail_frozen="<<x.frozen_margin<<"|tail_frozen_fee="<<x.frozen_fees
+             <<"|carried="<<c.carried<<"|live_position="<<c.position<<"|book_revision="<<c.revision
+             <<"|tail_position="<<c.tail_position;
+  };
   std::cout<<(r.code=="applied" || r.code=="ready"?"ok":"error")
            <<' '<<(op.empty()?"invalid":op)<<' '<<market
            <<' '<<(day.empty()?"0":day)<<' '<<(token.empty()?"0":token)
            <<' '<<state.day<<' '<<state.fills<<' '<<r.generation<<' '<<r.code;
   if (op=="revise" && r.code=="applied") {
     std::cout<<" revision="<<previous+1<<"|active_version="<<state.version
-             <<"|available="<<state.available<<'|'<<r.evidence;
+             <<"|available="<<state.available;
+    write_carry();
+    std::cout<<'|'<<r.evidence;
   } else if (p.current && p.following && state.version) {
     std::cout<<" version="<<p.current->tariff.version<<"|next_version="<<p.following->tariff.version
              <<"|active_version="<<state.version<<"|available="<<state.available;
+    write_carry();
     if (!r.evidence.empty()) std::cout<<'|'<<r.evidence;
   } else if (!r.evidence.empty()) std::cout<<' '<<r.evidence;
   std::cout<<std::endl;
@@ -725,7 +758,7 @@ void emit(const std::string& op,const std::string& market,const std::string& day
 void serve(std::unique_ptr<Controller>& control,const Path& root,U start,
            const std::string& market,const std::string& line,bool legacy,bool multiplex=false) {
   std::istringstream command(line);
-  std::string op,name,day,next,token,current,following,extra;
+  std::string op,name,day,next,token,current,following,extra,expected;
   Plan p;
   U previous{};
   Result r{"invalid",control?control->last_cut():0};
@@ -743,7 +776,7 @@ void serve(std::unique_ptr<Controller>& control,const Path& root,U start,
     }
     const bool typed=bool(command>>current);
     bool valid=!typed && legacy;
-    if (!legacy && typed && (command>>following) && !(command>>extra)) {
+    if (!legacy && typed && (command>>following) && (op!="publish" || (command>>expected)) && !(command>>extra)) {
       p.current=Snapshot::parse(current,p.day,true);
       p.following=Snapshot::parse(following,p.next,false);
       valid=p.current && p.following && p.current->same_instrument(*p.following) &&
@@ -755,7 +788,7 @@ void serve(std::unique_ptr<Controller>& control,const Path& root,U start,
     else if (valid) {
       if (!control && (!typed || (op=="cutoff" && p.day==start)))
         control=std::make_unique<Controller>(root,start,market,p.current);
-      if (control) r=control->action(op,p,multiplex);
+      if (control) r=control->action(op,p,multiplex,expected);
       else r.code="wrong_plan";
     }
   }
