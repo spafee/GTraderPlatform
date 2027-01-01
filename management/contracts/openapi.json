@@ -5316,8 +5316,12 @@
               "type": "string"
             }
           },
-          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。settlements 仅列模拟核心已确认截止的市场，包含 market、day、calendarVersion、ownerCut 与 revision 字符串，revision 为该核心已确认上场次数，0 表示仅确认截止。","schema":{"type":"string","enum":["family"]}},
+          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。performance 在具有 report.read 时按原交易账户、交易员、市场、品种、合约、柜台及版本返回已成交委托汇总。空数组表示无成交，null 表示不可用。settlements 仅列模拟核心已确认截止的市场，包含 market、day、calendarVersion、ownerCut 与 revision 字符串，revision 为该核心已确认上场次数，0 表示仅确认截止。","schema":{"type":"string","enum":["family"]}},
           {"in":"query","name":"currency","description":"主子视图币种，明细须与分组一致，未定价拒单传空值","schema":{"type":"string"}},
+          {"in":"query","name":"market","description":"成交业绩下钻传原快照中的市场，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
+          {"in":"query","name":"product","description":"成交业绩下钻传原快照中的品种，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
+          {"in":"query","name":"counter","description":"成交业绩下钻传原快照中的柜台账户，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
+          {"in":"query","name":"counterVersion","description":"成交业绩下钻传原快照中的柜台版本，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
           {"in":"query","name":"pin","description":"从主子视图进入委托明细时须传原快照标识、交易员、合约和币种。快照变化返回 409。","schema":{"type":"string"}},
           {"in":"query","name":"trader","schema":{"type":"string"}},
           {"in":"query","name":"contract","schema":{"type":"string"}},
