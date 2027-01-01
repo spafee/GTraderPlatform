@@ -80,3 +80,40 @@ func (a accounts) ruleTrace(c *gin.Context) {
 	}
 	c.Data(200, "application/json; charset=utf-8", data)
 }
+
+// Price history and the current publication share a single statement snapshot.
+// A replacement request is a forward link, never a review or a new publication.
+func (a accounts) priceTrace(c *gin.Context) {
+	if !actor(c).Can("reference.write") && !actor(c).Can("review") {
+		fail(c, 403, "缺少价格维护或复核权限")
+		return
+	}
+	key, target := c.Query("requestId"), c.Query("target")
+	if !traceID.MatchString(key) || target != "" && !validText(target, 200) {
+		fail(c, 400, "请求编号或查询对象无效")
+		return
+	}
+	size, offset, ok := pageParams(c)
+	if !ok {
+		return
+	}
+	var data []byte
+	err := a.db.QueryRow(c.Request.Context(), `WITH matched AS (
+ SELECT r.* FROM manager_price_reviews r
+ WHERE (r.apply_request=$1 OR r.review_request=$1)
+ AND ($2='' OR r.contract||' / '||to_char(r.day,'YYYY-MM-DD')=$2)
+ ), page AS (SELECT * FROM matched ORDER BY id DESC LIMIT $3 OFFSET $4)
+ SELECT jsonb_build_object('total',(SELECT count(*) FROM matched),'items',coalesce(jsonb_agg(
+ jsonb_build_object('id',r.id::text,'contract',r.contract,'day',to_char(r.day,'YYYY-MM-DD'),
+ 'draft',r.draft,'base',r.base,'settlement',r.settlement::text,'prevclose',r.prevclose::text,'prevsettle',r.prevsettle::text,
+ 'state',r.state,'applicant',r.applicant,'reason',r.reason,'submittedAt',r.submitted_at,
+ 'reviewer',r.reviewer,'note',r.note,'reviewedAt',r.reviewed_at,
+ 'applyRequest',coalesce(r.apply_request,''),'reviewRequest',coalesce(r.review_request,''),'replacedBy',coalesce(r.replaced_by,''),
+ 'publishedVersion',r.published_version,'currentVersion',p.version,'current',p.settlement::text)
+ ORDER BY r.id DESC),'[]'::jsonb)) FROM page r LEFT JOIN manager_ops_price p USING(contract,day)`, key, target, size, offset).Scan(&data)
+	if err != nil {
+		internal(c, err)
+		return
+	}
+	c.Data(200, "application/json; charset=utf-8", data)
+}
