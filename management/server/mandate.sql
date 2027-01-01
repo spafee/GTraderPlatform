@@ -79,3 +79,13 @@ ALTER TABLE manager_trader_login_policy
  ADD COLUMN IF NOT EXISTS preferred_account text NOT NULL DEFAULT '',
  ADD COLUMN IF NOT EXISTS valid_from timestamptz,
  ADD COLUMN IF NOT EXISTS valid_until timestamptz;
+
+-- Pin a private, in-memory simulation to the first validated login of
+-- the business day. Loss of that process must not re-grant opening cash.
+CREATE TABLE IF NOT EXISTS manager_trader_desks (
+ day date PRIMARY KEY,
+ epoch text UNIQUE NOT NULL CHECK(length(epoch)>0),
+ started_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+-- Old sessions have no book identity. Preserve their nonce tombstones.
+ALTER TABLE manager_trader_sessions ADD COLUMN IF NOT EXISTS epoch text REFERENCES manager_trader_desks(epoch);

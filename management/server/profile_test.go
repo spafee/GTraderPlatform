@@ -43,7 +43,7 @@ func TestDemoProfile(t *testing.T) {
 
 func TestProfileGuards(t *testing.T) {
 	t.Setenv("MANAGER_DATA_PROFILE", "")
-	for _, mode := range []string{"api", "worker", "settlement", ""} {
+	for _, mode := range []string{"api", "trader", "worker", "settlement", ""} {
 		t.Setenv("MANAGER_MODE", mode)
 		if err := run(); err == nil || !strings.Contains(err.Error(), "migration only") {
 			t.Fatal(mode, err)

@@ -13,6 +13,7 @@ import (
 	"gtrader/manager/internal/traderlogin"
 )
 
+var errDeskConflict = errors.New("another simulation owns this day")
 var errTraderLogin = errors.New("trader login refused")
 
 func (a *traderDesk) traderLogin(c *gin.Context) {
@@ -54,22 +55,37 @@ func (a *traderDesk) traderLogin(c *gin.Context) {
 		if len(ids) == 0 {
 			return errTraderLogin
 		}
+		// This cold binding is part of login, never the C++ admission path.
+		if _, err = tx.Exec(ctx, "INSERT INTO manager_trader_desks(day,epoch) VALUES($1::date,$2) ON CONFLICT(day) DO NOTHING", tradeDay, a.epoch); err != nil {
+			return err
+		}
+		var owner string
+		if err = tx.QueryRow(ctx, "SELECT epoch FROM manager_trader_desks WHERE day=$1::date", tradeDay).Scan(&owner); err != nil {
+			return err
+		}
+		if owner != a.epoch {
+			return errDeskConflict
+		}
 		// Keep nonce tombstones for longer than the signature lifetime even if
 		// a device is revoked. A new approval never restores an older session.
 		if _, err = tx.Exec(ctx, "DELETE FROM manager_trader_sessions WHERE expires_at < now()-interval '5 minutes'"); err != nil {
 			return err
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO manager_trader_sessions(digest,policy,nonce,accounts,expires_at)
- SELECT $1,$2,$3,$4,least(clock_timestamp()+interval '8 hours',valid_until)
+		err = tx.QueryRow(ctx, `INSERT INTO manager_trader_sessions(digest,policy,nonce,accounts,epoch,expires_at)
+ SELECT $1,$2,$3,$4,$6,least(clock_timestamp()+interval '8 hours',valid_until)
  FROM manager_trader_login_policy WHERE id=$2 AND abs(extract(epoch FROM clock_timestamp())-$5::bigint)<=60
  AND (valid_from IS NULL OR valid_from<=clock_timestamp())
  AND (valid_until IS NULL OR valid_until>clock_timestamp())
- ON CONFLICT DO NOTHING RETURNING expires_at`, sessionDigest(token), p.Version, q.Nonce, revisions, q.Issued).Scan(&expires)
+ ON CONFLICT DO NOTHING RETURNING expires_at`, sessionDigest(token), p.Version, q.Nonce, revisions, q.Issued, a.epoch).Scan(&expires)
 		if err != nil {
 			return err
 		}
 		return audit(ctx, tx, "交易员/"+q.Trader, "交易员登录", q.Trader, "离线客户端", nil, gin.H{"version": p.Version, "restricted": p.Restricted, "accounts": len(ids)})
 	})
+	if errors.Is(err, errDeskConflict) {
+		fail(c, 409, "该交易日已绑定其他模拟账簿，请核对原实例，禁止重复上场")
+		return
+	}
 	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errTraderLogin) {
 		fail(c, 401, denied)
 		return
@@ -83,7 +99,7 @@ func (a *traderDesk) traderLogin(c *gin.Context) {
 
 // Revalidate membership and the approved device policy in the same read
 // snapshot used by the isolated order compiler. No SQL enters the C++ owner.
-func traderScope(ctx context.Context, tx pgx.Tx, auth string) (principal, error) {
+func (a *traderDesk) traderScope(ctx context.Context, tx pgx.Tx, auth string) (principal, error) {
 	token, ok := strings.CutPrefix(auth, "Bearer ")
 	if !ok || len(token) < 22 || len(token) > 128 {
 		return principal{}, errTraderLogin
@@ -91,9 +107,10 @@ func traderScope(ctx context.Context, tx pgx.Tx, auth string) (principal, error)
 	var p principal
 	err := tx.QueryRow(ctx, `SELECT d.trader, ARRAY(SELECT t.account_id FROM manager_account_traders t JOIN manager_accounts a ON a.id=t.account_id WHERE t.trader=d.trader AND s.accounts->>t.account_id=a.version::text AND a.purpose='交易账户' AND a.status='正常' AND a.parent_id IS NOT NULL)
  FROM manager_trader_sessions s JOIN manager_trader_login_policy d ON d.id=s.policy
- WHERE s.digest=$1 AND s.expires_at>clock_timestamp() AND d.state='approved'
+ JOIN manager_trader_desks k ON k.epoch=s.epoch AND k.day=$3::date
+ WHERE s.digest=$1 AND s.epoch=$2 AND s.expires_at>clock_timestamp() AND d.state='approved'
  AND (d.valid_from IS NULL OR d.valid_from<=clock_timestamp()) AND (d.valid_until IS NULL OR d.valid_until>clock_timestamp())
- AND NOT EXISTS(SELECT FROM manager_trader_login_policy n WHERE n.trader=d.trader AND n.state='approved' AND n.id>d.id)`, sessionDigest(token)).Scan(&p.Username, &p.Accounts)
+ AND NOT EXISTS(SELECT FROM manager_trader_login_policy n WHERE n.trader=d.trader AND n.state='approved' AND n.id>d.id)`, sessionDigest(token), a.epoch, tradeDay).Scan(&p.Username, &p.Accounts)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && len(p.Accounts) == 0 {
 		return principal{}, errTraderLogin
 	}

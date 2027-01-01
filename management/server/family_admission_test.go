@@ -7,7 +7,8 @@ import (
 	"testing"
 )
 
-func TestFamilyAdmission(t *testing.T) {
+func familyFixture(t *testing.T) (fundFixture, familyOrder) {
+	t.Helper()
 	if os.Getenv("MANAGER_MARKET_SOURCE") == "" {
 		t.Skip("requires isolated manager_market_source")
 	}
@@ -40,6 +41,12 @@ func TestFamilyAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.Account, q.Trader, q.Price, q.Lots = "931002", "T01", "4000", 5
+	return f, q
+}
+func TestFamilyAdmission(t *testing.T) {
+	f, q := familyFixture(t)
+	a, b := &f.admin, &f.reviewer
+	var err error
 	check := func(orders ...familyOrder) []familyDecision {
 		t.Helper()
 		w := a.call("POST", "mandates/family", bulkBody(t, map[string]any{"orders": orders}), 200)
