@@ -23,6 +23,10 @@ type Member = {
   margin?: string
   held?: string
   fee?: string
+  confirmedNet?: string
+  lossLimit?: string
+  lossCase?: string
+  lossWarning?: string
   pending?: number
   warning?: string
   positionWarning?: string
@@ -98,6 +102,8 @@ function reload() {
                 <th>交易账户</th>
                 <th>账簿基准</th>
                 <th>剩余</th>
+                <th>已确认净损益</th>
+                <th>每户亏损限额</th>
                 <th>挂单冻结</th>
                 <th>持仓保证金</th>
                 <th>成交手续费</th>
@@ -114,19 +120,30 @@ function reload() {
                 </td>
                 <td>{{ m.base }}</td>
                 <td>{{ m.remaining ?? '—' }}</td>
+                <td :class="{ negative: m.confirmedNet?.startsWith('-') }">
+                  {{ m.confirmedNet ?? '—' }}
+                </td>
+                <td :class="{ negative: m.lossWarning }">
+                  {{ m.lossLimit ?? '—' }} <small v-if="m.lossCase">#{{ m.lossCase }}</small>
+                </td>
                 <td>{{ m.held ?? '—' }}</td>
                 <td>{{ m.margin ?? '—' }}</td>
                 <td>{{ m.fee ?? '—' }}</td>
                 <td :class="{ warn: m.pending }">{{ m.pending ?? '—' }}</td>
                 <td class="warn">
                   {{
-                    [m.warning, m.positionWarning, m.quantityWarning].filter(Boolean).join(' · ') || '—'
+                    [m.lossWarning, m.warning, m.positionWarning, m.quantityWarning]
+                      .filter(Boolean)
+                      .join(' · ') || '—'
                   }}
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
+        <p class="footnote">
+          已确认净损益为平仓盈亏与结算盯市盈亏之和扣除成交手续费，不含实时浮盈亏。限额按查询时有效的最小值显示，达到限额即限制后续开仓。
+        </p>
         <p v-if="!account" class="muted">选择账户编号，按交易员、合约查看委托。</p>
         <p v-else-if="!traders.length">{{ account }} 暂无该币种的委托或未定币种的拒单</p>
         <template v-else>

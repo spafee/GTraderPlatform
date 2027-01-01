@@ -140,6 +140,9 @@ func (d *traderDesk) familyMonitor(c *gin.Context, s *deskPicture, master string
 				if err != nil {
 					return err
 				}
+				if err := p.showLoss(ctx, tx, out.Members); err != nil {
+					return err
+				}
 				bases, err := readBookBases(ctx, tx, master, currency, digits)
 				var conflict bookConflict
 				if errors.As(err, &conflict) {

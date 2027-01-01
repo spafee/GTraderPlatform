@@ -9,7 +9,7 @@ import (
 )
 
 func TestRiskDeskApproval(t *testing.T) {
-	f, order := familyFixture(t)
+	f, order := familyFixtureWithPolicy(t, strings.Replace(mandateFixturePolicy, `"deposit"`, `"deposit","sell","closeToday"`, 1))
 	if err := receivePermissions(t.Context(), f.db); err != nil {
 		t.Fatal(err)
 	}
@@ -19,7 +19,7 @@ func TestRiskDeskApproval(t *testing.T) {
 	dsn := fixtureDSN(t, f.db)
 	trade, stopTrader := splitProcess(t, dsn, "trader")
 	defer stopTrader()
-	client := clientFixture{t: t, r: trade}
+	client := clientFixture{t: t, r: trade, cookie: a.cookie}
 	client.call("POST", "login", "{}", 404)
 	client.call("GET", "me", "", 404)
 	sign := approveSplitTrader(t, a, b, order.Account)
@@ -77,6 +77,39 @@ func TestRiskDeskApproval(t *testing.T) {
 	send("stillblocked", order, "模拟风险限制 #"+group)
 	release := propose(family, "deskResume", group, 200)
 	riskDecision(t, b, family, release, "approved", 200)
+	snap, _ := riskRead(t, a, account, 200)
+	for _, bad := range []string{"0", "-1", "0.001", "1e4", "99999999999999999999"} {
+		riskSubmit(t, a, snap, riskAction{Kind: "deskLoss", Threshold: bad}, 400)
+	}
+	loss := riskSubmit(t, a, snap, riskAction{Kind: "deskLoss", Threshold: "480.00"}, 200)
+	riskDecision(t, b, account, loss, "approved", 200)
+	send("limit", order, "触及亏损限额 480.00")
+	view := client.call("GET", "mandates/trading-book?view=family&day="+tradeDay+"&account=931001&currency=CNY", "", 200)
+	var monitor monitorFamily
+	if json.Unmarshal(view.Body.Bytes(), &monitor) != nil {
+		t.Fatal(view.Body)
+	}
+	found := false
+	for _, m := range monitor.Members {
+		if m["account"] == order.Account {
+			found = m["confirmedNet"] == "-480.00" && m["lossLimit"] == "480.00" && m["lossCase"] == loss && m["lossWarning"] != nil
+		} else if m["lossCase"] != nil {
+			t.Fatal("limit leaked", m)
+		}
+	}
+	if !found {
+		t.Fatal(monitor.Members)
+	}
+	closing := order
+	closing.Direction, closing.Offset, closing.Lots = "sell", "closeToday", 1
+	send("close-loss", closing, `"working":1`)
+	for _, op := range []string{"cancel", "confirm"} {
+		zero := 0
+		client.call("POST", "trader/orders", fundJSON(a, orderControl{Action: op, Request: "close-loss", Row: 1, Filled: &zero}), 200)
+	}
+	lift := propose(account, "deskResume", loss, 200)
+	riskDecision(t, b, account, lift, "approved", 200)
+	send("limit", order, "触及亏损限额 480.00")
 	send("next", order, `"remaining":"158320.00"`)
 	for deadline := time.Now().Add(6 * time.Second); ; {
 		_, one := riskRead(t, a, account, 200)
@@ -95,12 +128,59 @@ func TestRiskDeskApproval(t *testing.T) {
 				}
 			}
 		}
-		if got[pause] == "blocked/blocked/"+restore && got[group] == "blocked/stillblocked/"+release && got[restore] == "restored/stillblocked/" && got[release] == "restored/next/" {
+		if got[loss] == "blocked/limit/"+lift && got[lift] == "restored/next/" && got[pause] == "blocked/blocked/"+restore && got[group] == "blocked/stillblocked/"+release && got[restore] == "restored/stillblocked/" && got[release] == "restored/limit/" {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatal(got)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func TestRiskConfirmedNet(t *testing.T) {
+	d := newTraderDesk(accounts{})
+	if d.lossReason("A", "M", "CNY", 2, "1") != "" {
+		t.Fatal("fresh desk")
+	}
+	d.books[[2]string{"M", "CNY"}] = &traderBook{}
+	if d.lossReason("A", "M", "CNY", 2, "1") == "" {
+		t.Fatal("missing published snapshot")
+	}
+	p := fundPicture{currency: "CNY", master: "M", digits: 2, bases: bookBases{"A": {}}, usage: map[string]bookUsage{"A": {held: 500000, margin: 300000, realized: 150, marked: -200, fee: 50}}}
+	d.published.Store(&deskPicture{funds: []fundPicture{p}})
+	if d.lossReason("A", "M", "CNY", 2, "1.01") != "" || d.lossReason("A", "M", "CNY", 2, "1") == "" || d.lossReason("B", "M", "CNY", 2, "1") == "" {
+		t.Fatal("wrong loss or precision")
+	}
+	if _, ok := (fundPicture{usage: map[string]bookUsage{"A": {realized: -1 << 63, fee: 1}}}).confirmedNet("A"); ok {
+		t.Fatal("overflow")
+	}
+}
+
+// A v16 pause and a historical management-only loss limit must retain
+// their distinct meanings when installing the new command type twice.
+func TestRiskLossUpgrade(t *testing.T) {
+	db := testDB(t)
+	ctx := t.Context()
+	_, err := db.Exec(ctx, `ALTER TABLE manager_desk_risk_targets DROP CONSTRAINT manager_desk_risk_targets_action_check;
+ ALTER TABLE manager_desk_risk_targets DROP COLUMN loss_threshold;
+ ALTER TABLE manager_desk_risk_targets ADD CONSTRAINT manager_desk_risk_targets_action_check CHECK(action IN ('deskPause','deskCloseOnly','deskNoBuy','deskNoSell','deskResume'));
+ UPDATE manager_installation SET version=16;
+ INSERT INTO manager_risk_cases(source,day,scope,target,currency,kind,metric,threshold,version,contract,side,lots,observation,revision,proposer,reason,state,reviewer,reviewed_at)
+ VALUES ('simulation','2026-12-25','account','8001001','CNY','limit','loss','480',1,'','',0,'{}','original','p','test','approved','r',now()),
+ ('simulation','2026-12-25','account','8001001','CNY','deskPause','','',0,'','',0,'{}','original','p','test','approved','r',now());
+ INSERT INTO manager_desk_risk_targets(command,account_id,day,currency,action)
+ SELECT id,target,day,currency,kind FROM manager_risk_cases WHERE kind='deskPause';`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = initialize(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		var valid bool
+		if err = db.QueryRow(ctx, `SELECT count(*)=1 AND bool_and(action='deskPause' AND loss_threshold IS NULL) FROM manager_desk_risk_targets`).Scan(&valid); err != nil || !valid {
+			t.Fatal(err, valid)
+		}
 	}
 }

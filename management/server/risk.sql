@@ -73,3 +73,11 @@ CREATE OR REPLACE TRIGGER manager_desk_risk_targets_immutable BEFORE UPDATE OR D
 FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_ledger();
 CREATE OR REPLACE TRIGGER manager_desk_risk_checks_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON manager_desk_risk_checks
 FOR EACH STATEMENT EXECUTE FUNCTION manager_preserve_ledger();
+
+-- Never reinterpret an existing observation-only limit as an admission rule.
+ALTER TABLE manager_desk_risk_targets ADD COLUMN IF NOT EXISTS loss_threshold text;
+ALTER TABLE manager_desk_risk_targets DROP CONSTRAINT IF EXISTS manager_desk_risk_targets_action_check;
+ALTER TABLE manager_desk_risk_targets ADD CONSTRAINT manager_desk_risk_targets_action_check CHECK (
+ (action IN ('deskPause','deskCloseOnly','deskNoBuy','deskNoSell','deskResume') AND loss_threshold IS NULL)
+ OR (action='deskLoss' AND loss_threshold IS NOT NULL AND loss_threshold::numeric > 0)
+);

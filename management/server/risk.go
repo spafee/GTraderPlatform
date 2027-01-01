@@ -186,7 +186,7 @@ func (s riskService) watch(c *gin.Context) {
 }
 
 var riskThreshold = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,19})(\.[0-9]{1,8})?$`)
-var riskKinds = []string{"limit", "warning", "noOpen", "noBuy", "noSell", "closeOnly", "freeze", "manual", "liquidate", "deskPause", "deskCloseOnly", "deskNoBuy", "deskNoSell", "deskResume"}
+var riskKinds = []string{"limit", "warning", "noOpen", "noBuy", "noSell", "closeOnly", "freeze", "manual", "liquidate", "deskPause", "deskCloseOnly", "deskNoBuy", "deskNoSell", "deskLoss", "deskResume"}
 
 func (a riskAction) validate(p principal, snap *riskSnapshot) error {
 	if a.Kind == "deskResume" && !validRestore(a.Restore) || a.Kind != "deskResume" && a.Restore != "" {
@@ -212,6 +212,10 @@ func (a riskAction) validate(p principal, snap *riskSnapshot) error {
 		}
 		if (m.Unit == "手" || strings.HasPrefix(m.Unit, "笔")) && !n.IsInt() {
 			return riskInvalid("手数与笔数上限必须是整数")
+		}
+	} else if a.Kind == "deskLoss" {
+		if a.Metric != "" || a.Version != 0 || !riskThreshold.MatchString(a.Threshold) || riskDecimal(a.Threshold).Sign() <= 0 {
+			return riskInvalid("每户亏损限额须为正数")
 		}
 	} else if a.Metric != "" || a.Version != 0 || a.Threshold != "" {
 		return riskInvalid("处置建议不应同时变更限额")

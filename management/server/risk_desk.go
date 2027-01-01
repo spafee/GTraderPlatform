@@ -35,6 +35,15 @@ func (a riskAction) deskTargets(ctx context.Context, tx pgx.Tx, p principal, s r
 	if !strings.HasPrefix(a.Kind, "desk") {
 		return nil
 	}
+	if a.Kind == "deskLoss" {
+		digits, _, e := currencyRule(ctx, tx, s.Currency)
+		if e != nil {
+			return e
+		}
+		if amount, e := minorValue(a.Threshold, digits); e != nil || amount <= 0 {
+			return riskInvalid("亏损限额超出该币种的金额精度或范围")
+		}
+	}
 	ids := make([]string, 0, len(s.Members))
 	for _, m := range s.Members {
 		ids = append(ids, m.ID)
@@ -59,8 +68,8 @@ func (a riskAction) deskTargets(ctx context.Context, tx pgx.Tx, p principal, s r
 	if id == "" {
 		return nil
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO manager_desk_risk_targets(command,account_id,day,currency,action,restores)
- SELECT $1::text::bigint,member,$2::text::date,$3,$4,nullif($5::text,'')::bigint FROM unnest($6::text[]) member`, id, s.Day, s.Currency, a.Kind, a.Restore, ids)
+	tag, err := tx.Exec(ctx, `INSERT INTO manager_desk_risk_targets(command,account_id,day,currency,action,restores,loss_threshold)
+ SELECT $1::text::bigint,member,$2::text::date,$3,$4,nullif($5::text,'')::bigint,nullif($7::text,'') FROM unnest($6::text[]) member`, id, s.Day, s.Currency, a.Kind, a.Restore, ids, a.Threshold)
 	if err != nil {
 		return err
 	}
@@ -77,8 +86,8 @@ type deskRiskCheck struct {
 
 // The same read snapshot supplies authorizations, risk controls and funds.
 // A retry of an existing request is handled before compilation.
-func (q familyOrder) deskControls(ctx context.Context, tx pgx.Tx, currency string, r *familyDecision) (string, error) {
-	rows, err := tx.Query(ctx, `SELECT t.command::text,t.action,c.command IS NULL
+func (q familyOrder) deskControls(ctx context.Context, tx pgx.Tx, currency string, digits int, desk *traderDesk, r *familyDecision) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT t.command::text,t.action,c.command IS NULL,coalesce(t.loss_threshold,'')
  FROM manager_desk_risk_targets t LEFT JOIN manager_desk_risk_checks c USING(command,account_id)
  WHERE t.day=$1::text::date AND t.currency=$2 AND t.account_id=$3
  AND NOT EXISTS(SELECT FROM manager_desk_risk_targets u WHERE u.restores=t.command AND u.account_id=t.account_id)
@@ -91,9 +100,9 @@ func (q familyOrder) deskControls(ctx context.Context, tx pgx.Tx, currency strin
 	reason := ""
 	count := 0
 	for rows.Next() {
-		var id, action string
+		var id, action, threshold string
 		var pending bool
-		if err := rows.Scan(&id, &action, &pending); err != nil {
+		if err := rows.Scan(&id, &action, &pending, &threshold); err != nil {
 			return "", err
 		}
 		count++
@@ -105,6 +114,15 @@ func (q familyOrder) deskControls(ctx context.Context, tx pgx.Tx, currency strin
 		}
 		result := "checked"
 		switch action {
+		case "deskLoss":
+			if !q.closing() {
+				if msg := desk.lossReason(q.Account, r.Master, currency, digits, threshold); msg != "" {
+					result = "blocked"
+					if reason == "" {
+						reason = "模拟风险限制 #" + id + " " + msg
+					}
+				}
+			}
 		case "deskResume":
 			result = "restored"
 		case "deskPause", "deskCloseOnly", "deskNoBuy", "deskNoSell":

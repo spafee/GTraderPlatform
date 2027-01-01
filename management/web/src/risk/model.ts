@@ -16,6 +16,7 @@ export const actions = {
   deskCloseOnly: '模拟交易 · 只平不开',
   deskNoBuy: '模拟交易 · 禁止买入',
   deskNoSell: '模拟交易 · 禁止卖出',
+  deskLoss: '模拟交易 · 每户亏损限额',
   deskResume: '模拟交易 · 解除指定限制',
 }
 export interface Metric {
@@ -127,6 +128,7 @@ export function observed(m: Metric | undefined) {
   )
 }
 export function summarize(s: Snapshot, r: RiskAction) {
+  if (r.kind === 'deskLoss') return actions.deskLoss + ' ' + r.threshold + ' ' + s.currency
   if (r.kind === 'deskResume') return actions.deskResume + ' #' + r.restore
   if (r.kind === 'liquidate') return [r.contract, r.side, r.lots + ' 手'].join(' · ')
   if (r.kind !== 'limit') return actions[r.kind]
