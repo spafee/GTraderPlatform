@@ -85,6 +85,9 @@ function toggleCounter(enabled: boolean) {
       >
     </div>
   </div>
+  <p v-if="policy.rights.includes('condition')" class="muted">
+    模拟条件限价单还须授予限价单和策略交易权限。仅支持日内开仓，首次触发后即使拒绝或撤单也不再触发。
+  </p>
 </template>
 <style scoped>
 .scope-fields {

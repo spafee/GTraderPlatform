@@ -97,6 +97,35 @@ static void mixed_entry() {
   assert(signal(1,terms)==Step::Isolated && !b.snapshot());
   assert(!b.admit(1,800,{&direct,1},{&row,1}));
 
+  // One-shot attempts remain consumed after a refusal or cancellation.
+  first.conditional=true;
+  for (const bool funded:{false,true}) {
+    Book once;
+    assert(once.bind(1,500,day,{&first,1}));
+    if (!funded) assert(once.admit(1,500,{&direct,1},{&row,1}) && row.token==1);
+    q.sequence=1;
+    q.ask_ticks=101;
+    assert(once.quote(1,1,q,102,103,terms,row)==Step::Refused);
+    assert(once.quote(1,1,q,102,103,terms,row,true)==Step::Observed && !row.status);
+    q.sequence=2;
+    q.ask_ticks=99;
+    test::count_owner_allocations=true;
+    auto fired=once.quote(1,1,q,102,104,terms,row,true);
+    test::count_owner_allocations=false;
+    assert(!test::owner_allocations && !test::owner_deallocations);
+    assert(funded ? fired==Step::Reserved && row.token==1 : fired==Step::Observed && row.status==2);
+    assert(once.quote(1,1,q,102,105,terms,row,true)==Step::Replay);
+    const auto& x=funded ? terms : direct;
+    assert(once.report(1,{1,x.account,11,x.instrument,1,0,0,0},r));
+    assert(once.report(1,{1,x.account,11,x.instrument,2,0,0,0},r) && r.result.family==500);
+    const auto version=once.snapshot()->version;
+    q.sequence=3;
+    assert(once.quote(1,1,q,102,106,terms,row,true)==Step::Refused && !row.token);
+    auto image=once.checkpoint(1);
+    assert(image && image->cut.version==version && image->strategies[0].conditional &&
+           image->observations.size()==2 && image->cut.remaining==500 && !image->cut.working);
+  }
+
   // Reverse the funding pressure: a direct hold blocks a new signal.
   Book reverse;
   assert(reverse.bind(1,500,day,strategies));

@@ -64,7 +64,7 @@ class OfflineSeries final {
       std::cout<<'\n';
   }
 
-  static bool observe(Book& book,U key) {
+  static bool observe(Book& book,U key,bool conditional) {
     using namespace gtrader;
     U fresh{},id{},evaluated{},digits{},scale{};
     I opening{},tick{};
@@ -85,11 +85,11 @@ class OfflineSeries final {
          x.ticks,x.lots,id*Book::capacity,Book::capacity,1000000000},
         {{1,1,currency,static_cast<std::uint8_t>(digits)},{1,1,"UTC"},{1,x.account,x.trader,1},
          {x.venue,x.instrument,1,1,1,{tick,static_cast<std::uint8_t>(scale)},{1,0},{static_cast<I>(x.multiplier),0}}},
-        x.available,x.fund_version};
+        x.available,x.fund_version,conditional};
       if (!book.bind(key,opening,q.trading_day,{&binding,1})) return false;
     }
     Book::Result r;
-    const auto step=book.quote(key,id,q,evaluated,evaluated,x,r);
+    const auto step=book.quote(key,id,q,evaluated,evaluated,x,r,conditional);
     using Step=execution_projection::BusinessStepV1;
     if (step!=Step::Reserved && step!=Step::Observed) return false;
     if (r.status || r.token) print_result(x,r,true,true,true);
@@ -105,7 +105,7 @@ class OfflineSeries final {
       if (it==cut.strategies.end()) { std::cout.setstate(std::ios::failbit); return; }
       const auto& b=*it;
       const auto& tick=b.reference.instrument.price_tick;
-      std::cout<<"signal "<<o.version<<' '<<o.strategy<<' '<<b.reference.currency.code<<' '
+      std::cout<<(b.conditional ? "condition " : "signal ")<<o.version<<' '<<o.strategy<<' '<<b.reference.currency.code<<' '
                <<U(b.reference.currency.minor_units)<<' '<<tick.coefficient<<' '<<U(tick.scale)<<' '
                <<q.trading_day.yyyymmdd<<' '<<q.sequence<<' '<<q.exchange_time_ns<<' '<<q.receive_time_ns<<' '
                <<o.evaluated<<' '<<q.bid_ticks<<' '<<q.ask_ticks<<' '<<q.bid_lots<<' '<<q.ask_lots<<' '
@@ -133,7 +133,7 @@ class OfflineSeries final {
   }
 
 public:
-  static int run(bool series,bool stream=false,bool extended=false,bool limits=false,bool versioned=false,bool checkpoints=false,bool signals=false) {
+  static int run(bool series,bool stream=false,bool extended=false,bool limits=false,bool versioned=false,bool checkpoints=false,bool signals=false,bool conditions=false) {
     Book book(stream,extended);
     do {
       U key{};
@@ -152,8 +152,8 @@ public:
                    <<' '<<o.route<<' '<<o.version<<' '<<o.filled<<' '<<o.working<<' '<<o.pending
                    <<' '<<o.margin<<' '<<o.fee<<'\n';
         if (signals) observations(*final);
-      } else if (stream && signals && total==-4) {
-        if (!observe(book,key)) return 3;
+      } else if (stream && signals && (total==-4 || (conditions && total==-5))) {
+        if (!observe(book,key,total==-5)) return 3;
       } else if (stream && total==-1) {
         if (!report(book,key,extended)) return 3;
       } else if (stream && total==-2) {

@@ -88,6 +88,7 @@ type Evidence = {
 }
 const outcomes = { quiet: '未触发', denied: '触发后拒绝', admitted: '触发后准入' }
 type Observation = {
+  conditional?: boolean
   trader: string
   strategy: string
   contract: string
@@ -330,6 +331,7 @@ function amount(value?: string) {
                   <th>交易员 / 策略</th>
                   <th>合约 / 柜台</th>
                   <th>序号</th>
+                  <th>触发方式</th>
                   <th>触发条件</th>
                   <th>买一 × 量</th>
                   <th>卖一 × 量</th>
@@ -346,6 +348,15 @@ function amount(value?: string) {
                     <td>{{ row.trader }} / {{ row.strategy }}</td>
                     <td>{{ row.contract }} / {{ row.counter }}</td>
                     <td>{{ row.sequence }}</td>
+                    <td>
+                      {{
+                        row.conditional === true
+                          ? '一次条件单'
+                          : row.conditional === false
+                            ? '连续策略'
+                            : '—'
+                      }}
+                    </td>
                     <td>{{ row.direction === 'buy' ? '卖一 ≤' : '买一 ≥' }} {{ row.threshold }}</td>
                     <td>{{ row.bid }} × {{ row.bidLots }}</td>
                     <td>{{ row.ask }} × {{ row.askLots }}</td>
@@ -355,7 +366,7 @@ function amount(value?: string) {
                     <td>{{ row.at }}</td>
                   </tr>
                   <tr v-if="row.result === 'denied' && row.reason">
-                    <td colspan="11" class="warn">{{ row.reason }}</td>
+                    <td colspan="12" class="warn">{{ row.reason }}</td>
                   </tr>
                 </template>
               </tbody>
