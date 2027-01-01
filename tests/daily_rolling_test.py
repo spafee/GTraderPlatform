@@ -313,6 +313,18 @@ def check_boundary(stderr, term, closing):
     return samples
 
 
+def late_first_business(root):
+    run = subprocess.run(command(root, 2, test="late-first-business", interval_us=0),
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr[-1000:]
+    samples = timeline(run.stderr, 5, 32, 0)
+    assert samples[0]["gap"] >= 96
+    for side in ("first", "second"):
+        assert samples[1][side + "_primary_early_seal"] == 1, side
+        assert samples[1][side + "_primary_verified"] == 103
+    assert "recovered=1 frozen=0" in run.stdout
+
+
 def held_business(root):
     # The actual second primary synchronizes its configuration first.
     # The next batch stays unconfirmed through the third-slot fence.
@@ -590,6 +602,7 @@ with tempfile.TemporaryDirectory() as folder:
         missing(base / "proof", "segments.control/2.proof")
         lost_primary(base / "primary-seal", "lost-primary")
         lost_primary(base / "late-loss", "lost-after-publish")
+        late_first_business(base / "late-first")
         held_business(base / "blocked-business")
         held_release(base / "blocked-release")
         replaced_directory(base / "replaced-directory")
