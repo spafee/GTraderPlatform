@@ -194,7 +194,20 @@ export function drill(q: Query, row: Row) {
 export function groupLabel(kind: Kind, key: string) {
   return kind.dimensions.find((item) => item.key === key)?.label ?? key
 }
+export const periodAxes = {
+  master: '主账户',
+  account: '交易账户',
+  market: '交易所',
+  contract: '合约',
+  counter: '柜台账户',
+}
 export function summary(q: Query, kinds: Kind[]) {
+  if (q.kind === 'familyPeriod')
+    return [
+      '跨日结算分析',
+      q.from + ' 至 ' + q.to,
+      '按' + periodAxes[q.groups[0] as keyof typeof periodAxes] + '及币种',
+    ].join('　')
   const kind = kinds.find((entry) => entry.key === q.kind)
   if (!kind) return '报表不可用'
   const groups = q.groups.map((key) => groupLabel(kind, key)).join(' / ')

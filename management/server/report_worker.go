@@ -51,9 +51,12 @@ func (job queuedReport) build(ctx context.Context, tx pgx.Tx) ([]byte, int, erro
 	if !p.Can("report.export") || grants != job.Grants {
 		return nil, 0, errScope
 	}
-	k, err := job.Query.validate(p)
+	k, err := job.Query.exportKind(p)
 	if err != nil {
 		return nil, 0, err
+	}
+	if k.Key == periodKind {
+		return job.periodWorkbook(ctx, tx)
 	}
 	snap, err := reportSnapshot(ctx, tx, p, k, job.Query)
 	if err != nil {

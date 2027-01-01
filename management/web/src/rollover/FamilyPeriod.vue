@@ -5,13 +5,12 @@ import { portfolioEndpoint } from './portfolio'
 import { decimalLabel } from './ledger'
 const props = defineProps<{ day: string }>()
 defineEmits<{ close: []; inspect: [day: string] }>()
-const axes = {
-  master: '主账户',
-  account: '交易账户',
-  market: '交易所',
-  contract: '合约',
-  counter: '柜台账户',
-}
+import { periodAxes as axes, type Options, type Query } from '../reports/model'
+import { useSession } from '../session'
+import ReportJobs from '../reports/ReportJobs.vue'
+const session = useSession()
+const mode = ref<'export' | 'jobs'>()
+const options = useRead<Options>(computed(() => (mode.value ? '/api/reports/options' : '')))
 const fields = {
   net: '扣费净损益',
   change: '较初版变化',
@@ -44,6 +43,7 @@ type Group = {
   lines: Line[]
 }
 type Report = {
+  revision: string
   from: string
   to: string
   group: keyof typeof axes
@@ -74,6 +74,27 @@ const report = computed(() =>
     ? data.value
     : undefined,
 )
+const source = computed(() => {
+  const r = report.value
+  if (!r?.revision || !r.days) return undefined
+  const query: Query = {
+    kind: 'familyPeriod',
+    from: r.from,
+    to: r.to,
+    period: 'day',
+    groups: [r.group],
+    filters: {},
+    detail: false,
+  }
+  return {
+    query,
+    result: {
+      revision: r.revision,
+      total: r.groups.reduce((n, g) => n + 1 + g.lines.length, r.checks.length),
+      note: '包括全部分组汇总、账簿明细和柜台核对，不受页面关键词影响。结算或核对结果变化时请重新查询。',
+    },
+  }
+})
 const rows = computed(
   () =>
     report.value?.groups.filter((g) =>
@@ -107,7 +128,17 @@ watch([search, tab], () => {
         </select></label
       >
       <el-button native-type="submit" type="primary" :disabled="!valid">查询</el-button>
+      <template v-if="session.can('report.export')">
+        <el-button :disabled="!source" @click="mode = 'export'">导出 Excel</el-button>
+        <el-button @click="mode = 'jobs'">任务中心</el-button>
+      </template>
     </form>
+    <ReportJobs
+      v-if="mode && session.can('report.export')"
+      :kinds="options.data.value?.kinds || []"
+      :source="mode === 'export' ? source : undefined"
+      @close="mode = undefined"
+    />
     <p class="hint">
       按有组合账簿结算依据的日期核验，最多 366 个自然日、1,000
       条账簿日。扣费净损益为持仓盈亏与平仓盈亏之和减手续费。费用与收入按模拟结算规则计算。

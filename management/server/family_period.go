@@ -39,12 +39,13 @@ type periodCheck struct {
 	Differences *int   `json:"differences"`
 }
 type periodReport struct {
-	From   string         `json:"from"`
-	To     string         `json:"to"`
-	Group  string         `json:"group"`
-	Days   int            `json:"days"`
-	Groups []*periodGroup `json:"groups"`
-	Checks []periodCheck  `json:"checks"`
+	Revision string         `json:"revision"`
+	From     string         `json:"from"`
+	To       string         `json:"to"`
+	Group    string         `json:"group"`
+	Days     int            `json:"days"`
+	Groups   []*periodGroup `json:"groups"`
+	Checks   []periodCheck  `json:"checks"`
 }
 
 // Sum changes only. Neither the daily ending balance nor a carried margin is a flow.
@@ -131,9 +132,7 @@ var periodSlot = make(chan struct{}, 1)
 
 func (s scheduleService) familyPeriod(c *gin.Context) {
 	r := periodReport{From: c.Query("from"), To: c.Query("to"), Group: c.Query("group"), Groups: []*periodGroup{}, Checks: []periodCheck{}}
-	start, _ := time.Parse(time.DateOnly, r.From)
-	end, _ := time.Parse(time.DateOnly, r.To)
-	if !opsDate(r.From) || !opsDate(r.To) || end.Before(start) || end.Sub(start) > 365*24*time.Hour || !slices.Contains([]string{"master", "account", "counter", "market", "contract"}, r.Group) {
+	if r.invalid() {
 		fail(c, 400, "请核对分组和起止日，最多 366 个自然日")
 		return
 	}
@@ -147,29 +146,7 @@ func (s scheduleService) familyPeriod(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		// Use the same eligible membership and original route as the daily statement.
-		// Enumerate terms, including those without a publication, never just successful closings.
-		rows, e := tx.Query(ctx, `SELECT DISTINCT to_char(t.day,'YYYY-MM-DD') AS day
- FROM manager_daily_terms t JOIN manager_portfolio p ON p.stream=t.market
- WHERE t.day BETWEEN $1::date AND $2::date ORDER BY day`, r.From, r.To)
-		if e != nil {
-			return e
-		}
-		days, e := pgx.CollectRows(rows, pgx.RowTo[string])
-		if e != nil {
-			return e
-		}
-		index := map[[2]string]*periodGroup{}
-		count := 0
-		for _, day := range days {
-			daily := familyReport{Day: day}
-			if e = daily.load(ctx, tx, 1000-count); e != nil {
-				return e
-			}
-			count += len(daily.Books)
-			r.include(daily, index)
-		}
-		return nil
+		return r.load(ctx, tx)
 	})
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		fail(c, 504, "核验超时，请缩短日期范围")
@@ -181,4 +158,36 @@ func (s scheduleService) familyPeriod(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(200, r)
+}
+
+func (r periodReport) invalid() bool {
+	start, _ := time.Parse(time.DateOnly, r.From)
+	end, _ := time.Parse(time.DateOnly, r.To)
+	return !opsDate(r.From) || !opsDate(r.To) || end.Before(start) || end.Sub(start) > 365*24*time.Hour || !slices.Contains([]string{"master", "account", "counter", "market", "contract"}, r.Group)
+}
+func (r *periodReport) load(ctx context.Context, tx pgx.Tx) error {
+	// Use the same eligible membership and original route as the daily statement.
+	// Enumerate terms, including those without a publication, never just successful closings.
+	rows, e := tx.Query(ctx, `SELECT DISTINCT to_char(t.day,'YYYY-MM-DD') AS day
+ FROM manager_daily_terms t JOIN manager_portfolio p ON p.stream=t.market
+ WHERE t.day BETWEEN $1::date AND $2::date ORDER BY day`, r.From, r.To)
+	if e != nil {
+		return e
+	}
+	days, e := pgx.CollectRows(rows, pgx.RowTo[string])
+	if e != nil {
+		return e
+	}
+	index := map[[2]string]*periodGroup{}
+	count := 0
+	for _, day := range days {
+		daily := familyReport{Day: day}
+		if e = daily.load(ctx, tx, 1000-count); e != nil {
+			return e
+		}
+		count += len(daily.Books)
+		r.include(daily, index)
+	}
+	r.Revision, e = fundDigest("family-period-v1", *r)
+	return e
 }
