@@ -154,8 +154,9 @@ func (d *traderDesk) familyMonitor(c *gin.Context, s *deskPicture, master string
 				}
 				if !maps.Equal(bases, p.bases) {
 					out.Basis = "主子资金或成员已变化，以下为原模拟账簿"
+					return nil
 				}
-				return nil
+				return p.valueAccounts(ctx, tx, out.Members)
 			})
 			if err != nil {
 				internal(c, err)

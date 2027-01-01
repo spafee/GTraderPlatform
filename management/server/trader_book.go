@@ -54,6 +54,7 @@ type bookTicket struct {
 }
 
 type traderBook struct {
+	quotes         map[quoteKey]deskQuote
 	closings       map[string]deskClosing
 	marks          map[string]deskAdjustment
 	market         marketHistory
@@ -431,6 +432,9 @@ func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDe
 		// denial has no book and must not appear as an evaluated quote.
 		if t.book != nil && orders[i].Top != nil {
 			d.captureSignal(t.key[1], orders[i], r)
+		}
+		if t.book != nil && (r.Token != "" || r.observed) {
+			t.book.rememberQuote(orders[i], r, false)
 		}
 		if r.observed {
 			continue

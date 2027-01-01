@@ -17,6 +17,10 @@ type positionFact struct {
 	closing           bool
 }
 type positionPicture struct {
+	Floating      string `json:"floating,omitempty"`
+	MarkPrice     string `json:"markPrice,omitempty"`
+	MarkTime      string `json:"markTime,omitempty"`
+	MarkSource    string `json:"markSource,omitempty"`
 	Contract      string `json:"contract"`
 	Counter       string `json:"counter"`
 	Version       string `json:"counterVersion"`

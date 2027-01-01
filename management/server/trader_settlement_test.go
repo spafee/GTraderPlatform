@@ -48,7 +48,11 @@ func verifyDeskMarks(t *testing.T, d *traderDesk, o *bookOrder) {
 	wrong = first
 	wrong.Revision = 2
 	reject(wrong)
+	b.quotes = map[quoteKey]deskQuote{{contract: "IF2701"}: {market: q.Market}, {contract: "foreign"}: {market: "other"}}
 	receipt, err := d.postSettlement(first)
+	if len(b.quotes) != 1 || b.quotes[quoteKey{contract: "foreign"}].market != "other" {
+		t.Fatal("wrong settlement quote invalidation")
+	}
 	if err != nil || receipt == "" || b.check.family != prior+m.PnL-4 || !o.pending || o.decision.Working != 5 {
 		t.Fatal("initial publication", err, b.check.family, prior)
 	}

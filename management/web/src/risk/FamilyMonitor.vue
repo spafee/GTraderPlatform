@@ -23,6 +23,11 @@ type Member = {
   margin?: string
   held?: string
   fee?: string
+  floating?: string
+  dynamicEquity?: string
+  riskPercent?: string
+  valuationWarning?: string
+  valuationAt?: string
   confirmedNet?: string
   lossLimit?: string
   lossCase?: string
@@ -56,6 +61,7 @@ const { data, error, refresh } = useRead<Monitor>(path, false, 10000)
 const account = shallowRef(''),
   trader = shallowRef('')
 const detail = shallowRef<Bucket>()
+const valuationAt = computed(() => data.value?.members?.find((m) => m.valuationAt)?.valuationAt)
 const accounts = computed(() => data.value?.buckets.filter((b) => b.account === account.value) ?? [])
 const traders = computed(() => [...new Set(accounts.value.map((b) => b.trader))].sort())
 const contracts = computed(() => accounts.value.filter((b) => trader.value === b.trader))
@@ -102,6 +108,9 @@ function reload() {
                 <th>交易账户</th>
                 <th>账簿基准</th>
                 <th>剩余</th>
+                <th>模拟浮盈亏</th>
+                <th>动态权益</th>
+                <th>风险度</th>
                 <th>已确认净损益</th>
                 <th>每户亏损限额</th>
                 <th>挂单冻结</th>
@@ -120,6 +129,9 @@ function reload() {
                 </td>
                 <td>{{ m.base }}</td>
                 <td>{{ m.remaining ?? '—' }}</td>
+                <td :class="{ negative: m.floating?.startsWith('-') }">{{ m.floating ?? '—' }}</td>
+                <td>{{ m.dynamicEquity ?? '—' }}</td>
+                <td>{{ m.riskPercent ? m.riskPercent + '%' : '—' }}</td>
                 <td :class="{ negative: m.confirmedNet?.startsWith('-') }">
                   {{ m.confirmedNet ?? '—' }}
                 </td>
@@ -132,7 +144,7 @@ function reload() {
                 <td :class="{ warn: m.pending }">{{ m.pending ?? '—' }}</td>
                 <td class="warn">
                   {{
-                    [m.lossWarning, m.warning, m.positionWarning, m.quantityWarning]
+                    [m.lossWarning, m.valuationWarning, m.warning, m.positionWarning, m.quantityWarning]
                       .filter(Boolean)
                       .join(' · ') || '—'
                   }}
@@ -141,6 +153,10 @@ function reload() {
             </tbody>
           </table>
         </div>
+        <p class="footnote" v-if="valuationAt">
+          模拟估值时点 {{ valuationAt }} ·
+          按一档对手价估值。风险度为持仓保证金占模拟动态权益的比例。盘口不全时不汇总浮盈亏。
+        </p>
         <p class="footnote">
           已确认净损益为平仓盈亏与结算盯市盈亏之和扣除成交手续费，不含实时浮盈亏。限额按查询时有效的最小值显示，达到限额即限制后续开仓。
         </p>
