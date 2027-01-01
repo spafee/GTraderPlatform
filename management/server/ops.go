@@ -55,6 +55,8 @@ func (t opsTable) projection() string {
 }
 
 func registerOps(r *gin.RouterGroup, db *pgxpool.Pool) {
+	r.GET("/price-reviews", require("reference.read"), func(c *gin.Context) { listPriceReviews(c, db) })
+	r.POST("/price-reviews/:id/review", require("reference.read"), require("review"), func(c *gin.Context) { reviewPrice(c, db) })
 	r.GET("/ops/settlement", require("settlement.read"), func(c *gin.Context) { settlementReadiness(c, db) })
 	r.GET("/ops/:kind", require("reference.read"), func(c *gin.Context) { listOps(c, db) })
 	write := func(c *gin.Context) { saveOps(c, db) }
@@ -92,10 +94,30 @@ func listOps(c *gin.Context, db *pgxpool.Pool) {
 		fail(c, 500, "查询资料失败")
 		return
 	}
-	query := "SELECT " + t.projection() + from + " ORDER BY " + t.order + fmt.Sprintf(" LIMIT %d OFFSET %d", pageSize, (page-1)*pageSize)
+	projection := t.projection()
+	if t.table == "manager_ops_priceinput" {
+		projection += `,coalesce((SELECT state FROM manager_price_reviews r WHERE r.contract=manager_ops_priceinput.contract AND r.day=manager_ops_priceinput.day AND r.draft=manager_ops_priceinput.version),'legacy'),
+ (SELECT p.settlement::text FROM manager_ops_price p WHERE p.contract=manager_ops_priceinput.contract AND p.day=manager_ops_priceinput.day)`
+	}
+	query := "SELECT " + projection + from + " ORDER BY " + t.order + fmt.Sprintf(" LIMIT %d OFFSET %d", pageSize, (page-1)*pageSize)
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		fail(c, 500, "查询资料失败")
+		return
+	}
+	if t.table == "manager_ops_priceinput" {
+		type priceRow struct {
+			Fields    map[string]string `json:"fields"`
+			Version   int               `json:"version"`
+			State     string            `json:"state"`
+			Published *string           `json:"published"`
+		}
+		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[priceRow])
+		if err != nil {
+			internal(c, err)
+			return
+		}
+		c.JSON(200, gin.H{"items": items, "total": total, "pageSize": pageSize})
 		return
 	}
 	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[opsRecord])
@@ -230,6 +252,11 @@ func (t opsTable) write(ctx context.Context, tx pgx.Tx, actor string, ch opsChan
 	}
 	if err := tx.QueryRow(ctx, query+" RETURNING "+t.projection(), args...).Scan(&result.Fields, &result.Version); err != nil {
 		return result, err
+	}
+	if t.table == "manager_ops_priceinput" {
+		if err := submitPrice(ctx, tx, actor, ch.Reason, result); err != nil {
+			return result, err
+		}
 	}
 	return result, audit(ctx, tx, actor, action, t.target(ch.Fields), ch.Reason, old, result)
 }

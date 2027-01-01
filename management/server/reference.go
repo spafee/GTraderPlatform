@@ -33,7 +33,7 @@ var opsTables = map[string]opsTable{
 	"option":         referenceTable("option", "期权参数", "contract", "underlying strike side exercise", "contract"),
 	"fx":             referenceTable("fx", "汇率", "base quote day basis", "rate", "day DESC,base,quote,basis"),
 	"rule":           referenceTable("rule", "交易规则", "contract day", "minlots maxlots lowerlimit upperlimit", "day DESC,contract"),
-	"price":          referenceTable("price", "价格数据", "contract day", "prevclose prevsettle settlement", "day DESC,contract"),
+	"price":          referenceTable("priceinput", "价格数据", "contract day", "prevclose prevsettle settlement", "day DESC,contract"),
 	"mapping":        referenceTable("mapping", "柜台映射", "counter entity internal", "external", "counter,entity,internal"),
 	"calendar":       referenceTable("calendar", "交易日历", "market day", "state note daytype", "day DESC,market"),
 	"productsession": referenceTable("productsession", "品种时段", "market product day slot", "arrangement openat closeat", "day DESC,market,product,slot"),

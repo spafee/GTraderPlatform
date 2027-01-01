@@ -49,7 +49,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 21
+const schemaVersion = 22
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -110,6 +110,12 @@ func initialize(ctx context.Context, db *pgxpool.Pool) error {
 				ddl += "\n" + string(data)
 			}
 			if _, err := tx.Exec(ctx, ddl); err != nil {
+				return err
+			}
+		}
+		if version < 22 {
+			if _, err = tx.Exec(ctx, `INSERT INTO manager_ops_priceinput(contract,day,prevclose,prevsettle,settlement,version)
+ SELECT contract,day,prevclose,prevsettle,settlement,version FROM manager_ops_price ON CONFLICT DO NOTHING`); err != nil {
 				return err
 			}
 		}

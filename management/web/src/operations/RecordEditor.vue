@@ -87,7 +87,8 @@ function preview() {
   reason.value = reason.value.trim()
   message.value = validateRecord(props.kind, checkedFields())
   if (!message.value && !reason.value) message.value = '请填写变更原因'
-  if (!message.value && !changed.value) message.value = '没有需要保存的变更'
+  if (!message.value && !changed.value && !(props.kind === 'price' && props.record.state === 'rejected'))
+    message.value = '没有需要保存的变更'
   review.value = !message.value
 }
 async function submit() {
@@ -123,7 +124,7 @@ async function submit() {
   >
     <form v-if="!review" id="ops-editor" class="ops-editor" :class="{ wide }" @submit.prevent="preview">
       <p
-        v-if="kind === 'session' || kind === 'productsession' || kind === 'contract'"
+        v-if="kind === 'price' || kind === 'session' || kind === 'productsession' || kind === 'contract'"
         class="muted full"
       >
         {{ catalog.hint }}
@@ -217,9 +218,9 @@ async function submit() {
         >返回修改</el-button
       >
       <el-button v-if="!review" type="primary" @click="preview">核对变更</el-button>
-      <el-button v-else-if="!blocked" type="primary" :loading="submitting" @click="submit"
-        >确认保存</el-button
-      >
+      <el-button v-else-if="!blocked" type="primary" :loading="submitting" @click="submit">{{
+        kind === 'price' ? '提交复核' : '确认保存'
+      }}</el-button>
     </template>
   </el-dialog>
 </template>

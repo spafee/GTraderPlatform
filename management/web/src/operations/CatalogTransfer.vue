@@ -128,7 +128,11 @@ async function transfer() {
       result.value = await api<Preview>(endpoint.value + '/import/preview', options)
     } else {
       const { count } = await api<{ count: number }>(endpoint.value + '/import/apply', options)
-      ElMessage.success(catalog.value.title + '已导入 ' + count + ' 条')
+      ElMessage.success(
+        props.kind === 'price'
+          ? count + ' 条价格已提交复核'
+          : catalog.value.title + '已导入 ' + count + ' 条',
+      )
       mode.value = undefined
       reset()
       emit('saved')

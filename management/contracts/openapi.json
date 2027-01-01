@@ -2054,6 +2054,30 @@
         }
       }
     },
+    "/price-reviews": {
+      "get": {
+        "operationId": "listPriceReviews",
+        "summary": "查询结算价申请及当前生效价",
+        "tags": ["结算价复核"],
+        "parameters": [
+          {"name":"state","in":"query","schema":{"type":"string","enum":["pending","history","all"]}},
+          {"name":"id","in":"query","schema":{"type":"string"}},
+          {"name":"page","in":"query","schema":{"type":"integer"}},
+          {"name":"size","in":"query","schema":{"type":"integer"}}
+        ],
+        "responses": {"200":{"description":"返回 items 和 total，价格和编号使用字符串。"}}
+      }
+    },
+    "/price-reviews/{id}/review": {
+      "post": {
+        "operationId": "reviewSettlementPrice",
+        "summary": "由非提交人复核并发布或驳回单个价格版本",
+        "tags": ["结算价复核"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["decision","reason"],"properties":{"decision":{"type":"string","enum":["approved","rejected"]},"reason":{"type":"string","maxLength":200}}}}}},
+        "responses": {"200":{"description":"已处理"},"403":{"description":"提交人或权限不足"},"409":{"description":"已处理、版本冲突或交易规则不匹配"}}
+      }
+    },
     "/ops/settlement": {
       "get": {
         "operationId": "getOpsSettlement",
