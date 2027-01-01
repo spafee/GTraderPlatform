@@ -15,7 +15,7 @@ import (
 
 var errTraderLogin = errors.New("trader login refused")
 
-func (a accounts) traderLogin(c *gin.Context) {
+func (a *traderDesk) traderLogin(c *gin.Context) {
 	var q traderlogin.Proof
 	if !readBody(c, &q) {
 		return
@@ -78,7 +78,7 @@ func (a accounts) traderLogin(c *gin.Context) {
 		internal(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"token": token, "expires": expires, "accounts": ids, "preferred": preferred, "day": tradeDay})
+	c.JSON(200, gin.H{"book": a.epoch, "token": token, "expires": expires, "accounts": ids, "preferred": preferred, "day": tradeDay})
 }
 
 // Revalidate membership and the approved device policy in the same read

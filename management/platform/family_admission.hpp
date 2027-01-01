@@ -4,12 +4,12 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <iostream>
 #include <map>
-#include <set>
+#include <utility>
 #include <tuple>
 #include <vector>
 
 // Private batch owner. No channel, journal, or access to an active partition.
-// All identifiers are local to the immutable batch.
+// Identifiers last for the lifetime of this private owner.
 namespace family_admission {
 using namespace gtrader::trading_sim;
 using namespace gtrader::contracts;
@@ -17,14 +17,15 @@ using U = std::uint64_t;
 using I = std::int64_t;
 
 struct Instruction {
+  U batch{1};
   U row, account, trader, venue, instrument, route, counter_version, mandate, revision, fund_version;
   U sell, lots, filled, cancel;
   I ticks, available, margin, fee, filled_margin, filled_fee;
 };
 
 inline bool apply_reports(PreallocatedRiskOmsV1& core, const Instruction& x,
-                          U id, U token, Side side) {
-  if (x.cancel && core.begin_external_cancel(1,id,id)!=CancelRequestStatusV1::Accepted)
+                          U id, U token, Side side, bool pending=false) {
+  if (x.cancel && core.begin_external_cancel(1,id,id)!=(pending ? CancelRequestStatusV1::Replay : CancelRequestStatusV1::Accepted))
     return false;
   // A fill may arrive while the cancellation is pending.
   if (x.filled) {
@@ -73,9 +74,119 @@ struct Result {
   I account{},family{},position{};
 };
 
+// Each accepted working order retains its original routing and reservation.
+// This is local to the simulation. No trading channel can publish these reports.
+struct WorkingOrder {
+  Instruction order{};
+  PreallocatedRiskOmsV1* core{};
+  U id{},token{};
+  bool pending{};
+};
+
+inline bool cancel_working(std::vector<WorkingOrder>& working, U sequence,
+                           std::map<U,I>& cash,I& family) {
+  U serial{},account{},trader{},instrument{},phase{},filled{};
+  I margin{},fee{};
+  if (!(std::cin>>serial>>account>>trader>>instrument>>phase>>filled>>margin>>fee) ||
+      !serial || serial>sequence || (phase!=1 && phase!=2)) return false;
+  auto& entry=working[serial-1];
+  auto x=entry.order;
+  if (!entry.core || x.account!=account || x.trader!=trader || x.instrument!=instrument ||
+      entry.pending!=(phase==2) || filled>=x.lots || margin<0 || fee<0 ||
+      margin>x.margin || fee>x.fee || (phase==1 && filled) ||
+      (filled ? !margin : (margin || fee))) return false;
+  Result result{};
+  {
+    gtrader::runtime::HotPathIoScopeV1 guard;
+    auto& core=*entry.core;
+    if (phase==1) {
+      if (core.begin_external_cancel(1,entry.id,entry.id)!=CancelRequestStatusV1::Accepted)
+        return false;
+      entry.pending=true;
+    } else {
+      x.cancel=1;
+      x.filled=filled;
+      if (!apply_reports(core,x,entry.id,entry.token,x.sell ? Side::Sell : Side::Buy,true))
+        return false;
+    }
+    const auto view=core.order_view(1,entry.id);
+    const auto hold=core.hold_view(1,entry.id);
+    if (!view || !hold || hold->cancel_pending!=(phase==1) ||
+        hold->cancel_confirmed!=(phase==2) || view->executed!=filled ||
+        view->external!=(phase==1 ? x.lots : 0) ||
+        view->cancelled!=(phase==2 ? x.lots-filled : 0)) return false;
+    if (phase==2) {
+      const I release=(x.margin-margin)+(x.fee-fee);
+      cash.at(account)+=release;
+      family+=release;
+      entry.core=nullptr;
+    }
+    result.executed=view->executed;
+    result.cancelled=view->cancelled;
+    result.working=view->external;
+    result.position=core.position_lots(1,account,instrument).value_or(0);
+    result.account=cash.at(account);
+    result.family=family;
+  }
+  std::cout<<"cancel "<<serial<<' '<<phase<<' '<<account<<' '<<trader<<' '<<instrument
+           <<' '<<x.route<<' '<<x.counter_version<<' '<<result.executed<<' '<<result.cancelled
+           <<' '<<result.working<<' '<<result.position<<' '<<result.account<<' '<<result.family<<'\n';
+  return true;
+}
+
+// Reconcile a balanced allocation before allowing the next command.
+// The stream contains only the member accounts whose base versions moved.
+inline bool allocate(std::map<U,I>& cash,std::map<U,std::pair<I,U>>& opening,I family) {
+  struct Update { U account,version; I base,remaining; };
+  U count{},before_sum{},after_sum{},last{};
+  if (!(std::cin>>count) || !count || count>256) return false;
+  std::vector<Update> updates(count);
+  for (auto& u:updates) {
+    U prior{};
+    I before{};
+    if (!(std::cin>>u.account>>prior>>before>>u.version>>u.base) ||
+        u.account<=last || !prior || u.version<=prior || before<0 || u.base<0 ||
+        static_cast<U>(before)>UINT64_MAX-before_sum ||
+        static_cast<U>(u.base)>UINT64_MAX-after_sum) return false;
+    last=u.account;
+    before_sum+=before;
+    after_sum+=u.base;
+    const auto old=opening.find(u.account);
+    if (old!=opening.end() && old->second!=std::pair{before,prior}) return false;
+    const auto spent=old==opening.end() ? 0 : before-cash.at(u.account);
+    if (spent<0 || u.base<spent) return false;
+    u.remaining=u.base-spent;
+  }
+  if (before_sum!=after_sum) return false;
+  for (const auto& u:updates) {
+    if (opening.size()>=512 && !opening.count(u.account)) return false;
+    opening.try_emplace(u.account);
+    cash.try_emplace(u.account);
+  }
+  {
+    gtrader::runtime::HotPathIoScopeV1 guard;
+    for (const auto& u:updates) {
+      opening.at(u.account)={u.base,u.version};
+      cash.at(u.account)=u.remaining;
+    }
+  }
+  for (const auto& u:updates)
+    std::cout<<"fund "<<u.account<<' '<<u.version<<' '<<u.base<<' '<<u.remaining<<' '<<family<<'\n';
+  return true;
+}
+
+// Only the numeric stream entry point is public. No caller can pass an
+// existing OMS to this owner or obtain its protected state.
+class OfflineSeries final {
+  OfflineSeries() = delete;
+  static bool execute(PreallocatedRiskOmsV1&, const Instruction&, U, I&, I&, Result&);
+public:
+  static int run(bool series, bool stream=false);
+};
+
 // Single owner serializes all strategies and instruments against both caps.
 // All allocations and wire operations happen outside this function.
-inline bool execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
+inline bool OfflineSeries::execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
                     I& account, I& family, Result& result) {
   const I amount=x.margin+x.fee;
   const auto side=x.sell ? Side::Sell : Side::Buy;
@@ -85,99 +196,155 @@ inline bool execute(PreallocatedRiskOmsV1& core, const Instruction& x, U id,
     const ExecutionIntentV1 intent{id,1,x.account,x.trader,x.venue,x.instrument,
                                     side,x.ticks,x.lots,0};
     const RiskOmsCommandV1 cmd{id,id,intent,id,1,id};
-    const auto admitted=core.apply(core.prepare(cmd));
+    const auto admitted=core.apply(core.prepare_causal(cmd));
     if (admitted.status!=RiskOmsStatusV1::Applied || !admitted.hold ||
         admitted.hold->lots!=x.lots || !admitted.admission) return false;
     result.token=admitted.admission->token;
     account-=amount;
     family-=amount;
-    const auto replay=core.apply(core.prepare(cmd));
+    const auto replay=core.apply(core.prepare_causal(cmd));
     if (replay.status!=RiskOmsStatusV1::Replay || !replay.admission ||
         replay.admission->token!=result.token) return false;
   }
   return true;
 }
 
-inline int run() {
-  U master{},count{};
-  I family{};
-  if (!(std::cin>>master>>family>>count) || !master || family<0 || !count || count>64) return 2;
-  std::vector<Instruction> orders(count);
-  std::vector<Result> results(count);
+inline int OfflineSeries::run(bool series, bool stream) {
+  constexpr U capacity=256;
+  struct Lane {
+    PreallocatedRiskOmsV1 core;
+    U next{}, admitted{};
+    explicit Lane(U n) : core(1,2*n,n,n,n,1,n,1) {}
+  };
+  std::map<std::pair<U,U>,Lane> lanes;
   std::map<U,I> cash;
-  std::map<U,std::pair<U,U>> routes;
-  std::map<U,std::tuple<U,U,U>> grants;
-  std::map<U,U> venues,owners;
-  U last_row=0;
-  std::set<std::pair<U,U>> scopes;
-  PreallocatedRiskOmsV1 core(count,count,count,count,count,1,count,count);
-  U id=0;
-  for (auto& x:orders) {
-    if (!(std::cin>>x.row>>x.account>>x.trader>>x.venue>>x.instrument>>x.route
-          >>x.counter_version>>x.mandate>>x.revision>>x.fund_version>>x.sell>>x.lots>>x.filled
-          >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee)
-        || x.row<=last_row || x.row>64 || !x.fund_version || !x.account || !x.trader || !x.venue || !x.instrument || !x.route ||
-        !x.counter_version || !x.mandate || !x.revision || x.sell>1 || !x.lots ||
-        x.lots>999999999 || x.filled>x.lots || x.cancel>1 || x.ticks<=0 ||
-        (x.cancel ? x.filled==x.lots : x.filled && x.filled!=x.lots) ||
-        x.available<0 || x.margin<=0 || x.fee<0 || x.margin>INT64_MAX-x.fee ||
-        x.filled_margin<0 || x.filled_fee<0 || x.filled_margin>x.margin ||
-        x.filled_fee>x.fee || (!x.filled && (x.filled_margin || x.filled_fee))) return 2;
-    const auto route=std::pair{x.route,x.counter_version};
-    last_row=x.row;
-    const auto grant=std::tuple{x.mandate,x.revision,x.fund_version};
-    if (venues.emplace(x.instrument,x.venue).first->second!=x.venue ||
-        owners.emplace(x.mandate,x.account).first->second!=x.account ||
-        routes.emplace(x.venue,route).first->second!=route ||
-        grants.emplace(x.account,grant).first->second!=grant ||
-        cash.emplace(x.account,x.available).first->second!=x.available) return 2;
-    if (scopes.emplace(x.account,x.instrument).second &&
-        !core.preload_limit({1,x.account,x.instrument},count*999999999ULL)) return 2;
-    if (!core.preload_order({1,++id,1,x.account,x.venue,x.instrument,x.lots,
-                             x.sell ? Side::Sell : Side::Buy})) return 2;
-  }
-  if (!(std::cin>>std::ws).eof() || !core.seal()) return 2;
-  {
-    gtrader::runtime::HotPathIoScopeV1 guard;
-    for (U i=0;i<count;++i) {
-      const auto& x=orders[i];
-      if (!execute(core,x,i+1,cash.at(x.account),family,results[i])) return 3;
+  std::map<U,std::pair<I,U>> opening;
+  std::map<U,U> venues;
+  I family{},initial{};
+  U master{},seen{},sequence{};
+  std::vector<WorkingOrder> working(stream ? capacity : 0);
+  do {
+    U key{},count{};
+    I total{};
+    if (!(std::cin>>key>>total) || !key) return 2;
+    if (stream && (total==-1 || total==-2)) {
+      if (!seen || key!=master) return 3;
+      if (total==-1 ? !cancel_working(working,sequence,cash,family) :
+                       !allocate(cash,opening,family)) return 3;
+      std::cout<<"end "<<master<<' '<<seen<<'\n';
+      if (!std::cout.flush()) return 3;
+      continue;
     }
-    // A fill freezes new non-causal admission. Complete the admission cut
-    // before any reports, then release only confirmed residuals.
-    for (U i=0;i<count;++i) {
-      const auto& x=orders[i];
-      auto& r=results[i];
-      if (r.token) {
-        if (!apply_reports(core,x,i+1,r.token,x.sell ? Side::Sell : Side::Buy)) return 3;
-        if (x.cancel) {
-          const I release=(x.margin+x.fee)-(x.filled_margin+x.filled_fee);
-          cash.at(x.account)+=release;
-          family+=release;
+    if (!(std::cin>>count) || total<0 || !count || count>64 ||
+        count>capacity-seen) return 2;
+    if (!seen) { master=key; initial=family=total; }
+    if (key!=master || total!=initial) return 2;
+    seen+=count;
+    std::vector<Instruction> orders(count);
+    std::vector<Result> results(count);
+    std::vector<std::pair<Lane*,U>> bindings;
+    bindings.reserve(count);
+    std::map<U,std::pair<U,U>> routes;
+    std::map<U,std::tuple<U,U,U>> grants;
+    std::map<U,U> owners;
+    U last_row=0,last_batch=0;
+    for (auto& x:orders) {
+      // Filtered rows can leave an entire batch absent from this stream.
+      if (series && (!(std::cin>>x.batch) || !x.batch || x.batch>64 || x.batch<last_batch)) return 2;
+      last_batch=x.batch;
+      if (!(std::cin>>x.row>>x.account>>x.trader>>x.venue>>x.instrument>>x.route
+            >>x.counter_version>>x.mandate>>x.revision>>x.fund_version>>x.sell>>x.lots>>x.filled
+            >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee)
+          || x.row<=last_row || x.row>64 || !x.fund_version || !x.account || !x.trader || !x.venue || !x.instrument || !x.route ||
+          !x.counter_version || !x.mandate || !x.revision || x.sell>1 || !x.lots ||
+          x.lots>999999999 || x.filled>x.lots || x.cancel>1 || x.ticks<=0 ||
+          (x.cancel ? x.filled==x.lots : x.filled && x.filled!=x.lots) ||
+          x.available<0 || x.margin<=0 || x.fee<0 || x.margin>INT64_MAX-x.fee ||
+          x.filled_margin<0 || x.filled_fee<0 || x.filled_margin>x.margin ||
+          x.filled_fee>x.fee || (!x.filled && (x.filled_margin || x.filled_fee))) return 2;
+      const auto route=std::pair{x.route,x.counter_version};
+      last_row=x.row;
+      const auto grant=std::tuple{x.mandate,x.revision,x.fund_version};
+      if (venues.emplace(x.instrument,x.venue).first->second!=x.venue ||
+          owners.emplace(x.mandate,x.account).first->second!=x.account ||
+          routes.emplace(x.venue,route).first->second!=route ||
+          grants.emplace(x.account,grant).first->second!=grant ||
+          opening.emplace(x.account,std::pair{x.available,x.fund_version}).first->second!=
+            std::pair{x.available,x.fund_version}) return 2;
+      cash.try_emplace(x.account,x.available);
+      const auto scope=std::pair{x.account,x.instrument};
+      if (stream && lanes.size()>=32 && !lanes.count(scope)) return 2;
+      const U n=stream ? capacity : count;
+      auto [it,fresh]=lanes.try_emplace(scope,n);
+      auto& lane=it->second;
+      if (fresh) {
+        auto& core=lane.core;
+        if (!core.preload_limit({1,x.account,x.instrument},n*999999999ULL)) return 2;
+        // The sealed lane has one buy/sell pair per future command, as
+        // in OfflineTraderImpl. Slots are never recycled or rebound.
+        for (U i=1;i<=2*n;++i)
+          if (!core.preload_order({1,i,1,x.account,x.venue,x.instrument,999999999,
+                                   i%2 ? Side::Buy : Side::Sell})) return 2;
+        if (!core.seal()) return 2;
+        core.route_claim_state_.store(PreallocatedRiskOmsV1::kRouteFrozen);
+        core.causal_transition_frozen_=true;
+      }
+      bindings.emplace_back(&lane,2*(lane.next++)+1+x.sell);
+    }
+    if (!stream && !(std::cin>>std::ws).eof()) return 2;
+    for (U first=0,end=0;first<count;first=end) {
+      while (end<count && orders[end].batch==orders[first].batch) ++end;
+      gtrader::runtime::HotPathIoScopeV1 guard;
+      for (U i=first;i<end;++i) {
+        const auto& x=orders[i];
+        const auto [lane,id]=bindings[i];
+        if (!execute(lane->core,x,id,cash.at(x.account),family,results[i])) return 3;
+      }
+      // After each admission cut, release only confirmed residuals.
+      for (U i=first;i<end;++i) {
+        const auto& x=orders[i];
+        auto& r=results[i];
+        if (r.token) {
+          const auto [lane,id]=bindings[i];
+          if (r.token!=++lane->admitted || !apply_reports(lane->core,x,id,r.token,x.sell ? Side::Sell : Side::Buy)) return 3;
+          if (x.cancel) {
+            const I release=(x.margin+x.fee)-(x.filled_margin+x.filled_fee);
+            cash.at(x.account)+=release;
+            family+=release;
+          }
         }
+      }
+      for (U i=first;i<end;++i) {
+        const auto& x=orders[i];
+        auto& r=results[i];
+        r.account=cash.at(x.account);
+        r.family=family;
+        const auto [lane,id]=bindings[i];
+        r.position=lane->core.position_lots(1,x.account,x.instrument).value_or(0);
+        if (!r.token) continue;
+        // Publish a book-wide serial only after reconciling the lane token.
+        if (stream && !x.cancel && !x.filled)
+          working[sequence]={x,&lane->core,id,r.token,false};
+        r.token=++sequence;
+        const auto view=lane->core.order_view(1,id);
+        if (!view) return 3;
+        r.executed=view->executed;
+        r.cancelled=view->cancelled;
+        r.working=view->external;
       }
     }
     for (U i=0;i<count;++i) {
       const auto& x=orders[i];
-      auto& r=results[i];
-      r.account=cash.at(x.account);
-      r.family=family;
-      r.position=core.position_lots(1,x.account,x.instrument).value_or(0);
-      if (!r.token) continue;
-      const auto view=core.order_view(1,i+1);
-      if (!view) return 3;
-      r.executed=view->executed;
-      r.cancelled=view->cancelled;
-      r.working=view->external;
+      const auto& r=results[i];
+      if (series) std::cout<<x.batch<<' ';
+      std::cout<<x.row<<' '<<x.mandate<<' '<<x.revision<<' '<<x.counter_version<<' '
+               <<x.fund_version<<' '<<r.status<<' '<<r.token<<' '<<r.account<<' '<<r.family
+               <<' '<<r.executed<<' '<<r.cancelled<<' '<<r.working<<' '<<r.position<<'\n';
     }
-  }
-  for (U i=0;i<count;++i) {
-    const auto& x=orders[i];
-    const auto& r=results[i];
-    std::cout<<x.row<<' '<<x.mandate<<' '<<x.revision<<' '<<x.counter_version<<' '
-             <<x.fund_version<<' '<<r.status<<' '<<r.token<<' '<<r.account<<' '<<r.family
-             <<' '<<r.executed<<' '<<r.cancelled<<' '<<r.working<<' '<<r.position<<'\n';
-  }
+    if (stream) std::cout<<"end "<<master<<' '<<seen<<'\n';
+    if (!std::cout.flush()) return 3;
+    if (!stream) return 0;
+  } while (!(std::cin>>std::ws).eof());
   return 0;
 }
 } // namespace family_admission

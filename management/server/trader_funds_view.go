@@ -1,0 +1,139 @@
+package main
+
+import (
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+)
+
+type bookUsage struct {
+	margin, fee, held int64
+	pending           int
+}
+type fundPicture struct {
+	currency, master string
+	digits           int
+	bases            bookBases
+	remaining        map[string]int64
+	family           int64
+	usage            map[string]bookUsage
+	done             <-chan struct{}
+	frozen           bool
+	at               time.Time
+}
+
+// Only the desk owner publishes. Readers never compete for admission or
+// hold up cancellation while fetching the independent management snapshot.
+func (d *traderDesk) publishFunds() {
+	pictures := make([]fundPicture, 0, len(d.books))
+	byBook := map[*traderBook]map[string]bookUsage{}
+	now := time.Now().UTC()
+	for k, b := range d.books {
+		usage := map[string]bookUsage{}
+		byBook[b] = usage
+		pictures = append(pictures, fundPicture{currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
+	}
+	for _, o := range d.orders {
+		r := &o.decision
+		u := byBook[o.book][r.Account]
+		// Verified receipts cap each component by the account's funded amount.
+		u.margin += r.filledMargin
+		u.fee += r.filledFee
+		if r.Working > 0 {
+			u.held += (r.margin - r.filledMargin) + (r.fee - r.filledFee)
+		}
+		if o.pending {
+			u.pending++
+		}
+		byBook[o.book][r.Account] = u
+	}
+	slices.SortFunc(pictures, func(a, b fundPicture) int { return strings.Compare(a.currency, b.currency) })
+	d.published.Store(&pictures)
+}
+
+func (p fundPicture) row(id string) gin.H {
+	base := p.bases[id]
+	money := func(n int64) string { return minorDisplay(n, p.digits) }
+	r := gin.H{"master": p.master, "currency": p.currency, "at": p.at, "base": money(base.cash)}
+	select {
+	case <-p.done:
+		p.frozen = true
+	default:
+	}
+	if p.frozen {
+		r["warning"] = "核心已冻结，结果未决"
+		return r
+	}
+	r["family"] = money(p.family)
+	left, ok := p.remaining[id]
+	if !ok {
+		r["warning"] = "本户暂无核心额度回执"
+		return r
+	}
+	u := p.usage[id]
+	if left < 0 || max(0, base.cash)-left-u.held-u.margin != u.fee {
+		r["warning"] = "回执金额不一致，需核查"
+		return r
+	}
+	r["remaining"], r["held"], r["margin"], r["fee"], r["pending"] = money(left), money(u.held), money(u.margin), money(u.fee), u.pending
+	return r
+}
+
+func (d *traderDesk) tradingBook(c *gin.Context) {
+	id := c.Query("account")
+	if !idPattern.MatchString(id) || c.Query("day") != tradeDay {
+		fail(c, 400, "请选择交易账户及当前交易日")
+		return
+	}
+	ctx := c.Request.Context()
+	rows := []gin.H{}
+	snap := d.published.Load()
+	if snap != nil {
+		err := pgx.BeginTxFunc(ctx, d.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+			for _, p := range *snap {
+				if _, ok := p.bases[id]; !ok {
+					continue
+				}
+				r := p.row(id)
+				rows = append(rows, r)
+				digits, _, err := currencyRule(ctx, tx, p.currency)
+				if errors.Is(err, errCurrencyRule) || err == nil && digits != p.digits {
+					r["basis"] = "币种精度待核对"
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				bases, err := readBookBases(ctx, tx, p.master, p.currency, digits)
+				var conflict bookConflict
+				if errors.As(err, &conflict) {
+					r["basis"] = conflict.Error()
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if current, ok := bases[id]; ok {
+					r["managed"] = minorDisplay(current.cash, digits)
+				}
+				if !maps.Equal(bases, p.bases) {
+					r["basis"] = "主子资金或成员已变化，待核对"
+				} else {
+					r["basis"] = "主子资金版本一致"
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			internal(c, err)
+			return
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(200, gin.H{"account": id, "day": tradeDay, "offline": true, "rows": rows})
+}

@@ -18,8 +18,7 @@ var errFamilyReceipt = errors.New("invalid isolated admission receipt")
 
 // Intern strings including account IDs (leading zeroes are significant).
 // The child only accepts numeric records on stdin and has no trading channel.
-func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision) error {
-	ids := map[string]int{}
+func familyInput(ids map[string]int, orders []familyOrder, rows []familyDecision) (string, int) {
 	id := func(s string) int {
 		if ids[s] == 0 {
 			ids[s] = len(ids) + 1
@@ -32,9 +31,6 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 		if r.Reason == "" {
 			n++
 		}
-	}
-	if n == 0 {
-		return nil
 	}
 	for i, r := range rows {
 		if r.Reason != "" {
@@ -51,7 +47,14 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 		if q.Cancel {
 			cancel = 1
 		}
-		fmt.Fprintln(&input, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee)
+		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee)
+	}
+	return input.String(), n
+}
+func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision) error {
+	input, n := familyInput(map[string]int{}, orders, rows)
+	if n == 0 {
+		return nil
 	}
 	bin := os.Getenv("MANAGER_MARKET_SOURCE")
 	if !filepath.IsAbs(bin) {
@@ -65,9 +68,9 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--family-admission-v1")
+	cmd := exec.CommandContext(ctx, bin, "--family-admission-v2")
 	cmd.Env = []string{"LC_ALL=C"}
-	cmd.Stdin = strings.NewReader(input.String())
+	cmd.Stdin = strings.NewReader(input)
 	b, err := cmd.Output()
 	if err != nil {
 		return err
@@ -77,89 +80,108 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 
 // Reconcile the whole cut before returning any token. No balance is posted.
 func verifyFamily(orders []familyOrder, rows []familyDecision, out io.Reader) error {
-	remaining := map[string]int64{}
-	var family, sequence int64
-	releases := map[string]int64{}
-	balances := map[int][2]int64{}
-	positions := map[[2]string]int64{}
-	for i := range rows {
-		r := &rows[i]
-		if r.Reason != "" {
-			continue
+	return newFamilyCheck().verify(orders, rows, out)
+}
+
+// Independent verifier only. The private C++ owner alone admits orders.
+type familyCheck struct {
+	remaining        map[string]int64
+	positions        map[[2]string]int64
+	family, sequence int64
+}
+
+func newFamilyCheck() *familyCheck {
+	return &familyCheck{remaining: map[string]int64{}, positions: map[[2]string]int64{}}
+}
+func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io.Reader) error {
+	remaining, positions := v.remaining, v.positions
+	family, sequence := v.family, v.sequence
+	for start, end := 0, 0; start < len(rows); start = end {
+		for end < len(rows) && orders[end].Batch == orders[start].Batch {
+			end++
 		}
-		if len(remaining) == 0 {
-			family = r.total
-		}
-		if _, ok := remaining[r.Account]; !ok {
-			remaining[r.Account] = r.available
-		}
-		var status, token, a, f int64
-		var row int
-		var grant string
-		var rev, counter, version int64
-		if _, err := fmt.Fscan(out, &row, &grant, &rev, &counter, &version, &status, &token, &a, &f, &r.Executed, &r.Cancelled, &r.Working, &r.Position); err != nil || row != i+1 || grant != r.Grant || rev != r.Revision || counter != r.CounterVersion || version != r.FundVersion {
-			return errFamilyReceipt
-		}
-		amount := r.margin + r.fee
-		switch {
-		case remaining[r.Account] < amount:
-			if status != 1 || token != 0 {
+		releases := map[string]int64{}
+		balances := map[int][2]int64{}
+		for i := start; i < end; i++ {
+			r := &rows[i]
+			if r.Reason != "" {
+				continue
+			}
+			if len(remaining) == 0 {
+				family = r.total
+			}
+			if _, ok := remaining[r.Account]; !ok {
+				remaining[r.Account] = r.available
+			}
+			var status, token, a, f int64
+			var batch, row int
+			var grant string
+			var rev, counter, version int64
+			if _, err := fmt.Fscan(out, &batch, &row, &grant, &rev, &counter, &version, &status, &token, &a, &f, &r.Executed, &r.Cancelled, &r.Working, &r.Position); err != nil || batch != orders[i].Batch || row != i+1 || grant != r.Grant || rev != r.Revision || counter != r.CounterVersion || version != r.FundVersion {
 				return errFamilyReceipt
 			}
-			r.Reason = "本户可用额度不足"
-		case family < amount:
-			if status != 2 || token != 0 {
+			amount := r.margin + r.fee
+			switch {
+			case remaining[r.Account] < amount:
+				if status != 1 || token != 0 {
+					return errFamilyReceipt
+				}
+				r.Reason = "本户可用额度不足"
+			case family < amount:
+				if status != 2 || token != 0 {
+					return errFamilyReceipt
+				}
+				r.Reason = "主子账户合计可用额度不足"
+			default:
+				sequence++
+				if status != 0 || token != sequence {
+					return errFamilyReceipt
+				}
+				r.Token = strconv.FormatInt(token, 10)
+				if orders[i].Cancel {
+					releases[r.Account] += amount - (r.filledMargin + r.filledFee)
+				}
+				remaining[r.Account] -= amount
+				family -= amount
+			}
+			q := orders[i]
+			var executed, cancelled, working int
+			if token != 0 {
+				executed = q.Filled
+				working = q.Lots - executed
+				if q.Cancel {
+					cancelled = working
+					working = 0
+				}
+				delta := int64(executed)
+				if q.Direction == "sell" {
+					delta = -delta
+				}
+				positions[[2]string{q.Account, q.Contract}] += delta
+			}
+			if r.Executed != executed || r.Cancelled != cancelled || r.Working != working {
 				return errFamilyReceipt
 			}
-			r.Reason = "主子账户合计可用额度不足"
-		default:
-			sequence++
-			if status != 0 || token != sequence {
+			balances[i] = [2]int64{a, f}
+		}
+		for key, v := range releases {
+			remaining[key] += v
+			family += v
+		}
+		for i := range balances {
+			r := &rows[i]
+			a, f := balances[i][0], balances[i][1]
+			if a != remaining[r.Account] || f != family || r.Position != positions[[2]string{r.Account, orders[i].Contract}] {
 				return errFamilyReceipt
 			}
-			r.Token = strconv.FormatInt(token, 10)
-			if orders[i].Cancel {
-				releases[r.Account] += amount - (r.filledMargin + r.filledFee)
-			}
-			remaining[r.Account] -= amount
-			family -= amount
+			r.Remaining = minorDisplay(a, r.Quote.Digits)
+			r.FamilyRemaining = minorDisplay(f, r.Quote.Digits)
 		}
-		q := orders[i]
-		var executed, cancelled, working int
-		if token != 0 {
-			executed = q.Filled
-			working = q.Lots - executed
-			if q.Cancel {
-				cancelled = working
-				working = 0
-			}
-			delta := int64(executed)
-			if q.Direction == "sell" {
-				delta = -delta
-			}
-			positions[[2]string{q.Account, q.Contract}] += delta
-		}
-		if r.Executed != executed || r.Cancelled != cancelled || r.Working != working {
-			return errFamilyReceipt
-		}
-		balances[i] = [2]int64{a, f}
-	}
-	for key, v := range releases {
-		remaining[key] += v
-		family += v
-	}
-	for i := range balances {
-		r := &rows[i]
-		a, f := balances[i][0], balances[i][1]
-		if a != remaining[r.Account] || f != family || r.Position != positions[[2]string{r.Account, orders[i].Contract}] {
-			return errFamilyReceipt
-		}
-		r.Remaining = minorDisplay(a, r.Quote.Digits)
-		r.FamilyRemaining = minorDisplay(f, r.Quote.Digits)
 	}
 	var extra string
 	if _, err := fmt.Fscan(out, &extra); err != io.EOF {
 		return errFamilyReceipt
 	}
+	v.family, v.sequence = family, sequence
 	return nil
 }

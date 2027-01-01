@@ -84,10 +84,109 @@
         "security": []
       }
     },
+    "/trader/orders": {
+      "post": {
+        "operationId": "traderOrders",
+        "summary": "查询本人离线委托、发起撤单或模拟确认撤余",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Trading-Book",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "query",
+                      "cancel",
+                      "confirm"
+                    ]
+                  },
+                  "request": {
+                    "type": "string",
+                    "description": "原始委托请求号"
+                  },
+                  "row": {
+                    "type": "integer",
+                    "description": "原始委托行号，从 1 开始"
+                  },
+                  "filled": {
+                    "type": "integer",
+                    "description": "confirm 必填，模拟撤余前已成交手数"
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "description": "仅限无筛选查询，每页 64 笔"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回本人可见委托及最新已核对状态"
+          },
+          "400": {
+            "description": "格式无效"
+          },
+          "401": {
+            "description": "会话无效"
+          },
+          "404": {
+            "description": "没有可见委托"
+          },
+          "409": {
+            "description": "状态或账簿不匹配"
+          },
+          "429": {
+            "description": "未受理"
+          },
+          "503": {
+            "description": "核心冻结或回执未决"
+          }
+        },
+        "security": [
+          {
+            "TraderSession": []
+          }
+        ]
+      }
+    },
     "/trader/simulate": {
       "post": {
         "operationId": "traderSimulate",
         "summary": "在登录授权范围内执行离线核心联验",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Trading-Book",
+            "description": "本次离线 API 实例登录返回的 book，实例变化须先核账",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "X-Order-Request",
+            "description": "同一交易员在此账簿内的唯一请求号，重查原回执须使用原内容及原编号",
+            "required": true,
+            "schema": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$" }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功"
@@ -102,7 +201,13 @@
             "description": "权限或账户范围不足"
           },
           "409": {
-            "description": "版本变化或已有待审申请"
+            "description": "账簿、请求编号、资金基准、时序或容量冲突"
+          },
+          "429": {
+            "description": "离线模拟忙，本次未受理"
+          },
+          "503": {
+            "description": "核心回执未决，保留原编号并停止重发"
           }
         },
         "security": [
@@ -4706,6 +4811,55 @@
               "enum": [
                 "1"
               ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "请求成功。业务状态及数据完整性以响应为准。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "参数无效、未登录、拒绝授权、版本冲突、未决或服务不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/mandates/trading-book": {
+      "get": {
+        "operationId": "getMandatesTradingBook",
+        "tags": [
+          "交易权限"
+        ],
+        "summary": "核对本实例交易日模拟资金与主子额度版本",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "day",
+            "required": true,
+            "schema": {
+              "type": "string"
             }
           }
         ],

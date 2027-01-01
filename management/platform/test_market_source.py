@@ -442,6 +442,74 @@ def family(binary):
         assert failed.returncode != 0 and not failed.stdout, failed
     assert run(second + " extra").returncode != 0
 
+    def series(rows):
+        return subprocess.run([binary, "--family-admission-v2"], text=True,
+                              input=f"1 1500 {len(rows)}\n" + "\n".join(rows) + "\n",
+                              capture_output=True, timeout=5)
+
+    # One cancellation releases only after the first cut, then a second
+    # trader fills on the same instrument. A third cut sees both holds.
+    fill = "2 2 8 4 5 6 1 7 2 3 1 5 5 0 101 1000 500 10 500 10"
+    last = second.replace("2 ", "3 ", 1)
+    rows = ["1 " + first, "2 " + fill, "3 " + last]
+    result = series(rows)
+    assert result.returncode == 0 and result.stdout.splitlines() == [
+        "1 1 7 2 1 3 0 1 796 1296 2 3 0 2",
+        "2 2 7 2 1 3 0 2 286 786 5 0 0 -3",
+        "3 3 7 2 1 3 1 0 286 786 0 0 0 0",
+    ], result
+    for bad in (["0 " + first], ["2 " + first, "1 " + fill],
+                ["1 " + first, "65 " + fill], ["1 " + first, "2 " + fill.replace("1000", "2000")]):
+        failed = series(bad)
+        assert failed.returncode != 0 and not failed.stdout, failed
+
+
+    def book(data):
+        return subprocess.run([binary, "--family-book-v1"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    one = "1 1500 1\n1 " + first + "\n"
+    two = "1 1500 1\n1 " + fill + "\n"
+    three = "1 1500 1\n1 " + last + "\n"
+    result = book(one + two + three)
+    assert result.returncode == 0 and result.stdout.splitlines() == [
+        "1 1 7 2 1 3 0 1 796 1296 2 3 0 2", "end 1 1",
+        "1 2 7 2 1 3 0 2 286 786 5 0 0 -3", "end 1 2",
+        "1 3 7 2 1 3 1 0 286 786 0 0 0 0", "end 1 3",
+    ], result
+    working = "1 1500 1\n1 " + second + "\n"
+    pending = "1 -1 1 2 8 9 1 0 0 0\n"
+    report = "1 -1 1 2 8 9 2 2 200 4\n"
+    cancelled = book(working + pending + one + report + one)
+    assert cancelled.returncode == 0 and cancelled.stdout.splitlines() == [
+        "1 2 7 2 1 3 0 1 490 990 0 0 5 0", "end 1 1",
+        "cancel 1 1 2 8 9 6 1 0 0 5 0 490 990", "end 1 1",
+        "1 1 7 2 1 3 1 0 490 990 0 0 0 0", "end 1 2",
+        "cancel 1 2 2 8 9 6 1 2 3 0 -2 796 1296", "end 1 2",
+        "1 1 7 2 1 3 0 2 592 1092 2 3 0 2", "end 1 3",
+    ], cancelled
+    for invalid in [report, pending.replace("2 8", "2 3"), pending+report+report,
+                    pending+report.replace("200 4","600 4"), pending+report.replace("2 2 200","2 5 200")]:
+        failure = book(working + invalid)
+        assert failure.returncode != 0, failure
+        assert failure.stdout.count("cancel 1 2") == int(invalid == pending+report+report)
+    allocation = "1 -2 2\n1 1 500 3 100\n2 3 1000 4 1400\n"
+    funded = working.replace("7 2 3 1", "7 2 4 1").replace("1000", "1400")
+    moved = book(working + allocation + funded)
+    assert moved.returncode == 0 and moved.stdout.splitlines()[2:] == [
+        "fund 1 3 100 100 990", "fund 2 4 1400 890 990", "end 1 1",
+        "1 2 7 2 1 4 0 2 380 480 0 0 5 0", "end 1 2",
+    ], moved
+    for invalid in [allocation.replace("1400", "1401"), allocation.replace("2 3", "2 1"),
+                    allocation.replace("2 3", "1 3"), allocation.replace("4 1400", "3 1400"),
+                    "1 -2 2\n1 1 500 2 1100\n2 3 1000 5 400\n"]:
+        failed = book(working + invalid)
+        assert failed.returncode != 0 and "fund " not in failed.stdout, failed
+    for bad in [two.replace("1500", "2000"), two.replace("1000", "999"),
+                "2" + two[1:], two[:-10], "1 1500 0\n"]:
+        failed = book(one + bad)
+        assert failed.returncode != 0 and len(failed.stdout.splitlines()) == 2, failed
+
 
 if __name__ == "__main__":
     family(sys.argv[1])

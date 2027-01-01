@@ -12,6 +12,7 @@ import (
 
 type familyOrder struct {
 	mandateProbe
+	Batch  int    `json:"batch,omitempty"`
 	Trader string `json:"trader"`
 	Price  string `json:"price"`
 	Lots   int    `json:"lots"`
@@ -20,6 +21,7 @@ type familyOrder struct {
 }
 
 type familyDecision struct {
+	Batch           int        `json:"batch"`
 	Executed        int        `json:"executed"`
 	Cancelled       int        `json:"cancelled"`
 	Working         int        `json:"working"`
@@ -41,12 +43,13 @@ type familyDecision struct {
 	FilledMargin    string     `json:"filledMargin"`
 	FilledFee       string     `json:"filledFee"`
 
+	snapshot                                                      rateSnapshot
 	ticks, available, total, margin, fee, filledMargin, filledFee int64
 }
 
-func (a accounts) familyAdmission(c *gin.Context) { a.admitBatch(c, false) }
-func (a accounts) traderAdmission(c *gin.Context) { a.admitBatch(c, true) }
-func (a accounts) admitBatch(c *gin.Context, trading bool) {
+func (a accounts) familyAdmission(c *gin.Context)    { a.admitBatch(c, nil) }
+func (d *traderDesk) traderAdmission(c *gin.Context) { d.accounts.admitBatch(c, d) }
+func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 	var req struct {
 		Orders []familyOrder `json:"orders"`
 	}
@@ -54,10 +57,20 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 		return
 	}
 	if len(req.Orders) < 1 || len(req.Orders) > 64 {
-		fail(c, 400, "每批限 1 至 64 笔")
+		fail(c, 400, "一次联验合计限 1 至 64 笔")
 		return
 	}
-	for _, q := range req.Orders {
+	last := 0
+	for i := range req.Orders {
+		q := &req.Orders[i]
+		if q.Batch == 0 {
+			q.Batch = 1 // Original single-batch requests.
+		}
+		if q.Batch < last || q.Batch > last+1 {
+			fail(c, 400, "批次须从 1 开始，按顺序连续排列")
+			return
+		}
+		last = q.Batch
 		if !q.validate() || q.Action != "order" || !bindingCode.MatchString(q.Trader) ||
 			!opsDecimal.MatchString(q.Price) || rateNumber(q.Price).Sign() <= 0 || q.Lots < 1 || q.Lots > 999999999 ||
 			q.Filled < 0 || q.Filled > q.Lots || q.Cancel && q.Filled == q.Lots ||
@@ -67,10 +80,23 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 		}
 	}
 	ctx := c.Request.Context()
+	var ticket bookTicket
+	if desk != nil {
+		if c.GetHeader("X-Trading-Book") != desk.epoch || !bindingCode.MatchString(c.GetHeader("X-Order-Request")) {
+			fail(c, 409, "请核对交易员登录返回的账簿编号及委托请求编号")
+			return
+		}
+		if !desk.mu.TryLock() {
+			fail(c, 429, "离线模拟忙，本次未接收")
+			return
+		}
+		defer desk.mu.Unlock()
+		ticket = desk.ticket(req.Orders, c.GetHeader("X-Order-Request"))
+	}
 	rows := make([]familyDecision, len(req.Orders))
 	err := pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		p := actor(c)
-		if trading {
+		if desk != nil {
 			var e error
 			p, e = traderScope(ctx, tx, c.GetHeader("Authorization"))
 			if e != nil {
@@ -81,11 +107,17 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 					return errScope
 				}
 			}
+			if ticket.prior != nil {
+				if ticket.prior.digest != ticket.digest {
+					return bookConflict("同一请求编号的委托内容不一致")
+				}
+				return nil
+			}
 		}
 		var master, currency string
 		for i, q := range req.Orders {
 			r := &rows[i]
-			r.Account = q.Account
+			r.Account, r.Batch = q.Account, q.Batch
 			reason, err := q.compile(ctx, tx, p, r)
 			if err != nil {
 				var problem rateIssue
@@ -104,14 +136,26 @@ func (a accounts) admitBatch(c *gin.Context, trading bool) {
 			}
 			master, currency = r.Master, r.Quote.Currency
 		}
+		if desk != nil && master != "" {
+			return desk.prepare(ctx, tx, &ticket, master, currency, req.Orders, rows)
+		}
 		return nil
 	})
+	var conflict bookConflict
+	if errors.As(err, &conflict) {
+		fail(c, 409, conflict.Error())
+		return
+	}
 	if errors.Is(err, errTraderLogin) {
 		fail(c, 401, "交易登录已失效，请重新登录")
 		return
 	}
 	if err != nil {
 		mandateFailure(c, err)
+		return
+	}
+	if desk != nil {
+		desk.submit(c, ticket, req.Orders, rows)
 		return
 	}
 	// Release the database snapshot before starting the isolated memory owner.
@@ -182,13 +226,8 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return "委托价格不符合最小变动价位或超出范围", nil
 	}
 	r.ticks = ticks.Num().Int64()
-	in := trialRateInput(q.Account, q.Contract, q.Day, q.Price, "多", q.Lots)
-	if q.Direction == "sell" {
-		in.Side = "short"
-	}
-	if q.Purpose == "hedge" {
-		in.Hedge = "hedge"
-	}
+	r.snapshot = s
+	in := q.rateTrial(q.Lots)
 	r.Quote, err = s.quote(in)
 	if err != nil {
 		return "", err
@@ -257,4 +296,15 @@ func (r *familyDecision) budget(ctx context.Context, tx pgx.Tx, day string) (str
 	}
 	r.available, r.total = max(a, 0), max(t, 0)
 	return "", nil
+}
+
+func (q familyOrder) rateTrial(lots int) rateTrial {
+	in := trialRateInput(q.Account, q.Contract, q.Day, q.Price, "多", lots)
+	if q.Direction == "sell" {
+		in.Side = "short"
+	}
+	if q.Purpose == "hedge" {
+		in.Hedge = "hedge"
+	}
+	return in
 }

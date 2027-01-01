@@ -836,7 +836,9 @@ void multiplexed(std::unique_ptr<Controller>& control,const Path& root,U start,
 }
 
 int main(int argc,char** argv) try {
-  if (argc==2 && std::string_view(argv[1])=="--family-admission-v1") return family_admission::run();
+  if (argc==2 && std::string_view(argv[1])=="--family-book-v1") return family_admission::OfflineSeries::run(true,true);
+  if (argc==2 && std::string_view(argv[1])=="--family-admission-v1") return family_admission::OfflineSeries::run(false);
+  if (argc==2 && std::string_view(argv[1])=="--family-admission-v2") return family_admission::OfflineSeries::run(true);
   // The management service never supplies this switch. Its default mode
   // cannot silently create a fixed-rate account from a truncated command.
   const bool legacy=argc==5 && std::string_view(argv[4])=="--legacy-fixture";
