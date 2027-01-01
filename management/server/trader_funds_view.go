@@ -17,6 +17,8 @@ type bookUsage struct {
 	pending                             int
 }
 type fundPicture struct {
+	clock            time.Time
+	quotes           map[quoteKey]deskQuote
 	quantitiesByKey  map[[2]string]quantityUsage
 	inventory        dayInventory
 	facts            []positionFact
@@ -43,7 +45,7 @@ func (d *traderDesk) publishFunds() {
 			usage[account] = bookUsage{margin: delta.margin, marked: delta.pnl}
 		}
 		indices[b] = len(pictures)
-		pictures = append(pictures, fundPicture{quantitiesByKey: maps.Clone(b.check.usage), inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
+		pictures = append(pictures, fundPicture{quotes: maps.Clone(b.quotes), clock: b.latest, quantitiesByKey: maps.Clone(b.check.usage), inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
 	}
 	for _, o := range d.orders {
 		r := &o.decision
@@ -99,6 +101,14 @@ func (p fundPicture) row(id string) gin.H {
 		return r
 	}
 	if positions, verified := p.positions(id, u.margin); verified {
+		if !p.clock.IsZero() {
+			r["valuationAt"] = p.clock
+		}
+		if move, complete := p.floating(id, positions); complete {
+			r["floating"] = money(move)
+		} else {
+			r["valuationWarning"] = "部分持仓缺同账户、同柜台版本的有效模拟盘口"
+		}
 		r["positions"] = positions
 		if q, ok := p.quantities(id, positions); ok {
 			r["quantities"] = q
@@ -149,6 +159,7 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 					continue
 				}
 				r := p.row(id)
+				r["account"] = id
 				rows = append(rows, r)
 				if q, ok := r["quantities"].([]contractUsage); ok && len(q) > 0 {
 					grant, err := currentMandate(ctx, tx, id, tradeDay)
@@ -191,6 +202,9 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 					r["basis"] = "主子资金或成员已变化，待核对"
 				} else {
 					r["basis"] = "主子资金版本一致"
+					if err := p.valueAccounts(ctx, tx, []gin.H{r}); err != nil {
+						return err
+					}
 				}
 			}
 			return nil

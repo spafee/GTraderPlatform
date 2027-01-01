@@ -15,11 +15,18 @@ const fields = {
   margin: '持仓保证金',
   realized: '累计平仓盈亏',
   marked: '累计盯市盈亏',
+  floating: '模拟浮动盈亏',
+  dynamicEquity: '模拟动态权益',
+  riskPercent: '模拟风险度（%）',
   fee: '成交手续费',
   remaining: '本户剩余',
   family: '主子合计剩余',
 }
 type Position = {
+  markTime?: string
+  markSource?: string
+  markPrice?: string
+  floating?: string
   contract: string
   counter: string
   counterVersion: string
@@ -35,6 +42,8 @@ type Position = {
   margin: string
 }
 type Row = {
+  valuationAt?: string
+  valuationWarning?: string
   currentGrant?: string
   currentCaps?: Caps
   quantityWarning?: string
@@ -204,6 +213,11 @@ function amount(value?: string) {
       <strong>{{ r.currency }} · 主账户 {{ r.master }}</strong>
       <p>核心快照 {{ when(r.at) }}（北京时间） · {{ r.basis }}</p>
       <p v-if="r.warning" role="alert" class="warn">{{ r.warning }}</p>
+      <p v-if="r.valuationWarning" class="warn" role="alert">{{ r.valuationWarning }}</p>
+      <p v-if="r.valuationAt" class="muted">
+        模拟估值时点 {{ r.valuationAt }} ·
+        多头用买一，空头用卖一。价格来自提交的模拟盘口，仅供核对，不计入可用额度或亏损限制。
+      </p>
       <p v-if="r.pending">{{ r.pending }} 笔撤单待确认，挂单仍占用额度</p>
       <dl>
         <div v-for="(label, key) in fields" :key="key">
@@ -275,9 +289,12 @@ function amount(value?: string) {
                 <th>平仓锁定</th>
                 <th>未锁定</th>
                 <th>乘数</th>
-                <th>开仓均价</th>
-                <th>开仓名义金额</th>
+                <th>持仓成本均价</th>
+                <th>持仓成本金额</th>
                 <th>持仓保证金</th>
+                <th>估值价</th>
+                <th>浮动盈亏</th>
+                <th>模拟盘口来源及时间</th>
               </tr>
             </thead>
             <tbody>
@@ -299,6 +316,9 @@ function amount(value?: string) {
                 <td>{{ amount(p.average) }}</td>
                 <td>{{ amount(p.notional) }}</td>
                 <td>{{ amount(p.margin) }}</td>
+                <td>{{ amount(p.markPrice) }}</td>
+                <td>{{ amount(p.floating) }}</td>
+                <td>{{ p.markTime ? p.markSource + ' · ' + p.markTime : '—' }}</td>
               </tr>
             </tbody>
           </table>

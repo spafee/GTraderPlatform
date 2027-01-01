@@ -86,7 +86,7 @@ func TestFamilyMarketIOC(t *testing.T) {
 		t.Helper()
 		trade, stop := splitProcess(t, dsn, "trader")
 		defer stop()
-		client := clientFixture{t: t, r: trade}
+		client := clientFixture{t: t, r: trade, cookie: a.cookie}
 		var session struct{ Token, Book string }
 		login := client.call("POST", "trader/login", sign(), 200)
 		if json.Unmarshal(login.Body.Bytes(), &session) != nil || session.Token == "" {
@@ -102,6 +102,28 @@ func TestFamilyMarketIOC(t *testing.T) {
 		if !strings.Contains(receipt, `"remaining":"759520.00"`) || replay != "" && receipt != replay {
 			t.Fatal(receipt)
 		}
+		verify := func(floating, equity string) {
+			t.Helper()
+			path := "mandates/trading-book?day=" + tradeDay + "&account=" + q.Account
+			var book struct {
+				Rows []struct {
+					Floating, DynamicEquity, RiskPercent, ValuationWarning string
+					Positions                                              []positionPicture
+				}
+			}
+			w := client.call("GET", path, "", 200)
+			if json.Unmarshal(w.Body.Bytes(), &book) != nil || len(book.Rows) != 1 {
+				t.Fatal("missing simulated book")
+			}
+			row := book.Rows[0]
+			if row.Floating != floating || row.DynamicEquity != equity || row.RiskPercent == "" || row.ValuationWarning != "" {
+				t.Fatal(row)
+			}
+			if floating != "0.00" && (len(row.Positions) != 1 || row.RiskPercent != "24.0259" || row.Positions[0].MarkPrice != "3999" || row.Positions[0].MarkTime != top.Exchange || row.Positions[0].Floating != floating) {
+				t.Fatal(row.Positions)
+			}
+		}
+		verify("-600.00", "998920.00")
 		client.call("POST", "trader/simulate?ref=duplicate", body(q), 409)
 		changed, depth := q, top
 		depth.AskLots = 1
@@ -112,6 +134,7 @@ func TestFamilyMarketIOC(t *testing.T) {
 			if out := client.call("POST", "trader/simulate?ref=close", body(sell), 200).Body.String(); !strings.Contains(out, `"realized":"-600.00"`) {
 				t.Fatal(out)
 			}
+			verify("0.00", "998440.12")
 		}
 		return receipt
 	}

@@ -244,6 +244,9 @@ func (o *bookOrder) report(action string, filled int) (bool, error) {
 	if intermediate {
 		b.partials++
 	}
+	if delta != 0 {
+		b.rememberQuote(o.order, r, true)
+	}
 	o.pending, o.confirmed, o.decision = (phase == 1 || o.pending) && r.Working > 0, phase == 2, r
 	return false, nil
 }

@@ -136,6 +136,10 @@ test('family monitor keeps account, trader, contract and revision together', asy
               account,
               base: '1000000.00',
               remaining: '37360.00',
+              floating: '-600.00',
+              dynamicEquity: '998920.00',
+              valuationAt: at,
+              riskPercent: '24.0259',
               pending: 1,
               confirmedNet: '-480.00',
               lossCase: '78',
@@ -198,6 +202,9 @@ test('family monitor keeps account, trader, contract and revision together', asy
   await expect(overview).toContainText('56400.00')
   await expect(overview).toContainText('触及亏损限额，仅可平仓')
   await expect(overview).toContainText('-480.00')
+  await expect(overview).toContainText('998920.00')
+  await expect(overview).toContainText('24.0259%')
+  await expect(overview).toContainText('模拟估值时点 ' + at)
   await overview.getByRole('button', { name: /931002/ }).click()
   await overview.getByLabel('核对交易员').selectOption('T02')
   await expect(overview).not.toContainText('IF2701')
