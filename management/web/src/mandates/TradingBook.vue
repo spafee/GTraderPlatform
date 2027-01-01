@@ -22,6 +22,7 @@ type Position = {
   purpose: TradePurpose
   side: 'long' | 'short'
   lots: number
+  overnightLots?: number
   locked: number
   free: number
   notional: string
@@ -108,6 +109,7 @@ type Observation = {
   reason?: string
 }
 type Order = {
+  overnight?: boolean
   orderType?: string
   caps?: Caps
   before?: Usage
@@ -248,6 +250,7 @@ function amount(value?: string) {
       <p v-else-if="!r.positions">当前持仓不可用</p>
       <p v-else-if="!r.positions.length">当前无未平今仓</p>
       <template v-else>
+        <p>隔夜预留为按隔夜规则开仓的未平手数，含平仓锁定，尚未跨日结转。</p>
         <div class="grid-scroll positions">
           <table :aria-label="'当日持仓 ' + r.currency">
             <thead>
@@ -257,6 +260,7 @@ function amount(value?: string) {
                 <th>用途</th>
                 <th>方向</th>
                 <th>持仓</th>
+                <th>其中隔夜预留</th>
                 <th>平仓锁定</th>
                 <th>未锁定</th>
                 <th>乘数</th>
@@ -277,6 +281,7 @@ function amount(value?: string) {
                 <td>{{ rights[p.purpose] }}</td>
                 <td>{{ p.side === 'long' ? '多' : '空' }}</td>
                 <td>{{ p.lots }}</td>
+                <td>{{ p.overnightLots ?? '—' }}</td>
                 <td>{{ p.locked }}</td>
                 <td>{{ p.free }}</td>
                 <td>{{ p.multiplier }}</td>
@@ -421,7 +426,8 @@ function amount(value?: string) {
                             ? '平'
                             : ''
                     }}
-                    / {{ o.orderType === 'market' ? '市价余撤 · ' : '' }}{{ o.price }}
+                    <template v-if="o.overnight"> · 隔夜预留</template> /
+                    {{ o.orderType === 'market' ? '市价余撤 · ' : '' }}{{ o.price }}
                   </td>
                   <td>{{ states[o.state] }}</td>
                   <td>{{ o.lots }}</td>

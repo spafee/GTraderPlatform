@@ -70,6 +70,12 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 		u.confirmed += int64(o.decision.Cancelled)
 		qty[k] = u
 	}
+	night := map[[2]string]int64{}
+	for _, lot := range b.check.inventory {
+		if lot.overnight {
+			night[[2]string{lot.key.account, lot.key.contract}] += int64(lot.lots)
+		}
+	}
 	var scopes [][2]string
 	for k := range b.scopes {
 		scopes = append(scopes, k)
@@ -84,7 +90,7 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 		}
 		u := b.check.usage[k]
 		fmt.Fprintf(&names, "scope %d %q %d %q\n", a, k[0], c, k[1])
-		fmt.Fprintln(&want, "scope", a, c, qty[k].working, qty[k].confirmed, u.Gross, u.Day, b.check.positions[k])
+		fmt.Fprintln(&want, "scope", a, c, qty[k].working, qty[k].confirmed, u.Gross, u.Day, b.check.positions[k], night[k])
 	}
 	for _, contract := range slices.Sorted(maps.Keys(b.market)) {
 		p := b.market[contract]
@@ -102,7 +108,7 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 			pending = 1
 		}
 		fmt.Fprintf(&names, "working %s %q %q %d %q %q\n", r.Token, q.Trader, o.request, o.row, q.Strategy, r.Counter)
-		fmt.Fprintln(&want, "working", r.Token, ids[q.Account], ids[q.Trader], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Executed, r.Working, pending, r.margin-r.filledMargin, r.fee-r.filledFee)
+		fmt.Fprintln(&want, "working", r.Token, ids[q.Account], ids[q.Trader], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Executed, r.Working, pending, r.margin-r.filledMargin, r.fee-r.filledFee, q.overnightCode())
 		n++
 	}
 	for _, s := range b.signals {

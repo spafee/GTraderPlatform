@@ -43,13 +43,15 @@ class OfflineSeries final {
     return true;
   }
 
-  static bool read_order(Book::Instruction& x,bool series,bool extended,bool limits,bool arbitrage) {
+  struct Terms { bool arbitrage,carry; };
+  static bool read_order(Book::Instruction& x,bool series,bool extended,bool limits,Terms terms) {
       if ((series && !(std::cin>>x.batch)) ||
           !(std::cin>>x.row>>x.account>>x.trader>>x.venue>>x.instrument>>x.route
             >>x.counter_version>>x.mandate>>x.revision>>x.fund_version>>x.sell>>x.lots>>x.filled
             >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee) ||
-          (extended && !(std::cin>>x.closing>>x.hedge>>x.multiplier>>x.value)) || (!arbitrage && x.hedge>1) ||
-          (limits && !(std::cin>>x.max_order>>x.max_gross>>x.max_day))) return false;
+          (extended && !(std::cin>>x.closing>>x.hedge>>x.multiplier>>x.value)) || (!terms.arbitrage && x.hedge>1) ||
+          (limits && !(std::cin>>x.max_order>>x.max_gross>>x.max_day)) ||
+          (terms.carry && !(std::cin>>x.overnight))) return false;
       return true;
   }
 
@@ -64,7 +66,7 @@ class OfflineSeries final {
       std::cout<<'\n';
   }
 
-  static bool observe(Book& book,U key,bool conditional,bool arbitrage) {
+  static bool observe(Book& book,U key,bool conditional,Terms terms) {
     using namespace gtrader;
     U fresh{},id{},evaluated{},digits{},scale{};
     I opening{},tick{};
@@ -74,7 +76,7 @@ class OfflineSeries final {
     if (!(std::cin>>fresh>>id>>opening>>currency>>digits>>tick>>scale>>q.trading_day.yyyymmdd
            >>q.sequence>>q.exchange_time_ns>>q.receive_time_ns>>evaluated
            >>q.bid_ticks>>q.ask_ticks>>q.bid_lots>>q.ask_lots) ||
-        !read_order(x,true,true,true,arbitrage) || fresh>1 || !id || id>32 || scale>9 || digits>9) return false;
+        !read_order(x,true,true,true,terms) || fresh>1 || !id || id>32 || scale>9 || digits>9) return false;
     q.source={1,x.venue,x.instrument,1};
     q.venue=x.venue;
     q.instrument=x.instrument;
@@ -97,7 +99,7 @@ class OfflineSeries final {
     return true;
   }
 
-  static void observations(const Book::Checkpoint& cut) {
+  static void observations(const Book::Checkpoint& cut,Terms terms) {
     for (const auto& o:cut.observations) {
       const auto& q=o.quote;
       const auto& x=o.terms;
@@ -112,16 +114,18 @@ class OfflineSeries final {
                <<x.account<<' '<<x.trader<<' '<<x.venue<<' '<<x.instrument<<' '<<x.route<<' '<<x.counter_version
                <<' '<<x.mandate<<' '<<x.revision<<' '<<x.fund_version<<' '<<x.sell<<' '<<x.lots<<' '<<x.ticks
                <<' '<<x.available<<' '<<x.margin<<' '<<x.fee<<' '<<x.hedge<<' '<<x.multiplier<<' '<<x.value
-               <<' '<<x.max_order<<' '<<x.max_gross<<' '<<x.max_day<<' '<<o.status<<' '<<o.token<<'\n';
+               <<' '<<x.max_order<<' '<<x.max_gross<<' '<<x.max_day;
+      if (terms.carry) std::cout<<' '<<x.overnight;
+      std::cout<<' '<<o.status<<' '<<o.token<<'\n';
     }
   }
 
-  static bool batch(Book& book,U key,I total,bool series,bool stream,bool extended,bool limits,bool arbitrage) {
+  static bool batch(Book& book,U key,I total,bool series,bool stream,bool extended,bool limits,Terms terms) {
     U count{};
     if (!(std::cin>>count) || !count || count>64) return false;
     std::vector<Book::Instruction> orders(count);
     std::vector<Book::Result> results(count);
-    for (auto& x:orders) if (!read_order(x,series,extended,limits,arbitrage)) return false;
+    for (auto& x:orders) if (!read_order(x,series,extended,limits,terms)) return false;
     if (!stream && !(std::cin>>std::ws).eof()) return false;
     if (!book.admit(key,total,orders,results)) return false;
     for (U i=0;i<count;++i) {
@@ -134,13 +138,13 @@ class OfflineSeries final {
 
 public:
   static int run(bool stream,unsigned version) {
-    if (!version || version>(stream ? 8u : 5u)) return 2;
+    if (!version || version>(stream ? 9u : 6u)) return 2;
     const bool series=stream || version>=2;
     const bool extended=version>=(stream ? 2u : 3u);
     const bool limits=version>=(stream ? 3u : 4u);
     const bool versioned=stream && version>=4, checkpoints=stream && version>=5;
     const bool signals=stream && version>=6, conditions=stream && version>=7;
-    const bool arbitrage=version>=(stream ? 8u : 5u);
+    const Terms terms{version>=(stream ? 8u : 5u),version>=(stream ? 9u : 6u)};
     Book book(stream,extended);
     do {
       U key{};
@@ -151,21 +155,27 @@ public:
         if (!final) return 3;
         for (const auto& b:final->balances)
           std::cout<<"balance "<<b.account<<' '<<b.version<<' '<<b.opening<<' '<<b.remaining<<'\n';
-        for (const auto& s:final->scopes)
+        for (const auto& s:final->scopes) {
           std::cout<<"scope "<<s.account<<' '<<s.instrument<<' '<<s.working<<' '<<s.confirmed
-                   <<' '<<s.gross<<' '<<s.day<<' '<<s.position<<'\n';
-        for (const auto& o:final->orders)
+                   <<' '<<s.gross<<' '<<s.day<<' '<<s.position;
+          if (terms.carry) std::cout<<' '<<s.overnight;
+          std::cout<<'\n';
+        }
+        for (const auto& o:final->orders) {
           std::cout<<"working "<<o.serial<<' '<<o.account<<' '<<o.trader<<' '<<o.instrument
                    <<' '<<o.route<<' '<<o.version<<' '<<o.filled<<' '<<o.working<<' '<<o.pending
-                   <<' '<<o.margin<<' '<<o.fee<<'\n';
-        if (signals) observations(*final);
+                   <<' '<<o.margin<<' '<<o.fee;
+          if (terms.carry) std::cout<<' '<<o.overnight;
+          std::cout<<'\n';
+        }
+        if (signals) observations(*final,terms);
       } else if (stream && signals && (total==-4 || (conditions && total==-5))) {
-        if (!observe(book,key,total==-5,arbitrage)) return 3;
+        if (!observe(book,key,total==-5,terms)) return 3;
       } else if (stream && total==-1) {
         if (!report(book,key,extended)) return 3;
       } else if (stream && total==-2) {
         if (!allocate(book,key)) return 3;
-      } else if (!batch(book,key,total,series,stream,extended,limits,arbitrage)) return 2;
+      } else if (!batch(book,key,total,series,stream,extended,limits,terms)) return 2;
       if (stream) {
         const auto snap=book.snapshot();
         if (!snap) return 3;

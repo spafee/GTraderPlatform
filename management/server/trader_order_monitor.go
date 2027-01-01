@@ -25,6 +25,7 @@ type orderPicture struct {
 	Counter   string             `json:"counter,omitempty"`
 	Currency  string             `json:"currency,omitempty"`
 	Direction string             `json:"direction"`
+	Overnight bool               `json:"overnight"`
 	OrderType string             `json:"orderType"`
 	Price     string             `json:"price"`
 	Lots      int                `json:"lots"`
@@ -76,7 +77,7 @@ type deskPicture struct {
 
 func (d *traderDesk) captureOrder(o *bookOrder) {
 	q, r := o.order, o.decision
-	row := orderPicture{Offset: q.Offset, Released: r.Released, Realized: r.Realized, Request: o.request, Row: o.row, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract, Counter: r.Counter, Currency: r.Quote.Currency, Direction: q.Direction, OrderType: q.OrderType, Price: q.Price, Lots: q.Lots, Executed: r.Executed, Cancelled: r.Cancelled, Working: r.Working, State: o.state(), Reason: r.Reason}
+	row := orderPicture{Offset: q.Offset, Released: r.Released, Realized: r.Realized, Request: o.request, Row: o.row, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract, Counter: r.Counter, Currency: r.Quote.Currency, Direction: q.Direction, Overnight: q.Overnight, OrderType: q.OrderType, Price: q.Price, Lots: q.Lots, Executed: r.Executed, Cancelled: r.Cancelled, Working: r.Working, State: o.state(), Reason: r.Reason}
 	if r.Before != nil {
 		row.Before = r.Before
 		row.Caps = r.Caps

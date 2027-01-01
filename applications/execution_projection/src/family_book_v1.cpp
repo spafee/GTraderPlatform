@@ -311,7 +311,8 @@ struct ContinuousTradingV1::FamilyBook::State {
     for (auto& x:orders) {
       if (!x.batch || x.batch>64 || x.batch<last_batch) return false;
       last_batch=x.batch;
-      if ((extended && (x.closing>1 || x.hedge>2 || !x.multiplier || x.value<=0)) ||
+      if (x.overnight>1 || (x.overnight && (!extended || x.closing)) ||
+          (extended && (x.closing>1 || x.hedge>2 || !x.multiplier || x.value<=0)) ||
           (!extended && (x.closing || x.hedge || x.multiplier || x.value || x.max_order || x.max_gross || x.max_day)) ||
           x.max_order>999999999 || x.max_gross>999999999 || x.max_day>999999999
           || x.row<=last_row || x.row>64 || !x.fund_version || !x.account || !x.trader || !x.venue || !x.instrument || !x.route ||
@@ -420,7 +421,7 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
     const auto position=lane.core.position_lots(1,k.first,k.second);
     if (!position) return {};
     const auto& u=lane.usage;
-    out.scopes.push_back({k.first,k.second,u.working,u.confirmed,u.gross,u.day,*position});
+    out.scopes.push_back({k.first,k.second,u.working,u.confirmed,u.gross,u.day,*position,s.inventory.carry_lots(k.first,k.second)});
   }
   U working{};
   out.orders.reserve(s.sequence);
@@ -435,7 +436,7 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
         order->external!=hold->lots || hold->lots!=x.lots-x.filled) return {};
     working+=hold->lots;
     out.orders.push_back({i+1,x.account,x.trader,x.instrument,x.route,x.counter_version,
-                          x.filled,hold->lots,entry.pending,x.margin-x.filled_margin,x.fee-x.filled_fee});
+                          x.filled,hold->lots,entry.pending,x.margin-x.filled_margin,x.fee-x.filled_fee,x.overnight});
   }
   if (working!=cut->working) return {};
   return out;
@@ -491,8 +492,11 @@ BusinessStepV1 Book::quote(U key,U strategy,const strategy_sim::NormalizedTopOfB
   if (!s.ready() || !key || key!=s.master || q.trading_day!=s.day || now<s.clock ||
       !s.signals.contains(strategy)) return Step::Refused;
   auto& signal=s.signals.at(strategy);
-  if (x.hedge>2 || (!signal.rows.empty() && s.observations[signal.rows.front()].terms.hedge!=x.hedge))
-    return Step::Refused;
+  if (x.hedge>2 || x.overnight>1) return Step::Refused;
+  if (!signal.rows.empty()) {
+    const auto& first=s.observations[signal.rows.front()].terms;
+    if (first.hedge!=x.hedge || first.overnight!=x.overnight) return Step::Refused;
+  }
   if (conditional!=signal.binding.conditional) return Step::Refused;
   // Preserve original-sequence replay checks. Once fired, no subsequent
   // sequence can re-arm the same condition, even after funds are released.

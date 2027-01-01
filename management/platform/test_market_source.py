@@ -579,6 +579,32 @@ def family(binary):
         return subprocess.run([binary, "--family-book-v8"], text=True,
                               input=data, capture_output=True, timeout=5)
 
+    def book9(data):
+        return subprocess.run([binary, "--family-book-v9"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    def intent(data, night):
+        return data.rstrip() + f" {night}\n"
+
+    # Locked and residual parcels keep the original holding intent. A
+    # same-day close consumes FIFO and must never declare carry itself.
+    def carry(sell, lots, price, closing, night):
+        row = leg(sell, lots, lots, 0 if closing else 100 * lots, price, closing)
+        return intent(row.rstrip() + " 0 0 0", night)
+
+    night = carry(0, 3, 100, 0, 1)
+    day = carry(0, 2, 100, 0, 0)
+    unwind = carry(1, 2, 101, 1, 0)
+    checked = book9(night + day + unwind + "1 -3\n")
+    assert checked.returncode == 0 and "scope 2 5 0 0 3 5 3 1\n" in checked.stdout, checked
+    assert book9(carry(1, 1, 100, 1, 1)).returncode != 0
+    assert book9(carry(0, 1, 100, 0, 2)).returncode != 0
+    assert book9(intent(armed, 1) + intent(fire, 0)).returncode != 0
+    overnight = book9(intent(armed, 1) + intent(fire, 1) + "1 -3\n")
+    assert overnight.returncode == 0 and any(
+        line.startswith("working ") and line.endswith(" 1")
+        for line in overnight.stdout.splitlines()), overnight
+
     arb = by_purpose(armed, 2)
     assert once(arb).returncode != 0
     assert book8(by_purpose(armed, 3)).returncode != 0

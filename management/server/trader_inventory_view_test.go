@@ -10,8 +10,8 @@ func TestTraderInventoryView(t *testing.T) {
 	hedge.purpose = "hedge"
 	b := &traderBook{digits: 2, master: "M", check: newFamilyCheck(), opening: bookBases{"0001": {cash: 1200000}}}
 	b.check.inventory = dayInventory{
-		{key, "9", 1, 120000000, 50}, {key, "", 2, 120030000, 101}, {short, "", 3, 120000000, 99},
-		{hedge, "", 1, 121000000, 51}, {other, "", 1337, 1, 1234}}
+		{key, "9", 1, 120000000, 50, true}, {key, "", 2, 120030000, 101, false}, {short, "", 3, 120000000, 99, true},
+		{hedge, "", 1, 121000000, 51, false}, {other, "", 1337, 1, 1234, false}}
 	b.check.remaining["0001"] = 1199699
 	d := &traderDesk{books: map[[2]string]*traderBook{{"M", "CNY"}: b}}
 	add := func(k inventoryKey, offset, direction, token string, n, w int, m int64) {
@@ -28,7 +28,7 @@ func TestTraderInventoryView(t *testing.T) {
 	d.orders[3].decision.Working = 0
 	b.check.inventory[0].token = ""
 	rows, ok := snap.positions("0001", 301)
-	if !ok || len(rows) != 3 || rows[1].Version != "9007199254740993" || rows[1].Lots != 3 || rows[1].Locked != 1 || rows[1].Free != 2 || rows[1].Average != "4000.66666667" || rows[1].Notional != "3600600.00" || rows[1].Margin != "1.51" || rows[2].Side != "short" {
+	if !ok || len(rows) != 3 || rows[1].Version != "9007199254740993" || rows[1].Lots != 3 || rows[1].OvernightLots != 1 || rows[2].OvernightLots != 3 || rows[1].Locked != 1 || rows[1].Free != 2 || rows[1].Average != "4000.66666667" || rows[1].Notional != "3600600.00" || rows[1].Margin != "1.51" || rows[2].Side != "short" {
 		t.Fatal(rows, ok)
 	}
 	if _, ok := snap.positions("0001", 302); ok {

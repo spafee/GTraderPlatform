@@ -29,6 +29,12 @@ const dimensions: {
 const result = shallowRef<{ allowed: boolean; reason: string; source: Entry | null }>()
 const error = ref('')
 const loading = ref(false)
+watch(
+  () => q.offset,
+  () => {
+    q.overnight = false
+  },
+)
 watch(q, () => {
   result.value = undefined
   error.value = ''
@@ -80,7 +86,9 @@ async function check() {
               </option>
             </select></label
           >
-          <label class="hold"><input v-model="q.overnight" type="checkbox" />隔夜持仓</label>
+          <label v-if="q.offset === 'open'" class="hold"
+            ><input v-model="q.overnight" type="checkbox" />隔夜持仓</label
+          >
         </template>
       </fieldset>
       <div v-if="result" class="result" role="status">
