@@ -2,7 +2,7 @@
 import { reactive, shallowRef, watch } from 'vue'
 import { api, errorText } from '../api'
 import { labels, choices, title, conditions, price, tierPeriods, type Rule } from './model'
-const props = defineProps<{ account: string }>()
+const props = defineProps<{ account: string; batch?: string }>()
 const emit = defineEmits<{ close: [] }>()
 interface Source {
   batch: string
@@ -36,6 +36,14 @@ interface Result {
   product: string
   multiplier: number
 }
+interface Impact {
+  batch: string
+  before: Result
+  after: Result
+  marginDelta?: string
+  feeDelta?: string
+}
+const impact = shallowRef<Impact>()
 const form = reactive({
   account: props.account,
   contract: '',
@@ -63,6 +71,7 @@ const methods: Record<string, string> = {
   truncate: '截断',
 }
 watch(form, () => {
+  impact.value = undefined
   result.value = undefined
   error.value = ''
 })
@@ -83,6 +92,7 @@ async function calculate() {
     return
   }
   busy.value = true
+  impact.value = undefined
   result.value = undefined
   error.value = ''
   const payload = {
@@ -94,10 +104,13 @@ async function calculate() {
     pairLots: form.mode === 'single' ? 0 : form.mode === 'spread' ? form.lots : form.pairLots,
   }
   try {
-    result.value = await api<Result>('/api/rates/trial', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    })
+    const options = { method: 'POST', body: JSON.stringify(payload) }
+    if (props.batch) {
+      const change = await api<Impact>('/api/rates/trial?id=' + encodeURIComponent(props.batch), options)
+      if (change.batch !== props.batch) throw new Error('申请编号不一致，请重新打开申请')
+      impact.value = change
+      result.value = change.after
+    } else result.value = await api<Result>('/api/rates/trial', options)
   } catch (e) {
     error.value = errorText(e)
   } finally {
@@ -109,10 +122,13 @@ async function calculate() {
   <el-dialog
     :model-value="true"
     width="min(800px,94vw)"
-    title="保证金与手续费试算"
+    :title="batch ? '费率调整试算 #' + batch : '保证金与手续费试算'"
     @close="emit('close')"
   >
     <div class="rate-ui">
+      <p v-if="batch" class="muted">
+        仅模拟此申请获批后的结果。按输入的账户、合约和交易日计算，未修改生效规则。
+      </p>
       <form @submit.prevent="calculate">
         <fieldset class="rgrid" :disabled="busy">
           <label>账户编号<input v-model.trim="form.account" maxlength="18" required /></label>
@@ -173,6 +189,33 @@ async function calculate() {
             result.rounding ? methods[result.rounding] + ' ' + result.digits + ' 位' : '币种规则不可用'
           }}
         </p>
+        <template v-if="impact">
+          <table class="comparison" aria-label="本次费率调整影响">
+            <thead>
+              <tr>
+                <th>项目</th>
+                <th>当前</th>
+                <th>拟调整</th>
+                <th>差额</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="key in ['margin', 'fee'] as const" :key="key">
+                <th>{{ key === 'margin' ? '保证金' : '手续费' }}</th>
+                <td :title="impact.before[key].missing">{{ impact.before[key].amount ?? '不可用' }}</td>
+                <td>{{ impact.after[key].amount ?? '不可用' }}</td>
+                <td>{{ (key === 'margin' ? impact.marginDelta : impact.feeDelta) ?? '不可用' }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-if="impact.before.margin.missing" class="warn">
+            当前保证金 · {{ impact.before.margin.missing }}
+          </p>
+          <p v-if="impact.before.fee.missing" class="warn">
+            当前手续费 · {{ impact.before.fee.missing }}
+          </p>
+          <strong>拟调整后的计价依据</strong>
+        </template>
         <template v-for="(quote, i) in [result.margin, result.opposite, result.fee]" :key="i">
           <div v-if="quote" class="summary">
             <div class="rhead">
@@ -238,6 +281,24 @@ async function calculate() {
   </el-dialog>
 </template>
 <style scoped>
+.comparison {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  margin: 12px 0;
+}
+.comparison :is(td, th) {
+  text-align: right;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.comparison th:first-child {
+  text-align: left;
+  width: 4em;
+}
+
 .net {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

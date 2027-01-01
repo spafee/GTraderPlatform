@@ -107,7 +107,12 @@ func (s rateService) trial(c *gin.Context) {
 		return
 	}
 	p, ctx := actor(c), c.Request.Context()
+	id, ok := approvalFocus(c)
+	if !ok {
+		return
+	}
 	var out rateResult
+	var comparison rateImpact
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var group string
 		err := tx.QueryRow(ctx, "SELECT group_name FROM manager_accounts WHERE id=$1", in.Account).Scan(&group)
@@ -117,11 +122,19 @@ func (s rateService) trial(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if id != 0 {
+			comparison, err = previewRateChange(ctx, tx, p, in, id)
+			return err
+		}
 		out, err = resolveRates(ctx, tx, in)
 		return err
 	})
 	if err != nil {
 		rateFailure(c, err)
+		return
+	}
+	if id != 0 {
+		c.JSON(200, comparison)
 		return
 	}
 	c.JSON(200, out)
@@ -133,7 +146,12 @@ func resolveRates(ctx context.Context, tx pgx.Tx, in rateTrial) (rateResult, err
 	if err := in.validate(); err != nil {
 		return rateResult{}, err
 	}
-	snapshot, err := loadRateSnapshot(ctx, tx, in.Account, in.Contract, in.Day)
+	return quoteRateVersion(ctx, tx, in, 0)
+}
+
+// Only an authorized trial may pass a nonzero pending batch.
+func quoteRateVersion(ctx context.Context, tx pgx.Tx, in rateTrial, batch int64) (rateResult, error) {
+	snapshot, err := selectRateSnapshot(ctx, tx, in.Account, in.Contract, in.Day, nil, batch)
 	if errors.Is(err, errCurrencyRule) {
 		out := rateResult{rateContract: snapshot.rateContract}
 		out.Margin.Missing, out.Fee.Missing = err.Error(), err.Error()

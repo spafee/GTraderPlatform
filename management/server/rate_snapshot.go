@@ -30,17 +30,17 @@ type rateSnapshot struct {
 }
 
 func loadRateSnapshot(ctx context.Context, tx pgx.Tx, account, contract, day string) (rateSnapshot, error) {
-	return selectRateSnapshot(ctx, tx, account, contract, day, nil)
+	return selectRateSnapshot(ctx, tx, account, contract, day, nil, 0)
 }
 
 func repriceSnapshot(ctx context.Context, tx pgx.Tx, original rateSnapshot, day string) (rateSnapshot, error) {
 	if original.Ownership == nil || original.Ownership.Group == "" || original.Day != day {
 		return rateSnapshot{}, rateBad("原交易日缺少可核对的费率归属，禁止按当前关系重算")
 	}
-	return selectRateSnapshot(ctx, tx, original.Account, original.Contract, day, original.Ownership)
+	return selectRateSnapshot(ctx, tx, original.Account, original.Contract, day, original.Ownership, 0)
 }
 
-func selectRateSnapshot(ctx context.Context, tx pgx.Tx, account, contract, day string, ownership *rateOwnership) (rateSnapshot, error) {
+func selectRateSnapshot(ctx context.Context, tx pgx.Tx, account, contract, day string, ownership *rateOwnership, preview int64) (rateSnapshot, error) {
 	s := rateSnapshot{Account: account, Contract: contract, Day: day}
 	if !idPattern.MatchString(account) || !opsCode.MatchString(contract) || !opsDate(day) {
 		return s, rateBad("费率快照账户、合约或交易日无效")
@@ -71,7 +71,7 @@ func selectRateSnapshot(ctx context.Context, tx pgx.Tx, account, contract, day s
 	rows, err := tx.Query(ctx, `SELECT batch,rule FROM (
 	SELECT DISTINCT ON(r.selector) b.id::text AS batch,r.rule,r.selector
 	FROM manager_rate_rules r JOIN manager_rate_batches b ON r.batch_id=b.id
-	WHERE b.state='approved' AND r.currency=$2 AND r.starts<=$3::text::date
+	WHERE (b.state='approved' OR (b.state='pending' AND b.id=$10 AND $10::bigint>0)) AND r.currency=$2 AND r.starts<=$3::text::date
 	  AND coalesce(r.rule->>'instrument','') IN ('',$6)
 	  AND (r.scope='system' OR (r.scope='exchange' AND r.target=$4)
 	    OR (r.scope='product' AND r.target=$5) OR (r.scope='contract' AND r.target=$6)
@@ -79,7 +79,7 @@ func selectRateSnapshot(ctx context.Context, tx pgx.Tx, account, contract, day s
      OR (r.scope='master' AND r.target=nullif($8,'')) OR (r.scope='counter' AND r.target=nullif($9,'')))
 	ORDER BY r.selector,r.version DESC) latest
 	WHERE coalesce(rule->>'end','')='' OR rule->>'end'>=$3::text
-	ORDER BY selector`, account, s.Currency, day, s.Market, s.Product, contract, owner.Group, owner.Master, owner.Counter)
+	ORDER BY selector`, account, s.Currency, day, s.Market, s.Product, contract, owner.Group, owner.Master, owner.Counter, preview)
 	if err != nil {
 		return s, err
 	}

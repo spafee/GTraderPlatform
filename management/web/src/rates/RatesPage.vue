@@ -255,6 +255,9 @@ function closeDetail() {
       <p v-if="issue" role="alert" class="negative">{{ issue }}</p>
       <div class="rbar end">
         <el-button :disabled="busy" @click="closeDetail">关闭</el-button>
+        <el-button v-if="selected.state === 'pending'" :disabled="busy" @click="trial = true"
+          >试算本次调整</el-button
+        >
         <el-button
           v-if="selected.state === 'approved' && canEdit(selected) && selected.rules.length > 1"
           type="primary"
@@ -277,7 +280,7 @@ function closeDetail() {
     </div></el-dialog
   >
   <RateEditor v-if="editing" :rules="editing" @done="done" />
-  <RateTrial v-if="trial" :account="account" @close="trial = false" />
+  <RateTrial v-if="trial" :account="account" :batch="selected?.id" @close="trial = false" />
 </template>
 <style scoped>
 .filters {
