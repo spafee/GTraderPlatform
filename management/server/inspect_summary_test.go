@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +84,10 @@ func TestInspectionUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Format = legacyArchiveFormat
+	m.Files = m.Files[:len(strings.Fields(oldArchiveTables))]
+	for i := range m.Files {
+		m.Files[i].Columns = nil
+	}
 	b, err = json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
