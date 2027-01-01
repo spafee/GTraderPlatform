@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useRead } from '../useRead'
-import { when, quantityText, type Caps, type Usage } from './model'
+import { rights, type TradePurpose, when, quantityText, type Caps, type Usage } from './model'
 const props = defineProps<{ account: string; day: string }>()
 defineEmits<{ close: [] }>()
 const fields = {
@@ -19,7 +19,7 @@ type Position = {
   counter: string
   counterVersion: string
   multiplier: string
-  purpose: 'speculation' | 'hedge'
+  purpose: TradePurpose
   side: 'long' | 'short'
   lots: number
   locked: number
@@ -273,7 +273,7 @@ function amount(value?: string) {
               >
                 <td>{{ p.contract }}</td>
                 <td>{{ p.counter }} / {{ p.counterVersion }}</td>
-                <td>{{ p.purpose === 'hedge' ? '套保' : '投机' }}</td>
+                <td>{{ rights[p.purpose] }}</td>
                 <td>{{ p.side === 'long' ? '多' : '空' }}</td>
                 <td>{{ p.lots }}</td>
                 <td>{{ p.locked }}</td>

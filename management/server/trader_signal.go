@@ -167,16 +167,13 @@ func (b *traderBook) applySignal(q familyOrder, r *familyDecision, input string)
 			return err
 		}
 	}
-	sell, hedge := 0, 0
+	sell := 0
 	if q.Direction == "sell" {
 		sell = 1
 	}
-	if q.Purpose == "hedge" {
-		hedge = 1
-	}
 	ids := b.ids
 	s.consumed = s.conditional && triggered
-	s.proof = fmt.Sprintf("%s %d %d %s ", label, b.ownerVersion, s.id, strings.TrimSpace(meta)) + fmt.Sprintln(ids[q.Account], ids[q.Trader], ids[r.Quote.Market], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, r.ticks, r.available, r.margin, r.fee, hedge, r.Quote.Multiplier, q.unitValue(*r), caps[0], caps[1], caps[2], status, token)
+	s.proof = fmt.Sprintf("%s %d %d %s ", label, b.ownerVersion, s.id, strings.TrimSpace(meta)) + fmt.Sprintln(ids[q.Account], ids[q.Trader], ids[r.Quote.Market], ids[q.Contract], ids[r.Counter], r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, r.ticks, r.available, r.margin, r.fee, q.purposeCode(), r.Quote.Multiplier, q.unitValue(*r), caps[0], caps[1], caps[2], status, token)
 	b.signals = append(b.signals, s)
 	return nil
 }

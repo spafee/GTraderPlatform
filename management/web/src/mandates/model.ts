@@ -20,6 +20,7 @@ export const rights = {
   withdraw: '出金',
   overnight: '隔夜持仓',
 }
+export type TradePurpose = 'speculation' | 'hedge' | 'arbitrage'
 export type Right = keyof typeof rights
 export const sets: { name: string; keys: Right[] }[] = [
   { name: '方向与开平', keys: ['buy', 'sell', 'open', 'close', 'closeToday'] },

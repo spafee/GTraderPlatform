@@ -81,7 +81,7 @@ func TestTraderJointOwner(t *testing.T) {
 	a.call("POST", "counter-accounts", strings.NewReplacer("CN01", "HK01", "CTP", "TAP", "000123", "000456", "USER01", "USER02").Replace(gatewayDraft), 200)
 	version := profileFor(a, "931001").Account.Version
 	a.call("PUT", "account-links/routes", fmt.Sprintf(`{"account":"931001","version":%d,"direct":false,"routes":[{"market":"CFFEX","counter":"HK01","version":1}],"reason":"联合切换"}`, version), 200)
-	policy := strings.NewReplacer(`"deposit"`, `"deposit","strategy"`, `"IF2701"`, `"IF2701","IF2702"`).Replace(mandateFixturePolicy)
+	policy := strings.NewReplacer(`"deposit"`, `"deposit","strategy","arbitrage"`, `"IF2701"`, `"IF2701","IF2702"`).Replace(mandateFixturePolicy)
 	for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+policy, 200) {
 		b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
 	}
@@ -107,7 +107,7 @@ func TestTraderJointOwner(t *testing.T) {
 		q := order
 		q.Mode, q.Strategy, q.Lots = "strategy", fmt.Sprintf("joint-%d", i), 3
 		if i%2 == 1 {
-			q.Account, q.Contract, q.Lots = child.Account, "IF2702", 4
+			q.Account, q.Contract, q.Lots, q.Purpose = child.Account, "IF2702", 4, "arbitrage"
 		}
 		q.Top = &simTop{Sequence: 1, Exchange: q.At, Received: q.At, Bid: 19999, Ask: 20000, BidLots: 10, AskLots: 10}
 		requests[i] = attempt{q.Strategy, body(q), q.Account, q.Lots}

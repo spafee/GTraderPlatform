@@ -47,12 +47,9 @@ func familyInput(ids map[string]int, orders []familyOrder, rows []familyDecision
 		if q.Cancel {
 			cancel = 1
 		}
-		closing, hedge := 0, 0
+		closing := 0
 		if q.closing() {
 			closing = 1
-		}
-		if q.Purpose == "hedge" {
-			hedge = 1
 		}
 		var caps [3]int64
 		if r.Caps != nil {
@@ -62,7 +59,7 @@ func familyInput(ids map[string]int, orders []familyOrder, rows []familyDecision
 				caps[0] = -1
 			}
 		}
-		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee, closing, hedge, r.Quote.Multiplier, q.unitValue(r), caps[0], caps[1], caps[2])
+		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee, closing, q.purposeCode(), r.Quote.Multiplier, q.unitValue(r), caps[0], caps[1], caps[2])
 	}
 	return input.String(), n
 }
@@ -83,7 +80,7 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--family-admission-v4")
+	cmd := exec.CommandContext(ctx, bin, "--family-admission-v5")
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Stdin = strings.NewReader(input)
 	b, err := cmd.Output()
@@ -256,4 +253,19 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 	}
 	v.family, v.sequence = family, sequence
 	return nil
+}
+
+// purposeCode is shared by order admission and signal checkpoint proofs.
+// An unknown purpose must fail the core range check, never become speculation.
+func (q familyOrder) purposeCode() int {
+	switch q.Purpose {
+	case "speculation":
+		return 0
+	case "hedge":
+		return 1
+	case "arbitrage":
+		return 2
+	default:
+		return 3
+	}
 }

@@ -11,7 +11,7 @@ func TestTraderBookStopsOnOwnerLoss(t *testing.T) {
 	}
 	b := &traderBook{retainProof: true, master: "001", ids: map[string]int{}, check: newFamilyCheck(), used: 1}
 	defer b.freeze()
-	orders := []familyOrder{{mandateProbe: mandateProbe{Account: "002", Contract: "IF2701"}, Trader: "T01", Price: "1", Lots: 1, Batch: 1}}
+	orders := []familyOrder{{mandateProbe: mandateProbe{Account: "002", Contract: "IF2701", Purpose: "speculation"}, Trader: "T01", Price: "1", Lots: 1, Batch: 1}}
 	row := familyDecision{Master: "001", Account: "002", Grant: "1", Counter: "C1", CounterVersion: 1, Revision: 1, FundVersion: 1, available: 100, total: 100, margin: 10, ticks: 1}
 	row.Quote.Multiplier = 1
 	row.Quote.Market = "CFFEX"
@@ -59,5 +59,14 @@ func TestTraderFundsSnapshot(t *testing.T) {
 	close(done)
 	if r := p.row("A"); r["remaining"] != nil || r["family"] != nil || r["warning"] == nil {
 		t.Fatal(r)
+	}
+}
+
+func TestTraderPurposeCode(t *testing.T) {
+	for purpose, want := range map[string]int{"speculation": 0, "hedge": 1, "arbitrage": 2, "": 3, "other": 3} {
+		q := familyOrder{mandateProbe: mandateProbe{Purpose: purpose}}
+		if q.purposeCode() != want {
+			t.Fatal(purpose, q.purposeCode())
+		}
 	}
 }

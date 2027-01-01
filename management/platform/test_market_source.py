@@ -568,6 +568,25 @@ def family(binary):
     armed = quiet.replace("1 -4 ", "1 -5 ")
     fire = cross.replace("1 -4 ", "1 -5 ")
     again = signal(0, 3, 101).replace("1 -4 ", "1 -5 ")
+    # The v8 strategy cannot silently change its position purpose.
+    def by_purpose(data, purpose):
+        header, row = data.split("\n", 1)
+        fields = row.split()
+        fields[22] = str(purpose)
+        return header + "\n" + " ".join(fields) + "\n"
+
+    def book8(data):
+        return subprocess.run([binary, "--family-book-v8"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    arb = by_purpose(armed, 2)
+    assert once(arb).returncode != 0
+    assert book8(by_purpose(armed, 3)).returncode != 0
+    assert book8(arb + fire).returncode != 0
+    trade = book8(arb + by_purpose(fire, 2) + "1 -3\n")
+    assert trade.returncode == 0 and trade.stdout.count("condition ") == 2, trade
+    assert trade.stdout.endswith("end 1 1 2 1 1000 5 5 5\n"), trade
+
     accepted = once(armed + fire + "1 -3\n")
     assert accepted.returncode == 0 and accepted.stdout.count("condition ") == 2, accepted
     assert accepted.stdout.endswith("end 1 1 2 1 1000 5 5 5\n"), accepted

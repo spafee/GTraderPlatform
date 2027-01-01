@@ -17,7 +17,7 @@ public:
   struct Instruction {
     U batch{1};
     U max_order{},max_gross{},max_day{};
-    U closing{},hedge{},multiplier{};
+    U closing{},hedge{},multiplier{}; // hedge: 0 speculation, 1 hedge, 2 arbitrage
     I value{};
     U row{},account{},trader{},venue{},instrument{},route{},counter_version{},mandate{},revision{},fund_version{};
     U sell{},lots{},filled{},cancel{};

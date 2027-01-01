@@ -43,12 +43,12 @@ class OfflineSeries final {
     return true;
   }
 
-  static bool read_order(Book::Instruction& x,bool series,bool extended,bool limits) {
+  static bool read_order(Book::Instruction& x,bool series,bool extended,bool limits,bool arbitrage) {
       if ((series && !(std::cin>>x.batch)) ||
           !(std::cin>>x.row>>x.account>>x.trader>>x.venue>>x.instrument>>x.route
             >>x.counter_version>>x.mandate>>x.revision>>x.fund_version>>x.sell>>x.lots>>x.filled
             >>x.cancel>>x.ticks>>x.available>>x.margin>>x.fee>>x.filled_margin>>x.filled_fee) ||
-          (extended && !(std::cin>>x.closing>>x.hedge>>x.multiplier>>x.value)) ||
+          (extended && !(std::cin>>x.closing>>x.hedge>>x.multiplier>>x.value)) || (!arbitrage && x.hedge>1) ||
           (limits && !(std::cin>>x.max_order>>x.max_gross>>x.max_day))) return false;
       return true;
   }
@@ -64,7 +64,7 @@ class OfflineSeries final {
       std::cout<<'\n';
   }
 
-  static bool observe(Book& book,U key,bool conditional) {
+  static bool observe(Book& book,U key,bool conditional,bool arbitrage) {
     using namespace gtrader;
     U fresh{},id{},evaluated{},digits{},scale{};
     I opening{},tick{};
@@ -74,7 +74,7 @@ class OfflineSeries final {
     if (!(std::cin>>fresh>>id>>opening>>currency>>digits>>tick>>scale>>q.trading_day.yyyymmdd
            >>q.sequence>>q.exchange_time_ns>>q.receive_time_ns>>evaluated
            >>q.bid_ticks>>q.ask_ticks>>q.bid_lots>>q.ask_lots) ||
-        !read_order(x,true,true,true) || fresh>1 || !id || id>32 || scale>9 || digits>9) return false;
+        !read_order(x,true,true,true,arbitrage) || fresh>1 || !id || id>32 || scale>9 || digits>9) return false;
     q.source={1,x.venue,x.instrument,1};
     q.venue=x.venue;
     q.instrument=x.instrument;
@@ -116,12 +116,12 @@ class OfflineSeries final {
     }
   }
 
-  static bool batch(Book& book,U key,I total,bool series,bool stream,bool extended,bool limits) {
+  static bool batch(Book& book,U key,I total,bool series,bool stream,bool extended,bool limits,bool arbitrage) {
     U count{};
     if (!(std::cin>>count) || !count || count>64) return false;
     std::vector<Book::Instruction> orders(count);
     std::vector<Book::Result> results(count);
-    for (auto& x:orders) if (!read_order(x,series,extended,limits)) return false;
+    for (auto& x:orders) if (!read_order(x,series,extended,limits,arbitrage)) return false;
     if (!stream && !(std::cin>>std::ws).eof()) return false;
     if (!book.admit(key,total,orders,results)) return false;
     for (U i=0;i<count;++i) {
@@ -133,7 +133,14 @@ class OfflineSeries final {
   }
 
 public:
-  static int run(bool series,bool stream=false,bool extended=false,bool limits=false,bool versioned=false,bool checkpoints=false,bool signals=false,bool conditions=false) {
+  static int run(bool stream,unsigned version) {
+    if (!version || version>(stream ? 8u : 5u)) return 2;
+    const bool series=stream || version>=2;
+    const bool extended=version>=(stream ? 2u : 3u);
+    const bool limits=version>=(stream ? 3u : 4u);
+    const bool versioned=stream && version>=4, checkpoints=stream && version>=5;
+    const bool signals=stream && version>=6, conditions=stream && version>=7;
+    const bool arbitrage=version>=(stream ? 8u : 5u);
     Book book(stream,extended);
     do {
       U key{};
@@ -153,12 +160,12 @@ public:
                    <<' '<<o.margin<<' '<<o.fee<<'\n';
         if (signals) observations(*final);
       } else if (stream && signals && (total==-4 || (conditions && total==-5))) {
-        if (!observe(book,key,total==-5)) return 3;
+        if (!observe(book,key,total==-5,arbitrage)) return 3;
       } else if (stream && total==-1) {
         if (!report(book,key,extended)) return 3;
       } else if (stream && total==-2) {
         if (!allocate(book,key)) return 3;
-      } else if (!batch(book,key,total,series,stream,extended,limits)) return 2;
+      } else if (!batch(book,key,total,series,stream,extended,limits,arbitrage)) return 2;
       if (stream) {
         const auto snap=book.snapshot();
         if (!snap) return 3;

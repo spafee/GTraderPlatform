@@ -2,7 +2,7 @@
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { api, errorText } from '../api'
 import { useRead } from '../useRead'
-import { quantityText, type Caps, type Usage } from './model'
+import { rights, quantityText, type TradePurpose, type Caps, type Usage } from './model'
 import TraderAccounts from './TraderAccounts.vue'
 import AccountPicker from '../shared/AccountPicker.vue'
 import type { Profile } from '../accounts/directory'
@@ -47,7 +47,7 @@ const draft = ref({
   contract: '',
   direction: 'buy',
   offset: 'open',
-  purpose: 'speculation',
+  purpose: 'speculation' as TradePurpose,
   mode: 'manual',
   strategy: '',
   price: '',
@@ -187,6 +187,7 @@ async function run() {
           >用途<select v-model="draft.purpose">
             <option value="speculation">投机</option>
             <option value="hedge">套保</option>
+            <option value="arbitrage">套利（单腿）</option>
           </select></label
         >
         <label
@@ -242,7 +243,7 @@ async function run() {
           {{ q.lots }} 手 × {{ q.price }}</strong
         >
         <div>
-          {{ q.purpose === 'hedge' ? '套保' : '投机' }} ·
+          {{ rights[q.purpose] }} ·
           {{ q.mode === 'manual' ? '手动' : q.mode === 'strategy' ? '策略' : '程序化' }}
           {{ q.strategy }} · 成交 {{ q.filled }} 手
           {{

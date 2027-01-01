@@ -35,8 +35,8 @@ func (in rateTrial) validate() error {
 	if !idPattern.MatchString(in.Account) || !opsCode.MatchString(in.Contract) || !opsDate(in.Day) || !opsDecimal.MatchString(in.Price) || rateNumber(in.Price).Sign() <= 0 || in.Lots < 1 || in.Lots > 999999999 {
 		return rateBad("请检查账户、合约、日期、正价格与手数")
 	}
-	if !slices.Contains([]string{"long", "short"}, in.Side) || !slices.Contains([]string{"spec", "hedge"}, in.Hedge) || !slices.Contains([]string{"day", "night"}, in.Holding) || !slices.Contains([]string{"normal", "delivery", "holiday"}, in.Event) || !slices.Contains(rateActions, in.Action) {
-		return rateBad("请核对方向、投保、持仓、收费动作与情景")
+	if !slices.Contains([]string{"long", "short"}, in.Side) || !slices.Contains([]string{"spec", "hedge", "arbitrage"}, in.Hedge) || !slices.Contains([]string{"day", "night"}, in.Holding) || !slices.Contains([]string{"normal", "delivery", "holiday"}, in.Event) || !slices.Contains(rateActions, in.Action) {
+		return rateBad("请核对方向、交易用途、持仓、收费动作与情景")
 	}
 	for _, prior := range []*int{in.PriorDayLots, in.PriorMonthLots} {
 		if prior != nil && (*prior < 0 || int64(*prior) > maxRateVolume-int64(in.Lots)) {
