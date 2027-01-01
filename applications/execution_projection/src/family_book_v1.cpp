@@ -408,7 +408,7 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
   const auto cut=snapshot();
   const auto& s=*state_;
   if (!cut || !s.stream || master!=cut->master || s.cash.size()!=s.opening.size()) return {};
-  Checkpoint out{*cut,{},{},{},{},s.observations};
+  Checkpoint out{*cut,{},{},{},{},s.observations,{}};
   for (const auto& pair:s.signals) out.strategies.push_back(pair.second.binding);
   out.balances.reserve(s.opening.size());
   out.scopes.reserve(s.lanes.size());
@@ -424,6 +424,9 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
     out.scopes.push_back({k.first,k.second,u.working,u.confirmed,u.gross,u.day,*position,s.inventory.carry_lots(k.first,k.second)});
   }
   U working{};
+  // Internal claims count attempts, public serials count admissions.
+  // A rejected order can make these identifiers diverge.
+  std::map<U,std::pair<U,U>> claims;
   out.orders.reserve(s.sequence);
   for (U i=0;i<s.sequence;++i) {
     const auto& entry=s.working[i];
@@ -434,11 +437,25 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
     if (!order || !hold || !hold->lots || hold->cancel_confirmed ||
         hold->cancel_pending!=entry.pending || order->executed!=x.filled ||
         order->external!=hold->lots || hold->lots!=x.lots-x.filled) return {};
+    if (x.closing && !claims.emplace(x.claim,std::pair{i+1,hold->lots}).second) return {};
     working+=hold->lots;
     out.orders.push_back({i+1,x.account,x.trader,x.instrument,x.route,x.counter_version,
                           x.filled,hold->lots,entry.pending,x.margin-x.filled_margin,x.fee-x.filled_fee,x.overnight});
   }
   if (working!=cut->working) return {};
+  if (!s.inventory.visit_open([&](const auto& p) {
+    U serial{};
+    if (p.claim) {
+      const auto it=claims.find(p.claim);
+      if (it==claims.end() || it->second.second<p.lots) return false;
+      serial=it->second.first;
+      it->second.second-=p.lots;
+    }
+    out.parcels.push_back({p.account,p.instrument,p.route,p.version,p.hedge,p.sell,
+                           p.multiplier,p.lots,serial,p.value,p.margin,p.overnight});
+    return true;
+  })) return {};
+  for (const auto& claim:claims) if (claim.second.second) return {};
   return out;
 }
 

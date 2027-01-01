@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -92,12 +93,41 @@ func (d *traderDesk) checkpoint(b *traderBook, currency string, dead bool) (desk
 		fmt.Fprintf(&names, "scope %d %q %d %q\n", a, k[0], c, k[1])
 		fmt.Fprintln(&want, "scope", a, c, qty[k].working, qty[k].confirmed, u.Gross, u.Day, b.check.positions[k], night[k])
 	}
+	// Match execution order, including split locks. A flat net position
+	// can still have two funded sides or different counter generations.
+	n := len(accounts) + len(scopes)
+	for _, lot := range b.check.inventory {
+		if lot.lots == 0 {
+			continue
+		}
+		k := lot.key
+		account, contract, counter := ids[k.account], ids[k.contract], ids[k.counter]
+		if lot.lots < 0 || account <= 0 || contract <= 0 || counter <= 0 || !b.scopes[[2]string{k.account, k.contract}] {
+			return deskCut{}, errHandoff
+		}
+		var claim int64
+		if lot.token != "" {
+			serial, err := strconv.ParseInt(lot.token, 10, 64)
+			if err != nil || serial <= 0 || strconv.FormatInt(serial, 10) != lot.token {
+				return deskCut{}, errHandoff
+			}
+			claim = serial
+		}
+		side := 0
+		if k.short {
+			side = 1
+		}
+		var q familyOrder
+		q.Purpose, q.Overnight = k.purpose, lot.overnight
+		fmt.Fprintf(&names, "parcel %d %q %d %q %d %q\n", account, k.account, contract, k.contract, counter, k.counter)
+		fmt.Fprintln(&want, "parcel", account, contract, counter, k.version, q.purposeCode(), side, k.multiplier, lot.lots, claim, lot.value, lot.margin, q.overnightCode())
+		n++
+	}
 	for _, contract := range slices.Sorted(maps.Keys(b.market)) {
 		p := b.market[contract]
 		fmt.Fprintf(&names, "market %q %d %d\n", contract, p.sequence, p.exchange)
 	}
 	// d.orders is in book admission order even with interleaved books.
-	n := len(accounts) + len(scopes)
 	for _, o := range d.orders {
 		r, q := o.decision, o.order
 		if o.book != b || r.Working == 0 {
