@@ -104,11 +104,18 @@ struct Feed {
     struct Receipt {
       U elapsed{},intent{},write{},lookup{},verify{},blocks{};
       U submit_calls{},lookup_calls{};
+      U lookup_open{},lookup_sync{},lookup_close{},lookup_read{},lookup_stamp{},lookup_resolve{};
       U pending{},encode{},open{},payload{},sync{},close{},link{};
       void print(const char* side) const {
         std::cerr<<' '<<side<<"_receipt_ns="<<elapsed
                  <<' '<<side<<"_intent_ns="<<intent<<' '<<side<<"_write_ns="<<write
                  <<' '<<side<<"_lookup_ns="<<lookup<<' '<<side<<"_verify_ns="<<verify
+                 <<' '<<side<<"_lookup_open_ns="<<lookup_open
+                 <<' '<<side<<"_lookup_sync_ns="<<lookup_sync
+                 <<' '<<side<<"_lookup_close_ns="<<lookup_close
+                 <<' '<<side<<"_lookup_read_ns="<<lookup_read
+                 <<' '<<side<<"_lookup_stamp_ns="<<lookup_stamp
+                 <<' '<<side<<"_lookup_resolve_ns="<<lookup_resolve
                  <<' '<<side<<"_pending_ns="<<pending
                  <<' '<<side<<"_pending_encode_ns="<<encode
                  <<' '<<side<<"_pending_open_ns="<<open
@@ -659,6 +666,7 @@ public:
     bool hold;
     U write_start{},lookup_start{},stamp{};
     Sink::Pending times{};
+    Sink::LookupTimes read_times{};
     bool linked{};
     Receiver(History& h,Feed::Timing::Receipt& timing,const Path& dir,bool inject)
         :history(h),detail(timing),sink(dir,h.scenario.budget()/8+6*sizeof(U)),hold(inject) {}
@@ -692,8 +700,7 @@ public:
         history.release.wait(false);
         return {};
       }
-      history.receipt_phase="lookup";
-      auto receipt=sink.lookup(key);
+      auto receipt=sink.read_receipt(key,&read_times,&history.receipt_phase);
       stamp=sink.stamp;
       return receipt;
     }
@@ -827,6 +834,14 @@ public:
         detail.intent=write-receipt_start;
         detail.write=receiver.lookup_start-write;
         detail.lookup=verify-receiver.lookup_start;
+        // Publish the breakdown only for a resolved and verified receipt.
+        const auto& t=receiver.read_times;
+        detail.lookup_open=t.opened-receiver.lookup_start;
+        detail.lookup_sync=t.synced-t.opened;
+        detail.lookup_close=t.closed-t.synced;
+        detail.lookup_read=t.read-t.closed;
+        detail.lookup_stamp=t.stamped-t.read;
+        detail.lookup_resolve=verify-t.stamped;
         detail.verify=end-verify;
         receipt_phase="retain";
         prepared.pin.stamp=result.stamp;

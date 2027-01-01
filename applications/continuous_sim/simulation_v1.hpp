@@ -100,12 +100,26 @@ public:
         link(temp.c_str(),(dir_/"committed").c_str())) return D::Attempt::Unknown;
     return D::Attempt::Submitted;
   }
+  struct LookupTimes {
+    U opened{},synced{},closed{},read{},stamped{};
+  };
   std::optional<D::Receipt> lookup(const D::Key& key) override {
+    return read_receipt(key,nullptr,nullptr);
+  }
+  std::optional<D::Receipt> read_receipt(const D::Key& key,LookupTimes* times,
+                                         std::atomic<const char*>* phase) {
+    if (phase) *phase="lookup_open";
     stamp=0;
     const int fd=open(dir_.c_str(),O_RDONLY|O_DIRECTORY);
     if (fd<0) return {};
+    if (phase) *phase="lookup_sync";
+    if (times) times->opened=elapsed_ns();
     const int rc=fsync(fd);
+    if (times) times->synced=elapsed_ns();
+    if (phase) *phase="lookup_close";
     if (close(fd) || rc) return {};
+    if (times) times->closed=elapsed_ns();
+    if (phase) *phase="lookup_read";
     std::ifstream file(dir_/"committed",std::ios::binary|std::ios::ate);
     const auto n=file.tellg();
     const auto expected=OfflineReceiptImageV1::header(key);
@@ -118,7 +132,11 @@ public:
     // stamp and let resolve() compare all words with the candidate.
     std::vector<U> body((std::size_t(n)-prefix)/sizeof(U));
     if (!file.read(reinterpret_cast<char*>(body.data()),body.size()*sizeof(U))) return {};
+    if (times) times->read=elapsed_ns();
+    if (phase) *phase="lookup_stamp";
     stamp=Storage::stamp(actual,body);
+    if (times) times->stamped=elapsed_ns();
+    if (phase) *phase="lookup_resolve";
     return D::Receipt{key,std::move(body)};
   }
 };
