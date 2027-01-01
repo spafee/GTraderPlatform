@@ -82,6 +82,7 @@ const scopes: Record<string, string> = {
   account: '账户',
 }
 type Evidence = {
+  lotPolicy?: { market: string; day: string; lots: number; id: string }
   at: string
   master: string
   vendor: string
@@ -552,6 +553,14 @@ function amount(value?: string) {
                         </dd>
                       </div>
                       <div>
+                        <dt v-if="o.evidence.lotPolicy">市场上限</dt>
+                        <dd v-if="o.evidence.lotPolicy">
+                          {{ o.evidence.lotPolicy.market }} · #{{ o.evidence.lotPolicy.id }} ·
+                          {{ o.evidence.lotPolicy.day }} ·
+                          {{
+                            o.evidence.lotPolicy.lots ? o.evidence.lotPolicy.lots + ' 手' : '无额外上限'
+                          }}
+                        </dd>
                         <dt>账户版本 / 资金版本</dt>
                         <dd>{{ o.evidence.revision }} / {{ o.evidence.fundVersion }}</dd>
                       </div>

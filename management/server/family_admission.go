@@ -24,6 +24,7 @@ type familyOrder struct {
 }
 
 type familyDecision struct {
+	LotPolicy          *marketLotReceipt   `json:"lotPolicy,omitempty"`
 	MasterScope        *masterScopeReceipt `json:"masterScope,omitempty"`
 	RiskChecks         []deskRiskCheck     `json:"riskChecks,omitempty"`
 	IOCPrice           string              `json:"iocPrice,omitempty"`
@@ -249,17 +250,27 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		bid, ask = &q.MarketTop.Bid, &q.MarketTop.Ask
 	}
 	var tick string
+	var cap marketLotReceipt
 	var valid bool
-	err = tx.QueryRow(ctx, `SELECT a.vendor,a.version,c.tick::text,
+	err = tx.QueryRow(ctx, `SELECT a.vendor,a.version,c.tick::text,coalesce(m.id::text,''),coalesce(to_char(m.day,'YYYY-MM-DD'),''),coalesce(m.lots,0),
    NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)
    AND l.contract IS NOT NULL AND $5 BETWEEN l.minlots AND l.maxlots AND $3::text::numeric>=l.lowerlimit
    AND $3::text::numeric<=l.upperlimit
    AND ($6::text IS NULL OR ($6::text::numeric>=l.lowerlimit AND $7::text::numeric<=l.upperlimit))
    FROM manager_counter_accounts a CROSS JOIN manager_ops_contract c
    LEFT JOIN manager_ops_rule l ON l.contract=c.code AND l.day=$4::date
-   WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots, bid, ask).Scan(&r.Vendor, &r.CounterVersion, &tick, &valid)
+   LEFT JOIN LATERAL (SELECT id,day,lots FROM manager_market_lot_policy
+    WHERE market=$8 AND day<=$4::date AND state='approved' ORDER BY day DESC,id DESC LIMIT 1) m ON true
+   WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots, bid, ask, s.Market).Scan(&r.Vendor, &r.CounterVersion, &tick, &cap.ID, &cap.Day, &cap.Lots, &valid)
 	if err != nil {
 		return "", err
+	}
+	if cap.ID != "" {
+		cap.Market = s.Market
+		r.LotPolicy = &cap
+		if cap.Lots > 0 && q.Lots > cap.Lots {
+			return "超过市场单笔手数上限", nil
+		}
 	}
 	step := rateNumber(tick)
 	if !valid || step.Sign() <= 0 {

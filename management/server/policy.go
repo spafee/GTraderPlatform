@@ -24,6 +24,10 @@ func registerPolicy(g *gin.RouterGroup, db *pgxpool.Pool) {
 	s := policyService{db}
 	api := g.Group("/policy", entireScope, require("monitor.read"))
 	api.GET("", s.list)
+	lots := api.Group("/market-lots", require("reference.read"))
+	lots.GET("", s.listLotPolicy)
+	lots.POST("", require("system.write"), s.submitLotPolicy)
+	lots.POST("/:id/review", require("review"), s.reviewLotPolicy)
 	api.POST("/versions", require("system.write"), s.submit)
 	api.POST("/versions/:id/review", require("review"), s.review)
 	api.GET("/versions/:id/export", require("system.write"), s.export)

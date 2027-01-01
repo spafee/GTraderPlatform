@@ -278,7 +278,7 @@ export const catalogs: Record<Kind, Catalog> = {
   ),
   parameter: catalog(
     '参数草稿',
-    '结算中心按市场和拟生效日预览草稿。参数尚未发布，实际生效值不可用。',
+    '保存草稿不会生效。单笔手数上限可申请发布到模拟交易，风险度预警线仅供预览。',
     ['market', 'setting', 'day'],
     [
       market,

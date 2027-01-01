@@ -13,6 +13,8 @@ import {
   type RecordRow,
   type Fields,
 } from './schema'
+import MarketLotPanel from './MarketLotPanel.vue'
+const lotPanel = shallowRef<InstanceType<typeof MarketLotPanel>>()
 import PriceReviewPanel from './PriceReviewPanel.vue'
 import RecordEditor from './RecordEditor.vue'
 import CatalogTransfer from './CatalogTransfer.vue'
@@ -103,6 +105,7 @@ function saved(row: RecordRow) {
 </script>
 
 <template>
+  <MarketLotPanel v-if="kind === 'parameter'" ref="lotPanel" />
   <PriceReviewPanel
     v-if="kind === 'price'"
     :revision="revision"
@@ -192,6 +195,13 @@ function saved(row: RecordRow) {
           >
           <td class="numeric num muted">v{{ row.version }}</td>
           <td v-if="admin" class="numeric">
+            <el-button
+              link
+              type="primary"
+              v-if="kind === 'parameter' && row.fields.setting === 'maxLots' && lotPanel?.canApply"
+              @click="lotPanel?.submit(row)"
+              >申请发布</el-button
+            >
             <CatalogRestore
               v-if="kind !== 'parameter' && row.version > 1"
               :kind="kind"
