@@ -98,3 +98,101 @@ test('sample observations, management-only approval and a distinct shared scope'
   await page.setViewportSize({ width: 390, height: 844 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 })
+
+test('family monitor keeps account, trader, contract and revision together', async ({ page }) => {
+  await login(page, 'admin')
+  const master = '931001',
+    account = '931002',
+    day = '2026-12-25',
+    currency = 'CNY'
+  const at = '2026-12-25T05:00:00Z'
+  await page.route('**/api/risk/watch?*', async (route) => {
+    const r = await page.request.get(
+      '/api/risk/watch?source=simulation&scope=account&target=8001001&currency=CNY&day=' + day,
+    )
+    const data = await r.json()
+    await route.fulfill({
+      json: { ...data, snapshot: { ...data.snapshot, scope: 'family', target: master } },
+    })
+  })
+  let stale = false
+  await page.route('**/api/mandates/trading-book?*', async (route) => {
+    const q = new URL(route.request().url()).searchParams
+    if (q.get('view') === 'family') {
+      expect(q.get('account')).toBe(master)
+      expect(q.get('currency')).toBe(currency)
+      return route.fulfill({
+        json: {
+          master,
+          currency,
+          at,
+          pin: 'v1',
+          remaining: '56400.00',
+          members: [
+            { account: master, base: '0.00', warning: '暂无回执' },
+            { account, base: '1000000.00', remaining: '37360.00', pending: 1 },
+          ],
+          buckets: ['T01', 'T02'].map((trader, i) => ({
+            trader,
+            account,
+            contract: 'IF270' + (i + 1),
+            currency,
+            orders: 1,
+            pending: i,
+            rejected: 0,
+            working: 2,
+            executed: 1,
+          })),
+        },
+      })
+    }
+    expect(Object.fromEntries(q)).toMatchObject({
+      account,
+      day,
+      currency,
+      trader: 'T02',
+      contract: 'IF2702',
+      pin: 'v1',
+    })
+    if (stale) return route.fulfill({ status: 409, json: { error: '风险快照已变化，请返回主账户刷新' } })
+    await route.fulfill({
+      json: {
+        rows: [],
+        orders: [
+          {
+            request: 'req002',
+            row: 1,
+            trader: 'T02',
+            contract: 'IF2702',
+            currency,
+            state: 'pending',
+            price: '4000',
+            lots: 3,
+            working: 2,
+            executed: 1,
+            cancelled: 0,
+          },
+        ],
+        size: 30,
+        total: 1,
+        at,
+      },
+    })
+  })
+  await page.goto(
+    '/#/risk-control?id=1&scope=family&target=' + master + '&currency=CNY&source=simulation&day=' + day,
+  )
+  await page.getByRole('button', { name: '主子风险监控' }).click()
+  const overview = page.getByRole('dialog', { name: '主子账户风险监控' })
+  await expect(overview).toContainText('56400.00')
+  await overview.getByRole('button', { name: /931002/ }).click()
+  await overview.getByLabel('核对交易员').selectOption('T02')
+  await expect(overview).not.toContainText('IF2701')
+  await overview.getByRole('button', { name: '查看委托' }).click()
+  const detail = page.getByRole('dialog', { name: '模拟资金核对' })
+  await expect(detail).toContainText('req002')
+  stale = true
+  await detail.getByRole('button', { name: '查询', exact: true }).click()
+  await expect(detail).toContainText('风险快照已变化')
+  await expect(detail).not.toContainText('req002')
+})

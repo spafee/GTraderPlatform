@@ -2,7 +2,11 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useRead } from '../useRead'
 import { rights, type TradePurpose, when, quantityText, type Caps, type Usage } from './model'
-const props = defineProps<{ account: string; day: string }>()
+const props = defineProps<{
+  account: string
+  day: string
+  drill?: { pin: string; trader: string; contract: string; currency: string }
+}>()
 defineEmits<{ close: [] }>()
 const fields = {
   managed: '管理端可用扣除分配',
@@ -158,6 +162,7 @@ const path = computed(
   () =>
     '/api/mandates/trading-book?' +
     new URLSearchParams({
+      ...props.drill,
       account: props.account,
       day: props.day,
       filter: filter.value,
@@ -188,13 +193,17 @@ function amount(value?: string) {
 <template>
   <el-dialog :model-value="true" title="模拟资金核对" width="min(1160px,96vw)" @close="$emit('close')">
     <p>交易账户 {{ account }} · {{ day }} · 仅限当前实例离线模拟</p>
-    <el-alert v-if="error" type="error" :title="error" :closable="false" />
+    <p v-if="drill">
+      委托范围 · {{ drill.trader }} · {{ drill.contract }} ·
+      {{ drill.currency || '未定币种' }}。资金和持仓展示账户全貌。
+    </p>
+    <p v-if="error" role="alert" class="negative">{{ error }}</p>
     <p v-else-if="!data" role="status">读取中…</p>
     <p v-else-if="!data.rows.length" role="status">当前实例暂无该账户的模拟账簿</p>
     <section v-for="r in data?.rows" :key="r.currency">
       <strong>{{ r.currency }} · 主账户 {{ r.master }}</strong>
       <p>核心快照 {{ when(r.at) }}（北京时间） · {{ r.basis }}</p>
-      <el-alert v-if="r.warning" type="warning" :title="r.warning" :closable="false" />
+      <p v-if="r.warning" role="alert" class="warn">{{ r.warning }}</p>
       <p v-if="r.pending">{{ r.pending }} 笔撤单待确认，挂单仍占用额度</p>
       <dl>
         <div v-for="(label, key) in fields" :key="key">
@@ -306,7 +315,7 @@ function amount(value?: string) {
         <strong>{{ state === 'signals' ? '策略观察' : '模拟委托' }}</strong>
         <select v-model="state" aria-label="委托状态" @change="search">
           <option value="">全部委托</option>
-          <option value="signals">策略观察</option>
+          <option v-if="!drill" value="signals">策略观察</option>
           <option value="active">活动委托</option>
           <option v-for="(label, key) in states" :key="key" :value="key">{{ label }}</option>
         </select>

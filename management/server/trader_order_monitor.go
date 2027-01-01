@@ -122,6 +122,24 @@ func (d *traderDesk) appendChange(change *orderChange) {
 const orderPageSize = 30
 
 func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (gin.H, bool) {
+	pin, trader, contract, currency := c.Query("pin"), c.Query("trader"), c.Query("contract"), c.Query("currency")
+	if pin != "" {
+		if !actor(c).Can("risk.read") {
+			fail(c, 403, "需要风险查询权限")
+			return nil, false
+		}
+		if pin != d.pictureID(s) {
+			fail(c, 409, "风险快照已变化，请返回主账户刷新")
+			return nil, false
+		}
+		if trader == "" || contract == "" || c.Query("state") == "signals" {
+			fail(c, 400, "请核对交易员及合约")
+			return nil, false
+		}
+	} else if trader != "" || contract != "" || currency != "" || c.Query("view") != "" {
+		fail(c, 400, "缺少风险快照或视图无效")
+		return nil, false
+	}
 	state := c.Query("state")
 	filter := c.Query("filter")
 	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
@@ -171,6 +189,9 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 			continue
 		}
 		seen[k] = true
+		if pin != "" && (r.Trader != trader || r.Contract != contract || r.Currency != currency) {
+			continue
+		}
 		if state != "" && state != r.State && !(state == "active" && r.Working > 0) {
 			continue
 		}

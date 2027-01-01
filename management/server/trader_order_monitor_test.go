@@ -91,3 +91,43 @@ func TestTraderSignalMonitor(t *testing.T) {
 		t.Fatal("quiet quotes leaked across accounts or became orders")
 	}
 }
+
+func TestTraderFamilyMonitor(t *testing.T) {
+	d := newTraderDesk(accounts{})
+	for _, q := range []struct{ account, trader, contract, request, currency string }{
+		{"A", "T01", "IF1", "1", "CNY"}, {"A", "T02", "IF1", "1", "CNY"}, {"B", "T01", "IF1", "2", "CNY"}, {"C", "T01", "IF1", "3", "CNY"}, {"A", "T01", "IF2", "4", "CNY"}, {"A", "T01", "IF1", "5", "USD"}, {"A", "T01", "IF1", "6", ""}, {"A", "T01", "IF1", "1", "CNY"},
+	} {
+		d.appendChange(&orderChange{account: q.account, item: orderPicture{Trader: q.trader, Contract: q.contract, Request: q.request, Currency: q.currency, State: "rejected", Row: 1}})
+	}
+	d.publishFunds()
+	s := d.published.Load()
+	buckets := s.familyBuckets(bookBases{"A": {}, "B": {}}, "CNY")
+	if len(buckets) != 5 || buckets[0].Orders != 1 || buckets[0].Rejected != 1 {
+		t.Fatal(buckets)
+	}
+	pin := d.pictureID(s)
+	lookup := func(role string, snap *deskPicture, path string, status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("principal", principal{Role: role})
+		c.Request = httptest.NewRequest("GET", "/?trader=T01&contract=IF1"+path, nil)
+		out, ok := d.monitorOrders(c, snap, "A")
+		if !ok {
+			if status == 200 || w.Code != status {
+				t.Fatal(status, w.Code, w.Body)
+			}
+			return
+		}
+		if status != 200 || out["total"] != 1 || out["orders"].([]orderPicture)[0].Currency != c.Query("currency") {
+			t.Fatal(out)
+		}
+	}
+	lookup("operator", s, "&pin="+pin, 403)
+	lookup("admin", s, "", 400)
+	lookup("admin", s, "&pin="+pin, 200)
+	lookup("admin", s, "&pin="+pin+"&currency=CNY", 200)
+	changed := *s
+	changed.at = s.at.Add(1)
+	lookup("admin", &changed, "&pin="+pin, 409)
+}

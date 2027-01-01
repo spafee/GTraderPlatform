@@ -1,0 +1,165 @@
+package main
+
+import (
+	"errors"
+	"maps"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+)
+
+// Include settlement-only changes, which need not append an order.
+func (d *traderDesk) pictureID(s *deskPicture) string {
+	if s == nil {
+		return ""
+	}
+	return d.epoch + "." + strconv.FormatInt(s.at.UnixNano(), 10)
+}
+
+type monitorBucket struct {
+	Account  string `json:"account"`
+	Trader   string `json:"trader"`
+	Contract string `json:"contract"`
+	Currency string `json:"currency"`
+	Orders   int    `json:"orders"`
+	Working  int    `json:"working"`
+	Pending  int    `json:"pending"`
+	Rejected int    `json:"rejected"`
+	Executed int    `json:"executed"`
+}
+type monitorFamily struct {
+	Master    string          `json:"master"`
+	Currency  string          `json:"currency"`
+	Pin       string          `json:"pin"`
+	At        time.Time       `json:"at"`
+	Basis     string          `json:"basis"`
+	Remaining string          `json:"remaining"`
+	Members   []gin.H         `json:"members"`
+	Buckets   []monitorBucket `json:"buckets"`
+}
+
+// Only query the immutable projection. Count the latest state once per
+// request line, never double-counting partial fills or pending cancels.
+func (s *deskPicture) familyBuckets(bases bookBases, currency string) []monitorBucket {
+	out := []monitorBucket{}
+	type key struct {
+		account, trader, request string
+		line                     int
+	}
+	seen := map[key]bool{}
+	index := map[[4]string]int{}
+	for e := s.latest; e != nil; e = e.previous {
+		if _, ok := bases[e.account]; !ok || e.signal != nil {
+			continue
+		}
+		r := e.item
+		k := key{e.account, r.Trader, r.Request, r.Row}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		// An early rejection may have no currency. Keep it separate from
+		// priced orders and do not assign it to the selected currency.
+		if r.Currency != currency && r.Currency != "" {
+			continue
+		}
+		group := [4]string{e.account, r.Trader, r.Contract, r.Currency}
+		i, ok := index[group]
+		if !ok {
+			i = len(out)
+			index[group] = i
+			out = append(out, monitorBucket{Account: e.account, Trader: r.Trader, Contract: r.Contract, Currency: r.Currency})
+		}
+		b := &out[i]
+		b.Orders++
+		b.Working += r.Working
+		b.Executed += r.Executed
+		if r.State == "pending" {
+			b.Pending++
+		}
+		if r.State == "rejected" {
+			b.Rejected++
+		}
+	}
+	return out
+}
+
+func (d *traderDesk) familyMonitor(c *gin.Context, s *deskPicture, master string) {
+	currency := c.Query("currency")
+	if !actor(c).Can("risk.read") {
+		fail(c, 403, "需要风险查询权限")
+		return
+	}
+	if !opsCurrency.MatchString(currency) {
+		fail(c, 400, "请选择币种")
+		return
+	}
+	out := monitorFamily{Master: master, Currency: currency, Members: []gin.H{}, Buckets: []monitorBucket{}}
+	if s != nil {
+		for _, p := range s.funds {
+			if p.master != master || p.currency != currency {
+				continue
+			}
+			out.At, out.Pin = p.at, d.pictureID(s)
+			out.Buckets = s.familyBuckets(p.bases, currency)
+			for _, id := range slices.Sorted(maps.Keys(p.bases)) {
+				row := p.row(id)
+				row["account"] = id
+				delete(row, "positions")
+				delete(row, "quantities")
+				delete(row, "family")
+				out.Members = append(out.Members, row)
+			}
+			if p.frozen {
+				out.Basis = "核心已冻结，保留最近一次委托记录"
+				break
+			}
+			select {
+			case <-p.done:
+				out.Basis = "模拟核心已停止，保留最近一次委托记录"
+			default:
+			}
+			if out.Basis != "" {
+				break
+			}
+			if len(p.remaining) == 0 {
+				out.Basis = "暂无主子合计额度回执"
+				break
+			}
+			out.Remaining = minorDisplay(p.family, p.digits)
+			ctx := c.Request.Context()
+			err := pgx.BeginTxFunc(ctx, d.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+				digits, _, err := currencyRule(ctx, tx, currency)
+				if errors.Is(err, errCurrencyRule) || err == nil && digits != p.digits {
+					out.Basis = "币种精度待核对"
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				bases, err := readBookBases(ctx, tx, master, currency, digits)
+				var conflict bookConflict
+				if errors.As(err, &conflict) {
+					out.Basis = conflict.Error()
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if !maps.Equal(bases, p.bases) {
+					out.Basis = "主子资金或成员已变化，以下为原模拟账簿"
+				}
+				return nil
+			})
+			if err != nil {
+				internal(c, err)
+				return
+			}
+			break
+		}
+	}
+	c.JSON(200, out)
+}

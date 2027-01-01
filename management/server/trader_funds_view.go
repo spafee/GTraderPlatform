@@ -136,7 +136,13 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 			fail(c, 409, "该交易日已绑定其他模拟账簿，请核对原实例")
 			return
 		}
-	} else if len(snap.funds) > 0 {
+	}
+	c.Header("Cache-Control", "no-store")
+	if c.Query("view") == "family" {
+		d.familyMonitor(c, snap, id)
+		return
+	}
+	if snap != nil && len(snap.funds) > 0 {
 		err := pgx.BeginTxFunc(ctx, d.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 			for _, p := range snap.funds {
 				if _, ok := p.bases[id]; !ok {
@@ -194,7 +200,6 @@ func (d *traderDesk) tradingBook(c *gin.Context) {
 			return
 		}
 	}
-	c.Header("Cache-Control", "no-store")
 	out, ok := d.monitorOrders(c, snap, id)
 	if !ok {
 		return

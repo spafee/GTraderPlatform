@@ -24,6 +24,7 @@ import {
   type Scope,
   type Snapshot,
 } from './model'
+import FamilyMonitor from './FamilyMonitor.vue'
 import RiskActionDialog from './RiskActionDialog.vue'
 import EvidenceTable from './EvidenceTable.vue'
 import './risk.css'
@@ -47,6 +48,7 @@ const mode = shallowRef<'metrics' | 'cases'>('metrics')
 const filter = shallowRef<keyof typeof categories>('all')
 const caseState = shallowRef('')
 const current = shallowRef(1)
+const monitor = shallowRef<Snapshot>()
 const dialog = shallowRef<{ current: Snapshot; metric?: Metric; item?: RiskCase }>()
 const writable = computed(() => session.can('risk.write'))
 const { data: directory, error: directoryError } = useRead<{ groups: { name: string }[] }>(
@@ -202,6 +204,19 @@ function changeDay(e: Event) {
         <el-button :icon="RefreshCw" aria-label="刷新风险观察" @click="refresh" />
         <span class="grow" />
         <el-button
+          v-if="
+            session.admin &&
+            session.user?.allAccounts &&
+            session.can('mandates.read') &&
+            session.can('rates.read') &&
+            snap?.scope === 'family' &&
+            snap.source === 'simulation' &&
+            snap.day === data?.tradeDay
+          "
+          @click="monitor = snap"
+          >主子风险监控</el-button
+        >
+        <el-button
           v-if="writable"
           type="primary"
           :icon="ShieldAlert"
@@ -352,6 +367,13 @@ function changeDay(e: Event) {
 
     <BusinessRows page="risk-control" :day="day" />
   </div>
+  <FamilyMonitor
+    v-if="monitor"
+    :master="monitor.target"
+    :currency="monitor.currency"
+    :day="monitor.day"
+    @close="monitor = undefined"
+  />
   <RiskActionDialog v-if="dialog" v-bind="dialog" :trade-day="data?.tradeDay" @close="close" />
 </template>
 <style scoped>
