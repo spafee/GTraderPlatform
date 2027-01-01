@@ -31,6 +31,7 @@ applications/execution_projection/include/gtrader/execution_projection/counter_r
 applications/execution_projection/include/gtrader/execution_projection/counter_snapshot_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/counter_strategy_directory_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/cqg_protocol_v1.hpp
+applications/execution_projection/include/gtrader/execution_projection/family_book_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/fenced_counter_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/fix_frame_v1.hpp
 applications/execution_projection/include/gtrader/execution_projection/fix_protocol_v1.hpp
@@ -60,6 +61,8 @@ applications/execution_projection/src/counter_cash_v1.hpp
 applications/execution_projection/src/counter_parent_allocation_v1.cpp
 applications/execution_projection/src/counter_recovery_v1.cpp
 applications/execution_projection/src/counter_strategy_directory_v1.cpp
+applications/execution_projection/src/family_book_v1.cpp
+applications/execution_projection/src/family_inventory_v1.hpp
 applications/execution_projection/src/fenced_counter_v1.cpp
 applications/execution_projection/src/in_memory_execution_v1.cpp
 applications/execution_projection/src/leased_counter_v1.cpp
@@ -135,6 +138,7 @@ tests/counter_trade_id_v1_test.cpp
 tests/cqg_counter_v1_test.cpp
 tests/cqg_protocol_fixture_v1.hpp
 tests/daily_soak_guard_test.py
+tests/family_book_v1_test.cpp
 tests/fenced_counter_v1_test.cpp
 tests/fix_amend_route_v1_test.cpp
 tests/fix_amend_v1_test.cpp
