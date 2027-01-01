@@ -54,7 +54,15 @@ func familyInput(ids map[string]int, orders []familyOrder, rows []familyDecision
 		if q.Purpose == "hedge" {
 			hedge = 1
 		}
-		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee, closing, hedge, r.Quote.Multiplier, q.unitValue(r))
+		var caps [3]int64
+		if r.Caps != nil {
+			var err error
+			caps, err = r.Caps.numbers()
+			if err != nil {
+				caps[0] = -1
+			}
+		}
+		fmt.Fprintln(&input, q.Batch, i+1, id(q.Account), id(q.Trader), id(r.Quote.Market), id(q.Contract), id(r.Counter), r.CounterVersion, r.Grant, r.Revision, r.FundVersion, sell, q.Lots, q.Filled, cancel, r.ticks, r.available, r.margin, r.fee, r.filledMargin, r.filledFee, closing, hedge, r.Quote.Multiplier, q.unitValue(r), caps[0], caps[1], caps[2])
 	}
 	return input.String(), n
 }
@@ -75,7 +83,7 @@ func runFamily(ctx context.Context, orders []familyOrder, rows []familyDecision)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--family-admission-v3")
+	cmd := exec.CommandContext(ctx, bin, "--family-admission-v4")
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Stdin = strings.NewReader(input)
 	b, err := cmd.Output()
@@ -92,6 +100,7 @@ func verifyFamily(orders []familyOrder, rows []familyDecision, out io.Reader) er
 
 // Independent verifier only. The private C++ owner alone admits orders.
 type familyCheck struct {
+	usage            map[[2]string]quantityUsage
 	inventory        dayInventory
 	remaining        map[string]int64
 	positions        map[[2]string]int64
@@ -99,7 +108,7 @@ type familyCheck struct {
 }
 
 func newFamilyCheck() *familyCheck {
-	return &familyCheck{remaining: map[string]int64{}, positions: map[[2]string]int64{}}
+	return &familyCheck{usage: map[[2]string]quantityUsage{}, remaining: map[string]int64{}, positions: map[[2]string]int64{}}
 }
 func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io.Reader) error {
 	remaining, positions := v.remaining, v.positions
@@ -121,16 +130,38 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 			if _, ok := remaining[r.Account]; !ok {
 				remaining[r.Account] = r.available
 			}
+			var got [3]int64
+			var before quantityUsage
 			var status, token, a, f, released, gain int64
 			var batch, row int
 			var grant string
 			var rev, counter, version int64
-			if _, err := fmt.Fscan(out, &batch, &row, &grant, &rev, &counter, &version, &status, &token, &a, &f, &r.Executed, &r.Cancelled, &r.Working, &r.Position, &released, &gain); err != nil || batch != orders[i].Batch || row != i+1 || grant != r.Grant || rev != r.Revision || counter != r.CounterVersion || version != r.FundVersion {
+			if _, err := fmt.Fscan(out, &batch, &row, &grant, &rev, &counter, &version, &status, &token, &a, &f, &r.Executed, &r.Cancelled, &r.Working, &r.Position, &released, &gain, &got[0], &got[1], &got[2], &before.Gross, &before.Day); err != nil || batch != orders[i].Batch || row != i+1 || grant != r.Grant || rev != r.Revision || counter != r.CounterVersion || version != r.FundVersion {
 				return errFamilyReceipt
 			}
+			key := [2]string{r.Account, orders[i].Contract}
+			usage := v.usage[key]
+			var caps [3]int64
+			if r.Caps != nil {
+				var e error
+				caps, e = r.Caps.numbers()
+				if e != nil {
+					return errFamilyReceipt
+				}
+				r.Before = &before
+			}
+			if got != caps || before != usage {
+				return errFamilyReceipt
+			}
+			limit, reason := usage.check(caps, orders[i])
 			reports[i] = [2]int64{released, gain}
 			amount := r.margin + r.fee
 			switch {
+			case limit != 0:
+				if status != limit || token != 0 {
+					return errFamilyReceipt
+				}
+				r.Reason = reason
 			case amount > 0 && remaining[r.Account] < amount:
 				if status != 1 || token != 0 {
 					return errFamilyReceipt
@@ -152,6 +183,11 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 					return errFamilyReceipt
 				}
 				r.Token = strconv.FormatInt(token, 10)
+				if !orders[i].closing() {
+					usage.Gross += int64(orders[i].Lots)
+					usage.Day += int64(orders[i].Lots)
+					v.usage[key] = usage
+				}
 				remaining[r.Account] -= amount
 				family -= amount
 			}
@@ -182,6 +218,9 @@ func (v *familyCheck) verify(orders []familyOrder, rows []familyDecision, out io
 					return errFamilyReceipt
 				}
 				continue
+			}
+			if v.releaseQuantity(q, r.Executed, r.Cancelled) != nil {
+				return errFamilyReceipt
 			}
 			release, pnl, err := v.inventory.settle(q, r, 0, 0, q.Cancel)
 			if err != nil || reports[i] != [2]int64{release, pnl} {

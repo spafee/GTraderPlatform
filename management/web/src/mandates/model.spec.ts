@@ -50,3 +50,18 @@ it('普通平仓的今仓优先顺序须独立核准', () => {
   expect(policyIssue(p)).toBe('')
   expect(policySummary(p).map((x) => x.after)).toContain('优先平今')
 })
+
+it('账户数量上限区分未设置与非法零值，审批展示精确手数', () => {
+  const p = blank()
+  for (const value of ['0', '01', '-2', '1.2', '1e2', '1000000000']) {
+    p.orderLots = value
+    expect(policyIssue(p)).toContain('单笔')
+  }
+  p.orderLots = '999999999'
+  p.dayLots = '12'
+  expect(policyIssue(p)).toBe('')
+  const summary = policySummary(p).map((x) => x.after)
+  expect(summary).toContain('999999999 手')
+  expect(summary).toContain('12 手')
+  expect(summary).toContain('未设账户上限')
+})

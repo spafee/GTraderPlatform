@@ -75,6 +75,9 @@ function inherit() {
   const p = props.source?.policy
   if (p)
     policy.value = {
+      orderLots: p.orderLots,
+      grossLots: p.grossLots,
+      dayLots: p.dayLots,
       manual: p.manual ?? true,
       restrictCounters: p.restrictCounters ?? false,
       counters: [...(p.counters ?? [])],

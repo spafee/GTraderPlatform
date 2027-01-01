@@ -493,6 +493,31 @@ def family(binary):
         invalid = intraday(bad)
         assert invalid.returncode != 0 and not invalid.stdout, invalid
 
+    # Limits include previously unbounded opens. Pending cancels keep
+    # the full claim until the confirmed residual is known.
+    def capped(data):
+        return subprocess.run([binary, "--family-book-v3"], text=True,
+                              input=data, capture_output=True, timeout=5)
+
+    def opening(n, limits):
+        return (f"1 1500 1\n1 1 2 8 4 9 6 1 7 2 3 1 {n} 0 0 101 1000 "
+                f"{100*n} 0 0 0 0 0 1 101 {limits}\n")
+
+    initial = opening(5, "0 0 0")
+    attempt = opening(2, "2 5 6")
+    pending_close = "1 -1 1 2 8 9 1 0 0 0\n"
+    confirmed = "1 -1 1 2 8 9 2 2 200 0\n"
+    test = capped(initial + pending_close + attempt + confirmed + attempt +
+                  opening(3, "2 5 6") + opening(3, "3 10 6"))
+    assert test.returncode == 0, test
+    admissions = [line.split() for line in test.stdout.splitlines() if line.startswith("1 ")]
+    assert [int(row[6]) for row in admissions] == [0, 5, 0, 4, 6], test
+    assert [row[-2:] for row in admissions] == [
+        ["0", "0"], ["5", "5"], ["2", "2"], ["4", "4"], ["4", "4"]], test
+    for limits in ("-1 0 0", "0 1000000000 0", "0 0 -1", "0 1"):
+        invalid = capped(opening(1, limits))
+        assert invalid.returncode != 0 and not invalid.stdout, invalid
+
     def book(data):
         return subprocess.run([binary, "--family-book-v1"], text=True,
                               input=data, capture_output=True, timeout=5)

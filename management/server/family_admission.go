@@ -22,8 +22,10 @@ type familyOrder struct {
 }
 
 type familyDecision struct {
-	Released           string `json:"released,omitempty"`
-	Realized           string `json:"realized,omitempty"`
+	Caps               *quantityLimits `json:"caps,omitempty"`
+	Before             *quantityUsage  `json:"before,omitempty"`
+	Released           string          `json:"released,omitempty"`
+	Realized           string          `json:"realized,omitempty"`
 	released, realized int64
 	Batch              int        `json:"batch"`
 	Strategy           string     `json:"strategy,omitempty"`
@@ -196,6 +198,12 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return "缺少授权回执或账户版本已变更，请重新核对授权", nil
 	}
 	r.Revision, r.Grant, r.Receipt = rev, g.ID, g.Receipt
+	if g.Policy.quantityLimits != (quantityLimits{}) {
+		if _, e := g.Policy.numbers(); e != nil {
+			return "", e
+		}
+		r.Caps = &g.Policy.quantityLimits
+	}
 	if q.OrderType != "limit" || q.Purpose == "arbitrage" || q.Overnight {
 		return "联验仅支持日内单腿投机或套保限价委托", nil
 	}

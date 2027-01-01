@@ -67,6 +67,8 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
               ],
             },
             state: 'pending',
+            caps: { orderLots: '5', grossLots: '7', dayLots: '8' },
+            before: { gross: 2, day: 3 },
             held: '12345.6789',
             margin: '240000.00',
             fee: '480.00',
@@ -127,6 +129,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await expect(trace).toHaveAttribute('aria-expanded', 'true')
   await expect(orders).toContainText('9007199254740993')
   await expect(orders).toContainText('ACK-00019')
+  await expect(orders).toContainText('当日开仓占用 3 / 8')
   await expect(orders).toContainText('1,200.00 USD')
   await expect(orders).toContainText('费率批次 00034')
   const second = page.waitForRequest(
@@ -170,9 +173,15 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await btn('返回编辑').click()
   await expect(code).toHaveValue('Ab001, 0001')
   await restrict.uncheck()
+  const limit = dialog.getByRole('textbox', { name: '合约持仓上限' })
+  await limit.fill('0')
+  await btn('核对变更').click()
+  await expect(dialog).toContainText('合约持仓上限请留空')
+  await limit.fill('8')
   await expect(code).toHaveCount(0)
   await btn('核对变更').click()
   await expect(dialog).toContainText('沿用主账户市场路由')
+  await expect(dialog).toContainText('8 手')
   await expect(dialog).toContainText('禁止交易')
   await btn('确认保存').click()
   await expect(dialog).toHaveCount(0)
@@ -187,6 +196,7 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   await expect(row).toContainText('待复核')
   await row.getByRole('button', { name: '详情' }).click()
   await expect(dialog).toContainText('其他有权限的操作员复核')
+  await expect(dialog).toContainText('8 手')
   await btn('关闭').click()
   const peer = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {

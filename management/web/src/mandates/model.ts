@@ -31,7 +31,28 @@ export const sets: { name: string; keys: Right[] }[] = [
   { name: '资金操作', keys: ['deposit', 'withdraw'] },
 ]
 export const states = { pending: '待复核', approved: '已批准', rejected: '已驳回' }
-export type Policy = {
+export const capFields = {
+  orderLots: '单笔手数上限',
+  grossLots: '合约持仓上限',
+  dayLots: '当日开仓上限',
+} as const
+export type Caps = Partial<Record<keyof typeof capFields, string>>
+export type Usage = { gross: number; day: number }
+export function quantityText(c: Caps, u: Usage) {
+  return (
+    '委托前（手） · 单笔上限 ' +
+    (c.orderLots || '未设') +
+    ' · 持仓占用 ' +
+    u.gross +
+    ' / ' +
+    (c.grossLots || '未设') +
+    ' · 当日开仓占用 ' +
+    u.day +
+    ' / ' +
+    (c.dayLots || '未设')
+  )
+}
+export type Policy = Caps & {
   manual?: boolean
   restrictCounters?: boolean
   counters?: string[]
@@ -82,6 +103,11 @@ export function splitCodes(value: string) {
   ]
 }
 export function policyIssue(p: Policy) {
+  for (const key of Object.keys(capFields) as (keyof Caps)[]) {
+    const value = p[key]
+    if (value && !/^[1-9][0-9]{0,8}$/.test(value))
+      return capFields[key] + '请留空或填写 1 至 999999999 的整数'
+  }
   const counters = p.counters ?? []
   if (
     p.rights.includes('todayFirst') &&
@@ -136,6 +162,10 @@ export const policySummary = (p: Policy) => [
           ? '允许'
           : '禁止',
   },
+  ...(Object.keys(capFields) as (keyof Caps)[]).map((key) => ({
+    label: capFields[key],
+    after: p[key] ? p[key] + ' 手' : '未设账户上限',
+  })),
   ...sets.map((s) => ({
     label: s.name,
     after:

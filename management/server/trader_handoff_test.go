@@ -84,7 +84,7 @@ func verifyFamilyRestart(t *testing.T, f *fundFixture, prior *traderDesk) {
 	}
 	for k, old := range prior.books {
 		b := d.books[k]
-		if b == nil || !maps.Equal(b.opening, old.opening) || !maps.Equal(b.ids, old.ids) || !maps.Equal(b.scopes, old.scopes) || !maps.Equal(b.check.remaining, old.check.remaining) || !maps.Equal(b.check.positions, old.check.positions) || b.check.sequence != old.check.sequence || b.check.family != old.check.family || b.used != old.used || b.partials != old.partials || !b.latest.Equal(old.latest) {
+		if b == nil || !maps.Equal(b.opening, old.opening) || !maps.Equal(b.ids, old.ids) || !maps.Equal(b.scopes, old.scopes) || !maps.Equal(b.check.usage, old.check.usage) || !maps.Equal(b.check.remaining, old.check.remaining) || !maps.Equal(b.check.positions, old.check.positions) || b.check.sequence != old.check.sequence || b.check.family != old.check.family || b.used != old.used || b.partials != old.partials || !b.latest.Equal(old.latest) {
 			t.Fatal("changed funds, positions or bindings", k)
 		}
 	}
