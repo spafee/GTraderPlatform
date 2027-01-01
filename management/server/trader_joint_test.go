@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"gtrader/manager/internal/deskrouter"
 )
 
 // One owner, two sibling accounts and two contracts. Every amount below is
@@ -60,12 +63,33 @@ func TestTraderJointOwner(t *testing.T) {
 	receive()
 	trade, stopTrader := splitProcess(t, dsn, "trader")
 	defer stopTrader()
+	// Stop each router before its test context is cancelled. Each planned
+	// replacement uses new ports assigned by the OS.
+	stopRouter := func() {}
+	defer func() { stopRouter() }()
+	route := func(api, trade *splitHandler) http.Handler {
+		stopRouter()
+		t.Helper()
+		if binary := os.Getenv("MANAGER_TEST_ROUTER"); binary != "" {
+			gateway, stop := splitRouter(t, binary, api, trade)
+			stopRouter = stop
+			return gateway
+		}
+		h, err := deskrouter.New(api.port, trade.port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	gateway := route(api, trade)
+	a.r, b.r = gateway, gateway
+	a.call("GET", "me", "", 200)
 	var token, book string
 	client := clientFixture{t: t, cookie: a.cookie, r: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Trading-Book", book)
 		r.Header.Set("X-Order-Request", r.URL.Query().Get("ref"))
-		trade.ServeHTTP(w, r)
+		gateway.ServeHTTP(w, r)
 	})}
 	login := func() {
 		t.Helper()
@@ -141,6 +165,7 @@ func TestTraderJointOwner(t *testing.T) {
 	parent := setMasterRange("*")
 	receive()
 	stopAPI()
+	a.call("GET", "me", "", 502)
 	type attempt struct {
 		ref, payload, account string
 		lots                  int
@@ -273,6 +298,7 @@ func TestTraderJointOwner(t *testing.T) {
 	stopTrader()
 	trade, stopRestored := splitProcess(t, dsn, "trader")
 	defer stopRestored()
+	gateway = route(api, trade)
 	client.call("POST", "trader/orders", `{"action":"query"}`, 401)
 	login()
 	for i, q := range requests {
@@ -285,7 +311,8 @@ func TestTraderJointOwner(t *testing.T) {
 	// A new session may reconcile the old receipt but cannot add risk.
 	reviewAPI, stopReview := splitProcess(t, dsn, "api")
 	defer stopReview()
-	a.r, b.r = reviewAPI, reviewAPI
+	gateway = route(reviewAPI, trade)
+	a.r, b.r = gateway, gateway
 	profile := profileFor(a, order.Account).Account
 	profile.Status = "只平仓"
 	updateProfile(a, profile, 200)
