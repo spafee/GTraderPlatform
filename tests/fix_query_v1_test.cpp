@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <initializer_list>
+#include <string>
 
 namespace {
 using namespace gtrader::execution_projection::counter;
@@ -116,10 +117,30 @@ void faults() {
   assert(wrong.g.stage()==Stage::Frozen);
   for (auto value:{"nan","-0.25","0.1","1e6","0.251","18446744073709551617"})
     assert(!fix::price(s.b,value));
-  assert(!fix::timestamp("20230229-00:59:00"));
+}
+void timestamps() {
+  for (Text valid:{"00010101-00:00:00","20000229-23:59:59.999","20240229-00:00:00.000",
+                   "99991231-23:59:59"}) {
+    assert(fix::timestamp(valid));
+    std::string wire(valid);
+    for (std::size_t i=0;i<wire.size();++i) {
+      for (unsigned c=0;c<256;++c) {
+        if (c==unsigned(valid[i]) || (valid[i]>='0' && valid[i]<='9' && c>='0' && c<='9')) continue;
+        wire[i]=static_cast<char>(c);
+        assert(!fix::timestamp(wire));
+      }
+      wire[i]=valid[i];
+    }
+  }
+  for (Text bad:{"","00000101-00:00:00","19000229-00:00:00","20230229-00:59:00",
+                 "20241301-00:00:00","20240431-00:00:00","20240101-24:00:00",
+                 "20240101-23:60:00","20240101-23:59:60","20240101-23:59:59.",
+                 "20240101-23:59:59.00","20240101-23:59:59.0000"})
+    assert(!fix::timestamp(bad));
 }
 }
 int main() {
+  timestamps();
   queries();
   faults();
 }
