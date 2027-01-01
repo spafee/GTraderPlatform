@@ -93,6 +93,7 @@ def rolling(root, capacity):
     assert result["settled"] == 8 * rounds * 100 and result["orders"] == 8 * rounds * 101
     assert result["recovery_ns"] > 0 and result["peak_rss_bytes"] and result["files_bytes"]
     assert result["samples"] == result["orders"] and result["active_samples"] <= result["orders"]
+    assert 0 <= result["early_seals"] <= result["segments"]
     assert result["cleanups"] == days and result["cleanup_max_ns"] > 0
     assert result["prepare_max_ns"] >= result["prepare_p99_ns"] > 0
     assert result["rotations"] == 100 and result["rotation_max_ns"] >= result["rotation_p99_ns"] > 0
@@ -213,10 +214,10 @@ def missing(root, target):
     assert len(list((root / "segments" / "1").glob("settlement-v1-*"))) == 1
 
 
-def lost_primary(root):
+def lost_primary(root, fault):
     # The third segment's primary can still write to the open descriptor.
     # Both receipts succeed, but sealing reopens the missing path.
-    run = subprocess.run(command(root, 5, test="lost-primary", interval_us=0),
+    run = subprocess.run(command(root, 5, test=fault, interval_us=0),
                          capture_output=True, text=True, timeout=15)
     assert run.returncode == 1 and "rolling primary seal" in run.stderr and "frozen=1" in run.stderr, run
     assert "rolling_completed" not in run.stdout and not (root / "new").exists(), run
@@ -239,7 +240,8 @@ with tempfile.TemporaryDirectory() as folder:
         missed_barrier(base / "blocked")
         missing(base / "receipt", "segments/1/committed")
         missing(base / "proof", "segments.control/2.proof")
-        lost_primary(base / "primary-seal")
+        lost_primary(base / "primary-seal", "lost-primary")
+        lost_primary(base / "late-loss", "lost-after-publish")
         for name, days, options in [("slots", 5, {"slots": 2}), ("days", 0, {}),
                                     ("disk", 5, {"min_disk": 2**63})]:
             run = subprocess.run(command(base / name, days, **options), capture_output=True,

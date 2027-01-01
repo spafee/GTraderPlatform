@@ -441,7 +441,7 @@ void stream_restart(const Path& root) {
   require(next->position(10,7,99)==5,"continue after streamed history");
 }
 
-enum class Scenario { Intraday, Reverse, Replace, RetiredRevocation, FailedPrimary };
+enum class Scenario { Intraday, Reverse, Replace, RetiredRevocation, FailedPrimary, DetachedPrimary };
 
 void exercise(const Path& root,Scenario scenario) {
   const bool history=scenario!=Scenario::Intraday;
@@ -464,7 +464,10 @@ void exercise(const Path& root,Scenario scenario) {
   require(bool(prior),"start daily owner");
   old.submit(*prior,old.channel,1,1,100);
   if (history) old.fill(*prior,105);
+  require(!prior->seal_revoked_daily(c.group.generation),"cannot stop the current writer");
   tail.roll(*prior);
+  require(!prior->seal_revoked_daily(tail.config.group.generation),"successor still trading");
+  if (!history) require(!prior->seal_revoked_daily(c.group.generation),"late fill must remain admissible");
   tail.submit(*prior,tail.channel,2,1,200);
   tail.fill(*prior,205);
   if (!history) old.fill(*prior,210); // after the successor's first fill
@@ -473,6 +476,26 @@ void exercise(const Path& root,Scenario scenario) {
   std::unique_ptr<Segment> tomorrow_segment;
   if (history) {
     require(old.venue.revoke(old.channel),"close prior receiver");
+    const bool detached=scenario==Scenario::DetachedPrimary;
+    if (!failed_primary) {
+      const auto generation=c.group.generation;
+      {
+        runtime::HotPathIoScopeV1 hot;
+        require(!prior->seal_revoked_daily(generation),"no seal on order turn");
+      }
+      const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+      while (!prior->seal_revoked_daily(generation))
+        require(std::chrono::steady_clock::now()<until,"primary never caught up");
+      const auto src=prior->source(generation).value();
+      while (src.progress().local.state!=runtime::AsyncArchiveWorkerV1::State::Drained)
+        require(std::chrono::steady_clock::now()<until,"seal before retirement");
+      require(prior->monitor(0,1)->state.live_segments==2 && !prior->settled().statement(),
+              "early seal is not retirement");
+      if (detached) {
+        std::filesystem::rename(old.dir/"primary",old.dir/"detached");
+        std::filesystem::copy_file(old.dir/"detached",old.dir/"primary");
+      }
+    }
     auto ticket=prior->capture_retirement(c.group.generation);
     auto archive=old.receipt(pool,false);
     const D* receipt=archive.get();
@@ -481,8 +504,8 @@ void exercise(const Path& root,Scenario scenario) {
             "settled opening carry");
     require(!ticket->finish_daily_primaries(),"owner must not join retired writers");
     const auto sealed=std::async(std::launch::async,[&] {return ticket->finish_daily_primaries();}).get();
-    require(sealed==!failed_primary,"daily retirement must preserve primary outcome");
-    if (failed_primary) return;
+    require(sealed==(!failed_primary && !detached),"daily retirement must preserve primary outcome");
+    if (failed_primary || detached) return;
     tomorrow_segment=std::make_unique<Segment>(S::successor(tail.config,day+1).value(),3,tomorrow,root);
     tomorrow_segment->roll(*prior);
     tomorrow_segment->submit(*prior,tomorrow_segment->channel,3,1,300);
@@ -740,6 +763,7 @@ int main() try {
     idle_restart(Path(root)/"revoked",true);
     stream_restart(Path(root)/"stream");
     exercise(Path(root)/"retired",Scenario::RetiredRevocation);
+    exercise(Path(root)/"detached-primary",Scenario::DetachedPrimary);
     exercise(Path(root)/"failed-primary",Scenario::FailedPrimary);
     exercise(Path(root)/"intraday",Scenario::Intraday);
     exercise(Path(root)/"reverse",Scenario::Reverse);

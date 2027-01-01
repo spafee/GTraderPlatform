@@ -142,6 +142,7 @@ bool Group::start_writer(const std::filesystem::path& path,runtime::JournalCommi
   const auto prior=w.snapshot(replica);
   if (prior && prior->number==UINT64_MAX) return false;
   auto attempt=std::make_shared<Writer::Attempt>(prior ? prior->number+1 : 1);
+  if (!replica) attempt->primary_path=path;
   w.launch(*attempt,*history_,path,io,replica);
   {
     std::lock_guard lock(w.monitoring);

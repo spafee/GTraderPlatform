@@ -132,6 +132,7 @@ int main(int argc,char** argv) try {
       if (test=="fixture") mode=Mode::Fixture;
       else if (test=="hold-next") mode=Mode::HoldNext;
       else if (test=="hold-close" && days>=2) mode=Mode::HoldClose;
+      else if (test=="lost-after-publish" && days>=2) mode=Mode::LostAfterPublish;
       else if (test=="lost-primary" && days>=2) mode=Mode::LostPrimary;
       else throw std::invalid_argument("rolling fixture selection");
     }
