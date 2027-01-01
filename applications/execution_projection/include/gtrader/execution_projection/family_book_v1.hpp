@@ -1,0 +1,54 @@
+#pragma once
+
+#include <gtrader/execution_projection/continuous_trading_v1.hpp>
+#include <span>
+
+namespace gtrader::execution_projection {
+
+// Thread-affine private simulation. An invalid transition permanently
+// isolates this instance. Only a successful call publishes a receipt.
+class ContinuousTradingV1::FamilyBook final {
+  using I=std::int64_t;
+  struct State;
+  std::unique_ptr<State> state_;
+public:
+  static constexpr U capacity=256;
+  struct Usage { U gross{},day{}; };
+  struct Instruction {
+    U batch{1};
+    U max_order{},max_gross{},max_day{};
+    U closing{},hedge{},multiplier{};
+    I value{};
+    U row{},account{},trader{},venue{},instrument{},route{},counter_version{},mandate{},revision{},fund_version{};
+    U sell{},lots{},filled{},cancel{};
+    I ticks{},available{},margin{},fee{},filled_margin{},filled_fee{};
+  };
+
+  struct Result {
+    U status{},token{},executed{},cancelled{},working{};
+    Usage before{};
+    I account{},family{},position{},released{},pnl{};
+  };
+
+  struct Report {
+    U serial{},account{},trader{},instrument{},phase{},filled{};
+    I margin{},fee{};
+  };
+  struct Update { U account{},prior{},version{}; I before{},base{},remaining{}; };
+  struct Snapshot {
+    U master{},seen{},version{},admitted{};
+    I remaining{};
+    U working{},gross{},day{};
+  };
+  struct Confirmation { U route{},version{}; Result result{}; };
+
+  explicit FamilyBook(bool stream=true,bool extended=true);
+  ~FamilyBook();
+  FamilyBook(const FamilyBook&)=delete;
+  FamilyBook& operator=(const FamilyBook&)=delete;
+  [[nodiscard]] std::optional<Snapshot> snapshot() const;
+  [[nodiscard]] bool admit(U master,I opening,std::span<const Instruction>,std::span<Result>);
+  [[nodiscard]] bool report(U master,const Report&,Confirmation&);
+  [[nodiscard]] bool allocate(U master,std::span<Update>);
+};
+} // namespace gtrader::execution_projection

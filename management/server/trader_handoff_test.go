@@ -84,7 +84,7 @@ func verifyFamilyRestart(t *testing.T, f *fundFixture, prior *traderDesk) {
 	}
 	for k, old := range prior.books {
 		b := d.books[k]
-		if b == nil || !maps.Equal(b.opening, old.opening) || !maps.Equal(b.ids, old.ids) || !maps.Equal(b.scopes, old.scopes) || !maps.Equal(b.check.usage, old.check.usage) || !maps.Equal(b.check.remaining, old.check.remaining) || !maps.Equal(b.check.positions, old.check.positions) || b.check.sequence != old.check.sequence || b.check.family != old.check.family || b.used != old.used || b.partials != old.partials || !b.latest.Equal(old.latest) {
+		if b == nil || b.ownerVersion != old.ownerVersion || b.check.working != old.check.working || !maps.Equal(b.opening, old.opening) || !maps.Equal(b.ids, old.ids) || !maps.Equal(b.scopes, old.scopes) || !maps.Equal(b.check.usage, old.check.usage) || !maps.Equal(b.check.remaining, old.check.remaining) || !maps.Equal(b.check.positions, old.check.positions) || b.check.sequence != old.check.sequence || b.check.family != old.check.family || b.used != old.used || b.partials != old.partials || !b.latest.Equal(old.latest) {
 			t.Fatal("changed funds, positions or bindings", k)
 		}
 	}
@@ -93,5 +93,21 @@ func verifyFamilyRestart(t *testing.T, f *fundFixture, prior *traderDesk) {
 		if r == nil || r.digest != original.digest || string(r.body) != string(original.body) {
 			t.Fatal("changed request identity", k)
 		}
+	}
+}
+
+func TestTraderOwnerCut(t *testing.T) {
+	b := &traderBook{master: "M", ids: map[string]int{"M": 7}, used: 4, check: newFamilyCheck()}
+	b.check.working, b.check.family, b.check.sequence = 9, 378, 3
+	b.check.usage[[2]string{"A", "X"}] = quantityUsage{2, 4}
+	b.check.usage[[2]string{"B", "Y"}] = quantityUsage{9, 9}
+	valid := "end 7 4 1 3 378 9 11 13\n"
+	for _, wrong := range []string{"end 7 4\n", "end 7 4 2 3 378 9 11 13\n", "end 7 4 1 3 378 12 11 13\n", "end 7 4 1 3 377 9 11 13\n", "end 7 4 1 3 378 9 11 11\n"} {
+		if b.verifyCut(wrong) == nil || b.ownerVersion != 0 {
+			t.Fatal(wrong)
+		}
+	}
+	if b.verifyCut(valid) != nil || b.verifyCut(valid) == nil || b.ownerVersion != 1 {
+		t.Fatal("replay advanced owner cut")
 	}
 }

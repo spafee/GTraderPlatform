@@ -180,7 +180,7 @@ func (b *traderBook) reallocate(updates []allocationChange) error {
 		fmt.Fprintln(&expected, "fund", b.ids[u.id], u.after.version, u.after.cash, u.remaining, b.check.family)
 	}
 	out, err := b.exchange(input.String(), len(updates))
-	if err != nil || out.String() != expected.String() {
+	if err != nil || out.String() != expected.String() || b.verifyCut(out.cut) != nil {
 		return errFamilyReceipt
 	}
 	for _, u := range updates {

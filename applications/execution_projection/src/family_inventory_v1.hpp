@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace family_admission {
+namespace gtrader::execution_projection::family_detail {
 using U = std::uint64_t;
 using I = std::int64_t;
 
@@ -89,4 +89,4 @@ public:
     return !delta;
   }
 };
-} // namespace family_admission
+} // namespace gtrader::execution_projection::family_detail
