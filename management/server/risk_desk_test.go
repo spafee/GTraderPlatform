@@ -124,6 +124,15 @@ func TestRiskDeskApproval(t *testing.T) {
 					continue
 				}
 				if m.At != nil {
+					if c.ID == restore && (m.Outcome != "rejected" || !strings.Contains(m.Reason, "模拟风险限制 #"+group)) {
+						t.Fatal("restoring a single rule did not admit the order", m)
+					}
+					if c.ID == lift && (m.Outcome != "admitted" || m.Reason != "") {
+						t.Fatal("wrong admission", m)
+					}
+					if c.ID == loss && (m.Outcome != "rejected" || !strings.Contains(m.Reason, "触及亏损限额")) {
+						t.Fatal("missing loss evidence", m)
+					}
 					got[c.ID] = m.Result + "/" + m.Request + "/" + m.ReleasedBy
 				}
 			}
@@ -182,5 +191,67 @@ func TestRiskLossUpgrade(t *testing.T) {
 		if err = db.QueryRow(ctx, `SELECT count(*)=1 AND bool_and(action='deskPause' AND loss_threshold IS NULL) FROM manager_desk_risk_targets`).Scan(&valid); err != nil || !valid {
 			t.Fatal(err, valid)
 		}
+	}
+}
+
+// A malformed member must not hold up independently valid checks. A
+// subsequent retry only persists the original first decision for that key.
+func TestRiskDeskPartialRecovery(t *testing.T) {
+	db := testDB(t)
+	ctx := t.Context()
+	_, err := db.Exec(ctx, `ALTER TABLE manager_desk_risk_checks DROP COLUMN outcome, DROP COLUMN admission_reason;
+ UPDATE manager_installation SET version=17;
+ INSERT INTO manager_trader_desks(day,epoch) VALUES('2026-12-25','epoch1');
+ INSERT INTO manager_risk_cases(source,day,scope,target,currency,kind,metric,threshold,version,contract,side,lots,observation,revision,proposer,reason,state,reviewer,reviewed_at)
+ VALUES ('simulation','2026-12-25','group','test','CNY','deskPause','','',0,'','',0,'{}','original','p','test','approved','r',now());
+ INSERT INTO manager_desk_risk_targets(command,account_id,day,currency,action)
+ SELECT id,a,day,currency,kind FROM manager_risk_cases CROSS JOIN unnest(ARRAY['8001001','8001002','8001003']) a WHERE kind='deskPause';
+ INSERT INTO manager_desk_risk_checks(command,account_id,epoch,trader,request,line,result)
+ SELECT command,account_id,'epoch1','T','old',1,'blocked' FROM manager_desk_risk_targets WHERE account_id='8001003'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = initialize(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var command string
+	if err = db.QueryRow(ctx, "SELECT command::text FROM manager_desk_risk_checks WHERE outcome IS NULL AND admission_reason IS NULL").Scan(&command); err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(ctx, "ALTER TABLE manager_desk_risk_checks ADD CONSTRAINT demo_fault CHECK(account_id<>'8001001')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newTraderDesk(accounts{})
+	d.epoch = "epoch1"
+	notice := func(request string) {
+		rows := []familyDecision{}
+		for _, id := range []string{"8001001", "8001002"} {
+			rows = append(rows, familyDecision{Account: id, RiskChecks: []deskRiskCheck{{command, "blocked"}}, Reason: "模拟暂停"})
+		}
+		d.recordRisk(bookTicket{key: [2]string{"T", request}}, rows)
+	}
+	notice("first")
+	if err := d.flushRisk(ctx, db); err == nil {
+		t.Fatal("missing member failure")
+	}
+	if _, ok := d.pendingRisk.Load(riskCheckKey{command, "8001001"}); !ok {
+		t.Fatal("lost pending check")
+	}
+	if _, ok := d.pendingRisk.Load(riskCheckKey{command, "8001002"}); ok {
+		t.Fatal("healthy account blocked")
+	}
+	if _, err = db.Exec(ctx, "ALTER TABLE manager_desk_risk_checks DROP CONSTRAINT demo_fault"); err != nil {
+		t.Fatal(err)
+	}
+	notice("second")
+	if err = d.flushRisk(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err = db.QueryRow(ctx, `SELECT count(*) FROM manager_desk_risk_checks WHERE request='first' AND outcome='rejected' AND admission_reason='模拟暂停'`).Scan(&n); err != nil || n != 2 {
+		t.Fatal(n, err)
 	}
 }

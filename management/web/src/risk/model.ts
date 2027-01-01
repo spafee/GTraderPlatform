@@ -71,6 +71,8 @@ export interface RiskCase extends RiskAction {
   desk?: {
     account: string
     releasedBy: string
+    outcome?: '' | 'admitted' | 'rejected' | 'observed'
+    reason?: string
     result: '' | 'blocked' | 'checked' | 'restored'
     at: string | null
     trader: string

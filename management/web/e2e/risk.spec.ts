@@ -88,6 +88,15 @@ test('sample observations, management-only approval and a distinct shared scope'
       await reviewer.getByRole('button', { name: '确认提交' }).click()
       await expect(requests.locator('tbody tr').first()).toContainText('模拟核验 0/1')
       if (kind === 'deskResume') await expect(requests).toContainText('已解除')
+      if (kind === 'deskLoss') {
+        await requests.locator('tbody tr').first().getByRole('button', { name: '详情' }).click()
+        const receipts = reviewer.getByRole('table', { name: '逐户模拟核验' })
+        await expect(receipts).toContainText('待核验')
+        await expect(receipts).toContainText('8001001')
+        await reviewer.getByLabel('筛选回执账户').fill('8001002')
+        await expect(reviewer.getByText('没有匹配的账户', { exact: true })).toBeVisible()
+        await reviewer.keyboard.press('Escape')
+      }
     }
   } finally {
     await reviewer.close()

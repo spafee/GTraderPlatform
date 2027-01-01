@@ -3200,6 +3200,7 @@
     "/risk/watch": {
       "get": {
         "operationId": "getRiskWatch",
+        "description": "模拟处置的 items[].desk 按目标账户返回首次核验。result 为该条规则的 blocked、checked 或 restored。outcome 为整笔委托的 admitted、rejected 或 observed，reason 为当时的委托说明。at 为空表示尚无回执；已有回执但 outcome 为空表示旧记录未保存委托结果。releasedBy 仅表示本条限制已解除。",
         "tags": [
           "风险处置"
         ],
