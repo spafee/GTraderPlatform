@@ -7547,6 +7547,17 @@
         "responses":{"200":{"description":"更新后的按日核对结果"},"400":{"description":"输入错误"},"403":{"description":"权限不足或自审"},"409":{"description":"版本变化或差异未解决"},"413":{"description":"范围过大"}}
       }
     },
+    "/market-schedule/portfolio/period": {
+      "get": {
+        "operationId":"getPortfolioPeriod","summary":"同一快照逐日核验组合账簿盈亏、手续费、历史更正和柜台对账",
+        "parameters":[
+          {"name":"from","in":"query","required":true,"schema":{"type":"string","format":"date"}},
+          {"name":"to","in":"query","required":true,"schema":{"type":"string","format":"date"}},
+          {"name":"group","in":"query","required":true,"schema":{"type":"string","enum":["master","account","counter","market","contract"]}}
+        ],
+        "responses":{"200":{"description":"分币种逐组汇总及每日明细，缺少核验版本的分组合计为空。每个柜台日只记一次对账结果。"},"400":{"description":"日期或分组错误"},"403":{"description":"缺少全账户、结算或报表相关权限"},"413":{"description":"超过 1000 条账簿日"},"429":{"description":"已有跨日核验进行中"},"504":{"description":"超时，未返回部分合计"}}
+      }
+    },
     "/market-schedule/portfolio/versions": {
       "get": {
         "operationId": "getLedgerVersions",

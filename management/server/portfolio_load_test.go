@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -309,10 +310,20 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	if !stress {
 		marks(1)
 	}
+	const periodURL = portfolioAPI + "/period?from=2026-12-24&to=2026-12-25&group=master"
 	const closeURL = portfolioAPI + "/families?day=2026-12-25"
+	var originalNet string
 	var before string
 	if !stress {
 		before = verifyFamilyClose(t, &a, &reviewer, closeURL, 1, "")
+		reviewer.call("GET", periodURL, "", 403)
+		original := decodePortfolio[periodReport](t, a.call("GET", periodURL, "", 200))
+		if original.Days != 2 || len(original.Groups) != 1 || len(original.Groups[0].Lines) != 8 || original.Groups[0].Corrected != 0 || original.Groups[0].Amounts["net"] == "" || len(original.Checks) != 2 || original.Checks[0].Differences != nil || original.Checks[1].Status != "已复核" {
+			t.Fatal(original)
+		}
+		originalNet = original.Groups[0].Amounts["net"]
+		a.call("GET", portfolioAPI+"/period?from=2026-12-25&to=2026-12-24&group=master", "", 400)
+		a.call("GET", portfolioAPI+"/period?from=2026-12-24&to=2026-12-25&group=wrong", "", 400)
 	}
 	correct := func(delta string, serial int) {
 		t.Helper()
@@ -390,6 +401,18 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		marks(3)
 	}
 	if !stress {
+		revised := decodePortfolio[periodReport](t, a.call("GET", periodURL, "", 200))
+		if len(revised.Groups) != 1 || len(revised.Checks) != 2 || revised.Checks[1].Differences != nil || revised.Checks[1].Status != "结算已变化，需重核" {
+			t.Fatal(revised)
+		}
+		g := revised.Groups[0]
+		if g.Corrected != 8 || g.Corrections != 16 || g.Missing != 0 || len(g.Lines) != 8 || closeAdd(originalNet, g.Amounts["change"]) != g.Amounts["net"] {
+			t.Fatal(g)
+		}
+		var fee, cost, income string
+		if err := db.QueryRow(ctx, `SELECT sum((statement->>'fee')::numeric)::text,sum((statement->>'exchangeCost')::numeric)::text,sum((statement->>'companyIncome')::numeric)::text FROM manager_effective_days WHERE day IN ('2026-12-24','2026-12-25')`).Scan(&fee, &cost, &income); err != nil || g.Amounts["fee"] != fee || g.Amounts["cost"] != cost || g.Amounts["income"] != income {
+			t.Fatal(err, g.Amounts, fee, cost, income)
+		}
 		verifyFamilyClose(t, &a, &reviewer, closeURL, 3, before)
 		verifyOpeningHistory(t, db, bindings[0], dates[1], dates[2])
 	}
@@ -481,6 +504,10 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		if _, err := db.Exec(ctx, `INSERT INTO manager_revision_jobs(market,state,data)
   VALUES($1,'frozen','{"day":"2026-12-24","through":"2026-12-25","nonce":"unknown"}')`, keys[0]); err != nil {
 			t.Fatal(err)
+		}
+		partial := decodePortfolio[periodReport](t, a.call("GET", strings.Replace(periodURL, "group=master", "group=account", 1), "", 200))
+		if len(partial.Groups) != 2 || partial.Groups[0].Amounts != nil || partial.Groups[0].Missing != 2 || partial.Groups[1].Amounts == nil {
+			t.Fatal(partial.Groups)
 		}
 		frozen := decodePortfolio[familyReport](t, a.call("GET", closeURL, "", 200))
 		if frozen.Masters[0].Bill != nil || frozen.Counters[0].Snapshot != "" || frozen.Accounts[1].Bill == nil {
