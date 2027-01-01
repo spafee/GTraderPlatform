@@ -404,9 +404,22 @@ func run() error {
 		return err
 	}
 	defer listener.Close()
+	var stopMarks func()
 	if traderOnly {
+		var marks *pgxpool.Pool
+		if os.Getenv("MANAGER_TRADER_MARKS") == "1" {
+			marks, err = jobPool(lifecycle, db, 1)
+			if err != nil {
+				return err
+			}
+			defer marks.Close()
+		}
 		if err = desk.resume(ctx); err != nil {
 			return err
+		}
+		if marks != nil {
+			stopMarks = workers(lifecycle, marks, scheduledJob{"desk settlement", time.Second, 0, desk.watchMarks})
+			defer stopMarks()
 		}
 	}
 	closed := make(chan error, 1)
@@ -425,6 +438,9 @@ func run() error {
 		if traderOnly {
 			save, done := context.WithTimeout(context.Background(), 10*time.Second)
 			defer done()
+			if stopMarks != nil {
+				stopMarks()
+			}
 			return desk.seal(save)
 		}
 		return nil

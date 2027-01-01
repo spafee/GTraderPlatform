@@ -199,6 +199,10 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	var lastFills int64
 	lastByKey := map[string]int64{}
 	settled := int64(0)
+	var marks func(int)
+	if !stress {
+		marks = portfolioDesk(t, db)
+	}
 	settle := func(idx int) {
 		t.Helper()
 		clock, err := time.Parse(time.RFC3339, dates[idx]+"T23:59:00Z")
@@ -218,6 +222,9 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 			}
 		}
 		tick(controlLane) // cutoff
+		if !stress && idx == 1 {
+			marks(0)
+		}
 		if stress {
 			time.Sleep(2800 * time.Millisecond)
 		}
@@ -299,6 +306,9 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 	}
 	settle(0)
 	settle(1)
+	if !stress {
+		marks(1)
+	}
 	const closeURL = portfolioAPI + "/families?day=2026-12-25"
 	var before string
 	if !stress {
@@ -372,7 +382,13 @@ func runPortfolio(t *testing.T, accounts, markets, products, contracts int, stre
 		delta = 1600
 	}
 	correct(strconv.FormatInt(delta, 10), 1)
+	if !stress {
+		marks(2)
+	}
 	correct("-2", 2)
+	if !stress {
+		marks(3)
+	}
 	if !stress {
 		verifyFamilyClose(t, &a, &reviewer, closeURL, 3, before)
 	}

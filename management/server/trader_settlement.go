@@ -20,9 +20,10 @@ type deskMark struct {
 	Value, Margin, PnL int64
 }
 type deskClosing struct {
-	stamp, digest, applied, receipt string
-	revision                        uint64
-	parcels                         dayInventory
+	stamp, digest, applied, receipt, source string
+	boundary                                deskSettlement
+	revision                                uint64
+	parcels                                 dayInventory
 }
 type deskAdjustment struct{ margin, pnl int64 }
 
@@ -90,7 +91,7 @@ func (d *traderDesk) applySettlement(q deskSettlement) (string, bool, error) {
 		if !found {
 			return "", false, errHandoff
 		}
-		cut.stamp = stamp
+		cut.stamp, cut.boundary = stamp, q
 		var body strings.Builder
 		for i, lot := range next.inventory {
 			if lot.lots == 0 || lot.market != q.Market {
@@ -183,7 +184,7 @@ func (d *traderDesk) applySettlement(q deskSettlement) (string, bool, error) {
 			next.inventory[i].margin, next.inventory[i].value = margin, m.Value
 		}
 		version++
-		cut.revision, cut.applied = q.Revision, digest
+		cut.revision, cut.applied, cut.source = q.Revision, digest, q.Source
 		cut.receipt = fmt.Sprintln("published", stamp, q.Revision, version)
 		want.WriteString(cut.receipt)
 	}
