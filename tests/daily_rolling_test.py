@@ -101,6 +101,20 @@ def timeline(stderr, terms, count, interval, complete=True):
             if term % 2:
                 assert all(v == 0 for k, v in sample.items() if k.startswith(prefix))
             waits += wait + recheck
+        replica_wait = 0
+        for side in ("first", "second"):
+            prefix = side + "_replica_"
+            attempt, published, confirmed, writing, queued, final, wait = (
+                sample[prefix + key] for key in
+                ("attempt", "published", "confirmed", "in_flight", "queued", "final", "join_ns"))
+            assert published == confirmed + writing + queued
+            assert 0 <= confirmed <= final <= published
+            if not attempt:
+                assert published == wait == 0
+            else:
+                assert term % 2 == 0 and published == sample[side + "_primary_published"]
+            replica_wait += wait
+        assert replica_wait <= sample["cleanup_release_ns"]
         if term % 2:
             assert sample["directory_ns"] == 0
         elif complete:
@@ -350,6 +364,8 @@ def held_release(root):
     for side in ("first", "second"):
         assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103
         assert pair[f"{side}_submit_calls"] == pair[f"{side}_lookup_calls"] == 1
+    assert pair["first_replica_attempt"] == 1
+    assert pair["first_replica_final"] == pair["first_replica_published"] == 103
     assert pair["cleanup_release_ns"] > 0 and pair["cleanup_seal_ns"] > 0
     assert pair["cleanup_notice_ns"] == pair["cleanup_collect_ns"] == 0
     assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0

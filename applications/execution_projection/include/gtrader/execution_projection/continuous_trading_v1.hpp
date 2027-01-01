@@ -513,6 +513,12 @@ public:
     U longest_write_ns{},longest_sync_ns{};
   };
   [[nodiscard]] bool finish_daily_primaries_with_stats(std::span<PrimaryJoin> observations);
+  // On the exclusive release worker, observe the same stopped replicas
+  // the writer destructor must join. This never grants a primary seal.
+  struct ReplicaJoin {
+    U attempt{},published{},confirmed{},in_flight{},queued{},final_confirmed{},join_ns{};
+  };
+  [[nodiscard]] bool join_daily_replicas(std::span<ReplicaJoin> observations);
   // A copied value, valid only after preparation and before publication.
   [[nodiscard]] std::optional<RollingAccountsV1::Statement> statement() const noexcept {
     return replacement_ && !published_ ? replacement_->statement() : std::nullopt;
