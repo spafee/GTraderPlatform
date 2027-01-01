@@ -68,6 +68,16 @@ public:
     // and controller files. No progress or delivery is implied by the set.
     [[nodiscard]] std::optional<std::array<runtime::ReplaySealV1,3>> copy_set(
         const std::array<std::filesystem::path,3>& paths,U published_through) const;
+    // Observations only. Per-worker wall intervals in ns, in paths order.
+    // A failed set clears all three observations, including partial writes.
+    struct CopyTiming { U elapsed{},write{},sync{},readback{},bytes{},commits{}; };
+    using CopyTimings=std::array<CopyTiming,3>;
+    [[nodiscard]] std::optional<std::array<runtime::ReplaySealV1,3>> copy_set_timed(
+        const std::array<std::filesystem::path,3>& paths,U published_through,CopyTimings&) const;
+  private:
+    std::optional<std::array<runtime::ReplaySealV1,3>> copy_files(
+        const std::array<std::filesystem::path,3>&,U,CopyTimings*) const;
+  public:
     // Copy an earlier observed progress().published, inclusive of pins.
     // Requires at least one business row and never follows a moving tip.
     [[nodiscard]] std::optional<runtime::ReplaySealV1> copy_through(
