@@ -4846,6 +4846,7 @@
     "/mandates/trading-book": {
       "get": {
         "operationId": "getMandatesTradingBook",
+        "description": "orders[].evidence 仅随已准入委托返回。at 为原模拟时间，master、vendor、counterVersion、revision、fundVersion、grant、receipt 为原主账户、柜台类型及版本、账户与资金版本、授权编号和回执。margin、fee 为全单预占金额。sources 记录原费率种类、层级、目标、批次、版本和生效日。编号、版本和金额均为字符串。",
         "tags": [
           "交易权限"
         ],
