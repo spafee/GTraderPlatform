@@ -42,6 +42,14 @@ class DayInventory {
 public:
   DayInventory() { entries.reserve(4*256); }
 
+  // Cold checkpoint only. Consumed entries may still occupy storage.
+  template<class Visit>
+  bool visit_open(Visit visit) const {
+    for (const auto& p:entries)
+      if (p.lots && !visit(p)) return false;
+    return true;
+  }
+
   U carry_lots(U account,U instrument) const {
     U total{};
     for (const auto& p:entries)

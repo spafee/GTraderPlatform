@@ -66,6 +66,13 @@ public:
     strategy_sim::NormalizedTopOfBookV1 quote;
     Instruction terms;
   };
+  // Remaining fills in execution order. A nonzero claim is the public
+  // serial of a working close, including a pending cancellation.
+  struct Parcel {
+    U account,instrument,route,version,hedge,sell,multiplier,lots,claim;
+    I value,margin;
+    U overnight;
+  };
   struct Checkpoint {
     Snapshot cut;
     std::vector<Balance> balances;
@@ -73,6 +80,7 @@ public:
     std::vector<Outstanding> orders;
     std::vector<Strategy> strategies;
     std::vector<Observation> observations;
+    std::vector<Parcel> parcels;
   };
   // Cold owner-only read. Does not advance the version or grant admission.
   [[nodiscard]] std::optional<Checkpoint> checkpoint(U master) const;

@@ -597,6 +597,19 @@ def family(binary):
     unwind = carry(1, 2, 101, 1, 0)
     checked = book9(night + day + unwind + "1 -3\n")
     assert checked.returncode == 0 and "scope 2 5 0 0 3 5 3 1\n" in checked.stdout, checked
+    assert "parcel " not in checked.stdout
+    # A refused close advances the private attempt but consumes no public
+    # serial. A later partial close must identify its lock by serial 3.
+    blocked = intent(leg(1, 2, 1, 0, 101, 1).rstrip() + " 0 0 0", 0)
+    proof = subprocess.run([binary, "--family-book-v10"], text=True,
+                           input=unwind + night + day + blocked + "1 -3\n",
+                           capture_output=True, timeout=5)
+    assert proof.returncode == 0, proof
+    assert [x for x in proof.stdout.splitlines() if x.startswith("parcel ")] == [
+        "parcel 2 5 6 1 0 0 1 1 3 100 100 1",
+        "parcel 2 5 6 1 0 0 1 1 0 100 100 1",
+        "parcel 2 5 6 1 0 0 1 2 0 100 200 0",
+    ], proof
     assert book9(carry(1, 1, 100, 1, 1)).returncode != 0
     assert book9(carry(0, 1, 100, 0, 2)).returncode != 0
     assert book9(intent(armed, 1) + intent(fire, 0)).returncode != 0

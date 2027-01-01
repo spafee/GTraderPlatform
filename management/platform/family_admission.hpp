@@ -138,7 +138,7 @@ class OfflineSeries final {
 
 public:
   static int run(bool stream,unsigned version) {
-    if (!version || version>(stream ? 9u : 6u)) return 2;
+    if (!version || version>(stream ? 10u : 6u)) return 2;
     const bool series=stream || version>=2;
     const bool extended=version>=(stream ? 2u : 3u);
     const bool limits=version>=(stream ? 3u : 4u);
@@ -161,6 +161,10 @@ public:
           if (terms.carry) std::cout<<' '<<s.overnight;
           std::cout<<'\n';
         }
+        if (version>=10) for (const auto& p:final->parcels)
+          std::cout<<"parcel "<<p.account<<' '<<p.instrument<<' '<<p.route<<' '<<p.version
+                   <<' '<<p.hedge<<' '<<p.sell<<' '<<p.multiplier<<' '<<p.lots<<' '<<p.claim
+                   <<' '<<p.value<<' '<<p.margin<<' '<<p.overnight<<'\n';
         for (const auto& o:final->orders) {
           std::cout<<"working "<<o.serial<<' '<<o.account<<' '<<o.trader<<' '<<o.instrument
                    <<' '<<o.route<<' '<<o.version<<' '<<o.filled<<' '<<o.working<<' '<<o.pending

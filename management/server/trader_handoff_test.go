@@ -36,7 +36,7 @@ func verifyInvalidHandoff(t *testing.T, f *fundFixture) {
 	if json.Unmarshal(raw, &snap) != nil || len(snap.Events) < 3 {
 		t.Fatal("missing event history")
 	}
-	if snap.Version != 7 || len(snap.Cuts) != 1 || snap.Cuts[0].Names == "" || snap.Cuts[0].Receipt == "" {
+	if snap.Version != 8 || len(snap.Cuts) != 1 || snap.Cuts[0].Names == "" || snap.Cuts[0].Receipt == "" {
 		t.Fatal("missing terminal proof")
 	}
 	for _, mutate := range []func(*deskJournal){
@@ -47,6 +47,7 @@ func verifyInvalidHandoff(t *testing.T, f *fundFixture) {
 		func(s *deskJournal) { s.Version = 4 },
 		func(s *deskJournal) { s.Version = 5 },
 		func(s *deskJournal) { s.Version = 6 },
+		func(s *deskJournal) { s.Version = 7 },
 		func(s *deskJournal) { s.Cuts = append(s.Cuts, s.Cuts[0]) },
 		func(s *deskJournal) { s.Cuts[0].Currency = "OTHER" },
 		func(s *deskJournal) { s.Cuts[0].Names += "other" },
@@ -170,6 +171,27 @@ func verifyLostChildHandoff(t *testing.T, f *fundFixture, epoch string) {
 	}
 	if _, err := d.checkpoints(nil); err == nil {
 		t.Fatal("accepted dead replacement during resume")
+	}
+	// Keep the aggregate scopes and balance unchanged. None of these
+	// substitutions can be detected by checking net and overnight lots.
+	if len(b.check.inventory) == 0 || b.check.inventory[0].lots == 0 {
+		t.Fatal("missing remaining fill")
+	}
+	originalLot := b.check.inventory[0]
+	for _, mutate := range []func(*fillParcel){
+		func(p *fillParcel) { p.margin++ },
+		func(p *fillParcel) { p.value++ },
+		func(p *fillParcel) { p.key.version++ },
+		func(p *fillParcel) { p.key.short = !p.key.short },
+		func(p *fillParcel) { p.token = "2" },
+		func(p *fillParcel) { p.token = "0" },
+		func(p *fillParcel) { p.key.multiplier++ },
+	} {
+		mutate(&b.check.inventory[0])
+		if _, err := d.checkpoints(map[*traderBook]bool{}); err == nil {
+			t.Fatal("accepted a mismatched remaining fill")
+		}
+		b.check.inventory[0] = originalLot
 	}
 	proof := b.lastImage
 	for _, bad := range []string{"", proof[:len(proof)-1], proof + "extra"} {
