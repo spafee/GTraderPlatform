@@ -72,6 +72,26 @@ public:
     U account,instrument,route,version,hedge,sell,multiplier,lots,claim;
     I value,margin;
     U overnight;
+    bool operator==(const Parcel&) const = default;
+  };
+  struct SettlementKey {
+    U master{},venue{},version{};
+    contracts::TradingDayV1 day{};
+    bool operator==(const SettlementKey&) const = default;
+  };
+  struct SettlementCut {
+    SettlementKey key;
+    std::vector<Parcel> parcels;
+  };
+  struct Mark {
+    Parcel original;
+    I unit_value{},margin_per_lot{},pnl{};
+    bool operator==(const Mark&) const = default;
+  };
+  struct Publication {
+    SettlementKey key;
+    U revision{},owner_version{};
+    bool operator==(const Publication&) const = default;
   };
   struct Checkpoint {
     Snapshot cut;
@@ -81,7 +101,13 @@ public:
     std::vector<Strategy> strategies;
     std::vector<Observation> observations;
     std::vector<Parcel> parcels;
+    std::vector<Publication> publications;
   };
+  // Owner control operations, never called inside admission. The trusted
+  // controller supplies the calendar and externally approved settlement.
+  // This does not grant overnight permission or change the trading date.
+  [[nodiscard]] std::optional<SettlementCut> cutoff(const SettlementKey&);
+  [[nodiscard]] std::optional<Publication> publish(const SettlementKey&,U revision,std::span<const Mark>);
   // Cold owner-only read. Does not advance the version or grant admission.
   [[nodiscard]] std::optional<Checkpoint> checkpoint(U master) const;
   struct Confirmation { U route{},version{}; Result result{}; };

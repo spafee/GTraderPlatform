@@ -23,6 +23,9 @@ class DayInventory {
     U account,instrument,route,version,hedge,sell,multiplier,lots,claim;
     I value,margin;
     U overnight;
+    // Local to the instrument's venue. Splitting preserves the cut row.
+    // New fills, including partial fills of an old order, start untagged.
+    U cut_row{};
     I take(U n) {
       const auto count=static_cast<I>(lots),part=static_cast<I>(n);
       // At most 999999999 lots. Keep indivisible minor units on the remainder.
@@ -48,6 +51,11 @@ public:
     for (const auto& p:entries)
       if (p.lots && !visit(p)) return false;
     return true;
+  }
+
+  template<class Visit>
+  void update_open(Visit visit) {
+    for (auto& p:entries) if (p.lots) visit(p);
   }
 
   U carry_lots(U account,U instrument) const {

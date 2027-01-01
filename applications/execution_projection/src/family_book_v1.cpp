@@ -112,6 +112,12 @@ struct ContinuousTradingV1::FamilyBook::State {
   const bool stream,extended;
   bool isolated{};
   DayInventory inventory;
+  struct Closing {
+    SettlementCut cut;
+    Publication applied;
+    std::vector<Mark> marks;
+  };
+  std::map<U,Closing> closings;
   struct Signal {
     Strategy binding;
     strategy_sim::InMemoryQuoteEvaluatorV1 evaluator;
@@ -408,7 +414,9 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
   const auto cut=snapshot();
   const auto& s=*state_;
   if (!cut || !s.stream || master!=cut->master || s.cash.size()!=s.opening.size()) return {};
-  Checkpoint out{*cut,{},{},{},{},s.observations,{}};
+  Checkpoint out{*cut,{},{},{},{},s.observations,{},{}};
+  for (const auto& [venue,closing]:s.closings)
+    if (closing.applied.revision) out.publications.push_back(closing.applied);
   for (const auto& pair:s.signals) out.strategies.push_back(pair.second.binding);
   out.balances.reserve(s.opening.size());
   out.scopes.reserve(s.lanes.size());
@@ -457,6 +465,108 @@ std::optional<Book::Checkpoint> Book::checkpoint(U master) const {
   })) return {};
   for (const auto& claim:claims) if (claim.second.second) return {};
   return out;
+}
+
+std::optional<Book::SettlementCut> Book::cutoff(const SettlementKey& key) {
+  auto& s=*state_;
+  if (!s.ready() || !s.stream || !s.extended || !key.venue || !key.day.valid() ||
+      key.master!=s.master || !s.initialized() || runtime::HotPathIoScopeV1::active()) return {};
+  const auto prior=s.closings.find(key.venue);
+  if (prior!=s.closings.end()) {
+    const auto& old=prior->second;
+    if (old.cut.key==key) return old.cut;
+    if (!old.applied.revision || old.cut.key.day.calendar_id!=key.day.calendar_id ||
+        old.cut.key.day.yyyymmdd>=key.day.yyyymmdd) return {};
+  }
+  if (key.version!=s.version || !std::ranges::any_of(s.venues,[&](const auto& entry){
+        return entry.second==key.venue;
+      })) return {};
+  const auto image=checkpoint(key.master);
+  if (!image) return {};
+  SettlementCut cut{key,{}};
+  for (const auto& p:image->parcels)
+    if (s.venues.at(p.instrument)==key.venue) cut.parcels.push_back(p);
+  // Allocate before altering the live tags. No copy of the order book
+  // is ever installed over fills or cancellation reports.
+  State::Closing closing{cut,{},std::vector<Mark>(cut.parcels.size())};
+  s.closings.insert_or_assign(key.venue,std::move(closing));
+  U row{};
+  s.inventory.update_open([&](auto& p){
+    if (s.venues.at(p.instrument)==key.venue) p.cut_row=++row;
+  });
+  return cut;
+}
+
+std::optional<Book::Publication> Book::publish(const SettlementKey& key,U revision,
+                                              std::span<const Mark> marks) {
+  auto& s=*state_;
+  if (!s.ready() || runtime::HotPathIoScopeV1::active()) return {};
+  const auto it=s.closings.find(key.venue);
+  if (it==s.closings.end()) return {};
+  auto& session=it->second;
+  if (session.cut.key!=key || !revision || marks.size()!=session.cut.parcels.size()) return {};
+  if (revision==session.applied.revision) {
+    if (!std::ranges::equal(marks,session.marks)) return {};
+    return session.applied;
+  }
+  if (revision!=session.applied.revision+1 || s.version==UINT64_MAX) return {};
+  // One valuation and multiplier per instrument across all accounts,
+  // sides and historical routes. The book has at most 32 lanes.
+  struct Price { U instrument,multiplier; I value; };
+  std::array<Price,32> prices{};
+  U instruments{};
+  for (U i=0;i<marks.size();++i) {
+    const auto& m=marks[i];
+    const auto& p=session.cut.parcels[i];
+    const auto n=static_cast<I>(p.lots);
+    U index{};
+    while (index<instruments && prices[index].instrument!=p.instrument) ++index;
+    if (index==instruments) {
+      if (instruments==prices.size()) return {};
+      prices[instruments++]={p.instrument,p.multiplier,m.unit_value};
+    }
+    if (prices[index].value!=m.unit_value || prices[index].multiplier!=p.multiplier ||
+        m.original!=p || m.unit_value<=0 || m.margin_per_lot<=0 ||
+        m.unit_value>INT64_MAX/n || m.margin_per_lot>INT64_MAX/n ||
+        m.pnl!=(p.sell ? p.value-m.unit_value : m.unit_value-p.value)*n) return {};
+  }
+
+  // A post-cut close already realised its full gain from the previous
+  // basis. Rebase only surviving lots. A split or pending cancellation
+  // keeps its claim, while a later open has no cut row to reprice.
+  struct Cash { I* live; I remaining; };
+  std::array<Cash,32> accounts{};
+  U count{};
+  I family=s.family;
+  const bool valid=s.inventory.visit_open([&](const auto& p){
+    if (!p.cut_row || s.venues.at(p.instrument)!=key.venue) return true;
+    if (p.cut_row>marks.size()) return false;
+    const auto& m=marks[p.cut_row-1];
+    const auto n=static_cast<I>(p.lots);
+    const I pnl=(p.sell ? p.value-m.unit_value : m.unit_value-p.value)*n;
+    const I released=p.margin-m.margin_per_lot*n;
+    auto* live=&s.cash.at(p.account);
+    U index{};
+    while (index<count && accounts[index].live!=live) ++index;
+    if (index==count) {
+      if (count==accounts.size()) return false;
+      accounts[count++]={live,*live};
+    }
+    return credit(accounts[index].remaining,released) && credit(accounts[index].remaining,pnl) &&
+           credit(family,released) && credit(family,pnl);
+  });
+  if (!valid) return {};
+  s.inventory.update_open([&](auto& p){
+    if (!p.cut_row || s.venues.at(p.instrument)!=key.venue) return;
+    const auto& m=marks[p.cut_row-1];
+    p.value=m.unit_value;
+    p.margin=m.margin_per_lot*static_cast<I>(p.lots);
+  });
+  for (U i=0;i<count;++i) *accounts[i].live=accounts[i].remaining;
+  s.family=family;
+  std::ranges::copy(marks,session.marks.begin());
+  session.applied={key,revision,++s.version};
+  return session.applied;
 }
 
 bool Book::bind(U key,I total,contracts::TradingDayV1 day,std::span<const Strategy> bindings) {
