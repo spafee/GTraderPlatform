@@ -37,6 +37,9 @@ func (t opsTable) columns() []string { return append(append([]string{}, t.keys..
 
 // Cast before assembling JSON. Monetary and rate values must never round-trip via float.
 func opsFieldText(col string) string {
+	if col == "lasttrade" {
+		return "coalesce(to_char(lasttrade,'YYYY-MM-DD'),'')"
+	}
 	if isOpsDate(col) {
 		return "to_char(" + col + ",'YYYY-MM-DD')"
 	}
@@ -185,7 +188,11 @@ func (t opsTable) write(ctx context.Context, tx pgx.Tx, actor string, ch opsChan
 	cols := t.columns()
 	for i, col := range cols {
 		val := ch.Fields[col]
-		args = append(args, val)
+		if col == "lasttrade" && val == "" {
+			args = append(args, nil)
+		} else {
+			args = append(args, val)
+		}
 		param := fmt.Sprintf("$%d", i+1)
 		params = append(params, param)
 		if i < len(t.keys) {

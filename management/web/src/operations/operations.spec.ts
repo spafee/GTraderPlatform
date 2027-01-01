@@ -112,6 +112,7 @@ const examples: Record<Kind, Fields> = {
     code: 'AG2703',
     product: 'AG',
     expires: '2027-03-15',
+    lasttrade: '2027-03-12',
     multiplier: '15',
     tick: '0.00000001',
   },
@@ -302,4 +303,12 @@ it('limits trade unit text without rounding the minimum tick', () => {
   ).toContain('40')
   expect(validateRecord('productspec', { ...examples.productspec, tick: '0.00000001' })).toBe('')
   expect(validateRecord('productspec', { ...examples.productspec, tick: '0.000000001' })).toBeTruthy()
+})
+
+it('validates last trading date independently of expiry', () => {
+  const c = examples.contract
+  for (const lasttrade of ['', c.expires, '2027-03-10'])
+    expect(validateRecord('contract', { ...c, lasttrade })).toBe('')
+  expect(validateRecord('contract', { ...c, lasttrade: '2027-03-16' })).toContain('不能晚于')
+  expect(validateRecord('contract', { ...c, lasttrade: '2027-02-29' })).toContain('有效')
 })

@@ -70,6 +70,9 @@ export function validateRecord(kind: Kind, fields: Fields) {
       )
         return '工作日须安排交易，节假日须安排休市，例外请选特殊交易日'
       break
+    case 'contract':
+      if (fields.lasttrade && fields.lasttrade > fields.expires) return '最后交易日不能晚于到期日'
+      break
     case 'productsession':
       if (fields.arrangement === 'window') {
         if (!fields.openat || !fields.closeat) return '指定时段须填写当地开始和结束时刻'

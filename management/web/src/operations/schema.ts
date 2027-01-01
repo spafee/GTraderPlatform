@@ -139,7 +139,7 @@ export const catalogs: Record<Kind, Catalog> = {
   ),
   contract: catalog(
     '合约',
-    '合约价格单位沿用品种计价币种。所属品种创建后不可修改。',
+    '所属品种创建后不可修改。最后交易日当天仍可按授权和时段交易，之后不接受新委托。留空时沿用到期日和上市状态检查。',
     ['code'],
     [
       code,
@@ -147,6 +147,7 @@ export const catalogs: Record<Kind, Catalog> = {
       { id: 'expires', label: '到期日', input: 'date' },
       { id: 'multiplier', label: '合约乘数', input: 'integer' },
       { id: 'tick', label: '最小变动价位', input: 'decimal' },
+      { id: 'lasttrade', label: '最后交易日', input: 'date', optional: true },
     ],
   ),
   lifecycle: catalog(
@@ -305,6 +306,7 @@ export const calendarKinds: Kind[] = ['calendar', 'session', 'productsession']
 
 export function showField(field: Field, values: Fields) {
   const raw = values[field.id]
+  if (!raw && field.id === 'lasttrade') return '未单独设置'
   if (!raw) return field.id === 'basis' ? bases.legacy : '—'
   if (field.id === 'value') return raw + (values.setting === 'riskAlert' ? '%' : ' 手')
   if ((field.id === 'region' || field.id === 'category') && raw === 'UNKNOWN') return '待补充'
