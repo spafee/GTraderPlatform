@@ -147,3 +147,61 @@ func TestPortfolioFundsCannotBeReused(t *testing.T) {
 		t.Fatal("migration double counted")
 	}
 }
+
+// The live queue must not inherit the statement date filter or the 40-row
+// history window. An unresolved publication continues to consume its slot.
+func TestMarketBacklog(t *testing.T) {
+	db := testDB(t)
+	ctx := t.Context()
+	a := clientFixture{t: t, r: testRouter(t, db)}
+	a.signIn("admin")
+	b := dailyReviewer(t, &a)
+	seedDaily(t, db, &a, &b)
+	body := bulkBody(t, map[string]any{"items": []portfolioBinding{{"SHFE", "8001001", "AG2703", "900000"}, {"DCE", "8001001", "M2705", "900000"}}, "reason": "独立积压测试"})
+	ids := decodePortfolio[struct{ Streams []string }](t, a.call("POST", portfolioAPI, body, 200)).Streams
+	var version int64
+	if err := db.QueryRow(ctx, `INSERT INTO manager_market_versions(market,zone,day,next_day,scope,enabled,plan,base,state,proposer,reason)
+ VALUES ($1,'Asia/Shanghai','2026-12-24','2026-12-25','daily',false,'{}','','archived','admin','history') RETURNING id`, ids[0]).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	_, err := db.Exec(ctx, `INSERT INTO manager_market_runs(market,day,version,data,closed,superseded)
+ SELECT $1::text,date '2026-12-20'+n,$2,jsonb_build_object('id',n::text,'market',$1::text,
+ 'day',(date '2026-12-20'+n)::text,'next',(date '2026-12-21'+n)::text,'steps',jsonb_build_object(
+ 'roll','done','cutoff',CASE WHEN n=4 THEN 'waiting' ELSE 'done' END,
+ 'publish',CASE WHEN n=1 THEN 'frozen' WHEN n>4 THEN 'done' ELSE 'waiting' END)),n>4,n=0 FROM generate_series(0,45) n`, ids[0], version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(count int, oldest string) {
+		t.Helper()
+		expect := postingQueue{Count: count, Limit: 3, Oldest: oldest}
+		page := decodePortfolio[portfolioResponse](t, b.call("GET", portfolioAPI+"?day=2026-12-24", "", 200))
+		if len(page.Items) != 2 {
+			t.Fatal(page)
+		}
+		for _, item := range page.Items {
+			want := expect
+			if item.Stream == ids[1] {
+				want = postingQueue{Limit: 3}
+			}
+			if item.Backlog != want {
+				t.Fatal(item)
+			}
+		}
+		view := decodePortfolio[struct {
+			Backlog postingQueue
+			Runs    []clockRun
+			Warning string
+		}](t, b.call("GET", "market-schedule?market="+ids[0], "", 200))
+		if view.Backlog != expect || pendingDays(view.Runs) != count || (count == 3) != (view.Warning != "") {
+			t.Fatal(view.Backlog, view.Warning)
+		}
+	}
+	check(3, "2026-12-21")
+	for i, want := range []string{"2026-12-22", "2026-12-23", ""} {
+		if _, err = db.Exec(ctx, `UPDATE manager_market_runs SET data=jsonb_set(data,'{steps,publish}','"done"'),closed=true WHERE market=$1 AND day=date '2026-12-21'+$2::int`, ids[0], i); err != nil {
+			t.Fatal(err)
+		}
+		check(2-i, want)
+	}
+}

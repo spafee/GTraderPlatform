@@ -8,6 +8,8 @@ import { useSession } from '../session'
 import { matchesTariffs } from './ledger'
 import {
   canReview,
+  queueSummary,
+  queueHint,
   display,
   labels,
   points,
@@ -88,6 +90,12 @@ const versions = computed(() => data.value?.versions ?? [])
 const runs = computed(() => data.value?.runs ?? [])
 const existingBinding = computed(
   () => runs.value.find((run) => run.binding && run.steps.cutoff !== 'waiting')?.binding,
+)
+const oldest = computed(() =>
+  runs.value.find(
+    (r) =>
+      r.day === data.value?.backlog?.oldest && r.steps.cutoff === 'done' && r.steps.publish !== 'done',
+  ),
 )
 const current = computed(() => runs.value.find((run) => run.id === chosen.value) ?? runs.value[0])
 const cursors = shallowRef<string[]>([])
@@ -334,6 +342,24 @@ defineExpose({ reload })
             </option>
           </select>
         </div>
+        <p
+          v-if="data.backlog?.count"
+          class="note"
+          :class="{ warn: data.backlog.count >= data.backlog.limit }"
+          role="status"
+          aria-label="待上场积压"
+        >
+          {{ queueSummary(data.backlog) }} · 最早 {{ data.backlog.oldest }}
+          {{ oldest ? queueHint(oldest, book?.busy) : '请刷新核对批次。' }}
+          <button
+            v-if="oldest && !task && oldest.id !== current?.id"
+            type="button"
+            class="link"
+            @click="chosen = oldest.id"
+          >
+            定位最早批次
+          </button>
+        </p>
         <ScheduleRun
           v-if="current"
           :key="current.id"

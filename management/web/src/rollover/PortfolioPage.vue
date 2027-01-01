@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { Plus, Search } from '@lucide/vue'
 import { useRead } from '../useRead'
 import { useSession } from '../session'
+import { queueSummary } from './schedule'
 import { decimalLabel } from './ledger'
 import {
   portfolioEndpoint,
@@ -181,6 +182,7 @@ function ledgerPath(row: Ledger, revisions = false) {
                 <th>账户</th>
                 <th>品种 / 合约</th>
                 <th>状态</th>
+                <th>当前待上场</th>
                 <th>结算日</th>
                 <th class="numeric">结存（手）</th>
                 <th>币种</th>
@@ -216,6 +218,15 @@ function ledgerPath(row: Ledger, revisions = false) {
                   }"
                 >
                   {{ streamStates[item.state] }}
+                </td>
+                <td>
+                  <template v-if="item.backlog">
+                    <span :class="{ warn: item.backlog.count >= item.backlog.limit }">{{
+                      queueSummary(item.backlog)
+                    }}</span>
+                    <div v-if="item.backlog.oldest">最早 {{ item.backlog.oldest }}</div>
+                  </template>
+                  <template v-else>—</template>
                 </td>
                 <td>
                   <button
