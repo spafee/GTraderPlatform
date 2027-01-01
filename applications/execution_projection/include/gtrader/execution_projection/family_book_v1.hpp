@@ -40,6 +40,23 @@ public:
     I remaining{};
     U working{},gross{},day{};
   };
+  struct Balance { U account,version; I opening,remaining; };
+  struct Scope {
+    U account,instrument,working,confirmed,gross,day;
+    I position;
+  };
+  struct Outstanding {
+    U serial,account,trader,instrument,route,version,filled,working,pending;
+    I margin,fee;
+  };
+  struct Checkpoint {
+    Snapshot cut;
+    std::vector<Balance> balances;
+    std::vector<Scope> scopes;
+    std::vector<Outstanding> orders;
+  };
+  // Cold owner-only read. Does not advance the version or grant admission.
+  [[nodiscard]] std::optional<Checkpoint> checkpoint(U master) const;
   struct Confirmation { U route{},version{}; Result result{}; };
 
   explicit FamilyBook(bool stream=true,bool extended=true);

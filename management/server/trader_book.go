@@ -167,7 +167,7 @@ func (b *traderBook) start() error {
 	if !filepath.IsAbs(bin) {
 		return errFamilyReceipt
 	}
-	cmd := exec.Command(bin, "--family-book-v4")
+	cmd := exec.Command(bin, "--family-book-v5")
 	cmd.Env = []string{"LC_ALL=C"}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -230,16 +230,20 @@ type ownerResponse struct {
 	cut string
 }
 
-// Verify a complete transition, including updates with no new orders.
-// Only advance the version after all individual receipts also match.
-func (b *traderBook) verifyCut(cut string) error {
+func (b *traderBook) expectedCut(version uint64) string {
 	var gross, day int64
 	for _, u := range b.check.usage {
 		gross += u.Gross
 		day += u.Day
 	}
+	return fmt.Sprintln("end", b.ids[b.master], b.used, version, b.check.sequence, b.check.family, b.check.working, gross, day)
+}
+
+// Verify a complete transition, including updates with no new orders.
+// Only advance the version after all individual receipts also match.
+func (b *traderBook) verifyCut(cut string) error {
 	next := b.ownerVersion + 1
-	if next == 0 || b.check.working < 0 || cut != fmt.Sprintln("end", b.ids[b.master], b.used, next, b.check.sequence, b.check.family, b.check.working, gross, day) {
+	if next == 0 || b.check.working < 0 || cut != b.expectedCut(next) {
 		return errFamilyReceipt
 	}
 	b.ownerVersion = next

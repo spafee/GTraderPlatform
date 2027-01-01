@@ -73,13 +73,25 @@ class OfflineSeries final {
   }
 
 public:
-  static int run(bool series,bool stream=false,bool extended=false,bool limits=false,bool versioned=false) {
+  static int run(bool series,bool stream=false,bool extended=false,bool limits=false,bool versioned=false,bool checkpoints=false) {
     Book book(stream,extended);
     do {
       U key{};
       I total{};
       if (!(std::cin>>key>>total) || !key) return 2;
-      if (stream && total==-1) {
+      if (stream && checkpoints && total==-3) {
+        const auto final=book.checkpoint(key);
+        if (!final) return 3;
+        for (const auto& b:final->balances)
+          std::cout<<"balance "<<b.account<<' '<<b.version<<' '<<b.opening<<' '<<b.remaining<<'\n';
+        for (const auto& s:final->scopes)
+          std::cout<<"scope "<<s.account<<' '<<s.instrument<<' '<<s.working<<' '<<s.confirmed
+                   <<' '<<s.gross<<' '<<s.day<<' '<<s.position<<'\n';
+        for (const auto& o:final->orders)
+          std::cout<<"working "<<o.serial<<' '<<o.account<<' '<<o.trader<<' '<<o.instrument
+                   <<' '<<o.route<<' '<<o.version<<' '<<o.filled<<' '<<o.working<<' '<<o.pending
+                   <<' '<<o.margin<<' '<<o.fee<<'\n';
+      } else if (stream && total==-1) {
         if (!report(book,key,extended)) return 3;
       } else if (stream && total==-2) {
         if (!allocate(book,key)) return 3;
