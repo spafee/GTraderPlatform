@@ -9,7 +9,7 @@ test('report dimensions, drilldown, saved filters and an asynchronous Excel work
   await login(page, 'admin')
   await page.goto('/#/reports')
   const menu = page.getByRole('navigation', { name: '报表分类' })
-  await expect(menu.getByRole('button')).toHaveCount(10)
+  await expect(menu.getByRole('button')).toHaveCount(11)
   await expect(
     page.getByRole('table', { name: '账户日报汇总' }).locator('tbody tr').first(),
   ).toBeVisible()
@@ -115,4 +115,33 @@ test('mobile report reader sees unavailable fee income separately from zero and 
   await page.getByRole('button', { name: '查询', exact: true }).click()
   await expect(page.getByRole('table', { name: '手续费统计汇总' })).toContainText('2026-10-01')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
+test('风险事件可按来源、范围、事项及管理复核状态筛选', async ({ page }) => {
+  await login(page, 'admin')
+  await page.goto('/#/reports')
+  await page
+    .getByRole('navigation', { name: '报表分类' })
+    .getByRole('button', { name: '风险事件统计' })
+    .click()
+  await page.getByRole('button', { name: '维度与筛选' }).click()
+  await page.getByLabel('筛选数据来源').selectOption('simulation')
+  await page.getByLabel('筛选对象范围').selectOption('family')
+  await page.getByLabel('筛选风险事项').selectOption('warning')
+  await page.getByLabel('筛选状态').selectOption('pending')
+  const response = page.waitForResponse(
+    (r) =>
+      r.url().endsWith('/api/reports/query') &&
+      r.request().postDataJSON().query.filters.riskAction === 'warning',
+  )
+  await page.getByRole('button', { name: '查询', exact: true }).click()
+  const result = await response
+  expect(result.ok()).toBeTruthy()
+  expect(result.request().postDataJSON().query.filters).toMatchObject({
+    riskSource: 'simulation',
+    riskScope: 'family',
+    riskAction: 'warning',
+    state: 'pending',
+  })
+  await expect(page.getByText('当前条件没有匹配数据，统计不可用')).toBeVisible()
 })
