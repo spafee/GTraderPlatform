@@ -176,6 +176,8 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 		return prefix + "角色", "角色"
 	case "/api/access/groups":
 		return prefix + "用户组", "用户组"
+	case "/api/price-reviews/:id/review":
+		return "复核结算价", "价格数据"
 	case "/api/access/department":
 		return "调整管理用户部门", "管理用户"
 	case "/api/policy/market-lots", "/api/policy/market-risk":

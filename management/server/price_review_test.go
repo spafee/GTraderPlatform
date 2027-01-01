@@ -58,10 +58,10 @@ func TestPriceReviewPublication(t *testing.T) {
 	if w := other.call("GET", "price-reviews", "", 200); !strings.Contains(w.Body.String(), `"total": 0`) && !strings.Contains(w.Body.String(), `"total":0`) {
 		t.Fatal(w.Body)
 	}
-	c.call("POST", "ops/price/import/apply", bulkBody(t, req), 200)
+	applied := c.call("POST", "ops/price/import/apply", bulkBody(t, req), 200).Header().Get("X-Request-ID")
 	published("4002.4", 1)
 	path = pending()
-	other.call("POST", path, approve, 200)
+	reviewed := other.call("POST", path, approve, 200).Header().Get("X-Request-ID")
 	other.call("POST", path, approve, 409)
 	published("4005.6", 2)
 	var hist struct{ Items []bulkVersion }
@@ -76,6 +76,23 @@ func TestPriceReviewPublication(t *testing.T) {
 	if err := initialize(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
+	for _, key := range []string{applied, reviewed} {
+		resp := c.call("GET", "audit/price?requestId="+key, "", 200)
+		var got struct {
+			Items []struct {
+				ApplyRequest, ReviewRequest, Settlement, Current, State string
+				PublishedVersion, CurrentVersion                        int
+			}
+		}
+		if json.Unmarshal(resp.Body.Bytes(), &got) != nil || len(got.Items) != 1 {
+			t.Fatal(resp.Body)
+		}
+		item := got.Items[0]
+		if item.ApplyRequest != applied || item.ReviewRequest != reviewed || item.State != "approved" || item.Settlement != "4005.6" || item.PublishedVersion != 2 || item.CurrentVersion != 3 || item.Current != "4002.4" {
+			t.Fatal(item)
+		}
+	}
+	other.call("GET", "audit/price?requestId="+reviewed, "", 403)
 	published("4002.4", 3)
 	w = c.call("GET", "ops/price?contract=IF2701", "", 200)
 	if !strings.Contains(w.Body.String(), `"published":"4002.4"`) || !strings.Contains(w.Body.String(), `"state":"approved"`) {
@@ -117,5 +134,49 @@ func TestPriceReviewMissingAndUpgrade(t *testing.T) {
 	var count int
 	if err := db.QueryRow(ctx, "SELECT count(*) FROM manager_ops_price WHERE contract='AG2703'").Scan(&count); err != nil || count != 0 {
 		t.Fatal(err, count)
+	}
+}
+
+// A file is one HTTP request with distinct per-contract approval chains.
+func TestPriceAuditBatch(t *testing.T) {
+	db := testDB(t)
+	c := clientFixture{t: t, r: testRouter(t, db)}
+	c.signIn("admin")
+	const path = "audit/price?requestId="
+	req, _ := previewFile(t, &c, "price", "csv", []byte("contract,day,prevclose,prevsettle,settlement,version\nIF2701,2026-12-25,3999.8,4000.0,4005.6,1\nAG2703,2026-12-25,98,99,100.12345678,0\n"))
+	id := c.call("POST", "ops/price/import/apply", bulkBody(t, req), 200).Header().Get("X-Request-ID")
+	c.call("GET", path+"bad", "", 400)
+	c.call("GET", path+id+"&size=0", "", 400)
+	viewer := clientFixture{t: t, r: c.r}
+	viewer.signIn("viewer")
+	viewer.call("GET", path+id, "", 403)
+	type row struct{ Contract, Day, State, Settlement, ApplyRequest, ReplacedBy, ReviewRequest string }
+	get := func(query string, count int) row {
+		t.Helper()
+		w := c.call("GET", path+id+query, "", 200)
+		var result struct {
+			Total int
+			Items []row
+		}
+		if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Total != count || len(result.Items) != 1 || result.Items[0].ApplyRequest != id {
+			t.Fatal(w.Body)
+		}
+		return result.Items[0]
+	}
+	first, second := get("&size=1", 2), get("&page=2&size=1", 2)
+	if first.Contract == second.Contract || first.State != "pending" || second.State != "pending" {
+		t.Fatal(first, second)
+	}
+	const filter = "&target=AG2703%20%2F%202026-12-25"
+	if got := get(filter, 1); got.Contract != "AG2703" || got.Settlement != "100.12345678" {
+		t.Fatal(got)
+	}
+	refSave(&c, "price", 1, `{"contract":"AG2703","day":"2026-12-25","prevclose":"98","prevsettle":"99","settlement":"101"}`, 200)
+	got := get(filter, 1)
+	if got.State != "stale" || got.ReplacedBy == "" || got.ReviewRequest != "" {
+		t.Fatal(got)
+	}
+	if w := c.call("GET", path+got.ReplacedBy, "", 200); !strings.Contains(w.Body.String(), `"101"`) || strings.Contains(w.Body.String(), "IF2701") {
+		t.Fatal(w.Body)
 	}
 }

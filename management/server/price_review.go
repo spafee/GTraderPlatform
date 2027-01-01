@@ -15,13 +15,13 @@ import (
 // row lock before taking any review locks. Superseded snapshots stay visible.
 func submitPrice(ctx context.Context, tx pgx.Tx, user, reason string, row opsRecord) error {
 	f := row.Fields
-	if _, err := tx.Exec(ctx, `UPDATE manager_price_reviews SET state='stale',reviewed_at=now(),note='已由新提交替代'
- WHERE contract=$1 AND day=$2 AND state='pending'`, f["contract"], f["day"]); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE manager_price_reviews SET state='stale',reviewed_at=now(),note='已由新提交替代',replaced_by=NULLIF($3,'')
+ WHERE contract=$1 AND day=$2 AND state='pending'`, f["contract"], f["day"], requestID(ctx)); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO manager_price_reviews(contract,day,draft,base,prevclose,prevsettle,settlement,applicant,reason)
- SELECT d.contract,d.day,d.version,coalesce(p.version,0),d.prevclose,d.prevsettle,d.settlement,$3,$4
- FROM manager_ops_priceinput d LEFT JOIN manager_ops_price p USING(contract,day) WHERE d.contract=$1 AND d.day=$2`, f["contract"], f["day"], user, reason)
+	_, err := tx.Exec(ctx, `INSERT INTO manager_price_reviews(contract,day,draft,base,prevclose,prevsettle,settlement,applicant,reason,apply_request)
+ SELECT d.contract,d.day,d.version,coalesce(p.version,0),d.prevclose,d.prevsettle,d.settlement,$3,$4,NULLIF($5,'')
+ FROM manager_ops_priceinput d LEFT JOIN manager_ops_price p USING(contract,day) WHERE d.contract=$1 AND d.day=$2`, f["contract"], f["day"], user, reason, requestID(ctx))
 	return err
 }
 
@@ -112,6 +112,7 @@ func reviewPrice(c *gin.Context, db *pgxpool.Pool) {
 		if err := priceGrant(ctx, tx, user, "review"); err != nil {
 			return err
 		}
+		var published *int
 		if in.Decision == "approved" {
 			if err := priceGrant(ctx, tx, applicant, "reference.write"); err != nil {
 				return err
@@ -134,18 +135,18 @@ func reviewPrice(c *gin.Context, db *pgxpool.Pool) {
 				sql = `UPDATE manager_ops_price p SET prevclose=r.prevclose,prevsettle=r.prevsettle,settlement=r.settlement,version=p.version+1
  FROM manager_price_reviews r WHERE r.id=$1 AND p.contract=r.contract AND p.day=r.day AND p.version=r.base`
 			}
-			tag, err := tx.Exec(ctx, sql, id)
+			err = tx.QueryRow(ctx, sql+" RETURNING version", id).Scan(&published)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return policyIssue{409, "已发布的价格版本发生变化，请重新提交"}
+			}
 			if err != nil {
 				return err
 			}
-			if tag.RowsAffected() != 1 {
-				return policyIssue{409, "已发布的价格版本发生变化，请重新提交"}
-			}
 		}
-		if _, err = tx.Exec(ctx, `UPDATE manager_price_reviews SET state=$2,reviewer=$3,note=$4,reviewed_at=now() WHERE id=$1`, id, in.Decision, user, in.Reason); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE manager_price_reviews SET state=$2,reviewer=$3,note=$4,reviewed_at=now(),review_request=NULLIF($5,''),published_version=$6 WHERE id=$1`, id, in.Decision, user, in.Reason, requestID(ctx), published); err != nil {
 			return err
 		}
-		return audit(ctx, tx, user, "复核结算价", contract+" / "+day, in.Reason, gin.H{"base": base}, gin.H{"id": c.Param("id"), "applicant": applicant, "draft": draft, "settlement": mark, "decision": in.Decision})
+		return audit(ctx, tx, user, "复核结算价", contract+" / "+day, in.Reason, gin.H{"base": base}, gin.H{"id": c.Param("id"), "applicant": applicant, "draft": draft, "settlement": mark, "decision": in.Decision, "publishedVersion": published})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(c, 404, "未找到该结算价申请")

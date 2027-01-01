@@ -44,6 +44,20 @@ test('价格数据分离录入、复核和生效，提交人不可自审', async
     await panel.getByRole('button', { name: '刷新价格' }).click()
     await expect(row).toContainText('已通过')
     await expect(row).not.toContainText('4002.4')
+    await page.getByRole('link', { name: '操作日志' }).click()
+    const logs = page.getByRole('table', { name: '操作日志' })
+    const view = (action: string) =>
+      logs.getByRole('row').filter({ hasText: action }).getByRole('button', { name: '查看详情' }).click()
+    await view('复核结算价')
+    const trace = page.getByRole('region', { name: '结算价追踪' })
+    await expect(trace).toContainText('当时发布 v2')
+    await expect(trace).toContainText('当前发布价 4004.2')
+    await expect(trace).toContainText('已核对原始来源')
+    await trace.getByRole('button', { name: '查看申请记录' }).click()
+    await view('修改价格数据')
+    await expect(trace).toContainText('核对结算价')
+    await trace.getByRole('button', { name: '查看复核记录' }).click()
+    await expect(logs).toContainText('复核结算价')
   } finally {
     await reviewer.close()
   }

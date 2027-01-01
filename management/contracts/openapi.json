@@ -683,6 +683,23 @@
         "responses": {"200":{"description":"按运行批次和序号倒序返回最多五十行，含截止、过期及缺口提示"},"409":{"description":"采样已变化"}}
       }
     },
+    "/audit/price": {
+      "get": {
+        "operationId": "getPriceTrace",
+        "summary": "按结算价申请、批量导入或复核请求编号核对实际发布版本与当前价格",
+        "parameters": [
+          { "name": "requestId", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[A-Z2-7]{26,80}$" } },
+          { "name": "target", "in": "query", "description": "按操作日志对象精确匹配合约和交易日，留空查整批", "schema": { "type": "string", "maxLength": 200 } },
+          { "name": "page", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 1 } },
+          { "name": "size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "total 为关联申请数。items 含价格快照、申请人、复核人、发布版本及当前版本。未知字段无推断。" },
+          "400": { "description": "请求编号、对象或分页无效" },
+          "403": { "description": "须具有全范围审计、基础数据读取和价格维护或复核权限" }
+        }
+      }
+    },
     "/audit/market-rule": {
       "get": {
         "operationId": "getMarketRuleTrace",

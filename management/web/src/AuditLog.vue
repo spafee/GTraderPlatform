@@ -2,6 +2,7 @@
 import { computed, reactive, shallowRef } from 'vue'
 import { Search, SlidersHorizontal } from '@lucide/vue'
 import { roleSummary } from './access/model'
+import PriceAuditTrace from './PriceAuditTrace.vue'
 import { timestamp } from './format'
 import type { AuditEvent } from './types'
 import { useSession } from './session'
@@ -355,6 +356,21 @@ const changes = computed(() => {
       <dt>请求编号</dt>
       <dd>{{ detail.requestId || '—' }}</dd>
     </dl>
+    <PriceAuditTrace
+      v-if="
+        detail.result === 'success' &&
+        detail.requestId &&
+        ['新增价格数据', '修改价格数据', '批量导入价格数据', '恢复版本价格数据', '复核结算价'].includes(
+          detail.action,
+        ) &&
+        session.can('reference.read') &&
+        (session.can('reference.write') || session.can('review'))
+      "
+      :key="[detail.requestId, detail.action, detail.target].join('/')"
+      :request-id="detail.requestId"
+      :target="detail.action === '批量导入价格数据' ? '' : detail.target"
+      @link="(requestId) => filterBy({ requestId })"
+    />
     <section v-if="ruleUrl" aria-label="市场参数追踪">
       <h3>市场参数追踪 <el-button link @click="reloadRule">刷新</el-button></h3>
       <p v-if="ruleError" class="warn">{{ ruleError }}</p>
