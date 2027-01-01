@@ -125,9 +125,12 @@ jobs:
           set -euo pipefail
           export MANAGER_TEST_BINARY="$RUNNER_TEMP/manager"
           go build -trimpath -ldflags="-s -w" -o "$MANAGER_TEST_BINARY" .
-          go test -v -count=1 -run '^Test(MillionReport|ProcessWorker|ReportStreamVolume)$' . | tee "$RUNNER_TEMP/measurements.log"
+          go test -v -count=1 -run '^Test(MillionReport|ProcessWorker|ProcessStandbyHandoff|ReportStreamVolume)$' . | tee "$RUNNER_TEMP/measurements.log"
           grep -q '^--- PASS: TestMillionReport' "$RUNNER_TEMP/measurements.log"
           grep -q '^--- PASS: TestProcessWorker' "$RUNNER_TEMP/measurements.log"
+          grep -q '^--- PASS: TestProcessStandbyHandoff ' "$RUNNER_TEMP/measurements.log"
+          grep -q 'recovery=standby .*generations=1' "$RUNNER_TEMP/measurements.log"
+          grep -q 'recovery=replacement .*generations=1' "$RUNNER_TEMP/measurements.log"
           grep -q '^--- PASS: TestReportStreamVolume' "$RUNNER_TEMP/measurements.log"
           {
             echo "### Ubuntu Release · $(git rev-parse HEAD)"
