@@ -26,3 +26,18 @@ it('区分手工、平今和平仓，旧版权限保持明确提示', () => {
   delete p.manual
   expect(summary()).toContain('允许（旧版规则）')
 })
+
+it('柜台限制严格匹配编号，不能用空名单或通配符代替授权', () => {
+  const p = blank()
+  expect(policySummary(p).map((x) => x.after)).toContain('沿用主账户市场路由')
+  p.restrictCounters = true
+  for (const list of [[], ['*'], ['001', '001'], ['ab c']]) {
+    p.counters = list
+    expect(policyIssue(p)).toContain('柜台账户')
+  }
+  p.counters = ['001', 'Ab01']
+  expect(policyIssue(p)).toBe('')
+  expect(policySummary(p).map((x) => x.after)).toContain('仅允许 001、Ab01')
+  p.restrictCounters = false
+  expect(policyIssue(p)).toContain('柜台账户')
+})

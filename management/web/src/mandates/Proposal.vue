@@ -76,6 +76,8 @@ function inherit() {
   if (p)
     policy.value = {
       manual: p.manual ?? true,
+      restrictCounters: p.restrictCounters ?? false,
+      counters: [...(p.counters ?? [])],
       markets: [...p.markets],
       products: [...p.products],
       contracts: [...p.contracts],

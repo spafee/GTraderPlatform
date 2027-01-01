@@ -13,11 +13,13 @@ import (
 
 type mandatePolicy struct {
 	// Absent only on legacy payloads, whose manual permission was implicit.
-	Manual    *bool    `json:"manual,omitempty"`
-	Markets   []string `json:"markets"`
-	Products  []string `json:"products"`
-	Contracts []string `json:"contracts"`
-	Rights    []string `json:"rights"`
+	Manual           *bool    `json:"manual,omitempty"`
+	RestrictCounters bool     `json:"restrictCounters,omitempty"`
+	Counters         []string `json:"counters,omitempty"`
+	Markets          []string `json:"markets"`
+	Products         []string `json:"products"`
+	Contracts        []string `json:"contracts"`
+	Rights           []string `json:"rights"`
 }
 
 const mandateRights = "buy sell open close closeToday market limit condition speculation hedge arbitrage day night auction strategy algorithm deposit withdraw overnight"
@@ -37,6 +39,18 @@ func mandateHas(codes []string, key string) bool {
 // Empty commodity lists mean no trading. Only an explicit wildcard expands
 // permission to other instruments under the selected parents.
 func (p mandatePolicy) validate(ctx context.Context, tx pgx.Tx) error {
+	if p.RestrictCounters || len(p.Counters) > 0 {
+		if !p.RestrictCounters || len(p.Counters) == 0 || len(p.Counters) > 100 || !uniqueValid(p.Counters, bindingCode.MatchString) {
+			return mandateError("限制柜台时请指定 1 至 100 个不重复的柜台账户编号")
+		}
+		var count int
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM manager_counter_accounts WHERE enabled AND code=ANY($1)", p.Counters).Scan(&count); err != nil {
+			return err
+		}
+		if count != len(p.Counters) {
+			return mandateError("柜台账户不存在或未启用")
+		}
+	}
 	allowed := strings.Fields(mandateRights)
 	if p.Markets == nil || p.Products == nil || p.Contracts == nil || p.Rights == nil || !uniqueValid(p.Rights, func(r string) bool { return slices.Contains(allowed, r) }) {
 		return mandateError("交易权限不完整、重复或未定义")
@@ -160,6 +174,9 @@ func (q mandateProbe) evaluate(ctx context.Context, tx pgx.Tx, status string, gr
 	}
 	if route.Managed && route.Denial != "" {
 		return route.Denial, nil
+	}
+	if (p.RestrictCounters || len(p.Counters) > 0) && (!route.Managed || !slices.Contains(p.Counters, route.Counter)) {
+		return "当前市场路由的柜台账户未授权", nil
 	}
 	if !slices.Contains(p.Markets, market) || !mandateHas(p.Products, product) || !mandateHas(p.Contracts, q.Contract) {
 		return "市场、品种或合约未授权", nil

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -171,5 +172,31 @@ func TestFamilyVerifyIsAtomic(t *testing.T) {
 		if (err == nil) != (line == receipt) {
 			t.Fatal(line, err)
 		}
+	}
+}
+
+func TestFamilyCounterScope(t *testing.T) {
+	f, q := familyFixture(t)
+	a, b := &f.admin, &f.reviewer
+	a.call("POST", "counter-accounts", strings.NewReplacer("CN01", "hk001", "CTP", "TAP", "000123", "000456", "USER01", "USER02").Replace(gatewayDraft), 200)
+	verify := func(allowed bool) {
+		t.Helper()
+		check := a.call("POST", "mandates/check", bulkBody(t, q.mandateProbe), 200).Body.String()
+		result := a.call("POST", "mandates/family", bulkBody(t, map[string]any{"orders": []familyOrder{q}}), 200).Body.String()
+		if !strings.Contains(check, fmt.Sprintf(`"allowed":%t`, allowed)) || (!allowed && (!strings.Contains(check, "柜台账户未授权") || !strings.Contains(result, "柜台账户未授权"))) || (allowed && !strings.Contains(result, `"counter":"CN01"`)) {
+			t.Fatalf("trial=%s admission=%s", check, result)
+		}
+	}
+	if err := receivePermissions(t.Context(), f.db); err != nil {
+		t.Fatal(err)
+	}
+	for i, list := range []string{`["hk001"]`, `["hk001","CN01"]`} {
+		ids := submitMandates(t, *a, `["931002"]`, tradeDay, "", `"policy":{"restrictCounters":true,"counters":`+list+","+mandateFixturePolicy[1:], 200)
+		verify(i == 0)
+		b.call("POST", "mandates/"+ids[0]+"/review", mandateApprove, 200)
+		if err := receivePermissions(t.Context(), f.db); err != nil {
+			t.Fatal(err)
+		}
+		verify(i == 1)
 	}
 }

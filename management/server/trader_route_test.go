@@ -38,12 +38,15 @@ func exerciseRouteSwitch(t *testing.T, f *fundFixture, order familyOrder, book, 
 	submit("unapproved-contract", denied, 200, "合约未授权")
 	submit("before-switch", order, 200, `"counter":"CN01"`)
 	a.call("POST", "counter-accounts", strings.NewReplacer("CN01", "HK01", "CTP", "TAP", "000123", "000456", "USER01", "USER02").Replace(gatewayDraft), 200)
-	switchRoute := func(counter, policy string) {
+	for _, codes := range []string{`[]`, `["*"]`, `["CN01","CN01"]`, `["cn01"]`} {
+		submitMandates(t, *a, `["931002"]`, tradeDay, "", `"policy":{"restrictCounters":true,"counters":`+codes+","+mandateFixturePolicy[1:], 400)
+	}
+	switchRoute := func(counter, policy, want string) {
 		version := profileFor(a, "931001").Account.Version
 		a.call("PUT", "account-links/routes", fmt.Sprintf(`{"account":"931001","version":%d,"direct":false,"routes":[{"market":"CFFEX","counter":"%s","version":1}],"reason":"测试主账户切换柜台"}`, version, counter), 200)
 		submit("old-session", order, 401, "")
 		token = login()
-		submit(fmt.Sprintf("before-review-%d", version), order, 200, "回执")
+		submit(fmt.Sprintf("before-review-%d", version), order, 200, want)
 		for _, id := range submitMandates(t, *a, `["931002","931003"]`, tradeDay, "", `"policy":`+policy, 200) {
 			b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
 		}
@@ -54,7 +57,7 @@ func exerciseRouteSwitch(t *testing.T, f *fundFixture, order familyOrder, book, 
 	strategy := order
 	strategy.Mode, strategy.Strategy, strategy.Lots = "strategy", "S1", 2
 	submit("denied-strategy", strategy, 200, "策略或程序化交易未授权")
-	switchRoute("HK01", strings.NewReplacer(`"deposit"`, `"deposit","strategy"`, `"IF2701"`, `"IF2701","IF2702"`).Replace(mandateFixturePolicy))
+	switchRoute("HK01", `{"restrictCounters":true,"counters":["HK01"],`+strings.NewReplacer(`"deposit"`, `"deposit","strategy"`, `"IF2701"`, `"IF2701","IF2702"`).Replace(mandateFixturePolicy[1:]), "回执")
 	lookup(token, "before-switch", "query", 0, 200, `"counter":"CN01"`, `"working":1`)
 	invalid := order
 	invalid.Strategy = "S1"
@@ -124,7 +127,7 @@ func exerciseRouteSwitch(t *testing.T, f *fundFixture, order familyOrder, book, 
 	submit(winner, strategy, 409, "内容不一致")
 	lookup(token, "before-switch", "cancel", 0, 200, `"counter":"CN01"`)
 	lookup(token, "before-switch", "confirm", 0, 200, `"counter":"CN01"`, `"remaining":"158080.00"`)
-	switchRoute("CN01", mandateFixturePolicy)
+	switchRoute("CN01", mandateFixturePolicy, "柜台账户未授权")
 	// The winning contract is nondeterministic. Isolate each denial
 	// by selecting the instrument explicitly after the route switch.
 	strategy.Contract = "IF2702"
