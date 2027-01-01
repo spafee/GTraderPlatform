@@ -92,6 +92,14 @@ def timeline(stderr, terms, count, interval, complete=True):
                 assert verified == confirmed == published > 0 and term % 2 == 0
             else:
                 assert recheck == 0
+            assert sample[prefix + "join_phase"] in range(5)
+            for call in ("write_ns", "sync_ns"):
+                assert 0 <= sample[prefix + "longest_" + call] <= sample[prefix + call]
+            if verified:
+                assert sample[prefix + "bytes"] > 0 and sample[prefix + "sync_calls"] > 0
+                assert sample[prefix + "readback_ns"] >= 0
+            if term % 2:
+                assert all(v == 0 for k, v in sample.items() if k.startswith(prefix))
             waits += wait + recheck
         if term % 2:
             assert sample["directory_ns"] == 0
@@ -302,6 +310,9 @@ def held_business(root):
     assert live["segment"] == 9 and not live["failed"]
     pair = samples[1]
     assert pair["cleanup_ns"] == samples[2]["prepared_ns"] == 0
+    # The injected sync still executes, and its wait is part of the observed call.
+    assert pair["second_primary_sync_calls"] >= 2
+    assert pair["second_primary_longest_sync_ns"] > 0
     assert pair["gap"] >= 96  # All 32 quote, submit, fill triples still outstanding.
     for side in ("first", "second"):
         assert pair[f"{side}_primary_verified"] == pair[f"{side}_primary_published"] == 103

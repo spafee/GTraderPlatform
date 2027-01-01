@@ -505,6 +505,12 @@ public:
     // The original-file check follows join. A rejected seal contributes
     // no verified rows, even when the background readback succeeded.
     U early_seal{},recheck_ns{};
+    // Coalescing primary only. Sample the phase at join entry, then read
+    // whole-attempt counters after join. These times overlap trading.
+    enum class Phase : U { Other, Write, Sync, Readback, Done };
+    Phase phase{};
+    Source::CopyTiming io{};
+    U longest_write_ns{},longest_sync_ns{};
   };
   [[nodiscard]] bool finish_daily_primaries_with_stats(std::span<PrimaryJoin> observations);
   // A copied value, valid only after preparation and before publication.
