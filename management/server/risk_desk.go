@@ -9,10 +9,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type deskRiskStatus struct {
+	Outcome    string     `json:"outcome"`
+	Reason     string     `json:"reason"`
 	Account    string     `json:"account"`
 	ReleasedBy string     `json:"releasedBy"`
 	Result     string     `json:"result"`
@@ -24,6 +27,7 @@ type deskRiskStatus struct {
 
 const deskStatusSQL = `(SELECT coalesce(jsonb_agg(jsonb_build_object(
  'account',t.account_id,'releasedBy',coalesce(u.command::text,''),'result',coalesce(c.result,''),
+ 'outcome',coalesce(c.outcome,''),'reason',coalesce(c.admission_reason,''),
  'trader',coalesce(c.trader,''),'request',coalesce(c.request,''),'line',coalesce(c.line,0),'at',c.recorded_at)
  ORDER BY t.account_id),'[]'::jsonb)
  FROM manager_desk_risk_targets t LEFT JOIN manager_desk_risk_checks c USING(command,account_id)
@@ -144,32 +148,45 @@ func (q familyOrder) deskControls(ctx context.Context, tx pgx.Tx, currency strin
 
 type riskCheckKey struct{ command, account string }
 type riskCheckNotice struct {
-	trader, request, result string
-	line                    int
+	trader, request, result, outcome, reason string
+	line                                     int
 }
 
 // Persist only the first actual check per subject. The in-memory owner
 // never waits for the receipt writer. Replayed checks keep their original ID.
 func (d *traderDesk) recordRisk(t bookTicket, rows []familyDecision) {
 	for i, r := range rows {
+		outcome := "rejected"
+		if r.observed {
+			outcome = "observed"
+		} else if r.Token != "" {
+			outcome = "admitted"
+		}
 		for _, check := range r.RiskChecks {
-			d.pendingRisk.LoadOrStore(riskCheckKey{check.ID, r.Account}, riskCheckNotice{t.key[0], t.key[1], check.Result, i + 1})
+			d.pendingRisk.LoadOrStore(riskCheckKey{check.ID, r.Account}, riskCheckNotice{trader: t.key[0], request: t.key[1], result: check.Result, outcome: outcome, reason: r.Reason, line: i + 1})
 		}
 	}
 }
 
 func (d *traderDesk) flushRisk(ctx context.Context, db *pgxpool.Pool) error {
-	var err error
+	var first error
 	d.pendingRisk.Range(func(k, v any) bool {
 		key, n := k.(riskCheckKey), v.(riskCheckNotice)
-		_, err = db.Exec(ctx, `INSERT INTO manager_desk_risk_checks(command,account_id,epoch,trader,request,line,result)
- VALUES($1::text::bigint,$2,$3,$4,$5,$6,$7) ON CONFLICT(command,account_id) DO NOTHING`, key.command, key.account, d.epoch, n.trader, n.request, n.line, n.result)
+		_, err := db.Exec(ctx, `INSERT INTO manager_desk_risk_checks(command,account_id,epoch,trader,request,line,result,outcome,admission_reason)
+ VALUES($1::text::bigint,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(command,account_id) DO NOTHING`, key.command, key.account, d.epoch, n.trader, n.request, n.line, n.result, n.outcome, n.reason)
 		if err == nil {
 			d.pendingRisk.CompareAndDelete(key, n)
+			return true
 		}
-		return err == nil
+		if first == nil {
+			first = err
+		}
+		// Continue past independent data/constraint failures only. Stop on
+		// connectivity or schema failures instead of hammering an unhealthy DB.
+		var pg *pgconn.PgError
+		return ctx.Err() == nil && errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "23"))
 	})
-	return err
+	return first
 }
 
 func validRestore(id string) bool {

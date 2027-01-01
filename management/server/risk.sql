@@ -81,3 +81,9 @@ ALTER TABLE manager_desk_risk_targets ADD CONSTRAINT manager_desk_risk_targets_a
  (action IN ('deskPause','deskCloseOnly','deskNoBuy','deskNoSell','deskResume') AND loss_threshold IS NULL)
  OR (action='deskLoss' AND loss_threshold IS NOT NULL AND loss_threshold::numeric > 0)
 );
+
+-- Version 18. Older checks only recorded the individual rule, not the
+-- overall order decision. Leave those fields unknown on upgrade.
+ALTER TABLE manager_desk_risk_checks
+ ADD COLUMN IF NOT EXISTS outcome text CHECK(outcome IN ('admitted','rejected','observed')),
+ ADD COLUMN IF NOT EXISTS admission_reason text;

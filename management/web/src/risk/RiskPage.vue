@@ -336,6 +336,9 @@ function changeDay(e: Event) {
                       ? '已解除'
                       : '模拟核验 ' + item.desk.filter((c) => c.at).length + '/' + item.desk.length
                   }}
+                  <small v-if="item.desk.some((c) => c.outcome === 'rejected')" class="negative">
+                    · 首次被拒 {{ item.desk.filter((c) => c.outcome === 'rejected').length }} 户</small
+                  >
                 </td>
                 <td v-else class="muted">{{ item.kind.startsWith('desk') ? '—' : '未接通' }}</td>
                 <td class="last">

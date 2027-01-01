@@ -15,6 +15,7 @@ import {
   type RiskCase,
   type RiskAction,
 } from './model'
+import DeskReceipts from './DeskReceipts.vue'
 import EvidenceTable from './EvidenceTable.vue'
 const props = defineProps<{ tradeDay?: string; current: Snapshot; metric?: Metric; item?: RiskCase }>()
 const emit = defineEmits<{ close: [saved: boolean] }>()
@@ -157,27 +158,7 @@ async function save() {
             item.decisionReason
           }}
         </p>
-        <details v-if="item.desk?.length" class="spaced" open>
-          <summary>模拟交易首次核验 · 北京时间</summary>
-          <p v-for="c in item.desk" :key="c.account">
-            {{ c.account }} ·
-            {{
-              c.result === 'blocked'
-                ? '拦截'
-                : c.result === 'checked'
-                  ? '本条未拦截'
-                  : c.result === 'restored'
-                    ? '已核验解除'
-                    : c.releasedBy
-                      ? '无核验记录'
-                      : '待逐单核验'
-            }}
-            <span v-if="c.at"
-              >{{ timestamp(c.at) }} · {{ c.trader }} · {{ c.request }} 第 {{ c.line }} 行</span
-            >
-            <span v-if="c.releasedBy"> · 已由 #{{ c.releasedBy }} 解除</span>
-          </p>
-        </details>
+        <DeskReceipts v-if="item.desk?.length" :rows="item.desk" />
         <details class="spaced">
           <summary>申请时的指标快照</summary>
           <div class="scroll metrics">
