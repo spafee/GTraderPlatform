@@ -133,6 +133,11 @@ int main(int argc,char** argv) try {
       else if (test=="deny-second-stage" && days>=2) mode=Mode::DenySecondStage;
       else if (test=="replace-registered-proof" && days==2) mode=Mode::ReplaceRegisteredProof;
       else if (test=="replace-bound-proof" && days==2) mode=Mode::ReplaceBoundProof;
+      else if (test=="replace-first-proof-after-first" && days==2) mode=Mode::ReplaceFirstProofAfterFirst;
+      else if (test=="replace-second-proof-after-first" && days==2) mode=Mode::ReplaceSecondProofAfterFirst;
+      else if (test=="replace-verified-receipt" && days==2) mode=Mode::ReplaceVerifiedReceipt;
+      else if (test=="replace-receipt-after-first" && days==2) mode=Mode::ReplaceReceiptAfterFirst;
+      else if (test=="replace-receipt-after-second" && days==2) mode=Mode::ReplaceReceiptAfterSecond;
       else if (test=="replace-stage" && days>=2) mode=Mode::ReplaceStage;
       else if (test=="hold-next") mode=Mode::HoldNext;
       else if (test=="hold-cleanup" && days>=2) mode=Mode::HoldCleanup;
