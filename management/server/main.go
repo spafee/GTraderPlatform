@@ -219,6 +219,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 	registerTopology(secured, a)
 	registerRates(secured, db)
 	registerMandates(secured, a)
+	secured.GET("/mandates/trading-book", requireAdmin, entireScope, require("accounts.read"), require("mandates.read"), require("funds.read"), require("rates.read"), require("trades.read"), desk.tradingBook)
 	registerFunds(secured, db)
 	registerLedger(secured, a)
 	registerReconcile(secured, db)

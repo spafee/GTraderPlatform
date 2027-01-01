@@ -4838,6 +4838,55 @@
         }
       }
     },
+    "/mandates/trading-book": {
+      "get": {
+        "operationId": "getMandatesTradingBook",
+        "tags": [
+          "交易权限"
+        ],
+        "summary": "核对本实例交易日模拟资金与主子额度版本",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "day",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "请求成功。业务状态及数据完整性以响应为准。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "参数无效、未登录、拒绝授权、版本冲突、未决或服务不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/mandates/family": {
       "post": {
         "operationId": "postMandatesFamily",

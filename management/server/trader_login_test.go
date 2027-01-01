@@ -221,6 +221,19 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	lookup(token, "first", "query", 0, 200, `"state":"working"`, `"remaining":"38080.00"`)
 	lookup(token, "first", "confirm", 0, 409)
 	lookup(token, "first", "cancel", 0, 200, `"state":"pending"`, `"working":5`, `"remaining":"38080.00"`)
+	viewPath := "mandates/trading-book?day=" + tradeDay + "&account="
+	b.call("GET", viewPath+order.Account, "", 403)
+	a.call("GET", viewPath+"x", "", 400)
+	checkFunds := func(id string, want ...string) {
+		t.Helper()
+		got := a.call("GET", viewPath+id, "", 200).Body.String()
+		for _, w := range want {
+			if !strings.Contains(got, w) {
+				t.Fatalf("missing %q in %s", w, got)
+			}
+		}
+	}
+	checkFunds(order.Account, `"held":"721440.00"`, `"pending":1`, `"margin":"240000.00"`, `"fee":"480.00"`, `"remaining":"38080.00"`)
 	lookup(token, "first", "cancel", 0, 200, `"replay":true`)
 	lookup(token, "first", "confirm", 5, 409)
 	request = "pending"
@@ -271,6 +284,7 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	}
 	declined := fundInput{ClientID: "declined-grant", Kind: "allocation", Account: "931001", Peer: "931003", Currency: "CNY", Amount: "500000", Reason: "拒绝划拨"}
 	held := fundSend(a, fundPreview(a, declined, "500000.00"))
+	checkFunds("931003", "主子划拨待复核")
 	request = "held"
 	trade(token, child, 409)
 	fundReview(b, held.ID, "reject", 200)
@@ -279,11 +293,13 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		t.Fatal("rejected credit", got)
 	}
 	allocate("931001", "931003", "grant-to-b")
+	checkFunds("931003", "主子资金或成员已变化", `"managed":"500000.00"`, `"base":"0.00"`)
 	request = "child-funded"
 	if got := trade(token, child, 200); !strings.Contains(got, `"remaining":"139280.00"`) || !strings.Contains(got, `"familyRemaining":"537840.00"`) {
 		t.Fatal(got)
 	}
 	lookup(token, "first", "query", 0, 200, `"remaining":"398560.00"`, `"position":5`)
+	checkFunds("931003", "主子资金版本一致", `"held":"360720.00"`, `"remaining":"139280.00"`, `"family":"537840.00"`)
 	allocate("931003", "931001", "return-to-master")
 	request = "blocked-while-held"
 	trade(token, different, 409)

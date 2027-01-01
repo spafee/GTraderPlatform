@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,13 +24,14 @@ import (
 // by guessing, reissuing orders or silently replacing a failed owner.
 type traderDesk struct {
 	accounts
-	epoch    string
-	mu       sync.Mutex
-	books    map[[2]string]*traderBook
-	assigned map[[2]string]string
-	receipts map[[2]string]*bookReceipt
-	orders   []*bookOrder
-	recorded int
+	epoch     string
+	mu        sync.Mutex
+	books     map[[2]string]*traderBook
+	assigned  map[[2]string]string
+	receipts  map[[2]string]*bookReceipt
+	orders    []*bookOrder
+	recorded  int
+	published atomic.Pointer[[]fundPicture]
 }
 
 type bookReceipt struct {
@@ -246,6 +248,7 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 	d.receipts[t.key] = record
 	d.recorded += len(rows)
 	if t.book != nil {
+		defer d.publishFunds()
 		if err := t.book.reallocate(t.updates); err != nil {
 			t.book.freeze()
 			fail(c, 503, "划拨回执未决，账簿已冻结，禁止重发")

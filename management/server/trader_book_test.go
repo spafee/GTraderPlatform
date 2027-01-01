@@ -30,3 +30,27 @@ func TestTraderBookStopsOnOwnerLoss(t *testing.T) {
 		t.Fatal("silent unfreeze")
 	}
 }
+
+func TestTraderFundsSnapshot(t *testing.T) {
+	done := make(chan struct{})
+	b := &traderBook{master: "M", digits: 2, opening: bookBases{"A": {cash: 100}, "B": {}}, check: newFamilyCheck(), done: done}
+	b.check.remaining["A"] = 30
+	b.check.family = 30
+	o := &bookOrder{book: b, decision: familyDecision{Account: "A", margin: 64, fee: 6, filledMargin: 32, filledFee: 3, Working: 1}}
+	d := &traderDesk{books: map[[2]string]*traderBook{{"M", "CNY"}: b}, orders: []*bookOrder{o}}
+	d.publishFunds()
+	p := (*d.published.Load())[0]
+	b.opening["A"] = bookBase{}
+	b.check.remaining["A"] = 0
+	o.decision.Working = 0
+	if r := p.row("A"); r["held"] != "0.35" || r["remaining"] != "0.30" || r["margin"] != "0.32" || r["fee"] != "0.03" {
+		t.Fatal(r)
+	}
+	if r := p.row("B"); r["remaining"] != nil || r["warning"] == nil {
+		t.Fatal(r)
+	}
+	close(done)
+	if r := p.row("A"); r["remaining"] != nil || r["family"] != nil || r["warning"] == nil {
+		t.Fatal(r)
+	}
+}
