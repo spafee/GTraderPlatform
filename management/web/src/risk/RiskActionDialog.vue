@@ -60,6 +60,15 @@ const strong = computed(
 function check(next: string) {
   if (!reason.value.trim()) return
   issue.value = ''
+  if (action.kind === 'deskLoss') {
+    if (
+      !/^(0|[1-9][0-9]{0,19})(\.[0-9]{1,8})?$/.test(action.threshold) ||
+      !/[1-9]/.test(action.threshold)
+    ) {
+      issue.value = '请输入正数亏损限额'
+      return
+    }
+  } else if (action.kind !== 'limit') action.threshold = ''
   if (action.kind !== 'deskResume') delete action.restore
   else if (!/^[1-9][0-9]{0,18}$/.test(action.restore ?? '')) {
     issue.value = '请输入要解除的原限制编号'
@@ -230,6 +239,14 @@ async function save() {
               >
             </select></label
           >
+          <label v-if="action.kind === 'deskLoss'"
+            >每户亏损限额（{{ basis.currency }}）<input
+              v-model.trim="action.threshold"
+              inputmode="decimal"
+              class="field"
+              maxlength="29"
+              placeholder="输入正数"
+          /></label>
           <label v-if="action.kind === 'deskResume'"
             >原限制编号<input
               v-model.trim="action.restore"
@@ -284,6 +301,9 @@ async function save() {
         /></label>
       </template>
       <p class="warn spaced">
+        <span v-if="request.kind === 'deskLoss'"
+          >各账户分别计算。请求受理前，累计平仓盈亏加结算盯市盈亏再扣成交手续费，净亏损达到限额时禁止开仓，低于限额后自动恢复本条开仓许可。未计实时浮盈亏和未成交费用。同一请求内各行共用受理前快照。</span
+        >
         <template v-if="desk"
           >仅限当日、所选币种和复核时的成员。通过后模拟交易服务逐笔检查新委托，原委托仍可成交和撤余。解除仅针对指定编号。正式平台发布冻结。</template
         ><template v-else

@@ -59,13 +59,14 @@ test('sample observations, management-only approval and a distinct shared scope'
     await reviewer.getByRole('button', { name: '风险指标' }).click()
     await expect(reviewer.getByRole('row').filter({ hasText: '单笔最大数量' })).toContainText('越限')
     await expect(reviewer.getByRole('button', { name: '处置申请' })).toHaveCount(0)
-    for (const kind of ['deskPause', 'deskResume']) {
+    for (const kind of ['deskPause', 'deskResume', 'deskLoss']) {
       // The last independent approval changes the observation revision.
       await page.reload()
       await page.getByRole('button', { name: '申请与复核' }).click()
       await expect(cases.locator('tbody tr').first()).toContainText('管理复核通过')
       await page.getByRole('button', { name: '处置申请' }).click()
       await dialog.getByLabel('处置动作').selectOption(kind)
+      if (kind === 'deskLoss') await dialog.getByLabel('每户亏损限额（CNY）').fill('480.00')
       if (kind === 'deskResume') {
         const id = await cases.locator('tbody tr').first().locator('td').first().innerText()
         await dialog.getByLabel('原限制编号').fill(id.replace('#', '').trim())
@@ -80,6 +81,7 @@ test('sample observations, management-only approval and a distinct shared scope'
       await reviewer.getByRole('button', { name: '刷新风险观察' }).click()
       await reviewer.getByRole('button', { name: '申请与复核' }).click()
       await requests.getByRole('button', { name: '复核', exact: true }).first().click()
+      if (kind === 'deskLoss') await expect(reviewer.getByRole('dialog')).toContainText('480.00 CNY')
       await reviewer.getByLabel('复核意见').fill('核对模拟交易范围')
       await reviewer.getByRole('button', { name: '通过管理复核' }).click()
       await reviewer.getByLabel(/输入范围标识/).fill('8001001')
@@ -130,7 +132,16 @@ test('family monitor keeps account, trader, contract and revision together', asy
           remaining: '56400.00',
           members: [
             { account: master, base: '0.00', warning: '暂无回执' },
-            { account, base: '1000000.00', remaining: '37360.00', pending: 1 },
+            {
+              account,
+              base: '1000000.00',
+              remaining: '37360.00',
+              pending: 1,
+              confirmedNet: '-480.00',
+              lossCase: '78',
+              lossLimit: '480.00',
+              lossWarning: '触及亏损限额，仅可平仓',
+            },
           ],
           buckets: ['T01', 'T02'].map((trader, i) => ({
             trader,
@@ -185,6 +196,8 @@ test('family monitor keeps account, trader, contract and revision together', asy
   await page.getByRole('button', { name: '主子风险监控' }).click()
   const overview = page.getByRole('dialog', { name: '主子账户风险监控' })
   await expect(overview).toContainText('56400.00')
+  await expect(overview).toContainText('触及亏损限额，仅可平仓')
+  await expect(overview).toContainText('-480.00')
   await overview.getByRole('button', { name: /931002/ }).click()
   await overview.getByLabel('核对交易员').selectOption('T02')
   await expect(overview).not.toContainText('IF2701')
