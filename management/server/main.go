@@ -49,7 +49,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 15
+const schemaVersion = 16
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -404,6 +404,14 @@ func run() error {
 		return err
 	}
 	defer listener.Close()
+	var checks *pgxpool.Pool
+	if traderOnly || split != "1" {
+		checks, err = jobPool(lifecycle, db, 1)
+		if err != nil {
+			return err
+		}
+		defer checks.Close()
+	}
 	var stopMarks func()
 	if traderOnly {
 		var marks *pgxpool.Pool
@@ -421,6 +429,17 @@ func run() error {
 			stopMarks = workers(lifecycle, marks, scheduledJob{"desk settlement", time.Second, 0, desk.watchMarks})
 			defer stopMarks()
 		}
+	}
+	if checks != nil {
+		stopChecks := workers(lifecycle, checks, scheduledJob{"desk risk receipts", time.Second, 3 * time.Second, desk.flushRisk})
+		defer func() {
+			stopChecks()
+			drain, done := context.WithTimeout(context.Background(), 3*time.Second)
+			defer done()
+			if e := desk.flushRisk(drain, checks); e != nil {
+				log.Print("desk risk receipts pending")
+			}
+		}()
 	}
 	closed := make(chan error, 1)
 	go func() {

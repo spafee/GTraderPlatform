@@ -25,6 +25,7 @@ type familyOrder struct {
 
 type familyDecision struct {
 	MasterScope        *masterScopeReceipt `json:"masterScope,omitempty"`
+	RiskChecks         []deskRiskCheck     `json:"riskChecks,omitempty"`
 	IOCPrice           string              `json:"iocPrice,omitempty"`
 	observed           bool
 	ownerStatus        int64
@@ -240,6 +241,9 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return route.Denial, nil
 	}
 	r.Master, r.Counter = route.Master, route.Counter
+	if reason, e := q.deskControls(ctx, tx, s.Currency, r); e != nil || reason != "" {
+		return reason, e
+	}
 	var bid, ask *string
 	if q.MarketTop != nil {
 		bid, ask = &q.MarketTop.Bid, &q.MarketTop.Ask

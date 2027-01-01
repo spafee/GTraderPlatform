@@ -295,12 +295,12 @@ function changeDay(e: Event) {
             <thead>
               <tr>
                 <th>编号</th>
-                <th>建议</th>
+                <th>申请内容</th>
                 <th>申请人</th>
                 <th>申请时间（北京）</th>
                 <th>管理复核</th>
                 <th>平台发布</th>
-                <th>执行回执</th>
+                <th>执行核验</th>
                 <th class="last">操作</th>
               </tr>
             </thead>
@@ -315,7 +315,14 @@ function changeDay(e: Event) {
                 <td>{{ timestamp(item.proposedAt) }}</td>
                 <td>{{ states[item.state] }}</td>
                 <td class="warn">冻结</td>
-                <td class="muted">未接通</td>
+                <td v-if="item.desk?.length">
+                  {{
+                    item.desk.every((c) => c.releasedBy)
+                      ? '已解除'
+                      : '模拟核验 ' + item.desk.filter((c) => c.at).length + '/' + item.desk.length
+                  }}
+                </td>
+                <td v-else class="muted">{{ item.kind.startsWith('desk') ? '—' : '未接通' }}</td>
                 <td class="last">
                   <button class="link" @click="inspect(undefined, item)">
                     {{ canReview(item) ? '复核' : '详情' }}
@@ -339,13 +346,13 @@ function changeDay(e: Event) {
         </div>
       </template>
       <p class="footnote">
-        仅供管理观察，未连接正式风控执行端。金额按所选币种，手数、报撤单和集中度按所选范围全部投影统计。未决事项保持冻结。
+        仅标有“模拟交易”的处置经复核后限制模拟新委托。正式风控执行端未接通。金额按所选币种，手数、报撤单和集中度按所选范围全部投影统计。未决事项保持冻结。
       </p>
     </section>
 
     <BusinessRows page="risk-control" :day="day" />
   </div>
-  <RiskActionDialog v-if="dialog" v-bind="dialog" @close="close" />
+  <RiskActionDialog v-if="dialog" v-bind="dialog" :trade-day="data?.tradeDay" @close="close" />
 </template>
 <style scoped>
 .phead {

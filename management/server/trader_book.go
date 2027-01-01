@@ -25,6 +25,7 @@ import (
 // A desk belongs to exactly one offline API instance. No state is recovered
 // by guessing, reissuing orders or silently replacing a failed owner.
 type traderDesk struct {
+	pendingRisk sync.Map
 	accounts
 	epoch     string
 	mu        sync.Mutex
@@ -440,6 +441,7 @@ func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDe
 			d.orders = append(d.orders, o)
 		}
 	}
+	d.recordRisk(t, rows)
 	record.body = body
 	return body, nil
 }

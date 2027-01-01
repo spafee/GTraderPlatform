@@ -12,6 +12,11 @@ export const actions = {
   freeze: '冻结建议',
   manual: '人工干预',
   liquidate: '强平建议',
+  deskPause: '模拟交易 · 暂停新委托',
+  deskCloseOnly: '模拟交易 · 只平不开',
+  deskNoBuy: '模拟交易 · 禁止买入',
+  deskNoSell: '模拟交易 · 禁止卖出',
+  deskResume: '模拟交易 · 解除指定限制',
 }
 export interface Metric {
   key: string
@@ -52,6 +57,7 @@ export interface Snapshot extends Scope {
   revision: string
 }
 export interface RiskAction {
+  restore?: string
   kind: keyof typeof actions
   metric: string
   threshold: string
@@ -61,6 +67,15 @@ export interface RiskAction {
   lots: number
 }
 export interface RiskCase extends RiskAction {
+  desk?: {
+    account: string
+    releasedBy: string
+    result: '' | 'blocked' | 'checked' | 'restored'
+    at: string | null
+    trader: string
+    request: string
+    line: number
+  }[]
   id: string
   observation: Snapshot
   proposer: string
@@ -74,6 +89,7 @@ export interface RiskCase extends RiskAction {
   receiptStatus: 'unavailable'
 }
 export interface Monitor {
+  tradeDay: string
   snapshot: Snapshot
   items: RiskCase[]
   total: number
@@ -111,6 +127,7 @@ export function observed(m: Metric | undefined) {
   )
 }
 export function summarize(s: Snapshot, r: RiskAction) {
+  if (r.kind === 'deskResume') return actions.deskResume + ' #' + r.restore
   if (r.kind === 'liquidate') return [r.contract, r.side, r.lots + ' 手'].join(' · ')
   if (r.kind !== 'limit') return actions[r.kind]
   const m = s.metrics.find((v) => v.key === r.metric)
