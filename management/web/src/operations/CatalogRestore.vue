@@ -65,9 +65,17 @@ async function restore() {
   try {
     const saved = await api<RecordRow>('/api/ops/' + props.kind + '/rollback/' + chosen.value.id, {
       method: 'POST',
-      body: JSON.stringify({ ...props.record, reason: reason.value.trim() }),
+      body: JSON.stringify({
+        fields: props.record.fields,
+        version: props.record.version,
+        reason: reason.value.trim(),
+      }),
     })
-    ElMessage.success(catalog.value.title + '已恢复 · 新版本 v' + saved.version)
+    ElMessage.success(
+      props.kind === 'price'
+        ? '恢复的结算价已提交复核'
+        : catalog.value.title + '已恢复 · 新版本 v' + saved.version,
+    )
     visible.value = false
     emit('saved')
   } catch (e) {

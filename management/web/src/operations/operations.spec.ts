@@ -59,7 +59,7 @@ it('viewers can inspect but not change reference data', async () => {
   )
   const page = mount(Operations, {
     props: { page: 'reference', admin: false },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await flushPromises()
   expect(page.text()).toContain('测试市场')
@@ -206,7 +206,7 @@ it('switches through every reference category and does not expose write controls
   )
   const ui = mount(Operations, {
     props: { page: 'reference', admin: false },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await flushPromises()
   for (const kind of references) {
@@ -230,7 +230,7 @@ it('applies exact FX dimensions together, reports missing instead of a prior rat
     .mockResolvedValueOnce(result())
   const table = mount(CatalogTable, {
     props: { kind: 'fx', admin: false },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await flushPromises()
   expect(table.text()).toContain('7.01234567')
@@ -272,7 +272,7 @@ it('ignores stale lookup results when the mapping switches parent catalog', asyn
     )
   const field = mount(RecordLookup, {
     props: { id: 'internal', source: 'product', modelValue: '' },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await field.setProps({ source: 'contract' })
   await flushPromises()

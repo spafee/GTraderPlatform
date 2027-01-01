@@ -189,3 +189,24 @@ CREATE TABLE IF NOT EXISTS manager_ops_productspec (
 -- expiry: the two dates have distinct meanings for settlement.
 ALTER TABLE manager_ops_contract ADD COLUMN IF NOT EXISTS lasttrade date
  CHECK(lasttrade IS NULL OR lasttrade <= expires);
+
+-- The settlement readers retain their published table. Editor versions and
+-- published versions advance independently, including after a rejection.
+CREATE TABLE IF NOT EXISTS manager_ops_priceinput (
+ contract text NOT NULL REFERENCES manager_ops_contract(code),
+ day date NOT NULL, prevclose numeric NOT NULL CHECK(prevclose>0),
+ prevsettle numeric NOT NULL CHECK(prevsettle>0), settlement numeric NOT NULL CHECK(settlement>0),
+ version integer NOT NULL DEFAULT 1, PRIMARY KEY(contract,day)
+);
+CREATE TABLE IF NOT EXISTS manager_price_reviews (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ contract text NOT NULL, day date NOT NULL, draft integer NOT NULL, base integer NOT NULL,
+ prevclose numeric NOT NULL, prevsettle numeric NOT NULL, settlement numeric NOT NULL,
+ applicant text NOT NULL, reason text NOT NULL, submitted_at timestamptz NOT NULL DEFAULT now(),
+ state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','rejected','stale')),
+ reviewer text NOT NULL DEFAULT '', note text NOT NULL DEFAULT '', reviewed_at timestamptz,
+ CHECK(applicant<>reviewer), UNIQUE(contract,day,draft),
+ FOREIGN KEY(contract,day) REFERENCES manager_ops_priceinput(contract,day)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS manager_price_pending ON manager_price_reviews(contract,day) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS manager_price_queue ON manager_price_reviews(state,id DESC);

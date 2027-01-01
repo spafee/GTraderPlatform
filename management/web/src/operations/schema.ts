@@ -14,6 +14,8 @@ export type Kind =
   | 'parameter'
 export type Fields = Record<string, string>
 export interface RecordRow {
+  state?: 'pending' | 'rejected' | 'approved' | 'legacy'
+  published?: string | null
   fields: Fields
   version: number
 }
@@ -200,7 +202,7 @@ export const catalogs: Record<Kind, Catalog> = {
   ),
   price: catalog(
     '价格数据',
-    '价格按交易日单独维护。缺失价格不会按其他日期或价格类型补算。',
+    '单条、批量或恢复的价格均需另一人复核。结算只取生效价，首次通过前按缺价处理。下载的文件使用录入值。',
     ['contract', 'day'],
     [
       contract,
