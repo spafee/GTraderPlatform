@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"slices"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -43,7 +44,9 @@ type familyDecision struct {
 	ticks, available, total, margin, fee, filledMargin, filledFee int64
 }
 
-func (a accounts) familyAdmission(c *gin.Context) {
+func (a accounts) familyAdmission(c *gin.Context) { a.admitBatch(c, false) }
+func (a accounts) traderAdmission(c *gin.Context) { a.admitBatch(c, true) }
+func (a accounts) admitBatch(c *gin.Context, trading bool) {
 	var req struct {
 		Orders []familyOrder `json:"orders"`
 	}
@@ -66,11 +69,24 @@ func (a accounts) familyAdmission(c *gin.Context) {
 	ctx := c.Request.Context()
 	rows := make([]familyDecision, len(req.Orders))
 	err := pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		p := actor(c)
+		if trading {
+			var e error
+			p, e = traderScope(ctx, tx, c.GetHeader("Authorization"))
+			if e != nil {
+				return e
+			}
+			for _, order := range req.Orders {
+				if order.Trader != p.Username || !slices.Contains(p.Accounts, order.Account) || order.Day != tradeDay {
+					return errScope
+				}
+			}
+		}
 		var master, currency string
 		for i, q := range req.Orders {
 			r := &rows[i]
 			r.Account = q.Account
-			reason, err := q.compile(ctx, tx, actor(c), r)
+			reason, err := q.compile(ctx, tx, p, r)
 			if err != nil {
 				var problem rateIssue
 				if errors.As(err, &problem) || errors.Is(err, errCurrencyRule) {
@@ -90,6 +106,10 @@ func (a accounts) familyAdmission(c *gin.Context) {
 		}
 		return nil
 	})
+	if errors.Is(err, errTraderLogin) {
+		fail(c, 401, "交易登录已失效，请重新登录")
+		return
+	}
 	if err != nil {
 		mandateFailure(c, err)
 		return

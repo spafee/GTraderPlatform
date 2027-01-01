@@ -48,7 +48,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 8
+const schemaVersion = 9
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -160,7 +160,7 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 				limit = 1 << 20
 			case strings.HasPrefix(path, "/api/funds/"), strings.HasPrefix(path, "/api/reconcile/"):
 				limit = 256 << 10
-			case strings.HasPrefix(path, "/api/risk/"), strings.HasPrefix(path, "/api/trading/"), path == "/api/accounts/batch", strings.HasPrefix(path, "/api/mandates"), strings.HasPrefix(path, "/api/rates"):
+			case path == "/api/trader/simulate", strings.HasPrefix(path, "/api/risk/"), strings.HasPrefix(path, "/api/trading/"), path == "/api/accounts/batch", strings.HasPrefix(path, "/api/mandates"), strings.HasPrefix(path, "/api/rates"):
 				limit = 128 << 10
 			case path == "/api/ops/:kind/import/preview", path == "/api/ops/:kind/import/apply":
 				limit = 4 << 20
@@ -169,6 +169,8 @@ func router(db *pgxpool.Pool, auth *sessions, web string) *gin.Engine {
 		}
 	})
 	api.POST("/login", auth.login)
+	api.POST("/trader/login", accounts{db}.traderLogin)
+	api.POST("/trader/simulate", accounts{db}.traderAdmission)
 	secured := api.Group("", auth.authenticate)
 	secured.GET("/live", auth.live)
 	secured.GET("/monitor/settled-batch", requireAdmin, auth.settledBatch)

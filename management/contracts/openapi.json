@@ -16,6 +16,102 @@
     }
   ],
   "paths": {
+    "/mandates/devices": {
+      "get": {
+        "operationId": "getTraderDevices",
+        "summary": "查询交易员登录限制和待审配置",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "请求格式错误"
+          },
+          "401": {
+            "description": "交易员身份、设备或会话无效"
+          },
+          "403": {
+            "description": "权限或账户范围不足"
+          },
+          "409": {
+            "description": "版本变化或已有待审申请"
+          }
+        }
+      },
+      "post": {
+        "operationId": "changeTraderDevices",
+        "summary": "申请或复核交易员登录限制",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "请求格式错误"
+          },
+          "401": {
+            "description": "交易员身份、设备或会话无效"
+          },
+          "403": {
+            "description": "权限或账户范围不足"
+          },
+          "409": {
+            "description": "版本变化或已有待审申请"
+          }
+        }
+      }
+    },
+    "/trader/login": {
+      "post": {
+        "operationId": "traderLogin",
+        "summary": "离线客户端签名登录并核验 MAC 地址",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "请求格式错误"
+          },
+          "401": {
+            "description": "交易员身份、设备或会话无效"
+          },
+          "403": {
+            "description": "权限或账户范围不足"
+          },
+          "409": {
+            "description": "版本变化或已有待审申请"
+          }
+        },
+        "security": []
+      }
+    },
+    "/trader/simulate": {
+      "post": {
+        "operationId": "traderSimulate",
+        "summary": "在登录授权范围内执行离线核心联验",
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "请求格式错误"
+          },
+          "401": {
+            "description": "交易员身份、设备或会话无效"
+          },
+          "403": {
+            "description": "权限或账户范围不足"
+          },
+          "409": {
+            "description": "版本变化或已有待审申请"
+          }
+        },
+        "security": [
+          {
+            "TraderSession": []
+          }
+        ]
+      }
+    },
     "/counter-accounts": {
       "post": {
         "operationId": "saveExternalCounter",
@@ -7871,6 +7967,7 @@
   },
   "components": {
     "securitySchemes": {
+      "TraderSession": {"type": "http", "scheme": "bearer"},
       "Session": {
         "type": "apiKey",
         "in": "cookie",
