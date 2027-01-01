@@ -105,18 +105,18 @@ void codec() {
 
 struct Gate {
   std::binary_semaphore entered{0},resume{0};
-  bool paused{};
+  bool pause_second{};
   unsigned syncs{};
   bool fail_second{};
   static int sync(void* context,int fd) noexcept {
     auto& g=*static_cast<Gate*>(context);
     assert(!HotPathIoScopeV1::active());
-    if (++g.syncs==2 && g.fail_second) { errno=EIO; return -1; }
-    if (!g.paused) {
-      g.paused=true;
+    ++g.syncs;
+    if (g.syncs==1 || (g.syncs==2 && g.pause_second)) {
       g.entered.release();
       assert(g.resume.try_acquire_for(20s));
     }
+    if (g.syncs==2 && g.fail_second) { errno=EIO; return -1; }
     return ::fsync(fd);
   }
 };
@@ -156,6 +156,74 @@ void burst(const Path& path,bool fail) {
     assert(result.status==Status::Sealed && result.seal && !journal.failed());
     assert(gate.syncs==4 && d.confirmed_through==1026 && !d.uncertain);
     assert(journal.progress().confirmed==1026 && journal.progress().verified==1026);
+  }
+}
+
+// Reproduce both denial depths from the mixed load with real ring sizes.
+// One row is durable, the following complete burst is awaiting sync, and
+// only the owner's pending rows consume the physical ring.
+void native_boundary(const Path& path,U reserved,U over,bool fail) {
+  constexpr U capacity=65536, burst=512, taken=1+burst;
+  const U limit=capacity-reserved;
+  Gate gate;
+  gate.pause_second=true;
+  gate.fail_second=fail;
+  CounterJournalV1 journal(manifest,capacity,path,{&gate,nullptr,Gate::sync},reserved);
+  const auto e=notice('A');
+  assert(journal.append(e,view,1));
+  assert(gate.entered.try_acquire_for(20s));
+  for (U i=2;i<=taken;++i) assert(journal.append(e,view,i));
+  gate.resume.release();
+  assert(gate.entered.try_acquire_for(20s));
+  const auto check=[&](U depth) {
+    const auto sample=journal.monitor().value();
+    const auto& x=sample.exposure;
+    assert(!sample.fault && !sample.cut.first_loss && !x.rejected && !x.verified);
+    assert(x.confirmed==1 && x.uncertain && x.uncertain->first==2 && x.uncertain->last==taken);
+    assert(x.queued && x.queued->first==taken+1 && x.queued->last==sample.cut.attempted);
+    assert(sample.outstanding()==burst+depth && sample.cut.attempted==taken+depth);
+  };
+  {
+    HotPathIoScopeV1 hot;
+    for (U i=1;i<limit;++i) assert(journal.append(e,view,taken+i));
+    check(limit-1);
+    assert(journal.can_admit() && journal.can_checkpoint(1) && !journal.can_checkpoint(2));
+    assert(!journal.last_admission_pressure());
+    assert(journal.append(e,view,taken+limit));
+    check(limit);
+    assert(!journal.can_admit() && journal.last_admission_pressure()->queued==limit);
+    // Reports for already accepted orders still fit in the reserved space.
+    for (U i=1;i<=over;++i) assert(journal.append(e,view,taken+limit+i));
+    check(limit+over);
+    assert(!journal.can_admit());
+    for (U i=over+1;i<=reserved;++i) assert(journal.append(e,view,taken+limit+i));
+    check(capacity);
+    assert(!journal.can_checkpoint(1));
+  }
+  gate.resume.release();
+  // Observe live admission before finish() independently closes the journal.
+  const auto deadline=std::chrono::steady_clock::now()+30s;
+  while (!journal.failed() && journal.progress().confirmed<taken+capacity &&
+         std::chrono::steady_clock::now()<deadline)
+    std::this_thread::sleep_for(1ms);
+  assert(journal.failed()==fail && journal.can_admit()==!fail);
+  if (!fail) assert(journal.progress().confirmed==taken+capacity);
+  const auto result=journal.finish();
+  const auto denied=journal.last_admission_pressure().value();
+  assert(denied.attempted==taken+limit+over && denied.queued==limit+over && denied.limit==limit);
+  assert(!journal.cut().first_loss && !journal.can_admit());
+  const auto& d=journal.diagnostic();
+  if (fail) {
+    assert(result.status==Status::Unknown && !result.seal && journal.failed());
+    assert(d.confirmed_through==1 && d.uncertain && d.uncertain->first==2 && d.uncertain->last==taken);
+    const auto frozen=journal.monitor().value();
+    assert(frozen.fault && frozen.outstanding()==burst+capacity && !frozen.exposure.verified);
+    assert(frozen.exposure.queued && frozen.exposure.queued->first==taken+1 &&
+           frozen.exposure.queued->last==taken+capacity);
+  } else {
+    assert(result.status==Status::Sealed && result.seal && !journal.failed());
+    assert(d.confirmed_through==taken+capacity && !d.uncertain);
+    assert(journal.progress().verified==taken+capacity && !journal.monitor().value().outstanding());
   }
 }
 
@@ -535,6 +603,12 @@ int main() {
   static_assert(archive_wait_v1(550us,63,false)==1450us);
   static_assert(archive_wait_v1(2ms,0,false)==0us);
   static_assert(archive_wait_v1(200ms,1,false)==0us);
+  for (bool fail : {false,true}) {
+    native_boundary(root/"joint-pressure",12800,2,fail);
+    std::filesystem::remove(root/"joint-pressure");
+    native_boundary(root/"mixed-pressure",100,3,fail);
+    std::filesystem::remove(root/"mixed-pressure");
+  }
   sparse_tail(root/"sparse");
   burst(root/"burst",false);
   burst(root/"uncertain",true);
