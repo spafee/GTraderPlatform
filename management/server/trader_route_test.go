@@ -125,7 +125,12 @@ func exerciseRouteSwitch(t *testing.T, f *fundFixture, order familyOrder, book, 
 	lookup(token, "before-switch", "cancel", 0, 200, `"counter":"CN01"`)
 	lookup(token, "before-switch", "confirm", 0, 200, `"counter":"CN01"`, `"remaining":"158080.00"`)
 	switchRoute("CN01", mandateFixturePolicy)
-	submit("revoked", strategy, 200, "策略或程序化交易未授权")
+	// The winning contract is nondeterministic. Isolate each denial
+	// by selecting the instrument explicitly after the route switch.
+	strategy.Contract = "IF2702"
+	submit("revoked-contract", strategy, 200, "合约未授权")
+	strategy.Contract = order.Contract
+	submit("revoked-strategy", strategy, 200, "策略或程序化交易未授权")
 	lookup(token, winner, "cancel", 0, 200, `"counter":"HK01"`, `"strategy":"`+winner+`"`)
 	lookup(token, winner, "confirm", 0, 200, `"counter":"HK01"`, `"remaining":"398560.00"`)
 	return token
