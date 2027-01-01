@@ -108,6 +108,7 @@ type Observation = {
   reason?: string
 }
 type Order = {
+  orderType?: string
   caps?: Caps
   before?: Usage
   evidence?: Evidence
@@ -380,7 +381,7 @@ function amount(value?: string) {
                 <th>请求号 / 行</th>
                 <th>交易员 / 策略</th>
                 <th>合约 / 柜台</th>
-                <th>方向 / 限价</th>
+                <th>方向 / 价格</th>
                 <th>状态</th>
                 <th>委托</th>
                 <th>成交</th>
@@ -420,7 +421,7 @@ function amount(value?: string) {
                             ? '平'
                             : ''
                     }}
-                    / {{ o.price }}
+                    / {{ o.orderType === 'market' ? '市价余撤 · ' : '' }}{{ o.price }}
                   </td>
                   <td>{{ states[o.state] }}</td>
                   <td>{{ o.lots }}</td>

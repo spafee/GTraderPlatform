@@ -12,17 +12,19 @@ import (
 
 type familyOrder struct {
 	mandateProbe
-	Top      *simTop `json:"top,omitempty"`
-	Batch    int     `json:"batch,omitempty"`
-	Trader   string  `json:"trader"`
-	Strategy string  `json:"strategy,omitempty"`
-	Price    string  `json:"price"`
-	Lots     int     `json:"lots"`
-	Filled   int     `json:"filled"`
-	Cancel   bool    `json:"cancel"`
+	MarketTop *marketTop `json:"marketTop,omitempty"`
+	Top       *simTop    `json:"top,omitempty"`
+	Batch     int        `json:"batch,omitempty"`
+	Trader    string     `json:"trader"`
+	Strategy  string     `json:"strategy,omitempty"`
+	Price     string     `json:"price"`
+	Lots      int        `json:"lots"`
+	Filled    int        `json:"filled"`
+	Cancel    bool       `json:"cancel"`
 }
 
 type familyDecision struct {
+	IOCPrice           string `json:"iocPrice,omitempty"`
 	observed           bool
 	ownerStatus        int64
 	Caps               *quantityLimits `json:"caps,omitempty"`
@@ -70,6 +72,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		fail(c, 400, "一次联验合计限 1 至 64 笔")
 		return
 	}
+	points := marketHistory{}
 	last := 0
 	for i := range req.Orders {
 		q := &req.Orders[i]
@@ -81,6 +84,10 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 			return
 		}
 		last = q.Batch
+		if !q.resolveMarketOrder() || !points.advance(*q) {
+			fail(c, 400, "市价单须提供一秒内有效且序号递增的模拟盘口，不得指定限价、成交或撤余")
+			return
+		}
 		if q.Top != nil && (desk == nil || len(req.Orders) != 1 || !q.validTop()) {
 			fail(c, 400, "盘口联验仅支持交易员单笔策略开仓，须核对连续行情、时间及买卖盘，不得预填成交或撤单")
 			return
@@ -211,8 +218,8 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		}
 		r.Caps = &g.Policy.quantityLimits
 	}
-	if q.OrderType != "limit" && (q.OrderType != "condition" || !q.validTop()) || q.Overnight {
-		return "联验仅支持日内单腿限价委托，条件限价单须提供策略盘口", nil
+	if q.OrderType != "limit" && q.OrderType != "market" && (q.OrderType != "condition" || !q.validTop()) || q.Overnight {
+		return "联验仅支持日内单腿限价或市价委托，条件限价单须提供策略盘口", nil
 	}
 	if q.Offset == "close" && !g.Policy.grants("closeToday") {
 		return "仅有今仓，须同时授予平今权限", nil
@@ -232,21 +239,32 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return route.Denial, nil
 	}
 	r.Master, r.Counter = route.Master, route.Counter
+	var bid, ask *string
+	if q.MarketTop != nil {
+		bid, ask = &q.MarketTop.Bid, &q.MarketTop.Ask
+	}
 	var tick string
 	var valid bool
 	err = tx.QueryRow(ctx, `SELECT a.vendor,a.version,c.tick::text,
    NOT EXISTS(SELECT FROM manager_ops_option WHERE contract=c.code)
    AND l.contract IS NOT NULL AND $5 BETWEEN l.minlots AND l.maxlots AND $3::text::numeric>=l.lowerlimit
    AND $3::text::numeric<=l.upperlimit
+   AND ($6::text IS NULL OR ($6::text::numeric>=l.lowerlimit AND $7::text::numeric<=l.upperlimit))
    FROM manager_counter_accounts a CROSS JOIN manager_ops_contract c
    LEFT JOIN manager_ops_rule l ON l.contract=c.code AND l.day=$4::date
-   WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots).Scan(&r.Vendor, &r.CounterVersion, &tick, &valid)
+   WHERE a.code=$1 AND a.enabled AND c.code=$2`, route.Counter, q.Contract, q.Price, q.Day, q.Lots, bid, ask).Scan(&r.Vendor, &r.CounterVersion, &tick, &valid)
 	if err != nil {
 		return "", err
 	}
 	step := rateNumber(tick)
 	if !valid || step.Sign() <= 0 {
 		return "请核对期货合约、当日交易规则、价格和手数范围", nil
+	}
+	if q.MarketTop != nil {
+		if !q.MarketTop.aligned(step) {
+			return "盘口不符合最小变动价位或超出范围", nil
+		}
+		r.IOCPrice = q.Price
 	}
 	ticks := new(big.Rat).Quo(rateNumber(q.Price), step)
 	if !ticks.IsInt() || !ticks.Num().IsInt64() {
