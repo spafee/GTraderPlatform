@@ -1,7 +1,24 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import { sets, rights, type Policy } from './model'
 import CodeList from './CodeList.vue'
 const policy = defineModel<Policy>({ required: true })
+const counterText = ref('')
+watch(
+  policy,
+  (p) => {
+    counterText.value = p.counters?.join(', ') ?? ''
+  },
+  { immediate: true },
+)
+function updateCounters(text: string) {
+  counterText.value = text
+  policy.value.counters = text.split(/[,，;；\s]+/).filter(Boolean)
+}
+function toggleCounter(enabled: boolean) {
+  policy.value.restrictCounters = enabled
+  updateCounters('')
+}
 </script>
 <template>
   <div class="scope-fields">
@@ -10,6 +27,30 @@ const policy = defineModel<Policy>({ required: true })
     <label>合约<CodeList v-model="policy.contracts" label="授权合约" kind="contract" /></label>
   </div>
   <p class="muted">三项全空表示禁止交易。选择“授权范围内全部”将覆盖上级范围内今后新增的品种或合约。</p>
+  <div class="counter-scope">
+    <label
+      ><input
+        type="checkbox"
+        :checked="policy.restrictCounters"
+        @change="toggleCounter(($event.target as HTMLInputElement).checked)"
+      />仅允许指定柜台账户</label
+    >
+    <el-input
+      v-if="policy.restrictCounters"
+      :model-value="counterText"
+      @update:model-value="updateCounters"
+      aria-label="允许的柜台账户编号"
+      placeholder="输入柜台账户编号，多个编号用逗号分隔"
+      clearable
+    />
+  </div>
+  <p class="muted">
+    {{
+      policy.restrictCounters
+        ? '编号区分大小写。主账户切换到名单外的柜台时，拒绝新单，原委托仍归原柜台。'
+        : '沿用主账户市场路由，主账户调整路由后按新路由核验。'
+    }}
+  </p>
   <div class="rights">
     <div>
       <strong>下单来源</strong
@@ -61,6 +102,11 @@ strong {
   font-weight: 500;
   color: var(--ink);
 }
+.counter-scope {
+  display: grid;
+  gap: 8px;
+}
+.counter-scope label,
 .rights label {
   display: flex;
   align-items: center;

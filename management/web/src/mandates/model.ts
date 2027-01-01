@@ -31,6 +31,8 @@ export const sets: { name: string; keys: Right[] }[] = [
 export const states = { pending: '待复核', approved: '已批准', rejected: '已驳回' }
 export type Policy = {
   manual?: boolean
+  restrictCounters?: boolean
+  counters?: string[]
   markets: string[]
   products: string[]
   contracts: string[]
@@ -78,6 +80,17 @@ export function splitCodes(value: string) {
   ]
 }
 export function policyIssue(p: Policy) {
+  const counters = p.counters ?? []
+  if (p.restrictCounters || counters.length) {
+    if (
+      !p.restrictCounters ||
+      !counters.length ||
+      counters.length > 100 ||
+      new Set(counters).size !== counters.length ||
+      counters.some((c) => !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/.test(c))
+    )
+      return '请指定 1 至 100 个不重复的柜台账户编号'
+  }
   const codes = [p.markets, p.products, p.contracts]
   if (codes.some((list) => list.length > 100)) return '每类最多 100 个代码'
   if (codes.some((list) => list.length) && !codes.every((list) => list.length))
@@ -101,6 +114,10 @@ export const policySummary = (p: Policy) => [
   {
     label: '合约',
     after: p.contracts[0] === '*' ? '所选品种下全部合约' : p.contracts.join('、') || '无',
+  },
+  {
+    label: '柜台账户',
+    after: p.restrictCounters ? '仅允许 ' + p.counters?.join('、') : '沿用主账户市场路由',
   },
   {
     label: '手工交易',
