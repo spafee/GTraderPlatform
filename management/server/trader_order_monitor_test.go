@@ -55,3 +55,39 @@ func TestTraderOrderMonitor(t *testing.T) {
 	d.publishFunds()
 	page("&page=2&snapshot="+ver, 409)
 }
+
+func TestTraderSignalMonitor(t *testing.T) {
+	d := newTraderDesk(accounts{})
+	top := &simTop{Bid: 9007199254740993, Ask: 9007199254740994, BidLots: 2, AskLots: 3}
+	q := familyOrder{mandateProbe: mandateProbe{Account: "A", Contract: "IF2701"}, Trader: "T", Strategy: "S", Top: top}
+	r := familyDecision{observed: true, ticks: 9007199254740993}
+	for i := 1; i <= 31; i++ {
+		top.Sequence = i
+		d.captureSignal(fmt.Sprint(i), q, r)
+	}
+	q.Account = "B"
+	d.captureSignal("foreign", q, r)
+	d.publishFunds()
+	snap := d.published.Load()
+	top.Bid = 0
+	query := func(s *deskPicture, path string) gin.H {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/?"+path, nil)
+		out, ok := d.monitorOrders(c, s, "A")
+		if !ok {
+			t.Fatal(w.Body)
+		}
+		return out
+	}
+	first := query(snap, "state=signals&filter=S")
+	rows := first["observations"].([]*signalPicture)
+	if first["total"] != 31 || len(rows) != 30 || rows[0].Sequence != 31 || rows[0].Bid != "9007199254740993" || rows[0].Threshold != "9007199254740993" {
+		t.Fatal(first)
+	}
+	second := query(snap, "state=signals&page=2&snapshot="+first["snapshot"].(string))
+	if second["observations"].([]*signalPicture)[0].Request != "1" || query(snap, "state=signals&filter=foreign")["total"] != 0 || query(snap, "")["total"] != 0 || query(snap, "state=rejected")["total"] != 0 {
+		t.Fatal("quiet quotes leaked across accounts or became orders")
+	}
+}

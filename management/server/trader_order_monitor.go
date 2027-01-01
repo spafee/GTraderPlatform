@@ -36,7 +36,31 @@ type orderPicture struct {
 	Fee       string             `json:"fee,omitempty"`
 	Held      string             `json:"held,omitempty"`
 }
+
+// One immutable entry per verified quote, including quiet observations.
+// Tick values are strings so browser clients do not round 64-bit integers.
+type signalPicture struct {
+	Request   string `json:"request"`
+	Trader    string `json:"trader"`
+	Strategy  string `json:"strategy"`
+	Contract  string `json:"contract"`
+	Counter   string `json:"counter"`
+	Direction string `json:"direction"`
+	Sequence  int    `json:"sequence"`
+	At        string `json:"at"`
+	Exchange  string `json:"exchange"`
+	Received  string `json:"received"`
+	Bid       string `json:"bid"`
+	Ask       string `json:"ask"`
+	BidLots   string `json:"bidLots"`
+	AskLots   string `json:"askLots"`
+	Threshold string `json:"threshold"`
+	Result    string `json:"result"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 type orderChange struct {
+	signal   *signalPicture
 	account  string
 	item     orderPicture
 	previous *orderChange
@@ -65,11 +89,31 @@ func (d *traderDesk) captureOrder(o *bookOrder) {
 		}
 		row.Held = minorDisplay(held, r.Quote.Digits)
 	}
+	d.appendChange(&orderChange{account: q.Account, item: row})
+}
+
+func (d *traderDesk) captureSignal(request string, q familyOrder, r familyDecision) {
+	t := *q.Top
+	result := "admitted"
+	if r.observed {
+		result = "quiet"
+	} else if r.Token == "" {
+		result = "denied"
+	}
+	s := &signalPicture{Request: request, Trader: q.Trader, Strategy: q.Strategy, Contract: q.Contract,
+		Counter: r.Counter, Direction: q.Direction, Sequence: t.Sequence, At: q.At, Exchange: t.Exchange, Received: t.Received,
+		Bid: strconv.FormatInt(t.Bid, 10), Ask: strconv.FormatInt(t.Ask, 10), BidLots: strconv.Itoa(t.BidLots), AskLots: strconv.Itoa(t.AskLots),
+		Threshold: strconv.FormatInt(r.ticks, 10), Result: result, Reason: r.Reason}
+	d.appendChange(&orderChange{account: q.Account, signal: s})
+}
+
+func (d *traderDesk) appendChange(change *orderChange) {
 	seq := 1
 	if d.latest != nil {
 		seq += d.latest.sequence
 	}
-	d.latest = &orderChange{q.Account, row, d.latest, seq}
+	change.previous, change.sequence = d.latest, seq
+	d.latest = change
 }
 
 const orderPageSize = 30
@@ -78,7 +122,7 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 	state := c.Query("state")
 	filter := c.Query("filter")
 	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
-	if err != nil || page < 1 || page > 1+(4096-1)/orderPageSize || !slices.Contains([]string{"", "active", "working", "pending", "filled", "cancelled", "rejected"}, state) || filter != "" && !bindingCode.MatchString(filter) {
+	if err != nil || page < 1 || page > 1+(4096-1)/orderPageSize || !slices.Contains([]string{"", "active", "working", "pending", "filled", "cancelled", "rejected", "signals"}, state) || filter != "" && !bindingCode.MatchString(filter) {
 		fail(c, 400, "请核对委托状态、查询编号和页码")
 		return nil, false
 	}
@@ -98,9 +142,24 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 	}
 	seen := make(map[key]bool)
 	items := make([]orderPicture, 0, orderPageSize)
+	observations := make([]*signalPicture, 0)
 	count := 0
 	for e := head; e != nil; e = e.previous {
 		if e.account != id {
+			continue
+		}
+		if state == "signals" {
+			r := e.signal
+			if r == nil || filter != "" && filter != r.Contract && filter != r.Trader && filter != r.Strategy && filter != r.Request && filter != r.Counter {
+				continue
+			}
+			if count >= (page-1)*orderPageSize && len(observations) < orderPageSize {
+				observations = append(observations, r)
+			}
+			count++
+			continue
+		}
+		if e.signal != nil {
 			continue
 		}
 		r := e.item
@@ -121,6 +180,9 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 		count++
 	}
 	result := gin.H{"orders": items, "total": count, "page": page, "size": orderPageSize, "snapshot": version}
+	if state == "signals" {
+		result["observations"] = observations
+	}
 	if s != nil {
 		result["at"] = s.at
 	}

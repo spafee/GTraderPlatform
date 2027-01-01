@@ -86,6 +86,26 @@ type Evidence = {
     start: string
   }[]
 }
+const outcomes = { quiet: '未触发', denied: '触发后拒绝', admitted: '触发后准入' }
+type Observation = {
+  trader: string
+  strategy: string
+  contract: string
+  counter: string
+  request: string
+  direction: 'buy' | 'sell'
+  sequence: number
+  threshold: string
+  bid: string
+  ask: string
+  bidLots: string
+  askLots: string
+  exchange: string
+  received: string
+  at: string
+  result: keyof typeof outcomes
+  reason?: string
+}
 type Order = {
   caps?: Caps
   before?: Usage
@@ -143,6 +163,7 @@ const path = computed(
 const { data, error, refresh } = useRead<{
   rows: Row[]
   orders: Order[]
+  observations?: Observation[]
   total: number
   size: number
   snapshot: string
@@ -273,9 +294,10 @@ function amount(value?: string) {
     <p>管理端资金按查询时读取。刷新只查看最近回执，不会同步划拨。缺少核对依据时显示“—”。</p>
     <section>
       <form class="filters" @submit.prevent="search">
-        <strong>模拟委托</strong>
+        <strong>{{ state === 'signals' ? '策略观察' : '模拟委托' }}</strong>
         <select v-model="state" aria-label="委托状态" @change="search">
-          <option value="">全部状态</option>
+          <option value="">全部委托</option>
+          <option value="signals">策略观察</option>
           <option value="active">活动委托</option>
           <option v-for="(label, key) in states" :key="key" :value="key">{{ label }}</option>
         </select>
@@ -286,13 +308,61 @@ function amount(value?: string) {
           maxlength="32"
         />
         <el-button native-type="submit">查询</el-button>
-        <span v-if="data?.orders">{{ data.total }} 笔 · 最新变化在前</span>
+        <span v-if="data?.orders"
+          >{{ data.total }} {{ state === 'signals' ? '次 · 最新观察在前' : '笔 · 最新变化在前' }}</span
+        >
       </form>
       <template v-if="data?.orders">
         <p v-if="data.rows.some((r) => r.warning)" class="warn">
           核心状态待核对，以下仅为最近一次已核验回执。
         </p>
-        <div v-if="data.orders.length" class="grid-scroll">
+        <template v-if="state === 'signals'">
+          <p class="muted">
+            价格以最小变动价位的倍数显示。仅列核心核验的模拟盘口，准入结果不随撤单或成交改变。
+          </p>
+          <p v-if="!data.observations">策略观察记录不可用</p>
+          <p v-else-if="!data.observations.length">没有符合条件的策略观察</p>
+          <div v-else class="grid-scroll">
+            <table aria-label="策略观察明细">
+              <thead>
+                <tr>
+                  <th>请求号</th>
+                  <th>交易员 / 策略</th>
+                  <th>合约 / 柜台</th>
+                  <th>序号</th>
+                  <th>触发条件</th>
+                  <th>买一 × 量</th>
+                  <th>卖一 × 量</th>
+                  <th>结果</th>
+                  <th>交易所时间</th>
+                  <th>接收时间</th>
+                  <th>判断时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="row in data.observations" :key="row.trader + ':' + row.request">
+                  <tr>
+                    <td>{{ row.request }}</td>
+                    <td>{{ row.trader }} / {{ row.strategy }}</td>
+                    <td>{{ row.contract }} / {{ row.counter }}</td>
+                    <td>{{ row.sequence }}</td>
+                    <td>{{ row.direction === 'buy' ? '卖一 ≤' : '买一 ≥' }} {{ row.threshold }}</td>
+                    <td>{{ row.bid }} × {{ row.bidLots }}</td>
+                    <td>{{ row.ask }} × {{ row.askLots }}</td>
+                    <td>{{ outcomes[row.result] }}</td>
+                    <td>{{ row.exchange }}</td>
+                    <td>{{ row.received }}</td>
+                    <td>{{ row.at }}</td>
+                  </tr>
+                  <tr v-if="row.result === 'denied' && row.reason">
+                    <td colspan="11" class="warn">{{ row.reason }}</td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+        </template>
+        <div v-else-if="data.orders.length" class="grid-scroll">
           <table aria-label="模拟委托明细">
             <thead>
               <tr>
