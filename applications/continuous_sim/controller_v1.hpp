@@ -194,7 +194,10 @@ struct Window {
   }
 };
 
-struct Activity { U peak{},reports{},crossings{},route_depth{}; };
+struct Activity {
+  U peak{},reports{},crossings{},route_depth{};
+  U admission_waits{},admission_wait_ns{},longest_wait_ns{};
+};
 
 template<class Service>
 void drive(S& owner,Window& window,Window* previous,const Scenario& s,Telemetry& metrics,
@@ -227,7 +230,14 @@ void drive(S& owner,Window& window,Window* previous,const Scenario& s,Telemetry&
       std::this_thread::sleep_for(100us);
       continue;
     }
-    paused=0;
+    // Measure only the drained owner loop waiting for admission. The
+    // supervisor samples protection separately and can miss short waits.
+    if (paused) {
+      ++activity.admission_waits;
+      activity.admission_wait_ns+=clock-paused;
+      activity.longest_wait_ns=std::max<U>(activity.longest_wait_ns,clock-paused);
+      paused=0;
+    }
     if (!blocked && !pause && room && !feed.arrived(offset+sent)) {
       if (warmed!=sent) {
         owner.warm_next(sent%s.routes());
@@ -368,7 +378,7 @@ public:
 
 void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io={},
                 Policy policy={},bool timed=false,bool enforce=false) {
-  Placement placement(timed);
+  Placement placement(timed,gtrader::continuous_sim::continuous_writer_cpus(s.overlap));
   Storage storage(dir,{s.memory(),2*s.budget(),64ULL<<20,2});
   auto sample_space=[&]{
     return storage.sample(s.slots*s.budget()+(12ULL<<20),s.budget(),s.slots);
@@ -486,7 +496,7 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
     if (!timed || !feed) {
       feed=std::make_unique<QuoteFeed>(s,current->config,term,timed?s.segments:1);
       placement.producer();
-      feed->publish(s.interval_us,placement.dedicated_feed());
+      feed->publish(s.interval_us,placement.dedicated_feed(),placement.sibling_feed());
       placement.leave();
     }
     if (timed && term==s.segments) {
@@ -552,6 +562,9 @@ void continuous(const Path& dir,const Scenario& s,runtime::JournalCommitIoV1 io=
   std::cout<<"accounts="<<s.accounts<<" strategies="<<s.strategies<<" contracts="<<s.contracts
            <<" orders="<<term*s.count()<<" reports="<<activity.reports<<" peak_pending="<<activity.peak
            <<" binding_depth="<<activity.route_depth<<" interleaved="<<activity.crossings
+           <<" admission_waits="<<activity.admission_waits
+           <<" admission_wait_ns="<<activity.admission_wait_ns
+           <<" longest_admission_wait_ns="<<activity.longest_wait_ns
            <<" retired="<<retired<<" warm="<<stats.warm<<" cold="<<stats.cold
            <<" switches="<<watch.switches()<<" failures="<<watch.failures()<<" warnings="<<watch.warnings()
            <<" primaries="<<stats.primaries<<" peak_bytes="<<stats.peak_bytes

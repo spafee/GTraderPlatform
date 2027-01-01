@@ -20,6 +20,12 @@ inline void poll_release(auto due,bool sibling,auto now,auto pause) {
   while (now()<due) pause();
 }
 
+// The overlapping controller still drains the preceding segment while
+// accepting the next one. Reserve background CPUs before placing the feed.
+constexpr std::size_t continuous_writer_cpus(bool overlap) noexcept {
+  return overlap ? 2 : 1;
+}
+
 struct LogicalCpu {
   int id,package,core;
   bool sibling(const LogicalCpu& other) const {
