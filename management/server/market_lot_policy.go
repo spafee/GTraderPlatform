@@ -157,6 +157,9 @@ func (s policyService) reviewLotPolicy(c *gin.Context) {
 			}
 		}
 		if in.Decision == "approved" {
+			if err := policyGrant(ctx, tx, applicant, "reference.read"); err != nil {
+				return err
+			}
 			if err := policyGrant(ctx, tx, applicant, "system.write"); err != nil {
 				return err
 			}

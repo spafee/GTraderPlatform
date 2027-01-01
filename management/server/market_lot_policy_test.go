@@ -92,3 +92,25 @@ func TestMarketLotPolicy(t *testing.T) {
 		t.Fatal(w.Body)
 	}
 }
+
+func TestMarketLotApplicantGrantChange(t *testing.T) {
+	db, admin, _ := policyUsers(t)
+	admin.call("POST", "access/roles", `{"name":"参数变更岗","permissions":["monitor.read","reference.read","system.write","accounts.read"],"reason":"申请"}`, 200)
+	admin.call("POST", "access/groups", `{"name":"参数变更组","role":"参数变更岗","allAccounts":true,"reason":"申请"}`, 200)
+	admin.call("POST", "access/users", `{"username":"limitmaker","password":"Example-Policy579","group":"参数变更组","enabled":true,"reason":"申请"}`, 200)
+	user := clientFixture{t: t, r: admin.r}
+	user.firstLogin("limitmaker", "Example-Policy579")
+	const path = "policy/market-lots"
+	w := user.call("POST", path, `{"market":"CFFEX","day":"2026-12-01","draft":1,"reason":"提交"}`, 200)
+	var request struct{ ID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &request); err != nil || request.ID == "" {
+		t.Fatal(w.Body)
+	}
+	// Exercise the approval transaction independently of UI role dependencies.
+	if _, err := db.Exec(t.Context(), `UPDATE manager_roles SET permissions=array_remove(permissions,'reference.read') WHERE name='参数变更岗'`); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := path + "/" + request.ID + "/review"
+	admin.call("POST", endpoint, `{"decision":"approved","reason":"核对申请人权限"}`, 403)
+	admin.call("POST", endpoint, `{"decision":"rejected","reason":"权限已变化"}`, 200)
+}
