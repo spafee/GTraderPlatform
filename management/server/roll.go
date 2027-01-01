@@ -109,7 +109,7 @@ func (s rollService) overview(c *gin.Context) {
 			return err
 		}
 		out["total"], out["active"] = count, active
-		rows, err = tx.Query(ctx, rollPlans+" WHERE ($1::bigint=0 OR id=$1) ORDER BY id DESC LIMIT $2 OFFSET $3", focus, n, offset)
+		rows, err = tx.Query(ctx, rollPlans+" WHERE ($1::bigint=0 OR id=$1) ORDER BY manager_roll_plans.id DESC LIMIT $2 OFFSET $3", focus, n, offset)
 		if err != nil {
 			return err
 		}

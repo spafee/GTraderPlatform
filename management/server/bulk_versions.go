@@ -37,7 +37,7 @@ func (s *bulkService) versions(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	const sql = `SELECT id::text,at,before_value` + bulkHistory + ` ORDER BY id DESC LIMIT $3 OFFSET $4`
+	const sql = `SELECT id::text,at,before_value` + bulkHistory + ` ORDER BY manager_audit.id DESC LIMIT $3 OFFSET $4`
 	rows, err := s.db.Query(ctx, sql, "修改"+t.label, t.target(keys), size+1, offset)
 	if err != nil {
 		internal(c, err)
