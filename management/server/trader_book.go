@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,7 @@ type traderDesk struct {
 	published atomic.Pointer[deskPicture]
 	latest    *orderChange
 	journal   *deskJournal
+	sealed    bool
 }
 
 type bookReceipt struct {
@@ -57,6 +59,8 @@ type traderBook struct {
 	ids            map[string]int
 	used, partials int
 	ownerVersion   uint64
+	lastImage      string
+	retainProof    bool
 	check          *familyCheck
 	process        *os.Process
 	exitErr        error
@@ -110,11 +114,14 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 	}
 	key := [2]string{master, currency}
 	b := d.books[key]
+	if b != nil && b.stopped() {
+		return bookConflict("模拟核心已停止，保留原占用，须交接核对")
+	}
 	if b == nil {
 		if len(d.books) >= 8 {
 			return bookConflict("模拟账簿数量已达上限")
 		}
-		b = &traderBook{master: master, opening: members, digits: digits, ids: make(map[string]int), scopes: make(map[[2]string]bool), check: newFamilyCheck()}
+		b = &traderBook{retainProof: d.journal != nil, master: master, opening: members, digits: digits, ids: make(map[string]int), scopes: make(map[[2]string]bool), check: newFamilyCheck()}
 	}
 	at, _ := time.Parse(time.RFC3339, orders[0].At)
 	if at.Before(b.latest) {
@@ -194,7 +201,17 @@ func (b *traderBook) start() error {
 	go func() { b.exitErr = cmd.Wait(); close(b.done) }()
 	return nil
 }
+func (b *traderBook) stopped() bool {
+	select {
+	case <-b.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *traderBook) freeze() {
+	b.lastImage = ""
 	b.frozen = true
 	if b.process != nil {
 		_ = b.process.Kill()
@@ -250,6 +267,13 @@ func (b *traderBook) verifyCut(cut string) error {
 	return nil
 }
 func (b *traderBook) exchange(input string, n int) (*ownerResponse, error) {
+	// Invalidate the previous proof before the first byte of a mutation.
+	// A short write or incomplete reply can never fall back to an older cut.
+	b.lastImage = ""
+	return b.readOwner(input, n, b.retainProof)
+}
+
+func (b *traderBook) readOwner(input string, n int, retain bool) (*ownerResponse, error) {
 	timer := time.AfterFunc(3*time.Second, func() { _ = b.process.Kill() })
 	defer timer.Stop()
 	if _, err := io.WriteString(b.writer, input); err != nil {
@@ -264,10 +288,40 @@ func (b *traderBook) exchange(input string, n int) (*ownerResponse, error) {
 		out.Write(line)
 	}
 	end, err := b.reader.ReadSlice('\n')
-	if err != nil || !timer.Stop() {
+	if err != nil {
 		return nil, errFamilyReceipt
 	}
 	out.cut = string(end)
+	var proof strings.Builder
+	if retain {
+		// Cold protocol only. The C++ owner never waits for durable storage.
+		if _, err := io.WriteString(b.writer, fmt.Sprintln(b.ids[b.master], -3)); err != nil {
+			return nil, err
+		}
+		// Same bounded capacities as FamilyBook. No unbounded read on a bad reply.
+		for i := 0; ; i++ {
+			if i > 512+32+256 {
+				return nil, errFamilyReceipt
+			}
+			line, err := b.reader.ReadSlice('\n')
+			if err != nil || len(line) > 512 {
+				return nil, errFamilyReceipt
+			}
+			proof.Write(line)
+			if bytes.HasPrefix(line, []byte("end ")) {
+				if string(line) != out.cut {
+					return nil, errFamilyReceipt
+				}
+				break
+			}
+		}
+	}
+	if !timer.Stop() {
+		return nil, errFamilyReceipt
+	}
+	if retain {
+		b.lastImage = proof.String()
+	}
 	return &out, nil
 }
 

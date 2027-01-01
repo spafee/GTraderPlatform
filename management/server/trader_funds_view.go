@@ -73,7 +73,10 @@ func (p fundPicture) row(id string) gin.H {
 	r := gin.H{"master": p.master, "currency": p.currency, "at": p.at, "base": money(base.cash)}
 	select {
 	case <-p.done:
-		p.frozen = true
+		if !p.frozen {
+			r["warning"] = "模拟核心已停止，保留原占用，请核对交接记录"
+			return r
+		}
 	default:
 	}
 	if p.frozen {

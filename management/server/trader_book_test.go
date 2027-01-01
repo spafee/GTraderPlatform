@@ -9,7 +9,7 @@ func TestTraderBookStopsOnOwnerLoss(t *testing.T) {
 	if os.Getenv("MANAGER_MARKET_SOURCE") == "" {
 		t.Skip("requires private manager_market_source")
 	}
-	b := &traderBook{master: "001", ids: map[string]int{}, check: newFamilyCheck(), used: 1}
+	b := &traderBook{retainProof: true, master: "001", ids: map[string]int{}, check: newFamilyCheck(), used: 1}
 	defer b.freeze()
 	orders := []familyOrder{{mandateProbe: mandateProbe{Account: "002", Contract: "IF2701"}, Trader: "T01", Price: "1", Lots: 1, Batch: 1}}
 	row := familyDecision{Master: "001", Account: "002", Grant: "1", Counter: "C1", CounterVersion: 1, Revision: 1, FundVersion: 1, available: 100, total: 100, margin: 10, ticks: 1}
@@ -18,6 +18,9 @@ func TestTraderBookStopsOnOwnerLoss(t *testing.T) {
 	if err := b.apply(orders, []familyDecision{row}); err != nil {
 		t.Fatal(err)
 	}
+	if b.lastImage == "" {
+		t.Fatal("no retained receipt")
+	}
 	original := b.process
 	if err := original.Kill(); err != nil {
 		t.Fatal(err)
@@ -25,6 +28,9 @@ func TestTraderBookStopsOnOwnerLoss(t *testing.T) {
 	b.used++
 	if err := b.apply(orders, []familyDecision{row}); err == nil {
 		t.Fatal("lost owner recreated")
+	}
+	if b.lastImage != "" {
+		t.Fatal("previous proof survived uncertain write")
 	}
 	b.freeze()
 	if b.process != original || b.check.remaining["002"] != 90 || b.apply(orders, []familyDecision{row}) == nil {
