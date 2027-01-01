@@ -1,4 +1,5 @@
 #include "memory_business_internal.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <unistd.h>
@@ -209,23 +210,43 @@ using CopyClock=std::chrono::steady_clock;
 U copy_ns(CopyClock::time_point start) noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(CopyClock::now()-start).count();
 }
+using PrimaryJoin=ContinuousTradingV1::Retirement::PrimaryJoin;
+using Phase=PrimaryJoin::Phase;
+struct TimedIo {
+  runtime::JournalCommitIoV1 base;
+  CopyTiming& totals;
+  std::atomic<Phase>* phase;
+  PrimaryJoin& primary;
+};
 // Keep short-write and EINTR handling in journal_commit_bytes_v1.
 ssize_t timed_write(void* context,int fd,const std::uint8_t* data,std::size_t size) noexcept {
-  auto& t=*static_cast<CopyTiming*>(context);
+  auto& [base,t,phase,primary]=*static_cast<TimedIo*>(context);
+  if (phase) phase->store(Phase::Write,std::memory_order_relaxed);
   const auto start=CopyClock::now();
-  const auto n=::write(fd,data,size);
+  const auto n=base.write ? base.write(base.context,fd,data,size) : ::write(fd,data,size);
   const auto error=errno;
-  t.write+=copy_ns(start);
+  const auto elapsed=copy_ns(start);
+  if (phase) {
+    phase->store(Phase::Other,std::memory_order_relaxed);
+    primary.longest_write_ns=std::max(primary.longest_write_ns,elapsed);
+  }
+  t.write+=elapsed;
   if (n>0) t.bytes+=n;
   errno=error;
   return n;
 }
 int timed_sync(void* context,int fd) noexcept {
-  auto& t=*static_cast<CopyTiming*>(context);
+  auto& [base,t,phase,primary]=*static_cast<TimedIo*>(context);
+  if (phase) phase->store(Phase::Sync,std::memory_order_relaxed);
   const auto start=CopyClock::now();
-  const auto rc=::fsync(fd);
+  const auto rc=base.sync ? base.sync(base.context,fd) : ::fsync(fd);
   const auto error=errno;
-  t.sync+=copy_ns(start);
+  const auto elapsed=copy_ns(start);
+  if (phase) {
+    phase->store(Phase::Other,std::memory_order_relaxed);
+    primary.longest_sync_ns=std::max(primary.longest_sync_ns,elapsed);
+  }
+  t.sync+=elapsed;
   ++t.commits;
   errno=error;
   return rc;
@@ -237,7 +258,9 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
   sink.worker.start([&w=*this,&sink,&rows=history.rows,path,scope=history.config.group,io,mirror,
                      through,timing,coalesce=history.config.coalesce_archive](auto& worker) {
     if (timing && (!through || !mirror || io.write || io.sync)) return false;
-    const auto start=timing ? CopyClock::now() : CopyClock::time_point{};
+    const bool primary=coalesce && !mirror && !through;
+    auto* stats=primary ? &sink.timing.io : timing;
+    const auto start=stats ? CopyClock::now() : CopyClock::time_point{};
     if (through) worker.request_stop();
     using Poll=runtime::detail::ArchivePollV1;
     using Record=runtime::detail::ArchiveRowV1;
@@ -269,8 +292,9 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       // syncs without changing the live confirmation window or relay frames.
       const auto limit=!through || io.write ? runtime::ArchiveBatchV1::Standard :
           (coalesce && !io.sync ? runtime::ArchiveBatchV1::Snapshot : runtime::ArchiveBatchV1::Burst);
-      // Select the original batch size before wrapping native snapshot I/O.
-      const auto commit_io=timing ? runtime::JournalCommitIoV1{timing,timed_write,timed_sync} : io;
+      // Select the original batch size before wrapping either I/O path.
+      TimedIo timed{io,stats ? *stats : sink.timing.io,primary ? &sink.phase : nullptr,sink.timing};
+      const auto commit_io=stats ? runtime::JournalCommitIoV1{&timed,timed_write,timed_sync} : io;
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();
@@ -302,7 +326,8 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       compact();
       Record expected;
       U verified=0;
-      const auto read_start=timing ? CopyClock::now() : CopyClock::time_point{};
+      if (primary) sink.phase.store(Phase::Readback,std::memory_order_relaxed);
+      const auto read_start=stats ? CopyClock::now() : CopyClock::time_point{};
       if (runtime::detail::read_archive_v1(path,*result.seal,Codec::width,[&](const Record& got){
         if (verified==cursor) return false;
         render(expected,verified++);
@@ -314,10 +339,11 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
             e.correlation_id==expected.event.correlation_id &&
             e.causation_id==expected.event.causation_id && got.payload==expected.payload;
       }) && verified==cursor) sink.result=result;
-      if (timing) {
-        timing->readback=copy_ns(read_start);
-        timing->elapsed=copy_ns(start);
+      if (stats) {
+        stats->readback=copy_ns(read_start);
+        stats->elapsed=copy_ns(start);
       }
+      if (primary) sink.phase.store(Phase::Done,std::memory_order_relaxed);
     } catch (...) { sink.result.status=runtime::ArchiveStatusV1::Unknown; }
     return sink.result.seal.has_value();
   });

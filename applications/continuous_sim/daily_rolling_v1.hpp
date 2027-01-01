@@ -264,7 +264,13 @@ struct Feed {
         std::cerr<<prefix<<"published="<<p.published<<prefix<<"confirmed="<<p.confirmed
                  <<prefix<<"in_flight="<<p.in_flight<<prefix<<"queued="<<p.queued
                  <<prefix<<"verified="<<p.verified<<prefix<<"join_ns="<<p.join_ns
-                 <<prefix<<"early_seal="<<p.early_seal<<prefix<<"recheck_ns="<<p.recheck_ns;
+                 <<prefix<<"early_seal="<<p.early_seal<<prefix<<"recheck_ns="<<p.recheck_ns
+                 <<prefix<<"join_phase="<<static_cast<U>(p.phase)
+                 <<prefix<<"write_ns="<<p.io.write<<prefix<<"sync_ns="<<p.io.sync
+                 <<prefix<<"longest_write_ns="<<p.longest_write_ns
+                 <<prefix<<"longest_sync_ns="<<p.longest_sync_ns
+                 <<prefix<<"bytes="<<p.io.bytes<<prefix<<"sync_calls="<<p.io.commits
+                 <<prefix<<"readback_ns="<<p.io.readback;
       }
       std::cerr<<" cleanup_dispatch_ns="<<t.dispatch<<" cleanup_seal_ns="<<t.seal
                <<" cleanup_release_ns="<<t.release<<" cleanup_notice_ns="<<t.notice

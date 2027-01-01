@@ -172,6 +172,9 @@ struct MemoryBusinessGroupV1::Writer {
     bool early_seal{};
     runtime::ArchiveDiagnosticV1 diagnostic;
     runtime::ArchiveResultV1 result;
+    using PrimaryJoin=ContinuousTradingV1::Retirement::PrimaryJoin;
+    std::atomic<PrimaryJoin::Phase> phase{};
+    PrimaryJoin timing; // Cold writer only until join.
     runtime::AsyncArchiveWorkerV1 worker;
   };
   // Cold coordination only. The producer uses only published, never this lock.

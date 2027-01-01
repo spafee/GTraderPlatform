@@ -1838,10 +1838,15 @@ bool Session::Retirement::finish_daily_primaries_with_stats(std::span<PrimaryJoi
       start=Clock::now();
     }
     const auto writer=group.writer_->snapshot();
+    if (!observations.empty())
+      observations.front().phase=writer->phase.load(std::memory_order_relaxed);
     writer->worker.join();
     const auto end=observations.empty() ? Clock::time_point{} : Clock::now();
     const auto p=group.archive_progress();
     if (!observations.empty()) {
+      observations.front().io=writer->timing.io;
+      observations.front().longest_write_ns=writer->timing.longest_write_ns;
+      observations.front().longest_sync_ns=writer->timing.longest_sync_ns;
       observations.front().join_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
     }
     // A successful early readback is not proof that the same file still
