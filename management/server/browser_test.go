@@ -30,6 +30,7 @@ func runBrowser(t *testing.T) {
 		fixtureFlag = "1"
 	}
 	db := testDB(t)
+	setupTestMFA(t)
 	t.Setenv("MANAGER_OBSERVATION_RUN", "")
 	t.Setenv("MANAGER_OBSERVATION_DIR", "")
 	if dir := os.Getenv("MANAGER_TEST_OBSERVATIONS"); dir != "" && os.Getenv("MANAGER_INSPECT_BINARY") != "" {

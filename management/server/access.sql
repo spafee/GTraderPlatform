@@ -54,3 +54,14 @@ CREATE TABLE IF NOT EXISTS manager_sessions(
 );
 CREATE INDEX IF NOT EXISTS manager_sessions_expiry ON manager_sessions(expires_at);
 CREATE INDEX IF NOT EXISTS manager_sessions_actor ON manager_sessions(username);
+
+-- Authentication material is never part of the business archive.
+CREATE TABLE IF NOT EXISTS manager_mfa (
+ username text PRIMARY KEY REFERENCES manager_users(username),
+ sealed bytea NOT NULL,
+ last_step bigint NOT NULL CHECK(last_step>=0)
+);
+CREATE TABLE IF NOT EXISTS manager_mfa_key (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+ fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32)
+);

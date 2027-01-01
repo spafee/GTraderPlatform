@@ -6,11 +6,14 @@ require (
 	github.com/coder/websocket v1.8.17
 	github.com/gin-gonic/gin v1.12.0
 	github.com/jackc/pgx/v5 v5.14.0
+	github.com/pquerna/otp v1.5.0
 	github.com/xuri/excelize/v2 v2.11.1
 	golang.org/x/crypto v0.62.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
+
+require github.com/boombuler/barcode v1.0.1-0.20190219062509-6c824513bacc // indirect
 
 require (
 	github.com/bytedance/gopkg v0.1.3 // indirect

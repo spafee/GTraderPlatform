@@ -99,6 +99,8 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 		prefix = "修改"
 	}
 	switch c.FullPath() {
+	case "/api/mfa":
+		return "动态口令设置", "管理端"
 	case "/api/login":
 		return "登录", "管理端"
 	case "/api/logout":

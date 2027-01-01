@@ -49,7 +49,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 28
+const schemaVersion = 29
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -196,6 +196,8 @@ func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDe
 	secured.GET("/uat/orders", requireAdmin, auth.uatOrders)
 	secured.GET("/me", func(c *gin.Context) { c.JSON(200, actor(c)) })
 	secured.POST("/logout", auth.logout)
+	secured.GET("/mfa", auth.factorStatus)
+	secured.POST("/mfa", auth.changeFactor)
 	registerAccess(secured, auth)
 	a := accounts{db}
 	observations := secured.Group("", func(c *gin.Context) {
