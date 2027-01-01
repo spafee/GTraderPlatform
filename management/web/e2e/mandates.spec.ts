@@ -21,6 +21,30 @@ test('权限模板申请、独立复核、按日试算和手机端受限提示',
   const dialog = page.getByRole('dialog')
   const btn = (name: string) => dialog.getByRole('button', { name, exact: true })
   await expect(page.getByText('当日无有效授权', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: '模拟资金核对' }).click()
+  await expect(dialog.getByText('当前实例暂无该账户的模拟账簿')).toBeVisible()
+  await page.route('**/api/mandates/trading-book?*', (route) =>
+    route.fulfill({
+      json: {
+        rows: [
+          {
+            currency: 'USD',
+            master: '8001000',
+            at: '2026-12-25T10:00:00Z',
+            basis: '主子资金或成员已变化，待核对',
+            held: '12345.6789',
+            pending: 1,
+          },
+        ],
+      },
+    }),
+  )
+  await btn('刷新快照').click()
+  await expect(dialog.getByText('12,345.6789')).toBeVisible()
+  await expect(dialog.getByText(/撤单待确认/)).toBeVisible()
+  await expect(dialog.getByText(/主子资金或成员已变化/)).toBeVisible()
+  await btn('关闭').click()
+  await expect(dialog).toBeHidden()
   await page.getByRole('button', { name: '权限模板', exact: true }).click()
   const manual = dialog.getByRole('checkbox', { name: '手工交易', exact: true })
   await expect(manual).not.toBeChecked()

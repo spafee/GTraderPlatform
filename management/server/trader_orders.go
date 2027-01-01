@@ -119,6 +119,7 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 			break
 		}
 		if q.Action != "query" {
+			defer d.publishFunds()
 			replay, err = o.cancel(q.Action, filled)
 			var conflict bookConflict
 			if errors.As(err, &conflict) {

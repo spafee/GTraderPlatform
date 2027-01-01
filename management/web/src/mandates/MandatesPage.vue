@@ -8,6 +8,7 @@ import { useRead } from '../useRead'
 import { useSession } from '../session'
 import AccountPicker from '../shared/AccountPicker.vue'
 import Proposal from './Proposal.vue'
+import TradingBook from './TradingBook.vue'
 import TraderDevices from './TraderDevices.vue'
 import FamilyAdmission from './FamilyAdmission.vue'
 import Trial from './Trial.vue'
@@ -29,10 +30,11 @@ watch(
   },
   { immediate: true },
 )
-const day = ref(session.user?.businessDay ?? '2026-12-25')
+const activeDay = computed(() => session.user?.businessDay ?? '2026-12-25')
+const day = ref(activeDay.value)
 const state = ref('')
 const page = ref(1)
-const dialog = ref<'template' | 'proposal' | 'trial' | 'family' | 'devices'>()
+const dialog = ref<'template' | 'proposal' | 'trial' | 'family' | 'devices' | 'book'>()
 const selected = shallowRef<Entry>()
 watch([account, day, state, focus], () => (page.value = 1), { flush: 'sync' })
 watch(focus, () => close(false))
@@ -148,6 +150,18 @@ async function revoke() {
           :disabled="!account || !data"
           @click="dialog = 'family'"
           >核心联验</el-button
+        >
+        <el-button
+          v-if="
+            session.admin &&
+            session.user?.allAccounts &&
+            session.can('rates.read') &&
+            session.can('funds.read') &&
+            session.can('trades.read')
+          "
+          :disabled="!account || !data || day !== activeDay"
+          @click="dialog = 'book'"
+          >模拟资金核对</el-button
         >
         <el-button
           v-if="session.user?.allAccounts && (session.admin || session.can('review'))"
@@ -286,6 +300,7 @@ async function revoke() {
       :source="data?.current || null"
       @close="close"
     />
+    <TradingBook v-if="dialog === 'book'" :account="account" :day="day" @close="close(false)" />
     <TraderDevices v-if="dialog === 'devices'" :account="account" @close="close(false)" />
     <FamilyAdmission
       v-if="dialog === 'family'"
