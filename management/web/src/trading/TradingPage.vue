@@ -106,7 +106,9 @@ function select(next: Kind) {
   const filters = { ...view.value.filters, status: '' }
   if (run.value) {
     filters.side = ''
+    if (!['fills', 'changes'].includes(next)) filters.correction = ''
     if (next === 'positions') {
+      filters.session = ''
       filters.order = ''
       filters.fill = ''
     }
@@ -237,7 +239,7 @@ function back() {
       ><template v-if="kind === 'reconciliation'"
         >核对原始成交和观测记录，未接入外部柜台对账单。</template
       ><template v-if="kind === 'events'">按核账记录顺序展示，来源序号仅在各自来源内有效。</template
-      ><template v-if="kind === 'changes'">仅展示成交的最终修订。</template>
+      ><template v-if="kind === 'changes'">列表显示最终修订，详情可查原始成交与各次更正。</template>
     </p>
     <p v-else class="muted foot">{{ hints[kind] }} 仅离线模拟，不能作为完整持仓或正式结算依据。</p>
   </section>

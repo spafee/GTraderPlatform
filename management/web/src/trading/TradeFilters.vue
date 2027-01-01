@@ -20,8 +20,13 @@ const advanced = computed(() =>
   run.value
     ? {
         market: '市场',
+        generation: '交易代',
+        cutoff: '截止序号',
+        ...(['changes', 'fills'].includes(props.view.kind) ? { correction: '更正编号' } : {}),
         contract: '合约',
-        ...(props.view.kind === 'positions' ? {} : { order: '委托编号', fill: '成交编号' }),
+        ...(props.view.kind === 'positions'
+          ? {}
+          : { order: '委托编号', fill: '成交编号', session: '柜台会话' }),
       }
     : exactFilters,
 )
@@ -29,9 +34,16 @@ const expanded = shallowRef(false)
 const warning = shallowRef('')
 const groups = useRead<Directory>(computed(() => (run.value ? '' : '/api/account-directory')))
 const more = computed(() =>
-  Object.entries({ ...exactFilters, from: '起始时间', to: '结束时间', side: '方向' }).filter(
-    ([id]) => !!props.view.filters[id as keyof typeof draft.value],
-  ),
+  Object.entries({
+    ...exactFilters,
+    session: '柜台会话',
+    generation: '交易代',
+    cutoff: '截止序号',
+    correction: '更正编号',
+    from: '起始时间',
+    to: '结束时间',
+    side: '方向',
+  }).filter(([id]) => !!props.view.filters[id as keyof typeof draft.value]),
 )
 const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(props.view.filters))
 const venueOptions = computed(() =>
@@ -117,7 +129,7 @@ function remove(id: string) {
         :prefix-icon="Search"
         clearable
         aria-label="交易关键词"
-        :placeholder="run ? '账户、委托、成交或合约编号' : '编号、策略、合约或原因'"
+        :placeholder="run ? '账户、委托、成交、更正或合约编号' : '编号、策略、合约或原因'"
         maxlength="80"
       />
       <select v-if="!run" v-model="draft.venue" aria-label="交易渠道" @change="apply">

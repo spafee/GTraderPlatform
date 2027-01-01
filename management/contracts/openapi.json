@@ -3639,8 +3639,14 @@
         "tags": [
           "交易查询"
         ],
-        "summary": "查询交易查询",
+        "summary": "查询委托、成交、持仓及更正",
+        "description": "source=run 的 fills 和 changes 返回已核账结果，session 为柜台会话，correction、prior、revision 表示末次更正编号、前序版本、修订版本。trail 按观测序号列出原始成交及各次修订，冲销无有效价格。trailGap=true 表示记录不完整，不返回部分历史。",
         "parameters": [
+          {"name":"term","description":"仅 source=run，交易段","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"generation","description":"仅 source=run，交易代","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"cutoff","description":"仅 source=run，截止序号","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"session","description":"仅 source=run，柜台会话，持仓汇总除外","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"correction","description":"仅 source=run，更正编号，仅成交和更正分类","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
           {
             "name": "kind",
             "in": "path",
