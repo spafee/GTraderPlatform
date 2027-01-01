@@ -134,6 +134,47 @@ inline bool cancel_working(std::vector<WorkingOrder>& working, U sequence,
   return true;
 }
 
+// Reconcile a balanced allocation before allowing the next command.
+// The stream contains only the member accounts whose base versions moved.
+inline bool allocate(std::map<U,I>& cash,std::map<U,std::pair<I,U>>& opening,I family) {
+  struct Update { U account,version; I base,remaining; };
+  U count{},before_sum{},after_sum{},last{};
+  if (!(std::cin>>count) || !count || count>256) return false;
+  std::vector<Update> updates(count);
+  for (auto& u:updates) {
+    U prior{};
+    I before{};
+    if (!(std::cin>>u.account>>prior>>before>>u.version>>u.base) ||
+        u.account<=last || !prior || u.version<=prior || before<0 || u.base<0 ||
+        static_cast<U>(before)>UINT64_MAX-before_sum ||
+        static_cast<U>(u.base)>UINT64_MAX-after_sum) return false;
+    last=u.account;
+    before_sum+=before;
+    after_sum+=u.base;
+    const auto old=opening.find(u.account);
+    if (old!=opening.end() && old->second!=std::pair{before,prior}) return false;
+    const auto spent=old==opening.end() ? 0 : before-cash.at(u.account);
+    if (spent<0 || u.base<spent) return false;
+    u.remaining=u.base-spent;
+  }
+  if (before_sum!=after_sum) return false;
+  for (const auto& u:updates) {
+    if (opening.size()>=512 && !opening.count(u.account)) return false;
+    opening.try_emplace(u.account);
+    cash.try_emplace(u.account);
+  }
+  {
+    gtrader::runtime::HotPathIoScopeV1 guard;
+    for (const auto& u:updates) {
+      opening.at(u.account)={u.base,u.version};
+      cash.at(u.account)=u.remaining;
+    }
+  }
+  for (const auto& u:updates)
+    std::cout<<"fund "<<u.account<<' '<<u.version<<' '<<u.base<<' '<<u.remaining<<' '<<family<<'\n';
+  return true;
+}
+
 // Only the numeric stream entry point is public. No caller can pass an
 // existing OMS to this owner or obtain its protected state.
 class OfflineSeries final {
@@ -186,8 +227,10 @@ inline int OfflineSeries::run(bool series, bool stream) {
     U key{},count{};
     I total{};
     if (!(std::cin>>key>>total) || !key) return 2;
-    if (stream && total==-1) {
-      if (!seen || key!=master || !cancel_working(working,sequence,cash,family)) return 3;
+    if (stream && (total==-1 || total==-2)) {
+      if (!seen || key!=master) return 3;
+      if (total==-1 ? !cancel_working(working,sequence,cash,family) :
+                       !allocate(cash,opening,family)) return 3;
       std::cout<<"end "<<master<<' '<<seen<<'\n';
       if (!std::cout.flush()) return 3;
       continue;

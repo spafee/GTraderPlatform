@@ -37,15 +37,16 @@ type bookReceipt struct {
 	body   []byte
 }
 type bookTicket struct {
-	key    [2]string
-	digest [32]byte
-	prior  *bookReceipt
-	book   *traderBook
-	bind   func()
+	key     [2]string
+	digest  [32]byte
+	prior   *bookReceipt
+	book    *traderBook
+	updates []allocationChange
+	bind    func()
 }
 
 type traderBook struct {
-	opening [32]byte
+	opening bookBases
 	digits  int
 	scopes  map[[2]string]bool
 	master  string
@@ -77,43 +78,46 @@ func (d *traderDesk) ticket(orders []familyOrder, id string) bookTicket {
 // Pin the complete family, including silent siblings. Equal aggregate cash
 // after a transfer does not imply an unchanged distribution of available funds.
 func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, master, currency string, orders []familyOrder, rows []familyDecision) error {
-	var snapshot []byte
-	var members []string
-	err := tx.QueryRow(ctx, `SELECT jsonb_agg(jsonb_build_array(a.id,b.day,b.version,b.available,b.allocated) ORDER BY a.id),array_agg(a.id)
- FROM manager_accounts a JOIN manager_fund_balances b ON b.account_id=a.id AND b.currency=$2
- WHERE (a.id=$1 OR a.parent_id=$1) AND a.purpose='交易账户' AND a.status<>'已销户'`, master, currency).Scan(&snapshot, &members)
+	digits := -1
+	for _, r := range rows {
+		if r.Reason == "" {
+			digits = r.Quote.Digits
+			break
+		}
+	}
+	members, err := readBookBases(ctx, tx, master, currency, digits)
 	if err != nil {
 		return err
 	}
-	for _, id := range members {
+	for id := range members {
 		if prior := d.assigned[[2]string{id, currency}]; prior != "" && prior != master {
 			return bookConflict("交易账户归属已变化，须核对原账簿")
 		}
 	}
 	key := [2]string{master, currency}
 	b := d.books[key]
-	digest := sha256.Sum256(snapshot)
 	if b == nil {
 		if len(d.books) >= 8 {
 			return bookConflict("模拟账簿数量已达上限")
 		}
-		b = &traderBook{master: master, opening: digest, digits: -1, ids: make(map[string]int), scopes: make(map[[2]string]bool), check: newFamilyCheck()}
+		b = &traderBook{master: master, opening: members, digits: digits, ids: make(map[string]int), scopes: make(map[[2]string]bool), check: newFamilyCheck()}
 	}
 	at, _ := time.Parse(time.RFC3339, orders[0].At)
 	if at.Before(b.latest) {
 		return bookConflict("模拟时刻不可早于上次准入")
 	}
-	if digest != b.opening {
-		return bookConflict("主子资金基准已变化，请核对原账簿")
+	if digits != b.digits {
+		return bookConflict("币种精度变化")
+	}
+	t.updates, err = b.allocations(ctx, tx, currency, members)
+	if err != nil {
+		return err
 	}
 	scopes := map[[2]string]bool{}
 	n := 0
 	for i, r := range rows {
 		if r.Reason != "" {
 			continue
-		}
-		if b.digits < 0 {
-			b.digits = r.Quote.Digits
 		}
 		if r.Quote.Digits != b.digits {
 			return bookConflict("币种精度变化")
@@ -131,7 +135,7 @@ func (d *traderDesk) prepare(ctx context.Context, tx pgx.Tx, t *bookTicket, mast
 	// Publish the prepared bindings only after the read-only transaction ends.
 	t.bind = func() {
 		d.books[key] = b
-		for _, id := range members {
+		for id := range members {
 			d.assigned[[2]string{id, currency}] = master
 		}
 		for k := range scopes {
@@ -242,6 +246,11 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 	d.receipts[t.key] = record
 	d.recorded += len(rows)
 	if t.book != nil {
+		if err := t.book.reallocate(t.updates); err != nil {
+			t.book.freeze()
+			fail(c, 503, "划拨回执未决，账簿已冻结，禁止重发")
+			return
+		}
 		t.bind()
 		if err := t.book.apply(orders, rows); err != nil {
 			t.book.freeze()

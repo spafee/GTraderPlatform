@@ -493,6 +493,18 @@ def family(binary):
         failure = book(working + invalid)
         assert failure.returncode != 0, failure
         assert failure.stdout.count("cancel 1 2") == int(invalid == pending+report+report)
+    allocation = "1 -2 2\n1 1 500 3 100\n2 3 1000 4 1400\n"
+    funded = working.replace("7 2 3 1", "7 2 4 1").replace("1000", "1400")
+    moved = book(working + allocation + funded)
+    assert moved.returncode == 0 and moved.stdout.splitlines()[2:] == [
+        "fund 1 3 100 100 990", "fund 2 4 1400 890 990", "end 1 1",
+        "1 2 7 2 1 4 0 2 380 480 0 0 5 0", "end 1 2",
+    ], moved
+    for invalid in [allocation.replace("1400", "1401"), allocation.replace("2 3", "2 1"),
+                    allocation.replace("2 3", "1 3"), allocation.replace("4 1400", "3 1400"),
+                    "1 -2 2\n1 1 500 2 1100\n2 3 1000 5 400\n"]:
+        failed = book(working + invalid)
+        assert failed.returncode != 0 and "fund " not in failed.stdout, failed
     for bad in [two.replace("1500", "2000"), two.replace("1000", "999"),
                 "2" + two[1:], two[:-10], "1 1500 0\n"]:
         failed = book(one + bad)

@@ -247,6 +247,53 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	lookup(token, "third", "confirm", 0, 200, `"remaining":"398560.00"`, `"position":5`)
 	fee.Version, fee.Percent = 1, "0.01"
 	updateFee()
+	// The other child starts with no cash. A reviewed allocation is a
+	// redistribution of the same family balance, never a second credit.
+	child := order
+	child.Account, child.Lots = "931003", 3
+	request = "child-zero"
+	if got := trade(token, child, 200); !strings.Contains(got, "本户可用额度不足") {
+		t.Fatal(got)
+	}
+	allocate := func(source, target, clientID string) {
+		in := fundInput{ClientID: clientID, Kind: "allocation", Account: source, Peer: target, Currency: "CNY", Amount: "500000", Reason: "主子动态额度"}
+		item := fundSend(a, fundPreview(a, in, "500000.00"))
+		request = clientID + "-pending"
+		trade(token, different, 409)
+		fundReview(b, item.ID, "approve", 200)
+		for _, id := range submitMandates(t, *a, `["931003"]`, tradeDay, "", `"policy":`+mandateFixturePolicy, 200) {
+			b.call("POST", "mandates/"+id+"/review", mandateApprove, 200)
+		}
+		if err := receivePermissions(t.Context(), f.db); err != nil {
+			t.Fatal(err)
+		}
+		token = login(traderlogin.Sign("T01", allowed, key), 200)
+	}
+	declined := fundInput{ClientID: "declined-grant", Kind: "allocation", Account: "931001", Peer: "931003", Currency: "CNY", Amount: "500000", Reason: "拒绝划拨"}
+	held := fundSend(a, fundPreview(a, declined, "500000.00"))
+	request = "held"
+	trade(token, child, 409)
+	fundReview(b, held.ID, "reject", 200)
+	request = "declined"
+	if got := trade(token, child, 200); !strings.Contains(got, "本户可用额度不足") {
+		t.Fatal("rejected credit", got)
+	}
+	allocate("931001", "931003", "grant-to-b")
+	request = "child-funded"
+	if got := trade(token, child, 200); !strings.Contains(got, `"remaining":"139280.00"`) || !strings.Contains(got, `"familyRemaining":"537840.00"`) {
+		t.Fatal(got)
+	}
+	lookup(token, "first", "query", 0, 200, `"remaining":"398560.00"`, `"position":5`)
+	allocate("931003", "931001", "return-to-master")
+	request = "blocked-while-held"
+	trade(token, different, 409)
+	lookup(token, "child-funded", "query", 0, 200, `"working":3`, `"remaining":"139280.00"`)
+	lookup(token, "child-funded", "cancel", 0, 200, `"state":"pending"`)
+	lookup(token, "child-funded", "confirm", 0, 200, `"remaining":"500000.00"`)
+	request = "child-returned"
+	if got := trade(token, child, 200); !strings.Contains(got, "本户可用额度不足") {
+		t.Fatal(got)
+	}
 	// A version change on an idle sibling matters even with unchanged totals.
 	if _, err := f.db.Exec(t.Context(), "UPDATE manager_fund_balances SET version=version+1 WHERE account_id='931003'"); err != nil {
 		t.Fatal(err)
