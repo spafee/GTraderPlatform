@@ -233,6 +233,7 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 // Capture only the selected versions from the original accepted instruction.
 // Report processing and planned replay must never look up today's policies.
 type admissionEvidence struct {
+	LotPolicy      *marketLotReceipt   `json:"lotPolicy,omitempty"`
 	MasterScope    *masterScopeReceipt `json:"masterScope,omitempty"`
 	At             string              `json:"at"`
 	Master         string              `json:"master"`
@@ -256,7 +257,7 @@ type admissionSource struct {
 }
 
 func originalEvidence(q familyOrder, r familyDecision) *admissionEvidence {
-	e := &admissionEvidence{At: q.At, Master: r.Master, Vendor: r.Vendor, CounterVersion: strconv.FormatInt(r.CounterVersion, 10),
+	e := &admissionEvidence{LotPolicy: r.LotPolicy, At: q.At, Master: r.Master, Vendor: r.Vendor, CounterVersion: strconv.FormatInt(r.CounterVersion, 10),
 		Revision: strconv.FormatInt(r.Revision, 10), FundVersion: strconv.FormatInt(r.FundVersion, 10), Grant: r.Grant, Receipt: r.Receipt, MasterScope: r.MasterScope,
 		Margin: r.Quote.Margin.Amount, Fee: r.Quote.Fee.Amount, Sources: make([]admissionSource, 0, 4)}
 	for _, src := range []*rateSource{r.Quote.Margin.Floor, r.Quote.Margin.Company, r.Quote.Fee.Floor, r.Quote.Fee.Company} {

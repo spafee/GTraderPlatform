@@ -41,3 +41,20 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER manager_policy_guards BEFORE UPDATE OR DELETE ON manager_policy_versions
 FOR EACH ROW EXECUTE FUNCTION manager_preserve_policy();
+
+-- A decision is scoped to one market and effective trading day. Retain the
+-- actual prior cap for reviewed rollback even after its draft is edited.
+CREATE TABLE IF NOT EXISTS manager_market_lot_policy(
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ market text NOT NULL REFERENCES manager_ops_exchange(code),
+ day date NOT NULL, draft integer NOT NULL CHECK(draft>=0),
+ base bigint NOT NULL CHECK(base>=0),
+ prior integer NOT NULL CHECK(prior BETWEEN 0 AND 999999999),
+ lots integer NOT NULL CHECK(lots BETWEEN 0 AND 999999999),
+ applicant text NOT NULL, reason text NOT NULL, submitted_at timestamptz NOT NULL DEFAULT now(),
+ state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','rejected')),
+ reviewer text NOT NULL DEFAULT '', note text NOT NULL DEFAULT '', reviewed_at timestamptz,
+ CHECK(applicant<>reviewer),CHECK(lots<>prior),CHECK(draft=0 OR lots>0)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS manager_market_lot_pending ON manager_market_lot_policy(market) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS manager_market_lot_active ON manager_market_lot_policy(market,day DESC,id DESC) WHERE state='approved';
