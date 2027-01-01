@@ -56,6 +56,7 @@ func (t opsTable) projection() string {
 
 func registerOps(r *gin.RouterGroup, db *pgxpool.Pool) {
 	r.GET("/price-reviews", require("reference.read"), func(c *gin.Context) { listPriceReviews(c, db) })
+	r.POST("/price-reviews/batch", require("reference.read"), require("review"), func(c *gin.Context) { reviewPriceBatch(c, db) })
 	r.POST("/price-reviews/:id/review", require("reference.read"), require("review"), func(c *gin.Context) { reviewPrice(c, db) })
 	r.GET("/ops/settlement", require("settlement.read"), func(c *gin.Context) { settlementReadiness(c, db) })
 	r.GET("/ops/:kind", require("reference.read"), func(c *gin.Context) { listOps(c, db) })

@@ -180,3 +180,52 @@ func TestPriceAuditBatch(t *testing.T) {
 		t.Fatal(w.Body)
 	}
 }
+
+func TestPriceReviewBatchAtomic(t *testing.T) {
+	db := testDB(t)
+	c := clientFixture{t: t, r: testRouter(t, db)}
+	c.signIn("admin")
+	c.call("POST", "access/roles", `{"name":"批量复核岗","permissions":["accounts.read","reference.read","review"],"reason":"验证"}`, 200)
+	c.call("POST", "access/groups", `{"name":"批量复核组","role":"批量复核岗","allAccounts":true,"reason":"验证"}`, 200)
+	c.call("POST", "access/users", `{"username":"batchprice","enabled":true,"password":"Price-Test123","group":"批量复核组","reason":"验证"}`, 200)
+	other := clientFixture{t: t, r: c.r}
+	other.firstLogin("batchprice", "Price-Test123")
+	const path = "price-reviews/batch"
+	const first = `{"contract":"IF2701","day":"2026-12-25","prevclose":"3999.8","prevsettle":"4000.0","settlement":"4004.2"}`
+	const second = `{"contract":"AG2703","day":"2026-12-24","prevclose":"98","prevsettle":"99","settlement":"100"}`
+	refSave(&c, "price", 1, first, 200)
+	refSave(&c, "price", 0, second, 200)
+	body := func() string {
+		var list struct{ Items []struct{ ID string } }
+		w := other.call("GET", "price-reviews", "", 200)
+		if json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Items) != 2 {
+			t.Fatal(w.Body)
+		}
+		return `{"ids":["` + list.Items[0].ID + `","` + list.Items[1].ID + `"],"decision":"approved","reason":"逐项核对"}`
+	}
+	b := body()
+	other.call("POST", path, `{"ids":["1","1"],"decision":"approved","reason":"重复"}`, 400)
+	c.call("POST", path, b, 403)
+	other.call("POST", path, b, 409)
+	if body() != b {
+		t.Fatal("partial decision")
+	}
+	refSave(&c, "rule", 0, `{"contract":"AG2703","day":"2026-12-24","minlots":"1","maxlots":"20","lowerlimit":"95","upperlimit":"105"}`, 200)
+	refSave(&c, "price", 1, second, 200)
+	other.call("POST", path, b, 409)
+	b = body()
+	id := other.call("POST", path, b, 200).Header().Get("X-Request-ID")
+	other.call("POST", path, b, 409)
+	var count int
+	if err := db.QueryRow(t.Context(), `SELECT count(*) FROM manager_price_reviews r JOIN manager_ops_price p USING(contract,day)
+ JOIN manager_audit a ON a.request_id=r.review_request AND a.target=r.contract||' / '||to_char(r.day,'YYYY-MM-DD')
+ WHERE r.review_request=$1 AND r.state='approved' AND r.published_version=p.version AND p.settlement=r.settlement`, id).Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+	refSave(&c, "price", 2, first, 200)
+	refSave(&c, "price", 2, second, 200)
+	other.call("POST", path, strings.Replace(body(), "approved", "rejected", 1), 200)
+	if err := db.QueryRow(t.Context(), `SELECT count(*) FROM manager_price_reviews WHERE state='rejected' AND published_version IS NULL`).Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+}

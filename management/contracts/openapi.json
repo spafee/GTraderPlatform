@@ -2100,6 +2100,15 @@
         "responses": {"200":{"description":"返回 items 和 total，价格和编号使用字符串。"}}
       }
     },
+    "/price-reviews/batch": {
+      "post": {
+        "operationId": "reviewSettlementPriceBatch",
+        "summary": "逐条校验并在同一事务中批量发布或驳回结算价",
+        "tags": ["结算价复核"],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["ids","decision","reason"],"properties":{"ids":{"type":"array","items":{"type":"string","pattern":"^[1-9][0-9]*$"},"uniqueItems":true,"minItems":2,"maxItems":100},"decision":{"type":"string","enum":["approved","rejected"]},"reason":{"type":"string","maxLength":200}}}}}},
+        "responses": {"200":{"description":"整批已处理"},"400":{"description":"复核参数无效"},"404":{"description":"申请不存在"},"403":{"description":"提交人或权限不足"},"409":{"description":"已处理、版本冲突或交易规则不匹配"}}
+      }
+    },
     "/price-reviews/{id}/review": {
       "post": {
         "operationId": "reviewSettlementPrice",
