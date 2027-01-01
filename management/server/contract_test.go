@@ -33,6 +33,7 @@ func TestHTTPContract(t *testing.T) {
 		Servers []struct{ URL string }
 		Paths   map[string]map[string]struct {
 			OperationID string
+			Tags        []string
 			Summary     string
 			Responses   map[string]any
 		}

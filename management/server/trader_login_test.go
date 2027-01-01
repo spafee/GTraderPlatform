@@ -235,6 +235,27 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 		}
 	}
 	checkFunds(order.Account, `"held":"721440.00"`, `"pending":1`, `"margin":"240000.00"`, `"fee":"480.00"`, `"remaining":"38080.00"`)
+	monitor := func(filter string) []orderPicture {
+		t.Helper()
+		got := a.call("GET", viewPath+order.Account+filter, "", 200)
+		var result struct {
+			Orders   []orderPicture
+			Total    int
+			Snapshot string
+		}
+		if json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Total != len(result.Orders) || result.Snapshot == "" {
+			t.Fatal(got.Body.String())
+		}
+		return result.Orders
+	}
+	a.call("GET", viewPath+order.Account+"&page=2&snapshot=old", "", 409)
+	a.call("GET", viewPath+order.Account+"&state=xx", "", 400)
+	if rows := monitor("&filter=first"); len(rows) != 2 || rows[0].State != "pending" || rows[0].Held != "601200.00" || rows[0].Trader != "T01" || rows[1].Trader != "T03" || rows[1].State != "rejected" || rows[1].Held != "" {
+		t.Fatal(rows)
+	}
+	if rows := monitor("&filter=first&state=active"); len(rows) != 1 || rows[0].Working != 5 {
+		t.Fatal(rows)
+	}
 	lookup(token, "first", "cancel", 0, 200, `"replay":true`)
 	lookup(peer, "first", "fill", 1, 404)
 	lookup(token, "first", "fill", 0, 400)
@@ -260,6 +281,12 @@ func exerciseTraderLogin(t *testing.T, f *fundFixture, order familyOrder) {
 	lookup(token, "first", "confirm", 2, 200, `"replay":true`, `"remaining":"398800.00"`)
 	lookup(token, "first", "confirm", 1, 409)
 	lookup(token, "first", "query", 0, 200, `"state":"cancelled"`)
+	if rows := monitor("&filter=first&state=active"); len(rows) != 0 {
+		t.Fatal("old working state resurrected", rows)
+	}
+	if rows := monitor("&filter=first&state=cancelled"); len(rows) != 1 || rows[0].Cancelled != 3 || rows[0].Executed != 2 || rows[0].Fee != "480.00" || rows[0].Held != "0.00" {
+		t.Fatal(rows)
+	}
 	request = "after-release"
 	if got := trade(peer, large, 200); !strings.Contains(got, `"remaining":"278320.00"`) || !strings.Contains(got, `"filledFee":"480.00"`) {
 		t.Fatal("missing released cash", got)

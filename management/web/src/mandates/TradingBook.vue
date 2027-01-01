@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRead } from '../useRead'
 import { when } from './model'
 const props = defineProps<{ account: string; day: string }>()
@@ -21,10 +21,69 @@ type Row = {
   warning?: string
   pending?: number
 } & Partial<Record<keyof typeof fields, string>>
+const states = {
+  working: '挂单',
+  pending: '待撤',
+  filled: '已成交',
+  cancelled: '已撤余',
+  rejected: '已拒绝',
+}
+type Order = {
+  trader: string
+  strategy?: string
+  request: string
+  row: number
+  contract: string
+  counter?: string
+  currency?: string
+  direction: string
+  price: string
+  lots: number
+  executed: number
+  cancelled: number
+  working: number
+  state: keyof typeof states
+  reason?: string
+  margin?: string
+  held?: string
+  fee?: string
+}
+const draft = ref(''),
+  filter = ref(''),
+  state = ref(''),
+  page = ref(1),
+  snapshot = ref('')
+function search() {
+  page.value = 1
+  snapshot.value = ''
+  filter.value = draft.value.trim()
+  refresh()
+}
+function turn(next: number) {
+  if (!data.value) return
+  snapshot.value = next === 1 ? '' : data.value.snapshot
+  page.value = next
+}
 const path = computed(
-  () => '/api/mandates/trading-book?' + new URLSearchParams({ account: props.account, day: props.day }),
+  () =>
+    '/api/mandates/trading-book?' +
+    new URLSearchParams({
+      account: props.account,
+      day: props.day,
+      filter: filter.value,
+      state: state.value,
+      page: String(page.value),
+      snapshot: snapshot.value,
+    }),
 )
-const { data, error, refresh } = useRead<{ rows: Row[] }>(path, false, 10000)
+const { data, error, refresh } = useRead<{
+  rows: Row[]
+  orders: Order[]
+  total: number
+  size: number
+  snapshot: string
+  at?: string
+}>(path, false, 10000)
 function amount(value?: string) {
   if (value == null) return '—'
   const [whole, frac] = value.split('.')
@@ -32,7 +91,7 @@ function amount(value?: string) {
 }
 </script>
 <template>
-  <el-dialog :model-value="true" title="模拟资金核对" width="min(860px,96vw)" @close="$emit('close')">
+  <el-dialog :model-value="true" title="模拟资金核对" width="min(1160px,96vw)" @close="$emit('close')">
     <p>交易账户 {{ account }} · {{ day }} · 仅限当前实例离线模拟</p>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
     <p v-else-if="!data" role="status">读取中…</p>
@@ -50,13 +109,132 @@ function amount(value?: string) {
       </dl>
     </section>
     <p>管理端资金按查询时读取。刷新只查看最近回执，不会同步划拨。缺少核对依据时显示“—”。</p>
+    <section>
+      <form class="filters" @submit.prevent="search">
+        <strong>模拟委托</strong>
+        <select v-model="state" aria-label="委托状态" @change="search">
+          <option value="">全部状态</option>
+          <option value="active">活动委托</option>
+          <option v-for="(label, key) in states" :key="key" :value="key">{{ label }}</option>
+        </select>
+        <input
+          v-model="draft"
+          aria-label="精确查询委托"
+          placeholder="交易员、策略、合约、柜台或请求号"
+          maxlength="32"
+        />
+        <el-button native-type="submit">查询</el-button>
+        <span v-if="data?.orders">{{ data.total }} 笔 · 最新变化在前</span>
+      </form>
+      <template v-if="data?.orders">
+        <p v-if="data.rows.some((r) => r.warning)" class="warn">
+          核心状态待核对，以下仅为最近一次已核验回执。
+        </p>
+        <div v-if="data.orders.length" class="grid-scroll">
+          <table aria-label="模拟委托明细">
+            <thead>
+              <tr>
+                <th>请求号 / 行</th>
+                <th>交易员 / 策略</th>
+                <th>合约 / 柜台</th>
+                <th>方向 / 限价</th>
+                <th>状态</th>
+                <th>委托</th>
+                <th>成交</th>
+                <th>已撤</th>
+                <th>挂单</th>
+                <th>冻结</th>
+                <th>成交保证金</th>
+                <th>手续费</th>
+                <th>币种</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="o in data.orders" :key="o.trader + ':' + o.request + ':' + o.row">
+                <tr>
+                  <td>{{ o.request }} / {{ o.row }}</td>
+                  <td>{{ o.trader }} / {{ o.strategy || '—' }}</td>
+                  <td>{{ o.contract }} / {{ o.counter || '—' }}</td>
+                  <td>{{ o.direction === 'buy' ? '买' : '卖' }} / {{ o.price }}</td>
+                  <td>{{ states[o.state] }}</td>
+                  <td>{{ o.lots }}</td>
+                  <td>{{ o.executed }}</td>
+                  <td>{{ o.cancelled }}</td>
+                  <td>{{ o.working }}</td>
+                  <td>{{ amount(o.held) }}</td>
+                  <td>{{ amount(o.margin) }}</td>
+                  <td>{{ amount(o.fee) }}</td>
+                  <td>{{ o.currency || '—' }}</td>
+                </tr>
+                <tr v-if="o.reason">
+                  <td class="warn" colspan="13">{{ o.reason }}</td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <p v-else>没有符合条件的模拟委托</p>
+        <div v-if="data.total > data.size" class="filters">
+          <el-button :disabled="page === 1" @click="turn(page - 1)">上一页</el-button>
+          <span>{{ page }} / {{ Math.ceil(data.total / data.size) }}</span>
+          <el-button :disabled="page * data.size >= data.total" @click="turn(page + 1)"
+            >下一页</el-button
+          >
+        </div>
+      </template>
+      <p v-else-if="data">委托明细不可用</p>
+    </section>
     <template #footer
       ><el-button @click="$emit('close')">关闭</el-button
-      ><el-button type="primary" @click="refresh">刷新快照</el-button></template
+      ><el-button type="primary" @click="search">刷新快照</el-button></template
     >
   </el-dialog>
 </template>
 <style scoped>
+.filters {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+.filters input {
+  flex: 1;
+  min-width: 0;
+  max-width: 350px;
+  width: 100%;
+  flex-basis: 240px;
+}
+.grid-scroll {
+  max-height: 40vh;
+  overflow: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+td,
+th {
+  padding: 7px 8px;
+  text-align: right;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}
+th {
+  position: sticky;
+  top: 0;
+  background: var(--el-fill-color-light);
+}
+td:nth-child(-n + 5),
+th:nth-child(-n + 5) {
+  text-align: left;
+}
+.warn {
+  color: var(--el-color-warning-dark-2);
+}
+
 section {
   border-top: 1px solid var(--el-border-color);
   padding-top: 12px;

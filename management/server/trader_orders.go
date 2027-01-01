@@ -50,6 +50,13 @@ func (o *bookOrder) view() orderView {
 	r.Position = b.check.positions[[2]string{r.Account, o.order.Contract}]
 	r.Remaining = minorDisplay(b.check.remaining[r.Account], b.digits)
 	r.FamilyRemaining = minorDisplay(b.check.family, b.digits)
+	return orderView{r, o.request, o.row, o.order, o.state(), b.frozen}
+}
+func (o *bookOrder) state() string {
+	r := o.decision
+	if r.Token == "" {
+		return "rejected"
+	}
 	state := "working"
 	switch {
 	case o.pending:
@@ -59,7 +66,7 @@ func (o *bookOrder) view() orderView {
 	case r.Executed == o.order.Lots:
 		state = "filled"
 	}
-	return orderView{r, o.request, o.row, o.order, state, b.frozen}
+	return state
 }
 
 func (d *traderDesk) traderOrders(c *gin.Context) {
@@ -136,6 +143,9 @@ func (d *traderDesk) traderOrders(c *gin.Context) {
 			}
 		}
 		view := o.view()
+		if q.Action != "query" && !replay {
+			d.captureOrder(o)
+		}
 		if d.journal != nil && q.Action != "query" && !replay {
 			body, e := json.Marshal(view)
 			if e != nil {
