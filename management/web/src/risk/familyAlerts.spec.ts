@@ -51,6 +51,28 @@ describe('模拟主子预警', () => {
     expect(rows[0].tags).toEqual(['全部', '风险预警', '待撤', '拒单', '待核对'])
     expect(rows[0].summary).toContain('拒单 4 笔')
   })
+  it('核心冻结后从原委托按账户汇总待撤', () => {
+    const b = {
+      account: 'A',
+      trader: 'T',
+      currency: 'CNY',
+      contract: 'X',
+      orders: 2,
+      working: 2,
+      executed: 0,
+      pending: 1,
+      rejected: 0,
+    }
+    const [row] = classify({
+      ...data,
+      basis: '核心已冻结',
+      members: [{ ...member, pending: undefined }],
+      buckets: [b, { ...b, trader: 'T2' }, { ...b, account: 'B' }],
+    })
+    expect(row.tags).toEqual(['全部', '待撤', '待核对'])
+    expect(row.pending).toBe(2)
+    expect(row.summary).toContain('待撤 2 笔')
+  })
   it('资金基准变化后不将历史触限显示成当前预警', () => {
     expect(
       classify({ ...data, basis: '资金已变化', members: [{ ...member, lossReached: true }] })[0].tags,

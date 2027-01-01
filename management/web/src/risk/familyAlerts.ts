@@ -49,8 +49,10 @@ export type Filter = (typeof filters)[number]
 
 // Use the core's exact comparisons. Display percentages can round up to 100%.
 export function classify(data?: Monitor) {
+  const pendingByAccount = new Map<string, number>()
   const rejects = new Map<string, number>()
   for (const b of data?.buckets ?? []) {
+    pendingByAccount.set(b.account, (pendingByAccount.get(b.account) ?? 0) + b.pending)
     rejects.set(b.account, (rejects.get(b.account) ?? 0) + b.rejected)
   }
   return (data?.members ?? []).map((m) => {
@@ -63,9 +65,10 @@ export function classify(data?: Monitor) {
       if (m.marginReached) notes.push('保证金占比 ≥ 100%')
       if (notes.length) tags.push('风险预警')
     }
-    if (m.pending) {
+    const pending = m.pending ?? pendingByAccount.get(m.account)
+    if (pending) {
       tags.push('待撤')
-      notes.push('待撤 ' + m.pending + ' 笔')
+      notes.push('待撤 ' + pending + ' 笔')
     }
     const rejected = rejects.get(m.account)
     if (rejected) {
@@ -88,6 +91,6 @@ export function classify(data?: Monitor) {
       tags.push('待核对')
       notes.push('待核对')
     }
-    return { ...m, tags, summary: notes.join(' · ') || '无上述预警' }
+    return { ...m, pending, tags, summary: notes.join(' · ') || '无上述预警' }
   })
 }
