@@ -47,7 +47,7 @@ func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
 	_, port, _ := net.SplitHostPort(addr)
 	l.Close()
 	cmd := exec.CommandContext(t.Context(), binary, args...)
-	cmd.Env = []string{"MANAGER_TEST_CHILD=trader-split", "MANAGER_SEPARATE_TRADER=1", "MANAGER_MODE=" + mode, "MANAGER_DATA_PROFILE=demo", "MANAGER_LOCAL_PORT=" + port, "DATABASE_URL=" + dsn, "TZ=UTC"}
+	cmd.Env = fixtureProcessEnv(dsn, "MANAGER_TEST_CHILD=trader-split", "MANAGER_SEPARATE_TRADER=1", "MANAGER_MODE="+mode, "MANAGER_LOCAL_PORT="+port)
 	if mode == "api" {
 		cmd.Env = append(cmd.Env, "MANAGER_ADMIN_PASSWORD="+testPassword("admin"), "MANAGER_VIEWER_PASSWORD="+testPassword("viewer"))
 	} else {
