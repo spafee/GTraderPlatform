@@ -64,7 +64,7 @@ func New(apiPort, traderPort int) (http.Handler, error) {
 			return
 		}
 		switch path {
-		case "/api/trader/login", "/api/trader/simulate", "/api/trader/orders":
+		case "/api/mandates/trading-book/export", "/api/trader/login", "/api/trader/simulate", "/api/trader/orders":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", "POST")
 				w.WriteHeader(http.StatusMethodNotAllowed)

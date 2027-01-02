@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue'
+import PerformanceTable from './PerformanceTable.vue'
+import { computed, shallowRef, watch } from 'vue'
 import { useRead } from '../useRead'
 import { timestamp } from '../format'
 import TradingBook from '../mandates/TradingBook.vue'
@@ -19,7 +20,17 @@ const path = computed(
 const { data, error, refresh } = useRead<Monitor>(path, false, 10000)
 const account = shallowRef(''),
   trader = shallowRef('')
-const detail = shallowRef<Bucket>()
+const detail = shallowRef<
+  Pick<Bucket, 'account' | 'trader' | 'contract' | 'currency'> & {
+    market?: string
+    product?: string
+    counter?: string
+    counterVersion?: string
+  }
+>()
+watch(data, () => {
+  detail.value = undefined
+})
 const valuationAt = computed(() => data.value?.members?.find((m) => m.valuationAt)?.valuationAt)
 const accounts = computed(() => data.value?.buckets.filter((b) => b.account === account.value) ?? [])
 const traders = computed(() => [...new Set(accounts.value.map((b) => b.trader))].sort())
@@ -101,6 +112,16 @@ function reload() {
           </p>
         </div>
         <p v-else-if="!data.basis" class="footnote">当前快照暂无模拟核心结算回执</p>
+        <PerformanceTable
+          v-if="data.performance"
+          :rows="data.performance"
+          :master="data.master"
+          :pin="data.pin"
+          :day="day"
+          :currency="currency"
+          @inspect="(row) => (detail = { ...row, currency })"
+        />
+        <p v-else class="footnote">当前快照的成交业绩不可用</p>
         <div class="strip" role="group" aria-label="按预警筛选账户">
           <el-button
             v-for="key in filters"
@@ -249,6 +270,14 @@ function reload() {
     :day="day"
     :account="detail.account"
     :drill="{
+      ...(detail.counter && detail.counterVersion
+        ? {
+            market: detail.market ?? '',
+            product: detail.product ?? '',
+            counter: detail.counter,
+            counterVersion: detail.counterVersion,
+          }
+        : {}),
       pin: data.pin,
       trader: detail.trader,
       contract: detail.contract,

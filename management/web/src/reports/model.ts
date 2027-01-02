@@ -1,3 +1,5 @@
+import { by as performanceAxes, type Axis } from '../risk/performance'
+import { actions, sources, scopes } from '../risk/model'
 import { format } from '../ledger/model'
 import { timestamp } from '../format'
 import { groupKinds } from '../accounts/directory'
@@ -54,6 +56,9 @@ export type Job = {
   error: string
 }
 const values: Record<string, Record<string, string>> = {
+  riskAction: actions,
+  riskSource: sources,
+  riskScope: scopes,
   groupType: Object.fromEntries([...groupKinds, '未分类'].map((value) => [value, value])),
   orderStatus: { filled: '全成', rejected: '废单', abnormal: '异常', canceled: '已撤', pending: '未决' },
   fillStatus: { effective: '原样有效', reversed: '已冲销', corrected: '已更正' },
@@ -75,7 +80,7 @@ const values: Record<string, Record<string, string>> = {
 export function options(kind: string, key: string): Record<string, string> | undefined {
   if (key === 'state') {
     const keys =
-      kind === 'settlement'
+      kind === 'settlement' || kind === 'riskEvents'
         ? ['approved', 'pending', 'rejected']
         : ['matched', 'extra', 'missing', 'difference']
     return Object.fromEntries(keys.map((k) => [k, values.state[k]]))
@@ -190,7 +195,28 @@ export function drill(q: Query, row: Row) {
 export function groupLabel(kind: Kind, key: string) {
   return kind.dimensions.find((item) => item.key === key)?.label ?? key
 }
+export const periodAxes = {
+  master: '主账户',
+  account: '交易账户',
+  market: '交易所',
+  contract: '合约',
+  counter: '柜台账户',
+}
 export function summary(q: Query, kinds: Kind[]) {
+  if (q.kind === 'deskPerformance')
+    return [
+      '成交业绩',
+      q.from,
+      '主账户 ' + q.filters.master,
+      q.filters.currency,
+      '按' + performanceAxes[q.groups[0] as Axis],
+    ].join('　')
+  if (q.kind === 'familyPeriod')
+    return [
+      '跨日结算分析',
+      q.from + ' 至 ' + q.to,
+      '按' + periodAxes[q.groups[0] as keyof typeof periodAxes] + '及币种',
+    ].join('　')
   const kind = kinds.find((entry) => entry.key === q.kind)
   if (!kind) return '报表不可用'
   const groups = q.groups.map((key) => groupLabel(kind, key)).join(' / ')

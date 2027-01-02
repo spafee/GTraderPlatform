@@ -49,7 +49,7 @@ func profile() (string, error) {
 	}
 }
 
-const schemaVersion = 31
+const schemaVersion = 33
 
 func verifyProfile(ctx context.Context, db *pgxpool.Pool, expected string) error {
 	var name string
@@ -178,11 +178,13 @@ func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDe
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
 	})
-	// The separate service never registers operator mutations or user login.
+	// The separate service has no account mutations or operator login.
+	// An export can only enqueue facts from the published picture.
 	if os.Getenv("MANAGER_MODE") == "trader" || os.Getenv("MANAGER_SEPARATE_TRADER") != "1" {
 		api.POST("/trader/login", traderBusinessDay, desk.traderLogin)
 		api.POST("/trader/simulate", traderBusinessDay, desk.traderAdmission)
 		api.POST("/trader/orders", traderBusinessDay, desk.traderOrders)
+		api.POST("/mandates/trading-book/export", auth.authenticate, requireAdmin, traderBusinessDay, entireScope, require("accounts.read"), require("mandates.read"), require("funds.read"), require("rates.read"), require("trades.read"), require("risk.read"), require("report.read"), require("report.export"), desk.exportPerformance)
 		api.GET("/mandates/trading-book", auth.authenticate, requireAdmin, traderBusinessDay, entireScope, require("accounts.read"), require("mandates.read"), require("funds.read"), require("rates.read"), require("trades.read"), desk.tradingBook)
 	}
 	if os.Getenv("MANAGER_MODE") == "trader" {
@@ -253,6 +255,9 @@ func routerWithDesk(db *pgxpool.Pool, auth *sessions, web string, desk *traderDe
 	registerMonitor(secured, db)
 	registerReports(secured, db)
 	secured.GET("/approvals", a.approvals)
+	secured.GET("/account-tree", require("accounts.read"), a.accountTree)
+	secured.GET("/account-view", require("accounts.read"), a.viewSettings)
+	secured.PUT("/account-view", require("accounts.read"), a.viewSettings)
 	secured.GET("/accounts", require("accounts.read"), a.list)
 	if mode, _ := profile(); mode != "runtime" {
 		secured.GET("/trades", require("accounts.read"), require("trades.read"), a.trades)
