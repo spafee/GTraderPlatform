@@ -13,6 +13,7 @@ import (
 )
 
 type closingBook struct {
+	first          *dailyStatement // Internal only. Preserve the archived counter snapshot format.
 	ExchangeMargin string          `json:"exchangeMargin"`
 	Stream         string          `json:"stream"`
 	Master         string          `json:"master"`
@@ -113,13 +114,13 @@ func (r *familyReport) group() error {
 
 // One read snapshot across every account, currency and correction. No
 // market lock, settlement queue or owner RPC is needed for this report.
-func (r *familyReport) load(ctx context.Context, tx pgx.Tx) error {
+func (r *familyReport) load(ctx context.Context, tx pgx.Tx, remaining int) error {
 	rows, err := tx.Query(ctx, `SELECT p.stream,coalesce(o.master,''),p.account_id,p.market,p.contract,p.currency,
  coalesce(o.counter,''),coalesce(o.vendor,''),coalesce(o.broker,''),coalesce(o.external,'')
  FROM manager_portfolio p LEFT JOIN manager_close_routes o USING(stream)
  WHERE NOT EXISTS(SELECT FROM manager_daily_terms t WHERE t.market=p.stream)
  OR EXISTS(SELECT FROM manager_daily_terms t WHERE t.market=p.stream AND t.day<=$1::date)
- ORDER BY o.master,p.account_id,p.currency,p.market,p.contract LIMIT 1001`, r.Day)
+ ORDER BY o.master,p.account_id,p.currency,p.market,p.contract LIMIT $2`, r.Day, remaining+1)
 	if err != nil {
 		return err
 	}
@@ -134,8 +135,8 @@ func (r *familyReport) load(ctx context.Context, tx pgx.Tx) error {
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	if len(r.Books) > 1000 {
-		return rollIssue{413, "账簿超过单次核验上限 1000，未生成部分汇总"}
+	if len(r.Books) > remaining {
+		return rollIssue{413, "超过单次核验上限 1000 条账簿日，未生成部分汇总"}
 	}
 	for i := range r.Books {
 		b := &r.Books[i]
@@ -153,6 +154,8 @@ func (r *familyReport) load(ctx context.Context, tx pgx.Tx) error {
 			continue
 		}
 		last := h.Items[len(h.Items)-1]
+		first := h.Items[0].Bill
+		b.first = &first
 		b.Source, b.Version, b.Bill = h.Snapshot, last.Version, &last.Bill
 		b.ExchangeMargin, err = clearingMargin(h.verified, last.Bill.ClosingLots)
 		if err != nil {
@@ -215,7 +218,7 @@ func (s scheduleService) familyClose(c *gin.Context) {
 				return e
 			}
 		}
-		if e := r.load(ctx, tx); e != nil {
+		if e := r.load(ctx, tx, 1000); e != nil {
 			return e
 		}
 		if mode == pgx.ReadOnly {

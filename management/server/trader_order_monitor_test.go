@@ -173,3 +173,45 @@ func TestTraderExecutionPage(t *testing.T) {
 	query(page, 409)
 	query("", 409)
 }
+
+func TestTraderPerformance(t *testing.T) {
+	d := newTraderDesk(accounts{})
+	add := func(account, req, version, ccy, fee, pnl string, n int) {
+		d.appendChange(&orderChange{account: account, item: orderPicture{Request: req, Row: 1, Trader: "T", Contract: "X", Currency: ccy, Offset: "closeToday", Counter: "CN01", Evidence: &admissionEvidence{CounterVersion: version, Market: "M", Product: "P"}, Lots: 3, Executed: n, Fee: fee, Realized: pnl, Margin: "0.00"}})
+	}
+	add("A", "first", "1", "CNY", "1.00", "1.00", 1)
+	add("A", "first", "1", "CNY", "2.00", "-1.00", 2)
+	add("A", "second", "1", "CNY", "0.01", "-1.00", 1)
+	add("A", "third", "2", "CNY", "3.00", "4.00", 1)
+	add("A", "other", "1", "USD", "4.00", "99.00", 1)
+	add("B", "first", "1", "CNY", "2.00", "88.00", 1)
+	d.publishFunds()
+	s := d.published.Load()
+	group := bookBases{"A": {}}
+	lines := s.performance(group, "CNY", 2)
+	if len(lines) != 2 || lines[1].CounterVersion != "1" || lines[1].Lines != 2 || lines[1].Executed != 3 || lines[1].Closed != 3 || lines[1].Realized != "-2.00" || lines[1].Fee != "2.01" || lines[1].Net != "-4.01" {
+		t.Fatal(lines)
+	}
+	query := func(path string, status int) gin.H {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("principal", principal{Role: "admin"})
+		c.Request = httptest.NewRequest("GET", "/?currency=CNY&counter=CN01&counterVersion=1&market=M&product=P&trader=T&contract=X"+path, nil)
+		out, ok := d.monitorOrders(c, s, "A")
+		if ok != (status == 200) || w.Code != status {
+			t.Fatal(ok, w.Code, w.Body)
+		}
+		return out
+	}
+	query("", 400)
+	query("&pin=stale", 409)
+	pin := "&pin=" + d.pictureID(s)
+	if query(pin, 200)["total"] != 2 || query(pin+"&state=executions", 200)["total"] != 3 {
+		t.Fatal("route drill mismatch")
+	}
+	add("A", "bad", "1", "CNY", "", "", 1)
+	d.publishFunds()
+	if d.published.Load().performance(group, "CNY", 2) != nil {
+		t.Fatal("missing fee treated as zero")
+	}
+}

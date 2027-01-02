@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { reactive, shallowRef, watch } from 'vue'
+import AccountTree from '../accounts/AccountTree.vue'
+import { useSession } from '../session'
 import { api, errorText } from '../api'
 import { labels, choices, title, conditions, price, tierPeriods, type Rule } from './model'
+const session = useSession()
+const treeOpen = shallowRef(false)
 const props = defineProps<{ account: string; batch?: string }>()
 const emit = defineEmits<{ close: [] }>()
 interface Source {
@@ -75,6 +79,10 @@ watch(form, () => {
   result.value = undefined
   error.value = ''
 })
+function pickAccount(id: string) {
+  treeOpen.value = false
+  if (!busy.value) form.account = id
+}
 async function calculate() {
   if (busy.value) return
   for (const n of [form.priorDayLots, form.priorMonthLots]) {
@@ -131,7 +139,18 @@ async function calculate() {
       </p>
       <form @submit.prevent="calculate">
         <fieldset class="rgrid" :disabled="busy">
-          <label>账户编号<input v-model.trim="form.account" maxlength="18" required /></label>
+          <div class="trial-account">
+            <label for="trial-account-id">账户编号</label>
+            <button
+              v-if="session.can('accounts.read')"
+              type="button"
+              class="link"
+              @click="treeOpen = true"
+            >
+              从主子账户树选择
+            </button>
+            <input id="trial-account-id" v-model.trim="form.account" maxlength="18" required />
+          </div>
           <label>合约代码<input v-model.trim="form.contract" maxlength="24" required /></label>
           <label>交易日<input v-model="form.day" type="date" required /></label>
           <label>成交价格<input v-model.trim="form.price" inputmode="decimal" required /></label>
@@ -278,9 +297,25 @@ async function calculate() {
         </p>
       </div>
     </div>
+    <AccountTree
+      v-if="treeOpen && session.can('accounts.read')"
+      @pick="pickAccount"
+      @close="treeOpen = false"
+    />
   </el-dialog>
 </template>
 <style scoped>
+.trial-account {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  row-gap: 5px;
+}
+.trial-account input {
+  grid-column: 1 / -1;
+  width: 100%;
+  box-sizing: border-box;
+}
 .comparison {
   width: 100%;
   table-layout: fixed;

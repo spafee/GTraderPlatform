@@ -164,6 +164,23 @@ test('family monitor keeps account, trader, contract and revision together', asy
               lossWarning: '触及亏损限额，仅可平仓',
             },
           ],
+          performance: [
+            {
+              account,
+              trader: 'T02',
+              counter: 'CN01',
+              counterVersion: '9',
+              market: 'CFFEX',
+              product: 'IF',
+              contract: 'IF2702',
+              lines: 1,
+              executed: 1,
+              closed: 1,
+              fee: '4.50',
+              realized: '-300.00',
+              net: '-304.50',
+            },
+          ],
           buckets: ['T01', 'T02'].map((trader, i) => ({
             trader,
             account,
@@ -217,6 +234,40 @@ test('family monitor keeps account, trader, contract and revision together', asy
   await page.getByRole('button', { name: '主子风险监控' }).click()
   const overview = page.getByRole('dialog', { name: '主子账户风险监控' })
   await expect(overview).toContainText('56400.00')
+  await overview.getByText('交易员业绩与柜台成交', { exact: false }).click()
+  const performance = overview.getByRole('table', { name: '成交业绩汇总' })
+  await expect(performance).toContainText('-304.50')
+  await overview.getByLabel('业绩分组', { exact: true }).selectOption('counter')
+  await page.route('**/api/mandates/trading-book/export', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ master, day, currency, pin: 'v1', axis: 'counter' })
+    await route.fulfill({ status: 409, json: { error: '风险快照已变化，请返回主账户刷新' } })
+  })
+  await overview.getByRole('button', { name: '导出业绩' }).click()
+  const confirm = page.getByRole('dialog', { name: '导出 Excel' })
+  await expect(confirm).toContainText('按柜台账户')
+  await confirm.getByRole('button', { name: '确认生成' }).click()
+  await expect(confirm.getByRole('alert')).toContainText('风险快照已变化')
+  await expect(confirm.getByRole('button', { name: '确认生成' })).toHaveCount(0)
+  await confirm.getByRole('button', { name: '关闭', exact: true }).click()
+  await performance.getByRole('button', { name: 'CN01 · v9' }).click()
+  const drill = page.waitForRequest(
+    (r) =>
+      r.url().includes('/mandates/trading-book?') &&
+      new URL(r.url()).searchParams.get('counter') === 'CN01',
+  )
+  await overview.getByRole('button', { name: '成交委托', exact: true }).click()
+  expect(Object.fromEntries(new URL((await drill).url()).searchParams)).toMatchObject({
+    pin: 'v1',
+    counterVersion: '9',
+    account,
+    trader: 'T02',
+    contract: 'IF2702',
+  })
+  const original = page.getByRole('dialog', { name: '模拟资金核对' })
+  await expect(original).toContainText('req002')
+  await page.keyboard.press('Escape')
+  await expect(original).not.toBeVisible()
+  await overview.getByText('交易员业绩与柜台成交', { exact: false }).click()
   const cuts = overview.getByRole('table', { name: '模拟核心结算回执' })
   await expect(cuts.getByRole('row').filter({ hasText: 'SHFE' })).toContainText('已截止，尚无上场回执')
   await expect(cuts.getByRole('row').filter({ hasText: 'DCE' })).toContainText('首次上场已确认')

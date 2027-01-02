@@ -49,7 +49,7 @@ func validateCatalog(t *testing.T, db *pgxpool.Pool) {
 				t.Fatalf("%s detail=%v %v", k.Key, detail, err)
 			}
 			got, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) ([]any, error) { return row.Values() })
-			if err != nil || total != len(got) || total == 0 && k.Key != "settlement" {
+			if err != nil || total != len(got) || total == 0 && k.Key != "settlement" && k.Key != "riskEvents" {
 				t.Fatalf("%s detail=%v rows=%d total=%d %v", k.Key, detail, len(got), total, err)
 			}
 		}
@@ -184,4 +184,56 @@ func TestReportHistoryAndRisk(t *testing.T) {
 	q.Groups = []string{"account", "currency"}
 	q.From = "2024-12-31"
 	c.call("POST", "reports/query", bulkBody(t, reportRequest{Query: q}), 400)
+}
+
+func TestReportRiskEvents(t *testing.T) {
+	db, admin := fixtureReportAdmin(t)
+	ctx := t.Context()
+	_, err := db.Exec(ctx, `UPDATE manager_accounts SET level='主账户' WHERE id='8001001'; INSERT INTO manager_risk_cases(source,day,scope,target,currency,kind,metric,threshold,version,contract,side,lots,observation,revision,proposer,reason)
+ SELECT 'simulation','2026-12-25',s,t,'CNY',k,'','',0,'','',0,jsonb_build_object('members',members::jsonb),'r','p','test'
+ FROM (VALUES ('account','8001001','warning','[{"id":"8001001"}]'),
+ ('account','8001001','manual','[{"id":"8001001"}]'),
+ ('group','自营交易','warning','[{"id":"8001001"}]'),
+ ('family','8001001','warning','[{"id":"8001001"},{"id":"8001002"}]')) x(s,t,k,members)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := reportQuery{Kind: "riskEvents", Period: "day", From: tradeDay, To: tradeDay, Groups: []string{"period", "currency", "riskSource"}}
+	a := readReport(&admin, q)
+	if a.Total != 1 || a.Items[0]["cases"] != "4" || a.Items[0]["warnings"] != "3" || a.Items[0]["awaiting"] != "4" {
+		t.Fatal(a.Items)
+	}
+	if _, err = db.Exec(ctx, `UPDATE manager_risk_cases SET state='approved',reviewer='r',reviewed_at=now() WHERE kind='manual'`); err != nil {
+		t.Fatal(err)
+	}
+	b := readReport(&admin, q)
+	if b.Revision == a.Revision || b.Items[0]["approvedCases"] != "1" || b.Items[0]["awaiting"] != "3" {
+		t.Fatal(b.Items)
+	}
+	job := testReportJob(&admin, q, 200)
+	if err := runReportJob(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	admin.call("GET", "reports/jobs/"+job.ID+"/download", "", 200)
+	admin.call("POST", "access/roles", `{"name":"风险统计","permissions":["accounts.read","funds.read","trades.read","risk.read","report.read"],"reason":"统计"}`, 200)
+	admin.call("POST", "access/groups", `{"name":"单户","role":"风险统计","accounts":["8001001"],"reason":"单户"}`, 200)
+	admin.call("POST", "access/users", `{"username":"operator01","password":"`+accessPassword+`","enabled":true,"group":"单户","reason":"测试"}`, 200)
+	user := clientFixture{t: t, r: admin.r}
+	signInOperator(&user, accessPassword)
+	q.Detail = true
+	if r := readReport(&user, q); r.Total != 2 {
+		t.Fatal(r.Items)
+	}
+	q.Filters = map[string]string{"riskAction": "warning"}
+	if r := readReport(&user, q); r.Total != 1 || r.Items[0]["riskScope"] != "account" || r.Items[0]["caseId"] == "" {
+		t.Fatal(r.Items)
+	}
+
+	admin.call("POST", "access/groups", `{"name":"整组","role":"风险统计","groups":["自营交易"],"reason":"按组"}`, 200)
+	admin.call("POST", "access/users", `{"username":"operator02","password":"`+accessPassword+`","enabled":true,"group":"整组","reason":"测试"}`, 200)
+	team := clientFixture{t: t, r: admin.r}
+	team.firstLogin("operator02", accessPassword)
+	if r := readReport(&team, q); r.Total != 2 {
+		t.Fatal(r.Items)
+	}
 }

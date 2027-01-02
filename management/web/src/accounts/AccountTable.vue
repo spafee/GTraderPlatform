@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { columnLabels, defaultColumns } from './tableView'
 import { computed } from 'vue'
 import { VxeTable, VxeColumn } from 'vxe-table'
 import { ArrowUpDown, ArrowUp, ArrowDown, ChevronRight } from '@lucide/vue'
@@ -6,6 +7,7 @@ import { money, percent, riskPercent, riskHigh } from '../format'
 import { statusLabel, type PortfolioRow, type Sort, type PortfolioView } from '../types'
 
 const props = defineProps<{
+  layout?: Sort[]
   view: PortfolioView
   runtime?: boolean
   items: PortfolioRow[]
@@ -14,48 +16,8 @@ const props = defineProps<{
   dir: string
 }>()
 const emit = defineEmits<{ select: [row: PortfolioRow]; sort: [key: Sort] }>()
-const fields: Record<Sort, string> = {
-  name: '账户名称',
-  id: '账户编号',
-  group: '账户分组',
-  status: '账户状态',
-  equity: '账户权益',
-  pnl: '当日盈亏',
-  margin: '占用保证金',
-  available: '可用资金',
-  risk: '风险度',
-  fee: '手续费',
-}
-const labels = computed(() =>
-  props.runtime
-    ? {
-        ...fields,
-        group: '交易分区',
-        name: '交易明细',
-        id: '交易编号',
-        equity: '余额',
-        pnl: '余额变动',
-        risk: '保证金占比',
-        status: '交易段',
-      }
-    : fields,
-)
-const columns = computed<Sort[]>(() => {
-  if (props.view === 'accounts') return ['name', 'id', 'equity', 'pnl', 'risk', 'status']
-  if (props.view === 'risk')
-    return ['name', 'id', 'group', 'risk', 'margin', 'equity', 'available', 'status']
-  return [
-    'name',
-    'id',
-    'group',
-    'equity',
-    'pnl',
-    'margin',
-    'available',
-    props.view === 'home' ? 'status' : 'fee',
-    'risk',
-  ]
-})
+const labels = computed(() => columnLabels(!!props.runtime))
+const columns = computed(() => props.layout ?? defaultColumns(props.view))
 const textFields = new Set(['name', 'id', 'group', 'status'])
 function width(k: Sort) {
   if (props.runtime && ['available', 'equity'].includes(k)) return 190
