@@ -324,8 +324,8 @@ struct Stall {
   }
 };
 
-// Keep the live mirror blocked on its pins. After stop, its immutable
-// tail may drain in a burst, but a failed sync must not advance confirmation.
+// Hold one writer on its pins. Check the actual byte boundary of every
+// sync, including the short tail and the last batch before an I/O failure.
 void local_drain(const Path& dir,bool coalesce,bool fail,bool primary_gate=false,bool transport=false) {
   assert(std::filesystem::create_directory(dir));
   auto c=config();
@@ -339,11 +339,21 @@ void local_drain(const Path& dir,bool coalesce,bool fail,bool primary_gate=false
     Stall stall;
     bool fail{};
     unsigned calls{};
-    static ssize_t write(void*,int fd,const std::uint8_t* data,std::size_t n) noexcept {
+    std::array<off_t,10> ends{};
+    bool partial{};
+    static ssize_t write(void* raw,int fd,const std::uint8_t* data,std::size_t n) noexcept {
+      auto& g=*static_cast<Gate*>(raw);
+      if (g.fail && g.calls==1) {
+        if (g.partial) { errno=ENOSPC; return -1; }
+        g.partial=true;
+        return ::write(fd,data,9);
+      }
       return ::write(fd,data,n);
     }
     static int sync(void* raw,int fd) noexcept {
       auto& g=*static_cast<Gate*>(raw);
+      assert(g.calls<g.ends.size());
+      g.ends[g.calls]=::lseek(fd,0,SEEK_CUR);
       if (++g.calls==2 && g.fail) { errno=EIO; return -1; }
       return Stall::sync(&g.stall,fd);
     }
@@ -370,14 +380,98 @@ void local_drain(const Path& dir,bool coalesce,bool fail,bool primary_gate=false
   const auto primary=group->finish();
   const auto mirror=group->finish_replica();
   const auto after=progress();
-  assert(after && gate.calls==(fail ? 2U : coalesce && !transport ? 4U : 10U));
+  constexpr auto frame=runtime::owner_frame_header_and_trailer_v1+8*business::Codec::width;
+  const auto batch=coalesce && !transport ? 256U : 64U;
+  assert(after && gate.calls==(fail ? (transport ? 1U : 2U) : 1+(2*orders+batch-1)/batch));
+  for (unsigned i=0;i<gate.calls;++i)
+    assert(gate.ends[i]==off_t((before->in_flight+std::min(i*batch,2*orders))*frame));
+  const auto file=dir/(primary_gate ? "primary" : "mirror");
   if (fail) {
+    assert(primary_gate ? mirror : primary);
     assert(!(primary_gate ? primary : mirror) && !after->local.verified && after->local.confirmed==before->in_flight &&
-           after->in_flight==256 && after->queued==258);
+           after->in_flight==batch && after->queued==2*orders-batch);
+    if (transport)
+      assert(gate.partial && std::filesystem::file_size(file)==before->in_flight*frame+9);
   } else {
     assert(primary && mirror && mirror->file.crc32==primary->file.crc32 &&
            mirror->cut.attempted==primary->cut.attempted &&
            after->local.verified==before->published && after->local.confirmed==before->published);
+    const auto& seal=primary_gate ? *primary : *mirror;
+    assert(seal.file.length==before->published*frame);
+    auto replay=Group::Replay::open(c,file,seal);
+    assert(replay);
+    replay->advance(UINT64_MAX);
+    assert(replay->complete() && !replay->difference());
+    std::filesystem::resize_file(file,seal.file.length-1);
+    assert(!Group::Replay::open(c,file,seal) && !Group::reopen(c,file,seal,dir/"missing-tail"));
+    assert(!std::filesystem::exists(dir/"missing-tail"));
+  }
+}
+
+void replay_drain_budget(const Path& dir) {
+  using Replay=Group::Replay;
+  auto c=config();
+  c.active_slots=8;
+  const auto path=dir/"fixed-batch";
+  auto group=Group::start(c,path);
+  assert(group && group->quote(0,test::MemoryFixture{}.quote(1),105,105)==Step::Reserved);
+  const auto base=group->capacity(0)->planned_bytes;
+  const auto seal=group->finish();
+  assert(seal);
+  group.reset();
+  auto fixed=Replay::open(c,path,*seal);
+  assert(fixed);
+  const auto history=fixed->source_history_bytes();
+  fixed.reset();
+
+  // A fixed-batch archive has the same identity under the local drain policy.
+  // The two live buffers must still fit when no cursor is present.
+  c.coalesce_archive=true;
+  const auto writer=base+512*(runtime::owner_frame_header_and_trailer_v1+8*business::Codec::width);
+  c.memory_budget_bytes=writer-1;
+  assert(!Group::reopen(c,path,*seal,dir/"short-writer"));
+  assert(!std::filesystem::exists(dir/"short-writer"));
+  c.memory_budget_bytes=writer;
+  auto reports=Group::reopen(c,path,*seal,dir/"exact-writer");
+  assert(reports && reports->capacity(0)->planned_bytes==writer && reports->finish());
+  reports.reset();
+
+  const auto read=base+history+640*seal->cut.attempted;
+  assert(writer<read && read<writer+history);
+  c.memory_budget_bytes=read-1;
+  Replay::BudgetPool pool(read);
+  assert(!Replay::open(c,path,*seal,&pool) && pool.available()==read);
+  c.memory_budget_bytes=read;
+  auto image=Replay::open(c,path,*seal,&pool);
+  assert(image && !pool.available());
+  image->advance(UINT64_MAX);
+  auto other=c;
+  other.coalesce_archive=false;
+  assert(image->can_resume(c) && !image->can_resume(other));
+  reports=Replay::resume_reports(std::move(image),path,*seal,dir/"resumed");
+  assert(reports && reports->finish() && !pool.available());
+  reports.reset();
+  assert(pool.available()==read);
+
+  // A settlement consumer can keep the source alive beyond cursor destruction.
+  // At the handoff, charge that history together with both writer buffers.
+  for (const bool enough:{false,true}) {
+    c.memory_budget_bytes=writer+history-(enough ? 0 : 1);
+    Replay::BudgetPool shared(c.memory_budget_bytes);
+    image=Replay::open(c,path,*seal,&shared);
+    assert(image);
+    image->advance(UINT64_MAX);
+    assert(image->complete() && !image->difference());
+    auto prefix=image->verified_prefix();
+    const auto next=dir/(enough ? "with-prefix" : "short-prefix");
+    reports=Replay::resume_reports(std::move(image),path,*seal,next);
+    assert(bool(reports)==enough);
+    if (reports) assert(reports->finish());
+    assert(std::filesystem::exists(next)==enough);
+    reports.reset();
+    assert(!shared.available());
+    prefix={};
+    assert(shared.available()==c.memory_budget_bytes);
   }
 }
 
@@ -3774,6 +3868,9 @@ int main(int argc,char** argv) {
   local_drain(Path(root)/"primary-failure",true,true,true);
   local_drain(Path(root)/"primary-transport",true,false,true,true);
   local_drain(Path(root)/"mirror-transport",true,false,false,true);
+  local_drain(Path(root)/"primary-short",true,true,true,true);
+  local_drain(Path(root)/"mirror-short",true,true,false,true);
+  replay_drain_budget(root);
   immutable_copy_batch(root);
   live_prefix(root);
   scenario(root);

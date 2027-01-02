@@ -108,6 +108,7 @@ public:
 std::vector<Row> header(const BusinessGroupConfigV1&);
 struct Budget {
   U slots{},quotes{},fills{},corrections{},reports{},events{},bytes{},ceiling{};
+  U replay_owner_bytes{}; // Owner without the two retiring writer buffers.
   bool compute(const BusinessGroupConfigV1&);
 };
 struct Codec {
