@@ -119,9 +119,12 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
 ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*,
     ArchiveBatchV1,std::uint64_t snapshot_rows);
-// A retiring local replica can drain an immutable tail in bounded bursts.
+// A retiring local writer can drain an immutable tail in bounded bursts.
 // The live batch and all earlier SDK overloads retain their original limits.
-enum class ArchiveDrainV1 { Fixed, LocalReplica };
+// TimedLocalPrimary is for the internal timer around the default file write only.
+// Divide the existing burst allowance equally between concurrent writers.
+inline constexpr unsigned local_drain_rows_v1=static_cast<unsigned>(ArchiveBatchV1::Burst)/2;
+enum class ArchiveDrainV1 { Fixed, LocalReplica, TimedLocalPrimary };
 ArchiveResultV1 write_archive_v1(const std::filesystem::path&,ReplayManifestV1,
     std::size_t,const ArchiveNextV1&,JournalCommitIoV1,ArchiveDiagnosticV1&,AsyncArchiveWorkerV1*,
     ArchiveBatchV1,std::uint64_t snapshot_rows,ArchiveDrainV1);

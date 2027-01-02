@@ -122,9 +122,11 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
     auto result=ArchivePollV1::Empty;
     // Sample stop only between commits. Never widen an in-flight batch or
     // change the callback framing of a relay or an existing snapshot.
-    const bool retired=drain==ArchiveDrainV1::LocalReplica && worker &&
-        limit==ArchiveBatchV1::Standard && !snapshot_rows && !io.write && worker->closing();
-    const auto rows=static_cast<unsigned>(retired ? ArchiveBatchV1::Burst : limit);
+    const bool local=(drain==ArchiveDrainV1::LocalReplica && !io.write) ||
+        drain==ArchiveDrainV1::TimedLocalPrimary;
+    const bool retired=local && worker && limit==ArchiveBatchV1::Standard &&
+        !snapshot_rows && worker->closing();
+    const auto rows=retired ? local_drain_rows_v1 : static_cast<unsigned>(limit);
     for (unsigned n=0;n<rows;++n) {
       result=next(row,cut);
       if (result!=ArchivePollV1::Row) break;

@@ -157,9 +157,9 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
       !add(bytes,(events-1)/HistoryRows::block_size+1,HistoryRows::metadata) ||
       !add(bytes,std::min<U>(events,HistoryRows::block_size),sizeof(Row)) ||
       !add(bytes,1,HistoryRows::mask_bytes) ||
-      // At most one stopping local mirror per group. Account for the full
-      // drain buffer even during reallocation from its live batch.
-      (c.coalesce_archive && !add(bytes,static_cast<U>(runtime::ArchiveBatchV1::Burst),
+      // Both local writers can drain concurrently. Include both full
+      // buffers even during reallocation from their live batches.
+      (c.coalesce_archive && !add(bytes,2*runtime::detail::local_drain_rows_v1,
           runtime::owner_frame_header_and_trailer_v1+8*Codec::width)) ||
       !add(bytes,slots,2048) || !add(bytes,quotes,144) ||
       !add(bytes,fills,1280) || !add(bytes,reports+corrections,128) ||
