@@ -9,9 +9,13 @@ export type Kind =
   | 'mapping'
   | 'calendar'
   | 'session'
+  | 'productsession'
+  | 'productspec'
   | 'parameter'
 export type Fields = Record<string, string>
 export interface RecordRow {
+  state?: 'pending' | 'rejected' | 'approved' | 'legacy'
+  published?: string | null
   fields: Fields
   version: number
 }
@@ -24,7 +28,7 @@ export interface Field {
   id: string
   label: string
   immutable?: boolean
-  input?: 'code' | 'date' | 'time' | 'decimal' | 'integer'
+  input?: 'code' | 'date' | 'time' | 'datetime-local' | 'decimal' | 'integer'
   hint?: string
   choices?: Record<string, string>
   lookup?: Lookup
@@ -124,9 +128,20 @@ export const catalogs: Record<Kind, Catalog> = {
       { id: 'category', label: '品种类别', lookup: 'category', defaultValue: 'UNKNOWN' },
     ],
   ),
+  productspec: catalog(
+    '品种规格',
+    '合约录入和开盘前检查可参考以下规格。调整品种规格不会修改已有合约。交易单位请写明每手对应的计量单位。',
+    ['product'],
+    [
+      { id: 'product', label: '品种', lookup: 'product' },
+      { id: 'multiplier', label: '乘数', input: 'integer' },
+      { id: 'tick', label: '最小变动价位', input: 'decimal' },
+      { id: 'tradeunit', label: '交易单位', hint: '例如 千克/手，最多 40 个字' },
+    ],
+  ),
   contract: catalog(
     '合约',
-    '合约价格单位沿用品种计价币种。所属品种创建后不可修改。',
+    '所属品种创建后不可修改。最后交易日当天仍可按授权和时段交易，之后不接受新委托。留空时沿用到期日和上市状态检查。',
     ['code'],
     [
       code,
@@ -134,6 +149,7 @@ export const catalogs: Record<Kind, Catalog> = {
       { id: 'expires', label: '到期日', input: 'date' },
       { id: 'multiplier', label: '合约乘数', input: 'integer' },
       { id: 'tick', label: '最小变动价位', input: 'decimal' },
+      { id: 'lasttrade', label: '最后交易日', input: 'date', optional: true },
     ],
   ),
   lifecycle: catalog(
@@ -186,7 +202,7 @@ export const catalogs: Record<Kind, Catalog> = {
   ),
   price: catalog(
     '价格数据',
-    '价格按交易日单独维护。缺失价格不会按其他日期或价格类型补算。',
+    '单条、批量或恢复的价格均需另一人复核。结算只取生效价，首次通过前按缺价处理。下载的文件使用录入值。',
     ['contract', 'day'],
     [
       contract,
@@ -242,9 +258,27 @@ export const catalogs: Record<Kind, Catalog> = {
       { id: 'endtime', label: '结束时间', input: 'time' },
     ],
   ),
+  productsession: catalog(
+    '品种时段',
+    '未单独设置时跟随市场。可将已有市场时段设为品种休市，或在该时段内缩短交易时间。起止使用交易所当地日期和时间，含开始、不含结束。',
+    ['market', 'product', 'day', 'slot'],
+    [
+      market,
+      { id: 'product', label: '品种', lookup: 'product' },
+      { ...day, label: '所属交易日' },
+      { id: 'slot', label: '市场时段代码', input: 'code', hint: '如 AM 或 NIGHT' },
+      {
+        id: 'arrangement',
+        label: '品种安排',
+        choices: { inherit: '跟随市场', closed: '休市', window: '指定时段' },
+      },
+      { id: 'openat', label: '当地开始时刻', input: 'datetime-local', optional: true },
+      { id: 'closeat', label: '当地结束时刻', input: 'datetime-local', optional: true },
+    ],
+  ),
   parameter: catalog(
     '参数草稿',
-    '结算中心按市场和拟生效日预览草稿。参数尚未发布，实际生效值不可用。',
+    '保存草稿不会生效。单笔手数上限和风险度预警线须分别申请发布并复核。',
     ['market', 'setting', 'day'],
     [
       market,
@@ -258,6 +292,7 @@ export const catalogs: Record<Kind, Catalog> = {
 export const references: Kind[] = [
   'exchange',
   'product',
+  'productspec',
   'contract',
   'fx',
   'currency',
@@ -269,10 +304,11 @@ export const references: Kind[] = [
   'price',
   'mapping',
 ]
-export const calendarKinds: Kind[] = ['calendar', 'session']
+export const calendarKinds: Kind[] = ['calendar', 'session', 'productsession']
 
 export function showField(field: Field, values: Fields) {
   const raw = values[field.id]
+  if (!raw && field.id === 'lasttrade') return '未单独设置'
   if (!raw) return field.id === 'basis' ? bases.legacy : '—'
   if (field.id === 'value') return raw + (values.setting === 'riskAlert' ? '%' : ' 手')
   if ((field.id === 'region' || field.id === 'category') && raw === 'UNKNOWN') return '待补充'

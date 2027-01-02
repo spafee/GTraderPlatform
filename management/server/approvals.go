@@ -78,6 +78,15 @@ var approvalSources = []approvalSource{
  (j.data->>'prepared'='false' OR ($4<>p.payload->>'Proposer' AND $4<>p.payload->>'Settler'))
  FROM manager_revision_jobs j JOIN manager_revision_plans p ON p.job=j.id
  WHERE j.state NOT IN ('computing','preview','failed')`},
+	{"price", "/reference", []string{"reference.read"}, false, `
+ SELECT id,contract||' · '||to_char(day,'YYYY-MM-DD')||' · '||settlement::text,applicant,reason,submitted_at,state,
+ reviewer,note,reviewed_at,jsonb_build_object('priceReview',id::text),true FROM manager_price_reviews`},
+	{"lotPolicy", "/parameters", []string{"reference.read", "monitor.read"}, true, `
+ SELECT id,market||' · '||to_char(day,'YYYY-MM-DD')||' · '||CASE WHEN amount=0 THEN '撤销额外上限' ELSE amount::text||' 手' END,
+ applicant,reason,submitted_at,state,reviewer,note,reviewed_at,jsonb_build_object('lotReview',id::text),true FROM manager_market_rules WHERE setting='maxLots'`},
+	{"riskLine", "/parameters", []string{"reference.read", "monitor.read"}, true, `
+ SELECT id,market||' · '||to_char(day,'YYYY-MM-DD')||' · '||CASE WHEN amount=0 THEN '撤销预警线' ELSE amount::text||'%' END,
+ applicant,reason,submitted_at,state,reviewer,note,reviewed_at,jsonb_build_object('riskLine',id::text),true FROM manager_market_rules WHERE setting='riskAlert'`},
 	{"policy", "/policy", []string{"monitor.read"}, true, `
  SELECT id,domain||' · v'||version::text,proposer,reason,proposed_at,CASE WHEN state='approved' THEN effect ELSE state END,
  reviewer,decision_reason,reviewed_at,jsonb_build_object('domain',domain),true FROM manager_policy_versions`},
@@ -140,6 +149,9 @@ func (a accounts) approvals(c *gin.Context) {
 	var sql strings.Builder
 	sql.WriteString(approvalHead)
 	for _, src := range approvalSources {
+		if src.kind == "price" && !p.Can("review") && !p.Can("reference.write") {
+			continue
+		}
 		if kind != "" && kind != src.kind || src.global && !p.AllAccounts || slices.ContainsFunc(src.needs, func(k string) bool { return !p.Can(k) }) {
 			continue
 		}

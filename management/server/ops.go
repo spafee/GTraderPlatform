@@ -37,6 +37,9 @@ func (t opsTable) columns() []string { return append(append([]string{}, t.keys..
 
 // Cast before assembling JSON. Monetary and rate values must never round-trip via float.
 func opsFieldText(col string) string {
+	if col == "lasttrade" {
+		return "coalesce(to_char(lasttrade,'YYYY-MM-DD'),'')"
+	}
 	if isOpsDate(col) {
 		return "to_char(" + col + ",'YYYY-MM-DD')"
 	}
@@ -52,6 +55,8 @@ func (t opsTable) projection() string {
 }
 
 func registerOps(r *gin.RouterGroup, db *pgxpool.Pool) {
+	r.GET("/price-reviews", require("reference.read"), func(c *gin.Context) { listPriceReviews(c, db) })
+	r.POST("/price-reviews/:id/review", require("reference.read"), require("review"), func(c *gin.Context) { reviewPrice(c, db) })
 	r.GET("/ops/settlement", require("settlement.read"), func(c *gin.Context) { settlementReadiness(c, db) })
 	r.GET("/ops/:kind", require("reference.read"), func(c *gin.Context) { listOps(c, db) })
 	write := func(c *gin.Context) { saveOps(c, db) }
@@ -89,10 +94,30 @@ func listOps(c *gin.Context, db *pgxpool.Pool) {
 		fail(c, 500, "查询资料失败")
 		return
 	}
-	query := "SELECT " + t.projection() + from + " ORDER BY " + t.order + fmt.Sprintf(" LIMIT %d OFFSET %d", pageSize, (page-1)*pageSize)
+	projection := t.projection()
+	if t.table == "manager_ops_priceinput" {
+		projection += `,coalesce((SELECT state FROM manager_price_reviews r WHERE r.contract=manager_ops_priceinput.contract AND r.day=manager_ops_priceinput.day AND r.draft=manager_ops_priceinput.version),'legacy'),
+ (SELECT p.settlement::text FROM manager_ops_price p WHERE p.contract=manager_ops_priceinput.contract AND p.day=manager_ops_priceinput.day)`
+	}
+	query := "SELECT " + projection + from + " ORDER BY " + t.order + fmt.Sprintf(" LIMIT %d OFFSET %d", pageSize, (page-1)*pageSize)
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		fail(c, 500, "查询资料失败")
+		return
+	}
+	if t.table == "manager_ops_priceinput" {
+		type priceRow struct {
+			Fields    map[string]string `json:"fields"`
+			Version   int               `json:"version"`
+			State     string            `json:"state"`
+			Published *string           `json:"published"`
+		}
+		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[priceRow])
+		if err != nil {
+			internal(c, err)
+			return
+		}
+		c.JSON(200, gin.H{"items": items, "total": total, "pageSize": pageSize})
 		return
 	}
 	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[opsRecord])
@@ -185,7 +210,11 @@ func (t opsTable) write(ctx context.Context, tx pgx.Tx, actor string, ch opsChan
 	cols := t.columns()
 	for i, col := range cols {
 		val := ch.Fields[col]
-		args = append(args, val)
+		if col == "lasttrade" && val == "" {
+			args = append(args, nil)
+		} else {
+			args = append(args, val)
+		}
 		param := fmt.Sprintf("$%d", i+1)
 		params = append(params, param)
 		if i < len(t.keys) {
@@ -224,6 +253,11 @@ func (t opsTable) write(ctx context.Context, tx pgx.Tx, actor string, ch opsChan
 	if err := tx.QueryRow(ctx, query+" RETURNING "+t.projection(), args...).Scan(&result.Fields, &result.Version); err != nil {
 		return result, err
 	}
+	if t.table == "manager_ops_priceinput" {
+		if err := submitPrice(ctx, tx, actor, ch.Reason, result); err != nil {
+			return result, err
+		}
+	}
 	return result, audit(ctx, tx, actor, action, t.target(ch.Fields), ch.Reason, old, result)
 }
 
@@ -237,7 +271,9 @@ func settlementReadiness(c *gin.Context, db *pgxpool.Pool) {
 	rows, err := db.Query(c.Request.Context(), `
  SELECT e.code,e.name,e.timezone,coalesce(d.state,''),
   (SELECT value::text FROM manager_ops_parameter p WHERE p.market=e.code AND setting='riskAlert' AND p.day<=$1::date ORDER BY day DESC LIMIT 1),
-  (SELECT value::text FROM manager_ops_parameter p WHERE p.market=e.code AND setting='maxLots' AND p.day<=$1::date ORDER BY day DESC LIMIT 1)
+  (SELECT value::text FROM manager_ops_parameter p WHERE p.market=e.code AND setting='maxLots' AND p.day<=$1::date ORDER BY day DESC LIMIT 1),
+  (SELECT amount::int FROM manager_market_rules WHERE setting='maxLots' AND market=e.code AND state='approved' AND day<=$1::date ORDER BY day DESC,id DESC LIMIT 1),
+ (SELECT amount::text FROM manager_market_rules WHERE setting='riskAlert' AND market=e.code AND state='approved' AND day<=$1::date ORDER BY day DESC,id DESC LIMIT 1)
  FROM manager_ops_exchange e LEFT JOIN manager_ops_calendar d ON d.market=e.code AND d.day=$1::date
  ORDER BY e.code`, day)
 	if err != nil {
@@ -245,12 +281,14 @@ func settlementReadiness(c *gin.Context, db *pgxpool.Pool) {
 		return
 	}
 	type readiness struct {
-		Market    string  `json:"market"`
-		Name      string  `json:"name"`
-		Timezone  string  `json:"timezone"`
-		State     string  `json:"state"`
-		RiskAlert *string `json:"riskAlert"`
-		MaxLots   *string `json:"maxLots"`
+		Market     string  `json:"market"`
+		Name       string  `json:"name"`
+		Timezone   string  `json:"timezone"`
+		State      string  `json:"state"`
+		RiskAlert  *string `json:"riskAlert"`
+		MaxLots    *string `json:"maxLots"`
+		ActiveLots *int    `json:"activeLots"`
+		ActiveRisk *string `json:"activeRisk"`
 	}
 	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[readiness])
 	if err != nil {

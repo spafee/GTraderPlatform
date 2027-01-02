@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test'
 
 const pages =
-  'home accounts stats reports approvals counter-accounts directory account-links mandates rates funds ledger reconcile trading risk risk-control platform reference calendar settlement trial release rollover parameters policy monitor access audit'.split(
+  'home preopen accounts stats reports approvals counter-accounts directory account-links mandates rates funds ledger reconcile trading risk risk-control platform reference calendar settlement trial release rollover parameters policy monitor access audit'.split(
     ' ',
   )
 test.skip(process.env.MANAGER_RUNTIME_BROWSER !== '1', 'independent trading process only')
@@ -98,7 +98,10 @@ test('runtime administrator visits every business view and original workflow wit
       await expect(main.getByText('新增柜台账户')).toBeVisible()
     } else if (id === 'account-links') {
       await expect(main.getByText('核账交易编号')).toBeVisible()
-    } else if (index < 25) {
+    } else if (id === 'preopen') {
+      await expect(main.getByRole('heading', { name: '拟交易场景' })).toBeVisible()
+      await expect(main.getByRole('table', { name: '开盘前检查结果' })).toHaveCount(0)
+    } else if (!['access', 'audit'].includes(id)) {
       const panel = main.locator('[data-business="' + id + '"]')
       await expect(panel.locator('tbody tr').first()).toBeVisible()
       if (id === 'directory') {

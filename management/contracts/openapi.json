@@ -1880,7 +1880,12 @@
         "tags": [
           "市场时钟"
         ],
-        "summary": "查询市场时钟",
+        "summary": "按市场及可选品种查询交易时段",
+        "parameters": [
+          { "name": "market", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "product", "in": "query", "required": false, "schema": { "type": "string" }, "description": "省略时仅查询市场日历。指定品种时增加 productClosed 和 productOutside 两种不可交易状态。" },
+          { "name": "at", "in": "query", "required": true, "schema": { "type": "string", "format": "date-time" } }
+        ],
         "responses": {
           "200": {
             "description": "请求成功。业务状态及数据完整性以响应为准。",
@@ -2047,6 +2052,30 @@
             }
           }
         }
+      }
+    },
+    "/price-reviews": {
+      "get": {
+        "operationId": "listPriceReviews",
+        "summary": "查询结算价申请及当前生效价",
+        "tags": ["结算价复核"],
+        "parameters": [
+          {"name":"state","in":"query","schema":{"type":"string","enum":["pending","history","all"]}},
+          {"name":"id","in":"query","schema":{"type":"string"}},
+          {"name":"page","in":"query","schema":{"type":"integer"}},
+          {"name":"size","in":"query","schema":{"type":"integer"}}
+        ],
+        "responses": {"200":{"description":"返回 items 和 total，价格和编号使用字符串。"}}
+      }
+    },
+    "/price-reviews/{id}/review": {
+      "post": {
+        "operationId": "reviewSettlementPrice",
+        "summary": "由非提交人复核并发布或驳回单个价格版本",
+        "tags": ["结算价复核"],
+        "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["decision","reason"],"properties":{"decision":{"type":"string","enum":["approved","rejected"]},"reason":{"type":"string","maxLength":200}}}}}},
+        "responses": {"200":{"description":"已处理"},"403":{"description":"提交人或权限不足"},"409":{"description":"已处理、版本冲突或交易规则不匹配"}}
       }
     },
     "/ops/settlement": {
@@ -2402,6 +2431,266 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/policy/market-lots": {
+      "get": {
+        "operationId": "listMarketLots",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "查询按市场发布的模拟单笔上限",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "market",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "submitMarketLots",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "申请发布草稿或回退市场单笔上限",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "market": {
+                    "type": "string"
+                  },
+                  "day": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "draft": {
+                    "type": "integer"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/policy/market-lots/{id}/review": {
+      "post": {
+        "operationId": "reviewMarketLots",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "独立复核市场单笔上限",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "rejected"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/policy/market-risk": {
+      "get": {
+        "operationId": "listMarketRiskLines",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "查询按市场发布的模拟风险度预警线",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "market",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "submitMarketRiskLines",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "申请发布草稿或回退市场风险度预警线",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "market": {
+                    "type": "string"
+                  },
+                  "day": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "draft": {
+                    "type": "integer"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/policy/market-risk/{id}/review": {
+      "post": {
+        "operationId": "reviewMarketRiskLines",
+        "tags": [
+          "系统参数"
+        ],
+        "summary": "独立复核市场风险度预警线",
+        "responses": {
+          "200": {
+            "description": "返回申请或处理结果"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "rejected"
+                    ]
+                  }
                 }
               }
             }
@@ -4909,6 +5198,14 @@
             }
           }
         }
+      }
+    },
+    "/mandates/preopen": {
+      "post": {
+        "operationId":"inspectPreopen","tags":["交易权限"],"summary":"管理员按拟交易场景只读核对开盘准备情况",
+        "description":"仅用于模拟管理业务。返回 scenario、checked 与 items，每项包含 item、state（ok、review、blocked）和 detail。无实盘连接证明，不接单或下发指令。",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["account","trader","day","at","contract","price"],"properties":{"account":{"type":"string"},"trader":{"type":"string"},"day":{"type":"string","format":"date"},"at":{"type":"string","format":"date-time"},"contract":{"type":"string"},"price":{"type":"string"}}}}}},
+        "responses":{"200":{"description":"只读检查清单"},"400":{"description":"场景参数错误"},"403":{"description":"无权限"}}
       }
     },
     "/mandates/family": {

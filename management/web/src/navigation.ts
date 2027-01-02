@@ -39,6 +39,14 @@ export const pages = [
   },
   {
     section: '工作台',
+    id: 'preopen',
+    permission: 'admin',
+    load: () => import('./PreopenPage.vue'),
+    title: '开盘前检查',
+    icon: ClipboardCheck,
+  },
+  {
+    section: '工作台',
     id: 'accounts',
     permission: 'accounts.read',
     load: portfolio,

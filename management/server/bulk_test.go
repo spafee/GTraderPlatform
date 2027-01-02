@@ -104,7 +104,7 @@ func TestBulkRejectReplacementStaleAndInvalidReferences(t *testing.T) {
 	}
 	readAudit(t, &c, "requestId="+rejected.Header().Get("X-Request-ID")+"&result=rejected", 1)
 	readAudit(t, &c, "target=AAATEST", 0)
-	bad := bulkRequest{Format: "csv", Content: []byte("code,product,expires,multiplier,tick,version\nAAA,IF,2027-01-01,1,0.00000001,0\nZZZ,NOTFOUND,2027-01-01,1,0.5,0\n")}
+	bad := bulkRequest{Format: "csv", Content: []byte("code,product,expires,multiplier,tick,lasttrade,version\nAAA,IF,2027-01-01,1,0.00000001,,0\nZZZ,NOTFOUND,2027-01-01,1,0.5,,0\n")}
 	c.call("POST", "ops/contract/import/preview", bulkBody(t, bad), 400)
 	if w := c.call("GET", "ops/contract?code=AAA", "", 200); !strings.Contains(w.Body.String(), `"total":0`) {
 		t.Fatal("bad FK left committed data")

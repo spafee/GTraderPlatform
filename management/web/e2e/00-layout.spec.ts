@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { fillPreopen } from './preopen-form'
 import { login } from './login'
 import { pages } from '../src/navigation'
 test('offline desktop and phone layouts use the same account and trading cutoff', async ({ page }) => {
@@ -17,7 +18,11 @@ test('offline desktop and phone layouts use the same account and trading cutoff'
         await expect(page.locator('.vxe-body--row').first()).toBeVisible()
       else if (name === 'risk-control')
         await expect(page.getByRole('table', { name: '风险观察指标' })).toBeVisible()
-      else await expect(page.locator('#workspace table').first()).toBeVisible()
+      else if (name === 'preopen') {
+        await fillPreopen(page)
+        await page.getByRole('button', { name: '开始检查' }).click()
+        await expect(page.getByRole('table', { name: '开盘前检查结果' })).toBeVisible()
+      } else await expect(page.locator('#workspace table').first()).toBeVisible()
       expect(await page.evaluate(() => document.documentElement.scrollWidth), name).toBeLessThanOrEqual(
         width,
       )

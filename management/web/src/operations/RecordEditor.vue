@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, reactive, shallowRef } from 'vue'
+import { computed, reactive, shallowRef, watch } from 'vue'
+import { useRead } from '../useRead'
 import { api, ApiError, errorText } from '../api'
 import {
   catalogs,
   lookupFor,
   showField,
   type Kind,
+  type Page,
   type RecordRow,
   type Field,
   type Fields,
@@ -20,6 +22,30 @@ const catalog = catalogs[props.kind]
 const editing = props.record.version > 0
 const visible = shallowRef(true)
 const fields: Fields = reactive({ ...props.record.fields })
+const templatePath = computed(() =>
+  props.kind === 'contract' && !editing && fields.product
+    ? '/api/ops/productspec?product=' + encodeURIComponent(fields.product)
+    : '',
+)
+const { data: specPage, error: specError } = useRead<Page>(templatePath)
+const spec = computed(() => specPage.value?.items.find((row) => row.fields.product === fields.product))
+const applied = shallowRef('')
+function applySpec() {
+  const row = spec.value
+  if (!row) return
+  fields.multiplier = row.fields.multiplier
+  fields.tick = row.fields.tick
+  applied.value = fields.product
+}
+watch(
+  () => fields.product,
+  () => {
+    if (applied.value && applied.value !== fields.product) {
+      fields.multiplier = fields.tick = ''
+      applied.value = ''
+    }
+  },
+)
 const reason = shallowRef('')
 const review = shallowRef(false)
 const submitting = shallowRef(false)
@@ -49,6 +75,7 @@ function hint(f: Field) {
   return ''
 }
 function changedSelection(id: string) {
+  if (id === 'arrangement' && fields.arrangement !== 'window') fields.openat = fields.closeat = ''
   if (id === 'entity') fields.internal = ''
   if (id === 'state' && fields.daytype !== 'special')
     fields.daytype = fields.state === 'open' ? 'workday' : 'holiday'
@@ -60,7 +87,8 @@ function preview() {
   reason.value = reason.value.trim()
   message.value = validateRecord(props.kind, checkedFields())
   if (!message.value && !reason.value) message.value = '请填写变更原因'
-  if (!message.value && !changed.value) message.value = '没有需要保存的变更'
+  if (!message.value && !changed.value && !(props.kind === 'price' && props.record.state === 'rejected'))
+    message.value = '没有需要保存的变更'
   review.value = !message.value
 }
 async function submit() {
@@ -95,7 +123,12 @@ async function submit() {
     @closed="emit('close', blocked)"
   >
     <form v-if="!review" id="ops-editor" class="ops-editor" :class="{ wide }" @submit.prevent="preview">
-      <p v-if="kind === 'session'" class="muted full">{{ catalog.hint }}</p>
+      <p
+        v-if="kind === 'price' || kind === 'session' || kind === 'productsession' || kind === 'contract'"
+        class="muted full"
+      >
+        {{ catalog.hint }}
+      </p>
       <div v-for="f in catalog.fields" :key="f.id" class="editor-field">
         <label :for="editing && f.immutable ? undefined : 'ops-' + f.id"
           >{{ f.label }}{{ unit(f) && '（' + unit(f) + '）' }}</label
@@ -136,10 +169,23 @@ async function submit() {
                 ? 'decimal'
                 : 'text'
           "
-          :type="f.input === 'date' || f.input === 'time' ? f.input : 'text'"
+          :disabled="f.input === 'datetime-local' && fields.arrangement !== 'window'"
+          :type="
+            f.input === 'datetime-local' || f.input === 'date' || f.input === 'time' ? f.input : 'text'
+          "
         />
       </div>
       <div class="editor-field full">
+        <div v-if="templatePath" class="muted" aria-live="polite">
+          <template v-if="spec">
+            {{ fields.product }} 规格 #{{ spec.version }} · 乘数 {{ spec.fields.multiplier }} ·
+            最小变动价位 {{ spec.fields.tick }} · {{ spec.fields.tradeunit }}
+            <button type="button" class="link" @click="applySpec">套用品种规格</button>
+          </template>
+          <template v-else>{{
+            specError || (specPage ? '该品种尚无规格，请核实后手动填写。' : '正在查询品种规格…')
+          }}</template>
+        </div>
         <label for="ops-reason">变更原因</label>
         <el-input
           id="ops-reason"
@@ -172,9 +218,9 @@ async function submit() {
         >返回修改</el-button
       >
       <el-button v-if="!review" type="primary" @click="preview">核对变更</el-button>
-      <el-button v-else-if="!blocked" type="primary" :loading="submitting" @click="submit"
-        >确认保存</el-button
-      >
+      <el-button v-else-if="!blocked" type="primary" :loading="submitting" @click="submit">{{
+        kind === 'price' ? '提交复核' : '确认保存'
+      }}</el-button>
     </template>
   </el-dialog>
 </template>
