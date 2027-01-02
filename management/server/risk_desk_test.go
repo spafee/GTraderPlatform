@@ -89,6 +89,12 @@ func TestRiskDeskApproval(t *testing.T) {
 	if json.Unmarshal(view.Body.Bytes(), &monitor) != nil {
 		t.Fatal(view.Body)
 	}
+	// Paused, close-only and loss-limit rejections have a known currency
+	// even though no fee or margin quote was needed. Replays count once.
+	if len(monitor.Buckets) != 1 || monitor.Buckets[0].Currency != "CNY" ||
+		monitor.Buckets[0].Orders != 4 || monitor.Buckets[0].Rejected != 3 {
+		t.Fatalf("risk decisions lost their contract currency: %+v", monitor.Buckets)
+	}
 	found := false
 	for _, m := range monitor.Members {
 		if m["account"] == order.Account {
