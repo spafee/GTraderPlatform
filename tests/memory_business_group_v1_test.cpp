@@ -324,6 +324,55 @@ struct Stall {
   }
 };
 
+// Keep the live mirror blocked on its pins. After stop, its immutable
+// tail may drain in a burst, but a failed sync must not advance confirmation.
+void replica_drain(const Path& dir,bool coalesce,bool fail) {
+  assert(std::filesystem::create_directory(dir));
+  auto c=config();
+  c.coalesce_archive=coalesce;
+  constexpr unsigned orders=257; // 514 rows: one full burst plus two.
+  c.active_slots=orders;
+  c.partitions.resize(1);
+  c.partitions[0].strategy.max_sequence=orders;
+  c.partitions[0].limit=orders*8;
+  struct Gate {
+    Stall stall;
+    bool fail{};
+    unsigned calls{};
+    static int sync(void* raw,int fd) noexcept {
+      auto& g=*static_cast<Gate*>(raw);
+      if (++g.calls==2 && g.fail) { errno=EIO; return -1; }
+      return Stall::sync(&g.stall,fd);
+    }
+  } gate;
+  gate.fail=fail;
+  auto group=Group::start(c,dir/"primary");
+  assert(group && group->start_replica(dir/"mirror",{&gate,nullptr,Gate::sync}));
+  assert(gate.stall.reached.try_acquire_for(10s));
+  for (std::uint64_t i=1;i<=orders;++i) {
+    Fact pending{};
+    const auto now=104+i;
+    assert(group->quote(0,test::MemoryFixture{}.quote(i),now,now)==Step::Reserved);
+    const auto lane=group->order_lane(0,i-1);
+    assert(lane && group->submit(*lane,now+1,pending)==Step::Submitted);
+  }
+  const auto primary=group->finish();
+  const auto before=group->replica_progress();
+  assert(primary && before && before->queued==2*orders && !before->local.confirmed);
+  gate.stall.go.release();
+  const auto mirror=group->finish_replica();
+  const auto after=group->replica_progress();
+  assert(after && gate.calls==(fail ? 2U : coalesce ? 3U : 10U));
+  if (fail) {
+    assert(!mirror && !after->local.verified && after->local.confirmed==before->in_flight &&
+           after->in_flight==512 && after->queued==2);
+  } else {
+    assert(mirror && mirror->file.crc32==primary->file.crc32 &&
+           mirror->cut.attempted==primary->cut.attempted &&
+           after->local.verified==before->published && after->local.confirmed==before->published);
+  }
+}
+
 void immutable_copy_batch(const Path& dir) {
   auto c=config();
   c.active_slots=64;
@@ -3709,6 +3758,9 @@ int main(int argc,char** argv) {
   rolling(root);
   wedged_primary(root);
   restart(root);
+  replica_drain(Path(root)/"standard",false,false);
+  replica_drain(Path(root)/"drain",true,false);
+  replica_drain(Path(root)/"drain-failure",true,true);
   immutable_copy_batch(root);
   live_prefix(root);
   scenario(root);

@@ -321,7 +321,9 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
               return Poll::Finished;
             }
             return offer(out);
-          },commit_io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0);
+          },commit_io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0,
+          coalesce && mirror && !through && !io.write ? runtime::detail::ArchiveDrainV1::LocalReplica :
+                                                       runtime::detail::ArchiveDrainV1::Fixed);
       if (!result.seal) { sink.result=result; return false; }
       compact();
       Record expected;

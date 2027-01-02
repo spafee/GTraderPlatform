@@ -91,6 +91,12 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
 ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
     std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
     ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker,ArchiveBatchV1 limit,U snapshot_rows) {
+  return write_archive_v1(path,m,width,next,io,diagnostic,worker,limit,snapshot_rows,ArchiveDrainV1::Fixed);
+}
+ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifestV1 m,
+    std::size_t width,const ArchiveNextV1& next,JournalCommitIoV1 io,
+    ArchiveDiagnosticV1& diagnostic,AsyncArchiveWorkerV1* worker,ArchiveBatchV1 limit,U snapshot_rows,
+    ArchiveDrainV1 drain) {
   if (HotPathIoScopeV1::active()) return {Status::Forbidden};
   if (limit!=ArchiveBatchV1::Standard && limit!=ArchiveBatchV1::Burst &&
       limit!=ArchiveBatchV1::Snapshot) return {};
@@ -114,7 +120,12 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
     batch.clear();
     const auto confirmed=count;
     auto result=ArchivePollV1::Empty;
-    for (unsigned n=0;n<static_cast<unsigned>(limit);++n) {
+    // Sample stop only between commits. Never widen an in-flight batch or
+    // change the callback framing of a relay or an existing snapshot.
+    const bool retired=drain==ArchiveDrainV1::LocalReplica && worker &&
+        limit==ArchiveBatchV1::Standard && !snapshot_rows && !io.write && worker->closing();
+    const auto rows=static_cast<unsigned>(retired ? ArchiveBatchV1::Burst : limit);
+    for (unsigned n=0;n<rows;++n) {
       result=next(row,cut);
       if (result!=ArchivePollV1::Row) break;
       std::string_view violation;
@@ -129,6 +140,7 @@ ArchiveResultV1 write_archive_v1(const std::filesystem::path& path,ReplayManifes
       }
       ++count;
       last=row.owner_ns;
+      if (retired && !n) batch.reserve(rows*(fixed+8*width));
       append(batch,m,row);
     }
     if (result==ArchivePollV1::Invalid) return {};
