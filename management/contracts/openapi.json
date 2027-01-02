@@ -3200,6 +3200,7 @@
     "/risk/watch": {
       "get": {
         "operationId": "getRiskWatch",
+        "description": "模拟处置的 items[].desk 按目标账户返回首次核验。result 为该条规则的 blocked、checked 或 restored。outcome 为整笔委托的 admitted、rejected 或 observed，reason 为当时的委托说明。at 为空表示尚无回执；已有回执但 outcome 为空表示旧记录未保存委托结果。releasedBy 仅表示本条限制已解除。",
         "tags": [
           "风险处置"
         ],
@@ -3639,8 +3640,14 @@
         "tags": [
           "交易查询"
         ],
-        "summary": "查询交易查询",
+        "summary": "查询委托、成交、持仓及更正",
+        "description": "source=run 的 fills 和 changes 返回已核账结果，session 为柜台会话，correction、prior、revision 表示末次更正编号、前序版本、修订版本。trail 按观测序号列出原始成交及各次修订，冲销无有效价格。trailGap=true 表示记录不完整，不返回部分历史。",
         "parameters": [
+          {"name":"term","description":"仅 source=run，交易段","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"generation","description":"仅 source=run，交易代","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"cutoff","description":"仅 source=run，截止序号","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"session","description":"仅 source=run，柜台会话，持仓汇总除外","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
+          {"name":"correction","description":"仅 source=run，更正编号，仅成交和更正分类","in":"query","schema":{"type":"string","pattern":"^[0-9]{1,20}$"}},
           {
             "name": "kind",
             "in": "path",
@@ -4848,7 +4855,7 @@
     "/mandates/trading-book": {
       "get": {
         "operationId": "getMandatesTradingBook",
-        "description": "rows[].positions 按原柜台版本、合约、方向、投保和乘数分列今仓，lots、locked、free 分别为持仓、锁定及未锁定手数。空数组表示无今仓，缺失表示不可用。average 为加权均价，notional 为剩余开仓名义金额，margin 为持仓保证金。orders[].evidence 仅随已准入委托返回。at 为原模拟时间，master、vendor、counterVersion、revision、fundVersion、grant、receipt 为原主账户、柜台类型及版本、账户与资金版本、授权编号和回执。margin、fee 为全单预占金额。sources 记录原费率种类、层级、目标、批次、版本和生效日。编号、版本和金额均为字符串。",
+        "description": "state=executions 时 executions 按模拟回执序号 sequence 倒序列示本次 delta 手、deltaMargin 开仓保证金和 deltaFee 手续费，executed 为当时累计手数。phase 为 initial、fill、pending 或 confirm。cashShort、lossReached、equityNonPositive、marginReached 为布尔提示，仅对应回执资金不足、监控亏损触限、动态权益非正、保证金达到正动态权益时返回 true。缺少依据时不能以标志缺失判断安全。rows[].positions 按原柜台版本、合约、方向、投保和乘数分列今仓，lots、locked、free 分别为持仓、锁定及未锁定手数。空数组表示无今仓，缺失表示不可用。average 为剩余持仓加权成本，notional 为剩余持仓成本金额（含已接收的重估），margin 为持仓保证金。模拟快照有同账户同柜台版本的一档时，markTime、markPrice、markSource、floating 记录盘口时间、估值价、模拟来源及浮动盈亏。rows[].valuationAt 为账簿模拟时点。盘口齐全后才提供整户 floating，在资金基准核对一致时可提供 dynamicEquity 和风险度百分数 riskPercent。估值缺失不可视为零，详见 valuationWarning。orders[].evidence 仅随已准入委托返回。at 为原模拟时间，master、vendor、counterVersion、revision、fundVersion、grant、receipt 为原主账户、柜台类型及版本、账户与资金版本、授权编号和回执。margin、fee 为全单预占金额。sources 记录原费率种类、层级、目标、批次、版本和生效日。编号、版本和金额均为字符串。",
         "tags": [
           "交易权限"
         ],
@@ -4870,9 +4877,14 @@
               "type": "string"
             }
           },
-          {"in":"query","name":"state","schema":{"type":"string","enum":["","active","working","pending","filled","cancelled","rejected"]}},
+          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。","schema":{"type":"string","enum":["family"]}},
+          {"in":"query","name":"currency","description":"主子视图币种，明细须与分组一致，未定价拒单传空值","schema":{"type":"string"}},
+          {"in":"query","name":"pin","description":"从主子视图进入委托明细时须传原快照标识、交易员、合约和币种。快照变化返回 409。","schema":{"type":"string"}},
+          {"in":"query","name":"trader","schema":{"type":"string"}},
+          {"in":"query","name":"contract","schema":{"type":"string"}},
+          {"in":"query","name":"state","schema":{"type":"string","enum":["","active","working","pending","filled","cancelled","rejected","signals","executions"]}},
           {"in":"query","name":"filter","description":"精确匹配交易员、策略、请求号、合约或柜台编号","schema":{"type":"string","maxLength":32}},
-          {"in":"query","name":"page","schema":{"type":"integer","minimum":1,"maximum":137}},
+          {"in":"query","name":"page","description":"分次成交最多 205 页，其余最多 137 页","schema":{"type":"integer","minimum":1,"maximum":205}},
           {"in":"query","name":"snapshot","description":"第 2 页起须提交首页返回的快照号，委托变更返回 409","schema":{"type":"string"}}
         ],
         "responses": {

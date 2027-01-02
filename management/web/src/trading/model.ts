@@ -58,7 +58,11 @@ export const hints: Record<Kind, string> = {
 }
 export const titles = {
   term: '交易段',
-  session: '会话',
+  session: '柜台会话',
+  generation: '交易代',
+  correction: '更正编号',
+  prior: '前序版本',
+  revision: '修订版本',
   event: '事件号',
   sequence: '来源序号',
   account: '账户',
@@ -86,7 +90,19 @@ export const titles = {
   avgPrice: '平均价格',
 }
 export type Field = keyof typeof titles
-export type Row = Record<Field, string>
+type Step = {
+  sequence: string
+  kind: 'fill' | 'replace' | 'reverse'
+  quantity: string
+  price: string
+  correction: string
+  prior: string
+  revision: string
+  producer: string
+  epoch: string
+  sourceSequence: string
+}
+export type Row = Record<Field, string> & { trail?: Step[]; trailGap?: boolean }
 export type Summary = {
   quantity: string
   filled: string
@@ -282,6 +298,7 @@ export function fields(kind: Kind, run = false): Field[] {
     ]
     if (kind === 'positions') keys.push('status')
     else keys.push('session')
+    if (['fills', 'changes'].includes(kind)) keys.push('correction', 'revision')
     if (['events', 'cancels', 'reconciliation'].includes(kind)) keys.push('event', 'sequence')
     if (['events', 'cancels', 'reconciliation'].includes(kind)) return keys.filter((k) => k !== 'side')
     return keys
@@ -338,6 +355,10 @@ export const exactFilters = {
 export function blank() {
   return {
     term: '',
+    generation: '',
+    cutoff: '',
+    session: '',
+    correction: '',
     source: 'simulation',
     day: '2026-12-25',
     account: '',
@@ -404,6 +425,15 @@ export function issue(view: View) {
   const run = f.source === 'run'
   if (run && (f.group || f.from || f.to || f.strategy || f.product || f.venue))
     return '该交易段未提供所选条件，请重置筛选'
+  if (
+    (f.session && view.kind === 'positions') ||
+    (f.correction && !['fills', 'changes'].includes(view.kind))
+  )
+    return '该分类不支持当前柜台会话或更正编号'
+  if (
+    [f.generation, f.cutoff, f.session, f.correction].some((v) => v && (!run || !/^\d{1,20}$/.test(v)))
+  )
+    return '请核对交易代、截止序号、柜台会话及更正编号'
   if (f.term && (!run || !/^\d{1,20}$/.test(f.term))) return '请核对交易段'
   if (f.account && !(run ? /^\d{1,20}$/ : /^\d{6,18}$/).test(f.account)) return '请核对账户编号'
   if (
@@ -445,6 +475,9 @@ export function trace(view: View, row: Row): View | undefined {
       day: f.day,
       account: row.account,
       term: row.term,
+      generation: row.generation || '',
+      cutoff: row.cutoff || '',
+      session: view.kind === 'positions' ? '' : row.session || '',
       market: row.market,
       contract: row.contract,
     }

@@ -108,21 +108,23 @@ type riskAction struct {
 	Contract  string `json:"contract"`
 	Side      string `json:"side"`
 	Lots      int    `json:"lots"`
+	Restore   string `json:"restore,omitempty"`
 }
 
 type riskCase struct {
 	ID string `json:"id"`
 	riskAction
-	Observation    riskSnapshot `json:"observation"`
-	Proposer       string       `json:"proposer"`
-	Reason         string       `json:"reason"`
-	ProposedAt     time.Time    `json:"proposedAt"`
-	State          string       `json:"state"`
-	Reviewer       string       `json:"reviewer"`
-	DecisionReason string       `json:"decisionReason"`
-	ReviewedAt     *time.Time   `json:"reviewedAt"`
-	PublishStatus  string       `json:"publishStatus"`
-	ReceiptStatus  string       `json:"receiptStatus"`
+	Observation    riskSnapshot     `json:"observation"`
+	Proposer       string           `json:"proposer"`
+	Reason         string           `json:"reason"`
+	ProposedAt     time.Time        `json:"proposedAt"`
+	State          string           `json:"state"`
+	Reviewer       string           `json:"reviewer"`
+	DecisionReason string           `json:"decisionReason"`
+	ReviewedAt     *time.Time       `json:"reviewedAt"`
+	PublishStatus  string           `json:"publishStatus"`
+	ReceiptStatus  string           `json:"receiptStatus"`
+	Desk           []deskRiskStatus `json:"desk,omitempty"`
 }
 
 // Validate every historical member against today's authorization, including
@@ -132,8 +134,8 @@ const riskVisible = ` AND ($6::boolean OR NOT EXISTS (
  LEFT JOIN manager_accounts a ON a.id=m->>'id'
  WHERE a.id IS NULL OR NOT (a.group_name=ANY(coalesce($7::text[],'{}')) OR a.id=ANY(coalesce($8::text[],'{}')))))`
 
-const riskSelect = `SELECT r.id::text,r.kind,r.metric,r.threshold,r.version,r.contract,r.side,r.lots,r.observation,
- r.proposer,r.reason,r.proposed_at,r.state,r.reviewer,r.decision_reason,r.reviewed_at,r.publish_status,r.receipt_status`
+const riskSelect = `SELECT r.id::text,r.kind,r.metric,r.threshold,r.version,r.contract,r.side,r.lots,coalesce(r.restore_id::text,''),r.observation,
+ r.proposer,r.reason,r.proposed_at,r.state,r.reviewer,r.decision_reason,r.reviewed_at,r.publish_status,r.receipt_status,` + deskStatusSQL
 
 func (s riskService) watch(c *gin.Context) {
 	focus, ok := approvalFocus(c)
@@ -180,13 +182,19 @@ func (s riskService) watch(c *gin.Context) {
 		riskFail(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"snapshot": observed, "items": items, "total": total})
+	c.JSON(200, gin.H{"tradeDay": tradeDay, "snapshot": observed, "items": items, "total": total})
 }
 
 var riskThreshold = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,19})(\.[0-9]{1,8})?$`)
-var riskKinds = []string{"limit", "warning", "noOpen", "noBuy", "noSell", "closeOnly", "freeze", "manual", "liquidate"}
+var riskKinds = []string{"limit", "warning", "noOpen", "noBuy", "noSell", "closeOnly", "freeze", "manual", "liquidate", "deskPause", "deskCloseOnly", "deskNoBuy", "deskNoSell", "deskLoss", "deskResume"}
 
 func (a riskAction) validate(p principal, snap *riskSnapshot) error {
+	if a.Kind == "deskResume" && !validRestore(a.Restore) || a.Kind != "deskResume" && a.Restore != "" {
+		return riskInvalid("请核对要解除的限制编号")
+	}
+	if strings.HasPrefix(a.Kind, "desk") && (snap.Source != "simulation" || snap.Day != tradeDay || len(snap.Members) == 0 || len(snap.Members) > 200) {
+		return riskInvalid("仅限当前模拟交易日的 1 至 200 个账户")
+	}
 	if !slices.Contains(riskKinds, a.Kind) {
 		return riskInvalid("请选择管理限额或处置建议")
 	}
@@ -204,6 +212,10 @@ func (a riskAction) validate(p principal, snap *riskSnapshot) error {
 		}
 		if (m.Unit == "手" || strings.HasPrefix(m.Unit, "笔")) && !n.IsInt() {
 			return riskInvalid("手数与笔数上限必须是整数")
+		}
+	} else if a.Kind == "deskLoss" {
+		if a.Metric != "" || a.Version != 0 || !riskThreshold.MatchString(a.Threshold) || riskDecimal(a.Threshold).Sign() <= 0 {
+			return riskInvalid("每户亏损限额须为正数")
 		}
 	} else if a.Metric != "" || a.Version != 0 || a.Threshold != "" {
 		return riskInvalid("处置建议不应同时变更限额")
@@ -249,12 +261,15 @@ func (s riskService) propose(c *gin.Context) {
 		if err := in.riskAction.validate(p, &snapshot); err != nil {
 			return err
 		}
+		if err := in.riskAction.deskTargets(ctx, tx, p, snapshot, ""); err != nil {
+			return err
+		}
 		if in.Kind == "limit" {
 			in.Version++
 		}
-		args := append(in.riskScope.args(), in.Kind, in.Metric, in.Threshold, in.Version, in.Contract, in.Side, in.Lots, snapshot, snapshot.Revision, p.Username, in.Reason)
-		err = tx.QueryRow(ctx, `INSERT INTO manager_risk_cases(source,day,scope,target,currency,kind,metric,threshold,version,contract,side,lots,observation,revision,proposer,reason)
-   VALUES($1,$2::text::date,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id::text`, args...).Scan(&id)
+		args := append(in.riskScope.args(), in.Kind, in.Metric, in.Threshold, in.Version, in.Contract, in.Side, in.Lots, snapshot, snapshot.Revision, p.Username, in.Reason, in.Restore)
+		err = tx.QueryRow(ctx, `INSERT INTO manager_risk_cases(source,day,scope,target,currency,kind,metric,threshold,version,contract,side,lots,observation,revision,proposer,reason,restore_id)
+   VALUES($1,$2::text::date,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,nullif($17::text,'')::bigint) RETURNING id::text`, args...).Scan(&id)
 		if err != nil {
 			return err
 		}
@@ -324,6 +339,11 @@ func (s riskService) review(c *gin.Context) {
 		_, err = tx.Exec(ctx, `UPDATE manager_risk_cases SET state=$2,reviewer=$3,decision_reason=$4,reviewed_at=clock_timestamp() WHERE id=$1`, id, in.Decision, p.Username, in.Reason)
 		if err != nil {
 			return err
+		}
+		if in.Decision == "approved" {
+			if err := item.riskAction.deskTargets(ctx, tx, p, snapshot, item.ID); err != nil {
+				return err
+			}
 		}
 		return audit(ctx, tx, p.Username, "复核风险申请", in.Target, in.Reason, gin.H{"state": "pending"}, gin.H{"case": item.ID, "request": item.riskAction, "scope": in.riskScope, "state": in.Decision, "reviewer": p.Username, "publish": "frozen", "receipt": "unavailable"})
 	})

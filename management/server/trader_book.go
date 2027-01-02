@@ -25,6 +25,7 @@ import (
 // A desk belongs to exactly one offline API instance. No state is recovered
 // by guessing, reissuing orders or silently replacing a failed owner.
 type traderDesk struct {
+	pendingRisk sync.Map
 	accounts
 	epoch     string
 	mu        sync.Mutex
@@ -53,6 +54,7 @@ type bookTicket struct {
 }
 
 type traderBook struct {
+	quotes         map[quoteKey]deskQuote
 	closings       map[string]deskClosing
 	marks          map[string]deskAdjustment
 	market         marketHistory
@@ -431,6 +433,9 @@ func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDe
 		if t.book != nil && orders[i].Top != nil {
 			d.captureSignal(t.key[1], orders[i], r)
 		}
+		if t.book != nil && (r.Token != "" || r.observed) {
+			t.book.rememberQuote(orders[i], r, false)
+		}
 		if r.observed {
 			continue
 		} // No order or rejection when the threshold was not met.
@@ -440,6 +445,7 @@ func (d *traderDesk) execute(t bookTicket, orders []familyOrder, rows []familyDe
 			d.orders = append(d.orders, o)
 		}
 	}
+	d.recordRisk(t, rows)
 	record.body = body
 	return body, nil
 }

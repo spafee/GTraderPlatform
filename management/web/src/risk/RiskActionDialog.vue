@@ -15,8 +15,9 @@ import {
   type RiskCase,
   type RiskAction,
 } from './model'
+import DeskReceipts from './DeskReceipts.vue'
 import EvidenceTable from './EvidenceTable.vue'
-const props = defineProps<{ current: Snapshot; metric?: Metric; item?: RiskCase }>()
+const props = defineProps<{ tradeDay?: string; current: Snapshot; metric?: Metric; item?: RiskCase }>()
 const emit = defineEmits<{ close: [saved: boolean] }>()
 const session = useSession()
 const basis = props.item?.observation ?? props.current
@@ -48,10 +49,32 @@ const reason = shallowRef(''),
   confirmation = shallowRef('')
 const busy = shallowRef(false),
   blocked = shallowRef(false)
-const strong = computed(() => request.value.kind === 'liquidate' && decision.value !== 'rejected')
+const desk = computed(() => request.value.kind.startsWith('desk'))
+const canDesk =
+  basis.source === 'simulation' &&
+  basis.day === props.tradeDay &&
+  basis.members.length > 0 &&
+  basis.members.length <= 200
+const strong = computed(
+  () => (desk.value || request.value.kind === 'liquidate') && decision.value !== 'rejected',
+)
 function check(next: string) {
   if (!reason.value.trim()) return
   issue.value = ''
+  if (action.kind === 'deskLoss') {
+    if (
+      !/^(0|[1-9][0-9]{0,19})(\.[0-9]{1,8})?$/.test(action.threshold) ||
+      !/[1-9]/.test(action.threshold)
+    ) {
+      issue.value = '请输入正数亏损限额'
+      return
+    }
+  } else if (action.kind !== 'limit') action.threshold = ''
+  if (action.kind !== 'deskResume') delete action.restore
+  else if (!/^[1-9][0-9]{0,18}$/.test(action.restore ?? '')) {
+    issue.value = '请输入要解除的原限制编号'
+    return
+  }
   if (action.kind === 'liquidate') {
     const position = basis.positions[index.value]
     if (
@@ -99,7 +122,7 @@ async function save() {
   }
   try {
     await api(url, { method: 'POST', body: JSON.stringify(body) })
-    ElMessage.success(props.item ? '已记录管理复核，未发布' : '风险建议已提交复核')
+    ElMessage.success(props.item ? '已记录复核结果' : '风险申请已提交复核')
     emit('close', true)
   } catch (e) {
     issue.value = errorText(e)
@@ -114,7 +137,7 @@ async function save() {
   <el-dialog
     :model-value="true"
     width="min(705px,94vw)"
-    :title="item ? '风险申请 #' + item.id : metric ? '设置观察限额' : '提出风险处置建议'"
+    :title="item ? '风险申请 #' + item.id : metric ? '设置观察限额' : '提出风险处置申请'"
     :show-close="!busy"
     :close-on-press-escape="!busy"
     :close-on-click-modal="false"
@@ -135,6 +158,7 @@ async function save() {
             item.decisionReason
           }}
         </p>
+        <DeskReceipts v-if="item.desk?.length" :rows="item.desk" />
         <details class="spaced">
           <summary>申请时的指标快照</summary>
           <div class="scroll metrics">
@@ -181,14 +205,36 @@ async function save() {
         </template>
         <template v-else>
           <label
-            >建议动作<select v-model="action.kind" class="field">
+            >处置动作<select v-model="action.kind" class="field">
               <template v-for="(label, k) in actions" :key="k"
-                ><option v-if="k !== 'limit' && (k !== 'liquidate' || canLiquidate)" :value="k">
+                ><option
+                  v-if="
+                    k !== 'limit' &&
+                    (!k.startsWith('desk') || canDesk) &&
+                    (k !== 'liquidate' || canLiquidate)
+                  "
+                  :value="k"
+                >
                   {{ label }}
                 </option></template
               >
             </select></label
           >
+          <label v-if="action.kind === 'deskLoss'"
+            >每户亏损限额（{{ basis.currency }}）<input
+              v-model.trim="action.threshold"
+              inputmode="decimal"
+              class="field"
+              maxlength="29"
+              placeholder="输入正数"
+          /></label>
+          <label v-if="action.kind === 'deskResume'"
+            >原限制编号<input
+              v-model.trim="action.restore"
+              class="field"
+              maxlength="19"
+              placeholder="输入编号，不含 #"
+          /></label>
           <div v-if="action.kind === 'liquidate'" class="criteria spaced">
             <label
               >样本持仓<select v-model="index" class="field">
@@ -226,7 +272,9 @@ async function save() {
           <p>{{ reason }}</p>
         </div>
         <label v-if="strong" class="spaced"
-          >输入账户编号 {{ basis.target }} 确认强平建议<input
+          >输入{{ desk ? '范围标识' : '账户编号' }} {{ basis.target }} 确认{{
+            desk ? '模拟交易变更' : '强平建议'
+          }}<input
             v-model.trim="confirmation"
             class="field"
             autocomplete="off"
@@ -234,7 +282,14 @@ async function save() {
         /></label>
       </template>
       <p class="warn spaced">
-        平台发布冻结，尚无执行回执。管理复核只记录建议，观察限额仅供本页比较，不触发交易或解除未决冻结。
+        <span v-if="request.kind === 'deskLoss'"
+          >各账户分别计算。请求受理前，累计平仓盈亏加结算盯市盈亏再扣成交手续费，净亏损达到限额时禁止开仓，低于限额后自动恢复本条开仓许可。未计实时浮盈亏和未成交费用。同一请求内各行共用受理前快照。</span
+        >
+        <template v-if="desk"
+          >仅限当日、所选币种和复核时的成员。通过后模拟交易服务逐笔检查新委托，原委托仍可成交和撤余。解除仅针对指定编号。正式平台发布冻结。</template
+        ><template v-else
+          >平台发布冻结，尚无执行回执。管理复核只记录建议，观察限额仅供本页比较，不触发交易或解除未决冻结。</template
+        >
       </p>
       <p v-if="issue" role="alert" class="negative">{{ issue }}</p>
       <div class="strip foot">

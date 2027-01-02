@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"gtrader/manager/internal/deskrouter"
 )
 
 // One owner, two sibling accounts and two contracts. Every amount below is
@@ -60,12 +63,33 @@ func TestTraderJointOwner(t *testing.T) {
 	receive()
 	trade, stopTrader := splitProcess(t, dsn, "trader")
 	defer stopTrader()
+	// Stop each router before its test context is cancelled. Each planned
+	// replacement uses new ports assigned by the OS.
+	stopRouter := func() {}
+	defer func() { stopRouter() }()
+	route := func(api, trade *splitHandler) http.Handler {
+		stopRouter()
+		t.Helper()
+		if binary := os.Getenv("MANAGER_TEST_ROUTER"); binary != "" {
+			gateway, stop := splitRouter(t, binary, api, trade)
+			stopRouter = stop
+			return gateway
+		}
+		h, err := deskrouter.New(api.port, trade.port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	gateway := route(api, trade)
+	a.r, b.r = gateway, gateway
+	a.call("GET", "me", "", 200)
 	var token, book string
 	client := clientFixture{t: t, cookie: a.cookie, r: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Trading-Book", book)
 		r.Header.Set("X-Order-Request", r.URL.Query().Get("ref"))
-		trade.ServeHTTP(w, r)
+		gateway.ServeHTTP(w, r)
 	})}
 	login := func() {
 		t.Helper()
@@ -141,6 +165,7 @@ func TestTraderJointOwner(t *testing.T) {
 	parent := setMasterRange("*")
 	receive()
 	stopAPI()
+	a.call("GET", "me", "", 502)
 	type attempt struct {
 		ref, payload, account string
 		lots                  int
@@ -227,7 +252,44 @@ func TestTraderJointOwner(t *testing.T) {
 			t.Fatal(id, row)
 		}
 	}
+	familyPath := "mandates/trading-book?day=" + tradeDay + "&account=931001&view=family&currency=CNY"
+	var prev string
 	frozen := func() {
+		w := client.call("GET", familyPath, "", 200)
+		var m monitorFamily
+		if json.Unmarshal(w.Body.Bytes(), &m) != nil || m.Pin == "" || m.Basis != "" || m.Remaining != "56400.00" || len(m.Members) != 3 {
+			t.Fatalf("missing family %.550s", w.Body)
+		}
+		pending, denied, working := 0, 0, 0
+		for _, g := range m.Buckets {
+			if g.Currency != "CNY" {
+				continue
+			}
+			pending += g.Pending
+			denied += g.Rejected
+			working += g.Working
+			path := "mandates/trading-book?day=" + tradeDay + "&account=" + g.Account + "&trader=" + g.Trader + "&contract=" + g.Contract + "&currency=CNY&pin="
+			if prev != "" {
+				client.call("GET", path+prev, "", 409)
+			}
+			detail := client.call("GET", path+m.Pin, "", 200)
+			var v struct {
+				Orders []orderPicture
+				Total  int
+			}
+			if json.Unmarshal(detail.Body.Bytes(), &v) != nil || v.Total != g.Orders || len(v.Orders) != g.Orders {
+				t.Fatal("wrong detail count", g)
+			}
+			for _, r := range v.Orders {
+				if r.Trader != g.Trader || r.Contract != g.Contract || r.Currency != "CNY" {
+					t.Fatal("wrong detail", g)
+				}
+			}
+		}
+		if pending != 1 || denied != 7 || working != 4+3+4 {
+			t.Fatal("wrong family buckets", m.Buckets)
+		}
+		prev = m.Pin
 		t.Helper()
 		check(order.Account, "37360.00", "842400.00", "240.00", "120000.00", "56400.00", 1, "")
 		check(child.Account, "19040.00", "480960.00", "0.00", "0.00", "56400.00", 0, "")
@@ -236,6 +298,7 @@ func TestTraderJointOwner(t *testing.T) {
 	stopTrader()
 	trade, stopRestored := splitProcess(t, dsn, "trader")
 	defer stopRestored()
+	gateway = route(api, trade)
 	client.call("POST", "trader/orders", `{"action":"query"}`, 401)
 	login()
 	for i, q := range requests {
@@ -248,7 +311,8 @@ func TestTraderJointOwner(t *testing.T) {
 	// A new session may reconcile the old receipt but cannot add risk.
 	reviewAPI, stopReview := splitProcess(t, dsn, "api")
 	defer stopReview()
-	a.r, b.r = reviewAPI, reviewAPI
+	gateway = route(reviewAPI, trade)
+	a.r, b.r = gateway, gateway
 	profile := profileFor(a, order.Account).Account
 	profile.Status = "只平仓"
 	updateProfile(a, profile, 200)

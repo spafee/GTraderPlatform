@@ -204,6 +204,13 @@ func (d *traderDesk) applySettlement(q deskSettlement, restoring bool) (string, 
 	}
 	b.check = &next
 	b.marks = adjustments
+	if q.Revision > 0 {
+		for k, quote := range b.quotes {
+			if quote.market == q.Market {
+				delete(b.quotes, k)
+			}
+		}
+	}
 	if b.closings == nil {
 		b.closings = map[string]deskClosing{}
 	}

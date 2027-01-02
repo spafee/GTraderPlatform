@@ -78,6 +78,18 @@ test('runtime administrator visits every business view and original workflow wit
     } else if (id === 'trading') {
       await expect(main.locator('table[aria-label="委托"] tbody tr').first()).toBeVisible()
       await expect(main).not.toContainText('持续交易观测')
+      await main.getByRole('button', { name: '更正与冲销', exact: true }).click()
+      await main
+        .getByRole('table', { name: '更正与冲销' })
+        .getByRole('button', { name: '详情' })
+        .first()
+        .click()
+      const trail = page.getByRole('region', { name: '成交修订记录' })
+      await expect(trail).toContainText('原始成交')
+      await expect(trail).toContainText('更正编号')
+      await expect(trail).toContainText('版本 0 → 1')
+      await page.keyboard.press('Escape')
+      await expect(trail).not.toBeVisible()
     } else if (id === 'monitor') {
       await expect(main.getByText('交易进程核账明细')).toBeVisible()
       await main.getByLabel('核账分类').selectOption('ledger')

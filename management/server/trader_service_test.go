@@ -29,7 +29,12 @@ func TestSplitChild(t *testing.T) {
 	}
 }
 
-func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
+type splitHandler struct {
+	http.Handler
+	port int
+}
+
+func splitProcess(t *testing.T, dsn, mode string) (*splitHandler, func()) {
 	t.Helper()
 	binary, err := os.Executable()
 	if err != nil {
@@ -54,6 +59,26 @@ func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
 	} else {
 		cmd.Env = append(cmd.Env, "MANAGER_MARKET_SOURCE="+os.Getenv("MANAGER_MARKET_SOURCE"))
 	}
+	return launchSplit(t, cmd, addr, mode)
+}
+
+// Run the production binary without inheriting database or account settings.
+func splitRouter(t *testing.T, binary string, api, trade *splitHandler) (http.Handler, func()) {
+	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	_, port, _ := net.SplitHostPort(addr)
+	cmd := exec.CommandContext(t.Context(), binary, "-listen", port, "-api", strconv.Itoa(api.port), "-trader", strconv.Itoa(trade.port))
+	cmd.Env = []string{"TZ=UTC"}
+	return launchSplit(t, cmd, addr, "desk-router")
+}
+
+func launchSplit(t *testing.T, cmd *exec.Cmd, addr, mode string) (*splitHandler, func()) {
+	t.Helper()
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -77,7 +102,7 @@ func splitProcess(t *testing.T, dsn, mode string) (http.Handler, func()) {
 		if e == nil {
 			conn.Close()
 			target := &url.URL{Scheme: "http", Host: addr}
-			return httputil.NewSingleHostReverseProxy(target), stop
+			return &splitHandler{httputil.NewSingleHostReverseProxy(target), conn.RemoteAddr().(*net.TCPAddr).Port}, stop
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
@@ -210,6 +235,8 @@ func TestTraderSplitProcess(t *testing.T) {
 	}
 	step("query", 0, `"remaining":"398800.00"`)
 	step("cancel", 0, `"state":"pending"`)
+	step("fill", 1, `"executed":1`)
+	step("fill", 1, `"replay":true`)
 	step("confirm", 2, `"remaining":"759520.00"`)
 	send("next", order, `"remaining":"158320.00"`)
 	a.r, stopAdmin = splitProcess(t, dsn, "api")
@@ -221,6 +248,28 @@ func TestTraderSplitProcess(t *testing.T) {
 	if got := client.call("GET", query, "", 200); !strings.Contains(got.Body.String(), `"remaining":"158320.00"`) {
 		t.Fatal(got.Body.String())
 	}
+	checkExecutions := func() int {
+		t.Helper()
+		got := client.call("GET", query+"&state=executions&filter=first", "", 200)
+		var result struct {
+			Total      int
+			Executions []executionPicture
+		}
+		if json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Total != 2 || len(result.Executions) != 2 {
+			t.Fatal(got.Body.String())
+		}
+		newer, older := result.Executions[0], result.Executions[1]
+		if newer.Sequence <= older.Sequence || newer.Phase != "confirm" || older.Phase != "pending" || newer.Executed != 2 || older.Executed != 1 {
+			t.Fatal(result)
+		}
+		for _, x := range result.Executions {
+			if x.Request != "first" || x.Row != 1 || x.Counter == "" || x.Delta != 1 || x.DeltaFee != "240.00" || x.DeltaMargin != "120000.00" {
+				t.Fatal(x)
+			}
+		}
+		return newer.Sequence
+	}
+	fillSequence := checkExecutions()
 	checkSignals := func(count int) {
 		t.Helper()
 		got := client.call("GET", query+"&state=signals&filter=signal-A", "", 200)
@@ -297,6 +346,9 @@ func TestTraderSplitProcess(t *testing.T) {
 		t.Fatal("missing restored admin order")
 	}
 	checkUsage(5, true)
+	if checkExecutions() != fillSequence {
+		t.Fatal("handoff changed fills")
+	}
 	if pendingEvidence() != originalEvidence {
 		t.Fatal("planned handoff changed admission evidence")
 	}

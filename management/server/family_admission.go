@@ -25,6 +25,7 @@ type familyOrder struct {
 
 type familyDecision struct {
 	MasterScope        *masterScopeReceipt `json:"masterScope,omitempty"`
+	RiskChecks         []deskRiskCheck     `json:"riskChecks,omitempty"`
 	IOCPrice           string              `json:"iocPrice,omitempty"`
 	observed           bool
 	ownerStatus        int64
@@ -141,7 +142,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 		for i, q := range req.Orders {
 			r := &rows[i]
 			r.Account, r.Batch, r.Strategy = q.Account, q.Batch, q.Strategy
-			reason, err := q.compile(ctx, tx, p, r)
+			reason, err := q.compile(ctx, tx, p, r, desk)
 			if err != nil {
 				var problem rateIssue
 				if errors.As(err, &problem) || errors.Is(err, errCurrencyRule) {
@@ -189,7 +190,7 @@ func (a accounts) admitBatch(c *gin.Context, desk *traderDesk) {
 	c.JSON(200, gin.H{"orders": rows, "offline": true})
 }
 
-func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *familyDecision) (string, error) {
+func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *familyDecision, desk *traderDesk) (string, error) {
 	status, versions, err := tradingVersions(ctx, tx, p, q.Account)
 	if err != nil {
 		return "", err
@@ -240,6 +241,9 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 		return route.Denial, nil
 	}
 	r.Master, r.Counter = route.Master, route.Counter
+	if reason, e := q.deskControls(ctx, tx, s.Currency, s.Digits, desk, r); e != nil || reason != "" {
+		return reason, e
+	}
 	var bid, ask *string
 	if q.MarketTop != nil {
 		bid, ask = &q.MarketTop.Bid, &q.MarketTop.Ask
