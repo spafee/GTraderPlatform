@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS manager_report_sources (
     version bigint NOT NULL DEFAULT 1,
     prepared bigint NOT NULL DEFAULT 0
 );
-INSERT INTO manager_report_sources(name) VALUES ('account'),('book'),('history'),('trade'),('trial') ON CONFLICT DO NOTHING;
+INSERT INTO manager_report_sources(name) VALUES ('account'),('book'),('history'),('trade'),('trial'),('risk_cases') ON CONFLICT DO NOTHING;
 CREATE OR REPLACE FUNCTION manager_report_dirty() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP<>'TRUNCATE' THEN
@@ -24,7 +24,7 @@ BEGIN
         ('manager_trade_cuts','trade'), ('manager_trade_order_facts','trade'),
         ('manager_trade_fill_facts','trade'), ('manager_trade_adjustments','trade'),
         ('manager_trade_counter_facts','trade'), ('manager_ops_exchange','trade'), ('manager_ops_region','trade'),
-        ('manager_settlement_trials','trial'), ('manager_settlement_reviews','trial')
+        ('manager_settlement_trials','trial'), ('manager_settlement_reviews','trial'), ('manager_risk_cases','risk_cases')
     ) AS x(tab,domain) LOOP
         EXECUTE format('CREATE OR REPLACE TRIGGER mgr_report_insert AFTER INSERT ON %I REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION manager_report_dirty(%L)',src.tab,src.domain);
         EXECUTE format('CREATE OR REPLACE TRIGGER mgr_report_update AFTER UPDATE ON %I REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION manager_report_dirty(%L)',src.tab,src.domain);

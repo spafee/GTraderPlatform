@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
+import FamilyPeriod from './FamilyPeriod.vue'
 import { useRoute } from 'vue-router'
 import { useSession } from '../session'
 import { useRead } from '../useRead'
@@ -52,6 +53,12 @@ const route = useRoute()
 const day = ref(
   typeof route.query.day === 'string' ? route.query.day : (session.user?.businessDay ?? '2026-12-25'),
 )
+const showPeriod = ref(false)
+function inspectDay(next: string) {
+  showPeriod.value = false
+  if (day.value === next) refresh()
+  else day.value = next
+}
 const endpoint = portfolioEndpoint + '/families'
 const url = computed(() => (day.value ? endpoint + '?day=' + encodeURIComponent(day.value) : ''))
 const { data, error, refresh } = useRead<Report>(url)
@@ -135,6 +142,9 @@ async function submit(action: 'submit' | 'confirm') {
       <div class="phead">
         <h2>主子账户结算</h2>
         <div class="toolbar">
+          <el-button v-if="session.can('report.read')" :disabled="busy" @click="showPeriod = true"
+            >跨日结算分析</el-button
+          >
           <label>结算日 <input v-model="day" type="date" :disabled="busy" /></label
           ><el-button :disabled="busy || !day" @click="refresh">刷新核对</el-button>
         </div>
@@ -264,6 +274,7 @@ async function submit(action: 'submit' | 'confirm') {
         </div>
       </section>
     </template>
+    <FamilyPeriod v-if="showPeriod" :day="day" @close="showPeriod = false" @inspect="inspectDay" />
     <el-dialog
       v-if="active"
       :model-value="true"

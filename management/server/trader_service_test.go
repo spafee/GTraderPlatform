@@ -490,7 +490,40 @@ func TestTraderSplitProcess(t *testing.T) {
 			t.Fatal(match, got)
 		}
 	}
+	var perf struct {
+		Pin         string
+		Performance []struct {
+			Account, Trader, Contract, Product, Counter, Fee, Realized, Net string
+			Executed, Lines                                                 int
+		}
+	}
+	family := client.call("GET", "mandates/trading-book?day="+tradeDay+"&account=931001&view=family&currency=CNY", "", 200)
+	if json.Unmarshal(family.Body.Bytes(), &perf) != nil || len(perf.Performance) != 1 {
+		t.Fatalf("performance: %+v", perf)
+	}
+	line := perf.Performance[0]
+	if line.Account != order.Account || line.Trader == "" || line.Contract != "IF2701" || line.Product != "IF" || line.Counter != "CN01" || line.Executed != 4 || line.Lines != 3 || line.Fee != "960.00" || line.Realized != "0.00" || line.Net != "-960.00" {
+		t.Fatalf("replayed or missing executions: %+v", line)
+	}
+	const exportPath = "mandates/trading-book/export"
+	body := func(pin string) string {
+		return fundJSON(a, map[string]any{"day": tradeDay, "master": "931001", "currency": "CNY", "pin": pin, "axis": "counter"})
+	}
+	client.call("POST", exportPath, body("stale"), 409)
+	client.call("POST", exportPath, strings.Replace(body(perf.Pin), "{", `{"rows":[],`, 1), 400)
+	job := decodePortfolio[reportJob](t, client.call("POST", exportPath, body(perf.Pin), 200))
+	if job.State != "queued" || job.ID == "" {
+		t.Fatal(job)
+	}
 	stopRestored()
+	if err := runReportJob(t.Context(), f.db); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := jobsFor(a); len(jobs) != 1 || jobs[0].Rows != 2 || jobs[0].State != "ready" {
+		t.Fatal(jobs)
+	}
+	file := a.call("GET", "reports/jobs/"+job.ID+"/download", "", 200)
+	verifyDeskWorkbook(t, file.Body.Bytes(), perf.Pin)
 	// Consume the same handoff concurrently. At most one candidate receives its original epoch.
 	results := make(chan *traderDesk, 2)
 	for range 2 {

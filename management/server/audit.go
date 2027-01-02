@@ -148,6 +148,8 @@ func auditFailureTarget(c *gin.Context) (string, string) {
 		return "管理交易权限模板", "交易权限"
 	case "/api/mandates/:id/review":
 		return "复核交易权限", "交易权限"
+	case "/api/mandates/trading-book/export":
+		return "申请成交业绩导出", "交易权限"
 	case "/api/mandates/trading-book":
 		return "核对模拟资金", "交易权限"
 	case "/api/mandates/family":

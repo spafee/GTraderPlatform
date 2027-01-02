@@ -73,6 +73,25 @@ const reportDifferences = `SELECT f.day,f.account_id AS account,v.team,f.market,
  FROM manager_trade_reconciliation f JOIN visible v ON v.id=f.account_id CROSS JOIN parameters d
  WHERE f.source='simulation' AND f.day BETWEEN d.start_day AND d.end_day`
 
+// Shared cases count once. Check both current group authority and frozen
+// membership, so a later transfer cannot disclose a former member's history.
+const reportRiskEvents = `SELECT r.day,r.source AS riskSource,r.scope AS riskScope,r.target AS riskTarget,
+ CASE WHEN r.scope='group' THEN r.target ELSE v.team END AS team,
+ r.currency,r.kind AS riskAction,r.state,r.id AS caseId
+ FROM manager_risk_cases r CROSS JOIN parameters d
+ LEFT JOIN visible v ON r.scope<>'group' AND v.id=r.target
+ WHERE r.day BETWEEN d.start_day AND d.end_day AND (
+ (r.scope='account' AND v.id IS NOT NULL) OR (
+ ((r.scope='group' AND ($1 OR r.target=ANY($2::text[]))) OR
+ (r.scope='family' AND ($1 OR v.team=ANY($2::text[])) AND EXISTS (
+ SELECT FROM manager_accounts a WHERE a.id=v.id AND a.level='主账户')
+ AND NOT EXISTS (SELECT FROM manager_accounts child WHERE child.parent_id=v.id
+ AND NOT EXISTS (SELECT FROM visible cv WHERE cv.id=child.id))))
+ AND jsonb_typeof(r.observation->'members')='array' AND r.observation->'members'<>'[]'::jsonb
+ AND NOT EXISTS (SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.observation->'members')='array'
+ THEN r.observation->'members' ELSE '[]'::jsonb END) member
+ WHERE NOT EXISTS (SELECT FROM visible mv WHERE mv.id=member->>'id'))))`
+
 const reportTrials = `SELECT t.day,t.target AS account,v.team,t.kind AS scope,coalesce(a.state,'pending') AS state,
  t.id AS batchId,(t.statement->'summary'->>'issues')::integer AS issues
  FROM manager_settlement_trials t JOIN visible v ON v.id=t.target CROSS JOIN parameters d
@@ -120,6 +139,8 @@ func (q reportQuery) source(prepared bool) (prefix, src string) {
 		}
 	case "funds", "fees", "pnl":
 		src = reportFunds
+	case "riskEvents":
+		src = reportRiskEvents
 	case "settlement":
 		src = reportTrials
 	case "positions", "fills", "differences":

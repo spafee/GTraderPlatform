@@ -41,6 +41,7 @@ type reportQuery struct {
 func reportDimensions(names string) []reportColumn {
 	cols := []reportColumn{}
 	labels := map[string]string{
+		"riskScope": "对象范围", "riskTarget": "风险对象", "riskSource": "数据来源", "riskAction": "风险事项", "caseId": "申请编号",
 		"term": "交易段", "ticks": "成交价（跳）", "period": "周期起日", "group": "账户组", "groupType": "组织类型", "account": "账户", "currency": "币种", "market": "交易所", "region": "监管市场", "country": "国家",
 		"product": "品种", "contract": "合约", "side": "方向", "strategy": "策略", "venue": "通道", "state": "状态", "scope": "试算类型",
 		"day": "业务日", "orderId": "委托编号", "fillId": "成交编号", "rawLots": "原始手数", "rawPrice": "原始价格", "price": "有效价",
@@ -148,7 +149,19 @@ func reportCatalog() []reportKind {
 	settlement.identity = "batchId"
 	settlement.domains = []string{"trial"}
 	settlement.permissions = []string{"settlement.read", "funds.read", "trades.read"}
-	return []reportKind{daily, monthly, funds, fills, positions, profit, fees, riskReport, settlement, differences}
+	events := base("riskEvents", "风险事件统计", "按业务日统计风险申请，单户、账户组及主子账户申请各计一次。状态为当前管理复核结果，不代表已执行。", "cases",
+		m("cases", "申请数", "笔", "每份风险申请计一次", "count(*)"),
+		m("warnings", "预警申请", "笔", "仅风险预警申请", "count(*) FILTER (WHERE riskAction='warning')"),
+		m("awaiting", "待复核", "笔", "尚未复核", "count(*) FILTER (WHERE state='pending')"),
+		m("approvedCases", "已批准", "笔", "管理复核通过", "count(*) FILTER (WHERE state='approved')"),
+		m("rejectedCases", "已驳回", "笔", "管理复核驳回", "count(*) FILTER (WHERE state='rejected')"))
+	events.Dimensions = reportDimensions("period riskSource group groupType riskScope riskTarget currency riskAction state")
+	events.DefaultGroups = []string{"period", "riskSource", "currency", "riskAction"}
+	events.details = reportDimensions("day caseId")
+	events.identity = "caseId"
+	events.permissions = []string{"risk.read", "trades.read", "funds.read"}
+	events.domains = []string{"risk_cases"}
+	return []reportKind{daily, monthly, funds, fills, positions, profit, fees, riskReport, settlement, differences, events}
 }
 
 var reportKinds = reportCatalog()

@@ -36,6 +36,12 @@ test('runtime administrator visits every business view and original workflow wit
       await expect(main.locator('.vxe-body--row').first()).toBeVisible()
       await expect(main).toContainText('原始最小单位')
       if (id === 'accounts') {
+        await page.getByRole('button', { name: '表格设置' }).click()
+        const settings = page.getByRole('dialog', { name: '表格设置' })
+        await expect(settings.getByLabel('交易段', { exact: true })).toBeChecked()
+        await expect(settings.getByLabel('交易编号', { exact: true })).toBeDisabled()
+        await settings.getByRole('button', { name: '取消' }).click()
+        await expect(settings).not.toBeVisible()
         const detail = page.getByRole('region', { name: '账户详情' })
         await detail.getByRole('button', { name: '费率' }).click()
         await expect(detail).toContainText('每手手续费')

@@ -138,3 +138,22 @@ func TestFamilyExchangeMargin(t *testing.T) {
 		t.Fatal("customer margin substituted for missing exchange basis")
 	}
 }
+
+func TestFamilyPeriodPrecision(t *testing.T) {
+	original := dailyStatement{HoldingPnL: "9007199254740993.01", ClosePnL: "-4.00", Fee: "0.01", CompanyIncome: "0.00", ExchangeCost: "0.01"}
+	current := original
+	current.Fee = "0.02"
+	current.CompanyIncome = "0.01"
+	r := periodReport{Group: "counter"}
+	index := map[[2]string]*periodGroup{}
+	for _, day := range []string{"2026-12-24", "2026-12-25"} {
+		d := familyReport{Day: day, Counters: []*counterClose{{Code: "CT", ID: "1", Differences: []string{"cash", "margin"}}}}
+		for _, ccy := range []string{"CNY", "USD"} {
+			d.Books = append(d.Books, closingBook{Account: "A", Master: "M", Counter: "CT", Currency: ccy, Version: "2", Bill: &current, first: &original})
+		}
+		r.include(d, index)
+	}
+	if len(r.Groups) != 2 || len(r.Checks) != 2 || *r.Checks[0].Differences != 2 || r.Groups[0].Amounts["net"] != "18014398509481977.98" || r.Groups[1].Amounts["change"] != "-0.02" {
+		t.Fatal(r.Groups, r.Checks)
+	}
+}

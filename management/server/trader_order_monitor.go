@@ -123,6 +123,12 @@ const orderPageSize = 30
 
 func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (gin.H, bool) {
 	pin, trader, contract, currency := c.Query("pin"), c.Query("trader"), c.Query("contract"), c.Query("currency")
+	market, product := c.Query("market"), c.Query("product")
+	counter, versionFilter := c.Query("counter"), c.Query("counterVersion")
+	if (counter != "" || versionFilter != "" || market != "" || product != "") && (pin == "" || !bindingCode.MatchString(counter) || versionFilter == "" || currency == "") {
+		fail(c, 400, "请核对快照、柜台和柜台版本")
+		return nil, false
+	}
 	if pin != "" {
 		if !actor(c).Can("risk.read") {
 			fail(c, 403, "需要风险查询权限")
@@ -198,6 +204,9 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 		if pin != "" && (r.Trader != trader || r.Contract != contract || r.Currency != currency) {
 			continue
 		}
+		if counter != "" && (r.Counter != counter || r.Evidence == nil || r.Evidence.CounterVersion != versionFilter || r.Evidence.Market != market || r.Evidence.Product != product || r.Executed == 0 && state != "executions") {
+			continue
+		}
 		if state != "" && state != "executions" && state != r.State && !(state == "active" && r.Working > 0) {
 			continue
 		}
@@ -233,6 +242,8 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 // Capture only the selected versions from the original accepted instruction.
 // Report processing and planned replay must never look up today's policies.
 type admissionEvidence struct {
+	Product        string              `json:"product,omitempty"`
+	Market         string              `json:"market,omitempty"`
 	LotPolicy      *marketLotReceipt   `json:"lotPolicy,omitempty"`
 	MasterScope    *masterScopeReceipt `json:"masterScope,omitempty"`
 	At             string              `json:"at"`
@@ -257,7 +268,7 @@ type admissionSource struct {
 }
 
 func originalEvidence(q familyOrder, r familyDecision) *admissionEvidence {
-	e := &admissionEvidence{LotPolicy: r.LotPolicy, At: q.At, Master: r.Master, Vendor: r.Vendor, CounterVersion: strconv.FormatInt(r.CounterVersion, 10),
+	e := &admissionEvidence{Product: r.Quote.Product, Market: r.Quote.Market, LotPolicy: r.LotPolicy, At: q.At, Master: r.Master, Vendor: r.Vendor, CounterVersion: strconv.FormatInt(r.CounterVersion, 10),
 		Revision: strconv.FormatInt(r.Revision, 10), FundVersion: strconv.FormatInt(r.FundVersion, 10), Grant: r.Grant, Receipt: r.Receipt, MasterScope: r.MasterScope,
 		Margin: r.Quote.Margin.Amount, Fee: r.Quote.Fee.Amount, Sources: make([]admissionSource, 0, 4)}
 	for _, src := range []*rateSource{r.Quote.Margin.Floor, r.Quote.Margin.Company, r.Quote.Fee.Floor, r.Quote.Fee.Company} {

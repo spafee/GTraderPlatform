@@ -901,6 +901,238 @@
         }
       }
     },
+    "/account-tree": {
+      "get": {
+        "operationId": "getAccountTree",
+        "summary": "按可见范围分页查询内部账户，传 parent 展开下级，默认排除已销户",
+        "parameters": [
+          {
+            "name": "parent",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exclude",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "includeClosed",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "items 为账户节点，selectable 表示匹配条件，children 为可见子账户数，more 表示还有下一页"
+          },
+          "400": {
+            "description": "无效查询"
+          },
+          "403": {
+            "description": "无账户读取权限"
+          }
+        }
+      }
+    },
+    "/account-view": {
+      "get": {
+        "operationId": "getAccountView",
+        "summary": "查询个人表格设置",
+        "parameters": [
+          {
+            "name": "view",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "accounts",
+                "stats",
+                "risk"
+              ]
+            },
+            "in": "query"
+          },
+          {
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "management",
+                "run"
+              ]
+            },
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前版本及个人设置，无设置时 settings 为空"
+          },
+          "400": {
+            "description": "设置无效"
+          },
+          "403": {
+            "description": "权限或数据来源不可用"
+          },
+          "409": {
+            "description": "版本已变化"
+          }
+        }
+      },
+      "put": {
+        "operationId": "putAccountView",
+        "summary": "保存或重置个人表格设置",
+        "parameters": [
+          {
+            "name": "view",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "accounts",
+                "stats",
+                "risk"
+              ]
+            },
+            "in": "query"
+          },
+          {
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "management",
+                "run"
+              ]
+            },
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前版本及个人设置，无设置时 settings 为空"
+          },
+          "400": {
+            "description": "设置无效"
+          },
+          "403": {
+            "description": "权限或数据来源不可用"
+          },
+          "409": {
+            "description": "版本已变化"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer"
+                  },
+                  "reset": {
+                    "type": "boolean"
+                  },
+                  "settings": {
+                    "type": "object",
+                    "properties": {
+                      "sort": {
+                        "type": "string"
+                      },
+                      "dir": {
+                        "type": "string"
+                      },
+                      "q": {
+                        "type": "string"
+                      },
+                      "group": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string"
+                      },
+                      "size": {
+                        "type": "integer",
+                        "enum": [
+                          10,
+                          20,
+                          50
+                        ]
+                      },
+                      "alert": {
+                        "type": "boolean"
+                      },
+                      "columns": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/accounts": {
       "get": {
         "operationId": "getAccounts",
@@ -3324,6 +3556,7 @@
           "综合报表"
         ],
         "summary": "提交综合报表 · 后台任务",
+        "description": "跨日结算使用 query.kind=familyPeriod、from、to、period=day、groups=[查询分组]、空 filters 和 detail=false，并传入查询返回的 revision。工作进程重算后比对版本，变化时任务失败。",
         "requestBody": {
           "required": true,
           "content": {
@@ -5291,6 +5524,15 @@
         }
       }
     },
+    "/mandates/trading-book/export": {
+      "post": {
+        "operationId": "exportDeskPerformance",
+        "summary": "管理员按当前主户风险快照提交成交业绩后台任务",
+        "parameters": [{"in":"header","name":"X-GTrader-Request","required":true,"schema":{"type":"string","enum":["1"]}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["master","currency","day","pin","axis"],"properties":{"master":{"type":"string"},"currency":{"type":"string"},"day":{"type":"string","format":"date"},"pin":{"type":"string"},"axis":{"type":"string","enum":["trader","counter","account","product","contract"]}}}}}},
+        "responses":{"200":{"description":"任务已登记，查询 reports/jobs"},"400":{"description":"请求格式或范围无效"},"403":{"description":"无业绩导出权限"},"409":{"description":"快照已变化或不可用"},"429":{"description":"超出并发或任务限额"}}
+      }
+    },
     "/mandates/trading-book": {
       "get": {
         "operationId": "getMandatesTradingBook",
@@ -5316,8 +5558,12 @@
               "type": "string"
             }
           },
-          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。settlements 仅列模拟核心已确认截止的市场，包含 market、day、calendarVersion、ownerCut 与 revision 字符串，revision 为该核心已确认上场次数，0 表示仅确认截止。","schema":{"type":"string","enum":["family"]}},
+          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。performance 在具有 report.read 时按原交易账户、交易员、市场、品种、合约、柜台及版本返回已成交委托汇总。空数组表示无成交，null 表示不可用。settlements 仅列模拟核心已确认截止的市场，包含 market、day、calendarVersion、ownerCut 与 revision 字符串，revision 为该核心已确认上场次数，0 表示仅确认截止。","schema":{"type":"string","enum":["family"]}},
           {"in":"query","name":"currency","description":"主子视图币种，明细须与分组一致，未定价拒单传空值","schema":{"type":"string"}},
+          {"in":"query","name":"market","description":"成交业绩下钻传原快照中的市场，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
+          {"in":"query","name":"product","description":"成交业绩下钻传原快照中的品种，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
+          {"in":"query","name":"counter","description":"成交业绩下钻传原快照中的柜台账户，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
+          {"in":"query","name":"counterVersion","description":"成交业绩下钻传原快照中的柜台版本，与 pin、交易员、合约、币种及柜台版本一并核对","schema":{"type":"string"}},
           {"in":"query","name":"pin","description":"从主子视图进入委托明细时须传原快照标识、交易员、合约和币种。快照变化返回 409。","schema":{"type":"string"}},
           {"in":"query","name":"trader","schema":{"type":"string"}},
           {"in":"query","name":"contract","schema":{"type":"string"}},
@@ -7541,6 +7787,17 @@
         "operationId":"checkFamilyClosing","description":"使用当日模板，合约行在 exchangeCost 后另填 opened、closeToday、closeYesterday 和 exchangeMargin。手数为非负整数，交易所隔夜保证金不含客户加收。TOTAL 仅填最后三列。旧模板需重新核对。","summary":"提交柜台结算单或独立复核",
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["day","counter","snapshot","action","reason"],"properties":{"day":{"type":"string","format":"date"},"counter":{"type":"string"},"snapshot":{"type":"string"},"action":{"type":"string","enum":["submit","confirm"]},"csv":{"type":"string"},"previous":{"type":"string"},"reason":{"type":"string"}}}}}},
         "responses":{"200":{"description":"更新后的按日核对结果"},"400":{"description":"输入错误"},"403":{"description":"权限不足或自审"},"409":{"description":"版本变化或差异未解决"},"413":{"description":"范围过大"}}
+      }
+    },
+    "/market-schedule/portfolio/period": {
+      "get": {
+        "operationId":"getPortfolioPeriod","summary":"同一快照逐日核验组合账簿盈亏、手续费、历史更正和柜台对账",
+        "parameters":[
+          {"name":"from","in":"query","required":true,"schema":{"type":"string","format":"date"}},
+          {"name":"to","in":"query","required":true,"schema":{"type":"string","format":"date"}},
+          {"name":"group","in":"query","required":true,"schema":{"type":"string","enum":["master","account","counter","market","contract"]}}
+        ],
+        "responses":{"200":{"description":"分币种逐组汇总及每日明细，缺少核验版本的分组合计为空。每个柜台日只记一次对账结果。revision 为异步导出的核验版本。"},"400":{"description":"日期或分组错误"},"403":{"description":"缺少全账户、结算或报表相关权限"},"413":{"description":"超过 1000 条账簿日"},"429":{"description":"已有跨日核验进行中"},"504":{"description":"超时，未返回部分合计"}}
       }
     },
     "/market-schedule/portfolio/versions": {
