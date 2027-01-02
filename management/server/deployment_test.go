@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/xuri/excelize/v2"
 )
 
 // Use the same dedicated schema as the HTTP fixture. The independent
@@ -116,7 +117,7 @@ func TestProcessWorker(t *testing.T) {
 	}
 }
 
-// No bridge socket or external endpoint. Only the two children created in
+// No bridge socket or external endpoint. Only the children created in
 // this test can hold the leadership keys for this unique temporary schema.
 func TestProcessStandbyHandoff(t *testing.T) {
 	db, binary, dsn := workerFixture(t)
@@ -153,22 +154,122 @@ func TestProcessStandbyHandoff(t *testing.T) {
 		}
 		t.Fatal("leadership not established", name)
 	}
+	// Hold only the two acknowledged rows in this disposable schema. The
+	// production worker uses SKIP LOCKED, so neither job can finish before
+	// its fault. Never block unrelated report jobs on a database-wide lock.
+	c := clientFixture{t: t, r: testRouter(t, db)}
+	c.signIn("admin")
+	type pending struct {
+		id      string
+		want    reportResult
+		release func()
+	}
+	queue := func(day string) pending {
+		t.Helper()
+		q := reportQuery{Kind: "daily", From: day, To: day, Period: "day", Groups: []string{"period", "account", "currency"}}
+		want := readReport(&c, q)
+		if want.Total == 0 || len(want.Items) != want.Total {
+			t.Fatal("expected one complete page", want.Total)
+		}
+		w := c.call("POST", "reports/jobs", bulkBody(t, map[string]any{"query": q, "revision": want.Revision}), 200)
+		item := decodePortfolio[reportJob](t, w)
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+		var state string
+		if err := tx.QueryRow(ctx, "SELECT state FROM manager_report_jobs WHERE id=$1 FOR UPDATE", item.ID).Scan(&state); err != nil || state != "queued" {
+			t.Fatal(state, err)
+		}
+		return pending{item.ID, want, func() {
+			if err := tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}}
+	}
+	one, two := queue("2026-12-24"), queue("2026-12-25")
+	crash := func(cmd *exec.Cmd) time.Time {
+		t.Helper()
+		at := time.Now()
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if cmd.Wait() == nil {
+			t.Fatal("expected interrupted test child")
+		}
+		return at
+	}
+	verify := func(job pending, stage string, at time.Time, name string) {
+		t.Helper()
+		wait(name)
+		elected := time.Since(at)
+		for {
+			var state string
+			if err := db.QueryRow(ctx, "SELECT state FROM manager_report_jobs WHERE id=$1", job.id).Scan(&state); err != nil {
+				t.Fatal(err)
+			}
+			if state == "ready" {
+				break
+			}
+			if state != "queued" && state != "running" {
+				t.Fatal(job.id, state)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		file := c.call("GET", "reports/jobs/"+job.id+"/download", "", 200)
+		elapsed := time.Since(at)
+		book, err := excelize.OpenReader(file.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer book.Close()
+		rows, err := book.GetRows("统计结果")
+		if err != nil || len(rows) != 1+job.want.Total {
+			t.Fatal(err, len(rows), job.want.Total)
+		}
+		for i, item := range job.want.Items {
+			for j, col := range job.want.Columns {
+				got := ""
+				if j < len(rows[i+1]) {
+					got = rows[i+1][j]
+				}
+				if got != item[col.Key] {
+					t.Fatalf("job %s row %d column %s: %q != %q", job.id, i, col.Key, got, item[col.Key])
+				}
+			}
+		}
+		var n int
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM manager_audit WHERE action='生成报表' AND target=$1", job.id).Scan(&n); err != nil || n != 1 {
+			t.Fatal(job.id, n, err)
+		}
+		t.Logf("recovery=%s leadership=%v download=%v verified_rows=%d generations=%d", stage, elected, elapsed, job.want.Total, n)
+	}
 	first := start("manager_primary_test")
 	wait("manager_primary_test")
 	second := start("manager_standby_test")
 	time.Sleep(1500 * time.Millisecond)
 	wait("manager_primary_test")
-	if err := first.Process.Kill(); err != nil {
+	at := crash(first)
+	one.release()
+	verify(one, "standby", at, "manager_standby_test")
+	at = crash(second)
+	two.release()
+	replacement := start("manager_replacement_test")
+	verify(two, "replacement", at, "manager_replacement_test")
+	if err := replacement.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
-	if first.Wait() == nil {
-		t.Fatal("expected interrupted child")
-	}
-	wait("manager_standby_test")
-	if err := second.Process.Signal(os.Interrupt); err != nil {
+	if err := replacement.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Wait(); err != nil {
-		t.Fatal(err)
+	// After both failures, both results remain accessible with exactly one generation each.
+	if jobs := jobsFor(&c); len(jobs) != 2 || jobs[0].ID != two.id || jobs[1].ID != one.id || jobs[0].State != "ready" || jobs[1].State != "ready" {
+		t.Fatal(jobs)
+	}
+	c.call("GET", "reports/jobs/"+one.id+"/download", "", 200)
+	var n int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM manager_audit WHERE action='生成报表'").Scan(&n); err != nil || n != 2 {
+		t.Fatal(n, err)
 	}
 }

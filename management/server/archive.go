@@ -31,7 +31,9 @@ revision_entries revision_epochs revision_intents revision_jobs revision_plans r
 roll_calendar roll_openings roll_parameters roll_plans roll_state runtime_samples settlement_heads settlement_reviews settlement_trials
 trade_adjustments trade_counter_facts trade_cuts trade_fill_facts trade_frames trade_order_facts v2_checks v2_events v2_proofs v2_windows`
 
-const archiveTables = oldArchiveTables + " ops_productsession ops_productspec ops_priceinput price_reviews market_rules desk_risk_targets desk_risk_checks"
+const v6ArchiveTables = oldArchiveTables + " ops_productsession ops_productspec ops_priceinput price_reviews market_rules desk_risk_targets desk_risk_checks"
+
+const archiveTables = v6ArchiveTables + " trade_links counter_statements close_routes close_checks"
 
 type archiveFile struct {
 	Columns       []string `json:",omitempty"`
@@ -44,7 +46,8 @@ type archiveManifest struct {
 	Files   []archiveFile
 }
 
-const archiveFormat = "manager-business-v6-copy1"
+const archiveFormat = "manager-business-v7-copy1"
+const v6ArchiveFormat = "manager-business-v6-copy1"
 const previousArchiveFormat = "manager-business-v5-copy1"
 const legacyArchiveFormat = "manager-business-v4-copy1"
 
@@ -68,7 +71,7 @@ func archiveColumns(ctx context.Context, tx pgx.Tx, name string) ([]string, erro
 }
 
 func restoreProjection(info archiveFile, format string, local []string, input *os.File) (string, error) {
-	if format == archiveFormat {
+	if format == archiveFormat || format == v6ArchiveFormat {
 		expected, got := slices.Clone(local), slices.Clone(info.Columns)
 		slices.Sort(expected)
 		slices.Sort(got)
@@ -199,6 +202,8 @@ func rehearseArchive(ctx context.Context, db *pgxpool.Pool, dir, digest string) 
 	names := strings.Fields(archiveTables)
 	if m.Format == legacyArchiveFormat || m.Format == previousArchiveFormat {
 		names = strings.Fields(oldArchiveTables)
+	} else if m.Format == v6ArchiveFormat {
+		names = strings.Fields(v6ArchiveTables)
 	} else if m.Format != archiveFormat {
 		return "", errArchive
 	}

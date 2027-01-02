@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -19,7 +20,11 @@ type fundFixture struct {
 func fundSetup(t *testing.T) fundFixture {
 	t.Helper()
 	db := testDB(t)
-	r := testRouter(t, db)
+	return fundOperators(t, db, testRouter(t, db))
+}
+
+func fundOperators(t *testing.T, db *pgxpool.Pool, r http.Handler) fundFixture {
+	t.Helper()
 	admin, review := clientFixture{t: t, r: r}, clientFixture{t: t, r: r}
 	admin.signIn("admin")
 	admin.call("POST", "access/roles", `{"name":"资金复核","permissions":["accounts.read","funds.read","review"],"reason":"独立复核"}`, 200)
