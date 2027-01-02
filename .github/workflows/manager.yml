@@ -79,9 +79,16 @@ jobs:
           browser='^Test(Browser|RuntimeBrowser)$'
           go test -timeout 18m -v -race -count=1 -run "$browser" . >"$RUNNER_TEMP/browser.log" 2>&1 &
           browser_pid=$!
+          # Complementary selectors cover every non-browser test, including new packages.
+          # Keep the original race detector, per-process timeout and job deadline.
+          first='^Test[A-N]'
+          go test -timeout 18m -v -race -count=1 -run "$first" -skip "$browser" ./... >"$RUNNER_TEMP/service-first.log" 2>&1 &
+          first_pid=$!
           failed=0
-          go test -timeout 18m -v -race -count=1 -skip "$browser" ./... | tee "$RUNNER_TEMP/service.log" || failed=1
+          go test -timeout 18m -v -race -count=1 -skip "$browser|$first" ./... >"$RUNNER_TEMP/service-rest.log" 2>&1 || failed=1
+          wait "$first_pid" || failed=1
           wait "$browser_pid" || failed=1
+          cat "$RUNNER_TEMP/service-first.log" "$RUNNER_TEMP/service-rest.log" | tee "$RUNNER_TEMP/service.log"
           cat "$RUNNER_TEMP/browser.log"
           test "$failed" = 0
           grep -q '^--- PASS: TestBrowser ' "$RUNNER_TEMP/browser.log"
