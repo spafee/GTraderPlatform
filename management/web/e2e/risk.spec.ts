@@ -59,6 +59,45 @@ test('sample observations, management-only approval and a distinct shared scope'
     await reviewer.getByRole('button', { name: '风险指标' }).click()
     await expect(reviewer.getByRole('row').filter({ hasText: '单笔最大数量' })).toContainText('越限')
     await expect(reviewer.getByRole('button', { name: '处置申请' })).toHaveCount(0)
+    for (const kind of ['deskPause', 'deskResume', 'deskLoss']) {
+      // The last independent approval changes the observation revision.
+      await page.reload()
+      await page.getByRole('button', { name: '申请与复核' }).click()
+      await expect(cases.locator('tbody tr').first()).toContainText('管理复核通过')
+      await page.getByRole('button', { name: '处置申请' }).click()
+      await dialog.getByLabel('处置动作').selectOption(kind)
+      if (kind === 'deskLoss') await dialog.getByLabel('每户亏损限额（CNY）').fill('480.00')
+      if (kind === 'deskResume') {
+        const id = await cases.locator('tbody tr').first().locator('td').first().innerText()
+        await dialog.getByLabel('原限制编号').fill(id.replace('#', '').trim())
+      }
+      await dialog.getByLabel('申请原因').fill('模拟交易核验')
+      await dialog.getByRole('button', { name: '核对申请' }).click()
+      await expect(dialog.getByRole('button', { name: '确认提交' })).toBeDisabled()
+      await dialog.getByLabel(/输入范围标识/).fill('8001001')
+      await dialog.getByRole('button', { name: '确认提交' }).click()
+      await expect(dialog).toBeHidden()
+      await expect(cases.locator('tbody tr').first()).toContainText('待复核')
+      await reviewer.getByRole('button', { name: '刷新风险观察' }).click()
+      await reviewer.getByRole('button', { name: '申请与复核' }).click()
+      await requests.getByRole('button', { name: '复核', exact: true }).first().click()
+      if (kind === 'deskLoss') await expect(reviewer.getByRole('dialog')).toContainText('480.00 CNY')
+      await reviewer.getByLabel('复核意见').fill('核对模拟交易范围')
+      await reviewer.getByRole('button', { name: '通过管理复核' }).click()
+      await reviewer.getByLabel(/输入范围标识/).fill('8001001')
+      await reviewer.getByRole('button', { name: '确认提交' }).click()
+      await expect(requests.locator('tbody tr').first()).toContainText('模拟核验 0/1')
+      if (kind === 'deskResume') await expect(requests).toContainText('已解除')
+      if (kind === 'deskLoss') {
+        await requests.locator('tbody tr').first().getByRole('button', { name: '详情' }).click()
+        const receipts = reviewer.getByRole('table', { name: '逐户模拟核验' })
+        await expect(receipts).toContainText('待核验')
+        await expect(receipts).toContainText('8001001')
+        await reviewer.getByLabel('筛选回执账户').fill('8001002')
+        await expect(reviewer.getByText('没有匹配的账户', { exact: true })).toBeVisible()
+        await reviewer.keyboard.press('Escape')
+      }
+    }
   } finally {
     await reviewer.close()
   }
@@ -69,4 +108,125 @@ test('sample observations, management-only approval and a distinct shared scope'
   await expect(table.getByRole('row').filter({ hasText: '单笔最大数量' })).toContainText('不可用')
   await page.setViewportSize({ width: 390, height: 844 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
+test('family monitor keeps account, trader, contract and revision together', async ({ page }) => {
+  await login(page, 'admin')
+  const master = '931001',
+    account = '931002',
+    day = '2026-12-25',
+    currency = 'CNY'
+  const at = '2026-12-25T05:00:00Z'
+  await page.route('**/api/risk/watch?*', async (route) => {
+    const r = await page.request.get(
+      '/api/risk/watch?source=simulation&scope=account&target=8001001&currency=CNY&day=' + day,
+    )
+    const data = await r.json()
+    await route.fulfill({
+      json: { ...data, snapshot: { ...data.snapshot, scope: 'family', target: master } },
+    })
+  })
+  let stale = false
+  await page.route('**/api/mandates/trading-book?*', async (route) => {
+    const q = new URL(route.request().url()).searchParams
+    if (q.get('view') === 'family') {
+      expect(q.get('account')).toBe(master)
+      expect(q.get('currency')).toBe(currency)
+      return route.fulfill({
+        json: {
+          master,
+          currency,
+          at,
+          pin: 'v1',
+          remaining: '56400.00',
+          members: [
+            { account: master, base: '0.00', warning: '暂无回执' },
+            {
+              account,
+              base: '1000000.00',
+              remaining: '37360.00',
+              floating: '-600.00',
+              dynamicEquity: '998920.00',
+              valuationAt: at,
+              riskPercent: '24.0259',
+              pending: 1,
+              confirmedNet: '-480.00',
+              lossReached: true,
+              lossCase: '78',
+              lossLimit: '480.00',
+              lossWarning: '触及亏损限额，仅可平仓',
+            },
+          ],
+          buckets: ['T01', 'T02'].map((trader, i) => ({
+            trader,
+            account,
+            contract: 'IF270' + (i + 1),
+            currency,
+            orders: 1,
+            pending: i,
+            rejected: 0,
+            working: 2,
+            executed: 1,
+          })),
+        },
+      })
+    }
+    expect(Object.fromEntries(q)).toMatchObject({
+      account,
+      day,
+      currency,
+      trader: 'T02',
+      contract: 'IF2702',
+      pin: 'v1',
+    })
+    if (stale) return route.fulfill({ status: 409, json: { error: '风险快照已变化，请返回主账户刷新' } })
+    await route.fulfill({
+      json: {
+        rows: [],
+        orders: [
+          {
+            request: 'req002',
+            row: 1,
+            trader: 'T02',
+            contract: 'IF2702',
+            currency,
+            state: 'pending',
+            price: '4000',
+            lots: 3,
+            working: 2,
+            executed: 1,
+            cancelled: 0,
+          },
+        ],
+        size: 30,
+        total: 1,
+        at,
+      },
+    })
+  })
+  await page.goto(
+    '/#/risk-control?id=1&scope=family&target=' + master + '&currency=CNY&source=simulation&day=' + day,
+  )
+  await page.getByRole('button', { name: '主子风险监控' }).click()
+  const overview = page.getByRole('dialog', { name: '主子账户风险监控' })
+  await expect(overview).toContainText('56400.00')
+  await expect(overview).toContainText('触及亏损限额，仅可平仓')
+  await expect(overview).toContainText('-480.00')
+  await expect(overview).toContainText('998920.00')
+  await expect(overview).toContainText('24.0259%')
+  await expect(overview).toContainText('模拟估值时点 ' + at)
+  await overview.getByRole('button', { name: '待核对 1' }).click()
+  await expect(overview.getByRole('button', { name: /931002/ })).toHaveCount(0)
+  await overview.getByRole('button', { name: '风险预警 1' }).click()
+  await expect(overview).toContainText('亏损触限 · 待撤 1 笔')
+  await overview.getByRole('button', { name: /931002/ }).click()
+  await overview.getByLabel('核对交易员').selectOption('T02')
+  await expect(overview).not.toContainText('IF2701')
+  await overview.getByRole('button', { name: '查看委托' }).click()
+  const detail = page.getByRole('dialog', { name: '模拟资金核对' })
+  await expect(detail).toContainText('req002')
+  stale = true
+  await detail.getByRole('button', { name: '查询', exact: true }).click()
+  await expect(detail).toContainText('风险快照已变化')
+  await expect(detail).not.toContainText('req002')
 })

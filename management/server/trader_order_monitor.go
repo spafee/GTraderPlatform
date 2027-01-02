@@ -122,10 +122,33 @@ func (d *traderDesk) appendChange(change *orderChange) {
 const orderPageSize = 30
 
 func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (gin.H, bool) {
+	pin, trader, contract, currency := c.Query("pin"), c.Query("trader"), c.Query("contract"), c.Query("currency")
+	if pin != "" {
+		if !actor(c).Can("risk.read") {
+			fail(c, 403, "需要风险查询权限")
+			return nil, false
+		}
+		if pin != d.pictureID(s) {
+			fail(c, 409, "风险快照已变化，请返回主账户刷新")
+			return nil, false
+		}
+		if trader == "" || contract == "" || c.Query("state") == "signals" {
+			fail(c, 400, "请核对交易员及合约")
+			return nil, false
+		}
+	} else if trader != "" || contract != "" || currency != "" || c.Query("view") != "" {
+		fail(c, 400, "缺少风险快照或视图无效")
+		return nil, false
+	}
 	state := c.Query("state")
 	filter := c.Query("filter")
+	maxRows := 4096
+	// Eight books, each with 256 initial and terminal fills and 256 intermediate reports.
+	if state == "executions" {
+		maxRows = 8 * 3 * 256
+	}
 	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
-	if err != nil || page < 1 || page > 1+(4096-1)/orderPageSize || !slices.Contains([]string{"", "active", "working", "pending", "filled", "cancelled", "rejected", "signals"}, state) || filter != "" && !bindingCode.MatchString(filter) {
+	if err != nil || page < 1 || page > 1+(maxRows-1)/orderPageSize || !slices.Contains([]string{"", "active", "working", "pending", "filled", "cancelled", "rejected", "signals", "executions"}, state) || filter != "" && !bindingCode.MatchString(filter) {
 		fail(c, 400, "请核对委托状态、查询编号和页码")
 		return nil, false
 	}
@@ -146,6 +169,7 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 	seen := make(map[key]bool)
 	items := make([]orderPicture, 0, orderPageSize)
 	observations := make([]*signalPicture, 0)
+	var history []*orderChange
 	count := 0
 	for e := head; e != nil; e = e.previous {
 		if e.account != id {
@@ -167,14 +191,21 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 		}
 		r := e.item
 		k := key{r.Trader, r.Request, r.Row}
-		if seen[k] {
+		if state != "executions" && seen[k] {
 			continue
 		}
 		seen[k] = true
-		if state != "" && state != r.State && !(state == "active" && r.Working > 0) {
+		if pin != "" && (r.Trader != trader || r.Contract != contract || r.Currency != currency) {
+			continue
+		}
+		if state != "" && state != "executions" && state != r.State && !(state == "active" && r.Working > 0) {
 			continue
 		}
 		if filter != "" && filter != r.Contract && filter != r.Trader && filter != r.Strategy && filter != r.Request && filter != r.Counter {
+			continue
+		}
+		if state == "executions" {
+			history = append(history, e)
 			continue
 		}
 		if count >= (page-1)*orderPageSize && len(items) < orderPageSize {
@@ -185,6 +216,13 @@ func (d *traderDesk) monitorOrders(c *gin.Context, s *deskPicture, id string) (g
 	result := gin.H{"orders": items, "total": count, "page": page, "size": orderPageSize, "snapshot": version}
 	if state == "signals" {
 		result["observations"] = observations
+	} else if state == "executions" {
+		fills, total, ok := executionPage(history, page)
+		if !ok {
+			fail(c, 409, "模拟成交数量或费用不一致，请核对原回执")
+			return nil, false
+		}
+		result["executions"], result["total"] = fills, total
 	}
 	if s != nil {
 		result["at"] = s.at

@@ -88,6 +88,35 @@ function related(row: Row) {
     <p v-if="!data?.items.includes(selected)" class="warn">
       页面已刷新，此处仍显示打开时的快照。请关闭后重新查看。
     </p>
+    <section v-if="run && ['fills', 'changes'].includes(view.kind)" aria-label="成交修订记录">
+      <h4>成交修订记录 · 交易代 {{ selected.generation || '—' }}</h4>
+      <p v-if="selected.trailGap || !selected.trail?.length" class="warn">
+        观测记录不完整，仅显示核账结果。
+      </p>
+      <ol v-else class="trail">
+        <li v-for="step in selected.trail" :key="step.sequence">
+          <strong>{{
+            step.kind === 'fill' ? '原始成交' : step.kind === 'reverse' ? '冲销' : '替换'
+          }}</strong>
+          <span v-if="step.kind !== 'fill'">
+            · 版本 {{ step.prior }} → {{ step.revision }} · 更正编号 {{ step.correction }}</span
+          >
+          <div>
+            {{
+              step.kind === 'reverse'
+                ? '有效数量 0 手，无有效价格'
+                : step.quantity + ' 手 × ' + step.price + ' 跳'
+            }}
+          </div>
+          <small class="muted"
+            >观测序号 {{ step.sequence }} · 来源序号 {{ step.sourceSequence || '—'
+            }}<template v-if="step.producer">
+              · 生产者 {{ step.producer }} · 来源代 {{ step.epoch || '—' }}</template
+            ></small
+          >
+        </li>
+      </ol>
+    </section>
     <dl>
       <template v-for="key in fields(view.kind, run)" :key="key">
         <dt>{{ heading(view.kind, key, run) }}</dt>
@@ -141,5 +170,18 @@ dd {
   margin: 0;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+</style>
+
+<style scoped>
+.trail {
+  padding-left: 22px;
+  max-height: 32vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.trail li {
+  padding: 5px 0;
+  line-height: 1.6;
 }
 </style>

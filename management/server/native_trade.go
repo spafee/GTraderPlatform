@@ -87,10 +87,16 @@ func tradeProofProjection(kind string) string {
 
 type nativeTradeRow struct {
 	tradingRow
-	Term     string `json:"term"`
-	Session  string `json:"session"`
-	Event    string `json:"event"`
-	Sequence string `json:"sequence"`
+	Term       string           `json:"term"`
+	Session    string           `json:"session"`
+	Event      string           `json:"event"`
+	Sequence   string           `json:"sequence"`
+	Generation string           `json:"generation"`
+	Correction string           `json:"correction"`
+	Prior      string           `json:"prior"`
+	Revision   string           `json:"revision"`
+	Trail      []nativeFillStep `json:"trail,omitempty" db:"-"`
+	TrailGap   bool             `json:"trailGap,omitempty" db:"-"`
 }
 
 func nativeTradeQuery(kind, run string, q url.Values) (string, []any, bool) {
@@ -118,6 +124,27 @@ func nativeTradeQuery(kind, run string, q url.Values) (string, []any, bool) {
 				return "", nil, false
 			}
 			continue
+		case "session", "correction", "generation", "cutoff":
+			if !tradeRunID.MatchString(v) {
+				return "", nil, false
+			}
+			switch key {
+			case "session":
+				if kind == "positions" {
+					return "", nil, false
+				}
+				clause = "p.session_id=$%d"
+				if kind == "orders" {
+					clause = "p.session=$%d"
+				}
+			case "correction":
+				if kind != "fills" && kind != "changes" {
+					return "", nil, false
+				}
+				clause = "p.b->>'correction'=$%d"
+			default:
+				clause = "p." + key + "=$%d"
+			}
 		case "market", "contract", "status", "side", "order", "fill":
 			col := key
 			if key == "status" {
@@ -155,7 +182,7 @@ func nativeTradeQuery(kind, run string, q url.Values) (string, []any, bool) {
       AND (e.account_id,e.term,e.generation,e.cutoff,e.order_id)=(p.account_id,p.term,p.generation,p.cutoff,p.order_id))`
 			}
 		case "q":
-			clause = `strpos(concat_ws(' ',p.account_id,p.market,p.contract,p.order_id,p.fill_id,p.session_id,p.b->>'event'),$%d)>0`
+			clause = `strpos(concat_ws(' ',p.account_id,p.market,p.contract,p.order_id,p.fill_id,coalesce(to_jsonb(p)->>'session',p.session_id),p.b->>'correction',p.b->>'event'),$%d)>0`
 		default:
 			return "", nil, false
 		}
@@ -169,7 +196,8 @@ const nativeTradeRows = `SELECT account_id,to_char($2::date,'YYYY-MM-DD'),coales
  coalesce(valueset->>'direction',side,''),coalesce(order_id,''),coalesce(fill_id,''),status,'',
  coalesce(valueset->>'quantity',''),coalesce(valueset->>'price',''),coalesce(valueset->>'filled',''),coalesce(valueset->>'canceled',''),
  coalesce(valueset->>'raw_quantity',''),coalesce(valueset->>'raw_price',''),'','',coalesce(valueset->>'avg_price',''),
- coalesce(term,''),coalesce(valueset->>'session',session_id,''),coalesce(b->>'event',''),coalesce(b->>'source_sequence','')
+ coalesce(term,''),coalesce(valueset->>'session',session_id,''),coalesce(b->>'event',''),coalesce(b->>'source_sequence',''),
+ coalesce(generation,''),coalesce(b->>'correction',''),coalesce(b->>'prior',''),coalesce(b->>'change_revision','')
  FROM result ORDER BY %s LIMIT %d OFFSET %d`
 
 func listNativeTrades(c *gin.Context, db *pgxpool.Pool, kind string, q url.Values, size, offset int) {
@@ -238,6 +266,12 @@ func listNativeTrades(c *gin.Context, db *pgxpool.Pool, kind string, q url.Value
 	if err != nil {
 		internal(c, err)
 		return
+	}
+	if kind == "fills" || kind == "changes" {
+		if err := loadNativeTrail(ctx, tx, run, items); err != nil {
+			internal(c, err)
+			return
+		}
 	}
 	c.JSON(200, gin.H{"source": "run", "day": args[1], "items": items, "total": total, "page": 1 + offset/size, "size": size, "asOf": runtimeCut, "cutoff": cutoff, "complete": true, "summary": summary})
 }

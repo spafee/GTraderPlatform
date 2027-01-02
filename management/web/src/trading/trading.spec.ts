@@ -20,7 +20,10 @@ enableAutoUnmount(afterEach)
 afterEach(() => vi.unstubAllGlobals())
 
 function row(overrides: Partial<Row> = {}): Row {
-  const fields = Object.fromEntries(Object.keys(titles).map((key) => [key, ''])) as Row
+  const fields = Object.fromEntries(Object.keys(titles).map((key) => [key, ''])) as Record<
+    keyof typeof titles,
+    string
+  >
   return {
     ...fields,
     account: '0001234',
@@ -399,7 +402,7 @@ it('filters extra corrections without assigning a receipt, account or effective 
 })
 
 it('keeps checked transactions separate from management accounts and traces the same segment', () => {
-  const base = { source: 'run', day: '2026-12-24', account: '10', term: '1' }
+  const base = { source: 'run', day: '2026-12-24', account: '10', term: '1', cutoff: '1000' }
   const view = parseRoute({ ...base, kind: 'positions', side: '多' })
   expect(endpoint(view)).toContain('account=10')
   expect(endpoint(parseRoute({ ...base, source: 'platform' }))).toBe('')
@@ -460,4 +463,31 @@ it('defaults to the checked trading source and resets the selected account when 
   expect(router.currentRoute.value.query.source).toBe('platform')
   expect(router.currentRoute.value.query.account).toBeUndefined()
   expect(page.text()).not.toContain('902')
+})
+
+it('keeps the checked session and segment when following a correction to its order', () => {
+  const scope = {
+    source: 'run',
+    day: '2026-12-25',
+    term: '7',
+    generation: '5',
+    cutoff: '56',
+    session: '9007199254740993',
+  }
+  const v = parseRoute({ ...scope, kind: 'changes', correction: '99' })
+  expect(endpoint(v)).toContain('correction=99')
+  const target = trace(
+    v,
+    row({ ...scope, account: '10', orderId: '12', fillId: '55', market: '7', contract: '100' }),
+  )!
+  expect(routeQuery(target)).toEqual({
+    ...scope,
+    kind: 'events',
+    account: '10',
+    market: '7',
+    contract: '100',
+    order: '12',
+  })
+  expect(endpoint(parseRoute({ ...scope, kind: 'positions' }))).toBe('')
+  expect(endpoint(parseRoute({ ...scope, kind: 'fills', session: '1.2' }))).toBe('')
 })
