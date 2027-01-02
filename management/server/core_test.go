@@ -25,12 +25,21 @@ func testDB(t *testing.T) *pgxpool.Pool {
 }
 func profileDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	scoped := emptyTestSchema(t, ctx)
+	if err := initialize(ctx, scoped); err != nil {
+		t.Fatal(err)
+	}
+	return scoped
+}
+
+func emptyTestSchema(t *testing.T, ctx context.Context) *pgxpool.Pool {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set TEST_DATABASE_URL to test in a separate temporary PostgreSQL schema")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
 	db, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		t.Fatal("open test database")
@@ -57,9 +66,6 @@ func profileDB(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(scoped.Close)
-	if err = initialize(ctx, scoped); err != nil {
-		t.Fatal(err)
-	}
 	return scoped
 }
 
