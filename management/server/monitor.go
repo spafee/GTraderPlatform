@@ -58,7 +58,7 @@ func (s monitorService) overview(c *gin.Context) {
 		if err = tx.QueryRow(ctx, "SELECT count(*)"+filter, current).Scan(&total); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT id::text,code,severity,summary,version,opened_at,closed_at`+filter+" ORDER BY id DESC LIMIT $2 OFFSET $3", current, n, offset)
+		rows, err := tx.Query(ctx, `SELECT id::text,code,severity,summary,version,opened_at,closed_at`+filter+" ORDER BY manager_monitor_alerts.id DESC LIMIT $2 OFFSET $3", current, n, offset)
 		if err != nil {
 			return err
 		}

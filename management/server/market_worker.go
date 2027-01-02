@@ -105,10 +105,13 @@ func (r clockRun) eligible(step string, now time.Time) bool {
 	return false
 }
 
+func (r clockRun) awaitingPost() bool {
+	return r.Steps["cutoff"] == "done" && r.Steps["publish"] != "done"
+}
 func pendingDays(runs []clockRun) int {
 	n := 0
 	for _, r := range runs {
-		if r.Steps["cutoff"] == "done" && r.Steps["publish"] != "done" {
+		if r.awaitingPost() {
 			n++
 		}
 	}

@@ -17,6 +17,7 @@ type bookUsage struct {
 	pending                             int
 }
 type fundPicture struct {
+	settlements      []monitorSettlement
 	clock            time.Time
 	quotes           map[quoteKey]deskQuote
 	quantitiesByKey  map[[2]string]quantityUsage
@@ -45,7 +46,7 @@ func (d *traderDesk) publishFunds() {
 			usage[account] = bookUsage{margin: delta.margin, marked: delta.pnl}
 		}
 		indices[b] = len(pictures)
-		pictures = append(pictures, fundPicture{quotes: maps.Clone(b.quotes), clock: b.latest, quantitiesByKey: maps.Clone(b.check.usage), inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
+		pictures = append(pictures, fundPicture{settlements: settlementPicture(b), quotes: maps.Clone(b.quotes), clock: b.latest, quantitiesByKey: maps.Clone(b.check.usage), inventory: slices.Clone(b.check.inventory), currency: k[1], master: b.master, digits: b.digits, bases: maps.Clone(b.opening), remaining: maps.Clone(b.check.remaining), family: b.check.family, usage: usage, done: b.done, frozen: b.frozen, at: now})
 	}
 	for _, o := range d.orders {
 		r := &o.decision

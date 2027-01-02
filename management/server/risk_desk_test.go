@@ -86,7 +86,7 @@ func TestRiskDeskApproval(t *testing.T) {
 	send("limit", order, "触及亏损限额 480.00")
 	view := client.call("GET", "mandates/trading-book?view=family&day="+tradeDay+"&account=931001&currency=CNY", "", 200)
 	var monitor monitorFamily
-	if json.Unmarshal(view.Body.Bytes(), &monitor) != nil {
+	if json.Unmarshal(view.Body.Bytes(), &monitor) != nil || monitor.Settlements == nil || len(monitor.Settlements) != 0 {
 		t.Fatal(view.Body)
 	}
 	// Paused, close-only and loss-limit rejections have a known currency

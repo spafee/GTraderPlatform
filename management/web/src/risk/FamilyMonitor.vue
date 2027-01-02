@@ -67,6 +67,40 @@ function reload() {
           <span class="muted">快照 {{ timestamp(data.at) }}（北京）</span>
         </p>
         <p v-if="data.basis" role="alert" class="warn">{{ data.basis }}</p>
+        <div v-if="data.settlements?.length" class="scroll">
+          <table aria-label="模拟核心结算回执">
+            <thead>
+              <tr>
+                <th>市场</th>
+                <th>交易日</th>
+                <th>日历版本</th>
+                <th>截止时核心版本</th>
+                <th>核心上场记录</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="cut in data.settlements" :key="cut.market">
+                <td>{{ cut.market }}</td>
+                <td>{{ cut.day }}</td>
+                <td>{{ cut.calendarVersion }}</td>
+                <td>{{ cut.ownerCut }}</td>
+                <td :class="{ warn: cut.revision === '0' }">
+                  {{
+                    cut.revision === '0'
+                      ? '已截止，尚无上场回执'
+                      : cut.revision === '1'
+                        ? '首次上场已确认'
+                        : '重新上场已确认 · 第 ' + cut.revision + ' 次'
+                  }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="footnote">
+            仅列出模拟核心已确认截止的市场。上场次数以核心回执为准，与管理端结算单版本分开记录。
+          </p>
+        </div>
+        <p v-else-if="!data.basis" class="footnote">当前快照暂无模拟核心结算回执</p>
         <div class="strip" role="group" aria-label="按预警筛选账户">
           <el-button
             v-for="key in filters"

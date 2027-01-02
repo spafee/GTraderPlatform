@@ -4877,7 +4877,7 @@
               "type": "string"
             }
           },
-          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。","schema":{"type":"string","enum":["family"]}},
+          {"in":"query","name":"view","description":"family 按账户、交易员、合约和币种核对模拟主子账簿，须有 risk.read。无币种的前置拒单独立列出。settlements 仅列模拟核心已确认截止的市场，包含 market、day、calendarVersion、ownerCut 与 revision 字符串，revision 为该核心已确认上场次数，0 表示仅确认截止。","schema":{"type":"string","enum":["family"]}},
           {"in":"query","name":"currency","description":"主子视图币种，明细须与分组一致，未定价拒单传空值","schema":{"type":"string"}},
           {"in":"query","name":"pin","description":"从主子视图进入委托明细时须传原快照标识、交易员、合约和币种。快照变化返回 409。","schema":{"type":"string"}},
           {"in":"query","name":"trader","schema":{"type":"string"}},
@@ -6539,6 +6539,7 @@
     "/market-schedule": {
       "get": {
         "operationId": "getMarketSchedule",
+        "description": "当前账簿的 backlog 返回已截止、上场未确认的批次数 count、容量 limit 和最早交易日 oldest（无积压为空字符串）。按当前状态统计，不随历史结算日期改变。",
         "tags": [
           "分市场调度"
         ],
@@ -7090,7 +7091,7 @@
         "responses":{"200":{"description":"逐账簿版本、按户按币种汇总、柜台差异与复核状态"},"400":{"description":"日期错误"},"403":{"description":"无权访问"},"413":{"description":"范围过大"}}
       },
       "post": {
-        "operationId":"checkFamilyClosing","summary":"提交柜台结算单或独立复核",
+        "operationId":"checkFamilyClosing","description":"使用当日模板，合约行在 exchangeCost 后另填 opened、closeToday、closeYesterday 和 exchangeMargin。手数为非负整数，交易所隔夜保证金不含客户加收。TOTAL 仅填最后三列。旧模板需重新核对。","summary":"提交柜台结算单或独立复核",
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["day","counter","snapshot","action","reason"],"properties":{"day":{"type":"string","format":"date"},"counter":{"type":"string"},"snapshot":{"type":"string"},"action":{"type":"string","enum":["submit","confirm"]},"csv":{"type":"string"},"previous":{"type":"string"},"reason":{"type":"string"}}}}}},
         "responses":{"200":{"description":"更新后的按日核对结果"},"400":{"description":"输入错误"},"403":{"description":"权限不足或自审"},"409":{"description":"版本变化或差异未解决"},"413":{"description":"范围过大"}}
       }
@@ -7111,6 +7112,7 @@
     "/market-schedule/portfolio": {
       "get": {
         "operationId": "getPortfolio",
+        "description": "每行账簿的 backlog 返回已截止、上场未确认的批次数 count、容量 limit 和最早交易日 oldest（无积压为空字符串）。按当前状态统计，不随历史结算日期改变。",
         "tags": [
           "分市场调度"
         ],

@@ -1,3 +1,4 @@
+import type { PostingQueue } from './schedule'
 import { matchesTariffs, type Binding, type Tariffs } from './ledger'
 import { difference } from '../settlement/trialDiff'
 import { validMark, type RevisionInput } from './revision'
@@ -28,6 +29,7 @@ interface Cash {
   available: string
 }
 export interface Ledger extends Allocation, Cash {
+  backlog?: PostingQueue
   stream: string
   product: string
   day: string

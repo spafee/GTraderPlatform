@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -30,6 +31,15 @@ func verifyDeskMarks(t *testing.T, d *traderDesk, o *bookOrder) {
 	if err != nil || digest == "" || b.ownerVersion != q.OwnerCut {
 		t.Fatal("cut", err)
 	}
+	cutPicture := d.published.Load()
+	verifyPicture := func(pic *deskPicture, want string) {
+		t.Helper()
+		got := pic.funds[0].settlements
+		if len(got) != 1 || got[0].Market != q.Market || got[0].Day != q.Day || got[0].Revision != want || got[0].OwnerCut != strconv.FormatUint(q.OwnerCut, 10) || got[0].CalendarVersion != strconv.FormatUint(q.CalendarVersion, 10) {
+			t.Fatal("incorrect settlement snapshot", got, want)
+		}
+	}
+	verifyPicture(cutPicture, "0")
 	original := b.closings[q.Market].parcels
 	if len(original) != 2 || original[0].lots != 1 || original[0] != original[1] || original[0].margin != 12000000 {
 		t.Fatal("unexpected inventory", original)
@@ -56,7 +66,9 @@ func verifyDeskMarks(t *testing.T, d *traderDesk, o *bookOrder) {
 	if err != nil || receipt == "" || b.check.family != prior+2*m.PnL-4 || !o.pending || o.decision.Working != 5 {
 		t.Fatal("initial publication", err, b.check.family, prior)
 	}
-	picture := d.published.Load().funds[0].row(o.order.Account)
+	firstPicture := d.published.Load()
+	verifyPicture(firstPicture, "1")
+	picture := firstPicture.funds[0].row(o.order.Account)
 	if picture["warning"] != nil || picture["positionWarning"] != nil || picture["marked"] != minorDisplay(2*m.PnL, b.digits) {
 		t.Fatal(picture)
 	}
@@ -76,6 +88,9 @@ func verifyDeskMarks(t *testing.T, d *traderDesk, o *bookOrder) {
 		t.Fatal("correction", err)
 	}
 	reject(first)
+	verifyPicture(cutPicture, "0")
+	verifyPicture(firstPicture, "1")
+	verifyPicture(d.published.Load(), "2")
 }
 
 func TestTraderSettlementTail(t *testing.T) {

@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -78,5 +81,69 @@ func portfolioDesk(t *testing.T, db *pgxpool.Pool) func(int) {
 				}
 			}
 		}
+	}
+}
+
+// Hold the first market's connection until two other markets have completed.
+// A second book on that same market must not occupy the spare reader.
+func TestMarketReaderIsolation(t *testing.T) {
+	db, err := jobPool(t.Context(), testDB(t), markReaders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var targets []deskTarget
+	for _, market := range []string{"SHFE", "SHFE", "DCE", "INE"} {
+		targets = append(targets, deskTarget{command: deskSettlement{Market: market}})
+	}
+	held := make(chan struct{})
+	release := make(chan struct{})
+	var shfe, others atomic.Int32
+	err = scanMarkMarkets(ctx, targets, func(read context.Context, target deskTarget) error {
+		c, e := db.Acquire(read)
+		if e != nil {
+			t.Error(e)
+			return e
+		}
+		defer c.Release()
+		if target.command.Market == "SHFE" {
+			if shfe.Add(1) == 1 {
+				close(held)
+			}
+			select {
+			case <-release:
+			case <-read.Done():
+				t.Error("unrelated markets stalled")
+				return read.Err()
+			}
+			if others.Load() != 2 {
+				t.Error("incomplete markets")
+			}
+			return nil
+		}
+		select {
+		case <-held:
+		case <-read.Done():
+			t.Error(read.Err())
+			return read.Err()
+		}
+		var n int
+		if e = c.QueryRow(read, "SELECT 1").Scan(&n); e != nil || n != 1 {
+			t.Error("read", e)
+		}
+		if others.Add(1) == 2 {
+			close(release)
+		}
+		return nil
+	})
+	if err != nil || shfe.Load() != 2 || others.Load() != 2 || db.Stat().AcquiredConns() != 0 {
+		t.Fatal(err, shfe.Load(), others.Load(), db.Stat())
+	}
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	if err := scanMarkMarkets(stopped, targets, func(context.Context, deskTarget) error { t.Error("read after shutdown"); return nil }); err != context.Canceled {
+		t.Fatal(err)
 	}
 }

@@ -130,7 +130,9 @@ async function fixture(page: Page, published = false) {
       )
       return route.fulfill({
         json: {
-          items: selected,
+          items: selected.map((r) =>
+            r.stream === 'PF-1' ? { ...r, backlog: { count: 3, limit: 3, oldest: '2026-12-21' } } : r,
+          ),
           total: selected.length,
           totals: searchParams.get('day')
             ? [
@@ -194,7 +196,9 @@ async function fixture(page: Page, published = false) {
 test('mocked portfolio registers exact allocations and batches only matching reviewed daily previews', async ({
   page,
 }) => {
-  const { dialog, captured } = await fixture(page)
+  const { dialog, captured, table } = await fixture(page)
+  await expect(table).toContainText('截止容量已满')
+  await expect(table).toContainText('最早 2026-12-21')
   await page.getByRole('button', { name: '登记账簿' }).click()
   await dialog
     .getByLabel('账簿清单')

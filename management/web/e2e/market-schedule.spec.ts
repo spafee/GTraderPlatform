@@ -222,7 +222,26 @@ test('unknown publication can only be looked up and does not prevent independent
               steps: { cutoff: 'waiting', roll: 'waiting', settle: 'waiting', publish: 'waiting' },
             }
       return route.fulfill({
-        json: { market: m.market, markets: [m], connected: true, versions: [], runs: [batch] },
+        json: {
+          market: m.market,
+          markets: [m],
+          connected: true,
+          versions: [],
+          backlog: stage === 'ready' ? { count: 1, limit: 3, oldest: m.day } : undefined,
+          runs:
+            stage === 'ready'
+              ? [
+                  {
+                    ...run,
+                    id: '13',
+                    day: m.next,
+                    statement: undefined,
+                    steps: { cutoff: 'waiting', roll: 'waiting', settle: 'waiting', publish: 'waiting' },
+                  },
+                  batch,
+                ]
+              : [batch],
+        },
       })
     }
     requests++
@@ -240,6 +259,12 @@ test('unknown publication can only be looked up and does not prevent independent
   await expect(page.getByRole('button', { name: '人工结算截止' })).toHaveCount(0)
   stage = 'ready'
   await page.getByRole('button', { name: '刷新调度' }).click()
+  const queue = page.getByRole('status', { name: '待上场积压' })
+  await expect(queue).toContainText('还可截止 2 批')
+  await expect(queue).toContainText('等待人工上场')
+  await page.getByRole('button', { name: '定位最早批次' }).click()
+  await expect(page.getByLabel('执行批次', { exact: true })).toHaveValue('12')
+  expect(requests).toBe(0)
   const table = page.getByRole('table', { name: '批次时点' })
   await expect(table).toContainText('18:12:00')
   const statement = page.getByRole('region', { name: '每日结算单' })
@@ -261,6 +286,7 @@ test('unknown publication can only be looked up and does not prevent independent
   await expect(dialog.getByRole('button', { name: '确认提交' })).toHaveCount(0)
   await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(table).toContainText('冻结')
+  await expect(queue).toContainText('勿重发')
   await expect(page.getByRole('button', { name: '人工结算数据上场' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '人工日切' })).toBeEnabled()
   await page.getByRole('button', { name: '查证冻结' }).click()

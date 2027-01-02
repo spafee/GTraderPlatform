@@ -8,20 +8,21 @@ import (
 )
 
 type portfolioRow struct {
-	Stream     string `json:"stream"`
-	Market     string `json:"market"`
-	Account    string `json:"account"`
-	Product    string `json:"product"`
-	Contract   string `json:"contract"`
-	Currency   string `json:"currency"`
-	Allocation string `json:"allocation"`
-	Day        string `json:"day"`
-	Version    string `json:"version"`
-	Position   string `json:"position"`
-	Balance    string `json:"balance"`
-	Margin     string `json:"margin"`
-	Available  string `json:"available"`
-	State      string `json:"state"`
+	Stream     string       `json:"stream"`
+	Market     string       `json:"market"`
+	Account    string       `json:"account"`
+	Product    string       `json:"product"`
+	Contract   string       `json:"contract"`
+	Currency   string       `json:"currency"`
+	Allocation string       `json:"allocation"`
+	Day        string       `json:"day"`
+	Version    string       `json:"version"`
+	Position   string       `json:"position"`
+	Balance    string       `json:"balance"`
+	Margin     string       `json:"margin"`
+	Available  string       `json:"available"`
+	State      string       `json:"state"`
+	Backlog    postingQueue `json:"backlog"`
 }
 type portfolioTotal struct {
 	Account    string `json:"account"`
@@ -49,7 +50,10 @@ const portfolioRows = selectedPortfolio + `
  WHEN d.published THEN 'published' WHEN d.day IS NOT NULL THEN 'prepared'
  WHEN EXISTS(SELECT FROM manager_market_versions v WHERE v.market=s.stream AND state='pending') THEN 'pending'
  WHEN EXISTS(SELECT FROM manager_market_versions v WHERE v.market=s.stream AND state='active' AND enabled) THEN 'active'
- ELSE 'registered' END
+ ELSE 'registered' END,
+ (SELECT jsonb_build_object('count',count(*),'limit',$8::int,'oldest',coalesce(min(r.day)::text,''))
+ FROM manager_market_runs r WHERE r.market=s.stream AND NOT r.superseded AND NOT r.closed
+ AND r.data#>>'{steps,cutoff}'='done' AND r.data#>>'{steps,publish}' IS DISTINCT FROM 'done')
  FROM (SELECT * FROM selected ORDER BY market,product,contract,account_id LIMIT 20 OFFSET $7) s
  LEFT JOIN LATERAL (SELECT day,version,statement,published FROM manager_effective_days e WHERE e.market=s.stream
    AND (nullif($6::text,'') IS NULL AND e.published OR e.day=nullif($6::text,'')::date)
@@ -94,7 +98,7 @@ func (s scheduleService) portfolio(c *gin.Context) {
 			return e
 		}
 		args = append(args, day)
-		rows, e := tx.Query(ctx, portfolioRows, append(args, (page-1)*20)...)
+		rows, e := tx.Query(ctx, portfolioRows, append(args, (page-1)*20, pendingMarketDays)...)
 		if e != nil {
 			return e
 		}

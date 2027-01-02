@@ -228,6 +228,7 @@ func TestMarketScheduleBridge(t *testing.T) {
 	if r := run(sh, d25, "cutoff", "roll"); r.Version != special || r.Next != d28 || r.ActiveDay != d28 {
 		t.Fatalf("special clocks or weekend roll lost: %+v", r)
 	}
+	checkRevisionBoundary(t, db, sh, d28, false)
 	tick(sh, "2026-12-25T10:10:00+08:00")
 	run(sh, d25, "cutoff", "roll")
 	run(sh, d24, "cutoff", "settle", "roll")
@@ -249,6 +250,7 @@ func TestMarketScheduleBridge(t *testing.T) {
 	action(&reviewer, second, "approve", 200)
 	tick(sh, "2026-12-25T10:13:00+08:00")
 	last := run(sh, d25, "cutoff", "roll", "settle", "publish")
+	checkRevisionBoundary(t, db, sh, d25, true)
 	if last.Statement == nil || last.Statement.Opening != first.Statement.Balance || last.Statement.PreviousLots != first.Statement.ClosingLots ||
 		last.Rates.Current.Version != first.Rates.Next.Version || last.Rates.Current.RiskMargin != "180.00" || last.Rates.Current.SettlementMargin != "176.40" {
 		t.Fatal("missing daily carry or stale rate", last)

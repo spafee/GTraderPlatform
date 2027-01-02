@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -199,6 +200,10 @@ func (d *traderDesk) syncMarks(ctx context.Context, db *pgxpool.Pool, t deskTarg
 	if err != nil {
 		return err
 	}
+	// Read transactions have ended. Only serialize settlement readers here.
+	// Normal admissions never wait on this mutex.
+	d.markApply.Lock()
+	defer d.markApply.Unlock()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -209,17 +214,49 @@ func (d *traderDesk) syncMarks(ctx context.Context, db *pgxpool.Pool, t deskTarg
 	return err
 }
 
+const markReaders = 2
+
 func (d *traderDesk) watchMarks(ctx context.Context, db *pgxpool.Pool) error {
-	for _, target := range d.markTargets() {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	return scanMarkMarkets(ctx, d.markTargets(), func(read context.Context, target deskTarget) error {
+		return d.syncMarks(read, db, target)
+	})
+}
+
+// Group before dispatch so one slow market cannot occupy both readers.
+// The caller holds the runtime cut guard until all started work has exited.
+func scanMarkMarkets(ctx context.Context, targets []deskTarget, run func(context.Context, deskTarget) error) error {
+	groups := map[string][]deskTarget{}
+	var markets []string
+	for _, target := range targets {
+		market := target.command.Market
+		if len(groups[market]) == 0 {
+			markets = append(markets, market)
 		}
-		read, cancel := context.WithTimeout(ctx, 4*time.Second)
-		err := d.syncMarks(read, db, target)
-		cancel()
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) && ctx.Err() == nil {
-			log.Printf("模拟交易员结算待核对 market=%s day=%s type=%T", target.command.Market, target.command.Day, err)
-		}
+		groups[market] = append(groups[market], target)
 	}
-	return nil
+	jobs := make(chan []deskTarget, len(markets))
+	for _, market := range markets {
+		jobs <- groups[market]
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(markReaders, len(markets)) {
+		wg.Go(func() {
+			for group := range jobs {
+				for _, target := range group {
+					if ctx.Err() != nil {
+						return
+					}
+					read, cancel := context.WithTimeout(ctx, 4*time.Second)
+					err := run(read, target)
+					cancel()
+					if err != nil && !errors.Is(err, pgx.ErrNoRows) && ctx.Err() == nil {
+						log.Printf("模拟交易员结算待核对 market=%s day=%s type=%T", target.command.Market, target.command.Day, err)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return ctx.Err()
 }
