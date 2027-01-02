@@ -324,6 +324,65 @@ func TestTraderSplitProcess(t *testing.T) {
 	}
 	checkUsage(5, true)
 	originalEvidence := pendingEvidence()
+	// Two API replacements must not reset the trading process or its holds.
+	checkFamily := func() {
+		t.Helper()
+		got := client.call("GET", "mandates/trading-book?day="+tradeDay+"&account=931001&view=family&currency=CNY", "", 200)
+		var view struct {
+			Master, Currency, Remaining, Basis string
+			Members                            []struct {
+				Account, Remaining, Held, Margin, Fee string
+				Pending                               int
+			}
+		}
+		if json.Unmarshal(got.Body.Bytes(), &view) != nil || view.Master != "931001" || view.Currency != "CNY" || view.Basis != "" || view.Remaining != "658320.00" || len(view.Members) != 3 {
+			t.Fatalf("family after two one-lot fills and five pending lots: %+v", view)
+		}
+		master, first, second := view.Members[0], view.Members[1], view.Members[2]
+		// The approved 100 transfer is internal. Two fills use 240000
+		// margin and 480 fees. Five pending lots still hold 601200.
+		if master.Account != "931001" || master.Remaining != "499900.00" || master.Pending != 0 || master.Held != "0.00" ||
+			first.Account != order.Account || second.Account != "931003" ||
+			first.Held != "601200.00" || first.Margin != "240000.00" || first.Fee != "480.00" || first.Remaining != "158320.00" || first.Pending != 1 ||
+			second.Pending != 0 || second.Held != "0.00" || second.Remaining != "100.00" || second.Margin != "0.00" || second.Fee != "0.00" {
+			t.Fatalf("changed sibling or pending exposure: %+v", view.Members)
+		}
+	}
+	checkFamily()
+	// A new day cannot issue another opening while the old book is live.
+	rejectNextDay := func() {
+		t.Helper()
+		ctx := t.Context()
+		tx, err := f.db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if err := verifyTraderBinding(ctx, tx, tradeDay, session.Book); err != nil {
+			t.Fatal(err)
+		}
+		if err := bindTraderDay(ctx, tx, "2026-12-28", "next-day"); err != errDeskConflict {
+			t.Fatal("new day claimed pending funds", err)
+		}
+		var bound bool
+		if err := tx.QueryRow(ctx, "SELECT count(*)=1 AND bool_and(day=$1::date AND epoch=$2) FROM manager_trader_desks", tradeDay, session.Book).Scan(&bound); err != nil || !bound {
+			t.Fatal("desk identity changed", err)
+		}
+	}
+	rejectNextDay()
+	stopAdmin()
+	step("query", 0, `"remaining":"158320.00"`)
+	checkFamily()
+	a.r, stopAdmin = splitProcess(t, dsn, "api")
+	b.r = a.r
+	a.call("GET", "me", "", 200)
+	b.call("GET", "me", "", 200)
+	rejectNextDay()
+	checkFamily()
+	if checkExecutions() != fillSequence || pendingEvidence() != originalEvidence {
+		t.Fatal("second API replacement changed fills or admission")
+	}
+	t.Log("two management replacements preserved the trading book and pending family exposure")
 	// A parallel process cannot acquire the book, even with a valid proof.
 	other, stopOther := splitProcess(t, dsn, "trader")
 	defer stopOther()
@@ -349,6 +408,8 @@ func TestTraderSplitProcess(t *testing.T) {
 	if checkExecutions() != fillSequence {
 		t.Fatal("handoff changed fills")
 	}
+	rejectNextDay()
+	checkFamily()
 	if pendingEvidence() != originalEvidence {
 		t.Fatal("planned handoff changed admission evidence")
 	}
