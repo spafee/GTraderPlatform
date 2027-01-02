@@ -650,6 +650,8 @@ public:
   std::atomic<bool> failed{};
   // Sample only after missing a boundary. Never read the closing worker's
   // unfinished timing counters or use this observation to grant a slot.
+  // Distinct cold workers may overlap. Each label has static lifetime.
+  std::atomic<const char*> first_phase{"idle"},second_phase{"idle"};
   std::atomic<const char*> close_stage{"idle"},receipt_phase{"idle"};
   std::atomic<bool> held{},release{},hold_business{};
 
@@ -720,11 +722,14 @@ public:
     const auto start=elapsed_ns();
     const auto key=std::to_string(w.term);
     const auto dir=root/key;
+    auto& phase=reserved ? second_phase : first_phase;
+    phase="prepare";
     CutTimes times;
     std::unique_ptr<OfflineReceiptImageV1> image;
     if (w.term%2==0) image=std::make_unique<OfflineReceiptImageV1>();
     auto item=reconcile_segment(std::move(source),std::move(w.config),std::move(w.venues),
-                                at(w.term),dir,true,&times,{image.get(),second_stage_limit,reserved});
+                                at(w.term),dir,true,&times,{image.get(),second_stage_limit,reserved,&phase});
+    phase="bind";
     const auto& cut=*item.receipt->projection()->cut;
     const auto proof=control/(key+".proof"),owner=control/(key+".owner");
     // Bind the delayed submission to these four immutable files. The
@@ -741,6 +746,7 @@ public:
     // Small fixtures only. Keep the verified cut private until the live
     // owner is fenced. Neither the owner nor the other cut waits here.
     if (w.term==held_cut) {
+      phase="held";
       held=true;
       release.wait(false);
     }
@@ -759,6 +765,7 @@ public:
   // The first counter window is already revoked. Seal it and reconcile
   // its evidence while the second segment trades. No submission here.
   First stage(S& owner,Window w,const Placement& placement,bool replace_stage) {
+    first_phase="queued";
     auto source=owner.source(w.config.group.generation).value();
     return std::async(std::launch::async,[this,&placement,replace_stage,w=std::move(w),
                                          source=std::move(source)]() mutable {
@@ -766,6 +773,7 @@ public:
         placement.leave();
         auto prepared=prepare(std::move(source),std::move(w));
         const auto start=elapsed_ns();
+        first_phase="stage_image";
         prepared.image=std::make_unique<OfflineReceiptImageV1>();
         require(prepared.image->stage(*prepared.item.receipt,root/std::to_string(prepared.term),
                                       scenario.budget()/8),"rolling receipt stage");
@@ -776,6 +784,7 @@ public:
           std::filesystem::copy_file(dir/".stage",dir/".copy");
           std::filesystem::rename(dir/".copy",dir/".stage");
         }
+        first_phase="ready";
         return prepared;
       } catch (...) { failed=true;throw; }
     });
@@ -789,6 +798,7 @@ public:
     auto ticket=owner.capture_retirement(last.config.group.generation);
     require(ticket && first.valid() && reserved,"rolling retirement cut");
     auto source=owner.source(last.config.group.generation).value();
+    second_phase="queued";
     close_stage="queued";
     return std::async(std::launch::async,[this,&placement,&timing,day,held_index,first=std::move(first),reserved=std::move(reserved),
         last=std::move(last),ticket=std::move(ticket),source=std::move(source)]() mutable {
@@ -802,6 +812,7 @@ public:
       close_stage="second_cut";
       const auto ending=calendar.closing(last.config,scenario,day);
       auto second=prepare(std::move(source),std::move(last),directory.get());
+      second_phase="ready";
       close_stage="first_wait";
       const auto wait_start=elapsed_ns();
       std::array batch{first.get(),std::move(second)};
@@ -1246,6 +1257,8 @@ void run(Controller& d,const Calendar& calendar,Feed& feed,U days,Mode mode) {
                  <<" queue_peak="<<feed.backlog<<" prior_close_max_ns="<<(closing.valid() ? 0 : history.close_max)
                  <<" standby="<<guard->supervisor.switches()
                  <<" close_stage="<<stage<<" receipt_phase="<<history.receipt_phase.load()
+                 <<" first_cut_phase="<<(closing.valid() ? history.first_phase.load() : "idle")
+                 <<" second_cut_phase="<<(closing.valid() ? history.second_phase.load() : "idle")
                  <<" stalled_samples="<<stall.samples
                  <<" stalled_events="<<stall.events<<" stalled_ns="<<stall.duration_ns<<std::endl;
         for (const auto& w:windows)
