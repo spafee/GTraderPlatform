@@ -169,10 +169,10 @@ func (q mandateProbe) evaluateWithMaster(ctx context.Context, tx pgx.Tx, status 
 		return "", nil
 	}
 	var market, product, stage string
-	var expired bool
-	err := tx.QueryRow(ctx, `SELECT p.market,c.product,c.expires<$2::date,coalesce((
+	var expired, pastLastTrade bool
+	err := tx.QueryRow(ctx, `SELECT p.market,c.product,c.expires<$2::date,coalesce(c.lasttrade<$2::date,false),coalesce((
  SELECT stage FROM manager_ops_lifecycle WHERE contract=c.code AND day<=$2::date ORDER BY day DESC LIMIT 1),'')
- FROM manager_ops_contract c JOIN manager_ops_product p ON p.code=c.product WHERE c.code=$1`, q.Contract, q.Day).Scan(&market, &product, &expired, &stage)
+ FROM manager_ops_contract c JOIN manager_ops_product p ON p.code=c.product WHERE c.code=$1`, q.Contract, q.Day).Scan(&market, &product, &expired, &pastLastTrade, &stage)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "合约未维护", nil
 	}
@@ -202,6 +202,9 @@ func (q mandateProbe) evaluateWithMaster(ctx context.Context, tx pgx.Tx, status 
 	if err != nil || reason != "" {
 		return reason, err
 	}
+	if pastLastTrade {
+		return "已超过合约最后交易日", nil
+	}
 	if expired || (stage != "listed" && stage != "resumed") {
 		return "合约尚无有效上市记录、已到期或不可交易", nil
 	}
@@ -210,8 +213,11 @@ func (q mandateProbe) evaluateWithMaster(ctx context.Context, tx pgx.Tx, status 
 		return "", mandateError("无效的交易时刻")
 	}
 	var clock marketClockResult
-	if err = resolveMarketClock(ctx, tx, market, at, &clock); err != nil {
+	if err = resolveProductClock(ctx, tx, market, product, at, &clock); err != nil {
 		return "", err
+	}
+	if clock.productBlocked() {
+		return "该品种在指定时刻休市或不在品种交易时段内", nil
 	}
 	if clock.State != "session" || clock.TradingDay == nil || *clock.TradingDay != q.Day {
 		return "未匹配指定交易日的有效交易时段", nil

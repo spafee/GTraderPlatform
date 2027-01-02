@@ -59,7 +59,7 @@ it('viewers can inspect but not change reference data', async () => {
   )
   const page = mount(Operations, {
     props: { page: 'reference', admin: false },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await flushPromises()
   expect(page.text()).toContain('测试市场')
@@ -112,6 +112,7 @@ const examples: Record<Kind, Fields> = {
     code: 'AG2703',
     product: 'AG',
     expires: '2027-03-15',
+    lasttrade: '2027-03-12',
     multiplier: '15',
     tick: '0.00000001',
   },
@@ -150,6 +151,16 @@ const examples: Record<Kind, Fields> = {
     starttime: '21:00',
     endday: '2026-12-25',
     endtime: '02:30',
+  },
+  productspec: { product: 'AG', multiplier: '15', tick: '1', tradeunit: '千克/手' },
+  productsession: {
+    market: 'SHFE',
+    product: 'AG',
+    day: '2026-12-25',
+    slot: 'NIGHT',
+    arrangement: 'inherit',
+    openat: '',
+    closeat: '',
   },
   parameter: { market: 'SHFE', setting: 'maxLots', day: '2026-12-25', value: '300' },
 }
@@ -195,7 +206,7 @@ it('switches through every reference category and does not expose write controls
   )
   const ui = mount(Operations, {
     props: { page: 'reference', admin: false },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await flushPromises()
   for (const kind of references) {
@@ -219,7 +230,7 @@ it('applies exact FX dimensions together, reports missing instead of a prior rat
     .mockResolvedValueOnce(result())
   const table = mount(CatalogTable, {
     props: { kind: 'fx', admin: false },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await flushPromises()
   expect(table.text()).toContain('7.01234567')
@@ -261,7 +272,7 @@ it('ignores stale lookup results when the mapping switches parent catalog', asyn
     )
   const field = mount(RecordLookup, {
     props: { id: 'internal', source: 'product', modelValue: '' },
-    global: { plugins: [ElementPlus] },
+    global: { plugins: [ElementPlus, createPinia()] },
   })
   await field.setProps({ source: 'contract' })
   await flushPromises()
@@ -271,4 +282,33 @@ it('ignores stale lookup results when the mapping switches parent catalog', asyn
   expect(fetcher.mock.calls[1][0]).toBe('/api/ops/contract?q=')
   expect(document.body.textContent).toContain('AG2703')
   expect(document.body.textContent).not.toContain('白银')
+})
+
+it('checks local dates and the selected product schedule mode', () => {
+  const f = {
+    ...examples.productsession,
+    arrangement: 'window',
+    openat: '2026-12-24T22:00',
+    closeat: '2026-12-25T01:00',
+  }
+  expect(validateRecord('productsession', f)).toBe('')
+  for (const closeat of ['', f.openat, '2026-12-25T24:00', '2026-02-29T22:00'])
+    expect(validateRecord('productsession', { ...f, closeat })).toBeTruthy()
+  expect(validateRecord('productsession', { ...f, arrangement: 'closed' })).toContain('留空')
+})
+
+it('limits trade unit text without rounding the minimum tick', () => {
+  expect(
+    validateRecord('productspec', { ...examples.productspec, tradeunit: '吨'.repeat(41) }),
+  ).toContain('40')
+  expect(validateRecord('productspec', { ...examples.productspec, tick: '0.00000001' })).toBe('')
+  expect(validateRecord('productspec', { ...examples.productspec, tick: '0.000000001' })).toBeTruthy()
+})
+
+it('validates last trading date independently of expiry', () => {
+  const c = examples.contract
+  for (const lasttrade of ['', c.expires, '2027-03-10'])
+    expect(validateRecord('contract', { ...c, lasttrade })).toBe('')
+  expect(validateRecord('contract', { ...c, lasttrade: '2027-03-16' })).toContain('不能晚于')
+  expect(validateRecord('contract', { ...c, lasttrade: '2027-02-29' })).toContain('有效')
 })

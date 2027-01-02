@@ -79,3 +79,18 @@ describe('模拟主子预警', () => {
     ).toEqual(['全部', '待核对'])
   })
 })
+
+it('按各持仓市场的精确结果标记达线并在核对失败时抑制告警', () => {
+  const m = {
+    ...member,
+    riskPercent: '33.3333',
+    riskLines: [
+      { market: 'DCE', version: '2', day: '2026-12-25', threshold: '33.33333333', reached: true },
+      { market: 'CFFEX', version: '3', day: '2026-12-25', threshold: '33.33333334', reached: false },
+    ],
+  }
+  const row = classify({ ...data, members: [m] })[0]
+  expect(row.summary).toContain('DCE 风险度 ≥ 33.33333333%')
+  expect(row.summary).not.toContain('CFFEX')
+  expect(classify({ ...data, basis: '待核对', members: [m] })[0].summary).not.toContain('DCE')
+})

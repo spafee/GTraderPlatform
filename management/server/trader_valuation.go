@@ -123,6 +123,10 @@ func (p fundPicture) valueAccounts(ctx context.Context, tx pgx.Tx, members []gin
 	if len(ids) == 0 {
 		return nil
 	}
+	lines, err := p.marketLines(ctx, tx, wanted)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, `SELECT account_id,equity::text,margin::text FROM manager_fund_balances
  WHERE account_id=ANY($1::text[]) AND currency=$2 AND day=$3::date`, ids, p.currency, tradeDay)
 	if err != nil {
@@ -152,7 +156,9 @@ func (p fundPicture) valueAccounts(ctx context.Context, tx pgx.Tx, members []gin
 			continue
 		}
 		ratio := big.NewRat(occupied, value)
-		r["riskPercent"] = new(big.Rat).Mul(ratio, big.NewRat(100, 1)).FloatString(4)
+		percent := new(big.Rat).Mul(ratio, big.NewRat(100, 1))
+		r["riskPercent"] = percent.FloatString(4)
+		applyRiskLines(r, lines[id], percent)
 		if occupied >= value {
 			r["marginReached"] = true
 			r["valuationWarning"] = "持仓保证金达到或超过动态权益"

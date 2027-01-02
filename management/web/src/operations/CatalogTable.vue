@@ -13,14 +13,20 @@ import {
   type RecordRow,
   type Fields,
 } from './schema'
+import MarketRulePanel from './MarketRulePanel.vue'
+const riskPanel = shallowRef<InstanceType<typeof MarketRulePanel>>()
+const lotPanel = shallowRef<InstanceType<typeof MarketRulePanel>>()
+import PriceReviewPanel from './PriceReviewPanel.vue'
 import RecordEditor from './RecordEditor.vue'
 import CatalogTransfer from './CatalogTransfer.vue'
 import CatalogRestore from './CatalogRestore.vue'
 import { useRead } from '../useRead'
 import { isDate } from './validation'
 
-const props = defineProps<{ kind: Kind; admin: boolean; exportable?: boolean }>()
+const props = defineProps<{ kind: Kind; admin: boolean; exportable?: boolean; priceFocus?: string }>()
 const emit = defineEmits<{ changed: [] }>()
+const revision = shallowRef(0)
+const states = { pending: '待复核', approved: '已通过', rejected: '已驳回', legacy: '原有价格' }
 const catalog = computed(() => catalogs[props.kind])
 const query = shallowRef('')
 const search = shallowRef('')
@@ -74,6 +80,7 @@ function newRecord() {
   }
 }
 function reload() {
+  revision.value++
   refresh()
   emit('changed')
 }
@@ -83,8 +90,11 @@ function close(blocked: boolean) {
 }
 function saved(row: RecordRow) {
   selection.value = undefined
-  ElMessage.success(catalog.value.title + '已保存 · 版本 ' + row.version)
+  ElMessage.success(
+    props.kind === 'price' ? '价格已提交复核' : catalog.value.title + '已保存 · 版本 ' + row.version,
+  )
   if (row.version === 1) {
+    revision.value++
     if (props.kind === 'fx') {
       query.value = ''
       for (const key of Object.keys(fx) as (keyof typeof fx)[]) fx[key] = row.fields[key]
@@ -96,6 +106,14 @@ function saved(row: RecordRow) {
 </script>
 
 <template>
+  <MarketRulePanel v-if="kind === 'parameter'" ref="lotPanel" setting="maxLots" />
+  <MarketRulePanel v-if="kind === 'parameter'" ref="riskPanel" setting="riskAlert" />
+  <PriceReviewPanel
+    v-if="kind === 'price'"
+    :revision="revision"
+    :focus="priceFocus || ''"
+    @changed="refresh"
+  />
   <form role="search" @submit.prevent="applySearch">
     <div class="toolbar actions">
       <el-input
@@ -153,6 +171,10 @@ function saved(row: RecordRow) {
           <th v-for="f in catalog.fields" :key="f.id" :class="{ numeric: isAmount(f) }">
             {{ f.label }}
           </th>
+          <template v-if="kind === 'price'"
+            ><th>录入状态</th>
+            <th class="numeric">生效结算价</th></template
+          >
           <th class="numeric">版本</th>
           <th v-if="admin" class="numeric">操作</th>
         </tr>
@@ -169,8 +191,26 @@ function saved(row: RecordRow) {
             }}</span>
             <template v-else>{{ showField(f, row.fields) }}</template>
           </td>
+          <template v-if="kind === 'price'"
+            ><td>{{ row.state ? states[row.state] : '—' }}</td>
+            <td class="numeric num">{{ row.published ?? '缺价' }}</td></template
+          >
           <td class="numeric num muted">v{{ row.version }}</td>
           <td v-if="admin" class="numeric">
+            <el-button
+              link
+              type="primary"
+              v-if="kind === 'parameter' && row.fields.setting === 'maxLots' && lotPanel?.canApply"
+              @click="lotPanel?.submit(row)"
+              >申请发布</el-button
+            >
+            <el-button
+              v-if="kind === 'parameter' && row.fields.setting === 'riskAlert' && riskPanel?.canApply"
+              link
+              type="primary"
+              @click="riskPanel?.submit(row)"
+              >申请发布</el-button
+            >
             <CatalogRestore
               v-if="kind !== 'parameter' && row.version > 1"
               :kind="kind"

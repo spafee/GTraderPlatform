@@ -20,6 +20,7 @@ func registerMandates(r *gin.RouterGroup, a accounts) {
 	g.GET("/devices", entireScope, a.devices)
 	g.POST("/devices", entireScope, a.changeDevices)
 	g.GET("/trader-accounts", requireAdmin, entireScope, a.traderAccounts)
+	g.POST("/preopen", requireAdmin, entireScope, require("reference.read"), require("rates.read"), require("funds.read"), require("settlement.read"), require("trades.read"), require("risk.read"), a.preopen)
 	g.POST("/family", requireAdmin, entireScope, require("rates.read"), require("funds.read"), a.familyAdmission)
 }
 func (a accounts) mandateTemplates(c *gin.Context) {

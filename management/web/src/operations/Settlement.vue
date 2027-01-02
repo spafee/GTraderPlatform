@@ -12,6 +12,8 @@ interface Candidate {
   state: 'open' | 'closed' | ''
   riskAlert: string | null
   maxLots: string | null
+  activeRisk?: string | null
+  activeLots?: number | null
 }
 interface Readiness {
   day: string
@@ -70,6 +72,8 @@ const { data, error, refresh } = useRead<Readiness>(url)
             <th>日历</th>
             <th class="numeric">风险度预警线草稿</th>
             <th class="numeric">单笔手数上限草稿</th>
+            <th class="numeric">模拟市场生效上限</th>
+            <th class="numeric">模拟风险度预警线</th>
             <th>结算回执</th>
           </tr>
         </thead>
@@ -83,6 +87,24 @@ const { data, error, refresh } = useRead<Readiness>(url)
             </td>
             <td class="numeric num">{{ item.riskAlert == null ? '不可用' : item.riskAlert + '%' }}</td>
             <td class="numeric num">{{ item.maxLots == null ? '不可用' : item.maxLots + ' 手' }}</td>
+            <td class="numeric num">
+              {{
+                item.activeLots == null
+                  ? '未发布'
+                  : item.activeLots === 0
+                    ? '无额外上限'
+                    : item.activeLots + ' 手'
+              }}
+            </td>
+            <td class="numeric num">
+              {{
+                item.activeRisk == null
+                  ? '未发布'
+                  : item.activeRisk === '0'
+                    ? '无额外预警线'
+                    : item.activeRisk + '%'
+              }}
+            </td>
             <td class="muted">不可用</td>
           </tr>
         </tbody>

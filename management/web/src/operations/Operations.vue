@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import BusinessRows from '../BusinessRows.vue'
-import { computed, shallowRef } from 'vue'
+import { computed, shallowRef, inject, watch } from 'vue'
+import { routeLocationKey } from 'vue-router'
 import { calendarKinds, catalogs, references, type Kind } from './schema'
 import CatalogTable from './CatalogTable.vue'
 import Settlement from './Settlement.vue'
@@ -8,6 +9,19 @@ import MarketClock from './MarketClock.vue'
 
 const props = defineProps<{ page: string; admin: boolean; exportable?: boolean }>()
 const reference = shallowRef<Kind>('exchange')
+const route = inject(routeLocationKey, undefined)
+const focus = computed(() =>
+  props.page === 'reference' && typeof route?.query.priceReview === 'string'
+    ? route.query.priceReview
+    : '',
+)
+watch(
+  [focus, () => (props.page === 'reference' ? route?.query.catalog : undefined)],
+  ([id, requested]) => {
+    reference.value = id ? 'price' : (references.find((entry) => entry === requested) ?? 'exchange')
+  },
+  { immediate: true },
+)
 const calendar = shallowRef<Kind>('calendar')
 const revision = shallowRef(0)
 const kind = computed(() =>
@@ -46,6 +60,7 @@ function select(entry: Kind) {
       <CatalogTable
         :key="kind"
         :kind="kind"
+        :price-focus="focus"
         :admin="admin"
         :exportable="exportable"
         @changed="revision++"

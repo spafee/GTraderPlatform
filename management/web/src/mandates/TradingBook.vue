@@ -44,6 +44,8 @@ type Position = {
 type Row = {
   valuationAt?: string
   valuationWarning?: string
+  riskLineWarning?: string
+  riskLines?: import('../risk/familyAlerts').Member['riskLines']
   currentGrant?: string
   currentCaps?: Caps
   quantityWarning?: string
@@ -82,6 +84,7 @@ const scopes: Record<string, string> = {
   account: '账户',
 }
 type Evidence = {
+  lotPolicy?: { market: string; day: string; lots: number; id: string }
   at: string
   master: string
   vendor: string
@@ -227,6 +230,11 @@ function amount(value?: string) {
       <strong>{{ r.currency }} · 主账户 {{ r.master }}</strong>
       <p>核心快照 {{ when(r.at) }}（北京时间） · {{ r.basis }}</p>
       <p v-if="r.warning" role="alert" class="warn">{{ r.warning }}</p>
+      <p v-for="line in r.riskLines" :key="line.market" :class="line.reached ? 'warn' : 'muted'">
+        {{ line.market }} · {{ line.day }} 起 · #{{ line.version }} · 风险度预警线 {{ line.threshold }}%
+        · {{ line.reached ? '已达线' : '未达线' }}
+      </p>
+      <p v-if="r.riskLineWarning" class="warn">{{ r.riskLineWarning }}</p>
       <p v-if="r.valuationWarning" class="warn" role="alert">{{ r.valuationWarning }}</p>
       <p v-if="r.valuationAt" class="muted">
         模拟估值时点 {{ r.valuationAt }} ·
@@ -552,6 +560,14 @@ function amount(value?: string) {
                         </dd>
                       </div>
                       <div>
+                        <dt v-if="o.evidence.lotPolicy">市场上限</dt>
+                        <dd v-if="o.evidence.lotPolicy">
+                          {{ o.evidence.lotPolicy.market }} · #{{ o.evidence.lotPolicy.id }} ·
+                          {{ o.evidence.lotPolicy.day }} ·
+                          {{
+                            o.evidence.lotPolicy.lots ? o.evidence.lotPolicy.lots + ' 手' : '无额外上限'
+                          }}
+                        </dd>
                         <dt>账户版本 / 资金版本</dt>
                         <dd>{{ o.evidence.revision }} / {{ o.evidence.fundVersion }}</dd>
                       </div>

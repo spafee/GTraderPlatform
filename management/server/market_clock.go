@@ -59,36 +59,40 @@ func marketInstant(zone, day, clock string) (time.Time, error) {
 // absolute instant. A slot's assigned business day can differ from the local
 // natural date, especially before weekends and holidays.
 type marketClockResult struct {
-	Market     string  `json:"market"`
-	Timezone   string  `json:"timezone"`
-	UTC        string  `json:"utc"`
-	Local      string  `json:"local"`
-	Natural    string  `json:"naturalDay"`
-	TradingDay *string `json:"tradingDay"`
-	Previous   *string `json:"previous"`
-	Next       *string `json:"next"`
-	Schedule   string  `json:"schedule"`
-	DayType    string  `json:"dayType"`
-	Phase      string  `json:"phase"`
-	Slot       string  `json:"slot"`
-	State      string  `json:"state"`
+	Product     string  `json:"product,omitempty"`
+	Arrangement string  `json:"arrangement,omitempty"`
+	OpenAt      string  `json:"openAt,omitempty"`
+	CloseAt     string  `json:"closeAt,omitempty"`
+	Market      string  `json:"market"`
+	Timezone    string  `json:"timezone"`
+	UTC         string  `json:"utc"`
+	Local       string  `json:"local"`
+	Natural     string  `json:"naturalDay"`
+	TradingDay  *string `json:"tradingDay"`
+	Previous    *string `json:"previous"`
+	Next        *string `json:"next"`
+	Schedule    string  `json:"schedule"`
+	DayType     string  `json:"dayType"`
+	Phase       string  `json:"phase"`
+	Slot        string  `json:"slot"`
+	State       string  `json:"state"`
 }
 
 func (a accounts) marketClock(c *gin.Context) {
-	market := c.Query("market")
+	market, product := c.Query("market"), c.Query("product")
 	at, err := time.Parse(time.RFC3339, c.Query("at"))
-	if !opsCode.MatchString(market) || err != nil || at.Year() < 1 || at.Year() > 9999 {
+	if product != "" && !opsCode.MatchString(product) || !opsCode.MatchString(market) || err != nil || at.Year() < 1 || at.Year() > 9999 {
 		fail(c, 400, "请选择市场，并指定带时区的查询时刻")
 		return
 	}
 	ctx := c.Request.Context()
 	var out marketClockResult
 	err = pgx.BeginTxFunc(ctx, a.db, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
-		return resolveMarketClock(ctx, tx, market, at, &out)
+		return resolveProductClock(ctx, tx, market, product, at, &out)
 	})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		fail(c, 404, "交易所不存在")
+		fail(c, 404, "交易所不存在或品种不属于该市场")
 	case errors.Is(err, errWallClock):
 		fail(c, 409, "交易时段存在冲突或时间不唯一，请检查市场时区及日历")
 	case err != nil:
@@ -166,4 +170,43 @@ func resolveMarketClock(ctx context.Context, tx pgx.Tx, market string, at time.T
 		}
 	}
 	return nil
+}
+
+// Read both schedules in the same snapshot. A night session belongs to the
+// assigned trading day even if local midnight has not yet occurred.
+func resolveProductClock(ctx context.Context, tx pgx.Tx, market, product string, at time.Time, out *marketClockResult) error {
+	if err := resolveMarketClock(ctx, tx, market, at, out); err != nil || product == "" {
+		return err
+	}
+	out.Product = product
+	err := tx.QueryRow(ctx, `SELECT coalesce(s.arrangement,'inherit'),coalesce(s.openat,''),coalesce(s.closeat,'')
+ FROM manager_ops_product p LEFT JOIN manager_ops_productsession s
+ ON s.market=p.market AND s.product=p.code AND s.day=$3::date AND s.slot=$4
+ WHERE p.market=$1 AND p.code=$2`, market, product, out.TradingDay, out.Slot).Scan(&out.Arrangement, &out.OpenAt, &out.CloseAt)
+	if err != nil || out.State != "session" {
+		return err
+	}
+	switch out.Arrangement {
+	case "inherit":
+		return nil
+	case "closed":
+		out.State = "productClosed"
+	case "window":
+		start, end, e := productBounds(out.OpenAt, out.CloseAt, out.Timezone)
+		if e != nil {
+			return errWallClock
+		}
+		if !at.Before(start) && at.Before(end) {
+			return nil
+		}
+		out.State = "productOutside"
+	default:
+		return errWallClock
+	}
+	out.TradingDay = nil
+	return nil
+}
+
+func (c marketClockResult) productBlocked() bool {
+	return c.State == "productClosed" || c.State == "productOutside"
 }
