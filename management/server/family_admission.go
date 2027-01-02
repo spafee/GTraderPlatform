@@ -233,6 +233,9 @@ func (q familyOrder) compile(ctx context.Context, tx pgx.Tx, p principal, r *fam
 	if err != nil {
 		return "", err
 	}
+	// Keep the verified denomination even when routing, risk or lot checks
+	// reject before pricing. Never backfill earlier denials from live data.
+	r.Quote.Currency, r.Quote.Digits = s.Currency, s.Digits
 	route, err := resolveMarket(ctx, tx, q.Account, s.Market)
 	if err != nil {
 		return "", err
