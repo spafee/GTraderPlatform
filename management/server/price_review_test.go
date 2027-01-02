@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPriceReviewPublication(t *testing.T) {
@@ -206,7 +208,43 @@ func TestPriceReviewBatchAtomic(t *testing.T) {
 	b := body()
 	other.call("POST", path, `{"ids":["1","1"],"decision":"approved","reason":"重复"}`, 400)
 	c.call("POST", path, b, 403)
-	other.call("POST", path, b, 409)
+	// Import locks AG before IF, while IF has the lower review ID. Hold AG
+	// until review waits, then verify import can still acquire IF immediately.
+	func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM manager_ops_priceinput WHERE contract='AG2703' AND day='2026-12-24' FOR UPDATE`).Scan(&pid); err != nil {
+			tx.Rollback(t.Context())
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			defer tx.Rollback(t.Context())
+			for {
+				var waiting bool
+				err := db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting)
+				if err != nil {
+					done <- err
+					return
+				}
+				if waiting {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			var contract string
+			done <- tx.QueryRow(ctx, `SELECT contract FROM manager_ops_priceinput WHERE contract='IF2701' AND day='2026-12-25' FOR UPDATE NOWAIT`).Scan(&contract)
+		}()
+		other.call("POST", path, b, 409)
+		if err := <-done; err != nil {
+			t.Fatal("draft lock order", err)
+		}
+	}()
 	if body() != b {
 		t.Fatal("partial decision")
 	}

@@ -118,7 +118,7 @@ func decidePrices(c *gin.Context, db *pgxpool.Pool, in priceDecision, keys []str
 		}
 		ids[i] = id
 	}
-	// Overlapping batches acquire their draft locks in the same order.
+	// Keep duplicate detection and per-request error reporting deterministic.
 	slices.Sort(ids)
 	if len(slices.Compact(ids)) != len(keys) {
 		fail(c, 400, "复核编号重复")
@@ -127,6 +127,22 @@ func decidePrices(c *gin.Context, db *pgxpool.Pool, in priceDecision, keys []str
 	user := actor(c).Username
 	ctx := c.Request.Context()
 	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if len(ids) > 1 {
+			// Match bulk import and preview: opsTable.target joins contract
+			// and ISO date, then Go compares bytes. Lock all drafts before
+			// any review row, regardless of the order of the applications.
+			tag, err := tx.Exec(ctx, `SELECT d.contract
+ FROM manager_price_reviews r JOIN manager_ops_priceinput d USING(contract,day)
+ WHERE r.id=ANY($1::bigint[])
+ ORDER BY (d.contract || ' / ' || to_char(d.day,'YYYY-MM-DD')) COLLATE "C"
+ FOR UPDATE OF d`, ids)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != int64(len(ids)) {
+				return pgx.ErrNoRows
+			}
+		}
 		for _, id := range ids {
 			if err := decidePrice(ctx, tx, user, in, id); err != nil {
 				var issue policyIssue
