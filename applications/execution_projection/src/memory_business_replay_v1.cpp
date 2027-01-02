@@ -214,7 +214,10 @@ std::unique_ptr<Replay> Replay::open_impl(const BusinessGroupConfigV1& config,
   if (runtime::HotPathIoScopeV1::active()) return {};
   Budget budget;
   if (!budget.compute(config) || seal.manifest!=manifest(config.group)) return {};
-  const auto spare=budget.ceiling-budget.bytes;
+  // A public cursor has no running writers. Its timeline is destroyed
+  // before report-only restart. Daily recovery can retain an active owner
+  // alongside the cursor and keeps its existing full reservation.
+  const auto spare=budget.ceiling-(retained ? budget.bytes : budget.replay_owner_bytes);
   if (seal.cut.attempted>spare/cursor_bytes) return {};
   if (live_bytes && (!retained || budget.bytes>*live_bytes ||
       budget.fills>(*live_bytes-budget.bytes)/sizeof(Word))) return {};
@@ -325,7 +328,14 @@ std::unique_ptr<Group> Replay::resume_reports(std::unique_ptr<Replay> snapshot,
   if (runtime::HotPathIoScopeV1::active() || !snapshot || !snapshot->complete() || next.empty())
     return {};
   auto owner=std::move(snapshot->domain_->owner);
+  // A verified prefix can outlive the timeline and share the same credit.
+  // Keep the source alive through the check. If the cursor is its sole
+  // holder, reset releases the image here before either writer can start.
+  auto source=std::move(snapshot->domain_->source);
   snapshot.reset();
+  if (source.use_count()>1 &&
+      source->rows.retained_bound()>owner->ceiling_bytes_-owner->planned_bytes_) return {};
+  source.reset();
   if (!owner->restore(final_archive,final_seal,nullptr)) return {};
   owner->reports_only_=true;
   if (!owner->start_writer(next,{})) return {};

@@ -157,14 +157,15 @@ bool Budget::compute(const BusinessGroupConfigV1& c) {
       !add(bytes,(events-1)/HistoryRows::block_size+1,HistoryRows::metadata) ||
       !add(bytes,std::min<U>(events,HistoryRows::block_size),sizeof(Row)) ||
       !add(bytes,1,HistoryRows::mask_bytes) ||
-      // Both local writers can drain concurrently. Include both full
-      // buffers even during reallocation from their live batches.
-      (c.coalesce_archive && !add(bytes,2*runtime::detail::local_drain_rows_v1,
-          runtime::owner_frame_header_and_trailer_v1+8*Codec::width)) ||
       !add(bytes,slots,2048) || !add(bytes,quotes,144) ||
       !add(bytes,fills,1280) || !add(bytes,reports+corrections,128) ||
       !add(bytes,corrections,64) || !add(bytes,c.partitions.size(),16384) ||
       !add(bytes,c.policy.permitted_pairs.size(),128)) return false;
+  replay_owner_bytes=bytes;
+  // Both local writers can drain concurrently. Always require their full
+  // allocation to fit, even when admitting a cursor that can resume reports.
+  if (c.coalesce_archive && !add(bytes,2*runtime::detail::local_drain_rows_v1,
+      runtime::owner_frame_header_and_trailer_v1+8*Codec::width)) return false;
   const U window=c.generation_orders ? c.generation_orders : c.active_slots;
   if ((slots-1)/window>UINT64_MAX-c.group.generation) return false;
   const auto pages=::sysconf(_SC_PHYS_PAGES),size=::sysconf(_SC_PAGESIZE);
