@@ -27,11 +27,49 @@ interface Price {
   reviewer: string
   note: string
 }
+const checked = shallowRef<Price[]>([])
+const batch = shallowRef<Price[]>([])
+function toggle(row: Price) {
+  if (checked.value.some((item) => item.id === row.id))
+    checked.value = checked.value.filter((item) => item.id !== row.id)
+  else if (canReview(row) && checked.value.length < 100) checked.value = [...checked.value, row]
+}
+function clearBatch() {
+  checked.value = []
+  batch.value = []
+}
+function openBatch() {
+  if (checked.value.length < 2 || busy.value) return
+  batch.value = checked.value.slice()
+  reason.value = ''
+  failure.value = ''
+}
+async function submitBatch(decision: 'approved' | 'rejected') {
+  const rows = batch.value
+  if (busy.value || failure.value || !reason.value.trim() || rows.length < 2 || !rows.every(canReview))
+    return
+  busy.value = true
+  try {
+    await api('/api/price-reviews/batch', {
+      method: 'POST',
+      body: JSON.stringify({ ids: rows.map((r) => r.id), decision, reason: reason.value.trim() }),
+    })
+    ElMessage.success(rows.length + ' 条结算价' + (decision === 'approved' ? '已发布' : '已驳回'))
+    page.value = 1
+    reload()
+  } catch (e) {
+    failure.value = errorText(e) + '。请关闭后刷新，核对复核记录。'
+    checked.value = []
+  } finally {
+    busy.value = false
+  }
+}
 const page = shallowRef(1)
 const tab = shallowRef<'pending' | 'history' | 'all'>('pending')
 watch(
   () => props.focus,
   (id) => {
+    clearBatch()
     tab.value = id ? 'all' : 'pending'
     page.value = 1
   },
@@ -54,16 +92,19 @@ const reason = shallowRef('')
 const busy = shallowRef(false)
 const failure = shallowRef('')
 function changeTab(next: 'pending' | 'history') {
+  clearBatch()
   tab.value = next
   page.value = 1
 }
 function reload() {
+  clearBatch()
   refresh()
   emit('changed')
 }
 watch(
   () => props.revision,
   () => {
+    clearBatch()
     page.value = 1
     refresh()
   },
@@ -109,12 +150,27 @@ async function review(decision: 'approved' | 'rejected') {
       </button>
       <span v-if="tab === 'all'">申请 #{{ focus }}</span>
       <button class="link" @click="reload">刷新价格</button>
+      <template v-if="checked.length">
+        <button class="link" @click="clearBatch">清空选择</button>
+        <el-button size="small" type="primary" :disabled="checked.length < 2 || busy" @click="openBatch"
+          >批量复核（{{ checked.length }}）</el-button
+        >
+      </template>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-else-if="data">
       <p v-if="!data.total" class="muted">暂无匹配的价格申请</p>
       <div v-for="r in data.items" :key="r.id" class="line">
-        <strong>{{ r.contract }} · {{ r.day }}</strong>
+        <strong
+          ><input
+            v-if="tab === 'pending' && canReview(r)"
+            type="checkbox"
+            :aria-label="'选择 ' + r.contract + ' ' + r.day"
+            :checked="checked.some((item) => item.id === r.id)"
+            :disabled="busy || (checked.length >= 100 && !checked.some((item) => item.id === r.id))"
+            @change="toggle(r)"
+          />{{ r.contract }} · {{ r.day }}</strong
+        >
         <span class="num">生效 {{ r.current ?? '缺价' }}　申请 {{ r.settlement }}</span>
         <span>{{ r.applicant }} · {{ states[r.state] }}</span>
         <button class="link" @click="open(r)">{{ canReview(r) ? '复核' : '查看' }} #{{ r.id }}</button>
@@ -128,6 +184,49 @@ async function review(decision: 'approved' | 'rejected') {
         :pager-count="5"
       />
     </template>
+    <el-dialog
+      v-if="batch.length"
+      :model-value="true"
+      title="批量复核结算价"
+      width="min(640px,94vw)"
+      append-to-body
+      :show-close="!busy"
+      :close-on-click-modal="false"
+      :close-on-press-escape="!busy"
+      @close="batch = []"
+    >
+      <p>共 {{ batch.length }} 条，任一条校验失败则整批不生效。已完成的结算须另行更正。</p>
+      <div class="checklist">
+        <article v-for="row in batch" :key="row.id">
+          <strong>#{{ row.id }} · {{ row.contract }} · {{ row.day }} · 草稿 v{{ row.draft }}</strong>
+          <div>
+            生效 {{ row.current ?? '缺价' }}　申请 <b>{{ row.settlement }}</b>　昨收
+            {{ row.prevclose }}　昨结 {{ row.prevsettle }}
+          </div>
+          <div>{{ row.applicant }} · {{ row.reason }}</div>
+        </article>
+      </div>
+      <el-input
+        v-model="reason"
+        :disabled="busy || !!failure"
+        aria-label="批量复核意见"
+        placeholder="填写本批复核意见"
+        maxlength="200"
+      />
+      <p v-if="failure" role="alert">{{ failure }}</p>
+      <template #footer>
+        <el-button :disabled="busy" @click="batch = []">关闭</el-button>
+        <el-button :disabled="busy || !reason.trim() || !!failure" @click="submitBatch('rejected')"
+          >整批驳回</el-button
+        >
+        <el-button
+          type="primary"
+          :disabled="busy || !reason.trim() || !!failure"
+          @click="submitBatch('approved')"
+          >整批通过并生效</el-button
+        >
+      </template>
+    </el-dialog>
     <el-dialog
       v-if="selected"
       :model-value="true"
@@ -175,6 +274,18 @@ async function review(decision: 'approved' | 'rejected') {
   </section>
 </template>
 <style scoped>
+.checklist {
+  max-height: 42vh;
+  overflow: auto;
+  margin-bottom: 12px;
+}
+.checklist article {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
 .prices {
   padding: 12px var(--pad);
   border-bottom: 1px solid var(--line);

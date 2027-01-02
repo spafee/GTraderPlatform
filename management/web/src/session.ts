@@ -51,17 +51,21 @@ export const useSession = defineStore('session', () => {
       checking.value = false
     }
   }
-  async function login(username: string, password: string) {
+  async function login(username: string, password: string, code = '') {
     clear()
     try {
       user.value = await api<User>('/api/login', {
         method: 'POST',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, code: code || undefined }),
       })
       channel?.postMessage('changed')
     } catch (err) {
       message.value = errorText(err)
     }
+  }
+  function factorChanged(enabled: boolean) {
+    clear(enabled ? '动态口令已启用，请等待新口令后重新登录' : '动态口令已停用，请重新登录')
+    channel?.postMessage('changed')
   }
   function passwordChanged() {
     clear()
@@ -89,6 +93,7 @@ export const useSession = defineStore('session', () => {
     restore,
     login,
     logout,
+    factorChanged,
     passwordChanged,
     passwordUpdated,
   }
