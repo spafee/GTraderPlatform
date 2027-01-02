@@ -123,7 +123,7 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 		return bookConflict("模拟核心已停止，保留原占用，须交接核对")
 	}
 	if b == nil {
-		if len(d.books) >= 8 {
+		if len(d.books) >= deskBooks {
 			return bookConflict("模拟账簿数量已达上限")
 		}
 		b = &traderBook{retainProof: d.journal != nil, master: master, opening: members, digits: digits, ids: make(map[string]int), scopes: make(map[[2]string]bool), check: newFamilyCheck()}
@@ -191,7 +191,7 @@ func (d *traderDesk) plan(t *bookTicket, master, currency string, digits int, me
 			}
 		}
 	}
-	if b.used+n > 256 || len(b.scopes)+len(scopes) > 32 {
+	if b.used+n > bookInstructions || len(b.scopes)+len(scopes) > 32 {
 		return bookConflict("模拟账簿容量不足，保留原冻结")
 	}
 	t.book = b
@@ -380,7 +380,7 @@ func (d *traderDesk) submit(c *gin.Context, t bookTicket, orders []familyOrder, 
 		c.Data(200, "application/json; charset=utf-8", t.prior.body)
 		return
 	}
-	if d.recorded+len(rows) > 4096 {
+	if d.recorded+len(rows) > deskRows || !d.hasReportRoom(len(rows)) {
 		fail(c, 409, "模拟回执容量不足，原回执继续保留")
 		return
 	}

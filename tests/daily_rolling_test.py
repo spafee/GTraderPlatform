@@ -393,6 +393,9 @@ def held_cut(root, side):
     samples = check_boundary(run.stderr, 3, 1)
     stage = "first_wait" if side == "first" else "second_cut"
     assert f"close_stage={stage} receipt_phase=idle" in run.stderr
+    assert f"{side}_cut_phase=held" in run.stderr, run.stderr[-1200:]
+    if side == "first":
+        assert "second_cut_phase=ready" in run.stderr
     assert "rolling_boundary term=3 closing=1 cleanup=0 prepared=0" in run.stderr
     assert "rolling_stopped completed=96 refused=0" in run.stderr and "frozen=1" in run.stderr
     # After fencing, joining can still finish the two valid cold receipts.
@@ -421,6 +424,7 @@ def held_receipt(root, rounds=4, *, side="first"):
     samples = timeline(run.stderr, 15, 8 * rounds, 0, complete=False)
     assert "rolling_boundary term=15 closing=1 cleanup=0 prepared=0" in run.stderr, run
     assert f"close_stage={side}_receipt receipt_phase=lookup_held" in run.stderr, run
+    assert "first_cut_phase=ready second_cut_phase=ready" in run.stderr
     assert f"rolling_stopped completed={120 * rounds} refused=0" in run.stderr and "frozen=1" in run.stderr
     pair = samples[13]
     assert pair["cleanup_ns"] == samples[14]["prepared_ns"] == 0

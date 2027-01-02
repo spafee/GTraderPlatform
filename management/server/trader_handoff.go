@@ -143,12 +143,17 @@ func (d *traderDesk) resume(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		// A legacy database may contain several dates. Do not consume even
+		// a valid image if the funding lineage is ambiguous.
+		if err = verifyTraderBinding(ctx, tx, tradeDay, epoch); err != nil {
+			return err
+		}
 		sum := sha256.Sum256(raw)
 		if !bytes.Equal(sum[:], expected) {
 			return errHandoff
 		}
 		var snap deskJournal
-		if json.Unmarshal(raw, &snap) != nil || snap.Day != tradeDay || snap.Epoch != epoch || snap.Version != 9 || snap.Cuts == nil || len(snap.Cuts) > 8 || len(snap.Events) != events || events > 12288 {
+		if json.Unmarshal(raw, &snap) != nil || snap.Day != tradeDay || snap.Epoch != epoch || snap.Version != 9 || snap.Cuts == nil || len(snap.Cuts) > deskBooks || len(snap.Events) != events || events > deskEvents {
 			return errHandoff
 		}
 		d.epoch = epoch
@@ -198,7 +203,7 @@ func (d *traderDesk) restoreEvent(e deskEvent) error {
 		if e.Action != "" || e.Trader != "" || e.Request != "" || e.Row != 0 || e.Filled != 0 || len(e.Orders)+len(e.Inputs)+len(e.Opening)+len(e.Changes) != 0 || len(e.Expected) == 0 {
 			return errHandoff
 		}
-		digest, repeat, err := d.applySettlement(*e.Settlement)
+		digest, repeat, err := d.applySettlement(*e.Settlement, true)
 		if err != nil || repeat || !bytes.Equal(e.Expected, []byte(digest)) {
 			return errHandoff
 		}
@@ -229,7 +234,7 @@ func (d *traderDesk) restoreEvent(e deskEvent) error {
 		return errHandoff
 	}
 	n := len(e.Orders)
-	if n == 0 || n > 64 || n != len(e.Inputs) || d.recorded+n > 4096 {
+	if n == 0 || n > 64 || n != len(e.Inputs) || d.recorded+n > deskRows {
 		return errHandoff
 	}
 	t := d.ticket(e.Orders, e.Request)

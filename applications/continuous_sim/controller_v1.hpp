@@ -43,6 +43,11 @@ struct ParallelStage {
   OfflineReceiptImageV1* image{};
   U limit{};
   const ReservedSegmentDirectory* reserved{};
+  // Diagnostics only. Never use this snapshot to decide whether a cut is valid.
+  std::atomic<const char*>* phase{};
+  void mark(const char* value) const {
+    if (phase) phase->store(value,std::memory_order_relaxed);
+  }
 };
 struct ReconciledSegment {
   std::shared_ptr<S::Source> source;
@@ -51,6 +56,7 @@ struct ReconciledSegment {
 ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenario s,const Path& dir,
                                     bool parallel_copies=false,CutTimes* times=nullptr,
                                     ParallelStage stage={}) {
+  stage.mark("directory");
   if (stage.reserved) {
     require(stage.reserved->matches(dir) && std::filesystem::is_empty(dir),
             "reserved segment directory");
@@ -60,6 +66,7 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
   if (parallel_copies) {
     const auto path=RecoveryV2::control(dir.parent_path())/(dir.filename().string()+".owner");
     const std::array paths{dir/"local",dir/"origin",path};
+    stage.mark("copies");
     auto files=times ? src.copy_set_timed(paths,tip,times->archives) : src.copy_set(paths,tip);
     require(bool(files),"fixed segment copies");
     local=files->at(0);
@@ -71,10 +78,12 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
   }
   require(local && origin && tip==origin->cut.attempted,"cold archive");
   if (times) times->copies=elapsed_ns();
+  stage.mark("replay");
   R::BudgetPool pool(2*s.budget());
   auto replay=src.verify(dir/"local",*local,tip,pool);
   require(bool(replay),"verify published segment");
   if (times) times->replay=elapsed_ns();
+  stage.mark("reconcile");
   // Source::verify has already replayed and compared the entire prefix.
   // Size these buffers from the admitted scenario, not the receiver data.
   std::vector<R::AccountCut> accounts;
@@ -110,6 +119,7 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
   std::future<U> writing;
   if (stage.image) {
     require(times && controller,"rolling stage requires independent cutoff");
+    stage.mark("launch_image");
     writing=std::async(std::launch::async,[stage,&dir,&receipt,limit=std::min(stage.limit,s.budget()/8)] {
       const auto start=elapsed_ns();
       require(stage.image->stage(*receipt,dir,limit),"rolling second receipt stage");
@@ -117,8 +127,10 @@ ReconciledSegment reconcile_segment(S::Source src,Config c,Venues venues,Scenari
     });
     times->launch=elapsed_ns()-times->project;
   }
+  stage.mark("retain");
   RecoveryV2::retain(dir,s,c,proof,src,controller,times ? &times->retain : nullptr);
   if (stage.image) {
+    stage.mark("join_image");
     times->stage=writing.get();
     times->join=elapsed_ns()-times->retain.published;
   }
