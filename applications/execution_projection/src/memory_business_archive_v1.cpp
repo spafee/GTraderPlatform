@@ -295,6 +295,11 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
       // Select the original batch size before wrapping either I/O path.
       TimedIo timed{io,stats ? *stats : sink.timing.io,primary ? &sink.phase : nullptr,sink.timing};
       const auto commit_io=stats ? runtime::JournalCommitIoV1{&timed,timed_write,timed_sync} : io;
+      // Classify the original destination, before counting our timer as a
+      // transport callback. A custom writer always retains its framing.
+      using Drain=runtime::detail::ArchiveDrainV1;
+      const auto drain=!coalesce || through || io.write ? Drain::Fixed :
+          mirror ? Drain::LocalReplica : Drain::TimedLocalPrimary;
       auto result=runtime::detail::write_archive_v1(path,manifest(scope),Codec::width,
           [&](Record& out,runtime::ReplayCutV1& cut) {
             if (cursor%64==0 || cursor==count) compact();
@@ -322,8 +327,7 @@ void Group::Writer::launch(Attempt& sink,History& history,const std::filesystem:
             }
             return offer(out);
           },commit_io,sink.diagnostic,&worker,limit,through ? w.pins.size()+*through : 0,
-          coalesce && mirror && !through && !io.write ? runtime::detail::ArchiveDrainV1::LocalReplica :
-                                                       runtime::detail::ArchiveDrainV1::Fixed);
+          drain);
       if (!result.seal) { sink.result=result; return false; }
       compact();
       Record expected;
