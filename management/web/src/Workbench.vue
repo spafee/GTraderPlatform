@@ -10,6 +10,7 @@ import { pages } from './navigation'
 import SettledBatch from './trading/SettledBatch.vue'
 import ArchiveEvents from './trading/ArchiveEvents.vue'
 import UatOrders from './trading/UatOrders.vue'
+import FactorForm from './access/FactorForm.vue'
 import PasswordForm from './access/PasswordForm.vue'
 import RunRecords from './RunRecords.vue'
 import TelemetryPanel from './monitor/TelemetryPanel.vue'
@@ -20,6 +21,11 @@ const route = useRoute()
 const router = useRouter()
 const session = useSession()
 const passwordOpen = shallowRef(false)
+const factorOpen = shallowRef(false)
+function openSecurity() {
+  factorOpen.value = false
+  passwordOpen.value = true
+}
 const changing = shallowRef(false)
 const nav = shallowRef(false)
 const navigation = shallowRef<HTMLElement>()
@@ -69,7 +75,9 @@ const editable = computed(() => {
   const id = current.value?.id
   if (id === 'parameters') return session.can('system.write')
   if (id === 'reference' || id === 'calendar') return session.can('reference.write')
-  if (id === 'funds' || id === 'reconcile') return session.can('funds.write')
+  if (id === 'funds')
+    return session.can('funds.write') || session.can('funds.submit') || session.can('review')
+  if (id === 'reconcile') return session.can('funds.write')
   if (id === 'mandates') return session.can('mandates.write')
   if (id === 'rates') return session.can('rates.write')
   if (id === 'directory' || id === 'accounts') return session.can('accounts.write')
@@ -162,7 +170,7 @@ onUnmounted(() => window.removeEventListener('keydown', key))
         <div>
           {{ user.username }}<small>{{ operator }}</small>
         </div>
-        <button aria-label="修改密码" title="修改密码" class="icon" @click="passwordOpen = true">
+        <button aria-label="修改密码" title="修改密码与动态口令" class="icon" @click="openSecurity">
           <KeyRound :size="18" />
         </button>
         <button aria-label="退出登录" title="退出登录" class="icon" @click="exit">
@@ -266,12 +274,18 @@ onUnmounted(() => window.removeEventListener('keydown', key))
   <el-dialog
     v-if="passwordOpen"
     v-model="passwordOpen"
-    title="修改登录密码"
+    :title="factorOpen ? '动态口令' : '修改登录密码'"
     width="min(430px,94vw)"
     :close-on-click-modal="false"
     :show-close="!changing"
     :close-on-press-escape="!changing"
   >
-    <PasswordForm v-model:busy="changing" @cancel="passwordOpen = false" />
+    <FactorForm v-if="factorOpen" v-model:busy="changing" @cancel="factorOpen = false" />
+    <template v-else>
+      <el-button link type="primary" :disabled="changing" @click="factorOpen = true"
+        >设置动态口令</el-button
+      >
+      <PasswordForm v-model:busy="changing" @cancel="passwordOpen = false" />
+    </template>
   </el-dialog>
 </template>

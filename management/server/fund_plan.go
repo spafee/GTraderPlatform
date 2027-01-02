@@ -22,6 +22,7 @@ type fundLeg struct {
 	CurrencyVersion int64  `json:"currencyVersion"`
 }
 type fundPlan struct {
+	TwoStage   bool      `json:"twoStage,omitempty"`
 	Legs       []fundLeg `json:"legs"`
 	Mandate    string    `json:"mandate"`
 	GrantID    string    `json:"grantId"`

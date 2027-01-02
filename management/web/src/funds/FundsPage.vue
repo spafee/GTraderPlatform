@@ -12,7 +12,17 @@ import AccountPicker from '../shared/AccountPicker.vue'
 import ApplicationDialog from './ApplicationDialog.vue'
 import ReviewDialog from './ReviewDialog.vue'
 import BalancePanel from './BalancePanel.vue'
-import { kinds, states, amount, blocked, type FundRequest, type Page, type Balances } from './model'
+import {
+  kinds,
+  states,
+  fundState,
+  mayReview,
+  amount,
+  blocked,
+  type FundRequest,
+  type Page,
+  type Balances,
+} from './model'
 
 defineOptions({ inheritAttrs: false })
 const session = useSession()
@@ -54,7 +64,7 @@ const original = shallowRef<FundRequest>()
 const balancesOnly = computed(
   () => session.user?.dataProfile === 'runtime' && session.user.role === 'viewer',
 )
-const writable = computed(() => session.can('funds.write'))
+const writable = computed(() => session.can('funds.write') || session.can('funds.submit'))
 const valid = computed(
   () =>
     (!currency.value || /^[A-Z]{3}$/.test(currency.value)) &&
@@ -121,7 +131,7 @@ function saved(row: FundRequest) {
       currency.value = ''
   }
   close(true)
-  ElMessage.success('申请 #' + row.id + ' · ' + states[row.state])
+  ElMessage.success('申请 #' + row.id + ' · ' + fundState(row))
 }
 </script>
 
@@ -236,19 +246,13 @@ function saved(row: FundRequest) {
                   negative: row.state === 'rejected',
                 }"
               >
-                {{ states[row.state] }}
+                {{ fundState(row) }}
               </td>
               <td>{{ row.applicant }}</td>
               <td class="muted">{{ timestamp(row.submittedAt) }}</td>
               <td class="numeric">
                 <button class="link" @click="detail = row">
-                  {{
-                    row.state === 'pending' &&
-                    session.can('review') &&
-                    row.applicant !== session.user?.username
-                      ? '复核'
-                      : '详情'
-                  }}
+                  {{ mayReview(row, session.user?.username, session.can) ? '复核' : '详情' }}
                 </button>
                 <button
                   v-if="

@@ -29,8 +29,10 @@ var approvalSources = []approvalSource{
  SELECT b.id,(SELECT string_agg(DISTINCT coalesce(nullif(target,''),'系统'),'、') FROM manager_rate_rules WHERE batch_id=b.id),
  b.proposer,b.reason,b.proposed_at,b.state,b.reviewer,b.decision_reason,b.reviewed_at,'{}'::jsonb,($1::boolean OR NOT EXISTS(SELECT FROM manager_rate_rules z WHERE z.batch_id=b.id AND z.scope NOT IN ('group','account')))` + rateVisible},
 	{"fund", "/funds", []string{"accounts.read", "funds.read"}, false, `
- SELECT f.id,concat_ws(' → ',account_id,nullif(peer_id,''))||' · '||currency,applicant,reason,submitted_at,state,reviewer,review_note,reviewed_at,
- jsonb_build_object('account',account_id),true FROM manager_fund_requests f
+ SELECT f.id,concat_ws(' → ',account_id,nullif(peer_id,''))||' · '||currency||
+ CASE WHEN state='pending' AND plan ? 'firstReviewer' THEN ' · 待终审'
+ WHEN state='pending' AND plan->>'twoStage'='true' THEN ' · 待初审' ELSE '' END,applicant,reason,submitted_at,state,reviewer,review_note,reviewed_at,
+ jsonb_build_object('account',account_id),CASE WHEN plan ? 'firstReviewer' THEN $12::boolean AND plan->>'firstReviewer'<>$4 ELSE true END FROM manager_fund_requests f
  WHERE account_id IN(SELECT id FROM visible) AND (peer_id='' OR peer_id IN(SELECT id FROM visible))`},
 	{"reconcile", "/reconcile", []string{"accounts.read", "funds.read"}, false, `
  SELECT x.id,x.account_id||' · '||x.day::text,e.actor,e.reason,e.at,coalesce(d.state,'pending'),
@@ -83,10 +85,10 @@ var approvalSources = []approvalSource{
  reviewer,note,reviewed_at,jsonb_build_object('priceReview',id::text),true FROM manager_price_reviews`},
 	{"lotPolicy", "/parameters", []string{"reference.read", "monitor.read"}, true, `
  SELECT id,market||' · '||to_char(day,'YYYY-MM-DD')||' · '||CASE WHEN amount=0 THEN '撤销额外上限' ELSE amount::text||' 手' END,
- applicant,reason,submitted_at,state,reviewer,note,reviewed_at,jsonb_build_object('lotReview',id::text),true FROM manager_market_rules WHERE setting='maxLots'`},
+ applicant,reason,submitted_at,state,reviewer,note,reviewed_at,jsonb_build_object('lotReview',id::text),true FROM manager_market_rules WHERE (coalesce(cardinality($13::text[]),0)=0 OR market=ANY($13)) AND setting='maxLots'`},
 	{"riskLine", "/parameters", []string{"reference.read", "monitor.read"}, true, `
  SELECT id,market||' · '||to_char(day,'YYYY-MM-DD')||' · '||CASE WHEN amount=0 THEN '撤销预警线' ELSE amount::text||'%' END,
- applicant,reason,submitted_at,state,reviewer,note,reviewed_at,jsonb_build_object('riskLine',id::text),true FROM manager_market_rules WHERE setting='riskAlert'`},
+ applicant,reason,submitted_at,state,reviewer,note,reviewed_at,jsonb_build_object('riskLine',id::text),true FROM manager_market_rules WHERE (coalesce(cardinality($13::text[]),0)=0 OR market=ANY($13)) AND setting='riskAlert'`},
 	{"policy", "/policy", []string{"monitor.read"}, true, `
  SELECT id,domain||' · v'||version::text,proposer,reason,proposed_at,CASE WHEN state='approved' THEN effect ELSE state END,
  reviewer,decision_reason,reviewed_at,jsonb_build_object('domain',domain),true FROM manager_policy_versions`},
@@ -94,7 +96,7 @@ var approvalSources = []approvalSource{
 
 const approvalHead = `WITH visible AS (SELECT id,group_name,level FROM manager_accounts WHERE ` + accountScopeSQL + `),
  raw(kind,path,id,target,applicant,reason,at,state,reviewer,note,reviewed_at,params,permitted) AS (
- SELECT ''::text,''::text,0::bigint,''::text,''::text,''::text,now(),''::text,''::text,''::text,now(),'{}'::jsonb,$11::boolean WHERE false`
+ SELECT ''::text,''::text,0::bigint,''::text,''::text,''::text,now(),''::text,''::text,''::text,now(),'{}'::jsonb,$11::boolean AND $12::boolean AND $13::text[] IS NULL WHERE false`
 const approvalTail = `), work AS (
  SELECT *,state='pending' AND applicant<>$4 AND permitted AND $5::boolean AS todo,
  applicant=$4 AS mine,state<>'pending' AS history
@@ -162,7 +164,7 @@ func (a accounts) approvals(c *gin.Context) {
 	var todo, mine, history int64
 	var at any
 	var data []byte
-	err := a.db.QueryRow(c.Request.Context(), sql.String(), append(p.scopeArgs(), p.Username, p.Can("review"), kind, q, view, size, offset, p.Can("risk.liquidate"))...).Scan(&todo, &mine, &history, &at, &data)
+	err := a.db.QueryRow(c.Request.Context(), sql.String(), append(p.scopeArgs(), p.Username, p.Can("review"), kind, q, view, size, offset, p.Can("risk.liquidate"), p.Can("funds.final"), p.ParameterMarkets)...).Scan(&todo, &mine, &history, &at, &data)
 	if err != nil {
 		internal(c, err)
 		return

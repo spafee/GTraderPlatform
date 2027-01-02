@@ -4,6 +4,7 @@ export interface AccessRole {
   version: number
 }
 export interface AccessGroup {
+  parameterMarkets?: string[]
   name: string
   role: string
   allAccounts: boolean
@@ -12,6 +13,8 @@ export interface AccessGroup {
   version: number
 }
 export interface AccessUser {
+  department?: string
+  departmentVersion?: number
   accountId?: string
   accountRun?: string
   mustChangePassword?: boolean
@@ -31,6 +34,7 @@ export interface AccessSession {
   current: boolean
 }
 export interface AccessSnapshot {
+  parameterMarkets?: string[]
   currentRun?: string
   permissions: string[]
   roles: AccessRole[]
@@ -42,7 +46,7 @@ export interface AccessSnapshot {
 export type Edit =
   | { kind: 'users'; user?: AccessUser; action?: 'toggle' }
   | { kind: 'users'; action: 'account-login'; user?: never }
-  | { kind: 'users'; action: 'reset-password' | 'lock' | 'unlock'; user: AccessUser }
+  | { kind: 'users'; action: 'department' | 'reset-password' | 'lock' | 'unlock'; user: AccessUser }
   | { kind: 'groups'; group?: AccessGroup }
   | { kind: 'roles'; role?: AccessRole }
   | { kind: 'sessions'; username: string }
@@ -63,6 +67,8 @@ export const grants: Record<string, string> = {
   'rates.write': '申请费率调整',
   'funds.read': '查询资金',
   'funds.write': '办理资金业务',
+  'funds.submit': '分级资金经办（须初审和终审）',
+  'funds.final': '资金终审',
   'funds.export': '导出资金流水',
   'reference.read': '查询基础资料',
   'reference.export': '导出基础资料',
@@ -84,6 +90,9 @@ export function roleSummary(permissions: string[]) {
   return permissions.map((p) => grants[p] ?? p).join('、') || '无权限'
 }
 
+export function parameterSummary(group?: AccessGroup) {
+  return group ? group.parameterMarkets?.join('、') || '全部市场' : '范围不可用'
+}
 export function scopeSummary(group?: AccessGroup) {
   if (!group) return '范围不可用'
   if (group.allAccounts) return '全部交易账户'
@@ -143,15 +152,21 @@ const requiredRead: Record<string, string> = {
   'settlement.export': 'settlement.read',
   'funds.read': 'accounts.read',
   'funds.write': 'funds.read',
+  'funds.submit': 'funds.read',
+  'funds.final': 'funds.read',
   'funds.export': 'funds.read',
   'report.export': 'report.read',
 }
 export function permissionError(permissions: string[], restricted: boolean) {
   if (!permissions.length) return '请至少勾选一项权限'
+  if (permissions.includes('funds.submit') && permissions.includes('funds.write'))
+    return '普通资金办理与分级经办只能选择一项'
+  if (permissions.includes('funds.final') && !permissions.includes('review'))
+    return '资金终审需同时勾选审批复核'
   if (permissions.includes('risk.read') && !permissions.includes('funds.read'))
     return '查询风险处置需要查询资金权限'
   if (restricted && permissions.includes('audit.read'))
-    return '操作日志包含全局数据。仅限绑定全部交易账户的用户组。'
+    return '操作日志包含全局数据，用户组须拥有全部交易账户及市场参数范围。'
   for (const permission of permissions) {
     const need = requiredRead[permission]
     if (need && !permissions.includes(need))

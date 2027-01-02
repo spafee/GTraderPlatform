@@ -276,3 +276,20 @@ it('limits runtime access administration to platform logins and sessions and sho
   expect(page.text()).toContain('非当前批次，无法登录')
   expect(page.findAll('tbody button').map((b) => b.text())).toEqual(['重置密码', '锁定'])
 })
+
+it('keeps market drafts separate from account grants and requires explicit full market selection', () => {
+  const draft = useAccessDraft(
+    { kind: 'groups', group: { ...group, parameterMarkets: ['CFFEX'] } },
+    snapshot,
+  )
+  draft.reason.value = '核对市场范围'
+  draft.limitMarkets.value = false
+  expect(draft.validate()).toBe('')
+  expect(draft.body()).toMatchObject({ parameterMarkets: [], accounts: group.accounts })
+  draft.limitMarkets.value = true
+  expect(draft.validate()).toContain('没有需要保存')
+  draft.selectedMarkets.value = []
+  expect(draft.validate()).toContain('至少选择一个参数市场')
+  draft.selectedMarkets.value = ['SHFE']
+  expect(draft.body()).toMatchObject({ parameterMarkets: ['SHFE'] })
+})

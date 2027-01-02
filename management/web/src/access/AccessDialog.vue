@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { shallowRef } from 'vue'
 import { api, ApiError, errorText } from '../api'
-import { categories, grants, roleSummary, scopeSummary, type Edit, type AccessSnapshot } from './model'
+import {
+  categories,
+  grants,
+  roleSummary,
+  scopeSummary,
+  parameterSummary,
+  type Edit,
+  type AccessSnapshot,
+} from './model'
 import { useAccessDraft } from './useAccessDraft'
 import AccountPicker from '../shared/AccountPicker.vue'
 import AccountScope from './AccountScope.vue'
@@ -9,6 +17,9 @@ const props = defineProps<{ edit: Edit; snapshot: AccessSnapshot; runtime?: bool
 const emit = defineEmits<{ close: [blocked: boolean]; saved: [name: string, created: boolean] }>()
 const {
   endpoint,
+  assigning,
+  department,
+  departments,
   action,
   reset,
   lock,
@@ -28,6 +39,8 @@ const {
   permissions,
   all,
   accountGroups,
+  limitMarkets,
+  selectedMarkets,
   accounts,
   reason,
   affected,
@@ -97,7 +110,22 @@ async function save() {
       </div>
       <p v-else class="summary">{{ name }}</p>
       <template v-if="edit.kind === 'users'">
-        <div v-if="accountLogin" class="field">
+        <div v-if="assigning" class="field">
+          <label for="access-department">所属部门</label>
+          <input
+            id="access-department"
+            v-model="department"
+            list="access-departments"
+            class="department"
+            placeholder="选择或输入部门，清空可解除归属"
+            autocomplete="off"
+          />
+          <datalist id="access-departments">
+            <option v-for="d in departments" :key="d" :value="d" />
+          </datalist>
+          <p class="note">部门只用于人员归类。用户组、权限和在线会话保持不变。</p>
+        </div>
+        <div v-else-if="accountLogin" class="field">
           <span>绑定交易账户</span>
           <AccountPicker v-model="accountId" :runtime="runtime" label="选择交易账户" />
           <p class="note">
@@ -111,9 +139,8 @@ async function save() {
             <el-option v-for="g in snapshot.groups" :key="g.name" :value="g.name" :label="g.name" />
           </el-select>
           <div v-if="selectedGroup" class="note">
-            {{ selectedGroup.role }} · {{ scopeSummary(selectedGroup) }}<br />{{
-              roleSummary(selectedRole?.permissions ?? [])
-            }}
+            {{ selectedGroup.role }} · {{ scopeSummary(selectedGroup) }} · 市场参数
+            {{ parameterSummary(selectedGroup) }}<br />{{ roleSummary(selectedRole?.permissions ?? []) }}
           </div>
         </div>
         <template v-if="create || reset">
@@ -166,6 +193,29 @@ async function save() {
           </el-select>
           <p v-if="selectedRole" class="note">{{ roleSummary(selectedRole.permissions) }}</p>
         </div>
+        <div class="field">
+          <label><input type="checkbox" v-model="limitMarkets" /> 限定市场参数范围</label>
+          <el-select
+            v-if="limitMarkets"
+            v-model="selectedMarkets"
+            multiple
+            filterable
+            id="access-parameter-markets"
+            aria-label="参数市场"
+            placeholder="选择允许的交易所"
+          >
+            <el-option
+              v-for="code in snapshot.parameterMarkets"
+              :key="code"
+              :label="code"
+              :value="code"
+            />
+          </el-select>
+          <p class="note">
+            {{ limitMarkets ? '仅限所选市场' : '全部市场' }} ·
+            适用于参数草稿、单笔手数上限和风险度预警线的查询与审批。交易账户范围另行设置。
+          </p>
+        </div>
         <AccountScope v-model:all="all" v-model:groups="accountGroups" v-model:accounts="accounts" />
       </template>
       <p v-if="revoke || toggle" class="warn">
@@ -197,7 +247,8 @@ async function save() {
           </dd>
         </template>
       </dl>
-      <p v-if="!create" class="warn">
+      <p v-if="assigning" class="note">本次只调整部门，不改变授权或结束会话。</p>
+      <p v-else-if="!create" class="warn">
         涉及 {{ affected.size }} 位用户，查询时共
         {{ affectedSessions }} 个在线会话。确认后将结束相关用户的全部会话。
       </p>
@@ -223,6 +274,19 @@ async function save() {
   </el-dialog>
 </template>
 <style scoped>
+.department {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  padding: 8px 11px;
+  font: inherit;
+  color: inherit;
+  background: var(--el-input-bg-color, white);
+}
+.department:focus {
+  outline: 1px solid var(--el-color-primary);
+}
 .editor,
 .field {
   display: grid;

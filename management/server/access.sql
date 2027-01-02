@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS manager_users (
 ALTER TABLE manager_users
     DROP CONSTRAINT IF EXISTS manager_users_username_check,
     ALTER COLUMN group_name DROP NOT NULL,
+    ADD COLUMN IF NOT EXISTS department text NOT NULL DEFAULT '' CHECK (length(department)<=40),
+    ADD COLUMN IF NOT EXISTS department_version bigint NOT NULL DEFAULT 0 CHECK (department_version>=0),
     ADD COLUMN IF NOT EXISTS account_id text,
     ADD COLUMN IF NOT EXISTS account_run text NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS must_change boolean NOT NULL DEFAULT false,
@@ -52,3 +54,17 @@ CREATE TABLE IF NOT EXISTS manager_sessions(
 );
 CREATE INDEX IF NOT EXISTS manager_sessions_expiry ON manager_sessions(expires_at);
 CREATE INDEX IF NOT EXISTS manager_sessions_actor ON manager_sessions(username);
+
+-- Authentication material is never part of the business archive.
+CREATE TABLE IF NOT EXISTS manager_mfa (
+ username text PRIMARY KEY REFERENCES manager_users(username),
+ sealed bytea NOT NULL,
+ last_step bigint NOT NULL CHECK(last_step>=0)
+);
+CREATE TABLE IF NOT EXISTS manager_mfa_key (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+ fingerprint bytea NOT NULL CHECK(octet_length(fingerprint)=32)
+);
+
+-- Empty means all parameter markets, independent of the account scope.
+ALTER TABLE manager_user_groups ADD COLUMN IF NOT EXISTS parameter_markets text[] NOT NULL DEFAULT '{}';

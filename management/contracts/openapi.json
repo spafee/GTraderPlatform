@@ -683,6 +683,38 @@
         "responses": {"200":{"description":"按运行批次和序号倒序返回最多五十行，含截止、过期及缺口提示"},"409":{"description":"采样已变化"}}
       }
     },
+    "/audit/price": {
+      "get": {
+        "operationId": "getPriceTrace",
+        "summary": "按结算价申请、批量导入或复核请求编号核对实际发布版本与当前价格",
+        "parameters": [
+          { "name": "requestId", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[A-Z2-7]{26,80}$" } },
+          { "name": "target", "in": "query", "description": "按操作日志对象精确匹配合约和交易日，留空查整批", "schema": { "type": "string", "maxLength": 200 } },
+          { "name": "page", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 1 } },
+          { "name": "size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "total 为关联申请数。items 含价格快照、申请人、复核人、发布版本及当前版本。未知字段无推断。" },
+          "400": { "description": "请求编号、对象或分页无效" },
+          "403": { "description": "须具有全范围审计、基础数据读取和价格维护或复核权限" }
+        }
+      }
+    },
+    "/audit/market-rule": {
+      "get": {
+        "operationId": "getMarketRuleTrace",
+        "summary": "按申请或复核请求号核对市场参数版本及模拟交易日取值",
+        "parameters": [
+          { "name": "requestId", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[A-Z2-7]{26,80}$" } }
+        ],
+        "responses": {
+          "200": { "description": "申请与复核信息、参数值、版本、模拟交易日及该日适用的已批准版本。空版本表示无适用规则。" },
+          "400": { "description": "无效请求号" },
+          "403": { "description": "须具有全范围审计、监控及基础数据读取权限" },
+          "404": { "description": "无关联的申请或复核记录" }
+        }
+      }
+    },
     "/audit/trace": {
       "get": {
         "operationId": "getAuditTrace",
@@ -2066,6 +2098,15 @@
           {"name":"size","in":"query","schema":{"type":"integer"}}
         ],
         "responses": {"200":{"description":"返回 items 和 total，价格和编号使用字符串。"}}
+      }
+    },
+    "/price-reviews/batch": {
+      "post": {
+        "operationId": "reviewSettlementPriceBatch",
+        "summary": "逐条校验并在同一事务中批量发布或驳回结算价",
+        "tags": ["结算价复核"],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["ids","decision","reason"],"properties":{"ids":{"type":"array","items":{"type":"string","pattern":"^[1-9][0-9]*$"},"uniqueItems":true,"minItems":2,"maxItems":100},"decision":{"type":"string","enum":["approved","rejected"]},"reason":{"type":"string","maxLength":200}}}}}},
+        "responses": {"200":{"description":"整批已处理"},"400":{"description":"复核参数无效"},"404":{"description":"申请不存在"},"403":{"description":"提交人或权限不足"},"409":{"description":"已处理、版本冲突或交易规则不匹配"}}
       }
     },
     "/price-reviews/{id}/review": {
@@ -4100,6 +4141,87 @@
         }
       }
     },
+    "/access/department": {
+      "put": {
+        "operationId": "putAccessDepartment",
+        "tags": [
+          "操作员授权"
+        ],
+        "summary": "调整管理用户的部门归属，保留权限和会话",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "department",
+                  "version",
+                  "reason"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "username": {
+                    "type": "string"
+                  },
+                  "department": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "description": "空字符串解除部门归属"
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "部门版本 departmentVersion"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-GTrader-Request",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "请求成功。业务状态及数据完整性以响应为准。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "参数无效、未登录、拒绝授权、版本冲突、未决或服务不可用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/access/groups": {
       "post": {
         "operationId": "postAccessGroups",
@@ -4112,7 +4234,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "parameterMarkets": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {"type":"string","pattern":"^[A-Z][A-Z0-9._-]{0,23}$"},
+                    "description": "参数草稿、手数上限与风险度预警线的市场范围。空数组表示全部，修改时省略保留原值。"
+                  }
+                }
               }
             }
           }
@@ -4164,7 +4294,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "parameterMarkets": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {"type":"string","pattern":"^[A-Z][A-Z0-9._-]{0,23}$"},
+                    "description": "参数草稿、手数上限与风险度预警线的市场范围。空数组表示全部，修改时省略保留原值。"
+                  }
+                }
               }
             }
           }
@@ -4928,7 +5066,13 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "required": ["decision","reason"],
+                "properties": {
+                  "decision":{"type":"string","enum":["approve","reject"]},
+                  "reason":{"type":"string","maxLength":200},
+                  "stage":{"type":"string","enum":["first","final"],"description":"分级资金申请必填，初审通过后仍待终审，普通申请省略"}
+                }
               }
             }
           }
@@ -4977,6 +5121,12 @@
           }
         }
       }
+    },
+    "/mfa": {
+      "get": {"operationId":"getFactorStatus","tags":["登录"],"summary":"本人动态口令状态","responses":{"200":{"description":"enabled 已绑定，available 本实例已配置密钥"}}},
+      "post": {"operationId":"changeFactor","tags":["登录"],"summary":"申请绑定、确认或停用本人的动态口令",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["begin","confirm","disable"]},"password":{"type":"string","writeOnly":true},"ticket":{"type":"string","writeOnly":true},"code":{"type":"string","writeOnly":true,"pattern":"^[0-9]{6}$"}}}}}},
+        "responses":{"200":{"description":"begin 返回一次性展示的 secret 和五分钟有效的 ticket，确认或停用后重新登录"},"400":{"description":"密码或口令无效"},"409":{"description":"绑定状态变化"},"429":{"description":"尝试过多"},"503":{"description":"密钥不可用"}}}
     },
     "/login": {
       "post": {
@@ -8456,6 +8606,7 @@
       "Login": {
         "type": "object",
         "properties": {
+          "code":{"type":"string","pattern":"^[0-9]{6}$","writeOnly":true,"description":"已启用动态口令时必填"},
           "username": {
             "type": "string"
           },

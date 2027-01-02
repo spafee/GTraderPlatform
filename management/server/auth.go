@@ -29,7 +29,7 @@ var accessPermissions = []string{
 	"mandates.read", "mandates.write", "rates.read", "rates.write",
 	"accounts.read", "accounts.write", "accounts.export", "trades.read",
 	"reference.read", "reference.write", "reference.export", "settlement.read", "settlement.write", "settlement.export", "settlement.correct", "settlement.republish",
-	"funds.read", "funds.write", "funds.export", "review", "report.read", "report.export",
+	"funds.read", "funds.write", "funds.submit", "funds.final", "funds.export", "review", "report.read", "report.export",
 	"monitor.read", "system.write", "audit.read",
 }
 var viewerPermissions = []string{
@@ -40,6 +40,7 @@ var viewerPermissions = []string{
 }
 
 type principal struct {
+	ParameterMarkets   []string `json:"parameterMarkets,omitempty"`
 	AutoSettlement     bool     `json:"autoSettlement,omitempty"`
 	ArchiveHosts       []string `json:"archiveHosts,omitempty"`
 	UATOrders          bool     `json:"uatOrders,omitempty"`
@@ -56,7 +57,7 @@ type principal struct {
 }
 
 func (p principal) Can(permission string) bool {
-	if !slices.Contains(accessPermissions, permission) || permission == "audit.read" && !p.AllAccounts {
+	if !slices.Contains(accessPermissions, permission) || permission == "audit.read" && (!p.AllAccounts || len(p.ParameterMarkets) > 0) {
 		return false
 	}
 	return p.Role == "admin" || slices.Contains(p.Permissions, permission)
@@ -87,6 +88,7 @@ type grantVersion struct {
 	userVersion, groupVersion, roleVersion int64
 }
 type sessions struct {
+	factor    factorStore
 	batchRoot string
 	feeds     map[string]*archivefeed.Source
 	uat       *uatorders.Batch
@@ -116,7 +118,11 @@ func newSessions(db *pgxpool.Pool, admin, viewer string) (*sessions, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &sessions{db: db, uat: batch, feeds: feeds, batchRoot: root}
+	factor, err := loadFactorStore()
+	if err != nil {
+		return nil, err
+	}
+	a := &sessions{factor: factor, db: db, uat: batch, feeds: feeds, batchRoot: root}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for name, password := range map[string]string{"admin": admin, "viewer": viewer} {
@@ -151,7 +157,7 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
 	var throttled bool
 	err = db.QueryRow(ctx, `
  SELECT u.version,coalesce(g.name,''),coalesce(g.version,0),coalesce(r.name,''),coalesce(r.version,0),
- r.permissions,coalesce(g.all_accounts,false),coalesce(g.account_groups,'{}'),coalesce(g.account_ids,'{}'),
+ r.permissions,coalesce(g.all_accounts,false),coalesce(g.account_groups,'{}'),coalesce(g.account_ids,'{}'),coalesce(g.parameter_markets,'{}'),
  coalesce(u.account_id,''),u.account_run,u.must_change,coalesce(u.locked_until>clock_timestamp(),false),
  CASE WHEN $2::boolean THEN u.password_hash END
  FROM manager_users u
@@ -159,7 +165,7 @@ func (a *sessions) resolve(ctx context.Context, db grantReader, name string, log
  LEFT JOIN manager_roles r ON r.name=g.role_name
  WHERE u.username=$1 AND u.enabled AND NOT u.locked`, name, login).
 		Scan(&v.userVersion, &v.group, &v.groupVersion, &v.role, &v.roleVersion, &p.Permissions,
-			&p.AllAccounts, &p.Groups, &p.Accounts, &account, &accountRun, &p.MustChangePassword, &throttled, &hash)
+			&p.AllAccounts, &p.Groups, &p.Accounts, &p.ParameterMarkets, &account, &accountRun, &p.MustChangePassword, &throttled, &hash)
 	if err != nil {
 		return p, v, nil, err
 	}
@@ -209,6 +215,7 @@ func (a *sessions) login(c *gin.Context) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		Code     string `json:"code"`
 	}
 	if !readBody(c, &req) {
 		return
@@ -255,6 +262,9 @@ func (a *sessions) login(c *gin.Context) {
 		if fresh != v {
 			return pgx.ErrNoRows
 		}
+		if e = a.factor.verify(ctx, tx, req.Username, req.Code, false); e != nil {
+			return e
+		}
 		if e = clearFailures(ctx, tx, v); e != nil {
 			return e
 		}
@@ -268,6 +278,16 @@ func (a *sessions) login(c *gin.Context) {
 		}
 		return audit(ctx, tx, req.Username, "登录", "管理端", "", nil, nil)
 	})
+	if errors.Is(err, errFactorKey) {
+		fail(c, 503, "动态口令服务不可用")
+		return
+	}
+	if errors.Is(err, errFactor) {
+		if a.recordFailure(c, v) {
+			fail(c, 401, "请核对动态口令，已使用的口令不能重复登录")
+		}
+		return
+	}
 	if errors.Is(err, errThrottled) {
 		throttle(c)
 		return

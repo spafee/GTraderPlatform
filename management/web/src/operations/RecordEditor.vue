@@ -16,7 +16,7 @@ import ChangeSummary from '../shared/ChangeSummary.vue'
 import RecordLookup from './RecordLookup.vue'
 import { validateRecord } from './validation'
 
-const props = defineProps<{ kind: Kind; record: RecordRow }>()
+const props = defineProps<{ kind: Kind; record: RecordRow; parameterMarkets?: string[] }>()
 const emit = defineEmits<{ close: [blocked: boolean]; saved: [row: RecordRow] }>()
 const catalog = catalogs[props.kind]
 const editing = props.record.version > 0
@@ -148,6 +148,15 @@ async function submit() {
             :label="title"
             :disabled="f.id === 'basis' && k === 'legacy'"
           />
+        </el-select>
+        <el-select
+          v-else-if="kind === 'parameter' && f.id === 'market' && parameterMarkets?.length"
+          id="ops-market"
+          v-model="fields.market"
+          filterable
+          placeholder="选择已授权市场"
+        >
+          <el-option v-for="code in parameterMarkets" :key="code" :label="code" :value="code" />
         </el-select>
         <RecordLookup
           v-else-if="f.lookup || f.id === 'internal'"

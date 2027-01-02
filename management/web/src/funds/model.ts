@@ -51,7 +51,32 @@ export interface Balances extends Page<Balance> {
   deposit: boolean
   withdraw: boolean
 }
+export function fundStage(item: FundRequest) {
+  return item.twoStage ? (item.firstReviewer ? 'final' : 'first') : undefined
+}
+export function fundState(item: FundRequest) {
+  if (item.state !== 'pending' || !item.twoStage) return states[item.state]
+  return item.firstReviewer ? '待终审' : '待初审'
+}
+export function mayReview(
+  item: FundRequest,
+  user: string | undefined,
+  can: (permission: string) => boolean,
+) {
+  return (
+    item.state === 'pending' &&
+    !!user &&
+    user !== item.applicant &&
+    user !== item.firstReviewer &&
+    can('review') &&
+    (fundStage(item) !== 'final' || can('funds.final'))
+  )
+}
 export interface FundRequest {
+  twoStage?: boolean
+  firstReviewer?: string
+  firstNote?: string
+  firstAt?: string
   id: string
   clientId: string
   day: string
