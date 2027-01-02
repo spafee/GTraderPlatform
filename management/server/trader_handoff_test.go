@@ -162,6 +162,9 @@ func verifyLostChildHandoff(t *testing.T, f *fundFixture, epoch string) {
 		t.Fatal(err)
 	}
 	<-b.done
+	if len(settlementPicture(b)) != 0 {
+		t.Fatal("stopped core advertised as live")
+	}
 	if b.exitErr == nil || !o.view().Frozen {
 		t.Fatal("exit was not observed")
 	}

@@ -26,6 +26,7 @@ import (
 // by guessing, reissuing orders or silently replacing a failed owner.
 type traderDesk struct {
 	pendingRisk sync.Map
+	markApply   sync.Mutex
 	accounts
 	epoch     string
 	mu        sync.Mutex

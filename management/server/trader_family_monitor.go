@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -30,15 +31,42 @@ type monitorBucket struct {
 	Rejected int    `json:"rejected"`
 	Executed int    `json:"executed"`
 }
+
+// Only expose the simulated owner's confirmed cuts. No ledger sources,
+// private receipt bodies, or management scheduler state enter this view.
+type monitorSettlement struct {
+	Market          string `json:"market"`
+	Day             string `json:"day"`
+	CalendarVersion string `json:"calendarVersion"`
+	OwnerCut        string `json:"ownerCut"`
+	Revision        string `json:"revision"`
+}
+
+func settlementPicture(b *traderBook) []monitorSettlement {
+	if b.frozen || b.stopped() || len(b.closings) == 0 {
+		return nil
+	}
+	rows := make([]monitorSettlement, 0, len(b.closings))
+	for market, cut := range b.closings {
+		q := cut.boundary
+		if market != q.Market || cut.digest == "" || (cut.revision > 0 && (cut.receipt == "" || cut.applied == "")) {
+			continue
+		}
+		rows = append(rows, monitorSettlement{Market: market, Day: q.Day, CalendarVersion: strconv.FormatUint(q.CalendarVersion, 10), OwnerCut: strconv.FormatUint(q.OwnerCut, 10), Revision: strconv.FormatUint(cut.revision, 10)})
+	}
+	return rows
+}
+
 type monitorFamily struct {
-	Master    string          `json:"master"`
-	Currency  string          `json:"currency"`
-	Pin       string          `json:"pin"`
-	At        time.Time       `json:"at"`
-	Basis     string          `json:"basis"`
-	Remaining string          `json:"remaining"`
-	Members   []gin.H         `json:"members"`
-	Buckets   []monitorBucket `json:"buckets"`
+	Settlements []monitorSettlement `json:"settlements"`
+	Master      string              `json:"master"`
+	Currency    string              `json:"currency"`
+	Pin         string              `json:"pin"`
+	At          time.Time           `json:"at"`
+	Basis       string              `json:"basis"`
+	Remaining   string              `json:"remaining"`
+	Members     []gin.H             `json:"members"`
+	Buckets     []monitorBucket     `json:"buckets"`
 }
 
 // Only query the immutable projection. Count the latest state once per
@@ -97,7 +125,7 @@ func (d *traderDesk) familyMonitor(c *gin.Context, s *deskPicture, master string
 		fail(c, 400, "请选择币种")
 		return
 	}
-	out := monitorFamily{Master: master, Currency: currency, Members: []gin.H{}, Buckets: []monitorBucket{}}
+	out := monitorFamily{Master: master, Currency: currency, Settlements: []monitorSettlement{}, Members: []gin.H{}, Buckets: []monitorBucket{}}
 	if s != nil {
 		for _, p := range s.funds {
 			if p.master != master || p.currency != currency {
@@ -125,6 +153,8 @@ func (d *traderDesk) familyMonitor(c *gin.Context, s *deskPicture, master string
 			if out.Basis != "" {
 				break
 			}
+			out.Settlements = append(out.Settlements, p.settlements...)
+			slices.SortFunc(out.Settlements, func(a, b monitorSettlement) int { return strings.Compare(a.Market, b.Market) })
 			if len(p.remaining) == 0 {
 				out.Basis = "暂无主子合计额度回执"
 				break

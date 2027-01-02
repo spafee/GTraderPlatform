@@ -13,20 +13,21 @@ import (
 )
 
 type closingBook struct {
-	Stream   string          `json:"stream"`
-	Master   string          `json:"master"`
-	Account  string          `json:"account"`
-	Market   string          `json:"market"`
-	Contract string          `json:"contract"`
-	Currency string          `json:"currency"`
-	Counter  string          `json:"counter"`
-	Vendor   string          `json:"vendor"`
-	Broker   string          `json:"broker"`
-	External string          `json:"external"`
-	Version  string          `json:"version"`
-	Source   string          `json:"source"`
-	Issue    string          `json:"issue"`
-	Bill     *dailyStatement `json:"bill"`
+	ExchangeMargin string          `json:"exchangeMargin"`
+	Stream         string          `json:"stream"`
+	Master         string          `json:"master"`
+	Account        string          `json:"account"`
+	Market         string          `json:"market"`
+	Contract       string          `json:"contract"`
+	Currency       string          `json:"currency"`
+	Counter        string          `json:"counter"`
+	Vendor         string          `json:"vendor"`
+	Broker         string          `json:"broker"`
+	External       string          `json:"external"`
+	Version        string          `json:"version"`
+	Source         string          `json:"source"`
+	Issue          string          `json:"issue"`
+	Bill           *dailyStatement `json:"bill"`
 }
 type closingTotals struct {
 	Master   string      `json:"master"`
@@ -153,13 +154,17 @@ func (r *familyReport) load(ctx context.Context, tx pgx.Tx) error {
 		}
 		last := h.Items[len(h.Items)-1]
 		b.Source, b.Version, b.Bill = h.Snapshot, last.Version, &last.Bill
+		b.ExchangeMargin, err = clearingMargin(h.verified, last.Bill.ClosingLots)
+		if err != nil {
+			b.Issue = "交易所隔夜保证金依据待核对"
+		}
 	}
 	if err = r.group(); err != nil {
 		return err
 	}
 	for _, c := range r.Counters {
-		err = tx.QueryRow(ctx, `SELECT id::text,snapshot,author,reviewer,reason,evidence->>'csv' FROM manager_close_checks
- WHERE day=$1::date AND counter=$2 ORDER BY id DESC LIMIT 1`, r.Day, c.Code).Scan(&c.ID, &c.basis, &c.Author, &c.Reviewer, &c.Reason, &c.CSV)
+		err = tx.QueryRow(ctx, `SELECT id::text,snapshot,author,reviewer,reason,evidence->>'csv' FROM manager_close_checks checks
+ WHERE day=$1::date AND counter=$2 ORDER BY checks.id DESC LIMIT 1`, r.Day, c.Code).Scan(&c.ID, &c.basis, &c.Author, &c.Reviewer, &c.Reason, &c.CSV)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}

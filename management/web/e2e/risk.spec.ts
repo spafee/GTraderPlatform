@@ -139,6 +139,13 @@ test('family monitor keeps account, trader, contract and revision together', asy
           at,
           pin: 'v1',
           remaining: '56400.00',
+          settlements: ['SHFE', 'DCE', 'INE'].map((market, i) => ({
+            market,
+            day,
+            calendarVersion: '15',
+            ownerCut: '9007199254740993',
+            revision: String(i),
+          })),
           members: [
             { account: master, base: '0.00', warning: '暂无回执' },
             {
@@ -210,6 +217,13 @@ test('family monitor keeps account, trader, contract and revision together', asy
   await page.getByRole('button', { name: '主子风险监控' }).click()
   const overview = page.getByRole('dialog', { name: '主子账户风险监控' })
   await expect(overview).toContainText('56400.00')
+  const cuts = overview.getByRole('table', { name: '模拟核心结算回执' })
+  await expect(cuts.getByRole('row').filter({ hasText: 'SHFE' })).toContainText('已截止，尚无上场回执')
+  await expect(cuts.getByRole('row').filter({ hasText: 'DCE' })).toContainText('首次上场已确认')
+  await expect(cuts.getByRole('row').filter({ hasText: 'INE' })).toContainText(
+    '重新上场已确认 · 第 2 次',
+  )
+  await expect(cuts).toContainText('9007199254740993')
   await expect(overview).toContainText('触及亏损限额，仅可平仓')
   await expect(overview).toContainText('-480.00')
   await expect(overview).toContainText('998920.00')

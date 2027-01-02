@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  queueHint,
+  queueSummary,
   allowed,
   canReview,
   display,
@@ -9,6 +11,23 @@ import {
   type Run,
   type Version,
 } from './schedule'
+
+it('tracks remaining cutoff capacity and prioritizes frozen receipts over posting', () => {
+  expect(queueSummary({ count: 3, limit: 3, oldest: '2027-01-01' })).toContain('截止容量已满')
+  expect(queueSummary({ count: 1, limit: 3, oldest: '2027-01-03' })).toContain('还可截止 2 批')
+  const r = {
+    steps: { cutoff: 'done', roll: 'waiting', settle: 'waiting', publish: 'waiting' },
+    plan: draftOf(),
+  } as Run
+  expect(queueHint(r, false)).toContain('结算')
+  expect(queueHint(r, true)).toContain('更正')
+  r.steps.settle = 'running'
+  expect(queueHint(r, false)).toContain('等待回执')
+  r.steps.settle = 'done'
+  expect(queueHint(r, false)).toContain('凭据')
+  r.steps.publish = 'frozen'
+  expect(queueHint(r, true)).toContain('勿重发')
+})
 
 describe('分市场计划', () => {
   it('uses a separate draft and handles overnight clock order relative to the market day', () => {

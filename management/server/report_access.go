@@ -115,7 +115,7 @@ func (s reportService) plans(c *gin.Context) {
 	p, ctx := actor(c), c.Request.Context()
 	items := []reportPlan{}
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, "SELECT id::text,name,query,created_at FROM manager_report_plans WHERE owner_name=$1 ORDER BY id DESC", p.Username)
+		rows, err := tx.Query(ctx, "SELECT id::text,name,query,created_at FROM manager_report_plans WHERE owner_name=$1 ORDER BY manager_report_plans.id DESC", p.Username)
 		if err != nil {
 			return err
 		}
